@@ -38,15 +38,4 @@ struct BVHStats {
     double buildTimeMs = 0.0;
 };
 
-// Abstract host interface for ray-intersection backends (CWBVH8, future OptiX/Embree-CPU)
-class IntersectBackend {
-public:
-    virtual ~IntersectBackend() = default;
-    virtual const char* Name() const = 0;
-    virtual const CWBVHNode* DeviceNodes() const = 0;
-    virtual const TriGeom* DeviceTriGeom() const = 0;
-    virtual const TriShading* DeviceTriShading() const = 0;
-    virtual BVHStats Stats() const = 0;
-};
-
 } // namespace pbrt

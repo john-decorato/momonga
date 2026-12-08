@@ -401,14 +401,16 @@ __global__ __launch_bounds__(256, 4) void ScatterSortedRayIndicesKernel(RayQueue
 }
 
 template <bool kTwoLevel>
-__device__ __forceinline__ void TraceClosestHitImpl(
-    DeviceSceneView scene, RayQueue::View rays, const uint32_t* sortedRayIdx, uint32_t depth,
-    uint32_t sampleIdx, MissQueue::View missQ, HitAreaLightQueue::View lightQ,
-    MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
-    MaterialEvalQueue::View glassMirrorQ, MaterialEvalQueue::View specialMatQ,
-    SubsurfaceWalkQueue::View sssWalkQ, MediumRayQueue::View mediumQ, FilmBuffer::View film,
-    unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
-    uint16_t* gOverflowMask, uint32_t* sStackBase, uint16_t* sStackMask, uint16_t* sStackTMin) {
+__device__ __forceinline__ void
+TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* sortedRayIdx,
+                    uint32_t depth, uint32_t sampleIdx, MissQueue::View missQ,
+                    HitAreaLightQueue::View lightQ, MaterialEvalQueue::View matteQ,
+                    MaterialEvalQueue::View glossyQ, MaterialEvalQueue::View glassMirrorQ,
+                    MaterialEvalQueue::View specialMatQ, SubsurfaceWalkQueue::View sssWalkQ,
+                    MediumRayQueue::View mediumQ, FilmBuffer::View film,
+                    unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
+                    uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, uint32_t* sStackBase,
+                    uint16_t* sStackMask, uint16_t* sStackTMin) {
     uint32_t rawCount = *rays.count;
     uint32_t rayCount = (rawCount < rays.capacity) ? rawCount : rays.capacity;
     if (blockIdx.x == 0u && threadIdx.x == 0u && rayCount > 0u) {
@@ -451,15 +453,16 @@ __device__ __forceinline__ void TraceClosestHitImpl(
 
             RayHit hit;
             if constexpr (kTwoLevel) {
-                hit = IntersectTLASShared(
-                    scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, ray,
-                    sStackBase, sStackMask, kBlockSize, gOverflowBase, gOverflowMask, globalTid,
-                    stride, alphaTest, alphaHash, sStackTMin, scene.instanceMotion, rayTime);
+                hit = IntersectTLASShared(scene.tlasNodes, scene.instances, scene.bvhNodes,
+                                          scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
+                                          gOverflowBase, gOverflowMaskTMin, globalTid, stride,
+                                          alphaTest, alphaHash, sStackTMin, scene.instanceMotion,
+                                          rayTime, gOverflowCount);
             } else {
                 hit = IntersectCWBVHShared(scene.bvhNodes, scene.triGeom, ray, sStackBase,
-                                           sStackMask, kBlockSize, gOverflowBase, gOverflowMask,
+                                           sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin,
                                            globalTid, stride, alphaTest, alphaHash, sStackTMin,
-                                           scene.triMotion, rayTime);
+                                           scene.triMotion, rayTime, gOverflowCount);
             }
             float hitT = hit.hit ? hit.t : kInfinity;
             if (scene.curveCount > 0u || scene.spherePrimCount > 0u) {
@@ -509,14 +512,14 @@ __global__ __launch_bounds__(128, 4) void TraceClosestHitKernel(
     MaterialEvalQueue::View glassMirrorQ, MaterialEvalQueue::View specialMatQ,
     SubsurfaceWalkQueue::View sssWalkQ, MediumRayQueue::View mediumQ, FilmBuffer::View film,
     unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
-    uint16_t* gOverflowMask) {
+    uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount) {
     __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackTMin[kCWBVHSharedStackDepth * kBlockSize];
     TraceClosestHitImpl<false>(scene, rays, sortedRayIdx, depth, sampleIdx, missQ, lightQ, matteQ,
                                glossyQ, glassMirrorQ, specialMatQ, sssWalkQ, mediumQ, film,
-                               totalRays, rayCursor, gOverflowBase, gOverflowMask, sStackBase,
-                               sStackMask, sStackTMin);
+                               totalRays, rayCursor, gOverflowBase, gOverflowMaskTMin,
+                               gOverflowCount, sStackBase, sStackMask, sStackTMin);
 }
 
 __global__ __launch_bounds__(128, 4) void TraceClosestHitTLASKernel(
@@ -526,14 +529,14 @@ __global__ __launch_bounds__(128, 4) void TraceClosestHitTLASKernel(
     MaterialEvalQueue::View glassMirrorQ, MaterialEvalQueue::View specialMatQ,
     SubsurfaceWalkQueue::View sssWalkQ, MediumRayQueue::View mediumQ, FilmBuffer::View film,
     unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
-    uint16_t* gOverflowMask) {
+    uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount) {
     __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackTMin[kCWBVHSharedStackDepth * kBlockSize];
     TraceClosestHitImpl<true>(scene, rays, sortedRayIdx, depth, sampleIdx, missQ, lightQ, matteQ,
                               glossyQ, glassMirrorQ, specialMatQ, sssWalkQ, mediumQ, film,
-                              totalRays, rayCursor, gOverflowBase, gOverflowMask, sStackBase,
-                              sStackMask, sStackTMin);
+                              totalRays, rayCursor, gOverflowBase, gOverflowMaskTMin,
+                              gOverflowCount, sStackBase, sStackMask, sStackTMin);
 }
 
 PBRT_HD float LightCategoryProb(const DeviceSceneView& scene) {
@@ -1644,8 +1647,8 @@ template <bool kTwoLevel>
 __device__ __forceinline__ void
 TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_t sampleIdx,
                     FilmBuffer::View film, unsigned long long* totalRays, uint32_t* rayCursor,
-                    uint32_t* gOverflowBase, uint16_t* gOverflowMask, uint32_t* sStackBase,
-                    uint16_t* sStackMask, uint8_t* restirOccluded) {
+                    uint32_t* gOverflowBase, uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount,
+                    uint32_t* sStackBase, uint16_t* sStackMask, uint8_t* restirOccluded) {
     uint32_t rawCount = *shadowQ.count;
     uint32_t count = (rawCount < shadowQ.capacity) ? rawCount : shadowQ.capacity;
     if (blockIdx.x == 0u && threadIdx.x == 0u && count > 0u) {
@@ -1676,15 +1679,15 @@ TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_
                 HashCombine(shadowQ.pixelIdx[i], HashCombine(sampleIdx, i * 0x9E3779B9u + 7u));
             bool occ = false;
             if constexpr (kTwoLevel) {
-                occ = OccludedTLASShared(scene.tlasNodes, scene.instances, scene.bvhNodes,
-                                         scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
-                                         gOverflowBase, gOverflowMask, globalTid, stride, alphaTest,
-                                         alphaHash, scene.instanceMotion, rayTime);
+                occ = OccludedTLASShared(
+                    scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, ray,
+                    sStackBase, sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin, globalTid,
+                    stride, alphaTest, alphaHash, scene.instanceMotion, rayTime, gOverflowCount);
             } else {
-                occ =
-                    OccludedCWBVHShared(scene.bvhNodes, scene.triGeom, ray, sStackBase, sStackMask,
-                                        kBlockSize, gOverflowBase, gOverflowMask, globalTid, stride,
-                                        alphaTest, alphaHash, scene.triMotion, rayTime);
+                occ = OccludedCWBVHShared(scene.bvhNodes, scene.triGeom, ray, sStackBase,
+                                          sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin,
+                                          globalTid, stride, alphaTest, alphaHash, scene.triMotion,
+                                          rayTime, gOverflowCount);
             }
             if (!occ && (scene.curveCount > 0u || scene.spherePrimCount > 0u)) {
                 occ = OccludedExtraPrimitives(ray, scene.curves, scene.curveCount,
@@ -1718,21 +1721,23 @@ TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_
 __global__ __launch_bounds__(128, 5) void TraceShadowRaysKernel(
     DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_t sampleIdx, FilmBuffer::View film,
     unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
-    uint16_t* gOverflowMask, uint8_t* restirOccluded) {
+    uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, uint8_t* restirOccluded) {
     __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
     TraceShadowRaysImpl<false>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor, gOverflowBase,
-                               gOverflowMask, sStackBase, sStackMask, restirOccluded);
+                               gOverflowMaskTMin, gOverflowCount, sStackBase, sStackMask,
+                               restirOccluded);
 }
 
 __global__ __launch_bounds__(128, 4) void TraceShadowRaysTLASKernel(
     DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_t sampleIdx, FilmBuffer::View film,
     unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
-    uint16_t* gOverflowMask, uint8_t* restirOccluded) {
+    uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, uint8_t* restirOccluded) {
     __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
     TraceShadowRaysImpl<true>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor, gOverflowBase,
-                              gOverflowMask, sStackBase, sStackMask, restirOccluded);
+                              gOverflowMaskTMin, gOverflowCount, sStackBase, sStackMask,
+                              restirOccluded);
 }
 
 // ---------------------------------------------------------------------------
@@ -3403,6 +3408,8 @@ void WavefrontIntegrator::Initialize(uint32_t width, uint32_t height) {
         dTotalRaysTraced_.Zero();
         dRayCursor_.Resize(2);
         dRayCursor_.Zero();
+        dBvhOverflowCount_.Resize(1);
+        dBvhOverflowCount_.Zero();
 
         CUDA_CHECK(cudaFuncSetAttribute(TraceClosestHitKernel,
                                         cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -3654,6 +3661,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             optixParams.depth = static_cast<uint32_t>(depth);
             optixParams.sampleIdx = sampleIdx;
             optixParams.twoLevel = twoLevel ? 1u : 0u;
+            optixParams.hasHwExtraPrims = scene.Optix().HasHwExtraPrims() ? 1u : 0u;
             optixParams.missQ = missQueue_.GetView();
             optixParams.lightQ = hitLightQueue_.GetView();
             optixParams.matteQ = matteQueue_.GetView();
@@ -3678,7 +3686,8 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                     hitLightQueue_.GetView(), matteQueue_.GetView(), glossyQueue_.GetView(),
                     glassMirrorQueue_.GetView(), specialMatQueue_.GetView(),
                     sssWalkQueue_.GetView(), mediumView, filmView, dTotalRaysTraced_.Data(),
-                    dRayCursor_.Data() + 0, dBvhOverflowBase_.Data(), dBvhOverflowMask_.Data());
+                    dRayCursor_.Data() + 0, dBvhOverflowBase_.Data(), dBvhOverflowMask_.Data(),
+                    dBvhOverflowCount_.Data());
             } else {
                 TraceClosestHitKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                     sceneView, rayQueues_[cur].GetView(), sortedIdxPtr,
@@ -3686,7 +3695,8 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                     hitLightQueue_.GetView(), matteQueue_.GetView(), glossyQueue_.GetView(),
                     glassMirrorQueue_.GetView(), specialMatQueue_.GetView(),
                     sssWalkQueue_.GetView(), mediumView, filmView, dTotalRaysTraced_.Data(),
-                    dRayCursor_.Data() + 0, dBvhOverflowBase_.Data(), dBvhOverflowMask_.Data());
+                    dRayCursor_.Data() + 0, dBvhOverflowBase_.Data(), dBvhOverflowMask_.Data(),
+                    dBvhOverflowCount_.Data());
             }
             CUDA_CHECK_LAST();
         }
@@ -3817,12 +3827,12 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                     TraceShadowRaysTLASKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                         sceneView, shadowQueue_.GetView(), sampleIdx, filmView,
                         dTotalRaysTraced_.Data(), dRayCursor_.Data() + 1, dBvhOverflowBase_.Data(),
-                        dBvhOverflowMask_.Data(), restirOccPtr);
+                        dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), restirOccPtr);
                 } else {
                     TraceShadowRaysKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                         sceneView, shadowQueue_.GetView(), sampleIdx, filmView,
                         dTotalRaysTraced_.Data(), dRayCursor_.Data() + 1, dBvhOverflowBase_.Data(),
-                        dBvhOverflowMask_.Data(), restirOccPtr);
+                        dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), restirOccPtr);
                 }
                 CUDA_CHECK_LAST();
             }
@@ -3957,6 +3967,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             giOptixParams.traversable = scene.Optix().TraversableHandle();
             giOptixParams.scene = sceneView;
             giOptixParams.twoLevel = twoLevel ? 1u : 0u;
+            giOptixParams.hasHwExtraPrims = scene.Optix().HasHwExtraPrims() ? 1u : 0u;
             giOptixParams.shadowQ = shadowQueue_.GetView();
             giOptixParams.film = filmView;
             giOptixParams.totalRays = dTotalRaysTraced_.Data();
@@ -3969,12 +3980,12 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                 TraceShadowRaysTLASKernel<<<giGrid, kBlockSize, 0, stream_>>>(
                     sceneView, shadowQueue_.GetView(), sampleIdx, filmView,
                     dTotalRaysTraced_.Data(), shadowCurPtr, dBvhOverflowBase_.Data(),
-                    dBvhOverflowMask_.Data(), dRestirOccluded_.Data());
+                    dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), dRestirOccluded_.Data());
             } else {
                 TraceShadowRaysKernel<<<giGrid, kBlockSize, 0, stream_>>>(
                     sceneView, shadowQueue_.GetView(), sampleIdx, filmView,
                     dTotalRaysTraced_.Data(), shadowCurPtr, dBvhOverflowBase_.Data(),
-                    dBvhOverflowMask_.Data(), dRestirOccluded_.Data());
+                    dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), dRestirOccluded_.Data());
             }
             CUDA_CHECK_LAST();
         }

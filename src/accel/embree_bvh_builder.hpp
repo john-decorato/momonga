@@ -60,7 +60,7 @@ BuildTwoLevelCWBVH8FromEmbree(const HostTriangleMesh& staticMesh,
                               const std::vector<HostInstanceDesc>& instances,
                               const std::vector<Mat4f>* instanceEndTransforms = nullptr);
 
-class CWBVHBackend final : public IntersectBackend {
+class CWBVHBackend final {
 public:
     void BuildAndUpload(const HostTriangleMesh& mesh);
     void BuildAndUploadWithMotion(const HostTriangleMesh& mesh,
@@ -95,13 +95,13 @@ public:
         worldBounds_ = Bounds3f();
     }
 
-    const char* Name() const override {
+    const char* Name() const {
         return isTwoLevel_ ? "Embree-SAH 2-Level TLAS+CWBVH8 (CUDA)" : "Embree-SAH + CWBVH8 (CUDA)";
     }
-    const CWBVHNode* DeviceNodes() const override { return dNodes_.Data(); }
-    const TriGeom* DeviceTriGeom() const override { return dTriGeom_.Data(); }
-    const TriShading* DeviceTriShading() const override { return dTriShading_.Data(); }
-    BVHStats Stats() const override { return stats_; }
+    const CWBVHNode* DeviceNodes() const { return dNodes_.Data(); }
+    const TriGeom* DeviceTriGeom() const { return dTriGeom_.Data(); }
+    const TriShading* DeviceTriShading() const { return dTriShading_.Data(); }
+    BVHStats Stats() const { return stats_; }
 
     bool IsTwoLevel() const { return isTwoLevel_; }
     const CWBVHNode* DeviceTLASNodes() const { return dTlasNodes_.Data(); }

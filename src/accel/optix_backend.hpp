@@ -15,6 +15,9 @@ namespace pbrt {
 struct HostTriangleMesh;
 struct HostInstanceDesc;
 struct OptixLaunchParams;
+struct GpuCurve;
+struct GpuSpherePrim;
+struct Mat4f;
 
 class OptixBackend {
 public:
@@ -31,11 +34,20 @@ public:
     void Shutdown();
     void ClearSceneAccel();
 
-    bool BuildFlat(const HostTriangleMesh& mesh);
+    bool BuildFlat(const HostTriangleMesh& mesh,
+                   const std::vector<TriGeomMotion>* triMotion = nullptr,
+                   const std::vector<GpuCurve>* curves = nullptr,
+                   const std::vector<GpuSpherePrim>* spheres = nullptr,
+                   cudaStream_t stream = nullptr);
     bool BuildTwoLevel(const HostTriangleMesh& staticMesh,
                        const std::vector<HostTriangleMesh>& blasMeshes,
-                       const std::vector<HostInstanceDesc>& instances);
-    bool RefitTLAS(const std::vector<HostInstanceDesc>& instances);
+                       const std::vector<HostInstanceDesc>& instances,
+                       const std::vector<Mat4f>* instanceEndTransforms = nullptr,
+                       const std::vector<GpuCurve>* curves = nullptr,
+                       const std::vector<GpuSpherePrim>* spheres = nullptr,
+                       cudaStream_t stream = nullptr);
+    bool RefitFlat(const HostTriangleMesh& mesh, cudaStream_t stream = nullptr);
+    bool RefitTLAS(const std::vector<HostInstanceDesc>& instances, cudaStream_t stream = nullptr);
 
     void LaunchClosestHit(const OptixLaunchParams& params, uint32_t launchWidth,
                           cudaStream_t stream) const;
@@ -45,6 +57,7 @@ public:
     bool IsInitialized() const { return initialized_; }
     bool IsReady() const { return initialized_ && traversable_ != 0ull; }
     bool IsTwoLevel() const { return isTwoLevel_; }
+    bool HasHwExtraPrims() const { return hasHwExtraPrims_; }
     uint32_t InstanceCount() const { return instanceCount_; }
     uint32_t UniqueTriCount() const { return uniqueTriCount_; }
     uint64_t TraversableHandle() const { return traversable_; }
@@ -54,12 +67,15 @@ public:
     const TriGeom* DeviceTriGeom() const { return dTriGeom_.Data(); }
     const TriShading* DeviceTriShading() const { return dTriShading_.Data(); }
     const GpuInstance* DeviceInstances() const { return dInstances_.Data(); }
+    const TriGeomMotion* DeviceTriMotion() const { return dTriMotion_.Data(); }
+    const GpuInstanceMotion* DeviceInstanceMotion() const { return dInstanceMotion_.Data(); }
 
 private:
     struct Impl;
     Impl* impl_ = nullptr;
     bool initialized_ = false;
     bool isTwoLevel_ = false;
+    bool hasHwExtraPrims_ = false;
     uint32_t instanceCount_ = 0;
     uint32_t uniqueTriCount_ = 0;
     uint64_t traversable_ = 0ull;
@@ -69,6 +85,8 @@ private:
     DeviceBuffer<TriGeom> dTriGeom_;
     DeviceBuffer<TriShading> dTriShading_;
     DeviceBuffer<GpuInstance> dInstances_;
+    DeviceBuffer<TriGeomMotion> dTriMotion_;
+    DeviceBuffer<GpuInstanceMotion> dInstanceMotion_;
     mutable uint32_t ringIdx_ = 0u;
 };
 

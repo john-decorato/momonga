@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <vector>
 
@@ -598,6 +599,10 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
         leafSlotCount, maxDepth);
 
     auto t1 = std::chrono::high_resolution_clock::now();
+    if (maxDepth > 64u) {
+        std::fprintf(stderr, "[CWBVH8] Warning: BLAS/flat BVH depth (%u) exceeds 64-entry stack.\n",
+                     maxDepth);
+    }
     result.stats.nodeCount = static_cast<uint32_t>(result.nodes.size());
     result.stats.triCount = static_cast<uint32_t>(result.triGeom.size());
     result.stats.leafCount = leafSlotCount;
@@ -622,6 +627,18 @@ Bounds3f TransformBounds3D(const Mat4f& m, const Bounds3f& b) {
     return out;
 }
 
+RTCDevice SharedEmbreeDevice() {
+    struct Holder {
+        RTCDevice dev = nullptr;
+        Holder() : dev(rtcNewDevice(nullptr)) {}
+        ~Holder() {
+            if (dev != nullptr) rtcReleaseDevice(dev);
+        }
+    };
+    static Holder holder;
+    return holder.dev;
+}
+
 } // namespace
 
 CWBVHData BuildCWBVH8FromEmbree(const HostTriangleMesh& mesh,
@@ -629,10 +646,7 @@ CWBVHData BuildCWBVH8FromEmbree(const HostTriangleMesh& mesh,
     if (mesh.geom.empty()) {
         return CWBVHData{};
     }
-    RTCDevice device = rtcNewDevice(nullptr);
-    CWBVHData result = BuildMeshCWBVH8WithDevice(device, mesh, triMotion);
-    rtcReleaseDevice(device);
-    return result;
+    return BuildMeshCWBVH8WithDevice(SharedEmbreeDevice(), mesh, triMotion);
 }
 
 TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbree(const HostTriangleMesh& staticMesh,
@@ -642,7 +656,7 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbree(const HostTriangleMesh& staticMe
     auto t0 = std::chrono::high_resolution_clock::now();
     TwoLevelCWBVHData result;
 
-    RTCDevice device = rtcNewDevice(nullptr);
+    RTCDevice device = SharedEmbreeDevice();
 
     const uint32_t userBlasCount = static_cast<uint32_t>(blasMeshes.size());
     const bool hasStatic = !staticMesh.geom.empty();
@@ -796,14 +810,16 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbree(const HostTriangleMesh& staticMe
         result.stats.leafCount = tlasLeaves;
     }
 
-    rtcReleaseDevice(device);
-
     auto t1 = std::chrono::high_resolution_clock::now();
     result.instanceCount = static_cast<uint32_t>(result.instances.size());
     result.stats.nodeCount =
         static_cast<uint32_t>(result.tlasNodes.size() + result.blasNodes.size());
     result.stats.triCount = static_cast<uint32_t>(std::min<uint64_t>(effectiveTris, 0xFFFFFFFFull));
     result.stats.maxDepth = result.tlasMaxDepth + result.blasMaxDepth;
+    if (result.stats.maxDepth > 64u) {
+        std::fprintf(stderr, "[CWBVH8] Warning: Two-level BVH depth (%u) exceeds 64-entry stack.\n",
+                     result.stats.maxDepth);
+    }
     result.stats.buildTimeMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
     return result;
 }
@@ -941,7 +957,7 @@ void CWBVHBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances) {
 
     const uint32_t instCount = static_cast<uint32_t>(unorderedInsts.size());
     if (instCount > 0u) {
-        RTCDevice device = rtcNewDevice(nullptr);
+        RTCDevice device = SharedEmbreeDevice();
         RTCBVH rtcTlas = rtcNewBVH(device);
         std::vector<RTCBuildPrimitive> prims(instCount);
         for (uint32_t i = 0; i < instCount; ++i) {
@@ -988,7 +1004,6 @@ void CWBVHBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances) {
             binRoot, ctx, twoLevelHostData_.tlasNodes, outInstCount,
             [&](uint32_t pid) { twoLevelHostData_.instances.push_back(unorderedInsts[pid]); },
             tlasLeaves, twoLevelHostData_.tlasMaxDepth);
-        rtcReleaseDevice(device);
     }
     worldBounds_ = wb;
     twoLevelHostData_.worldBounds = wb;

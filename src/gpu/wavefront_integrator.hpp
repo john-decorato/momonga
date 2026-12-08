@@ -146,7 +146,8 @@ private:
     DeviceBuffer<unsigned long long> dTotalRaysTraced_;
     DeviceBuffer<uint32_t> dRayCursor_;
     DeviceBuffer<uint32_t> dBvhOverflowBase_;
-    DeviceBuffer<uint16_t> dBvhOverflowMask_;
+    DeviceBuffer<uint32_t> dBvhOverflowMask_;
+    DeviceBuffer<uint32_t> dBvhOverflowCount_;
     DeviceBuffer<uint32_t> dRayBuckets_;
     DeviceBuffer<uint32_t> dSortedRayIdx_;
     DeviceBuffer<uint32_t> dBucketCounts_;

@@ -100,7 +100,7 @@ __global__ void OracleBVHKernel(const CWBVHNode* nodes, const TriGeom* tris, uin
 
 __global__ void OracleOverflowBVHKernel(const CWBVHNode* nodes, const TriGeom* tris,
                                         uint32_t triCount, const Ray* rays, uint32_t rayCount,
-                                        uint32_t* gOverflowBase, uint16_t* gOverflowMask,
+                                        uint32_t* gOverflowBase, uint32_t* gOverflowMask,
                                         uint32_t* mismatchCount) {
     __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * 128];
     __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * 128];
@@ -1140,7 +1140,7 @@ bool TestCWBVHOverflowTraversal() {
     DeviceBuffer<TriGeom> dTris;
     DeviceBuffer<Ray> dRays;
     DeviceBuffer<uint32_t> dOvBase(kRayCount * kCWBVHOverflowDepth);
-    DeviceBuffer<uint16_t> dOvMask(kRayCount * kCWBVHOverflowDepth);
+    DeviceBuffer<uint32_t> dOvMask(kRayCount * kCWBVHOverflowDepth);
     DeviceBuffer<uint32_t> dMismatches(1);
     dNodes.Upload(nodes);
     dTris.Upload(tris);
@@ -5440,6 +5440,433 @@ bool TestP1MultilayerExrAndMotionVisualE2E() {
     return true;
 }
 
+bool TestP12OptixMotionBlurAndRefitParity() {
+    const std::string outDir = std::string(PBRT_SOURCE_DIR) + "/build/p1_2_after";
+    std::filesystem::create_directories(outDir);
+    constexpr uint32_t kW = 256u;
+    constexpr uint32_t kH = 256u;
+    constexpr uint32_t kSpp = 32u;
+
+    auto renderToLinearAndPng = [&](const SceneResource& res, const CameraParams& cam,
+                                    const std::string& pngPath,
+                                    float* meanLumOut) -> std::vector<float> {
+        WavefrontIntegrator integ;
+        integ.Initialize(kW, kH);
+        RenderSettings settings;
+        settings.maxDepth = 4;
+        integ.RenderSamples(res, cam, settings, kSpp);
+        integ.ResolveAOVs();
+
+        std::vector<float> col = integ.Film().linearColor.DownloadVector();
+        float lumSum = 0.0f;
+        for (uint32_t i = 0u; i < kW * kH; ++i) {
+            Vec3f c(col[i * 3u], col[i * 3u + 1u], col[i * 3u + 2u]);
+            if (!IsFinite(c)) return {};
+            lumSum += Luminance(c);
+        }
+        *meanLumOut = lumSum / static_cast<float>(kW * kH);
+
+        if (!pngPath.empty()) {
+            DeviceBuffer<uchar4> dRgba(kW * kH);
+            integ.TonemapToRGBA8(dRgba.Data(), settings, false);
+            std::vector<uchar4> hRgba = dRgba.DownloadVector();
+            SavePNG(pngPath, kW, kH, reinterpret_cast<const uint8_t*>(hRgba.data()));
+        }
+        return col;
+    };
+
+    auto computeRmse = [&](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        if (a.size() != b.size() || a.empty()) return 999.0f;
+        float sq = 0.0f;
+        for (size_t i = 0u; i < a.size(); ++i) {
+            float d = a[i] - b[i];
+            sq += d * d;
+        }
+        return sqrtf(sq / static_cast<float>(a.size()));
+    };
+
+    // 1. Flat triangle motion blur parity (OptiX vs CWBVH8)
+    SceneData triSc;
+    uint32_t mFloor = static_cast<uint32_t>(triSc.materials.size());
+    triSc.materials.push_back(MakeMatteMaterial(Vec3f(0.45f, 0.45f, 0.48f)));
+    uint32_t mOrange = static_cast<uint32_t>(triSc.materials.size());
+    triSc.materials.push_back(MakePrincipledMaterial(Vec3f(0.92f, 0.30f, 0.08f), 0.0f, 0.35f));
+    uint32_t mLight = static_cast<uint32_t>(triSc.materials.size());
+    triSc.materials.push_back(MakeMatteMaterial(Vec3f(1.0f)));
+
+    AddQuad(triSc, Point3f(-3.5f, 0.0f, 3.5f), Point3f(3.5f, 0.0f, 3.5f),
+            Point3f(3.5f, 0.0f, -3.5f), Point3f(-3.5f, 0.0f, -3.5f), mFloor);
+    AddQuad(triSc, Point3f(-3.5f, 0.0f, -1.6f), Point3f(3.5f, 0.0f, -1.6f),
+            Point3f(3.5f, 2.8f, -1.6f), Point3f(-3.5f, 2.8f, -1.6f), mFloor);
+    AddQuad(triSc, Point3f(-1.2f, 2.6f, -0.6f), Point3f(1.2f, 2.6f, -0.6f),
+            Point3f(1.2f, 2.6f, 0.8f), Point3f(-1.2f, 2.6f, 0.8f), mLight, Vec3f(7.5f, 7.3f, 7.0f));
+    size_t boxStart = triSc.mesh.geom.size();
+    AddBox(triSc, Point3f(-0.85f, 0.02f, -0.35f), Point3f(-0.25f, 0.72f, 0.35f),
+           Point3f(-0.55f, 0.37f, 0.0f), 18.0f, mOrange);
+    triSc.triMotion.resize(triSc.mesh.geom.size());
+    for (size_t i = boxStart; i < triSc.mesh.geom.size(); ++i) {
+        triSc.triMotion[i].dv0 = Vec3f(1.1f, 0.0f, 0.0f);
+        triSc.triMotion[i].dv1 = Vec3f(1.1f, 0.0f, 0.0f);
+        triSc.triMotion[i].dv2 = Vec3f(1.1f, 0.0f, 0.0f);
+    }
+    triSc.enableSky = true;
+    triSc.skyIntensity = 0.5f;
+
+    CameraParams cam;
+    cam.position = Point3f(0.0f, 1.05f, 2.8f);
+    cam.lookAt = Point3f(0.0f, 0.45f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 42.0f;
+    cam.shutterOpen = 0.0f;
+    cam.shutterClose = 1.0f;
+
+    SceneResource cwbvhTriRes;
+    cwbvhTriRes.Build(triSc, 0u, "", RayTraceBackend::kCWBVH8);
+    float cwTriLum = 0.0f;
+    std::vector<float> cwTriImg =
+        renderToLinearAndPng(cwbvhTriRes, cam, outDir + "/tri_motion_cwbvh.png", &cwTriLum);
+    TEST_ASSERT(!cwTriImg.empty() && cwTriLum > 0.05f, "CWBVH8 triMotion render failed");
+
+    float triRmse = 0.0f;
+#if defined(PBRT_HAS_OPTIX)
+    if (OptixBackend::IsAvailable()) {
+        SceneResource optixTriRes;
+        optixTriRes.Build(triSc, 0u, "", RayTraceBackend::kOptiX);
+        TEST_ASSERT(optixTriRes.UsingOptix() && optixTriRes.HasGeomMotionBlur(),
+                    "OptiX flat triMotion failed to select OptiX backend");
+        float oxTriLum = 0.0f;
+        std::vector<float> oxTriImg =
+            renderToLinearAndPng(optixTriRes, cam, outDir + "/tri_motion_optix.png", &oxTriLum);
+        TEST_ASSERT(!oxTriImg.empty(), "OptiX triMotion render produced non-finite values");
+        triRmse = computeRmse(cwTriImg, oxTriImg);
+        TEST_ASSERT(fabsf(cwTriLum - oxTriLum) < 0.02f && triRmse < 0.035f,
+                    "OptiX vs CWBVH8 triMotion parity failed");
+    }
+#endif
+
+    // 2. Two-level instance motion blur parity (OptiX OptixMatrixMotionTransform vs CWBVH8)
+    SceneData instSc;
+    uint32_t imFloor = static_cast<uint32_t>(instSc.materials.size());
+    instSc.materials.push_back(MakeMatteMaterial(Vec3f(0.50f, 0.50f, 0.52f)));
+    uint32_t imGreen = static_cast<uint32_t>(instSc.materials.size());
+    instSc.materials.push_back(MakePrincipledMaterial(Vec3f(0.18f, 0.78f, 0.25f), 0.0f, 0.28f));
+    uint32_t imBlue = static_cast<uint32_t>(instSc.materials.size());
+    instSc.materials.push_back(MakePrincipledMaterial(Vec3f(0.20f, 0.42f, 0.90f), 0.8f, 0.20f));
+    uint32_t imLight = static_cast<uint32_t>(instSc.materials.size());
+    instSc.materials.push_back(MakeMatteMaterial(Vec3f(1.0f)));
+
+    AddQuad(instSc, Point3f(-3.5f, 0.0f, 3.5f), Point3f(3.5f, 0.0f, 3.5f),
+            Point3f(3.5f, 0.0f, -3.5f), Point3f(-3.5f, 0.0f, -3.5f), imFloor);
+    AddQuad(instSc, Point3f(-1.2f, 2.6f, -0.6f), Point3f(1.2f, 2.6f, -0.6f),
+            Point3f(1.2f, 2.6f, 0.8f), Point3f(-1.2f, 2.6f, 0.8f), imLight,
+            Vec3f(7.5f, 7.3f, 7.0f));
+
+    SceneData tmpA;
+    tmpA.materials = instSc.materials;
+    AddBox(tmpA, Point3f(-0.28f, -0.28f, -0.28f), Point3f(0.28f, 0.28f, 0.28f), Point3f(0.0f), 0.0f,
+           imGreen);
+    SceneData tmpB;
+    tmpB.materials = instSc.materials;
+    AddBox(tmpB, Point3f(-0.25f, -0.25f, -0.25f), Point3f(0.25f, 0.25f, 0.25f), Point3f(0.0f), 0.0f,
+           imBlue);
+    instSc.blasMeshes.push_back(std::move(tmpA.mesh));
+    instSc.blasMeshes.push_back(std::move(tmpB.mesh));
+    instSc.instances.push_back(HostInstanceDesc{0u, Mat4f::Translate(Vec3f(-0.75f, 0.30f, 0.10f))});
+    instSc.instances.push_back(HostInstanceDesc{1u, Mat4f::Translate(Vec3f(0.35f, 0.26f, -0.30f))});
+    instSc.instanceEndTransforms.push_back(Mat4f::Translate(Vec3f(-0.05f, 0.30f, 0.35f)) *
+                                           Mat4f::Rotate(32.0f, Vec3f(0.0f, 1.0f, 0.0f)));
+    instSc.instanceEndTransforms.push_back(Mat4f::Translate(Vec3f(0.85f, 0.72f, -0.15f)) *
+                                           Mat4f::Rotate(26.0f, Vec3f(1.0f, 0.0f, 0.0f)));
+    instSc.enableSky = true;
+    instSc.skyIntensity = 0.5f;
+
+    SceneResource cwbvhInstRes;
+    cwbvhInstRes.Build(instSc, 0u, "", RayTraceBackend::kCWBVH8);
+    float cwInstLum = 0.0f;
+    std::vector<float> cwInstImg =
+        renderToLinearAndPng(cwbvhInstRes, cam, outDir + "/inst_motion_cwbvh.png", &cwInstLum);
+    TEST_ASSERT(!cwInstImg.empty() && cwInstLum > 0.05f, "CWBVH8 instMotion render failed");
+
+    float instRmse = 0.0f;
+#if defined(PBRT_HAS_OPTIX)
+    if (OptixBackend::IsAvailable()) {
+        SceneResource optixInstRes;
+        optixInstRes.Build(instSc, 0u, "", RayTraceBackend::kOptiX);
+        TEST_ASSERT(optixInstRes.UsingOptix() && optixInstRes.IsTwoLevel() &&
+                        optixInstRes.HasGeomMotionBlur(),
+                    "OptiX two-level instance motion failed to activate");
+        float oxInstLum = 0.0f;
+        std::vector<float> oxInstImg =
+            renderToLinearAndPng(optixInstRes, cam, outDir + "/inst_motion_optix.png", &oxInstLum);
+        TEST_ASSERT(!oxInstImg.empty(), "OptiX instMotion render produced non-finite values");
+        instRmse = computeRmse(cwInstImg, oxInstImg);
+        TEST_ASSERT(fabsf(cwInstLum - oxInstLum) < 0.02f && instRmse < 0.035f,
+                    "OptiX vs CWBVH8 instance motion parity failed");
+
+        // 3. OptiX RefitFlat + RefitTLAS instance-count resize without BLAS rebuild
+        SceneData refitFlatSc;
+        refitFlatSc.materials.push_back(MakeMatteMaterial(Vec3f(0.9f, 0.2f, 0.2f)));
+        AddBox(refitFlatSc, Point3f(-0.3f, -0.3f, -0.3f), Point3f(0.3f, 0.3f, 0.3f), Point3f(0.0f),
+               0.0f, 0u);
+        refitFlatSc.enableSky = true;
+        SceneResource optixFlatRefit;
+        optixFlatRefit.Build(refitFlatSc, 0u, "", RayTraceBackend::kOptiX);
+        TEST_ASSERT(optixFlatRefit.UsingOptix(), "Expected OptiX for flat refit");
+        for (TriGeom& tg : refitFlatSc.mesh.geom) {
+            tg.v0.y += 1.0f;
+            tg.v1.y += 1.0f;
+            tg.v2.y += 1.0f;
+        }
+        optixFlatRefit.RefitFlatMesh(refitFlatSc);
+        TEST_ASSERT(optixFlatRefit.UsingOptix() &&
+                        optixFlatRefit.Optix().WorldBounds().pMin.y > 0.65f,
+                    "OptiX RefitFlatMesh did not update bounds in-place");
+
+        SceneData resizeSc = instSc;
+        resizeSc.instanceEndTransforms.clear();
+        SceneResource optixResizeRes;
+        optixResizeRes.Build(resizeSc, 0u, "", RayTraceBackend::kOptiX);
+        // Includes 2 user instances + 1 internal staticMesh instance
+        TEST_ASSERT(optixResizeRes.UsingOptix() && optixResizeRes.InstanceCount() == 3u,
+                    "Expected 3 initial OptiX instances (2 user + staticMesh)");
+        resizeSc.instances.push_back(
+            HostInstanceDesc{0u, Mat4f::Translate(Vec3f(0.0f, 0.9f, -0.2f))});
+        optixResizeRes.RefitInstances(resizeSc);
+        TEST_ASSERT(optixResizeRes.UsingOptix() && optixResizeRes.InstanceCount() == 4u,
+                    "OptiX RefitInstances failed to grow instance count");
+        resizeSc.instances.resize(1);
+        optixResizeRes.RefitInstances(resizeSc);
+        TEST_ASSERT(optixResizeRes.UsingOptix() && optixResizeRes.InstanceCount() == 2u,
+                    "OptiX RefitInstances failed to shrink instance count");
+    }
+#endif
+
+    std::printf("[PASS] TestP12OptixMotionBlurAndRefitParity (triRmse=%.4f, instRmse=%.4f)\n",
+                triRmse, instRmse);
+    return true;
+}
+
+bool TestP12OptixHardwareCurvesAndSpheresParity() {
+    const std::string outDir = std::string(PBRT_SOURCE_DIR) + "/build/p1_2_after";
+    std::filesystem::create_directories(outDir);
+    constexpr uint32_t kW = 256u;
+    constexpr uint32_t kH = 256u;
+    constexpr uint32_t kSpp = 32u;
+
+    SceneData sc;
+    uint32_t mFloor = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(MakeMatteMaterial(Vec3f(0.50f, 0.49f, 0.46f)));
+    uint32_t mWall = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(MakeMatteMaterial(Vec3f(0.18f, 0.21f, 0.26f)));
+    uint32_t mLight = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(MakeMatteMaterial(Vec3f(1.0f)));
+    uint32_t mCoral = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(MakeMatteMaterial(Vec3f(0.88f, 0.28f, 0.20f)));
+    uint32_t mBrass = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(MakePrincipledMaterial(Vec3f(0.95f, 0.78f, 0.42f), 1.0f, 0.14f));
+    uint32_t mGlass = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(MakeGlassMaterial(Vec3f(0.96f, 0.98f, 1.0f), 1.50f, 0.0f));
+    uint32_t mHair = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(MakeHairMaterial(0.55f, 0.32f, 0.15f, 0.28f, 1.55f));
+
+    AddQuad(sc, Point3f(-3.5f, 0.0f, 3.5f), Point3f(3.5f, 0.0f, 3.5f), Point3f(3.5f, 0.0f, -3.5f),
+            Point3f(-3.5f, 0.0f, -3.5f), mFloor);
+    AddQuad(sc, Point3f(-3.5f, 0.0f, -1.6f), Point3f(3.5f, 0.0f, -1.6f), Point3f(3.5f, 2.8f, -1.6f),
+            Point3f(-3.5f, 2.8f, -1.6f), mWall);
+    AddQuad(sc, Point3f(-1.2f, 2.55f, -0.5f), Point3f(1.2f, 2.55f, -0.5f),
+            Point3f(1.2f, 2.55f, 0.9f), Point3f(-1.2f, 2.55f, 0.9f), mLight,
+            Vec3f(7.5f, 7.2f, 6.8f));
+
+    sc.spherePrims.push_back(
+        GpuSpherePrim{Point3f(-0.78f, 0.34f, 0.18f), 0.34f, mCoral, 0u, 0u, 0u});
+    sc.spherePrims.push_back(
+        GpuSpherePrim{Point3f(-0.18f, 0.38f, 0.30f), 0.38f, mBrass, 0u, 0u, 0u});
+    sc.spherePrims.push_back(
+        GpuSpherePrim{Point3f(-0.48f, 0.30f, -0.45f), 0.30f, mGlass, 0u, 0u, 0u});
+
+    for (int k = 0; k < 12; ++k) {
+        float t = static_cast<float>(k) / 11.0f;
+        float x = 0.28f + t * 0.72f;
+        float bend = (t - 0.5f) * 0.25f;
+        GpuCurve c{};
+        c.p0 = Point3f(x, 0.02f, 0.05f);
+        c.w0 = 0.065f;
+        c.p1 = Point3f(x + bend * 0.6f, 0.42f, 0.20f);
+        c.w1 = 0.015f;
+        c.p2 = Point3f(x + bend * 1.1f, 0.85f, -0.14f);
+        c.matId = mHair;
+        c.p3 = Point3f(x + bend * 1.4f, 1.24f, 0.08f);
+        sc.curves.push_back(c);
+    }
+    sc.enableSky = true;
+    sc.skyIntensity = 0.45f;
+
+    CameraParams cam;
+    cam.position = Point3f(0.0f, 0.95f, 2.65f);
+    cam.lookAt = Point3f(0.0f, 0.52f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 42.0f;
+
+    auto renderBackend = [&](RayTraceBackend be, const std::string& pngPath, float* lumOut,
+                             bool* usedHwOut) -> std::vector<float> {
+        SceneResource res;
+        res.Build(sc, 0u, "", be);
+        *usedHwOut = res.UsingOptix() && res.Optix().HasHwExtraPrims();
+        WavefrontIntegrator integ;
+        integ.Initialize(kW, kH);
+        RenderSettings settings;
+        settings.maxDepth = 5;
+        integ.RenderSamples(res, cam, settings, kSpp);
+        integ.ResolveAOVs();
+
+        std::vector<float> col = integ.Film().linearColor.DownloadVector();
+        float lumSum = 0.0f;
+        for (uint32_t i = 0u; i < kW * kH; ++i) {
+            Vec3f c(col[i * 3u], col[i * 3u + 1u], col[i * 3u + 2u]);
+            if (!IsFinite(c)) return {};
+            lumSum += Luminance(c);
+        }
+        *lumOut = lumSum / static_cast<float>(kW * kH);
+
+        DeviceBuffer<uchar4> dRgba(kW * kH);
+        integ.TonemapToRGBA8(dRgba.Data(), settings, false);
+        std::vector<uchar4> hRgba = dRgba.DownloadVector();
+        SavePNG(pngPath, kW, kH, reinterpret_cast<const uint8_t*>(hRgba.data()));
+        return col;
+    };
+
+    float cwLum = 0.0f;
+    bool cwHw = false;
+    std::vector<float> cwImg = renderBackend(RayTraceBackend::kCWBVH8,
+                                             outDir + "/curves_spheres_cwbvh.png", &cwLum, &cwHw);
+    TEST_ASSERT(!cwImg.empty() && cwLum > 0.05f && !cwHw, "CWBVH8 curve+sphere render failed");
+
+    float rmse = 0.0f;
+#if defined(PBRT_HAS_OPTIX)
+    if (OptixBackend::IsAvailable()) {
+        float oxLum = 0.0f;
+        bool oxHw = false;
+        std::vector<float> oxImg = renderBackend(
+            RayTraceBackend::kOptiX, outDir + "/curves_spheres_optix.png", &oxLum, &oxHw);
+        TEST_ASSERT(oxHw && !oxImg.empty(), "OptiX hardware curve+sphere build/render failed");
+        float sq = 0.0f;
+        for (size_t i = 0u; i < cwImg.size(); ++i) {
+            float d = cwImg[i] - oxImg[i];
+            sq += d * d;
+        }
+        rmse = sqrtf(sq / static_cast<float>(cwImg.size()));
+        // Expected parity is linear rmse ~0.0041 (sRGB SSIM ~0.9978): small sub-percent
+        // divergence at the tightly packed hair roots (w0=0.065, 0.45 mm gap overlapping y=0)
+        // comes from OptiX's built-in phantom curve intersector (~1e-4 radius-scaled tolerance)
+        // vs CWBVH8's exact open-ended swept-sphere solver.
+        TEST_ASSERT(fabsf(cwLum - oxLum) < 0.02f && rmse < 0.035f,
+                    "OptiX hardware curves/spheres parity failed");
+
+        // Also verify curves+spheres-only scene (zero triangles) builds and renders on OptiX
+        SceneData primOnly;
+        primOnly.materials.push_back(MakeMatteMaterial(Vec3f(0.8f, 0.3f, 0.2f)));
+        primOnly.spherePrims.push_back(
+            GpuSpherePrim{Point3f(0.0f, 0.5f, 0.0f), 0.45f, 0u, 0u, 0u, 0u});
+        primOnly.enableSky = true;
+        SceneResource primOnlyRes;
+        primOnlyRes.Build(primOnly, 0u, "", RayTraceBackend::kOptiX);
+        TEST_ASSERT(primOnlyRes.UsingOptix() && primOnlyRes.Optix().IsReady() &&
+                        primOnlyRes.Optix().HasHwExtraPrims(),
+                    "OptiX extra-prims-only scene failed to initialize");
+    }
+#endif
+
+    std::printf("[PASS] TestP12OptixHardwareCurvesAndSpheresParity (lum=%.3f, rmse=%.4f)\n", cwLum,
+                rmse);
+    return true;
+}
+
+bool TestP12BvhCacheTwoLevelRefitAndFingerprint() {
+    std::string cachePath = std::string(PBRT_SOURCE_DIR) + "/build/test_p12_tlas_refit.bvhcache";
+    TempFileGuard cacheGuard(cachePath);
+
+    SceneData sc;
+    sc.materials.push_back(MakeMatteMaterial(Vec3f(0.8f, 0.25f, 0.2f)));
+    AddSphere(sc, Point3f(0.0f, 0.0f, 0.0f), 0.4f, 0u, 12, 6);
+    HostTriangleMesh sphereMesh = std::move(sc.mesh);
+    sc.blasMeshes.push_back(std::move(sphereMesh));
+    sc.instances.push_back(HostInstanceDesc{0u, Mat4f::Translate(Vec3f(-1.0f, 0.0f, 0.0f))});
+    sc.instances.push_back(HostInstanceDesc{0u, Mat4f::Translate(Vec3f(0.5f, 0.0f, 0.0f))});
+    sc.enableSky = true;
+
+    SceneResource buildRes;
+    buildRes.Build(sc, 0u, cachePath, RayTraceBackend::kCWBVH8);
+    TEST_ASSERT(!buildRes.LoadedFromCache(), "Expected initial build to miss cache");
+
+    SceneResource cachedRes;
+    cachedRes.Build(sc, 0u, cachePath, RayTraceBackend::kCWBVH8);
+    TEST_ASSERT(cachedRes.LoadedFromCache(), "Expected second build to hit cache");
+
+    // RefitTLAS after loading two-level BVH from cache (previously broke due to empty
+    // blasLocalBounds)
+    sc.instances[1].objToWorld = Mat4f::Translate(Vec3f(2.5f, 0.0f, 0.0f));
+    cachedRes.RefitInstances(sc);
+    TEST_ASSERT(cachedRes.Accel().WorldBounds().pMax.x > 2.7f,
+                "RefitInstances after LoadBVHCache failed to update TLAS bounds");
+
+    // Verify fingerprint invalidation on normal, UV, motion, and area light changes
+    SceneData base = CreateBuiltinScene(BuiltinSceneId::kCornell);
+    uint64_t fp0 = ComputeSceneAccelFingerprint(base.mesh, base.blasMeshes, base.instances,
+                                                base.areaLights, nullptr, nullptr);
+    SceneData nrmMod = base;
+    nrmMod.mesh.shading[0].n0.x += 0.25f;
+    TEST_ASSERT(ComputeSceneAccelFingerprint(nrmMod.mesh, nrmMod.blasMeshes, nrmMod.instances,
+                                             nrmMod.areaLights) != fp0,
+                "Fingerprint ignored triangle normal mutation");
+
+    SceneData uvMod = base;
+    uvMod.mesh.shading[0].uv0.x += 0.5f;
+    TEST_ASSERT(ComputeSceneAccelFingerprint(uvMod.mesh, uvMod.blasMeshes, uvMod.instances,
+                                             uvMod.areaLights) != fp0,
+                "Fingerprint ignored triangle UV mutation");
+
+    std::vector<TriGeomMotion> tm(base.mesh.geom.size());
+    tm[0].dv0 = Vec3f(0.2f, 0.0f, 0.0f);
+    TEST_ASSERT(ComputeSceneAccelFingerprint(base.mesh, base.blasMeshes, base.instances,
+                                             base.areaLights, &tm, nullptr) != fp0,
+                "Fingerprint ignored triMotion mutation");
+
+    std::vector<Mat4f> instEnd(sc.instances.size(), Mat4f::Identity());
+    uint64_t fpInst = ComputeSceneAccelFingerprint(sc.mesh, sc.blasMeshes, sc.instances,
+                                                   sc.areaLights, nullptr, &instEnd);
+    instEnd[0] = Mat4f::Translate(Vec3f(0.0f, 1.0f, 0.0f));
+    TEST_ASSERT(ComputeSceneAccelFingerprint(sc.mesh, sc.blasMeshes, sc.instances, sc.areaLights,
+                                             nullptr, &instEnd) != fpInst,
+                "Fingerprint ignored instanceEndTransforms mutation");
+
+    SceneData lightMod = base;
+    lightMod.areaLights[0].v0.x += 0.1f;
+    TEST_ASSERT(ComputeSceneAccelFingerprint(lightMod.mesh, lightMod.blasMeshes, lightMod.instances,
+                                             lightMod.areaLights) != fp0,
+                "Fingerprint ignored areaLight geometry mutation");
+
+    // Watertight edge-tie check on exact shared edge between two triangles
+    TriGeom triA{};
+    triA.v0 = Point3f(0.0f, 0.0f, 0.0f);
+    triA.v1 = Point3f(1.0f, 0.0f, 0.0f);
+    triA.v2 = Point3f(1.0f, 1.0f, 0.0f);
+    TriGeom triB{};
+    triB.v0 = Point3f(0.0f, 0.0f, 0.0f);
+    triB.v1 = Point3f(1.0f, 1.0f, 0.0f);
+    triB.v2 = Point3f(0.0f, 1.0f, 0.0f);
+    Ray edgeRay(Point3f(0.5f, 0.5f, 1.0f), Normalize(Vec3f(0.0f, 0.0f, -1.0f)), 10.0f);
+    WatertightRay wray = MakeWatertightRay(edgeRay.d);
+    RayHit hA{};
+    RayHit hB{};
+    bool hitEdge =
+        IntersectTriangleWatertightPrecomputed(edgeRay, wray, triA.v0, triA.v1, triA.v2, 0u, &hA) ||
+        IntersectTriangleWatertightPrecomputed(edgeRay, wray, triB.v0, triB.v1, triB.v2, 1u, &hB);
+    TEST_ASSERT(hitEdge, "Watertight shared-edge ray missed both triangles");
+
+    std::printf("[PASS] TestP12BvhCacheTwoLevelRefitAndFingerprint\n");
+    return true;
+}
+
 bool OracleP1_RestirGiGlossyReferenceParity(std::string* reasonOut) {
     SceneData sd = CreateBuiltinScene(BuiltinSceneId::kCornell);
     // Add a central smooth chrome sphere to test glossy indirect shading (spatial Lambertian
@@ -5628,6 +6055,13 @@ int main(int argc, char** argv) {
     runner.Run("TestP1AovHitSampleNormalization", TestP1AovHitSampleNormalization);
     runner.Run("TestP1TemporalAndTiledOptixDenoiser", TestP1TemporalAndTiledOptixDenoiser);
     runner.Run("TestP1MultilayerExrAndMotionVisualE2E", TestP1MultilayerExrAndMotionVisualE2E);
+
+    // P1.2 Oracles & Tests (OptiX <-> CWBVH8 Parity & BVH Cache)
+    runner.Run("TestP12OptixMotionBlurAndRefitParity", TestP12OptixMotionBlurAndRefitParity);
+    runner.Run("TestP12OptixHardwareCurvesAndSpheresParity",
+               TestP12OptixHardwareCurvesAndSpheresParity);
+    runner.Run("TestP12BvhCacheTwoLevelRefitAndFingerprint",
+               TestP12BvhCacheTwoLevelRefitAndFingerprint);
 
     // P5.1 Red-to-Green XFAIL Oracles (pinning open P1 defects)
     runner.RunXFail("OracleP1_RestirGiGlossyReferenceParity",

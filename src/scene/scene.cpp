@@ -20,9 +20,10 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
          scene.instanceEndTransforms.size() == scene.instances.size() && !scene.instances.empty());
     hasGeomMotionBlur_ = hasTriMotion || hasInstMotion;
 
+    const bool hasExtraPrims = (!scene.curves.empty() || !scene.spherePrims.empty());
     bool tryOptix = false;
 #if defined(PBRT_HAS_OPTIX)
-    if (!hasGeomMotionBlur_ && !(scene.mesh.geom.empty() && scene.instances.empty()) &&
+    if (!(scene.mesh.geom.empty() && scene.instances.empty() && !hasExtraPrims) &&
         (requestedBackend == RayTraceBackend::kAuto ||
          requestedBackend == RayTraceBackend::kOptiX)) {
         tryOptix = OptixBackend::IsAvailable();
@@ -31,15 +32,23 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     (void)requestedBackend;
 #endif
 
+    const std::vector<GpuCurve>* curvesPtr = scene.curves.empty() ? nullptr : &scene.curves;
+    const std::vector<GpuSpherePrim>* spheresPtr =
+        scene.spherePrims.empty() ? nullptr : &scene.spherePrims;
+
     if (tryOptix) {
         accel_.Clear();
         bool ok = false;
         if (!scene.instances.empty()) {
-            ok = optix_.BuildTwoLevel(scene.mesh, scene.blasMeshes, scene.instances);
+            ok = optix_.BuildTwoLevel(scene.mesh, scene.blasMeshes, scene.instances,
+                                      hasInstMotion ? &scene.instanceEndTransforms : nullptr,
+                                      curvesPtr, spheresPtr);
         } else {
-            ok = optix_.BuildFlat(scene.mesh);
+            ok = optix_.BuildFlat(scene.mesh, hasTriMotion ? &scene.triMotion : nullptr, curvesPtr,
+                                  spheresPtr);
         }
         if (ok) {
+            lightBvh_.BuildAndUpload(scene.areaLights);
             usingOptix_ = true;
             Bounds3f wb = optix_.WorldBounds();
             worldBoundsMin_ = wb.pMin;
@@ -52,8 +61,10 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     }
 
     optix_.ClearSceneAccel();
-    const uint64_t fp = ComputeSceneAccelFingerprint(scene.mesh, scene.blasMeshes, scene.instances,
-                                                     scene.areaLights);
+    const uint64_t fp =
+        ComputeSceneAccelFingerprint(scene.mesh, scene.blasMeshes, scene.instances,
+                                     scene.areaLights, hasTriMotion ? &scene.triMotion : nullptr,
+                                     hasInstMotion ? &scene.instanceEndTransforms : nullptr);
     if (!bvhCachePath.empty()) {
         auto t0 = std::chrono::high_resolution_clock::now();
         if (LoadBVHCache(bvhCachePath, fp, &accel_, &lightBvh_)) {
@@ -79,10 +90,8 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
                 accel_.BuildAndUpload(scene.mesh);
             }
         }
-        if (lightBvh_.LightCount() == 0u && !scene.areaLights.empty()) {
-            lightBvh_.BuildAndUpload(scene.areaLights);
-        }
-        if (!bvhCachePath.empty() && !hasGeomMotionBlur_) {
+        lightBvh_.BuildAndUpload(scene.areaLights);
+        if (!bvhCachePath.empty()) {
             if (SaveBVHCache(bvhCachePath, fp, accel_, lightBvh_)) {
                 std::printf("[BVHCache] Saved %s\n", bvhCachePath.c_str());
             }
@@ -120,9 +129,13 @@ void SceneResource::RefitInstances(const SceneData& scene) {
 void SceneResource::RefitFlatMesh(const SceneData& scene) {
     if (scene.mesh.geom.empty()) return;
     if (usingOptix_) {
-        optix_.BuildFlat(scene.mesh);
-        worldBoundsMin_ = optix_.WorldBounds().pMin;
-        Vec3f diag = optix_.WorldBounds().Diagonal();
+        if (!optix_.RefitFlat(scene.mesh)) {
+            RebuildAccel(scene, "", RayTraceBackend::kOptiX);
+            return;
+        }
+        Bounds3f wb = optix_.WorldBounds();
+        worldBoundsMin_ = wb.pMin;
+        Vec3f diag = wb.Diagonal();
         worldBoundsInvDiag_ =
             Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
                   diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
@@ -139,7 +152,6 @@ void SceneResource::RefitFlatMesh(const SceneData& scene) {
 
 void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
                           const std::string& bvhCachePath, RayTraceBackend requestedBackend) {
-    lightBvh_.BuildAndUpload(scene.areaLights);
     RebuildAccel(scene, bvhCachePath, requestedBackend);
 
     punctualLightCount_ = static_cast<uint32_t>(scene.punctualLights.size());
@@ -288,8 +300,8 @@ DeviceSceneView SceneResource::View() const {
     v.curveCount = curveCount_;
     v.spherePrims = dSpherePrims_.Data();
     v.spherePrimCount = spherePrimCount_;
-    v.triMotion = usingOptix_ ? nullptr : accel_.DeviceTriMotion();
-    v.instanceMotion = usingOptix_ ? nullptr : accel_.DeviceInstanceMotion();
+    v.triMotion = usingOptix_ ? optix_.DeviceTriMotion() : accel_.DeviceTriMotion();
+    v.instanceMotion = usingOptix_ ? optix_.DeviceInstanceMotion() : accel_.DeviceInstanceMotion();
     v.hasGeomMotionBlur = hasGeomMotionBlur_ ? 1u : 0u;
     v.specularTris = dSpecularTris_.Data();
     v.specularTriCount = specularTriCount_;

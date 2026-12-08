@@ -21,7 +21,7 @@ All renders below were rendered at **800×600** on an NVIDIA GeForce RTX 3080 (`
 - **Wavefront SoA Pipeline**: Split GPU kernels (`GenerateCameraRays`, closest-hit tracing, `HandleMissRays`, `HandleAreaLightHits`, `EvalMatte`, `EvalGlossy`, `EvalGlassMirror`, `TraceShadowRays`, `ResolveAOV` & tonemap) using Structure-of-Arrays queues and material-category partitioning (`kMatte`, `kGlossy`, `kGlassMirror`) with zero GPU virtual dispatch.
 - **Ray Tracing Backends & Acceleration**:
   - Hardware ray tracing via **NVIDIA OptiX** (`optixLaunch` / `optixAccelBuild`) with automatic fallback to an **Embree 4 → 8-wide quantized CWBVH8** (`CWBVHNode`, 80 bytes) GPU traversal backend.
-  - Two-level TLAS/BLAS instancing, motion blur & refit support, watertight Woop ray-triangle intersection, and PBRT v3 `OffsetRayOrigin` error bounds (`Gamma(n)`).
+  - Two-level TLAS/BLAS instancing, motion blur & refit support, two-level BVH caching/fingerprinting, hardware OptiX round cubic Bézier curves (`OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BEZIER`; note a minor `~1e-4` radius-scaled phantom-intersector tolerance vs CWBVH8's exact swept-sphere solver on tightly packed thick curve roots), custom two-sided OptiX sphere intersection (preserving dielectric interior exits), watertight Woop ray-triangle intersection, and PBRT v3 `OffsetRayOrigin` error bounds (`Gamma(n)`).
   - **Light BVH** (Conty Estevez & Kulla) for $O(\log N)$ area-light importance sampling and MIS.
 - **Integrators & Advanced Sampling**:
   - Temporal & spatial **ReSTIR DI** and **ReSTIR GI**.

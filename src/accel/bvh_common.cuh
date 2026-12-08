@@ -103,6 +103,33 @@ PBRT_HD void LerpMatrix3x4(const float a[12], const float b[12], float t, float 
     }
 }
 
+PBRT_HD_NOINLINE void InvertAffine3x4(const float m[12], float inv[12]) {
+    float c00 = m[5] * m[10] - m[6] * m[9];
+    float c01 = m[6] * m[8] - m[4] * m[10];
+    float c02 = m[4] * m[9] - m[5] * m[8];
+    float det = m[0] * c00 + m[1] * c01 + m[2] * c02;
+    if (fabsf(det) < 1e-18f) {
+        for (int i = 0; i < 12; ++i) {
+            inv[i] = (i == 0 || i == 5 || i == 10) ? 1.0f : 0.0f;
+        }
+        return;
+    }
+    float invDet = 1.0f / det;
+    inv[0] = c00 * invDet;
+    inv[1] = (m[2] * m[9] - m[1] * m[10]) * invDet;
+    inv[2] = (m[1] * m[6] - m[2] * m[5]) * invDet;
+    inv[4] = c01 * invDet;
+    inv[5] = (m[0] * m[10] - m[2] * m[8]) * invDet;
+    inv[6] = (m[2] * m[4] - m[0] * m[6]) * invDet;
+    inv[8] = c02 * invDet;
+    inv[9] = (m[1] * m[8] - m[0] * m[9]) * invDet;
+    inv[10] = (m[0] * m[5] - m[1] * m[4]) * invDet;
+
+    inv[3] = -(inv[0] * m[3] + inv[1] * m[7] + inv[2] * m[11]);
+    inv[7] = -(inv[4] * m[3] + inv[5] * m[7] + inv[6] * m[11]);
+    inv[11] = -(inv[8] * m[3] + inv[9] * m[7] + inv[10] * m[11]);
+}
+
 PBRT_HD Point3f TransformPoint3x4(const float m[12], const Point3f& p) {
     return {m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3],
             m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],

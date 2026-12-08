@@ -7,6 +7,9 @@
 
 namespace pbrt {
 
+inline constexpr uint32_t kOptixHitSphereInst = 0xFFFFFFFEu;
+inline constexpr uint32_t kOptixHitCurveInst = 0xFFFFFFFDu;
+
 struct OptixLaunchParams {
     unsigned long long traversable = 0ull;
     DeviceSceneView scene{};
@@ -15,6 +18,7 @@ struct OptixLaunchParams {
     uint32_t depth = 0u;
     uint32_t sampleIdx = 0u;
     uint32_t twoLevel = 0u;
+    uint32_t hasHwExtraPrims = 0u;
     MissQueue::View missQ{};
     HitAreaLightQueue::View lightQ{};
     MaterialEvalQueue::View matteQ{};

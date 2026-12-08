@@ -214,7 +214,7 @@ PBRT_D void ProcessExtraPrimitiveHit(const DeviceSceneView& scene, const Ray& ra
                                      float rayTime = 0.0f, float heroLambda = 0.0f) {
     Vec3f wo = -ray.d;
     float hitConeWidth = coneWidth + eh.t * coneSpread;
-    float errDist = Dot(Abs(eh.ng), eh.pError);
+    float errDist = eh.errDist;
 
     if (mediumStack != kEmptyMediumStack) {
         uint16_t topId = TopMediumMatId(mediumStack);
@@ -242,16 +242,16 @@ PBRT_D void ProcessExtraPrimitiveHit(const DeviceSceneView& scene, const Ray& ra
     if ((rayFlags & kPixelFlagSubsurface) != 0u && sssWalkQ.px != nullptr &&
         static_cast<MaterialType>(mat.type) == MaterialType::kSubsurface &&
         LengthSquared(eh.ng) > 0.0f) {
-        PushSssWalkHit(sssWalkQ, eh.p, eh.t, errDist, wo, eh.ng, eh.ns, beta, eh.matId, pix,
+        PushSssWalkHit(sssWalkQ, eh.p, eh.t, errDist, wo, eh.ng, eh.ng, beta, eh.matId, pix,
                        mediumStack, hitConeWidth, coneSpread, rayTime, heroLambda);
         return;
     }
 
     uint32_t matIdFlags = (eh.matId & kMatIdMask) | kMatFlagHasTangent;
-    Frame tFrame = Frame::FromZAndTangent(eh.ns, eh.dpdu);
+    Frame tFrame = Frame::FromZAndTangent(eh.ng, eh.dpdu);
     uint32_t dpduOct = EncodeOctUnit(tFrame.x);
     PushMaterialByCategory(mat, matteQ, glossyQ, glassMirrorQ, specialMatQ, eh.p, errDist, wo,
-                           eh.ng, eh.ns, dpduOct, true, beta, eh.uv, matIdFlags, pix, mediumStack,
+                           eh.ng, eh.ng, dpduOct, true, beta, eh.uv, matIdFlags, pix, mediumStack,
                            hitConeWidth, coneSpread, hitConeWidth, rayTime, heroLambda);
 }
 
@@ -274,7 +274,10 @@ PBRT_D void ProcessClosestHitSurface(
     }
     float b0 = 1.0f - b1 - b2;
     Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
-    Vec3f pErr = objPError;
+    float triScale =
+        fmaxf(MaxComponent(Abs(tg.v0)), fmaxf(MaxComponent(Abs(tg.v1)), MaxComponent(Abs(tg.v2))));
+    float minErr = Gamma(7) * triScale;
+    Vec3f pErr(fmaxf(objPError.x, minErr), fmaxf(objPError.y, minErr), fmaxf(objPError.z, minErr));
     Normal3f ns = Normalize(b0 * ts.n0 + b1 * ts.n1 + b2 * ts.n2);
     Normal3f ng = ts.geomNormal;
     Vec2f uv = b0 * ts.uv0 + b1 * ts.uv1 + b2 * ts.uv2;
@@ -328,8 +331,7 @@ PBRT_D void ProcessClosestHitSurface(
             if (scene.instanceMotion != nullptr && rayTime > 0.0f) {
                 LerpMatrix3x4(inst.objToWorld, scene.instanceMotion[instIdx].objToWorldEnd, rayTime,
                               o2w);
-                LerpMatrix3x4(inst.worldToObj, scene.instanceMotion[instIdx].worldToObjEnd, rayTime,
-                              w2o);
+                InvertAffine3x4(o2w, w2o);
             } else {
                 for (int k = 0; k < 12; ++k) {
                     o2w[k] = inst.objToWorld[k];

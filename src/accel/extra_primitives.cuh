@@ -34,13 +34,10 @@ static_assert(alignof(GpuSpherePrim) == 16, "GpuSpherePrim must be 16-byte align
 struct ExtraPrimHit {
     bool hit = false;
     float t = kInfinity;
-    uint32_t primType = 0u; // 1 = sphere, 2 = curve
-    uint32_t primIdx = 0u;
     uint32_t matId = 0u;
+    float errDist = 0.0f;
     Point3f p{0.0f, 0.0f, 0.0f};
-    Vec3f pError{0.0f, 0.0f, 0.0f};
     Normal3f ng{0.0f, 1.0f, 0.0f};
-    Normal3f ns{0.0f, 1.0f, 0.0f};
     Vec3f dpdu{1.0f, 0.0f, 0.0f};
     Vec2f uv{0.0f, 0.0f};
 };
@@ -59,6 +56,7 @@ PBRT_HD Vec3f EvalCubicBezierDeriv(const GpuCurve& c, float u) {
 
 PBRT_HD bool IntersectSpherePrim(const Ray& ray, const GpuSpherePrim& sp, uint32_t spIdx,
                                  ExtraPrimHit* outHit) {
+    (void)spIdx;
     float r = fmaxf(1e-6f, sp.radius);
     Vec3f oc = ray.o - sp.center;
     float proj = Dot(oc, ray.d);
@@ -70,8 +68,8 @@ PBRT_HD bool IntersectSpherePrim(const Ray& ray, const GpuSpherePrim& sp, uint32
     float h = sqrtf(disc);
     float t0 = -proj - h;
     float t1 = -proj + h;
-    float t = (t0 > 1e-4f) ? t0 : ((t1 > 1e-4f) ? t1 : -1.0f);
-    if (t <= 1e-4f || t >= ray.tMax) return false;
+    float t = (t0 > 0.0f) ? t0 : ((t1 > 0.0f) ? t1 : -1.0f);
+    if (t <= 0.0f || t >= ray.tMax) return false;
 
     if (outHit != nullptr) {
         Point3f pRaw = ray.o + t * ray.d;
@@ -83,15 +81,13 @@ PBRT_HD bool IntersectSpherePrim(const Ray& ray, const GpuSpherePrim& sp, uint32
         Vec3f dpdu(-n.z, 0.0f, n.x);
         if (LengthSquared(dpdu) < 1e-8f) dpdu = Vec3f(1.0f, 0.0f, 0.0f);
 
+        Vec3f pErr = Gamma(5) * Max(Abs(pRefined), Vec3f(r));
         outHit->hit = true;
         outHit->t = t;
-        outHit->primType = 1u;
-        outHit->primIdx = spIdx;
         outHit->matId = sp.matId;
+        outHit->errDist = Dot(Abs(n), pErr);
         outHit->p = pRefined;
-        outHit->pError = Gamma(5) * Abs(pRefined);
         outHit->ng = n;
-        outHit->ns = n;
         outHit->dpdu = Normalize(dpdu);
         outHit->uv = Vec2f(phi * (0.5f * kInvPi), theta * kInvPi);
     }
@@ -100,7 +96,10 @@ PBRT_HD bool IntersectSpherePrim(const Ray& ray, const GpuSpherePrim& sp, uint32
 
 PBRT_HD bool IntersectCubicBezierCurve(const Ray& ray, const GpuCurve& c, uint32_t curveIdx,
                                        ExtraPrimHit* outHit) {
-    float maxR = 0.5f * fmaxf(c.w0, c.w1) * 1.15f;
+    (void)curveIdx;
+    float r0 = 0.5f * fmaxf(1e-5f, c.w0);
+    float r1 = 0.5f * fmaxf(1e-5f, c.w1);
+    float maxR = fmaxf(r0, r1);
     Point3f bMin = Min(Min(c.p0, c.p1), Min(c.p2, c.p3)) - Vec3f(maxR);
     Point3f bMax = Max(Max(c.p0, c.p1), Max(c.p2, c.p3)) + Vec3f(maxR);
 
@@ -128,53 +127,104 @@ PBRT_HD bool IntersectCubicBezierCurve(const Ray& ray, const GpuCurve& c, uint32
         }
     }
 
-    constexpr int kSegments = 8;
+    Frame rayFrame = Frame::FromZ(ray.d);
+    Vec3f q0 = rayFrame.ToLocal(c.p0 - ray.o);
+    Vec3f q1 = rayFrame.ToLocal(c.p1 - ray.o);
+    Vec3f q2 = rayFrame.ToLocal(c.p2 - ray.o);
+    Vec3f q3 = rayFrame.ToLocal(c.p3 - ray.o);
+
+    Vec3f qMin = Min(Min(q0, q1), Min(q2, q3)) - Vec3f(maxR);
+    Vec3f qMax = Max(Max(q0, q1), Max(q2, q3)) + Vec3f(maxR);
+    if (qMax.x < 0.0f || qMin.x > 0.0f || qMax.y < 0.0f || qMin.y > 0.0f || qMax.z <= 0.0f ||
+        qMin.z >= ray.tMax) {
+        return false;
+    }
+
+    // Power-basis coefficients for Q(u) = ((pb3 * u + pb2) * u + pb1) * u + pb0
+    Vec3f pb0 = q0;
+    Vec3f pb1 = 3.0f * (q1 - q0);
+    Vec3f pb2 = 3.0f * (q2 - 2.0f * q1 + q0);
+    Vec3f pb3 = q3 - 3.0f * q2 + 3.0f * q1 - q0;
+    auto evalQ = [&](float u) -> Vec3f { return ((pb3 * u + pb2) * u + pb1) * u + pb0; };
+    auto evalDQ = [&](float u) -> Vec3f { return ((3.0f * pb3) * u + 2.0f * pb2) * u + pb1; };
+
+    float dr = r1 - r0;
+    constexpr int kIntervals = 8;
     float bestT = ray.tMax;
     float bestU = 0.0f;
     bool found = false;
-    Point3f prevPt = c.p0;
-    for (int s = 0; s < kSegments; ++s) {
-        float u0 = static_cast<float>(s) * (1.0f / static_cast<float>(kSegments));
-        float u1 = static_cast<float>(s + 1) * (1.0f / static_cast<float>(kSegments));
-        Point3f nextPt = EvalCubicBezierPos(c, u1);
-        Vec3f seg = nextPt - prevPt;
-        Vec3f w = ray.o - prevPt;
-        float a = 1.0f; // Dot(ray.d, ray.d) assumed unit
-        float b = Dot(ray.d, seg);
-        float cLen = Dot(seg, seg);
-        float dDot = Dot(ray.d, w);
-        float eDot = Dot(seg, w);
-        float denom = a * cLen - b * b;
 
-        float sc = 0.0f;
-        float tc = 0.0f;
-        if (denom > 1e-10f) {
-            sc = (b * eDot - cLen * dDot) / denom;
-            tc = (a * eDot - b * dDot) / denom;
-        } else {
-            sc = -dDot;
-            tc = 0.0f;
+    for (int iv = 0; iv < kIntervals; ++iv) {
+        float u0 = static_cast<float>(iv) * (1.0f / static_cast<float>(kIntervals));
+        float u1 = static_cast<float>(iv + 1) * (1.0f / static_cast<float>(kIntervals));
+        Vec3f pA = evalQ(u0);
+        Vec3f pB = evalQ(u1);
+        Vec3f seg = pB - pA;
+        float len2XY = seg.x * seg.x + seg.y * seg.y;
+        float tc =
+            (len2XY > 1e-12f) ? Clamp(-(pA.x * seg.x + pA.y * seg.y) / len2XY, 0.0f, 1.0f) : 0.5f;
+        float cx = pA.x + tc * seg.x;
+        float cy = pA.y + tc * seg.y;
+        float bound = maxR + 0.5f * sqrtf(len2XY);
+        if (cx * cx + cy * cy > bound * bound) {
+            continue;
         }
-        tc = Clamp(tc, 0.0f, 1.0f);
-        sc = Dot(ray.d, (prevPt + tc * seg) - ray.o);
-        if (sc > 1e-4f && sc < bestT) {
-            Point3f pRay = ray.o + sc * ray.d;
-            Point3f pSeg = prevPt + tc * seg;
-            float uMid = Lerp(tc, u0, u1);
-            float rSeg = 0.5f * fmaxf(1e-5f, Lerp(uMid, c.w0, c.w1));
-            float dist2 = LengthSquared(pRay - pSeg);
-            if (dist2 <= rSeg * rSeg) {
-                float sinAlpha = sqrtf(fmaxf(0.05f, 1.0f - (b * b) / fmaxf(1e-10f, cLen)));
-                float backT = sqrtf(fmaxf(0.0f, rSeg * rSeg - dist2)) / sinAlpha;
-                float tHit = sc - backT;
-                if (tHit > 1e-4f && tHit < bestT) {
-                    bestT = tHit;
-                    bestU = uMid;
-                    found = true;
+
+        float u = Lerp(tc, u0, u1);
+        for (int iter = 0; iter < 8; ++iter) {
+            if (u < -0.25f || u > 1.25f) break;
+            Vec3f q = evalQ(u);
+            Vec3f dq = evalDQ(u);
+            float r = fmaxf(1e-6f, r0 + dr * u);
+            float D = Dot(dq, dq) - dr * dr;
+            if (D <= 1e-10f) break;
+
+            float c0 = r * dr - q.x * dq.x - q.y * dq.y;
+            float k2 = dq.x * dq.x + dq.y * dq.y - dr * dr;
+            float k1 = -dq.z * c0;
+            float k0 = D * (q.x * q.x + q.y * q.y - r * r) - c0 * c0;
+            float disc = k1 * k1 - k2 * k0;
+
+            float s = 0.0f;
+            if (disc >= 0.0f) {
+                if (fabsf(k2) > 1e-10f) {
+                    float sq = sqrtf(disc);
+                    float sA = (-k1 - sq) / k2;
+                    float sB = (-k1 + sq) / k2;
+                    s = fminf(sA, sB);
+                } else if (fabsf(k1) > 1e-10f) {
+                    s = -0.5f * k0 / k1;
+                } else {
+                    break;
                 }
+            } else if (k2 > 1e-10f) {
+                s = -k1 / k2;
+            } else {
+                break;
             }
+
+            float du = (s * dq.z + c0) / D;
+            u += du;
+            if (disc >= 0.0f && fabsf(du) < 1e-5f) break;
         }
-        prevPt = nextPt;
+
+        if (u < 0.0f || u > 1.0f) continue;
+        Vec3f q = evalQ(u);
+        Vec3f dq = evalDQ(u);
+        float r = fmaxf(1e-6f, r0 + dr * u);
+        float rho2 = q.x * q.x + q.y * q.y;
+        float r2 = r * r;
+        if (rho2 > r2 * (1.0f + 1e-5f)) continue;
+
+        float s = -sqrtf(fmaxf(0.0f, r2 - rho2));
+        float tHit = q.z + s;
+        float D = Dot(dq, dq) - dr * dr;
+        float g = s * dq.z + r * dr - q.x * dq.x - q.y * dq.y;
+        if (D > 1e-10f && fabsf(g) <= 1e-4f * D && tHit > 0.0f && tHit < bestT) {
+            bestT = tHit;
+            bestU = u;
+            found = true;
+        }
     }
 
     if (!found) return false;
@@ -183,33 +233,29 @@ PBRT_HD bool IntersectCubicBezierCurve(const Ray& ray, const GpuCurve& c, uint32
         Point3f pCenter = EvalCubicBezierPos(c, bestU);
         Vec3f tang = EvalCubicBezierDeriv(c, bestU);
         Vec3f dpdu = (LengthSquared(tang) > 1e-10f) ? Normalize(tang) : Vec3f(0.0f, 1.0f, 0.0f);
-        Vec3f radial = pHit - (pCenter + Dot(pHit - pCenter, dpdu) * dpdu);
-        Normal3f n = (LengthSquared(radial) > 1e-12f) ? Normalize(radial) : Normalize(-ray.d);
+        Vec3f diff = pHit - pCenter;
+        Normal3f n = (LengthSquared(diff) > 1e-12f) ? Normalize(diff) : Normalize(-ray.d);
         float rMid = 0.5f * Lerp(bestU, c.w0, c.w1);
+        float surfResidual = fabsf(Length(diff) - rMid);
+        float curveScale = fmaxf(MaxComponent(Abs(pHit)), fmaxf(rMid, 1e-4f));
 
+        Vec3f pErr = Gamma(7) * Max(Abs(pHit), Vec3f(curveScale)) + Vec3f(surfResidual);
         outHit->hit = true;
         outHit->t = bestT;
-        outHit->primType = 2u;
-        outHit->primIdx = curveIdx;
         outHit->matId = c.matId;
+        outHit->errDist = Dot(Abs(n), pErr);
         outHit->p = pHit;
-        outHit->pError = Vec3f(Gamma(5) * fmaxf(rMid, 1e-4f));
         outHit->ng = n;
-        outHit->ns = n;
         outHit->dpdu = dpdu;
         outHit->uv = Vec2f(bestU, 0.5f);
     }
     return true;
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    ExtraPrimHit
-    IntersectExtraPrimitives(const Ray& ray, const GpuCurve* curves, uint32_t curveCount,
-                             const GpuSpherePrim* spheres, uint32_t sphereCount) {
+PBRT_D_NOINLINE ExtraPrimHit IntersectExtraPrimitives(const Ray& ray, const GpuCurve* curves,
+                                                      uint32_t curveCount,
+                                                      const GpuSpherePrim* spheres,
+                                                      uint32_t sphereCount) {
     ExtraPrimHit best;
     best.t = ray.tMax;
     Ray activeRay = ray;

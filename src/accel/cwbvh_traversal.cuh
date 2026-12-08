@@ -121,6 +121,20 @@ PBRT_D GpuInstance LoadGpuInstanceLdg(const GpuInstance* __restrict__ instances,
 #endif
 
 // PBRT v3 watertight ray-triangle intersection (Woop et al. 2013) with precomputed ray shear
+PBRT_HD_NOINLINE void WatertightEdgeTieDouble(const Vec3f& p0t, const Vec3f& p1t, const Vec3f& p2t,
+                                              float& e0, float& e1, float& e2) {
+    using f64_t = double; // gpu-lint: allow-fp64
+    f64_t p2txp1ty = static_cast<f64_t>(p2t.x) * static_cast<f64_t>(p1t.y);
+    f64_t p2typ1tx = static_cast<f64_t>(p2t.y) * static_cast<f64_t>(p1t.x);
+    e0 = static_cast<float>(p2typ1tx - p2txp1ty);
+    f64_t p0txp2ty = static_cast<f64_t>(p0t.x) * static_cast<f64_t>(p2t.y);
+    f64_t p0typ2tx = static_cast<f64_t>(p0t.y) * static_cast<f64_t>(p2t.x);
+    e1 = static_cast<float>(p0typ2tx - p0txp2ty);
+    f64_t p1txp0ty = static_cast<f64_t>(p1t.x) * static_cast<f64_t>(p0t.y);
+    f64_t p1typ0tx = static_cast<f64_t>(p1t.y) * static_cast<f64_t>(p0t.x);
+    e2 = static_cast<float>(p1typ0tx - p1txp0ty);
+}
+
 PBRT_HD bool IntersectTriangleWatertightPrecomputed(const Ray& ray, const WatertightRay& wray,
                                                     const Vec3f& v0, const Vec3f& v1,
                                                     const Vec3f& v2, uint32_t triIdx, RayHit* hit) {
@@ -138,6 +152,10 @@ PBRT_HD bool IntersectTriangleWatertightPrecomputed(const Ray& ray, const Watert
     float e0 = p1t.x * p2t.y - p1t.y * p2t.x;
     float e1 = p2t.x * p0t.y - p2t.y * p0t.x;
     float e2 = p0t.x * p1t.y - p0t.y * p1t.x;
+
+    if (e0 == 0.0f || e1 == 0.0f || e2 == 0.0f) {
+        WatertightEdgeTieDouble(p0t, p1t, p2t, e0, e1, e2);
+    }
 
     if ((e0 < 0.0f || e1 < 0.0f || e2 < 0.0f) && (e0 > 0.0f || e1 > 0.0f || e2 > 0.0f)) {
         return false;
@@ -247,12 +265,23 @@ PBRT_D void PushCWBVHStack(int& stackPtr, uint32_t base, uint32_t maskWord, floa
                            uint32_t* __restrict__ sStackBase, uint16_t* __restrict__ sStackMask,
                            uint16_t* __restrict__ sStackTMin, uint32_t stackStride,
                            uint32_t* __restrict__ gOverflowBase,
-                           uint16_t* __restrict__ gOverflowMask, uint32_t globalThreadIdx,
-                           uint32_t globalThreadStride) {
-    int maxStack = (gOverflowBase != nullptr && gOverflowMask != nullptr && globalThreadStride > 0u)
-                       ? kCWBVHMaxStackDepth
-                       : kCWBVHSharedStackDepth;
-    if (stackPtr >= maxStack) return;
+                           uint32_t* __restrict__ gOverflowMaskTMin, uint32_t globalThreadIdx,
+                           uint32_t globalThreadStride,
+                           uint32_t* __restrict__ gOverflowCount = nullptr) {
+    int maxStack =
+        (gOverflowBase != nullptr && gOverflowMaskTMin != nullptr && globalThreadStride > 0u)
+            ? kCWBVHMaxStackDepth
+            : kCWBVHSharedStackDepth;
+    if (stackPtr >= maxStack) {
+#if defined(__CUDA_ARCH__)
+        if (gOverflowCount != nullptr) {
+            atomicAdd(gOverflowCount, 1u);
+        }
+#else
+        (void)gOverflowCount;
+#endif
+        return;
+    }
     if (stackPtr < kCWBVHSharedStackDepth) {
         sStackBase[stackPtr * stackStride + threadIdx.x] = base;
         sStackMask[stackPtr * stackStride + threadIdx.x] = static_cast<uint16_t>(maskWord);
@@ -262,7 +291,8 @@ PBRT_D void PushCWBVHStack(int& stackPtr, uint32_t base, uint32_t maskWord, floa
     } else {
         uint32_t ov = static_cast<uint32_t>(stackPtr - kCWBVHSharedStackDepth);
         gOverflowBase[ov * globalThreadStride + globalThreadIdx] = base;
-        gOverflowMask[ov * globalThreadStride + globalThreadIdx] = static_cast<uint16_t>(maskWord);
+        gOverflowMaskTMin[ov * globalThreadStride + globalThreadIdx] =
+            (static_cast<uint32_t>(EncodeConservativeTMin(minT)) << 16) | (maskWord & 0xFFFFu);
     }
     ++stackPtr;
 }
@@ -271,11 +301,12 @@ PBRT_D bool PopCWBVHStack(int& stackPtr, uint32_t oct, float rayTMax, uint32_t& 
                           uint32_t* __restrict__ sStackBase, uint16_t* __restrict__ sStackMask,
                           uint16_t* __restrict__ sStackTMin, uint32_t stackStride,
                           uint32_t* __restrict__ gOverflowBase,
-                          uint16_t* __restrict__ gOverflowMask, uint32_t globalThreadIdx,
+                          uint32_t* __restrict__ gOverflowMaskTMin, uint32_t globalThreadIdx,
                           uint32_t globalThreadStride) {
     --stackPtr;
     uint32_t base = 0u;
     uint32_t maskWord = 0u;
+    uint32_t overflowPacked = 0u;
     if (stackPtr < kCWBVHSharedStackDepth) {
         if (sStackTMin != nullptr) {
             float minT = DecodeConservativeTMin(sStackTMin[stackPtr * stackStride + threadIdx.x]);
@@ -287,8 +318,15 @@ PBRT_D bool PopCWBVHStack(int& stackPtr, uint32_t oct, float rayTMax, uint32_t& 
         maskWord = static_cast<uint32_t>(sStackMask[stackPtr * stackStride + threadIdx.x]);
     } else {
         uint32_t ov = static_cast<uint32_t>(stackPtr - kCWBVHSharedStackDepth);
+        overflowPacked = gOverflowMaskTMin[ov * globalThreadStride + globalThreadIdx];
+        if (sStackTMin != nullptr) {
+            float minT = DecodeConservativeTMin(static_cast<uint16_t>(overflowPacked >> 16));
+            if (minT > rayTMax * (1.0f + 4.0f * Gamma(3))) {
+                return false;
+            }
+        }
         base = gOverflowBase[ov * globalThreadStride + globalThreadIdx];
-        maskWord = static_cast<uint32_t>(gOverflowMask[ov * globalThreadStride + globalThreadIdx]);
+        maskWord = overflowPacked & 0xFFFFu;
     }
     uint32_t orderMask = maskWord & 0xFFu;
     uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(orderMask)) - 1);
@@ -298,8 +336,8 @@ PBRT_D bool PopCWBVHStack(int& stackPtr, uint32_t oct, float rayTMax, uint32_t& 
             sStackMask[stackPtr * stackStride + threadIdx.x] = static_cast<uint16_t>(maskWord);
         } else {
             uint32_t ov = static_cast<uint32_t>(stackPtr - kCWBVHSharedStackDepth);
-            gOverflowMask[ov * globalThreadStride + globalThreadIdx] =
-                static_cast<uint16_t>(maskWord);
+            gOverflowMaskTMin[ov * globalThreadStride + globalThreadIdx] =
+                (overflowPacked & 0xFFFF0000u) | (maskWord & 0xFFFFu);
         }
         ++stackPtr;
     }
@@ -313,10 +351,12 @@ PBRT_D bool PopCWBVHStack(int& stackPtr, uint32_t oct, float rayTMax, uint32_t& 
 PBRT_D RayHit IntersectCWBVHShared(
     const CWBVHNode* __restrict__ nodes, const TriGeom* __restrict__ triGeom, Ray ray,
     uint32_t* __restrict__ sStackBase, uint16_t* __restrict__ sStackMask, uint32_t stackStride,
-    uint32_t* __restrict__ gOverflowBase = nullptr, uint16_t* __restrict__ gOverflowMask = nullptr,
-    uint32_t globalThreadIdx = 0u, uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {},
-    uint32_t alphaHash = 0u, uint16_t* __restrict__ sStackTMin = nullptr,
-    const TriGeomMotion* __restrict__ triMotion = nullptr, float rayTime = 0.0f) {
+    uint32_t* __restrict__ gOverflowBase = nullptr,
+    uint32_t* __restrict__ gOverflowMaskTMin = nullptr, uint32_t globalThreadIdx = 0u,
+    uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {}, uint32_t alphaHash = 0u,
+    uint16_t* __restrict__ sStackTMin = nullptr,
+    const TriGeomMotion* __restrict__ triMotion = nullptr, float rayTime = 0.0f,
+    uint32_t* __restrict__ gOverflowCount = nullptr) {
     RayHit best;
     best.t = ray.tMax;
     if (nodes == nullptr) return best;
@@ -336,7 +376,7 @@ PBRT_D RayHit IntersectCWBVHShared(
     while (haveNode || stackPtr > 0) {
         if (!haveNode) {
             if (!PopCWBVHStack(stackPtr, oct, ray.tMax, nodeIdx, sStackBase, sStackMask, sStackTMin,
-                               stackStride, gOverflowBase, gOverflowMask, globalThreadIdx,
+                               stackStride, gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
                                globalThreadStride)) {
                 continue;
             }
@@ -436,8 +476,8 @@ PBRT_D RayHit IntersectCWBVHShared(
                     PushCWBVHStack(stackPtr, childBase,
                                    (static_cast<uint32_t>(imask) << 8) | internalOrderMask,
                                    secondChildTMin, sStackBase, sStackMask, sStackTMin, stackStride,
-                                   gOverflowBase, gOverflowMask, globalThreadIdx,
-                                   globalThreadStride);
+                                   gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
+                                   globalThreadStride, gOverflowCount);
                 }
                 uint32_t slot = bestOrderBit ^ oct;
                 uint32_t rank = static_cast<uint32_t>(__popc(imask & ((1u << slot) - 1u)));
@@ -456,10 +496,11 @@ PBRT_D bool
 OccludedCWBVHShared(const CWBVHNode* __restrict__ nodes, const TriGeom* __restrict__ triGeom,
                     Ray ray, uint32_t* __restrict__ sStackBase, uint16_t* __restrict__ sStackMask,
                     uint32_t stackStride, uint32_t* __restrict__ gOverflowBase = nullptr,
-                    uint16_t* __restrict__ gOverflowMask = nullptr, uint32_t globalThreadIdx = 0u,
-                    uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {},
-                    uint32_t alphaHash = 0u, const TriGeomMotion* __restrict__ triMotion = nullptr,
-                    float rayTime = 0.0f) {
+                    uint32_t* __restrict__ gOverflowMaskTMin = nullptr,
+                    uint32_t globalThreadIdx = 0u, uint32_t globalThreadStride = 0u,
+                    AlphaTestData alphaTest = {}, uint32_t alphaHash = 0u,
+                    const TriGeomMotion* __restrict__ triMotion = nullptr, float rayTime = 0.0f,
+                    uint32_t* __restrict__ gOverflowCount = nullptr) {
     if (nodes == nullptr) return false;
 
     auto safeInv = [](float v) { return 1.0f / (fabsf(v) > 1e-18f ? v : copysignf(1e-18f, v)); };
@@ -477,7 +518,7 @@ OccludedCWBVHShared(const CWBVHNode* __restrict__ nodes, const TriGeom* __restri
     while (haveNode || stackPtr > 0) {
         if (!haveNode) {
             if (!PopCWBVHStack(stackPtr, oct, ray.tMax, nodeIdx, sStackBase, sStackMask, nullptr,
-                               stackStride, gOverflowBase, gOverflowMask, globalThreadIdx,
+                               stackStride, gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
                                globalThreadStride)) {
                 continue;
             }
@@ -562,8 +603,8 @@ OccludedCWBVHShared(const CWBVHNode* __restrict__ nodes, const TriGeom* __restri
                     PushCWBVHStack(stackPtr, node.childBaseIdx,
                                    (static_cast<uint32_t>(node.imask) << 8) | internalOrderMask,
                                    0.0f, sStackBase, sStackMask, nullptr, stackStride,
-                                   gOverflowBase, gOverflowMask, globalThreadIdx,
-                                   globalThreadStride);
+                                   gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
+                                   globalThreadStride, gOverflowCount);
                 }
                 uint32_t slot = b ^ oct;
                 uint32_t rank = static_cast<uint32_t>(__popc(node.imask & ((1u << slot) - 1u)));
@@ -583,10 +624,12 @@ PBRT_D RayHit IntersectTLASShared(
     const CWBVHNode* __restrict__ tlasNodes, const GpuInstance* __restrict__ instances,
     const CWBVHNode* __restrict__ blasNodes, const TriGeom* __restrict__ triGeom, Ray ray,
     uint32_t* __restrict__ sStackBase, uint16_t* __restrict__ sStackMask, uint32_t stackStride,
-    uint32_t* __restrict__ gOverflowBase = nullptr, uint16_t* __restrict__ gOverflowMask = nullptr,
-    uint32_t globalThreadIdx = 0u, uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {},
-    uint32_t alphaHash = 0u, uint16_t* __restrict__ sStackTMin = nullptr,
-    const GpuInstanceMotion* __restrict__ instMotion = nullptr, float rayTime = 0.0f) {
+    uint32_t* __restrict__ gOverflowBase = nullptr,
+    uint32_t* __restrict__ gOverflowMaskTMin = nullptr, uint32_t globalThreadIdx = 0u,
+    uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {}, uint32_t alphaHash = 0u,
+    uint16_t* __restrict__ sStackTMin = nullptr,
+    const GpuInstanceMotion* __restrict__ instMotion = nullptr, float rayTime = 0.0f,
+    uint32_t* __restrict__ gOverflowCount = nullptr) {
     RayHit best;
     best.t = ray.tMax;
     if (tlasNodes == nullptr || instances == nullptr || blasNodes == nullptr) return best;
@@ -623,8 +666,10 @@ PBRT_D RayHit IntersectTLASShared(
 #endif
         float worldToObjMat[12];
         if (instMotion != nullptr && rayTime > 0.0f) {
-            LerpMatrix3x4(inst.worldToObj, instMotion[instIdx].worldToObjEnd, rayTime,
-                          worldToObjMat);
+            float objToWorldMat[12];
+            LerpMatrix3x4(inst.objToWorld, instMotion[instIdx].objToWorldEnd, rayTime,
+                          objToWorldMat);
+            InvertAffine3x4(objToWorldMat, worldToObjMat);
         } else {
             for (int k = 0; k < 12; ++k)
                 worldToObjMat[k] = inst.worldToObj[k];
@@ -649,7 +694,7 @@ PBRT_D RayHit IntersectTLASShared(
             if (stackPtr > base) {
                 if (!PopCWBVHStack(stackPtr, activeOct, activeRay.tMax, nodeIdx, sStackBase,
                                    sStackMask, sStackTMin, stackStride, gOverflowBase,
-                                   gOverflowMask, globalThreadIdx, globalThreadStride)) {
+                                   gOverflowMaskTMin, globalThreadIdx, globalThreadStride)) {
                     continue;
                 }
                 haveNode = true;
@@ -768,8 +813,8 @@ PBRT_D RayHit IntersectTLASShared(
                         PushCWBVHStack(stackPtr, childBase,
                                        (static_cast<uint32_t>(imask) << 8) | internalOrderMask,
                                        secondChildTMin, sStackBase, sStackMask, sStackTMin,
-                                       stackStride, gOverflowBase, gOverflowMask, globalThreadIdx,
-                                       globalThreadStride);
+                                       stackStride, gOverflowBase, gOverflowMaskTMin,
+                                       globalThreadIdx, globalThreadStride, gOverflowCount);
                     }
                     uint32_t slot = bestOrderBit ^ activeOct;
                     uint32_t rank = static_cast<uint32_t>(__popc(imask & ((1u << slot) - 1u)));
@@ -784,8 +829,8 @@ PBRT_D RayHit IntersectTLASShared(
                         PushCWBVHStack(stackPtr, childBase,
                                        (static_cast<uint32_t>(imask) << 8) | internalOrderMask,
                                        bestChildTMin, sStackBase, sStackMask, sStackTMin,
-                                       stackStride, gOverflowBase, gOverflowMask, globalThreadIdx,
-                                       globalThreadStride);
+                                       stackStride, gOverflowBase, gOverflowMaskTMin,
+                                       globalThreadIdx, globalThreadStride, gOverflowCount);
                     }
                     pendingInstBits = leafBits;
                     pendingInstBase = leafBase;
@@ -798,8 +843,8 @@ PBRT_D RayHit IntersectTLASShared(
                         PushCWBVHStack(stackPtr, childBase,
                                        (static_cast<uint32_t>(imask) << 8) | internalOrderMask,
                                        secondChildTMin, sStackBase, sStackMask, sStackTMin,
-                                       stackStride, gOverflowBase, gOverflowMask, globalThreadIdx,
-                                       globalThreadStride);
+                                       stackStride, gOverflowBase, gOverflowMaskTMin,
+                                       globalThreadIdx, globalThreadStride, gOverflowCount);
                     }
                     uint32_t slot = bestOrderBit ^ worldOct;
                     uint32_t rank = static_cast<uint32_t>(__popc(imask & ((1u << slot) - 1u)));
@@ -819,10 +864,11 @@ PBRT_D bool OccludedTLASShared(
     const CWBVHNode* __restrict__ tlasNodes, const GpuInstance* __restrict__ instances,
     const CWBVHNode* __restrict__ blasNodes, const TriGeom* __restrict__ triGeom, Ray ray,
     uint32_t* __restrict__ sStackBase, uint16_t* __restrict__ sStackMask, uint32_t stackStride,
-    uint32_t* __restrict__ gOverflowBase = nullptr, uint16_t* __restrict__ gOverflowMask = nullptr,
-    uint32_t globalThreadIdx = 0u, uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {},
-    uint32_t alphaHash = 0u, const GpuInstanceMotion* __restrict__ instMotion = nullptr,
-    float rayTime = 0.0f) {
+    uint32_t* __restrict__ gOverflowBase = nullptr,
+    uint32_t* __restrict__ gOverflowMaskTMin = nullptr, uint32_t globalThreadIdx = 0u,
+    uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {}, uint32_t alphaHash = 0u,
+    const GpuInstanceMotion* __restrict__ instMotion = nullptr, float rayTime = 0.0f,
+    uint32_t* __restrict__ gOverflowCount = nullptr) {
     if (tlasNodes == nullptr || instances == nullptr || blasNodes == nullptr) return false;
 
     auto safeInv = [](float v) { return 1.0f / (fabsf(v) > 1e-18f ? v : copysignf(1e-18f, v)); };
@@ -856,8 +902,10 @@ PBRT_D bool OccludedTLASShared(
 #endif
         float worldToObjMat[12];
         if (instMotion != nullptr && rayTime > 0.0f) {
-            LerpMatrix3x4(inst.worldToObj, instMotion[instIdx].worldToObjEnd, rayTime,
-                          worldToObjMat);
+            float objToWorldMat[12];
+            LerpMatrix3x4(inst.objToWorld, instMotion[instIdx].objToWorldEnd, rayTime,
+                          objToWorldMat);
+            InvertAffine3x4(objToWorldMat, worldToObjMat);
         } else {
             for (int k = 0; k < 12; ++k)
                 worldToObjMat[k] = inst.worldToObj[k];
@@ -880,8 +928,8 @@ PBRT_D bool OccludedTLASShared(
             int base = inBlas ? blasBase : 0;
             if (stackPtr > base) {
                 if (!PopCWBVHStack(stackPtr, activeOct, activeRay.tMax, nodeIdx, sStackBase,
-                                   sStackMask, nullptr, stackStride, gOverflowBase, gOverflowMask,
-                                   globalThreadIdx, globalThreadStride)) {
+                                   sStackMask, nullptr, stackStride, gOverflowBase,
+                                   gOverflowMaskTMin, globalThreadIdx, globalThreadStride)) {
                     continue;
                 }
                 haveNode = true;
@@ -982,8 +1030,8 @@ PBRT_D bool OccludedTLASShared(
                         PushCWBVHStack(stackPtr, node.childBaseIdx,
                                        (static_cast<uint32_t>(node.imask) << 8) | internalOrderMask,
                                        0.0f, sStackBase, sStackMask, nullptr, stackStride,
-                                       gOverflowBase, gOverflowMask, globalThreadIdx,
-                                       globalThreadStride);
+                                       gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
+                                       globalThreadStride, gOverflowCount);
                     }
                     uint32_t slot = b ^ activeOct;
                     uint32_t rank = static_cast<uint32_t>(__popc(node.imask & ((1u << slot) - 1u)));
@@ -998,8 +1046,8 @@ PBRT_D bool OccludedTLASShared(
                         PushCWBVHStack(stackPtr, node.childBaseIdx,
                                        (static_cast<uint32_t>(node.imask) << 8) | internalOrderMask,
                                        0.0f, sStackBase, sStackMask, nullptr, stackStride,
-                                       gOverflowBase, gOverflowMask, globalThreadIdx,
-                                       globalThreadStride);
+                                       gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
+                                       globalThreadStride, gOverflowCount);
                     }
                     pendingInstBits = leafBits;
                     pendingInstBase = leafBase;
@@ -1012,8 +1060,8 @@ PBRT_D bool OccludedTLASShared(
                         PushCWBVHStack(stackPtr, node.childBaseIdx,
                                        (static_cast<uint32_t>(node.imask) << 8) | internalOrderMask,
                                        0.0f, sStackBase, sStackMask, nullptr, stackStride,
-                                       gOverflowBase, gOverflowMask, globalThreadIdx,
-                                       globalThreadStride);
+                                       gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
+                                       globalThreadStride, gOverflowCount);
                     }
                     uint32_t slot = b ^ worldOct;
                     uint32_t rank = static_cast<uint32_t>(__popc(node.imask & ((1u << slot) - 1u)));
@@ -1026,179 +1074,6 @@ PBRT_D bool OccludedTLASShared(
         }
     }
 
-    return false;
-}
-
-// Local-stack fallback variants for arbitrary block dimensions
-PBRT_D RayHit IntersectCWBVH(const CWBVHNode* __restrict__ nodes,
-                             const TriGeom* __restrict__ triGeom, Ray ray) {
-    RayHit best;
-    if (nodes == nullptr) return best;
-
-    auto safeInv = [](float v) { return 1.0f / (fabsf(v) > 1e-18f ? v : copysignf(1e-18f, v)); };
-    Vec3f invDir(safeInv(ray.d.x), safeInv(ray.d.y), safeInv(ray.d.z));
-    bool negX = (invDir.x < 0.0f);
-    bool negY = (invDir.y < 0.0f);
-    bool negZ = (invDir.z < 0.0f);
-    uint32_t oct = (negX ? 1u : 0u) | (negY ? 2u : 0u) | (negZ ? 4u : 0u);
-    WatertightRay wray = MakeWatertightRay(ray.d);
-
-    uint2 stack[kCWBVHMaxStackDepth];
-    int stackPtr = 0;
-    uint32_t nodeIdx = 0;
-    bool haveNode = true;
-
-    while (haveNode || stackPtr > 0) {
-        if (!haveNode) {
-            uint2 top = stack[--stackPtr];
-            uint32_t orderMask = top.y & 0xFFu;
-            uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(orderMask)) - 1);
-            top.y &= ~(1u << b);
-            if ((top.y & 0xFFu) != 0u) stack[stackPtr++] = top;
-            uint32_t slot = b ^ oct;
-            uint32_t parentImask = (top.y >> 8) & 0xFFu;
-            uint32_t rank = static_cast<uint32_t>(__popc(parentImask & ((1u << slot) - 1u)));
-            nodeIdx = top.x + rank;
-            haveNode = true;
-        }
-        while (haveNode) {
-            const CWBVHNode node = nodes[nodeIdx];
-            Vec3f scale(DecodeCWBVHScale(node.e[0]), DecodeCWBVHScale(node.e[1]),
-                        DecodeCWBVHScale(node.e[2]));
-            Vec3f adjOrig((node.pMin[0] - ray.o.x) * invDir.x, (node.pMin[1] - ray.o.y) * invDir.y,
-                          (node.pMin[2] - ray.o.z) * invDir.z);
-            Vec3f adjScale = scale * invDir;
-
-            uint32_t internalOrderMask = 0u;
-            uint32_t triBits = 0u;
-#pragma unroll
-            for (int slot = 0; slot < 8; ++slot) {
-                uint8_t m = node.meta[slot];
-                if (m == 0) continue;
-                if (IntersectCWBVHSlotTMin(node, slot, adjOrig, adjScale, negX, negY, negZ,
-                                           ray.tMax) == kInfinity) {
-                    continue;
-                }
-                if ((node.imask >> slot) & 1u) {
-                    internalOrderMask |= (1u << (static_cast<uint32_t>(slot) ^ oct));
-                } else {
-                    triBits |= (static_cast<uint32_t>(m >> 5) << static_cast<uint32_t>(m & 0x1Fu));
-                }
-            }
-            uint32_t triBase = node.triBaseIdx;
-            if (internalOrderMask != 0u) {
-                uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(internalOrderMask)) - 1);
-                internalOrderMask &= ~(1u << b);
-                if (internalOrderMask != 0u && stackPtr < kCWBVHMaxStackDepth) {
-                    stack[stackPtr++] =
-                        make_uint2(node.childBaseIdx,
-                                   (static_cast<uint32_t>(node.imask) << 8) | internalOrderMask);
-                }
-                uint32_t slot = b ^ oct;
-                uint32_t rank = static_cast<uint32_t>(__popc(node.imask & ((1u << slot) - 1u)));
-                nodeIdx = node.childBaseIdx + rank;
-                haveNode = true;
-            } else {
-                haveNode = false;
-            }
-            while (triBits != 0u) {
-                uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(triBits)) - 1);
-                triBits &= ~(1u << bit);
-                uint32_t tIdx = triBase + bit;
-                if (IntersectTriangleWatertightPrecomputed(ray, wray, triGeom[tIdx].v0,
-                                                           triGeom[tIdx].v1, triGeom[tIdx].v2, tIdx,
-                                                           &best)) {
-                    ray.tMax = best.t;
-                }
-            }
-            if (!haveNode && stackPtr > 0) break;
-        }
-    }
-    return best;
-}
-
-PBRT_D bool OccludedCWBVH(const CWBVHNode* __restrict__ nodes, const TriGeom* __restrict__ triGeom,
-                          Ray ray) {
-    if (nodes == nullptr) return false;
-
-    auto safeInv = [](float v) { return 1.0f / (fabsf(v) > 1e-18f ? v : copysignf(1e-18f, v)); };
-    Vec3f invDir(safeInv(ray.d.x), safeInv(ray.d.y), safeInv(ray.d.z));
-    bool negX = (invDir.x < 0.0f);
-    bool negY = (invDir.y < 0.0f);
-    bool negZ = (invDir.z < 0.0f);
-    uint32_t oct = (negX ? 1u : 0u) | (negY ? 2u : 0u) | (negZ ? 4u : 0u);
-    WatertightRay wray = MakeWatertightRay(ray.d);
-
-    uint2 stack[kCWBVHMaxStackDepth];
-    int stackPtr = 0;
-    uint32_t nodeIdx = 0;
-    bool haveNode = true;
-
-    while (haveNode || stackPtr > 0) {
-        if (!haveNode) {
-            uint2 top = stack[--stackPtr];
-            uint32_t orderMask = top.y & 0xFFu;
-            uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(orderMask)) - 1);
-            top.y &= ~(1u << b);
-            if ((top.y & 0xFFu) != 0u) stack[stackPtr++] = top;
-            uint32_t slot = b ^ oct;
-            uint32_t parentImask = (top.y >> 8) & 0xFFu;
-            uint32_t rank = static_cast<uint32_t>(__popc(parentImask & ((1u << slot) - 1u)));
-            nodeIdx = top.x + rank;
-            haveNode = true;
-        }
-        while (haveNode) {
-            const CWBVHNode node = nodes[nodeIdx];
-            Vec3f scale(DecodeCWBVHScale(node.e[0]), DecodeCWBVHScale(node.e[1]),
-                        DecodeCWBVHScale(node.e[2]));
-            Vec3f adjOrig((node.pMin[0] - ray.o.x) * invDir.x, (node.pMin[1] - ray.o.y) * invDir.y,
-                          (node.pMin[2] - ray.o.z) * invDir.z);
-            Vec3f adjScale = scale * invDir;
-
-            uint32_t internalOrderMask = 0u;
-            uint32_t triBits = 0u;
-#pragma unroll
-            for (int slot = 0; slot < 8; ++slot) {
-                uint8_t m = node.meta[slot];
-                if (m == 0) continue;
-                if (IntersectCWBVHSlotTMin(node, slot, adjOrig, adjScale, negX, negY, negZ,
-                                           ray.tMax) == kInfinity) {
-                    continue;
-                }
-                if ((node.imask >> slot) & 1u) {
-                    internalOrderMask |= (1u << (static_cast<uint32_t>(slot) ^ oct));
-                } else {
-                    triBits |= (static_cast<uint32_t>(m >> 5) << static_cast<uint32_t>(m & 0x1Fu));
-                }
-            }
-            uint32_t triBase = node.triBaseIdx;
-            while (triBits != 0u) {
-                uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(triBits)) - 1);
-                triBits &= ~(1u << bit);
-                uint32_t tIdx = triBase + bit;
-                if (IntersectTriangleWatertightPrecomputed(ray, wray, triGeom[tIdx].v0,
-                                                           triGeom[tIdx].v1, triGeom[tIdx].v2, tIdx,
-                                                           nullptr)) {
-                    return true;
-                }
-            }
-            if (internalOrderMask != 0u) {
-                uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(internalOrderMask)) - 1);
-                internalOrderMask &= ~(1u << b);
-                if (internalOrderMask != 0u && stackPtr < kCWBVHMaxStackDepth) {
-                    stack[stackPtr++] =
-                        make_uint2(node.childBaseIdx,
-                                   (static_cast<uint32_t>(node.imask) << 8) | internalOrderMask);
-                }
-                uint32_t slot = b ^ oct;
-                uint32_t rank = static_cast<uint32_t>(__popc(node.imask & ((1u << slot) - 1u)));
-                nodeIdx = node.childBaseIdx + rank;
-                haveNode = true;
-            } else {
-                haveNode = false;
-            }
-        }
-    }
     return false;
 }
 

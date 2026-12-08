@@ -11,7 +11,7 @@ namespace pbrt {
 namespace {
 
 constexpr std::array<char, 8> kCacheMagic = {'P', 'B', 'R', 'T', 'B', 'V', 'H', '5'};
-constexpr uint32_t kCacheVersion = 1u;
+constexpr uint32_t kCacheVersion = 2u;
 
 uint64_t Fnv1aBytes(uint64_t h, const void* data, size_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
@@ -29,17 +29,23 @@ template <typename T> uint64_t Fnv1aVal(uint64_t h, const T& v) {
 uint64_t HashMesh(uint64_t h, const HostTriangleMesh& mesh) {
     const uint64_t n = mesh.geom.size();
     h = Fnv1aVal(h, n);
-    if (n == 0) return h;
-    const size_t stride = std::max<size_t>(1, n / 4096u);
-    for (size_t i = 0; i < n; i += stride) {
+    for (size_t i = 0; i < n; ++i) {
         const TriGeom& tg = mesh.geom[i];
         h = Fnv1aVal(h, tg.v0);
         h = Fnv1aVal(h, tg.v1);
         h = Fnv1aVal(h, tg.v2);
         h = Fnv1aVal(h, tg.flags);
         if (i < mesh.shading.size()) {
-            h = Fnv1aVal(h, mesh.shading[i].matId);
-            h = Fnv1aVal(h, mesh.shading[i].lightId);
+            const TriShading& ts = mesh.shading[i];
+            h = Fnv1aVal(h, ts.n0);
+            h = Fnv1aVal(h, ts.n1);
+            h = Fnv1aVal(h, ts.n2);
+            h = Fnv1aVal(h, ts.geomNormal);
+            h = Fnv1aVal(h, ts.uv0);
+            h = Fnv1aVal(h, ts.uv1);
+            h = Fnv1aVal(h, ts.uv2);
+            h = Fnv1aVal(h, ts.matId);
+            h = Fnv1aVal(h, ts.lightId);
         }
     }
     return h;
@@ -66,6 +72,11 @@ struct CacheHeader {
     uint32_t blasMaxDepth = 0;
     uint32_t uniqueTriCount = 0;
     uint32_t lightMaxDepth = 0;
+    uint32_t blasSlotCount = 0;
+    uint32_t userBlasCount = 0;
+    uint32_t hasStaticMesh = 0;
+    uint32_t triMotionCount = 0;
+    uint32_t instanceMotionCount = 0;
 
     float totalLightPower = 0.0f;
     float worldBoundsMin[3]{};
@@ -93,7 +104,9 @@ template <typename T> bool ReadVector(std::ifstream& in, uint32_t count, std::ve
 uint64_t ComputeSceneAccelFingerprint(const HostTriangleMesh& staticMesh,
                                       const std::vector<HostTriangleMesh>& blasMeshes,
                                       const std::vector<HostInstanceDesc>& instances,
-                                      const std::vector<GpuAreaLight>& areaLights) {
+                                      const std::vector<GpuAreaLight>& areaLights,
+                                      const std::vector<TriGeomMotion>* triMotion,
+                                      const std::vector<Mat4f>* instanceEndTransforms) {
     uint64_t h = 14695981039346656037ull;
     h = HashMesh(h, staticMesh);
     uint64_t nb = blasMeshes.size();
@@ -103,20 +116,42 @@ uint64_t ComputeSceneAccelFingerprint(const HostTriangleMesh& staticMesh,
     }
     uint64_t ni = instances.size();
     h = Fnv1aVal(h, ni);
-    if (ni > 0) {
-        const size_t stride = std::max<size_t>(1, ni / 4096u);
-        for (size_t i = 0; i < ni; i += stride) {
-            h = Fnv1aVal(h, instances[i].blasIdx);
-            h = Fnv1aVal(h, instances[i].objToWorld.m);
-        }
+    for (size_t i = 0; i < ni; ++i) {
+        h = Fnv1aVal(h, instances[i].blasIdx);
+        h = Fnv1aVal(h, instances[i].objToWorld.m);
     }
     uint64_t nl = areaLights.size();
     h = Fnv1aVal(h, nl);
-    if (nl > 0) {
-        const size_t stride = std::max<size_t>(1, nl / 2048u);
-        for (size_t i = 0; i < nl; i += stride) {
-            h = Fnv1aVal(h, areaLights[i].power);
-            h = Fnv1aVal(h, areaLights[i].radiance);
+    for (size_t i = 0; i < nl; ++i) {
+        const GpuAreaLight& l = areaLights[i];
+        h = Fnv1aVal(h, l.v0);
+        h = Fnv1aVal(h, l.v1);
+        h = Fnv1aVal(h, l.v2);
+        h = Fnv1aVal(h, l.normal);
+        h = Fnv1aVal(h, l.area);
+        h = Fnv1aVal(h, l.radiance);
+        h = Fnv1aVal(h, l.uv0);
+        h = Fnv1aVal(h, l.uv1);
+        h = Fnv1aVal(h, l.uv2);
+        h = Fnv1aVal(h, l.emissiveTexId);
+        h = Fnv1aVal(h, l.power);
+        uint32_t ds = l.IsDoubleSided() ? 1u : 0u;
+        h = Fnv1aVal(h, ds);
+    }
+    const uint64_t ntm = (triMotion != nullptr) ? triMotion->size() : 0ull;
+    h = Fnv1aVal(h, ntm);
+    if (triMotion != nullptr) {
+        for (const TriGeomMotion& tm : *triMotion) {
+            h = Fnv1aVal(h, tm.dv0);
+            h = Fnv1aVal(h, tm.dv1);
+            h = Fnv1aVal(h, tm.dv2);
+        }
+    }
+    const uint64_t nim = (instanceEndTransforms != nullptr) ? instanceEndTransforms->size() : 0ull;
+    h = Fnv1aVal(h, nim);
+    if (instanceEndTransforms != nullptr) {
+        for (const Mat4f& m : *instanceEndTransforms) {
+            h = Fnv1aVal(h, m.m);
         }
     }
     return h;
@@ -166,11 +201,17 @@ bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBack
         hdr.instanceCount = static_cast<uint32_t>(tl.instances.size());
         hdr.blasNodeCount = static_cast<uint32_t>(tl.blasNodes.size());
         hdr.triCount = static_cast<uint32_t>(tl.triGeom.size());
+        hdr.blasSlotCount = static_cast<uint32_t>(tl.blasLocalBounds.size());
+        hdr.userBlasCount = tl.userBlasCount;
+        hdr.hasStaticMesh = tl.hasStaticMesh ? 1u : 0u;
+        hdr.instanceMotionCount = static_cast<uint32_t>(tl.instanceMotion.size());
 
         out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         if (!WriteVector(out, tl.tlasNodes) || !WriteVector(out, tl.instances) ||
             !WriteVector(out, tl.blasNodes) || !WriteVector(out, tl.triGeom) ||
-            !WriteVector(out, tl.triShading)) {
+            !WriteVector(out, tl.triShading) || !WriteVector(out, tl.blasLocalBounds) ||
+            !WriteVector(out, tl.blasNodeOffsets) || !WriteVector(out, tl.blasTriOffsets) ||
+            !WriteVector(out, tl.blasSourceTriCounts) || !WriteVector(out, tl.instanceMotion)) {
             return false;
         }
     } else {
@@ -179,10 +220,11 @@ bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBack
         hdr.instanceCount = 0u;
         hdr.blasNodeCount = static_cast<uint32_t>(sl.nodes.size());
         hdr.triCount = static_cast<uint32_t>(sl.triGeom.size());
+        hdr.triMotionCount = static_cast<uint32_t>(sl.triMotion.size());
 
         out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         if (!WriteVector(out, sl.nodes) || !WriteVector(out, sl.triGeom) ||
-            !WriteVector(out, sl.triShading)) {
+            !WriteVector(out, sl.triShading) || !WriteVector(out, sl.triMotion)) {
             return false;
         }
     }
@@ -212,9 +254,16 @@ bool LoadBVHCache(const std::string& path, uint64_t expectedFingerprint, CWBVHBa
             !ReadVector(in, hdr.instanceCount, tl.instances) ||
             !ReadVector(in, hdr.blasNodeCount, tl.blasNodes) ||
             !ReadVector(in, hdr.triCount, tl.triGeom) ||
-            !ReadVector(in, hdr.triCount, tl.triShading)) {
+            !ReadVector(in, hdr.triCount, tl.triShading) ||
+            !ReadVector(in, hdr.blasSlotCount, tl.blasLocalBounds) ||
+            !ReadVector(in, hdr.blasSlotCount, tl.blasNodeOffsets) ||
+            !ReadVector(in, hdr.blasSlotCount, tl.blasTriOffsets) ||
+            !ReadVector(in, hdr.blasSlotCount, tl.blasSourceTriCounts) ||
+            !ReadVector(in, hdr.instanceMotionCount, tl.instanceMotion)) {
             return false;
         }
+        tl.userBlasCount = hdr.userBlasCount;
+        tl.hasStaticMesh = (hdr.hasStaticMesh != 0u);
         tl.stats.nodeCount = hdr.statsNodeCount;
         tl.stats.triCount = hdr.statsTriCount;
         tl.stats.leafCount = hdr.statsLeafCount;
@@ -227,7 +276,8 @@ bool LoadBVHCache(const std::string& path, uint64_t expectedFingerprint, CWBVHBa
     } else {
         if (!ReadVector(in, hdr.blasNodeCount, sl.nodes) ||
             !ReadVector(in, hdr.triCount, sl.triGeom) ||
-            !ReadVector(in, hdr.triCount, sl.triShading)) {
+            !ReadVector(in, hdr.triCount, sl.triShading) ||
+            !ReadVector(in, hdr.triMotionCount, sl.triMotion)) {
             return false;
         }
         sl.stats.nodeCount = hdr.statsNodeCount;
