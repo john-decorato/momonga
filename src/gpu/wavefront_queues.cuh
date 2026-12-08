@@ -595,6 +595,7 @@ struct FilmBuffer {
     DeviceBuffer<float> linearMotion;
     DeviceBuffer<float> denoisedColor;
     DeviceBuffer<uint32_t> pixelSamples;
+    DeviceBuffer<uint32_t> hitSamples;
     DeviceBuffer<float> prevLumSum;
     DeviceBuffer<float> lumMean;
     DeviceBuffer<float> lumM2;
@@ -646,6 +647,7 @@ struct FilmBuffer {
         linearMotion.Resize(static_cast<size_t>(n) * 2);
         denoisedColor.Resize(static_cast<size_t>(n) * 3);
         pixelSamples.Resize(n);
+        hitSamples.Resize(n);
         prevLumSum.Resize(n);
         lumMean.Resize(n);
         lumM2.Resize(n);
@@ -687,6 +689,7 @@ struct FilmBuffer {
         motionY.Zero();
         denoisedColor.Zero();
         pixelSamples.Zero();
+        hitSamples.Zero();
         prevLumSum.Zero();
         lumMean.Zero();
         lumM2.Zero();
@@ -718,6 +721,7 @@ struct FilmBuffer {
         motionY.ZeroAsync(stream);
         denoisedColor.ZeroAsync(stream);
         pixelSamples.ZeroAsync(stream);
+        hitSamples.ZeroAsync(stream);
         prevLumSum.ZeroAsync(stream);
         lumMean.ZeroAsync(stream);
         lumM2.ZeroAsync(stream);
@@ -760,6 +764,7 @@ struct FilmBuffer {
         float* linearMotion;
         float* denoisedColor;
         uint32_t* pixelSamples;
+        uint32_t* hitSamples;
         float* prevLumSum;
         float* lumMean;
         float* lumM2;
@@ -806,6 +811,7 @@ struct FilmBuffer {
                 linearMotion.Data(),
                 denoisedColor.Data(),
                 pixelSamples.Data(),
+                hitSamples.Data(),
                 prevLumSum.Data(),
                 lumMean.Data(),
                 lumM2.Data(),

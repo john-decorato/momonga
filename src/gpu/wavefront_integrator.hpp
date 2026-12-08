@@ -85,7 +85,15 @@ public:
     void ClearRestirHistory() {
         hasPrevRestirFrame_ = false;
         hasPrevGiFrame_ = false;
+        hasPrevFrameCam_ = false;
+        hasLastFrameCam_ = false;
         guidingGrid_.Reset();
+    }
+    void SyncMotionCamera() {
+        if (hasLastFrameCam_) {
+            prevFrameCam_ = lastFrameCam_;
+            hasPrevFrameCam_ = true;
+        }
     }
 
     void SetStream(cudaStream_t stream) { stream_ = stream; }
@@ -154,8 +162,10 @@ private:
     DeviceBuffer<uint8_t> dRestirChosenSlot_;
     GpuCamera prevRestirCam_{};
     GpuCamera prevFrameCam_{};
+    GpuCamera lastFrameCam_{};
     bool hasPrevRestirFrame_ = false;
     bool hasPrevFrameCam_ = false;
+    bool hasLastFrameCam_ = false;
     uint32_t curRestirGb_ = 0u;
     uint32_t prevRestirRes_ = 3u;
     uint32_t lastRestirW_ = 0u;

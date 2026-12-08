@@ -6,6 +6,7 @@
 
 #include <cuda.h>
 #include <optix.h>
+#include <optix_denoiser_tiling.h>
 #include <optix_stubs.h>
 
 #include <algorithm>
@@ -16,12 +17,7 @@ namespace pbrt {
 
 namespace {
 
-void OptixDenoiserLogCb(unsigned int level, const char* tag, const char* msg, void*) {
-    if (level <= 2u) {
-        std::fprintf(stderr, "[OptiX-Denoiser][%u][%s] %s\n", level, tag ? tag : "",
-                     msg ? msg : "");
-    }
-}
+constexpr uint32_t kMaxDenoiserTileSize = 1024u;
 
 bool CheckOptixDn(OptixResult res, const char* expr) {
     if (res != OPTIX_SUCCESS) {
@@ -34,27 +30,48 @@ bool CheckOptixDn(OptixResult res, const char* expr) {
 
 #define OPTIX_DN_OK(call) CheckOptixDn((call), #call)
 
-OptixImage2D MakeFloat3Image(float* ptr, uint32_t w, uint32_t h) {
+OptixImage2D MakeImage2D(void* ptr, uint32_t w, uint32_t h, uint32_t pixelBytes,
+                         OptixPixelFormat fmt) {
     OptixImage2D img{};
     img.data = reinterpret_cast<CUdeviceptr>(ptr);
     img.width = w;
     img.height = h;
-    img.rowStrideInBytes = w * 3u * static_cast<uint32_t>(sizeof(float));
-    img.pixelStrideInBytes = 3u * static_cast<uint32_t>(sizeof(float));
-    img.format = OPTIX_PIXEL_FORMAT_FLOAT3;
+    img.pixelStrideInBytes = pixelBytes;
+    img.rowStrideInBytes = w * pixelBytes;
+    img.format = fmt;
     return img;
+}
+
+OptixImage2D MakeFloat3Image(float* ptr, uint32_t w, uint32_t h) {
+    return MakeImage2D(ptr, w, h, 3u * static_cast<uint32_t>(sizeof(float)),
+                       OPTIX_PIXEL_FORMAT_FLOAT3);
+}
+
+OptixImage2D MakeFloat2Image(float* ptr, uint32_t w, uint32_t h) {
+    return MakeImage2D(ptr, w, h, 2u * static_cast<uint32_t>(sizeof(float)),
+                       OPTIX_PIXEL_FORMAT_FLOAT2);
 }
 
 } // namespace
 
 struct OptixDenoiserWrapper::Impl {
-    OptixDeviceContext context = nullptr;
-    OptixDenoiser denoiser = nullptr;
+    OptixDeviceContext context = nullptr; // Shared via OptixBackend::AcquireSharedOptixContext()
+    OptixDenoiser spatialDenoiser = nullptr;
+    OptixDenoiser temporalDenoiser = nullptr;
     size_t stateSize = 0;
     size_t scratchSize = 0;
+    uint32_t overlapPixels = 0u;
+    uint32_t tileW = 0u;
+    uint32_t tileH = 0u;
+    bool tiled = false;
+    size_t internalGuidePixelBytes = 0u;
     DeviceBuffer<uint8_t> dState;
     DeviceBuffer<uint8_t> dScratch;
-    DeviceBuffer<float> dIntensity;
+    DeviceBuffer<float> dAvgColor;
+    DeviceBuffer<float> dPrevDenoised;
+    DeviceBuffer<uint8_t> dInternalGuide[2];
+    uint32_t guideIdx = 0u;
+    bool hasTemporalHistory = false;
 };
 
 OptixDenoiserWrapper::~OptixDenoiserWrapper() {
@@ -63,72 +80,101 @@ OptixDenoiserWrapper::~OptixDenoiserWrapper() {
 
 void OptixDenoiserWrapper::Shutdown() {
     if (impl_ != nullptr) {
-        if (impl_->denoiser != nullptr) {
-            optixDenoiserDestroy(impl_->denoiser);
-            impl_->denoiser = nullptr;
+        if (impl_->spatialDenoiser != nullptr) {
+            optixDenoiserDestroy(impl_->spatialDenoiser);
+            impl_->spatialDenoiser = nullptr;
         }
-        if (impl_->context != nullptr) {
-            optixDeviceContextDestroy(impl_->context);
-            impl_->context = nullptr;
+        if (impl_->temporalDenoiser != nullptr) {
+            optixDenoiserDestroy(impl_->temporalDenoiser);
+            impl_->temporalDenoiser = nullptr;
         }
+        impl_->context = nullptr;
         delete impl_;
         impl_ = nullptr;
     }
     initialized_ = false;
     cachedWidth_ = 0u;
     cachedHeight_ = 0u;
+    cachedTemporal_ = false;
+}
+
+void OptixDenoiserWrapper::ResetTemporalHistory() {
+    if (impl_ != nullptr) {
+        impl_->hasTemporalHistory = false;
+        impl_->guideIdx = 0u;
+    }
 }
 
 bool OptixDenoiserWrapper::Initialize() {
     if (initialized_) return true;
-    if (!OptixBackend::IsAvailable()) return false;
-
-    CUDA_CHECK(cudaFree(nullptr));
-    if (!OPTIX_DN_OK(optixInit())) {
-        return false;
-    }
-
-    CUcontext cuCtx = nullptr;
-    if (cuCtxGetCurrent(&cuCtx) != CUDA_SUCCESS || cuCtx == nullptr) {
-        std::fprintf(stderr, "[OptiX-Denoiser] No active CUDA context.\n");
+    OptixDeviceContext sharedCtx =
+        reinterpret_cast<OptixDeviceContext>(OptixBackend::AcquireSharedOptixContext());
+    if (sharedCtx == nullptr) {
         return false;
     }
 
     impl_ = new Impl();
-    OptixDeviceContextOptions ctxOpts{};
-    ctxOpts.logCallbackFunction = &OptixDenoiserLogCb;
-    ctxOpts.logCallbackLevel = 2u;
-    if (!OPTIX_DN_OK(optixDeviceContextCreate(cuCtx, &ctxOpts, &impl_->context))) {
-        Shutdown();
-        return false;
-    }
+    impl_->context = sharedCtx;
 
     OptixDenoiserOptions opts{};
     opts.guideAlbedo = 1u;
     opts.guideNormal = 1u;
     opts.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
-    if (!OPTIX_DN_OK(optixDenoiserCreate(impl_->context, OPTIX_DENOISER_MODEL_KIND_HDR, &opts,
-                                         &impl_->denoiser))) {
+    if (!OPTIX_DN_OK(optixDenoiserCreate(impl_->context, OPTIX_DENOISER_MODEL_KIND_AOV, &opts,
+                                         &impl_->spatialDenoiser))) {
         Shutdown();
         return false;
     }
 
-    impl_->dIntensity.Resize(1u);
+    impl_->dAvgColor.Resize(3u);
     initialized_ = true;
     return true;
 }
 
-bool OptixDenoiserWrapper::EnsureSize(uint32_t width, uint32_t height, cudaStream_t stream) {
-    if (width == cachedWidth_ && height == cachedHeight_) return true;
+bool OptixDenoiserWrapper::EnsureTemporalCreated() {
+    if (impl_ == nullptr || impl_->context == nullptr) return false;
+    if (impl_->temporalDenoiser != nullptr) return true;
 
-    OptixDenoiserSizes sizes{};
-    if (!OPTIX_DN_OK(optixDenoiserComputeMemoryResources(impl_->denoiser, width, height, &sizes))) {
+    OptixDenoiserOptions opts{};
+    opts.guideAlbedo = 1u;
+    opts.guideNormal = 1u;
+    opts.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
+    if (!OPTIX_DN_OK(optixDenoiserCreate(impl_->context, OPTIX_DENOISER_MODEL_KIND_TEMPORAL_AOV,
+                                         &opts, &impl_->temporalDenoiser))) {
+        return false;
+    }
+    return true;
+}
+
+bool OptixDenoiserWrapper::EnsureSize(uint32_t width, uint32_t height, bool temporal,
+                                      cudaStream_t stream) {
+    if (width == cachedWidth_ && height == cachedHeight_ && temporal == cachedTemporal_) {
+        return true;
+    }
+    if (temporal && !EnsureTemporalCreated()) {
         return false;
     }
 
+    OptixDenoiser active = temporal ? impl_->temporalDenoiser : impl_->spatialDenoiser;
+    const bool tiled = (width > kMaxDenoiserTileSize || height > kMaxDenoiserTileSize);
+    const uint32_t tileW = std::min(width, kMaxDenoiserTileSize);
+    const uint32_t tileH = std::min(height, kMaxDenoiserTileSize);
+
+    OptixDenoiserSizes sizes{};
+    if (!OPTIX_DN_OK(optixDenoiserComputeMemoryResources(active, tileW, tileH, &sizes))) {
+        return false;
+    }
+
+    impl_->tiled = tiled;
+    impl_->tileW = tileW;
+    impl_->tileH = tileH;
+    impl_->overlapPixels = sizes.overlapWindowSizeInPixels;
+    impl_->internalGuidePixelBytes = sizes.internalGuideLayerPixelSizeInBytes;
     impl_->stateSize = sizes.stateSizeInBytes;
-    impl_->scratchSize =
-        std::max(sizes.withoutOverlapScratchSizeInBytes, sizes.computeIntensitySizeInBytes);
+    const size_t baseScratch =
+        tiled ? sizes.withOverlapScratchSizeInBytes : sizes.withoutOverlapScratchSizeInBytes;
+    impl_->scratchSize = std::max(baseScratch, sizes.computeAverageColorSizeInBytes);
+
     if (impl_->dState.Size() < impl_->stateSize) {
         impl_->dState.Resize(std::max<size_t>(1u, impl_->stateSize));
     }
@@ -136,43 +182,67 @@ bool OptixDenoiserWrapper::EnsureSize(uint32_t width, uint32_t height, cudaStrea
         impl_->dScratch.Resize(std::max<size_t>(1u, impl_->scratchSize));
     }
 
+    const uint32_t setupW = tiled ? (tileW + 2u * impl_->overlapPixels) : width;
+    const uint32_t setupH = tiled ? (tileH + 2u * impl_->overlapPixels) : height;
     if (!OPTIX_DN_OK(optixDenoiserSetup(
-            impl_->denoiser, stream, width, height,
-            reinterpret_cast<CUdeviceptr>(impl_->dState.Data()), impl_->stateSize,
-            reinterpret_cast<CUdeviceptr>(impl_->dScratch.Data()), impl_->scratchSize))) {
+            active, stream, setupW, setupH, reinterpret_cast<CUdeviceptr>(impl_->dState.Data()),
+            impl_->stateSize, reinterpret_cast<CUdeviceptr>(impl_->dScratch.Data()),
+            impl_->scratchSize))) {
         return false;
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    if (temporal) {
+        size_t rgbFloats = static_cast<size_t>(width) * height * 3u;
+        impl_->dPrevDenoised.Resize(std::max<size_t>(1u, rgbFloats));
+        impl_->dPrevDenoised.ZeroAsync(stream);
+        size_t guideBytes = static_cast<size_t>(width) * height *
+                            std::max<size_t>(1u, impl_->internalGuidePixelBytes);
+        for (int i = 0; i < 2; ++i) {
+            impl_->dInternalGuide[i].Resize(guideBytes);
+            impl_->dInternalGuide[i].ZeroAsync(stream);
+        }
+        impl_->guideIdx = 0u;
+        impl_->hasTemporalHistory = false;
+    }
+
+    CUDA_CHECK(cudaStreamSynchronize(stream));
     cachedWidth_ = width;
     cachedHeight_ = height;
+    cachedTemporal_ = temporal;
     return true;
 }
 
 bool OptixDenoiserWrapper::Denoise(uint32_t width, uint32_t height, float* dColor, float* dAlbedo,
-                                   float* dNormal, float* dOutDenoised, cudaStream_t stream) {
+                                   float* dNormal, float* dOutDenoised, cudaStream_t stream,
+                                   float* dMotion, bool resetTemporal, float blendFactor,
+                                   bool async) {
     if (!initialized_ || width == 0u || height == 0u || dColor == nullptr ||
         dOutDenoised == nullptr) {
         return false;
     }
-    if (!EnsureSize(width, height, stream)) {
+    const bool useTemporal = (dMotion != nullptr);
+    if (!EnsureSize(width, height, useTemporal, stream)) {
         return false;
+    }
+    if (resetTemporal) {
+        ResetTemporalHistory();
     }
 
     auto t0 = std::chrono::high_resolution_clock::now();
+    OptixDenoiser active = useTemporal ? impl_->temporalDenoiser : impl_->spatialDenoiser;
 
     OptixImage2D colorImg = MakeFloat3Image(dColor, width, height);
     OptixImage2D outImg = MakeFloat3Image(dOutDenoised, width, height);
-    if (!OPTIX_DN_OK(optixDenoiserComputeIntensity(
-            impl_->denoiser, stream, &colorImg,
-            reinterpret_cast<CUdeviceptr>(impl_->dIntensity.Data()),
+    if (!OPTIX_DN_OK(optixDenoiserComputeAverageColor(
+            active, stream, &colorImg, reinterpret_cast<CUdeviceptr>(impl_->dAvgColor.Data()),
             reinterpret_cast<CUdeviceptr>(impl_->dScratch.Data()), impl_->scratchSize))) {
         return false;
     }
 
     OptixDenoiserParams params{};
-    params.hdrIntensity = reinterpret_cast<CUdeviceptr>(impl_->dIntensity.Data());
-    params.blendFactor = 0.0f;
+    params.hdrAverageColor = reinterpret_cast<CUdeviceptr>(impl_->dAvgColor.Data());
+    params.blendFactor = std::clamp(blendFactor, 0.0f, 1.0f);
+    params.temporalModeUsePreviousLayers = (useTemporal && impl_->hasTemporalHistory) ? 1u : 0u;
 
     OptixDenoiserGuideLayer guide{};
     if (dAlbedo != nullptr) {
@@ -185,17 +255,55 @@ bool OptixDenoiserWrapper::Denoise(uint32_t width, uint32_t height, float* dColo
     OptixDenoiserLayer layer{};
     layer.input = colorImg;
     layer.output = outImg;
+    layer.type = OPTIX_DENOISER_AOV_TYPE_BEAUTY;
 
-    if (!OPTIX_DN_OK(optixDenoiserInvoke(
-            impl_->denoiser, stream, &params, reinterpret_cast<CUdeviceptr>(impl_->dState.Data()),
+    uint32_t prevGuideIdx = impl_->guideIdx;
+    uint32_t nextGuideIdx = 1u - prevGuideIdx;
+    if (useTemporal) {
+        guide.flow = MakeFloat2Image(dMotion, width, height);
+        const uint32_t gStride = static_cast<uint32_t>(impl_->internalGuidePixelBytes);
+        guide.previousOutputInternalGuideLayer =
+            MakeImage2D(impl_->dInternalGuide[prevGuideIdx].Data(), width, height, gStride,
+                        OPTIX_PIXEL_FORMAT_INTERNAL_GUIDE_LAYER);
+        guide.outputInternalGuideLayer =
+            MakeImage2D(impl_->dInternalGuide[nextGuideIdx].Data(), width, height, gStride,
+                        OPTIX_PIXEL_FORMAT_INTERNAL_GUIDE_LAYER);
+        layer.previousOutput = MakeFloat3Image(impl_->dPrevDenoised.Data(), width, height);
+    }
+
+    OptixResult invRes = OPTIX_SUCCESS;
+    if (impl_->tiled) {
+        invRes = optixUtilDenoiserInvokeTiled(
+            active, stream, &params, reinterpret_cast<CUdeviceptr>(impl_->dState.Data()),
+            impl_->stateSize, &guide, &layer, 1u,
+            reinterpret_cast<CUdeviceptr>(impl_->dScratch.Data()), impl_->scratchSize,
+            impl_->overlapPixels, impl_->tileW, impl_->tileH);
+    } else {
+        invRes = optixDenoiserInvoke(
+            active, stream, &params, reinterpret_cast<CUdeviceptr>(impl_->dState.Data()),
             impl_->stateSize, &guide, &layer, 1u, 0u, 0u,
-            reinterpret_cast<CUdeviceptr>(impl_->dScratch.Data()), impl_->scratchSize))) {
+            reinterpret_cast<CUdeviceptr>(impl_->dScratch.Data()), impl_->scratchSize);
+    }
+    if (!OPTIX_DN_OK(invRes)) {
         return false;
     }
 
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    auto t1 = std::chrono::high_resolution_clock::now();
-    lastDenoiseMs_ = std::chrono::duration<float, std::milli>(t1 - t0).count();
+    if (useTemporal) {
+        const size_t rgbBytes = static_cast<size_t>(width) * height * 3u * sizeof(float);
+        CUDA_CHECK(cudaMemcpyAsync(impl_->dPrevDenoised.Data(), dOutDenoised, rgbBytes,
+                                   cudaMemcpyDeviceToDevice, stream));
+        impl_->guideIdx = nextGuideIdx;
+        impl_->hasTemporalHistory = true;
+    }
+
+    if (!async) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto t1 = std::chrono::high_resolution_clock::now();
+        lastDenoiseMs_ = std::chrono::duration<float, std::milli>(t1 - t0).count();
+    } else {
+        auto t1 = std::chrono::high_resolution_clock::now();
+        lastDenoiseMs_ = std::chrono::duration<float, std::milli>(t1 - t0).count();
+    }
     return true;
 }
 

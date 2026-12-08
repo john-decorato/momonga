@@ -226,6 +226,7 @@ PBRT_D void ProcessExtraPrimitiveHit(const DeviceSceneView& scene, const Ray& ra
         }
     }
     if (depth == 0u) {
+        if (film.hitSamples != nullptr) film.hitSamples[pix] += 1u;
         if (film.depthAccum != nullptr) film.depthAccum[pix] += eh.t;
         if (film.posX != nullptr) {
             film.posX[pix] += eh.p.x;
@@ -365,6 +366,7 @@ PBRT_D void ProcessClosestHitSurface(
         }
     }
     if (depth == 0u) {
+        if (film.hitSamples != nullptr) film.hitSamples[pix] += 1u;
         if (film.depthAccum != nullptr) film.depthAccum[pix] += hitT;
         if (film.posX != nullptr) {
             film.posX[pix] += p.x;

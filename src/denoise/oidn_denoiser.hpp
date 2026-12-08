@@ -30,10 +30,12 @@ public:
     bool UsingOptiX() const { return usingOptix_; }
     const std::string& BackendName() const { return backendName_; }
     float LastDenoiseMs() const { return lastDenoiseMs_; }
+    void ResetTemporalHistory();
 
     // Denoises device linear float3 buffers (size = width * height * 3 floats each).
     bool Denoise(uint32_t width, uint32_t height, float* dColor, float* dAlbedo, float* dNormal,
-                 float* dOutDenoised, cudaStream_t stream = nullptr);
+                 float* dOutDenoised, cudaStream_t stream = nullptr, float* dMotion = nullptr,
+                 bool resetTemporal = true, float blendFactor = 0.0f, bool async = false);
 
 private:
     void EnsureInitialized();

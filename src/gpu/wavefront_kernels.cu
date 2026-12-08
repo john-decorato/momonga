@@ -3042,9 +3042,12 @@ __global__ __launch_bounds__(256, 4) void FinalizeGuidingGridKernel(GuidingCell*
     FinalizeGuidingCellStats(&cells[i]);
 }
 
-PBRT_D void ResolvePixelAOV(FilmBuffer::View film, uint32_t pix) {
+PBRT_D void ResolvePixelAOV(FilmBuffer::View film, uint32_t pix, const GpuCamera& curCam,
+                            const GpuCamera& prevCam, bool hasPrevCam) {
     uint32_t spp = (film.pixelSamples != nullptr) ? film.pixelSamples[pix] : film.sampleCount;
     float invSpp = (spp > 0u) ? (1.0f / static_cast<float>(spp)) : 0.0f;
+    uint32_t hits = (film.hitSamples != nullptr) ? film.hitSamples[pix] : spp;
+    float invHits = (hits > 0u) ? (1.0f / static_cast<float>(hits)) : 0.0f;
     uint32_t base = pix * 3u;
 
     float totR = fmaxf(0.0f, film.accumR[pix] * invSpp);
@@ -3068,11 +3071,11 @@ PBRT_D void ResolvePixelAOV(FilmBuffer::View film, uint32_t pix) {
         }
     }
 
-    film.linearAlbedo[base + 0u] = Clamp(film.albedoR[pix] * invSpp, 0.0f, 1.0f);
-    film.linearAlbedo[base + 1u] = Clamp(film.albedoG[pix] * invSpp, 0.0f, 1.0f);
-    film.linearAlbedo[base + 2u] = Clamp(film.albedoB[pix] * invSpp, 0.0f, 1.0f);
+    film.linearAlbedo[base + 0u] = Clamp(film.albedoR[pix] * invHits, 0.0f, 1.0f);
+    film.linearAlbedo[base + 1u] = Clamp(film.albedoG[pix] * invHits, 0.0f, 1.0f);
+    film.linearAlbedo[base + 2u] = Clamp(film.albedoB[pix] * invHits, 0.0f, 1.0f);
 
-    Vec3f n(film.normalX[pix] * invSpp, film.normalY[pix] * invSpp, film.normalZ[pix] * invSpp);
+    Vec3f n(film.normalX[pix] * invHits, film.normalY[pix] * invHits, film.normalZ[pix] * invHits);
     float nLen = Length(n);
     if (nLen > 1e-6f) {
         n = n / nLen;
@@ -3082,37 +3085,57 @@ PBRT_D void ResolvePixelAOV(FilmBuffer::View film, uint32_t pix) {
     film.linearNormal[base + 2u] = n.z;
 
     if (film.linearPos != nullptr && film.posX != nullptr) {
-        film.linearPos[base + 0u] = film.posX[pix] * invSpp;
-        film.linearPos[base + 1u] = film.posY[pix] * invSpp;
-        film.linearPos[base + 2u] = film.posZ[pix] * invSpp;
+        film.linearPos[base + 0u] = film.posX[pix] * invHits;
+        film.linearPos[base + 1u] = film.posY[pix] * invHits;
+        film.linearPos[base + 2u] = film.posZ[pix] * invHits;
     }
     if (film.linearDepth != nullptr && film.depthAccum != nullptr) {
-        film.linearDepth[pix] = film.depthAccum[pix] * invSpp;
+        film.linearDepth[pix] = film.depthAccum[pix] * invHits;
     }
     if (film.linearRoughness != nullptr && film.roughAccum != nullptr) {
-        film.linearRoughness[pix] = Clamp(film.roughAccum[pix] * invSpp, 0.0f, 1.0f);
+        film.linearRoughness[pix] = Clamp(film.roughAccum[pix] * invHits, 0.0f, 1.0f);
     }
     if (film.linearMetallic != nullptr && film.metalAccum != nullptr) {
-        film.linearMetallic[pix] = Clamp(film.metalAccum[pix] * invSpp, 0.0f, 1.0f);
+        film.linearMetallic[pix] = Clamp(film.metalAccum[pix] * invHits, 0.0f, 1.0f);
     }
     if (film.linearObjectId != nullptr && film.objectId != nullptr) {
-        film.linearObjectId[pix] = static_cast<float>(film.objectId[pix]);
+        film.linearObjectId[pix] = (hits > 0u) ? static_cast<float>(film.objectId[pix]) : 0.0f;
     }
-    if (film.linearMotion != nullptr && film.motionX != nullptr) {
-        film.linearMotion[pix * 2u + 0u] = film.motionX[pix] * invSpp;
-        film.linearMotion[pix * 2u + 1u] = film.motionY[pix] * invSpp;
+    if (film.linearMotion != nullptr) {
+        float mvX = (film.motionX != nullptr) ? (film.motionX[pix] * invHits) : 0.0f;
+        float mvY = (film.motionY != nullptr) ? (film.motionY[pix] * invHits) : 0.0f;
+        if (hits > 0u && hasPrevCam && film.posX != nullptr) {
+            Point3f pWorld(film.posX[pix] * invHits, film.posY[pix] * invHits,
+                           film.posZ[pix] * invHits);
+            float curPx = 0.0f;
+            float curPy = 0.0f;
+            float prevPx = 0.0f;
+            float prevPy = 0.0f;
+            if (ProjectWorldToPixelFloat(curCam, pWorld, film.activeWidth, film.activeHeight,
+                                         &curPx, &curPy) &&
+                ProjectWorldToPixelFloat(prevCam, pWorld, film.activeWidth, film.activeHeight,
+                                         &prevPx, &prevPy)) {
+                mvX += curPx - prevPx;
+                mvY += curPy - prevPy;
+            }
+        }
+        film.linearMotion[pix * 2u + 0u] = mvX;
+        film.linearMotion[pix * 2u + 1u] = mvY;
     }
 }
 
-__global__ __launch_bounds__(256, 4) void ResolveAOVsKernel(FilmBuffer::View film) {
+__global__ __launch_bounds__(256, 4) void ResolveAOVsKernel(FilmBuffer::View film, GpuCamera curCam,
+                                                            GpuCamera prevCam, bool hasPrevCam) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t total = film.activeWidth * film.activeHeight;
     if (i >= total) return;
-    ResolvePixelAOV(film, i);
+    ResolvePixelAOV(film, i, curCam, prevCam, hasPrevCam);
 }
 
 __global__ __launch_bounds__(128, 6) void ResolveAOVsTileKernel(FilmBuffer::View film,
-                                                                RenderTile tile) {
+                                                                RenderTile tile, GpuCamera curCam,
+                                                                GpuCamera prevCam,
+                                                                bool hasPrevCam) {
     uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= tile.w || ly >= tile.h) return;
@@ -3121,7 +3144,7 @@ __global__ __launch_bounds__(128, 6) void ResolveAOVsTileKernel(FilmBuffer::View
     uint32_t y = tile.y + ly;
     if (x >= film.activeWidth || y >= film.activeHeight) return;
 
-    ResolvePixelAOV(film, y * film.activeWidth + x);
+    ResolvePixelAOV(film, y * film.activeWidth + x, curCam, prevCam, hasPrevCam);
 }
 
 PBRT_D Vec3f ACESFitted(const Vec3f& x) {
@@ -3227,8 +3250,8 @@ PBRT_D Vec3f FetchFilmAOV(const FilmBuffer::View& film, uint32_t pix, AOVViewMod
     if (aovMode == AOVViewMode::kMotionVec && film.linearMotion != nullptr) {
         float mx = film.linearMotion[pix * 2u + 0u];
         float my = film.linearMotion[pix * 2u + 1u];
-        return Vec3f(Clamp(0.5f + mx * 10.0f, 0.0f, 1.0f), Clamp(0.5f + my * 10.0f, 0.0f, 1.0f),
-                     0.5f);
+        return Vec3f(Clamp(0.5f + mx * (1.0f / 16.0f), 0.0f, 1.0f),
+                     Clamp(0.5f + my * (1.0f / 16.0f), 0.0f, 1.0f), 0.5f);
     }
     if (aovMode == AOVViewMode::kDenoised && hasDenoised) {
         return Vec3f(film.denoisedColor[base], film.denoisedColor[base + 1u],
@@ -3416,6 +3439,8 @@ void WavefrontIntegrator::Resize(uint32_t width, uint32_t height) {
     shadowQueue_.Resize(pixelCount);
     film_.Resize(width, height);
     hasPrevRestirFrame_ = false;
+    hasPrevFrameCam_ = false;
+    hasLastFrameCam_ = false;
     lastRestirW_ = 0u;
     lastRestirH_ = 0u;
 }
@@ -3481,6 +3506,10 @@ void WavefrontIntegrator::SetActiveResolution(uint32_t width, uint32_t height) {
 }
 
 void WavefrontIntegrator::ResetFilm() {
+    if (hasLastFrameCam_) {
+        prevFrameCam_ = lastFrameCam_;
+        hasPrevFrameCam_ = true;
+    }
     film_.Reset();
     hasPrevRestirFrame_ = false;
     hasPrevGiFrame_ = false;
@@ -3488,6 +3517,10 @@ void WavefrontIntegrator::ResetFilm() {
 }
 
 void WavefrontIntegrator::ResetFilmAsync() {
+    if (hasLastFrameCam_) {
+        prevFrameCam_ = lastFrameCam_;
+        hasPrevFrameCam_ = true;
+    }
     film_.ResetAsync(stream_);
 }
 
@@ -3556,6 +3589,8 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
 
     GpuCamera gpuCam = BuildGpuCamera(cam, width, height);
     if (clampedStart == 0) {
+        lastFrameCam_ = gpuCam;
+        hasLastFrameCam_ = true;
         if (adaptiveActive) {
             rayQueues_[0].count.ZeroAsync(stream_);
         }
@@ -4051,7 +4086,8 @@ void WavefrontIntegrator::ResolveAOVsAsync() {
     uint32_t total = film_.activeWidth * film_.activeHeight;
     if (total == 0u) return;
     uint32_t g = (total + 255u) / 256u;
-    ResolveAOVsKernel<<<g, 256, 0, stream_>>>(film_.GetView());
+    ResolveAOVsKernel<<<g, 256, 0, stream_>>>(film_.GetView(), lastFrameCam_, prevFrameCam_,
+                                              hasPrevFrameCam_ && hasLastFrameCam_);
     CUDA_CHECK_LAST();
 }
 
@@ -4065,7 +4101,9 @@ void WavefrontIntegrator::ResolveAOVsTileAsync(const RenderTile& tile) {
     if (clamped.w == 0u || clamped.h == 0u) return;
     dim3 block2D(16, 8);
     dim3 grid2D((clamped.w + block2D.x - 1u) / block2D.x, (clamped.h + block2D.y - 1u) / block2D.y);
-    ResolveAOVsTileKernel<<<grid2D, block2D, 0, stream_>>>(film_.GetView(), clamped);
+    ResolveAOVsTileKernel<<<grid2D, block2D, 0, stream_>>>(film_.GetView(), clamped, lastFrameCam_,
+                                                           prevFrameCam_,
+                                                           hasPrevFrameCam_ && hasLastFrameCam_);
     CUDA_CHECK_LAST();
 }
 

@@ -49,7 +49,38 @@ bool CheckOptix(OptixResult res, const char* expr) {
 
 #define OPTIX_OK(call) CheckOptix((call), #call)
 
+static std::mutex gSharedOptixCtxMtx;
+static OptixDeviceContext gSharedOptixCtx = nullptr;
+static CUcontext gSharedOptixCudaCtx = nullptr;
+
 } // namespace
+
+void* OptixBackend::AcquireSharedOptixContext() {
+    CUDA_CHECK(cudaFree(nullptr));
+    if (!IsAvailable()) return nullptr;
+    CUcontext cuCtx = nullptr;
+    if (cuCtxGetCurrent(&cuCtx) != CUDA_SUCCESS || cuCtx == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(gSharedOptixCtxMtx);
+    if (gSharedOptixCtx != nullptr && gSharedOptixCudaCtx == cuCtx) {
+        return reinterpret_cast<void*>(gSharedOptixCtx);
+    }
+    if (gSharedOptixCtx != nullptr) {
+        optixDeviceContextDestroy(gSharedOptixCtx);
+        gSharedOptixCtx = nullptr;
+        gSharedOptixCudaCtx = nullptr;
+    }
+    OptixDeviceContextOptions ctxOpts{};
+    ctxOpts.logCallbackFunction = &OptixLogCallback;
+    ctxOpts.logCallbackLevel = 2;
+    if (!OPTIX_OK(optixDeviceContextCreate(cuCtx, &ctxOpts, &gSharedOptixCtx))) {
+        gSharedOptixCtx = nullptr;
+        return nullptr;
+    }
+    gSharedOptixCudaCtx = cuCtx;
+    return reinterpret_cast<void*>(gSharedOptixCtx);
+}
 
 struct OptixBackend::Impl {
     OptixDeviceContext context = nullptr;
@@ -153,7 +184,7 @@ void OptixBackend::Shutdown() {
         if (impl_->hitAlphaClosestPg != nullptr) optixProgramGroupDestroy(impl_->hitAlphaClosestPg);
         if (impl_->hitAlphaShadowPg != nullptr) optixProgramGroupDestroy(impl_->hitAlphaShadowPg);
         if (impl_->module != nullptr) optixModuleDestroy(impl_->module);
-        if (impl_->context != nullptr) optixDeviceContextDestroy(impl_->context);
+        impl_->context = nullptr; // Owned by shared OptixBackend cache
 
         delete impl_;
         impl_ = nullptr;
@@ -166,21 +197,15 @@ bool OptixBackend::Initialize() {
     if (!IsAvailable()) return false;
 
     CUDA_CHECK(cudaFree(nullptr));
-    CUcontext cuCtx = nullptr;
-    if (cuCtxGetCurrent(&cuCtx) != CUDA_SUCCESS || cuCtx == nullptr) {
-        std::fprintf(stderr, "[OptiX] No active CUDA context for OptiX device initialization.\n");
+    OptixDeviceContext sharedCtx =
+        reinterpret_cast<OptixDeviceContext>(AcquireSharedOptixContext());
+    if (sharedCtx == nullptr) {
+        std::fprintf(stderr, "[OptiX] Failed to acquire shared OptiX device context.\n");
         return false;
     }
 
     impl_ = new Impl();
-
-    OptixDeviceContextOptions ctxOpts{};
-    ctxOpts.logCallbackFunction = &OptixLogCallback;
-    ctxOpts.logCallbackLevel = 2;
-    if (!OPTIX_OK(optixDeviceContextCreate(cuCtx, &ctxOpts, &impl_->context))) {
-        Shutdown();
-        return false;
-    }
+    impl_->context = sharedCtx;
 
     OptixPipelineCompileOptions pipeCompileOpts{};
     pipeCompileOpts.usesMotionBlur = 0;

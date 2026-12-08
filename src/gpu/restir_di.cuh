@@ -211,25 +211,44 @@ PBRT_HD float LightCategoryProbRestir(const DeviceSceneView& scene) {
     return (n > 0) ? (1.0f / static_cast<float>(n)) : 0.0f;
 }
 
-PBRT_HD bool ProjectWorldToPixel(const GpuCamera& prevCam, const Point3f& p, uint32_t w, uint32_t h,
-                                 int32_t* outX, int32_t* outY) {
-    if (static_cast<CameraType>(prevCam.type) != CameraType::kPerspective || w == 0u || h == 0u) {
+PBRT_HD bool ProjectWorldToPixelFloat(const GpuCamera& prevCam, const Point3f& p, uint32_t w,
+                                      uint32_t h, float* outX, float* outY) {
+    if (w == 0u || h == 0u) return false;
+    auto cType = static_cast<CameraType>(prevCam.type);
+    float sx = 0.0f;
+    float sy = 0.0f;
+    Vec3f d = p - prevCam.pos;
+    if (cType == CameraType::kPerspective) {
+        float z = Dot(d, prevCam.forward);
+        if (z <= 1e-4f) return false;
+        float invZ = 1.0f / z;
+        float invTan = 1.0f / fmaxf(prevCam.tanHalfFov, 1e-6f);
+        sx = (Dot(d, prevCam.right) * invZ) * invTan;
+        sy = (Dot(d, prevCam.up) * invZ) * invTan;
+    } else if (cType == CameraType::kOrthographic) {
+        sx = Dot(d, prevCam.right);
+        sy = Dot(d, prevCam.up);
+    } else {
         return false;
     }
-    Vec3f d = p - prevCam.pos;
-    float z = Dot(d, prevCam.forward);
-    if (z <= 1e-4f) return false;
-    float invZ = 1.0f / z;
-    float invTan = 1.0f / fmaxf(prevCam.tanHalfFov, 1e-6f);
-    float sx = (Dot(d, prevCam.right) * invZ) * invTan;
-    float sy = (Dot(d, prevCam.up) * invZ) * invTan;
     float spanX = prevCam.screenMaxX - prevCam.screenMinX;
     float spanY = prevCam.screenMaxY - prevCam.screenMinY;
     if (fabsf(spanX) <= 1e-6f || fabsf(spanY) <= 1e-6f) return false;
     float uPx = (sx - prevCam.screenMinX) / spanX;
     float vPx = (prevCam.screenMaxY - sy) / spanY;
-    int32_t px = static_cast<int32_t>(floorf(uPx * static_cast<float>(w)));
-    int32_t py = static_cast<int32_t>(floorf(vPx * static_cast<float>(h)));
+    *outX = uPx * static_cast<float>(w);
+    *outY = vPx * static_cast<float>(h);
+    return true;
+}
+
+PBRT_HD bool ProjectWorldToPixel(const GpuCamera& prevCam, const Point3f& p, uint32_t w, uint32_t h,
+                                 int32_t* outX, int32_t* outY) {
+    if (static_cast<CameraType>(prevCam.type) != CameraType::kPerspective) return false;
+    float fx = 0.0f;
+    float fy = 0.0f;
+    if (!ProjectWorldToPixelFloat(prevCam, p, w, h, &fx, &fy)) return false;
+    int32_t px = static_cast<int32_t>(floorf(fx));
+    int32_t py = static_cast<int32_t>(floorf(fy));
     if (px < 0 || py < 0 || px >= static_cast<int32_t>(w) || py >= static_cast<int32_t>(h)) {
         return false;
     }

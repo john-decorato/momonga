@@ -25,6 +25,7 @@ public:
     OptixBackend& operator=(const OptixBackend&) = delete;
 
     static bool IsAvailable();
+    static void* AcquireSharedOptixContext();
 
     bool Initialize();
     void Shutdown();

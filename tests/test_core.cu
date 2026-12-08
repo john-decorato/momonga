@@ -5116,7 +5116,7 @@ bool TestP0VisualShowcaseE2E() {
     return true;
 }
 
-bool OracleP1_MotionVectorAovNonZero(std::string* reasonOut) {
+bool OracleP1_MotionVectorAovNonZero() {
     SceneData sd = CreateBuiltinScene(BuiltinSceneId::kCornell);
     SceneResource res;
     res.Build(sd, 0u, "", RayTraceBackend::kCWBVH8);
@@ -5133,18 +5133,310 @@ bool OracleP1_MotionVectorAovNonZero(std::string* reasonOut) {
     integ.ResetFilm();
     CameraParams cam2 = sd.defaultCamera;
     cam2.position.x += 0.5f;
+    cam2.lookAt.x += 0.5f;
     integ.RenderSamples(res, cam2, settings, 1u);
     integ.ResolveAOVs();
 
     std::vector<float> mv = integ.Film().linearMotion.DownloadVector();
     float maxMag = 0.0f;
-    for (float v : mv) {
-        maxMag = fmaxf(maxMag, fabsf(v));
+    float sumMvX = 0.0f;
+    uint32_t movingCnt = 0u;
+    for (size_t i = 0u; i + 1u < mv.size(); i += 2u) {
+        float mx = mv[i];
+        float my = mv[i + 1u];
+        TEST_ASSERT(std::isfinite(mx) && std::isfinite(my), "Motion vector AOV has NaN/Inf");
+        maxMag = fmaxf(maxMag, fmaxf(fabsf(mx), fabsf(my)));
+        if (fabsf(mx) > 1e-4f || fabsf(my) > 1e-4f) {
+            sumMvX += mx;
+            ++movingCnt;
+        }
     }
-    if (maxMag <= 1e-3f) {
-        *reasonOut = FormatReason("Motion vector AOV is all zero", maxMag, 1e-3f);
-        return false;
+    TEST_ASSERT(maxMag > 0.5f && movingCnt > 100u,
+                "Motion vector AOV missing expected screen shift");
+    float meanMvX = sumMvX / static_cast<float>(movingCnt);
+    TEST_ASSERT(meanMvX < -0.5f, "Motion vector X sign inverted for +X camera translation");
+
+    // Static frame 3 with identical camera must settle near zero
+    integ.ResetFilm();
+    integ.RenderSamples(res, cam2, settings, 1u);
+    integ.ResolveAOVs();
+    std::vector<float> mvStatic = integ.Film().linearMotion.DownloadVector();
+    float maxStaticMag = 0.0f;
+    for (float v : mvStatic) {
+        TEST_ASSERT(std::isfinite(v), "Static frame motion vector AOV has NaN/Inf");
+        maxStaticMag = fmaxf(maxStaticMag, fabsf(v));
     }
+    TEST_ASSERT(maxStaticMag < 1e-3f, "Static frame motion vector AOV did not zero out");
+    std::printf(
+        "[PASS] OracleP1_MotionVectorAovNonZero (maxMag=%.3f, meanMvX=%.3f, staticMax=%.5f)\n",
+        maxMag, meanMvX, maxStaticMag);
+    return true;
+}
+
+bool TestP1AovHitSampleNormalization() {
+    SceneData sd;
+    uint32_t mWhite = static_cast<uint32_t>(sd.materials.size());
+    sd.materials.push_back(MakeMatteMaterial(Vec3f(0.95f, 0.95f, 0.95f)));
+    AddSphere(sd, Point3f(0.0f, 0.0f, 0.0f), 0.7f, mWhite, 32, 16);
+    sd.enableSky = true;
+    sd.skyIntensity = 1.5f;
+
+    CameraParams cam;
+    cam.position = Point3f(0.0f, 0.0f, 2.8f);
+    cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 45.0f;
+
+    SceneResource res;
+    res.Build(sd, 0u, "", RayTraceBackend::kCWBVH8);
+
+    WavefrontIntegrator integ;
+    integ.Initialize(32u, 32u);
+    RenderSettings settings;
+    settings.maxDepth = 2;
+    settings.pixelFilter = PixelFilterType::kGaussian;
+    settings.filterRadius = 1.5f;
+    integ.RenderSamples(res, cam, settings, 16u);
+    integ.ResolveAOVs();
+
+    std::vector<uint32_t> pixSmp = integ.Film().pixelSamples.DownloadVector();
+    std::vector<uint32_t> hitSmp = integ.Film().hitSamples.DownloadVector();
+    std::vector<float> alb = integ.Film().linearAlbedo.DownloadVector();
+    std::vector<float> nrm = integ.Film().linearNormal.DownloadVector();
+
+    uint32_t partialEdges = 0u;
+    uint32_t pureMiss = 0u;
+    float worstPartialAlb = 1.0f;
+    float worstPartialNrmErr = 0.0f;
+    for (uint32_t i = 0u; i < 32u * 32u; ++i) {
+        Vec3f a(alb[i * 3u], alb[i * 3u + 1u], alb[i * 3u + 2u]);
+        Vec3f n(nrm[i * 3u], nrm[i * 3u + 1u], nrm[i * 3u + 2u]);
+        TEST_ASSERT(IsFinite(a) && IsFinite(n), "AOV hit normalization produced NaN/Inf");
+        if (hitSmp[i] > 0u) {
+            float nErr = fabsf(Length(n) - 1.0f);
+            TEST_ASSERT(nErr < 0.05f, "Hit normal not unit length");
+            TEST_ASSERT(Luminance(a) > 0.85f,
+                        "Partial/hit albedo diluted by sky misses instead of hitSamples");
+            if (hitSmp[i] < pixSmp[i]) {
+                ++partialEdges;
+                worstPartialAlb = fminf(worstPartialAlb, Luminance(a));
+                worstPartialNrmErr = fmaxf(worstPartialNrmErr, nErr);
+            }
+        } else {
+            ++pureMiss;
+            TEST_ASSERT(Length(a) == 0.0f && Length(n) == 0.0f,
+                        "Pure sky miss pixel should have zero albedo/normal");
+        }
+    }
+    TEST_ASSERT(partialEdges > 0u && pureMiss > 0u,
+                "Expected both partial silhouette edge pixels and pure sky miss pixels");
+    std::printf("[PASS] TestP1AovHitSampleNormalization (edges=%u, misses=%u, minEdgeAlb=%.4f, "
+                "maxNrmErr=%.5f)\n",
+                partialEdges, pureMiss, worstPartialAlb, worstPartialNrmErr);
+    return true;
+}
+
+bool TestP1TemporalAndTiledOptixDenoiser() {
+#if defined(PBRT_HAS_OPTIX)
+    if (!OptixBackend::IsAvailable()) {
+        std::printf("[PASS] TestP1TemporalAndTiledOptixDenoiser (OptiX unavailable, skipped)\n");
+        return true;
+    }
+    SceneData sd = CreateBuiltinScene(BuiltinSceneId::kCornell);
+    SceneResource res;
+    res.Build(sd, 0u, "", RayTraceBackend::kOptiX);
+
+    constexpr uint32_t kW = 128u;
+    constexpr uint32_t kH = 128u;
+    WavefrontIntegrator integ;
+    integ.Initialize(kW, kH);
+    RenderSettings settings;
+    settings.maxDepth = 4;
+
+    // Frame 1
+    CameraParams cam1 = sd.defaultCamera;
+    integ.RenderSamples(res, cam1, settings, 4u);
+    integ.ResolveAOVs();
+
+    OidnDenoiser denoiser(DenoiserBackendPref::kOptiX);
+    TEST_ASSERT(denoiser.IsReady() && denoiser.UsingOptiX(),
+                "Strict kOptiX denoiser failed to initialize");
+    TEST_ASSERT(denoiser.Denoise(kW, kH, integ.Film().linearColor.Data(),
+                                 integ.Film().linearAlbedo.Data(), integ.Film().linearNormal.Data(),
+                                 integ.Film().denoisedColor.Data(), integ.Stream(),
+                                 integ.Film().linearMotion.Data(), true),
+                "Temporal OptiX denoiser frame 1 failed");
+
+    // Frame 2 (shifted camera)
+    integ.ResetFilm();
+    CameraParams cam2 = sd.defaultCamera;
+    cam2.position.x += 0.25f;
+    integ.RenderSamples(res, cam2, settings, 4u);
+    integ.ResolveAOVs();
+    std::vector<float> noisy4 = integ.Film().linearColor.DownloadVector();
+
+    // Spatial AOV denoise on frame 2
+    TEST_ASSERT(denoiser.Denoise(kW, kH, integ.Film().linearColor.Data(),
+                                 integ.Film().linearAlbedo.Data(), integ.Film().linearNormal.Data(),
+                                 integ.Film().denoisedColor.Data(), integ.Stream(), nullptr, true),
+                "Spatial OptiX AOV denoiser failed");
+    std::vector<float> spatialOut = integ.Film().denoisedColor.DownloadVector();
+
+    // Temporal AOV denoise on frame 2 re-using frame 1 internal guide layers + motion flow
+    TEST_ASSERT(denoiser.Denoise(kW, kH, integ.Film().linearColor.Data(),
+                                 integ.Film().linearAlbedo.Data(), integ.Film().linearNormal.Data(),
+                                 integ.Film().denoisedColor.Data(), integ.Stream(),
+                                 integ.Film().linearMotion.Data(), false),
+                "Temporal OptiX AOV denoiser frame 2 failed");
+    std::vector<float> temporalOut = integ.Film().denoisedColor.DownloadVector();
+
+    // Reference at 64 spp for frame 2
+    WavefrontIntegrator refInteg;
+    refInteg.Initialize(kW, kH);
+    refInteg.RenderSamples(res, cam2, settings, 64u);
+    refInteg.ResolveAOVs();
+    std::vector<float> ref64 = refInteg.Film().linearColor.DownloadVector();
+
+    auto computeRmse = [&](const std::vector<float>& img) -> float {
+        float sq = 0.0f;
+        for (size_t i = 0u; i < img.size(); ++i) {
+            TEST_ASSERT(std::isfinite(img[i]), "Denoiser produced NaN/Inf");
+            float d = img[i] - ref64[i];
+            sq += d * d;
+        }
+        return sqrtf(sq / static_cast<float>(img.size()));
+    };
+    float noisyRmse = computeRmse(noisy4);
+    float spatialRmse = computeRmse(spatialOut);
+    float temporalRmse = computeRmse(temporalOut);
+    TEST_ASSERT(spatialRmse < noisyRmse && temporalRmse < noisyRmse,
+                "OptiX AOV/Temporal denoiser failed to reduce RMSE vs 64 spp reference");
+
+    // Verify tiled execution (>1024 px width) cleanly handles multiple tiles
+    constexpr uint32_t kTileW = 1100u;
+    constexpr uint32_t kTileH = 64u;
+    DeviceBuffer<float> dCol(kTileW * kTileH * 3u);
+    DeviceBuffer<float> dAlb(kTileW * kTileH * 3u);
+    DeviceBuffer<float> dNrm(kTileW * kTileH * 3u);
+    DeviceBuffer<float> dMot(kTileW * kTileH * 2u);
+    DeviceBuffer<float> dOut(kTileW * kTileH * 3u);
+    std::vector<float> hCol(kTileW * kTileH * 3u, 0.5f);
+    std::vector<float> hAlb(kTileW * kTileH * 3u, 0.8f);
+    std::vector<float> hNrm(kTileW * kTileH * 3u, 0.0f);
+    for (uint32_t i = 0u; i < kTileW * kTileH; ++i)
+        hNrm[i * 3u + 2u] = 1.0f;
+    dCol.Upload(hCol);
+    dAlb.Upload(hAlb);
+    dNrm.Upload(hNrm);
+    dMot.Zero();
+    TEST_ASSERT(denoiser.Denoise(kTileW, kTileH, dCol.Data(), dAlb.Data(), dNrm.Data(), dOut.Data(),
+                                 nullptr, dMot.Data(), true),
+                "Tiled temporal OptiX denoiser (>1024 px) failed");
+    std::vector<float> hTileOut = dOut.DownloadVector();
+    for (float v : hTileOut) {
+        TEST_ASSERT(std::isfinite(v), "Tiled OptiX denoiser produced NaN/Inf");
+    }
+
+    std::printf("[PASS] TestP1TemporalAndTiledOptixDenoiser (noisy=%.4f, spatial=%.4f, "
+                "temporal=%.4f, tiledOK)\n",
+                noisyRmse, spatialRmse, temporalRmse);
+#else
+    std::printf("[PASS] TestP1TemporalAndTiledOptixDenoiser (no OptiX build)\n");
+#endif
+    return true;
+}
+
+bool TestP1MultilayerExrAndMotionVisualE2E() {
+    SceneData sd = CreateBuiltinScene(BuiltinSceneId::kCornell);
+    SceneResource res;
+    res.Build(sd, 0u, "", RayTraceBackend::kCWBVH8);
+
+    constexpr uint32_t kW = 256u;
+    constexpr uint32_t kH = 256u;
+    WavefrontIntegrator integ;
+    integ.Initialize(kW, kH);
+    RenderSettings settings;
+    settings.maxDepth = 4;
+
+    CameraParams cam1 = sd.defaultCamera;
+    integ.RenderSamples(res, cam1, settings, 4u);
+    integ.ResolveAOVs();
+
+#if defined(PBRT_HAS_OPTIX)
+    OidnDenoiser denoiser(OptixBackend::IsAvailable() ? DenoiserBackendPref::kOptiX
+                                                      : DenoiserBackendPref::kAuto);
+#else
+    OidnDenoiser denoiser(DenoiserBackendPref::kAuto);
+#endif
+    if (denoiser.IsReady()) {
+        denoiser.Denoise(kW, kH, integ.Film().linearColor.Data(), integ.Film().linearAlbedo.Data(),
+                         integ.Film().linearNormal.Data(), integ.Film().denoisedColor.Data(),
+                         integ.Stream(), integ.Film().linearMotion.Data(), true);
+    }
+
+    integ.ResetFilm();
+    CameraParams cam2 = sd.defaultCamera;
+    cam2.position.x += 0.35f;
+    cam2.lookAt.x += 0.10f;
+    integ.RenderSamples(res, cam2, settings, 16u);
+    integ.ResolveAOVs();
+
+    bool hasDen = false;
+    if (denoiser.IsReady()) {
+        hasDen = denoiser.Denoise(
+            kW, kH, integ.Film().linearColor.Data(), integ.Film().linearAlbedo.Data(),
+            integ.Film().linearNormal.Data(), integ.Film().denoisedColor.Data(), integ.Stream(),
+            integ.Film().linearMotion.Data(), false);
+    }
+
+    const std::string outDir = std::string(PBRT_SOURCE_DIR) + "/build/p1_after";
+    std::filesystem::create_directories(outDir);
+
+    std::vector<float> hExr =
+        (hasDen ? integ.Film().denoisedColor : integ.Film().linearColor).DownloadVector();
+    std::vector<float> hAlb = integ.Film().linearAlbedo.DownloadVector();
+    std::vector<float> hNrm = integ.Film().linearNormal.DownloadVector();
+    std::vector<float> hPos = integ.Film().linearPos.DownloadVector();
+    std::vector<float> hDep = integ.Film().linearDepth.DownloadVector();
+    std::vector<float> hDir = integ.Film().linearDirect.DownloadVector();
+    std::vector<float> hInd = integ.Film().linearIndirect.DownloadVector();
+    std::vector<float> hRgh = integ.Film().linearRoughness.DownloadVector();
+    std::vector<float> hMet = integ.Film().linearMetallic.DownloadVector();
+    std::vector<float> hOid = integ.Film().linearObjectId.DownloadVector();
+    std::vector<float> hMot = integ.Film().linearMotion.DownloadVector();
+    std::vector<uint32_t> hSmpU32 = integ.Film().pixelSamples.DownloadVector();
+    std::vector<float> hSmp(hSmpU32.size());
+    for (size_t i = 0u; i < hSmpU32.size(); ++i)
+        hSmp[i] = static_cast<float>(hSmpU32[i]);
+
+    std::vector<ExrLayer> layers = {
+        {"", hExr.data(), 3u},         {"albedo", hAlb.data(), 3u},
+        {"normal", hNrm.data(), 3u},   {"position", hPos.data(), 3u},
+        {"depth", hDep.data(), 1u},    {"direct", hDir.data(), 3u},
+        {"indirect", hInd.data(), 3u}, {"roughness", hRgh.data(), 1u},
+        {"metallic", hMet.data(), 1u}, {"objectId", hOid.data(), 1u},
+        {"motion", hMot.data(), 2u},   {"samples", hSmp.data(), 1u},
+    };
+    const std::string exrPath = outDir + "/p1_aov_multilayer.exr";
+    TEST_ASSERT(SaveMultiLayerEXR(exrPath, kW, kH, layers), "Failed to save 12-layer P1.1 EXR");
+
+    DeviceBuffer<uchar4> dRgba(kW * kH);
+    settings.aovMode = AOVViewMode::kMotionVec;
+    integ.TonemapToRGBA8(dRgba.Data(), settings, false);
+    std::vector<uchar4> hMvRgba = dRgba.DownloadVector();
+    TEST_ASSERT(SavePNG(outDir + "/p1_motion_vectors.png", kW, kH,
+                        reinterpret_cast<const uint8_t*>(hMvRgba.data())),
+                "Failed to save p1_motion_vectors.png");
+
+    settings.aovMode = hasDen ? AOVViewMode::kDenoised : AOVViewMode::kBeauty;
+    integ.TonemapToRGBA8(dRgba.Data(), settings, hasDen);
+    std::vector<uchar4> hDenRgba = dRgba.DownloadVector();
+    TEST_ASSERT(SavePNG(outDir + "/p1_temporal_denoised.png", kW, kH,
+                        reinterpret_cast<const uint8_t*>(hDenRgba.data())),
+                "Failed to save p1_temporal_denoised.png");
+
+    std::printf("[PASS] TestP1MultilayerExrAndMotionVisualE2E (layers=12, denoised=%s -> %s)\n",
+                hasDen ? "yes" : "no", exrPath.c_str());
     return true;
 }
 
@@ -5331,10 +5623,13 @@ int main(int argc, char** argv) {
                TestP0SpectralFalseInterfaceAndMediaFirstFrame);
     runner.Run("TestP0VisualShowcaseE2E", TestP0VisualShowcaseE2E);
 
+    // P1.1 Oracles & Tests (Promoted to Permanent Pass Criteria)
+    runner.Run("OracleP1_MotionVectorAovNonZero", OracleP1_MotionVectorAovNonZero);
+    runner.Run("TestP1AovHitSampleNormalization", TestP1AovHitSampleNormalization);
+    runner.Run("TestP1TemporalAndTiledOptixDenoiser", TestP1TemporalAndTiledOptixDenoiser);
+    runner.Run("TestP1MultilayerExrAndMotionVisualE2E", TestP1MultilayerExrAndMotionVisualE2E);
+
     // P5.1 Red-to-Green XFAIL Oracles (pinning open P1 defects)
-    runner.RunXFail("OracleP1_MotionVectorAovNonZero",
-                    "P1.1 #1: motionX/motionY never written by any kernel",
-                    OracleP1_MotionVectorAovNonZero);
     runner.RunXFail("OracleP1_RestirGiGlossyReferenceParity",
                     "P1.3 #9: ReSTIR GI shades glossy indirect as untextured Lambertian",
                     OracleP1_RestirGiGlossyReferenceParity);

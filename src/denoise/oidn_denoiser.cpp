@@ -71,6 +71,14 @@ void OidnDenoiser::SetPreference(DenoiserBackendPref pref) {
     EnsureInitialized();
 }
 
+void OidnDenoiser::ResetTemporalHistory() {
+#if defined(PBRT_HAS_OPTIX)
+    if (impl_ != nullptr) {
+        impl_->optixDenoiser.ResetTemporalHistory();
+    }
+#endif
+}
+
 void OidnDenoiser::EnsureInitialized() {
     if (initialized_) return;
 
@@ -85,7 +93,15 @@ void OidnDenoiser::EnsureInitialized() {
         }
         if (pref_ == DenoiserBackendPref::kOptiX) {
             std::fprintf(stderr, "[Denoiser] OptiX AI GPU denoiser requested but unavailable.\n");
+            backendName_ = "OptiX AI (unavailable)";
+            return;
         }
+    }
+#else
+    if (pref_ == DenoiserBackendPref::kOptiX) {
+        std::fprintf(stderr, "[Denoiser] OptiX support not compiled into this binary.\n");
+        backendName_ = "OptiX AI (unavailable)";
+        return;
     }
 #endif
 
@@ -125,7 +141,7 @@ void OidnDenoiser::EnsureInitialized() {
         return;
     }
     impl_->filter.set("hdr", true);
-    impl_->filter.set("cleanAux", true);
+    impl_->filter.set("cleanAux", false);
     initialized_ = true;
 }
 
@@ -152,17 +168,28 @@ void OidnDenoiser::EnsureBuffers(uint32_t width, uint32_t height) {
 }
 
 bool OidnDenoiser::Denoise(uint32_t width, uint32_t height, float* dColor, float* dAlbedo,
-                           float* dNormal, float* dOutDenoised, cudaStream_t stream) {
+                           float* dNormal, float* dOutDenoised, cudaStream_t stream, float* dMotion,
+                           bool resetTemporal, float blendFactor, bool async) {
     if (!initialized_ || width == 0 || height == 0) return false;
 
 #if defined(PBRT_HAS_OPTIX)
     if (usingOptix_) {
-        bool ok = impl_->optixDenoiser.Denoise(width, height, dColor, dAlbedo, dNormal,
-                                               dOutDenoised, stream);
+        bool ok =
+            impl_->optixDenoiser.Denoise(width, height, dColor, dAlbedo, dNormal, dOutDenoised,
+                                         stream, dMotion, resetTemporal, blendFactor, async);
         lastDenoiseMs_ = impl_->optixDenoiser.LastDenoiseMs();
         return ok;
     }
+#else
+    (void)dMotion;
+    (void)resetTemporal;
+    (void)blendFactor;
+    (void)async;
 #endif
+    (void)dMotion;
+    (void)resetTemporal;
+    (void)blendFactor;
+    (void)async;
 
     EnsureBuffers(width, height);
     if (stream != nullptr) {

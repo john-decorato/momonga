@@ -797,6 +797,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
     uint32_t activeH = fullH;
     uint32_t completedSpp = 0;
     bool hasDenoised = false;
+    bool hasTemporalDenoise = false;
     uint32_t lastDenoisedSpp = 0;
     auto lastDenoiseTime = std::chrono::steady_clock::now();
     auto lastPublishTime = std::chrono::steady_clock::now() - std::chrono::seconds(1);
@@ -823,6 +824,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
     auto resetProgressiveState = [&]() {
         completedSpp = 0u;
         hasDenoised = false;
+        hasTemporalDenoise = false;
+        denoiser.ResetTemporalHistory();
         lastDenoisedSpp = 0u;
         filmDirtyForResolve = false;
         hasPendingTilePublish = false;
@@ -1002,6 +1005,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 CUDA_CHECK(cudaStreamSynchronize(renderStream));
                 denoiser.SetPreference(cmd.denoiserPref);
                 hasDenoised = false;
+                hasTemporalDenoise = false;
+                denoiser.ResetTemporalHistory();
                 lastDenoisedSpp = 0u;
                 {
                     std::lock_guard<std::mutex> lock(telem.mtx);
@@ -1193,6 +1198,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     emaFullResMs = 0.0f;
                     hasBounceTiming = false;
                     emaBounceMs = 0.0f;
+                    hasTemporalDenoise = false;
+                    denoiser.ResetTemporalHistory();
                     integrator.ClearRestirHistory();
                 }
                 inInteractiveMode = true;
@@ -1266,8 +1273,12 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     if (denoiser.Denoise(activeW, activeH, integrator.Film().linearColor.Data(),
                                          integrator.Film().linearAlbedo.Data(),
                                          integrator.Film().linearNormal.Data(),
-                                         integrator.Film().denoisedColor.Data(), renderStream)) {
+                                         integrator.Film().denoisedColor.Data(), renderStream,
+                                         integrator.Film().linearMotion.Data(), !hasTemporalDenoise,
+                                         0.0f, true)) {
                         interDenoised = true;
+                        hasTemporalDenoise = true;
+                        integrator.SyncMotionCamera();
                     }
                 }
                 RenderSettings dispInterSettings = interSettings;
@@ -1296,7 +1307,10 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     telem.modeLabel = "Interactive";
                     telem.lastSliceMs = st.gpuTimeMs;
                     telem.mraysPerSec = st.mraysPerSec;
-                    telem.hasDenoised = false;
+                    telem.hasDenoised = interDenoised;
+                    if (interDenoised) {
+                        telem.denoiseMs = denoiser.LastDenoiseMs();
+                    }
                 }
             } else if (completedSpp < 4u && interactiveTiles.size() == 1u) {
                 // Smoothly refine slightly during brief pauses inside the 150ms settle window
@@ -1320,6 +1334,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 emaFullResMs = 0.0f;
                 hasBounceTiming = false;
                 emaBounceMs = 0.0f;
+                hasTemporalDenoise = false;
+                denoiser.ResetTemporalHistory();
                 integrator.ClearRestirHistory();
             }
             inInteractiveMode = false;
@@ -1386,16 +1402,19 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 if (!denoiser.UsingOptiX()) {
                     CUDA_CHECK(cudaStreamSynchronize(renderStream));
                 }
-                bool ok = denoiser.Denoise(fullW, fullH, integrator.Film().linearColor.Data(),
-                                           integrator.Film().linearAlbedo.Data(),
-                                           integrator.Film().linearNormal.Data(),
-                                           integrator.Film().denoisedColor.Data(), renderStream);
+                bool ok = denoiser.Denoise(
+                    fullW, fullH, integrator.Film().linearColor.Data(),
+                    integrator.Film().linearAlbedo.Data(), integrator.Film().linearNormal.Data(),
+                    integrator.Film().denoisedColor.Data(), renderStream,
+                    integrator.Film().linearMotion.Data(), !hasTemporalDenoise);
                 ControlSnapshot postSnap = ReadControlSnapshot(ctrl);
                 bool stillValid = !postSnap.shutdown && postSnap.camGen == seenCamGen &&
                                   postSnap.renderResetGen == seenResetGen &&
                                   postSnap.resizeGen == seenResizeGen;
                 if (stillValid && ok) {
                     hasDenoised = true;
+                    hasTemporalDenoise = true;
+                    integrator.SyncMotionCamera();
                     lastDenoisedSpp = completedSpp;
                     lastDenoiseTime = std::chrono::steady_clock::now();
                     integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH,

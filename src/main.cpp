@@ -452,13 +452,16 @@ int RunHeadless(const CliOptions& opt) {
     if (opt.denoise) {
         pbrt::OidnDenoiser denoiser(opt.denoiserPref);
         denoiseBackend = denoiser.BackendName();
-        if (denoiser.IsReady()) {
-            hasDenoised = denoiser.Denoise(
-                renderWidth, renderHeight, integrator.Film().linearColor.Data(),
-                integrator.Film().linearAlbedo.Data(), integrator.Film().linearNormal.Data(),
-                integrator.Film().denoisedColor.Data(), integrator.Stream());
-            denoiseMs = denoiser.LastDenoiseMs();
+        if (!denoiser.IsReady()) {
+            std::fprintf(stderr, "[Denoiser] Failed to initialize requested denoiser (%s).\n",
+                         denoiseBackend.c_str());
+            return 1;
         }
+        hasDenoised = denoiser.Denoise(
+            renderWidth, renderHeight, integrator.Film().linearColor.Data(),
+            integrator.Film().linearAlbedo.Data(), integrator.Film().linearNormal.Data(),
+            integrator.Film().denoisedColor.Data(), integrator.Stream());
+        denoiseMs = denoiser.LastDenoiseMs();
     }
 
     pbrt::DeviceBuffer<uchar4> dRgba(static_cast<size_t>(renderWidth) * renderHeight);
@@ -482,11 +485,21 @@ int RunHeadless(const CliOptions& opt) {
             std::vector<float> hDir = integrator.Film().linearDirect.DownloadVector();
             std::vector<float> hInd = integrator.Film().linearIndirect.DownloadVector();
             std::vector<float> hRgh = integrator.Film().linearRoughness.DownloadVector();
+            std::vector<float> hMet = integrator.Film().linearMetallic.DownloadVector();
+            std::vector<float> hOid = integrator.Film().linearObjectId.DownloadVector();
+            std::vector<float> hMot = integrator.Film().linearMotion.DownloadVector();
+            std::vector<uint32_t> hSmpU32 = integrator.Film().pixelSamples.DownloadVector();
+            std::vector<float> hSmp(hSmpU32.size());
+            for (size_t si = 0; si < hSmpU32.size(); ++si) {
+                hSmp[si] = static_cast<float>(hSmpU32[si]);
+            }
             std::vector<pbrt::ExrLayer> layers = {
                 {"", hExr.data(), 3u},         {"albedo", hAlb.data(), 3u},
                 {"normal", hNrm.data(), 3u},   {"position", hPos.data(), 3u},
                 {"depth", hDep.data(), 1u},    {"direct", hDir.data(), 3u},
                 {"indirect", hInd.data(), 3u}, {"roughness", hRgh.data(), 1u},
+                {"metallic", hMet.data(), 1u}, {"objectId", hOid.data(), 1u},
+                {"motion", hMot.data(), 2u},   {"samples", hSmp.data(), 1u},
             };
             if (!pbrt::SaveMultiLayerEXR(opt.outputExr, renderWidth, renderHeight, layers)) {
                 return 1;
