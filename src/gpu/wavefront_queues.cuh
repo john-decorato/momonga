@@ -1,0 +1,821 @@
+#pragma once
+
+#include "core/cuda_check.cuh"
+#include "core/device_buffer.cuh"
+#include "core/math.cuh"
+
+#include <cstdint>
+
+namespace pbrt {
+
+inline constexpr uint32_t kPixelIdxMask = 0x0FFFFFFFu;
+inline constexpr uint32_t kPixelFlagMediumScatter = 1u << 28u;
+inline constexpr uint32_t kPixelFlagSubsurface = 1u << 29u;
+inline constexpr uint32_t kPixelFlagSpecular = 1u << 30u;
+inline constexpr uint32_t kPixelFlagRestirHandled = 1u << 31u;
+inline constexpr uint32_t kShadowFlagDirect = 1u << 30u;
+
+inline constexpr uint32_t kMatIdMask = 0x3FFFFFFFu;
+inline constexpr uint32_t kMatFlagBitangentSignNeg = 1u << 30u;
+inline constexpr uint32_t kMatFlagHasTangent = 1u << 31u;
+
+PBRT_HD uint32_t PackRayPixelFlags(uint32_t pix, uint32_t flags) {
+    return (pix & kPixelIdxMask) | (flags & ~kPixelIdxMask);
+}
+PBRT_HD uint32_t UnpackRayPixel(uint32_t packed) {
+    return packed & kPixelIdxMask;
+}
+PBRT_HD uint32_t UnpackRayFlags(uint32_t packed) {
+    return packed & ~kPixelIdxMask;
+}
+
+struct RayQueue {
+    DeviceBuffer<float> ox, oy, oz;
+    DeviceBuffer<float> dx, dy, dz;
+    DeviceBuffer<float> betaR, betaG, betaB;
+    DeviceBuffer<uint32_t> prevNOct;
+    DeviceBuffer<float> prevPdf;
+    DeviceBuffer<uint32_t> pixelIdx; // bits 0..28: pixelIdx, 29: SSS, 30: spec, 31: ReSTIR
+    DeviceBuffer<uint64_t> mediumStack;
+    DeviceBuffer<float> coneWidth;
+    DeviceBuffer<float> coneSpread;
+    DeviceBuffer<float> rayTime;
+    DeviceBuffer<float> heroLambda;
+    DeviceBuffer<uint32_t> count;
+    uint32_t capacity = 0;
+
+    void Resize(uint32_t cap) {
+        if (cap <= capacity) return;
+        capacity = cap;
+        ox.Resize(cap);
+        oy.Resize(cap);
+        oz.Resize(cap);
+        dx.Resize(cap);
+        dy.Resize(cap);
+        dz.Resize(cap);
+        betaR.Resize(cap);
+        betaG.Resize(cap);
+        betaB.Resize(cap);
+        prevNOct.Resize(cap);
+        prevPdf.Resize(cap);
+        pixelIdx.Resize(cap);
+        mediumStack.Resize(cap);
+        coneWidth.Resize(cap);
+        coneSpread.Resize(cap);
+        rayTime.Resize(cap);
+        if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        count.Resize(1);
+    }
+
+    void EnsureSpectral() {
+        if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+    }
+
+    struct View {
+        float* ox;
+        float* oy;
+        float* oz;
+        float* dx;
+        float* dy;
+        float* dz;
+        float* betaR;
+        float* betaG;
+        float* betaB;
+        uint32_t* prevNOct;
+        float* prevPdf;
+        uint32_t* pixelIdx;
+        uint64_t* mediumStack;
+        float* coneWidth;
+        float* coneSpread;
+        float* rayTime;
+        float* heroLambda;
+        uint32_t* count;
+        uint32_t capacity;
+    };
+
+    View GetView() {
+        return {ox.Data(),          oy.Data(),        oz.Data(),         dx.Data(),
+                dy.Data(),          dz.Data(),        betaR.Data(),      betaG.Data(),
+                betaB.Data(),       prevNOct.Data(),  prevPdf.Data(),    pixelIdx.Data(),
+                mediumStack.Data(), coneWidth.Data(), coneSpread.Data(), rayTime.Data(),
+                heroLambda.Data(),  count.Data(),     capacity};
+    }
+};
+
+struct MissQueue {
+    DeviceBuffer<float> dx, dy, dz;
+    DeviceBuffer<float> betaR, betaG, betaB;
+    DeviceBuffer<float> prevPdf;
+    DeviceBuffer<uint32_t> flags;
+    DeviceBuffer<uint32_t> pixelIdx;
+    DeviceBuffer<float> heroLambda;
+    DeviceBuffer<uint32_t> count;
+    uint32_t capacity = 0;
+
+    void Resize(uint32_t cap) {
+        if (cap <= capacity) return;
+        capacity = cap;
+        dx.Resize(cap);
+        dy.Resize(cap);
+        dz.Resize(cap);
+        betaR.Resize(cap);
+        betaG.Resize(cap);
+        betaB.Resize(cap);
+        prevPdf.Resize(cap);
+        flags.Resize(cap);
+        pixelIdx.Resize(cap);
+        if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        count.Resize(1);
+    }
+
+    void EnsureSpectral() {
+        if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+    }
+
+    struct View {
+        float* dx;
+        float* dy;
+        float* dz;
+        float* betaR;
+        float* betaG;
+        float* betaB;
+        float* prevPdf;
+        uint32_t* flags;
+        uint32_t* pixelIdx;
+        float* heroLambda;
+        uint32_t* count;
+        uint32_t capacity;
+    };
+
+    View GetView() {
+        return {dx.Data(),       dy.Data(),         dz.Data(),      betaR.Data(),
+                betaG.Data(),    betaB.Data(),      prevPdf.Data(), flags.Data(),
+                pixelIdx.Data(), heroLambda.Data(), count.Data(),   capacity};
+    }
+};
+
+struct HitAreaLightQueue {
+    DeviceBuffer<float> prevOx, prevOy, prevOz;
+    DeviceBuffer<float> prevNx, prevNy, prevNz;
+    DeviceBuffer<float> dirX, dirY, dirZ;
+    DeviceBuffer<float> betaR, betaG, betaB;
+    DeviceBuffer<float> hitDist;
+    DeviceBuffer<float> prevPdf;
+    DeviceBuffer<float> uvX, uvY;
+    DeviceBuffer<uint32_t> lightId;
+    DeviceBuffer<uint32_t> pixelIdx;
+    DeviceBuffer<uint32_t> flags;
+    DeviceBuffer<float> heroLambda;
+    DeviceBuffer<uint32_t> count;
+    uint32_t capacity = 0;
+
+    void Resize(uint32_t cap) {
+        if (cap <= capacity) return;
+        capacity = cap;
+        prevOx.Resize(cap);
+        prevOy.Resize(cap);
+        prevOz.Resize(cap);
+        prevNx.Resize(cap);
+        prevNy.Resize(cap);
+        prevNz.Resize(cap);
+        dirX.Resize(cap);
+        dirY.Resize(cap);
+        dirZ.Resize(cap);
+        betaR.Resize(cap);
+        betaG.Resize(cap);
+        betaB.Resize(cap);
+        hitDist.Resize(cap);
+        prevPdf.Resize(cap);
+        uvX.Resize(cap);
+        uvY.Resize(cap);
+        lightId.Resize(cap);
+        pixelIdx.Resize(cap);
+        flags.Resize(cap);
+        if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        count.Resize(1);
+    }
+
+    void EnsureSpectral() {
+        if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+    }
+
+    struct View {
+        float* prevOx;
+        float* prevOy;
+        float* prevOz;
+        float* prevNx;
+        float* prevNy;
+        float* prevNz;
+        float* dirX;
+        float* dirY;
+        float* dirZ;
+        float* betaR;
+        float* betaG;
+        float* betaB;
+        float* hitDist;
+        float* prevPdf;
+        float* uvX;
+        float* uvY;
+        uint32_t* lightId;
+        uint32_t* pixelIdx;
+        uint32_t* flags;
+        float* heroLambda;
+        uint32_t* count;
+        uint32_t capacity;
+    };
+
+    View GetView() {
+        return {prevOx.Data(), prevOy.Data(),  prevOz.Data(),   prevNx.Data(),  prevNy.Data(),
+                prevNz.Data(), dirX.Data(),    dirY.Data(),     dirZ.Data(),    betaR.Data(),
+                betaG.Data(),  betaB.Data(),   hitDist.Data(),  prevPdf.Data(), uvX.Data(),
+                uvY.Data(),    lightId.Data(), pixelIdx.Data(), flags.Data(),   heroLambda.Data(),
+                count.Data(),  capacity};
+    }
+};
+
+struct MaterialEvalQueue {
+    DeviceBuffer<float> px, py, pz;
+    DeviceBuffer<float> errDist;
+    DeviceBuffer<uint32_t> woOct;
+    DeviceBuffer<uint32_t> ngOct;
+    DeviceBuffer<uint32_t> nsOct;
+    DeviceBuffer<uint32_t> dpduOct;
+    DeviceBuffer<float> betaR, betaG, betaB;
+    DeviceBuffer<float> uvX, uvY;
+    DeviceBuffer<uint32_t> matIdFlags; // bits 0..29: matId, bit 30: bitangentNeg, bit 31: tangent
+    DeviceBuffer<uint32_t> pixelIdx;
+    DeviceBuffer<uint64_t> mediumStack;
+    DeviceBuffer<float> coneWidth;
+    DeviceBuffer<float> coneSpread;
+    DeviceBuffer<float> coneFootprint;
+    DeviceBuffer<float> rayTime;
+    DeviceBuffer<float> heroLambda;
+    DeviceBuffer<uint32_t> count;
+    uint32_t capacity = 0;
+
+    void Resize(uint32_t cap) {
+        if (cap <= capacity) return;
+        capacity = cap;
+        px.Resize(cap);
+        py.Resize(cap);
+        pz.Resize(cap);
+        errDist.Resize(cap);
+        woOct.Resize(cap);
+        ngOct.Resize(cap);
+        nsOct.Resize(cap);
+        dpduOct.Resize(cap);
+        betaR.Resize(cap);
+        betaG.Resize(cap);
+        betaB.Resize(cap);
+        uvX.Resize(cap);
+        uvY.Resize(cap);
+        matIdFlags.Resize(cap);
+        pixelIdx.Resize(cap);
+        mediumStack.Resize(cap);
+        coneWidth.Resize(cap);
+        coneSpread.Resize(cap);
+        coneFootprint.Resize(cap);
+        rayTime.Resize(cap);
+        if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        count.Resize(1);
+    }
+
+    void EnsureSpectral() {
+        if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+    }
+
+    struct View {
+        float* px;
+        float* py;
+        float* pz;
+        float* errDist;
+        uint32_t* woOct;
+        uint32_t* ngOct;
+        uint32_t* nsOct;
+        uint32_t* dpduOct;
+        float* betaR;
+        float* betaG;
+        float* betaB;
+        float* uvX;
+        float* uvY;
+        uint32_t* matIdFlags;
+        uint32_t* pixelIdx;
+        uint64_t* mediumStack;
+        float* coneWidth;
+        float* coneSpread;
+        float* coneFootprint;
+        float* rayTime;
+        float* heroLambda;
+        uint32_t* count;
+        uint32_t capacity;
+    };
+
+    View GetView() {
+        return {px.Data(),
+                py.Data(),
+                pz.Data(),
+                errDist.Data(),
+                woOct.Data(),
+                ngOct.Data(),
+                nsOct.Data(),
+                dpduOct.Data(),
+                betaR.Data(),
+                betaG.Data(),
+                betaB.Data(),
+                uvX.Data(),
+                uvY.Data(),
+                matIdFlags.Data(),
+                pixelIdx.Data(),
+                mediumStack.Data(),
+                coneWidth.Data(),
+                coneSpread.Data(),
+                coneFootprint.Data(),
+                rayTime.Data(),
+                heroLambda.Data(),
+                count.Data(),
+                capacity};
+    }
+};
+
+struct SubsurfaceWalkQueue {
+    DeviceBuffer<float> px, py, pz;
+    DeviceBuffer<float> hitDist;
+    DeviceBuffer<float> errDist;
+    DeviceBuffer<uint32_t> woOct;
+    DeviceBuffer<uint32_t> ngOct;
+    DeviceBuffer<uint32_t> nsOct;
+    DeviceBuffer<float> betaR, betaG, betaB;
+    DeviceBuffer<uint32_t> matId;
+    DeviceBuffer<uint32_t> pixelIdx;
+    DeviceBuffer<uint64_t> mediumStack;
+    DeviceBuffer<float> coneWidth;
+    DeviceBuffer<float> coneSpread;
+    DeviceBuffer<float> rayTime;
+    DeviceBuffer<float> heroLambda;
+    DeviceBuffer<uint32_t> count;
+    uint32_t capacity = 0;
+
+    void Resize(uint32_t cap) {
+        if (cap <= capacity) return;
+        capacity = cap;
+        px.Resize(cap);
+        py.Resize(cap);
+        pz.Resize(cap);
+        hitDist.Resize(cap);
+        errDist.Resize(cap);
+        woOct.Resize(cap);
+        ngOct.Resize(cap);
+        nsOct.Resize(cap);
+        betaR.Resize(cap);
+        betaG.Resize(cap);
+        betaB.Resize(cap);
+        matId.Resize(cap);
+        pixelIdx.Resize(cap);
+        mediumStack.Resize(cap);
+        coneWidth.Resize(cap);
+        coneSpread.Resize(cap);
+        rayTime.Resize(cap);
+        if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        count.Resize(1);
+    }
+
+    void EnsureSpectral() {
+        if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+    }
+
+    struct View {
+        float* px;
+        float* py;
+        float* pz;
+        float* hitDist;
+        float* errDist;
+        uint32_t* woOct;
+        uint32_t* ngOct;
+        uint32_t* nsOct;
+        float* betaR;
+        float* betaG;
+        float* betaB;
+        uint32_t* matId;
+        uint32_t* pixelIdx;
+        uint64_t* mediumStack;
+        float* coneWidth;
+        float* coneSpread;
+        float* rayTime;
+        float* heroLambda;
+        uint32_t* count;
+        uint32_t capacity;
+    };
+
+    View GetView() {
+        return {px.Data(),       py.Data(),          pz.Data(),        hitDist.Data(),
+                errDist.Data(),  woOct.Data(),       ngOct.Data(),     nsOct.Data(),
+                betaR.Data(),    betaG.Data(),       betaB.Data(),     matId.Data(),
+                pixelIdx.Data(), mediumStack.Data(), coneWidth.Data(), coneSpread.Data(),
+                rayTime.Data(),  heroLambda.Data(),  count.Data(),     capacity};
+    }
+};
+
+struct MediumRayQueue {
+    DeviceBuffer<float> ox, oy, oz;
+    DeviceBuffer<float> dx, dy, dz;
+    DeviceBuffer<float> betaR, betaG, betaB;
+    DeviceBuffer<uint32_t> prevNOct;
+    DeviceBuffer<float> prevPdf;
+    DeviceBuffer<uint32_t> pixelIdx;
+    DeviceBuffer<uint64_t> mediumStack;
+    DeviceBuffer<float> coneWidth;
+    DeviceBuffer<float> coneSpread;
+    DeviceBuffer<float> hitT;
+    DeviceBuffer<uint32_t> triIdx;
+    DeviceBuffer<uint32_t> instIdx;
+    DeviceBuffer<float> b1, b2;
+    DeviceBuffer<float> errX, errY, errZ;
+    DeviceBuffer<float> rayTime;
+    DeviceBuffer<float> heroLambda;
+    DeviceBuffer<uint32_t> count;
+    uint32_t capacity = 0;
+
+    void Resize(uint32_t cap) {
+        if (cap <= capacity) return;
+        capacity = cap;
+        ox.Resize(cap);
+        oy.Resize(cap);
+        oz.Resize(cap);
+        dx.Resize(cap);
+        dy.Resize(cap);
+        dz.Resize(cap);
+        betaR.Resize(cap);
+        betaG.Resize(cap);
+        betaB.Resize(cap);
+        prevNOct.Resize(cap);
+        prevPdf.Resize(cap);
+        pixelIdx.Resize(cap);
+        mediumStack.Resize(cap);
+        coneWidth.Resize(cap);
+        coneSpread.Resize(cap);
+        hitT.Resize(cap);
+        triIdx.Resize(cap);
+        instIdx.Resize(cap);
+        b1.Resize(cap);
+        b2.Resize(cap);
+        errX.Resize(cap);
+        errY.Resize(cap);
+        errZ.Resize(cap);
+        rayTime.Resize(cap);
+        if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        count.Resize(1);
+    }
+
+    void EnsureSpectral() {
+        if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+    }
+
+    struct View {
+        float* ox;
+        float* oy;
+        float* oz;
+        float* dx;
+        float* dy;
+        float* dz;
+        float* betaR;
+        float* betaG;
+        float* betaB;
+        uint32_t* prevNOct;
+        float* prevPdf;
+        uint32_t* pixelIdx;
+        uint64_t* mediumStack;
+        float* coneWidth;
+        float* coneSpread;
+        float* hitT;
+        uint32_t* triIdx;
+        uint32_t* instIdx;
+        float* b1;
+        float* b2;
+        float* errX;
+        float* errY;
+        float* errZ;
+        float* rayTime;
+        float* heroLambda;
+        uint32_t* count;
+        uint32_t capacity;
+    };
+
+    View GetView() {
+        return {ox.Data(),          oy.Data(),        oz.Data(),         dx.Data(),
+                dy.Data(),          dz.Data(),        betaR.Data(),      betaG.Data(),
+                betaB.Data(),       prevNOct.Data(),  prevPdf.Data(),    pixelIdx.Data(),
+                mediumStack.Data(), coneWidth.Data(), coneSpread.Data(), hitT.Data(),
+                triIdx.Data(),      instIdx.Data(),   b1.Data(),         b2.Data(),
+                errX.Data(),        errY.Data(),      errZ.Data(),       rayTime.Data(),
+                heroLambda.Data(),  count.Data(),     capacity};
+    }
+};
+
+struct ShadowRayQueue {
+    DeviceBuffer<float> ox, oy, oz;
+    DeviceBuffer<float> dx, dy, dz;
+    DeviceBuffer<float> tMax;
+    DeviceBuffer<float> ldR, ldG, ldB;
+    DeviceBuffer<float> rayTime;
+    DeviceBuffer<float> heroLambda;
+    DeviceBuffer<uint32_t> pixelIdx;
+    DeviceBuffer<uint32_t> count;
+    uint32_t capacity = 0;
+
+    void Resize(uint32_t cap) {
+        if (cap <= capacity) return;
+        capacity = cap;
+        ox.Resize(cap);
+        oy.Resize(cap);
+        oz.Resize(cap);
+        dx.Resize(cap);
+        dy.Resize(cap);
+        dz.Resize(cap);
+        tMax.Resize(cap);
+        ldR.Resize(cap);
+        ldG.Resize(cap);
+        ldB.Resize(cap);
+        rayTime.Resize(cap);
+        if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        pixelIdx.Resize(cap);
+        count.Resize(1);
+    }
+
+    void EnsureSpectral() {
+        if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+    }
+
+    struct View {
+        float* ox;
+        float* oy;
+        float* oz;
+        float* dx;
+        float* dy;
+        float* dz;
+        float* tMax;
+        float* ldR;
+        float* ldG;
+        float* ldB;
+        float* rayTime;
+        float* heroLambda;
+        uint32_t* pixelIdx;
+        uint32_t* count;
+        uint32_t capacity;
+    };
+
+    View GetView() {
+        return {ox.Data(),      oy.Data(),         oz.Data(),       dx.Data(),    dy.Data(),
+                dz.Data(),      tMax.Data(),       ldR.Data(),      ldG.Data(),   ldB.Data(),
+                rayTime.Data(), heroLambda.Data(), pixelIdx.Data(), count.Data(), capacity};
+    }
+};
+
+struct FilmBuffer {
+    DeviceBuffer<float> accumR, accumG, accumB;
+    DeviceBuffer<float> directR, directG, directB;
+    DeviceBuffer<float> albedoR, albedoG, albedoB;
+    DeviceBuffer<float> normalX, normalY, normalZ;
+    DeviceBuffer<float> posX, posY, posZ;
+    DeviceBuffer<float> depthAccum;
+    DeviceBuffer<float> roughAccum;
+    DeviceBuffer<float> metalAccum;
+    DeviceBuffer<uint32_t> objectId;
+    DeviceBuffer<float> motionX, motionY;
+    // Resolved interleaved buffers for OIDN / EXR / AOVs
+    DeviceBuffer<float> linearColor;
+    DeviceBuffer<float> linearDirect;
+    DeviceBuffer<float> linearIndirect;
+    DeviceBuffer<float> linearAlbedo;
+    DeviceBuffer<float> linearNormal;
+    DeviceBuffer<float> linearPos;
+    DeviceBuffer<float> linearDepth;
+    DeviceBuffer<float> linearRoughness;
+    DeviceBuffer<float> linearMetallic;
+    DeviceBuffer<float> linearObjectId;
+    DeviceBuffer<float> linearMotion;
+    DeviceBuffer<float> denoisedColor;
+    DeviceBuffer<uint32_t> pixelSamples;
+    DeviceBuffer<float> prevLumSum;
+    DeviceBuffer<float> lumMean;
+    DeviceBuffer<float> lumM2;
+    DeviceBuffer<uint8_t> pixelConverged;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    uint32_t activeWidth = 0;
+    uint32_t activeHeight = 0;
+    uint32_t sampleCount = 0;
+
+    void Resize(uint32_t w, uint32_t h) {
+        if (w == width && h == height) return;
+        width = w;
+        height = h;
+        activeWidth = w;
+        activeHeight = h;
+        uint32_t n = w * h;
+        accumR.Resize(n);
+        accumG.Resize(n);
+        accumB.Resize(n);
+        directR.Resize(n);
+        directG.Resize(n);
+        directB.Resize(n);
+        albedoR.Resize(n);
+        albedoG.Resize(n);
+        albedoB.Resize(n);
+        normalX.Resize(n);
+        normalY.Resize(n);
+        normalZ.Resize(n);
+        posX.Resize(n);
+        posY.Resize(n);
+        posZ.Resize(n);
+        depthAccum.Resize(n);
+        roughAccum.Resize(n);
+        metalAccum.Resize(n);
+        objectId.Resize(n);
+        motionX.Resize(n);
+        motionY.Resize(n);
+        linearColor.Resize(static_cast<size_t>(n) * 3);
+        linearDirect.Resize(static_cast<size_t>(n) * 3);
+        linearIndirect.Resize(static_cast<size_t>(n) * 3);
+        linearAlbedo.Resize(static_cast<size_t>(n) * 3);
+        linearNormal.Resize(static_cast<size_t>(n) * 3);
+        linearPos.Resize(static_cast<size_t>(n) * 3);
+        linearDepth.Resize(n);
+        linearRoughness.Resize(n);
+        linearMetallic.Resize(n);
+        linearObjectId.Resize(n);
+        linearMotion.Resize(static_cast<size_t>(n) * 2);
+        denoisedColor.Resize(static_cast<size_t>(n) * 3);
+        pixelSamples.Resize(n);
+        prevLumSum.Resize(n);
+        lumMean.Resize(n);
+        lumM2.Resize(n);
+        pixelConverged.Resize(n);
+        Reset();
+    }
+
+    void SetActiveResolution(uint32_t aw, uint32_t ah) {
+        if (width == 0 || height == 0) {
+            activeWidth = 0;
+            activeHeight = 0;
+            return;
+        }
+        activeWidth = (aw < 1u) ? 1u : ((aw > width) ? width : aw);
+        activeHeight = (ah < 1u) ? 1u : ((ah > height) ? height : ah);
+    }
+
+    void Reset() {
+        accumR.Zero();
+        accumG.Zero();
+        accumB.Zero();
+        directR.Zero();
+        directG.Zero();
+        directB.Zero();
+        albedoR.Zero();
+        albedoG.Zero();
+        albedoB.Zero();
+        normalX.Zero();
+        normalY.Zero();
+        normalZ.Zero();
+        posX.Zero();
+        posY.Zero();
+        posZ.Zero();
+        depthAccum.Zero();
+        roughAccum.Zero();
+        metalAccum.Zero();
+        objectId.Zero();
+        motionX.Zero();
+        motionY.Zero();
+        denoisedColor.Zero();
+        pixelSamples.Zero();
+        prevLumSum.Zero();
+        lumMean.Zero();
+        lumM2.Zero();
+        pixelConverged.Zero();
+        sampleCount = 0;
+    }
+
+    void ResetAsync(cudaStream_t stream) {
+        accumR.ZeroAsync(stream);
+        accumG.ZeroAsync(stream);
+        accumB.ZeroAsync(stream);
+        directR.ZeroAsync(stream);
+        directG.ZeroAsync(stream);
+        directB.ZeroAsync(stream);
+        albedoR.ZeroAsync(stream);
+        albedoG.ZeroAsync(stream);
+        albedoB.ZeroAsync(stream);
+        normalX.ZeroAsync(stream);
+        normalY.ZeroAsync(stream);
+        normalZ.ZeroAsync(stream);
+        posX.ZeroAsync(stream);
+        posY.ZeroAsync(stream);
+        posZ.ZeroAsync(stream);
+        depthAccum.ZeroAsync(stream);
+        roughAccum.ZeroAsync(stream);
+        metalAccum.ZeroAsync(stream);
+        objectId.ZeroAsync(stream);
+        motionX.ZeroAsync(stream);
+        motionY.ZeroAsync(stream);
+        denoisedColor.ZeroAsync(stream);
+        pixelSamples.ZeroAsync(stream);
+        prevLumSum.ZeroAsync(stream);
+        lumMean.ZeroAsync(stream);
+        lumM2.ZeroAsync(stream);
+        pixelConverged.ZeroAsync(stream);
+        sampleCount = 0;
+    }
+
+    struct View {
+        float* accumR;
+        float* accumG;
+        float* accumB;
+        float* directR;
+        float* directG;
+        float* directB;
+        float* albedoR;
+        float* albedoG;
+        float* albedoB;
+        float* normalX;
+        float* normalY;
+        float* normalZ;
+        float* posX;
+        float* posY;
+        float* posZ;
+        float* depthAccum;
+        float* roughAccum;
+        float* metalAccum;
+        uint32_t* objectId;
+        float* motionX;
+        float* motionY;
+        float* linearColor;
+        float* linearDirect;
+        float* linearIndirect;
+        float* linearAlbedo;
+        float* linearNormal;
+        float* linearPos;
+        float* linearDepth;
+        float* linearRoughness;
+        float* linearMetallic;
+        float* linearObjectId;
+        float* linearMotion;
+        float* denoisedColor;
+        uint32_t* pixelSamples;
+        float* prevLumSum;
+        float* lumMean;
+        float* lumM2;
+        uint8_t* pixelConverged;
+        uint32_t width;
+        uint32_t height;
+        uint32_t activeWidth;
+        uint32_t activeHeight;
+        uint32_t sampleCount;
+    };
+
+    View GetView() {
+        return {accumR.Data(),
+                accumG.Data(),
+                accumB.Data(),
+                directR.Data(),
+                directG.Data(),
+                directB.Data(),
+                albedoR.Data(),
+                albedoG.Data(),
+                albedoB.Data(),
+                normalX.Data(),
+                normalY.Data(),
+                normalZ.Data(),
+                posX.Data(),
+                posY.Data(),
+                posZ.Data(),
+                depthAccum.Data(),
+                roughAccum.Data(),
+                metalAccum.Data(),
+                objectId.Data(),
+                motionX.Data(),
+                motionY.Data(),
+                linearColor.Data(),
+                linearDirect.Data(),
+                linearIndirect.Data(),
+                linearAlbedo.Data(),
+                linearNormal.Data(),
+                linearPos.Data(),
+                linearDepth.Data(),
+                linearRoughness.Data(),
+                linearMetallic.Data(),
+                linearObjectId.Data(),
+                linearMotion.Data(),
+                denoisedColor.Data(),
+                pixelSamples.Data(),
+                prevLumSum.Data(),
+                lumMean.Data(),
+                lumM2.Data(),
+                pixelConverged.Data(),
+                width,
+                height,
+                activeWidth,
+                activeHeight,
+                sampleCount};
+    }
+};
+
+} // namespace pbrt

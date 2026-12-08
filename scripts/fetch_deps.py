@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Idempotent dependency downloader for pbrt-wavefront."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import urllib.request
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+THIRD_PARTY = ROOT / "third_party"
+CACHE_DIR = THIRD_PARTY / "_downloads"
+
+OIDN_URL = "https://github.com/RenderKit/oidn/releases/download/v2.3.3/oidn-2.3.3.x64.windows.zip"
+EMBREE_FALLBACK_URL = (
+    "https://github.com/RenderKit/embree/releases/download/v4.3.3/embree-4.3.3.x64.windows.zip"
+)
+GLFW_URL = "https://github.com/glfw/glfw/archive/refs/tags/3.4.zip"
+IMGUI_URL = "https://github.com/ocornut/imgui/archive/refs/tags/v1.91.8.zip"
+STB_IMAGE_URL = "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h"
+STB_IMAGE_WRITE_URL = "https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h"
+
+# Pinned standalone tinyexr v1.0.8 + miniz
+TINYEXR_URL = "https://raw.githubusercontent.com/syoyo/tinyexr/v1.0.8/tinyexr.h"
+MINIZ_H_URL = "https://raw.githubusercontent.com/syoyo/tinyexr/v1.0.8/deps/miniz/miniz.h"
+MINIZ_C_URL = "https://raw.githubusercontent.com/syoyo/tinyexr/v1.0.8/deps/miniz/miniz.c"
+
+# Lightweight scene/mesh parsers
+TINYOBJ_URL = "https://raw.githubusercontent.com/tinyobjloader/tinyobjloader/release/tiny_obj_loader.h"
+CGLTF_URL = "https://raw.githubusercontent.com/jkuhlmann/cgltf/master/cgltf.h"
+MINIPLY_H_URL = "https://raw.githubusercontent.com/vilya/miniply/master/miniply.h"
+MINIPLY_CPP_URL = "https://raw.githubusercontent.com/vilya/miniply/master/miniply.cpp"
+
+OPTIX_DEV_TAGS_API = "https://api.github.com/repos/NVIDIA/optix-dev/tags"
+OPTIX_DEV_FALLBACK_URL = "https://github.com/NVIDIA/optix-dev/archive/refs/heads/main.zip"
+
+
+def download_file(url: str, dst: Path, force: bool = False) -> Path:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if not force and dst.exists() and dst.stat().st_size > 0:
+        print(f"[cache] {dst.name}")
+        return dst
+    print(f"[download] {url} -> {dst.name}")
+    req = urllib.request.Request(url, headers={"User-Agent": "pbrt-wavefront-fetch/1.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(dst, "wb") as out:
+        shutil.copyfileobj(resp, out)
+    return dst
+
+
+def resolve_embree_url() -> str:
+    api_url = "https://api.github.com/repos/RenderKit/embree/releases/latest"
+    try:
+        req = urllib.request.Request(api_url, headers={"User-Agent": "pbrt-wavefront-fetch/1.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        for asset in data.get("assets", []):
+            name = asset.get("name", "")
+            if name.startswith("embree-4.") and name.endswith(".x64.windows.zip"):
+                return asset["browser_download_url"]
+    except Exception as exc:
+        print(f"[warn] GitHub API embree lookup failed ({exc}); using fallback {EMBREE_FALLBACK_URL}")
+    return EMBREE_FALLBACK_URL
+
+
+def resolve_optix_url() -> str:
+    try:
+        req = urllib.request.Request(
+            OPTIX_DEV_TAGS_API, headers={"User-Agent": "pbrt-wavefront-fetch/1.0"}
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            tags = json.loads(resp.read().decode("utf-8"))
+        candidates: list[tuple[tuple[int, int, int], str]] = []
+        for entry in tags:
+            name = entry.get("name", "")
+            if not name.startswith("v"):
+                continue
+            parts = name[1:].split(".")
+            if len(parts) != 3 or not all(p.isdigit() for p in parts):
+                continue
+            ver = (int(parts[0]), int(parts[1]), int(parts[2]))
+            if ver <= (9, 1, 2):
+                zip_url = entry.get("zipball_url") or (
+                    f"https://github.com/NVIDIA/optix-dev/archive/refs/tags/{name}.zip"
+                )
+                candidates.append((ver, zip_url))
+        if candidates:
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            return candidates[0][1]
+    except Exception as exc:
+        print(
+            f"[warn] GitHub API optix-dev lookup failed ({exc}); using fallback "
+            f"{OPTIX_DEV_FALLBACK_URL}"
+        )
+    return OPTIX_DEV_FALLBACK_URL
+
+
+def extract_zip(zip_path: Path, target_dir: Path, flatten_single_root: bool = True) -> None:
+    if target_dir.exists() and any(target_dir.iterdir()):
+        print(f"[exists] {target_dir.relative_to(ROOT)}")
+        return
+    tmp_dir = THIRD_PARTY / f"_tmp_{target_dir.name}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"[extract] {zip_path.name} -> {target_dir.relative_to(ROOT)}")
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        zf.extractall(tmp_dir)
+
+    entries = list(tmp_dir.iterdir())
+    if flatten_single_root and len(entries) == 1 and entries[0].is_dir():
+        shutil.move(str(entries[0]), str(target_dir))
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    else:
+        shutil.move(str(tmp_dir), str(target_dir))
+
+
+def main() -> int:
+    THIRD_PARTY.mkdir(parents=True, exist_ok=True)
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+    # 1. Embree 4
+    embree_dir = THIRD_PARTY / "embree"
+    if not (embree_dir / "include").exists():
+        embree_url = resolve_embree_url()
+        embree_zip = download_file(embree_url, CACHE_DIR / Path(embree_url).name)
+        extract_zip(embree_zip, embree_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/embree")
+
+    # 2. OIDN 2.3.3
+    oidn_dir = THIRD_PARTY / "oidn"
+    if not (oidn_dir / "include").exists():
+        oidn_zip = download_file(OIDN_URL, CACHE_DIR / "oidn-2.3.3.x64.windows.zip")
+        extract_zip(oidn_zip, oidn_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/oidn")
+
+    # 3. GLFW 3.4
+    glfw_dir = THIRD_PARTY / "glfw"
+    if not (glfw_dir / "CMakeLists.txt").exists():
+        glfw_zip = download_file(GLFW_URL, CACHE_DIR / "glfw-3.4.zip")
+        extract_zip(glfw_zip, glfw_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/glfw")
+
+    # 4. Dear ImGui v1.91.8
+    imgui_dir = THIRD_PARTY / "imgui"
+    if not (imgui_dir / "imgui.h").exists():
+        imgui_zip = download_file(IMGUI_URL, CACHE_DIR / "imgui-1.91.8.zip")
+        extract_zip(imgui_zip, imgui_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/imgui")
+
+    # 5. stb
+    stb_dir = THIRD_PARTY / "stb"
+    download_file(STB_IMAGE_URL, stb_dir / "stb_image.h")
+    download_file(STB_IMAGE_WRITE_URL, stb_dir / "stb_image_write.h")
+
+    # 6. tinyexr v1.0.8 + miniz (force refresh tinyexr.h if it was the newer multi-file release)
+    tinyexr_dir = THIRD_PARTY / "tinyexr"
+    tinyexr_h = tinyexr_dir / "tinyexr.h"
+    need_refresh = True
+    if tinyexr_h.exists():
+        content = tinyexr_h.read_text(encoding="utf-8", errors="ignore")
+        need_refresh = "exr_reader.hh" in content
+    download_file(TINYEXR_URL, tinyexr_h, force=need_refresh)
+    download_file(MINIZ_H_URL, tinyexr_dir / "miniz.h")
+    download_file(MINIZ_C_URL, tinyexr_dir / "miniz.c")
+
+    # 7. tinyobjloader, cgltf, miniply
+    download_file(TINYOBJ_URL, THIRD_PARTY / "tinyobjloader" / "tiny_obj_loader.h")
+    download_file(CGLTF_URL, THIRD_PARTY / "cgltf" / "cgltf.h")
+    download_file(MINIPLY_H_URL, THIRD_PARTY / "miniply" / "miniply.h")
+    download_file(MINIPLY_CPP_URL, THIRD_PARTY / "miniply" / "miniply.cpp")
+
+    # 8. Header-only NVIDIA OptiX headers (NVIDIA/optix-dev)
+    optix_dir = THIRD_PARTY / "optix"
+    if not (optix_dir / "include" / "optix.h").exists():
+        optix_url = resolve_optix_url()
+        optix_zip = download_file(optix_url, CACHE_DIR / "optix-dev.zip")
+        extract_zip(optix_zip, optix_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/optix")
+
+    print("All dependencies ready.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

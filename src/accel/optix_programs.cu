@@ -1,0 +1,216 @@
+#include "accel/cwbvh_traversal.cuh"
+#include "accel/optix_launch_params.cuh"
+#include "gpu/wavefront_hit_shade.cuh"
+#include "sampling/sampler.cuh"
+
+#include <optix.h>
+
+extern "C" {
+__constant__ pbrt::OptixLaunchParams params;
+}
+
+namespace {
+
+using namespace pbrt;
+
+PBRT_D uint32_t ResolveOptixGlobalTriIdx() {
+    uint32_t primIdx = optixGetPrimitiveIndex();
+    if (params.twoLevel != 0u) {
+        uint32_t instId = optixGetInstanceId();
+        return params.scene.instances[instId].blasTriOffset + primIdx;
+    }
+    return primIdx;
+}
+
+} // namespace
+
+extern "C" __global__ void __raygen__closest_hit() {
+    uint32_t idx = optixGetLaunchIndex().x;
+    uint32_t rawCount = *params.rays.count;
+    uint32_t rayCount = (rawCount < params.rays.capacity) ? rawCount : params.rays.capacity;
+    if (idx == 0u && rayCount > 0u) {
+        atomicAdd(params.totalRays, static_cast<unsigned long long>(rayCount));
+    }
+    if (idx >= rayCount) return;
+
+    uint32_t rIdx = (params.sortedRayIdx != nullptr) ? params.sortedRayIdx[idx] : idx;
+    Ray ray(Point3f(params.rays.ox[rIdx], params.rays.oy[rIdx], params.rays.oz[rIdx]),
+            Vec3f(params.rays.dx[rIdx], params.rays.dy[rIdx], params.rays.dz[rIdx]), kInfinity);
+    Vec3f beta(params.rays.betaR[rIdx], params.rays.betaG[rIdx], params.rays.betaB[rIdx]);
+    uint32_t packedPix = params.rays.pixelIdx[rIdx];
+    uint32_t pix = UnpackRayPixel(packedPix);
+    uint32_t rayFlags = UnpackRayFlags(packedPix);
+    uint32_t alphaHash =
+        HashCombine(pix, HashCombine(params.sampleIdx, params.depth * 0x9E3779B9u + 1u));
+
+    uint32_t triIdx = 0xFFFFFFFFu;
+    uint32_t instIdx = 0xFFFFFFFFu;
+    uint32_t tBits = 0u;
+    uint32_t uBits = 0u;
+    uint32_t vBits = 0u;
+
+    optixTrace(static_cast<OptixTraversableHandle>(params.traversable),
+               make_float3(ray.o.x, ray.o.y, ray.o.z), make_float3(ray.d.x, ray.d.y, ray.d.z), 0.0f,
+               kInfinity, 0.0f, OptixVisibilityMask(255), OPTIX_RAY_FLAG_NONE, 0u, 2u, 0u, triIdx,
+               instIdx, tBits, uBits, vBits, alphaHash);
+
+    float prevPdf = params.rays.prevPdf[rIdx];
+    uint32_t prevNOct = params.rays.prevNOct[rIdx];
+    uint64_t mediumStack =
+        (params.rays.mediumStack != nullptr) ? params.rays.mediumStack[rIdx] : kEmptyMediumStack;
+    float coneWidth = (params.rays.coneWidth != nullptr) ? params.rays.coneWidth[rIdx] : 0.0f;
+    float coneSpread = (params.rays.coneSpread != nullptr) ? params.rays.coneSpread[rIdx] : 0.0f;
+    float rayTime = (params.rays.rayTime != nullptr) ? params.rays.rayTime[rIdx] : 0.0f;
+    float heroLambda = (params.rays.heroLambda != nullptr) ? params.rays.heroLambda[rIdx] : 0.0f;
+    float hitT = (triIdx == 0xFFFFFFFFu) ? kInfinity : __uint_as_float(tBits);
+
+    if (params.scene.curveCount > 0u || params.scene.spherePrimCount > 0u) {
+        Ray extRay(ray.o, ray.d, hitT);
+        ExtraPrimHit eh =
+            IntersectExtraPrimitives(extRay, params.scene.curves, params.scene.curveCount,
+                                     params.scene.spherePrims, params.scene.spherePrimCount);
+        if (eh.hit) {
+            if (params.scene.mediumCount > 0u) {
+                Vec3f tr = EvaluateMediaTransmittance(
+                    params.scene.media, params.scene.mediumCount, params.scene.volumeTextures,
+                    params.scene.volumeMajorants, Ray(ray.o, ray.d, eh.t), alphaHash);
+                beta *= tr;
+            }
+            if (MaxComponent(beta) > 1e-6f) {
+                ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, params.depth, eh,
+                                         mediumStack, coneWidth, coneSpread, params.matteQ,
+                                         params.glossyQ, params.glassMirrorQ, params.specialMatQ,
+                                         params.sssWalkQ, params.film, rayTime, heroLambda);
+            }
+            return;
+        }
+    }
+
+    float b1 = (triIdx == 0xFFFFFFFFu) ? 0.0f : __uint_as_float(uBits);
+    float b2 = (triIdx == 0xFFFFFFFFu) ? 0.0f : __uint_as_float(vBits);
+    Vec3f objPError(0.0f);
+    if (triIdx != 0xFFFFFFFFu) {
+        float b0 = 1.0f - b1 - b2;
+        const TriGeom tg = params.scene.triGeom[triIdx];
+        objPError = Gamma(7) * (Abs(b0 * tg.v0) + Abs(b1 * tg.v1) + Abs(b2 * tg.v2));
+    }
+
+    if (params.scene.mediumCount > 0u && params.mediumQ.ox != nullptr &&
+        RayOverlapsAnyMedium(params.scene, ray, hitT)) {
+        PushMediumRayItem(params.mediumQ, ray, prevNOct, prevPdf, packedPix, mediumStack, coneWidth,
+                          coneSpread, beta, hitT, triIdx, instIdx, b1, b2, objPError, rayTime,
+                          heroLambda);
+        return;
+    }
+
+    if (triIdx == 0xFFFFFFFFu) {
+        PushMissItem(params.missQ, ray.d, beta, prevPdf, rayFlags, pix, heroLambda);
+        return;
+    }
+
+    if (params.twoLevel != 0u) {
+        ProcessClosestHitSurface<true>(
+            params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, params.depth, triIdx,
+            instIdx, hitT, b1, b2, objPError, mediumStack, coneWidth, coneSpread, params.lightQ,
+            params.matteQ, params.glossyQ, params.glassMirrorQ, params.specialMatQ, params.sssWalkQ,
+            params.film, rayTime, heroLambda);
+    } else {
+        ProcessClosestHitSurface<false>(
+            params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, params.depth, triIdx,
+            0xFFFFFFFFu, hitT, b1, b2, objPError, mediumStack, coneWidth, coneSpread, params.lightQ,
+            params.matteQ, params.glossyQ, params.glassMirrorQ, params.specialMatQ, params.sssWalkQ,
+            params.film, rayTime, heroLambda);
+    }
+}
+
+extern "C" __global__ void __closesthit__closest() {
+    uint32_t triIdx = ResolveOptixGlobalTriIdx();
+    uint32_t instIdx = (params.twoLevel != 0u) ? optixGetInstanceId() : 0xFFFFFFFFu;
+    float2 bary = optixGetTriangleBarycentrics();
+    float hitT = optixGetRayTmax();
+
+    optixSetPayload_0(triIdx);
+    optixSetPayload_1(instIdx);
+    optixSetPayload_2(__float_as_uint(hitT));
+    optixSetPayload_3(__float_as_uint(bary.x));
+    optixSetPayload_4(__float_as_uint(bary.y));
+}
+
+extern "C" __global__ void __miss__closest() {
+    optixSetPayload_0(0xFFFFFFFFu);
+}
+
+extern "C" __global__ void __anyhit__alpha_closest() {
+    uint32_t triIdx = ResolveOptixGlobalTriIdx();
+    float2 bary = optixGetTriangleBarycentrics();
+    uint32_t alphaHash = optixGetPayload_5();
+    AlphaTestData alphaTest{params.scene.triShading, params.scene.materials, params.scene.textures,
+                            params.scene.textureCount};
+    if (!PassesAlphaMaskTest(triIdx, bary.x, bary.y, alphaTest, alphaHash)) {
+        optixIgnoreIntersection();
+    }
+}
+
+extern "C" __global__ void __raygen__shadow() {
+    uint32_t idx = optixGetLaunchIndex().x;
+    uint32_t rawCount = *params.shadowQ.count;
+    uint32_t count = (rawCount < params.shadowQ.capacity) ? rawCount : params.shadowQ.capacity;
+    if (idx == 0u && count > 0u) {
+        atomicAdd(params.totalRays, static_cast<unsigned long long>(count));
+    }
+    if (idx >= count) return;
+
+    float3 orig =
+        make_float3(params.shadowQ.ox[idx], params.shadowQ.oy[idx], params.shadowQ.oz[idx]);
+    float3 dir =
+        make_float3(params.shadowQ.dx[idx], params.shadowQ.dy[idx], params.shadowQ.dz[idx]);
+    float tMax = params.shadowQ.tMax[idx];
+    uint32_t pix = params.shadowQ.pixelIdx[idx];
+    uint32_t alphaHash = HashCombine(pix, HashCombine(params.sampleIdx, idx * 0x9E3779B9u + 7u));
+
+    uint32_t occluded = 1u;
+    optixTrace(static_cast<OptixTraversableHandle>(params.traversable), orig, dir, 0.0f, tMax, 0.0f,
+               OptixVisibilityMask(255),
+               OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 1u, 2u,
+               1u, occluded, alphaHash);
+    if (occluded == 0u && (params.scene.curveCount > 0u || params.scene.spherePrimCount > 0u)) {
+        Ray sRay(Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax);
+        if (OccludedExtraPrimitives(sRay, params.scene.curves, params.scene.curveCount,
+                                    params.scene.spherePrims, params.scene.spherePrimCount)) {
+            occluded = 1u;
+        }
+    }
+
+    if (params.restirOccluded != nullptr) {
+        params.restirOccluded[pix] = static_cast<uint8_t>(occluded);
+    } else if (occluded == 0u) {
+        uint32_t dstPix = UnpackRayPixel(pix);
+        bool isDirect = (pix & kShadowFlagDirect) != 0u;
+        Vec3f ld(params.shadowQ.ldR[idx], params.shadowQ.ldG[idx], params.shadowQ.ldB[idx]);
+        if (params.scene.mediumCount > 0u) {
+            Ray sRay(Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax);
+            ld *= EvaluateMediaTransmittance(params.scene.media, params.scene.mediumCount,
+                                             params.scene.volumeTextures,
+                                             params.scene.volumeMajorants, sRay, alphaHash);
+            if (Luminance(ld) <= 0.0f) return;
+        }
+        AddFilmRadiance(params.film, dstPix, ld, isDirect);
+    }
+}
+
+extern "C" __global__ void __miss__shadow() {
+    optixSetPayload_0(0u);
+}
+
+extern "C" __global__ void __anyhit__alpha_shadow() {
+    uint32_t triIdx = ResolveOptixGlobalTriIdx();
+    float2 bary = optixGetTriangleBarycentrics();
+    uint32_t alphaHash = optixGetPayload_1();
+    AlphaTestData alphaTest{params.scene.triShading, params.scene.materials, params.scene.textures,
+                            params.scene.textureCount};
+    if (!PassesAlphaMaskTest(triIdx, bary.x, bary.y, alphaTest, alphaHash)) {
+        optixIgnoreIntersection();
+    } else {
+        optixTerminateRay();
+    }
+}

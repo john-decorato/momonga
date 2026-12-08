@@ -1,0 +1,234 @@
+#pragma once
+
+#include "accel/embree_bvh_builder.hpp"
+#include "accel/extra_primitives.cuh"
+#include "accel/intersect_backend.hpp"
+#include "accel/optix_backend.hpp"
+#include "core/device_buffer.cuh"
+#include "core/math.cuh"
+#include "lights/env_map.hpp"
+#include "lights/light_bvh_builder.hpp"
+#include "lights/physical_sky.hpp"
+#include "materials/material.cuh"
+#include "media/medium.cuh"
+#include "media/volume_grid.hpp"
+#include "scene/animation.hpp"
+#include "scene/procedural_shader.cuh"
+#include "scene/texture.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace pbrt {
+
+enum class CameraType : uint8_t {
+    kPerspective = 0,
+    kOrthographic = 1,
+    kEnvironment = 2,
+    kRealistic = 3,
+};
+
+struct CameraParams {
+    Point3f position{0.0f, 1.0f, 3.6f};
+    Point3f lookAt{0.0f, 1.0f, 0.0f};
+    Vec3f up{0.0f, 1.0f, 0.0f};
+    float vfovDeg = 42.0f;
+    CameraType type = CameraType::kPerspective;
+    float lensRadius = 0.0f;
+    float focalDistance = 1e6f;
+    float screenWindow[4] = {-1.0f, 1.0f, -1.0f, 1.0f};
+    bool hasScreenWindow = false;
+    bool fovShorterAxis = false;
+    bool flipX = false;
+    float shutterOpen = 0.0f;
+    float shutterClose = 0.0f;
+    bool hasEndPose = false;
+    Point3f endPosition{0.0f, 1.0f, 3.6f};
+    Point3f endLookAt{0.0f, 1.0f, 0.0f};
+    Vec3f endUp{0.0f, 1.0f, 0.0f};
+    int apertureBlades = 0;
+    float apertureRotation = 0.0f;
+    float vignetteStrength = 0.0f;
+    uint32_t lensPresetId = 0u;
+    float focalLengthMm = 50.0f;
+};
+
+struct NamedCamera {
+    std::string name;
+    CameraParams params;
+};
+
+struct SceneData {
+    std::string name;
+    HostTriangleMesh mesh;
+    std::vector<HostTriangleMesh> blasMeshes;
+    std::vector<HostInstanceDesc> instances;
+    std::vector<GpuMaterial> materials;
+    std::vector<GpuAreaLight> areaLights;
+    std::vector<GpuPunctualLight> punctualLights;
+    std::vector<HostTexture> textures;
+    HostEnvMap envMap;
+    std::string envMapPath;
+    float envIntensity = 1.0f;
+    float envRotationDeg = 0.0f;
+    CameraParams defaultCamera;
+    std::vector<NamedCamera> cameras;
+    bool hasCamera = false;
+    uint32_t filmWidth = 0;
+    uint32_t filmHeight = 0;
+    bool hasFilmResolution = false;
+    bool enableSky = false;
+    float skyIntensity = 1.0f;
+    bool usePhysicalSky = false;
+    PhysicalSkyParams physicalSky;
+    std::vector<GpuMedium> media;
+    std::vector<HostVolumeGrid> volumes;
+    std::vector<GpuCurve> curves;
+    std::vector<GpuSpherePrim> spherePrims;
+    std::vector<TriGeomMotion> triMotion;
+    std::vector<Mat4f> instanceEndTransforms;
+    SceneAnimationData animation;
+    std::vector<GpuProceduralNode> proceduralNodes;
+};
+
+struct DeviceSceneView {
+    const CWBVHNode* bvhNodes = nullptr;
+    const CWBVHNode* tlasNodes = nullptr;
+    const GpuInstance* instances = nullptr;
+    uint32_t instanceCount = 0;
+    const TriGeom* triGeom = nullptr;
+    const TriShading* triShading = nullptr;
+    const GpuMaterial* materials = nullptr;
+    const cudaTextureObject_t* textures = nullptr;
+    const float* textureDims = nullptr;
+    uint32_t textureCount = 0;
+    const LightBVHNode* lightNodes = nullptr;
+    const GpuAreaLight* lights = nullptr;
+    uint32_t lightNodeCount = 0;
+    uint32_t lightCount = 0;
+    const GpuPunctualLight* punctualLights = nullptr;
+    uint32_t punctualLightCount = 0;
+    DeviceEnvMapView envMap;
+    bool enableSky = false;
+    float skyIntensity = 1.0f;
+    Point3f worldBoundsMin{0.0f, 0.0f, 0.0f};
+    Vec3f worldBoundsInvDiag{1.0f, 1.0f, 1.0f};
+    const GpuMedium* media = nullptr;
+    uint32_t mediumCount = 0u;
+    const cudaTextureObject_t* volumeTextures = nullptr;
+    const float* volumeMajorants = nullptr;
+    const GpuCurve* curves = nullptr;
+    uint32_t curveCount = 0u;
+    const GpuSpherePrim* spherePrims = nullptr;
+    uint32_t spherePrimCount = 0u;
+    const TriGeomMotion* triMotion = nullptr;
+    const GpuInstanceMotion* instanceMotion = nullptr;
+    uint32_t hasGeomMotionBlur = 0u;
+    const uint32_t* specularTris = nullptr;
+    uint32_t specularTriCount = 0u;
+    const GpuProceduralNode* proceduralNodes = nullptr;
+    uint32_t proceduralNodeCount = 0u;
+};
+
+class SceneResource {
+public:
+    void Build(const SceneData& scene, uint32_t maxTextureDim = 0,
+               const std::string& bvhCachePath = "",
+               RayTraceBackend requestedBackend = RayTraceBackend::kCWBVH8);
+    void RebuildAccel(const SceneData& scene, const std::string& bvhCachePath,
+                      RayTraceBackend requestedBackend);
+    void RefitInstances(const SceneData& scene);
+    void RefitFlatMesh(const SceneData& scene);
+    void SetEnvMap(const HostEnvMap& env, float intensity, float rotDeg);
+    void SetEnvIntensity(float intensity) { envMap_.SetIntensity(intensity); }
+    void SetEnvRotationDeg(float rotDeg) { envMap_.SetRotationDeg(rotDeg); }
+
+    DeviceSceneView View() const;
+    bool UsingOptix() const { return usingOptix_; }
+    const char* BackendName() const { return usingOptix_ ? "OptiX" : "CWBVH8"; }
+    const OptixBackend& Optix() const { return optix_; }
+    BVHStats GetBVHStats() const { return usingOptix_ ? optix_.Stats() : accel_.Stats(); }
+    bool IsTwoLevel() const { return usingOptix_ ? optix_.IsTwoLevel() : accel_.IsTwoLevel(); }
+    uint32_t InstanceCount() const {
+        return usingOptix_ ? optix_.InstanceCount() : accel_.InstanceCount();
+    }
+    uint32_t UniqueTriCount() const {
+        return usingOptix_ ? optix_.UniqueTriCount() : accel_.UniqueTriCount();
+    }
+    uint32_t MaxTraversalDepth() const { return usingOptix_ ? 0u : accel_.MaxTraversalDepth(); }
+    bool LoadedFromCache() const { return loadedFromCache_; }
+    uint32_t LightCount() const { return lightBvh_.LightCount(); }
+    uint32_t LightNodeCount() const { return lightBvh_.NodeCount(); }
+    uint32_t PunctualLightCount() const { return punctualLightCount_; }
+    uint32_t TextureCount() const { return textures_.Count(); }
+    size_t TextureVramBytes() const { return textures_.TotalVramBytes(); }
+    bool HasEnvMap() const { return envMap_.Valid(); }
+    bool HasMatte() const { return hasMatte_; }
+    bool HasGlossy() const { return hasGlossy_; }
+    bool HasGlassMirror() const { return hasGlassMirror_; }
+    bool HasSpecial() const { return hasSpecial_; }
+    bool HasMedia() const { return mediumCount_ > 0u; }
+    uint32_t MediumCount() const { return mediumCount_; }
+    bool HasExtraPrims() const { return curveCount_ > 0u || spherePrimCount_ > 0u; }
+    bool HasGeomMotionBlur() const { return hasGeomMotionBlur_; }
+    const CWBVHBackend& Accel() const { return accel_; }
+    const LightBVHResource& LightBVH() const { return lightBvh_; }
+    const EnvMapResource& EnvMap() const { return envMap_; }
+
+private:
+    CWBVHBackend accel_;
+    OptixBackend optix_;
+    bool usingOptix_ = false;
+    LightBVHResource lightBvh_;
+    DeviceBuffer<GpuPunctualLight> dPunctualLights_;
+    uint32_t punctualLightCount_ = 0;
+    DeviceBuffer<GpuMaterial> dMaterials_;
+    GpuTextureSet textures_;
+    EnvMapResource envMap_;
+    bool enableSky_ = false;
+    float skyIntensity_ = 1.0f;
+    bool hasMatte_ = false;
+    bool hasGlossy_ = false;
+    bool hasGlassMirror_ = false;
+    bool hasSpecial_ = false;
+    bool loadedFromCache_ = false;
+    Point3f worldBoundsMin_{0.0f, 0.0f, 0.0f};
+    Vec3f worldBoundsInvDiag_{1.0f, 1.0f, 1.0f};
+    DeviceBuffer<GpuMedium> dMedia_;
+    GpuVolumeSet volumes_;
+    uint32_t mediumCount_ = 0u;
+    DeviceBuffer<GpuCurve> dCurves_;
+    DeviceBuffer<GpuSpherePrim> dSpherePrims_;
+    uint32_t curveCount_ = 0u;
+    uint32_t spherePrimCount_ = 0u;
+    bool hasGeomMotionBlur_ = false;
+    DeviceBuffer<uint32_t> dSpecularTris_;
+    uint32_t specularTriCount_ = 0u;
+    DeviceBuffer<GpuProceduralNode> dProceduralNodes_;
+    uint32_t proceduralNodeCount_ = 0u;
+};
+
+// Compute bounding-box camera framing for scenes without an explicit camera
+CameraParams AutoFrameCamera(const SceneData& scene);
+
+// Mesh construction helpers
+void AddTriangle(SceneData& scene, const Point3f& v0, const Point3f& v1, const Point3f& v2,
+                 const Normal3f& n0, const Normal3f& n1, const Normal3f& n2, const Vec2f& uv0,
+                 const Vec2f& uv1, const Vec2f& uv2, uint32_t matId,
+                 const Vec3f& emission = Vec3f(0.0f), float emissionFluxScale = 1.0f);
+
+void AddTriangle(SceneData& scene, const Point3f& v0, const Point3f& v1, const Point3f& v2,
+                 const Normal3f& n0, const Normal3f& n1, const Normal3f& n2, uint32_t matId,
+                 const Vec3f& emission = Vec3f(0.0f));
+
+void AddQuad(SceneData& scene, const Point3f& v0, const Point3f& v1, const Point3f& v2,
+             const Point3f& v3, uint32_t matId, const Vec3f& emission = Vec3f(0.0f));
+
+void AddBox(SceneData& scene, const Point3f& pMin, const Point3f& pMax, const Point3f& pivot,
+            float rotYDeg, uint32_t matId, const Vec3f& emission = Vec3f(0.0f));
+
+void AddSphere(SceneData& scene, const Point3f& center, float radius, uint32_t matId, int segU = 48,
+               int segV = 24, const Vec3f& emission = Vec3f(0.0f));
+
+} // namespace pbrt

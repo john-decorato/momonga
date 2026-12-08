@@ -1,0 +1,434 @@
+#pragma once
+
+#include "accel/bvh_common.cuh"
+#include "accel/extra_primitives.cuh"
+#include "core/cuda_check.cuh"
+#include "core/math.cuh"
+#include "gpu/wavefront_queues.cuh"
+#include "materials/material.cuh"
+#include "materials/medium_stack.cuh"
+#include "media/medium.cuh"
+#include "scene/scene.hpp"
+
+namespace pbrt {
+
+PBRT_D uint32_t WarpAtomicInc(uint32_t* counter) {
+#if defined(__CUDA_ARCH__)
+    uint32_t mask = __activemask();
+    uint32_t laneId = 0u;
+    asm("mov.u32 %0, %%laneid;" : "=r"(laneId));
+    uint32_t activeCount = static_cast<uint32_t>(__popc(mask));
+    uint32_t leader = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
+    uint32_t base = 0u;
+    if (laneId == leader) {
+        base = atomicAdd(counter, activeCount);
+    }
+    base = __shfl_sync(mask, base, static_cast<int>(leader));
+    uint32_t prefix = static_cast<uint32_t>(__popc(mask & ((1u << laneId) - 1u)));
+    return base + prefix;
+#else
+    (void)counter;
+    return 0u;
+#endif
+}
+
+PBRT_D void AddFilmRadiance(FilmBuffer::View film, uint32_t pix, const Vec3f& c,
+                            bool isDirect = false) {
+    if (!IsFinite(c)) return;
+#if defined(__CUDA_ARCH__)
+    if (c.x != 0.0f) atomicAdd(&film.accumR[pix], c.x);
+    if (c.y != 0.0f) atomicAdd(&film.accumG[pix], c.y);
+    if (c.z != 0.0f) atomicAdd(&film.accumB[pix], c.z);
+    if (isDirect) {
+        if (c.x != 0.0f && film.directR != nullptr) atomicAdd(&film.directR[pix], c.x);
+        if (c.y != 0.0f && film.directG != nullptr) atomicAdd(&film.directG[pix], c.y);
+        if (c.z != 0.0f && film.directB != nullptr) atomicAdd(&film.directB[pix], c.z);
+    }
+#else
+    (void)film;
+    (void)pix;
+    (void)isDirect;
+#endif
+}
+
+PBRT_D void PushMaterialHit(MaterialEvalQueue::View q, const Point3f& p, float errDist,
+                            const Vec3f& wo, const Normal3f& ng, const Normal3f& ns,
+                            uint32_t dpduOct, bool writeDpdu, const Vec3f& beta, const Vec2f& uv,
+                            uint32_t matIdFlags, uint32_t pix, uint64_t mediumStack,
+                            float coneWidth, float coneSpread, float coneFootprint,
+                            float rayTime = 0.0f, float heroLambda = 0.0f) {
+    uint32_t idx = WarpAtomicInc(q.count);
+    if (idx >= q.capacity) return;
+    q.px[idx] = p.x;
+    q.py[idx] = p.y;
+    q.pz[idx] = p.z;
+    q.errDist[idx] = errDist;
+    q.woOct[idx] = EncodeOctUnit(wo);
+    q.ngOct[idx] = EncodeOctUnit(ng);
+    q.nsOct[idx] = EncodeOctUnit(ns);
+    if (writeDpdu) {
+        q.dpduOct[idx] = dpduOct;
+    }
+    q.betaR[idx] = beta.x;
+    q.betaG[idx] = beta.y;
+    q.betaB[idx] = beta.z;
+    q.uvX[idx] = uv.x;
+    q.uvY[idx] = uv.y;
+    q.matIdFlags[idx] = matIdFlags;
+    q.pixelIdx[idx] = pix;
+    if (q.mediumStack != nullptr) q.mediumStack[idx] = mediumStack;
+    if (q.coneWidth != nullptr) q.coneWidth[idx] = coneWidth;
+    if (q.coneSpread != nullptr) q.coneSpread[idx] = coneSpread;
+    if (q.coneFootprint != nullptr) q.coneFootprint[idx] = coneFootprint;
+    if (q.rayTime != nullptr) q.rayTime[idx] = rayTime;
+    if (q.heroLambda != nullptr) q.heroLambda[idx] = heroLambda;
+}
+
+PBRT_D void PushSssWalkHit(SubsurfaceWalkQueue::View q, const Point3f& p, float hitT, float errDist,
+                           const Vec3f& wo, const Normal3f& ng, const Normal3f& ns,
+                           const Vec3f& beta, uint32_t matId, uint32_t pix, uint64_t mediumStack,
+                           float coneWidth, float coneSpread, float rayTime = 0.0f,
+                           float heroLambda = 0.0f) {
+    uint32_t idx = WarpAtomicInc(q.count);
+    if (idx >= q.capacity) return;
+    q.px[idx] = p.x;
+    q.py[idx] = p.y;
+    q.pz[idx] = p.z;
+    q.hitDist[idx] = hitT;
+    q.errDist[idx] = errDist;
+    q.woOct[idx] = EncodeOctUnit(wo);
+    q.ngOct[idx] = EncodeOctUnit(ng);
+    q.nsOct[idx] = EncodeOctUnit(ns);
+    q.betaR[idx] = beta.x;
+    q.betaG[idx] = beta.y;
+    q.betaB[idx] = beta.z;
+    q.matId[idx] = matId;
+    q.pixelIdx[idx] = pix;
+    q.mediumStack[idx] = mediumStack;
+    q.coneWidth[idx] = coneWidth;
+    q.coneSpread[idx] = coneSpread;
+    if (q.rayTime != nullptr) q.rayTime[idx] = rayTime;
+    if (q.heroLambda != nullptr) q.heroLambda[idx] = heroLambda;
+}
+
+PBRT_D void PushMissItem(MissQueue::View missQ, const Vec3f& dir, const Vec3f& beta, float prevPdf,
+                         uint32_t rayFlags, uint32_t pix, float heroLambda = 0.0f) {
+    uint32_t mIdx = WarpAtomicInc(missQ.count);
+    if (mIdx < missQ.capacity) {
+        missQ.dx[mIdx] = dir.x;
+        missQ.dy[mIdx] = dir.y;
+        missQ.dz[mIdx] = dir.z;
+        missQ.betaR[mIdx] = beta.x;
+        missQ.betaG[mIdx] = beta.y;
+        missQ.betaB[mIdx] = beta.z;
+        missQ.prevPdf[mIdx] = prevPdf;
+        missQ.flags[mIdx] = rayFlags;
+        missQ.pixelIdx[mIdx] = pix;
+        if (missQ.heroLambda != nullptr) missQ.heroLambda[mIdx] = heroLambda;
+    }
+}
+
+PBRT_D bool RayOverlapsAnyMedium(const DeviceSceneView& scene, const Ray& ray, float hitT) {
+    if (scene.media == nullptr || scene.mediumCount == 0u) return false;
+    for (uint32_t m = 0u; m < scene.mediumCount; ++m) {
+        float t0 = 0.0f;
+        float t1 = 0.0f;
+        if (IntersectMediumAABB(ray.o, ray.d, hitT, scene.media[m], &t0, &t1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+PBRT_D void PushMediumRayItem(MediumRayQueue::View mq, const Ray& ray, uint32_t prevNOct,
+                              float prevPdf, uint32_t packedPix, uint64_t mediumStack,
+                              float coneWidth, float coneSpread, const Vec3f& beta, float hitT,
+                              uint32_t triIdx, uint32_t instIdx, float b1, float b2,
+                              const Vec3f& objPError, float rayTime = 0.0f,
+                              float heroLambda = 0.0f) {
+    uint32_t idx = WarpAtomicInc(mq.count);
+    if (idx >= mq.capacity) return;
+    mq.ox[idx] = ray.o.x;
+    mq.oy[idx] = ray.o.y;
+    mq.oz[idx] = ray.o.z;
+    mq.dx[idx] = ray.d.x;
+    mq.dy[idx] = ray.d.y;
+    mq.dz[idx] = ray.d.z;
+    mq.betaR[idx] = beta.x;
+    mq.betaG[idx] = beta.y;
+    mq.betaB[idx] = beta.z;
+    mq.prevNOct[idx] = prevNOct;
+    mq.prevPdf[idx] = prevPdf;
+    mq.pixelIdx[idx] = packedPix;
+    mq.mediumStack[idx] = mediumStack;
+    mq.coneWidth[idx] = coneWidth;
+    mq.coneSpread[idx] = coneSpread;
+    mq.hitT[idx] = hitT;
+    mq.triIdx[idx] = triIdx;
+    mq.instIdx[idx] = instIdx;
+    mq.b1[idx] = b1;
+    mq.b2[idx] = b2;
+    mq.errX[idx] = objPError.x;
+    mq.errY[idx] = objPError.y;
+    mq.errZ[idx] = objPError.z;
+    if (mq.rayTime != nullptr) mq.rayTime[idx] = rayTime;
+    if (mq.heroLambda != nullptr) mq.heroLambda[idx] = heroLambda;
+}
+
+PBRT_D void
+PushMaterialByCategory(const GpuMaterial& mat, MaterialEvalQueue::View matteQ,
+                       MaterialEvalQueue::View glossyQ, MaterialEvalQueue::View glassMirrorQ,
+                       MaterialEvalQueue::View specialMatQ, const Point3f& p, float errDist,
+                       const Vec3f& wo, const Normal3f& ng, const Normal3f& ns, uint32_t dpduOct,
+                       bool writeDpdu, const Vec3f& beta, const Vec2f& uv, uint32_t matIdFlags,
+                       uint32_t pix, uint64_t mediumStack, float coneWidth, float coneSpread,
+                       float coneFootprint, float rayTime = 0.0f, float heroLambda = 0.0f) {
+    auto cat = static_cast<MaterialCategory>(mat.category);
+    if (cat == MaterialCategory::kMatte) {
+        PushMaterialHit(matteQ, p, errDist, wo, ng, ns, dpduOct, writeDpdu, beta, uv, matIdFlags,
+                        pix, mediumStack, coneWidth, coneSpread, coneFootprint, rayTime,
+                        heroLambda);
+    } else if (cat == MaterialCategory::kGlossy) {
+        PushMaterialHit(glossyQ, p, errDist, wo, ng, ns, dpduOct, writeDpdu, beta, uv, matIdFlags,
+                        pix, mediumStack, coneWidth, coneSpread, coneFootprint, rayTime,
+                        heroLambda);
+    } else if (cat == MaterialCategory::kGlassMirror) {
+        PushMaterialHit(glassMirrorQ, p, errDist, wo, ng, ns, dpduOct, writeDpdu, beta, uv,
+                        matIdFlags, pix, mediumStack, coneWidth, coneSpread, coneFootprint, rayTime,
+                        heroLambda);
+    } else if (specialMatQ.px != nullptr) {
+        PushMaterialHit(specialMatQ, p, errDist, wo, ng, ns, dpduOct, writeDpdu, beta, uv,
+                        matIdFlags, pix, mediumStack, coneWidth, coneSpread, coneFootprint, rayTime,
+                        heroLambda);
+    }
+}
+
+PBRT_D void
+ProcessExtraPrimitiveHit(const DeviceSceneView& scene, const Ray& ray, Vec3f beta, uint32_t pix,
+                         uint32_t depth, const ExtraPrimHit& eh, uint64_t mediumStack,
+                         float coneWidth, float coneSpread, MaterialEvalQueue::View matteQ,
+                         MaterialEvalQueue::View glossyQ, MaterialEvalQueue::View glassMirrorQ,
+                         MaterialEvalQueue::View specialMatQ, SubsurfaceWalkQueue::View sssWalkQ,
+                         FilmBuffer::View film, float rayTime = 0.0f, float heroLambda = 0.0f) {
+    Vec3f wo = -ray.d;
+    float hitConeWidth = coneWidth + eh.t * coneSpread;
+    float errDist = Dot(Abs(eh.ng), eh.pError);
+
+    if (mediumStack != kEmptyMediumStack) {
+        uint16_t topId = TopMediumMatId(mediumStack);
+        if (topId != kAirMediumMatId) {
+            const Vec3f sigma = scene.materials[topId].attenuationSigma;
+            if (sigma.x > 0.0f || sigma.y > 0.0f || sigma.z > 0.0f) {
+                beta *= Vec3f(expf(-sigma.x * eh.t), expf(-sigma.y * eh.t), expf(-sigma.z * eh.t));
+            }
+        }
+    }
+    if (depth == 0u) {
+        if (film.depthAccum != nullptr) film.depthAccum[pix] += eh.t;
+        if (film.posX != nullptr) {
+            film.posX[pix] += eh.p.x;
+            film.posY[pix] += eh.p.y;
+            film.posZ[pix] += eh.p.z;
+        }
+        if (film.objectId != nullptr) {
+            film.objectId[pix] = eh.matId + 1u;
+        }
+    }
+
+    const GpuMaterial mat = scene.materials[eh.matId];
+    if (sssWalkQ.px != nullptr &&
+        static_cast<MaterialType>(mat.type) == MaterialType::kSubsurface &&
+        LengthSquared(eh.ng) > 0.0f) {
+        PushSssWalkHit(sssWalkQ, eh.p, eh.t, errDist, wo, eh.ng, eh.ns, beta, eh.matId, pix,
+                       mediumStack, hitConeWidth, coneSpread, rayTime, heroLambda);
+        return;
+    }
+
+    uint32_t matIdFlags = (eh.matId & kMatIdMask) | kMatFlagHasTangent;
+    Frame tFrame = Frame::FromZAndTangent(eh.ns, eh.dpdu);
+    uint32_t dpduOct = EncodeOctUnit(tFrame.x);
+    PushMaterialByCategory(mat, matteQ, glossyQ, glassMirrorQ, specialMatQ, eh.p, errDist, wo,
+                           eh.ng, eh.ns, dpduOct, true, beta, eh.uv, matIdFlags, pix, mediumStack,
+                           hitConeWidth, coneSpread, hitConeWidth, rayTime, heroLambda);
+}
+
+template <bool kTwoLevel>
+PBRT_D void ProcessClosestHitSurface(
+    const DeviceSceneView& scene, const Ray& ray, uint32_t prevNOct, float prevPdf,
+    uint32_t rayFlags, Vec3f beta, uint32_t pix, uint32_t depth, uint32_t triIdx, uint32_t instIdx,
+    float hitT, float b1, float b2, const Vec3f& objPError, uint64_t mediumStack, float coneWidth,
+    float coneSpread, HitAreaLightQueue::View lightQ, MaterialEvalQueue::View matteQ,
+    MaterialEvalQueue::View glossyQ, MaterialEvalQueue::View glassMirrorQ,
+    MaterialEvalQueue::View specialMatQ, SubsurfaceWalkQueue::View sssWalkQ, FilmBuffer::View film,
+    float rayTime = 0.0f, float heroLambda = 0.0f) {
+    const TriShading ts = scene.triShading[triIdx];
+    TriGeom tg = scene.triGeom[triIdx];
+    if (scene.triMotion != nullptr && rayTime > 0.0f) {
+        const TriGeomMotion& tm = scene.triMotion[triIdx];
+        tg.v0 += tm.dv0 * rayTime;
+        tg.v1 += tm.dv1 * rayTime;
+        tg.v2 += tm.dv2 * rayTime;
+    }
+    float b0 = 1.0f - b1 - b2;
+    Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
+    Vec3f pErr = objPError;
+    Normal3f ns = Normalize(b0 * ts.n0 + b1 * ts.n1 + b2 * ts.n2);
+    Normal3f ng = ts.geomNormal;
+    Vec2f uv = b0 * ts.uv0 + b1 * ts.uv1 + b2 * ts.uv2;
+    Vec3f wo = -ray.d;
+
+    const GpuMaterial mat = scene.materials[ts.matId];
+    bool needTangent = (mat.normalTexId >= 0) || (mat.bumpTexId >= 0) ||
+                       (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) ||
+                       (static_cast<MaterialType>(mat.type) == MaterialType::kHair);
+    bool hasAnyTex = (mat.albedoTexId >= 0) || (mat.normalTexId >= 0) || (mat.bumpTexId >= 0) ||
+                     (mat.roughMetalTexId >= 0) || (mat.specularTexId >= 0) ||
+                     (mat.extraTexId >= 0);
+
+    Vec3f dpdu(0.0f);
+    Vec3f dpdv(0.0f);
+    if (needTangent) {
+        Vec2f duv02 = ts.uv0 - ts.uv2;
+        Vec2f duv12 = ts.uv1 - ts.uv2;
+        float det = duv02.x * duv12.y - duv02.y * duv12.x;
+        if (fabsf(det) > 1e-8f) {
+            float invDet = 1.0f / det;
+            Vec3f dp02 = tg.v0 - tg.v2;
+            Vec3f dp12 = tg.v1 - tg.v2;
+            dpdu = (duv12.y * dp02 - duv02.y * dp12) * invDet;
+            dpdv = (-duv12.x * dp02 + duv02.x * dp12) * invDet;
+        }
+    }
+
+    float uvScale = 0.0f;
+    if (hasAnyTex) {
+        Vec3f e0 = tg.v1 - tg.v0;
+        Vec3f e1 = tg.v2 - tg.v0;
+        if constexpr (kTwoLevel) {
+            if (instIdx != 0xFFFFFFFFu) {
+                const GpuInstance inst = scene.instances[instIdx];
+                e0 = TransformVector3x4(inst.objToWorld, e0);
+                e1 = TransformVector3x4(inst.objToWorld, e1);
+            }
+        }
+        float uvArea = fabsf((ts.uv1.x - ts.uv0.x) * (ts.uv2.y - ts.uv0.y) -
+                             (ts.uv1.y - ts.uv0.y) * (ts.uv2.x - ts.uv0.x));
+        float worldArea = Length(Cross(e0, e1));
+        uvScale = sqrtf(fmaxf(1e-12f, uvArea) / fmaxf(1e-12f, worldArea));
+    }
+
+    if constexpr (kTwoLevel) {
+        if (instIdx != 0xFFFFFFFFu) {
+            const GpuInstance inst = scene.instances[instIdx];
+            float o2w[12];
+            float w2o[12];
+            if (scene.instanceMotion != nullptr && rayTime > 0.0f) {
+                LerpMatrix3x4(inst.objToWorld, scene.instanceMotion[instIdx].objToWorldEnd, rayTime,
+                              o2w);
+                LerpMatrix3x4(inst.worldToObj, scene.instanceMotion[instIdx].worldToObjEnd, rayTime,
+                              w2o);
+            } else {
+                for (int k = 0; k < 12; ++k) {
+                    o2w[k] = inst.objToWorld[k];
+                    w2o[k] = inst.worldToObj[k];
+                }
+            }
+            pErr = TransformPointError3x4(o2w, p, pErr);
+            p = TransformPoint3x4(o2w, p);
+            ns = TransformNormalInvT3x4(w2o, ns);
+            ng = TransformNormalInvT3x4(w2o, ng);
+            if (needTangent) {
+                dpdu = TransformVector3x4(o2w, dpdu);
+                dpdv = TransformVector3x4(o2w, dpdv);
+            }
+        }
+    }
+
+    float hitConeWidth = coneWidth + hitT * coneSpread;
+    float errDist = Dot(Abs(ng), pErr);
+
+    if ((rayFlags & kPixelFlagSubsurface) != 0u && sssWalkQ.px != nullptr) {
+        PushSssWalkHit(sssWalkQ, p, hitT, errDist, wo, ng, ns, beta, ts.matId, pix, mediumStack,
+                       hitConeWidth, coneSpread, rayTime, heroLambda);
+        return;
+    }
+
+    if (mediumStack != kEmptyMediumStack) {
+        uint16_t topId = TopMediumMatId(mediumStack);
+        if (topId != kAirMediumMatId) {
+            const Vec3f sigma = scene.materials[topId].attenuationSigma;
+            if (sigma.x > 0.0f || sigma.y > 0.0f || sigma.z > 0.0f) {
+                beta *= Vec3f(expf(-sigma.x * hitT), expf(-sigma.y * hitT), expf(-sigma.z * hitT));
+            }
+        }
+    }
+    if (depth == 0u) {
+        if (film.depthAccum != nullptr) film.depthAccum[pix] += hitT;
+        if (film.posX != nullptr) {
+            film.posX[pix] += p.x;
+            film.posY[pix] += p.y;
+            film.posZ[pix] += p.z;
+        }
+        if (film.objectId != nullptr) {
+            film.objectId[pix] = (instIdx != 0xFFFFFFFFu) ? (instIdx + 1u) : (ts.matId + 1u);
+        }
+    }
+    if (ts.lightId >= 0) {
+        Normal3f prevN = DecodeOctUnit(prevNOct);
+        uint32_t lIdx = WarpAtomicInc(lightQ.count);
+        if (lIdx < lightQ.capacity) {
+            lightQ.prevOx[lIdx] = ray.o.x;
+            lightQ.prevOy[lIdx] = ray.o.y;
+            lightQ.prevOz[lIdx] = ray.o.z;
+            lightQ.prevNx[lIdx] = prevN.x;
+            lightQ.prevNy[lIdx] = prevN.y;
+            lightQ.prevNz[lIdx] = prevN.z;
+            lightQ.dirX[lIdx] = ray.d.x;
+            lightQ.dirY[lIdx] = ray.d.y;
+            lightQ.dirZ[lIdx] = ray.d.z;
+            lightQ.betaR[lIdx] = beta.x;
+            lightQ.betaG[lIdx] = beta.y;
+            lightQ.betaB[lIdx] = beta.z;
+            lightQ.hitDist[lIdx] = hitT;
+            lightQ.prevPdf[lIdx] = prevPdf;
+            lightQ.uvX[lIdx] = uv.x;
+            lightQ.uvY[lIdx] = uv.y;
+            lightQ.lightId[lIdx] = static_cast<uint32_t>(ts.lightId);
+            lightQ.pixelIdx[lIdx] = pix;
+            lightQ.flags[lIdx] = rayFlags;
+            if (lightQ.heroLambda != nullptr) lightQ.heroLambda[lIdx] = heroLambda;
+        }
+        if (mat.emissiveTexId < 0) {
+            if (depth == 0u) {
+                film.albedoR[pix] += 1.0f;
+                film.albedoG[pix] += 1.0f;
+                film.albedoB[pix] += 1.0f;
+                Normal3f nVis = FaceForward(ns, wo);
+                film.normalX[pix] += nVis.x;
+                film.normalY[pix] += nVis.y;
+                film.normalZ[pix] += nVis.z;
+            }
+            return;
+        }
+    }
+
+    uint32_t matIdFlags = ts.matId & kMatIdMask;
+    uint32_t dpduOct = 0u;
+    if (needTangent) {
+        Frame tFrame = Frame::FromZAndTangent(ns, dpdu);
+        dpduOct = EncodeOctUnit(tFrame.x);
+        matIdFlags |= kMatFlagHasTangent;
+        if (Dot(tFrame.y, dpdv) > 0.0f) {
+            matIdFlags |= kMatFlagBitangentSignNeg;
+        }
+    }
+
+    float coneFootprint =
+        hasAnyTex ? (hitConeWidth * uvScale / fmaxf(0.15f, fabsf(Dot(ns, wo)))) : 0.0f;
+
+    PushMaterialByCategory(mat, matteQ, glossyQ, glassMirrorQ, specialMatQ, p, errDist, wo, ng, ns,
+                           dpduOct, needTangent, beta, uv, matIdFlags, pix, mediumStack,
+                           hitConeWidth, coneSpread, coneFootprint, rayTime, heroLambda);
+}
+
+} // namespace pbrt

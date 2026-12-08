@@ -1,0 +1,99 @@
+LookAt 0 1.0 3.6  0 0.9 0  0 1 0
+Camera "perspective" "float fov" [ 40 ]
+Film "image" "integer xresolution" [ 800 ] "integer yresolution" [ 600 ]
+
+WorldBegin
+
+Texture "checker_tex" "spectrum" "imagemap" "string filename" [ "checker.png" ]
+
+MakeNamedMaterial "white_wall" "string type" "matte" "rgb Kd" [ 0.74 0.74 0.74 ]
+MakeNamedMaterial "red_wall" "string type" "matte" "rgb Kd" [ 0.65 0.06 0.06 ]
+MakeNamedMaterial "green_wall" "string type" "matte" "rgb Kd" [ 0.12 0.48 0.15 ]
+MakeNamedMaterial "tex_floor" "string type" "matte" "texture Kd" "checker_tex"
+MakeNamedMaterial "gold_metal" "string type" "metal" "rgb eta" [ 0.18 0.42 1.37 ] "rgb k" [ 3.42 2.35 1.77 ] "float roughness" [ 0.12 ]
+MakeNamedMaterial "clear_glass" "string type" "glass" "rgb Kt" [ 0.96 0.99 0.99 ] "float eta" [ 1.52 ] "float roughness" [ 0.0 ]
+
+ObjectBegin "pedestal_cube"
+    NamedMaterial "white_wall"
+    Shape "plymesh" "string filename" [ "cube.ply" ]
+ObjectEnd
+
+# Floor
+AttributeBegin
+    NamedMaterial "tex_floor"
+    Shape "trianglemesh"
+        "point P" [ -1.1 0 1.1   1.1 0 1.1   1.1 0 -1.1   -1.1 0 -1.1 ]
+        "float uv" [ 0 0   2 0   2 2   0 2 ]
+        "integer indices" [ 0 1 2  0 2 3 ]
+AttributeEnd
+
+# Ceiling
+AttributeBegin
+    NamedMaterial "white_wall"
+    Shape "trianglemesh"
+        "point P" [ -1.1 2.0 -1.1   1.1 2.0 -1.1   1.1 2.0 1.1   -1.1 2.0 1.1 ]
+        "integer indices" [ 0 1 2  0 2 3 ]
+AttributeEnd
+
+# Back wall
+AttributeBegin
+    NamedMaterial "white_wall"
+    Shape "trianglemesh"
+        "point P" [ -1.1 0 -1.1   1.1 0 -1.1   1.1 2.0 -1.1   -1.1 2.0 -1.1 ]
+        "integer indices" [ 0 1 2  0 2 3 ]
+AttributeEnd
+
+# Left red wall
+AttributeBegin
+    NamedMaterial "red_wall"
+    Shape "trianglemesh"
+        "point P" [ -1.1 0 1.1   -1.1 0 -1.1   -1.1 2.0 -1.1   -1.1 2.0 1.1 ]
+        "integer indices" [ 0 1 2  0 2 3 ]
+AttributeEnd
+
+# Right green wall
+AttributeBegin
+    NamedMaterial "green_wall"
+    Shape "trianglemesh"
+        "point P" [ 1.1 0 -1.1   1.1 0 1.1   1.1 2.0 1.1   1.1 2.0 -1.1 ]
+        "integer indices" [ 0 1 2  0 2 3 ]
+AttributeEnd
+
+# Ceiling Area Light
+AttributeBegin
+    AreaLightSource "diffuse" "rgb L" [ 18 16 14 ]
+    NamedMaterial "white_wall"
+    Shape "trianglemesh"
+        "point P" [ -0.35 1.995 -0.35   0.35 1.995 -0.35   0.35 1.995 0.35   -0.35 1.995 0.35 ]
+        "integer indices" [ 0 1 2  0 2 3 ]
+AttributeEnd
+
+# Instanced PLY pedestal + gold sphere
+AttributeBegin
+    Translate -0.42 0.45 -0.25
+    Rotate 22 0 1 0
+    Scale 0.55 0.90 0.55
+    ObjectInstance "pedestal_cube"
+AttributeEnd
+
+AttributeBegin
+    NamedMaterial "gold_metal"
+    Translate -0.42 1.16 -0.25
+    Shape "sphere" "float radius" [ 0.26 ]
+AttributeEnd
+
+# Short PLY cube + glass sphere
+AttributeBegin
+    Translate 0.40 0.24 0.30
+    Rotate -18 0 1 0
+    Scale 0.58 0.48 0.58
+    ObjectInstance "pedestal_cube"
+AttributeEnd
+
+AttributeBegin
+    NamedMaterial "clear_glass"
+    Translate 0.40 0.76 0.30
+    Shape "sphere" "float radius" [ 0.28 ]
+AttributeEnd
+
+WorldEnd

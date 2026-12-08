@@ -1,0 +1,16 @@
+{
+  "gpu-lint-and-format": {
+    "PostToolUse": [
+      {
+        "matcher": "write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "C:\\Users\\jd537\\AppData\\Local\\Python\\bin\\python.exe ..\\scripts\\hook_post_edit.py",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

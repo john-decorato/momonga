@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "pbrt-dev-tools-mcp": {
+      "command": "C:\\Users\\jd537\\AppData\\Local\\Python\\bin\\python.exe",
+      "args": [
+        "C:\\Users\\jd537\\Projects\\pbrt-wavefront\\scripts\\tools\\pbrt_mcp_server.py"
+      ],
+      "env": {
+        "PBRT_WORKSPACE_ROOT": "C:\\Users\\jd537\\Projects\\pbrt-wavefront",
+        "PYTHONUNBUFFERED": "1"
+      }
+    }
+  }
+}

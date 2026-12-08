@@ -1,0 +1,192 @@
+#pragma once
+
+#include "gpu/path_guiding.cuh"
+#include "gpu/restir_di.cuh"
+#include "gpu/restir_gi.cuh"
+#include "gpu/wavefront_queues.cuh"
+#include "sampling/pixel_filter.cuh"
+#include "scene/scene.hpp"
+
+#include <cstdint>
+
+namespace pbrt {
+
+enum class TonemapMode : int {
+    kACES = 0,
+    kReinhard = 1,
+    kLinearClamp = 2,
+    kAgX = 3,
+    kPBRNeutral = 4,
+};
+
+enum class AOVViewMode : int {
+    kBeauty = 0,
+    kDenoised = 1,
+    kAlbedo = 2,
+    kNormal = 3,
+    kDepth = 4,
+    kWorldPos = 5,
+    kRoughness = 6,
+    kMetallic = 7,
+    kObjectId = 8,
+    kDirect = 9,
+    kIndirect = 10,
+    kMotionVec = 11,
+};
+
+struct RenderSettings {
+    int maxDepth = 8;
+    int rrStartDepth = 3;
+    TonemapMode tonemap = TonemapMode::kACES;
+    AOVViewMode aovMode = AOVViewMode::kBeauty;
+    float exposure = 0.0f;
+    bool sortRays = true;
+    bool enableRestirDI = false;
+    bool enableRestirGI = false;
+    bool enablePathGuiding = false;
+    bool enableSmsCaustics = false;
+    uint32_t restirCandidates = 8u;
+    uint32_t restirSpatialSamples = 3u;
+    float adaptiveThreshold = 0.0f;
+    uint32_t adaptiveMinSpp = 8u;
+    PixelFilterType pixelFilter = PixelFilterType::kGaussian;
+    float filterRadius = 1.5f;
+    float indirectClamp = 0.0f;
+    bool enableSpectral = false;
+    float bloomStrength = 0.0f;
+    float bloomThreshold = 1.0f;
+};
+
+struct SampleStats {
+    uint64_t raysTraced = 0;
+    float gpuTimeMs = 0.0f;
+    float mraysPerSec = 0.0f;
+};
+
+struct RenderTile {
+    uint32_t x = 0;
+    uint32_t y = 0;
+    uint32_t w = 0;
+    uint32_t h = 0;
+};
+
+class WavefrontIntegrator {
+public:
+    WavefrontIntegrator() = default;
+    ~WavefrontIntegrator();
+
+    WavefrontIntegrator(const WavefrontIntegrator&) = delete;
+    WavefrontIntegrator& operator=(const WavefrontIntegrator&) = delete;
+
+    void Initialize(uint32_t width, uint32_t height);
+    void Resize(uint32_t width, uint32_t height);
+    void ResetFilm();
+    void ResetFilmAsync();
+    void ClearRestirHistory() {
+        hasPrevRestirFrame_ = false;
+        hasPrevGiFrame_ = false;
+        guidingGrid_.Reset();
+    }
+
+    void SetStream(cudaStream_t stream) { stream_ = stream; }
+    cudaStream_t Stream() const { return stream_; }
+    void SetActiveResolution(uint32_t width, uint32_t height);
+    void SetCompletedSampleCount(uint32_t count) { film_.sampleCount = count; }
+
+    SampleStats RenderSample(const SceneResource& scene, const CameraParams& cam,
+                             const RenderSettings& settings);
+    SampleStats RenderSamples(const SceneResource& scene, const CameraParams& cam,
+                              const RenderSettings& settings, uint32_t numSamples);
+    SampleStats RenderTileSamples(const SceneResource& scene, const CameraParams& cam,
+                                  const RenderSettings& settings, const RenderTile& tile,
+                                  uint32_t startSampleIdx, uint32_t numSamples);
+    SampleStats RenderTileBounceRange(const SceneResource& scene, const CameraParams& cam,
+                                      const RenderSettings& settings, const RenderTile& tile,
+                                      uint32_t sampleIdx, int startDepth, int endDepth);
+
+    void ResolveAOVs();
+    void ResolveAOVsAsync();
+    void ResolveAOVsTileAsync(const RenderTile& tile);
+    void TonemapToRGBA8(uchar4* deviceOutRgba8, const RenderSettings& settings, bool hasDenoised);
+    void TonemapToRGBA8Async(uchar4* deviceOutRgba8, uint32_t outWidth, uint32_t outHeight,
+                             const RenderSettings& settings, bool hasDenoised,
+                             bool preserveEmptyPixels = false);
+    void TonemapTileToRGBA8Async(uchar4* deviceOutRgba8, const RenderTile& tile,
+                                 const RenderSettings& settings, bool hasDenoised);
+
+    FilmBuffer& Film() { return film_; }
+    const FilmBuffer& Film() const { return film_; }
+    uint32_t SampleCount() const { return film_.sampleCount; }
+
+private:
+    void EnqueueTileBounceRange(const SceneResource& scene, const CameraParams& cam,
+                                const RenderSettings& settings, const RenderTile& tile,
+                                uint32_t sampleIdx, int startDepth, int endDepth);
+
+    RayQueue rayQueues_[2];
+    MissQueue missQueue_;
+    HitAreaLightQueue hitLightQueue_;
+    MaterialEvalQueue matteQueue_;
+    MaterialEvalQueue glossyQueue_;
+    MaterialEvalQueue glassMirrorQueue_;
+    MaterialEvalQueue specialMatQueue_;
+    SubsurfaceWalkQueue sssWalkQueue_;
+    MediumRayQueue mediumRayQueue_;
+    ShadowRayQueue shadowQueue_;
+    FilmBuffer film_;
+
+    DeviceBuffer<unsigned long long> dTotalRaysTraced_;
+    DeviceBuffer<uint32_t> dRayCursor_;
+    DeviceBuffer<uint32_t> dBvhOverflowBase_;
+    DeviceBuffer<uint16_t> dBvhOverflowMask_;
+    DeviceBuffer<uint32_t> dRayBuckets_;
+    DeviceBuffer<uint32_t> dSortedRayIdx_;
+    DeviceBuffer<uint32_t> dBucketCounts_;
+    DeviceBuffer<uint32_t> dBucketOffsets_;
+    uint32_t fixedGrid_ = 544;
+
+    // ReSTIR DI state
+    void EnsureRestirAllocated(uint32_t pixelCount);
+    PrimaryGBuffer restirGb_[2];
+    DiReservoirBuffer restirRes_[4];
+    DeviceBuffer<uint8_t> dRestirOccluded_;
+    DeviceBuffer<uint32_t> dRestirNeighborPix_;
+    DeviceBuffer<uint8_t> dRestirChosenSlot_;
+    GpuCamera prevRestirCam_{};
+    GpuCamera prevFrameCam_{};
+    bool hasPrevRestirFrame_ = false;
+    bool hasPrevFrameCam_ = false;
+    uint32_t curRestirGb_ = 0u;
+    uint32_t prevRestirRes_ = 3u;
+    uint32_t lastRestirW_ = 0u;
+    uint32_t lastRestirH_ = 0u;
+    uint32_t restirAllocatedPixels_ = 0u;
+
+    // Phase 5: ReSTIR GI & Online vMF Path Guiding state
+    void EnsureRestirGiAllocated(uint32_t pixelCount);
+    void EnsureGuidingAllocated(uint32_t tilePixels);
+    GiReservoirBuffer restirGiRes_[2];
+    GiReservoirBuffer giCurCapture_;
+    GiSnapshotBuffer giSnap_;
+    uint32_t restirGiAllocatedPixels_ = 0u;
+    uint32_t prevGiResIdx_ = 0u;
+    bool hasPrevGiFrame_ = false;
+    GpuCamera prevGiCam_{};
+    GuidingGridBuffer guidingGrid_;
+    GuidingTrainQueue guidingTrainQueue_;
+
+    // Phase 6: Spectral sidecar allocation + GPU Bloom ping-pong buffers
+    void EnsureSpectralAllocated();
+    void EnsureBloomAllocated(uint32_t pixelCount);
+    DeviceBuffer<float> bloomBufA_;
+    DeviceBuffer<float> bloomBufB_;
+    uint32_t bloomAllocatedPixels_ = 0u;
+
+    cudaEvent_t evStart_ = nullptr;
+    cudaEvent_t evStop_ = nullptr;
+    bool eventsCreated_ = false;
+    cudaStream_t stream_ = nullptr;
+    unsigned long long* hPinnedRays_ = nullptr;
+};
+
+} // namespace pbrt

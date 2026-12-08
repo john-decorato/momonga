@@ -1,0 +1,11 @@
+{
+  "name": "pbrt-dev-tools",
+  "displayName": "PBRT Wavefront Dev Tools",
+  "description": "Fast ripgrep/fd code search, HDR EXR/AOV visual diff & scene winding inspector, and CUDA ptxas/Nsight profiling tools exposed via CLI scripts and a stdio MCP server.",
+  "version": "1.0.0",
+  "suggestedPrompts": [
+    "Inspect EXR AOV channels and luminance stats on a render",
+    "Compare two renders with SSIM/RMSE diff heatmap and inspect worst tile",
+    "Check CUDA kernel registers, spills, and sm_86 occupancy across wavefront kernels"
+  ]
+}

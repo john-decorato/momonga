@@ -1,0 +1,303 @@
+cmake_minimum_required(VERSION 3.24)
+
+project(momonga LANGUAGES C CXX CUDA)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+set(CMAKE_CUDA_EXTENSIONS OFF)
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 86)
+endif()
+
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Portable Python 3 discovery (skipping broken WindowsApps store stubs)
+set(MOMONGA_PYTHON_EXE "")
+if(DEFINED ENV{LOCALAPPDATA} AND EXISTS "$ENV{LOCALAPPDATA}/Python/bin/python.exe")
+    file(TO_CMAKE_PATH "$ENV{LOCALAPPDATA}/Python/bin/python.exe" MOMONGA_PYTHON_EXE)
+else()
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND AND NOT Python3_EXECUTABLE MATCHES "WindowsApps")
+        set(MOMONGA_PYTHON_EXE "${Python3_EXECUTABLE}")
+    endif()
+endif()
+if(NOT MOMONGA_PYTHON_EXE)
+    set(MOMONGA_PYTHON_EXE "python3")
+endif()
+
+# Guard against accidental global fast math in CUDA
+# (Breaks PBRT v3 OffsetRayOrigin error bounds and NaN/Inf checks)
+
+find_package(CUDAToolkit REQUIRED)
+find_package(OpenGL REQUIRED)
+
+set(THIRD_PARTY_DIR "${CMAKE_SOURCE_DIR}/third_party")
+
+# ---------------------------------------------------------------------------
+# GLFW 3.4
+# ---------------------------------------------------------------------------
+set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
+add_subdirectory("${THIRD_PARTY_DIR}/glfw" "${CMAKE_BINARY_DIR}/_deps/glfw" EXCLUDE_FROM_ALL)
+
+# ---------------------------------------------------------------------------
+# Dear ImGui v1.91.8
+# ---------------------------------------------------------------------------
+set(IMGUI_DIR "${THIRD_PARTY_DIR}/imgui")
+add_library(imgui STATIC
+    "${IMGUI_DIR}/imgui.cpp"
+    "${IMGUI_DIR}/imgui_draw.cpp"
+    "${IMGUI_DIR}/imgui_tables.cpp"
+    "${IMGUI_DIR}/imgui_widgets.cpp"
+    "${IMGUI_DIR}/backends/imgui_impl_glfw.cpp"
+    "${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp"
+)
+target_include_directories(imgui SYSTEM PUBLIC
+    "${IMGUI_DIR}"
+    "${IMGUI_DIR}/backends"
+)
+target_link_libraries(imgui PUBLIC glfw OpenGL::GL)
+if(MSVC)
+    target_compile_options(imgui PRIVATE /W0)
+endif()
+
+# ---------------------------------------------------------------------------
+# Third-Party Parsers (miniply, miniz)
+# ---------------------------------------------------------------------------
+add_library(third_party_parsers STATIC
+    "${THIRD_PARTY_DIR}/miniply/miniply.cpp"
+    "${THIRD_PARTY_DIR}/tinyexr/miniz.c"
+)
+target_include_directories(third_party_parsers SYSTEM PUBLIC
+    "${THIRD_PARTY_DIR}/miniply"
+    "${THIRD_PARTY_DIR}/tinyexr"
+)
+target_compile_definitions(third_party_parsers PRIVATE _CRT_SECURE_NO_WARNINGS)
+if(MSVC)
+    target_compile_options(third_party_parsers PRIVATE /W0 /EHsc)
+endif()
+
+# ---------------------------------------------------------------------------
+# Prebuilt Embree 4 & OIDN 2.3.3
+# ---------------------------------------------------------------------------
+add_library(embree4 SHARED IMPORTED)
+set_target_properties(embree4 PROPERTIES
+    IMPORTED_IMPLIB "${THIRD_PARTY_DIR}/embree/lib/embree4.lib"
+    IMPORTED_LOCATION "${THIRD_PARTY_DIR}/embree/bin/embree4.dll"
+    INTERFACE_INCLUDE_DIRECTORIES "${THIRD_PARTY_DIR}/embree/include"
+)
+
+add_library(oidn SHARED IMPORTED)
+set_target_properties(oidn PROPERTIES
+    IMPORTED_IMPLIB "${THIRD_PARTY_DIR}/oidn/lib/OpenImageDenoise.lib"
+    IMPORTED_LOCATION "${THIRD_PARTY_DIR}/oidn/bin/OpenImageDenoise.dll"
+    INTERFACE_INCLUDE_DIRECTORIES "${THIRD_PARTY_DIR}/oidn/include"
+)
+
+# ---------------------------------------------------------------------------
+# Core Engine Library
+# ---------------------------------------------------------------------------
+set(PBRT_CORE_SOURCES
+    src/accel/bvh_cache.cpp
+    src/accel/embree_bvh_builder.cpp
+    src/lights/light_bvh_builder.cpp
+    src/lights/env_map.cpp
+    src/lights/ies_loader.cpp
+    src/lights/physical_sky.cpp
+    src/media/volume_grid.cpp
+    src/scene/animation.cpp
+    src/scene/scene.cpp
+    src/scene/builtin_scenes.cpp
+    src/scene/subdiv_displace.cpp
+    src/scene/texture.cpp
+    src/scene/dds_loader.cpp
+    src/scene/scene_loader.cpp
+    src/scene/loaders/ply_loader.cpp
+    src/scene/loaders/obj_loader.cpp
+    src/scene/loaders/gltf_loader.cpp
+    src/scene/loaders/pbrt_loader.cpp
+    src/scene/loaders/usd_loader.cpp
+    src/scene/loaders/mtlx_loader.cpp
+    src/denoise/oidn_denoiser.cpp
+    src/display/image_io.cpp
+    src/display/preview_window.cpp
+    src/gpu/wavefront_kernels.cu
+)
+
+set(PBRT_OPTIX_AVAILABLE OFF)
+if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
+    set(PBRT_OPTIX_AVAILABLE ON)
+    set(OPTIX_IR_FILE "${CMAKE_BINARY_DIR}/optix_programs.ptx")
+    set(OPTIX_EMBED_HEADER "${CMAKE_BINARY_DIR}/generated/optix_programs_embedded.hpp")
+    set(OPTIX_PROGRAM_SRC "${CMAKE_SOURCE_DIR}/src/accel/optix_programs.cu")
+
+    add_custom_command(
+        OUTPUT "${OPTIX_IR_FILE}"
+        COMMAND "${CMAKE_CUDA_COMPILER}"
+            --ptx
+            -arch=sm_86
+            -std=c++20
+            -O3
+            -lineinfo
+            --expt-relaxed-constexpr
+            -DWIN32_LEAN_AND_MEAN
+            -DNOMINMAX
+            -I "${CMAKE_SOURCE_DIR}/src"
+            -I "${THIRD_PARTY_DIR}/optix/include"
+            "${OPTIX_PROGRAM_SRC}"
+            -o "${OPTIX_IR_FILE}"
+        DEPENDS
+            "${OPTIX_PROGRAM_SRC}"
+            "${CMAKE_SOURCE_DIR}/src/accel/optix_launch_params.cuh"
+            "${CMAKE_SOURCE_DIR}/src/accel/cwbvh_traversal.cuh"
+            "${CMAKE_SOURCE_DIR}/src/accel/bvh_common.cuh"
+            "${CMAKE_SOURCE_DIR}/src/accel/extra_primitives.cuh"
+            "${CMAKE_SOURCE_DIR}/src/gpu/wavefront_hit_shade.cuh"
+            "${CMAKE_SOURCE_DIR}/src/gpu/wavefront_queues.cuh"
+            "${CMAKE_SOURCE_DIR}/src/lights/light_bvh.cuh"
+            "${CMAKE_SOURCE_DIR}/src/lights/physical_sky.hpp"
+            "${CMAKE_SOURCE_DIR}/src/materials/material.cuh"
+            "${CMAKE_SOURCE_DIR}/src/materials/medium_stack.cuh"
+            "${CMAKE_SOURCE_DIR}/src/media/medium.cuh"
+            "${CMAKE_SOURCE_DIR}/src/media/volume_grid.hpp"
+            "${CMAKE_SOURCE_DIR}/src/sampling/sampler.cuh"
+            "${CMAKE_SOURCE_DIR}/src/sampling/sobol_tables.cuh"
+            "${CMAKE_SOURCE_DIR}/src/scene/animation.hpp"
+            "${CMAKE_SOURCE_DIR}/src/scene/procedural_shader.cuh"
+            "${CMAKE_SOURCE_DIR}/src/scene/scene.hpp"
+        COMMENT "Compiling OptiX PTX device programs (sm_86)"
+        VERBATIM
+    )
+    add_custom_command(
+        OUTPUT "${OPTIX_EMBED_HEADER}"
+        COMMAND "${MOMONGA_PYTHON_EXE}"
+            "${CMAKE_SOURCE_DIR}/scripts/embed_binary.py"
+            "${OPTIX_IR_FILE}"
+            "${OPTIX_EMBED_HEADER}"
+            --symbol kOptixProgramsIR
+            --ptx-max-version 8.5
+        DEPENDS
+            "${OPTIX_IR_FILE}"
+            "${CMAKE_SOURCE_DIR}/scripts/embed_binary.py"
+        COMMENT "Embedding OptiX PTX into C++ header"
+        VERBATIM
+    )
+    list(APPEND PBRT_CORE_SOURCES
+        src/accel/optix_backend.cpp
+        src/denoise/optix_denoiser.cpp
+        "${OPTIX_EMBED_HEADER}"
+    )
+endif()
+
+add_library(pbrt_core STATIC ${PBRT_CORE_SOURCES})
+
+target_include_directories(pbrt_core PUBLIC
+    "${CMAKE_SOURCE_DIR}/src"
+)
+target_include_directories(pbrt_core SYSTEM PUBLIC
+    "${THIRD_PARTY_DIR}/embree/include"
+    "${THIRD_PARTY_DIR}/oidn/include"
+    "${THIRD_PARTY_DIR}/stb"
+    "${THIRD_PARTY_DIR}/tinyexr"
+    "${THIRD_PARTY_DIR}/tinyobjloader"
+    "${THIRD_PARTY_DIR}/cgltf"
+    "${THIRD_PARTY_DIR}/miniply"
+)
+
+target_compile_definitions(pbrt_core PRIVATE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    _CRT_SECURE_NO_WARNINGS
+)
+
+target_link_libraries(pbrt_core PUBLIC
+    embree4
+    oidn
+    imgui
+    glfw
+    third_party_parsers
+    OpenGL::GL
+    CUDA::cudart
+)
+
+if(PBRT_OPTIX_AVAILABLE)
+    target_compile_definitions(pbrt_core PUBLIC PBRT_HAS_OPTIX=1)
+    target_include_directories(pbrt_core SYSTEM PUBLIC "${THIRD_PARTY_DIR}/optix/include")
+    target_include_directories(pbrt_core PRIVATE "${CMAKE_BINARY_DIR}/generated")
+    target_link_libraries(pbrt_core PUBLIC CUDA::cuda_driver)
+endif()
+
+if(MSVC)
+    target_compile_options(pbrt_core PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /permissive- /external:anglebrackets /external:W0 /EHsc>
+        $<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-v -Werror=cross-execution-space-call --expt-relaxed-constexpr -lineinfo -Xcompiler=/W4,/WX,/EHsc,/permissive->
+    )
+endif()
+
+# ---------------------------------------------------------------------------
+# Main Executable
+# ---------------------------------------------------------------------------
+add_executable(momonga
+    src/main.cpp
+)
+target_compile_definitions(momonga PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(momonga PRIVATE pbrt_core)
+if(MSVC)
+    target_compile_options(momonga PRIVATE /W4 /WX /permissive- /external:anglebrackets /external:W0 /EHsc)
+endif()
+
+# ---------------------------------------------------------------------------
+# Test Executable
+# ---------------------------------------------------------------------------
+add_executable(test_core
+    tests/test_core.cu
+)
+target_compile_definitions(test_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN PBRT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_core PRIVATE pbrt_core)
+if(MSVC)
+    target_compile_options(test_core PRIVATE
+        $<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-v -Werror=cross-execution-space-call --expt-relaxed-constexpr -lineinfo -Xcompiler=/W4,/WX,/EHsc,/permissive->
+    )
+endif()
+
+# ---------------------------------------------------------------------------
+# Copy runtime DLLs next to executables (OIDN first, then Embree so newer oneTBB wins)
+# ---------------------------------------------------------------------------
+file(GLOB EMBREE_DLLS "${THIRD_PARTY_DIR}/embree/bin/*.dll")
+file(GLOB OIDN_DLLS "${THIRD_PARTY_DIR}/oidn/bin/*.dll")
+
+add_custom_target(copy_runtime_dlls
+    COMMAND ${CMAKE_COMMAND} -E copy ${OIDN_DLLS} "${CMAKE_BINARY_DIR}"
+    COMMAND ${CMAKE_COMMAND} -E copy ${EMBREE_DLLS} "${CMAKE_BINARY_DIR}"
+    COMMENT "Copying OIDN and Embree runtime DLLs to build directory"
+)
+add_dependencies(momonga copy_runtime_dlls)
+add_dependencies(test_core copy_runtime_dlls)
+
+# ---------------------------------------------------------------------------
+# Lint Target
+# ---------------------------------------------------------------------------
+set(CLANG_FORMAT_EXE "C:/Program Files/Microsoft Visual Studio/18/Community/VC/Tools/Llvm/x64/bin/clang-format.exe")
+
+file(GLOB_RECURSE PROJECT_SOURCES
+    "${CMAKE_SOURCE_DIR}/src/*.h"
+    "${CMAKE_SOURCE_DIR}/src/*.hpp"
+    "${CMAKE_SOURCE_DIR}/src/*.cpp"
+    "${CMAKE_SOURCE_DIR}/src/*.cuh"
+    "${CMAKE_SOURCE_DIR}/src/*.cu"
+    "${CMAKE_SOURCE_DIR}/tests/*.cu"
+    "${CMAKE_SOURCE_DIR}/tests/*.cuh"
+)
+
+add_custom_target(lint
+    COMMAND "${MOMONGA_PYTHON_EXE}" "${CMAKE_SOURCE_DIR}/scripts/check_gpu_rules.py" --root "${CMAKE_SOURCE_DIR}"
+    COMMAND "${CLANG_FORMAT_EXE}" --dry-run --Werror ${PROJECT_SOURCES}
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+    COMMENT "Running GPU lint rules and clang-format verification"
+)
