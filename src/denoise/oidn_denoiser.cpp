@@ -23,6 +23,13 @@ struct OidnDenoiser::Impl {
     oidn::BufferRef albedoBuf;
     oidn::BufferRef normalBuf;
     oidn::BufferRef outBuf;
+    float* lastColorPtr = nullptr;
+    float* lastAlbedoPtr = nullptr;
+    float* lastNormalPtr = nullptr;
+    float* lastOutPtr = nullptr;
+    uint32_t lastCudaW = 0u;
+    uint32_t lastCudaH = 0u;
+    bool filterCommitted = false;
 };
 
 OidnDenoiser::OidnDenoiser(DenoiserBackendPref pref) : impl_(new Impl()), pref_(pref) {
@@ -47,6 +54,13 @@ void OidnDenoiser::SetPreference(DenoiserBackendPref pref) {
         impl_->normalBuf.release();
         impl_->outBuf.release();
         impl_->device.release();
+        impl_->lastColorPtr = nullptr;
+        impl_->lastAlbedoPtr = nullptr;
+        impl_->lastNormalPtr = nullptr;
+        impl_->lastOutPtr = nullptr;
+        impl_->lastCudaW = 0u;
+        impl_->lastCudaH = 0u;
+        impl_->filterCommitted = false;
     }
     initialized_ = false;
     usingCuda_ = false;
@@ -119,6 +133,9 @@ void OidnDenoiser::EnsureBuffers(uint32_t width, uint32_t height) {
     if (width == cachedWidth_ && height == cachedHeight_) return;
     cachedWidth_ = width;
     cachedHeight_ = height;
+    if (impl_ != nullptr) {
+        impl_->filterCommitted = false;
+    }
 
     size_t floatCount = static_cast<size_t>(width) * height * 3;
     if (!usingCuda_) {
@@ -145,27 +162,41 @@ bool OidnDenoiser::Denoise(uint32_t width, uint32_t height, float* dColor, float
         lastDenoiseMs_ = impl_->optixDenoiser.LastDenoiseMs();
         return ok;
     }
-#else
-    (void)stream;
 #endif
 
     EnsureBuffers(width, height);
+    if (stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
 
     auto t0 = std::chrono::high_resolution_clock::now();
     size_t floatCount = static_cast<size_t>(width) * height * 3;
     size_t byteSize = floatCount * sizeof(float);
 
     if (usingCuda_) {
-        impl_->colorBuf = impl_->device.newBuffer(dColor, byteSize);
-        impl_->albedoBuf = impl_->device.newBuffer(dAlbedo, byteSize);
-        impl_->normalBuf = impl_->device.newBuffer(dNormal, byteSize);
-        impl_->outBuf = impl_->device.newBuffer(dOutDenoised, byteSize);
+        const bool needRebind =
+            !impl_->filterCommitted || impl_->lastCudaW != width || impl_->lastCudaH != height ||
+            impl_->lastColorPtr != dColor || impl_->lastAlbedoPtr != dAlbedo ||
+            impl_->lastNormalPtr != dNormal || impl_->lastOutPtr != dOutDenoised;
+        if (needRebind) {
+            impl_->colorBuf = impl_->device.newBuffer(dColor, byteSize);
+            impl_->albedoBuf = impl_->device.newBuffer(dAlbedo, byteSize);
+            impl_->normalBuf = impl_->device.newBuffer(dNormal, byteSize);
+            impl_->outBuf = impl_->device.newBuffer(dOutDenoised, byteSize);
 
-        impl_->filter.setImage("color", impl_->colorBuf, oidn::Format::Float3, width, height);
-        impl_->filter.setImage("albedo", impl_->albedoBuf, oidn::Format::Float3, width, height);
-        impl_->filter.setImage("normal", impl_->normalBuf, oidn::Format::Float3, width, height);
-        impl_->filter.setImage("output", impl_->outBuf, oidn::Format::Float3, width, height);
-        impl_->filter.commit();
+            impl_->filter.setImage("color", impl_->colorBuf, oidn::Format::Float3, width, height);
+            impl_->filter.setImage("albedo", impl_->albedoBuf, oidn::Format::Float3, width, height);
+            impl_->filter.setImage("normal", impl_->normalBuf, oidn::Format::Float3, width, height);
+            impl_->filter.setImage("output", impl_->outBuf, oidn::Format::Float3, width, height);
+            impl_->filter.commit();
+            impl_->lastColorPtr = dColor;
+            impl_->lastAlbedoPtr = dAlbedo;
+            impl_->lastNormalPtr = dNormal;
+            impl_->lastOutPtr = dOutDenoised;
+            impl_->lastCudaW = width;
+            impl_->lastCudaH = height;
+            impl_->filterCommitted = true;
+        }
         impl_->filter.execute();
         impl_->device.sync();
     } else {
@@ -177,11 +208,14 @@ bool OidnDenoiser::Denoise(uint32_t width, uint32_t height, float* dColor, float
         impl_->albedoBuf.write(0, byteSize, hostAlbedo_.data());
         impl_->normalBuf.write(0, byteSize, hostNormal_.data());
 
-        impl_->filter.setImage("color", impl_->colorBuf, oidn::Format::Float3, width, height);
-        impl_->filter.setImage("albedo", impl_->albedoBuf, oidn::Format::Float3, width, height);
-        impl_->filter.setImage("normal", impl_->normalBuf, oidn::Format::Float3, width, height);
-        impl_->filter.setImage("output", impl_->outBuf, oidn::Format::Float3, width, height);
-        impl_->filter.commit();
+        if (!impl_->filterCommitted) {
+            impl_->filter.setImage("color", impl_->colorBuf, oidn::Format::Float3, width, height);
+            impl_->filter.setImage("albedo", impl_->albedoBuf, oidn::Format::Float3, width, height);
+            impl_->filter.setImage("normal", impl_->normalBuf, oidn::Format::Float3, width, height);
+            impl_->filter.setImage("output", impl_->outBuf, oidn::Format::Float3, width, height);
+            impl_->filter.commit();
+            impl_->filterCommitted = true;
+        }
         impl_->filter.execute();
 
         impl_->outBuf.read(0, byteSize, hostOut_.data());

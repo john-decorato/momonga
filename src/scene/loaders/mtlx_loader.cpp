@@ -98,8 +98,12 @@ bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat) {
     float transmission = Clamp(
         ParseFloatAttr(inputs["transmission"], ParseFloatAttr(inputs["transmission_weight"], 0.0f)),
         0.0f, 1.0f);
+    float sssW = ParseFloatAttr(inputs["subsurface"], 0.0f);
 
-    if (transmission > 0.5f && metalness < 0.2f) {
+    if (sssW > 0.1f) {
+        Vec3f sssRad = ParseVec3Attr(inputs["subsurface_radius"], Vec3f(0.05f));
+        *outMat = MakeSubsurfaceMaterial(baseColor, sssRad * sssW, ior);
+    } else if (transmission > 0.5f && metalness < 0.2f) {
         *outMat = MakeGlassMaterial(baseColor, ior, rough);
     } else {
         *outMat = MakePrincipledMaterial(baseColor, metalness, rough, ior);
@@ -123,12 +127,6 @@ bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat) {
     }
 
     outMat->dispersionAbbe = fmaxf(0.0f, ParseFloatAttr(inputs["dispersion_abbe_number"], 0.0f));
-
-    float sssW = ParseFloatAttr(inputs["subsurface"], 0.0f);
-    if (sssW > 0.1f) {
-        Vec3f sssRad = ParseVec3Attr(inputs["subsurface_radius"], Vec3f(0.05f));
-        *outMat = MakeSubsurfaceMaterial(baseColor, sssRad * sssW, ior);
-    }
     return true;
 }
 

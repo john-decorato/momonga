@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.cuh"
+#include "materials/hair_bsdf.cuh"
 #include "materials/material.cuh"
 #include "materials/microfacet.cuh"
 #include "materials/multiscatter_lut.cuh"
@@ -8,15 +9,6 @@
 #include "sampling/distributions.cuh"
 
 namespace pbrt {
-
-struct BSDFSample {
-    Vec3f wiLocal;
-    Vec3f f;
-    float pdf = 0.0f;
-    bool isDelta = false;
-    bool isTransmission = false;
-    bool valid = false;
-};
 
 PBRT_HD Vec3f EvalOrenNayar(const Vec3f& kd, float roughness, const Vec3f& wo, const Vec3f& wi) {
     if (roughness <= 0.0f) {
@@ -154,6 +146,15 @@ PBRT_HD BSDFSample SampleMatteBSDF(const GpuMaterial& mat, const Vec3f& wo, cons
 // ---------------------------------------------------------------------------
 // Category 1: Glossy (Metal / Plastic / Substrate / Principled)
 // ---------------------------------------------------------------------------
+PBRT_HD Vec3f ComputeReciprocalDiffAtten(float cosO, float cosI, float rMean, const Vec3f& fMacroO,
+                                         const Vec3f& fMacroI, const Vec3f& fAvg) {
+    float eO = LookupGgxE(cosO, rMean);
+    float eI = LookupGgxE(cosI, rMean);
+    Vec3f specEO = Min(Vec3f(1.0f), fMacroO * eO + fAvg * (1.0f - eO));
+    Vec3f specEI = Min(Vec3f(1.0f), fMacroI * eI + fAvg * (1.0f - eI));
+    return Max(Vec3f(0.0f), Vec3f(1.0f) - Max(specEO, specEI));
+}
+
 PBRT_HD Vec3f EvalGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi,
                              float* pdfOut = nullptr) {
     if (pdfOut != nullptr) *pdfOut = 0.0f;
@@ -192,7 +193,10 @@ PBRT_HD Vec3f EvalGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3
         f0 *= f0;
         float fAvg = f0 + (1.0f - f0) * (1.0f / 21.0f);
         Vec3f fMs = mat.specular * EvalKullaContyMultiScatter(Vec3f(fAvg), cosO, cosI, rMean);
-        Vec3f diff = mat.albedo * kInvPi;
+        Vec3f kD = ComputeReciprocalDiffAtten(
+            cosO, cosI, rMean, mat.specular * FresnelDielectric(cosO, 1.0f, mat.eta),
+            mat.specular * FresnelDielectric(cosI, 1.0f, mat.eta), mat.specular * fAvg);
+        Vec3f diff = mat.albedo * kD * kInvPi;
         Vec3f spec = mat.specular * (F * D * G / (4.0f * cosO * cosI)) + fMs;
         float specProb = GlossySpecProb(mat);
         if (pdfOut != nullptr) {
@@ -231,7 +235,14 @@ PBRT_HD Vec3f EvalGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3
     Vec3f fAvg = f0 + (f90 - f0) * (1.0f / 21.0f);
     Vec3f fMs = EvalKullaContyMultiScatter(fAvg, cosO, cosI, rMean);
 
-    Vec3f diff = mat.albedo * ((1.0f - m) * kInvPi);
+    Vec3f fMacroO = f0 + (f90 - f0) * SchlickPow5(cosO);
+    Vec3f fMacroI = f0 + (f90 - f0) * SchlickPow5(cosI);
+    if (mat.iridescence > 1e-4f) {
+        fMacroO = Max(fMacroO, F);
+        fMacroI = Max(fMacroI, F);
+    }
+    Vec3f kD = ComputeReciprocalDiffAtten(cosO, cosI, rMean, fMacroO, fMacroI, fAvg);
+    Vec3f diff = mat.albedo * kD * ((1.0f - m) * kInvPi);
     Vec3f spec = F * (D * G / (4.0f * cosO * cosI)) + fMs;
     Vec3f baseBrdf = diff + spec;
     if (Luminance(mat.sheenColor) > 1e-4f) {
@@ -530,6 +541,12 @@ PBRT_HD Vec3f EvalBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi,
     if (cat == MaterialCategory::kGlossy) {
         return EvalGlossyBSDF(mat, wo, wi, pdfOut);
     }
+    if (cat == MaterialCategory::kSpecial) {
+        auto type = static_cast<MaterialType>(mat.type);
+        if (type == MaterialType::kHair) return EvalHairBSDF(mat, wo, wi, pdfOut);
+        if (type == MaterialType::kLayered) return EvalGlossyBSDF(mat, wo, wi, pdfOut);
+        return EvalMatteBSDF(mat, wo, wi, pdfOut);
+    }
     return EvalGlassMirrorBSDF(mat, wo, wi, pdfOut);
 }
 
@@ -541,6 +558,12 @@ PBRT_HD BSDFSample SampleBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec
     }
     if (cat == MaterialCategory::kGlossy) {
         return SampleGlossyBSDF(mat, wo, u, uChoice);
+    }
+    if (cat == MaterialCategory::kSpecial) {
+        auto type = static_cast<MaterialType>(mat.type);
+        if (type == MaterialType::kHair) return SampleHairBSDF(mat, wo, u, uChoice);
+        if (type == MaterialType::kLayered) return SampleGlossyBSDF(mat, wo, u, uChoice);
+        return SampleMatteBSDF(mat, wo, u, uChoice);
     }
     return SampleGlassMirrorBSDF(mat, wo, u, uChoice);
 }

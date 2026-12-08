@@ -138,6 +138,9 @@ GLuint CreateQuadProgram(const GlApi& gl) {
 
 struct OrbitCameraController {
     CameraParams base;
+    Vec3f upAxis{0.0f, 1.0f, 0.0f};
+    Vec3f basisX{1.0f, 0.0f, 0.0f};
+    Vec3f basisZ{0.0f, 0.0f, 1.0f};
     float yaw = 0.0f;
     float pitch = 0.0f;
     float distance = 3.5f;
@@ -153,12 +156,16 @@ struct OrbitCameraController {
         target = cam.lookAt;
         vfovDeg = cam.vfovDeg;
         lensRadius = cam.lensRadius;
+        upAxis = (LengthSquared(cam.up) > 1e-6f) ? Normalize(cam.up) : Vec3f(0.0f, 1.0f, 0.0f);
+        Vec3f ref = (fabsf(upAxis.z) < 0.9f) ? Vec3f(0.0f, 0.0f, 1.0f) : Vec3f(0.0f, 1.0f, 0.0f);
+        basisX = Normalize(Cross(upAxis, ref));
+        basisZ = Cross(basisX, upAxis);
         Vec3f offset = cam.position - cam.lookAt;
         distance = std::max(0.2f, Length(offset));
         focalDistance = (cam.focalDistance < 1e5f) ? cam.focalDistance : distance;
         Vec3f dir = offset / distance;
-        pitch = asinf(Clamp(dir.y, -0.99f, 0.99f));
-        yaw = atan2f(dir.x, dir.z);
+        pitch = asinf(Clamp(Dot(dir, upAxis), -0.99f, 0.99f));
+        yaw = atan2f(Dot(dir, basisX), Dot(dir, basisZ));
     }
 
     CameraParams Current() const {
@@ -166,14 +173,15 @@ struct OrbitCameraController {
             return base;
         }
         float cp = cosf(pitch);
-        Vec3f offset(sinf(yaw) * cp, sinf(pitch), cosf(yaw) * cp);
+        Vec3f offset = basisX * (sinf(yaw) * cp) + upAxis * sinf(pitch) + basisZ * (cosf(yaw) * cp);
         CameraParams c = base;
         c.lookAt = target;
         c.position = target + offset * distance;
-        c.up = Vec3f(0.0f, 1.0f, 0.0f);
+        c.up = upAxis;
         c.vfovDeg = vfovDeg;
         c.lensRadius = lensRadius;
         c.focalDistance = focalDistance;
+        c.hasEndPose = false;
         return c;
     }
 };
@@ -686,7 +694,30 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
         sun.colorIntensity = opts.sunColor * opts.sunIntensity;
         sceneData.punctualLights.push_back(sun);
     }
-    if (!sceneData.animation.Empty() && opts.animTime > 0.0f) {
+    if (opts.fogDensity > 0.0f) {
+        Vec3f sigmaS(opts.fogDensity * 0.9f);
+        Vec3f sigmaA(opts.fogDensity * 0.1f);
+        sceneData.media.push_back(MakeHomogeneousMedium(sigmaA, sigmaS, opts.fogG, 60.0f));
+    }
+    if (!sceneData.animation.Empty() && opts.shutterTime > 0.0f) {
+        EvaluateSceneAnimation(&sceneData, opts.animTime + opts.shutterTime);
+        std::vector<TriGeom> endGeom = sceneData.mesh.geom;
+        std::vector<Mat4f> endInst;
+        endInst.reserve(sceneData.instances.size());
+        for (const auto& inst : sceneData.instances)
+            endInst.push_back(inst.objToWorld);
+
+        EvaluateSceneAnimation(&sceneData, opts.animTime);
+        if (!endGeom.empty() && endGeom.size() == sceneData.mesh.geom.size()) {
+            sceneData.triMotion.resize(sceneData.mesh.geom.size());
+            for (size_t ti = 0; ti < sceneData.mesh.geom.size(); ++ti) {
+                sceneData.triMotion[ti].dv0 = endGeom[ti].v0 - sceneData.mesh.geom[ti].v0;
+                sceneData.triMotion[ti].dv1 = endGeom[ti].v1 - sceneData.mesh.geom[ti].v1;
+                sceneData.triMotion[ti].dv2 = endGeom[ti].v2 - sceneData.mesh.geom[ti].v2;
+            }
+        }
+        sceneData.instanceEndTransforms = std::move(endInst);
+    } else if (!sceneData.animation.Empty() && opts.animTime > 0.0f) {
         EvaluateSceneAnimation(&sceneData, opts.animTime);
     }
 
@@ -708,6 +739,10 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
     if (opts.hasCamFov) initCam.vfovDeg = opts.camFov;
     if (opts.hasLensRadius) initCam.lensRadius = opts.lensRadius;
     if (opts.hasFocalDistance) initCam.focalDistance = opts.focalDistance;
+    if (opts.shutterTime > 0.0f) {
+        initCam.shutterOpen = 0.0f;
+        initCam.shutterClose = opts.shutterTime;
+    }
     if (opts.apertureBlades > 0) initCam.apertureBlades = opts.apertureBlades;
     if (opts.vignetteStrength > 0.0f) initCam.vignetteStrength = opts.vignetteStrength;
     if (opts.lensPresetId > 0u) {
@@ -957,33 +992,33 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     integrator.ClearRestirHistory();
                     integrator.ResetFilmAsync();
                     SetTelemetryMessage(telem, std::string("Backend: ") + sceneRes.BackendName());
-                } else if (cmd.type == RenderCommandType::kSwitchDenoiser) {
-                    CUDA_CHECK(cudaStreamSynchronize(renderStream));
-                    denoiser.SetPreference(cmd.denoiserPref);
-                    hasDenoised = false;
-                    lastDenoisedSpp = 0u;
-                    {
-                        std::lock_guard<std::mutex> lock(telem.mtx);
-                        telem.denoiseBackend = denoiser.BackendName();
-                        telem.hasDenoised = false;
-                    }
-                    SetTelemetryMessage(telem, "Denoiser: " + denoiser.BackendName());
-                } else if (cmd.type == RenderCommandType::kSetAnimTime) {
-                    CUDA_CHECK(cudaStreamSynchronize(renderStream));
-                    EvaluateSceneAnimation(&sceneData, cmd.animTime);
-                    if (!sceneData.instances.empty()) sceneRes.RefitInstances(sceneData);
-                    if (!sceneData.animation.deformBindings.empty()) {
-                        sceneRes.RefitFlatMesh(sceneData);
-                    }
-                    resetProgressiveState();
-                    integrator.ClearRestirHistory();
-                    integrator.ResetFilmAsync();
                 }
 
                 {
                     std::lock_guard<std::mutex> lock(telem.mtx);
                     telem.isBusyLoading = false;
                 }
+            } else if (cmd.type == RenderCommandType::kSwitchDenoiser) {
+                CUDA_CHECK(cudaStreamSynchronize(renderStream));
+                denoiser.SetPreference(cmd.denoiserPref);
+                hasDenoised = false;
+                lastDenoisedSpp = 0u;
+                {
+                    std::lock_guard<std::mutex> lock(telem.mtx);
+                    telem.denoiseBackend = denoiser.BackendName();
+                    telem.hasDenoised = false;
+                }
+                SetTelemetryMessage(telem, "Denoiser: " + denoiser.BackendName());
+            } else if (cmd.type == RenderCommandType::kSetAnimTime) {
+                CUDA_CHECK(cudaStreamSynchronize(renderStream));
+                EvaluateSceneAnimation(&sceneData, cmd.animTime);
+                if (!sceneData.instances.empty()) sceneRes.RefitInstances(sceneData);
+                if (!sceneData.animation.deformBindings.empty()) {
+                    sceneRes.RefitFlatMesh(sceneData);
+                }
+                resetProgressiveState();
+                integrator.ClearRestirHistory();
+                integrator.ResetFilmAsync();
             } else if (cmd.type == RenderCommandType::kSavePng) {
                 CUDA_CHECK(cudaStreamSynchronize(renderStream));
                 if (filmDirtyForResolve && currentDepth == 0 && tilePlan.empty()) {
@@ -1158,6 +1193,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     emaFullResMs = 0.0f;
                     hasBounceTiming = false;
                     emaBounceMs = 0.0f;
+                    integrator.ClearRestirHistory();
                 }
                 inInteractiveMode = true;
                 seenCamGen = snap.camGen;
@@ -1284,6 +1320,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 emaFullResMs = 0.0f;
                 hasBounceTiming = false;
                 emaBounceMs = 0.0f;
+                integrator.ClearRestirHistory();
             }
             inInteractiveMode = false;
             seenCamGen = snap.camGen;
@@ -1346,7 +1383,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     integrator.ResolveAOVsAsync();
                     filmDirtyForResolve = false;
                 }
-                if (!denoiser.UsingCUDA()) {
+                if (!denoiser.UsingOptiX()) {
                     CUDA_CHECK(cudaStreamSynchronize(renderStream));
                 }
                 bool ok = denoiser.Denoise(fullW, fullH, integrator.Film().linearColor.Data(),

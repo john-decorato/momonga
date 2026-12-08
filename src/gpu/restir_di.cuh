@@ -238,10 +238,11 @@ PBRT_HD bool ProjectWorldToPixel(const GpuCamera& prevCam, const Point3f& p, uin
     return true;
 }
 
-PBRT_D float EvalReSTIRLightSample(const DeviceSceneView& scene, const PrimaryGBuffer::View& gb,
-                                   uint32_t pix, uint32_t lightTypeAndIdx, uint32_t packedUV,
-                                   Vec3f* outWi, Vec3f* outContrib, float* outTMax,
-                                   Point3f* outShadowOrig) {
+PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
+                                            const PrimaryGBuffer::View& gb, uint32_t pix,
+                                            uint32_t lightTypeAndIdx, uint32_t packedUV,
+                                            Vec3f* outWi, Vec3f* outContrib, float* outTMax,
+                                            Point3f* outShadowOrig) {
     *outContrib = Vec3f(0.0f);
     *outWi = Vec3f(0.0f, 1.0f, 0.0f);
     *outTMax = kInfinity;
@@ -253,21 +254,9 @@ PBRT_D float EvalReSTIRLightSample(const DeviceSceneView& scene, const PrimaryGB
     Normal3f ng = DecodeOctUnit(gb.ngOct[pix]);
     Normal3f ns = DecodeOctUnit(gb.nsOct[pix]);
     Vec3f wo = DecodeOctUnit(gb.woOct[pix]);
-    Vec3f dpdu = DecodeOctUnit(gb.dpduOct[pix]);
-
-    GpuMaterial mat = scene.materials[gb.matId[pix]];
-    mat.albedo = Vec3f(gb.albedoR[pix], gb.albedoG[pix], gb.albedoB[pix]);
-    mat.specular = Vec3f(gb.specR[pix], gb.specG[pix], gb.specB[pix]);
-    mat.roughness = gb.roughU[pix];
-    mat.roughnessV = gb.roughV[pix];
-    mat.metallic = gb.metallic[pix];
-    mat.clearcoat = gb.clearcoat[pix];
 
     if (Dot(ng, wo) < 0.0f) ng = -ng;
     if (Dot(ns, wo) < 0.0f) ns = -ns;
-    Frame frame = (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) ? Frame::FromZAndTangent(ns, dpdu)
-                                                                  : Frame::FromZ(ns);
-    Vec3f woLocal = frame.ToLocal(wo);
 
     uint32_t lIdx = UnpackRestirLightIdx(lightTypeAndIdx);
     Vec3f wi(0.0f);
@@ -338,8 +327,23 @@ PBRT_D float EvalReSTIRLightSample(const DeviceSceneView& scene, const PrimaryGB
     }
 
     if (Luminance(rad) <= 0.0f) return 0.0f;
+
+    GpuMaterial mat = scene.materials[gb.matId[pix]];
+    mat.albedo = Vec3f(gb.albedoR[pix], gb.albedoG[pix], gb.albedoB[pix]);
+    mat.specular = Vec3f(gb.specR[pix], gb.specG[pix], gb.specB[pix]);
+    mat.roughness = gb.roughU[pix];
+    mat.roughnessV = gb.roughV[pix];
+    mat.metallic = gb.metallic[pix];
+    mat.clearcoat = gb.clearcoat[pix];
+
+    Vec3f dpdu = DecodeOctUnit(gb.dpduOct[pix]);
+    Frame frame = (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) ? Frame::FromZAndTangent(ns, dpdu)
+                                                                  : Frame::FromZ(ns);
+    Vec3f woLocal = frame.ToLocal(wo);
     Vec3f wiLocal = frame.ToLocal(wi);
-    Vec3f f = EvalBSDF(mat, woLocal, wiLocal, nullptr);
+    Vec3f f = (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
+                  ? EvalMatteBSDF(mat, woLocal, wiLocal, nullptr)
+                  : EvalGlossyBSDF(mat, woLocal, wiLocal, nullptr);
     Vec3f contrib = f * rad * geomTerm;
     if (!IsFinite(contrib)) return 0.0f;
     float pHat = Luminance(contrib);

@@ -64,7 +64,12 @@ PBRT_HD uint32_t ZSobolSampleIndex(uint32_t x, uint32_t y, uint32_t sampleIdx,
                                    uint32_t log2Spp = 8u, uint32_t seed = 0x517CC1B7u) {
     uint32_t morton = EncodeMorton2D(x & 0xFFu, y & 0xFFu);
     uint32_t shift = (log2Spp > 16u) ? 16u : log2Spp;
+    uint32_t epoch = (shift < 32u) ? (sampleIdx >> shift) : 0u;
+    uint32_t effSeed = (epoch == 0u) ? seed : HashCombine(seed, epoch * 0x9E3779B9u + 0x85EBCA6Bu);
     uint32_t sampleIndex = (morton << shift) | (sampleIdx & ((1u << shift) - 1u));
+    if (epoch != 0u) {
+        sampleIndex ^= HashCombine(epoch, morton);
+    }
     // Apply 4-ary Owen digit permutations top-down over bit pairs
     uint32_t s = 0u;
     uint32_t nDigits = (shift + 16u + 1u) / 2u;
@@ -73,7 +78,7 @@ PBRT_HD uint32_t ZSobolSampleIndex(uint32_t x, uint32_t y, uint32_t sampleIdx,
         uint32_t digitShift = static_cast<uint32_t>(d * 2);
         uint32_t digit = (sampleIndex >> digitShift) & 3u;
         uint32_t higher = sampleIndex >> (digitShift + 2u);
-        uint32_t h = HashCombine(seed ^ static_cast<uint32_t>(d), higher);
+        uint32_t h = HashCombine(effSeed ^ static_cast<uint32_t>(d), higher);
         // Deterministic 4-element permutation via LCG shuffle of {0,1,2,3}
         uint32_t perm = ((digit ^ (h & 3u)) + ((h >> 2u) & 3u)) & 3u;
         s |= (perm << digitShift);

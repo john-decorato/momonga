@@ -59,8 +59,8 @@ PBRT_THINFILM_NOINLINE float SheenDirectionalAlbedo(float cosTheta, float r) {
 
 // Belcour & Barla (2017) "A Practical Extension to Microfacet Theory for the Modeling of Varying
 // Iridescence"
-PBRT_THINFILM_NOINLINE Vec3f EvalSensitivity(float opdNm, float shift) {
-    float phase = 2.0f * kPi * opdNm * 1e-3f; // opd in micrometers
+PBRT_HD Vec3f EvalSensitivity(float opdNm, float shift) {
+    float phase = 2.0f * kPi * opdNm * 1e-9f; // opd in meters (Belcour & Barla 2017)
     const Vec3f val(5.4856e-13f, 4.4201e-13f, 5.2481e-13f);
     const Vec3f pos(1.6810e+06f, 1.7953e+06f, 2.2084e+06f);
     const Vec3f var(4.3278e+09f, 9.3046e+09f, 6.6121e+09f);
@@ -82,7 +82,7 @@ PBRT_THINFILM_NOINLINE Vec3f EvalSensitivity(float opdNm, float shift) {
 }
 
 PBRT_THINFILM_NOINLINE Vec3f EvalIridescenceFresnel(float cosTheta, float filmIor,
-                                                    float thicknessNm, const Vec3f& baseF0,
+                                                    float thicknessNm, Vec3f baseF0,
                                                     float baseIor = 1.5f) {
     float n2 = fmaxf(1.01f, filmIor);
     float cosTheta1 = Clamp(cosTheta, 0.0f, 1.0f);

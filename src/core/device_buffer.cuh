@@ -3,6 +3,7 @@
 #include "core/cuda_check.cuh"
 
 #include <cstddef>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -13,29 +14,35 @@ public:
     DeviceBuffer() = default;
     explicit DeviceBuffer(std::size_t count) { Resize(count); }
 
-    ~DeviceBuffer() { Free(); }
+    ~DeviceBuffer() { FreeNoThrow(); }
 
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 
     DeviceBuffer(DeviceBuffer&& other) noexcept
-        : ptr_(std::exchange(other.ptr_, nullptr)), count_(std::exchange(other.count_, 0)) {}
+        : ptr_(std::exchange(other.ptr_, nullptr)), count_(std::exchange(other.count_, 0)),
+          capacity_(std::exchange(other.capacity_, 0)) {}
 
     DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
         if (this != &other) {
-            Free();
+            FreeNoThrow();
             ptr_ = std::exchange(other.ptr_, nullptr);
             count_ = std::exchange(other.count_, 0);
+            capacity_ = std::exchange(other.capacity_, 0);
         }
         return *this;
     }
 
     void Resize(std::size_t count) {
-        if (count == count_) return;
+        if (count <= capacity_) {
+            count_ = count;
+            return;
+        }
         Free();
         if (count > 0) {
             CUDA_CHECK(cudaMalloc(&ptr_, count * sizeof(T)));
             count_ = count;
+            capacity_ = count;
         }
     }
 
@@ -44,6 +51,7 @@ public:
             CUDA_CHECK(cudaFree(ptr_));
             ptr_ = nullptr;
             count_ = 0;
+            capacity_ = 0;
         }
     }
 
@@ -60,8 +68,10 @@ public:
     }
 
     void Upload(const T* hostData, std::size_t count) {
-        if (count > count_) {
+        if (count > capacity_) {
             Resize(count);
+        } else {
+            count_ = count;
         }
         if (count > 0) {
             CUDA_CHECK(cudaMemcpy(ptr_, hostData, count * sizeof(T), cudaMemcpyHostToDevice));
@@ -84,8 +94,10 @@ public:
     }
 
     void CopyFromAsync(const DeviceBuffer<T>& src, std::size_t count, cudaStream_t stream) {
-        if (count > count_) {
+        if (count > capacity_) {
             Resize(count);
+        } else {
+            count_ = count;
         }
         if (count > 0 && src.Data() != nullptr) {
             CUDA_CHECK(cudaMemcpyAsync(ptr_, src.Data(), count * sizeof(T),
@@ -102,11 +114,26 @@ public:
     T* Data() { return ptr_; }
     const T* Data() const { return ptr_; }
     std::size_t Size() const { return count_; }
+    std::size_t Capacity() const { return capacity_; }
     bool Empty() const { return count_ == 0; }
 
 private:
+    void FreeNoThrow() noexcept {
+        if (ptr_ != nullptr) {
+            cudaError_t err = cudaFree(ptr_); // cuda_check: no-exit inside destructor
+            if (err != cudaSuccess) {
+                std::fprintf(stderr, "CUDA free warning in ~DeviceBuffer: %s\n",
+                             cudaGetErrorString(err));
+            }
+            ptr_ = nullptr;
+            count_ = 0;
+            capacity_ = 0;
+        }
+    }
+
     T* ptr_ = nullptr;
     std::size_t count_ = 0;
+    std::size_t capacity_ = 0;
 };
 
 } // namespace pbrt

@@ -2,6 +2,7 @@
 #include "accel/optix_launch_params.cuh"
 #include "gpu/wavefront_hit_shade.cuh"
 #include "sampling/sampler.cuh"
+#include "spectral/spectrum.cuh"
 
 #include <optix.h>
 
@@ -77,7 +78,7 @@ extern "C" __global__ void __raygen__closest_hit() {
                 beta *= tr;
             }
             if (MaxComponent(beta) > 1e-6f) {
-                ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, params.depth, eh,
+                ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, params.depth, rayFlags, eh,
                                          mediumStack, coneWidth, coneSpread, params.matteQ,
                                          params.glossyQ, params.glassMirrorQ, params.specialMatQ,
                                          params.sssWalkQ, params.film, rayTime, heroLambda);
@@ -187,12 +188,17 @@ extern "C" __global__ void __raygen__shadow() {
         uint32_t dstPix = UnpackRayPixel(pix);
         bool isDirect = (pix & kShadowFlagDirect) != 0u;
         Vec3f ld(params.shadowQ.ldR[idx], params.shadowQ.ldG[idx], params.shadowQ.ldB[idx]);
+        float heroLambda =
+            (params.shadowQ.heroLambda != nullptr) ? params.shadowQ.heroLambda[idx] : 0.0f;
         if (params.scene.mediumCount > 0u) {
             Ray sRay(Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax);
             ld *= EvaluateMediaTransmittance(params.scene.media, params.scene.mediumCount,
                                              params.scene.volumeTextures,
                                              params.scene.volumeMajorants, sRay, alphaHash);
             if (Luminance(ld) <= 0.0f) return;
+        }
+        if (heroLambda > 0.0f) {
+            ld = SpectralSampleToLinearRGB(EvalRgbSpectrum(ld, heroLambda), heroLambda);
         }
         AddFilmRadiance(params.film, dstPix, ld, isDirect);
     }

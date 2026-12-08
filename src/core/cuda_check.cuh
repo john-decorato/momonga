@@ -7,10 +7,14 @@
 
 #if defined(__CUDACC__)
 #define PBRT_HD __host__ __device__ __forceinline__
+#define PBRT_HD_NOINLINE inline __host__ __device__ __noinline__
 #define PBRT_D __device__ __forceinline__
+#define PBRT_D_NOINLINE inline __device__ __noinline__
 #else
 #define PBRT_HD inline
+#define PBRT_HD_NOINLINE inline
 #define PBRT_D inline
+#define PBRT_D_NOINLINE inline
 #endif
 
 namespace pbrt {

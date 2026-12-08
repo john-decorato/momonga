@@ -8,7 +8,7 @@
 namespace pbrt {
 
 bool LoadPlyMesh(const std::string& path, const Mat4f& xform, uint32_t matId, const Vec3f& emission,
-                 SceneData* out) {
+                 SceneData* out, bool flipWinding, bool reverseNormals) {
     if (out == nullptr) return false;
     miniply::PLYReader reader(path.c_str());
     if (!reader.valid()) {
@@ -91,8 +91,8 @@ bool LoadPlyMesh(const std::string& path, const Mat4f& xform, uint32_t matId, co
     size_t triCount = indices.size() / 3;
     for (size_t t = 0; t < triCount; ++t) {
         uint32_t i0 = indices[t * 3 + 0];
-        uint32_t i1 = indices[t * 3 + 1];
-        uint32_t i2 = indices[t * 3 + 2];
+        uint32_t i1 = indices[t * 3 + (flipWinding ? 2 : 1)];
+        uint32_t i2 = indices[t * 3 + (flipWinding ? 1 : 2)];
         if (i0 >= numVerts || i1 >= numVerts || i2 >= numVerts) continue;
 
         const Point3f& v0 = xPos[i0];
@@ -103,9 +103,9 @@ bool LoadPlyMesh(const std::string& path, const Mat4f& xform, uint32_t matId, co
         if (LengthSquared(gn) < 1e-16f) continue;
         Normal3f geomN = Normalize(gn);
 
-        Normal3f n0 = hasNormals ? xNorm[i0] : geomN;
-        Normal3f n1 = hasNormals ? xNorm[i1] : geomN;
-        Normal3f n2 = hasNormals ? xNorm[i2] : geomN;
+        Normal3f n0 = hasNormals ? (reverseNormals ? -xNorm[i0] : xNorm[i0]) : geomN;
+        Normal3f n1 = hasNormals ? (reverseNormals ? -xNorm[i1] : xNorm[i1]) : geomN;
+        Normal3f n2 = hasNormals ? (reverseNormals ? -xNorm[i2] : xNorm[i2]) : geomN;
 
         Vec2f t0 = hasUVs ? Vec2f(uv[i0 * 2 + 0], uv[i0 * 2 + 1]) : Vec2f(0.0f);
         Vec2f t1 = hasUVs ? Vec2f(uv[i1 * 2 + 0], uv[i1 * 2 + 1]) : Vec2f(0.0f);

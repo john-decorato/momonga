@@ -16,18 +16,36 @@ STRUCT_HEADERS = {
     "bvh_common.cuh",
     "material.cuh",
     "light_bvh.cuh",
+    "extra_primitives.cuh",
+    "medium.cuh",
+    "procedural_shader.cuh",
+    "path_guiding.cuh",
 }
 
 UNCHECKED_CUDA_CALLS = [
     "cudaMalloc",
     "cudaMallocManaged",
+    "cudaMallocArray",
+    "cudaMallocMipmappedArray",
+    "cudaMalloc3DArray",
     "cudaMemcpy",
     "cudaMemcpyAsync",
+    "cudaMemcpy2DToArray",
+    "cudaMemcpy3D",
     "cudaMemset",
     "cudaMemsetAsync",
     "cudaFree",
+    "cudaFreeArray",
+    "cudaFreeMipmappedArray",
+    "cudaCreateTextureObject",
+    "cudaDestroyTextureObject",
+    "cudaGetMipmappedArrayLevel",
+    "cudaStreamCreate",
+    "cudaStreamCreateWithFlags",
+    "cudaStreamDestroy",
     "cudaDeviceSynchronize",
     "cudaStreamSynchronize",
+    "cudaGetLastError",
     "cudaEventCreate",
     "cudaEventDestroy",
     "cudaEventRecord",
@@ -51,9 +69,15 @@ BARE_FLOAT_RE = re.compile(
 DOUBLE_KW_RE = re.compile(r"\bdouble\b")
 CUDA_CALL_RE = re.compile(r"\b(" + "|".join(UNCHECKED_CUDA_CALLS) + r")\s*\(")
 PTXAS_FUNC_RE = re.compile(r"Compiling entry function '([^']+)'")
+PTXAS_PROP_RE = re.compile(r"Function properties for\s+(\S+)")
 PTXAS_SPILL_RE = re.compile(
     r"Used\s+(\d+)\s+registers.*?(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads"
 )
+PTXAS_SPILL_LINE_RE = re.compile(
+    r"(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads"
+)
+PTXAS_REGS_RE = re.compile(r"Used\s+(\d+)\s+registers")
+WARNING_RE = re.compile(r"(?:\bwarning\s+(?:C\d+|#\d+(?:-[A-Za-z])?)\s*:|:\s*warning:)")
 
 
 def strip_comments_and_strings(text: str) -> list[tuple[int, str, str]]:
@@ -161,32 +185,85 @@ def check_file(path: Path) -> list[str]:
     return errors
 
 
-def check_ptxas_log(log_path: Path) -> tuple[list[str], list[str]]:
+def check_ptxas_log(log_path: Path, require_ptxas: bool = False) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     summary: list[str] = []
     if not log_path.exists():
         return [f"ptxas log not found: {log_path}"], []
 
     text = log_path.read_text(encoding="utf-8", errors="replace")
-    current_func = "<unknown>"
+    current_entry = "<unknown>"
+    current_prop_fn = "<unknown>"
+    pending_spills = (0, 0)
     for line in text.splitlines():
         m_fn = PTXAS_FUNC_RE.search(line)
         if m_fn:
-            current_func = m_fn.group(1)
+            current_entry = m_fn.group(1)
+            current_prop_fn = current_entry
+            pending_spills = (0, 0)
+            continue
+        m_prop = PTXAS_PROP_RE.search(line)
+        if m_prop:
+            current_prop_fn = m_prop.group(1)
+            continue
         m_sp = PTXAS_SPILL_RE.search(line)
         if m_sp:
             regs = int(m_sp.group(1))
             spill_stores = int(m_sp.group(2))
             spill_loads = int(m_sp.group(3))
             summary.append(
-                f"  {current_func}: {regs} regs, {spill_stores}B spill stores, {spill_loads}B spill loads"
+                f"  {current_entry}: {regs} regs, {spill_stores}B spill stores, {spill_loads}B spill loads"
             )
             if spill_stores > 0 or spill_loads > 0:
                 errors.append(
-                    f"ptxas register spill in '{current_func}': "
+                    f"ptxas register spill in '{current_entry}': "
                     f"{spill_stores}B stores / {spill_loads}B loads ({regs} regs)"
                 )
+            continue
+        m_spl = PTXAS_SPILL_LINE_RE.search(line)
+        if m_spl:
+            spill_stores = int(m_spl.group(1))
+            spill_loads = int(m_spl.group(2))
+            if current_prop_fn == current_entry:
+                pending_spills = (spill_stores, spill_loads)
+            if spill_stores > 0 or spill_loads > 0:
+                fn_label = current_prop_fn or current_entry
+                errors.append(
+                    f"ptxas register spill in '{fn_label}': "
+                    f"{spill_stores}B stores / {spill_loads}B loads"
+                )
+            continue
+        m_rg = PTXAS_REGS_RE.search(line)
+        if m_rg:
+            regs = int(m_rg.group(1))
+            summary.append(
+                f"  {current_entry}: {regs} regs, {pending_spills[0]}B spill stores, {pending_spills[1]}B spill loads"
+            )
+            pending_spills = (0, 0)
+
+    if not summary:
+        msg = f"0 ptxas kernel entries found in '{log_path}' (incremental build skipped .cu compilation)"
+        if require_ptxas:
+            errors.append(msg)
+        else:
+            print(f"[WARN] check_gpu_rules: {msg} (pass --require-ptxas after a .cu rebuild to enforce)", file=sys.stderr)
+
     return errors, summary
+
+
+def check_warnings_log(log_path: Path) -> list[str]:
+    if not log_path.exists():
+        return [f"build log not found for warning check: {log_path}"]
+    errors: list[str] = []
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    for line_no, raw in enumerate(text.splitlines(), start=1):
+        if not WARNING_RE.search(raw):
+            continue
+        low = raw.lower()
+        if "third_party" in low and ("src" not in low and "tests" not in low):
+            continue
+        errors.append(f"{log_path}:{line_no}: compiler warning: {raw.strip()}")
+    return errors
 
 
 def collect_files(root: Path) -> list[Path]:
@@ -208,6 +285,17 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=Path("."), help="Repository root.")
     parser.add_argument("--file", type=Path, default=None, help="Check a single file.")
     parser.add_argument("--check-ptxas", type=Path, default=None, help="Check build log for spills.")
+    parser.add_argument(
+        "--require-ptxas",
+        action="store_true",
+        help="Fail if --check-ptxas finds 0 ptxas kernel entries.",
+    )
+    parser.add_argument(
+        "--check-warnings",
+        type=Path,
+        default=None,
+        help="Fail if build log contains compiler warnings.",
+    )
     args = parser.parse_args()
 
     all_errors: list[str] = []
@@ -219,12 +307,15 @@ def main() -> int:
             all_errors.extend(check_file(f))
 
     if args.check_ptxas is not None:
-        ptx_errors, ptx_summary = check_ptxas_log(args.check_ptxas)
+        ptx_errors, ptx_summary = check_ptxas_log(args.check_ptxas, require_ptxas=args.require_ptxas)
         if ptx_summary:
             print("ptxas kernel summary:")
             for line in ptx_summary:
                 print(line)
         all_errors.extend(ptx_errors)
+
+    if args.check_warnings is not None:
+        all_errors.extend(check_warnings_log(args.check_warnings))
 
     if all_errors:
         print(f"GPU lint failed with {len(all_errors)} violation(s):", file=sys.stderr)

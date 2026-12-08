@@ -1,5 +1,8 @@
 param(
-    [switch]$SkipSanitizer
+    [switch]$SkipSanitizer,
+    [switch]$StrictOracles,
+    [switch]$ExtendedSanitizer,
+    [switch]$RequirePtxas
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,9 +20,18 @@ if ($LASTEXITCODE -ne 0) {
     throw "Build failed"
 }
 
-Write-Host "=== 2. GPU Lint & ptxas Register-Spill Gate ==="
-& $Python "$Root\scripts\check_gpu_rules.py" --root $Root --check-ptxas "$Root\build\build.log"
-if ($LASTEXITCODE -ne 0) { throw "GPU lint or ptxas spill check failed" }
+Write-Host "=== 2. GPU Lint, Zero-Warning & ptxas Register-Spill Gate ==="
+$gpuLintArgs = @(
+    "$Root\scripts\check_gpu_rules.py",
+    "--root", $Root,
+    "--check-ptxas", "$Root\build\build.log",
+    "--check-warnings", "$Root\build\build.log"
+)
+if ($RequirePtxas) {
+    $gpuLintArgs += "--require-ptxas"
+}
+& $Python @gpuLintArgs
+if ($LASTEXITCODE -ne 0) { throw "GPU lint, warning, or ptxas spill check failed" }
 
 Write-Host "=== 3. clang-format Check ==="
 $srcFiles = Get-ChildItem -Path "$Root\src","$Root\tests" -Recurse -Include *.h,*.hpp,*.cpp,*.cuh,*.cu | ForEach-Object { $_.FullName }
@@ -28,37 +40,17 @@ if ($LASTEXITCODE -ne 0) { throw "clang-format check failed" }
 Write-Host "clang-format: OK ($($srcFiles.Count) files)"
 
 Write-Host "=== 4. clang-tidy Check ==="
-$hostCpp = @(
-    "$Root\src\accel\bvh_cache.cpp",
-    "$Root\src\accel\embree_bvh_builder.cpp",
-    "$Root\src\lights\light_bvh_builder.cpp",
-    "$Root\src\lights\env_map.cpp",
-    "$Root\src\lights\ies_loader.cpp",
-    "$Root\src\lights\physical_sky.cpp",
-    "$Root\src\media\volume_grid.cpp",
-    "$Root\src\scene\animation.cpp",
-    "$Root\src\scene\scene.cpp",
-    "$Root\src\scene\builtin_scenes.cpp",
-    "$Root\src\scene\subdiv_displace.cpp",
-    "$Root\src\scene\texture.cpp",
-    "$Root\src\scene\dds_loader.cpp",
-    "$Root\src\scene\scene_loader.cpp",
-    "$Root\src\scene\loaders\ply_loader.cpp",
-    "$Root\src\scene\loaders\obj_loader.cpp",
-    "$Root\src\scene\loaders\gltf_loader.cpp",
-    "$Root\src\scene\loaders\pbrt_loader.cpp",
-    "$Root\src\scene\loaders\usd_loader.cpp",
-    "$Root\src\scene\loaders\mtlx_loader.cpp",
-    "$Root\src\denoise\oidn_denoiser.cpp",
-    "$Root\src\display\image_io.cpp",
-    "$Root\src\main.cpp"
-)
-$tidyCmd = "call `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" > nul && `"$ClangTidy`" -p `"$Root\build`" --quiet --extra-arg=-Wno-unused-command-line-argument " + ($hostCpp -join " ")
+$hostCpp = Get-ChildItem -Path "$Root\src" -Recurse -Filter "*.cpp" | Sort-Object FullName | ForEach-Object { $_.FullName }
+$tidyCmd = "call `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" > nul && `"$ClangTidy`" -p `"$Root\build`" --quiet --extra-arg=-Wno-unused-command-line-argument --extra-arg=-D_CRT_USE_BUILTIN_OFFSETOF " + ($hostCpp -join " ")
 cmd /c $tidyCmd
 if ($LASTEXITCODE -ne 0) { throw "clang-tidy check failed" }
 
 Write-Host "=== 5. Unit & GPU Oracle Tests ==="
-& "$Root\build\test_core.exe"
+$testArgs = @()
+if ($StrictOracles) {
+    $testArgs += "--strict-oracles"
+}
+& "$Root\build\test_core.exe" @testArgs
 if ($LASTEXITCODE -ne 0) { throw "test_core.exe failed" }
 
 if (-not $SkipSanitizer) {
@@ -67,6 +59,24 @@ if (-not $SkipSanitizer) {
     if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck failed" }
     & $Sanitizer --tool racecheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene cornell --width 256 --height 256 --spp 4 --output "$Root\build\sanity_racecheck.png"
     if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer racecheck failed" }
+
+    if ($ExtendedSanitizer) {
+        Write-Host "=== 6b. Extended compute-sanitizer matrix ==="
+        $extTemp = "$Root\build\sanity_ext_tmp.png"
+        & $Sanitizer --tool initcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene cornell --backend cwbvh --width 128 --height 128 --spp 2 --output $extTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer initcheck (cornell) failed" }
+        & $Sanitizer --tool synccheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene cornell --backend cwbvh --width 128 --height 128 --spp 2 --output $extTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer synccheck (cornell) failed" }
+        & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene volumes --width 128 --height 128 --spp 2 --output $extTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (volumes) failed" }
+        & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene showcase --spectral 1 --width 128 --height 128 --spp 2 --output $extTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (showcase spectral) failed" }
+        & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene many_lights --restir 1 --width 128 --height 128 --spp 2 --output $extTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (many_lights restir) failed" }
+        & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene cornell --backend optix --width 128 --height 128 --spp 2 --output $extTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (cornell optix) failed" }
+        if (Test-Path $extTemp) { Remove-Item $extTemp -Force }
+    }
 }
 
 Write-Host "All verification gates passed!"

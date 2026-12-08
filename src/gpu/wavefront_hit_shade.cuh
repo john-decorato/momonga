@@ -203,13 +203,15 @@ PushMaterialByCategory(const GpuMaterial& mat, MaterialEvalQueue::View matteQ,
     }
 }
 
-PBRT_D void
-ProcessExtraPrimitiveHit(const DeviceSceneView& scene, const Ray& ray, Vec3f beta, uint32_t pix,
-                         uint32_t depth, const ExtraPrimHit& eh, uint64_t mediumStack,
-                         float coneWidth, float coneSpread, MaterialEvalQueue::View matteQ,
-                         MaterialEvalQueue::View glossyQ, MaterialEvalQueue::View glassMirrorQ,
-                         MaterialEvalQueue::View specialMatQ, SubsurfaceWalkQueue::View sssWalkQ,
-                         FilmBuffer::View film, float rayTime = 0.0f, float heroLambda = 0.0f) {
+PBRT_D void ProcessExtraPrimitiveHit(const DeviceSceneView& scene, const Ray& ray, Vec3f beta,
+                                     uint32_t pix, uint32_t depth, uint32_t rayFlags,
+                                     const ExtraPrimHit& eh, uint64_t mediumStack, float coneWidth,
+                                     float coneSpread, MaterialEvalQueue::View matteQ,
+                                     MaterialEvalQueue::View glossyQ,
+                                     MaterialEvalQueue::View glassMirrorQ,
+                                     MaterialEvalQueue::View specialMatQ,
+                                     SubsurfaceWalkQueue::View sssWalkQ, FilmBuffer::View film,
+                                     float rayTime = 0.0f, float heroLambda = 0.0f) {
     Vec3f wo = -ray.d;
     float hitConeWidth = coneWidth + eh.t * coneSpread;
     float errDist = Dot(Abs(eh.ng), eh.pError);
@@ -236,7 +238,7 @@ ProcessExtraPrimitiveHit(const DeviceSceneView& scene, const Ray& ray, Vec3f bet
     }
 
     const GpuMaterial mat = scene.materials[eh.matId];
-    if (sssWalkQ.px != nullptr &&
+    if ((rayFlags & kPixelFlagSubsurface) != 0u && sssWalkQ.px != nullptr &&
         static_cast<MaterialType>(mat.type) == MaterialType::kSubsurface &&
         LengthSquared(eh.ng) > 0.0f) {
         PushSssWalkHit(sssWalkQ, eh.p, eh.t, errDist, wo, eh.ng, eh.ns, beta, eh.matId, pix,

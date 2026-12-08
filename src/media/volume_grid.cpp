@@ -364,12 +364,38 @@ void GpuVolumeSet::BuildAndUpload(const std::vector<HostVolumeGrid>& volumes,
                 }
             }
         }
-        // Small headroom so trilinear filtering never exceeds macro-cell majorant
-        for (uint32_t c = 0u; c < kMajorantGridVoxels; ++c) {
-            if (allMajorants[base + c] > 0.0f) {
-                allMajorants[base + c] = std::min(1.05f, allMajorants[base + c] * 1.05f + 1e-4f);
+        // Dilate macro-cell maxima by 1 cell in 3x3x3 neighborhood so trilinear filter bleed never
+        // crosses into a zero-majorant macro-cell, and add 5% headroom without an artificial 1.05
+        // cap.
+        std::vector<float> dilated(kMajorantGridVoxels, 0.0f);
+        for (uint32_t cz = 0u; cz < kMajorantGridDim; ++cz) {
+            for (uint32_t cy = 0u; cy < kMajorantGridDim; ++cy) {
+                for (uint32_t cx = 0u; cx < kMajorantGridDim; ++cx) {
+                    float mVal = 0.0f;
+                    for (int dz = -1; dz <= 1; ++dz) {
+                        int nz = static_cast<int>(cz) + dz;
+                        if (nz < 0 || nz >= static_cast<int>(kMajorantGridDim)) continue;
+                        for (int dy = -1; dy <= 1; ++dy) {
+                            int ny = static_cast<int>(cy) + dy;
+                            if (ny < 0 || ny >= static_cast<int>(kMajorantGridDim)) continue;
+                            for (int dx = -1; dx <= 1; ++dx) {
+                                int nx = static_cast<int>(cx) + dx;
+                                if (nx < 0 || nx >= static_cast<int>(kMajorantGridDim)) continue;
+                                uint32_t nIdx = (static_cast<uint32_t>(nz) * kMajorantGridDim +
+                                                 static_cast<uint32_t>(ny)) *
+                                                    kMajorantGridDim +
+                                                static_cast<uint32_t>(nx);
+                                mVal = std::max(mVal, allMajorants[base + nIdx]);
+                            }
+                        }
+                    }
+                    uint32_t cIdx = (cz * kMajorantGridDim + cy) * kMajorantGridDim + cx;
+                    dilated[cIdx] = (mVal > 0.0f) ? (mVal * 1.05f + 1e-4f) : 0.0f;
+                }
             }
         }
+        std::copy(dilated.begin(), dilated.end(),
+                  allMajorants.begin() + static_cast<std::ptrdiff_t>(base));
     }
 
     for (GpuMedium& m : *outMedia) {

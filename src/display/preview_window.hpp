@@ -60,6 +60,8 @@ struct LaunchOptions {
     TonemapMode tonemap = TonemapMode::kACES;
     float animTime = 0.0f;
     float shutterTime = 0.0f;
+    float fogDensity = 0.0f;
+    float fogG = 0.3f;
     bool enableRestirGI = false;
     bool enablePathGuiding = false;
     bool enableSmsCaustics = false;

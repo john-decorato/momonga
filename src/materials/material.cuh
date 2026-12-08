@@ -89,6 +89,15 @@ struct alignas(16) GpuMaterial {
 static_assert(sizeof(GpuMaterial) == 208, "GpuMaterial must be 208 bytes");
 static_assert(alignof(GpuMaterial) == 16, "GpuMaterial must be 16-byte aligned");
 
+struct BSDFSample {
+    Vec3f wiLocal;
+    Vec3f f;
+    float pdf = 0.0f;
+    bool isDelta = false;
+    bool isTransmission = false;
+    bool valid = false;
+};
+
 inline MaterialCategory CategoryForType(MaterialType t) {
     switch (t) {
     case MaterialType::kMatte:

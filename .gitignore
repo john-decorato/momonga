@@ -25,3 +25,5 @@ imgui.ini
 !docs/renders/*.png
 !assets/samples/*.png
 !assets/samples/*.exr
+__pycache__/
+*.pyc

@@ -133,8 +133,7 @@ def tool_find_files(args: dict[str, Any]) -> dict[str, Any]:
         cmd = [fd, "--color", "never", "--type", "f"]
         if extension:
             cmd.extend(["--extension", str(extension).lstrip(".")])
-        if pattern:
-            cmd.append(str(pattern))
+        cmd.append(str(pattern) if pattern else ".")
         cmd.append(str(target))
         proc = subprocess.run(cmd, cwd=str(WORKSPACE_ROOT), capture_output=True, text=True, check=False)
         files = [_rel_str(Path(l.strip())) for l in proc.stdout.splitlines() if l.strip()]
@@ -206,13 +205,11 @@ def tool_symbol_lookup(args: dict[str, Any]) -> dict[str, Any]:
             *search_roots,
         ]
         proc = subprocess.run(cmd, cwd=str(WORKSPACE_ROOT), capture_output=True, text=True, check=False)
+        hit_rx = re.compile(r"^([A-Za-z]:[^:]+|[^:]+):(\d+):(.*)$")
         for line in proc.stdout.splitlines():
-            parts = line.split(":", 2)
-            if len(parts) == 3 and parts[1].isdigit():
-                raw_hits.append((_rel_str(Path(parts[0])), int(parts[1]), parts[2].rstrip()))
-            elif len(parts) == 4 and parts[0].isalpha() and parts[2].isdigit():
-                # Windows drive prefix C:\...
-                raw_hits.append((_rel_str(Path(parts[0] + ":" + parts[1])), int(parts[2]), parts[3].rstrip()))
+            m = hit_rx.match(line)
+            if m:
+                raw_hits.append((_rel_str(Path(m.group(1))), int(m.group(2)), m.group(3).rstrip()))
     else:
         for sub in ("src", "tests"):
             base = WORKSPACE_ROOT / sub
@@ -268,9 +265,20 @@ def tool_build_and_test(args: dict[str, Any]) -> dict[str, Any]:
         f'cd /d "{WORKSPACE_ROOT}" && '
         f'cmake --build build > build\\build.log 2>&1'
     )
-    b_proc = subprocess.run(["cmd", "/c", build_cmd], cwd=str(WORKSPACE_ROOT), capture_output=True, text=True, check=False)
+    b_proc = subprocess.run(
+        build_cmd,
+        shell=True,
+        cwd=str(WORKSPACE_ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     log_text = build_log.read_text(encoding="utf-8", errors="replace") if build_log.exists() else (b_proc.stdout + b_proc.stderr)
     err_lines = [l for l in log_text.splitlines() if "error" in l.lower() or "fatal" in l.lower()]
+    if b_proc.returncode != 0 and not err_lines:
+        err_lines = [
+            l for l in (b_proc.stderr + "\n" + b_proc.stdout).splitlines() if l.strip()
+        ]
     warn_lines = [l for l in log_text.splitlines() if "warning" in l.lower()]
 
     res: dict[str, Any] = {

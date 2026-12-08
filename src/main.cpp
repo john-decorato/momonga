@@ -575,6 +575,8 @@ int main(int argc, char** argv) try {
     lo.tonemap = opt.tonemap;
     lo.animTime = opt.animTime;
     lo.shutterTime = opt.shutterTime;
+    lo.fogDensity = opt.fogDensity;
+    lo.fogG = opt.fogG;
     lo.enableRestirGI = opt.enableRestirGI;
     lo.enablePathGuiding = opt.enablePathGuiding;
     lo.enableSmsCaustics = opt.enableSmsCaustics;

@@ -728,9 +728,15 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         gm.clearcoat = Clamp(GetFloat(params, "thickness", 0.6f), 0.1f, 1.0f);
         gm.clearcoatRoughness = Clamp(GetFloat(params, "roughness", 0.08f), 0.02f, 1.0f);
     } else if (lower == "hair") {
-        Vec3f sig = GetSpectrum(params, "sigma_a", baseDir, Vec3f(0.3f));
-        gm = MakeHairMaterial(Clamp(Luminance(sig), 0.05f, 1.0f),
-                              GetFloat(params, "eumelanin", 0.4f), GetFloat(params, "beta_m", 0.3f),
+        float melanin = 0.0f;
+        if (params.find("eumelanin") != params.end()) {
+            melanin = Clamp(GetFloat(params, "eumelanin", 0.4f), 0.05f, 1.0f);
+        } else {
+            Vec3f sig = GetSpectrum(params, "sigma_a", baseDir, Vec3f(0.3f));
+            melanin = Clamp(Luminance(sig), 0.05f, 1.0f);
+        }
+        float pheo = Clamp(GetFloat(params, "pheomelanin", 0.5f), 0.0f, 1.0f);
+        gm = MakeHairMaterial(melanin, pheo, GetFloat(params, "beta_m", 0.3f),
                               GetFloat(params, "beta_n", 0.3f));
     } else if (lower == "subsurface") {
         Vec3f alb = resolveColor("reflectance", GetSpectrum(params, "Kd", baseDir, Vec3f(0.75f)),
@@ -1017,7 +1023,8 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             out->defaultCamera.vfovDeg = GetFloat(params, "fov", 90.0f);
             out->defaultCamera.lensRadius =
                 GetFloat(params, "lensradius", out->defaultCamera.lensRadius);
-            out->defaultCamera.focalDistance = GetFloat(params, "focaldistance", 1e6f);
+            out->defaultCamera.focalDistance =
+                GetFloat(params, "focusdistance", GetFloat(params, "focaldistance", 1e6f));
             out->defaultCamera.fovShorterAxis = true;
             auto swIt = params.find("screenwindow");
             if (swIt != params.end() && swIt->second.floats.size() >= 4) {
@@ -1434,12 +1441,14 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 if (!fname.empty()) {
                     if (objCapture == nullptr) {
                         LoadPlyMesh((baseDir / fname).string(), state.ctm, state.currentMatId,
-                                    state.areaLightEmission, out);
+                                    state.areaLightEmission, out, flipWinding,
+                                    state.reverseOrientation);
                     } else {
                         SceneData tmp;
                         tmp.materials = out->materials;
                         if (LoadPlyMesh((baseDir / fname).string(), state.ctm, state.currentMatId,
-                                        state.areaLightEmission, &tmp)) {
+                                        state.areaLightEmission, &tmp, flipWinding,
+                                        state.reverseOrientation)) {
                             for (size_t k = 0; k < tmp.mesh.geom.size(); ++k) {
                                 const auto& tg = tmp.mesh.geom[k];
                                 const auto& ts = tmp.mesh.shading[k];
