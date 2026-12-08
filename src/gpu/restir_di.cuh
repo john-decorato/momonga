@@ -7,6 +7,7 @@
 #include "lights/light_eval.cuh"
 #include "materials/bsdf_eval.cuh"
 #include "scene/scene.hpp"
+#include "spectral/spectrum.cuh"
 
 #include <cuda_runtime.h>
 
@@ -21,8 +22,11 @@ inline constexpr uint32_t kRestirLightEnv = 3u;
 inline constexpr uint32_t kRestirLightIdxMask = 0x0FFFFFFFu;
 
 inline constexpr uint32_t kRestirMaxTemporalM = 20u;
-inline constexpr uint32_t kRestirMaxSpatialK = 3u;
-inline constexpr uint32_t kRestirVisStride = 4u;
+inline constexpr uint32_t kRestirMaxSpatialK = 8u;
+
+inline constexpr uint8_t kGbFlagDiValid = 1u << 0u;
+inline constexpr uint8_t kGbFlagGiValid = 1u << 1u;
+inline constexpr uint8_t kGbFlagConverged = 1u << 2u;
 
 struct GpuCamera {
     Point3f pos;
@@ -54,130 +58,110 @@ struct GpuCamera {
 };
 
 struct PrimaryGBuffer {
-    DeviceBuffer<float> px, py, pz;
-    DeviceBuffer<float> errDist;
-    DeviceBuffer<uint32_t> ngOct, nsOct, woOct, dpduOct;
-    DeviceBuffer<float> albedoR, albedoG, albedoB;
-    DeviceBuffer<float> specR, specG, specB;
-    DeviceBuffer<float> roughU, roughV, metallic, clearcoat;
+    DeviceBuffer<float4> posErr;       // xyz = p, w = errDist
+    DeviceBuffer<uint4> octFrames;     // x = ngOct, y = nsOct, z = woOct, w = dpduOct
+    DeviceBuffer<float4> albedoRoughU; // xyz = albedo, w = roughness
+    DeviceBuffer<float4> specRoughV;   // xyz = specular, w = roughnessV
+    DeviceBuffer<float4> kEta;         // xyz = k, w = eta
+    DeviceBuffer<float4> sheenIrid;    // xyz = sheenColor, w = iridescence
+    DeviceBuffer<float4>
+        metalCoatTime;               // x = metallic, y = clearcoat, z = clearcoatRough, w = rayTime
+    DeviceBuffer<float4> betaLambda; // xyz = primary beta (camWeight * medTr), w = heroLambda
     DeviceBuffer<uint32_t> matId;
-    DeviceBuffer<uint8_t> valid;
+    DeviceBuffer<uint8_t> valid; // bit0: DI valid, bit1: GI valid, bit2: converged
     uint32_t capacity = 0u;
 
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
-        px.Resize(cap);
-        py.Resize(cap);
-        pz.Resize(cap);
-        errDist.Resize(cap);
-        ngOct.Resize(cap);
-        nsOct.Resize(cap);
-        woOct.Resize(cap);
-        dpduOct.Resize(cap);
-        albedoR.Resize(cap);
-        albedoG.Resize(cap);
-        albedoB.Resize(cap);
-        specR.Resize(cap);
-        specG.Resize(cap);
-        specB.Resize(cap);
-        roughU.Resize(cap);
-        roughV.Resize(cap);
-        metallic.Resize(cap);
-        clearcoat.Resize(cap);
+        posErr.Resize(cap);
+        octFrames.Resize(cap);
+        albedoRoughU.Resize(cap);
+        specRoughV.Resize(cap);
+        kEta.Resize(cap);
+        sheenIrid.Resize(cap);
+        metalCoatTime.Resize(cap);
+        betaLambda.Resize(cap);
         matId.Resize(cap);
         valid.Resize(cap);
         valid.Zero();
     }
 
-    void ZeroValidAsync(cudaStream_t stream) { valid.ZeroAsync(stream); }
+    void ZeroValidAsync(cudaStream_t stream) {
+        if (capacity > 0u) valid.ZeroAsync(stream);
+    }
 
     struct View {
-        float* px;
-        float* py;
-        float* pz;
-        float* errDist;
-        uint32_t* ngOct;
-        uint32_t* nsOct;
-        uint32_t* woOct;
-        uint32_t* dpduOct;
-        float* albedoR;
-        float* albedoG;
-        float* albedoB;
-        float* specR;
-        float* specG;
-        float* specB;
-        float* roughU;
-        float* roughV;
-        float* metallic;
-        float* clearcoat;
+        float4* posErr;
+        uint4* octFrames;
+        float4* albedoRoughU;
+        float4* specRoughV;
+        float4* kEta;
+        float4* sheenIrid;
+        float4* metalCoatTime;
+        float4* betaLambda;
         uint32_t* matId;
         uint8_t* valid;
         uint32_t capacity;
     };
 
     View GetView() {
-        return {px.Data(),      py.Data(),       pz.Data(),        errDist.Data(), ngOct.Data(),
-                nsOct.Data(),   woOct.Data(),    dpduOct.Data(),   albedoR.Data(), albedoG.Data(),
-                albedoB.Data(), specR.Data(),    specG.Data(),     specB.Data(),   roughU.Data(),
-                roughV.Data(),  metallic.Data(), clearcoat.Data(), matId.Data(),   valid.Data(),
-                capacity};
+        return {posErr.Data(),        octFrames.Data(),  albedoRoughU.Data(),
+                specRoughV.Data(),    kEta.Data(),       sheenIrid.Data(),
+                metalCoatTime.Data(), betaLambda.Data(), matId.Data(),
+                valid.Data(),         capacity};
     }
 };
 
 struct DiReservoirBuffer {
     DeviceBuffer<uint32_t> lightTypeAndIdx;
-    DeviceBuffer<uint32_t> packedUV;
+    DeviceBuffer<float2> sampleUV; // area/punctual UV in [0,1]^2, or float2 octahedral dir for env
     DeviceBuffer<float> weightSum; // holds W after normalization or interim wSum
     DeviceBuffer<float> targetPdf;
     DeviceBuffer<uint32_t> M;
-    DeviceBuffer<uint32_t> chosenOrigSlot; // temp during spatial reuse: center + neighbors
     uint32_t capacity = 0u;
 
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
         lightTypeAndIdx.Resize(cap);
-        packedUV.Resize(cap);
+        sampleUV.Resize(cap);
         weightSum.Resize(cap);
         targetPdf.Resize(cap);
         M.Resize(cap);
-        chosenOrigSlot.Resize(cap);
         Zero();
     }
 
     void Zero() {
+        if (capacity == 0u) return;
         lightTypeAndIdx.Zero();
-        packedUV.Zero();
+        sampleUV.Zero();
         weightSum.Zero();
         targetPdf.Zero();
         M.Zero();
-        chosenOrigSlot.Zero();
     }
 
     void ZeroAsync(cudaStream_t stream) {
+        if (capacity == 0u) return;
         lightTypeAndIdx.ZeroAsync(stream);
-        packedUV.ZeroAsync(stream);
+        sampleUV.ZeroAsync(stream);
         weightSum.ZeroAsync(stream);
         targetPdf.ZeroAsync(stream);
         M.ZeroAsync(stream);
-        chosenOrigSlot.ZeroAsync(stream);
     }
 
     struct View {
         uint32_t* lightTypeAndIdx;
-        uint32_t* packedUV;
+        float2* sampleUV;
         float* weightSum;
         float* targetPdf;
         uint32_t* M;
-        uint32_t* chosenOrigSlot;
         uint32_t capacity;
     };
 
     View GetView() {
-        return {
-            lightTypeAndIdx.Data(), packedUV.Data(), weightSum.Data(), targetPdf.Data(), M.Data(),
-            chosenOrigSlot.Data(),  capacity};
+        return {lightTypeAndIdx.Data(), sampleUV.Data(), weightSum.Data(),
+                targetPdf.Data(),       M.Data(),        capacity};
     }
 };
 
@@ -193,22 +177,77 @@ PBRT_HD uint32_t UnpackRestirLightIdx(uint32_t packed) {
     return packed & kRestirLightIdxMask;
 }
 
-PBRT_HD uint32_t PackUV16(float u, float v) {
-    uint32_t iu = static_cast<uint32_t>(rintf(Clamp(u, 0.0f, 1.0f) * 65535.0f));
-    uint32_t iv = static_cast<uint32_t>(rintf(Clamp(v, 0.0f, 1.0f) * 65535.0f));
-    return (iu & 0xFFFFu) | ((iv & 0xFFFFu) << 16u);
+PBRT_HD float2 EncodeOctUnitFloat2(const Vec3f& vIn) {
+    float len2 = LengthSquared(vIn);
+    if (!(len2 > 1e-20f)) {
+        return make_float2(0.0f, 0.0f);
+    }
+#if defined(__CUDA_ARCH__)
+    Vec3f v = vIn * rsqrtf(len2);
+#else
+    Vec3f v = vIn * (1.0f / sqrtf(len2));
+#endif
+    float l1 = fabsf(v.x) + fabsf(v.y) + fabsf(v.z);
+    float invL1 = (l1 > 0.0f) ? (1.0f / l1) : 1.0f;
+    float ox = v.x * invL1;
+    float oy = v.y * invL1;
+    if (v.z < 0.0f) {
+        float nx = (1.0f - fabsf(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
+        float ny = (1.0f - fabsf(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
+        ox = nx;
+        oy = ny;
+    }
+    return make_float2(Clamp(ox, -1.0f, 1.0f), Clamp(oy, -1.0f, 1.0f));
 }
 
-PBRT_HD Vec2f UnpackUV16(uint32_t packed) {
-    float u = static_cast<float>(packed & 0xFFFFu) * (1.0f / 65535.0f);
-    float v = static_cast<float>((packed >> 16u) & 0xFFFFu) * (1.0f / 65535.0f);
-    return {u, v};
+PBRT_HD Vec3f DecodeOctUnitFloat2(float2 enc) {
+    float ox = Clamp(enc.x, -1.0f, 1.0f);
+    float oy = Clamp(enc.y, -1.0f, 1.0f);
+    float oz = 1.0f - fabsf(ox) - fabsf(oy);
+    if (oz < 0.0f) {
+        float nx = (1.0f - fabsf(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
+        float ny = (1.0f - fabsf(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
+        ox = nx;
+        oy = ny;
+    }
+    Vec3f v(ox, oy, oz);
+    float len2 = LengthSquared(v);
+    if (!(len2 > 1e-20f)) return Vec3f(0.0f, 0.0f, 1.0f);
+#if defined(__CUDA_ARCH__)
+    return v * rsqrtf(len2);
+#else
+    return v * (1.0f / sqrtf(len2));
+#endif
+}
+
+PBRT_HD float ComputeSceneDiag(const Vec3f& invDiag) {
+    float dx = (invDiag.x > 1e-6f) ? (1.0f / invDiag.x) : 0.0f;
+    float dy = (invDiag.y > 1e-6f) ? (1.0f / invDiag.y) : 0.0f;
+    float dz = (invDiag.z > 1e-6f) ? (1.0f / invDiag.z) : 0.0f;
+    return fmaxf(1.0f, sqrtf(dx * dx + dy * dy + dz * dz));
 }
 
 PBRT_HD float LightCategoryProbRestir(const DeviceSceneView& scene) {
     int n = (scene.envMap.valid ? 1 : 0) + (scene.lightCount > 0u ? 1 : 0) +
             (scene.punctualLightCount > 0u ? 1 : 0);
     return (n > 0) ? (1.0f / static_cast<float>(n)) : 0.0f;
+}
+
+PBRT_HD bool GpuCameraMatches(const GpuCamera& a, const GpuCamera& b) {
+    if (a.type != b.type || a.width != b.width || a.height != b.height ||
+        a.lensPresetId != b.lensPresetId || a.apertureBlades != b.apertureBlades) {
+        return false;
+    }
+    if (LengthSquared(a.pos - b.pos) > 1e-10f || LengthSquared(a.forward - b.forward) > 1e-10f ||
+        LengthSquared(a.right - b.right) > 1e-10f || LengthSquared(a.up - b.up) > 1e-10f) {
+        return false;
+    }
+    if (fabsf(a.tanHalfFov - b.tanHalfFov) > 1e-6f || fabsf(a.lensRadius - b.lensRadius) > 1e-6f ||
+        fabsf(a.focalDistance - b.focalDistance) > 1e-6f ||
+        fabsf(a.screenMinX - b.screenMinX) > 1e-6f || fabsf(a.screenMaxX - b.screenMaxX) > 1e-6f) {
+        return false;
+    }
+    return true;
 }
 
 PBRT_HD bool ProjectWorldToPixelFloat(const GpuCamera& prevCam, const Point3f& p, uint32_t w,
@@ -243,7 +282,6 @@ PBRT_HD bool ProjectWorldToPixelFloat(const GpuCamera& prevCam, const Point3f& p
 
 PBRT_HD bool ProjectWorldToPixel(const GpuCamera& prevCam, const Point3f& p, uint32_t w, uint32_t h,
                                  int32_t* outX, int32_t* outY) {
-    if (static_cast<CameraType>(prevCam.type) != CameraType::kPerspective) return false;
     float fx = 0.0f;
     float fy = 0.0f;
     if (!ProjectWorldToPixelFloat(prevCam, p, w, h, &fx, &fy)) return false;
@@ -257,25 +295,150 @@ PBRT_HD bool ProjectWorldToPixel(const GpuCamera& prevCam, const Point3f& p, uin
     return true;
 }
 
+PBRT_HD bool ReprojectRestirPixel(const GpuCamera& curCam, const GpuCamera& prevCam,
+                                  const Point3f& p, uint32_t pix, uint32_t width, uint32_t height,
+                                  const float* linearMotion, const float* objMotionX,
+                                  const float* objMotionY, const uint32_t* hitSamples,
+                                  uint32_t* outPrevPix, bool* outUsedDynMotion) {
+    *outUsedDynMotion = false;
+    if (width == 0u || height == 0u) return false;
+    float curFx = static_cast<float>(pix % width) + 0.5f;
+    float curFy = static_cast<float>(pix / width) + 0.5f;
+
+    float fx = 0.0f;
+    float fy = 0.0f;
+    bool hasProj = ProjectWorldToPixelFloat(prevCam, p, width, height, &fx, &fy);
+
+    if (objMotionX != nullptr && objMotionY != nullptr) {
+        uint32_t hits = (hitSamples != nullptr) ? hitSamples[pix] : 1u;
+        float invH = (hits > 0u) ? (1.0f / static_cast<float>(hits)) : 0.0f;
+        float omx = objMotionX[pix] * invH;
+        float omy = objMotionY[pix] * invH;
+        if (isfinite(omx) && isfinite(omy) && (fabsf(omx) > 1e-4f || fabsf(omy) > 1e-4f)) {
+            float prevFx = (hasProj ? fx : curFx) - omx;
+            float prevFy = (hasProj ? fy : curFy) - omy;
+            int32_t px = static_cast<int32_t>(floorf(prevFx));
+            int32_t py = static_cast<int32_t>(floorf(prevFy));
+            if (px < 0 || py < 0 || px >= static_cast<int32_t>(width) ||
+                py >= static_cast<int32_t>(height)) {
+                return false;
+            }
+            *outPrevPix = static_cast<uint32_t>(py) * width + static_cast<uint32_t>(px);
+            *outUsedDynMotion = true;
+            return true;
+        }
+    }
+
+    auto cType = static_cast<CameraType>(curCam.type);
+    if ((cType == CameraType::kRealistic || cType == CameraType::kEnvironment ||
+         GpuCameraMatches(curCam, prevCam)) &&
+        linearMotion != nullptr) {
+        float lmx = linearMotion[pix * 2u + 0u];
+        float lmy = linearMotion[pix * 2u + 1u];
+        if (isfinite(lmx) && isfinite(lmy) && (fabsf(lmx) > 1e-4f || fabsf(lmy) > 1e-4f)) {
+            int32_t px = static_cast<int32_t>(floorf(curFx - lmx));
+            int32_t py = static_cast<int32_t>(floorf(curFy - lmy));
+            if (px < 0 || py < 0 || px >= static_cast<int32_t>(width) ||
+                py >= static_cast<int32_t>(height)) {
+                return false;
+            }
+            *outPrevPix = static_cast<uint32_t>(py) * width + static_cast<uint32_t>(px);
+            *outUsedDynMotion = true;
+            return true;
+        }
+    }
+
+    if (!hasProj) return false;
+    int32_t px = static_cast<int32_t>(floorf(fx));
+    int32_t py = static_cast<int32_t>(floorf(fy));
+    if (px < 0 || py < 0 || px >= static_cast<int32_t>(width) ||
+        py >= static_cast<int32_t>(height)) {
+        return false;
+    }
+    *outPrevPix = static_cast<uint32_t>(py) * width + static_cast<uint32_t>(px);
+    return true;
+}
+
+PBRT_HD void ApplySpectralGBufferMaterial(GpuMaterial* mat, float evalLambda, float cosThetaI) {
+    if (!(evalLambda > 0.0f)) return;
+    if (mat->dispersionAbbe > 0.0f) {
+        mat->eta = CauchyIOR(mat->eta, mat->dispersionAbbe, evalLambda);
+    }
+    mat->albedo = Vec3f(EvalRgbSpectrum(mat->albedo, evalLambda));
+    mat->specular = Vec3f(EvalRgbSpectrum(mat->specular, evalLambda));
+    mat->k = Vec3f(EvalRgbSpectrum(mat->k, evalLambda));
+    mat->sheenColor = Vec3f(EvalRgbSpectrum(mat->sheenColor, evalLambda));
+    mat->attenuationSigma = Vec3f(EvalRgbSpectrum(mat->attenuationSigma, evalLambda));
+    if (mat->iridescence > 0.0f) {
+        float tf = EvalThinFilmSpectral(cosThetaI, 1.0f, mat->iridescenceIor, mat->eta,
+                                        mat->iridescenceThicknessNm, evalLambda);
+        mat->specular *= Lerp(mat->iridescence, 1.0f, tf);
+        mat->iridescence = 0.0f;
+    }
+}
+
+PBRT_D void LoadGBufferMaterial(const DeviceSceneView& scene, const PrimaryGBuffer::View& gb,
+                                uint32_t pix, GpuMaterial* outMat, Point3f* outP, float* outErr,
+                                Normal3f* outNg, Normal3f* outNs, Vec3f* outWo, Vec3f* outDpdu) {
+    float4 pe = gb.posErr[pix];
+    uint4 of = gb.octFrames[pix];
+    float4 ar = gb.albedoRoughU[pix];
+    float4 sr = gb.specRoughV[pix];
+    float4 ke = gb.kEta[pix];
+    float4 si = gb.sheenIrid[pix];
+    float4 mc = gb.metalCoatTime[pix];
+
+    *outP = Point3f(pe.x, pe.y, pe.z);
+    *outErr = pe.w;
+    Vec3f wo = DecodeOctUnit(of.z);
+    Normal3f ng = DecodeOctUnit(of.x);
+    Normal3f ns = DecodeOctUnit(of.y);
+    if (Dot(ng, wo) < 0.0f) ng = -ng;
+    if (Dot(ns, wo) < 0.0f) ns = -ns;
+    *outNg = ng;
+    *outNs = ns;
+    *outWo = wo;
+    *outDpdu = DecodeOctUnit(of.w);
+
+    GpuMaterial mat = scene.materials[gb.matId[pix]];
+    mat.albedo = Vec3f(ar.x, ar.y, ar.z);
+    mat.roughness = ar.w;
+    mat.specular = Vec3f(sr.x, sr.y, sr.z);
+    mat.roughnessV = sr.w;
+    mat.k = Vec3f(ke.x, ke.y, ke.z);
+    mat.eta = ke.w;
+    mat.sheenColor = Vec3f(si.x, si.y, si.z);
+    mat.iridescence = si.w;
+    mat.metallic = mc.x;
+    mat.clearcoat = mc.y;
+    mat.clearcoatRoughness = mc.z;
+    *outMat = mat;
+}
+
 PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
                                             const PrimaryGBuffer::View& gb, uint32_t pix,
-                                            uint32_t lightTypeAndIdx, uint32_t packedUV,
-                                            Vec3f* outWi, Vec3f* outContrib, float* outTMax,
+                                            uint32_t lightTypeAndIdx, float2 sampleUV, Vec3f* outWi,
+                                            Vec3f* outContrib, float* outTMax,
                                             Point3f* outShadowOrig) {
     *outContrib = Vec3f(0.0f);
     *outWi = Vec3f(0.0f, 1.0f, 0.0f);
     *outTMax = kInfinity;
     uint32_t lType = UnpackRestirLightType(lightTypeAndIdx);
-    if (lType == kRestirLightNone || gb.valid[pix] == 0u) return 0.0f;
+    if (lType == kRestirLightNone || (gb.valid[pix] & kGbFlagDiValid) == 0u) return 0.0f;
 
-    Point3f p(gb.px[pix], gb.py[pix], gb.pz[pix]);
-    float errDist = gb.errDist[pix];
-    Normal3f ng = DecodeOctUnit(gb.ngOct[pix]);
-    Normal3f ns = DecodeOctUnit(gb.nsOct[pix]);
-    Vec3f wo = DecodeOctUnit(gb.woOct[pix]);
+    Point3f p(0.0f);
+    float errDist = 0.0f;
+    Normal3f ng(0.0f, 1.0f, 0.0f);
+    Normal3f ns(0.0f, 1.0f, 0.0f);
+    Vec3f wo(0.0f, 1.0f, 0.0f);
+    Vec3f dpdu(1.0f, 0.0f, 0.0f);
+    GpuMaterial mat{};
+    LoadGBufferMaterial(scene, gb, pix, &mat, &p, &errDist, &ng, &ns, &wo, &dpdu);
 
-    if (Dot(ng, wo) < 0.0f) ng = -ng;
-    if (Dot(ns, wo) < 0.0f) ns = -ns;
+    float heroLambda = gb.betaLambda[pix].w;
+    if (heroLambda > 0.0f) {
+        ApplySpectralGBufferMaterial(&mat, heroLambda, fabsf(Dot(ns, wo)));
+    }
 
     uint32_t lIdx = UnpackRestirLightIdx(lightTypeAndIdx);
     Vec3f wi(0.0f);
@@ -287,9 +450,8 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
     if (lType == kRestirLightArea) {
         if (lIdx >= scene.lightCount) return 0.0f;
         const GpuAreaLight light = scene.lights[lIdx];
-        Vec2f bary = UnpackUV16(packedUV);
-        float b0 = bary.x;
-        float b1 = bary.y;
+        float b0 = sampleUV.x;
+        float b1 = sampleUV.y;
         float b2 = fmaxf(0.0f, 1.0f - b0 - b1);
         Point3f lp = b0 * light.v0 + b1 * light.v1 + b2 * light.v2;
         Vec3f toL = lp - p;
@@ -321,9 +483,9 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         tMax = segLen * 0.999f;
     } else if (lType == kRestirLightPunctual) {
         if (lIdx >= scene.punctualLightCount) return 0.0f;
-        PunctualSampleResult ps =
-            SamplePunctualLightDist(scene.punctualLights[lIdx], p, errDist, ng,
-                                    UnpackUV16(packedUV), scene.textures, scene.textureCount);
+        PunctualSampleResult ps = SamplePunctualLightDist(scene.punctualLights[lIdx], p, errDist,
+                                                          ng, Vec2f(sampleUV.x, sampleUV.y),
+                                                          scene.textures, scene.textureCount);
         if (!ps.valid) return 0.0f;
         wi = ps.wi;
         rad = ps.radiance;
@@ -334,7 +496,7 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         shadowOrig = ps.shadowOrig;
     } else if (lType == kRestirLightEnv) {
         if (!scene.envMap.valid) return 0.0f;
-        wi = DecodeOctUnit(packedUV);
+        wi = DecodeOctUnitFloat2(sampleUV);
         float cosSurf = fabsf(Dot(ns, wi));
         if (cosSurf <= 0.0f) return 0.0f;
         rad = EvalEnvMap(scene.envMap, wi);
@@ -347,15 +509,6 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
 
     if (Luminance(rad) <= 0.0f) return 0.0f;
 
-    GpuMaterial mat = scene.materials[gb.matId[pix]];
-    mat.albedo = Vec3f(gb.albedoR[pix], gb.albedoG[pix], gb.albedoB[pix]);
-    mat.specular = Vec3f(gb.specR[pix], gb.specG[pix], gb.specB[pix]);
-    mat.roughness = gb.roughU[pix];
-    mat.roughnessV = gb.roughV[pix];
-    mat.metallic = gb.metallic[pix];
-    mat.clearcoat = gb.clearcoat[pix];
-
-    Vec3f dpdu = DecodeOctUnit(gb.dpduOct[pix]);
     Frame frame = (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) ? Frame::FromZAndTangent(ns, dpdu)
                                                                   : Frame::FromZ(ns);
     Vec3f woLocal = frame.ToLocal(wo);
@@ -365,7 +518,7 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
                   : EvalGlossyBSDF(mat, woLocal, wiLocal, nullptr);
     Vec3f contrib = f * rad * geomTerm;
     if (!IsFinite(contrib)) return 0.0f;
-    float pHat = Luminance(contrib);
+    float pHat = (heroLambda > 0.0f) ? EvalRgbSpectrum(contrib, heroLambda) : Luminance(contrib);
     if (pHat <= 0.0f) return 0.0f;
 
     *outWi = wi;

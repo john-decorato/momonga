@@ -27,6 +27,8 @@ struct CliOptions {
     bool enableRestir = false;
     bool hasRestirFlag = false;
     bool enableRestirGI = false;
+    uint32_t restirSpatialSamples = 3u;
+    uint32_t restirSpatialPasses = 1u;
     bool enablePathGuiding = false;
     bool enableSmsCaustics = false;
     bool enableSpectral = false;
@@ -234,6 +236,12 @@ CliOptions ParseArgs(int argc, char** argv) {
             opt.hasRestirFlag = true;
         } else if (a == "--restir-gi") {
             opt.enableRestirGI = (std::stoi(nextStr("--restir-gi")) != 0);
+        } else if (a == "--restir-spatial-samples") {
+            int k = std::stoi(nextStr("--restir-spatial-samples"));
+            opt.restirSpatialSamples = static_cast<uint32_t>(std::max(0, std::min(8, k)));
+        } else if (a == "--restir-spatial-passes") {
+            int p = std::stoi(nextStr("--restir-spatial-passes"));
+            opt.restirSpatialPasses = static_cast<uint32_t>(std::max(1, std::min(4, p)));
         } else if (a == "--path-guiding") {
             opt.enablePathGuiding = (std::stoi(nextStr("--path-guiding")) != 0);
         } else if (a == "--sms-caustics") {
@@ -430,6 +438,8 @@ int RunHeadless(const CliOptions& opt) {
     settings.sortRays = opt.sortRays;
     settings.enableRestirDI = opt.enableRestir;
     settings.enableRestirGI = opt.enableRestirGI;
+    settings.restirSpatialSamples = opt.restirSpatialSamples;
+    settings.restirSpatialPasses = opt.restirSpatialPasses;
     settings.enablePathGuiding = opt.enablePathGuiding;
     settings.enableSmsCaustics = opt.enableSmsCaustics;
     settings.enableSpectral = opt.enableSpectral;

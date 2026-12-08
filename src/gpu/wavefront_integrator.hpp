@@ -47,6 +47,7 @@ struct RenderSettings {
     bool enableSmsCaustics = false;
     uint32_t restirCandidates = 8u;
     uint32_t restirSpatialSamples = 3u;
+    uint32_t restirSpatialPasses = 1u;
     float adaptiveThreshold = 0.0f;
     uint32_t adaptiveMinSpp = 8u;
     PixelFilterType pixelFilter = PixelFilterType::kGaussian;
@@ -87,6 +88,9 @@ public:
         hasPrevGiFrame_ = false;
         hasPrevFrameCam_ = false;
         hasLastFrameCam_ = false;
+        restirGiSampleActive_ = false;
+        restirGbWrittenThisSample_ = false;
+        film_.linearMotion.Zero();
         guidingGrid_.Reset();
     }
     void SyncMotionCamera() {
@@ -155,12 +159,13 @@ private:
     uint32_t fixedGrid_ = 544;
 
     // ReSTIR DI state
-    void EnsureRestirAllocated(uint32_t pixelCount);
+    void EnsureRestirAllocated(uint32_t pixelCount, uint32_t visSlotsPerPixel = 6u);
+    void EnsureRestirScratchAllocated(uint32_t pixelCount, uint32_t visSlotsPerPixel);
     PrimaryGBuffer restirGb_[2];
     DiReservoirBuffer restirRes_[4];
     DeviceBuffer<uint8_t> dRestirOccluded_;
     DeviceBuffer<uint32_t> dRestirNeighborPix_;
-    DeviceBuffer<uint8_t> dRestirChosenSlot_;
+    DeviceBuffer<uint32_t> dRestirVisMask_;
     GpuCamera prevRestirCam_{};
     GpuCamera prevFrameCam_{};
     GpuCamera lastFrameCam_{};
@@ -172,16 +177,19 @@ private:
     uint32_t lastRestirW_ = 0u;
     uint32_t lastRestirH_ = 0u;
     uint32_t restirAllocatedPixels_ = 0u;
+    uint32_t restirAllocatedVisSlots_ = 0u;
 
     // Phase 5: ReSTIR GI & Online vMF Path Guiding state
-    void EnsureRestirGiAllocated(uint32_t pixelCount);
+    void EnsureRestirGiAllocated(uint32_t pixelCount, uint32_t visSlotsPerPixel = 6u);
     void EnsureGuidingAllocated(uint32_t tilePixels);
     GiReservoirBuffer restirGiRes_[2];
     GiReservoirBuffer giCurCapture_;
     GiSnapshotBuffer giSnap_;
     uint32_t restirGiAllocatedPixels_ = 0u;
-    uint32_t prevGiResIdx_ = 0u;
     bool hasPrevGiFrame_ = false;
+    bool restirGiSampleActive_ = false;
+    bool restirGbWrittenThisSample_ = false;
+    RenderTile restirGiActiveTile_{};
     GpuCamera prevGiCam_{};
     GuidingGridBuffer guidingGrid_;
     GuidingTrainQueue guidingTrainQueue_;

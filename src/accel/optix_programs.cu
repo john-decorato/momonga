@@ -290,7 +290,7 @@ extern "C" __global__ void __raygen__shadow() {
     float tMax = params.shadowQ.tMax[idx];
     float rayTime = (params.shadowQ.rayTime != nullptr) ? params.shadowQ.rayTime[idx] : 0.0f;
     uint32_t pix = params.shadowQ.pixelIdx[idx];
-    uint32_t alphaHash = HashCombine(pix, HashCombine(params.sampleIdx, idx * 0x9E3779B9u + 7u));
+    uint32_t alphaHash = HashCombine(pix, HashCombine(params.sampleIdx, 0x9E3779B9u));
 
     uint32_t occluded = 1u;
     optixTrace(static_cast<OptixTraversableHandle>(params.traversable), orig, dir, 0.0f, tMax,

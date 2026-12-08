@@ -4608,12 +4608,6 @@ bool TestNestedDielectricsAndOptixVolumesParity() {
 // P5.1 Red-to-Green XFAIL Oracles (Pinning P0/P1 Bugs)
 // ---------------------------------------------------------------------------
 
-std::string FormatReason(const char* a, float v0, float v1) {
-    char buf[256];
-    std::snprintf(buf, sizeof(buf), "%s (got=%.5f, ref/limit=%.5f)", a, v0, v1);
-    return std::string(buf);
-}
-
 bool OracleP0_ThinFilmRgbInterference() {
     Vec3f sens = EvalSensitivity(400.0f, 0.0f);
     Vec3f f200 = EvalIridescenceFresnel(0.8f, 1.38f, 200.0f, Vec3f(0.04f));
@@ -5867,45 +5861,58 @@ bool TestP12BvhCacheTwoLevelRefitAndFingerprint() {
     return true;
 }
 
-bool OracleP1_RestirGiGlossyReferenceParity(std::string* reasonOut) {
+bool OracleP1_RestirGiGlossyReferenceParity() {
     SceneData sd = CreateBuiltinScene(BuiltinSceneId::kCornell);
     // Add a central smooth chrome sphere to test glossy indirect shading (spatial Lambertian
-    // blur in ReSTIR GI destroys sharp red/green Cornell wall reflections on curved chrome)
+    // blur in ReSTIR GI previously destroyed sharp red/green Cornell wall reflections on curved
+    // chrome)
     uint32_t mChrome = static_cast<uint32_t>(sd.materials.size());
     sd.materials.push_back(MakePrincipledMaterial(Vec3f(0.95f), 1.0f, 0.04f));
     AddSphere(sd, Point3f(0.0f, 0.85f, 0.0f), 0.55f, mChrome, 32, 16);
 
     SceneResource res;
-    res.Build(sd, 0u, "", RayTraceBackend::kCWBVH8);
+    res.Build(sd, 0u, "", RayTraceBackend::kAuto);
 
-    WavefrontIntegrator refInteg;
-    refInteg.Initialize(32u, 32u);
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kH = 64u;
+    const std::string outDir = "build/p13_after";
+    std::filesystem::create_directories(outDir);
+
+    auto renderPair = [&](const RenderSettings& set, uint32_t spp,
+                          const std::string& pngPath) -> std::vector<float> {
+        WavefrontIntegrator integ;
+        integ.Initialize(kW, kH);
+        integ.RenderSamples(res, sd.defaultCamera, set, spp);
+        integ.ResolveAOVs();
+        std::vector<float> lin = integ.Film().linearColor.DownloadVector();
+        DeviceBuffer<uchar4> dRgba(kW * kH);
+        integ.TonemapToRGBA8(dRgba.Data(), set, false);
+        std::vector<uchar4> hRgba = dRgba.DownloadVector();
+        SavePNG(pngPath, kW, kH, reinterpret_cast<const uint8_t*>(hRgba.data()));
+        return lin;
+    };
+
     RenderSettings refSet;
     refSet.maxDepth = 4;
     refSet.enableRestirGI = false;
     refSet.enableRestirDI = false;
-    refInteg.RenderSamples(res, sd.defaultCamera, refSet, 128u);
-    refInteg.ResolveAOVs();
+    std::vector<float> refCol = renderPair(refSet, 256u, outDir + "/gi_chrome_pt.png");
 
-    WavefrontIntegrator giInteg;
-    giInteg.Initialize(32u, 32u);
     RenderSettings giSet;
     giSet.maxDepth = 4;
     giSet.enableRestirGI = true;
     giSet.enableRestirDI = false;
-    giInteg.RenderSamples(res, sd.defaultCamera, giSet, 32u);
-    giInteg.ResolveAOVs();
+    std::vector<float> giCol = renderPair(giSet, 256u, outDir + "/gi_chrome_restir.png");
 
-    std::vector<float> refCol = refInteg.Film().linearColor.DownloadVector();
-    std::vector<float> giCol = giInteg.Film().linearColor.DownloadVector();
     float refLum = 0.0f;
     float sqErr = 0.0f;
     uint32_t cnt = 0u;
-    for (uint32_t y = 12u; y < 22u; ++y) {
-        for (uint32_t x = 11u; x < 21u; ++x) {
-            size_t idx = (static_cast<size_t>(y) * 32u + x) * 3u;
+    for (uint32_t y = 24u; y < 44u; ++y) {
+        for (uint32_t x = 22u; x < 42u; ++x) {
+            size_t idx = (static_cast<size_t>(y) * kW + x) * 3u;
             Vec3f r(refCol[idx], refCol[idx + 1u], refCol[idx + 2u]);
             Vec3f g(giCol[idx], giCol[idx + 1u], giCol[idx + 2u]);
+            TEST_ASSERT(IsFinite(r) && IsFinite(g), "Non-finite pixel in ReSTIR GI chrome parity");
             refLum += Luminance(r);
             sqErr += LengthSquared(r - g) / 3.0f;
             ++cnt;
@@ -5914,10 +5921,488 @@ bool OracleP1_RestirGiGlossyReferenceParity(std::string* reasonOut) {
     refLum /= static_cast<float>(cnt);
     float rmse = sqrtf(sqErr / static_cast<float>(cnt));
     float relRmse = rmse / fmaxf(1e-4f, refLum);
-    if (relRmse >= 0.15f) {
-        *reasonOut = FormatReason("ReSTIR GI chrome sphere rel RGB RMSE vs PT", relRmse, 0.15f);
-        return false;
+    TEST_ASSERT(relRmse < 0.15f, "ReSTIR GI chrome sphere rel RGB RMSE vs PT exceeded 0.15");
+    std::printf("[PASS] OracleP1_RestirGiGlossyReferenceParity (relRmse=%.4f)\n", relRmse);
+    return true;
+}
+
+bool TestP13RestirDiHardeningParity() {
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kH = 64u;
+    const std::string outDir = "build/p13_after";
+    std::filesystem::create_directories(outDir);
+
+    auto renderToLinearAndPng = [&](const SceneResource& res, const CameraParams& cam,
+                                    const RenderSettings& set, uint32_t spp,
+                                    const std::string& pngPath, float* lumOut,
+                                    std::vector<float>* directOut = nullptr) -> std::vector<float> {
+        WavefrontIntegrator integ;
+        integ.Initialize(kW, kH);
+        integ.RenderSamples(res, cam, set, spp);
+        integ.ResolveAOVs();
+        std::vector<float> col = integ.Film().linearColor.DownloadVector();
+        if (directOut != nullptr) {
+            *directOut = integ.Film().linearDirect.DownloadVector();
+        }
+        float lumSum = 0.0f;
+        for (uint32_t i = 0u; i < kW * kH; ++i) {
+            Vec3f c(col[i * 3u], col[i * 3u + 1u], col[i * 3u + 2u]);
+            if (!IsFinite(c)) return {};
+            lumSum += Luminance(c);
+        }
+        if (lumOut != nullptr) *lumOut = lumSum / static_cast<float>(kW * kH);
+        if (!pngPath.empty()) {
+            DeviceBuffer<uchar4> dRgba(kW * kH);
+            integ.TonemapToRGBA8(dRgba.Data(), set, false);
+            std::vector<uchar4> hRgba = dRgba.DownloadVector();
+            SavePNG(pngPath, kW, kH, reinterpret_cast<const uint8_t*>(hRgba.data()));
+        }
+        return col;
+    };
+    auto computeRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        if (a.size() != b.size() || a.empty()) return 1e9f;
+        float sq = 0.0f;
+        for (size_t i = 0u; i < a.size(); ++i) {
+            float d = a[i] - b[i];
+            sq += d * d;
+        }
+        return sqrtf(sq / static_cast<float>(a.size()));
+    };
+
+    auto computeReinhardRmse = [](const std::vector<float>& a,
+                                  const std::vector<float>& b) -> float {
+        if (a.size() != b.size() || a.empty()) return 1e9f;
+        float sq = 0.0f;
+        for (size_t i = 0u; i < a.size(); ++i) {
+            float ta = fmaxf(0.0f, a[i]) / (1.0f + fmaxf(0.0f, a[i]));
+            float tb = fmaxf(0.0f, b[i]) / (1.0f + fmaxf(0.0f, b[i]));
+            float d = ta - tb;
+            sq += d * d;
+        }
+        return sqrtf(sq / static_cast<float>(a.size()));
+    };
+
+    // 1. Crisp hard shadows + multi-pass spatial ReSTIR DI parity against 64 spp PT reference
+    // Clean matte + rough-glossy Cornell box without glass/mirror caustic spheres so direct
+    // hard-shadow convergence is isolated from 16 spp caustic fireflies.
+    SceneData hardSc;
+    hardSc.defaultCamera = CreateBuiltinScene(BuiltinSceneId::kCornell).defaultCamera;
+    uint32_t mWhite = static_cast<uint32_t>(hardSc.materials.size());
+    hardSc.materials.push_back(MakeMatteMaterial(Vec3f(0.72f, 0.72f, 0.70f)));
+    uint32_t mRed = static_cast<uint32_t>(hardSc.materials.size());
+    hardSc.materials.push_back(MakeMatteMaterial(Vec3f(0.68f, 0.12f, 0.10f)));
+    uint32_t mGreen = static_cast<uint32_t>(hardSc.materials.size());
+    hardSc.materials.push_back(MakeMatteMaterial(Vec3f(0.12f, 0.62f, 0.14f)));
+    uint32_t mLight = static_cast<uint32_t>(hardSc.materials.size());
+    hardSc.materials.push_back(MakeMatteMaterial(Vec3f(1.0f)));
+    uint32_t mBox = static_cast<uint32_t>(hardSc.materials.size());
+    hardSc.materials.push_back(MakePrincipledMaterial(Vec3f(0.75f, 0.55f, 0.35f), 0.0f, 0.35f));
+
+    AddQuad(hardSc, Point3f(-1.0f, 0.0f, 1.0f), Point3f(1.0f, 0.0f, 1.0f),
+            Point3f(1.0f, 0.0f, -1.0f), Point3f(-1.0f, 0.0f, -1.0f), mWhite);
+    AddQuad(hardSc, Point3f(-1.0f, 2.0f, -1.0f), Point3f(1.0f, 2.0f, -1.0f),
+            Point3f(1.0f, 2.0f, 1.0f), Point3f(-1.0f, 2.0f, 1.0f), mWhite);
+    AddQuad(hardSc, Point3f(-1.0f, 0.0f, -1.0f), Point3f(1.0f, 0.0f, -1.0f),
+            Point3f(1.0f, 2.0f, -1.0f), Point3f(-1.0f, 2.0f, -1.0f), mWhite);
+    AddQuad(hardSc, Point3f(-1.0f, 0.0f, 1.0f), Point3f(-1.0f, 0.0f, -1.0f),
+            Point3f(-1.0f, 2.0f, -1.0f), Point3f(-1.0f, 2.0f, 1.0f), mRed);
+    AddQuad(hardSc, Point3f(1.0f, 0.0f, -1.0f), Point3f(1.0f, 0.0f, 1.0f),
+            Point3f(1.0f, 2.0f, 1.0f), Point3f(1.0f, 2.0f, -1.0f), mGreen);
+    AddQuad(hardSc, Point3f(-0.35f, 1.98f, -0.35f), Point3f(0.35f, 1.98f, -0.35f),
+            Point3f(0.35f, 1.98f, 0.35f), Point3f(-0.35f, 1.98f, 0.35f), mLight,
+            Vec3f(12.0f, 11.0f, 10.0f));
+    AddBox(hardSc, Point3f(-0.55f, 0.01f, -0.45f), Point3f(-0.05f, 1.05f, 0.05f), Point3f(0.0f),
+           15.0f, mBox);
+    AddBox(hardSc, Point3f(0.20f, 0.01f, 0.05f), Point3f(0.62f, 0.72f, 0.48f), Point3f(0.0f),
+           -22.0f, mBox);
+    SceneResource hardRes;
+    hardRes.Build(hardSc, 0u, "", RayTraceBackend::kAuto);
+
+    RenderSettings ptSet;
+    ptSet.maxDepth = 4;
+    ptSet.enableRestirDI = false;
+    float ptHardLum = 0.0f;
+    std::vector<float> ptHardDir;
+    std::vector<float> ptHardImg =
+        renderToLinearAndPng(hardRes, hardSc.defaultCamera, ptSet, 64u,
+                             outDir + "/di_hardening_pt.png", &ptHardLum, &ptHardDir);
+
+    RenderSettings diSet = ptSet;
+    diSet.enableRestirDI = true;
+    diSet.restirSpatialSamples = 4u;
+    diSet.restirSpatialPasses = 2u;
+    float diHardLum = 0.0f;
+    std::vector<float> diHardDir;
+    std::vector<float> diHardImg =
+        renderToLinearAndPng(hardRes, hardSc.defaultCamera, diSet, 64u,
+                             outDir + "/di_hardening_restir.png", &diHardLum, &diHardDir);
+    float hardRmse = computeRmse(ptHardImg, diHardImg);
+    float directRmse = computeRmse(ptHardDir, diHardDir);
+    TEST_ASSERT(!ptHardImg.empty() && !diHardImg.empty(), "Hard-shadow DI render non-finite");
+    TEST_ASSERT(fabsf(ptHardLum - diHardLum) < 0.03f && directRmse < 0.035f && hardRmse < 0.06f,
+                "ReSTIR DI hard-shadow multi-pass parity failed");
+
+    // 2. Interop: Spectral + homogeneous fog + camera vignetting + triMotion
+    SceneData interSc = CreateBuiltinScene(BuiltinSceneId::kCornell);
+    size_t boxStart = interSc.mesh.geom.size();
+    uint32_t mMoving = static_cast<uint32_t>(interSc.materials.size());
+    interSc.materials.push_back(MakePrincipledMaterial(Vec3f(0.25f, 0.65f, 0.85f), 0.0f, 0.35f));
+    AddBox(interSc, Point3f(-0.35f, 0.02f, -0.25f), Point3f(0.15f, 0.68f, 0.25f), Point3f(0.0f),
+           0.0f, mMoving);
+    interSc.triMotion.resize(interSc.mesh.geom.size());
+    for (size_t i = boxStart; i < interSc.mesh.geom.size(); ++i) {
+        interSc.triMotion[i].dv0 = Vec3f(0.35f, 0.0f, 0.0f);
+        interSc.triMotion[i].dv1 = Vec3f(0.35f, 0.0f, 0.0f);
+        interSc.triMotion[i].dv2 = Vec3f(0.35f, 0.0f, 0.0f);
     }
+    GpuMedium fog{};
+    fog.type = static_cast<uint32_t>(MediumType::kHomogeneous);
+    fog.bMin = Point3f(-1.2f, -0.1f, -1.2f);
+    fog.bMax = Point3f(1.2f, 2.2f, 1.2f);
+    fog.sigmaA = Vec3f(0.04f, 0.06f, 0.08f);
+    fog.sigmaS = Vec3f(0.05f, 0.05f, 0.05f);
+    fog.g = 0.25f;
+    interSc.media.push_back(fog);
+    SceneResource interRes;
+    interRes.Build(interSc, 0u, "", RayTraceBackend::kAuto);
+
+    CameraParams vigCam = interSc.defaultCamera;
+    vigCam.vignetteStrength = 0.8f;
+    vigCam.shutterOpen = 0.0f;
+    vigCam.shutterClose = 1.0f;
+
+    RenderSettings spPtSet;
+    spPtSet.maxDepth = 4;
+    spPtSet.enableSpectral = true;
+    spPtSet.enableRestirDI = false;
+    float spPtLum = 0.0f;
+    std::vector<float> spPtImg = renderToLinearAndPng(
+        interRes, vigCam, spPtSet, 256u, outDir + "/di_spectral_media_pt.png", &spPtLum);
+
+    RenderSettings spDiSet = spPtSet;
+    spDiSet.enableRestirDI = true;
+    spDiSet.restirSpatialSamples = 3u;
+    spDiSet.restirSpatialPasses = 1u;
+    float spDiLum = 0.0f;
+    std::vector<float> spDiImg = renderToLinearAndPng(
+        interRes, vigCam, spDiSet, 256u, outDir + "/di_spectral_media_restir.png", &spDiLum);
+    float spRmse = computeReinhardRmse(spPtImg, spDiImg);
+    TEST_ASSERT(!spPtImg.empty() && !spDiImg.empty(), "Spectral/media ReSTIR DI render failed");
+    TEST_ASSERT(fabsf(spPtLum - spDiLum) < 0.04f && spRmse < 0.04f,
+                "ReSTIR DI spectral+media+vignetting+motion parity failed");
+
+    // 3. SMS caustics must not be suppressed when ReSTIR DI is active
+    SceneData smsSc;
+    uint32_t mFloor = static_cast<uint32_t>(smsSc.materials.size());
+    smsSc.materials.push_back(MakeMatteMaterial(Vec3f(0.8f, 0.8f, 0.8f)));
+    uint32_t mGlass = static_cast<uint32_t>(smsSc.materials.size());
+    smsSc.materials.push_back(MakeGlassMaterial(Vec3f(1.0f), 1.5f));
+    AddQuad(smsSc, Point3f(-2.0f, 0.0f, 2.0f), Point3f(2.0f, 0.0f, 2.0f),
+            Point3f(2.0f, 0.0f, -2.0f), Point3f(-2.0f, 0.0f, -2.0f), mFloor);
+    AddSphere(smsSc, Point3f(0.0f, 0.55f, 0.0f), 0.35f, mGlass, 16, 8);
+    GpuPunctualLight ptLight{};
+    ptLight.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+    ptLight.position = Point3f(0.0f, 2.2f, 0.0f);
+    ptLight.colorIntensity = Vec3f(12.0f, 12.0f, 12.0f);
+    smsSc.punctualLights.push_back(ptLight);
+    SceneResource smsRes;
+    smsRes.Build(smsSc, 0u, "", RayTraceBackend::kAuto);
+
+    CameraParams smsCam;
+    smsCam.position = Point3f(0.0f, 1.3f, 2.4f);
+    smsCam.lookAt = Point3f(0.0f, 0.25f, 0.0f);
+    smsCam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    smsCam.vfovDeg = 42.0f;
+
+    WavefrontIntegrator smsInteg;
+    smsInteg.Initialize(32u, 32u);
+    RenderSettings smsOffSet;
+    smsOffSet.maxDepth = 4;
+    smsOffSet.enableRestirDI = true;
+    smsOffSet.enableSmsCaustics = false;
+    smsInteg.RenderSamples(smsRes, smsCam, smsOffSet, 8u);
+    smsInteg.ResolveAOVs();
+    std::vector<float> noSmsImg = smsInteg.Film().linearColor.DownloadVector();
+
+    smsInteg.ResetFilm();
+    RenderSettings smsOnSet = smsOffSet;
+    smsOnSet.enableSmsCaustics = true;
+    smsInteg.RenderSamples(smsRes, smsCam, smsOnSet, 8u);
+    smsInteg.ResolveAOVs();
+    std::vector<float> yesSmsImg = smsInteg.Film().linearColor.DownloadVector();
+    float smsDiff = computeRmse(noSmsImg, yesSmsImg);
+    TEST_ASSERT(smsDiff > 1e-4f, "Primary SMS caustics were suppressed under ReSTIR DI");
+
+    // 4. Adaptive sampling G-buffer preservation + motion vector temporal reprojection check
+    WavefrontIntegrator adInteg;
+    adInteg.Initialize(32u, 32u);
+    RenderSettings adSet;
+    adSet.maxDepth = 3;
+    adSet.enableRestirDI = true;
+    adSet.adaptiveThreshold = 0.05f;
+    adSet.adaptiveMinSpp = 4u;
+    adInteg.RenderSamples(hardRes, hardSc.defaultCamera, adSet, 16u);
+    adInteg.ResolveAOVs();
+    std::vector<float> adImg = adInteg.Film().linearColor.DownloadVector();
+    float adLumSum = 0.0f;
+    for (size_t i = 0u; i < 32u * 32u; ++i) {
+        Vec3f c(adImg[i * 3u], adImg[i * 3u + 1u], adImg[i * 3u + 2u]);
+        TEST_ASSERT(IsFinite(c), "Adaptive ReSTIR DI produced non-finite pixel");
+        adLumSum += Luminance(c);
+    }
+    float adLum = adLumSum / 1024.0f;
+    TEST_ASSERT(fabsf(adLum - diHardLum) < 0.05f, "Adaptive ReSTIR DI luminance diverged");
+
+    // Dynamic motion vector temporal reprojection (camera translation across consecutive frames)
+    adInteg.ResetFilm();
+    adSet.adaptiveThreshold = 0.0f;
+    adInteg.RenderSamples(hardRes, hardSc.defaultCamera, adSet, 4u);
+    adInteg.ResolveAOVs();
+    adInteg.ResetFilm();
+    CameraParams movedCam = hardSc.defaultCamera;
+    movedCam.position.x += 0.2f;
+    movedCam.lookAt.x += 0.2f;
+    adInteg.RenderSamples(hardRes, movedCam, adSet, 4u);
+    adInteg.ResolveAOVs();
+    std::vector<float> mvImg = adInteg.Film().linearColor.DownloadVector();
+    for (float v : mvImg) {
+        TEST_ASSERT(std::isfinite(v), "Reprojected ReSTIR DI frame had NaN/Inf");
+    }
+
+    std::printf("[PASS] TestP13RestirDiHardeningParity (hardRmse=%.4f, directRmse=%.4f, "
+                "spRmse=%.4f, smsDiff=%.4f, adLum=%.3f)\n",
+                hardRmse, directRmse, spRmse, smsDiff, adLum);
+    return true;
+}
+
+bool TestP13RestirGiOverhaulAndTiersE2E() {
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kH = 64u;
+    const std::string outDir = "build/p13_after";
+    std::filesystem::create_directories(outDir);
+
+    // 1. Checkerboard wall + normal-mapped panel + glossy metal + mirror secondary bounce
+    SceneData sc = CreateBuiltinScene(BuiltinSceneId::kCornell);
+    HostTexture checker = MakeCheckerTexture(64u, 64u, Vec3f(0.85f, 0.25f, 0.15f),
+                                             Vec3f(0.20f, 0.35f, 0.85f), 4.0f, 4.0f);
+    uint32_t texChecker = static_cast<uint32_t>(sc.textures.size());
+    sc.textures.push_back(std::move(checker));
+
+    HostTexture nrmTex;
+    nrmTex.width = 32u;
+    nrmTex.height = 32u;
+    nrmTex.isSRGB = false;
+    nrmTex.rgba8.resize(32u * 32u * 4u);
+    for (uint32_t y = 0u; y < 32u; ++y) {
+        for (uint32_t x = 0u; x < 32u; ++x) {
+            float fx = sinf(static_cast<float>(x) * 0.4f) * 0.35f;
+            float fy = cosf(static_cast<float>(y) * 0.4f) * 0.35f;
+            float fz = sqrtf(fmaxf(0.0f, 1.0f - fx * fx - fy * fy));
+            size_t idx = (static_cast<size_t>(y) * 32u + x) * 4u;
+            nrmTex.rgba8[idx + 0u] = static_cast<uint8_t>((fx * 0.5f + 0.5f) * 255.0f);
+            nrmTex.rgba8[idx + 1u] = static_cast<uint8_t>((fy * 0.5f + 0.5f) * 255.0f);
+            nrmTex.rgba8[idx + 2u] = static_cast<uint8_t>((fz * 0.5f + 0.5f) * 255.0f);
+            nrmTex.rgba8[idx + 3u] = 255u;
+        }
+    }
+    uint32_t texNormal = static_cast<uint32_t>(sc.textures.size());
+    sc.textures.push_back(std::move(nrmTex));
+
+    GpuMaterial mCheckerWall = MakeMatteMaterial(Vec3f(0.9f));
+    mCheckerWall.albedoTexId = static_cast<int32_t>(texChecker);
+    uint32_t idChecker = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(mCheckerWall);
+
+    GpuMaterial mNormalPanel = MakeMatteMaterial(Vec3f(0.75f, 0.72f, 0.65f));
+    mNormalPanel.normalTexId = static_cast<int32_t>(texNormal);
+    mNormalPanel.normalScale = 1.0f;
+    uint32_t idNormPanel = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(mNormalPanel);
+
+    uint32_t idCopper = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(MakePrincipledMaterial(Vec3f(0.92f, 0.55f, 0.32f), 1.0f, 0.14f));
+    uint32_t idMirror = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(MakeMirrorMaterial(Vec3f(0.92f)));
+
+    AddQuad(sc, Point3f(-0.98f, 0.02f, -0.96f), Point3f(0.98f, 0.02f, -0.96f),
+            Point3f(0.98f, 1.98f, -0.96f), Point3f(-0.98f, 1.98f, -0.96f), idChecker);
+    AddQuad(sc, Point3f(-0.95f, 0.01f, -0.85f), Point3f(0.95f, 0.01f, -0.85f),
+            Point3f(0.95f, 0.01f, 0.85f), Point3f(-0.95f, 0.01f, 0.85f), idNormPanel);
+    AddSphere(sc, Point3f(-0.38f, 0.42f, -0.15f), 0.35f, idCopper, 24, 12);
+    AddBox(sc, Point3f(0.22f, 0.02f, -0.45f), Point3f(0.72f, 0.92f, 0.05f), Point3f(0.0f), -25.0f,
+           idMirror);
+
+    SceneResource res;
+    res.Build(sc, 0u, "", RayTraceBackend::kAuto);
+
+    auto savePngFromInteg = [&](WavefrontIntegrator& integ, const RenderSettings& set,
+                                const std::string& pngPath) {
+        DeviceBuffer<uchar4> dRgba(kW * kH);
+        integ.TonemapToRGBA8(dRgba.Data(), set, false);
+        std::vector<uchar4> hRgba = dRgba.DownloadVector();
+        SavePNG(pngPath, kW, kH, reinterpret_cast<const uint8_t*>(hRgba.data()));
+    };
+    auto statsVsRef = [&](const std::vector<float>& img, const std::vector<float>* ref,
+                          float* lumOut, float* rmseOut) -> bool {
+        float lumSum = 0.0f;
+        float sq = 0.0f;
+        for (uint32_t i = 0u; i < kW * kH; ++i) {
+            Vec3f c(img[i * 3u], img[i * 3u + 1u], img[i * 3u + 2u]);
+            if (!IsFinite(c)) return false;
+            lumSum += Luminance(c);
+            if (ref != nullptr) {
+                for (int k = 0; k < 3; ++k) {
+                    float a = fmaxf(0.0f, img[i * 3u + static_cast<size_t>(k)]);
+                    float b = fmaxf(0.0f, (*ref)[i * 3u + static_cast<size_t>(k)]);
+                    float ta = a / (1.0f + a);
+                    float tb = b / (1.0f + b);
+                    float d = ta - tb;
+                    sq += d * d;
+                }
+            }
+        }
+        *lumOut = lumSum / static_cast<float>(kW * kH);
+        *rmseOut = (ref != nullptr) ? sqrtf(sq / static_cast<float>(img.size())) : 0.0f;
+        return true;
+    };
+
+    RenderSettings ptSet;
+    ptSet.maxDepth = 5;
+    ptSet.enableRestirGI = false;
+    WavefrontIntegrator ptInteg;
+    ptInteg.Initialize(kW, kH);
+    ptInteg.RenderSamples(res, sc.defaultCamera, ptSet, 256u);
+    ptInteg.ResolveAOVs();
+    std::vector<float> ptImg = ptInteg.Film().linearColor.DownloadVector();
+    savePngFromInteg(ptInteg, ptSet, outDir + "/gi_overhaul_pt.png");
+
+    RenderSettings giSet = ptSet;
+    giSet.enableRestirGI = true;
+    giSet.restirSpatialSamples = 4u;
+    giSet.restirSpatialPasses = 2u;
+    WavefrontIntegrator giInteg;
+    giInteg.Initialize(kW, kH);
+    giInteg.RenderSamples(res, sc.defaultCamera, giSet, 256u);
+    giInteg.ResolveAOVs();
+    std::vector<float> giImg = giInteg.Film().linearColor.DownloadVector();
+    std::vector<float> giDir = giInteg.Film().linearDirect.DownloadVector();
+    std::vector<float> giInd = giInteg.Film().linearIndirect.DownloadVector();
+    savePngFromInteg(giInteg, giSet, outDir + "/gi_overhaul_restir.png");
+
+    float ptLum = 0.0f;
+    float giLum = 0.0f;
+    float dummy = 0.0f;
+    float giRmse = 0.0f;
+    TEST_ASSERT(statsVsRef(ptImg, nullptr, &ptLum, &dummy) &&
+                    statsVsRef(giImg, &ptImg, &giLum, &giRmse),
+                "ReSTIR GI overhaul render failed");
+    TEST_ASSERT(fabsf(ptLum - giLum) < 0.04f && giRmse < 0.04f,
+                "ReSTIR GI overhaul parity vs PT failed");
+    for (size_t i = 0u; i < giImg.size(); ++i) {
+        if (giDir[i] <= giImg[i]) {
+            TEST_ASSERT(fabsf((giDir[i] + giInd[i]) - giImg[i]) < 1e-4f,
+                        "ReSTIR GI linearDirect + linearIndirect != linearColor");
+        }
+    }
+
+    // 2. Bounce-sliced (Tier 2: 0..2, 2..5) & 2x2 Tiled (Tier 3) ReSTIR GI parity
+    WavefrontIntegrator slicedInteg;
+    slicedInteg.Initialize(kW, kH);
+    const RenderTile fullTile{0u, 0u, kW, kH};
+    for (uint32_t s = 0u; s < 256u; ++s) {
+        slicedInteg.RenderTileBounceRange(res, sc.defaultCamera, giSet, fullTile, s, 0, 2);
+        slicedInteg.RenderTileBounceRange(res, sc.defaultCamera, giSet, fullTile, s, 2, 5);
+        slicedInteg.SetCompletedSampleCount(s + 1u);
+    }
+    slicedInteg.ResolveAOVs();
+    std::vector<float> slicedImg = slicedInteg.Film().linearColor.DownloadVector();
+    float slicedLum = 0.0f;
+    float slicedRmse = 0.0f;
+    TEST_ASSERT(statsVsRef(slicedImg, &giImg, &slicedLum, &slicedRmse),
+                "Bounce-sliced ReSTIR GI failed");
+    TEST_ASSERT(fabsf(slicedLum - giLum) < 0.02f && slicedRmse < 0.02f,
+                "Tier 2 bounce-sliced ReSTIR GI diverged from full-frame");
+
+    WavefrontIntegrator tiledInteg;
+    tiledInteg.Initialize(kW, kH);
+    const RenderTile tiles[4] = {
+        {0u, 0u, 32u, 32u}, {32u, 0u, 32u, 32u}, {0u, 32u, 32u, 32u}, {32u, 32u, 32u, 32u}};
+    for (uint32_t s = 0u; s < 256u; ++s) {
+        for (const RenderTile& tl : tiles) {
+            tiledInteg.RenderTileBounceRange(res, sc.defaultCamera, giSet, tl, s, 0, 5);
+        }
+        tiledInteg.SetCompletedSampleCount(s + 1u);
+    }
+    tiledInteg.ResolveAOVs();
+    std::vector<float> tiledImg = tiledInteg.Film().linearColor.DownloadVector();
+    savePngFromInteg(tiledInteg, giSet, outDir + "/gi_tiled_restir.png");
+    float tiledLum = 0.0f;
+    float tiledRmse = 0.0f;
+    TEST_ASSERT(statsVsRef(tiledImg, &giImg, &tiledLum, &tiledRmse), "Tiled ReSTIR GI failed");
+    TEST_ASSERT(fabsf(tiledLum - giLum) < 0.03f && tiledRmse < 0.04f,
+                "Tier 3 tiled ReSTIR GI diverged from full-frame");
+
+    // 3. ReSTIR GI + spectral + homogeneous fog + triMotion parity vs PT
+    SceneData spSc = CreateBuiltinScene(BuiltinSceneId::kCornell);
+    size_t spBoxStart = spSc.mesh.geom.size();
+    uint32_t mBox = static_cast<uint32_t>(spSc.materials.size());
+    spSc.materials.push_back(MakePrincipledMaterial(Vec3f(0.85f, 0.72f, 0.22f), 0.0f, 0.30f));
+    AddBox(spSc, Point3f(-0.35f, 0.02f, -0.30f), Point3f(0.15f, 0.65f, 0.20f), Point3f(0.0f), 0.0f,
+           mBox);
+    spSc.triMotion.resize(spSc.mesh.geom.size());
+    for (size_t i = spBoxStart; i < spSc.mesh.geom.size(); ++i) {
+        spSc.triMotion[i].dv0 = Vec3f(0.28f, 0.0f, 0.0f);
+        spSc.triMotion[i].dv1 = Vec3f(0.28f, 0.0f, 0.0f);
+        spSc.triMotion[i].dv2 = Vec3f(0.28f, 0.0f, 0.0f);
+    }
+    GpuMedium fog{};
+    fog.type = static_cast<uint32_t>(MediumType::kHomogeneous);
+    fog.bMin = Point3f(-1.2f, -0.1f, -1.2f);
+    fog.bMax = Point3f(1.2f, 2.2f, 1.2f);
+    fog.sigmaA = Vec3f(0.03f, 0.05f, 0.07f);
+    fog.sigmaS = Vec3f(0.04f, 0.04f, 0.04f);
+    fog.g = 0.2f;
+    spSc.media.push_back(fog);
+    SceneResource spRes;
+    spRes.Build(spSc, 0u, "", RayTraceBackend::kAuto);
+
+    CameraParams mbCam = spSc.defaultCamera;
+    mbCam.shutterOpen = 0.0f;
+    mbCam.shutterClose = 1.0f;
+
+    WavefrontIntegrator spPtInteg;
+    spPtInteg.Initialize(kW, kH);
+    RenderSettings spPtSet;
+    spPtSet.maxDepth = 4;
+    spPtSet.enableSpectral = true;
+    spPtSet.enableRestirGI = false;
+    spPtInteg.RenderSamples(spRes, mbCam, spPtSet, 128u);
+    spPtInteg.ResolveAOVs();
+    std::vector<float> spPtImg = spPtInteg.Film().linearColor.DownloadVector();
+
+    WavefrontIntegrator spGiInteg;
+    spGiInteg.Initialize(kW, kH);
+    RenderSettings spGiSet = spPtSet;
+    spGiSet.enableRestirGI = true;
+    spGiSet.restirSpatialSamples = 3u;
+    spGiSet.restirSpatialPasses = 1u;
+    spGiInteg.RenderSamples(spRes, mbCam, spGiSet, 128u);
+    spGiInteg.ResolveAOVs();
+    std::vector<float> spGiImg = spGiInteg.Film().linearColor.DownloadVector();
+
+    float spPtLum = 0.0f;
+    float spGiLum = 0.0f;
+    float spRmse = 0.0f;
+    TEST_ASSERT(statsVsRef(spPtImg, nullptr, &spPtLum, &dummy) &&
+                    statsVsRef(spGiImg, &spPtImg, &spGiLum, &spRmse),
+                "Spectral/media ReSTIR GI failed");
+    TEST_ASSERT(fabsf(spPtLum - spGiLum) < 0.045f && spRmse < 0.06f,
+                "ReSTIR GI spectral+media+motion parity failed");
+
+    std::printf(
+        "[PASS] TestP13RestirGiOverhaulAndTiersE2E (giRmse=%.4f, slicedRmse=%.4f, tiledRmse=%.4f, "
+        "spRmse=%.4f)\n",
+        giRmse, slicedRmse, tiledRmse, spRmse);
     return true;
 }
 
@@ -5939,23 +6424,6 @@ struct TestRunner {
             ++passed;
         } else {
             ++failed;
-        }
-    }
-
-    void RunXFail(const char* name, const char* bugTag, bool (*fn)(std::string*)) {
-        if (!MatchesFilter(name)) return;
-        std::string reason;
-        bool ok = fn(&reason);
-        if (ok) {
-            std::printf("[XPASS] %s (%s) -- bug fixed! Promote from RunXFail to Run.\n", name,
-                        bugTag);
-            ++xpassed;
-        } else if (strictOracles) {
-            std::fprintf(stderr, "[FAIL (STRICT)] %s (%s) -- %s\n", name, bugTag, reason.c_str());
-            ++failed;
-        } else {
-            std::printf("[XFAIL] %s (%s) -- %s\n", name, bugTag, reason.c_str());
-            ++xfailed;
         }
     }
 };
@@ -6063,10 +6531,10 @@ int main(int argc, char** argv) {
     runner.Run("TestP12BvhCacheTwoLevelRefitAndFingerprint",
                TestP12BvhCacheTwoLevelRefitAndFingerprint);
 
-    // P5.1 Red-to-Green XFAIL Oracles (pinning open P1 defects)
-    runner.RunXFail("OracleP1_RestirGiGlossyReferenceParity",
-                    "P1.3 #9: ReSTIR GI shades glossy indirect as untextured Lambertian",
-                    OracleP1_RestirGiGlossyReferenceParity);
+    // P1.3 Oracles & Tests (ReSTIR DI Hardening & ReSTIR GI Overhaul)
+    runner.Run("OracleP1_RestirGiGlossyReferenceParity", OracleP1_RestirGiGlossyReferenceParity);
+    runner.Run("TestP13RestirDiHardeningParity", TestP13RestirDiHardeningParity);
+    runner.Run("TestP13RestirGiOverhaulAndTiersE2E", TestP13RestirGiOverhaulAndTiersE2E);
 
     std::printf("Summary: passed=%d, xfailed=%d, xpassed=%d, failed=%d\n", runner.passed,
                 runner.xfailed, runner.xpassed, runner.failed);

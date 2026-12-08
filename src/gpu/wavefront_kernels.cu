@@ -688,7 +688,8 @@ __device__ void
 ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth,
                   uint32_t sampleIdx, int maxDepth, int rrStartDepth, float indirectClamp,
                   RayQueue::View nextRays, ShadowRayQueue::View shadowQ, FilmBuffer::View film,
-                  PrimaryGBuffer::View restirGb, const GuidingCell* guidingCells = nullptr,
+                  PrimaryGBuffer::View restirGb, uint32_t restirFlags,
+                  GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells = nullptr,
                   GuidingTrainQueue::View guidingTrain = {}, bool enableSmsCaustics = false) {
     uint32_t pix = q.pixelIdx[i];
     Point3f p(q.px[i], q.py[i], q.pz[i]);
@@ -810,6 +811,55 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                                mat.proceduralNodeIdx, p, ns, scene.textures, scene.textureCount);
         mat.albedo *= procCol;
     }
+
+    bool hasArea = (scene.lightCount > 0u);
+    bool hasEnv = scene.envMap.valid;
+    bool hasPunctual = (scene.punctualLightCount > 0u);
+    bool handleByRestir = false;
+    bool canGi = false;
+    if constexpr (kCategoryMode != 2 && kRestirMode) {
+        bool roughEnoughForRestir = true;
+        bool roughEnoughForGi = true;
+        if constexpr (kCategoryMode == 1) {
+            roughEnoughForRestir =
+                (mat.roughness >= 0.22f && mat.roughnessV >= 0.22f && mat.clearcoat <= 0.1f);
+            roughEnoughForGi = (mat.roughness >= 0.10f || mat.roughnessV >= 0.10f);
+        }
+        bool canDi = ((restirFlags & 1u) != 0u) && !isTranslucent && roughEnoughForRestir &&
+                     (hasArea || hasEnv || hasPunctual) && (MaxComponent(beta) > 0.0f) &&
+                     (pix < restirGb.capacity);
+        canGi = ((restirFlags & 2u) != 0u) && !isTranslucent && roughEnoughForGi &&
+                (MaxComponent(beta) > 0.0f) && (static_cast<int>(depth) + 1 < maxDepth) &&
+                (pix < restirGb.capacity) && (pix < giCap.capacity);
+        if (canDi || canGi) {
+            Normal3f gbNg = (Dot(ng, wo) < 0.0f) ? -ng : ng;
+            Normal3f gbNs = (Dot(ns, wo) < 0.0f) ? -ns : ns;
+            Frame gbFrame = Frame::FromZ(gbNs);
+            if constexpr (kCategoryMode != 0) {
+                if (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) {
+                    Vec3f dpduAniso = hasTangent ? DecodeOctUnit(q.dpduOct[i]) : Vec3f(0.0f);
+                    gbFrame = Frame::FromZAndTangent(gbNs, dpduAniso);
+                }
+            }
+            restirGb.posErr[pix] = make_float4(p.x, p.y, p.z, errDist);
+            restirGb.octFrames[pix] = make_uint4(EncodeOctUnit(gbNg), EncodeOctUnit(gbNs),
+                                                 EncodeOctUnit(wo), EncodeOctUnit(gbFrame.x));
+            restirGb.albedoRoughU[pix] =
+                make_float4(mat.albedo.x, mat.albedo.y, mat.albedo.z, mat.roughness);
+            restirGb.specRoughV[pix] =
+                make_float4(mat.specular.x, mat.specular.y, mat.specular.z, mat.roughnessV);
+            restirGb.kEta[pix] = make_float4(mat.k.x, mat.k.y, mat.k.z, mat.eta);
+            restirGb.sheenIrid[pix] =
+                make_float4(mat.sheenColor.x, mat.sheenColor.y, mat.sheenColor.z, mat.iridescence);
+            restirGb.metalCoatTime[pix] =
+                make_float4(mat.metallic, mat.clearcoat, mat.clearcoatRoughness, rayTime);
+            restirGb.betaLambda[pix] = make_float4(beta.x, beta.y, beta.z, heroLambda);
+            restirGb.matId[pix] = matId;
+            restirGb.valid[pix] = (canDi ? kGbFlagDiValid : 0u) | (canGi ? kGbFlagGiValid : 0u);
+            handleByRestir = canDi;
+        }
+    }
+
     if (heroLambda > 0.0f) {
         ApplySpectralMaterialParams(&mat, heroLambda, fabsf(Dot(ns, wo)));
     }
@@ -887,41 +937,6 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
 
     // 1. Direct Lighting (ReSTIR DI at depth 0 if active, else NEE via Light BVH / Env / Punctual)
-    bool hasArea = (scene.lightCount > 0u);
-    bool hasEnv = scene.envMap.valid;
-    bool hasPunctual = (scene.punctualLightCount > 0u);
-    bool handleByRestir = false;
-    if constexpr (kCategoryMode != 2 && kRestirMode) {
-        bool roughEnoughForRestir = true;
-        if constexpr (kCategoryMode == 1) {
-            roughEnoughForRestir =
-                (mat.roughness >= 0.22f && mat.roughnessV >= 0.22f && mat.clearcoat <= 0.1f);
-        }
-        if (!isTranslucent && roughEnoughForRestir && (hasArea || hasEnv || hasPunctual) &&
-            pix < restirGb.capacity) {
-            handleByRestir = true;
-            restirGb.px[pix] = p.x;
-            restirGb.py[pix] = p.y;
-            restirGb.pz[pix] = p.z;
-            restirGb.errDist[pix] = errDist;
-            restirGb.ngOct[pix] = EncodeOctUnit(ng);
-            restirGb.nsOct[pix] = EncodeOctUnit(ns);
-            restirGb.woOct[pix] = EncodeOctUnit(wo);
-            restirGb.dpduOct[pix] = EncodeOctUnit(frame.x);
-            restirGb.albedoR[pix] = mat.albedo.x;
-            restirGb.albedoG[pix] = mat.albedo.y;
-            restirGb.albedoB[pix] = mat.albedo.z;
-            restirGb.specR[pix] = mat.specular.x;
-            restirGb.specG[pix] = mat.specular.y;
-            restirGb.specB[pix] = mat.specular.z;
-            restirGb.roughU[pix] = mat.roughness;
-            restirGb.roughV[pix] = mat.roughnessV;
-            restirGb.metallic[pix] = mat.metallic;
-            restirGb.clearcoat[pix] = mat.clearcoat;
-            restirGb.matId[pix] = matId;
-            restirGb.valid[pix] = 1u;
-        }
-    }
     if (!handleByRestir && !isSmoothDelta && (hasArea || hasEnv || hasPunctual)) {
         Vec2f uLightPos = SobolSample2D(sampleIdx, basePair, seed);
         float uLightPick = SobolSample1D(sampleIdx, basePair * 2u + 4u, seed);
@@ -1039,18 +1054,18 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 }
             }
         }
-        if constexpr (kCategoryMode < 2) {
-            if (enableSmsCaustics && scene.specularTriCount > 0u) {
-                Ray smsRay;
-                Vec3f smsRad(0.0f);
-                if (TrySmsCausticShadowRay(scene, p, ng, ns, mat, wo, sampleIdx, seed, &smsRay,
-                                           &smsRad)) {
-                    Vec3f ld = beta * smsRad;
-                    if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
-                    if (IsFinite(ld) && Luminance(ld) > 0.0f) {
-                        uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
-                        PushShadowRay(shadowQ, smsRay, ld, shadowPix, rayTime, heroLambda);
-                    }
+    }
+    if constexpr (kCategoryMode < 2) {
+        if (!isSmoothDelta && enableSmsCaustics && scene.specularTriCount > 0u) {
+            Ray smsRay;
+            Vec3f smsRad(0.0f);
+            if (TrySmsCausticShadowRay(scene, p, ng, ns, mat, wo, sampleIdx, seed, &smsRay,
+                                       &smsRad)) {
+                Vec3f ld = beta * smsRad;
+                if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
+                if (IsFinite(ld) && Luminance(ld) > 0.0f) {
+                    uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
+                    PushShadowRay(shadowQ, smsRay, ld, shadowPix, rayTime, heroLambda);
                 }
             }
         }
@@ -1116,12 +1131,24 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         if (bs.valid) wiWorld = Normalize(frame.ToWorld(bs.wiLocal));
     }
     if (!bs.valid || bs.pdf <= 1e-6f) {
+        if constexpr (kCategoryMode != 2 && kRestirMode) {
+            if (canGi) {
+                giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                giCap.giValid[pix] = 1u;
+            }
+        }
         return;
     }
 
     float cosTerm = bs.isDelta ? fabsf(bs.wiLocal.z) : fabsf(Dot(ns, wiWorld));
     Vec3f newBeta = beta * bs.f * (cosTerm / bs.pdf);
     if (!IsFinite(newBeta) || MaxComponent(newBeta) <= 0.0f) {
+        if constexpr (kCategoryMode != 2 && kRestirMode) {
+            if (canGi) {
+                giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                giCap.giValid[pix] = 1u;
+            }
+        }
         return;
     }
     if constexpr (kCategoryMode < 2) {
@@ -1132,13 +1159,31 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     }
 
     // Russian Roulette
+    float rrProb = 1.0f;
     if (static_cast<int>(depth) >= rrStartDepth) {
         float qProb = fminf(0.95f, MaxComponent(newBeta));
         float uRR = SobolSample1D(sampleIdx, basePair * 2u + 6u, HashCombine(seed, 0x165667B1u));
         if (uRR >= qProb) {
+            if constexpr (kCategoryMode != 2 && kRestirMode) {
+                if (canGi) {
+                    giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    giCap.giValid[pix] = 1u;
+                }
+            }
             return;
         }
+        rrProb = qProb;
         newBeta = newBeta / fmaxf(qProb, 1e-4f);
+    }
+
+    Vec3f outBeta = newBeta;
+    if constexpr (kCategoryMode != 2 && kRestirMode) {
+        if (canGi && !bs.isDelta) {
+            float effPdf = bs.pdf * rrProb;
+            giCap.bounceBetaPdf[pix] = make_float4(newBeta.x, newBeta.y, newBeta.z, effPdf);
+            giCap.giValid[pix] = 1u;
+            outBeta = Vec3f(1.0f);
+        }
     }
 
     Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
@@ -1146,7 +1191,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         (bs.isDelta ? kPixelFlagSpecular : 0u) | (handleByRestir ? kPixelFlagRestirHandled : 0u);
     uint64_t outStack = bs.isTransmission ? nextTransmittedStack : mediumStack;
     float outSpread = nextConeSpread + (bs.isDelta ? 0.0f : (mat.roughness * 0.25f));
-    PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), newBeta, ns, bs.pdf, pix, nextFlags,
+    PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), outBeta, ns, bs.pdf, pix, nextFlags,
                 outStack, nextConeWidth, outSpread, rayTime, heroLambda);
 }
 
@@ -1160,11 +1205,12 @@ __global__ __launch_bounds__(128, 4) void EvalMatteKernel(
     if (count == 0u) return;
 
     PrimaryGBuffer::View unusedGb{};
+    GiSnapshotBuffer::CaptureView unusedGi{};
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         ShadeMaterialItem<0, false>(i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth,
-                                    indirectClamp, nextRays, shadowQ, film, unusedGb, guidingCells,
-                                    guidingTrain, enableSmsCaustics);
+                                    indirectClamp, nextRays, shadowQ, film, unusedGb, 0u, unusedGi,
+                                    guidingCells, guidingTrain, enableSmsCaustics);
     }
 }
 
@@ -1172,7 +1218,8 @@ __global__ __launch_bounds__(128, 4) void EvalMatteRestirKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, PrimaryGBuffer::View restirGb,
-    const GuidingCell* guidingCells, GuidingTrainQueue::View guidingTrain, bool enableSmsCaustics) {
+    uint32_t restirFlags, GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
+    GuidingTrainQueue::View guidingTrain, bool enableSmsCaustics) {
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
@@ -1180,8 +1227,8 @@ __global__ __launch_bounds__(128, 4) void EvalMatteRestirKernel(
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         ShadeMaterialItem<0, true>(i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth,
-                                   indirectClamp, nextRays, shadowQ, film, restirGb, guidingCells,
-                                   guidingTrain, enableSmsCaustics);
+                                   indirectClamp, nextRays, shadowQ, film, restirGb, restirFlags,
+                                   giCap, guidingCells, guidingTrain, enableSmsCaustics);
     }
 }
 
@@ -1195,11 +1242,12 @@ __global__ __launch_bounds__(128, 4) void EvalGlossyKernel(
     if (count == 0u) return;
 
     PrimaryGBuffer::View unusedGb{};
+    GiSnapshotBuffer::CaptureView unusedGi{};
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         ShadeMaterialItem<1, false>(i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth,
-                                    indirectClamp, nextRays, shadowQ, film, unusedGb, guidingCells,
-                                    guidingTrain, enableSmsCaustics);
+                                    indirectClamp, nextRays, shadowQ, film, unusedGb, 0u, unusedGi,
+                                    guidingCells, guidingTrain, enableSmsCaustics);
     }
 }
 
@@ -1207,7 +1255,8 @@ __global__ __launch_bounds__(128, 4) void EvalGlossyRestirKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, PrimaryGBuffer::View restirGb,
-    const GuidingCell* guidingCells, GuidingTrainQueue::View guidingTrain, bool enableSmsCaustics) {
+    uint32_t restirFlags, GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
+    GuidingTrainQueue::View guidingTrain, bool enableSmsCaustics) {
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
@@ -1215,8 +1264,8 @@ __global__ __launch_bounds__(128, 4) void EvalGlossyRestirKernel(
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         ShadeMaterialItem<1, true>(i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth,
-                                   indirectClamp, nextRays, shadowQ, film, restirGb, guidingCells,
-                                   guidingTrain, enableSmsCaustics);
+                                   indirectClamp, nextRays, shadowQ, film, restirGb, restirFlags,
+                                   giCap, guidingCells, guidingTrain, enableSmsCaustics);
     }
 }
 
@@ -1229,10 +1278,11 @@ __global__ __launch_bounds__(128, 4) void EvalGlassMirrorKernel(
     if (count == 0u) return;
 
     PrimaryGBuffer::View unusedGb{};
+    GiSnapshotBuffer::CaptureView unusedGi{};
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         ShadeMaterialItem<2, false>(i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth,
-                                    indirectClamp, nextRays, shadowQ, film, unusedGb);
+                                    indirectClamp, nextRays, shadowQ, film, unusedGb, 0u, unusedGi);
     }
 }
 
@@ -1676,7 +1726,7 @@ TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_
                     Vec3f(shadowQ.dx[i], shadowQ.dy[i], shadowQ.dz[i]), shadowQ.tMax[i]);
             float rayTime = (shadowQ.rayTime != nullptr) ? shadowQ.rayTime[i] : 0.0f;
             uint32_t alphaHash =
-                HashCombine(shadowQ.pixelIdx[i], HashCombine(sampleIdx, i * 0x9E3779B9u + 7u));
+                HashCombine(shadowQ.pixelIdx[i], HashCombine(sampleIdx, 0x9E3779B9u));
             bool occ = false;
             if constexpr (kTwoLevel) {
                 occ = OccludedTLASShared(
@@ -2031,8 +2081,7 @@ SampleMediumImpl(DeviceSceneView scene, MediumRayQueue::View mediumQ, uint32_t d
         float rayTime = (mediumQ.rayTime != nullptr) ? mediumQ.rayTime[i] : 0.0f;
         float heroLambda = (mediumQ.heroLambda != nullptr) ? mediumQ.heroLambda[i] : 0.0f;
         float hitT = mediumQ.hitT[i];
-        uint32_t seed =
-            HashCombine(pix, HashCombine(sampleIdx * 0x9E3779B9u + depth, i * 0x85EBCA6Bu + 17u));
+        uint32_t seed = HashCombine(pix, HashCombine(sampleIdx * 0x9E3779B9u + depth, 0x85EBCA6Bu));
 
         bool scattered = false;
         float scatterT = hitT;
@@ -2120,16 +2169,96 @@ __global__ __launch_bounds__(128, 4) void SampleMediumTLASKernel(
 }
 
 // ---------------------------------------------------------------------------
-// Unbiased Wavefront ReSTIR DI & GPU Adaptive Sampling Kernels
+// Unbiased Wavefront ReSTIR DI, ReSTIR GI & Adaptive Sampling Kernels
 // ---------------------------------------------------------------------------
-PBRT_D uint32_t RestirNextState(uint32_t& state) {
-    state = state * 747796405u + 2891336453u;
-    uint32_t word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-    return (word >> 22u) ^ word;
+PBRT_D void CopyPrimaryGBufferPixel(PrimaryGBuffer::View src, uint32_t sPix,
+                                    PrimaryGBuffer::View dst, uint32_t dPix,
+                                    uint8_t validOverride) {
+    dst.posErr[dPix] = src.posErr[sPix];
+    dst.octFrames[dPix] = src.octFrames[sPix];
+    dst.albedoRoughU[dPix] = src.albedoRoughU[sPix];
+    dst.specRoughV[dPix] = src.specRoughV[sPix];
+    dst.kEta[dPix] = src.kEta[sPix];
+    dst.sheenIrid[dPix] = src.sheenIrid[sPix];
+    dst.metalCoatTime[dPix] = src.metalCoatTime[sPix];
+    dst.betaLambda[dPix] = src.betaLambda[sPix];
+    dst.matId[dPix] = src.matId[sPix];
+    dst.valid[dPix] = validOverride;
 }
 
-PBRT_D float RestirRand(uint32_t& state) {
-    return static_cast<float>(RestirNextState(state) & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+PBRT_D void CopyDiReservoirSlot(DiReservoirBuffer::View src, uint32_t sIdx,
+                                DiReservoirBuffer::View dst, uint32_t dIdx) {
+    dst.lightTypeAndIdx[dIdx] = src.lightTypeAndIdx[sIdx];
+    dst.sampleUV[dIdx] = src.sampleUV[sIdx];
+    dst.weightSum[dIdx] = src.weightSum[sIdx];
+    dst.targetPdf[dIdx] = src.targetPdf[sIdx];
+    dst.M[dIdx] = src.M[sIdx];
+}
+
+PBRT_D void ZeroDiReservoirSlot(DiReservoirBuffer::View dst, uint32_t dIdx) {
+    dst.lightTypeAndIdx[dIdx] = 0u;
+    dst.sampleUV[dIdx] = make_float2(0.0f, 0.0f);
+    dst.weightSum[dIdx] = 0.0f;
+    dst.targetPdf[dIdx] = 0.0f;
+    dst.M[dIdx] = 0u;
+}
+
+PBRT_D void CopyGiReservoirSlot(GiReservoirBuffer::View src, uint32_t sIdx,
+                                GiReservoirBuffer::View dst, uint32_t dIdx) {
+    dst.xsPad[dIdx] = src.xsPad[sIdx];
+    dst.loW[dIdx] = src.loW[sIdx];
+    dst.targetPdf[dIdx] = src.targetPdf[sIdx];
+    dst.nsOct[dIdx] = src.nsOct[sIdx];
+    dst.M[dIdx] = src.M[sIdx];
+    dst.valid[dIdx] = src.valid[sIdx];
+}
+
+__global__ __launch_bounds__(128, 6) void PrepareRestirGBufferKernel(
+    RenderTile tile, uint32_t width, bool adaptiveReuse, const uint8_t* pixelConverged,
+    PrimaryGBuffer::View curGb, PrimaryGBuffer::View prevGb, DiReservoirBuffer::View prevDiRes,
+    DiReservoirBuffer::View curDiRes, GiReservoirBuffer::View giCur, bool clearDiRes,
+    bool clearGiCur) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tile.w || ly >= tile.h) return;
+
+    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
+    if (adaptiveReuse && pixelConverged != nullptr && pixelConverged[pix] != 0u) {
+        CopyPrimaryGBufferPixel(prevGb, pix, curGb, pix, prevGb.valid[pix] | kGbFlagConverged);
+        if (clearDiRes) CopyDiReservoirSlot(prevDiRes, pix, curDiRes, pix);
+    } else {
+        if (pix < curGb.capacity) curGb.valid[pix] = 0u;
+    }
+    if (clearGiCur && pix < giCur.capacity) {
+        giCur.valid[pix] = 0u;
+        giCur.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        giCur.targetPdf[pix] = 0.0f;
+        giCur.M[pix] = 0u;
+    }
+}
+
+__global__ __launch_bounds__(128, 6) void CopyGBufferTileKernel(RenderTile tile, uint32_t width,
+                                                                PrimaryGBuffer::View srcGb,
+                                                                PrimaryGBuffer::View dstGb) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tile.w || ly >= tile.h) return;
+    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
+    if (pix < srcGb.capacity && pix < dstGb.capacity) {
+        CopyPrimaryGBufferPixel(srcGb, pix, dstGb, pix, srcGb.valid[pix]);
+    }
+}
+
+__global__ __launch_bounds__(128, 6) void CopyGiReservoirTileKernel(RenderTile tile, uint32_t width,
+                                                                    GiReservoirBuffer::View srcGi,
+                                                                    GiReservoirBuffer::View dstGi) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tile.w || ly >= tile.h) return;
+    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
+    if (pix < srcGi.capacity && pix < dstGi.capacity) {
+        CopyGiReservoirSlot(srcGi, pix, dstGi, pix);
+    }
 }
 
 __global__ __launch_bounds__(128, 4) void ReSTIRInitialCandidatesKernel(
@@ -2138,19 +2267,23 @@ __global__ __launch_bounds__(128, 4) void ReSTIRInitialCandidatesKernel(
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
     if (pix >= pixelCount) return;
 
-    if (gb.valid[pix] == 0u) {
-        outRes.lightTypeAndIdx[pix] = 0u;
-        outRes.packedUV[pix] = 0u;
-        outRes.weightSum[pix] = 0.0f;
-        outRes.targetPdf[pix] = 0.0f;
-        outRes.M[pix] = 0u;
+    uint8_t v = gb.valid[pix];
+    if ((v & kGbFlagConverged) != 0u) return;
+    if ((v & kGbFlagDiValid) == 0u) {
+        ZeroDiReservoirSlot(outRes, pix);
         return;
     }
 
-    Point3f p(gb.px[pix], gb.py[pix], gb.pz[pix]);
-    float errDist = gb.errDist[pix];
-    Normal3f ng = DecodeOctUnit(gb.ngOct[pix]);
-    Normal3f ns = DecodeOctUnit(gb.nsOct[pix]);
+    float4 pe = gb.posErr[pix];
+    Point3f p(pe.x, pe.y, pe.z);
+    float errDist = pe.w;
+    uint4 of = gb.octFrames[pix];
+    Normal3f ng = DecodeOctUnit(of.x);
+    Normal3f ns = DecodeOctUnit(of.y);
+    Vec3f wo = DecodeOctUnit(of.z);
+    if (Dot(ng, wo) < 0.0f) ng = -ng;
+    if (Dot(ns, wo) < 0.0f) ns = -ns;
+    float rayTime = gb.metalCoatTime[pix].w;
 
     bool hasArea = (scene.lightCount > 0u);
     bool hasEnv = scene.envMap.valid;
@@ -2160,11 +2293,11 @@ __global__ __launch_bounds__(128, 4) void ReSTIRInitialCandidatesKernel(
     float pArea = hasArea ? pCat : 0.0f;
     float pPunct = hasPunctual ? pCat : 0.0f;
 
-    uint32_t rng = HashCombine(pix, HashCombine(sampleIdx, 0xA3C59AC3u));
+    uint32_t seed = HashCombine(pix, 0xA3C59AC3u);
     uint32_t cands = (candidateCount > 0u) ? candidateCount : 1u;
 
     uint32_t chosenLight = 0u;
-    uint32_t chosenUV = 0u;
+    float2 chosenUV = make_float2(0.0f, 0.0f);
     float chosenTarget = 0.0f;
     float wSum = 0.0f;
 
@@ -2174,17 +2307,19 @@ __global__ __launch_bounds__(128, 4) void ReSTIRInitialCandidatesKernel(
     Point3f tmpOrig(0.0f);
 
     for (uint32_t c = 0u; c < cands; ++c) {
-        float uPick = RestirRand(rng);
-        Vec2f u2(RestirRand(rng), RestirRand(rng));
+        uint32_t qmcIdx = sampleIdx * cands + c;
+        float uPick = SobolSample1D(qmcIdx, 24u, seed);
+        Vec2f u2 = SobolSample2D(qmcIdx, 13u, seed);
+        float uSel = SobolSample1D(qmcIdx, 28u, seed);
         uint32_t candLight = 0u;
-        uint32_t candUV = 0u;
+        float2 candUV = make_float2(0.0f, 0.0f);
         float srcPdf = 0.0f;
 
         if (hasEnv && uPick < pEnv) {
             EnvMapSample es = SampleEnvMapDir(scene.envMap, u2);
             if (es.valid && es.pdf > 1e-8f) {
                 candLight = PackRestirLight(kRestirLightEnv, 0u);
-                candUV = EncodeOctUnit(es.wi);
+                candUV = EncodeOctUnitFloat2(es.wi);
                 srcPdf = es.pdf * pEnv;
             }
         } else if (hasArea && uPick < (pEnv + pArea)) {
@@ -2196,7 +2331,7 @@ __global__ __launch_bounds__(128, 4) void ReSTIRInitialCandidatesKernel(
                 float area = fmaxf(scene.lights[ls.lightIdx].area, 1e-10f);
                 Vec2f bary = SampleUniformTriangle(u2);
                 candLight = PackRestirLight(kRestirLightArea, ls.lightIdx);
-                candUV = PackUV16(bary.x, bary.y);
+                candUV = make_float2(bary.x, bary.y);
                 srcPdf = (pArea * ls.pmf) / area;
             }
         } else if (hasPunctual) {
@@ -2207,7 +2342,7 @@ __global__ __launch_bounds__(128, 4) void ReSTIRInitialCandidatesKernel(
                 pIdx = scene.punctualLightCount - 1u;
             }
             candLight = PackRestirLight(kRestirLightPunctual, pIdx);
-            candUV = PackUV16(u2.x, u2.y);
+            candUV = make_float2(u2.x, u2.y);
             srcPdf = pPunct / static_cast<float>(scene.punctualLightCount);
         }
 
@@ -2217,7 +2352,7 @@ __global__ __launch_bounds__(128, 4) void ReSTIRInitialCandidatesKernel(
             float w = pHat / srcPdf;
             if (w > 0.0f && isfinite(w)) {
                 wSum += w;
-                if (RestirRand(rng) * wSum < w) {
+                if (uSel * wSum < w) {
                     chosenLight = candLight;
                     chosenUV = candUV;
                     chosenTarget = pHat;
@@ -2228,7 +2363,7 @@ __global__ __launch_bounds__(128, 4) void ReSTIRInitialCandidatesKernel(
 
     float W = (chosenTarget > 0.0f) ? (wSum / (static_cast<float>(cands) * chosenTarget)) : 0.0f;
     outRes.lightTypeAndIdx[pix] = chosenLight;
-    outRes.packedUV[pix] = chosenUV;
+    outRes.sampleUV[pix] = chosenUV;
     outRes.weightSum[pix] = W;
     outRes.targetPdf[pix] = chosenTarget;
     outRes.M[pix] = 1u;
@@ -2237,7 +2372,7 @@ __global__ __launch_bounds__(128, 4) void ReSTIRInitialCandidatesKernel(
         float pHat = EvalReSTIRLightSample(scene, gb, pix, chosenLight, chosenUV, &tmpWi,
                                            &tmpContrib, &tmpTMax, &tmpOrig);
         if (pHat > 0.0f) {
-            PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), pix);
+            PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), pix, rayTime);
         }
     }
 }
@@ -2250,7 +2385,9 @@ __global__ __launch_bounds__(128, 6) void ReSTIRApplyInitialVisKernel(
         *shadowCount = 0u;
         if (shadowCursor != nullptr) *shadowCursor = 0u;
     }
-    if (pix >= pixelCount || gb.valid[pix] == 0u) return;
+    if (pix >= pixelCount) return;
+    uint8_t v = gb.valid[pix];
+    if ((v & kGbFlagDiValid) == 0u || (v & kGbFlagConverged) != 0u) return;
     if (res.weightSum[pix] > 0.0f && occluded[pix] != 0u) {
         res.weightSum[pix] = 0.0f;
         res.lightTypeAndIdx[pix] = 0u;
@@ -2260,36 +2397,52 @@ __global__ __launch_bounds__(128, 6) void ReSTIRApplyInitialVisKernel(
 
 __global__ __launch_bounds__(128, 4) void ReSTIRTemporalPrepKernel(
     DeviceSceneView scene, GpuCamera curCam, GpuCamera prevCam, uint32_t width, uint32_t height,
-    PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb, DiReservoirBuffer::View curRes,
-    DiReservoirBuffer::View prevRes, uint32_t* neighborPix, uint8_t* visMaskOut,
-    ShadowRayQueue::View shadowQ) {
+    PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb, const float* linearMotion,
+    const float* objMotionX, const float* objMotionY, const uint32_t* hitSamples,
+    DiReservoirBuffer::View curRes, DiReservoirBuffer::View prevRes, uint32_t* neighborPix,
+    uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t pixelCount = width * height;
     if (pix >= pixelCount) return;
 
-    if (gb.valid[pix] == 0u) {
+    uint8_t v = gb.valid[pix];
+    if ((v & kGbFlagDiValid) == 0u || (v & kGbFlagConverged) != 0u) {
         neighborPix[pix] = 0xFFFFFFFFu;
         visMaskOut[pix] = 0u;
         return;
     }
 
-    Point3f p(gb.px[pix], gb.py[pix], gb.pz[pix]);
-    Normal3f curNg = DecodeOctUnit(gb.ngOct[pix]);
+    float4 pe = gb.posErr[pix];
+    Point3f p(pe.x, pe.y, pe.z);
+    Normal3f curNg = DecodeOctUnit(gb.octFrames[pix].x);
 
-    int32_t px = 0;
-    int32_t py = 0;
-    bool prevValid = ProjectWorldToPixel(prevCam, p, width, height, &px, &py);
     uint32_t prevPix = 0u;
+    bool usedDynMotion = false;
+    bool prevValid =
+        ReprojectRestirPixel(curCam, prevCam, p, pix, width, height, linearMotion, objMotionX,
+                             objMotionY, hitSamples, &prevPix, &usedDynMotion);
     if (prevValid) {
-        prevPix = static_cast<uint32_t>(py) * width + static_cast<uint32_t>(px);
-        if (prevGb.valid[prevPix] == 0u || gb.matId[pix] != prevGb.matId[prevPix]) {
+        if ((prevGb.valid[prevPix] & kGbFlagDiValid) == 0u ||
+            gb.matId[pix] != prevGb.matId[prevPix]) {
             prevValid = false;
         } else {
-            Normal3f prevNg = DecodeOctUnit(prevGb.ngOct[prevPix]);
-            Point3f prevP(prevGb.px[prevPix], prevGb.py[prevPix], prevGb.pz[prevPix]);
-            float distTol = 0.05f * fmaxf(1.0f, Length(p - curCam.pos));
-            if (Dot(curNg, prevNg) <= 0.9f || Length(p - prevP) >= distTol) {
+            Normal3f prevNg = DecodeOctUnit(prevGb.octFrames[prevPix].x);
+            float4 prevPe = prevGb.posErr[prevPix];
+            Point3f prevP(prevPe.x, prevPe.y, prevPe.z);
+            float depthCur = Length(p - curCam.pos);
+            float depthPrev = Length(prevP - prevCam.pos);
+            if (Dot(curNg, prevNg) <= 0.88f) {
                 prevValid = false;
+            } else if (usedDynMotion) {
+                if (fabsf(depthCur - depthPrev) >= 0.08f * fmaxf(1.0f, depthCur)) {
+                    prevValid = false;
+                }
+            } else {
+                float sceneDiag = ComputeSceneDiag(scene.worldBoundsInvDiag);
+                float distTol = fminf(0.05f * sceneDiag, 0.05f * fmaxf(1.0f, depthCur));
+                if (Length(p - prevP) >= distTol) {
+                    prevValid = false;
+                }
             }
         }
     }
@@ -2301,7 +2454,7 @@ __global__ __launch_bounds__(128, 4) void ReSTIRTemporalPrepKernel(
     }
 
     neighborPix[pix] = prevPix;
-    uint8_t mask = 0u;
+    uint32_t mask = 0u;
     Vec3f tmpWi(0.0f);
     Vec3f tmpContrib(0.0f);
     float tmpTMax = 0.0f;
@@ -2310,22 +2463,26 @@ __global__ __launch_bounds__(128, 4) void ReSTIRTemporalPrepKernel(
     uint32_t curLight = curRes.lightTypeAndIdx[pix];
     if (curRes.weightSum[pix] > 0.0f && curLight != 0u) {
         float pHatPrevC =
-            EvalReSTIRLightSample(scene, prevGb, prevPix, curLight, curRes.packedUV[pix], &tmpWi,
+            EvalReSTIRLightSample(scene, prevGb, prevPix, curLight, curRes.sampleUV[pix], &tmpWi,
                                   &tmpContrib, &tmpTMax, &tmpOrig);
         if (pHatPrevC > 0.0f) {
             mask |= 1u;
-            PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), pix * 2u + 0u);
+            float prevTime = prevGb.metalCoatTime[prevPix].w;
+            PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), pix * 2u + 0u,
+                          prevTime);
         }
     }
 
     uint32_t prevLight = prevRes.lightTypeAndIdx[prevPix];
     if (prevRes.weightSum[prevPix] > 0.0f && prevLight != 0u) {
         float pHatCurrP =
-            EvalReSTIRLightSample(scene, gb, pix, prevLight, prevRes.packedUV[prevPix], &tmpWi,
+            EvalReSTIRLightSample(scene, gb, pix, prevLight, prevRes.sampleUV[prevPix], &tmpWi,
                                   &tmpContrib, &tmpTMax, &tmpOrig);
         if (pHatCurrP > 0.0f) {
             mask |= 2u;
-            PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), pix * 2u + 1u);
+            float curTime = gb.metalCoatTime[pix].w;
+            PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), pix * 2u + 1u,
+                          curTime);
         }
     }
 
@@ -2335,7 +2492,7 @@ __global__ __launch_bounds__(128, 4) void ReSTIRTemporalPrepKernel(
 __global__ __launch_bounds__(128, 4) void ReSTIRTemporalCombineKernel(
     DeviceSceneView scene, uint32_t pixelCount, uint32_t sampleIdx, PrimaryGBuffer::View gb,
     PrimaryGBuffer::View prevGb, DiReservoirBuffer::View curRes, DiReservoirBuffer::View prevRes,
-    DiReservoirBuffer::View outRes, const uint32_t* neighborPix, const uint8_t* visMaskIn,
+    DiReservoirBuffer::View outRes, const uint32_t* neighborPix, const uint32_t* visMaskIn,
     const uint8_t* occluded, uint32_t* shadowCount, uint32_t* shadowCursor) {
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
     if (pix == 0u) {
@@ -2344,36 +2501,33 @@ __global__ __launch_bounds__(128, 4) void ReSTIRTemporalCombineKernel(
     }
     if (pix >= pixelCount) return;
 
-    if (gb.valid[pix] == 0u) {
-        outRes.lightTypeAndIdx[pix] = 0u;
-        outRes.packedUV[pix] = 0u;
-        outRes.weightSum[pix] = 0.0f;
-        outRes.targetPdf[pix] = 0.0f;
-        outRes.M[pix] = 0u;
+    uint8_t v = gb.valid[pix];
+    if ((v & kGbFlagDiValid) == 0u) {
+        ZeroDiReservoirSlot(outRes, pix);
+        return;
+    }
+    if ((v & kGbFlagConverged) != 0u) {
+        CopyDiReservoirSlot(curRes, pix, outRes, pix);
         return;
     }
 
     uint32_t curLight = curRes.lightTypeAndIdx[pix];
-    uint32_t curUV = curRes.packedUV[pix];
+    float2 curUV = curRes.sampleUV[pix];
     float curW = curRes.weightSum[pix];
     float curTarget = curRes.targetPdf[pix];
     uint32_t mC = curRes.M[pix];
 
     uint32_t prevPix = neighborPix[pix];
     if (prevPix == 0xFFFFFFFFu) {
-        outRes.lightTypeAndIdx[pix] = curLight;
-        outRes.packedUV[pix] = curUV;
-        outRes.weightSum[pix] = curW;
-        outRes.targetPdf[pix] = curTarget;
-        outRes.M[pix] = mC;
+        CopyDiReservoirSlot(curRes, pix, outRes, pix);
         return;
     }
 
-    uint8_t mask = visMaskIn[pix];
+    uint32_t mask = visMaskIn[pix];
     uint32_t mP =
         (prevRes.M[prevPix] < kRestirMaxTemporalM) ? prevRes.M[prevPix] : kRestirMaxTemporalM;
     uint32_t prevLight = prevRes.lightTypeAndIdx[prevPix];
-    uint32_t prevUV = prevRes.packedUV[prevPix];
+    float2 prevUV = prevRes.sampleUV[prevPix];
     float prevW = prevRes.weightSum[prevPix];
     float prevTarget = prevRes.targetPdf[prevPix];
 
@@ -2405,16 +2559,16 @@ __global__ __launch_bounds__(128, 4) void ReSTIRTemporalCombineKernel(
     float wP = misP * pHatCurrVisP * prevW;
 
     float wSum = wC + wP;
-    uint32_t rng = HashCombine(pix, HashCombine(sampleIdx, 0x5BF03635u));
-    uint32_t chosen = (wSum > 0.0f && RestirRand(rng) * wSum < wP) ? 1u : 0u;
+    float uSel = SobolSample1D(sampleIdx, 29u, HashCombine(pix, 0x5BF03635u));
+    uint32_t chosen = (wSum > 0.0f && uSel * wSum < wP) ? 1u : 0u;
 
     uint32_t winLight = chosen ? prevLight : curLight;
-    uint32_t winUV = chosen ? prevUV : curUV;
+    float2 winUV = chosen ? prevUV : curUV;
     float winTarget = chosen ? pHatCurrVisP : curTarget;
 
     if (wSum <= 0.0f || winTarget <= 0.0f || winLight == 0u) {
         outRes.lightTypeAndIdx[pix] = 0u;
-        outRes.packedUV[pix] = 0u;
+        outRes.sampleUV[pix] = make_float2(0.0f, 0.0f);
         outRes.weightSum[pix] = 0.0f;
         outRes.targetPdf[pix] = 0.0f;
         outRes.M[pix] = mC + mP;
@@ -2422,7 +2576,7 @@ __global__ __launch_bounds__(128, 4) void ReSTIRTemporalCombineKernel(
     }
 
     outRes.lightTypeAndIdx[pix] = winLight;
-    outRes.packedUV[pix] = winUV;
+    outRes.sampleUV[pix] = winUV;
     outRes.weightSum[pix] = wSum / winTarget;
     outRes.targetPdf[pix] = winTarget;
     outRes.M[pix] = mC + mP;
@@ -2430,31 +2584,34 @@ __global__ __launch_bounds__(128, 4) void ReSTIRTemporalCombineKernel(
 
 __global__ __launch_bounds__(128, 4) void ReSTIRSpatialPrepKernel(
     DeviceSceneView scene, GpuCamera curCam, uint32_t width, uint32_t height, uint32_t sampleIdx,
-    uint32_t spatialK, PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes,
-    uint32_t* neighborPix, uint8_t* metaOut, ShadowRayQueue::View shadowQ) {
+    uint32_t passIdx, uint32_t spatialK, PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes,
+    uint32_t* neighborPix, uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t pixelCount = width * height;
     if (pix >= pixelCount) return;
 
-    if (gb.valid[pix] == 0u) {
-        metaOut[pix] = 0u;
+    uint8_t v = gb.valid[pix];
+    if ((v & kGbFlagDiValid) == 0u || (v & kGbFlagConverged) != 0u) {
+        visMaskOut[pix] = 0u;
         return;
     }
 
     uint32_t cx = pix % width;
     uint32_t cy = pix / width;
-    Point3f cP(gb.px[pix], gb.py[pix], gb.pz[pix]);
-    Normal3f cNg = DecodeOctUnit(gb.ngOct[pix]);
+    float4 cPe = gb.posErr[pix];
+    Point3f cP(cPe.x, cPe.y, cPe.z);
+    Normal3f cNg = DecodeOctUnit(gb.octFrames[pix].x);
     uint32_t cMat = gb.matId[pix];
     float cDist = Length(cP - curCam.pos);
+    float cRayTime = gb.metalCoatTime[pix].w;
 
     uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
-    uint32_t rng = HashCombine(pix, HashCombine(sampleIdx, 0x94D049BBu));
+    uint32_t qmcIdx = sampleIdx * 4u + passIdx;
     float maxDim = static_cast<float>((width > height) ? width : height);
     float radius = fminf(24.0f, fmaxf(4.0f, 0.08f * maxDim));
 
     uint32_t curLight = inRes.lightTypeAndIdx[pix];
-    uint32_t curUV = inRes.packedUV[pix];
+    float2 curUV = inRes.sampleUV[pix];
     float curW = inRes.weightSum[pix];
     bool hasCenterSample = (curW > 0.0f && curLight != 0u);
 
@@ -2464,10 +2621,12 @@ __global__ __launch_bounds__(128, 4) void ReSTIRSpatialPrepKernel(
     Point3f tmpOrig(0.0f);
 
     uint32_t kAcc = 0u;
-    uint32_t visMask = 0u;
-    for (uint32_t k = 1u; k <= K; ++k) {
-        float rad = radius * sqrtf(RestirRand(rng));
-        float ang = 2.0f * kPi * RestirRand(rng);
+    uint32_t curVisMask = 0u;
+    uint32_t neighVisMask = 0u;
+    for (uint32_t k = 0u; k < K; ++k) {
+        Vec2f uDisk = SobolSample2D(qmcIdx, 15u, HashCombine(pix, k * 0x9E3779B9u + 0x94D049BBu));
+        float rad = radius * sqrtf(uDisk.x);
+        float ang = 2.0f * kPi * uDisk.y;
         int32_t nx = static_cast<int32_t>(cx) + static_cast<int32_t>(rintf(rad * cosf(ang)));
         int32_t ny = static_cast<int32_t>(cy) + static_cast<int32_t>(rintf(rad * sinf(ang)));
         if (nx < 0) nx = 0;
@@ -2476,39 +2635,56 @@ __global__ __launch_bounds__(128, 4) void ReSTIRSpatialPrepKernel(
         if (ny >= static_cast<int32_t>(height)) ny = static_cast<int32_t>(height) - 1;
         uint32_t nPix = static_cast<uint32_t>(ny) * width + static_cast<uint32_t>(nx);
 
-        bool accept = (nPix != pix) && (gb.valid[nPix] != 0u) && (gb.matId[nPix] == cMat);
+        bool accept =
+            (nPix != pix) && ((gb.valid[nPix] & kGbFlagDiValid) != 0u) && (gb.matId[nPix] == cMat);
         if (accept) {
-            Normal3f nNg = DecodeOctUnit(gb.ngOct[nPix]);
-            Point3f nP(gb.px[nPix], gb.py[nPix], gb.pz[nPix]);
+            Normal3f nNg = DecodeOctUnit(gb.octFrames[nPix].x);
+            float4 nPe = gb.posErr[nPix];
+            Point3f nP(nPe.x, nPe.y, nPe.z);
             float nDist = Length(nP - curCam.pos);
             if (Dot(cNg, nNg) <= 0.9f || fabsf(cDist - nDist) >= 0.1f * fmaxf(cDist, 0.1f)) {
                 accept = false;
             }
         }
 
-        uint32_t slot = pix * kRestirVisStride + k;
-        neighborPix[slot] = accept ? nPix : 0xFFFFFFFFu;
+        uint32_t nSlot = pix * K + k;
+        neighborPix[nSlot] = accept ? nPix : 0xFFFFFFFFu;
         if (!accept) continue;
 
         ++kAcc;
+        uint32_t visBase = nSlot * 2u;
         if (hasCenterSample) {
             float pHatN = EvalReSTIRLightSample(scene, gb, nPix, curLight, curUV, &tmpWi,
                                                 &tmpContrib, &tmpTMax, &tmpOrig);
             if (pHatN > 0.0f) {
-                visMask |= (1u << k);
-                PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), slot);
+                curVisMask |= (1u << k);
+                float nRayTime = gb.metalCoatTime[nPix].w;
+                PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), visBase + 0u,
+                              nRayTime);
+            }
+        }
+        uint32_t nLight = inRes.lightTypeAndIdx[nPix];
+        if (inRes.weightSum[nPix] > 0.0f && nLight != 0u && inRes.targetPdf[nPix] > 0.0f &&
+            inRes.M[nPix] > 0u) {
+            float pHatC = EvalReSTIRLightSample(scene, gb, pix, nLight, inRes.sampleUV[nPix],
+                                                &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
+            if (pHatC > 0.0f) {
+                neighVisMask |= (1u << k);
+                PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), visBase + 1u,
+                              cRayTime);
             }
         }
     }
 
-    metaOut[pix] = static_cast<uint8_t>((kAcc & 0x3u) | ((visMask & 0xEu) << 1u));
+    visMaskOut[pix] =
+        (curVisMask & 0xFFu) | ((neighVisMask & 0xFFu) << 8u) | ((kAcc & 0xFFu) << 16u);
 }
 
 __global__ __launch_bounds__(128, 4) void ReSTIRSpatialCombineKernel(
-    DeviceSceneView scene, uint32_t pixelCount, uint32_t sampleIdx, uint32_t spatialK,
-    PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes, DiReservoirBuffer::View outRes,
-    const uint32_t* neighborPix, uint8_t* metaInOut, const uint8_t* occluded,
-    ShadowRayQueue::View shadowQ, uint32_t* shadowCount, uint32_t* shadowCursor) {
+    DeviceSceneView scene, uint32_t pixelCount, uint32_t sampleIdx, uint32_t passIdx,
+    uint32_t spatialK, PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes,
+    DiReservoirBuffer::View outRes, const uint32_t* neighborPix, const uint32_t* visMaskIn,
+    const uint8_t* occluded, uint32_t* shadowCount, uint32_t* shadowCursor) {
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
     if (pix == 0u) {
         *shadowCount = 0u;
@@ -2516,33 +2692,29 @@ __global__ __launch_bounds__(128, 4) void ReSTIRSpatialCombineKernel(
     }
     if (pix >= pixelCount) return;
 
-    if (gb.valid[pix] == 0u) {
-        outRes.lightTypeAndIdx[pix] = 0u;
-        outRes.packedUV[pix] = 0u;
-        outRes.weightSum[pix] = 0.0f;
-        outRes.targetPdf[pix] = 0.0f;
-        outRes.M[pix] = 0u;
-        metaInOut[pix] = 0xFFu;
+    uint8_t v = gb.valid[pix];
+    if ((v & kGbFlagDiValid) == 0u) {
+        ZeroDiReservoirSlot(outRes, pix);
+        return;
+    }
+    if ((v & kGbFlagConverged) != 0u) {
+        CopyDiReservoirSlot(inRes, pix, outRes, pix);
         return;
     }
 
-    uint8_t meta = metaInOut[pix];
-    uint32_t kAcc = meta & 0x3u;
-    uint32_t visMask = (meta >> 1u) & 0xEu;
+    uint32_t meta = visMaskIn[pix];
+    uint32_t curVisMask = meta & 0xFFu;
+    uint32_t neighVisMask = (meta >> 8u) & 0xFFu;
+    uint32_t kAcc = (meta >> 16u) & 0xFFu;
 
     uint32_t curLight = inRes.lightTypeAndIdx[pix];
-    uint32_t curUV = inRes.packedUV[pix];
+    float2 curUV = inRes.sampleUV[pix];
     float curW = inRes.weightSum[pix];
     float curTarget = inRes.targetPdf[pix];
     uint32_t mC = inRes.M[pix];
 
     if (kAcc == 0u) {
-        outRes.lightTypeAndIdx[pix] = curLight;
-        outRes.packedUV[pix] = curUV;
-        outRes.weightSum[pix] = curW;
-        outRes.targetPdf[pix] = curTarget;
-        outRes.M[pix] = mC;
-        metaInOut[pix] = (curW > 0.0f && curLight != 0u) ? 0u : 0xFFu;
+        CopyDiReservoirSlot(inRes, pix, outRes, pix);
         return;
     }
 
@@ -2558,15 +2730,15 @@ __global__ __launch_bounds__(128, 4) void ReSTIRSpatialCombineKernel(
 
     float mCanonSum = 0.0f;
     uint32_t mSum = mC;
-    for (uint32_t k = 1u; k <= K; ++k) {
-        uint32_t slot = pix * kRestirVisStride + k;
-        uint32_t nPix = neighborPix[slot];
+    for (uint32_t k = 0u; k < K; ++k) {
+        uint32_t nSlot = pix * K + k;
+        uint32_t nPix = neighborPix[nSlot];
         if (nPix == 0xFFFFFFFFu) continue;
         uint32_t mN = inRes.M[nPix];
         mSum += mN;
         if (curW > 0.0f && curTarget > 0.0f) {
             float pHatVisN = 0.0f;
-            if ((visMask & (1u << k)) != 0u && occluded[slot] == 0u) {
+            if ((curVisMask & (1u << k)) != 0u && occluded[nSlot * 2u + 0u] == 0u) {
                 pHatVisN = EvalReSTIRLightSample(scene, gb, nPix, curLight, curUV, &tmpWi,
                                                  &tmpContrib, &tmpTMax, &tmpOrig);
             }
@@ -2579,97 +2751,94 @@ __global__ __launch_bounds__(128, 4) void ReSTIRSpatialCombineKernel(
     float wSum =
         (curW > 0.0f && curTarget > 0.0f) ? ((mCanonSum / fKAcc) * curTarget * curW) : 0.0f;
     uint32_t winLight = curLight;
-    uint32_t winUV = curUV;
+    float2 winUV = curUV;
     float winTarget = curTarget;
-    uint32_t chosenK = 0u;
 
-    uint32_t rng = HashCombine(pix, HashCombine(sampleIdx, 0xD1B54A35u));
-    for (uint32_t k = 1u; k <= K; ++k) {
-        uint32_t slot = pix * kRestirVisStride + k;
-        uint32_t nPix = neighborPix[slot];
+    for (uint32_t k = 0u; k < K; ++k) {
+        uint32_t nSlot = pix * K + k;
+        uint32_t nPix = neighborPix[nSlot];
         if (nPix == 0xFFFFFFFFu) continue;
+        if ((neighVisMask & (1u << k)) == 0u || occluded[nSlot * 2u + 1u] != 0u) continue;
         uint32_t nLight = inRes.lightTypeAndIdx[nPix];
         float nW = inRes.weightSum[nPix];
         float nTarget = inRes.targetPdf[nPix];
         uint32_t mN = inRes.M[nPix];
         if (nW > 0.0f && nLight != 0u && nTarget > 0.0f && mN > 0u) {
-            uint32_t nUV = inRes.packedUV[nPix];
-            float pHatC = EvalReSTIRLightSample(scene, gb, pix, nLight, nUV, &tmpWi, &tmpContrib,
-                                                &tmpTMax, &tmpOrig);
-            if (pHatC > 0.0f) {
+            float2 nUV = inRes.sampleUV[nPix];
+            float pHatVisC = EvalReSTIRLightSample(scene, gb, pix, nLight, nUV, &tmpWi, &tmpContrib,
+                                                   &tmpTMax, &tmpOrig);
+            if (pHatVisC > 0.0f) {
                 float numN = static_cast<float>(mN) * nTarget;
-                float denom = numN + fMcPerK * pHatC;
+                float denom = numN + fMcPerK * pHatVisC;
                 float misK = (denom > 0.0f) ? (numN / (fKAcc * denom)) : 0.0f;
-                float wK = misK * pHatC * nW;
+                float wK = misK * pHatVisC * nW;
                 if (wK > 0.0f && isfinite(wK)) {
                     wSum += wK;
-                    if (RestirRand(rng) * wSum < wK) {
+                    float uSel = SobolSample1D(sampleIdx * 4u + passIdx, 32u + (k & 7u),
+                                               HashCombine(pix, k * 0x9E3779B9u + 0xD1B54A35u));
+                    if (uSel * wSum < wK) {
                         winLight = nLight;
                         winUV = nUV;
-                        winTarget = pHatC;
-                        chosenK = k;
+                        winTarget = pHatVisC;
                     }
                 }
             }
         }
     }
 
+    uint32_t mMaxSpatial = kRestirMaxTemporalM * 4u;
+    uint32_t mClamped = (mSum < mMaxSpatial) ? mSum : mMaxSpatial;
     if (wSum <= 0.0f || winTarget <= 0.0f || winLight == 0u) {
         outRes.lightTypeAndIdx[pix] = 0u;
-        outRes.packedUV[pix] = 0u;
+        outRes.sampleUV[pix] = make_float2(0.0f, 0.0f);
         outRes.weightSum[pix] = 0.0f;
         outRes.targetPdf[pix] = 0.0f;
-        outRes.M[pix] = mSum;
-        metaInOut[pix] = 0xFFu;
+        outRes.M[pix] = mClamped;
         return;
     }
 
     outRes.lightTypeAndIdx[pix] = winLight;
-    outRes.packedUV[pix] = winUV;
+    outRes.sampleUV[pix] = winUV;
     outRes.weightSum[pix] = wSum / winTarget;
     outRes.targetPdf[pix] = winTarget;
-    outRes.M[pix] = mSum;
-
-    if (chosenK != 0u) {
-        EvalReSTIRLightSample(scene, gb, pix, winLight, winUV, &tmpWi, &tmpContrib, &tmpTMax,
-                              &tmpOrig);
-        PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), pix);
-        metaInOut[pix] = 1u;
-    } else {
-        metaInOut[pix] = 0u;
-    }
+    outRes.M[pix] = mClamped;
 }
 
 __global__ __launch_bounds__(128, 4) void ReSTIRSpatialResolveAndShadeKernel(
-    DeviceSceneView scene, uint32_t pixelCount, PrimaryGBuffer::View gb,
-    DiReservoirBuffer::View outRes, const uint8_t* chosenSlot, const uint8_t* occluded,
-    FilmBuffer::View film, uint32_t* shadowCount, uint32_t* shadowCursor) {
+    DeviceSceneView scene, uint32_t pixelCount, uint32_t sampleIdx, PrimaryGBuffer::View gb,
+    DiReservoirBuffer::View outRes, FilmBuffer::View film) {
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
-    if (pix == 0u) {
-        *shadowCount = 0u;
-        if (shadowCursor != nullptr) *shadowCursor = 0u;
-    }
-    if (pix >= pixelCount || gb.valid[pix] == 0u) return;
-
-    uint8_t meta = chosenSlot[pix];
-    if (meta == 0xFFu) return;
-
-    if (meta == 1u && occluded[pix] != 0u) {
-        outRes.weightSum[pix] = 0.0f;
-        outRes.lightTypeAndIdx[pix] = 0u;
-        outRes.targetPdf[pix] = 0.0f;
-        return;
-    }
+    if (pix >= pixelCount) return;
+    uint8_t v = gb.valid[pix];
+    if ((v & kGbFlagDiValid) == 0u || (v & kGbFlagConverged) != 0u) return;
 
     float W = outRes.weightSum[pix];
-    if (W > 0.0f) {
+    uint32_t winLight = outRes.lightTypeAndIdx[pix];
+    if (W > 0.0f && winLight != 0u) {
         Vec3f wi(0.0f);
         Vec3f contrib(0.0f);
         float tMax = 0.0f;
         Point3f sOrig(0.0f);
-        EvalReSTIRLightSample(scene, gb, pix, outRes.lightTypeAndIdx[pix], outRes.packedUV[pix],
-                              &wi, &contrib, &tMax, &sOrig);
-        AddFilmRadiance(film, pix, contrib * W, true);
+        float pHat = EvalReSTIRLightSample(scene, gb, pix, winLight, outRes.sampleUV[pix], &wi,
+                                           &contrib, &tMax, &sOrig);
+        if (pHat > 0.0f) {
+            float4 bl = gb.betaLambda[pix];
+            Vec3f beta(bl.x, bl.y, bl.z);
+            float heroLambda = bl.w;
+            Vec3f ld = beta * contrib * W;
+            if (scene.mediumCount > 0u) {
+                uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, 0x517CC1B7u));
+                ld *= EvaluateMediaTransmittance(scene.media, scene.mediumCount,
+                                                 scene.volumeTextures, scene.volumeMajorants,
+                                                 Ray(sOrig, wi, tMax), alphaHash);
+            }
+            if (IsFinite(ld) && (Luminance(ld) > 0.0f || MaxComponent(ld) > 0.0f)) {
+                if (heroLambda > 0.0f) {
+                    ld = SpectralSampleToLinearRGB(EvalRgbSpectrum(ld, heroLambda), heroLambda);
+                }
+                AddFilmRadiance(film, pix, ld, true);
+            }
+        }
     }
 }
 
@@ -2705,328 +2874,701 @@ __global__ __launch_bounds__(256, 4) void UpdateAdaptiveVarianceKernel(FilmBuffe
 }
 
 // ---------------------------------------------------------------------------
-// Phase 5: ReSTIR GI & Online vMF Path Guiding Kernels
+// Phase 5 / P1.3: Unbiased ReSTIR GI & Online vMF Path Guiding Kernels
 // ---------------------------------------------------------------------------
-__global__ __launch_bounds__(128, 4) void CaptureRestirGiPrimaryKernel(DeviceSceneView scene,
-                                                                       MaterialEvalQueue::View q,
-                                                                       GiReservoirBuffer::View gi) {
-    uint32_t rawCount = *q.count;
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
-    uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        uint32_t pix = q.pixelIdx[i];
-        if (pix >= gi.capacity) continue;
-        uint32_t matId = q.matIdFlags[i] & kMatIdMask;
-        Vec3f alb = scene.materials[matId].albedo;
-        gi.xvX[pix] = q.px[i];
-        gi.xvY[pix] = q.py[i];
-        gi.xvZ[pix] = q.pz[i];
-        gi.nvOct[pix] = q.nsOct[i];
-        gi.albR[pix] = Clamp(alb.x, 0.02f, 1.0f);
-        gi.albG[pix] = Clamp(alb.y, 0.02f, 1.0f);
-        gi.albB[pix] = Clamp(alb.z, 0.02f, 1.0f);
-        gi.valid[pix] = 1u;
-    }
-}
-
-__global__ __launch_bounds__(256, 4) void SnapshotFilmForGiKernel(FilmBuffer::View film,
+__global__ __launch_bounds__(128, 6) void SnapshotFilmForGiKernel(FilmBuffer::View film,
                                                                   GiSnapshotBuffer::View snap,
-                                                                  uint32_t pixelCount) {
-    uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
-    if (pix >= pixelCount) return;
+                                                                  RenderTile tile, uint32_t width) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tile.w || ly >= tile.h) return;
+    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
     snap.snapR[pix] = film.accumR[pix];
     snap.snapG[pix] = film.accumG[pix];
     snap.snapB[pix] = film.accumB[pix];
+    if (film.directR != nullptr) {
+        snap.snapDirR[pix] = film.directR[pix];
+        snap.snapDirG[pix] = film.directG[pix];
+        snap.snapDirB[pix] = film.directB[pix];
+    }
 }
 
-__global__ __launch_bounds__(128,
-                             4) void CaptureRestirGiSecondaryKernel(MaterialEvalQueue::View q,
-                                                                    GiReservoirBuffer::View gi) {
+__global__ __launch_bounds__(128, 4) void CaptureRestirGiSecondaryKernel(DeviceSceneView scene,
+                                                                         MaterialEvalQueue::View q,
+                                                                         GiReservoirBuffer::View gi,
+                                                                         bool hasMedia,
+                                                                         bool skipSmoothSpecular) {
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         uint32_t pix = q.pixelIdx[i];
         if (pix >= gi.capacity || gi.valid[pix] != 1u) continue;
-        gi.xsX[pix] = q.px[i];
-        gi.xsY[pix] = q.py[i];
-        gi.xsZ[pix] = q.pz[i];
-        gi.nsOct[pix] = q.nsOct[i];
+        if (skipSmoothSpecular) {
+            GpuMaterial mat = scene.materials[q.matIdFlags[i] & kMatIdMask];
+            auto type = static_cast<MaterialType>(mat.type);
+            auto cat = static_cast<MaterialCategory>(mat.category);
+            if (type == MaterialType::kMirror ||
+                (type == MaterialType::kGlass && mat.roughness < 0.05f && mat.roughnessV < 0.05f) ||
+                (cat == MaterialCategory::kGlossy &&
+                 (mat.roughness < 0.20f || mat.roughnessV < 0.20f || mat.clearcoat > 0.1f))) {
+                continue;
+            }
+        }
+        float sampleLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
+        Normal3f ns = FaceForward(DecodeOctUnit(q.nsOct[i]), DecodeOctUnit(q.woOct[i]));
+        gi.xsPad[pix] = make_float4(q.px[i], q.py[i], q.pz[i], sampleLambda);
+        gi.nsOct[pix] = EncodeOctUnit(ns);
         gi.valid[pix] = 2u;
+        if (hasMedia) {
+            q.betaR[i] = 1.0f;
+            q.betaG[i] = 1.0f;
+            q.betaB[i] = 1.0f;
+        }
     }
 }
 
-__global__ __launch_bounds__(256, 4) void HarvestRestirGiSampleKernel(FilmBuffer::View film,
-                                                                      GiSnapshotBuffer::View snap,
-                                                                      GiReservoirBuffer::View gi,
-                                                                      uint32_t pixelCount) {
-    uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
-    if (pix >= pixelCount) return;
-    if (gi.valid[pix] != 2u) {
-        gi.valid[pix] = 0u;
-        gi.W[pix] = 0.0f;
-        gi.M[pix] = 0u;
+__global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
+    DeviceSceneView scene, RenderTile tile, uint32_t width, FilmBuffer::View film,
+    PrimaryGBuffer::View gb, GiSnapshotBuffer::View snap, GiReservoirBuffer::View gi) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tile.w || ly >= tile.h) return;
+    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
+
+    uint8_t gbV = (pix < gb.capacity) ? gb.valid[pix] : 0u;
+    if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u) {
+        if ((gbV & kGbFlagGiValid) == 0u) {
+            gi.valid[pix] = 0u;
+            gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            gi.targetPdf[pix] = 0.0f;
+            gi.M[pix] = 0u;
+        }
         return;
     }
+
     Vec3f rawDiff(fmaxf(0.0f, film.accumR[pix] - snap.snapR[pix]),
                   fmaxf(0.0f, film.accumG[pix] - snap.snapG[pix]),
                   fmaxf(0.0f, film.accumB[pix] - snap.snapB[pix]));
-    film.accumR[pix] = snap.snapR[pix];
-    film.accumG[pix] = snap.snapG[pix];
-    film.accumB[pix] = snap.snapB[pix];
+    float4 bbPdf = snap.bounceBetaPdf[pix];
 
-    Vec3f alb(gi.albR[pix], gi.albG[pix], gi.albB[pix]);
-    Vec3f Lo = ClampVec(Vec3f(rawDiff.x / fmaxf(0.02f, alb.x), rawDiff.y / fmaxf(0.02f, alb.y),
-                              rawDiff.z / fmaxf(0.02f, alb.z)),
-                        0.0f, 100.0f);
-    Point3f xv(gi.xvX[pix], gi.xvY[pix], gi.xvZ[pix]);
-    Point3f xs(gi.xsX[pix], gi.xsY[pix], gi.xsZ[pix]);
-    Normal3f nv = DecodeOctUnit(gi.nvOct[pix]);
-    Vec3f dir = xs - xv;
-    float d2 = LengthSquared(dir);
-    if (d2 < 1e-6f) {
-        gi.valid[pix] = 0u;
-        gi.W[pix] = 0.0f;
-        gi.M[pix] = 0u;
+    if (gi.valid[pix] == 2u) {
+        film.accumR[pix] = snap.snapR[pix];
+        film.accumG[pix] = snap.snapG[pix];
+        film.accumB[pix] = snap.snapB[pix];
+        if (film.directR != nullptr) {
+            film.directR[pix] = snap.snapDirR[pix];
+            film.directG[pix] = snap.snapDirG[pix];
+            film.directB[pix] = snap.snapDirB[pix];
+        }
+
+        float4 xp = gi.xsPad[pix];
+        Point3f xs(xp.x, xp.y, xp.z);
+        float sampleLambda = xp.w;
+        float effPdf = bbPdf.w;
+
+        Vec3f wi(0.0f);
+        Vec3f contrib(0.0f);
+        float tMax = 0.0f;
+        Point3f sOrig(0.0f);
+        float pHat =
+            EvalGiSample(scene, gb, pix, xs, rawDiff, sampleLambda, &wi, &contrib, &tMax, &sOrig);
+        if (pHat > 0.0f && effPdf > 1e-6f && isfinite(pHat)) {
+            gi.loW[pix] = make_float4(rawDiff.x, rawDiff.y, rawDiff.z, 1.0f / effPdf);
+            gi.targetPdf[pix] = pHat;
+            gi.M[pix] = 1u;
+            gi.valid[pix] = 2u;
+        } else {
+            gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            gi.targetPdf[pix] = 0.0f;
+            gi.M[pix] = 1u;
+            gi.valid[pix] = 1u;
+        }
         return;
     }
-    Vec3f wi = dir / sqrtf(d2);
-    float cosTheta = fmaxf(1e-4f, Dot(nv, wi));
-    float genPdf = cosTheta * kInvPi;
-    gi.loR[pix] = Lo.x;
-    gi.loG[pix] = Lo.y;
-    gi.loB[pix] = Lo.z;
-    gi.sourcePdf[pix] = genPdf;
-    gi.W[pix] = 1.0f / fmaxf(1e-4f, genPdf);
-    gi.M[pix] = 1u;
+
+    if (gi.valid[pix] == 1u) {
+        Vec3f bounceBeta(bbPdf.x, bbPdf.y, bbPdf.z);
+        film.accumR[pix] = snap.snapR[pix] + rawDiff.x * bounceBeta.x;
+        film.accumG[pix] = snap.snapG[pix] + rawDiff.y * bounceBeta.y;
+        film.accumB[pix] = snap.snapB[pix] + rawDiff.z * bounceBeta.z;
+        if (film.directR != nullptr) {
+            Vec3f dirDiff(fmaxf(0.0f, film.directR[pix] - snap.snapDirR[pix]),
+                          fmaxf(0.0f, film.directG[pix] - snap.snapDirG[pix]),
+                          fmaxf(0.0f, film.directB[pix] - snap.snapDirB[pix]));
+            film.directR[pix] = snap.snapDirR[pix] + dirDiff.x * bounceBeta.x;
+            film.directG[pix] = snap.snapDirG[pix] + dirDiff.y * bounceBeta.y;
+            film.directB[pix] = snap.snapDirB[pix] + dirDiff.z * bounceBeta.z;
+        }
+        gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        gi.targetPdf[pix] = 0.0f;
+        gi.M[pix] = 1u;
+        gi.valid[pix] = 1u;
+        return;
+    }
+
+    gi.valid[pix] = 0u;
+    gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    gi.targetPdf[pix] = 0.0f;
+    gi.M[pix] = 0u;
 }
 
-__global__ __launch_bounds__(128, 4) void RestirGiTemporalReuseKernel(
-    uint32_t pixelCount, uint32_t width, uint32_t height, uint32_t sampleIdx, GpuCamera prevCam,
-    bool hasPrevFrame, GiReservoirBuffer::View curRes, GiReservoirBuffer::View prevRes,
-    GiReservoirBuffer::View outRes) {
-    uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
-    if (pix >= pixelCount) return;
+__global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
+    DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t height, GpuCamera curCam,
+    GpuCamera prevCam, PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb,
+    const float* linearMotion, const float* objMotionX, const float* objMotionY,
+    const uint32_t* hitSamples, GiReservoirBuffer::View curRes, GiReservoirBuffer::View prevRes,
+    uint32_t* neighborPix, uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tile.w || ly >= tile.h) return;
 
-    uint32_t rng = HashCombine(pix, sampleIdx * 0x85EBCA6Bu + 19u);
-    auto copySlot = [&](GiReservoirBuffer::View src, uint32_t sIdx, GiReservoirBuffer::View dst,
-                        uint32_t dIdx, float wOverride, uint32_t mOverride) {
-        dst.xvX[dIdx] = src.xvX[sIdx];
-        dst.xvY[dIdx] = src.xvY[sIdx];
-        dst.xvZ[dIdx] = src.xvZ[sIdx];
-        dst.nvOct[dIdx] = src.nvOct[sIdx];
-        dst.albR[dIdx] = src.albR[sIdx];
-        dst.albG[dIdx] = src.albG[sIdx];
-        dst.albB[dIdx] = src.albB[sIdx];
-        dst.xsX[dIdx] = src.xsX[sIdx];
-        dst.xsY[dIdx] = src.xsY[sIdx];
-        dst.xsZ[dIdx] = src.xsZ[sIdx];
-        dst.nsOct[dIdx] = src.nsOct[sIdx];
-        dst.loR[dIdx] = src.loR[sIdx];
-        dst.loG[dIdx] = src.loG[sIdx];
-        dst.loB[dIdx] = src.loB[sIdx];
-        dst.sourcePdf[dIdx] = src.sourcePdf[sIdx];
-        dst.W[dIdx] = wOverride;
-        dst.M[dIdx] = mOverride;
-        dst.valid[dIdx] = src.valid[sIdx];
-    };
+    uint32_t lIdx = ly * tile.w + lx;
+    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
 
-    if (curRes.valid[pix] < 2u) {
-        outRes.valid[pix] = 0u;
-        outRes.W[pix] = 0.0f;
-        outRes.M[pix] = 0u;
+    uint8_t gbV = gb.valid[pix];
+    if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u || curRes.valid[pix] == 0u) {
+        neighborPix[lIdx] = 0xFFFFFFFFu;
+        visMaskOut[lIdx] = 0u;
         return;
     }
 
-    Point3f xv(curRes.xvX[pix], curRes.xvY[pix], curRes.xvZ[pix]);
-    Normal3f nv = DecodeOctUnit(curRes.nvOct[pix]);
-    Vec3f alb(curRes.albR[pix], curRes.albG[pix], curRes.albB[pix]);
-    Point3f xs(curRes.xsX[pix], curRes.xsY[pix], curRes.xsZ[pix]);
-    Vec3f Lo(curRes.loR[pix], curRes.loG[pix], curRes.loB[pix]);
+    float4 pe = gb.posErr[pix];
+    Point3f xv(pe.x, pe.y, pe.z);
+    Normal3f curNg = DecodeOctUnit(gb.octFrames[pix].x);
+    float curRough = gb.albedoRoughU[pix].w;
+    float curMetal = gb.metalCoatTime[pix].x;
 
-    float curTarget = EvalGiTargetPdf(nv, alb, xv, xs, Lo);
-    float wSum = curTarget * curRes.W[pix];
-    uint32_t mTotal = curRes.M[pix];
-    bool pickPrev = false;
-    uint32_t prevPixSel = pix;
-
-    if (hasPrevFrame && static_cast<CameraType>(prevCam.type) == CameraType::kPerspective) {
-        Vec3f rel = xv - prevCam.pos;
-        float z = Dot(rel, prevCam.forward);
-        if (z > 1e-4f) {
-            float sx = Dot(rel, prevCam.right) / (z * prevCam.tanHalfFov);
-            float sy = Dot(rel, prevCam.up) / (z * prevCam.tanHalfFov);
-            float u = (sx - prevCam.screenMinX) / (prevCam.screenMaxX - prevCam.screenMinX);
-            float v = (prevCam.screenMaxY - sy) / (prevCam.screenMaxY - prevCam.screenMinY);
-            int px = static_cast<int>(floorf(u * static_cast<float>(width)));
-            int py = static_cast<int>(floorf(v * static_cast<float>(height)));
-            if (px >= 0 && px < static_cast<int>(width) && py >= 0 &&
-                py < static_cast<int>(height)) {
-                uint32_t qPix = static_cast<uint32_t>(py) * width + static_cast<uint32_t>(px);
-                if (prevRes.valid[qPix] >= 2u) {
-                    Point3f xvPrev(prevRes.xvX[qPix], prevRes.xvY[qPix], prevRes.xvZ[qPix]);
-                    Normal3f nvPrev = DecodeOctUnit(prevRes.nvOct[qPix]);
-                    if (Dot(nv, nvPrev) > 0.85f && LengthSquared(xv - xvPrev) < 0.25f) {
-                        Point3f xsP(prevRes.xsX[qPix], prevRes.xsY[qPix], prevRes.xsZ[qPix]);
-                        Normal3f nsP = DecodeOctUnit(prevRes.nsOct[qPix]);
-                        Vec3f loP(prevRes.loR[qPix], prevRes.loG[qPix], prevRes.loB[qPix]);
-                        float j = ComputeGiShiftJacobian(xv, xvPrev, xsP, nsP);
-                        if (j > 0.0f) {
-                            uint32_t mP =
-                                (prevRes.M[qPix] < kRestirGiMaxM) ? prevRes.M[qPix] : kRestirGiMaxM;
-                            float tP = EvalGiTargetPdf(nv, alb, xv, xsP, loP);
-                            float wP = tP * j * prevRes.W[qPix] * static_cast<float>(mP);
-                            if (wP > 0.0f && isfinite(wP)) {
-                                wSum += wP;
-                                mTotal += mP;
-                                if (RestirRand(rng) * fmaxf(1e-8f, wSum) < wP) {
-                                    pickPrev = true;
-                                    prevPixSel = qPix;
-                                }
-                            }
-                        }
-                    }
+    uint32_t prevPix = 0u;
+    bool usedDynMotion = false;
+    bool prevValid =
+        ReprojectRestirPixel(curCam, prevCam, xv, pix, width, height, linearMotion, objMotionX,
+                             objMotionY, hitSamples, &prevPix, &usedDynMotion);
+    if (prevValid) {
+        if ((prevGb.valid[prevPix] & kGbFlagGiValid) == 0u || prevRes.valid[prevPix] == 0u) {
+            prevValid = false;
+        } else {
+            Normal3f prevNg = DecodeOctUnit(prevGb.octFrames[prevPix].x);
+            float prevRough = prevGb.albedoRoughU[prevPix].w;
+            float prevMetal = prevGb.metalCoatTime[prevPix].x;
+            float4 prevPe = prevGb.posErr[prevPix];
+            Point3f xvPrev(prevPe.x, prevPe.y, prevPe.z);
+            float depthCur = Length(xv - curCam.pos);
+            float depthPrev = Length(xvPrev - prevCam.pos);
+            float minDot = (curRough < 0.15f) ? 0.95f : 0.85f;
+            float roughTol = fminf(0.25f, 0.05f + 0.5f * fminf(curRough, prevRough));
+            if (Dot(curNg, prevNg) <= minDot || fabsf(curRough - prevRough) > roughTol ||
+                fabsf(curMetal - prevMetal) > 0.25f) {
+                prevValid = false;
+            } else if (usedDynMotion) {
+                if (fabsf(depthCur - depthPrev) >= 0.08f * fmaxf(1.0f, depthCur)) {
+                    prevValid = false;
+                }
+            } else {
+                float sceneDiag = ComputeSceneDiag(scene.worldBoundsInvDiag);
+                if (Length(xv - xvPrev) >= 0.05f * sceneDiag) {
+                    prevValid = false;
                 }
             }
         }
     }
 
-    if (pickPrev) {
-        Point3f xsP(prevRes.xsX[prevPixSel], prevRes.xsY[prevPixSel], prevRes.xsZ[prevPixSel]);
-        Vec3f loP(prevRes.loR[prevPixSel], prevRes.loG[prevPixSel], prevRes.loB[prevPixSel]);
-        float tSel = EvalGiTargetPdf(nv, alb, xv, xsP, loP);
-        float outW = (tSel > 1e-6f) ? (wSum / (static_cast<float>(mTotal) * tSel)) : 0.0f;
-        copySlot(prevRes, prevPixSel, outRes, pix, outW, mTotal);
-        outRes.xvX[pix] = xv.x;
-        outRes.xvY[pix] = xv.y;
-        outRes.xvZ[pix] = xv.z;
-        outRes.nvOct[pix] = curRes.nvOct[pix];
-        outRes.albR[pix] = alb.x;
-        outRes.albG[pix] = alb.y;
-        outRes.albB[pix] = alb.z;
-    } else {
-        float outW = (curTarget > 1e-6f) ? (wSum / (static_cast<float>(mTotal) * curTarget)) : 0.0f;
-        copySlot(curRes, pix, outRes, pix, outW, mTotal);
-    }
-}
-
-__global__ __launch_bounds__(128, 4) void RestirGiSpatialPrepKernel(
-    uint32_t pixelCount, uint32_t width, uint32_t height, uint32_t sampleIdx,
-    GiReservoirBuffer::View inRes, GiReservoirBuffer::View outRes, ShadowRayQueue::View shadowQ,
-    uint32_t* shadowCount, uint32_t* shadowCursor) {
-    uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
-    if (pix == 0u) {
-        *shadowCount = 0u;
-        if (shadowCursor != nullptr) *shadowCursor = 0u;
-    }
-    if (pix >= pixelCount) return;
-
-    if (inRes.valid[pix] < 2u) {
-        outRes.valid[pix] = 0u;
-        outRes.W[pix] = 0.0f;
-        outRes.M[pix] = 0u;
+    if (!prevValid) {
+        neighborPix[lIdx] = 0xFFFFFFFFu;
+        visMaskOut[lIdx] = 0u;
         return;
     }
 
-    uint32_t rng = HashCombine(pix, sampleIdx * 0x9E3779B9u + 73u);
-    Point3f xv(inRes.xvX[pix], inRes.xvY[pix], inRes.xvZ[pix]);
-    Normal3f nv = DecodeOctUnit(inRes.nvOct[pix]);
-    Vec3f alb(inRes.albR[pix], inRes.albG[pix], inRes.albB[pix]);
-    Point3f xsBest(inRes.xsX[pix], inRes.xsY[pix], inRes.xsZ[pix]);
-    Normal3f nsBest = DecodeOctUnit(inRes.nsOct[pix]);
-    Vec3f loBest(inRes.loR[pix], inRes.loG[pix], inRes.loB[pix]);
+    neighborPix[lIdx] = prevPix;
+    uint32_t mask = 0u;
+    Vec3f tmpWi(0.0f);
+    Vec3f tmpContrib(0.0f);
+    float tmpTMax = 0.0f;
+    Point3f tmpOrig(0.0f);
 
-    float curTarget = EvalGiTargetPdf(nv, alb, xv, xsBest, loBest);
-    float wSum = curTarget * inRes.W[pix] * static_cast<float>(inRes.M[pix]);
-    uint32_t mTotal = inRes.M[pix];
-    float chosenTarget = curTarget;
+    float4 prevPe = prevGb.posErr[prevPix];
+    Point3f xvPrev(prevPe.x, prevPe.y, prevPe.z);
 
-    int cx = static_cast<int>(pix % width);
-    int cy = static_cast<int>(pix / width);
-    for (int s = 0; s < 3; ++s) {
-        int ox = static_cast<int>(roundf((RestirRand(rng) * 2.0f - 1.0f) * 16.0f));
-        int oy = static_cast<int>(roundf((RestirRand(rng) * 2.0f - 1.0f) * 16.0f));
-        int nx = cx + ox;
-        int ny = cy + oy;
-        if (nx < 0 || nx >= static_cast<int>(width) || ny < 0 || ny >= static_cast<int>(height)) {
-            continue;
-        }
-        uint32_t qPix = static_cast<uint32_t>(ny) * width + static_cast<uint32_t>(nx);
-        if (qPix == pix || inRes.valid[qPix] < 2u) continue;
-        Point3f xvQ(inRes.xvX[qPix], inRes.xvY[qPix], inRes.xvZ[qPix]);
-        Normal3f nvQ = DecodeOctUnit(inRes.nvOct[qPix]);
-        if (Dot(nv, nvQ) < 0.85f || LengthSquared(xv - xvQ) > 0.5f) continue;
-
-        Point3f xsQ(inRes.xsX[qPix], inRes.xsY[qPix], inRes.xsZ[qPix]);
-        Normal3f nsQ = DecodeOctUnit(inRes.nsOct[qPix]);
-        Vec3f loQ(inRes.loR[qPix], inRes.loG[qPix], inRes.loB[qPix]);
-        float j = ComputeGiShiftJacobian(xv, xvQ, xsQ, nsQ);
-        if (j <= 0.0f) continue;
-        float tQ = EvalGiTargetPdf(nv, alb, xv, xsQ, loQ);
-        float wQ = tQ * j * inRes.W[qPix] * static_cast<float>(inRes.M[qPix]);
-        if (wQ > 0.0f && isfinite(wQ)) {
-            wSum += wQ;
-            mTotal += inRes.M[qPix];
-            if (RestirRand(rng) * fmaxf(1e-8f, wSum) < wQ) {
-                xsBest = xsQ;
-                nsBest = nsQ;
-                loBest = loQ;
-                chosenTarget = tQ;
+    if (curRes.valid[pix] == 2u && curRes.loW[pix].w > 0.0f && curRes.targetPdf[pix] > 0.0f) {
+        float4 xpC = curRes.xsPad[pix];
+        Point3f xsC(xpC.x, xpC.y, xpC.z);
+        Normal3f nsC = DecodeOctUnit(curRes.nsOct[pix]);
+        float jCurToPrev = ComputeGiShiftJacobian(xvPrev, xv, xsC, nsC);
+        if (jCurToPrev > 0.0f) {
+            float4 lwC = curRes.loW[pix];
+            float pHatPrevC = EvalGiSample(scene, prevGb, prevPix, xsC, Vec3f(lwC.x, lwC.y, lwC.z),
+                                           xpC.w, &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
+            if (pHatPrevC > 0.0f) {
+                mask |= 1u;
+                float prevTime = prevGb.metalCoatTime[prevPix].w;
+                PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), lIdx * 2u + 0u,
+                              prevTime);
             }
         }
     }
 
-    float outW =
-        (chosenTarget > 1e-6f) ? (wSum / (static_cast<float>(mTotal) * chosenTarget)) : 0.0f;
-    outRes.xvX[pix] = xv.x;
-    outRes.xvY[pix] = xv.y;
-    outRes.xvZ[pix] = xv.z;
-    outRes.nvOct[pix] = inRes.nvOct[pix];
-    outRes.albR[pix] = alb.x;
-    outRes.albG[pix] = alb.y;
-    outRes.albB[pix] = alb.z;
-    outRes.xsX[pix] = xsBest.x;
-    outRes.xsY[pix] = xsBest.y;
-    outRes.xsZ[pix] = xsBest.z;
-    outRes.nsOct[pix] = EncodeOctUnit(nsBest);
-    outRes.loR[pix] = loBest.x;
-    outRes.loG[pix] = loBest.y;
-    outRes.loB[pix] = loBest.z;
-    outRes.W[pix] = outW;
-    outRes.M[pix] = (mTotal < kRestirGiMaxM) ? mTotal : kRestirGiMaxM;
-    outRes.valid[pix] = 2u;
-
-    Vec3f seg = xsBest - xv;
-    float d = Length(seg);
-    if (d > 1e-4f && outW > 0.0f) {
-        Vec3f dir = seg / d;
-        Point3f orig = OffsetRayOrigin(xv, Vec3f(1e-4f), nv, dir);
-        PushShadowRay(shadowQ, Ray(orig, dir, d * 0.998f), Vec3f(0.0f), pix);
+    if (prevRes.valid[prevPix] == 2u && prevRes.loW[prevPix].w > 0.0f &&
+        prevRes.targetPdf[prevPix] > 0.0f) {
+        float4 xpP = prevRes.xsPad[prevPix];
+        Point3f xsP(xpP.x, xpP.y, xpP.z);
+        Normal3f nsP = DecodeOctUnit(prevRes.nsOct[prevPix]);
+        float jPrevToCur = ComputeGiShiftJacobian(xv, xvPrev, xsP, nsP);
+        if (jPrevToCur > 0.0f) {
+            float4 lwP = prevRes.loW[prevPix];
+            float pHatCurP = EvalGiSample(scene, gb, pix, xsP, Vec3f(lwP.x, lwP.y, lwP.z), xpP.w,
+                                          &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
+            if (pHatCurP > 0.0f) {
+                mask |= 2u;
+                float curTime = gb.metalCoatTime[pix].w;
+                PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), lIdx * 2u + 1u,
+                              curTime);
+            }
+        }
     }
+
+    visMaskOut[lIdx] = mask;
 }
 
-__global__ __launch_bounds__(256, 4) void RestirGiApplyKernel(uint32_t pixelCount,
-                                                              GiReservoirBuffer::View res,
-                                                              const uint8_t* occluded,
-                                                              FilmBuffer::View film) {
-    uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
-    if (pix >= pixelCount || res.valid[pix] < 2u || res.W[pix] <= 0.0f) return;
-    if (occluded != nullptr && occluded[pix] != 0u) return;
+__global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
+    DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t sampleIdx,
+    PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb, GiReservoirBuffer::View curRes,
+    GiReservoirBuffer::View prevRes, GiReservoirBuffer::View outRes, const uint32_t* neighborPix,
+    const uint32_t* visMaskIn, const uint8_t* occluded, uint32_t* shadowCount,
+    uint32_t* shadowCursor) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx == 0u && ly == 0u) {
+        *shadowCount = 0u;
+        if (shadowCursor != nullptr) *shadowCursor = 0u;
+    }
+    if (lx >= tile.w || ly >= tile.h) return;
 
-    Point3f xv(res.xvX[pix], res.xvY[pix], res.xvZ[pix]);
-    Point3f xs(res.xsX[pix], res.xsY[pix], res.xsZ[pix]);
-    Normal3f nv = DecodeOctUnit(res.nvOct[pix]);
-    Vec3f dir = xs - xv;
-    float d2 = LengthSquared(dir);
-    if (d2 < 1e-6f) return;
-    Vec3f wi = dir / sqrtf(d2);
-    float cosTheta = fmaxf(0.0f, Dot(nv, wi));
-    if (cosTheta <= 0.0f) return;
+    uint32_t lIdx = ly * tile.w + lx;
+    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
 
-    Vec3f alb(res.albR[pix], res.albG[pix], res.albB[pix]);
-    Vec3f lo(res.loR[pix], res.loG[pix], res.loB[pix]);
-    Vec3f contrib = lo * alb * (kInvPi * cosTheta * res.W[pix]);
-    AddFilmRadiance(film, pix, contrib, false);
+    uint8_t gbV = gb.valid[pix];
+    if ((gbV & kGbFlagGiValid) == 0u || curRes.valid[pix] == 0u) {
+        outRes.valid[pix] = 0u;
+        outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        outRes.targetPdf[pix] = 0.0f;
+        outRes.M[pix] = 0u;
+        return;
+    }
+    if ((gbV & kGbFlagConverged) != 0u) {
+        CopyGiReservoirSlot(prevRes, pix, outRes, pix);
+        return;
+    }
+
+    uint32_t qPix = neighborPix[lIdx];
+    if (qPix == 0xFFFFFFFFu) {
+        CopyGiReservoirSlot(curRes, pix, outRes, pix);
+        return;
+    }
+
+    uint32_t mC = curRes.M[pix];
+    uint32_t mP = (prevRes.M[qPix] < kRestirGiMaxM) ? prevRes.M[qPix] : kRestirGiMaxM;
+    float fMc = static_cast<float>(mC);
+    float fMp = static_cast<float>(mP);
+
+    float curTarget = (curRes.valid[pix] == 2u) ? curRes.targetPdf[pix] : 0.0f;
+    float curW = (curRes.valid[pix] == 2u) ? curRes.loW[pix].w : 0.0f;
+    float prevTarget = (prevRes.valid[qPix] == 2u) ? prevRes.targetPdf[qPix] : 0.0f;
+    float prevW = (prevRes.valid[qPix] == 2u) ? prevRes.loW[qPix].w : 0.0f;
+
+    float4 pe = gb.posErr[pix];
+    Point3f xv(pe.x, pe.y, pe.z);
+    float4 prevPe = prevGb.posErr[qPix];
+    Point3f xvPrev(prevPe.x, prevPe.y, prevPe.z);
+
+    Vec3f tmpWi(0.0f);
+    Vec3f tmpContrib(0.0f);
+    float tmpTMax = 0.0f;
+    Point3f tmpOrig(0.0f);
+    uint32_t mask = visMaskIn[lIdx];
+
+    float pHatPrevVisC = 0.0f;
+    float jCurToPrev = 0.0f;
+    if (curW > 0.0f && curTarget > 0.0f && (mask & 1u) != 0u && occluded[lIdx * 2u + 0u] == 0u) {
+        float4 xpC = curRes.xsPad[pix];
+        Point3f xsC(xpC.x, xpC.y, xpC.z);
+        Normal3f nsC = DecodeOctUnit(curRes.nsOct[pix]);
+        jCurToPrev = ComputeGiShiftJacobian(xvPrev, xv, xsC, nsC);
+        if (jCurToPrev > 0.0f) {
+            float4 lwC = curRes.loW[pix];
+            pHatPrevVisC = EvalGiSample(scene, prevGb, qPix, xsC, Vec3f(lwC.x, lwC.y, lwC.z), xpC.w,
+                                        &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
+        }
+    }
+
+    float pHatCurVisP = 0.0f;
+    float jPrevToCur = 0.0f;
+    if (prevW > 0.0f && prevTarget > 0.0f && (mask & 2u) != 0u && occluded[lIdx * 2u + 1u] == 0u) {
+        float4 xpP = prevRes.xsPad[qPix];
+        Point3f xsP(xpP.x, xpP.y, xpP.z);
+        Normal3f nsP = DecodeOctUnit(prevRes.nsOct[qPix]);
+        jPrevToCur = ComputeGiShiftJacobian(xv, xvPrev, xsP, nsP);
+        if (jPrevToCur > 0.0f) {
+            float4 lwP = prevRes.loW[qPix];
+            pHatCurVisP = EvalGiSample(scene, gb, pix, xsP, Vec3f(lwP.x, lwP.y, lwP.z), xpP.w,
+                                       &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
+        }
+    }
+
+    float wC = 0.0f;
+    if (curW > 0.0f && curTarget > 0.0f) {
+        float denomC = fMc * curTarget + fMp * pHatPrevVisC * jCurToPrev;
+        float misC = (denomC > 0.0f) ? ((fMc * curTarget) / denomC) : 0.0f;
+        wC = misC * curTarget * curW;
+    }
+
+    float wP = 0.0f;
+    if (prevW > 0.0f && prevTarget > 0.0f && pHatCurVisP > 0.0f && jPrevToCur > 0.0f) {
+        float denomP = fMp * prevTarget + fMc * pHatCurVisP * jPrevToCur;
+        float misP = (denomP > 0.0f) ? ((fMp * prevTarget) / denomP) : 0.0f;
+        wP = misP * pHatCurVisP * jPrevToCur * prevW;
+    }
+
+    float wSum = wC + wP;
+    float uSel = SobolSample1D(sampleIdx, 33u, HashCombine(pix, 0x85EBCA6Bu));
+    bool pickPrev = (wSum > 0.0f && uSel * wSum < wP);
+    float winTarget = pickPrev ? pHatCurVisP : curTarget;
+    uint32_t mOut = (mC + mP < kRestirGiMaxM) ? (mC + mP) : kRestirGiMaxM;
+
+    if (wSum <= 0.0f || winTarget <= 0.0f || !isfinite(wSum)) {
+        outRes.valid[pix] = 1u;
+        outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        outRes.targetPdf[pix] = 0.0f;
+        outRes.M[pix] = mOut;
+        return;
+    }
+
+    if (pickPrev) {
+        outRes.xsPad[pix] = prevRes.xsPad[qPix];
+        float4 lwP = prevRes.loW[qPix];
+        outRes.loW[pix] = make_float4(lwP.x, lwP.y, lwP.z, wSum / winTarget);
+        outRes.nsOct[pix] = prevRes.nsOct[qPix];
+    } else {
+        outRes.xsPad[pix] = curRes.xsPad[pix];
+        float4 lwC = curRes.loW[pix];
+        outRes.loW[pix] = make_float4(lwC.x, lwC.y, lwC.z, wSum / winTarget);
+        outRes.nsOct[pix] = curRes.nsOct[pix];
+    }
+    outRes.targetPdf[pix] = winTarget;
+    outRes.M[pix] = mOut;
+    outRes.valid[pix] = 2u;
+}
+
+__global__ __launch_bounds__(128, 4) void RestirGiSpatialPrepKernel(
+    DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t height, uint32_t sampleIdx,
+    uint32_t passIdx, uint32_t spatialK, PrimaryGBuffer::View gb, GiReservoirBuffer::View inRes,
+    uint32_t* neighborPix, uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tile.w || ly >= tile.h) return;
+
+    uint32_t lIdx = ly * tile.w + lx;
+    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
+
+    uint8_t gbV = gb.valid[pix];
+    if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u || inRes.valid[pix] == 0u) {
+        visMaskOut[lIdx] = 0u;
+        return;
+    }
+
+    float4 cPe = gb.posErr[pix];
+    Point3f xv(cPe.x, cPe.y, cPe.z);
+    Normal3f cNg = DecodeOctUnit(gb.octFrames[pix].x);
+    float cRough = gb.albedoRoughU[pix].w;
+    float4 cMc = gb.metalCoatTime[pix];
+    float cMetal = cMc.x;
+    float cRayTime = cMc.w;
+    float sceneDiag = ComputeSceneDiag(scene.worldBoundsInvDiag);
+    float distThresh = 0.08f * sceneDiag;
+    float maxDim = static_cast<float>((width > height) ? width : height);
+    float radius = fminf(24.0f, fmaxf(4.0f, 0.08f * maxDim));
+
+    uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
+    uint32_t qmcIdx = sampleIdx * 4u + passIdx;
+
+    bool hasCenterSample =
+        (inRes.valid[pix] == 2u && inRes.loW[pix].w > 0.0f && inRes.targetPdf[pix] > 0.0f);
+    float4 xpC = inRes.xsPad[pix];
+    Point3f xsC(xpC.x, xpC.y, xpC.z);
+    Normal3f nsC = DecodeOctUnit(inRes.nsOct[pix]);
+    float4 lwC = inRes.loW[pix];
+    Vec3f loC(lwC.x, lwC.y, lwC.z);
+
+    Vec3f tmpWi(0.0f);
+    Vec3f tmpContrib(0.0f);
+    float tmpTMax = 0.0f;
+    Point3f tmpOrig(0.0f);
+
+    uint32_t kAcc = 0u;
+    uint32_t curVisMask = 0u;
+    uint32_t neighVisMask = 0u;
+    for (uint32_t k = 0u; k < K; ++k) {
+        Vec2f uDisk = SobolSample2D(qmcIdx, 18u, HashCombine(pix, k * 0x9E3779B9u + 73u));
+        float rad = radius * sqrtf(uDisk.x);
+        float ang = 2.0f * kPi * uDisk.y;
+        int32_t nx =
+            static_cast<int32_t>(tile.x + lx) + static_cast<int32_t>(rintf(rad * cosf(ang)));
+        int32_t ny =
+            static_cast<int32_t>(tile.y + ly) + static_cast<int32_t>(rintf(rad * sinf(ang)));
+        bool inTile =
+            (nx >= static_cast<int32_t>(tile.x) && nx < static_cast<int32_t>(tile.x + tile.w) &&
+             ny >= static_cast<int32_t>(tile.y) && ny < static_cast<int32_t>(tile.y + tile.h));
+
+        uint32_t qPix =
+            inTile ? (static_cast<uint32_t>(ny) * width + static_cast<uint32_t>(nx)) : pix;
+        bool accept = inTile && (qPix != pix) && ((gb.valid[qPix] & kGbFlagGiValid) != 0u) &&
+                      (inRes.valid[qPix] >= 1u);
+        Point3f xvQ(0.0f);
+        if (accept) {
+            float4 nPe = gb.posErr[qPix];
+            xvQ = Point3f(nPe.x, nPe.y, nPe.z);
+            Normal3f nNg = DecodeOctUnit(gb.octFrames[qPix].x);
+            float nRough = gb.albedoRoughU[qPix].w;
+            float nMetal = gb.metalCoatTime[qPix].x;
+            float minDot = (cRough < 0.15f) ? 0.95f : 0.85f;
+            float roughTol = fminf(0.25f, 0.05f + 0.5f * fminf(cRough, nRough));
+            if (Dot(cNg, nNg) <= minDot || fabsf(cRough - nRough) > roughTol ||
+                fabsf(cMetal - nMetal) > 0.25f || Length(xv - xvQ) >= distThresh) {
+                accept = false;
+            }
+        }
+
+        uint32_t nSlot = lIdx * K + k;
+        neighborPix[nSlot] = accept ? qPix : 0xFFFFFFFFu;
+        if (!accept) continue;
+
+        ++kAcc;
+        uint32_t visBase = nSlot * 2u;
+        if (hasCenterSample) {
+            float jCurToQ = ComputeGiShiftJacobian(xvQ, xv, xsC, nsC);
+            if (jCurToQ > 0.0f) {
+                float pHatQ = EvalGiSample(scene, gb, qPix, xsC, loC, xpC.w, &tmpWi, &tmpContrib,
+                                           &tmpTMax, &tmpOrig);
+                if (pHatQ > 0.0f) {
+                    curVisMask |= (1u << k);
+                    float nRayTime = gb.metalCoatTime[qPix].w;
+                    PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), visBase + 0u,
+                                  nRayTime);
+                }
+            }
+        }
+        if (inRes.valid[qPix] == 2u && inRes.loW[qPix].w > 0.0f && inRes.targetPdf[qPix] > 0.0f &&
+            inRes.M[qPix] > 0u) {
+            float4 xpQ = inRes.xsPad[qPix];
+            Point3f xsQ(xpQ.x, xpQ.y, xpQ.z);
+            Normal3f nsQ = DecodeOctUnit(inRes.nsOct[qPix]);
+            float jQToCur = ComputeGiShiftJacobian(xv, xvQ, xsQ, nsQ);
+            if (jQToCur > 0.0f) {
+                float4 lwQ = inRes.loW[qPix];
+                float pHatC = EvalGiSample(scene, gb, pix, xsQ, Vec3f(lwQ.x, lwQ.y, lwQ.z), xpQ.w,
+                                           &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
+                if (pHatC > 0.0f) {
+                    neighVisMask |= (1u << k);
+                    PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), visBase + 1u,
+                                  cRayTime);
+                }
+            }
+        }
+    }
+
+    visMaskOut[lIdx] =
+        (curVisMask & 0xFFu) | ((neighVisMask & 0xFFu) << 8u) | ((kAcc & 0xFFu) << 16u);
+}
+
+__global__ __launch_bounds__(128, 4) void RestirGiSpatialCombineKernel(
+    DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t sampleIdx, uint32_t passIdx,
+    uint32_t spatialK, PrimaryGBuffer::View gb, GiReservoirBuffer::View inRes,
+    GiReservoirBuffer::View outRes, const uint32_t* neighborPix, const uint32_t* visMaskIn,
+    const uint8_t* occluded, uint32_t* shadowCount, uint32_t* shadowCursor) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx == 0u && ly == 0u) {
+        *shadowCount = 0u;
+        if (shadowCursor != nullptr) *shadowCursor = 0u;
+    }
+    if (lx >= tile.w || ly >= tile.h) return;
+
+    uint32_t lIdx = ly * tile.w + lx;
+    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
+
+    uint8_t gbV = gb.valid[pix];
+    if ((gbV & kGbFlagGiValid) == 0u || inRes.valid[pix] == 0u) {
+        outRes.valid[pix] = 0u;
+        outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        outRes.targetPdf[pix] = 0.0f;
+        outRes.M[pix] = 0u;
+        return;
+    }
+    if ((gbV & kGbFlagConverged) != 0u) {
+        CopyGiReservoirSlot(inRes, pix, outRes, pix);
+        return;
+    }
+
+    uint32_t meta = visMaskIn[lIdx];
+    uint32_t curVisMask = meta & 0xFFu;
+    uint32_t neighVisMask = (meta >> 8u) & 0xFFu;
+    uint32_t kAcc = (meta >> 16u) & 0xFFu;
+    if (kAcc == 0u) {
+        CopyGiReservoirSlot(inRes, pix, outRes, pix);
+        return;
+    }
+
+    uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
+    float fKAcc = static_cast<float>(kAcc);
+    uint32_t mC = inRes.M[pix];
+    float fMc = static_cast<float>((mC > 0u) ? mC : 1u);
+    float fMcPerK = fMc / fKAcc;
+
+    bool hasCenter =
+        (inRes.valid[pix] == 2u && inRes.loW[pix].w > 0.0f && inRes.targetPdf[pix] > 0.0f);
+    float curTarget = hasCenter ? inRes.targetPdf[pix] : 0.0f;
+    float curW = hasCenter ? inRes.loW[pix].w : 0.0f;
+
+    float4 cPe = gb.posErr[pix];
+    Point3f xv(cPe.x, cPe.y, cPe.z);
+    float4 xpC = inRes.xsPad[pix];
+    Point3f xsC(xpC.x, xpC.y, xpC.z);
+    Normal3f nsC = DecodeOctUnit(inRes.nsOct[pix]);
+    float4 lwC = inRes.loW[pix];
+    Vec3f loC(lwC.x, lwC.y, lwC.z);
+
+    Vec3f tmpWi(0.0f);
+    Vec3f tmpContrib(0.0f);
+    float tmpTMax = 0.0f;
+    Point3f tmpOrig(0.0f);
+
+    float mCanonSum = 0.0f;
+    uint32_t mSum = mC;
+    for (uint32_t k = 0u; k < K; ++k) {
+        uint32_t nSlot = lIdx * K + k;
+        uint32_t qPix = neighborPix[nSlot];
+        if (qPix == 0xFFFFFFFFu) continue;
+        uint32_t mN = inRes.M[qPix];
+        mSum += mN;
+        if (hasCenter) {
+            float pHatVisN = 0.0f;
+            float jCurToQ = 0.0f;
+            if ((curVisMask & (1u << k)) != 0u && occluded[nSlot * 2u + 0u] == 0u) {
+                float4 nPe = gb.posErr[qPix];
+                jCurToQ = ComputeGiShiftJacobian(Point3f(nPe.x, nPe.y, nPe.z), xv, xsC, nsC);
+                if (jCurToQ > 0.0f) {
+                    pHatVisN = EvalGiSample(scene, gb, qPix, xsC, loC, xpC.w, &tmpWi, &tmpContrib,
+                                            &tmpTMax, &tmpOrig);
+                }
+            }
+            float num = fMcPerK * curTarget;
+            float denom = num + static_cast<float>(mN) * pHatVisN * jCurToQ;
+            mCanonSum += (denom > 0.0f) ? (num / denom) : 0.0f;
+        }
+    }
+
+    float wSum = hasCenter ? ((mCanonSum / fKAcc) * curTarget * curW) : 0.0f;
+    uint32_t winSrcPix = pix;
+    bool winIsCenter = true;
+    float winTarget = curTarget;
+
+    for (uint32_t k = 0u; k < K; ++k) {
+        uint32_t nSlot = lIdx * K + k;
+        uint32_t qPix = neighborPix[nSlot];
+        if (qPix == 0xFFFFFFFFu) continue;
+        if ((neighVisMask & (1u << k)) == 0u || occluded[nSlot * 2u + 1u] != 0u) continue;
+        if (inRes.valid[qPix] != 2u || inRes.loW[qPix].w <= 0.0f || inRes.targetPdf[qPix] <= 0.0f ||
+            inRes.M[qPix] == 0u) {
+            continue;
+        }
+        float4 nPe = gb.posErr[qPix];
+        Point3f xvQ(nPe.x, nPe.y, nPe.z);
+        float4 xpQ = inRes.xsPad[qPix];
+        Point3f xsQ(xpQ.x, xpQ.y, xpQ.z);
+        Normal3f nsQ = DecodeOctUnit(inRes.nsOct[qPix]);
+        float jQToCur = ComputeGiShiftJacobian(xv, xvQ, xsQ, nsQ);
+        if (jQToCur <= 0.0f) continue;
+
+        float4 lwQ = inRes.loW[qPix];
+        float pHatVisC = EvalGiSample(scene, gb, pix, xsQ, Vec3f(lwQ.x, lwQ.y, lwQ.z), xpQ.w,
+                                      &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
+        if (pHatVisC > 0.0f) {
+            float fMn = static_cast<float>(inRes.M[qPix]);
+            float numN = fMn * inRes.targetPdf[qPix];
+            float denom = numN + fMcPerK * pHatVisC * jQToCur;
+            float misK = (denom > 0.0f) ? (numN / (fKAcc * denom)) : 0.0f;
+            float wK = misK * pHatVisC * jQToCur * lwQ.w;
+            if (wK > 0.0f && isfinite(wK)) {
+                wSum += wK;
+                float uSel = SobolSample1D(sampleIdx * 4u + passIdx, 40u + (k & 7u),
+                                           HashCombine(pix, k * 0x85EBCA6Bu + 0x9E3779B9u));
+                if (uSel * wSum < wK) {
+                    winSrcPix = qPix;
+                    winIsCenter = false;
+                    winTarget = pHatVisC;
+                }
+            }
+        }
+    }
+
+    uint32_t mOut = (mSum < kRestirGiMaxM) ? mSum : kRestirGiMaxM;
+    if (wSum <= 0.0f || winTarget <= 0.0f || !isfinite(wSum) || (winIsCenter && !hasCenter)) {
+        outRes.valid[pix] = 1u;
+        outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        outRes.targetPdf[pix] = 0.0f;
+        outRes.M[pix] = mOut;
+        return;
+    }
+
+    outRes.xsPad[pix] = inRes.xsPad[winSrcPix];
+    float4 lwW = inRes.loW[winSrcPix];
+    outRes.loW[pix] = make_float4(lwW.x, lwW.y, lwW.z, wSum / winTarget);
+    outRes.nsOct[pix] = inRes.nsOct[winSrcPix];
+    outRes.targetPdf[pix] = winTarget;
+    outRes.M[pix] = mOut;
+    outRes.valid[pix] = 2u;
+}
+
+__global__ __launch_bounds__(128, 4) void RestirGiApplyKernel(
+    DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t sampleIdx, float indirectClamp,
+    PrimaryGBuffer::View gb, GiReservoirBuffer::View res, FilmBuffer::View film) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tile.w || ly >= tile.h) return;
+    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
+
+    uint8_t gbV = gb.valid[pix];
+    if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u) return;
+    float4 lw = res.loW[pix];
+    if (res.valid[pix] < 2u || lw.w <= 0.0f) return;
+
+    float4 xp = res.xsPad[pix];
+    Point3f xs(xp.x, xp.y, xp.z);
+    Vec3f lo(lw.x, lw.y, lw.z);
+    Vec3f wi(0.0f);
+    Vec3f contrib(0.0f);
+    float tMax = 0.0f;
+    Point3f sOrig(0.0f);
+    float pHat = EvalGiSample(scene, gb, pix, xs, lo, xp.w, &wi, &contrib, &tMax, &sOrig);
+    if (pHat <= 0.0f) return;
+
+    float4 bl = gb.betaLambda[pix];
+    Vec3f beta(bl.x, bl.y, bl.z);
+    Vec3f ld = beta * contrib * lw.w;
+    if (scene.mediumCount > 0u) {
+        uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, 0xA24BAED4u));
+        Vec3f tr =
+            EvaluateMediaTransmittance(scene.media, scene.mediumCount, scene.volumeTextures,
+                                       scene.volumeMajorants, Ray(sOrig, wi, tMax), alphaHash);
+        if (xp.w > 0.0f) {
+            ld *= EvalRgbSpectrum(tr, xp.w);
+        } else {
+            ld *= tr;
+        }
+    }
+    if (IsFinite(ld) && (Luminance(ld) > 0.0f || MaxComponent(ld) > 0.0f)) {
+        ld = ClampRadiance(ld, indirectClamp);
+        AddFilmRadiance(film, pix, ld, false);
+    }
 }
 
 __global__ __launch_bounds__(128, 4) void ApplyGuidingTrainKernel(GuidingCell* cells,
@@ -3446,32 +3988,45 @@ void WavefrontIntegrator::Resize(uint32_t width, uint32_t height) {
     shadowQueue_.Resize(pixelCount);
     film_.Resize(width, height);
     hasPrevRestirFrame_ = false;
+    hasPrevGiFrame_ = false;
     hasPrevFrameCam_ = false;
     hasLastFrameCam_ = false;
+    restirGiSampleActive_ = false;
+    restirGbWrittenThisSample_ = false;
     lastRestirW_ = 0u;
     lastRestirH_ = 0u;
 }
 
-void WavefrontIntegrator::EnsureRestirAllocated(uint32_t pixelCount) {
+void WavefrontIntegrator::EnsureRestirScratchAllocated(uint32_t pixelCount,
+                                                       uint32_t visSlotsPerPixel) {
+    uint32_t needVis = std::max(restirAllocatedVisSlots_, std::max(2u, visSlotsPerPixel));
+    uint32_t curCapPix = std::max(restirAllocatedPixels_, restirGiAllocatedPixels_);
+    uint32_t needPix = std::max(curCapPix, pixelCount);
+    size_t visElems = static_cast<size_t>(needPix) * needVis;
+    if (dRestirOccluded_.Size() < visElems) dRestirOccluded_.Resize(visElems);
+    if (dRestirNeighborPix_.Size() < visElems) dRestirNeighborPix_.Resize(visElems);
+    if (dRestirVisMask_.Size() < needPix) dRestirVisMask_.Resize(needPix);
+    if (shadowQueue_.capacity < visElems) shadowQueue_.Resize(static_cast<uint32_t>(visElems));
+    restirAllocatedVisSlots_ = needVis;
+}
+
+void WavefrontIntegrator::EnsureRestirAllocated(uint32_t pixelCount, uint32_t visSlotsPerPixel) {
+    EnsureRestirScratchAllocated(pixelCount, visSlotsPerPixel);
     if (pixelCount <= restirAllocatedPixels_) return;
     restirAllocatedPixels_ = pixelCount;
-    shadowQueue_.Resize(pixelCount * kRestirVisStride);
     restirGb_[0].Resize(pixelCount);
     restirGb_[1].Resize(pixelCount);
     for (int i = 0; i < 4; ++i) {
         restirRes_[i].Resize(pixelCount);
     }
-    dRestirOccluded_.Resize(pixelCount * kRestirVisStride);
-    dRestirNeighborPix_.Resize(pixelCount * kRestirVisStride);
-    dRestirChosenSlot_.Resize(pixelCount);
 }
 
-void WavefrontIntegrator::EnsureRestirGiAllocated(uint32_t pixelCount) {
+void WavefrontIntegrator::EnsureRestirGiAllocated(uint32_t pixelCount, uint32_t visSlotsPerPixel) {
+    EnsureRestirScratchAllocated(pixelCount, visSlotsPerPixel);
     if (pixelCount <= restirGiAllocatedPixels_) return;
     restirGiAllocatedPixels_ = pixelCount;
-    shadowQueue_.Resize(std::max(shadowQueue_.capacity, pixelCount * kRestirVisStride));
-    dRestirOccluded_.Resize(std::max<uint32_t>(static_cast<uint32_t>(dRestirOccluded_.Size()),
-                                               pixelCount * kRestirVisStride));
+    restirGb_[0].Resize(pixelCount);
+    restirGb_[1].Resize(pixelCount);
     restirGiRes_[0].Resize(pixelCount);
     restirGiRes_[1].Resize(pixelCount);
     giCurCapture_.Resize(pixelCount);
@@ -3520,6 +4075,8 @@ void WavefrontIntegrator::ResetFilm() {
     film_.Reset();
     hasPrevRestirFrame_ = false;
     hasPrevGiFrame_ = false;
+    restirGiSampleActive_ = false;
+    restirGbWrittenThisSample_ = false;
     guidingGrid_.Reset();
 }
 
@@ -3554,25 +4111,37 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     const bool restirActive = settings.enableRestirDI && isFullFrame && hasAnyLight;
     const uint32_t tilePixels = tile.w * tile.h;
     const bool hasMedia = scene.HasMedia();
-    const bool restirGiActive =
-        settings.enableRestirGI && isFullFrame && clampedStart == 0 && clampedEnd > 1;
     const bool guidingActive = settings.enablePathGuiding;
+    const uint32_t spatialK = std::min(settings.restirSpatialSamples, kRestirMaxSpatialK);
+    const uint32_t spatialPasses =
+        (spatialK > 0u) ? std::max(1u, std::min(settings.restirSpatialPasses, 4u)) : 0u;
+    const uint32_t visSlotsPerPixel = std::max(2u, spatialK * 2u);
 
     if (!settings.enableRestirDI) {
         hasPrevRestirFrame_ = false;
-    } else if (lastRestirW_ != width || lastRestirH_ != height) {
+    }
+    if (!settings.enableRestirGI) {
+        hasPrevGiFrame_ = false;
+    }
+    if (lastRestirW_ != width || lastRestirH_ != height) {
         hasPrevRestirFrame_ = false;
+        hasPrevGiFrame_ = false;
         lastRestirW_ = width;
         lastRestirH_ = height;
     }
 
-    PrimaryGBuffer::View activeGbView{};
+    if (clampedStart == 0) {
+        restirGiSampleActive_ = settings.enableRestirGI && (settings.maxDepth > 1);
+        restirGbWrittenThisSample_ = restirActive || restirGiSampleActive_;
+        if (restirGiSampleActive_) restirGiActiveTile_ = tile;
+    }
+    const bool restirGiActive = restirGiSampleActive_;
+
     if (restirActive) {
-        EnsureRestirAllocated(framePixels);
-        if (clampedStart == 0) {
-            restirGb_[curRestirGb_].ZeroValidAsync(stream_);
-        }
-        activeGbView = restirGb_[curRestirGb_].GetView();
+        EnsureRestirAllocated(framePixels, visSlotsPerPixel);
+    }
+    if (restirGiActive) {
+        EnsureRestirGiAllocated(framePixels, visSlotsPerPixel);
     }
     if (settings.enableSmsCaustics && shadowQueue_.capacity < tilePixels * 2u) {
         shadowQueue_.Resize(tilePixels * 2u);
@@ -3580,18 +4149,32 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     if (hasMedia) {
         mediumRayQueue_.Resize(tilePixels);
     }
-    if (!settings.enableRestirGI) {
-        hasPrevGiFrame_ = false;
-    } else if (restirGiActive) {
-        EnsureRestirGiAllocated(framePixels);
-        giCurCapture_.ZeroAsync(stream_);
-    }
     if (guidingActive) {
         EnsureGuidingAllocated(tilePixels);
     }
-
     if (settings.enableSpectral) {
         EnsureSpectralAllocated();
+    }
+
+    PrimaryGBuffer::View activeGbView = (restirActive || restirGiActive)
+                                            ? restirGb_[curRestirGb_].GetView()
+                                            : PrimaryGBuffer::View{};
+    GiSnapshotBuffer::CaptureView giCapView =
+        restirGiActive ? GiSnapshotBuffer::CaptureView{giSnap_.bounceBetaPdf.Data(),
+                                                       giCurCapture_.valid.Data(), giSnap_.capacity}
+                       : GiSnapshotBuffer::CaptureView{};
+
+    if (clampedStart == 0 && (restirActive || restirGiActive)) {
+        uint32_t prevGbIdx = 1u - curRestirGb_;
+        uint32_t prevResIdx = prevRestirRes_;
+        dim3 prepBlk(16, 8);
+        dim3 prepGrid((tile.w + prepBlk.x - 1u) / prepBlk.x, (tile.h + prepBlk.y - 1u) / prepBlk.y);
+        PrepareRestirGBufferKernel<<<prepGrid, prepBlk, 0, stream_>>>(
+            tile, width, adaptiveActive && (hasPrevRestirFrame_ || hasPrevGiFrame_),
+            filmView.pixelConverged, activeGbView, restirGb_[prevGbIdx].GetView(),
+            restirRes_[prevResIdx].GetView(), restirRes_[0].GetView(), giCurCapture_.GetView(),
+            restirActive, restirGiActive);
+        CUDA_CHECK_LAST();
     }
 
     GpuCamera gpuCam = BuildGpuCamera(cam, width, height);
@@ -3621,7 +4204,10 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     for (int depth = clampedStart; depth < clampedEnd; ++depth) {
         int cur = depth & 1;
         int next = 1 - cur;
-        bool restirThisBounce = restirActive && (depth == 0);
+        bool restirDiThisBounce = restirActive && (depth == 0);
+        bool restirGbThisBounce = (restirActive || restirGiActive) && (depth == 0);
+        uint32_t restirBounceFlags =
+            (restirDiThisBounce ? 1u : 0u) | ((restirGiActive && depth == 0) ? 2u : 0u);
 
         ResetBounceQueuesKernel<<<1, 1, 0, stream_>>>(
             missQueue_.count.Data(), hitLightQueue_.count.Data(), matteQueue_.count.Data(),
@@ -3736,18 +4322,15 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             CUDA_CHECK_LAST();
         }
 
-        if (restirGiActive && depth == 0) {
-            CaptureRestirGiPrimaryKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
-                sceneView, matteQueue_.GetView(), giCurCapture_.GetView());
-            CaptureRestirGiPrimaryKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
-                sceneView, glossyQueue_.GetView(), giCurCapture_.GetView());
-            CUDA_CHECK_LAST();
-        }
         if (restirGiActive && depth == 1) {
             CaptureRestirGiSecondaryKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
-                matteQueue_.GetView(), giCurCapture_.GetView());
+                sceneView, matteQueue_.GetView(), giCurCapture_.GetView(), hasMedia, false);
             CaptureRestirGiSecondaryKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
-                glossyQueue_.GetView(), giCurCapture_.GetView());
+                sceneView, glossyQueue_.GetView(), giCurCapture_.GetView(), hasMedia, true);
+            CaptureRestirGiSecondaryKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
+                sceneView, glassMirrorQueue_.GetView(), giCurCapture_.GetView(), hasMedia, true);
+            CaptureRestirGiSecondaryKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
+                sceneView, specialMatQueue_.GetView(), giCurCapture_.GetView(), hasMedia, false);
             CUDA_CHECK_LAST();
         }
 
@@ -3755,12 +4338,13 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             guidingActive ? guidingTrainQueue_.GetView() : GuidingTrainQueue::View{};
 
         if (scene.HasMatte()) {
-            if (restirThisBounce) {
+            if (restirGbThisBounce) {
                 EvalMatteRestirKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                     sceneView, matteQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
                     settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
                     rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, activeGbView,
-                    guidingCellsPtr, guidingTrainView, settings.enableSmsCaustics);
+                    restirBounceFlags, giCapView, guidingCellsPtr, guidingTrainView,
+                    settings.enableSmsCaustics);
             } else {
                 EvalMatteKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                     sceneView, matteQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
@@ -3772,12 +4356,13 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
         }
 
         if (scene.HasGlossy()) {
-            if (restirThisBounce) {
+            if (restirGbThisBounce) {
                 EvalGlossyRestirKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                     sceneView, glossyQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
                     settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
                     rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, activeGbView,
-                    guidingCellsPtr, guidingTrainView, settings.enableSmsCaustics);
+                    restirBounceFlags, giCapView, guidingCellsPtr, guidingTrainView,
+                    settings.enableSmsCaustics);
             } else {
                 EvalGlossyKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                     sceneView, glossyQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
@@ -3838,10 +4423,12 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             }
         };
 
-        // Trace any non-ReSTIR shadow rays queued during this bounce (glass/translucent or depth>0)
-        traceShadows(tilePixels, nullptr);
+        // Trace any non-ReSTIR shadow rays queued during this bounce (glass/translucent/SMS or
+        // depth>0)
+        uint32_t normalShadowLaunch = settings.enableSmsCaustics ? (tilePixels * 2u) : tilePixels;
+        traceShadows(normalShadowLaunch, nullptr);
 
-        if (restirThisBounce) {
+        if (restirDiThisBounce) {
             shadowQueue_.count.ZeroAsync(stream_);
             uint32_t* shadowCurPtr = dRayCursor_.Data() + 1;
             CUDA_CHECK(cudaMemsetAsync(shadowCurPtr, 0, sizeof(uint32_t), stream_));
@@ -3852,7 +4439,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             uint32_t prevResIdx = prevRestirRes_;
             uint32_t outResIdx = (prevResIdx == 2u) ? 3u : 2u;
 
-            // 1. Draw initial candidates & trace initial visibility
+            // 1. Draw QMC initial candidates & trace initial visibility
             ReSTIRInitialCandidatesKernel<<<restirGrid, kBlockSize, 0, stream_>>>(
                 sceneView, activeGbView, framePixels, sampleIdx, settings.restirCandidates,
                 restirRes_[0].GetView(), shadowQueue_.GetView());
@@ -3863,17 +4450,18 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
 
             ReSTIRApplyInitialVisKernel<<<restirGrid, kBlockSize, 0, stream_>>>(
                 activeGbView, restirRes_[0].GetView(), framePixels, dRestirOccluded_.Data(),
-                shadowQueue_.count.Data(), dRayCursor_.Data() + 1);
+                shadowQueue_.count.Data(), shadowCurPtr);
             CUDA_CHECK_LAST();
 
             uint32_t spatialInputIdx = 0u;
-            // 2. Unbiased 2-sample balance heuristic temporal reuse
+            // 2. Unbiased 2-sample balance heuristic temporal reuse (with motion vector AOV)
             if (hasPrevRestirFrame_) {
                 ReSTIRTemporalPrepKernel<<<restirGrid, kBlockSize, 0, stream_>>>(
                     sceneView, gpuCam, prevRestirCam_, width, height, activeGbView,
-                    restirGb_[prevGbIdx].GetView(), restirRes_[0].GetView(),
+                    restirGb_[prevGbIdx].GetView(), filmView.linearMotion, filmView.motionX,
+                    filmView.motionY, filmView.hitSamples, restirRes_[0].GetView(),
                     restirRes_[prevResIdx].GetView(), dRestirNeighborPix_.Data(),
-                    dRestirChosenSlot_.Data(), shadowQueue_.GetView());
+                    dRestirVisMask_.Data(), shadowQueue_.GetView());
                 CUDA_CHECK_LAST();
 
                 size_t visTempBytes = static_cast<size_t>(framePixels) * 2u;
@@ -3883,49 +4471,59 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                 ReSTIRTemporalCombineKernel<<<restirGrid, kBlockSize, 0, stream_>>>(
                     sceneView, framePixels, sampleIdx, activeGbView, restirGb_[prevGbIdx].GetView(),
                     restirRes_[0].GetView(), restirRes_[prevResIdx].GetView(),
-                    restirRes_[1].GetView(), dRestirNeighborPix_.Data(), dRestirChosenSlot_.Data(),
-                    dRestirOccluded_.Data(), shadowQueue_.count.Data(), dRayCursor_.Data() + 1);
+                    restirRes_[1].GetView(), dRestirNeighborPix_.Data(), dRestirVisMask_.Data(),
+                    dRestirOccluded_.Data(), shadowQueue_.count.Data(), shadowCurPtr);
                 CUDA_CHECK_LAST();
                 spatialInputIdx = 1u;
             }
 
-            // 3. Unbiased pairwise MIS spatial reuse + direct film shading
-            ReSTIRSpatialPrepKernel<<<restirGrid, kBlockSize, 0, stream_>>>(
-                sceneView, gpuCam, width, height, sampleIdx, settings.restirSpatialSamples,
-                activeGbView, restirRes_[spatialInputIdx].GetView(), dRestirNeighborPix_.Data(),
-                dRestirChosenSlot_.Data(), shadowQueue_.GetView());
-            CUDA_CHECK_LAST();
+            // 3. Unbiased symmetric visibility-tested pairwise MIS spatial reuse (1..4 passes)
+            uint32_t curSpatialIn = spatialInputIdx;
+            if (spatialPasses > 0u) {
+                uint32_t spatialShadowLaunch = framePixels * (spatialK * 2u);
+                size_t visSpatialBytes = static_cast<size_t>(spatialShadowLaunch);
+                for (uint32_t passIdx = 0u; passIdx < spatialPasses; ++passIdx) {
+                    uint32_t spatialOut = (passIdx + 1u == spatialPasses)
+                                              ? outResIdx
+                                              : ((curSpatialIn == 1u) ? 0u : 1u);
+                    ReSTIRSpatialPrepKernel<<<restirGrid, kBlockSize, 0, stream_>>>(
+                        sceneView, gpuCam, width, height, sampleIdx, passIdx, spatialK,
+                        activeGbView, restirRes_[curSpatialIn].GetView(),
+                        dRestirNeighborPix_.Data(), dRestirVisMask_.Data(), shadowQueue_.GetView());
+                    CUDA_CHECK_LAST();
 
-            size_t visSpatialBytes = static_cast<size_t>(framePixels) * kRestirVisStride;
-            CUDA_CHECK(cudaMemsetAsync(dRestirOccluded_.Data(), 0, visSpatialBytes, stream_));
-            traceShadows(framePixels * kRestirVisStride, dRestirOccluded_.Data());
+                    uint8_t* occPtr = dRestirOccluded_.Data();
+                    CUDA_CHECK(cudaMemsetAsync(occPtr, 0, visSpatialBytes, stream_));
+                    traceShadows(spatialShadowLaunch, occPtr);
 
-            ReSTIRSpatialCombineKernel<<<restirGrid, kBlockSize, 0, stream_>>>(
-                sceneView, framePixels, sampleIdx, settings.restirSpatialSamples, activeGbView,
-                restirRes_[spatialInputIdx].GetView(), restirRes_[outResIdx].GetView(),
-                dRestirNeighborPix_.Data(), dRestirChosenSlot_.Data(), dRestirOccluded_.Data(),
-                shadowQueue_.GetView(), shadowQueue_.count.Data(), dRayCursor_.Data() + 1);
-            CUDA_CHECK_LAST();
+                    ReSTIRSpatialCombineKernel<<<restirGrid, kBlockSize, 0, stream_>>>(
+                        sceneView, framePixels, sampleIdx, passIdx, spatialK, activeGbView,
+                        restirRes_[curSpatialIn].GetView(), restirRes_[spatialOut].GetView(),
+                        dRestirNeighborPix_.Data(), dRestirVisMask_.Data(), dRestirOccluded_.Data(),
+                        shadowQueue_.count.Data(), shadowCurPtr);
+                    CUDA_CHECK_LAST();
+                    curSpatialIn = spatialOut;
+                }
+            }
 
-            CUDA_CHECK(cudaMemsetAsync(dRestirOccluded_.Data(), 0, visFrameBytes, stream_));
-            traceShadows(framePixels, dRestirOccluded_.Data());
-
+            // 4. Direct film shading (with camera vignetting, media transmittance, and spectral
+            // RGB)
             ReSTIRSpatialResolveAndShadeKernel<<<restirGrid, kBlockSize, 0, stream_>>>(
-                sceneView, framePixels, activeGbView, restirRes_[outResIdx].GetView(),
-                dRestirChosenSlot_.Data(), dRestirOccluded_.Data(), filmView,
-                shadowQueue_.count.Data(), dRayCursor_.Data() + 1);
+                sceneView, framePixels, sampleIdx, activeGbView, restirRes_[curSpatialIn].GetView(),
+                filmView);
             CUDA_CHECK_LAST();
 
             prevRestirCam_ = gpuCam;
-            prevRestirRes_ = outResIdx;
-            curRestirGb_ = prevGbIdx;
+            prevRestirRes_ = curSpatialIn;
             hasPrevRestirFrame_ = true;
         }
 
         if (restirGiActive && depth == 0) {
-            uint32_t snapGrid = (framePixels + 255u) / 256u;
-            SnapshotFilmForGiKernel<<<snapGrid, 256, 0, stream_>>>(filmView, giSnap_.GetView(),
-                                                                   framePixels);
+            dim3 snapBlk(16, 8);
+            dim3 snapGrid((tile.w + snapBlk.x - 1u) / snapBlk.x,
+                          (tile.h + snapBlk.y - 1u) / snapBlk.y);
+            SnapshotFilmForGiKernel<<<snapGrid, snapBlk, 0, stream_>>>(filmView, giSnap_.GetView(),
+                                                                       tile, width);
             CUDA_CHECK_LAST();
         }
     }
@@ -3938,65 +4536,134 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     }
 
     if (restirGiActive && clampedEnd >= settings.maxDepth) {
-        uint32_t pixGrid256 = (framePixels + 255u) / 256u;
-        uint32_t giGrid = (framePixels + kBlockSize - 1u) / kBlockSize;
-        uint32_t prevIdx = prevGiResIdx_;
-        uint32_t outIdx = 1u - prevIdx;
+        const RenderTile giTile = restirGiActiveTile_;
+        const uint32_t giTilePixels = giTile.w * giTile.h;
+        dim3 giBlk(16, 8);
+        dim3 giGrid2D((giTile.w + giBlk.x - 1u) / giBlk.x, (giTile.h + giBlk.y - 1u) / giBlk.y);
         uint32_t* shadowCurPtr = dRayCursor_.Data() + 1;
+        shadowQueue_.count.ZeroAsync(stream_);
+        CUDA_CHECK(cudaMemsetAsync(shadowCurPtr, 0, sizeof(uint32_t), stream_));
 
-        HarvestRestirGiSampleKernel<<<pixGrid256, 256, 0, stream_>>>(
-            filmView, giSnap_.GetView(), giCurCapture_.GetView(), framePixels);
+        HarvestRestirGiSampleKernel<<<giGrid2D, giBlk, 0, stream_>>>(
+            sceneView, giTile, width, filmView, activeGbView, giSnap_.GetView(),
+            giCurCapture_.GetView());
         CUDA_CHECK_LAST();
 
-        RestirGiTemporalReuseKernel<<<giGrid, kBlockSize, 0, stream_>>>(
-            framePixels, width, height, sampleIdx, prevGiCam_, hasPrevGiFrame_,
-            giCurCapture_.GetView(), restirGiRes_[prevIdx].GetView(),
-            restirGiRes_[outIdx].GetView());
-        CUDA_CHECK_LAST();
-
-        CUDA_CHECK(cudaMemsetAsync(dRestirOccluded_.Data(), 0, framePixels, stream_));
-        RestirGiSpatialPrepKernel<<<giGrid, kBlockSize, 0, stream_>>>(
-            framePixels, width, height, sampleIdx, restirGiRes_[outIdx].GetView(),
-            restirGiRes_[prevIdx].GetView(), shadowQueue_.GetView(), shadowQueue_.count.Data(),
-            shadowCurPtr);
-        CUDA_CHECK_LAST();
-
-        if (useOptix) {
+        auto traceGiShadows = [&](uint32_t launchW) {
+            if (useOptix) {
 #if defined(PBRT_HAS_OPTIX)
-            OptixLaunchParams giOptixParams{};
-            giOptixParams.traversable = scene.Optix().TraversableHandle();
-            giOptixParams.scene = sceneView;
-            giOptixParams.twoLevel = twoLevel ? 1u : 0u;
-            giOptixParams.hasHwExtraPrims = scene.Optix().HasHwExtraPrims() ? 1u : 0u;
-            giOptixParams.shadowQ = shadowQueue_.GetView();
-            giOptixParams.film = filmView;
-            giOptixParams.totalRays = dTotalRaysTraced_.Data();
-            giOptixParams.restirOccluded = dRestirOccluded_.Data();
-            giOptixParams.sampleIdx = sampleIdx;
-            scene.Optix().LaunchShadowRays(giOptixParams, framePixels, stream_);
+                OptixLaunchParams giOptixParams{};
+                giOptixParams.traversable = scene.Optix().TraversableHandle();
+                giOptixParams.scene = sceneView;
+                giOptixParams.twoLevel = twoLevel ? 1u : 0u;
+                giOptixParams.hasHwExtraPrims = scene.Optix().HasHwExtraPrims() ? 1u : 0u;
+                giOptixParams.shadowQ = shadowQueue_.GetView();
+                giOptixParams.film = filmView;
+                giOptixParams.totalRays = dTotalRaysTraced_.Data();
+                giOptixParams.restirOccluded = dRestirOccluded_.Data();
+                giOptixParams.sampleIdx = sampleIdx;
+                scene.Optix().LaunchShadowRays(giOptixParams, launchW, stream_);
 #endif
-        } else {
-            if (twoLevel) {
-                TraceShadowRaysTLASKernel<<<giGrid, kBlockSize, 0, stream_>>>(
-                    sceneView, shadowQueue_.GetView(), sampleIdx, filmView,
-                    dTotalRaysTraced_.Data(), shadowCurPtr, dBvhOverflowBase_.Data(),
-                    dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), dRestirOccluded_.Data());
             } else {
-                TraceShadowRaysKernel<<<giGrid, kBlockSize, 0, stream_>>>(
-                    sceneView, shadowQueue_.GetView(), sampleIdx, filmView,
-                    dTotalRaysTraced_.Data(), shadowCurPtr, dBvhOverflowBase_.Data(),
-                    dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), dRestirOccluded_.Data());
+                uint32_t giGrid1D = std::max(
+                    1u, std::min(fixedGrid_, (giTilePixels + kBlockSize - 1u) / kBlockSize));
+                if (twoLevel) {
+                    TraceShadowRaysTLASKernel<<<giGrid1D, kBlockSize, 0, stream_>>>(
+                        sceneView, shadowQueue_.GetView(), sampleIdx, filmView,
+                        dTotalRaysTraced_.Data(), shadowCurPtr, dBvhOverflowBase_.Data(),
+                        dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(),
+                        dRestirOccluded_.Data());
+                } else {
+                    TraceShadowRaysKernel<<<giGrid1D, kBlockSize, 0, stream_>>>(
+                        sceneView, shadowQueue_.GetView(), sampleIdx, filmView,
+                        dTotalRaysTraced_.Data(), shadowCurPtr, dBvhOverflowBase_.Data(),
+                        dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(),
+                        dRestirOccluded_.Data());
+                }
+                CUDA_CHECK_LAST();
             }
+        };
+
+        GiReservoirBuffer* spatialInBuf = &giCurCapture_;
+        if (hasPrevGiFrame_) {
+            uint32_t prevGbIdx = 1u - curRestirGb_;
+            RestirGiTemporalPrepKernel<<<giGrid2D, giBlk, 0, stream_>>>(
+                sceneView, giTile, width, height, gpuCam, prevGiCam_, activeGbView,
+                restirGb_[prevGbIdx].GetView(), filmView.linearMotion, filmView.motionX,
+                filmView.motionY, filmView.hitSamples, giCurCapture_.GetView(),
+                restirGiRes_[0].GetView(), dRestirNeighborPix_.Data(), dRestirVisMask_.Data(),
+                shadowQueue_.GetView());
+            CUDA_CHECK_LAST();
+
+            size_t visTempBytes = static_cast<size_t>(giTilePixels) * 2u;
+            CUDA_CHECK(cudaMemsetAsync(dRestirOccluded_.Data(), 0, visTempBytes, stream_));
+            traceGiShadows(giTilePixels * 2u);
+
+            RestirGiTemporalCombineKernel<<<giGrid2D, giBlk, 0, stream_>>>(
+                sceneView, giTile, width, sampleIdx, activeGbView, restirGb_[prevGbIdx].GetView(),
+                giCurCapture_.GetView(), restirGiRes_[0].GetView(), restirGiRes_[1].GetView(),
+                dRestirNeighborPix_.Data(), dRestirVisMask_.Data(), dRestirOccluded_.Data(),
+                shadowQueue_.count.Data(), shadowCurPtr);
+            CUDA_CHECK_LAST();
+            spatialInBuf = &restirGiRes_[1];
+        }
+
+        if (spatialPasses > 0u) {
+            uint32_t giSpatialLaunch = giTilePixels * (spatialK * 2u);
+            size_t visSpatialBytes = static_cast<size_t>(giSpatialLaunch);
+            for (uint32_t passIdx = 0u; passIdx < spatialPasses; ++passIdx) {
+                GiReservoirBuffer* spatialOutBuf =
+                    (passIdx + 1u == spatialPasses)
+                        ? &restirGiRes_[0]
+                        : ((spatialInBuf == &restirGiRes_[1]) ? &giCurCapture_ : &restirGiRes_[1]);
+                RestirGiSpatialPrepKernel<<<giGrid2D, giBlk, 0, stream_>>>(
+                    sceneView, giTile, width, height, sampleIdx, passIdx, spatialK, activeGbView,
+                    spatialInBuf->GetView(), dRestirNeighborPix_.Data(), dRestirVisMask_.Data(),
+                    shadowQueue_.GetView());
+                CUDA_CHECK_LAST();
+
+                CUDA_CHECK(cudaMemsetAsync(dRestirOccluded_.Data(), 0, visSpatialBytes, stream_));
+                traceGiShadows(giSpatialLaunch);
+
+                RestirGiSpatialCombineKernel<<<giGrid2D, giBlk, 0, stream_>>>(
+                    sceneView, giTile, width, sampleIdx, passIdx, spatialK, activeGbView,
+                    spatialInBuf->GetView(), spatialOutBuf->GetView(), dRestirNeighborPix_.Data(),
+                    dRestirVisMask_.Data(), dRestirOccluded_.Data(), shadowQueue_.count.Data(),
+                    shadowCurPtr);
+                CUDA_CHECK_LAST();
+                spatialInBuf = spatialOutBuf;
+            }
+        } else {
+            CopyGiReservoirTileKernel<<<giGrid2D, giBlk, 0, stream_>>>(
+                giTile, width, spatialInBuf->GetView(), restirGiRes_[0].GetView());
             CUDA_CHECK_LAST();
         }
 
-        RestirGiApplyKernel<<<pixGrid256, 256, 0, stream_>>>(
-            framePixels, restirGiRes_[prevIdx].GetView(), dRestirOccluded_.Data(), filmView);
+        RestirGiApplyKernel<<<giGrid2D, giBlk, 0, stream_>>>(sceneView, giTile, width, sampleIdx,
+                                                             settings.indirectClamp, activeGbView,
+                                                             restirGiRes_[0].GetView(), filmView);
         CUDA_CHECK_LAST();
 
-        prevGiResIdx_ = prevIdx;
         prevGiCam_ = gpuCam;
         hasPrevGiFrame_ = true;
+    }
+
+    if (clampedEnd >= settings.maxDepth) {
+        if (restirGbWrittenThisSample_) {
+            if (isFullFrame) {
+                curRestirGb_ = 1u - curRestirGb_;
+            } else {
+                uint32_t prevGbIdx = 1u - curRestirGb_;
+                dim3 cpyBlk(16, 8);
+                dim3 cpyGrid((tile.w + cpyBlk.x - 1u) / cpyBlk.x,
+                             (tile.h + cpyBlk.y - 1u) / cpyBlk.y);
+                CopyGBufferTileKernel<<<cpyGrid, cpyBlk, 0, stream_>>>(
+                    tile, width, activeGbView, restirGb_[prevGbIdx].GetView());
+                CUDA_CHECK_LAST();
+            }
+            restirGbWrittenThisSample_ = false;
+        }
+        restirGiSampleActive_ = false;
     }
 
     if (adaptiveActive && clampedEnd >= settings.maxDepth) {
