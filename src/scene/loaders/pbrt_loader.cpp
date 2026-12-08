@@ -130,14 +130,6 @@ constexpr std::array<float, kCieSamples> kD65 = {
     69.8856f,  75.0870f,  63.5927f,  46.4182f,  66.8054f,  63.3828f,
 };
 
-Vec3f XYZToLinearRGB(const Vec3f& xyz) {
-    return {
-        3.240479f * xyz.x - 1.537150f * xyz.y - 0.498535f * xyz.z,
-        -0.969256f * xyz.x + 1.875991f * xyz.y + 0.041556f * xyz.z,
-        0.055648f * xyz.x - 0.204043f * xyz.y + 1.057311f * xyz.z,
-    };
-}
-
 Vec3f BlackbodyToLinearRGB(float tempK, float scale) {
     if (tempK <= 1.0f) return Vec3f(0.0f);
     constexpr double kH = 6.62606957e-34;
@@ -333,6 +325,97 @@ bool GetBool(const ParamMap& p, const std::string& k, bool def = false) {
     if (!it->second.ints.empty()) return it->second.ints[0] != 0;
     if (!it->second.floats.empty()) return it->second.floats[0] != 0.0f;
     return def;
+}
+
+int32_t RegisterSpectralCurvePairs(SceneData* out, const std::vector<float>& pairs, float scale) {
+    if (out == nullptr || pairs.size() < 2u) return -1;
+    std::vector<std::pair<float, float>> pts;
+    pts.reserve(pairs.size() / 2u);
+    for (size_t i = 0u; i + 1u < pairs.size(); i += 2u) {
+        pts.emplace_back(pairs[i], fmaxf(0.0f, pairs[i + 1u]) * scale);
+    }
+    std::sort(pts.begin(), pts.end(),
+              [](const auto& a, const auto& b) { return a.first < b.first; });
+    GpuSpectralCurve curve{};
+    curve.type = static_cast<uint32_t>(SpectralCurveType::kTabulated);
+    curve.offset = static_cast<uint32_t>(out->spdSamples.size());
+    curve.count = static_cast<uint32_t>(pts.size());
+    for (const auto& pt : pts) {
+        out->spdSamples.push_back(make_float2(pt.first, pt.second));
+    }
+    int32_t id = static_cast<int32_t>(out->spectralCurves.size());
+    out->spectralCurves.push_back(curve);
+    return id;
+}
+
+int32_t RegisterBlackbodySpd(SceneData* out, float tempK, float scale) {
+    if (out == nullptr || tempK <= 1.0f) return -1;
+    GpuSpectralCurve curve{};
+    curve.type = static_cast<uint32_t>(SpectralCurveType::kBlackbody);
+    curve.offset = static_cast<uint32_t>(out->spdSamples.size());
+    curve.count = 1u;
+    curve.param0 = tempK;
+    out->spdSamples.push_back(make_float2(scale, 0.0f));
+    int32_t id = static_cast<int32_t>(out->spectralCurves.size());
+    out->spectralCurves.push_back(curve);
+    return id;
+}
+
+int32_t RegisterSellmeierSpd(SceneData* out, const std::vector<float>& bc) {
+    if (out == nullptr || bc.size() < 6u) return -1;
+    GpuSpectralCurve curve{};
+    curve.type = static_cast<uint32_t>(SpectralCurveType::kSellmeier);
+    curve.offset = static_cast<uint32_t>(out->spdSamples.size());
+    curve.count = 3u;
+    out->spdSamples.push_back(make_float2(bc[0], bc[1]));
+    out->spdSamples.push_back(make_float2(bc[2], bc[3]));
+    out->spdSamples.push_back(make_float2(bc[4], bc[5]));
+    int32_t id = static_cast<int32_t>(out->spectralCurves.size());
+    out->spectralCurves.push_back(curve);
+    return id;
+}
+
+int32_t TryRegisterParamSpd(const ParamMap& p, const std::string& k,
+                            const std::filesystem::path& baseDir, SceneData* out,
+                            float extraScale = 1.0f) {
+    if (out == nullptr) return -1;
+    auto it = p.find(k);
+    if (it == p.end()) return -1;
+    const ParamValue& pv = it->second;
+    if (pv.type == "blackbody" && !pv.floats.empty()) {
+        float sc = (pv.floats.size() >= 2u ? pv.floats[1] : 1.0f) * extraScale;
+        return RegisterBlackbodySpd(out, pv.floats[0], sc);
+    }
+    if (pv.type == "spectrum") {
+        if (!pv.strings.empty()) {
+            std::ifstream ifs(baseDir / pv.strings[0]);
+            std::vector<float> vals;
+            if (ifs) {
+                std::string line;
+                while (std::getline(ifs, line)) {
+                    size_t hp = line.find('#');
+                    if (hp != std::string::npos) line.resize(hp);
+                    std::istringstream iss(line);
+                    float v = 0.0f;
+                    while (iss >> v)
+                        vals.push_back(v);
+                }
+            } else {
+                std::istringstream iss(pv.strings[0]);
+                float v = 0.0f;
+                while (iss >> v)
+                    vals.push_back(v);
+            }
+            if (vals.size() >= 2u && (vals.size() % 2u == 0u)) {
+                return RegisterSpectralCurvePairs(out, vals, extraScale);
+            }
+        }
+        if (pv.floats.size() >= 2u && (pv.floats.size() % 2u == 0u) && (pv.floats.size() != 3u) &&
+            pv.floats[0] > 100.0f) {
+            return RegisterSpectralCurvePairs(out, pv.floats, extraScale);
+        }
+    }
+    return -1;
 }
 
 Vec3f GetSpectrum(const ParamMap& p, const std::string& k, const std::filesystem::path& baseDir,
@@ -690,6 +773,7 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
 
     bool remapRoughness = GetBool(params, "remaproughness", true);
     GpuMaterial gm{};
+    GpuMaterialSpectral matSpec{};
 
     if (lower == "none" || lower.empty()) {
         gm = MakeGlassMaterial(Vec3f(0.0f), Vec3f(1.0f), 1.0f, 0.0f);
@@ -697,6 +781,7 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         Vec3f kr = resolveColor("Kr", Vec3f(0.9f), &specTex);
         gm = MakeMirrorMaterial(kr);
         albedoTex = specTex;
+        if (specTex < 0) matSpec.albedoSpdId = TryRegisterParamSpd(params, "Kr", baseDir, out);
     } else if (lower == "glass" || lower == "dielectric") {
         Vec3f kr = resolveColor("Kr", Vec3f(1.0f), &specTex);
         Vec3f kt = resolveColor("Kt", Vec3f(1.0f), &albedoTex);
@@ -707,6 +792,14 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         gm = MakeGlassMaterial(kr, kt, eta, rU, rV);
         gm.dispersionAbbe =
             fmaxf(0.0f, GetFloat(params, "abbe", GetFloat(params, "dispersion", 0.0f)));
+        auto smIt = params.find("sellmeier");
+        if (smIt != params.end() && smIt->second.floats.size() >= 6u) {
+            matSpec.sellmeierSpdId = RegisterSellmeierSpd(out, smIt->second.floats);
+            gm.eta = SellmeierIOR(smIt->second.floats[0], smIt->second.floats[1],
+                                  smIt->second.floats[2], smIt->second.floats[3],
+                                  smIt->second.floats[4], smIt->second.floats[5], 587.56f);
+        }
+        if (albedoTex < 0) matSpec.albedoSpdId = TryRegisterParamSpd(params, "Kt", baseDir, out);
         if (roughTex >= 0) gm.flags |= kMatFlagAnisoRoughTex;
     } else if (lower == "metal" || lower == "conductor") {
         Vec3f eta = GetSpectrum(params, "eta", baseDir, Vec3f(0.27f, 0.68f, 1.22f));
@@ -717,6 +810,12 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         resolveRoughPair(0.01f, 0.01f, remapRoughness, false, &rU, &rV, &roughTex);
         gm = (refl.x >= 0.0f) ? MakePrincipledMaterial(refl, 1.0f, rU, 1.5f, rV)
                               : MakeMetalMaterial(eta, k, rU, rV);
+        if (refl.x < 0.0f) {
+            matSpec.etaSpdId = TryRegisterParamSpd(params, "eta", baseDir, out);
+            matSpec.kSpdId = TryRegisterParamSpd(params, "k", baseDir, out);
+        } else if (albedoTex < 0) {
+            matSpec.albedoSpdId = TryRegisterParamSpd(params, "reflectance", baseDir, out);
+        }
         if (roughTex >= 0) gm.flags |= kMatFlagAnisoRoughTex;
     } else if (lower == "coateddiffuse") {
         Vec3f alb = resolveColor("reflectance", GetSpectrum(params, "Kd", baseDir, Vec3f(0.5f)),
@@ -883,6 +982,12 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         Vec3f kd = resolveColor("reflectance", GetSpectrum(params, "Kd", baseDir, Vec3f(0.5f)),
                                 &albedoTex);
         if (albedoTex < 0) kd = resolveColor("Kd", kd, &albedoTex);
+        if (albedoTex < 0) {
+            matSpec.albedoSpdId = TryRegisterParamSpd(params, "reflectance", baseDir, out);
+            if (matSpec.albedoSpdId < 0) {
+                matSpec.albedoSpdId = TryRegisterParamSpd(params, "Kd", baseDir, out);
+            }
+        }
         float sigma = GetFloat(params, "sigma", 0.0f);
         gm = MakeMatteMaterial(kd, Clamp(sigma / 90.0f, 0.0f, 1.0f));
     }
@@ -894,6 +999,10 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
 
     uint32_t id = static_cast<uint32_t>(out->materials.size());
     out->materials.push_back(gm);
+    if (out->materialSpectral.size() < out->materials.size()) {
+        out->materialSpectral.resize(out->materials.size());
+    }
+    out->materialSpectral[id] = matSpec;
     return id;
 }
 
@@ -912,6 +1021,7 @@ struct GraphicsState {
     Mat4f ctm = Mat4f::Identity();
     uint32_t currentMatId = 0;
     Vec3f areaLightEmission{0.0f};
+    int32_t areaLightSpdId = -1;
     bool reverseOrientation = false;
 };
 
@@ -1047,8 +1157,10 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             float scale = GetFloat(params, "scale", 1.0f);
             Vec3f sa = GetSpectrum(params, "sigma_a", baseDir, Vec3f(0.05f)) * scale;
             Vec3f ss = GetSpectrum(params, "sigma_s", baseDir, Vec3f(0.25f)) * scale;
-            out->media.push_back(MakeBoundedHomogeneousMedium(
-                Point3f(-10.0f, -10.0f, -10.0f), Point3f(10.0f, 10.0f, 10.0f), sa, ss, g));
+            GpuMedium med = MakeBoundedHomogeneousMedium(Point3f(-10.0f, -10.0f, -10.0f),
+                                                         Point3f(10.0f, 10.0f, 10.0f), sa, ss, g);
+            med.sigmaASpdId = TryRegisterParamSpd(params, "sigma_a", baseDir, out, scale);
+            out->media.push_back(med);
         } else if (cmd == "Film") {
             if (pos < tokens.size() && tokens[pos].kind == Token::Kind::kString) ++pos;
             ParamMap params = ParseParams(tokens, pos);
@@ -1413,6 +1525,8 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             Vec3f L = GetSpectrum(params, "L", baseDir, Vec3f(1.0f));
             Vec3f scale = GetSpectrum(params, "scale", baseDir, Vec3f(1.0f));
             state.areaLightEmission = L * scale;
+            float avgScale = (scale.x + scale.y + scale.z) * (1.0f / 3.0f);
+            state.areaLightSpdId = TryRegisterParamSpd(params, "L", baseDir, out, avgScale);
         } else if (cmd == "LightSource") {
             std::string ltype = ToLower((pos < tokens.size()) ? tokens[pos++].text : "");
             ParamMap params = ParseParams(tokens, pos);
@@ -1436,6 +1550,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             ParamMap params = ParseParams(tokens, pos);
             bool flipWinding = (Determinant3x3(state.ctm) < 0.0f) ^ state.reverseOrientation;
 
+            size_t prevAreaCount = out->areaLights.size();
             if (stype == "plymesh") {
                 std::string fname = GetString(params, "filename");
                 if (!fname.empty()) {
@@ -1610,6 +1725,11 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                                       {0.5f + 0.5f * cosf(a1), 0.5f + 0.5f * sinf(a1)},
                                       state.currentMatId, state.areaLightEmission);
                     }
+                }
+            }
+            if (state.areaLightSpdId >= 0 && objCapture == nullptr) {
+                for (size_t li = prevAreaCount; li < out->areaLights.size(); ++li) {
+                    out->areaLights[li].spdId = state.areaLightSpdId;
                 }
             }
         }

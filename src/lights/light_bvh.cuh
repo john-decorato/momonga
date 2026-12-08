@@ -37,7 +37,7 @@ struct alignas(16) GpuAreaLight {
     Vec2f uv1;
     Vec2f uv2;
     int32_t emissiveTexId;
-    uint32_t pad;
+    int32_t spdId = -1; // -1 = RGB only, >= 0 = index into DeviceSceneView::spectralCurves
 
     PBRT_HD uint64_t BitTrail() const {
         return static_cast<uint64_t>(bitTrailLo) | (static_cast<uint64_t>(bitTrailHi) << 32u);
@@ -86,7 +86,7 @@ struct alignas(16) GpuPunctualLight {
     float radius;                 // 4B (sphere/disk radius)
     uint32_t flags;               // 4B (kPunctualFlag*)
     Vec3f edgeU;                  // 12B (quad U edge vector)
-    float pad0;                   // 4B
+    int32_t spdId = -1;           // 4B (-1 = RGB only, >= 0 = index into spectralCurves)
     Vec3f edgeV;                  // 12B (quad V edge vector)
     float pad1;                   // 4B -> total 96B
 

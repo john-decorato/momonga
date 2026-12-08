@@ -2,6 +2,7 @@
 
 #include "core/math.cuh"
 #include "materials/material.cuh"
+#include "spectral/spectrum.cuh"
 
 #include <cstdint>
 
@@ -118,6 +119,104 @@ PBRT_HD DielectricInterfaceInfo ResolveDielectricInterface(uint64_t stack, uint3
             info.etaT = (nextId == kAirMediumMatId) ? 1.0f : materials[nextId].eta;
             info.transmittedStack = popped;
             info.isFalseInterface = false;
+        }
+    }
+    return info;
+}
+
+PBRT_HD float EvalDielectricEtaAtLambda(const GpuMaterial& mat, const GpuSpectralCurve* curves,
+                                        uint32_t curveCount, const float2* spdSamples,
+                                        const GpuMaterialSpectral* matSpectral,
+                                        uint32_t matSpectralCount, uint16_t matId, float lambdaNm) {
+    if (lambdaNm <= 0.0f) return mat.eta;
+    if (matSpectral != nullptr && static_cast<uint32_t>(matId) < matSpectralCount &&
+        matSpectral[matId].sellmeierSpdId >= 0) {
+        return fmaxf(1.01f, EvalSpectralCurve(curves, curveCount, spdSamples,
+                                              matSpectral[matId].sellmeierSpdId, lambdaNm));
+    }
+    if (mat.dispersionAbbe > 0.0f) {
+        return CauchyIOR(mat.eta, mat.dispersionAbbe, lambdaNm);
+    }
+    return mat.eta;
+}
+
+PBRT_HD bool IsMaterialDispersive(const GpuMaterial& mat, const GpuMaterialSpectral* matSpectral,
+                                  uint32_t matSpectralCount, uint16_t matId) {
+    if (mat.dispersionAbbe > 0.0f) return true;
+    return matSpectral != nullptr && static_cast<uint32_t>(matId) < matSpectralCount &&
+           matSpectral[matId].sellmeierSpdId >= 0;
+}
+
+PBRT_HD DielectricInterfaceInfo ResolveDielectricInterfaceSpectral(
+    uint64_t stack, uint32_t hitMatId32, bool entering, const GpuMaterial* materials,
+    const GpuSpectralCurve* curves, uint32_t curveCount, const float2* spdSamples,
+    const GpuMaterialSpectral* matSpectral, uint32_t matSpectralCount, float lambdaNm,
+    bool* outIsDispersive = nullptr) {
+    if (outIsDispersive != nullptr) *outIsDispersive = false;
+    if (lambdaNm <= 0.0f) {
+        return ResolveDielectricInterface(stack, hitMatId32, entering, materials);
+    }
+    DielectricInterfaceInfo info{};
+    uint16_t hitMatId = static_cast<uint16_t>(hitMatId32 & 0xFFFFu);
+    const GpuMaterial& hitMat = materials[hitMatId];
+    float hitEta = EvalDielectricEtaAtLambda(hitMat, curves, curveCount, spdSamples, matSpectral,
+                                             matSpectralCount, hitMatId, lambdaNm);
+    bool hitDisp = IsMaterialDispersive(hitMat, matSpectral, matSpectralCount, hitMatId);
+    uint16_t topId = TopMediumMatId(stack);
+
+    if (entering) {
+        if (topId == kAirMediumMatId) {
+            info.etaI = 1.0f;
+            info.etaT = hitEta;
+            info.transmittedStack = PushMediumPriority(stack, hitMatId, materials);
+            info.isFalseInterface = false;
+            if (outIsDispersive != nullptr) *outIsDispersive = hitDisp;
+        } else {
+            const GpuMaterial& topMat = materials[topId];
+            float topEta =
+                EvalDielectricEtaAtLambda(topMat, curves, curveCount, spdSamples, matSpectral,
+                                          matSpectralCount, topId, lambdaNm);
+            bool topDisp = IsMaterialDispersive(topMat, matSpectral, matSpectralCount, topId);
+            if (hitMat.dielectricPriority < topMat.dielectricPriority) {
+                info.isFalseInterface = true;
+                info.etaI = topEta;
+                info.etaT = topEta;
+                info.transmittedStack = PushMediumPriority(stack, hitMatId, materials);
+            } else {
+                info.etaI = topEta;
+                info.etaT = hitEta;
+                info.transmittedStack = PushMediumPriority(stack, hitMatId, materials);
+                info.isFalseInterface = false;
+                if (outIsDispersive != nullptr) *outIsDispersive = (hitDisp || topDisp);
+            }
+        }
+    } else {
+        if (topId != kAirMediumMatId && topId != hitMatId && HasMediumMatId(stack, hitMatId)) {
+            const GpuMaterial& topMat = materials[topId];
+            float topEta =
+                EvalDielectricEtaAtLambda(topMat, curves, curveCount, spdSamples, matSpectral,
+                                          matSpectralCount, topId, lambdaNm);
+            info.isFalseInterface = true;
+            info.etaI = topEta;
+            info.etaT = topEta;
+            info.transmittedStack = RemoveMediumMatId(stack, hitMatId);
+        } else {
+            uint64_t popped = RemoveMediumMatId(stack, hitMatId);
+            uint16_t nextId = TopMediumMatId(popped);
+            float nextEta = 1.0f;
+            bool nextDisp = false;
+            if (nextId != kAirMediumMatId) {
+                const GpuMaterial& nextMat = materials[nextId];
+                nextEta =
+                    EvalDielectricEtaAtLambda(nextMat, curves, curveCount, spdSamples, matSpectral,
+                                              matSpectralCount, nextId, lambdaNm);
+                nextDisp = IsMaterialDispersive(nextMat, matSpectral, matSpectralCount, nextId);
+            }
+            info.etaI = hitEta;
+            info.etaT = nextEta;
+            info.transmittedStack = popped;
+            info.isFalseInterface = false;
+            if (outIsDispersive != nullptr) *outIsDispersive = (hitDisp || nextDisp);
         }
     }
     return info;

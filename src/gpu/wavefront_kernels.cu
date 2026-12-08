@@ -19,6 +19,8 @@
 #include "media/medium.cuh"
 #include "sampling/pixel_filter.cuh"
 #include "sampling/sampler.cuh"
+#include "spectral/spectral_bsdf.cuh"
+#include "spectral/spectral_eval.cuh"
 #include "spectral/spectrum.cuh"
 
 #include <algorithm>
@@ -102,7 +104,8 @@ inline GpuCamera BuildGpuCamera(const CameraParams& cam, uint32_t width, uint32_
 PBRT_D void PushNextRay(RayQueue::View q, const Ray& ray, const Vec3f& beta, const Normal3f& prevN,
                         float prevPdf, uint32_t pix, uint32_t flags,
                         uint64_t mediumStack = kEmptyMediumStack, float coneWidth = 0.0f,
-                        float coneSpread = 0.0f, float rayTime = 0.0f, float heroLambda = 0.0f) {
+                        float coneSpread = 0.0f, float rayTime = 0.0f, float heroLambda = 0.0f,
+                        float betaW = 0.0f) {
     uint32_t idx = WarpAtomicInc(q.count);
     if (idx >= q.capacity) return;
     q.ox[idx] = ray.o.x;
@@ -122,10 +125,11 @@ PBRT_D void PushNextRay(RayQueue::View q, const Ray& ray, const Vec3f& beta, con
     if (q.coneSpread != nullptr) q.coneSpread[idx] = coneSpread;
     if (q.rayTime != nullptr) q.rayTime[idx] = rayTime;
     if (q.heroLambda != nullptr) q.heroLambda[idx] = heroLambda;
+    if (q.betaW != nullptr) q.betaW[idx] = betaW;
 }
 
 PBRT_D void PushShadowRay(ShadowRayQueue::View q, const Ray& ray, const Vec3f& ld, uint32_t pix,
-                          float rayTime = 0.0f, float heroLambda = 0.0f) {
+                          float rayTime = 0.0f, float heroLambda = 0.0f, float ldW = 0.0f) {
     uint32_t idx = WarpAtomicInc(q.count);
     if (idx >= q.capacity) return;
     q.ox[idx] = ray.o.x;
@@ -140,6 +144,7 @@ PBRT_D void PushShadowRay(ShadowRayQueue::View q, const Ray& ray, const Vec3f& l
     q.ldB[idx] = ld.z;
     if (q.rayTime != nullptr) q.rayTime[idx] = rayTime;
     if (q.heroLambda != nullptr) q.heroLambda[idx] = heroLambda;
+    if (q.ldW != nullptr) q.ldW[idx] = ldW;
     q.pixelIdx[idx] = pix;
 }
 
@@ -207,6 +212,13 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     float camWeight = 1.0f;
     auto camType = static_cast<CameraType>(cam.type);
 
+    float heroLambda = 0.0f;
+    bool lensDispersed = false;
+    if (enableSpectral) {
+        float uLambda = SobolSample1D(qmcIdx, 14u, HashCombine(seed, 0xD1B54A35u));
+        heroLambda = SampleVisibleWavelength(uLambda);
+    }
+
     if (camType == CameraType::kRealistic || cam.lensPresetId > 0u) {
         uint32_t presetId = (cam.lensPresetId > 0u) ? cam.lensPresetId : 1u;
         Vec2f uLens = SobolSample2D(qmcIdx, 1u, HashCombine(seed, 0x517CC1B7u));
@@ -215,7 +227,8 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
         Vec3f locD(0.0f, 0.0f, 1.0f);
         float lensW = 1.0f;
         if (GenerateRealisticCameraRay(presetId, cam.apertureBlades, cam.apertureRotation, 36.0f,
-                                       aspect, uPx, vPx, uLens, &locO, &locD, &lensW)) {
+                                       aspect, uPx, vPx, uLens, &locO, &locD, &lensW, heroLambda,
+                                       &lensDispersed)) {
             orig = camPos + camRight * locO.x + camUp * locO.y + camFwd * locO.z;
             dir = Normalize(camRight * locD.x + camUp * locD.y + camFwd * locD.z);
             camWeight = Lerp(Clamp(cam.vignetteStrength, 0.0f, 1.0f), 1.0f, lensW);
@@ -270,8 +283,8 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     outRays.dy[raySlot] = dir.y;
     outRays.dz[raySlot] = dir.z;
     outRays.betaR[raySlot] = camWeight;
-    outRays.betaG[raySlot] = camWeight;
-    outRays.betaB[raySlot] = camWeight;
+    outRays.betaG[raySlot] = (enableSpectral && lensDispersed) ? 0.0f : camWeight;
+    outRays.betaB[raySlot] = (enableSpectral && lensDispersed) ? 0.0f : camWeight;
     outRays.prevNOct[raySlot] = 0u;
     outRays.prevPdf[raySlot] = 1.0f;
     outRays.pixelIdx[raySlot] = PackRayPixelFlags(pix, kPixelFlagSpecular);
@@ -282,9 +295,15 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
         outRays.coneSpread[raySlot] = (camType == CameraType::kOrthographic) ? 0.0f : pixAngle;
     }
     if (outRays.rayTime != nullptr) outRays.rayTime[raySlot] = rayTime;
-    if (enableSpectral && outRays.heroLambda != nullptr) {
-        float uLambda = SobolSample1D(qmcIdx, 14u, HashCombine(seed, 0xD1B54A35u));
-        outRays.heroLambda[raySlot] = kLambdaMin + uLambda * kLambdaSpan;
+    if (enableSpectral) {
+        float encodedLam = lensDispersed ? -heroLambda : heroLambda;
+        if (outRays.heroLambda != nullptr) outRays.heroLambda[raySlot] = encodedLam;
+        if (outRays.betaW != nullptr) {
+            outRays.betaW[raySlot] = lensDispersed ? 0.0f : camWeight;
+        }
+    } else {
+        if (outRays.heroLambda != nullptr) outRays.heroLambda[raySlot] = 0.0f;
+        if (outRays.betaW != nullptr) outRays.betaW[raySlot] = 0.0f;
     }
     if (pixelSamples != nullptr) {
         pixelSamples[pix] += 1u;
@@ -438,6 +457,7 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
             Ray ray(Point3f(rays.ox[rIdx], rays.oy[rIdx], rays.oz[rIdx]),
                     Vec3f(rays.dx[rIdx], rays.dy[rIdx], rays.dz[rIdx]), kInfinity);
             Vec3f beta(rays.betaR[rIdx], rays.betaG[rIdx], rays.betaB[rIdx]);
+            float betaW = (rays.betaW != nullptr) ? rays.betaW[rIdx] : 0.0f;
             uint32_t packedPix = rays.pixelIdx[rIdx];
             uint32_t pix = UnpackRayPixel(packedPix);
             uint32_t rayFlags = UnpackRayFlags(packedPix);
@@ -472,15 +492,17 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
                                              scene.spherePrims, scene.spherePrimCount);
                 if (eh.hit) {
                     if (scene.mediumCount > 0u) {
-                        beta *= EvaluateMediaTransmittance(
-                            scene.media, scene.mediumCount, scene.volumeTextures,
-                            scene.volumeMajorants, Ray(ray.o, ray.d, eh.t), alphaHash);
+                        float4 b4 = MakeBeta4(beta, betaW);
+                        b4 = Mul4(b4, EvaluateMediaTransmittance4(scene, Ray(ray.o, ray.d, eh.t),
+                                                                  alphaHash, heroLambda));
+                        beta = BetaVec3(b4);
+                        betaW = b4.w;
                     }
-                    if (MaxComponent(beta) > 1e-6f) {
+                    if (MaxComponent4(MakeBeta4(beta, betaW)) > 1e-6f) {
                         ProcessExtraPrimitiveHit(scene, ray, beta, pix, depth, rayFlags, eh,
                                                  mediumStack, coneWidth, coneSpread, matteQ,
                                                  glossyQ, glassMirrorQ, specialMatQ, sssWalkQ, film,
-                                                 rayTime, heroLambda);
+                                                 rayTime, heroLambda, betaW);
                     }
                     continue;
                 }
@@ -491,15 +513,15 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
                                   coneWidth, coneSpread, beta, hitT,
                                   hit.hit ? hit.triIdx : 0xFFFFFFFFu,
                                   hit.hit ? hit.instIdx : 0xFFFFFFFFu, hit.u, hit.v, hit.pError,
-                                  rayTime, heroLambda);
+                                  rayTime, heroLambda, betaW);
             } else if (!hit.hit) {
-                PushMissItem(missQ, ray.d, beta, prevPdf, rayFlags, pix, heroLambda);
+                PushMissItem(missQ, ray.d, beta, prevPdf, rayFlags, pix, heroLambda, betaW);
             } else {
                 ProcessClosestHitSurface<kTwoLevel>(
                     scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, depth, hit.triIdx,
                     hit.instIdx, hit.t, hit.u, hit.v, hit.pError, mediumStack, coneWidth,
                     coneSpread, lightQ, matteQ, glossyQ, glassMirrorQ, specialMatQ, sssWalkQ, film,
-                    rayTime, heroLambda);
+                    rayTime, heroLambda, betaW);
             }
         }
     }
@@ -522,7 +544,7 @@ __global__ __launch_bounds__(128, 4) void TraceClosestHitKernel(
                                gOverflowCount, sStackBase, sStackMask, sStackTMin);
 }
 
-__global__ __launch_bounds__(128, 4) void TraceClosestHitTLASKernel(
+__global__ __launch_bounds__(128, 3) void TraceClosestHitTLASKernel(
     DeviceSceneView scene, RayQueue::View rays, const uint32_t* sortedRayIdx, uint32_t depth,
     uint32_t sampleIdx, MissQueue::View missQ, HitAreaLightQueue::View lightQ,
     MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
@@ -554,6 +576,15 @@ PBRT_D Vec3f ClampRadiance(const Vec3f& c, float maxLum) {
     return c;
 }
 
+PBRT_D float4 ClampRadiance4(float4 c, float maxComp) {
+    if (maxComp <= 0.0f) return c;
+    float m = MaxComponent4(c);
+    if (m > maxComp) {
+        return Scale4(c, maxComp / m);
+    }
+    return c;
+}
+
 __global__ __launch_bounds__(128, 6) void HandleMissRaysKernel(DeviceSceneView scene,
                                                                MissQueue::View missQ,
                                                                uint32_t depth, float indirectClamp,
@@ -571,7 +602,9 @@ __global__ __launch_bounds__(128, 6) void HandleMissRaysKernel(DeviceSceneView s
         if (depth > 0u && (flags & kPixelFlagRestirHandled) != 0u) continue;
         Vec3f dir(missQ.dx[i], missQ.dy[i], missQ.dz[i]);
         Vec3f beta(missQ.betaR[i], missQ.betaG[i], missQ.betaB[i]);
+        float betaW = (missQ.betaW != nullptr) ? missQ.betaW[i] : 0.0f;
         float heroLambda = (missQ.heroLambda != nullptr) ? missQ.heroLambda[i] : 0.0f;
+        float4 beta4 = MakeBeta4(beta, betaW);
         if (scene.envMap.valid) {
             Vec3f le = EvalEnvMap(scene.envMap, dir);
             bool isSpec = (flags & kPixelFlagSpecular) != 0u;
@@ -580,20 +613,30 @@ __global__ __launch_bounds__(128, 6) void HandleMissRaysKernel(DeviceSceneView s
                 float envPdf = EnvMapPdf(scene.envMap, dir) * pEnv;
                 weight = PowerHeuristic(1, missQ.prevPdf[i], 1, envPdf);
             }
-            Vec3f rad = beta * le * weight;
-            if (depth > 0u) rad = ClampRadiance(rad, indirectClamp);
-            if (heroLambda > 0.0f) {
-                rad = SpectralSampleToLinearRGB(EvalRgbSpectrum(rad, heroLambda), heroLambda);
+            if (heroLambda != 0.0f) {
+                float4 le4 = EvalRgbOrSpd4(scene, le, -1, heroLambda);
+                float4 rad4 = Scale4(Mul4(beta4, le4), weight);
+                if (depth > 0u) rad4 = ClampRadiance4(rad4, indirectClamp);
+                AddFilmRadiance(film, missQ.pixelIdx[i], SpectralToLinearRGB4(rad4, heroLambda),
+                                isDirect);
+            } else {
+                Vec3f rad = beta * le * weight;
+                if (depth > 0u) rad = ClampRadiance(rad, indirectClamp);
+                AddFilmRadiance(film, missQ.pixelIdx[i], rad, isDirect);
             }
-            AddFilmRadiance(film, missQ.pixelIdx[i], rad, isDirect);
         } else {
             Vec3f le = EvaluateEnvLight(dir, scene.enableSky, scene.skyIntensity);
-            Vec3f rad = beta * le;
-            if (depth > 0u) rad = ClampRadiance(rad, indirectClamp);
-            if (heroLambda > 0.0f) {
-                rad = SpectralSampleToLinearRGB(EvalRgbSpectrum(rad, heroLambda), heroLambda);
+            if (heroLambda != 0.0f) {
+                float4 le4 = EvalRgbOrSpd4(scene, le, -1, heroLambda);
+                float4 rad4 = Mul4(beta4, le4);
+                if (depth > 0u) rad4 = ClampRadiance4(rad4, indirectClamp);
+                AddFilmRadiance(film, missQ.pixelIdx[i], SpectralToLinearRGB4(rad4, heroLambda),
+                                isDirect);
+            } else {
+                Vec3f rad = beta * le;
+                if (depth > 0u) rad = ClampRadiance(rad, indirectClamp);
+                AddFilmRadiance(film, missQ.pixelIdx[i], rad, isDirect);
             }
-            AddFilmRadiance(film, missQ.pixelIdx[i], rad, isDirect);
         }
     }
 }
@@ -621,15 +664,18 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
         if (cosLight <= 0.0f) continue;
 
         Vec3f rad = light.radiance;
+        Vec3f texCol(1.0f);
         if (light.emissiveTexId >= 0 &&
             static_cast<uint32_t>(light.emissiveTexId) < scene.textureCount) {
             float4 emTex =
                 tex2D<float4>(scene.textures[light.emissiveTexId], lightQ.uvX[i], lightQ.uvY[i]);
-            rad *= Vec3f(emTex.x, emTex.y, emTex.z);
+            texCol = Vec3f(emTex.x, emTex.y, emTex.z);
+            rad *= texCol;
         }
-        if (Luminance(rad) <= 0.0f) continue;
+        if (Luminance(rad) <= 0.0f && light.spdId < 0) continue;
 
         Vec3f beta(lightQ.betaR[i], lightQ.betaG[i], lightQ.betaB[i]);
+        float betaW = (lightQ.betaW != nullptr) ? lightQ.betaW[i] : 0.0f;
         float weight = 1.0f;
 
         if (depth > 0u && (flags & kPixelFlagSpecular) == 0u && scene.lightCount > 0u) {
@@ -643,13 +689,22 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
             weight = PowerHeuristic(1, lightQ.prevPdf[i], 1, lightPdf);
         }
 
-        Vec3f contrib = beta * rad * weight;
-        if (depth > 0u) contrib = ClampRadiance(contrib, indirectClamp);
         float heroLambda = (lightQ.heroLambda != nullptr) ? lightQ.heroLambda[i] : 0.0f;
-        if (heroLambda > 0.0f) {
-            contrib = SpectralSampleToLinearRGB(EvalRgbSpectrum(contrib, heroLambda), heroLambda);
+        if (heroLambda != 0.0f) {
+            float4 le4 = EvalRgbOrSpd4(scene, rad, light.spdId, heroLambda);
+            if (light.spdId >= 0 && light.emissiveTexId >= 0 &&
+                static_cast<uint32_t>(light.emissiveTexId) < scene.textureCount) {
+                le4 = Mul4(le4, EvalRgbOrSpd4(scene, texCol, -1, heroLambda));
+            }
+            float4 contrib4 = Scale4(Mul4(MakeBeta4(beta, betaW), le4), weight);
+            if (depth > 0u) contrib4 = ClampRadiance4(contrib4, indirectClamp);
+            AddFilmRadiance(film, lightQ.pixelIdx[i], SpectralToLinearRGB4(contrib4, heroLambda),
+                            isDirect);
+        } else {
+            Vec3f contrib = beta * rad * weight;
+            if (depth > 0u) contrib = ClampRadiance(contrib, indirectClamp);
+            AddFilmRadiance(film, lightQ.pixelIdx[i], contrib, isDirect);
         }
-        AddFilmRadiance(film, lightQ.pixelIdx[i], contrib, isDirect);
     }
 }
 
@@ -663,24 +718,6 @@ __device__ __noinline__ void PushGuidingTrain(GuidingTrainQueue::View q, uint32_
     q.wy[idx] = wi.y;
     q.wz[idx] = wi.z;
     q.weight[idx] = w;
-}
-
-__device__ __noinline__ void ApplySpectralMaterialParams(GpuMaterial* mat, float heroLambda,
-                                                         float cosThetaI) {
-    if (mat->dispersionAbbe > 0.0f) {
-        mat->eta = CauchyIOR(mat->eta, mat->dispersionAbbe, heroLambda);
-    }
-    mat->albedo = Vec3f(EvalRgbSpectrum(mat->albedo, heroLambda));
-    mat->specular = Vec3f(EvalRgbSpectrum(mat->specular, heroLambda));
-    mat->k = Vec3f(EvalRgbSpectrum(mat->k, heroLambda));
-    mat->sheenColor = Vec3f(EvalRgbSpectrum(mat->sheenColor, heroLambda));
-    mat->attenuationSigma = Vec3f(EvalRgbSpectrum(mat->attenuationSigma, heroLambda));
-    if (mat->iridescence > 0.0f) {
-        float tf = EvalThinFilmSpectral(cosThetaI, 1.0f, mat->iridescenceIor, mat->eta,
-                                        mat->iridescenceThicknessNm, heroLambda);
-        mat->specular *= Lerp(mat->iridescence, 1.0f, tf);
-        mat->iridescence = 0.0f;
-    }
 }
 
 template <int kCategoryMode, bool kRestirMode>
@@ -702,6 +739,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
 
     Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
+    float betaW = (q.betaW != nullptr) ? q.betaW[i] : 0.0f;
     Vec2f uv(q.uvX[i], q.uvY[i]);
     float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
     GpuMaterial mat = scene.materials[matId];
@@ -804,6 +842,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         }
     }
     float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
+    float4 beta4 = MakeBeta4(beta, betaW);
     if ((mat.flags & kMatFlagProcedural) != 0u && mat.proceduralNodeIdx >= 0 &&
         scene.proceduralNodeCount > 0u) {
         Vec3f procCol =
@@ -825,12 +864,12 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 (mat.roughness >= 0.22f && mat.roughnessV >= 0.22f && mat.clearcoat <= 0.1f);
             roughEnoughForGi = (mat.roughness >= 0.10f || mat.roughnessV >= 0.10f);
         }
+        bool hasBeta = (MaxComponent4(beta4) > 0.0f);
         bool canDi = ((restirFlags & 1u) != 0u) && !isTranslucent && roughEnoughForRestir &&
-                     (hasArea || hasEnv || hasPunctual) && (MaxComponent(beta) > 0.0f) &&
-                     (pix < restirGb.capacity);
-        canGi = ((restirFlags & 2u) != 0u) && !isTranslucent && roughEnoughForGi &&
-                (MaxComponent(beta) > 0.0f) && (static_cast<int>(depth) + 1 < maxDepth) &&
-                (pix < restirGb.capacity) && (pix < giCap.capacity);
+                     (hasArea || hasEnv || hasPunctual) && hasBeta && (pix < restirGb.capacity);
+        canGi = ((restirFlags & 2u) != 0u) && !isTranslucent && roughEnoughForGi && hasBeta &&
+                (static_cast<int>(depth) + 1 < maxDepth) && (pix < restirGb.capacity) &&
+                (pix < giCap.capacity);
         if (canDi || canGi) {
             Normal3f gbNg = (Dot(ng, wo) < 0.0f) ? -ng : ng;
             Normal3f gbNs = (Dot(ns, wo) < 0.0f) ? -ns : ns;
@@ -854,14 +893,11 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
             restirGb.metalCoatTime[pix] =
                 make_float4(mat.metallic, mat.clearcoat, mat.clearcoatRoughness, rayTime);
             restirGb.betaLambda[pix] = make_float4(beta.x, beta.y, beta.z, heroLambda);
+            if (restirGb.betaW != nullptr) restirGb.betaW[pix] = betaW;
             restirGb.matId[pix] = matId;
             restirGb.valid[pix] = (canDi ? kGbFlagDiValid : 0u) | (canGi ? kGbFlagGiValid : 0u);
             handleByRestir = canDi;
         }
-    }
-
-    if (heroLambda > 0.0f) {
-        ApplySpectralMaterialParams(&mat, heroLambda, fabsf(Dot(ns, wo)));
     }
 
     if (depth == 0u) {
@@ -885,6 +921,8 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
 
     bool isGlass = false;
     bool isSmoothDelta = false;
+    bool isDispersive = false;
+    bool enteringGlass = true;
     uint64_t mediumStack = (q.mediumStack != nullptr) ? q.mediumStack[i] : kEmptyMediumStack;
     uint64_t nextTransmittedStack = mediumStack;
     float etaIOver = -1.0f;
@@ -901,22 +939,38 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
             if (Dot(ns, wo) < 0.0f) ns = -ns;
         } else {
             if (Dot(ng, ns) < 0.0f) ns = -ns;
+            enteringGlass = (Dot(ng, wo) > 0.0f);
             if ((mat.flags & kMatFlagThinWalled) == 0u) {
-                bool entering = (Dot(ng, wo) > 0.0f);
                 DielectricInterfaceInfo di =
-                    ResolveDielectricInterface(mediumStack, matId, entering, scene.materials);
+                    (heroLambda != 0.0f)
+                        ? ResolveDielectricInterfaceSpectral(
+                              mediumStack, matId, enteringGlass, scene.materials,
+                              scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
+                              scene.materialSpectral, scene.materialSpectralCount,
+                              fabsf(heroLambda), &isDispersive)
+                        : ResolveDielectricInterface(mediumStack, matId, enteringGlass,
+                                                     scene.materials);
                 if (di.isFalseInterface) {
                     if (static_cast<int>(depth) + 1 < maxDepth) {
                         Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, -wo);
                         PushNextRay(nextRays, Ray(nextOrig, -wo, kInfinity), beta, ns, 1.0f, pix,
                                     kPixelFlagSpecular, di.transmittedStack, nextConeWidth,
-                                    nextConeSpread, rayTime, heroLambda);
+                                    nextConeSpread, rayTime, heroLambda, betaW);
                     }
                     return;
                 }
                 etaIOver = di.etaI;
                 etaTOver = di.etaT;
                 nextTransmittedStack = di.transmittedStack;
+            } else if (heroLambda != 0.0f) {
+                uint16_t gmId = static_cast<uint16_t>(matId & 0xFFFFu);
+                isDispersive = IsMaterialDispersive(mat, scene.materialSpectral,
+                                                    scene.materialSpectralCount, gmId);
+                float eLam = EvalDielectricEtaAtLambda(
+                    mat, scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
+                    scene.materialSpectral, scene.materialSpectralCount, gmId, fabsf(heroLambda));
+                etaIOver = 1.0f;
+                etaTOver = eLam;
             }
         }
     } else {
@@ -949,6 +1003,9 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         bool neeIsDelta = false;
         Vec3f neeWi(0.0f);
         Vec3f neeRad(0.0f);
+        int32_t neeSpdId = -1;
+        Vec3f neeTexScale(1.0f);
+        bool neeHasTex = false;
         float neePdf = 0.0f;
         float neeTMax = kInfinity;
         Point3f shadowOrig(0.0f);
@@ -983,16 +1040,20 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                     float segLen = Length(seg);
                     if (segLen > 1e-4f) {
                         Vec3f rad = ls.radiance;
+                        int32_t spd = scene.lights[ls.lightIdx].spdId;
                         if (ls.emissiveTexId >= 0 &&
                             static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
                             float4 emTex =
                                 tex2D<float4>(scene.textures[ls.emissiveTexId], ls.uv.x, ls.uv.y);
-                            rad *= Vec3f(emTex.x, emTex.y, emTex.z);
+                            neeTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
+                            neeHasTex = true;
+                            rad *= neeTexScale;
                         }
-                        if (Luminance(rad) > 0.0f) {
+                        if (Luminance(rad) > 0.0f || spd >= 0) {
                             neeValid = true;
                             neeWi = seg / segLen;
                             neeRad = rad;
+                            neeSpdId = spd;
                             neePdf = lightPdf;
                             neeTMax = segLen * 0.999f;
                         }
@@ -1017,6 +1078,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 neeIsDelta = true;
                 neeWi = ps.wi;
                 neeRad = ps.radiance;
+                neeSpdId = scene.punctualLights[pIdx].spdId;
                 neePdf =
                     (pPunct / static_cast<float>(scene.punctualLightCount)) * fmaxf(ps.pdf, 1e-8f);
                 neeTMax = ps.tMax;
@@ -1026,29 +1088,58 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
 
         if (neeValid) {
             Vec3f wiLocal = frame.ToLocal(neeWi);
-            float bsdfPdf = 0.0f;
-            Vec3f f(0.0f);
-            if constexpr (kCategoryMode == 0) {
-                f = EvalMatteBSDF(mat, woLocal, wiLocal, &bsdfPdf);
-            } else if constexpr (kCategoryMode == 1) {
-                f = EvalGlossyBSDF(mat, woLocal, wiLocal, &bsdfPdf);
-            } else {
-                f = EvalGlassMirrorBSDF(mat, woLocal, wiLocal, &bsdfPdf, etaIOver, etaTOver);
-            }
             float cosSurf = fabsf(Dot(ns, neeWi));
-            if ((neeIsDelta || bsdfPdf > 1e-6f) && cosSurf > 0.0f && Luminance(f) > 0.0f) {
-                float misWeight = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
-                Vec3f ld = beta * f * neeRad * (cosSurf * misWeight / neePdf);
-                if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
-                if (IsFinite(ld) && Luminance(ld) > 0.0f) {
-                    uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
-                    PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax), ld, shadowPix, rayTime,
-                                  heroLambda);
-                    if constexpr (kCategoryMode < 2) {
-                        if (guidingTrain.cellIdx != nullptr) {
-                            uint32_t gCell =
-                                HashGuidingCell(p, scene.worldBoundsMin, scene.worldBoundsInvDiag);
-                            PushGuidingTrain(guidingTrain, gCell, neeWi, Luminance(ld));
+            if (heroLambda != 0.0f && cosSurf > 0.0f) {
+                float bsdfPdf = 0.0f;
+                float4 f4 = EvalMaterialBsdfSpectral4<kCategoryMode>(
+                    scene, mat, matId, woLocal, wiLocal, heroLambda, 0u, etaIOver, etaTOver,
+                    mediumStack, enteringGlass, &bsdfPdf);
+                if ((neeIsDelta || bsdfPdf > 1e-6f) && MaxComponent4(f4) > 0.0f) {
+                    float misWeight = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
+                    float4 rad4 = EvalRgbOrSpd4(scene, neeRad, neeSpdId, heroLambda);
+                    if (neeSpdId >= 0 && neeHasTex) {
+                        rad4 = Mul4(rad4, EvalRgbOrSpd4(scene, neeTexScale, -1, heroLambda));
+                    }
+                    float4 ld4 = Scale4(Mul4(Mul4(beta4, f4), rad4), cosSurf * misWeight / neePdf);
+                    if (depth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
+                    if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
+                        uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
+                        PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax), BetaVec3(ld4),
+                                      shadowPix, rayTime, heroLambda, ld4.w);
+                        if constexpr (kCategoryMode < 2) {
+                            if (guidingTrain.cellIdx != nullptr) {
+                                uint32_t gCell = HashGuidingCell(p, scene.worldBoundsMin,
+                                                                 scene.worldBoundsInvDiag);
+                                PushGuidingTrain(guidingTrain, gCell, neeWi,
+                                                 MeanActive4(ld4, heroLambda));
+                            }
+                        }
+                    }
+                }
+            } else if (cosSurf > 0.0f) {
+                float bsdfPdf = 0.0f;
+                Vec3f f(0.0f);
+                if constexpr (kCategoryMode == 0) {
+                    f = EvalMatteBSDF(mat, woLocal, wiLocal, &bsdfPdf);
+                } else if constexpr (kCategoryMode == 1) {
+                    f = EvalGlossyBSDF(mat, woLocal, wiLocal, &bsdfPdf);
+                } else {
+                    f = EvalGlassMirrorBSDF(mat, woLocal, wiLocal, &bsdfPdf, etaIOver, etaTOver);
+                }
+                if ((neeIsDelta || bsdfPdf > 1e-6f) && Luminance(f) > 0.0f) {
+                    float misWeight = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
+                    Vec3f ld = beta * f * neeRad * (cosSurf * misWeight / neePdf);
+                    if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
+                    if (IsFinite(ld) && Luminance(ld) > 0.0f) {
+                        uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
+                        PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax), ld, shadowPix,
+                                      rayTime, heroLambda);
+                        if constexpr (kCategoryMode < 2) {
+                            if (guidingTrain.cellIdx != nullptr) {
+                                uint32_t gCell = HashGuidingCell(p, scene.worldBoundsMin,
+                                                                 scene.worldBoundsInvDiag);
+                                PushGuidingTrain(guidingTrain, gCell, neeWi, Luminance(ld));
+                            }
                         }
                     }
                 }
@@ -1059,13 +1150,15 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         if (!isSmoothDelta && enableSmsCaustics && scene.specularTriCount > 0u) {
             Ray smsRay;
             Vec3f smsRad(0.0f);
-            if (TrySmsCausticShadowRay(scene, p, ng, ns, mat, wo, sampleIdx, seed, &smsRay,
-                                       &smsRad)) {
-                Vec3f ld = beta * smsRad;
-                if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
-                if (IsFinite(ld) && Luminance(ld) > 0.0f) {
+            float4 smsRad4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (TrySmsCausticShadowRay(scene, p, ng, ns, mat, wo, sampleIdx, seed, &smsRay, &smsRad,
+                                       heroLambda, &smsRad4)) {
+                float4 ld4 = Mul4(beta4, smsRad4);
+                if (depth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
+                if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
                     uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
-                    PushShadowRay(shadowQ, smsRay, ld, shadowPix, rayTime, heroLambda);
+                    PushShadowRay(shadowQ, smsRay, BetaVec3(ld4), shadowPix, rayTime, heroLambda,
+                                  ld4.w);
                 }
             }
         }
@@ -1141,8 +1234,22 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     }
 
     float cosTerm = bs.isDelta ? fabsf(bs.wiLocal.z) : fabsf(Dot(ns, wiWorld));
-    Vec3f newBeta = beta * bs.f * (cosTerm / bs.pdf);
-    if (!IsFinite(newBeta) || MaxComponent(newBeta) <= 0.0f) {
+    float4 newBeta4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (heroLambda != 0.0f) {
+        bool termSec = false;
+        float4 w4 = EvalSampledBsdfWeight4<kCategoryMode>(
+            scene, mat, matId, woLocal, bs, mediumStack, enteringGlass, isDispersive, etaIOver,
+            etaTOver, heroLambda, 0u, &termSec);
+        newBeta4 = Mul4(beta4, w4);
+        if (termSec && heroLambda > 0.0f) {
+            heroLambda = -heroLambda;
+            newBeta4 = TerminateSecondary4(newBeta4);
+        }
+    } else {
+        Vec3f nb = beta * bs.f * (cosTerm / bs.pdf);
+        newBeta4 = make_float4(nb.x, nb.y, nb.z, 0.0f);
+    }
+    if (!IsFinite4(newBeta4) || MaxComponent4(newBeta4) <= 0.0f) {
         if constexpr (kCategoryMode != 2 && kRestirMode) {
             if (canGi) {
                 giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1154,14 +1261,14 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     if constexpr (kCategoryMode < 2) {
         if (guidingTrain.cellIdx != nullptr) {
             uint32_t gCell = HashGuidingCell(p, scene.worldBoundsMin, scene.worldBoundsInvDiag);
-            PushGuidingTrain(guidingTrain, gCell, wiWorld, MaxComponent(newBeta) * 0.25f);
+            PushGuidingTrain(guidingTrain, gCell, wiWorld, MaxComponent4(newBeta4) * 0.25f);
         }
     }
 
     // Russian Roulette
     float rrProb = 1.0f;
     if (static_cast<int>(depth) >= rrStartDepth) {
-        float qProb = fminf(0.95f, MaxComponent(newBeta));
+        float qProb = fminf(0.95f, MaxComponent4(newBeta4));
         float uRR = SobolSample1D(sampleIdx, basePair * 2u + 6u, HashCombine(seed, 0x165667B1u));
         if (uRR >= qProb) {
             if constexpr (kCategoryMode != 2 && kRestirMode) {
@@ -1173,16 +1280,23 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
             return;
         }
         rrProb = qProb;
-        newBeta = newBeta / fmaxf(qProb, 1e-4f);
+        newBeta4 = Scale4(newBeta4, 1.0f / fmaxf(qProb, 1e-4f));
     }
 
-    Vec3f outBeta = newBeta;
+    float4 outBeta4 = newBeta4;
     if constexpr (kCategoryMode != 2 && kRestirMode) {
         if (canGi && !bs.isDelta) {
             float effPdf = bs.pdf * rrProb;
-            giCap.bounceBetaPdf[pix] = make_float4(newBeta.x, newBeta.y, newBeta.z, effPdf);
+            Vec3f giFallbackBeta = (heroLambda != 0.0f) ? (Vec3f(MeanActive4(beta4, heroLambda)) *
+                                                           bs.f * (cosTerm / fmaxf(1e-7f, effPdf)))
+                                                        : BetaVec3(newBeta4);
+            giCap.bounceBetaPdf[pix] =
+                make_float4(giFallbackBeta.x, giFallbackBeta.y, giFallbackBeta.z, effPdf);
             giCap.giValid[pix] = 1u;
-            outBeta = Vec3f(1.0f);
+            outBeta4 = (heroLambda < 0.0f)
+                           ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
+                           : ((heroLambda > 0.0f) ? make_float4(1.0f, 1.0f, 1.0f, 1.0f)
+                                                  : make_float4(1.0f, 1.0f, 1.0f, 0.0f));
         }
     }
 
@@ -1191,11 +1305,11 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         (bs.isDelta ? kPixelFlagSpecular : 0u) | (handleByRestir ? kPixelFlagRestirHandled : 0u);
     uint64_t outStack = bs.isTransmission ? nextTransmittedStack : mediumStack;
     float outSpread = nextConeSpread + (bs.isDelta ? 0.0f : (mat.roughness * 0.25f));
-    PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), outBeta, ns, bs.pdf, pix, nextFlags,
-                outStack, nextConeWidth, outSpread, rayTime, heroLambda);
+    PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(outBeta4), ns, bs.pdf, pix,
+                nextFlags, outStack, nextConeWidth, outSpread, rayTime, heroLambda, outBeta4.w);
 }
 
-__global__ __launch_bounds__(128, 4) void EvalMatteKernel(
+__global__ __launch_bounds__(128, 3) void EvalMatteKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, const GuidingCell* guidingCells,
@@ -1214,7 +1328,7 @@ __global__ __launch_bounds__(128, 4) void EvalMatteKernel(
     }
 }
 
-__global__ __launch_bounds__(128, 4) void EvalMatteRestirKernel(
+__global__ __launch_bounds__(128, 3) void EvalMatteRestirKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, PrimaryGBuffer::View restirGb,
@@ -1232,7 +1346,7 @@ __global__ __launch_bounds__(128, 4) void EvalMatteRestirKernel(
     }
 }
 
-__global__ __launch_bounds__(128, 4) void EvalGlossyKernel(
+__global__ __launch_bounds__(128, 3) void EvalGlossyKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, const GuidingCell* guidingCells,
@@ -1251,7 +1365,7 @@ __global__ __launch_bounds__(128, 4) void EvalGlossyKernel(
     }
 }
 
-__global__ __launch_bounds__(128, 4) void EvalGlossyRestirKernel(
+__global__ __launch_bounds__(128, 3) void EvalGlossyRestirKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, PrimaryGBuffer::View restirGb,
@@ -1269,7 +1383,7 @@ __global__ __launch_bounds__(128, 4) void EvalGlossyRestirKernel(
     }
 }
 
-__global__ __launch_bounds__(128, 4) void EvalGlassMirrorKernel(
+__global__ __launch_bounds__(128, 3) void EvalGlassMirrorKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film) {
@@ -1286,7 +1400,7 @@ __global__ __launch_bounds__(128, 4) void EvalGlassMirrorKernel(
     }
 }
 
-__global__ __launch_bounds__(128, 3) void EvalSpecialMaterialsKernel(
+__global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film) {
@@ -1313,6 +1427,8 @@ __global__ __launch_bounds__(128, 3) void EvalSpecialMaterialsKernel(
         float footprint = (q.coneFootprint != nullptr) ? q.coneFootprint[i] : 0.0f;
         float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
         float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
+        float betaW = (q.betaW != nullptr) ? q.betaW[i] : 0.0f;
+        float4 beta4 = MakeBeta4(beta, betaW);
 
         if (mat.albedoTexId >= 0 && static_cast<uint32_t>(mat.albedoTexId) < scene.textureCount) {
             float lod =
@@ -1322,9 +1438,6 @@ __global__ __launch_bounds__(128, 3) void EvalSpecialMaterialsKernel(
                     : 0.0f;
             float4 t = tex2DLod<float4>(scene.textures[mat.albedoTexId], uv.x, uv.y, lod);
             mat.albedo *= Vec3f(t.x, t.y, t.z);
-        }
-        if (heroLambda > 0.0f) {
-            ApplySpectralMaterialParams(&mat, heroLambda, fabsf(Dot(ns, wo)));
         }
 
         if (depth == 0u) {
@@ -1369,6 +1482,7 @@ __global__ __launch_bounds__(128, 3) void EvalSpecialMaterialsKernel(
             bool neeIsDelta = false;
             Vec3f neeWi(0.0f);
             Vec3f neeRad(0.0f);
+            int32_t neeSpdId = -1;
             float neePdf = 0.0f;
             float neeTMax = kInfinity;
             Point3f shadowOrig(0.0f);
@@ -1401,6 +1515,7 @@ __global__ __launch_bounds__(128, 3) void EvalSpecialMaterialsKernel(
                             neeValid = true;
                             neeWi = seg / segLen;
                             neeRad = ls.radiance;
+                            neeSpdId = scene.lights[ls.lightIdx].spdId;
                             neePdf = lightPdf;
                             neeTMax = segLen * 0.999f;
                         }
@@ -1420,6 +1535,7 @@ __global__ __launch_bounds__(128, 3) void EvalSpecialMaterialsKernel(
                     neeIsDelta = true;
                     neeWi = ps.wi;
                     neeRad = ps.radiance;
+                    neeSpdId = scene.punctualLights[pIdx].spdId;
                     neePdf = (pPunct / static_cast<float>(scene.punctualLightCount)) *
                              fmaxf(ps.pdf, 1e-8f);
                     neeTMax = ps.tMax;
@@ -1429,20 +1545,38 @@ __global__ __launch_bounds__(128, 3) void EvalSpecialMaterialsKernel(
 
             if (neeValid) {
                 Vec3f wiLocal = frame.ToLocal(neeWi);
-                float bsdfPdf = 0.0f;
-                Vec3f f =
-                    (mType == MaterialType::kHair)
-                        ? EvalHairBSDF(mat, woLocal, wiLocal, &bsdfPdf)
-                        : EvalLayeredBSDF(mat, scene.materials, woLocal, wiLocal, seed, &bsdfPdf);
                 float cosSurf = fabsf(Dot(ns, neeWi));
-                if ((neeIsDelta || bsdfPdf > 1e-6f) && cosSurf > 0.0f && Luminance(f) > 0.0f) {
-                    float misW = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
-                    Vec3f ld = beta * f * neeRad * (cosSurf * misW / neePdf);
-                    if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
-                    if (IsFinite(ld) && Luminance(ld) > 0.0f) {
-                        uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
-                        PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax), ld, shadowPix,
-                                      rayTime, heroLambda);
+                if (heroLambda != 0.0f && cosSurf > 0.0f) {
+                    float bsdfPdf = 0.0f;
+                    float4 f4 = EvalMaterialBsdfSpectral4<3>(scene, mat, matId, woLocal, wiLocal,
+                                                             heroLambda, seed, 1.0f, mat.eta,
+                                                             mediumStack, true, &bsdfPdf);
+                    if ((neeIsDelta || bsdfPdf > 1e-6f) && MaxComponent4(f4) > 0.0f) {
+                        float misW = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
+                        float4 rad4 = EvalRgbOrSpd4(scene, neeRad, neeSpdId, heroLambda);
+                        float4 ld4 = Scale4(Mul4(Mul4(beta4, f4), rad4), cosSurf * misW / neePdf);
+                        if (depth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
+                        if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
+                            uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
+                            PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax), BetaVec3(ld4),
+                                          shadowPix, rayTime, heroLambda, ld4.w);
+                        }
+                    }
+                } else if (cosSurf > 0.0f) {
+                    float bsdfPdf = 0.0f;
+                    Vec3f f = (mType == MaterialType::kHair)
+                                  ? EvalHairBSDF(mat, woLocal, wiLocal, &bsdfPdf)
+                                  : EvalLayeredBSDF(mat, scene.materials, woLocal, wiLocal, seed,
+                                                    &bsdfPdf);
+                    if ((neeIsDelta || bsdfPdf > 1e-6f) && Luminance(f) > 0.0f) {
+                        float misW = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
+                        Vec3f ld = beta * f * neeRad * (cosSurf * misW / neePdf);
+                        if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
+                        if (IsFinite(ld) && Luminance(ld) > 0.0f) {
+                            uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
+                            PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax), ld, shadowPix,
+                                          rayTime, heroLambda);
+                        }
                     }
                 }
             }
@@ -1461,7 +1595,7 @@ __global__ __launch_bounds__(128, 3) void EvalSpecialMaterialsKernel(
                 Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
                 PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), beta, ns, 1.0f, pix,
                             kPixelFlagSpecular, mediumStack, coneWidth, coneSpread, rayTime,
-                            heroLambda);
+                            heroLambda, betaW);
             } else {
                 Vec3f wiLocal;
                 if (Refract(woLocal, Normal3f(0.0f, 0.0f, 1.0f), 1.0f / mat.eta, &wiLocal)) {
@@ -1471,7 +1605,7 @@ __global__ __launch_bounds__(128, 3) void EvalSpecialMaterialsKernel(
                         mediumStack, static_cast<uint16_t>(matId), scene.materials);
                     PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), beta, ns, 1.0f, pix,
                                 kPixelFlagSubsurface, nextStack, coneWidth, coneSpread, rayTime,
-                                heroLambda);
+                                heroLambda, betaW);
                 }
             }
             continue;
@@ -1485,20 +1619,29 @@ __global__ __launch_bounds__(128, 3) void EvalSpecialMaterialsKernel(
 
         Vec3f wiWorld = Normalize(frame.ToWorld(bs.wiLocal));
         float cosTerm = bs.isDelta ? fabsf(bs.wiLocal.z) : fabsf(Dot(ns, wiWorld));
-        Vec3f newBeta = beta * bs.f * (cosTerm / bs.pdf);
-        if (!IsFinite(newBeta) || MaxComponent(newBeta) <= 0.0f) continue;
+        float4 newBeta4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (heroLambda != 0.0f) {
+            bool termSec = false;
+            float4 w4 = EvalSampledBsdfWeight4<3>(scene, mat, matId, woLocal, bs, mediumStack, true,
+                                                  false, 1.0f, mat.eta, heroLambda, seed, &termSec);
+            newBeta4 = Mul4(beta4, w4);
+        } else {
+            Vec3f nb = beta * bs.f * (cosTerm / bs.pdf);
+            newBeta4 = make_float4(nb.x, nb.y, nb.z, 0.0f);
+        }
+        if (!IsFinite4(newBeta4) || MaxComponent4(newBeta4) <= 0.0f) continue;
 
         if (static_cast<int>(depth) >= rrStartDepth) {
-            float qProb = fminf(0.95f, MaxComponent(newBeta));
+            float qProb = fminf(0.95f, MaxComponent4(newBeta4));
             float uRR = SobolSample1D(sampleIdx, baseDim * 2u + 4u, HashCombine(seed, 0x165667B1u));
             if (uRR >= qProb) continue;
-            newBeta = newBeta / fmaxf(qProb, 1e-4f);
+            newBeta4 = Scale4(newBeta4, 1.0f / fmaxf(qProb, 1e-4f));
         }
 
         Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
-        PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), newBeta, ns, bs.pdf, pix,
-                    bs.isDelta ? kPixelFlagSpecular : 0u, mediumStack, coneWidth,
-                    coneSpread + mat.roughness * 0.25f, rayTime, heroLambda);
+        PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(newBeta4), ns, bs.pdf,
+                    pix, bs.isDelta ? kPixelFlagSpecular : 0u, mediumStack, coneWidth,
+                    coneSpread + mat.roughness * 0.25f, rayTime, heroLambda, newBeta4.w);
     }
 }
 
@@ -1523,6 +1666,8 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
         uint64_t mediumStack = sq.mediumStack[i];
         float rayTime = (sq.rayTime != nullptr) ? sq.rayTime[i] : 0.0f;
         float heroLambda = (sq.heroLambda != nullptr) ? sq.heroLambda[i] : 0.0f;
+        float betaW = (sq.betaW != nullptr) ? sq.betaW[i] : 0.0f;
+        float4 beta4 = MakeBeta4(beta, betaW);
         uint16_t sssMatId = TopMediumMatId(mediumStack);
         if (sssMatId == kAirMediumMatId) sssMatId = static_cast<uint16_t>(sq.matId[i]);
         const GpuMaterial& mat = scene.materials[sssMatId];
@@ -1539,6 +1684,22 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
                        invertAlbedo(mat.albedo.z));
         Vec3f sigmaS = alphaSss * sigmaT;
 
+        float4 sigmaT4 = make_float4(sigmaT.x, sigmaT.y, sigmaT.z, 0.0f);
+        float4 sigmaS4 = make_float4(sigmaS.x, sigmaS.y, sigmaS.z, 0.0f);
+        if (heroLambda != 0.0f) {
+            float4 alb4 = EvalRgbOrSpd4(scene, mat.albedo, -1, heroLambda);
+            float4 mfp4 = EvalRgbOrSpd4(scene, mfp, -1, heroLambda);
+            sigmaT4 = make_float4(1.0f / fmaxf(1e-4f, mfp4.x),
+                                  (heroLambda < 0.0f) ? 0.0f : (1.0f / fmaxf(1e-4f, mfp4.y)),
+                                  (heroLambda < 0.0f) ? 0.0f : (1.0f / fmaxf(1e-4f, mfp4.z)),
+                                  (heroLambda < 0.0f) ? 0.0f : (1.0f / fmaxf(1e-4f, mfp4.w)));
+            float4 a4 =
+                make_float4(invertAlbedo(alb4.x), (heroLambda < 0.0f) ? 0.0f : invertAlbedo(alb4.y),
+                            (heroLambda < 0.0f) ? 0.0f : invertAlbedo(alb4.z),
+                            (heroLambda < 0.0f) ? 0.0f : invertAlbedo(alb4.w));
+            sigmaS4 = Mul4(a4, sigmaT4);
+        }
+
         uint32_t seed = HashCombine(pix, depth * 0x9E3779B9u + 0x517CC1B7u);
         uint32_t sssPair = (depth * 4u) & 28u;
         uint32_t sssBase = sssPair * 2u;
@@ -1548,33 +1709,69 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
         Vec2f uNeeDir = SobolSample2D(sampleIdx, sssPair + 2u, HashCombine(seed, 0xA24BAED4u));
         Vec2f uBounceDir = SobolSample2D(sampleIdx, sssPair + 3u, HashCombine(seed, 0x7F4A7C15u));
 
-        float sigChan =
-            (uChan < 0.333333f) ? sigmaT.x : ((uChan < 0.666667f) ? sigmaT.y : sigmaT.z);
+        float sigChan = 1e-5f;
+        if (heroLambda == 0.0f) {
+            sigChan = (uChan < 0.333333f) ? sigmaT.x : ((uChan < 0.666667f) ? sigmaT.y : sigmaT.z);
+        } else if (heroLambda < 0.0f) {
+            sigChan = sigmaT4.x;
+        } else {
+            sigChan =
+                (uChan < 0.25f)
+                    ? sigmaT4.x
+                    : ((uChan < 0.50f) ? sigmaT4.y : ((uChan < 0.75f) ? sigmaT4.z : sigmaT4.w));
+        }
         float ts = -logf(fmaxf(1e-6f, 1.0f - uDist)) / fmaxf(1e-5f, sigChan);
 
         if (ts < hitT) {
             Point3f pWalk = p + wo * (hitT - ts);
-            Vec3f tr(expf(-sigmaT.x * ts), expf(-sigmaT.y * ts), expf(-sigmaT.z * ts));
-            float avgPdf = (sigmaT.x * tr.x + sigmaT.y * tr.y + sigmaT.z * tr.z) * (1.0f / 3.0f);
-            Vec3f newBeta = beta * (sigmaS * tr / fmaxf(1e-8f, avgPdf));
-            if (!IsFinite(newBeta) || MaxComponent(newBeta) <= 0.0f) continue;
+            float4 newBeta4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (heroLambda != 0.0f) {
+                float4 tr4 = make_float4(expf(-sigmaT4.x * ts),
+                                         (heroLambda < 0.0f) ? 0.0f : expf(-sigmaT4.y * ts),
+                                         (heroLambda < 0.0f) ? 0.0f : expf(-sigmaT4.z * ts),
+                                         (heroLambda < 0.0f) ? 0.0f : expf(-sigmaT4.w * ts));
+                float avgPdf = (heroLambda < 0.0f)
+                                   ? (sigmaT4.x * tr4.x)
+                                   : (0.25f * (sigmaT4.x * tr4.x + sigmaT4.y * tr4.y +
+                                               sigmaT4.z * tr4.z + sigmaT4.w * tr4.w));
+                newBeta4 = Scale4(Mul4(beta4, Mul4(sigmaS4, tr4)), 1.0f / fmaxf(1e-8f, avgPdf));
+            } else {
+                Vec3f tr(expf(-sigmaT.x * ts), expf(-sigmaT.y * ts), expf(-sigmaT.z * ts));
+                float avgPdf =
+                    (sigmaT.x * tr.x + sigmaT.y * tr.y + sigmaT.z * tr.z) * (1.0f / 3.0f);
+                Vec3f nb = beta * (sigmaS * tr / fmaxf(1e-8f, avgPdf));
+                newBeta4 = make_float4(nb.x, nb.y, nb.z, 0.0f);
+            }
+            if (!IsFinite4(newBeta4) || MaxComponent4(newBeta4) <= 0.0f) continue;
 
             if (static_cast<int>(depth) >= rrStartDepth) {
-                float qProb = fminf(0.95f, MaxComponent(newBeta));
+                float qProb = fminf(0.95f, MaxComponent4(newBeta4));
                 float uRR = SobolSample1D(sampleIdx, sssBase + 2u, HashCombine(seed, 0x165667B1u));
                 if (uRR >= qProb) continue;
-                newBeta = newBeta / fmaxf(qProb, 1e-4f);
+                newBeta4 = Scale4(newBeta4, 1.0f / fmaxf(qProb, 1e-4f));
             }
 
             Vec3f wiWorld = SampleHenyeyGreenstein(-wo, mat.sssAnisotropy, uBounceDir, nullptr);
-            PushNextRay(nextRays, Ray(pWalk, wiWorld, kInfinity), newBeta, ns, 1.0f, pix,
+            PushNextRay(nextRays, Ray(pWalk, wiWorld, kInfinity), BetaVec3(newBeta4), ns, 1.0f, pix,
                         kPixelFlagSubsurface, mediumStack, sq.coneWidth[i], sq.coneSpread[i],
-                        rayTime, heroLambda);
+                        rayTime, heroLambda, newBeta4.w);
         } else {
-            Vec3f tr(expf(-sigmaT.x * hitT), expf(-sigmaT.y * hitT), expf(-sigmaT.z * hitT));
-            float avgTr = (tr.x + tr.y + tr.z) * (1.0f / 3.0f);
-            Vec3f exitBeta = beta * (tr / fmaxf(1e-8f, avgTr));
-            if (!IsFinite(exitBeta) || MaxComponent(exitBeta) <= 0.0f) continue;
+            float4 exitBeta4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (heroLambda != 0.0f) {
+                float4 tr4 = make_float4(expf(-sigmaT4.x * hitT),
+                                         (heroLambda < 0.0f) ? 0.0f : expf(-sigmaT4.y * hitT),
+                                         (heroLambda < 0.0f) ? 0.0f : expf(-sigmaT4.z * hitT),
+                                         (heroLambda < 0.0f) ? 0.0f : expf(-sigmaT4.w * hitT));
+                float avgTr =
+                    (heroLambda < 0.0f) ? tr4.x : (0.25f * (tr4.x + tr4.y + tr4.z + tr4.w));
+                exitBeta4 = Scale4(Mul4(beta4, tr4), 1.0f / fmaxf(1e-8f, avgTr));
+            } else {
+                Vec3f tr(expf(-sigmaT.x * hitT), expf(-sigmaT.y * hitT), expf(-sigmaT.z * hitT));
+                float avgTr = (tr.x + tr.y + tr.z) * (1.0f / 3.0f);
+                Vec3f eb = beta * (tr / fmaxf(1e-8f, avgTr));
+                exitBeta4 = make_float4(eb.x, eb.y, eb.z, 0.0f);
+            }
+            if (!IsFinite4(exitBeta4) || MaxComponent4(exitBeta4) <= 0.0f) continue;
 
             Normal3f nOut = (Dot(ng, wo) < 0.0f) ? -ng : ng;
             Normal3f nsOut = (Dot(ns, nOut) < 0.0f) ? -ns : ns;
@@ -1584,9 +1781,9 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
             if (uExitF < F) {
                 Vec3f wiWorld = Normalize(Reflect(wo, nsOut));
                 Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
-                PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), exitBeta, nsOut, 1.0f, pix,
-                            kPixelFlagSubsurface, mediumStack, sq.coneWidth[i], sq.coneSpread[i],
-                            rayTime, heroLambda);
+                PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(exitBeta4), nsOut,
+                            1.0f, pix, kPixelFlagSubsurface, mediumStack, sq.coneWidth[i],
+                            sq.coneSpread[i], rayTime, heroLambda, exitBeta4.w);
             } else {
                 uint64_t outStack = RemoveMediumMatId(mediumStack, sssMatId);
                 // Outside normal points away from interior (-nOut)
@@ -1610,6 +1807,7 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
                     bool neeIsDelta = false;
                     Vec3f neeWi(0.0f);
                     Vec3f neeRad(0.0f);
+                    int32_t neeSpdId = -1;
                     float neePdf = 0.0f;
                     float neeTMax = kInfinity;
                     Point3f shadowOrig(0.0f);
@@ -1639,6 +1837,7 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
                                     neeValid = true;
                                     neeWi = seg / segLen;
                                     neeRad = ls.radiance;
+                                    neeSpdId = scene.lights[ls.lightIdx].spdId;
                                     neePdf = ls.areaPdf * pArea;
                                     neeTMax = segLen * 0.999f;
                                 }
@@ -1658,6 +1857,7 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
                             neeIsDelta = true;
                             neeWi = ps.wi;
                             neeRad = ps.radiance;
+                            neeSpdId = scene.punctualLights[pIdx].spdId;
                             neePdf = (pPunct / static_cast<float>(scene.punctualLightCount)) *
                                      fmaxf(ps.pdf, 1e-8f);
                             neeTMax = ps.tMax;
@@ -1670,13 +1870,20 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
                             float misW = neeIsDelta ? 1.0f
                                                     : PowerHeuristic(1, neePdf, 1,
                                                                      CosineHemispherePdf(cosSurf));
-                            Vec3f ld = exitBeta * neeRad * (kInvPi * cosSurf * misW / neePdf);
-                            if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
-                            if (IsFinite(ld) && Luminance(ld) > 0.0f) {
+                            float scalarW = kInvPi * cosSurf * misW / neePdf;
+                            float4 ld4 =
+                                (heroLambda != 0.0f)
+                                    ? Scale4(Mul4(exitBeta4, EvalRgbOrSpd4(scene, neeRad, neeSpdId,
+                                                                           heroLambda)),
+                                             scalarW)
+                                    : Scale4(MakeBeta4(BetaVec3(exitBeta4) * neeRad, 0.0f),
+                                             scalarW);
+                            if (depth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
+                            if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
                                 uint32_t shadowPix =
                                     (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
-                                PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax), ld,
-                                              shadowPix, rayTime, heroLambda);
+                                PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax),
+                                              BetaVec3(ld4), shadowPix, rayTime, heroLambda, ld4.w);
                             }
                         }
                     }
@@ -1685,9 +1892,9 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
                 Vec3f wiLocal = SampleCosineHemisphere(uBounceDir);
                 Vec3f wiWorld = Normalize(frame.ToWorld(wiLocal));
                 Point3f nextOrig = OffsetRayOriginDist(p, errDist, ngSurf, wiWorld);
-                PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), exitBeta, nSurf,
+                PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(exitBeta4), nSurf,
                             CosineHemispherePdf(wiLocal.z), pix, 0u, outStack, sq.coneWidth[i],
-                            sq.coneSpread[i] + 0.15f, rayTime, heroLambda);
+                            sq.coneSpread[i] + 0.15f, rayTime, heroLambda, exitBeta4.w);
             }
         }
     }
@@ -1750,18 +1957,16 @@ TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_
                 uint32_t pix = UnpackRayPixel(rawPix);
                 bool isDirect = (rawPix & kShadowFlagDirect) != 0u;
                 Vec3f ld(shadowQ.ldR[i], shadowQ.ldG[i], shadowQ.ldB[i]);
+                float heroLambda = (shadowQ.heroLambda != nullptr) ? shadowQ.heroLambda[i] : 0.0f;
+                float ldW = (shadowQ.ldW != nullptr) ? shadowQ.ldW[i] : 0.0f;
+                float4 ld4 = MakeBeta4(ld, ldW);
                 if (scene.mediumCount > 0u) {
-                    ld *= EvaluateMediaTransmittance(scene.media, scene.mediumCount,
-                                                     scene.volumeTextures, scene.volumeMajorants,
-                                                     ray, alphaHash);
+                    ld4 = Mul4(ld4, EvaluateMediaTransmittance4(scene, ray, alphaHash, heroLambda));
                 }
-                if (Luminance(ld) > 0.0f) {
-                    float heroLambda =
-                        (shadowQ.heroLambda != nullptr) ? shadowQ.heroLambda[i] : 0.0f;
-                    if (heroLambda > 0.0f) {
-                        ld = SpectralSampleToLinearRGB(EvalRgbSpectrum(ld, heroLambda), heroLambda);
-                    }
-                    AddFilmRadiance(film, pix, ld, isDirect);
+                if (MeanActive4(ld4, heroLambda) > 0.0f) {
+                    Vec3f rgb = (heroLambda != 0.0f) ? SpectralToLinearRGB4(ld4, heroLambda)
+                                                     : BetaVec3(ld4);
+                    AddFilmRadiance(film, pix, rgb, isDirect);
                 }
             }
         }
@@ -1794,17 +1999,21 @@ __global__ __launch_bounds__(128, 4) void TraceShadowRaysTLASKernel(
 // Participating Media & Volumetrics (Homogeneous + Heterogeneous 3D DDA)
 // ---------------------------------------------------------------------------
 __device__ __noinline__ void TrackRayThroughMedia(const DeviceSceneView& scene, const Ray& ray,
-                                                  float hitT, uint32_t seed, Vec3f* betaIO,
-                                                  bool* scatteredOut, float* scatterTOut,
-                                                  float* scatterGOut, Vec3f* emissionOut) {
-    Vec3f origBeta = *betaIO;
+                                                  float hitT, uint32_t seed, float heroLambda,
+                                                  float4* beta4IO, bool* scatteredOut,
+                                                  float* scatterTOut, float* scatterGOut,
+                                                  float4* emission4Out) {
+    float4 origBeta4 = *beta4IO;
     bool scattered = false;
     bool absorbed = false;
     float bestT = hitT;
     uint32_t bestMed = 0xFFFFFFFFu;
     float bestG = 0.0f;
-    Vec3f bestWeight(1.0f);
-    Vec3f bestEmit(0.0f);
+    float4 one4 = (heroLambda < 0.0f) ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
+                                      : ((heroLambda > 0.0f) ? make_float4(1.0f, 1.0f, 1.0f, 1.0f)
+                                                             : make_float4(1.0f, 1.0f, 1.0f, 0.0f));
+    float4 bestWeight4 = one4;
+    float4 bestEmit4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     // Pass 1: find earliest scatter/absorption event across all overlapping media independently
     for (uint32_t m = 0u; m < scene.mediumCount; ++m) {
@@ -1814,41 +2023,75 @@ __device__ __noinline__ void TrackRayThroughMedia(const DeviceSceneView& scene, 
         if (!IntersectMediumAABB(ray.o, ray.d, bestT, med, &t0, &t1)) {
             continue;
         }
+        float4 baseSigmaA4, baseSigmaS4, baseSigmaT4;
+        EvalMediumSpectralParams4(scene, med, heroLambda, &baseSigmaA4, &baseSigmaS4, &baseSigmaT4);
         uint32_t rng = HashCombine(seed, m * 0x9E3779B9u + 1u) ^ 0x6C8E9CF5u;
         if (static_cast<MediumType>(med.type) == MediumType::kHomogeneous) {
-            if (MaxComponent(med.sigmaS) <= 1e-6f) continue;
-            Vec3f sigmaT = med.sigmaA + med.sigmaS;
-            uint32_t chan = static_cast<uint32_t>(MediumRand01(rng) * 3.0f);
-            if (chan > 2u) chan = 2u;
-            float st = fmaxf(1e-6f, sigmaT[chan]);
+            if (MaxComponent4(baseSigmaS4) <= 1e-6f) continue;
+            float uCh = MediumRand01(rng);
+            float st = 1e-6f;
+            if (heroLambda == 0.0f) {
+                uint32_t chan = static_cast<uint32_t>(uCh * 3.0f);
+                if (chan > 2u) chan = 2u;
+                st = fmaxf(1e-6f, (chan == 0u) ? baseSigmaT4.x
+                                               : ((chan == 1u) ? baseSigmaT4.y : baseSigmaT4.z));
+            } else if (heroLambda < 0.0f) {
+                st = fmaxf(1e-6f, baseSigmaT4.x);
+            } else {
+                st = fmaxf(1e-6f,
+                           (uCh < 0.25f)
+                               ? baseSigmaT4.x
+                               : ((uCh < 0.50f) ? baseSigmaT4.y
+                                                : ((uCh < 0.75f) ? baseSigmaT4.z : baseSigmaT4.w)));
+            }
             float dist = -logf(fmaxf(1e-7f, 1.0f - MediumRand01(rng))) / st;
             float tSample = t0 + dist;
             if (tSample < t1 && tSample < bestT) {
-                Vec3f tr(expf(-sigmaT.x * dist), expf(-sigmaT.y * dist), expf(-sigmaT.z * dist));
-                Vec3f dens = sigmaT * tr;
-                float pdf = fmaxf(1e-7f, (dens.x + dens.y + dens.z) * (1.0f / 3.0f));
+                float4 tr4 = make_float4(
+                    expf(-baseSigmaT4.x * dist),
+                    (heroLambda < 0.0f) ? 0.0f : expf(-baseSigmaT4.y * dist),
+                    (heroLambda < 0.0f) ? 0.0f : expf(-baseSigmaT4.z * dist),
+                    (heroLambda == 0.0f || heroLambda < 0.0f) ? 0.0f : expf(-baseSigmaT4.w * dist));
+                float4 dens4 = Mul4(baseSigmaT4, tr4);
+                float pdf =
+                    (heroLambda == 0.0f)
+                        ? fmaxf(1e-7f, (dens4.x + dens4.y + dens4.z) * (1.0f / 3.0f))
+                        : ((heroLambda < 0.0f)
+                               ? fmaxf(1e-7f, dens4.x)
+                               : fmaxf(1e-7f, 0.25f * (dens4.x + dens4.y + dens4.z + dens4.w)));
                 bestT = tSample;
                 bestMed = m;
                 scattered = true;
                 absorbed = false;
                 bestG = med.g;
-                bestWeight = (tr * med.sigmaS) * (1.0f / pdf);
-                bestEmit = Vec3f(0.0f);
+                bestWeight4 = Scale4(Mul4(tr4, baseSigmaS4), 1.0f / pdf);
+                bestEmit4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 if (Luminance(med.emission) > 0.0f) {
-                    bestEmit = med.emission * ((Vec3f(1.0f) - tr) / Max(Vec3f(1e-6f), sigmaT));
+                    float4 medEm4 = EvalRgbOrSpd4(scene, med.emission, -1, heroLambda);
+                    bestEmit4 =
+                        make_float4(medEm4.x * (1.0f - tr4.x) / fmaxf(1e-6f, baseSigmaT4.x),
+                                    medEm4.y * (1.0f - tr4.y) / fmaxf(1e-6f, baseSigmaT4.y),
+                                    medEm4.z * (1.0f - tr4.z) / fmaxf(1e-6f, baseSigmaT4.z),
+                                    (heroLambda > 0.0f)
+                                        ? (medEm4.w * (1.0f - tr4.w) / fmaxf(1e-6f, baseSigmaT4.w))
+                                        : 0.0f);
                 }
             }
         } else {
+            float rgbMaxSig = fmaxf(1e-6f, MaxComponent(med.sigmaA + med.sigmaS));
+            float ratioScale =
+                (heroLambda != 0.0f) ? fmaxf(1.0f, MaxComponent4(baseSigmaT4) / rgbMaxSig) : 1.0f;
             float t = t0;
             uint32_t steps = 0u;
-            Vec3f candEmit(0.0f);
-            Vec3f candWeight(1.0f);
+            float4 candEmit4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 candWeight4 = one4;
             while (t < t1 - 1e-5f && steps < 256u) {
                 ++steps;
                 float muCell = 0.0f;
                 float tCellEnd = t1;
                 LookupMacroCellDDA(ray.o, ray.d, t, t1, med, scene.volumeMajorants, &muCell,
                                    &tCellEnd);
+                muCell *= ratioScale;
                 if (muCell <= 1e-6f) {
                     t = tCellEnd;
                     continue;
@@ -1866,54 +2109,66 @@ __device__ __noinline__ void TrackRayThroughMedia(const DeviceSceneView& scene, 
                 if (med.temperatureTexId >= 0 && med.blackbodyIntensity > 0.0f) {
                     float tNorm = SampleVolTex3D(scene.volumeTextures, med.temperatureTexId, uvw);
                     if (tNorm > 0.05f) {
-                        Vec3f bb = BlackbodyRGB(tNorm * med.blackbodyTempScale);
-                        candEmit += candWeight * bb * (med.blackbodyIntensity * tNorm / muCell);
+                        float4 bb4 = EvalBlackbody4(tNorm * med.blackbodyTempScale, heroLambda);
+                        candEmit4 =
+                            Add4(candEmit4, Scale4(Mul4(candWeight4, bb4),
+                                                   med.blackbodyIntensity * tNorm / muCell));
                     }
                 }
-                Vec3f sigmaA = med.sigmaA * rho;
-                Vec3f sigmaS = med.sigmaS * rho;
-                float avgS = (sigmaS.x + sigmaS.y + sigmaS.z) * (1.0f / 3.0f);
-                float avgA = (sigmaA.x + sigmaA.y + sigmaA.z) * (1.0f / 3.0f);
+                float4 sigmaA4 = Scale4(baseSigmaA4, rho);
+                float4 sigmaS4 = Scale4(baseSigmaS4, rho);
+                float avgS = MeanActive4(sigmaS4, heroLambda);
+                float avgA = MeanActive4(sigmaA4, heroLambda);
+                if (heroLambda == 0.0f) {
+                    avgS = (sigmaS4.x + sigmaS4.y + sigmaS4.z) * (1.0f / 3.0f);
+                    avgA = (sigmaA4.x + sigmaA4.y + sigmaA4.z) * (1.0f / 3.0f);
+                }
                 float pS = Clamp(avgS / muCell, 0.0f, 0.999f);
                 float pA = Clamp(avgA / muCell, 0.0f, 0.999f - pS);
                 float uEvent = MediumRand01(rng);
                 if (uEvent < pS) {
                     if (avgS > 1e-7f) {
-                        candWeight *= sigmaS * (1.0f / avgS);
+                        candWeight4 = Scale4(Mul4(candWeight4, sigmaS4), 1.0f / avgS);
                     }
                     bestT = t;
                     bestMed = m;
                     scattered = true;
                     absorbed = false;
                     bestG = med.g;
-                    bestWeight = candWeight;
-                    bestEmit = candEmit;
+                    bestWeight4 = candWeight4;
+                    bestEmit4 = candEmit4;
                     break;
                 } else if (uEvent < pS + pA) {
                     bestT = t;
                     bestMed = m;
                     scattered = false;
                     absorbed = true;
-                    bestWeight = Vec3f(0.0f);
-                    bestEmit = candEmit;
+                    bestWeight4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    bestEmit4 = candEmit4;
                     break;
                 } else {
-                    Vec3f sigmaN = Max(Vec3f(0.0f), Vec3f(muCell) - sigmaA - sigmaS);
-                    float avgN = (sigmaN.x + sigmaN.y + sigmaN.z) * (1.0f / 3.0f);
+                    float4 sigmaN4 = make_float4(
+                        fmaxf(0.0f, muCell - sigmaA4.x - sigmaS4.x),
+                        fmaxf(0.0f, muCell - sigmaA4.y - sigmaS4.y),
+                        fmaxf(0.0f, muCell - sigmaA4.z - sigmaS4.z),
+                        (heroLambda > 0.0f) ? fmaxf(0.0f, muCell - sigmaA4.w - sigmaS4.w) : 0.0f);
+                    float avgN = (heroLambda == 0.0f)
+                                     ? ((sigmaN4.x + sigmaN4.y + sigmaN4.z) * (1.0f / 3.0f))
+                                     : MeanActive4(sigmaN4, heroLambda);
                     if (avgN > 1e-7f) {
-                        candWeight *= sigmaN * (1.0f / avgN);
+                        candWeight4 = Scale4(Mul4(candWeight4, sigmaN4), 1.0f / avgN);
                     }
                 }
             }
-            if (!scattered && !absorbed && Luminance(candEmit) > 0.0f) {
-                bestEmit += candEmit;
+            if (!scattered && !absorbed && MeanActive4(candEmit4, heroLambda) > 0.0f) {
+                bestEmit4 = Add4(bestEmit4, candEmit4);
             }
         }
     }
 
     // Pass 2: combine transmittance/emission of all other media along [0, bestT]
-    Vec3f otherTr(1.0f);
-    Vec3f otherEmit(0.0f);
+    float4 otherTr4 = one4;
+    float4 otherEmit4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     for (uint32_t m = 0u; m < scene.mediumCount; ++m) {
         if (m == bestMed) continue;
         const GpuMedium med = scene.media[m];
@@ -1923,47 +2178,59 @@ __device__ __noinline__ void TrackRayThroughMedia(const DeviceSceneView& scene, 
             continue;
         }
         if (static_cast<MediumType>(med.type) == MediumType::kHomogeneous) {
-            Vec3f sigmaT = med.sigmaA + med.sigmaS;
+            float4 sA4, sS4, sigmaT4;
+            EvalMediumSpectralParams4(scene, med, heroLambda, &sA4, &sS4, &sigmaT4);
             float segLen = t1 - t0;
-            Vec3f trM(expf(-sigmaT.x * segLen), expf(-sigmaT.y * segLen), expf(-sigmaT.z * segLen));
+            float4 trM = make_float4(expf(-sigmaT4.x * segLen),
+                                     (heroLambda < 0.0f) ? 0.0f : expf(-sigmaT4.y * segLen),
+                                     (heroLambda < 0.0f) ? 0.0f : expf(-sigmaT4.z * segLen),
+                                     (heroLambda > 0.0f) ? expf(-sigmaT4.w * segLen) : 0.0f);
             if (Luminance(med.emission) > 0.0f) {
-                otherEmit += med.emission * ((Vec3f(1.0f) - trM) / Max(Vec3f(1e-6f), sigmaT));
+                float4 medEm4 = EvalRgbOrSpd4(scene, med.emission, -1, heroLambda);
+                otherEmit4.x += medEm4.x * (1.0f - trM.x) / fmaxf(1e-6f, sigmaT4.x);
+                otherEmit4.y += medEm4.y * (1.0f - trM.y) / fmaxf(1e-6f, sigmaT4.y);
+                otherEmit4.z += medEm4.z * (1.0f - trM.z) / fmaxf(1e-6f, sigmaT4.z);
+                if (heroLambda > 0.0f) {
+                    otherEmit4.w += medEm4.w * (1.0f - trM.w) / fmaxf(1e-6f, sigmaT4.w);
+                }
             }
-            otherTr *= trM;
+            otherTr4 = Mul4(otherTr4, trM);
         } else {
             uint32_t trSeed = HashCombine(seed, m * 0x517CC1B7u + 3u);
-            otherTr *=
-                EvaluateMediaTransmittance(&med, 1u, scene.volumeTextures, scene.volumeMajorants,
-                                           Ray(ray.o, ray.d, bestT), trSeed);
+            DeviceSceneView singleM = scene;
+            singleM.media = &med;
+            singleM.mediumCount = 1u;
+            otherTr4 = Mul4(otherTr4, EvaluateMediaTransmittance4(singleM, Ray(ray.o, ray.d, bestT),
+                                                                  trSeed, heroLambda));
         }
-        if (MaxComponent(otherTr) < 1e-6f) break;
+        if (MaxComponent4(otherTr4) < 1e-6f) break;
     }
 
     if (absorbed) {
-        *betaIO = Vec3f(0.0f);
+        *beta4IO = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         *scatteredOut = false;
         *scatterTOut = bestT;
         *scatterGOut = 0.0f;
-        *emissionOut = origBeta * (otherEmit + bestEmit * otherTr);
+        *emission4Out = Mul4(origBeta4, Add4(otherEmit4, Mul4(bestEmit4, otherTr4)));
         return;
     }
 
     if (!scattered && bestMed == 0xFFFFFFFFu) {
-        *betaIO = origBeta * otherTr;
+        *beta4IO = Mul4(origBeta4, otherTr4);
     } else {
-        *betaIO = origBeta * otherTr * bestWeight;
+        *beta4IO = Mul4(Mul4(origBeta4, otherTr4), bestWeight4);
     }
     *scatteredOut = scattered;
     *scatterTOut = bestT;
     *scatterGOut = bestG;
-    *emissionOut = origBeta * (otherEmit + bestEmit * otherTr);
+    *emission4Out = Mul4(origBeta4, Add4(otherEmit4, Mul4(bestEmit4, otherTr4)));
 }
 
 __device__ __noinline__ void EvalVolumeNEE(const DeviceSceneView& scene, const Point3f& p,
-                                           const Vec3f& wo, float g, const Vec3f& beta,
-                                           uint32_t depth, uint32_t sampleIdx, uint32_t pix,
-                                           uint32_t seed, float indirectClamp, float rayTime,
-                                           float heroLambda, ShadowRayQueue::View shadowQ) {
+                                           const Vec3f& wo, float g, float4 beta4, uint32_t depth,
+                                           uint32_t sampleIdx, uint32_t pix, uint32_t seed,
+                                           float indirectClamp, float rayTime, float heroLambda,
+                                           ShadowRayQueue::View shadowQ) {
     bool hasArea = (scene.lightCount > 0u && scene.lightNodes != nullptr);
     bool hasEnv = scene.envMap.valid;
     bool hasPunctual = (scene.punctualLightCount > 0u && scene.punctualLights != nullptr);
@@ -1981,6 +2248,9 @@ __device__ __noinline__ void EvalVolumeNEE(const DeviceSceneView& scene, const P
     bool neeIsDelta = false;
     Vec3f neeWi(0.0f);
     Vec3f neeRad(0.0f);
+    int32_t neeSpdId = -1;
+    Vec3f neeTexScale(1.0f);
+    bool neeHasTex = false;
     float neePdf = 0.0f;
     float neeTMax = kInfinity;
 
@@ -2005,16 +2275,20 @@ __device__ __noinline__ void EvalVolumeNEE(const DeviceSceneView& scene, const P
             float segLen = Length(seg);
             if (segLen > 1e-4f) {
                 Vec3f rad = ls.radiance;
+                int32_t spd = scene.lights[ls.lightIdx].spdId;
                 if (ls.emissiveTexId >= 0 &&
                     static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
                     float4 emTex =
                         tex2D<float4>(scene.textures[ls.emissiveTexId], ls.uv.x, ls.uv.y);
-                    rad *= Vec3f(emTex.x, emTex.y, emTex.z);
+                    neeTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
+                    neeHasTex = true;
+                    rad *= neeTexScale;
                 }
-                if (Luminance(rad) > 0.0f) {
+                if (Luminance(rad) > 0.0f || spd >= 0) {
                     neeValid = true;
                     neeWi = seg / segLen;
                     neeRad = rad;
+                    neeSpdId = spd;
                     neePdf = lightPdf;
                     neeTMax = segLen * 0.999f;
                 }
@@ -2033,6 +2307,7 @@ __device__ __noinline__ void EvalVolumeNEE(const DeviceSceneView& scene, const P
             neeIsDelta = true;
             neeWi = ps.wi;
             neeRad = ps.radiance;
+            neeSpdId = scene.punctualLights[pIdx].spdId;
             neePdf = (pPunct / static_cast<float>(scene.punctualLightCount)) * fmaxf(ps.pdf, 1e-8f);
             neeTMax = ps.tMax;
         }
@@ -2042,11 +2317,27 @@ __device__ __noinline__ void EvalVolumeNEE(const DeviceSceneView& scene, const P
         float phase = EvalHenyeyGreenstein(Dot(wo, neeWi), g);
         if (phase > 0.0f) {
             float misWeight = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, phase);
-            Vec3f ld = beta * neeRad * (phase * misWeight / neePdf);
-            if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
-            if (IsFinite(ld) && Luminance(ld) > 0.0f) {
-                uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
-                PushShadowRay(shadowQ, Ray(p, neeWi, neeTMax), ld, shadowPix, rayTime, heroLambda);
+            float scalarW = phase * misWeight / neePdf;
+            if (heroLambda != 0.0f) {
+                float4 rad4 = EvalRgbOrSpd4(scene, neeRad, neeSpdId, heroLambda);
+                if (neeSpdId >= 0 && neeHasTex) {
+                    rad4 = Mul4(rad4, EvalRgbOrSpd4(scene, neeTexScale, -1, heroLambda));
+                }
+                float4 ld4 = Scale4(Mul4(beta4, rad4), scalarW);
+                if (depth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
+                if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
+                    uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
+                    PushShadowRay(shadowQ, Ray(p, neeWi, neeTMax), BetaVec3(ld4), shadowPix,
+                                  rayTime, heroLambda, ld4.w);
+                }
+            } else {
+                Vec3f ld = BetaVec3(beta4) * neeRad * scalarW;
+                if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
+                if (IsFinite(ld) && Luminance(ld) > 0.0f) {
+                    uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
+                    PushShadowRay(shadowQ, Ray(p, neeWi, neeTMax), ld, shadowPix, rayTime,
+                                  heroLambda);
+                }
             }
         }
     }
@@ -2070,6 +2361,7 @@ SampleMediumImpl(DeviceSceneView scene, MediumRayQueue::View mediumQ, uint32_t d
         Ray ray(Point3f(mediumQ.ox[i], mediumQ.oy[i], mediumQ.oz[i]),
                 Vec3f(mediumQ.dx[i], mediumQ.dy[i], mediumQ.dz[i]), kInfinity);
         Vec3f beta(mediumQ.betaR[i], mediumQ.betaG[i], mediumQ.betaB[i]);
+        float betaW = (mediumQ.betaW != nullptr) ? mediumQ.betaW[i] : 0.0f;
         uint32_t packedPix = mediumQ.pixelIdx[i];
         uint32_t pix = UnpackRayPixel(packedPix);
         uint32_t rayFlags = UnpackRayFlags(packedPix);
@@ -2080,29 +2372,28 @@ SampleMediumImpl(DeviceSceneView scene, MediumRayQueue::View mediumQ, uint32_t d
         float coneSpread = mediumQ.coneSpread[i];
         float rayTime = (mediumQ.rayTime != nullptr) ? mediumQ.rayTime[i] : 0.0f;
         float heroLambda = (mediumQ.heroLambda != nullptr) ? mediumQ.heroLambda[i] : 0.0f;
+        float4 beta4 = MakeBeta4(beta, betaW);
         float hitT = mediumQ.hitT[i];
         uint32_t seed = HashCombine(pix, HashCombine(sampleIdx * 0x9E3779B9u + depth, 0x85EBCA6Bu));
 
         bool scattered = false;
         float scatterT = hitT;
         float scatterG = 0.0f;
-        Vec3f volEmission(0.0f);
-        TrackRayThroughMedia(scene, ray, hitT, seed, &beta, &scattered, &scatterT, &scatterG,
-                             &volEmission);
+        float4 volEmission4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        TrackRayThroughMedia(scene, ray, hitT, seed, heroLambda, &beta4, &scattered, &scatterT,
+                             &scatterG, &volEmission4);
 
-        if (Luminance(volEmission) > 0.0f) {
-            Vec3f em = (depth > 0u) ? ClampRadiance(volEmission, indirectClamp) : volEmission;
-            if (heroLambda > 0.0f) {
-                em = SpectralSampleToLinearRGB(EvalRgbSpectrum(em, heroLambda), heroLambda);
-            }
+        if (MeanActive4(volEmission4, heroLambda) > 0.0f) {
+            float4 em4 = (depth > 0u) ? ClampRadiance4(volEmission4, indirectClamp) : volEmission4;
+            Vec3f em = (heroLambda != 0.0f) ? SpectralToLinearRGB4(em4, heroLambda) : BetaVec3(em4);
             AddFilmRadiance(film, pix, em, depth == 0u);
         }
 
         if (scattered) {
-            if (MaxComponent(beta) <= 1e-6f || !IsFinite(beta)) continue;
+            if (MaxComponent4(beta4) <= 1e-6f || !IsFinite4(beta4)) continue;
             Point3f pScatter = ray.o + scatterT * ray.d;
             Vec3f wo = -ray.d;
-            EvalVolumeNEE(scene, pScatter, wo, scatterG, beta, depth, sampleIdx, pix, seed,
+            EvalVolumeNEE(scene, pScatter, wo, scatterG, beta4, depth, sampleIdx, pix, seed,
                           indirectClamp, rayTime, heroLambda, shadowQ);
 
             if (static_cast<int>(depth) + 1 < maxDepth) {
@@ -2112,39 +2403,41 @@ SampleMediumImpl(DeviceSceneView scene, MediumRayQueue::View mediumQ, uint32_t d
                 float phasePdf = 0.0f;
                 Vec3f wi = SampleHenyeyGreenstein(wo, scatterG, uPhase, &phasePdf);
                 if (phasePdf > 1e-6f && IsFinite(wi)) {
-                    Vec3f newBeta = beta;
+                    float4 newBeta4 = beta4;
                     if (static_cast<int>(depth) + 1 >= rrStartDepth) {
-                        float qRR = Clamp(MaxComponent(newBeta), 0.05f, 0.95f);
+                        float qRR = Clamp(MaxComponent4(newBeta4), 0.05f, 0.95f);
                         float uRR =
                             SobolSample1D(sampleIdx, baseDim + 2u, HashCombine(seed, 0xBF58476Du));
                         if (uRR > qRR) continue;
-                        newBeta *= (1.0f / qRR);
+                        newBeta4 = Scale4(newBeta4, 1.0f / qRR);
                     }
                     float nextConeWidth = coneWidth + scatterT * coneSpread;
-                    PushNextRay(nextRays, Ray(pScatter, wi, kInfinity), newBeta,
+                    PushNextRay(nextRays, Ray(pScatter, wi, kInfinity), BetaVec3(newBeta4),
                                 Normal3f(0.0f, 1.0f, 0.0f), phasePdf, pix, kPixelFlagMediumScatter,
-                                mediumStack, nextConeWidth, coneSpread, rayTime, heroLambda);
+                                mediumStack, nextConeWidth, coneSpread, rayTime, heroLambda,
+                                newBeta4.w);
                 }
             }
             continue;
         }
 
-        if (MaxComponent(beta) <= 1e-6f || !IsFinite(beta)) continue;
+        if (MaxComponent4(beta4) <= 1e-6f || !IsFinite4(beta4)) continue;
         uint32_t triIdx = mediumQ.triIdx[i];
         if (triIdx == 0xFFFFFFFFu) {
-            PushMissItem(missQ, ray.d, beta, prevPdf, rayFlags, pix, heroLambda);
+            PushMissItem(missQ, ray.d, BetaVec3(beta4), prevPdf, rayFlags, pix, heroLambda,
+                         beta4.w);
         } else {
             Vec3f pErr(mediumQ.errX[i], mediumQ.errY[i], mediumQ.errZ[i]);
             ProcessClosestHitSurface<kTwoLevel>(
-                scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, depth, triIdx,
+                scene, ray, prevNOct, prevPdf, rayFlags, BetaVec3(beta4), pix, depth, triIdx,
                 mediumQ.instIdx[i], hitT, mediumQ.b1[i], mediumQ.b2[i], pErr, mediumStack,
                 coneWidth, coneSpread, lightQ, matteQ, glossyQ, glassMirrorQ, specialMatQ, sssWalkQ,
-                film, rayTime, heroLambda);
+                film, rayTime, heroLambda, beta4.w);
         }
     }
 }
 
-__global__ __launch_bounds__(128, 4) void SampleMediumFlatKernel(
+__global__ __launch_bounds__(128, 3) void SampleMediumFlatKernel(
     DeviceSceneView scene, MediumRayQueue::View mediumQ, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, MissQueue::View missQ,
     HitAreaLightQueue::View lightQ, MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
@@ -2156,7 +2449,7 @@ __global__ __launch_bounds__(128, 4) void SampleMediumFlatKernel(
                             nextRays, shadowQ, film);
 }
 
-__global__ __launch_bounds__(128, 4) void SampleMediumTLASKernel(
+__global__ __launch_bounds__(128, 3) void SampleMediumTLASKernel(
     DeviceSceneView scene, MediumRayQueue::View mediumQ, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, MissQueue::View missQ,
     HitAreaLightQueue::View lightQ, MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
@@ -2182,6 +2475,7 @@ PBRT_D void CopyPrimaryGBufferPixel(PrimaryGBuffer::View src, uint32_t sPix,
     dst.sheenIrid[dPix] = src.sheenIrid[sPix];
     dst.metalCoatTime[dPix] = src.metalCoatTime[sPix];
     dst.betaLambda[dPix] = src.betaLambda[sPix];
+    if (dst.betaW != nullptr && src.betaW != nullptr) dst.betaW[dPix] = src.betaW[sPix];
     dst.matId[dPix] = src.matId[sPix];
     dst.valid[dPix] = validOverride;
 }
@@ -2261,7 +2555,7 @@ __global__ __launch_bounds__(128, 6) void CopyGiReservoirTileKernel(RenderTile t
     }
 }
 
-__global__ __launch_bounds__(128, 4) void ReSTIRInitialCandidatesKernel(
+__global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
     DeviceSceneView scene, PrimaryGBuffer::View gb, uint32_t pixelCount, uint32_t sampleIdx,
     uint32_t candidateCount, DiReservoirBuffer::View outRes, ShadowRayQueue::View shadowQ) {
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2489,7 +2783,7 @@ __global__ __launch_bounds__(128, 4) void ReSTIRTemporalPrepKernel(
     visMaskOut[pix] = mask;
 }
 
-__global__ __launch_bounds__(128, 4) void ReSTIRTemporalCombineKernel(
+__global__ __launch_bounds__(128, 3) void ReSTIRTemporalCombineKernel(
     DeviceSceneView scene, uint32_t pixelCount, uint32_t sampleIdx, PrimaryGBuffer::View gb,
     PrimaryGBuffer::View prevGb, DiReservoirBuffer::View curRes, DiReservoirBuffer::View prevRes,
     DiReservoirBuffer::View outRes, const uint32_t* neighborPix, const uint32_t* visMaskIn,
@@ -2582,7 +2876,7 @@ __global__ __launch_bounds__(128, 4) void ReSTIRTemporalCombineKernel(
     outRes.M[pix] = mC + mP;
 }
 
-__global__ __launch_bounds__(128, 4) void ReSTIRSpatialPrepKernel(
+__global__ __launch_bounds__(128, 3) void ReSTIRSpatialPrepKernel(
     DeviceSceneView scene, GpuCamera curCam, uint32_t width, uint32_t height, uint32_t sampleIdx,
     uint32_t passIdx, uint32_t spatialK, PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes,
     uint32_t* neighborPix, uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
@@ -2680,7 +2974,7 @@ __global__ __launch_bounds__(128, 4) void ReSTIRSpatialPrepKernel(
         (curVisMask & 0xFFu) | ((neighVisMask & 0xFFu) << 8u) | ((kAcc & 0xFFu) << 16u);
 }
 
-__global__ __launch_bounds__(128, 4) void ReSTIRSpatialCombineKernel(
+__global__ __launch_bounds__(128, 3) void ReSTIRSpatialCombineKernel(
     DeviceSceneView scene, uint32_t pixelCount, uint32_t sampleIdx, uint32_t passIdx,
     uint32_t spatialK, PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes,
     DiReservoirBuffer::View outRes, const uint32_t* neighborPix, const uint32_t* visMaskIn,
@@ -2817,25 +3111,26 @@ __global__ __launch_bounds__(128, 4) void ReSTIRSpatialResolveAndShadeKernel(
     if (W > 0.0f && winLight != 0u) {
         Vec3f wi(0.0f);
         Vec3f contrib(0.0f);
+        float4 contrib4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float tMax = 0.0f;
         Point3f sOrig(0.0f);
         float pHat = EvalReSTIRLightSample(scene, gb, pix, winLight, outRes.sampleUV[pix], &wi,
-                                           &contrib, &tMax, &sOrig);
+                                           &contrib, &tMax, &sOrig, &contrib4);
         if (pHat > 0.0f) {
             float4 bl = gb.betaLambda[pix];
             Vec3f beta(bl.x, bl.y, bl.z);
             float heroLambda = bl.w;
-            Vec3f ld = beta * contrib * W;
+            float betaW = (gb.betaW != nullptr) ? gb.betaW[pix] : 0.0f;
+            float4 ld4 = (heroLambda != 0.0f) ? Scale4(Mul4(MakeBeta4(beta, betaW), contrib4), W)
+                                              : MakeBeta4(beta * contrib * W, 0.0f);
             if (scene.mediumCount > 0u) {
                 uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, 0x517CC1B7u));
-                ld *= EvaluateMediaTransmittance(scene.media, scene.mediumCount,
-                                                 scene.volumeTextures, scene.volumeMajorants,
-                                                 Ray(sOrig, wi, tMax), alphaHash);
+                ld4 = Mul4(ld4, EvaluateMediaTransmittance4(scene, Ray(sOrig, wi, tMax), alphaHash,
+                                                            heroLambda));
             }
-            if (IsFinite(ld) && (Luminance(ld) > 0.0f || MaxComponent(ld) > 0.0f)) {
-                if (heroLambda > 0.0f) {
-                    ld = SpectralSampleToLinearRGB(EvalRgbSpectrum(ld, heroLambda), heroLambda);
-                }
+            if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
+                Vec3f ld =
+                    (heroLambda != 0.0f) ? SpectralToLinearRGB4(ld4, heroLambda) : BetaVec3(ld4);
                 AddFilmRadiance(film, pix, ld, true);
             }
         }
@@ -2922,8 +3217,11 @@ __global__ __launch_bounds__(128, 4) void CaptureRestirGiSecondaryKernel(DeviceS
         gi.valid[pix] = 2u;
         if (hasMedia) {
             q.betaR[i] = 1.0f;
-            q.betaG[i] = 1.0f;
-            q.betaB[i] = 1.0f;
+            q.betaG[i] = (sampleLambda < 0.0f) ? 0.0f : 1.0f;
+            q.betaB[i] = (sampleLambda < 0.0f) ? 0.0f : 1.0f;
+            if (q.betaW != nullptr) {
+                q.betaW[i] = (sampleLambda > 0.0f) ? 1.0f : 0.0f;
+            }
         }
     }
 }
@@ -3553,17 +3851,18 @@ __global__ __launch_bounds__(128, 4) void RestirGiApplyKernel(
 
     float4 bl = gb.betaLambda[pix];
     Vec3f beta(bl.x, bl.y, bl.z);
+    if (bl.w != 0.0f) {
+        float bw = (gb.betaW != nullptr) ? gb.betaW[pix] : bl.x;
+        float avgBeta = MeanActive4(make_float4(bl.x, bl.y, bl.z, bw), bl.w);
+        beta = Vec3f(avgBeta);
+    }
     Vec3f ld = beta * contrib * lw.w;
     if (scene.mediumCount > 0u) {
         uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, 0xA24BAED4u));
         Vec3f tr =
             EvaluateMediaTransmittance(scene.media, scene.mediumCount, scene.volumeTextures,
                                        scene.volumeMajorants, Ray(sOrig, wi, tMax), alphaHash);
-        if (xp.w > 0.0f) {
-            ld *= EvalRgbSpectrum(tr, xp.w);
-        } else {
-            ld *= tr;
-        }
+        ld *= tr;
     }
     if (IsFinite(ld) && (Luminance(ld) > 0.0f || MaxComponent(ld) > 0.0f)) {
         ld = ClampRadiance(ld, indirectClamp);
@@ -4050,6 +4349,8 @@ void WavefrontIntegrator::EnsureSpectralAllocated() {
     sssWalkQueue_.EnsureSpectral();
     mediumRayQueue_.EnsureSpectral();
     shadowQueue_.EnsureSpectral();
+    restirGb_[0].EnsureSpectral(restirGb_[0].capacity);
+    restirGb_[1].EnsureSpectral(restirGb_[1].capacity);
 }
 
 void WavefrontIntegrator::EnsureBloomAllocated(uint32_t pixelCount) {

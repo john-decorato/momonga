@@ -2,6 +2,7 @@
 #include "accel/optix_launch_params.cuh"
 #include "gpu/wavefront_hit_shade.cuh"
 #include "sampling/sampler.cuh"
+#include "spectral/spectral_eval.cuh"
 #include "spectral/spectrum.cuh"
 
 #include <optix.h>
@@ -38,6 +39,7 @@ extern "C" __global__ void __raygen__closest_hit() {
     Ray ray(Point3f(params.rays.ox[rIdx], params.rays.oy[rIdx], params.rays.oz[rIdx]),
             Vec3f(params.rays.dx[rIdx], params.rays.dy[rIdx], params.rays.dz[rIdx]), kInfinity);
     Vec3f beta(params.rays.betaR[rIdx], params.rays.betaG[rIdx], params.rays.betaB[rIdx]);
+    float betaW = (params.rays.betaW != nullptr) ? params.rays.betaW[rIdx] : 0.0f;
     uint32_t packedPix = params.rays.pixelIdx[rIdx];
     uint32_t pix = UnpackRayPixel(packedPix);
     uint32_t rayFlags = UnpackRayFlags(packedPix);
@@ -111,16 +113,18 @@ extern "C" __global__ void __raygen__closest_hit() {
             eh.uv = Vec2f(u, 0.5f);
         }
         if (params.scene.mediumCount > 0u) {
-            Vec3f tr = EvaluateMediaTransmittance(
-                params.scene.media, params.scene.mediumCount, params.scene.volumeTextures,
-                params.scene.volumeMajorants, Ray(ray.o, ray.d, eh.t), alphaHash);
-            beta *= tr;
+            float4 b4 = MakeBeta4(beta, betaW);
+            float4 tr4 = EvaluateMediaTransmittance4(params.scene, Ray(ray.o, ray.d, eh.t),
+                                                     alphaHash, heroLambda);
+            b4 = Mul4(b4, tr4);
+            beta = BetaVec3(b4);
+            betaW = b4.w;
         }
-        if (MaxComponent(beta) > 1e-6f) {
+        if (MaxComponent4(MakeBeta4(beta, betaW)) > 1e-6f) {
             ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, params.depth, rayFlags, eh,
                                      mediumStack, coneWidth, coneSpread, params.matteQ,
                                      params.glossyQ, params.glassMirrorQ, params.specialMatQ,
-                                     params.sssWalkQ, params.film, rayTime, heroLambda);
+                                     params.sssWalkQ, params.film, rayTime, heroLambda, betaW);
         }
         return;
     }
@@ -133,16 +137,18 @@ extern "C" __global__ void __raygen__closest_hit() {
                                      params.scene.spherePrims, params.scene.spherePrimCount);
         if (eh.hit) {
             if (params.scene.mediumCount > 0u) {
-                Vec3f tr = EvaluateMediaTransmittance(
-                    params.scene.media, params.scene.mediumCount, params.scene.volumeTextures,
-                    params.scene.volumeMajorants, Ray(ray.o, ray.d, eh.t), alphaHash);
-                beta *= tr;
+                float4 b4 = MakeBeta4(beta, betaW);
+                float4 tr4 = EvaluateMediaTransmittance4(params.scene, Ray(ray.o, ray.d, eh.t),
+                                                         alphaHash, heroLambda);
+                b4 = Mul4(b4, tr4);
+                beta = BetaVec3(b4);
+                betaW = b4.w;
             }
-            if (MaxComponent(beta) > 1e-6f) {
+            if (MaxComponent4(MakeBeta4(beta, betaW)) > 1e-6f) {
                 ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, params.depth, rayFlags, eh,
                                          mediumStack, coneWidth, coneSpread, params.matteQ,
                                          params.glossyQ, params.glassMirrorQ, params.specialMatQ,
-                                         params.sssWalkQ, params.film, rayTime, heroLambda);
+                                         params.sssWalkQ, params.film, rayTime, heroLambda, betaW);
             }
             return;
         }
@@ -167,12 +173,12 @@ extern "C" __global__ void __raygen__closest_hit() {
         RayOverlapsAnyMedium(params.scene, ray, hitT)) {
         PushMediumRayItem(params.mediumQ, ray, prevNOct, prevPdf, packedPix, mediumStack, coneWidth,
                           coneSpread, beta, hitT, triIdx, instIdx, b1, b2, objPError, rayTime,
-                          heroLambda);
+                          heroLambda, betaW);
         return;
     }
 
     if (triIdx == 0xFFFFFFFFu) {
-        PushMissItem(params.missQ, ray.d, beta, prevPdf, rayFlags, pix, heroLambda);
+        PushMissItem(params.missQ, ray.d, beta, prevPdf, rayFlags, pix, heroLambda, betaW);
         return;
     }
 
@@ -181,13 +187,13 @@ extern "C" __global__ void __raygen__closest_hit() {
             params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, params.depth, triIdx,
             instIdx, hitT, b1, b2, objPError, mediumStack, coneWidth, coneSpread, params.lightQ,
             params.matteQ, params.glossyQ, params.glassMirrorQ, params.specialMatQ, params.sssWalkQ,
-            params.film, rayTime, heroLambda);
+            params.film, rayTime, heroLambda, betaW);
     } else {
         ProcessClosestHitSurface<false>(
             params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, params.depth, triIdx,
             0xFFFFFFFFu, hitT, b1, b2, objPError, mediumStack, coneWidth, coneSpread, params.lightQ,
             params.matteQ, params.glossyQ, params.glassMirrorQ, params.specialMatQ, params.sssWalkQ,
-            params.film, rayTime, heroLambda);
+            params.film, rayTime, heroLambda, betaW);
     }
 }
 
@@ -314,15 +320,17 @@ extern "C" __global__ void __raygen__shadow() {
         Vec3f ld(params.shadowQ.ldR[idx], params.shadowQ.ldG[idx], params.shadowQ.ldB[idx]);
         float heroLambda =
             (params.shadowQ.heroLambda != nullptr) ? params.shadowQ.heroLambda[idx] : 0.0f;
+        float ldW = (params.shadowQ.ldW != nullptr) ? params.shadowQ.ldW[idx] : 0.0f;
+        float4 ld4 = MakeBeta4(ld, ldW);
         if (params.scene.mediumCount > 0u) {
             Ray sRay(Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax);
-            ld *= EvaluateMediaTransmittance(params.scene.media, params.scene.mediumCount,
-                                             params.scene.volumeTextures,
-                                             params.scene.volumeMajorants, sRay, alphaHash);
-            if (Luminance(ld) <= 0.0f) return;
+            ld4 = Mul4(ld4, EvaluateMediaTransmittance4(params.scene, sRay, alphaHash, heroLambda));
+            if (MeanActive4(ld4, heroLambda) <= 0.0f) return;
         }
-        if (heroLambda > 0.0f) {
-            ld = SpectralSampleToLinearRGB(EvalRgbSpectrum(ld, heroLambda), heroLambda);
+        if (heroLambda != 0.0f) {
+            ld = SpectralToLinearRGB4(ld4, heroLambda);
+        } else {
+            ld = BetaVec3(ld4);
         }
         AddFilmRadiance(params.film, dstPix, ld, isDirect);
     }

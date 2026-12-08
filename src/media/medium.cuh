@@ -36,7 +36,7 @@ struct alignas(16) GpuMedium {
     float blackbodyTempScale = 2800.0f;
     float blackbodyIntensity = 0.0f;
     uint32_t gridDim = kMajorantGridDim;
-    uint32_t pad = 0u;
+    int32_t sigmaASpdId = -1;
 };
 static_assert(sizeof(GpuMedium) == 112, "GpuMedium must be 112 bytes");
 static_assert(alignof(GpuMedium) == 16, "GpuMedium must be 16-byte aligned");

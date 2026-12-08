@@ -41,6 +41,7 @@ struct RayQueue {
     DeviceBuffer<float> coneSpread;
     DeviceBuffer<float> rayTime;
     DeviceBuffer<float> heroLambda;
+    DeviceBuffer<float> betaW;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -64,11 +65,13 @@ struct RayQueue {
         coneSpread.Resize(cap);
         rayTime.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        if (betaW.Size() > 0u) betaW.Resize(cap);
         count.Resize(1);
     }
 
     void EnsureSpectral() {
         if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+        if (capacity > 0u && betaW.Size() < capacity) betaW.Resize(capacity);
     }
 
     struct View {
@@ -89,6 +92,7 @@ struct RayQueue {
         float* coneSpread;
         float* rayTime;
         float* heroLambda;
+        float* betaW;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -98,7 +102,7 @@ struct RayQueue {
                 dy.Data(),          dz.Data(),        betaR.Data(),      betaG.Data(),
                 betaB.Data(),       prevNOct.Data(),  prevPdf.Data(),    pixelIdx.Data(),
                 mediumStack.Data(), coneWidth.Data(), coneSpread.Data(), rayTime.Data(),
-                heroLambda.Data(),  count.Data(),     capacity};
+                heroLambda.Data(),  betaW.Data(),     count.Data(),      capacity};
     }
 };
 
@@ -109,6 +113,7 @@ struct MissQueue {
     DeviceBuffer<uint32_t> flags;
     DeviceBuffer<uint32_t> pixelIdx;
     DeviceBuffer<float> heroLambda;
+    DeviceBuffer<float> betaW;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -125,11 +130,13 @@ struct MissQueue {
         flags.Resize(cap);
         pixelIdx.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        if (betaW.Size() > 0u) betaW.Resize(cap);
         count.Resize(1);
     }
 
     void EnsureSpectral() {
         if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+        if (capacity > 0u && betaW.Size() < capacity) betaW.Resize(capacity);
     }
 
     struct View {
@@ -143,14 +150,15 @@ struct MissQueue {
         uint32_t* flags;
         uint32_t* pixelIdx;
         float* heroLambda;
+        float* betaW;
         uint32_t* count;
         uint32_t capacity;
     };
 
     View GetView() {
-        return {dx.Data(),       dy.Data(),         dz.Data(),      betaR.Data(),
-                betaG.Data(),    betaB.Data(),      prevPdf.Data(), flags.Data(),
-                pixelIdx.Data(), heroLambda.Data(), count.Data(),   capacity};
+        return {dx.Data(),    dy.Data(),      dz.Data(),    betaR.Data(),    betaG.Data(),
+                betaB.Data(), prevPdf.Data(), flags.Data(), pixelIdx.Data(), heroLambda.Data(),
+                betaW.Data(), count.Data(),   capacity};
     }
 };
 
@@ -166,6 +174,7 @@ struct HitAreaLightQueue {
     DeviceBuffer<uint32_t> pixelIdx;
     DeviceBuffer<uint32_t> flags;
     DeviceBuffer<float> heroLambda;
+    DeviceBuffer<float> betaW;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -192,11 +201,13 @@ struct HitAreaLightQueue {
         pixelIdx.Resize(cap);
         flags.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        if (betaW.Size() > 0u) betaW.Resize(cap);
         count.Resize(1);
     }
 
     void EnsureSpectral() {
         if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+        if (capacity > 0u && betaW.Size() < capacity) betaW.Resize(capacity);
     }
 
     struct View {
@@ -220,6 +231,7 @@ struct HitAreaLightQueue {
         uint32_t* pixelIdx;
         uint32_t* flags;
         float* heroLambda;
+        float* betaW;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -229,7 +241,7 @@ struct HitAreaLightQueue {
                 prevNz.Data(), dirX.Data(),    dirY.Data(),     dirZ.Data(),    betaR.Data(),
                 betaG.Data(),  betaB.Data(),   hitDist.Data(),  prevPdf.Data(), uvX.Data(),
                 uvY.Data(),    lightId.Data(), pixelIdx.Data(), flags.Data(),   heroLambda.Data(),
-                count.Data(),  capacity};
+                betaW.Data(),  count.Data(),   capacity};
     }
 };
 
@@ -250,6 +262,7 @@ struct MaterialEvalQueue {
     DeviceBuffer<float> coneFootprint;
     DeviceBuffer<float> rayTime;
     DeviceBuffer<float> heroLambda;
+    DeviceBuffer<float> betaW;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -277,11 +290,13 @@ struct MaterialEvalQueue {
         coneFootprint.Resize(cap);
         rayTime.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        if (betaW.Size() > 0u) betaW.Resize(cap);
         count.Resize(1);
     }
 
     void EnsureSpectral() {
         if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+        if (capacity > 0u && betaW.Size() < capacity) betaW.Resize(capacity);
     }
 
     struct View {
@@ -306,6 +321,7 @@ struct MaterialEvalQueue {
         float* coneFootprint;
         float* rayTime;
         float* heroLambda;
+        float* betaW;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -332,6 +348,7 @@ struct MaterialEvalQueue {
                 coneFootprint.Data(),
                 rayTime.Data(),
                 heroLambda.Data(),
+                betaW.Data(),
                 count.Data(),
                 capacity};
     }
@@ -352,6 +369,7 @@ struct SubsurfaceWalkQueue {
     DeviceBuffer<float> coneSpread;
     DeviceBuffer<float> rayTime;
     DeviceBuffer<float> heroLambda;
+    DeviceBuffer<float> betaW;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -376,11 +394,13 @@ struct SubsurfaceWalkQueue {
         coneSpread.Resize(cap);
         rayTime.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        if (betaW.Size() > 0u) betaW.Resize(cap);
         count.Resize(1);
     }
 
     void EnsureSpectral() {
         if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+        if (capacity > 0u && betaW.Size() < capacity) betaW.Resize(capacity);
     }
 
     struct View {
@@ -402,6 +422,7 @@ struct SubsurfaceWalkQueue {
         float* coneSpread;
         float* rayTime;
         float* heroLambda;
+        float* betaW;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -411,7 +432,8 @@ struct SubsurfaceWalkQueue {
                 errDist.Data(),  woOct.Data(),       ngOct.Data(),     nsOct.Data(),
                 betaR.Data(),    betaG.Data(),       betaB.Data(),     matId.Data(),
                 pixelIdx.Data(), mediumStack.Data(), coneWidth.Data(), coneSpread.Data(),
-                rayTime.Data(),  heroLambda.Data(),  count.Data(),     capacity};
+                rayTime.Data(),  heroLambda.Data(),  betaW.Data(),     count.Data(),
+                capacity};
     }
 };
 
@@ -432,6 +454,7 @@ struct MediumRayQueue {
     DeviceBuffer<float> errX, errY, errZ;
     DeviceBuffer<float> rayTime;
     DeviceBuffer<float> heroLambda;
+    DeviceBuffer<float> betaW;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -463,11 +486,13 @@ struct MediumRayQueue {
         errZ.Resize(cap);
         rayTime.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        if (betaW.Size() > 0u) betaW.Resize(cap);
         count.Resize(1);
     }
 
     void EnsureSpectral() {
         if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+        if (capacity > 0u && betaW.Size() < capacity) betaW.Resize(capacity);
     }
 
     struct View {
@@ -496,6 +521,7 @@ struct MediumRayQueue {
         float* errZ;
         float* rayTime;
         float* heroLambda;
+        float* betaW;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -507,7 +533,7 @@ struct MediumRayQueue {
                 mediumStack.Data(), coneWidth.Data(), coneSpread.Data(), hitT.Data(),
                 triIdx.Data(),      instIdx.Data(),   b1.Data(),         b2.Data(),
                 errX.Data(),        errY.Data(),      errZ.Data(),       rayTime.Data(),
-                heroLambda.Data(),  count.Data(),     capacity};
+                heroLambda.Data(),  betaW.Data(),     count.Data(),      capacity};
     }
 };
 
@@ -518,6 +544,7 @@ struct ShadowRayQueue {
     DeviceBuffer<float> ldR, ldG, ldB;
     DeviceBuffer<float> rayTime;
     DeviceBuffer<float> heroLambda;
+    DeviceBuffer<float> ldW;
     DeviceBuffer<uint32_t> pixelIdx;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
@@ -537,12 +564,14 @@ struct ShadowRayQueue {
         ldB.Resize(cap);
         rayTime.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        if (ldW.Size() > 0u) ldW.Resize(cap);
         pixelIdx.Resize(cap);
         count.Resize(1);
     }
 
     void EnsureSpectral() {
         if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+        if (capacity > 0u && ldW.Size() < capacity) ldW.Resize(capacity);
     }
 
     struct View {
@@ -558,15 +587,17 @@ struct ShadowRayQueue {
         float* ldB;
         float* rayTime;
         float* heroLambda;
+        float* ldW;
         uint32_t* pixelIdx;
         uint32_t* count;
         uint32_t capacity;
     };
 
     View GetView() {
-        return {ox.Data(),      oy.Data(),         oz.Data(),       dx.Data(),    dy.Data(),
-                dz.Data(),      tMax.Data(),       ldR.Data(),      ldG.Data(),   ldB.Data(),
-                rayTime.Data(), heroLambda.Data(), pixelIdx.Data(), count.Data(), capacity};
+        return {ox.Data(),  oy.Data(),       oz.Data(),      dx.Data(),
+                dy.Data(),  dz.Data(),       tMax.Data(),    ldR.Data(),
+                ldG.Data(), ldB.Data(),      rayTime.Data(), heroLambda.Data(),
+                ldW.Data(), pixelIdx.Data(), count.Data(),   capacity};
     }
 };
 

@@ -7,6 +7,7 @@
 #include "lights/light_eval.cuh"
 #include "materials/bsdf_eval.cuh"
 #include "scene/scene.hpp"
+#include "spectral/spectral_bsdf.cuh"
 #include "spectral/spectrum.cuh"
 
 #include <cuda_runtime.h>
@@ -67,6 +68,7 @@ struct PrimaryGBuffer {
     DeviceBuffer<float4>
         metalCoatTime;               // x = metallic, y = clearcoat, z = clearcoatRough, w = rayTime
     DeviceBuffer<float4> betaLambda; // xyz = primary beta (camWeight * medTr), w = heroLambda
+    DeviceBuffer<float> betaW;
     DeviceBuffer<uint32_t> matId;
     DeviceBuffer<uint8_t> valid; // bit0: DI valid, bit1: GI valid, bit2: converged
     uint32_t capacity = 0u;
@@ -82,9 +84,15 @@ struct PrimaryGBuffer {
         sheenIrid.Resize(cap);
         metalCoatTime.Resize(cap);
         betaLambda.Resize(cap);
+        if (betaW.Size() > 0u) betaW.Resize(cap);
         matId.Resize(cap);
         valid.Resize(cap);
         valid.Zero();
+    }
+
+    void EnsureSpectral(uint32_t cap) {
+        uint32_t target = (cap > capacity) ? cap : capacity;
+        if (target > 0u && betaW.Size() < target) betaW.Resize(target);
     }
 
     void ZeroValidAsync(cudaStream_t stream) {
@@ -100,16 +108,16 @@ struct PrimaryGBuffer {
         float4* sheenIrid;
         float4* metalCoatTime;
         float4* betaLambda;
+        float* betaW;
         uint32_t* matId;
         uint8_t* valid;
         uint32_t capacity;
     };
 
     View GetView() {
-        return {posErr.Data(),        octFrames.Data(),  albedoRoughU.Data(),
-                specRoughV.Data(),    kEta.Data(),       sheenIrid.Data(),
-                metalCoatTime.Data(), betaLambda.Data(), matId.Data(),
-                valid.Data(),         capacity};
+        return {posErr.Data(), octFrames.Data(), albedoRoughU.Data(),  specRoughV.Data(),
+                kEta.Data(),   sheenIrid.Data(), metalCoatTime.Data(), betaLambda.Data(),
+                betaW.Data(),  matId.Data(),     valid.Data(),         capacity};
     }
 };
 
@@ -419,8 +427,9 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
                                             const PrimaryGBuffer::View& gb, uint32_t pix,
                                             uint32_t lightTypeAndIdx, float2 sampleUV, Vec3f* outWi,
                                             Vec3f* outContrib, float* outTMax,
-                                            Point3f* outShadowOrig) {
+                                            Point3f* outShadowOrig, float4* outContrib4 = nullptr) {
     *outContrib = Vec3f(0.0f);
+    if (outContrib4 != nullptr) *outContrib4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     *outWi = Vec3f(0.0f, 1.0f, 0.0f);
     *outTMax = kInfinity;
     uint32_t lType = UnpackRestirLightType(lightTypeAndIdx);
@@ -436,13 +445,11 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
     LoadGBufferMaterial(scene, gb, pix, &mat, &p, &errDist, &ng, &ns, &wo, &dpdu);
 
     float heroLambda = gb.betaLambda[pix].w;
-    if (heroLambda > 0.0f) {
-        ApplySpectralGBufferMaterial(&mat, heroLambda, fabsf(Dot(ns, wo)));
-    }
-
     uint32_t lIdx = UnpackRestirLightIdx(lightTypeAndIdx);
     Vec3f wi(0.0f);
     Vec3f rad(0.0f);
+    int32_t lightSpdId = -1;
+    Vec3f lightTexScale(1.0f);
     float geomTerm = 1.0f;
     float tMax = kInfinity;
     Point3f shadowOrig(0.0f);
@@ -471,12 +478,14 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         if (cosSurf <= 0.0f) return 0.0f;
 
         rad = light.radiance;
+        lightSpdId = light.spdId;
 #if defined(__CUDA_ARCH__)
         if (light.emissiveTexId >= 0 &&
             static_cast<uint32_t>(light.emissiveTexId) < scene.textureCount) {
             Vec2f uv = b0 * light.uv0 + b1 * light.uv1 + b2 * light.uv2;
             float4 emTex = tex2D<float4>(scene.textures[light.emissiveTexId], uv.x, uv.y);
-            rad *= Vec3f(emTex.x, emTex.y, emTex.z);
+            lightTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
+            rad *= lightTexScale;
         }
 #endif
         geomTerm = (cosSurf * cosLight) / segLen2;
@@ -489,6 +498,7 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         if (!ps.valid) return 0.0f;
         wi = ps.wi;
         rad = ps.radiance;
+        lightSpdId = scene.punctualLights[lIdx].spdId;
         float cosSurf = fabsf(Dot(ns, wi));
         if (cosSurf <= 0.0f) return 0.0f;
         geomTerm = cosSurf / fmaxf(ps.pdf, 1e-8f);
@@ -507,22 +517,45 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         return 0.0f;
     }
 
-    if (Luminance(rad) <= 0.0f) return 0.0f;
+    if (Luminance(rad) <= 0.0f && lightSpdId < 0) return 0.0f;
 
     Frame frame = (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) ? Frame::FromZAndTangent(ns, dpdu)
                                                                   : Frame::FromZ(ns);
     Vec3f woLocal = frame.ToLocal(wo);
     Vec3f wiLocal = frame.ToLocal(wi);
+    if (heroLambda != 0.0f) {
+        SampledWavelengths sw = ReconstructHeroWavelengths(heroLambda);
+        float4 f4 =
+            EvalMaterialBsdfSpectral4<-1>(scene, mat, gb.matId[pix], woLocal, wiLocal, heroLambda,
+                                          0u, 1.0f, mat.eta, kEmptyMediumStack, true, nullptr);
+        float4 rad4 = EvalRgbOrSpd4Sw(scene, rad, lightSpdId, sw);
+        if (lightSpdId >= 0 && lType == kRestirLightArea &&
+            (lightTexScale.x != 1.0f || lightTexScale.y != 1.0f || lightTexScale.z != 1.0f)) {
+            rad4 = Mul4(rad4, EvalRgbOrSpd4Sw(scene, lightTexScale, -1, sw));
+        }
+        float4 contrib4 = Scale4(Mul4(f4, rad4), geomTerm);
+        if (!IsFinite4(contrib4)) return 0.0f;
+        float pHat = MeanActive4(contrib4, heroLambda);
+        if (pHat <= 0.0f) return 0.0f;
+        *outWi = wi;
+        *outContrib = BetaVec3(contrib4);
+        if (outContrib4 != nullptr) *outContrib4 = contrib4;
+        *outTMax = tMax;
+        *outShadowOrig = shadowOrig;
+        return pHat;
+    }
+
     Vec3f f = (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
                   ? EvalMatteBSDF(mat, woLocal, wiLocal, nullptr)
                   : EvalGlossyBSDF(mat, woLocal, wiLocal, nullptr);
     Vec3f contrib = f * rad * geomTerm;
     if (!IsFinite(contrib)) return 0.0f;
-    float pHat = (heroLambda > 0.0f) ? EvalRgbSpectrum(contrib, heroLambda) : Luminance(contrib);
+    float pHat = Luminance(contrib);
     if (pHat <= 0.0f) return 0.0f;
 
     *outWi = wi;
     *outContrib = contrib;
+    if (outContrib4 != nullptr) *outContrib4 = make_float4(contrib.x, contrib.y, contrib.z, 0.0f);
     *outTMax = tMax;
     *outShadowOrig = shadowOrig;
     return pHat;

@@ -6406,6 +6406,292 @@ bool TestP13RestirGiOverhaulAndTiersE2E() {
     return true;
 }
 
+bool TestP14SpectralHWSSAndRgb2SpecOracle() {
+    const std::string outDir = "build/p14_after";
+    std::filesystem::create_directories(outDir);
+
+    // 1. RGB2Spec LUT round-trip accuracy + white-point HWSS conservation (active & terminated)
+    auto integrateRgb2Spec = [](const Vec3f& rgb) -> Vec3f {
+        Vec3f xyz(0.0f);
+        constexpr int kBins = 128;
+        for (int i = 0; i < kBins; ++i) {
+            float u = (static_cast<float>(i) + 0.5f) / static_cast<float>(kBins);
+            float lam = kLambdaMin + u * kLambdaSpan;
+            float lams[4] = {lam, lam, lam, lam};
+            float4 s4 = EvalRgbSpectrum4(kRgb2SpecLutHost, rgb, lams);
+            Vec3f cie = EvalCieXYZ(lam);
+            xyz.x += cie.x * (kCieNormX * s4.x);
+            xyz.y += cie.y * (kCieNormY * s4.x);
+            xyz.z += cie.z * (kCieNormZ * s4.x);
+        }
+        xyz *= (1.0f / static_cast<float>(kBins));
+        return XYZToLinearRGB(xyz);
+    };
+
+    const Vec3f corners[8] = {
+        Vec3f(0.0f, 0.0f, 0.0f), Vec3f(1.0f, 1.0f, 1.0f), Vec3f(1.0f, 0.0f, 0.0f),
+        Vec3f(0.0f, 1.0f, 0.0f), Vec3f(0.0f, 0.0f, 1.0f), Vec3f(1.0f, 1.0f, 0.0f),
+        Vec3f(0.0f, 1.0f, 1.0f), Vec3f(1.0f, 0.0f, 1.0f),
+    };
+    float lutMaeSum = 0.0f;
+    uint32_t lutCount = 0u;
+    for (int i = 0; i < 8; ++i) {
+        Vec3f rec = integrateRgb2Spec(corners[i]);
+        Vec3f err = Abs(rec - corners[i]);
+        float mae = (err.x + err.y + err.z) * (1.0f / 3.0f);
+        TEST_ASSERT(mae < 0.01f, "RGB2Spec LUT corner round-trip MAE exceeded 0.01");
+        lutMaeSum += mae;
+        ++lutCount;
+    }
+    for (uint32_t i = 0u; i < 56u; ++i) {
+        float rx = fmodf(static_cast<float>(i) * 0.618034f, 1.0f);
+        float ry = fmodf(static_cast<float>(i + 17u) * 0.381966f, 1.0f);
+        float rz = fmodf(static_cast<float>(i + 31u) * 0.754878f, 1.0f);
+        Vec3f rgb(rx, ry, rz);
+        Vec3f rec = integrateRgb2Spec(rgb);
+        Vec3f err = Abs(rec - rgb);
+        lutMaeSum += (err.x + err.y + err.z) * (1.0f / 3.0f);
+        ++lutCount;
+    }
+    float meanLutMae = lutMaeSum / static_cast<float>(lutCount);
+    TEST_ASSERT(meanLutMae < 0.005f, "RGB2Spec LUT mean MAE exceeded 0.005");
+
+    // Verify SpectralToLinearRGB4 flat white and 4-lambda variance reduction vs 1-lambda
+    Vec3f sumHwss4(0.0f);
+    Vec3f sumOneLam(0.0f);
+    float varSum4 = 0.0f;
+    float varSum1 = 0.0f;
+    constexpr int kNStrat = 256;
+    const Vec3f skyTarget(0.45f, 0.65f, 0.90f);
+    for (int i = 0; i < kNStrat; ++i) {
+        float u = (static_cast<float>(i) + 0.5f) / static_cast<float>(kNStrat);
+        SampledWavelengths sw = SampleHeroWavelengths(u);
+        Vec3f w4 = SpectralToLinearRGB4(make_float4(1.0f, 1.0f, 1.0f, 1.0f), sw.lambda[0]);
+        Vec3f w1 = SpectralToLinearRGB4(make_float4(1.0f, 0.0f, 0.0f, 0.0f), -sw.lambda[0]);
+        sumHwss4 += w4;
+        sumOneLam += w1;
+
+        float4 s4 = EvalRgbSpectrum4(kRgb2SpecLutHost, skyTarget, sw.lambda);
+        Vec3f est4 = SpectralToLinearRGB4(s4, sw.lambda[0]);
+        Vec3f est1 = SpectralToLinearRGB4(make_float4(s4.x, 0.0f, 0.0f, 0.0f), -sw.lambda[0]);
+        Vec3f d4 = est4 - skyTarget;
+        Vec3f d1 = est1 - skyTarget;
+        varSum4 += LengthSquared(d4);
+        varSum1 += LengthSquared(d1);
+    }
+    Vec3f meanW4 = sumHwss4 / static_cast<float>(kNStrat);
+    Vec3f meanW1 = sumOneLam / static_cast<float>(kNStrat);
+    TEST_ASSERT(MaxComponent(Abs(meanW4 - Vec3f(1.0f))) < 0.02f &&
+                    MaxComponent(Abs(meanW1 - Vec3f(1.0f))) < 0.02f,
+                "SpectralToLinearRGB4 flat-white expectation drifted from (1,1,1)");
+    float rms4 = sqrtf(varSum4 / (3.0f * static_cast<float>(kNStrat)));
+    float rms1 = sqrtf(varSum1 / (3.0f * static_cast<float>(kNStrat)));
+    TEST_ASSERT(rms4 < 0.5f * rms1,
+                "4-wavelength HWSS did not significantly reduce variance vs 1-lambda");
+
+    // Helper for rendering a scene and saving linear RGB + albedo + PNG
+    auto renderScene = [&](const SceneData& sc, const CameraParams& cam, uint32_t w, uint32_t h,
+                           const RenderSettings& set, uint32_t spp, const std::string& pngPath,
+                           std::vector<float>* albedoOut = nullptr,
+                           float* meanLumOut = nullptr) -> std::vector<float> {
+        SceneResource res;
+        res.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+        WavefrontIntegrator integ;
+        integ.Initialize(w, h);
+        integ.RenderSamples(res, cam, set, spp);
+        integ.ResolveAOVs();
+        std::vector<float> lin = integ.Film().linearColor.DownloadVector();
+        if (albedoOut != nullptr) {
+            *albedoOut = integ.Film().linearAlbedo.DownloadVector();
+        }
+        if (meanLumOut != nullptr) {
+            float sumL = 0.0f;
+            for (uint32_t i = 0u; i < w * h; ++i) {
+                Vec3f c(lin[i * 3u], lin[i * 3u + 1u], lin[i * 3u + 2u]);
+                if (!IsFinite(c)) return {};
+                sumL += Luminance(c);
+            }
+            *meanLumOut = sumL / static_cast<float>(w * h);
+        }
+        DeviceBuffer<uchar4> dRgba(w * h);
+        integ.TonemapToRGBA8(dRgba.Data(), set, false);
+        std::vector<uchar4> hRgba = dRgba.DownloadVector();
+        SavePNG(pngPath, w, h, reinterpret_cast<const uint8_t*>(hRgba.data()));
+        return lin;
+    };
+
+    auto computeRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        if (a.size() != b.size() || a.empty()) return 1e9f;
+        float err = 0.0f;
+        for (size_t i = 0u; i < a.size(); ++i) {
+            float d = Clamp(a[i], 0.0f, 4.0f) - Clamp(b[i], 0.0f, 4.0f);
+            err += d * d;
+        }
+        return sqrtf(err / static_cast<float>(a.size()));
+    };
+
+    // 2. RGB vs 4-wavelength HWSS Cornell Box parity + Depth-0 Chromatic Albedo AOV
+    SceneData cornell = CreateBuiltinScene(BuiltinSceneId::kCornell);
+    RenderSettings rgbSet;
+    rgbSet.maxDepth = 5;
+    rgbSet.enableSpectral = false;
+    RenderSettings hwssSet = rgbSet;
+    hwssSet.enableSpectral = true;
+
+    constexpr uint32_t kCW = 96u;
+    constexpr uint32_t kCH = 96u;
+    float lumCornellRgb = 0.0f;
+    float lumCornellHwss = 0.0f;
+    std::vector<float> hwssAlbedo;
+    std::vector<float> cornellRgb =
+        renderScene(cornell, cornell.defaultCamera, kCW, kCH, rgbSet, 32u,
+                    outDir + "/p14_cornell_rgb.png", nullptr, &lumCornellRgb);
+    std::vector<float> cornellHwss =
+        renderScene(cornell, cornell.defaultCamera, kCW, kCH, hwssSet, 32u,
+                    outDir + "/p14_cornell_hwss.png", &hwssAlbedo, &lumCornellHwss);
+    TEST_ASSERT(!cornellRgb.empty() && !cornellHwss.empty(),
+                "Cornell spectral render had non-finite pixels");
+    float cornellLumRelDiff = fabsf(lumCornellHwss - lumCornellRgb) / fmaxf(1e-4f, lumCornellRgb);
+    float cornellRmse = computeRmse(cornellRgb, cornellHwss);
+    TEST_ASSERT(cornellLumRelDiff < 0.05f && cornellRmse < 0.07f,
+                "RGB vs 4-lambda HWSS Cornell parity drifted beyond tolerance");
+
+    // Verify depth-0 Albedo AOV remains chromatic RGB (left red wall, right green wall)
+    float leftR = 0.0f;
+    float leftG = 0.0f;
+    float rightR = 0.0f;
+    float rightG = 0.0f;
+    for (uint32_t y = 36u; y < 60u; ++y) {
+        uint32_t idxL = (y * kCW + 12u) * 3u;
+        leftR += hwssAlbedo[idxL + 0u];
+        leftG += hwssAlbedo[idxL + 1u];
+        uint32_t idxR = (y * kCW + (kCW - 13u)) * 3u;
+        rightR += hwssAlbedo[idxR + 0u];
+        rightG += hwssAlbedo[idxR + 1u];
+    }
+    TEST_ASSERT(leftR > 2.0f * leftG && rightG > 2.0f * rightR,
+                "Depth-0 Albedo AOV was spectrally collapsed instead of preserving RGB");
+
+    // 3. Dispersive Glass + Measured Au Conductor SPD + 3200K Blackbody Light E2E
+    SceneData dispScene = CreateBuiltinScene(BuiltinSceneId::kCornell);
+    if (dispScene.materials.size() > 4u) {
+        dispScene.materials[4].dispersionAbbe = 14.0f;
+        dispScene.materials[4].eta = 1.65f;
+    }
+    if (dispScene.materials.size() > 5u) {
+        dispScene.materialSpectral.resize(dispScene.materials.size());
+        // Measured Johnson & Christy Au optical constants (nm, value) across [400..700] nm
+        const float auEta[14] = {400.0f, 1.66f,  450.0f, 1.48f,  500.0f, 0.92f,  550.0f,
+                                 0.42f,  600.0f, 0.24f,  650.0f, 0.17f,  700.0f, 0.16f};
+        const float auK[14] = {400.0f, 1.96f,  450.0f, 1.88f,  500.0f, 1.87f,  550.0f,
+                               2.55f,  600.0f, 3.09f,  650.0f, 3.60f,  700.0f, 4.10f};
+        auto addTabCurve = [&](const float* pairs, uint32_t count) -> int32_t {
+            GpuSpectralCurve c{};
+            c.type = static_cast<uint32_t>(SpectralCurveType::kTabulated);
+            c.offset = static_cast<uint32_t>(dispScene.spdSamples.size());
+            c.count = count;
+            for (uint32_t k = 0u; k < count; ++k) {
+                dispScene.spdSamples.push_back(make_float2(pairs[k * 2u], pairs[k * 2u + 1u]));
+            }
+            int32_t id = static_cast<int32_t>(dispScene.spectralCurves.size());
+            dispScene.spectralCurves.push_back(c);
+            return id;
+        };
+        dispScene.materialSpectral[5].etaSpdId = addTabCurve(auEta, 7u);
+        dispScene.materialSpectral[5].kSpdId = addTabCurve(auK, 7u);
+    }
+    if (!dispScene.areaLights.empty()) {
+        float cieYSum = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            float lam = kLambdaMin + (static_cast<float>(i) + 0.5f) * (kLambdaSpan / 64.0f);
+            cieYSum += EvalBlackbodyNormalized(3200.0f, lam) * EvalCieXYZ(lam).y;
+        }
+        float targetLum = fmaxf(1.0f, Luminance(dispScene.areaLights[0].radiance));
+        float bbScale = targetLum / fmaxf(1e-5f, (kCieNormY / 64.0f) * cieYSum);
+        GpuSpectralCurve bbCurve{};
+        bbCurve.type = static_cast<uint32_t>(SpectralCurveType::kBlackbody);
+        bbCurve.offset = static_cast<uint32_t>(dispScene.spdSamples.size());
+        bbCurve.count = 1u;
+        bbCurve.param0 = 3200.0f;
+        dispScene.spdSamples.push_back(make_float2(bbScale, 0.0f));
+        int32_t bbId = static_cast<int32_t>(dispScene.spectralCurves.size());
+        dispScene.spectralCurves.push_back(bbCurve);
+        for (auto& al : dispScene.areaLights) {
+            al.spdId = bbId;
+        }
+    }
+    float lumDisp = 0.0f;
+    std::vector<float> dispImg =
+        renderScene(dispScene, dispScene.defaultCamera, 128u, 128u, hwssSet, 32u,
+                    outDir + "/p14_dispersion_hwss.png", nullptr, &lumDisp);
+    TEST_ASSERT(!dispImg.empty() && lumDisp > 0.1f, "Dispersive Au/blackbody HWSS render failed");
+    float meanRDisp = 0.0f;
+    float meanBDisp = 0.0f;
+    for (size_t i = 0u; i < 128u * 128u; ++i) {
+        meanRDisp += dispImg[i * 3u + 0u];
+        meanBDisp += dispImg[i * 3u + 2u];
+    }
+    TEST_ASSERT(meanRDisp > 1.25f * meanBDisp,
+                "3200K blackbody + Au render did not show warm tint");
+
+    // 4. Dispersive vs Achromatic RealisticCamera
+    {
+        Point3f oB(0.0f), oR(0.0f);
+        Vec3f dB(0.0f), dR(0.0f);
+        float wB = 0.0f, wR = 0.0f;
+        bool dispB = false, dispR = false;
+        bool okB = GenerateRealisticCameraRay(1u, 6, 0.0f, 36.0f, 1.0f, 0.15f, 0.2f, {0.5f, 0.5f},
+                                              &oB, &dB, &wB, 450.0f, &dispB);
+        bool okR = GenerateRealisticCameraRay(1u, 6, 0.0f, 36.0f, 1.0f, 0.15f, 0.2f, {0.5f, 0.5f},
+                                              &oR, &dR, &wR, 650.0f, &dispR);
+        TEST_ASSERT(okB && okR && dispB && dispR && Length(dB - dR) > 1e-4f,
+                    "RealisticCamera did not exhibit Abbe lens dispersion");
+    }
+    SceneData lensScene = CreateBuiltinScene(BuiltinSceneId::kShowcase);
+    lensScene.defaultCamera.type = CameraType::kRealistic;
+    lensScene.defaultCamera.lensPresetId = 1u;
+    lensScene.defaultCamera.apertureBlades = 6;
+    lensScene.defaultCamera.vignetteStrength = 0.2f;
+    float lumLensAch = 0.0f, lumLensDisp = 0.0f;
+    std::vector<float> lensAch =
+        renderScene(lensScene, lensScene.defaultCamera, 96u, 96u, rgbSet, 16u,
+                    outDir + "/p14_lens_achromatic.png", nullptr, &lumLensAch);
+    std::vector<float> lensDisp =
+        renderScene(lensScene, lensScene.defaultCamera, 96u, 96u, hwssSet, 16u,
+                    outDir + "/p14_lens_dispersive.png", nullptr, &lumLensDisp);
+    float lensDiff = computeRmse(lensAch, lensDisp);
+    TEST_ASSERT(!lensAch.empty() && !lensDisp.empty() && lumLensDisp > 0.05f && lensDiff > 0.002f,
+                "Dispersive vs achromatic lens comparison failed");
+
+    // 5. Spectral Participating Media + Beer-Lambert Glass Parity
+    SceneData medScene = CreateBuiltinScene(BuiltinSceneId::kShowcase);
+    GpuMedium fog =
+        MakeHomogeneousMedium(Vec3f(0.08f, 0.18f, 0.35f), Vec3f(0.12f, 0.12f, 0.12f), 0.25f, 20.0f);
+    fog.bMin = Point3f(-2.5f, -0.5f, -2.5f);
+    fog.bMax = Point3f(2.5f, 3.0f, 2.5f);
+    medScene.media.push_back(fog);
+    for (auto& m : medScene.materials) {
+        if (static_cast<MaterialType>(m.type) == MaterialType::kGlass) {
+            m.attenuationSigma = Vec3f(1.2f, 0.25f, 0.1f);
+        }
+    }
+    float lumMedRgb = 0.0f, lumMedHwss = 0.0f;
+    std::vector<float> medRgb = renderScene(medScene, medScene.defaultCamera, 96u, 96u, rgbSet, 24u,
+                                            outDir + "/p14_media_rgb.png", nullptr, &lumMedRgb);
+    std::vector<float> medHwss =
+        renderScene(medScene, medScene.defaultCamera, 96u, 96u, hwssSet, 24u,
+                    outDir + "/p14_media_hwss.png", nullptr, &lumMedHwss);
+    float medLumRelDiff = fabsf(lumMedHwss - lumMedRgb) / fmaxf(1e-4f, lumMedRgb);
+    float medRmse = computeRmse(medRgb, medHwss);
+    TEST_ASSERT(!medRgb.empty() && !medHwss.empty() && medLumRelDiff < 0.06f && medRmse < 0.08f,
+                "Spectral participating media + Beer-Lambert parity failed");
+
+    std::printf("[PASS] TestP14SpectralHWSSAndRgb2SpecOracle (lutMae=%.5f, rms4/rms1=%.3f, "
+                "cornellRmse=%.4f, mediaRmse=%.4f, lensDiff=%.4f)\n",
+                meanLutMae, rms4 / fmaxf(1e-6f, rms1), cornellRmse, medRmse, lensDiff);
+    return true;
+}
+
 struct TestRunner {
     bool strictOracles = false;
     std::string filter;
@@ -6535,6 +6821,9 @@ int main(int argc, char** argv) {
     runner.Run("OracleP1_RestirGiGlossyReferenceParity", OracleP1_RestirGiGlossyReferenceParity);
     runner.Run("TestP13RestirDiHardeningParity", TestP13RestirDiHardeningParity);
     runner.Run("TestP13RestirGiOverhaulAndTiersE2E", TestP13RestirGiOverhaulAndTiersE2E);
+
+    // P1.4 Oracles & Tests (4-Wavelength HWSS & RGB2Spec Pipeline)
+    runner.Run("TestP14SpectralHWSSAndRgb2SpecOracle", TestP14SpectralHWSSAndRgb2SpecOracle);
 
     std::printf("Summary: passed=%d, xfailed=%d, xpassed=%d, failed=%d\n", runner.passed,
                 runner.xfailed, runner.xpassed, runner.failed);

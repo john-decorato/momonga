@@ -5,8 +5,10 @@
 #include "lights/light_eval.cuh"
 #include "materials/bsdf_eval.cuh"
 #include "materials/material.cuh"
+#include "materials/medium_stack.cuh"
 #include "sampling/sampler.cuh"
 #include "scene/scene.hpp"
+#include "spectral/spectral_bsdf.cuh"
 
 #include <cstdint>
 
@@ -113,7 +115,9 @@ inline
     TrySmsCausticShadowRay(const DeviceSceneView& scene, const Point3f& pDiff,
                            const Normal3f& ngDiff, const Normal3f& nsDiff,
                            const GpuMaterial& matDiff, const Vec3f& woDiff, uint32_t sampleIdx,
-                           uint32_t seed, Ray* outShadowRay, Vec3f* outRad) {
+                           uint32_t seed, Ray* outShadowRay, Vec3f* outRad, float heroLambda = 0.0f,
+                           float4* outRad4 = nullptr) {
+    if (outRad4 != nullptr) *outRad4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (scene.specularTris == nullptr || scene.specularTriCount == 0u) return false;
     if (scene.lightCount == 0u && scene.punctualLightCount == 0u) return false;
 
@@ -124,6 +128,8 @@ inline
 
     Point3f xLight(0.0f, 0.0f, 0.0f);
     Vec3f lightRad(0.0f);
+    int32_t lightSpdId = -1;
+    float lightAreaScale = 1.0f;
     float lightInvPdf = 0.0f;
     if (scene.punctualLightCount > 0u) {
         float uP = SobolSample1D(sampleIdx, 20u, seed);
@@ -135,6 +141,7 @@ inline
         }
         xLight = pl.position;
         lightRad = pl.colorIntensity;
+        lightSpdId = pl.spdId;
         lightInvPdf = static_cast<float>(scene.punctualLightCount);
     } else {
         Vec2f uL = SobolSample2D(sampleIdx, 11u, seed);
@@ -143,13 +150,25 @@ inline
                                               pDiff, nsDiff, true, uPick, uL);
         if (!ls.valid || ls.pmf <= 1e-6f) return false;
         xLight = ls.lightPoint;
-        lightRad = ls.radiance * scene.lights[ls.lightIdx].area;
+        lightAreaScale = scene.lights[ls.lightIdx].area;
+        lightRad = ls.radiance * lightAreaScale;
+        lightSpdId = scene.lights[ls.lightIdx].spdId;
         lightInvPdf = 1.0f / ls.pmf;
     }
 
     const TriGeom& tg = scene.triGeom[triIdx];
     const TriShading& ts = scene.triShading[triIdx];
-    const GpuMaterial& specMat = scene.materials[ts.matId];
+    GpuMaterial specMat = scene.materials[ts.matId];
+    bool isSpecDispersive = false;
+    if (heroLambda != 0.0f) {
+        float lam0 = fabsf(heroLambda);
+        uint16_t smId = static_cast<uint16_t>(ts.matId & 0xFFFFu);
+        isSpecDispersive = IsMaterialDispersive(specMat, scene.materialSpectral,
+                                                scene.materialSpectralCount, smId);
+        specMat.eta = EvalDielectricEtaAtLambda(
+            specMat, scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
+            scene.materialSpectral, scene.materialSpectralCount, smId, lam0);
+    }
     Point3f xSpec(0.0f, 0.0f, 0.0f);
     Normal3f nSpec(0.0f, 1.0f, 0.0f);
     float areaScale = 1.0f;
@@ -176,14 +195,37 @@ inline
         (static_cast<MaterialType>(specMat.type) == MaterialType::kMirror) ? 1.0f : (1.0f - F);
     float geomTerm =
         fmaxf(0.0f, fabsf(Dot(nSpec, wiDiff))) / fmaxf(1e-3f, dSpec * dSpec + dLight * dLight);
-    Vec3f contrib = fVal * matDiff.albedo * specMat.albedo * lightRad *
-                    (cosDiff * specThru * geomTerm * areaScale *
-                     static_cast<float>(scene.specularTriCount) * lightInvPdf * 0.05f);
+    float scalarScale = cosDiff * specThru * geomTerm * areaScale *
+                        static_cast<float>(scene.specularTriCount) * lightInvPdf * 0.05f;
+
+    if (heroLambda != 0.0f) {
+        SampledWavelengths sw = ReconstructHeroWavelengths(heroLambda);
+        float4 f4 = EvalRgbOrSpd4Sw(scene, fVal * matDiff.albedo, -1, sw);
+        GpuMaterialSpectral sMs = LookupMaterialSpectral(scene, ts.matId);
+        float4 specAlb4 = EvalRgbOrSpd4Sw(scene, specMat.albedo, sMs.albedoSpdId, sw);
+        Vec3f baseLightRad = (lightSpdId >= 0) ? Vec3f(lightAreaScale) : lightRad;
+        float4 light4 = EvalRgbOrSpd4Sw(scene, baseLightRad, lightSpdId, sw);
+        if (lightSpdId >= 0) light4 = Scale4(light4, lightAreaScale);
+        float4 contrib4 = Scale4(Mul4(Mul4(f4, specAlb4), light4), scalarScale);
+        if (isSpecDispersive && static_cast<MaterialType>(specMat.type) != MaterialType::kMirror) {
+            contrib4 = TerminateSecondary4(contrib4);
+        }
+        if (!IsFinite4(contrib4) || MeanActive4(contrib4, heroLambda) <= 1e-5f) return false;
+        *outShadowRay =
+            Ray(OffsetRayOrigin(xSpec, Vec3f(1e-4f), nSpec, wiLight), wiLight, dLight * 0.999f);
+        *outRad = BetaVec3(contrib4);
+        if (outRad4 != nullptr) *outRad4 = contrib4;
+        (void)ngDiff;
+        return true;
+    }
+
+    Vec3f contrib = fVal * matDiff.albedo * specMat.albedo * lightRad * scalarScale;
     if (!IsFinite(contrib) || Luminance(contrib) <= 1e-5f) return false;
 
     *outShadowRay =
         Ray(OffsetRayOrigin(xSpec, Vec3f(1e-4f), nSpec, wiLight), wiLight, dLight * 0.999f);
     *outRad = contrib;
+    if (outRad4 != nullptr) *outRad4 = make_float4(contrib.x, contrib.y, contrib.z, 0.0f);
     (void)ngDiff;
     return true;
 }

@@ -15,6 +15,7 @@
 #include "scene/animation.hpp"
 #include "scene/procedural_shader.cuh"
 #include "scene/texture.hpp"
+#include "spectral/spectrum.cuh"
 
 #include <cstdint>
 #include <string>
@@ -90,6 +91,9 @@ struct SceneData {
     std::vector<Mat4f> instanceEndTransforms;
     SceneAnimationData animation;
     std::vector<GpuProceduralNode> proceduralNodes;
+    std::vector<GpuSpectralCurve> spectralCurves;
+    std::vector<float2> spdSamples;
+    std::vector<GpuMaterialSpectral> materialSpectral;
 };
 
 struct DeviceSceneView {
@@ -129,6 +133,12 @@ struct DeviceSceneView {
     uint32_t specularTriCount = 0u;
     const GpuProceduralNode* proceduralNodes = nullptr;
     uint32_t proceduralNodeCount = 0u;
+    const float* rgb2specLut = nullptr;
+    const GpuSpectralCurve* spectralCurves = nullptr;
+    uint32_t spectralCurveCount = 0u;
+    const float2* spdSamples = nullptr;
+    const GpuMaterialSpectral* materialSpectral = nullptr;
+    uint32_t materialSpectralCount = 0u;
 };
 
 class SceneResource {
@@ -207,6 +217,12 @@ private:
     uint32_t specularTriCount_ = 0u;
     DeviceBuffer<GpuProceduralNode> dProceduralNodes_;
     uint32_t proceduralNodeCount_ = 0u;
+    DeviceBuffer<float> dRgb2SpecLut_;
+    DeviceBuffer<GpuSpectralCurve> dSpectralCurves_;
+    DeviceBuffer<float2> dSpdSamples_;
+    DeviceBuffer<GpuMaterialSpectral> dMaterialSpectral_;
+    uint32_t spectralCurveCount_ = 0u;
+    uint32_t materialSpectralCount_ = 0u;
 };
 
 // Compute bounding-box camera framing for scenes without an explicit camera

@@ -127,6 +127,7 @@ set(PBRT_CORE_SOURCES
     src/denoise/oidn_denoiser.cpp
     src/display/image_io.cpp
     src/display/preview_window.cpp
+    src/spectral/rgb2spec_lut.cpp
     src/gpu/wavefront_kernels.cu
 )
 
@@ -171,6 +172,9 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
             "${CMAKE_SOURCE_DIR}/src/scene/animation.hpp"
             "${CMAKE_SOURCE_DIR}/src/scene/procedural_shader.cuh"
             "${CMAKE_SOURCE_DIR}/src/scene/scene.hpp"
+            "${CMAKE_SOURCE_DIR}/src/spectral/rgb2spec_lut.cuh"
+            "${CMAKE_SOURCE_DIR}/src/spectral/spectral_eval.cuh"
+            "${CMAKE_SOURCE_DIR}/src/spectral/spectrum.cuh"
         COMMENT "Compiling OptiX PTX device programs (sm_86)"
         VERBATIM
     )

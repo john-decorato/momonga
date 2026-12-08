@@ -1,6 +1,9 @@
 #pragma once
 
 #include "core/math.cuh"
+#include "spectral/rgb2spec_lut.cuh"
+
+#include <cuda_runtime.h>
 
 #include <cstdint>
 
@@ -16,9 +19,38 @@ inline constexpr float kCieNormX = kLambdaSpan / 112.27017f;
 inline constexpr float kCieNormY = kLambdaSpan / 106.93597f;
 inline constexpr float kCieNormZ = kLambdaSpan / 98.09272f;
 
+// Normalized sech^2(0.0072 * (lambda - 538)) visible-wavelength importance sampling on [380, 720]
+inline constexpr float kVisIsoK = 0.0072f;
+inline constexpr float kVisIsoMu = 538.0f;
+
+enum class SpectralCurveType : uint32_t {
+    kTabulated = 0u,
+    kBlackbody = 1u,
+    kSellmeier = 2u,
+};
+
+struct alignas(16) GpuSpectralCurve {
+    uint32_t type = 0u;
+    uint32_t offset = 0u;
+    uint32_t count = 0u;
+    float param0 = 0.0f;
+};
+static_assert(sizeof(GpuSpectralCurve) == 16, "GpuSpectralCurve must be 16 bytes");
+static_assert(alignof(GpuSpectralCurve) == 16, "GpuSpectralCurve must be 16-byte aligned");
+
+struct alignas(16) GpuMaterialSpectral {
+    int32_t albedoSpdId = -1;
+    int32_t etaSpdId = -1;
+    int32_t kSpdId = -1;
+    int32_t sellmeierSpdId = -1;
+};
+static_assert(sizeof(GpuMaterialSpectral) == 16, "GpuMaterialSpectral must be 16 bytes");
+static_assert(alignof(GpuMaterialSpectral) == 16, "GpuMaterialSpectral must be 16-byte aligned");
+
 struct SampledWavelengths {
     float lambda[4];
     float pdf[4];
+    bool secondaryTerminated = false;
 };
 
 PBRT_HD float EvalWymanGaussian(float x, float mu, float sigma1, float sigma2) {
@@ -44,25 +76,87 @@ PBRT_HD Vec3f XYZToLinearRGB(const Vec3f& xyz) {
                  0.055648f * xyz.x - 0.204043f * xyz.y + 1.057311f * xyz.z);
 }
 
+PBRT_HD void VisibleWavelengthBounds(float* tanhMinOut, float* spanOut) {
+    // tanhf(-0.0072f * 158.0f) = tanhf(-1.1376f) = -0.8136094f
+    // tanhf(+0.0072f * 182.0f) = tanhf(+1.3104f) = +0.8643771f
+    constexpr float kTanhMin = -0.8136094f;
+    constexpr float kTanhMax = 0.8643771f;
+    *tanhMinOut = kTanhMin;
+    *spanOut = kTanhMax - kTanhMin;
+}
+
+PBRT_HD float SampleVisibleWavelength(float u) {
+    float tanhMin = 0.0f;
+    float span = 1.0f;
+    VisibleWavelengthBounds(&tanhMin, &span);
+    float uc = Clamp(u, 1e-6f, 0.999999f);
+    float t = Clamp(tanhMin + uc * span, -0.9999f, 0.9999f);
+    float lam = kVisIsoMu + atanhf(t) * (1.0f / kVisIsoK);
+    return Clamp(lam, kLambdaMin, kLambdaMax);
+}
+
+PBRT_HD float VisibleWavelengthPdf(float lambdaNm) {
+    if (lambdaNm < kLambdaMin || lambdaNm > kLambdaMax) return 0.0f;
+    float tanhMin = 0.0f;
+    float span = 1.0f;
+    VisibleWavelengthBounds(&tanhMin, &span);
+    float ch = coshf(kVisIsoK * (lambdaNm - kVisIsoMu));
+    return (kVisIsoK / span) / (ch * ch);
+}
+
+PBRT_HD float VisibleWavelengthCdf(float lambdaNm) {
+    float tanhMin = 0.0f;
+    float span = 1.0f;
+    VisibleWavelengthBounds(&tanhMin, &span);
+    float lc = Clamp(lambdaNm, kLambdaMin, kLambdaMax);
+    float th = tanhf(kVisIsoK * (lc - kVisIsoMu));
+    return Clamp((th - tanhMin) / span, 0.0f, 0.999999f);
+}
+
 PBRT_HD SampledWavelengths SampleHeroWavelengths(float u) {
     SampledWavelengths sw{};
     float uc = Clamp(u, 0.0f, 0.999999f);
     for (int i = 0; i < 4; ++i) {
         float ui = uc + static_cast<float>(i) * 0.25f;
         if (ui >= 1.0f) ui -= 1.0f;
-        sw.lambda[i] = kLambdaMin + ui * kLambdaSpan;
-        sw.pdf[i] = 1.0f / kLambdaSpan;
+        sw.lambda[i] = SampleVisibleWavelength(ui);
+        sw.pdf[i] = VisibleWavelengthPdf(sw.lambda[i]);
     }
+    sw.secondaryTerminated = false;
     return sw;
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    float
-    EvalRgbSpectrum(const Vec3f& rgb, float lambdaNm) {
+PBRT_HD void ReconstructHeroWavelengths(float encodedHeroLambda, SampledWavelengths* swOut) {
+    SampledWavelengths sw{};
+    bool terminated = (encodedHeroLambda < 0.0f);
+    float lam0 = Clamp(fabsf(encodedHeroLambda), kLambdaMin, kLambdaMax);
+    float u0 = VisibleWavelengthCdf(lam0);
+    sw = SampleHeroWavelengths(u0);
+    sw.lambda[0] = lam0;
+    sw.pdf[0] = VisibleWavelengthPdf(lam0);
+    if (terminated) {
+        sw.secondaryTerminated = true;
+        sw.pdf[0] *= 0.25f;
+        sw.pdf[1] = 0.0f;
+        sw.pdf[2] = 0.0f;
+        sw.pdf[3] = 0.0f;
+    }
+    *swOut = sw;
+}
+
+PBRT_HD SampledWavelengths ReconstructHeroWavelengths(float encodedHeroLambda) {
+    SampledWavelengths sw{};
+    ReconstructHeroWavelengths(encodedHeroLambda, &sw);
+    return sw;
+}
+
+PBRT_HD float EvalSigmoidPoly(const Vec3f& c, float lambdaNm) {
+    float u = Clamp((lambdaNm - kLambdaMin) * (1.0f / kLambdaSpan), 0.0f, 1.0f);
+    float x = fmaf(fmaf(c.x, u, c.y), u, c.z);
+    return 0.5f + 0.5f * x / sqrtf(x * x + 1.0f);
+}
+
+PBRT_HD float EvalFallbackGaussianRgbSpectrum(const Vec3f& rgb, float lambdaNm) {
     float lr = (lambdaNm - 622.0f) * (1.0f / 38.0f);
     float lg = (lambdaNm - 533.0f) * (1.0f / 46.0f);
     float lb = (lambdaNm - 446.0f) * (1.0f / 36.0f);
@@ -71,6 +165,196 @@ inline
     float bW = expf(-0.5f * lb * lb);
     float invSum = 1.0f / fmaxf(1e-8f, rW + gW + bW);
     return (fmaxf(0.0f, rgb.x) * rW + fmaxf(0.0f, rgb.y) * gW + fmaxf(0.0f, rgb.z) * bW) * invSum;
+}
+
+PBRT_HD float ReadRgb2SpecFloat(const float* src, uint32_t idx) {
+#if defined(__CUDA_ARCH__)
+    return __ldg(&src[idx]);
+#else
+    return src[idx];
+#endif
+}
+
+PBRT_HD bool LookupRgb2SpecCoeffs(const float* lut, const Vec3f& rgbIn, Vec3f* outCoeffs,
+                                  float* outScale) {
+    Vec3f rgb(fmaxf(0.0f, rgbIn.x), fmaxf(0.0f, rgbIn.y), fmaxf(0.0f, rgbIn.z));
+    float b = fmaxf(rgb.x, fmaxf(rgb.y, rgb.z));
+    if (b <= 0.0f) {
+        *outCoeffs = Vec3f(0.0f);
+        *outScale = 0.0f;
+        return true;
+    }
+    if (fabsf(rgb.x - rgb.y) <= 1e-6f * b && fabsf(rgb.y - rgb.z) <= 1e-6f * b) {
+        // Exact flat neutral SPD preserves energy conservation for grays and unity white
+        *outCoeffs = Vec3f(0.0f, 0.0f, 0.0f);
+        *outScale = 2.0f * b;
+        return true;
+    }
+
+    const float* src = lut;
+#if !defined(__CUDA_ARCH__)
+    if (src == nullptr) src = kRgb2SpecLutHost;
+#endif
+    if (src == nullptr) {
+        *outCoeffs = Vec3f(0.0f);
+        *outScale = 0.0f;
+        return false;
+    }
+
+    uint32_t maxCh = 0u;
+    if (rgb.y > rgb.x && rgb.y >= rgb.z) maxCh = 1u;
+    if (rgb.z > rgb.x && rgb.z > rgb.y) maxCh = 2u;
+
+    const float vals[3] = {rgb.x, rgb.y, rgb.z};
+    float rx = vals[(maxCh + 1u) % 3u] / b;
+    float ry = vals[(maxCh + 2u) % 3u] / b;
+    float tB = Clamp((b - kRgb2SpecBMin) / (kRgb2SpecBMax - kRgb2SpecBMin), 0.0f, 1.0f);
+    float z =
+        Clamp(0.5f - sinf(asinf(Clamp(1.0f - 2.0f * tB, -1.0f, 1.0f)) * (1.0f / 3.0f)), 0.0f, 1.0f);
+    *outScale = (b > kRgb2SpecBMax) ? (b / kRgb2SpecBMax)
+                                    : ((b < kRgb2SpecBMin) ? (b / kRgb2SpecBMin) : 1.0f);
+
+    float fxIdx = Clamp(rx, 0.0f, 1.0f) * static_cast<float>(kRgb2SpecRes - 1u);
+    float fyIdx = Clamp(ry, 0.0f, 1.0f) * static_cast<float>(kRgb2SpecRes - 1u);
+    float fzIdx = Clamp(z, 0.0f, 1.0f) * static_cast<float>(kRgb2SpecRes - 1u);
+
+    uint32_t ix0 = static_cast<uint32_t>(floorf(fxIdx));
+    uint32_t iy0 = static_cast<uint32_t>(floorf(fyIdx));
+    uint32_t iz0 = static_cast<uint32_t>(floorf(fzIdx));
+    if (ix0 >= kRgb2SpecRes - 1u) ix0 = kRgb2SpecRes - 2u;
+    if (iy0 >= kRgb2SpecRes - 1u) iy0 = kRgb2SpecRes - 2u;
+    if (iz0 >= kRgb2SpecRes - 1u) iz0 = kRgb2SpecRes - 2u;
+    float fx = fxIdx - static_cast<float>(ix0);
+    float fy = fyIdx - static_cast<float>(iy0);
+    float fz = fzIdx - static_cast<float>(iz0);
+
+    Vec3f cSum(0.0f);
+    for (uint32_t dx = 0u; dx < 2u; ++dx) {
+        float wx = (dx != 0u) ? fx : (1.0f - fx);
+        uint32_t ix = ix0 + dx;
+        for (uint32_t dy = 0u; dy < 2u; ++dy) {
+            float wy = (dy != 0u) ? fy : (1.0f - fy);
+            uint32_t iy = iy0 + dy;
+            for (uint32_t dz = 0u; dz < 2u; ++dz) {
+                float wz = (dz != 0u) ? fz : (1.0f - fz);
+                float w = wx * wy * wz;
+                uint32_t iz = iz0 + dz;
+                uint32_t base =
+                    ((((maxCh * kRgb2SpecRes + ix) * kRgb2SpecRes + iy) * kRgb2SpecRes + iz) * 3u);
+                cSum.x += w * ReadRgb2SpecFloat(src, base + 0u);
+                cSum.y += w * ReadRgb2SpecFloat(src, base + 1u);
+                cSum.z += w * ReadRgb2SpecFloat(src, base + 2u);
+            }
+        }
+    }
+    *outCoeffs = cSum;
+    return true;
+}
+
+#if defined(__CUDA_ARCH__)
+__device__ __noinline__
+#else
+inline
+#endif
+    float
+    EvalRgbSpectrum(const Vec3f& rgb, float lambdaNm, const float* lut = nullptr) {
+    Vec3f coeffs(0.0f);
+    float scale = 0.0f;
+    if (LookupRgb2SpecCoeffs(lut, rgb, &coeffs, &scale)) {
+        if (scale <= 0.0f) return 0.0f;
+        return EvalSigmoidPoly(coeffs, lambdaNm) * scale;
+    }
+    return EvalFallbackGaussianRgbSpectrum(rgb, lambdaNm);
+}
+
+#if defined(__CUDA_ARCH__)
+__device__ __noinline__
+#else
+inline
+#endif
+    float4
+    EvalRgbSpectrum4(const float* lut, const Vec3f& rgb, const float lambda[4]) {
+    Vec3f coeffs(0.0f);
+    float scale = 0.0f;
+    if (LookupRgb2SpecCoeffs(lut, rgb, &coeffs, &scale)) {
+        if (scale <= 0.0f) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return make_float4(
+            EvalSigmoidPoly(coeffs, lambda[0]) * scale, EvalSigmoidPoly(coeffs, lambda[1]) * scale,
+            EvalSigmoidPoly(coeffs, lambda[2]) * scale, EvalSigmoidPoly(coeffs, lambda[3]) * scale);
+    }
+    return make_float4(EvalFallbackGaussianRgbSpectrum(rgb, lambda[0]),
+                       EvalFallbackGaussianRgbSpectrum(rgb, lambda[1]),
+                       EvalFallbackGaussianRgbSpectrum(rgb, lambda[2]),
+                       EvalFallbackGaussianRgbSpectrum(rgb, lambda[3]));
+}
+
+// Wien-peak-normalized Planckian blackbody SPD at lambdaNm (returns 1.0 at peak wavelength)
+PBRT_HD float EvalBlackbodyNormalized(float tempK, float lambdaNm) {
+    if (tempK <= 1.0f || lambdaNm <= 10.0f) return 0.0f;
+    // c2 = h*c/k_B = 1.438777e7 nm*K, Wien peak = 2.897772e6 nm*K / T
+    constexpr float kC2 = 1.438777e7f;
+    float lamPeak = 2.897772e6f / tempK;
+    float x = Clamp(kC2 / (lambdaNm * tempK), 0.02f, 50.0f);
+    float xPeak = Clamp(kC2 / (lamPeak * tempK), 0.02f, 50.0f);
+    float ratioLam = lamPeak / lambdaNm;
+    float r5 = ratioLam * ratioLam * ratioLam * ratioLam * ratioLam;
+    return fmaxf(0.0f, r5 * ((expf(xPeak) - 1.0f) / fmaxf(1e-20f, expf(x) - 1.0f)));
+}
+
+PBRT_HD float SellmeierIOR(float B0, float C0, float B1, float C1, float B2, float C2,
+                           float lambdaNm) {
+    float lamUm = Clamp(lambdaNm * 0.001f, 0.35f, 0.78f);
+    float l2 = lamUm * lamUm;
+    float term0 = (l2 * B0) / fmaxf(1e-4f, l2 - C0);
+    float term1 = (l2 * B1) / fmaxf(1e-4f, l2 - C1);
+    float term2 = (l2 * B2) / fmaxf(1e-4f, l2 - C2);
+    return sqrtf(fmaxf(1.02f, 1.0f + term0 + term1 + term2));
+}
+
+#if defined(__CUDA_ARCH__)
+__device__ __noinline__
+#else
+inline
+#endif
+    float
+    EvalSpectralCurve(const GpuSpectralCurve* curves, uint32_t curveCount, const float2* samples,
+                      int32_t curveId, float lambdaNm) {
+    if (curves == nullptr || curveId < 0 || static_cast<uint32_t>(curveId) >= curveCount) {
+        return 0.0f;
+    }
+    const GpuSpectralCurve curve = curves[curveId];
+    auto cType = static_cast<SpectralCurveType>(curve.type);
+    if (cType == SpectralCurveType::kBlackbody) {
+        return EvalBlackbodyNormalized(curve.param0, lambdaNm) *
+               ((curve.count > 0u && samples != nullptr) ? samples[curve.offset].x : 1.0f);
+    }
+    if (cType == SpectralCurveType::kSellmeier) {
+        if (samples == nullptr || curve.count < 3u) return 1.5f;
+        float2 s0 = samples[curve.offset + 0u];
+        float2 s1 = samples[curve.offset + 1u];
+        float2 s2 = samples[curve.offset + 2u];
+        return SellmeierIOR(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y, lambdaNm);
+    }
+    if (samples == nullptr || curve.count == 0u) return 0.0f;
+    uint32_t n = curve.count;
+    uint32_t off = curve.offset;
+    if (n == 1u || lambdaNm <= samples[off].x) return samples[off].y;
+    if (lambdaNm >= samples[off + n - 1u].x) return samples[off + n - 1u].y;
+    uint32_t lo = 0u;
+    uint32_t hi = n - 1u;
+    while (lo + 1u < hi) {
+        uint32_t mid = (lo + hi) >> 1u;
+        if (samples[off + mid].x <= lambdaNm) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    float2 p0 = samples[off + lo];
+    float2 p1 = samples[off + hi];
+    float denom = p1.x - p0.x;
+    float t = (denom > 1e-6f) ? ((lambdaNm - p0.x) / denom) : 0.0f;
+    return Lerp(t, p0.y, p1.y);
 }
 
 #if defined(__CUDA_ARCH__)
@@ -86,13 +370,7 @@ inline
     return XYZToLinearRGB(xyz);
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    Vec3f
-    SpectralToLinearRGB(const float L[4], const float lambda[4], const float pdf[4]) {
+PBRT_HD Vec3f SpectralToLinearRGB(const float L[4], const float lambda[4], const float pdf[4]) {
     Vec3f xyz(0.0f);
     for (int i = 0; i < 4; ++i) {
         if (pdf[i] <= 0.0f || lambda[i] < kLambdaMin || lambda[i] > kLambdaMax) continue;
@@ -104,6 +382,16 @@ inline
     }
     xyz *= 0.25f;
     return XYZToLinearRGB(xyz);
+}
+
+PBRT_HD Vec3f SpectralToLinearRGB4(float4 L, float encodedHeroLambda) {
+    if (encodedHeroLambda == 0.0f) {
+        return Vec3f(L.x, L.y, L.z);
+    }
+    SampledWavelengths sw{};
+    ReconstructHeroWavelengths(encodedHeroLambda, &sw);
+    const float vals[4] = {L.x, L.y, L.z, L.w};
+    return SpectralToLinearRGB(vals, sw.lambda, sw.pdf);
 }
 
 // Fraunhofer lines calibrated in micrometers:

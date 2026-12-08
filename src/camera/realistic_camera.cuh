@@ -3,6 +3,7 @@
 #include "camera/lens_presets.hpp"
 #include "core/math.cuh"
 #include "sampling/distributions.cuh"
+#include "spectral/spectrum.cuh"
 
 #include <cstdint>
 
@@ -70,7 +71,16 @@ inline
     GenerateRealisticCameraRay(uint32_t presetId, int apertureBlades, float apertureRotation,
                                float sensorWidthMm, float aspect, float filmU, float filmV,
                                const Vec2f& uLens, Point3f* outLocalOrig, Vec3f* outLocalDir,
-                               float* outWeight) {
+                               float* outWeight, float heroLambda = 0.0f,
+                               bool* outDispersed = nullptr) {
+    if (outDispersed != nullptr) *outDispersed = false;
+    float lamNm = fabsf(heroLambda);
+    auto lensElemIor = [&](const LensElement& e) -> float {
+        if (lamNm > 0.0f && e.abbeVd > 0.0f && e.ior > 1.0f) {
+            return CauchyIOR(e.ior, e.abbeVd, lamNm);
+        }
+        return e.ior;
+    };
     uint32_t count = GetLensElementCount(presetId);
     if (count == 0u) return false;
 
@@ -125,8 +135,14 @@ inline
         }
 
         ro = pHit;
-        float nextIor =
-            (idx == 0) ? 1.0f : GetLensElement(presetId, static_cast<uint32_t>(idx - 1)).ior;
+        float nextIor = (idx == 0)
+                            ? 1.0f
+                            : lensElemIor(GetLensElement(presetId, static_cast<uint32_t>(idx - 1)));
+        if (lamNm > 0.0f &&
+            (elem.abbeVd > 0.0f ||
+             (idx > 0 && GetLensElement(presetId, static_cast<uint32_t>(idx - 1)).abbeVd > 0.0f))) {
+            if (outDispersed != nullptr) *outDispersed = true;
+        }
         if (fabsf(curIor - nextIor) > 1e-4f) {
             float eta = curIor / fmaxf(1e-4f, nextIor);
             float cosI = Clamp(Dot(-rd, n), 0.0f, 1.0f);

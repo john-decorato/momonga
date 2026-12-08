@@ -162,11 +162,7 @@ PBRT_D_NOINLINE float EvalGiSample(const DeviceSceneView& scene, const PrimaryGB
     Vec3f dpdu(1.0f, 0.0f, 0.0f);
     GpuMaterial mat{};
     LoadGBufferMaterial(scene, gb, pix, &mat, &xv, &errDist, &ng, &ns, &wo, &dpdu);
-
-    float evalLambda = (sampleLambda > 0.0f) ? sampleLambda : gb.betaLambda[pix].w;
-    if (evalLambda > 0.0f) {
-        ApplySpectralGBufferMaterial(&mat, evalLambda, fabsf(Dot(ns, wo)));
-    }
+    (void)sampleLambda;
 
     Vec3f toS = xs - xv;
     float d2 = LengthSquared(toS);

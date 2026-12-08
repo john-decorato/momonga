@@ -8,15 +8,11 @@
 namespace pbrt {
 
 // PBRT v4-style Stochastic 2-Layer BSDF (dielectric coat over arbitrary base material)
-PBRT_HD Vec3f EvalLayeredBSDF(const GpuMaterial& topMat, const GpuMaterial* allMaterials,
-                              const Vec3f& wo, const Vec3f& wi, uint32_t seed,
-                              float* pdfOut = nullptr) {
+PBRT_HD Vec3f EvalLayeredBSDFWithBottom(const GpuMaterial& topMat, const GpuMaterial& botMat,
+                                        const Vec3f& wo, const Vec3f& wi, uint32_t seed,
+                                        float* pdfOut = nullptr) {
     if (pdfOut != nullptr) *pdfOut = 0.0f;
     if (wo.z <= 1e-5f || wi.z <= 1e-5f) return Vec3f(0.0f);
-
-    GpuMaterial botMat = (allMaterials != nullptr && topMat.layerBottomMatId != 0xFFFFFFFFu)
-                             ? allMaterials[topMat.layerBottomMatId]
-                             : MakeMatteMaterial(topMat.albedo);
 
     float ax = RoughnessToAlpha(topMat.roughness);
     float ay = RoughnessToAlpha(topMat.roughnessV);
@@ -52,6 +48,15 @@ PBRT_HD Vec3f EvalLayeredBSDF(const GpuMaterial& topMat, const GpuMaterial* allM
         *pdfOut = Lerp(pTop, botPdf, topPdf);
     }
     return fTop + fThrough;
+}
+
+PBRT_HD Vec3f EvalLayeredBSDF(const GpuMaterial& topMat, const GpuMaterial* allMaterials,
+                              const Vec3f& wo, const Vec3f& wi, uint32_t seed,
+                              float* pdfOut = nullptr) {
+    GpuMaterial botMat = (allMaterials != nullptr && topMat.layerBottomMatId != 0xFFFFFFFFu)
+                             ? allMaterials[topMat.layerBottomMatId]
+                             : MakeMatteMaterial(topMat.albedo);
+    return EvalLayeredBSDFWithBottom(topMat, botMat, wo, wi, seed, pdfOut);
 }
 
 PBRT_HD BSDFSample SampleLayeredBSDF(const GpuMaterial& topMat, const GpuMaterial* allMaterials,

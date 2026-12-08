@@ -250,6 +250,26 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
     } else {
         dProceduralNodes_.Free();
     }
+
+    dRgb2SpecLut_.Upload(kRgb2SpecLutHost, kRgb2SpecLutFloats);
+
+    spectralCurveCount_ = static_cast<uint32_t>(scene.spectralCurves.size());
+    if (spectralCurveCount_ > 0u) {
+        dSpectralCurves_.Upload(scene.spectralCurves);
+    } else {
+        dSpectralCurves_.Free();
+    }
+    if (!scene.spdSamples.empty()) {
+        dSpdSamples_.Upload(scene.spdSamples);
+    } else {
+        dSpdSamples_.Free();
+    }
+    materialSpectralCount_ = static_cast<uint32_t>(scene.materialSpectral.size());
+    if (materialSpectralCount_ > 0u) {
+        dMaterialSpectral_.Upload(scene.materialSpectral);
+    } else {
+        dMaterialSpectral_.Free();
+    }
 }
 
 void SceneResource::SetEnvMap(const HostEnvMap& env, float intensity, float rotDeg) {
@@ -307,6 +327,12 @@ DeviceSceneView SceneResource::View() const {
     v.specularTriCount = specularTriCount_;
     v.proceduralNodes = dProceduralNodes_.Data();
     v.proceduralNodeCount = proceduralNodeCount_;
+    v.rgb2specLut = dRgb2SpecLut_.Data();
+    v.spectralCurves = dSpectralCurves_.Data();
+    v.spectralCurveCount = spectralCurveCount_;
+    v.spdSamples = dSpdSamples_.Data();
+    v.materialSpectral = dMaterialSpectral_.Data();
+    v.materialSpectralCount = materialSpectralCount_;
     return v;
 }
 

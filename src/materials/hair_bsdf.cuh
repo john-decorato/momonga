@@ -95,9 +95,10 @@ PBRT_HD void ComputeHairLobeWeights(const Vec3f& ap0, const Vec3f& ap1, const Ve
     }
 }
 
-PBRT_HD void ComputeHairTerms(const GpuMaterial& mat, float cosThetaO, Vec3f* ap0Out, Vec3f* ap1Out,
-                              Vec3f* ap2Out, Vec3f* ap3Out, float* v0Out, float* v1Out,
-                              float* v2Out, float* sOut) {
+PBRT_HD void ComputeHairTermsWithSigmaA(const GpuMaterial& mat, float cosThetaO,
+                                        const Vec3f& sigmaA, Vec3f* ap0Out, Vec3f* ap1Out,
+                                        Vec3f* ap2Out, Vec3f* ap3Out, float* v0Out, float* v1Out,
+                                        float* v2Out, float* sOut) {
     float betaM = Clamp(mat.hairLongRough, 0.05f, 1.0f);
     float betaN = Clamp(mat.hairAziRough, 0.05f, 1.0f);
     float bm2 = betaM * betaM;
@@ -110,7 +111,6 @@ PBRT_HD void ComputeHairTerms(const GpuMaterial& mat, float cosThetaO, Vec3f* ap
 
     // Average cylinder offset h = 0 approximation for ribbon curve + full azimuthal lobes
     float eta = fmaxf(1.01f, mat.eta);
-    Vec3f sigmaA = HairSigmaAFromMelanin(mat.hairMelanin, mat.hairMelaninRedness);
     Vec3f T(expf(-sigmaA.x * 2.0f), expf(-sigmaA.y * 2.0f), expf(-sigmaA.z * 2.0f));
 
     float f0 = FresnelDielectric(cosThetaO, 1.0f, eta);
@@ -124,8 +124,17 @@ PBRT_HD void ComputeHairTerms(const GpuMaterial& mat, float cosThetaO, Vec3f* ap
     *ap3Out = ap3;
 }
 
-PBRT_HD_NOINLINE Vec3f EvalHairBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi,
-                                    float* pdfOut = nullptr) {
+PBRT_HD void ComputeHairTerms(const GpuMaterial& mat, float cosThetaO, Vec3f* ap0Out, Vec3f* ap1Out,
+                              Vec3f* ap2Out, Vec3f* ap3Out, float* v0Out, float* v1Out,
+                              float* v2Out, float* sOut) {
+    Vec3f sigmaA = HairSigmaAFromMelanin(mat.hairMelanin, mat.hairMelaninRedness);
+    ComputeHairTermsWithSigmaA(mat, cosThetaO, sigmaA, ap0Out, ap1Out, ap2Out, ap3Out, v0Out, v1Out,
+                               v2Out, sOut);
+}
+
+PBRT_HD_NOINLINE Vec3f EvalHairBSDFWithSigmaA(const GpuMaterial& mat, const Vec3f& sigmaA,
+                                              const Vec3f& wo, const Vec3f& wi,
+                                              float* pdfOut = nullptr) {
     // Tangent along local X, normal/azimuth in Y-Z plane (for ribbon/fiber shading frame)
     float sinThetaO = Clamp(wo.x, -0.9999f, 0.9999f);
     float cosThetaO = sqrtf(fmaxf(1e-6f, 1.0f - sinThetaO * sinThetaO));
@@ -138,7 +147,7 @@ PBRT_HD_NOINLINE Vec3f EvalHairBSDF(const GpuMaterial& mat, const Vec3f& wo, con
 
     Vec3f ap0, ap1, ap2, ap3;
     float v0, v1, v2, s;
-    ComputeHairTerms(mat, cosThetaO, &ap0, &ap1, &ap2, &ap3, &v0, &v1, &v2, &s);
+    ComputeHairTermsWithSigmaA(mat, cosThetaO, sigmaA, &ap0, &ap1, &ap2, &ap3, &v0, &v1, &v2, &s);
 
     float mp0 = HairMp(cosThetaI, cosThetaO, sinThetaI, sinThetaO, v0);
     float mp1 = HairMp(cosThetaI, cosThetaO, sinThetaI, sinThetaO, v1);
@@ -157,6 +166,12 @@ PBRT_HD_NOINLINE Vec3f EvalHairBSDF(const GpuMaterial& mat, const Vec3f& wo, con
         *pdfOut = w[0] * mp0 * np0 + w[1] * mp1 * np1 + w[2] * mp2 * np2 + w[3] * mp2 * np3;
     }
     return fSum / absCosI;
+}
+
+PBRT_HD_NOINLINE Vec3f EvalHairBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi,
+                                    float* pdfOut = nullptr) {
+    Vec3f sigmaA = HairSigmaAFromMelanin(mat.hairMelanin, mat.hairMelaninRedness);
+    return EvalHairBSDFWithSigmaA(mat, sigmaA, wo, wi, pdfOut);
 }
 
 PBRT_HD_NOINLINE BSDFSample SampleHairBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec2f& u,
