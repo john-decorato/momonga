@@ -27,3 +27,8 @@ After any code edit to `src/` or `tests/`:
 2. Run `C:\Users\jd537\AppData\Local\Python\bin\python.exe scripts/check_gpu_rules.py --root . --check-ptxas build/build.log --check-warnings build/build.log --require-ptxas` — must report 0 violations, 0 warnings, and 0 kernel register spills.
 3. Run `build/test_core.exe --strict-oracles` — all unit and oracle tests must pass.
 4. For GPU kernel/memory changes, run `compute-sanitizer --tool memcheck` and `--tool racecheck` on `build/momonga.exe --headless --scene cornell --width 256 --height 256 --spp 4 --output build/sanity_memcheck.png` (or run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -ExtendedSanitizer -StrictOracles -RequirePtxas` for the complete gate).
+
+## Session Pickup
+- Check `docs/ROADMAP.md` for milestone order, completion status, dependencies, and exit criteria.
+- Check `decisions.tsv` for prior architectural choices, measured metrics, and verified parameters, and append one row per milestone or change.
+- Resume work in fresh focused sessions (one milestone per session, currently starting at `P2.2`).
