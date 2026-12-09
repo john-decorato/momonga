@@ -35,6 +35,8 @@ struct LaunchOptions {
     bool enableDenoise = false;
     bool enableRestir = true;
     float adaptiveThreshold = 0.0f;
+    uint32_t adaptiveMinSpp = 8u;
+    SamplerType samplerType = SamplerType::kZSobol;
     DenoiserBackendPref denoiserPref = DenoiserBackendPref::kAuto;
     bool hasLensRadius = false;
     float lensRadius = 0.0f;
@@ -56,6 +58,9 @@ struct LaunchOptions {
     float skyTurbidity = 2.0f;
     PixelFilterType pixelFilter = PixelFilterType::kGaussian;
     float filterRadius = 1.5f;
+    float filterSigma = 0.5f;
+    float filterB = 1.0f / 3.0f;
+    float filterC = 1.0f / 3.0f;
     float indirectClamp = 0.0f;
     TonemapMode tonemap = TonemapMode::kACES;
     float animTime = 0.0f;

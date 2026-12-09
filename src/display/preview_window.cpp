@@ -536,6 +536,9 @@ struct TelemetrySnapshot {
     float denoiseMs = 0.0f;
     bool hasDenoised = false;
     bool isBusyLoading = true;
+    uint32_t convergedPixels = 0u;
+    uint32_t totalPixels = 0u;
+    bool allConverged = false;
     std::string exportMsg;
     uint64_t exportMsgGen = 0;
 };
@@ -1358,6 +1361,12 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
             tileDepth = 0;
             interactiveTiles.clear();
             interactiveTileIdx = 0u;
+            {
+                std::lock_guard<std::mutex> lock(telem.mtx);
+                telem.convergedPixels = 0u;
+                telem.totalPixels = fullW * fullH;
+                telem.allConverged = false;
+            }
         } else if (displayChanged) {
             if (filmDirtyForResolve && currentDepth == 0 && tilePlan.empty()) {
                 integrator.ResolveAOVsAsync();
@@ -1369,6 +1378,36 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
             displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
             lastPublishTime = std::chrono::steady_clock::now();
             hasPendingTilePublish = false;
+        }
+
+        if (snap.settings.adaptiveThreshold > 0.0f && currentDepth == 0 && tilePlan.empty()) {
+            bool repConv = false;
+            {
+                std::lock_guard<std::mutex> lock(telem.mtx);
+                repConv = telem.allConverged;
+            }
+            if (repConv) {
+                if (filmDirtyForResolve) {
+                    integrator.ResolveAOVsAsync();
+                    integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH, snap.settings,
+                                                   hasDenoised, false);
+                    displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
+                    lastPublishTime = std::chrono::steady_clock::now();
+                    filmDirtyForResolve = false;
+                }
+                {
+                    std::lock_guard<std::mutex> lock(telem.mtx);
+                    telem.modeLabel = "Converged (Idle)";
+                }
+                std::unique_lock<std::mutex> lock(ctrl.mtx);
+                ctrl.cv.wait_for(lock, std::chrono::milliseconds(16), [&]() {
+                    return ctrl.shutdown || ctrl.camGen != seenCamGen ||
+                           ctrl.renderResetGen != seenResetGen ||
+                           ctrl.displayGen != seenDisplayGen || ctrl.resizeGen != seenResizeGen ||
+                           !ctrl.commands.empty();
+                });
+                continue;
+            }
         }
 
         // Non-blocking AI denoising on settled full-res complete sample boundaries
@@ -1506,15 +1545,16 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                                  1u, 16u);
             SampleStats st = integrator.RenderTileSamples(sceneRes, snap.camera, snap.settings,
                                                           fullTile, completedSpp, batch);
-            completedSpp += batch;
+            completedSpp += st.completedSamples;
             integrator.SetCompletedSampleCount(completedSpp);
 
-            float perSampleMs = st.gpuTimeMs / static_cast<float>(batch);
+            uint32_t effBatch = std::max(1u, st.completedSamples);
+            float perSampleMs = st.gpuTimeMs / static_cast<float>(effBatch);
             emaFullResMs = 0.7f * emaFullResMs + 0.3f * perSampleMs;
             emaBounceMs = emaFullResMs / static_cast<float>(std::max(1, snap.settings.maxDepth));
 
             auto publishNowTime = std::chrono::steady_clock::now();
-            if (completedSpp <= 2u ||
+            if (completedSpp <= 2u || st.allConverged ||
                 (publishNowTime - lastPublishTime) >= std::chrono::milliseconds(33)) {
                 integrator.ResolveAOVsAsync();
                 integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH, snap.settings,
@@ -1535,12 +1575,15 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 telem.activeTileCount = 1u;
                 telem.activeBounce = 0;
                 telem.maxBounce = 0;
-                telem.modeLabel = (batch > 1u) ? ("Batched x" + std::to_string(batch))
-                                               : std::string("Full Frame");
+                telem.modeLabel = (effBatch > 1u) ? ("Batched x" + std::to_string(effBatch))
+                                                  : std::string("Full Frame");
                 telem.lastSliceMs = st.gpuTimeMs;
                 telem.estFullResMs = emaFullResMs;
                 telem.mraysPerSec = st.mraysPerSec;
                 telem.hasDenoised = hasDenoised;
+                telem.convergedPixels = st.convergedPixels;
+                telem.totalPixels = st.totalPixels;
+                telem.allConverged = st.allConverged;
             }
             continue;
         }
@@ -1611,6 +1654,9 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 telem.estFullResMs = emaFullResMs;
                 telem.mraysPerSec = sampleMrays;
                 telem.hasDenoised = hasDenoised;
+                telem.convergedPixels = st.convergedPixels;
+                telem.totalPixels = st.totalPixels;
+                telem.allConverged = st.allConverged;
             } else {
                 std::lock_guard<std::mutex> lock(telem.mtx);
                 telem.completedSpp = completedSpp;
@@ -1720,6 +1766,9 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     telem.estFullResMs = emaFullResMs;
                     telem.mraysPerSec = sampleMrays;
                     telem.hasDenoised = hasDenoised;
+                    telem.convergedPixels = st.convergedPixels;
+                    telem.totalPixels = st.totalPixels;
+                    telem.allConverged = st.allConverged;
                     continue;
                 }
             }
@@ -1806,8 +1855,13 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     ctrl.settings.bloomStrength = opts.bloomStrength;
     ctrl.settings.bloomThreshold = opts.bloomThreshold;
     ctrl.settings.adaptiveThreshold = opts.adaptiveThreshold;
+    ctrl.settings.adaptiveMinSpp = opts.adaptiveMinSpp;
+    ctrl.settings.samplerType = opts.samplerType;
     ctrl.settings.pixelFilter = opts.pixelFilter;
     ctrl.settings.filterRadius = opts.filterRadius;
+    ctrl.settings.filterSigma = opts.filterSigma;
+    ctrl.settings.filterB = opts.filterB;
+    ctrl.settings.filterC = opts.filterC;
     ctrl.settings.indirectClamp = opts.indirectClamp;
     ctrl.settings.tonemap = opts.tonemap;
     ctrl.enableDenoise = opts.enableDenoise;
@@ -2065,6 +2119,9 @@ int RunInteractivePreview(const LaunchOptions& opts) {
         std::string repDenoiseBackend;
         float repDenoiseMs = 0.0f;
         bool repBusyLoading = false;
+        uint32_t repConvPixels = 0u;
+        uint32_t repTotalPixels = 0u;
+        bool repAllConverged = false;
         std::string repExportMsg;
         {
             std::lock_guard<std::mutex> lock(telem.mtx);
@@ -2082,6 +2139,9 @@ int RunInteractivePreview(const LaunchOptions& opts) {
             repDenoiseBackend = telem.denoiseBackend;
             repDenoiseMs = telem.denoiseMs;
             repBusyLoading = telem.isBusyLoading;
+            repConvPixels = telem.convergedPixels;
+            repTotalPixels = telem.totalPixels;
+            repAllConverged = telem.allConverged;
             repExportMsg = telem.exportMsg;
         }
 
@@ -2111,6 +2171,12 @@ int RunInteractivePreview(const LaunchOptions& opts) {
                 ImGui::Text("SPP: %u | Sample: %.2f ms", repSpp, repSliceMs);
             }
             ImGui::Text("Throughput: %.2f Mrays/s", repMrays);
+            if (adaptiveEnabled && repTotalPixels > 0u) {
+                float pct =
+                    100.0f * static_cast<float>(repConvPixels) / static_cast<float>(repTotalPixels);
+                ImGui::Text("Adaptive: %.1f%% converged (%u/%u)%s", pct, repConvPixels,
+                            repTotalPixels, repAllConverged ? " [Done]" : "");
+            }
 
             if (cachedSceneRev > 0u) {
                 ImGui::Text("%s: %u nodes, %u tris (%.1f ms%s)", cachedBackendName.c_str(),
@@ -2281,6 +2347,17 @@ int RunInteractivePreview(const LaunchOptions& opts) {
                     uiSettings.adaptiveThreshold = adaptiveThresh;
                     resetChanged = true;
                 }
+                int minSppVal = static_cast<int>(uiSettings.adaptiveMinSpp);
+                if (ImGui::SliderInt("Adaptive Min SPP", &minSppVal, 2, 64)) {
+                    uiSettings.adaptiveMinSpp = static_cast<uint32_t>(minSppVal);
+                    resetChanged = true;
+                }
+            }
+            const char* samplerNames[] = {"ZSobol (Blue Noise)", "Owen Sobol", "Independent"};
+            int smpIdx = static_cast<int>(uiSettings.samplerType);
+            if (ImGui::Combo("Sampler", &smpIdx, samplerNames, 3)) {
+                uiSettings.samplerType = static_cast<SamplerType>(smpIdx);
+                resetChanged = true;
             }
             if (ImGui::Checkbox("Sort Bounce Rays", &uiSettings.sortRays)) {
                 resetChanged = true;
@@ -2290,8 +2367,27 @@ int RunInteractivePreview(const LaunchOptions& opts) {
             if (ImGui::Combo("Pixel Filter", &fltIdx, filterNames, 4)) {
                 uiSettings.pixelFilter = static_cast<PixelFilterType>(fltIdx);
                 uiSettings.filterRadius =
-                    (uiSettings.pixelFilter == PixelFilterType::kMitchell) ? 2.0f : 1.5f;
+                    (uiSettings.pixelFilter == PixelFilterType::kBox)
+                        ? 0.5f
+                        : ((uiSettings.pixelFilter == PixelFilterType::kMitchell) ? 2.0f : 1.5f);
                 resetChanged = true;
+            }
+            if (ImGui::SliderFloat("Filter Radius", &uiSettings.filterRadius, 0.25f, 3.0f,
+                                   "%.2f px")) {
+                resetChanged = true;
+            }
+            if (uiSettings.pixelFilter == PixelFilterType::kGaussian) {
+                if (ImGui::SliderFloat("Gaussian Sigma", &uiSettings.filterSigma, 0.15f, 1.5f,
+                                       "%.2f")) {
+                    resetChanged = true;
+                }
+            } else if (uiSettings.pixelFilter == PixelFilterType::kMitchell) {
+                if (ImGui::SliderFloat("Mitchell B", &uiSettings.filterB, 0.0f, 1.0f, "%.2f")) {
+                    resetChanged = true;
+                }
+                if (ImGui::SliderFloat("Mitchell C", &uiSettings.filterC, 0.0f, 1.0f, "%.2f")) {
+                    resetChanged = true;
+                }
             }
             if (ImGui::SliderFloat("Indirect Clamp", &uiSettings.indirectClamp, 0.0f, 50.0f,
                                    "%.1f (0=off)")) {
@@ -2306,11 +2402,12 @@ int RunInteractivePreview(const LaunchOptions& opts) {
                                    "%.3f");
             }
 
-            const char* aovNames[] = {"Beauty",    "Denoised",  "Albedo AOV", "Normal AOV",
-                                      "Depth Z",   "World Pos", "Roughness",  "Metallic",
-                                      "Object ID", "Direct",    "Indirect",   "Motion Vec"};
+            const char* aovNames[] = {"Beauty",       "Denoised",      "Albedo AOV", "Normal AOV",
+                                      "Depth Z",      "World Pos",     "Roughness",  "Metallic",
+                                      "Object ID",    "Direct",        "Indirect",   "Motion Vec",
+                                      "Sample Count", "Adaptive Error"};
             int aovIdx = static_cast<int>(uiSettings.aovMode);
-            if (ImGui::Combo("View AOV", &aovIdx, aovNames, 12)) {
+            if (ImGui::Combo("View AOV", &aovIdx, aovNames, 14)) {
                 uiSettings.aovMode = static_cast<AOVViewMode>(aovIdx);
                 displayChanged = true;
             }

@@ -175,8 +175,8 @@ __global__ __launch_bounds__(1, 1) void ResetBounceQueuesKernel(
 
 __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     GpuCamera cam, RenderTile tile, uint32_t sampleIdx, PixelFilterType pixelFilter,
-    float filterRadius, RayQueue::View outRays, uint32_t* pixelSamples,
-    const uint8_t* pixelConverged, bool adaptiveActive, bool enableSpectral) {
+    float filterRadius, float filterSigma, float filterB, float filterC, RayQueue::View outRays,
+    FilmBuffer::View film, bool adaptiveActive, bool enableSpectral) {
     uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= tile.w || ly >= tile.h) return;
@@ -186,7 +186,7 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     if (x >= cam.width || y >= cam.height) return;
 
     uint32_t pix = y * cam.width + x;
-    if (adaptiveActive && pixelConverged != nullptr && pixelConverged[pix] != 0u) {
+    if (adaptiveActive && film.pixelConverged != nullptr && film.pixelConverged[pix] != 0u) {
         return;
     }
 
@@ -194,18 +194,21 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     if (raySlot >= outRays.capacity) return;
 
     uint32_t seed = HashCombine(pix, 0x9E3779B9u);
-    uint32_t qmcIdx = ZSobolSampleIndex(x, y, sampleIdx, 8u, seed);
-    Vec2f jitter = SobolSample2D(qmcIdx, 0u, seed);
-    Vec2f fOff = SamplePixelFilter(pixelFilter, filterRadius, jitter);
+    uint32_t sampleKey = ComputeSampleKey(pix, cam.width, sampleIdx, film.samplerCfg);
+    Vec2f jitter = SampleQmc2D(sampleKey, 0u, seed, film.samplerCfg);
+    FilterSample fs =
+        SamplePixelFilterWeighted(pixelFilter, filterRadius, filterSigma, filterB, filterC, jitter);
+    if (film.curFilterWeight != nullptr) film.curFilterWeight[pix] = fs.weight;
+    if (film.filterWeightSum != nullptr) film.filterWeightSum[pix] += fs.weight;
 
-    float uPx = (static_cast<float>(x) + 0.5f + fOff.x) / static_cast<float>(cam.width);
-    float vPx = (static_cast<float>(y) + 0.5f + fOff.y) / static_cast<float>(cam.height);
+    float uPx = (static_cast<float>(x) + 0.5f + fs.offset.x) / static_cast<float>(cam.width);
+    float vPx = (static_cast<float>(y) + 0.5f + fs.offset.y) / static_cast<float>(cam.height);
     float sx = Lerp(uPx, cam.screenMinX, cam.screenMaxX);
     float sy = Lerp(vPx, cam.screenMaxY, cam.screenMinY);
 
     float rayTime = 0.0f;
     if (cam.hasMotion != 0u || cam.shutterClose > cam.shutterOpen) {
-        rayTime = SobolSample1D(sampleIdx, 2u, HashCombine(seed, 0xA24BAED4u));
+        rayTime = SampleQmc1D(sampleKey, 4u, HashCombine(seed, 0xA24BAED4u), film.samplerCfg);
     }
     Point3f camPos = (cam.hasMotion != 0u) ? Lerp(rayTime, cam.pos, cam.endPos) : cam.pos;
     Vec3f camFwd =
@@ -222,13 +225,13 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     float heroLambda = 0.0f;
     bool lensDispersed = false;
     if (enableSpectral) {
-        float uLambda = SobolSample1D(qmcIdx, 14u, HashCombine(seed, 0xD1B54A35u));
+        float uLambda = SampleQmc1D(sampleKey, 5u, HashCombine(seed, 0xD1B54A35u), film.samplerCfg);
         heroLambda = SampleVisibleWavelength(uLambda);
     }
 
     if (camType == CameraType::kRealistic || cam.lensPresetId > 0u) {
         uint32_t presetId = (cam.lensPresetId > 0u) ? cam.lensPresetId : 1u;
-        Vec2f uLens = SobolSample2D(qmcIdx, 1u, HashCombine(seed, 0x517CC1B7u));
+        Vec2f uLens = SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), film.samplerCfg);
         float aspect = static_cast<float>(cam.height) / fmaxf(1.0f, static_cast<float>(cam.width));
         Point3f locO(0.0f);
         Vec3f locD(0.0f, 0.0f, 1.0f);
@@ -255,7 +258,8 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
         orig = camPos + camRight * sx + camUp * sy;
         dir = camFwd;
         if (cam.lensRadius > 0.0f) {
-            Vec2f uLens = SobolSample2D(sampleIdx, 1u, HashCombine(seed, 0x517CC1B7u));
+            Vec2f uLens =
+                SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), film.samplerCfg);
             Vec2f pLens = cam.lensRadius *
                           SamplePolygonalAperture(uLens, cam.apertureBlades, cam.apertureRotation);
             Point3f pFocus = orig + camFwd * cam.focalDistance;
@@ -274,7 +278,8 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
             camWeight = Lerp(Clamp(cam.vignetteStrength, 0.0f, 1.0f), 1.0f, cos4);
         }
         if (cam.lensRadius > 0.0f) {
-            Vec2f uLens = SobolSample2D(sampleIdx, 1u, HashCombine(seed, 0x517CC1B7u));
+            Vec2f uLens =
+                SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), film.samplerCfg);
             Vec2f pLens = cam.lensRadius *
                           SamplePolygonalAperture(uLens, cam.apertureBlades, cam.apertureRotation);
             Point3f pFocus = camPos + rayCam * cam.focalDistance;
@@ -312,8 +317,8 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
         if (outRays.heroLambda != nullptr) outRays.heroLambda[raySlot] = 0.0f;
         if (outRays.betaW != nullptr) outRays.betaW[raySlot] = 0.0f;
     }
-    if (pixelSamples != nullptr) {
-        pixelSamples[pix] += 1u;
+    if (film.pixelSamples != nullptr) {
+        film.pixelSamples[pix] += 1u;
     }
     if (!adaptiveActive && raySlot == 0u) {
         *outRays.count = tile.w * tile.h;
@@ -983,13 +988,14 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     }
     Vec3f woLocal = frame.ToLocal(wo);
 
-    uint32_t basePair = 1u + depth * 4u;
+    uint32_t basePair = 4u + depth * 8u;
     uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
+    uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
 
     // 1. Direct Lighting (ReSTIR DI at depth 0 if active, else NEE via Light BVH / Env / Punctual)
     if (!handleByRestir && !isSmoothDelta && (hasArea || hasEnv || hasPunctual)) {
-        Vec2f uLightPos = SobolSample2D(sampleIdx, basePair, seed);
-        float uLightPick = SobolSample1D(sampleIdx, basePair * 2u + 4u, seed);
+        Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
+        float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
         float pCat = LightCategoryProb(scene);
         float pEnv = hasEnv ? pCat : 0.0f;
         float pArea = hasArea ? pCat : 0.0f;
@@ -1133,7 +1139,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         return;
     }
 
-    Vec2f uBsdf = SobolSample2D(sampleIdx, basePair + 1u, seed);
+    Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, film.samplerCfg);
     BSDFSample bs;
     Vec3f wiWorld(0.0f);
     if constexpr (kCategoryMode < 2) {
@@ -1146,11 +1152,11 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                                                      kCategoryMode == 1, mat.roughness)
                                : 0.0f;
         if (alphaGuide > 0.0f) {
-            float uBranch =
-                SobolSample1D(sampleIdx, basePair * 2u + 7u, HashCombine(seed, 0x7F4A7C15u));
+            float uBranch = SampleQmc1D(sampleKey, basePair * 2u + 7u,
+                                        HashCombine(seed, 0x7F4A7C15u), film.samplerCfg);
             if (uBranch < alphaGuide) {
-                float uPick =
-                    SobolSample1D(sampleIdx, basePair * 2u + 5u, HashCombine(seed, 0x94D049BBu));
+                float uPick = SampleQmc1D(sampleKey, basePair * 2u + 8u,
+                                          HashCombine(seed, 0x94D049BBu), film.samplerCfg);
                 float guidePdf = 0.0f;
                 wiWorld = SampleGuidingMixtureHemisphere(guidingCells[gSlot], ns, isTranslucent,
                                                          uBsdf, uPick, &guidePdf);
@@ -1170,8 +1176,8 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                     }
                 }
             } else {
-                float uChoice =
-                    SobolSample1D(sampleIdx, basePair * 2u + 5u, HashCombine(seed, 0x27D4EB2Du));
+                float uChoice = SampleQmc1D(sampleKey, basePair * 2u + 6u,
+                                            HashCombine(seed, 0x27D4EB2Du), film.samplerCfg);
                 bs = (kCategoryMode == 0) ? SampleMatteBSDF(mat, woLocal, uBsdf, uChoice)
                                           : SampleGlossyBSDF(mat, woLocal, uBsdf, uChoice);
                 if (bs.valid && bs.pdf > 1e-6f) {
@@ -1182,17 +1188,17 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 }
             }
         } else {
-            float uChoice =
-                (kCategoryMode == 1 || isTranslucent)
-                    ? SobolSample1D(sampleIdx, basePair * 2u + 5u, HashCombine(seed, 0x27D4EB2Du))
-                    : 0.5f;
+            float uChoice = (kCategoryMode == 1 || isTranslucent)
+                                ? SampleQmc1D(sampleKey, basePair * 2u + 6u,
+                                              HashCombine(seed, 0x27D4EB2Du), film.samplerCfg)
+                                : 0.5f;
             bs = (kCategoryMode == 0) ? SampleMatteBSDF(mat, woLocal, uBsdf, uChoice)
                                       : SampleGlossyBSDF(mat, woLocal, uBsdf, uChoice);
             if (bs.valid) wiWorld = Normalize(frame.ToWorld(bs.wiLocal));
         }
     } else {
-        float uChoice =
-            SobolSample1D(sampleIdx, basePair * 2u + 5u, HashCombine(seed, 0x27D4EB2Du));
+        float uChoice = SampleQmc1D(sampleKey, basePair * 2u + 6u, HashCombine(seed, 0x27D4EB2Du),
+                                    film.samplerCfg);
         bs = SampleGlassMirrorBSDF(mat, woLocal, uBsdf, uChoice, etaIOver, etaTOver);
         if (bs.valid) wiWorld = Normalize(frame.ToWorld(bs.wiLocal));
     }
@@ -1236,7 +1242,8 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     float rrProb = 1.0f;
     if (static_cast<int>(depth) >= rrStartDepth) {
         float qProb = fminf(0.95f, MaxComponent4(newBeta4));
-        float uRR = SobolSample1D(sampleIdx, basePair * 2u + 6u, HashCombine(seed, 0x165667B1u));
+        float uRR = SampleQmc1D(sampleKey, basePair * 2u + 9u, HashCombine(seed, 0x165667B1u),
+                                film.samplerCfg);
         if (uRR >= qProb) {
             if constexpr (kCategoryMode != 2 && kRestirMode) {
                 if (canGi) {
@@ -1603,16 +1610,17 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                           : Frame::FromZ(ns);
         Vec3f woLocal = frame.ToLocal(wo);
 
-        uint32_t baseDim = 1u + depth * 3u;
+        uint32_t basePair = 4u + depth * 8u;
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
+        uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
 
         // NEE for Hair & Layered (Subsurface handles Fresnel entry then exits via NEE)
         bool hasArea = (scene.lightCount > 0u);
         bool hasEnv = scene.envMap.valid;
         bool hasPunctual = (scene.punctualLightCount > 0u);
         if (mType != MaterialType::kSubsurface && (hasArea || hasEnv || hasPunctual)) {
-            Vec2f uLightPos = SobolSample2D(sampleIdx, baseDim, seed);
-            float uLightPick = SobolSample1D(sampleIdx, baseDim * 2u + 2u, seed);
+            Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
+            float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
             float pCat = LightCategoryProb(scene);
             float pEnv = hasEnv ? pCat : 0.0f;
             float pArea = hasArea ? pCat : 0.0f;
@@ -1724,8 +1732,9 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
 
         if (static_cast<int>(depth) + 1 >= maxDepth) continue;
 
-        Vec2f uBsdf = SobolSample2D(sampleIdx, baseDim + 1u, seed);
-        float uChoice = SobolSample1D(sampleIdx, baseDim * 2u + 3u, HashCombine(seed, 0x27D4EB2Du));
+        Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, film.samplerCfg);
+        float uChoice = SampleQmc1D(sampleKey, basePair * 2u + 6u, HashCombine(seed, 0x27D4EB2Du),
+                                    film.samplerCfg);
 
         if (mType == MaterialType::kSubsurface) {
             float F = FresnelDielectric(fabsf(woLocal.z), 1.0f, mat.eta);
@@ -1773,7 +1782,8 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
 
         if (static_cast<int>(depth) >= rrStartDepth) {
             float qProb = fminf(0.95f, MaxComponent4(newBeta4));
-            float uRR = SobolSample1D(sampleIdx, baseDim * 2u + 4u, HashCombine(seed, 0x165667B1u));
+            float uRR = SampleQmc1D(sampleKey, basePair * 2u + 8u, HashCombine(seed, 0x165667B1u),
+                                    film.samplerCfg);
             if (uRR >= qProb) continue;
             newBeta4 = Scale4(newBeta4, 1.0f / fmaxf(qProb, 1e-4f));
         }
@@ -1788,7 +1798,7 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
 __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
     DeviceSceneView scene, SubsurfaceWalkQueue::View sq, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
-    ShadowRayQueue::View shadowQ) {
+    ShadowRayQueue::View shadowQ, uint32_t frameWidth, uint32_t samplerCfg) {
     uint32_t rawCount = *sq.count;
     uint32_t count = (rawCount < sq.capacity) ? rawCount : sq.capacity;
     if (count == 0u || static_cast<int>(depth) + 1 >= maxDepth) return;
@@ -1841,13 +1851,17 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
         }
 
         uint32_t seed = HashCombine(pix, depth * 0x9E3779B9u + 0x517CC1B7u);
-        uint32_t sssPair = (depth * 4u) & 28u;
+        uint32_t sampleKey = ComputeSampleKey(pix, frameWidth, sampleIdx, samplerCfg);
+        uint32_t sssPair = 4u + depth * 8u;
         uint32_t sssBase = sssPair * 2u;
-        float uChan = SobolSample1D(sampleIdx, sssBase + 0u, seed);
-        float uDist = SobolSample1D(sampleIdx, sssBase + 1u, seed);
-        float uExitF = SobolSample1D(sampleIdx, sssBase + 3u, HashCombine(seed, 0x27D4EB2Du));
-        Vec2f uNeeDir = SobolSample2D(sampleIdx, sssPair + 2u, HashCombine(seed, 0xA24BAED4u));
-        Vec2f uBounceDir = SobolSample2D(sampleIdx, sssPair + 3u, HashCombine(seed, 0x7F4A7C15u));
+        float uChan = SampleQmc1D(sampleKey, sssBase + 9u, seed, samplerCfg);
+        float uDist = SampleQmc1D(sampleKey, sssBase + 10u, seed, samplerCfg);
+        float uExitF =
+            SampleQmc1D(sampleKey, sssBase + 12u, HashCombine(seed, 0x27D4EB2Du), samplerCfg);
+        Vec2f uNeeDir =
+            SampleQmc2D(sampleKey, sssPair + 0u, HashCombine(seed, 0xA24BAED4u), samplerCfg);
+        Vec2f uBounceDir =
+            SampleQmc2D(sampleKey, sssPair + 2u, HashCombine(seed, 0x7F4A7C15u), samplerCfg);
 
         float sigChan = 1e-5f;
         if (heroLambda == 0.0f) {
@@ -1886,7 +1900,8 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
 
             if (static_cast<int>(depth) >= rrStartDepth) {
                 float qProb = fminf(0.95f, MaxComponent4(newBeta4));
-                float uRR = SobolSample1D(sampleIdx, sssBase + 2u, HashCombine(seed, 0x165667B1u));
+                float uRR = SampleQmc1D(sampleKey, sssBase + 11u, HashCombine(seed, 0x165667B1u),
+                                        samplerCfg);
                 if (uRR >= qProb) continue;
                 newBeta4 = Scale4(newBeta4, 1.0f / fmaxf(qProb, 1e-4f));
             }
@@ -1940,8 +1955,8 @@ __global__ __launch_bounds__(128, 4) void StepSubsurfaceKernel(
                     float pEnv = hasEnv ? pCat : 0.0f;
                     float pArea = hasArea ? pCat : 0.0f;
                     float pPunct = hasPunctual ? pCat : 0.0f;
-                    float uPick =
-                        SobolSample1D(sampleIdx, sssBase + 2u, HashCombine(seed, 0x9E3779B9u));
+                    float uPick = SampleQmc1D(sampleKey, sssBase + 2u,
+                                              HashCombine(seed, 0x9E3779B9u), samplerCfg);
 
                     bool neeValid = false;
                     bool neeIsDelta = false;
@@ -2368,17 +2383,17 @@ __device__ __noinline__ void TrackRayThroughMedia(const DeviceSceneView& scene, 
 
 __device__ __noinline__ void EvalVolumeNEE(const DeviceSceneView& scene, const Point3f& p,
                                            const Vec3f& wo, float g, float4 beta4, uint32_t depth,
-                                           uint32_t sampleIdx, uint32_t pix, uint32_t seed,
-                                           float indirectClamp, float rayTime, float heroLambda,
-                                           ShadowRayQueue::View shadowQ) {
+                                           uint32_t sampleKey, uint32_t pix, uint32_t seed,
+                                           uint32_t samplerCfg, float indirectClamp, float rayTime,
+                                           float heroLambda, ShadowRayQueue::View shadowQ) {
     bool hasArea = (scene.lightCount > 0u && scene.lightNodes != nullptr);
     bool hasEnv = scene.envMap.valid;
     bool hasPunctual = (scene.punctualLightCount > 0u && scene.punctualLights != nullptr);
     if (!hasArea && !hasEnv && !hasPunctual) return;
 
-    uint32_t baseDim = 6u + depth * 6u;
-    Vec2f uLightPos = SobolSample2D(sampleIdx, baseDim, seed);
-    float uLightPick = SobolSample1D(sampleIdx, baseDim * 2u + 2u, seed);
+    uint32_t basePair = 4u + depth * 8u;
+    Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, samplerCfg);
+    float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, samplerCfg);
     float pCat = LightCategoryProb(scene);
     float pEnv = hasEnv ? pCat : 0.0f;
     float pArea = hasArea ? pCat : 0.0f;
@@ -2533,21 +2548,23 @@ SampleMediumImpl(DeviceSceneView scene, MediumRayQueue::View mediumQ, uint32_t d
             if (MaxComponent4(beta4) <= 1e-6f || !IsFinite4(beta4)) continue;
             Point3f pScatter = ray.o + scatterT * ray.d;
             Vec3f wo = -ray.d;
-            EvalVolumeNEE(scene, pScatter, wo, scatterG, beta4, depth, sampleIdx, pix, seed,
-                          indirectClamp, rayTime, heroLambda, shadowQ);
+            uint32_t sampleKey =
+                ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
+            EvalVolumeNEE(scene, pScatter, wo, scatterG, beta4, depth, sampleKey, pix, seed,
+                          film.samplerCfg, indirectClamp, rayTime, heroLambda, shadowQ);
 
             if (static_cast<int>(depth) + 1 < maxDepth) {
-                uint32_t baseDim = 6u + depth * 6u;
-                Vec2f uPhase =
-                    SobolSample2D(sampleIdx, baseDim + 1u, HashCombine(seed, 0x94D049BBu));
+                uint32_t basePair = 4u + depth * 8u;
+                Vec2f uPhase = SampleQmc2D(sampleKey, basePair + 2u, HashCombine(seed, 0x94D049BBu),
+                                           film.samplerCfg);
                 float phasePdf = 0.0f;
                 Vec3f wi = SampleHenyeyGreenstein(wo, scatterG, uPhase, &phasePdf);
                 if (phasePdf > 1e-6f && IsFinite(wi)) {
                     float4 newBeta4 = beta4;
                     if (static_cast<int>(depth) + 1 >= rrStartDepth) {
                         float qRR = Clamp(MaxComponent4(newBeta4), 0.05f, 0.95f);
-                        float uRR =
-                            SobolSample1D(sampleIdx, baseDim + 2u, HashCombine(seed, 0xBF58476Du));
+                        float uRR = SampleQmc1D(sampleKey, basePair * 2u + 6u,
+                                                HashCombine(seed, 0xBF58476Du), film.samplerCfg);
                         if (uRR > qRR) continue;
                         newBeta4 = Scale4(newBeta4, 1.0f / qRR);
                     }
@@ -3277,33 +3294,85 @@ __global__ __launch_bounds__(128, 4) void ReSTIRSpatialResolveAndShadeKernel(
     }
 }
 
-__global__ __launch_bounds__(256, 4) void UpdateAdaptiveVarianceKernel(FilmBuffer::View film,
+__global__ __launch_bounds__(128, 6) void UpdateAdaptiveVarianceKernel(FilmBuffer::View film,
+                                                                       RenderTile tile,
                                                                        uint32_t minSpp,
                                                                        float threshold) {
-    uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t total = film.activeWidth * film.activeHeight;
-    if (pix >= total || film.pixelConverged[pix] != 0u) return;
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    bool justConverged = false;
 
-    uint32_t n = film.pixelSamples[pix];
-    if (n == 0u) return;
+    if (lx < tile.w && ly < tile.h) {
+        uint32_t x = tile.x + lx;
+        uint32_t y = tile.y + ly;
+        if (x < film.activeWidth && y < film.activeHeight) {
+            uint32_t pix = y * film.activeWidth + x;
+            uint32_t n = film.pixelSamples[pix];
+            if (film.pixelConverged[pix] == 0u && n > 0u) {
+                float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+                Vec3f curA(film.accumR[pix], film.accumG[pix], film.accumB[pix]);
+                Vec3f prevA(film.prevAccumR[pix], film.prevAccumG[pix], film.prevAccumB[pix]);
+                film.prevAccumR[pix] = curA.x;
+                film.prevAccumG[pix] = curA.y;
+                film.prevAccumB[pix] = curA.z;
 
-    float totalLum = Luminance(Vec3f(film.accumR[pix], film.accumG[pix], film.accumB[pix]));
-    float sampleLum = fmaxf(0.0f, totalLum - film.prevLumSum[pix]);
-    film.prevLumSum[pix] = totalLum;
+                Vec3f sampleRgb =
+                    (fabsf(fw) > 1e-3f)
+                        ? Max(Vec3f(0.0f), (curA - prevA) / fw)
+                        : Vec3f(film.rgbMeanR[pix], film.rgbMeanG[pix], film.rgbMeanB[pix]);
 
-    float mean = film.lumMean[pix];
-    float delta = sampleLum - mean;
-    mean += delta / static_cast<float>(n);
-    float delta2 = sampleLum - mean;
-    film.lumMean[pix] = mean;
-    film.lumM2[pix] += delta * delta2;
+                float invN = 1.0f / static_cast<float>(n);
+                float dR = sampleRgb.x - film.rgbMeanR[pix];
+                float dG = sampleRgb.y - film.rgbMeanG[pix];
+                float dB = sampleRgb.z - film.rgbMeanB[pix];
+                float mR = film.rgbMeanR[pix] + dR * invN;
+                float mG = film.rgbMeanG[pix] + dG * invN;
+                float mB = film.rgbMeanB[pix] + dB * invN;
+                float m2R = film.rgbM2R[pix] + dR * (sampleRgb.x - mR);
+                float m2G = film.rgbM2G[pix] + dG * (sampleRgb.y - mG);
+                float m2B = film.rgbM2B[pix] + dB * (sampleRgb.z - mB);
+                film.rgbMeanR[pix] = mR;
+                film.rgbMeanG[pix] = mG;
+                film.rgbMeanB[pix] = mB;
+                film.rgbM2R[pix] = m2R;
+                film.rgbM2G[pix] = m2G;
+                film.rgbM2B[pix] = m2B;
 
-    uint32_t effMin = (minSpp >= 2u) ? minSpp : 2u;
-    if (n >= effMin) {
-        float var = film.lumM2[pix] / static_cast<float>(n - 1u);
-        float stdErr = sqrtf(fmaxf(0.0f, var) / static_cast<float>(n));
-        if (stdErr <= threshold * fmaxf(mean, 0.05f)) {
-            film.pixelConverged[pix] = 1u;
+                float relErr = 1.0f;
+                if (n >= 2u) {
+                    float denom = static_cast<float>(n * (n - 1u));
+                    float seR = sqrtf(fmaxf(0.0f, m2R) / denom);
+                    float seG = sqrtf(fmaxf(0.0f, m2G) / denom);
+                    float seB = sqrtf(fmaxf(0.0f, m2B) / denom);
+                    float normSe = sqrtf(seR * seR + seG * seG + seB * seB);
+                    float normMean = sqrtf(mR * mR + mG * mG + mB * mB);
+                    relErr = normSe / fmaxf(normMean, 0.08660254f);
+                }
+                if (film.linearError != nullptr) {
+                    film.linearError[pix] = relErr;
+                }
+
+                uint32_t effMin = (minSpp >= 2u) ? minSpp : 2u;
+                uint32_t cadence = (effMin >= 8u) ? 4u : 2u;
+                bool darkGeometry =
+                    (film.hitSamples != nullptr && film.hitSamples[pix] > 0u &&
+                     Luminance(Vec3f(mR, mG, mB)) < 1e-4f && (m2R + m2G + m2B) < 1e-10f);
+                uint32_t gateMin =
+                    darkGeometry ? ((effMin * 2u > 16u) ? (effMin * 2u) : 16u) : effMin;
+                if (n >= gateMin && (n % cadence == 0u) && relErr <= threshold) {
+                    film.pixelConverged[pix] = 1u;
+                    justConverged = true;
+                }
+            }
+        }
+    }
+
+    uint32_t mask = __ballot_sync(0xFFFFFFFFu, justConverged);
+    if (mask != 0u && film.convergedCount != nullptr) {
+        int leader = __ffs(static_cast<int>(mask)) - 1;
+        int lane = static_cast<int>((threadIdx.y * blockDim.x + threadIdx.x) & 31u);
+        if (lane == leader) {
+            atomicAdd(film.convergedCount, static_cast<uint32_t>(__popc(mask)));
         }
     }
 }
@@ -3385,9 +3454,10 @@ __global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
         return;
     }
 
-    Vec3f rawDiff(fmaxf(0.0f, film.accumR[pix] - snap.snapR[pix]),
-                  fmaxf(0.0f, film.accumG[pix] - snap.snapG[pix]),
-                  fmaxf(0.0f, film.accumB[pix] - snap.snapB[pix]));
+    Vec3f signedDiff(film.accumR[pix] - snap.snapR[pix], film.accumG[pix] - snap.snapG[pix],
+                     film.accumB[pix] - snap.snapB[pix]);
+    float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+    Vec3f rawDiff = (fabsf(fw) > 1e-4f) ? Max(Vec3f(0.0f), signedDiff / fw) : Vec3f(0.0f);
     float4 bbPdf = snap.bounceBetaPdf[pix];
 
     if (gi.valid[pix] == 2u) {
@@ -3427,13 +3497,13 @@ __global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
 
     if (gi.valid[pix] == 1u) {
         Vec3f bounceBeta(bbPdf.x, bbPdf.y, bbPdf.z);
-        film.accumR[pix] = snap.snapR[pix] + rawDiff.x * bounceBeta.x;
-        film.accumG[pix] = snap.snapG[pix] + rawDiff.y * bounceBeta.y;
-        film.accumB[pix] = snap.snapB[pix] + rawDiff.z * bounceBeta.z;
+        film.accumR[pix] = snap.snapR[pix] + signedDiff.x * bounceBeta.x;
+        film.accumG[pix] = snap.snapG[pix] + signedDiff.y * bounceBeta.y;
+        film.accumB[pix] = snap.snapB[pix] + signedDiff.z * bounceBeta.z;
         if (film.directR != nullptr) {
-            Vec3f dirDiff(fmaxf(0.0f, film.directR[pix] - snap.snapDirR[pix]),
-                          fmaxf(0.0f, film.directG[pix] - snap.snapDirG[pix]),
-                          fmaxf(0.0f, film.directB[pix] - snap.snapDirB[pix]));
+            Vec3f dirDiff(film.directR[pix] - snap.snapDirR[pix],
+                          film.directG[pix] - snap.snapDirG[pix],
+                          film.directB[pix] - snap.snapDirB[pix]);
             film.directR[pix] = snap.snapDirR[pix] + dirDiff.x * bounceBeta.x;
             film.directG[pix] = snap.snapDirG[pix] + dirDiff.y * bounceBeta.y;
             film.directB[pix] = snap.snapDirB[pix] + dirDiff.z * bounceBeta.z;
@@ -4045,7 +4115,9 @@ __global__ __launch_bounds__(256, 4) void SnapshotGuidingDepthLumKernel(FilmBuff
         uint32_t ly = localPix / gp.tileW;
         uint32_t pix = (gp.tileY + ly) * gp.frameWidth + (gp.tileX + lx);
         float curLum = Luminance(Vec3f(film.accumR[pix], film.accumG[pix], film.accumB[pix]));
-        float delta = fmaxf(0.0f, curLum - gp.prevFilmLum[localPix]);
+        float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+        float delta =
+            (fabsf(fw) > 1e-4f) ? fmaxf(0.0f, (curLum - gp.prevFilmLum[localPix]) / fw) : 0.0f;
         gp.prevFilmLum[localPix] = curLum;
         gp.depthDeltaLum[rowOff + localPix] += delta;
     }
@@ -4085,21 +4157,23 @@ PBRT_D void ResolvePixelAOV(FilmBuffer::View film, uint32_t pix, const GpuCamera
                             const GpuCamera& prevCam, bool hasPrevCam) {
     uint32_t spp = (film.pixelSamples != nullptr) ? film.pixelSamples[pix] : film.sampleCount;
     float invSpp = (spp > 0u) ? (1.0f / static_cast<float>(spp)) : 0.0f;
+    float wSum = (film.filterWeightSum != nullptr) ? film.filterWeightSum[pix] : 0.0f;
+    float invW = (fabsf(wSum) > 1e-4f) ? (1.0f / wSum) : invSpp;
     uint32_t hits = (film.hitSamples != nullptr) ? film.hitSamples[pix] : spp;
     float invHits = (hits > 0u) ? (1.0f / static_cast<float>(hits)) : 0.0f;
     uint32_t base = pix * 3u;
 
-    float totR = fmaxf(0.0f, film.accumR[pix] * invSpp);
-    float totG = fmaxf(0.0f, film.accumG[pix] * invSpp);
-    float totB = fmaxf(0.0f, film.accumB[pix] * invSpp);
+    float totR = fmaxf(0.0f, film.accumR[pix] * invW);
+    float totG = fmaxf(0.0f, film.accumG[pix] * invW);
+    float totB = fmaxf(0.0f, film.accumB[pix] * invW);
     film.linearColor[base + 0u] = totR;
     film.linearColor[base + 1u] = totG;
     film.linearColor[base + 2u] = totB;
 
     if (film.linearDirect != nullptr && film.directR != nullptr) {
-        float dirR = fmaxf(0.0f, film.directR[pix] * invSpp);
-        float dirG = fmaxf(0.0f, film.directG[pix] * invSpp);
-        float dirB = fmaxf(0.0f, film.directB[pix] * invSpp);
+        float dirR = fmaxf(0.0f, film.directR[pix] * invW);
+        float dirG = fmaxf(0.0f, film.directG[pix] * invW);
+        float dirB = fmaxf(0.0f, film.directB[pix] * invW);
         film.linearDirect[base + 0u] = dirR;
         film.linearDirect[base + 1u] = dirG;
         film.linearDirect[base + 2u] = dirB;
@@ -4242,6 +4316,22 @@ PBRT_D float LinearToSRGB(float c) {
     return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
 }
 
+PBRT_D Vec3f ViridisColormap(float t) {
+    t = Clamp(t, 0.0f, 1.0f);
+    if (t < 0.25f) {
+        return Lerp(t * 4.0f, Vec3f(0.267f, 0.005f, 0.329f), Vec3f(0.230f, 0.322f, 0.545f));
+    }
+    if (t < 0.50f) {
+        return Lerp((t - 0.25f) * 4.0f, Vec3f(0.230f, 0.322f, 0.545f),
+                    Vec3f(0.129f, 0.569f, 0.549f));
+    }
+    if (t < 0.75f) {
+        return Lerp((t - 0.50f) * 4.0f, Vec3f(0.129f, 0.569f, 0.549f),
+                    Vec3f(0.369f, 0.788f, 0.384f));
+    }
+    return Lerp((t - 0.75f) * 4.0f, Vec3f(0.369f, 0.788f, 0.384f), Vec3f(0.992f, 0.906f, 0.145f));
+}
+
 PBRT_D Vec3f FetchFilmAOV(const FilmBuffer::View& film, uint32_t pix, AOVViewMode aovMode,
                           bool hasDenoised) {
     uint32_t base = pix * 3u;
@@ -4291,6 +4381,15 @@ PBRT_D Vec3f FetchFilmAOV(const FilmBuffer::View& film, uint32_t pix, AOVViewMod
         float my = film.linearMotion[pix * 2u + 1u];
         return Vec3f(Clamp(0.5f + mx * (1.0f / 16.0f), 0.0f, 1.0f),
                      Clamp(0.5f + my * (1.0f / 16.0f), 0.0f, 1.0f), 0.5f);
+    }
+    if (aovMode == AOVViewMode::kSampleCount && film.pixelSamples != nullptr) {
+        float t = static_cast<float>(film.pixelSamples[pix]) /
+                  fmaxf(1.0f, static_cast<float>(film.sampleCount));
+        return ViridisColormap(t);
+    }
+    if (aovMode == AOVViewMode::kAdaptiveError && film.linearError != nullptr) {
+        float t = film.linearError[pix] / 0.08f;
+        return ViridisColormap(t);
     }
     if (aovMode == AOVViewMode::kDenoised && hasDenoised) {
         return Vec3f(film.denoisedColor[base], film.denoisedColor[base + 1u],
@@ -4425,6 +4524,10 @@ WavefrontIntegrator::~WavefrontIntegrator() {
         CUDA_CHECK(cudaFreeHost(hPinnedRays_));
         hPinnedRays_ = nullptr;
     }
+    if (hPinnedConverged_ != nullptr) {
+        CUDA_CHECK(cudaFreeHost(hPinnedConverged_));
+        hPinnedConverged_ = nullptr;
+    }
 }
 
 void WavefrontIntegrator::Initialize(uint32_t width, uint32_t height) {
@@ -4433,6 +4536,8 @@ void WavefrontIntegrator::Initialize(uint32_t width, uint32_t height) {
         CUDA_CHECK(cudaEventCreateWithFlags(&evStop_, cudaEventBlockingSync));
         CUDA_CHECK(cudaHostAlloc(&hPinnedRays_, sizeof(unsigned long long), cudaHostAllocDefault));
         *hPinnedRays_ = 0ull;
+        CUDA_CHECK(cudaHostAlloc(&hPinnedConverged_, sizeof(uint32_t), cudaHostAllocDefault));
+        *hPinnedConverged_ = 0u;
         eventsCreated_ = true;
 
         cudaDeviceProp prop{};
@@ -4603,12 +4708,15 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     if (width == 0u || height == 0u || tile.w == 0u || tile.h == 0u || clampedStart >= clampedEnd) {
         return;
     }
+    uint32_t effLog2 =
+        (settings.targetSpp > 0u) ? CeilLog2U32(settings.targetSpp) : film_.zSobolLog2Spp;
+    film_.samplerCfg = PackSamplerConfig(settings.samplerType, effLog2);
     DeviceSceneView sceneView = scene.View();
     FilmBuffer::View filmView = film_.GetView();
 
     const uint32_t framePixels = width * height;
     const bool isFullFrame = (tile.x == 0u && tile.y == 0u && tile.w == width && tile.h == height);
-    const bool adaptiveActive = isFullFrame && (settings.adaptiveThreshold > 0.0f);
+    const bool adaptiveActive = (settings.adaptiveThreshold > 0.0f);
     const bool hasAnyLight =
         (sceneView.lightCount > 0u || sceneView.punctualLightCount > 0u || sceneView.envMap.valid);
     const bool restirActive = settings.enableRestirDI && isFullFrame && hasAnyLight;
@@ -4693,8 +4801,8 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
         dim3 grid2D((tile.w + block2D.x - 1u) / block2D.x, (tile.h + block2D.y - 1u) / block2D.y);
         GenerateCameraRaysKernel<<<grid2D, block2D, 0, stream_>>>(
             gpuCam, tile, sampleIdx, settings.pixelFilter, settings.filterRadius,
-            rayQueues_[0].GetView(), filmView.pixelSamples, filmView.pixelConverged, adaptiveActive,
-            settings.enableSpectral);
+            settings.filterSigma, settings.filterB, settings.filterC, rayQueues_[0].GetView(),
+            filmView, adaptiveActive, settings.enableSpectral);
         CUDA_CHECK_LAST();
     }
 
@@ -4895,7 +5003,8 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             StepSubsurfaceKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                 sceneView, sssWalkQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
                 settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
-                rayQueues_[next].GetView(), shadowQueue_.GetView());
+                rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView.activeWidth,
+                filmView.samplerCfg);
             CUDA_CHECK_LAST();
         }
 
@@ -5203,9 +5312,11 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     }
 
     if (adaptiveActive && clampedEnd >= settings.maxDepth) {
-        uint32_t adaptGrid = (framePixels + 255u) / 256u;
-        UpdateAdaptiveVarianceKernel<<<adaptGrid, 256, 0, stream_>>>(
-            filmView, settings.adaptiveMinSpp, settings.adaptiveThreshold);
+        dim3 adaptBlk(16, 8);
+        dim3 adaptGrid((tile.w + adaptBlk.x - 1u) / adaptBlk.x,
+                       (tile.h + adaptBlk.y - 1u) / adaptBlk.y);
+        UpdateAdaptiveVarianceKernel<<<adaptGrid, adaptBlk, 0, stream_>>>(
+            filmView, tile, settings.adaptiveMinSpp, settings.adaptiveThreshold);
         CUDA_CHECK_LAST();
     }
 }
@@ -5218,10 +5329,13 @@ SampleStats WavefrontIntegrator::RenderSample(const SceneResource& scene, const 
 SampleStats WavefrontIntegrator::RenderSamples(const SceneResource& scene, const CameraParams& cam,
                                                const RenderSettings& settings,
                                                uint32_t numSamples) {
+    if (film_.sampleCount == 0u) {
+        film_.zSobolLog2Spp = (settings.targetSpp > 0u) ? CeilLog2U32(settings.targetSpp) : 8u;
+    }
     RenderTile fullTile{0u, 0u, film_.activeWidth, film_.activeHeight};
     SampleStats stats =
         RenderTileSamples(scene, cam, settings, fullTile, film_.sampleCount, numSamples);
-    film_.sampleCount += numSamples;
+    film_.sampleCount += stats.completedSamples;
     return stats;
 }
 
@@ -5242,12 +5356,32 @@ SampleStats WavefrontIntegrator::RenderTileSamples(const SceneResource& scene,
         }
     }
 
+    const uint32_t framePixels = film_.activeWidth * film_.activeHeight;
+    const bool isFullFrame = (clamped.x == 0u && clamped.y == 0u &&
+                              clamped.w == film_.activeWidth && clamped.h == film_.activeHeight);
+    const bool adaptiveActive = (settings.adaptiveThreshold > 0.0f);
+
     dTotalRaysTraced_.ZeroAsync(stream_);
 
+    uint32_t completedSpp = 0u;
     CUDA_CHECK(cudaEventRecord(evStart_, stream_));
     for (uint32_t s = 0; s < numSamples; ++s) {
-        EnqueueTileBounceRange(scene, cam, settings, clamped, startSampleIdx + s, 0,
-                               settings.maxDepth);
+        uint32_t curSampleIdx = startSampleIdx + s;
+        if (adaptiveActive && isFullFrame && curSampleIdx >= settings.adaptiveMinSpp &&
+            (s == 0u || (s % 4u) == 0u)) {
+            film_.dConvergedCount.DownloadAsync(hPinnedConverged_, 1, stream_);
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            if (*hPinnedConverged_ >= framePixels) {
+                break;
+            }
+        }
+        EnqueueTileBounceRange(scene, cam, settings, clamped, curSampleIdx, 0, settings.maxDepth);
+        ++completedSpp;
+    }
+    if (adaptiveActive) {
+        film_.dConvergedCount.DownloadAsync(hPinnedConverged_, 1, stream_);
+    } else {
+        *hPinnedConverged_ = 0u;
     }
     dTotalRaysTraced_.DownloadAsync(hPinnedRays_, 1, stream_);
     CUDA_CHECK(cudaEventRecord(evStop_, stream_));
@@ -5258,6 +5392,11 @@ SampleStats WavefrontIntegrator::RenderTileSamples(const SceneResource& scene,
     if (stats.gpuTimeMs > 0.0f) {
         stats.mraysPerSec = static_cast<float>(stats.raysTraced) / (stats.gpuTimeMs * 1000.0f);
     }
+    stats.completedSamples = completedSpp;
+    stats.totalPixels = framePixels;
+    stats.convergedPixels = adaptiveActive ? std::min(*hPinnedConverged_, framePixels) : 0u;
+    stats.allConverged =
+        (adaptiveActive && framePixels > 0u && stats.convergedPixels >= framePixels);
     return stats;
 }
 
@@ -5280,10 +5419,15 @@ SampleStats WavefrontIntegrator::RenderTileBounceRange(const SceneResource& scen
         }
     }
 
+    const uint32_t framePixels = film_.activeWidth * film_.activeHeight;
+    const bool adaptiveActive = (settings.adaptiveThreshold > 0.0f);
     dTotalRaysTraced_.ZeroAsync(stream_);
 
     CUDA_CHECK(cudaEventRecord(evStart_, stream_));
     EnqueueTileBounceRange(scene, cam, settings, clamped, sampleIdx, clampedStart, clampedEnd);
+    if (adaptiveActive && clampedEnd >= settings.maxDepth) {
+        film_.dConvergedCount.DownloadAsync(hPinnedConverged_, 1, stream_);
+    }
     dTotalRaysTraced_.DownloadAsync(hPinnedRays_, 1, stream_);
     CUDA_CHECK(cudaEventRecord(evStop_, stream_));
     CUDA_CHECK(cudaEventSynchronize(evStop_));
@@ -5293,6 +5437,11 @@ SampleStats WavefrontIntegrator::RenderTileBounceRange(const SceneResource& scen
     if (stats.gpuTimeMs > 0.0f) {
         stats.mraysPerSec = static_cast<float>(stats.raysTraced) / (stats.gpuTimeMs * 1000.0f);
     }
+    stats.completedSamples = (clampedEnd >= settings.maxDepth) ? 1u : 0u;
+    stats.totalPixels = framePixels;
+    stats.convergedPixels = adaptiveActive ? std::min(*hPinnedConverged_, framePixels) : 0u;
+    stats.allConverged =
+        (adaptiveActive && framePixels > 0u && stats.convergedPixels >= framePixels);
     return stats;
 }
 

@@ -38,6 +38,8 @@ struct CliOptions {
     float vignetteStrength = 0.0f;
     uint32_t lensPresetId = 0u;
     float adaptiveThreshold = 0.0f;
+    uint32_t adaptiveMinSpp = 8u;
+    pbrt::SamplerType samplerType = pbrt::SamplerType::kZSobol;
     pbrt::DenoiserBackendPref denoiserPref = pbrt::DenoiserBackendPref::kAuto;
     bool sortRays = true;
     pbrt::RayTraceBackend backend = pbrt::RayTraceBackend::kAuto;
@@ -81,6 +83,10 @@ struct CliOptions {
     float skyTurbidity = 2.0f;
     pbrt::PixelFilterType pixelFilter = pbrt::PixelFilterType::kGaussian;
     float filterRadius = 1.5f;
+    bool filterRadiusSpecified = false;
+    float filterSigma = 0.5f;
+    float filterB = 1.0f / 3.0f;
+    float filterC = 1.0f / 3.0f;
     float indirectClamp = 0.0f;
     pbrt::TonemapMode tonemap = pbrt::TonemapMode::kACES;
     bool exrMultilayer = false;
@@ -260,6 +266,18 @@ CliOptions ParseArgs(int argc, char** argv) {
             opt.lensPresetId = pbrt::ParseLensPresetName(nextStr("--lens-preset"));
         } else if (a == "--adaptive") {
             opt.adaptiveThreshold = std::stof(nextStr("--adaptive"));
+        } else if (a == "--adaptive-min-spp") {
+            opt.adaptiveMinSpp =
+                static_cast<uint32_t>(std::max(2, std::stoi(nextStr("--adaptive-min-spp"))));
+        } else if (a == "--sampler") {
+            std::string smp = nextStr("--sampler");
+            if (smp == "sobol" || smp == "owen-sobol") {
+                opt.samplerType = pbrt::SamplerType::kOwenSobol;
+            } else if (smp == "independent" || smp == "indep") {
+                opt.samplerType = pbrt::SamplerType::kIndependent;
+            } else {
+                opt.samplerType = pbrt::SamplerType::kZSobol;
+            }
         } else if (a == "--sort-rays") {
             opt.sortRays = (std::stoi(nextStr("--sort-rays")) != 0);
         } else if (a == "--backend") {
@@ -281,14 +299,26 @@ CliOptions ParseArgs(int argc, char** argv) {
             std::string flt = nextStr("--filter");
             if (flt == "box") {
                 opt.pixelFilter = pbrt::PixelFilterType::kBox;
+                if (!opt.filterRadiusSpecified) opt.filterRadius = 0.5f;
             } else if (flt == "mitchell") {
                 opt.pixelFilter = pbrt::PixelFilterType::kMitchell;
-                opt.filterRadius = 2.0f;
+                if (!opt.filterRadiusSpecified) opt.filterRadius = 2.0f;
             } else if (flt == "bh" || flt == "blackman-harris") {
                 opt.pixelFilter = pbrt::PixelFilterType::kBlackmanHarris;
+                if (!opt.filterRadiusSpecified) opt.filterRadius = 1.5f;
             } else {
                 opt.pixelFilter = pbrt::PixelFilterType::kGaussian;
+                if (!opt.filterRadiusSpecified) opt.filterRadius = 1.5f;
             }
+        } else if (a == "--filter-radius") {
+            opt.filterRadius = std::max(0.1f, std::stof(nextStr("--filter-radius")));
+            opt.filterRadiusSpecified = true;
+        } else if (a == "--filter-sigma") {
+            opt.filterSigma = std::max(0.05f, std::stof(nextStr("--filter-sigma")));
+        } else if (a == "--filter-b") {
+            opt.filterB = std::stof(nextStr("--filter-b"));
+        } else if (a == "--filter-c") {
+            opt.filterC = std::stof(nextStr("--filter-c"));
         } else if (a == "--clamp-indirect") {
             opt.indirectClamp = std::stof(nextStr("--clamp-indirect"));
         } else if (a == "--tonemap") {
@@ -446,8 +476,14 @@ int RunHeadless(const CliOptions& opt) {
     settings.bloomStrength = opt.bloomStrength;
     settings.bloomThreshold = opt.bloomThreshold;
     settings.adaptiveThreshold = opt.adaptiveThreshold;
+    settings.adaptiveMinSpp = opt.adaptiveMinSpp;
+    settings.samplerType = opt.samplerType;
+    settings.targetSpp = opt.spp;
     settings.pixelFilter = opt.pixelFilter;
     settings.filterRadius = opt.filterRadius;
+    settings.filterSigma = opt.filterSigma;
+    settings.filterB = opt.filterB;
+    settings.filterC = opt.filterC;
     settings.indirectClamp = opt.indirectClamp;
     settings.aovMode = opt.denoise ? pbrt::AOVViewMode::kDenoised : pbrt::AOVViewMode::kBeauty;
 
@@ -503,6 +539,7 @@ int RunHeadless(const CliOptions& opt) {
             for (size_t si = 0; si < hSmpU32.size(); ++si) {
                 hSmp[si] = static_cast<float>(hSmpU32[si]);
             }
+            std::vector<float> hErr = integrator.Film().linearError.DownloadVector();
             std::vector<pbrt::ExrLayer> layers = {
                 {"", hExr.data(), 3u},         {"albedo", hAlb.data(), 3u},
                 {"normal", hNrm.data(), 3u},   {"position", hPos.data(), 3u},
@@ -510,6 +547,7 @@ int RunHeadless(const CliOptions& opt) {
                 {"indirect", hInd.data(), 3u}, {"roughness", hRgh.data(), 1u},
                 {"metallic", hMet.data(), 1u}, {"objectId", hOid.data(), 1u},
                 {"motion", hMot.data(), 2u},   {"samples", hSmp.data(), 1u},
+                {"error", hErr.data(), 1u},
             };
             if (!pbrt::SaveMultiLayerEXR(opt.outputExr, renderWidth, renderHeight, layers)) {
                 return 1;
@@ -532,6 +570,15 @@ int RunHeadless(const CliOptions& opt) {
         sceneRes.LightCount(), sceneRes.PunctualLightCount(), sceneRes.TextureCount(), texMb,
         sceneRes.HasEnvMap() ? "HDR" : "None", static_cast<unsigned long long>(totalRays),
         totalGpuMs, mraysPerSec, denoiseBackend.c_str(), denoiseMs, opt.outputPng.c_str());
+    if (opt.adaptiveThreshold > 0.0f && st.totalPixels > 0u) {
+        double convPct =
+            100.0 * static_cast<double>(st.convergedPixels) / static_cast<double>(st.totalPixels);
+        std::printf("[Adaptive] threshold=%.4f minSpp=%u | completed=%u/%u passes | "
+                    "converged=%.1f%% (%u/%u)%s\n",
+                    opt.adaptiveThreshold, opt.adaptiveMinSpp, st.completedSamples, opt.spp,
+                    convPct, st.convergedPixels, st.totalPixels,
+                    st.allConverged ? " [early-exit]" : "");
+    }
     if (sceneRes.IsTwoLevel()) {
         std::printf("[TLAS] instances=%u uniqueTris=%u effectiveTris=%u sortRays=%s\n",
                     sceneRes.InstanceCount(), sceneRes.UniqueTriCount(), bStats.triCount,
@@ -571,6 +618,8 @@ int main(int argc, char** argv) try {
     lo.enableDenoise = opt.hasDenoiseFlag ? opt.denoise : pbrt::OptixBackend::IsAvailable();
     lo.enableRestir = opt.hasRestirFlag ? opt.enableRestir : true;
     lo.adaptiveThreshold = opt.adaptiveThreshold;
+    lo.adaptiveMinSpp = opt.adaptiveMinSpp;
+    lo.samplerType = opt.samplerType;
     lo.denoiserPref = opt.denoiserPref;
     lo.hasLensRadius = opt.hasLensRadius;
     lo.lensRadius = opt.lensRadius;
@@ -594,6 +643,9 @@ int main(int argc, char** argv) try {
     lo.skyTurbidity = opt.skyTurbidity;
     lo.pixelFilter = opt.pixelFilter;
     lo.filterRadius = opt.filterRadius;
+    lo.filterSigma = opt.filterSigma;
+    lo.filterB = opt.filterB;
+    lo.filterC = opt.filterC;
     lo.indirectClamp = opt.indirectClamp;
     lo.tonemap = opt.tonemap;
     lo.animTime = opt.animTime;

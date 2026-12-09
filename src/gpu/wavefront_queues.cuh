@@ -628,15 +628,21 @@ struct FilmBuffer {
     DeviceBuffer<float> denoisedColor;
     DeviceBuffer<uint32_t> pixelSamples;
     DeviceBuffer<uint32_t> hitSamples;
-    DeviceBuffer<float> prevLumSum;
-    DeviceBuffer<float> lumMean;
-    DeviceBuffer<float> lumM2;
+    DeviceBuffer<float> filterWeightSum;
+    DeviceBuffer<float> curFilterWeight;
+    DeviceBuffer<float> prevAccumR, prevAccumG, prevAccumB;
+    DeviceBuffer<float> rgbMeanR, rgbMeanG, rgbMeanB;
+    DeviceBuffer<float> rgbM2R, rgbM2G, rgbM2B;
+    DeviceBuffer<float> linearError;
     DeviceBuffer<uint8_t> pixelConverged;
+    DeviceBuffer<uint32_t> dConvergedCount;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t activeWidth = 0;
     uint32_t activeHeight = 0;
     uint32_t sampleCount = 0;
+    uint32_t samplerCfg = 0u;
+    uint32_t zSobolLog2Spp = 8u;
 
     void Resize(uint32_t w, uint32_t h) {
         if (w == width && h == height) return;
@@ -680,10 +686,20 @@ struct FilmBuffer {
         denoisedColor.Resize(static_cast<size_t>(n) * 3);
         pixelSamples.Resize(n);
         hitSamples.Resize(n);
-        prevLumSum.Resize(n);
-        lumMean.Resize(n);
-        lumM2.Resize(n);
+        filterWeightSum.Resize(n);
+        curFilterWeight.Resize(n);
+        prevAccumR.Resize(n);
+        prevAccumG.Resize(n);
+        prevAccumB.Resize(n);
+        rgbMeanR.Resize(n);
+        rgbMeanG.Resize(n);
+        rgbMeanB.Resize(n);
+        rgbM2R.Resize(n);
+        rgbM2G.Resize(n);
+        rgbM2B.Resize(n);
+        linearError.Resize(n);
         pixelConverged.Resize(n);
+        dConvergedCount.Resize(1u);
         Reset();
     }
 
@@ -722,11 +738,22 @@ struct FilmBuffer {
         denoisedColor.Zero();
         pixelSamples.Zero();
         hitSamples.Zero();
-        prevLumSum.Zero();
-        lumMean.Zero();
-        lumM2.Zero();
+        filterWeightSum.Zero();
+        curFilterWeight.Zero();
+        prevAccumR.Zero();
+        prevAccumG.Zero();
+        prevAccumB.Zero();
+        rgbMeanR.Zero();
+        rgbMeanG.Zero();
+        rgbMeanB.Zero();
+        rgbM2R.Zero();
+        rgbM2G.Zero();
+        rgbM2B.Zero();
+        linearError.Zero();
         pixelConverged.Zero();
+        dConvergedCount.Zero();
         sampleCount = 0;
+        zSobolLog2Spp = 8u;
     }
 
     void ResetAsync(cudaStream_t stream) {
@@ -754,11 +781,22 @@ struct FilmBuffer {
         denoisedColor.ZeroAsync(stream);
         pixelSamples.ZeroAsync(stream);
         hitSamples.ZeroAsync(stream);
-        prevLumSum.ZeroAsync(stream);
-        lumMean.ZeroAsync(stream);
-        lumM2.ZeroAsync(stream);
+        filterWeightSum.ZeroAsync(stream);
+        curFilterWeight.ZeroAsync(stream);
+        prevAccumR.ZeroAsync(stream);
+        prevAccumG.ZeroAsync(stream);
+        prevAccumB.ZeroAsync(stream);
+        rgbMeanR.ZeroAsync(stream);
+        rgbMeanG.ZeroAsync(stream);
+        rgbMeanB.ZeroAsync(stream);
+        rgbM2R.ZeroAsync(stream);
+        rgbM2G.ZeroAsync(stream);
+        rgbM2B.ZeroAsync(stream);
+        linearError.ZeroAsync(stream);
         pixelConverged.ZeroAsync(stream);
+        dConvergedCount.ZeroAsync(stream);
         sampleCount = 0;
+        zSobolLog2Spp = 8u;
     }
 
     struct View {
@@ -797,15 +835,26 @@ struct FilmBuffer {
         float* denoisedColor;
         uint32_t* pixelSamples;
         uint32_t* hitSamples;
-        float* prevLumSum;
-        float* lumMean;
-        float* lumM2;
+        float* filterWeightSum;
+        float* curFilterWeight;
+        float* prevAccumR;
+        float* prevAccumG;
+        float* prevAccumB;
+        float* rgbMeanR;
+        float* rgbMeanG;
+        float* rgbMeanB;
+        float* rgbM2R;
+        float* rgbM2G;
+        float* rgbM2B;
+        float* linearError;
         uint8_t* pixelConverged;
+        uint32_t* convergedCount;
         uint32_t width;
         uint32_t height;
         uint32_t activeWidth;
         uint32_t activeHeight;
         uint32_t sampleCount;
+        uint32_t samplerCfg;
     };
 
     View GetView() {
@@ -844,15 +893,26 @@ struct FilmBuffer {
                 denoisedColor.Data(),
                 pixelSamples.Data(),
                 hitSamples.Data(),
-                prevLumSum.Data(),
-                lumMean.Data(),
-                lumM2.Data(),
+                filterWeightSum.Data(),
+                curFilterWeight.Data(),
+                prevAccumR.Data(),
+                prevAccumG.Data(),
+                prevAccumB.Data(),
+                rgbMeanR.Data(),
+                rgbMeanG.Data(),
+                rgbMeanB.Data(),
+                rgbM2R.Data(),
+                rgbM2G.Data(),
+                rgbM2B.Data(),
+                linearError.Data(),
                 pixelConverged.Data(),
+                dConvergedCount.Data(),
                 width,
                 height,
                 activeWidth,
                 activeHeight,
-                sampleCount};
+                sampleCount,
+                samplerCfg};
     }
 };
 

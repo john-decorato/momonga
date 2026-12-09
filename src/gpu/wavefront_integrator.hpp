@@ -6,6 +6,7 @@
 #include "gpu/restir_gi.cuh"
 #include "gpu/wavefront_queues.cuh"
 #include "sampling/pixel_filter.cuh"
+#include "sampling/sampler.cuh"
 #include "scene/scene.hpp"
 
 #include <cstdint>
@@ -33,6 +34,8 @@ enum class AOVViewMode : int {
     kDirect = 9,
     kIndirect = 10,
     kMotionVec = 11,
+    kSampleCount = 12,
+    kAdaptiveError = 13,
 };
 
 struct RenderSettings {
@@ -51,8 +54,13 @@ struct RenderSettings {
     uint32_t restirSpatialPasses = 1u;
     float adaptiveThreshold = 0.0f;
     uint32_t adaptiveMinSpp = 8u;
+    SamplerType samplerType = SamplerType::kZSobol;
+    uint32_t targetSpp = 0u;
     PixelFilterType pixelFilter = PixelFilterType::kGaussian;
     float filterRadius = 1.5f;
+    float filterSigma = 0.5f;
+    float filterB = 1.0f / 3.0f;
+    float filterC = 1.0f / 3.0f;
     float indirectClamp = 0.0f;
     bool enableSpectral = false;
     float bloomStrength = 0.0f;
@@ -63,6 +71,10 @@ struct SampleStats {
     uint64_t raysTraced = 0;
     float gpuTimeMs = 0.0f;
     float mraysPerSec = 0.0f;
+    uint32_t completedSamples = 0;
+    uint32_t convergedPixels = 0;
+    uint32_t totalPixels = 0;
+    bool allConverged = false;
 };
 
 struct RenderTile {
@@ -211,6 +223,7 @@ private:
     bool eventsCreated_ = false;
     cudaStream_t stream_ = nullptr;
     unsigned long long* hPinnedRays_ = nullptr;
+    uint32_t* hPinnedConverged_ = nullptr;
 };
 
 } // namespace pbrt

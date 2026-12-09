@@ -37,13 +37,15 @@ PBRT_D void AddFilmRadiance(FilmBuffer::View film, uint32_t pix, const Vec3f& c,
                             bool isDirect = false) {
     if (!IsFinite(c)) return;
 #if defined(__CUDA_ARCH__)
-    if (c.x != 0.0f) atomicAdd(&film.accumR[pix], c.x);
-    if (c.y != 0.0f) atomicAdd(&film.accumG[pix], c.y);
-    if (c.z != 0.0f) atomicAdd(&film.accumB[pix], c.z);
+    float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+    Vec3f wc = c * fw;
+    if (wc.x != 0.0f) atomicAdd(&film.accumR[pix], wc.x);
+    if (wc.y != 0.0f) atomicAdd(&film.accumG[pix], wc.y);
+    if (wc.z != 0.0f) atomicAdd(&film.accumB[pix], wc.z);
     if (isDirect) {
-        if (c.x != 0.0f && film.directR != nullptr) atomicAdd(&film.directR[pix], c.x);
-        if (c.y != 0.0f && film.directG != nullptr) atomicAdd(&film.directG[pix], c.y);
-        if (c.z != 0.0f && film.directB != nullptr) atomicAdd(&film.directB[pix], c.z);
+        if (wc.x != 0.0f && film.directR != nullptr) atomicAdd(&film.directR[pix], wc.x);
+        if (wc.y != 0.0f && film.directG != nullptr) atomicAdd(&film.directG[pix], wc.y);
+        if (wc.z != 0.0f && film.directB != nullptr) atomicAdd(&film.directB[pix], wc.z);
     }
 #else
     (void)film;

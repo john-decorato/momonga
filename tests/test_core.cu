@@ -7246,6 +7246,501 @@ bool TestP15PathGuidingAndSmsProductionOracle() {
     return true;
 }
 
+bool TestP16QmcFiltersAndAdaptiveOracle() {
+    std::string outDir = "build/p16_after";
+    std::filesystem::create_directories(outDir);
+
+    auto computeRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        if (a.size() != b.size() || a.empty()) return 1e9f;
+        float err = 0.0f;
+        for (size_t i = 0u; i < a.size(); ++i) {
+            float d = Clamp(a[i], 0.0f, 8.0f) - Clamp(b[i], 0.0f, 8.0f);
+            err += d * d;
+        }
+        return sqrtf(err / static_cast<float>(a.size()));
+    };
+
+    auto computeBox2x2Rmse = [](const std::vector<float>& a, const std::vector<float>& b,
+                                uint32_t w, uint32_t h) -> float {
+        uint32_t bw = w / 2u;
+        uint32_t bh = h / 2u;
+        if (bw == 0u || bh == 0u) return 1e9f;
+        float err = 0.0f;
+        uint32_t cnt = 0u;
+        for (uint32_t by = 0u; by < bh; ++by) {
+            for (uint32_t bx = 0u; bx < bw; ++bx) {
+                for (uint32_t c = 0u; c < 3u; ++c) {
+                    float va = 0.0f;
+                    float vb = 0.0f;
+                    for (uint32_t dy = 0u; dy < 2u; ++dy) {
+                        for (uint32_t dx = 0u; dx < 2u; ++dx) {
+                            uint32_t idx = ((by * 2u + dy) * w + (bx * 2u + dx)) * 3u + c;
+                            va += Clamp(a[idx], 0.0f, 8.0f);
+                            vb += Clamp(b[idx], 0.0f, 8.0f);
+                        }
+                    }
+                    float diff = 0.25f * (va - vb);
+                    err += diff * diff;
+                    ++cnt;
+                }
+            }
+        }
+        return sqrtf(err / static_cast<float>(cnt));
+    };
+
+    auto renderToPng = [&](const SceneResource& res, const CameraParams& cam, uint32_t w,
+                           uint32_t h, RenderSettings set, uint32_t spp, const std::string& pngPath,
+                           float* meanLumOut = nullptr,
+                           SampleStats* stOut = nullptr) -> std::vector<float> {
+        set.targetSpp = spp;
+        WavefrontIntegrator integ;
+        integ.Initialize(w, h);
+        SampleStats st = integ.RenderSamples(res, cam, set, spp);
+        integ.ResolveAOVs();
+        if (stOut != nullptr) *stOut = st;
+        std::vector<float> lin = integ.Film().linearColor.DownloadVector();
+        if (meanLumOut != nullptr) {
+            float sum = 0.0f;
+            for (uint32_t i = 0u; i < w * h; ++i) {
+                Vec3f c(lin[i * 3u], lin[i * 3u + 1u], lin[i * 3u + 2u]);
+                if (!IsFinite(c)) return {};
+                sum += Luminance(c);
+            }
+            *meanLumOut = sum / static_cast<float>(w * h);
+        }
+        if (!pngPath.empty()) {
+            DeviceBuffer<uchar4> dRgba(w * h);
+            integ.TonemapToRGBA8(dRgba.Data(), set, false);
+            std::vector<uchar4> hRgba = dRgba.DownloadVector();
+            SavePNG(pngPath, w, h, reinterpret_cast<const uint8_t*>(hRgba.data()));
+        }
+        return lin;
+    };
+
+    // 1. 256D Joe-Kuo Sobol + 2D stratification + ZSobol multi-epoch & bijection checks
+    float worst256MeanErr = 0.0f;
+    uint32_t worstPairBuckets = 64u;
+    uint32_t maxPairBucketLoad = 0u;
+    {
+        for (uint32_t d = 0u; d < kSobolNumDims; ++d) {
+            float sum = 0.0f;
+            for (uint32_t s = 0u; s < 256u; ++s) {
+                float v = ZSobolSample1D(s, d, kZSobolGlobalSeed);
+                TEST_ASSERT(v >= 0.0f && v < 1.0f, "256D Sobol sample out of [0,1)");
+                sum += v;
+            }
+            float err = fabsf(sum / 256.0f - 0.5f);
+            worst256MeanErr = fmaxf(worst256MeanErr, err);
+        }
+        TEST_ASSERT(worst256MeanErr < 0.06f, "256D Sobol uniformity deviated beyond tolerance");
+
+        for (uint32_t pair = 0u; pair < 32u; ++pair) {
+            uint32_t grid[64]{};
+            for (uint32_t s = 0u; s < 64u; ++s) {
+                Vec2f p = ZSobolSample2D(s, pair, kZSobolGlobalSeed);
+                uint32_t gx = std::min(7u, static_cast<uint32_t>(p.x * 8.0f));
+                uint32_t gy = std::min(7u, static_cast<uint32_t>(p.y * 8.0f));
+                grid[gy * 8u + gx] += 1u;
+            }
+            uint32_t occupied = 0u;
+            uint32_t maxLoad = 0u;
+            for (uint32_t b = 0u; b < 64u; ++b) {
+                if (grid[b] > 0u) ++occupied;
+                if (grid[b] > maxLoad) maxLoad = grid[b];
+            }
+            worstPairBuckets = std::min(worstPairBuckets, occupied);
+            maxPairBucketLoad = std::max(maxPairBucketLoad, maxLoad);
+        }
+        TEST_ASSERT(worstPairBuckets >= 32u && maxPairBucketLoad <= 4u,
+                    "256D Sobol 2D elementary interval t-bound failed");
+
+        uint32_t e0 = ZSobolSampleIndex(13u, 27u, 0u, 8u);
+        uint32_t e1 = ZSobolSampleIndex(13u, 27u, 256u, 8u);
+        uint32_t e2 = ZSobolSampleIndex(13u, 27u, 512u, 8u);
+        uint32_t e3 = ZSobolSampleIndex(13u, 27u, 768u, 8u);
+        TEST_ASSERT(e0 != e1 && e0 != e2 && e0 != e3 && e1 != e2 && e1 != e3 && e2 != e3,
+                    "ZSobol multi-epoch collision detected");
+
+        // Bijection check on 16x16 grid with odd shift log2Spp=5 (first sample of 16x16 pixels)
+        std::vector<uint32_t> seen(256u);
+        for (uint32_t y = 0u; y < 16u; ++y) {
+            for (uint32_t x = 0u; x < 16u; ++x) {
+                seen[y * 16u + x] = ZSobolSampleIndex(x, y, 0u, 5u, kZSobolGlobalSeed);
+            }
+        }
+        std::sort(seen.begin(), seen.end());
+        for (uint32_t i = 1u; i < 256u; ++i) {
+            TEST_ASSERT(seen[i] != seen[i - 1u], "Odd log2Spp ZSobol bijection collision");
+        }
+    }
+
+    // 2. Cross-pixel Blue-Noise spatial error cancellation test (ZSobol vs OwenSobol vs Indep)
+    float bnVarZSobol = 0.0f;
+    float bnVarOwen = 0.0f;
+    float bnVarIndep = 0.0f;
+    {
+        auto evalBlockVar = [](SamplerType st) -> float {
+            constexpr uint32_t kW = 64u;
+            constexpr uint32_t kSpp = 4u;
+            uint32_t cfg = PackSamplerConfig(st, 2u);
+            std::vector<float> img(kW * kW, 0.0f);
+            for (uint32_t y = 0u; y < kW; ++y) {
+                for (uint32_t x = 0u; x < kW; ++x) {
+                    uint32_t pix = y * kW + x;
+                    uint32_t pSeed = HashCombine(pix, 0x9E3779B9u);
+                    float acc = 0.0f;
+                    for (uint32_t s = 0u; s < kSpp; ++s) {
+                        uint32_t key = ComputeSampleKey(pix, kW, s, cfg);
+                        Vec2f u = SampleQmc2D(key, 0u, pSeed, cfg);
+                        float hit = (u.x * u.x + u.y * u.y < 0.5f) ? 1.0f : 0.0f;
+                        acc += hit;
+                    }
+                    img[pix] = acc / static_cast<float>(kSpp);
+                }
+            }
+            constexpr float kExact = 0.39269908f; // pi * 0.5 / 4
+            float mse = 0.0f;
+            for (uint32_t by = 0u; by < kW / 2u; ++by) {
+                for (uint32_t bx = 0u; bx < kW / 2u; ++bx) {
+                    float m = 0.25f *
+                              (img[(by * 2u) * kW + bx * 2u] + img[(by * 2u) * kW + bx * 2u + 1u] +
+                               img[(by * 2u + 1u) * kW + bx * 2u] +
+                               img[(by * 2u + 1u) * kW + bx * 2u + 1u]);
+                    float d = m - kExact;
+                    mse += d * d;
+                }
+            }
+            return mse / static_cast<float>((kW / 2u) * (kW / 2u));
+        };
+        bnVarZSobol = evalBlockVar(SamplerType::kZSobol);
+        bnVarOwen = evalBlockVar(SamplerType::kOwenSobol);
+        bnVarIndep = evalBlockVar(SamplerType::kIndependent);
+        TEST_ASSERT(bnVarZSobol < 0.35f * bnVarOwen && bnVarZSobol < 0.35f * bnVarIndep,
+                    "ZSobol failed blue-noise 2x2 block variance reduction");
+    }
+
+    // 3. Pixel Filter Mathematical Unit Tests + White-Field Conservation + High-Freq Comparison
+    float worstFilterNormErr = 0.0f;
+    uint32_t mitchellNegCount = 0u;
+    {
+        struct FilterCfg {
+            PixelFilterType type;
+            float radius;
+            float sigma;
+            float B;
+            float C;
+        };
+        const FilterCfg cfgs[] = {
+            {PixelFilterType::kBox, 0.5f, 0.5f, 1.0f / 3.0f, 1.0f / 3.0f},
+            {PixelFilterType::kBox, 1.5f, 0.5f, 1.0f / 3.0f, 1.0f / 3.0f},
+            {PixelFilterType::kGaussian, 1.5f, 0.5f, 1.0f / 3.0f, 1.0f / 3.0f},
+            {PixelFilterType::kGaussian, 1.5f, 0.35f, 1.0f / 3.0f, 1.0f / 3.0f},
+            {PixelFilterType::kMitchell, 2.0f, 0.5f, 1.0f / 3.0f, 1.0f / 3.0f},
+            {PixelFilterType::kMitchell, 2.0f, 0.5f, 0.0f, 0.5f},
+            {PixelFilterType::kBlackmanHarris, 1.5f, 0.5f, 1.0f / 3.0f, 1.0f / 3.0f},
+        };
+        for (const FilterCfg& fc : cfgs) {
+            float sumW = 0.0f;
+            float minW = 1e9f;
+            uint32_t negCnt = 0u;
+            for (uint32_t s = 0u; s < 4096u; ++s) {
+                Vec2f u = ZSobolSample2D(s, 0u, kZSobolGlobalSeed);
+                FilterSample fs =
+                    SamplePixelFilterWeighted(fc.type, fc.radius, fc.sigma, fc.B, fc.C, u);
+                TEST_ASSERT(std::isfinite(fs.offset.x) && std::isfinite(fs.offset.y) &&
+                                std::isfinite(fs.weight) &&
+                                fabsf(fs.offset.x) <= fc.radius + 1e-4f &&
+                                fabsf(fs.offset.y) <= fc.radius + 1e-4f,
+                            "SamplePixelFilterWeighted invalid sample or weight");
+                sumW += fs.weight;
+                if (fs.weight < minW) minW = fs.weight;
+                if (fs.weight < 0.0f) ++negCnt;
+            }
+            float wErr = fabsf(sumW / 4096.0f - 1.0f);
+            worstFilterNormErr = fmaxf(worstFilterNormErr, wErr);
+            if (fc.type == PixelFilterType::kMitchell && fabsf(fc.B - 1.0f / 3.0f) < 0.01f) {
+                mitchellNegCount = negCnt;
+                TEST_ASSERT(negCnt > 100u && minW < -0.5f,
+                            "Mitchell filter failed to sample negative sharpening lobes");
+            }
+        }
+        TEST_ASSERT(worstFilterNormErr < 0.03f,
+                    "SamplePixelFilterWeighted expected weight deviated from 1.0");
+        TEST_ASSERT(EvalPixelFilter(PixelFilterType::kGaussian, Vec2f(1.5f, 0.0f), 1.5f, 0.5f) ==
+                        0.0f,
+                    "Edge-zeroed Gaussian failed to vanish at radius boundary");
+
+        // Constant white furnace environment dome: all 4 filters must preserve 1.0f with zero bias
+        SceneData whiteSc;
+        whiteSc.enableSky = false;
+        HostEnvMap whiteEnv;
+        whiteEnv.width = 8u;
+        whiteEnv.height = 4u;
+        whiteEnv.rgbaFloat.assign(8u * 4u * 4u, 1.0f);
+        whiteSc.envMap = std::move(whiteEnv);
+        SceneResource whiteRes;
+        whiteRes.Build(whiteSc, 0u, "", RayTraceBackend::kCWBVH8);
+
+        const PixelFilterType fTypes[4] = {PixelFilterType::kBox, PixelFilterType::kGaussian,
+                                           PixelFilterType::kMitchell,
+                                           PixelFilterType::kBlackmanHarris};
+        for (int fi = 0; fi < 4; ++fi) {
+            RenderSettings fs;
+            fs.maxDepth = 1;
+            fs.pixelFilter = fTypes[fi];
+            fs.filterRadius = (fTypes[fi] == PixelFilterType::kMitchell)
+                                  ? 2.0f
+                                  : ((fTypes[fi] == PixelFilterType::kBox) ? 0.5f : 1.5f);
+            std::vector<float> img =
+                renderToPng(whiteRes, whiteSc.defaultCamera, 32u, 32u, fs, 16u, "");
+            float maxBias = 0.0f;
+            for (float v : img)
+                maxBias = fmaxf(maxBias, fabsf(v - 1.0f));
+            TEST_ASSERT(maxBias < 2e-3f, "Constant white-field filter conservation biased");
+        }
+
+        // High-frequency checkerboard edge test (128x128 @ 32 spp) for visual inspection
+        SceneData chkSc;
+        uint32_t mWhite = static_cast<uint32_t>(chkSc.materials.size());
+        chkSc.materials.push_back(MakeMatteMaterial(Vec3f(0.95f, 0.95f, 0.95f)));
+        uint32_t mDark = static_cast<uint32_t>(chkSc.materials.size());
+        chkSc.materials.push_back(MakeMatteMaterial(Vec3f(0.05f, 0.05f, 0.05f)));
+        uint32_t mEmit = static_cast<uint32_t>(chkSc.materials.size());
+        chkSc.materials.push_back(MakeMatteMaterial(Vec3f(1.0f, 1.0f, 1.0f)));
+        constexpr int kTiles = 72;
+        float span = 3.6f;
+        float step = span / static_cast<float>(kTiles);
+        for (int tz = 0; tz < kTiles; ++tz) {
+            for (int tx = 0; tx < kTiles; ++tx) {
+                float x0 = -1.8f + static_cast<float>(tx) * step;
+                float z0 = -1.8f + static_cast<float>(tz) * step;
+                uint32_t matIdx = ((tx + tz) & 1) ? mWhite : mDark;
+                AddQuad(chkSc, Point3f(x0, 0.0f, z0 + step), Point3f(x0 + step, 0.0f, z0 + step),
+                        Point3f(x0 + step, 0.0f, z0), Point3f(x0, 0.0f, z0), matIdx);
+            }
+        }
+        chkSc.enableSky = false;
+        // Downward-facing (-Y) ceiling area light illuminating the checkerboard
+        AddQuad(chkSc, Point3f(-2.5f, 3.0f, -2.5f), Point3f(2.5f, 3.0f, -2.5f),
+                Point3f(2.5f, 3.0f, 2.5f), Point3f(-2.5f, 3.0f, 2.5f), mEmit,
+                Vec3f(3.0f, 3.0f, 3.0f));
+        CameraParams chkCam;
+        chkCam.position = Point3f(0.0f, 1.25f, 1.95f);
+        chkCam.lookAt = Point3f(0.0f, 0.0f, -0.25f);
+        chkCam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        chkCam.vfovDeg = 48.0f;
+
+        SceneResource chkRes;
+        chkRes.Build(chkSc, 0u, "", RayTraceBackend::kCWBVH8);
+
+        RenderSettings boxSet;
+        boxSet.maxDepth = 2;
+        boxSet.pixelFilter = PixelFilterType::kBox;
+        boxSet.filterRadius = 0.5f;
+        RenderSettings gaussSet = boxSet;
+        gaussSet.pixelFilter = PixelFilterType::kGaussian;
+        gaussSet.filterRadius = 1.5f;
+        RenderSettings mitchellSet = boxSet;
+        mitchellSet.pixelFilter = PixelFilterType::kMitchell;
+        mitchellSet.filterRadius = 2.0f;
+        RenderSettings bhSet = boxSet;
+        bhSet.pixelFilter = PixelFilterType::kBlackmanHarris;
+        bhSet.filterRadius = 1.5f;
+
+        renderToPng(chkRes, chkCam, 128u, 128u, boxSet, 32u, outDir + "/p16_filter_box.png");
+        std::vector<float> fGauss = renderToPng(chkRes, chkCam, 128u, 128u, gaussSet, 32u,
+                                                outDir + "/p16_filter_gaussian.png");
+        std::vector<float> fMitchell = renderToPng(chkRes, chkCam, 128u, 128u, mitchellSet, 32u,
+                                                   outDir + "/p16_filter_mitchell.png");
+        renderToPng(chkRes, chkCam, 128u, 128u, bhSet, 32u, outDir + "/p16_filter_bh.png");
+        float filterDiff = computeRmse(fGauss, fMitchell);
+        if (filterDiff <= 0.01f) {
+            std::printf("  [DIAG Filter] gaussVsMitchell=%.5f\n", filterDiff);
+        }
+        TEST_ASSERT(filterDiff > 0.01f,
+                    "Mitchell negative lobes produced negligible filter difference");
+    }
+
+    // 4. E2E Sampler & Adaptive Sampling Visual/Quantitative Oracles on Cornell Box (128x128)
+    float rmseIndepBox = 0.0f;
+    float rmseSobolBox = 0.0f;
+    float rmseZSobolBox = 0.0f;
+    float adaptRmse = 0.0f;
+    float adaptRayFrac = 1.0f;
+    {
+        SceneData sd = CreateBuiltinScene(BuiltinSceneId::kCornell);
+        SceneResource res;
+        res.Build(sd, 0u, "", RayTraceBackend::kCWBVH8);
+
+        RenderSettings refSet;
+        refSet.maxDepth = 5;
+        refSet.samplerType = SamplerType::kZSobol;
+        std::vector<float> imgRef = renderToPng(res, sd.defaultCamera, 128u, 128u, refSet, 256u,
+                                                outDir + "/p16_sampler_ref.png");
+
+        RenderSettings smpSet = refSet;
+        smpSet.samplerType = SamplerType::kIndependent;
+        std::vector<float> imgIndep = renderToPng(res, sd.defaultCamera, 128u, 128u, smpSet, 4u,
+                                                  outDir + "/p16_sampler_indep.png");
+        smpSet.samplerType = SamplerType::kOwenSobol;
+        std::vector<float> imgSobol = renderToPng(res, sd.defaultCamera, 128u, 128u, smpSet, 4u,
+                                                  outDir + "/p16_sampler_sobol.png");
+        smpSet.samplerType = SamplerType::kZSobol;
+        std::vector<float> imgZSobol = renderToPng(res, sd.defaultCamera, 128u, 128u, smpSet, 4u,
+                                                   outDir + "/p16_sampler_zsobol.png");
+
+        rmseIndepBox = computeBox2x2Rmse(imgRef, imgIndep, 128u, 128u);
+        rmseSobolBox = computeBox2x2Rmse(imgRef, imgSobol, 128u, 128u);
+        rmseZSobolBox = computeBox2x2Rmse(imgRef, imgZSobol, 128u, 128u);
+        TEST_ASSERT(rmseZSobolBox < rmseIndepBox && rmseZSobolBox < rmseSobolBox,
+                    "ZSobol failed E2E 2x2 filtered error reduction vs Independent/OwenSobol");
+
+        // Adaptive vs Uniform 256 SPP (with ReSTIR DI + indirectClamp)
+        RenderSettings adRefSet = refSet;
+        adRefSet.indirectClamp = 10.0f;
+        adRefSet.enableRestirDI = true;
+        SampleStats refSt{};
+        std::vector<float> adRef = renderToPng(res, sd.defaultCamera, 128u, 128u, adRefSet, 256u,
+                                               outDir + "/p16_adaptive_ref.png", nullptr, &refSt);
+
+        RenderSettings adSet = adRefSet;
+        adSet.adaptiveThreshold = 0.05f;
+        adSet.adaptiveMinSpp = 8u;
+        adSet.targetSpp = 256u;
+        WavefrontIntegrator adInteg;
+        adInteg.Initialize(128u, 128u);
+        SampleStats adaptSt = adInteg.RenderSamples(res, sd.defaultCamera, adSet, 256u);
+        adInteg.ResolveAOVs();
+        std::vector<float> adCol = adInteg.Film().linearColor.DownloadVector();
+        adaptRmse = computeRmse(adRef, adCol);
+        adaptRayFrac = static_cast<float>(adaptSt.raysTraced) /
+                       fmaxf(1.0f, static_cast<float>(refSt.raysTraced));
+
+        DeviceBuffer<uchar4> dRgba(128u * 128u);
+        auto saveAov = [&](AOVViewMode mode, const std::string& path) {
+            RenderSettings s = adSet;
+            s.aovMode = mode;
+            adInteg.TonemapToRGBA8(dRgba.Data(), s, false);
+            std::vector<uchar4> h = dRgba.DownloadVector();
+            SavePNG(path, 128u, 128u, reinterpret_cast<const uint8_t*>(h.data()));
+        };
+        saveAov(AOVViewMode::kBeauty, outDir + "/p16_adaptive_beauty.png");
+        saveAov(AOVViewMode::kSampleCount, outDir + "/p16_adaptive_samples.png");
+        saveAov(AOVViewMode::kAdaptiveError, outDir + "/p16_adaptive_error.png");
+
+        if (adaptSt.convergedPixels <= 3000u || adaptRayFrac >= 0.85f || adaptRmse >= 0.035f) {
+            std::printf("  [DIAG Adaptive] converged=%u rayFrac=%.3f rmse=%.4f\n",
+                        adaptSt.convergedPixels, adaptRayFrac, adaptRmse);
+        }
+        TEST_ASSERT(adaptSt.convergedPixels > 3000u && adaptRayFrac < 0.85f && adaptRmse < 0.035f,
+                    "Adaptive 128x128 Cornell failed ray reduction or RMSE parity");
+    }
+
+    // 5. Adaptive Early-Exit + Tiled Adaptive + Dark-Pixel Anti-False-Convergence
+    uint32_t earlyExitSpp = 64u;
+    {
+        // Early exit on bright flat scene
+        SceneData flatSc;
+        flatSc.enableSky = false;
+        HostEnvMap flatEnv;
+        flatEnv.width = 8u;
+        flatEnv.height = 4u;
+        flatEnv.rgbaFloat.assign(8u * 4u * 4u, 0.8f);
+        flatSc.envMap = std::move(flatEnv);
+        SceneResource flatRes;
+        flatRes.Build(flatSc, 0u, "", RayTraceBackend::kCWBVH8);
+
+        WavefrontIntegrator earlyInteg;
+        earlyInteg.Initialize(64u, 64u);
+        RenderSettings earlySet;
+        earlySet.maxDepth = 1;
+        earlySet.adaptiveThreshold = 0.05f;
+        earlySet.adaptiveMinSpp = 4u;
+        earlySet.targetSpp = 64u;
+        SampleStats earlySt =
+            earlyInteg.RenderSamples(flatRes, flatSc.defaultCamera, earlySet, 64u);
+        earlyExitSpp = earlySt.completedSamples;
+        TEST_ASSERT(earlySt.allConverged && earlySt.completedSamples < 64u,
+                    "Adaptive early-exit failed to terminate before 64 SPP budget");
+
+        // Tier 3 Tiled Adaptive (2x2 tiles of 32x32 on 64x64 Cornell)
+        SceneData sd = CreateBuiltinScene(BuiltinSceneId::kCornell);
+        SceneResource res;
+        res.Build(sd, 0u, "", RayTraceBackend::kCWBVH8);
+        RenderSettings tileBase;
+        tileBase.maxDepth = 4;
+        tileBase.targetSpp = 16u;
+        RenderSettings tileAdapt = tileBase;
+        tileAdapt.adaptiveThreshold = 0.03f;
+        tileAdapt.adaptiveMinSpp = 4u;
+
+        WavefrontIntegrator tBaseInteg, tAdaptInteg;
+        tBaseInteg.Initialize(64u, 64u);
+        tAdaptInteg.Initialize(64u, 64u);
+        uint64_t baseTileRays = 0ull;
+        uint64_t adaptTileRays = 0ull;
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            for (uint32_t ty = 0u; ty < 64u; ty += 32u) {
+                for (uint32_t tx = 0u; tx < 64u; tx += 32u) {
+                    RenderTile tl{tx, ty, 32u, 32u};
+                    baseTileRays +=
+                        tBaseInteg
+                            .RenderTileBounceRange(res, sd.defaultCamera, tileBase, tl, s, 0, 4)
+                            .raysTraced;
+                    adaptTileRays +=
+                        tAdaptInteg
+                            .RenderTileBounceRange(res, sd.defaultCamera, tileAdapt, tl, s, 0, 4)
+                            .raysTraced;
+                }
+            }
+            tBaseInteg.SetCompletedSampleCount(s + 1u);
+            tAdaptInteg.SetCompletedSampleCount(s + 1u);
+        }
+        tBaseInteg.ResolveAOVs();
+        tAdaptInteg.ResolveAOVs();
+        std::vector<float> bCol = tBaseInteg.Film().linearColor.DownloadVector();
+        std::vector<float> aCol = tAdaptInteg.Film().linearColor.DownloadVector();
+        float bLum = 0.0f;
+        float aLum = 0.0f;
+        for (uint32_t i = 0u; i < 64u * 64u; ++i) {
+            bLum += Luminance(Vec3f(bCol[i * 3u], bCol[i * 3u + 1u], bCol[i * 3u + 2u]));
+            aLum += Luminance(Vec3f(aCol[i * 3u], aCol[i * 3u + 1u], aCol[i * 3u + 2u]));
+        }
+        bLum /= static_cast<float>(64u * 64u);
+        aLum /= static_cast<float>(64u * 64u);
+        TEST_ASSERT(adaptTileRays < baseTileRays && fabsf(aLum - bLum) < 0.03f,
+                    "Tier 3 tiled adaptive sampling failed ray reduction or luminance parity");
+
+        // Dark-pixel anti-false-convergence: hit zero-albedo surface must not converge at n=4
+        SceneData darkSc;
+        uint32_t mBlack = static_cast<uint32_t>(darkSc.materials.size());
+        darkSc.materials.push_back(MakeMatteMaterial(Vec3f(0.0f, 0.0f, 0.0f)));
+        AddQuad(darkSc, Point3f(-2.0f, -2.0f, 0.0f), Point3f(2.0f, -2.0f, 0.0f),
+                Point3f(2.0f, 2.0f, 0.0f), Point3f(-2.0f, 2.0f, 0.0f), mBlack);
+        darkSc.defaultCamera.position = Point3f(0.0f, 0.0f, 3.0f);
+        darkSc.defaultCamera.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        SceneResource darkRes;
+        darkRes.Build(darkSc, 0u, "", RayTraceBackend::kCWBVH8);
+        WavefrontIntegrator darkInteg;
+        darkInteg.Initialize(32u, 32u);
+        RenderSettings darkSet;
+        darkSet.maxDepth = 2;
+        darkSet.adaptiveThreshold = 0.02f;
+        darkSet.adaptiveMinSpp = 4u;
+        SampleStats darkSt = darkInteg.RenderSamples(darkRes, darkSc.defaultCamera, darkSet, 4u);
+        TEST_ASSERT(darkSt.convergedPixels == 0u,
+                    "Dark hit pixels falsely converged at minSpp=4 before 16-sample floor");
+    }
+
+    std::printf("[PASS] TestP16QmcFiltersAndAdaptiveOracle (dim256Err=%.4f, pairBuckets>=%u, "
+                "bnVar=%.5f vs %.5f/%.5f, filterNormErr=%.4f, negMitchell=%u, "
+                "box2x2=%.4f<%.4f/%.4f, adRays=%.0f%%, adRmse=%.4f, earlyExit=%u/64)\n",
+                worst256MeanErr, worstPairBuckets, bnVarZSobol, bnVarOwen, bnVarIndep,
+                worstFilterNormErr, mitchellNegCount, rmseZSobolBox, rmseSobolBox, rmseIndepBox,
+                100.0f * adaptRayFrac, adaptRmse, earlyExitSpp);
+    return true;
+}
+
 struct TestRunner {
     bool strictOracles = false;
     std::string filter;
@@ -7382,6 +7877,9 @@ int main(int argc, char** argv) {
     // P1.5 Oracles & Tests (Online EM Path Guiding & Physically-Based SMS Caustics)
     runner.Run("TestP15PathGuidingAndSmsProductionOracle",
                TestP15PathGuidingAndSmsProductionOracle);
+
+    // P1.6 Oracles & Tests (256D Joe-Kuo ZSobol, Pixel Filters & Adaptive Sampling)
+    runner.Run("TestP16QmcFiltersAndAdaptiveOracle", TestP16QmcFiltersAndAdaptiveOracle);
 
     std::printf("Summary: passed=%d, xfailed=%d, xpassed=%d, failed=%d\n", runner.passed,
                 runner.xfailed, runner.xpassed, runner.failed);
