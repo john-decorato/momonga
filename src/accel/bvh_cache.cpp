@@ -11,7 +11,7 @@ namespace pbrt {
 namespace {
 
 constexpr std::array<char, 8> kCacheMagic = {'P', 'B', 'R', 'T', 'B', 'V', 'H', '5'};
-constexpr uint32_t kCacheVersion = 2u;
+constexpr uint32_t kCacheVersion = 3u;
 
 uint64_t Fnv1aBytes(uint64_t h, const void* data, size_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
@@ -46,6 +46,10 @@ uint64_t HashMesh(uint64_t h, const HostTriangleMesh& mesh) {
             h = Fnv1aVal(h, ts.uv2);
             h = Fnv1aVal(h, ts.matId);
             h = Fnv1aVal(h, ts.lightId);
+            h = Fnv1aVal(h, ts.objectId);
+        }
+        if (i < mesh.vertexExtra.size()) {
+            h = Fnv1aVal(h, mesh.vertexExtra[i]);
         }
     }
     return h;
@@ -77,6 +81,7 @@ struct CacheHeader {
     uint32_t hasStaticMesh = 0;
     uint32_t triMotionCount = 0;
     uint32_t instanceMotionCount = 0;
+    uint32_t triVertexExtraCount = 0;
 
     float totalLightPower = 0.0f;
     float worldBoundsMin[3]{};
@@ -205,13 +210,15 @@ bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBack
         hdr.userBlasCount = tl.userBlasCount;
         hdr.hasStaticMesh = tl.hasStaticMesh ? 1u : 0u;
         hdr.instanceMotionCount = static_cast<uint32_t>(tl.instanceMotion.size());
+        hdr.triVertexExtraCount = static_cast<uint32_t>(tl.triVertexExtra.size());
 
         out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         if (!WriteVector(out, tl.tlasNodes) || !WriteVector(out, tl.instances) ||
             !WriteVector(out, tl.blasNodes) || !WriteVector(out, tl.triGeom) ||
-            !WriteVector(out, tl.triShading) || !WriteVector(out, tl.blasLocalBounds) ||
-            !WriteVector(out, tl.blasNodeOffsets) || !WriteVector(out, tl.blasTriOffsets) ||
-            !WriteVector(out, tl.blasSourceTriCounts) || !WriteVector(out, tl.instanceMotion)) {
+            !WriteVector(out, tl.triShading) || !WriteVector(out, tl.triVertexExtra) ||
+            !WriteVector(out, tl.blasLocalBounds) || !WriteVector(out, tl.blasNodeOffsets) ||
+            !WriteVector(out, tl.blasTriOffsets) || !WriteVector(out, tl.blasSourceTriCounts) ||
+            !WriteVector(out, tl.instanceMotion)) {
             return false;
         }
     } else {
@@ -221,10 +228,12 @@ bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBack
         hdr.blasNodeCount = static_cast<uint32_t>(sl.nodes.size());
         hdr.triCount = static_cast<uint32_t>(sl.triGeom.size());
         hdr.triMotionCount = static_cast<uint32_t>(sl.triMotion.size());
+        hdr.triVertexExtraCount = static_cast<uint32_t>(sl.triVertexExtra.size());
 
         out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         if (!WriteVector(out, sl.nodes) || !WriteVector(out, sl.triGeom) ||
-            !WriteVector(out, sl.triShading) || !WriteVector(out, sl.triMotion)) {
+            !WriteVector(out, sl.triShading) || !WriteVector(out, sl.triVertexExtra) ||
+            !WriteVector(out, sl.triMotion)) {
             return false;
         }
     }
@@ -255,6 +264,7 @@ bool LoadBVHCache(const std::string& path, uint64_t expectedFingerprint, CWBVHBa
             !ReadVector(in, hdr.blasNodeCount, tl.blasNodes) ||
             !ReadVector(in, hdr.triCount, tl.triGeom) ||
             !ReadVector(in, hdr.triCount, tl.triShading) ||
+            !ReadVector(in, hdr.triVertexExtraCount, tl.triVertexExtra) ||
             !ReadVector(in, hdr.blasSlotCount, tl.blasLocalBounds) ||
             !ReadVector(in, hdr.blasSlotCount, tl.blasNodeOffsets) ||
             !ReadVector(in, hdr.blasSlotCount, tl.blasTriOffsets) ||
@@ -277,6 +287,7 @@ bool LoadBVHCache(const std::string& path, uint64_t expectedFingerprint, CWBVHBa
         if (!ReadVector(in, hdr.blasNodeCount, sl.nodes) ||
             !ReadVector(in, hdr.triCount, sl.triGeom) ||
             !ReadVector(in, hdr.triCount, sl.triShading) ||
+            !ReadVector(in, hdr.triVertexExtraCount, sl.triVertexExtra) ||
             !ReadVector(in, hdr.triMotionCount, sl.triMotion)) {
             return false;
         }

@@ -12,6 +12,7 @@ namespace pbrt {
 struct HostTriangleMesh {
     std::vector<TriGeom> geom;
     std::vector<TriShading> shading;
+    std::vector<TriVertexExtra> vertexExtra;
 };
 
 struct HostInstanceDesc {
@@ -23,6 +24,7 @@ struct CWBVHData {
     std::vector<CWBVHNode> nodes;
     std::vector<TriGeom> triGeom;
     std::vector<TriShading> triShading;
+    std::vector<TriVertexExtra> triVertexExtra;
     std::vector<TriGeomMotion> triMotion;
     BVHStats stats;
     Bounds3f worldBounds;
@@ -35,6 +37,7 @@ struct TwoLevelCWBVHData {
     std::vector<CWBVHNode> blasNodes;
     std::vector<TriGeom> triGeom;
     std::vector<TriShading> triShading;
+    std::vector<TriVertexExtra> triVertexExtra;
     std::vector<Bounds3f> blasLocalBounds;
     std::vector<uint32_t> blasNodeOffsets;
     std::vector<uint32_t> blasTriOffsets;
@@ -86,6 +89,7 @@ public:
         dNodes_.Free();
         dTriGeom_.Free();
         dTriShading_.Free();
+        dTriVertexExtra_.Free();
         dTriMotion_.Free();
         stats_ = BVHStats{};
         tlasMaxDepth_ = 0;
@@ -101,6 +105,7 @@ public:
     const CWBVHNode* DeviceNodes() const { return dNodes_.Data(); }
     const TriGeom* DeviceTriGeom() const { return dTriGeom_.Data(); }
     const TriShading* DeviceTriShading() const { return dTriShading_.Data(); }
+    const TriVertexExtra* DeviceTriVertexExtra() const { return dTriVertexExtra_.Data(); }
     BVHStats Stats() const { return stats_; }
 
     bool IsTwoLevel() const { return isTwoLevel_; }
@@ -139,6 +144,7 @@ private:
     DeviceBuffer<CWBVHNode> dNodes_;
     DeviceBuffer<TriGeom> dTriGeom_;
     DeviceBuffer<TriShading> dTriShading_;
+    DeviceBuffer<TriVertexExtra> dTriVertexExtra_;
     DeviceBuffer<TriGeomMotion> dTriMotion_;
     BVHStats stats_;
     uint32_t tlasMaxDepth_ = 0;

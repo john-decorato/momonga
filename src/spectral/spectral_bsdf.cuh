@@ -14,6 +14,41 @@
 
 namespace pbrt {
 
+#if defined(__CUDA_ARCH__)
+#define PBRT_SPEC_BSDF_NOINLINE __device__ __noinline__
+#else
+#define PBRT_SPEC_BSDF_NOINLINE inline
+#endif
+
+PBRT_HD float EvalEonDiffuseScalar(float kd, float roughness, const Vec3f& wo, const Vec3f& wi) {
+    float r = Clamp(roughness, 0.0f, 1.0f);
+    if (r <= 0.0f) return kd * kInvPi;
+    float c1 = 0.5f - 2.0f / (3.0f * kPi);
+    float af = 1.0f / (1.0f + c1 * r);
+    float muI = Clamp(AbsCosTheta(wi), 1e-6f, 1.0f);
+    float muO = Clamp(AbsCosTheta(wo), 1e-6f, 1.0f);
+    float s = wi.x * wo.x + wi.y * wo.y;
+    float t = (s > 0.0f) ? fmaxf(muI, muO) : 1.0f;
+    float fSs = af * (1.0f + r * (s / t)) * kInvPi;
+    float eO = EonDirectionalAlbedo(muO, r);
+    float eI = EonDirectionalAlbedo(muI, r);
+    float eAvg = Clamp(af * (1.0f + r * 0.074260f), 0.01f, 0.9999f);
+    float kdC = Clamp(kd, 0.0f, 1.0f);
+    float rhoMs = (kdC * kdC * eAvg) / fmaxf(1e-5f, 1.0f - kdC * (1.0f - eAvg));
+    float fMs = rhoMs * ((1.0f - eO) * (1.0f - eI) / (kPi * fmaxf(1e-5f, 1.0f - eAvg)));
+    return fmaxf(0.0f, kd * fSs + fMs);
+}
+
+PBRT_HD float FresnelF82Scalar(float cosTheta, float f0, float f82Tint) {
+    float c = Clamp(cosTheta, 0.0f, 1.0f);
+    float fSchlick = f0 + (1.0f - f0) * SchlickPow5(c);
+    float fSchlick82 = f0 + (1.0f - f0) * 0.46266437f;
+    float b = (fSchlick82 - f82Tint * fSchlick82) * 17.651385f;
+    float om = 1.0f - c;
+    float om2 = om * om;
+    return Clamp(fSchlick - b * (c * om2 * om2 * om2), 0.0f, 1.0f);
+}
+
 PBRT_HD GpuMaterialSpectral LookupMaterialSpectral(const DeviceSceneView& scene, uint32_t matId) {
     if (scene.materialSpectral != nullptr && matId < scene.materialSpectralCount) {
         return scene.materialSpectral[matId];
@@ -32,11 +67,24 @@ PBRT_HD float4 EvalMatteBsdfSpectral4(const DeviceSceneView& scene, const GpuMat
         if (wiLocal.z > 0.0f) {
             if (outPdf != nullptr) *outPdf = pRefl * CosineHemispherePdf(wiLocal.z);
             GpuMaterialSpectral ms = LookupMaterialSpectral(scene, matId);
-            return Scale4(EvalRgbOrSpd4Sw(scene, mat.albedo, ms.albedoSpdId, sw), kInvPi);
+            float4 alb4 = EvalRgbOrSpd4Sw(scene, mat.albedo, ms.albedoSpdId, sw);
+            return make_float4(EvalEonDiffuseScalar(alb4.x, mat.roughness, woLocal, wiLocal),
+                               EvalEonDiffuseScalar(alb4.y, mat.roughness, woLocal, wiLocal),
+                               EvalEonDiffuseScalar(alb4.z, mat.roughness, woLocal, wiLocal),
+                               sw.secondaryTerminated
+                                   ? 0.0f
+                                   : EvalEonDiffuseScalar(alb4.w, mat.roughness, woLocal, wiLocal));
         }
         if (wiLocal.z < 0.0f) {
             if (outPdf != nullptr) *outPdf = (1.0f - pRefl) * CosineHemispherePdf(-wiLocal.z);
-            return Scale4(EvalRgbOrSpd4Sw(scene, mat.k, -1, sw), kInvPi);
+            float4 tr4 = EvalRgbOrSpd4Sw(scene, mat.k, -1, sw);
+            Vec3f wiMir(wiLocal.x, wiLocal.y, -wiLocal.z);
+            return make_float4(EvalEonDiffuseScalar(tr4.x, mat.roughness, woLocal, wiMir),
+                               EvalEonDiffuseScalar(tr4.y, mat.roughness, woLocal, wiMir),
+                               EvalEonDiffuseScalar(tr4.z, mat.roughness, woLocal, wiMir),
+                               sw.secondaryTerminated
+                                   ? 0.0f
+                                   : EvalEonDiffuseScalar(tr4.w, mat.roughness, woLocal, wiMir));
         }
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
@@ -45,9 +93,14 @@ PBRT_HD float4 EvalMatteBsdfSpectral4(const DeviceSceneView& scene, const GpuMat
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     if (outPdf != nullptr) *outPdf = CosineHemispherePdf(wiLocal.z);
-    float orenScalar = EvalOrenNayar(Vec3f(1.0f), mat.roughness, woLocal, wiLocal).x;
     GpuMaterialSpectral ms = LookupMaterialSpectral(scene, matId);
-    return Scale4(EvalRgbOrSpd4Sw(scene, mat.albedo, ms.albedoSpdId, sw), orenScalar);
+    float4 alb4 = EvalRgbOrSpd4Sw(scene, mat.albedo, ms.albedoSpdId, sw);
+    return make_float4(EvalEonDiffuseScalar(alb4.x, mat.roughness, woLocal, wiLocal),
+                       EvalEonDiffuseScalar(alb4.y, mat.roughness, woLocal, wiLocal),
+                       EvalEonDiffuseScalar(alb4.z, mat.roughness, woLocal, wiLocal),
+                       sw.secondaryTerminated
+                           ? 0.0f
+                           : EvalEonDiffuseScalar(alb4.w, mat.roughness, woLocal, wiLocal));
 }
 
 PBRT_HD float4 EvalGlossyBsdfSpectral4(const DeviceSceneView& scene, const GpuMaterial& mat,
@@ -55,6 +108,12 @@ PBRT_HD float4 EvalGlossyBsdfSpectral4(const DeviceSceneView& scene, const GpuMa
                                        const SampledWavelengths& sw, float* outPdf) {
     if (outPdf != nullptr) *outPdf = 0.0f;
     if (!SameHemisphere(woLocal, wiLocal) || woLocal.z <= 0.0f || wiLocal.z <= 0.0f) {
+        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    GpuMaterialSpectral ms = LookupMaterialSpectral(scene, matId);
+    auto type = static_cast<MaterialType>(mat.type);
+    if (type == MaterialType::kMetal && mat.roughness < 0.005f && mat.roughnessV < 0.005f) {
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
@@ -74,9 +133,6 @@ PBRT_HD float4 EvalGlossyBsdfSpectral4(const DeviceSceneView& scene, const GpuMa
     float specPdf = vndfPdf / fmaxf(1e-6f, 4.0f * woDotWh);
     float rMean = 0.5f * (mat.roughness + mat.roughnessV);
     float specGeom = D * G / (4.0f * cosO * cosI);
-
-    GpuMaterialSpectral ms = LookupMaterialSpectral(scene, matId);
-    auto type = static_cast<MaterialType>(mat.type);
 
     if (type == MaterialType::kMetal) {
         if (outPdf != nullptr) *outPdf = specPdf;
@@ -140,20 +196,26 @@ PBRT_HD float4 EvalGlossyBsdfSpectral4(const DeviceSceneView& scene, const GpuMa
         float diffG = (28.0f / (23.0f * kPi)) * (1.0f - SchlickPow5(0.5f * cosI)) *
                       (1.0f - SchlickPow5(0.5f * cosO));
         float schWh = SchlickPow5(woDotWh);
-        float specG = D / (4.0f * fmaxf(1e-6f, fabsf(woDotWh) * fmaxf(cosI, cosO)));
         auto evalSub = [&](float a, float s) -> float {
-            return a * (1.0f - s) * diffG + (s + (1.0f - s) * schWh) * specG;
+            float fAvgS = s + (1.0f - s) * (1.0f / 21.0f);
+            float fMsS = EvalKullaContyMultiScatter(Vec3f(fAvgS), cosO, cosI, rMean).x;
+            return a * (1.0f - s) * diffG + (s + (1.0f - s) * schWh) * specGeom + fMsS;
         };
         float o3 = sw.secondaryTerminated ? 0.0f : evalSub(alb4.w, spec4.w);
         return make_float4(evalSub(alb4.x, spec4.x), evalSub(alb4.y, spec4.y),
                            evalSub(alb4.z, spec4.z), o3);
     }
 
-    // kPrincipled
+    // kPrincipled: EON + F82 + LTC sheen + extended clearcoat
+    const GpuMaterialExt* matExt =
+        (scene.materialExt != nullptr && (mat.flags & kMatFlagHasExt) != 0u)
+            ? &scene.materialExt[matId]
+            : nullptr;
     float m = Clamp(mat.metallic, 0.0f, 1.0f);
     float f0Base = (mat.eta - 1.0f) / (mat.eta + 1.0f);
     f0Base *= f0Base;
     float specFac = Clamp(mat.specularFactor, 0.0f, 1.0f);
+    float tintFac = (matExt != nullptr) ? Clamp(matExt->specularTintFactor, 0.0f, 1.0f) : 1.0f;
     float schWh = SchlickPow5(woDotWh);
     float schO = SchlickPow5(cosO);
     float schI = SchlickPow5(cosI);
@@ -163,7 +225,10 @@ PBRT_HD float4 EvalGlossyBsdfSpectral4(const DeviceSceneView& scene, const GpuMa
     Vec3f dF0_012 = Min(Vec3f(f0Base) * s012, Vec3f(1.0f)) * specFac;
     Vec3f f0_012 = Lerp(m, dF0_012, a012);
     Vec3f f90(specFac + m * (1.0f - specFac));
-    Vec3f F012 = f0_012 + (f90 - f0_012) * schWh;
+    Vec3f f82Tint012 = Lerp(tintFac, Vec3f(1.0f), ClampVec(s012, 0.0f, 1.0f));
+    Vec3f F_diel012 = dF0_012 + (Vec3f(specFac) - dF0_012) * schWh;
+    Vec3f F_met012 = FresnelF82(woDotWh, a012, f82Tint012);
+    Vec3f F012 = Lerp(m, F_diel012, F_met012);
     if (mat.iridescence > 1e-4f) {
         Vec3f fIrid = EvalIridescenceFresnel(woDotWh, mat.iridescenceIor,
                                              mat.iridescenceThicknessNm, f0_012, mat.eta);
@@ -178,13 +243,20 @@ PBRT_HD float4 EvalGlossyBsdfSpectral4(const DeviceSceneView& scene, const GpuMa
         fMI = Max(fMI, F012);
     }
     Vec3f kD012 = ComputeReciprocalDiffAtten(cosO, cosI, rMean, fMO, fMI, fAvg012);
-    Vec3f base012 = a012 * kD012 * ((1.0f - m) * kInvPi) + F012 * specGeom + fMs012;
+    Vec3f base012 =
+        Vec3f(
+            EvalEonDiffuseScalar(a012.x * kD012.x * (1.0f - m), mat.roughness, woLocal, wiLocal),
+            EvalEonDiffuseScalar(a012.y * kD012.y * (1.0f - m), mat.roughness, woLocal, wiLocal),
+            EvalEonDiffuseScalar(a012.z * kD012.z * (1.0f - m), mat.roughness, woLocal, wiLocal)) +
+        F012 * specGeom + fMs012;
 
     float base3 = 0.0f;
     if (!sw.secondaryTerminated) {
         float dF0_3 = fminf(f0Base * spec4.w, 1.0f) * specFac;
         float f0_3 = Lerp(m, dF0_3, alb4.w);
-        float F3 = f0_3 + (f90.x - f0_3) * schWh;
+        float f82_3 = Lerp(tintFac, 1.0f, Clamp(spec4.w, 0.0f, 1.0f));
+        float F3 =
+            Lerp(m, dF0_3 + (specFac - dF0_3) * schWh, FresnelF82Scalar(woDotWh, alb4.w, f82_3));
         if (mat.iridescence > 1e-4f) {
             float fIrid3 = EvalIridescenceFresnel(woDotWh, mat.iridescenceIor,
                                                   mat.iridescenceThicknessNm, Vec3f(f0_3), mat.eta)
@@ -193,44 +265,69 @@ PBRT_HD float4 EvalGlossyBsdfSpectral4(const DeviceSceneView& scene, const GpuMa
         }
         float fAvg3 = f0_3 + (f90.x - f0_3) * (1.0f / 21.0f);
         float fMs3 = EvalKullaContyMultiScatter(Vec3f(fAvg3), cosO, cosI, rMean).x;
-        float fMO3 = f0_3 + (f90.x - f0_3) * schO;
-        float fMI3 = f0_3 + (f90.x - f0_3) * schI;
+        float fMO3 =
+            Lerp(m, dF0_3 + (specFac - dF0_3) * schO, FresnelF82Scalar(cosO, alb4.w, f82_3));
+        float fMI3 =
+            Lerp(m, dF0_3 + (specFac - dF0_3) * schI, FresnelF82Scalar(cosI, alb4.w, f82_3));
         if (mat.iridescence > 1e-4f) {
             fMO3 = fmaxf(fMO3, F3);
             fMI3 = fmaxf(fMI3, F3);
         }
         float kD3 =
             ComputeReciprocalDiffAtten(cosO, cosI, rMean, Vec3f(fMO3), Vec3f(fMI3), Vec3f(fAvg3)).x;
-        base3 = alb4.w * kD3 * ((1.0f - m) * kInvPi) + F3 * specGeom + fMs3;
+        base3 = EvalEonDiffuseScalar(alb4.w * kD3 * (1.0f - m), mat.roughness, woLocal, wiLocal) +
+                F3 * specGeom + fMs3;
     }
 
     float4 out4 = make_float4(base012.x, base012.y, base012.z, base3);
-    if (Luminance(mat.sheenColor) > 1e-4f) {
-        float4 sh4 = EvalRgbOrSpd4Sw(scene, mat.sheenColor, -1, sw);
-        float shGeom = EvalCharlieSheen(Vec3f(1.0f), mat.sheenRoughness, woLocal, wiLocal).x;
-        float shAtten = 1.0f - MaxComponent(mat.sheenColor) *
-                                   fmaxf(SheenDirectionalAlbedo(cosO, mat.sheenRoughness),
-                                         SheenDirectionalAlbedo(cosI, mat.sheenRoughness));
-        float att = Clamp(shAtten, 0.0f, 1.0f);
-        out4 = Add4(Scale4(out4, att), Scale4(sh4, shGeom));
-    }
-
     float specProb = GlossySpecProb(mat);
     float basePdf = Lerp(specProb, CosineHemispherePdf(cosI), specPdf);
+    float shProb = SheenProb(mat);
+    if (shProb > 0.0f) {
+        float sheenPdf = 0.0f;
+        float shGeom = EvalLtcSheen(scene.sheenLtcLut, Vec3f(1.0f), mat.sheenRoughness, woLocal,
+                                    wiLocal, &sheenPdf)
+                           .x;
+        float4 sh4 = EvalRgbOrSpd4Sw(scene, mat.sheenColor, -1, sw);
+        float shAtten =
+            1.0f -
+            MaxComponent(mat.sheenColor) *
+                fmaxf(SheenDirectionalAlbedoLtc(scene.sheenLtcLut, cosO, mat.sheenRoughness),
+                      SheenDirectionalAlbedoLtc(scene.sheenLtcLut, cosI, mat.sheenRoughness));
+        float att = Clamp(shAtten, 0.0f, 1.0f);
+        out4 = Add4(Scale4(out4, att), Scale4(sh4, shGeom));
+        basePdf = Lerp(shProb, basePdf, sheenPdf);
+    }
+
     float ccProb = ClearcoatProb(mat);
     if (ccProb > 0.0f) {
         float cc = Clamp(mat.clearcoat, 0.0f, 1.0f);
         float aCC = RoughnessToAlpha(mat.clearcoatRoughness);
-        float Dc = GGX_D(wh, aCC, aCC);
-        float Gc = GGX_G(woLocal, wiLocal, aCC, aCC);
-        float Fc = 0.04f + 0.96f * schWh;
+        float coatAniso = (matExt != nullptr) ? Clamp(matExt->coatAnisotropy, -0.95f, 0.95f) : 0.0f;
+        float aspect = sqrtf(1.0f - 0.9f * fabsf(coatAniso));
+        float axC = fmaxf(1e-4f, (coatAniso >= 0.0f) ? (aCC / aspect) : (aCC * aspect));
+        float ayC = fmaxf(1e-4f, (coatAniso >= 0.0f) ? (aCC * aspect) : (aCC / aspect));
+        float Dc = GGX_D(wh, axC, ayC);
+        float Gc = GGX_G(woLocal, wiLocal, axC, ayC);
+        float coatIor = (matExt != nullptr) ? fmaxf(1.01f, matExt->coatIor) : 1.5f;
+        float f0Coat = (coatIor - 1.0f) / (coatIor + 1.0f);
+        f0Coat *= f0Coat;
+        float Fc = f0Coat + (1.0f - f0Coat) * schWh;
         float fCC = cc * Fc * Dc * Gc / (4.0f * cosO * cosI);
-        float coatAttenO = cc * (0.04f + 0.96f * schO);
-        float coatAttenI = cc * (0.04f + 0.96f * schI);
+        float coatAttenO = cc * (f0Coat + (1.0f - f0Coat) * schO);
+        float coatAttenI = cc * (f0Coat + (1.0f - f0Coat) * schI);
         float baseAtten = 1.0f - fmaxf(coatAttenO, coatAttenI);
-        float ccPdf = PdfGGXVNDF(woLocal, wh, aCC, aCC) / fmaxf(1e-6f, 4.0f * woDotWh);
+        float ccPdf = PdfGGXVNDF(woLocal, wh, axC, ayC) / fmaxf(1e-6f, 4.0f * woDotWh);
         if (outPdf != nullptr) *outPdf = Lerp(ccProb, basePdf, ccPdf);
         out4 = Scale4(out4, baseAtten);
+        if (matExt != nullptr) {
+            Vec3f cCol = Lerp(cc, Vec3f(1.0f), ClampVec(matExt->coatColor, 0.0f, 1.0f));
+            float4 cCol4 = EvalRgbOrSpd4Sw(scene, cCol, -1, sw);
+            out4.x *= cCol4.x;
+            out4.y *= cCol4.y;
+            out4.z *= cCol4.z;
+            out4.w *= cCol4.w;
+        }
         out4.x += fCC;
         if (!sw.secondaryTerminated) {
             out4.y += fCC;
@@ -265,8 +362,9 @@ PBRT_HD float4 EvalGlassMirrorBsdfSpectral4(const DeviceSceneView& scene, const 
                                            scene.spdSamples, scene.materialSpectral,
                                            scene.materialSpectralCount, gmId, sw.lambda[0])
                : mat.eta;
-    float g0 = EvalGlassMirrorGeom(mat.roughness, mat.roughnessV, eta0, mat.flags, woLocal, wiLocal,
-                                   outPdf, etaI0, etaT0);
+    float g0 =
+        EvalGlassMirrorGeom(mat.roughness, mat.roughnessV, eta0, mat.flags, woLocal, wiLocal,
+                            outPdf, etaI0, etaT0, scene.dielectricELut, scene.dielectricEAvgLut);
     if (!isDisp && (g0 <= 0.0f && (outPdf == nullptr || *outPdf <= 0.0f))) {
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
@@ -290,7 +388,8 @@ PBRT_HD float4 EvalGlassMirrorBsdfSpectral4(const DeviceSceneView& scene, const 
                                              scene.spdSamples, scene.materialSpectral,
                                              scene.materialSpectralCount, gmId, sw.lambda[k]);
         g[k] = EvalGlassMirrorGeom(mat.roughness, mat.roughnessV, ek, mat.flags, woLocal, wiLocal,
-                                   nullptr, di.etaI, di.etaT);
+                                   nullptr, di.etaI, di.etaT, scene.dielectricELut,
+                                   scene.dielectricEAvgLut);
     }
     return make_float4(col4.x * g[0], col4.y * g[1], col4.z * g[2], col4.w * g[3]);
 }
@@ -374,6 +473,98 @@ PBRT_HD float4 EvalSpecialBsdfSpectral4(const DeviceSceneView& scene, const GpuM
     return EvalMatteBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf);
 }
 
+PBRT_SPEC_BSDF_NOINLINE float4 EvalPrincipledUberBsdfSpectral4(
+    const DeviceSceneView& scene, const GpuMaterial& mat, const GpuMaterialExt& ext, uint32_t matId,
+    const Vec3f& woLocal, const Vec3f& wiLocal, const SampledWavelengths& sw, float etaI0,
+    float etaT0, float* outPdf) {
+    if (outPdf != nullptr) *outPdf = 0.0f;
+    if (fabsf(woLocal.z) < 1e-6f || fabsf(wiLocal.z) < 1e-6f) {
+        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    float transW = Clamp(ext.transmissionWeight, 0.0f, 1.0f);
+    float sssW = Clamp(ext.subsurfaceWeight, 0.0f, 1.0f);
+    float m = Clamp(mat.metallic, 0.0f, 1.0f);
+    float glassWeight = (1.0f - m) * transW;
+    float sssTransWeight = (1.0f - m) * (1.0f - transW) * sssW;
+
+    GpuMaterialSpectral ms = LookupMaterialSpectral(scene, matId);
+    float4 alb4 = EvalRgbOrSpd4Sw(scene, mat.albedo, ms.albedoSpdId, sw);
+    float4 spec4 = EvalRgbOrSpd4Sw(scene, mat.specular, -1, sw);
+
+    if (woLocal.z <= 0.0f) {
+        if (glassWeight <= 1e-5f) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float gPdf = 0.0f;
+        float g =
+            EvalGlassMirrorGeom(mat.roughness, mat.roughnessV, mat.eta, mat.flags, woLocal, wiLocal,
+                                &gPdf, etaI0, etaT0, scene.dielectricELut, scene.dielectricEAvgLut);
+        if (outPdf != nullptr) *outPdf = gPdf;
+        float4 col4 = SameHemisphere(woLocal, wiLocal) ? spec4 : alb4;
+        float w = g * glassWeight;
+        return sw.secondaryTerminated ? make_float4(col4.x * w, 0.0f, 0.0f, 0.0f) : Scale4(col4, w);
+    }
+
+    if (wiLocal.z > 0.0f) {
+        if (transW > 1e-5f) {
+            float opPdf = 0.0f;
+            GpuMaterial dielMat = mat;
+            dielMat.metallic = 0.0f;
+            dielMat.albedo = mat.albedo * ((1.0f - transW) * (1.0f - sssW * 0.5f));
+            float4 fDiel =
+                EvalGlossyBsdfSpectral4(scene, dielMat, matId, woLocal, wiLocal, sw, &opPdf);
+            float gPdf = 0.0f;
+            float g = EvalGlassMirrorGeom(mat.roughness, mat.roughnessV, mat.eta, mat.flags,
+                                          woLocal, wiLocal, &gPdf, etaI0, etaT0,
+                                          scene.dielectricELut, scene.dielectricEAvgLut);
+            float4 fGlass = Scale4(spec4, g);
+            float4 fBaseDiel =
+                make_float4(Lerp(transW, fDiel.x, fGlass.x), Lerp(transW, fDiel.y, fGlass.y),
+                            Lerp(transW, fDiel.z, fGlass.z),
+                            sw.secondaryTerminated ? 0.0f : Lerp(transW, fDiel.w, fGlass.w));
+            float pDiel = Lerp(transW, opPdf, gPdf);
+            if (m > 1e-5f) {
+                float mPdf = 0.0f;
+                GpuMaterial metMat = mat;
+                metMat.metallic = 1.0f;
+                float4 fMet =
+                    EvalGlossyBsdfSpectral4(scene, metMat, matId, woLocal, wiLocal, sw, &mPdf);
+                if (outPdf != nullptr) *outPdf = Lerp(m, pDiel, mPdf);
+                return make_float4(Lerp(m, fBaseDiel.x, fMet.x), Lerp(m, fBaseDiel.y, fMet.y),
+                                   Lerp(m, fBaseDiel.z, fMet.z),
+                                   sw.secondaryTerminated ? 0.0f : Lerp(m, fBaseDiel.w, fMet.w));
+            }
+            if (outPdf != nullptr) *outPdf = pDiel;
+            return fBaseDiel;
+        }
+        GpuMaterial opaqueMat = mat;
+        opaqueMat.albedo = Lerp(m, mat.albedo * (1.0f - sssW * 0.5f), mat.albedo);
+        return EvalGlossyBsdfSpectral4(scene, opaqueMat, matId, woLocal, wiLocal, sw, outPdf);
+    }
+
+    float4 fTotal = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float pdfTotal = 0.0f;
+    if (glassWeight > 1e-5f) {
+        float gPdf = 0.0f;
+        float g =
+            EvalGlassMirrorGeom(mat.roughness, mat.roughnessV, mat.eta, mat.flags, woLocal, wiLocal,
+                                &gPdf, etaI0, etaT0, scene.dielectricELut, scene.dielectricEAvgLut);
+        fTotal = Add4(fTotal, Scale4(alb4, g * glassWeight));
+        pdfTotal += glassWeight * gPdf;
+    }
+    if (sssTransWeight > 1e-5f) {
+        Vec3f wiMir(wiLocal.x, wiLocal.y, -wiLocal.z);
+        float4 fDiffT = make_float4(
+            EvalEonDiffuseScalar(alb4.x, mat.roughness, woLocal, wiMir),
+            EvalEonDiffuseScalar(alb4.y, mat.roughness, woLocal, wiMir),
+            EvalEonDiffuseScalar(alb4.z, mat.roughness, woLocal, wiMir),
+            sw.secondaryTerminated ? 0.0f
+                                   : EvalEonDiffuseScalar(alb4.w, mat.roughness, woLocal, wiMir));
+        fTotal = Add4(fTotal, Scale4(fDiffT, sssTransWeight));
+        pdfTotal += sssTransWeight * CosineHemispherePdf(-wiLocal.z);
+    }
+    if (outPdf != nullptr) *outPdf = pdfTotal;
+    return sw.secondaryTerminated ? TerminateSecondary4(fTotal) : fTotal;
+}
+
 template <int kCategoryMode>
 PBRT_HD float4 EvalMaterialBsdfSpectral4(const DeviceSceneView& scene, const GpuMaterial& mat,
                                          uint32_t matId, const Vec3f& woLocal, const Vec3f& wiLocal,
@@ -401,10 +592,18 @@ PBRT_HD float4 EvalMaterialBsdfSpectral4(const DeviceSceneView& scene, const Gpu
         return EvalGlassMirrorBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, etaI0, etaT0,
                                             mediumStack, entering, outPdf);
     } else if constexpr (kCategoryMode == 3) {
-        (void)etaI0;
-        (void)etaT0;
         (void)mediumStack;
         (void)entering;
+        auto type = static_cast<MaterialType>(mat.type);
+        if (type == MaterialType::kInterface) {
+            if (outPdf != nullptr) *outPdf = 0.0f;
+            return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+        if (type == MaterialType::kPrincipled && scene.materialExt != nullptr &&
+            (mat.flags & kMatFlagHasExt) != 0u) {
+            return EvalPrincipledUberBsdfSpectral4(scene, mat, scene.materialExt[matId], matId,
+                                                   woLocal, wiLocal, sw, etaI0, etaT0, outPdf);
+        }
         return EvalSpecialBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, layerSeed, outPdf);
     } else {
         (void)layerSeed;
@@ -465,7 +664,10 @@ PBRT_HD float4 EvalSampledBsdfWeight4(const DeviceSceneView& scene, const GpuMat
             return sw.secondaryTerminated ? TerminateSecondary4(spec4) : spec4;
         }
         float cosO = fabsf(woLocal.z);
-        float f0 = fmaxf(1e-6f, FresnelDielectric(cosO, etaI0, etaT0));
+        bool thinWalled = (mat.flags & kMatFlagThinWalled) != 0u;
+        float f0 = FresnelDielectric(cosO, etaI0, etaT0);
+        if (thinWalled && f0 < 1.0f) f0 = (2.0f * f0) / (1.0f + f0);
+        f0 = fmaxf(1e-6f, f0);
         float wOut[4] = {spec4.x, spec4.y, spec4.z, spec4.w};
         for (int k = 1; k < 4; ++k) {
             DielectricInterfaceInfo di = ResolveDielectricInterfaceSpectral(
@@ -473,19 +675,47 @@ PBRT_HD float4 EvalSampledBsdfWeight4(const DeviceSceneView& scene, const GpuMat
                 scene.spectralCurveCount, scene.spdSamples, scene.materialSpectral,
                 scene.materialSpectralCount, sw.lambda[k]);
             float fk = FresnelDielectric(cosO, di.etaI, di.etaT);
+            if (thinWalled && fk < 1.0f) fk = (2.0f * fk) / (1.0f + fk);
             wOut[k] *= Clamp(fk / f0, 0.0f, 4.0f);
         }
         return make_float4(wOut[0], wOut[1], wOut[2], wOut[3]);
+    } else if constexpr (kCategoryMode == 1) {
+        (void)mediumStack;
+        (void)entering;
+        (void)isDispersive;
+        (void)etaI0;
+        (void)etaT0;
+        if (static_cast<MaterialType>(mat.type) == MaterialType::kMetal) {
+            GpuMaterialSpectral ms = LookupMaterialSpectral(scene, matId);
+            float4 eta4 = EvalRgbOrSpd4Sw(scene, mat.specular, ms.etaSpdId, sw);
+            float4 k4 = EvalRgbOrSpd4Sw(scene, mat.k, ms.kSpdId, sw);
+            float cosO = fmaxf(1e-6f, fabsf(woLocal.z));
+            Vec3f f012 = FresnelConductor(cosO, Vec3f(1.0f), Vec3f(eta4.x, eta4.y, eta4.z),
+                                          Vec3f(k4.x, k4.y, k4.z));
+            float f3 = sw.secondaryTerminated
+                           ? 0.0f
+                           : FresnelConductor(cosO, Vec3f(1.0f), Vec3f(eta4.w), Vec3f(k4.w)).x;
+            return make_float4(f012.x, f012.y, f012.z, f3);
+        }
+        float fac = fabsf(bs.wiLocal.z) / fmaxf(1e-7f, bs.pdf);
+        float4 w4 = Scale4(EvalRgbOrSpd4Sw(scene, bs.f, -1, sw), fac);
+        return sw.secondaryTerminated ? TerminateSecondary4(w4) : w4;
     } else {
         (void)mediumStack;
         (void)entering;
         (void)isDispersive;
         (void)etaI0;
         (void)etaT0;
+        if (static_cast<MaterialType>(mat.type) == MaterialType::kInterface) {
+            return sw.secondaryTerminated ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
+                                          : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        }
         float fac = fabsf(bs.wiLocal.z) / fmaxf(1e-7f, bs.pdf);
         float4 w4 = Scale4(EvalRgbOrSpd4Sw(scene, bs.f, -1, sw), fac);
         return sw.secondaryTerminated ? TerminateSecondary4(w4) : w4;
     }
 }
+
+#undef PBRT_SPEC_BSDF_NOINLINE
 
 } // namespace pbrt

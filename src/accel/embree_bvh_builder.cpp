@@ -583,6 +583,9 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
     result.nodes.reserve(triCount);
     result.triGeom.reserve(static_cast<size_t>(triCount) * 2);
     result.triShading.reserve(static_cast<size_t>(triCount) * 2);
+    const bool hasExtra =
+        (mesh.vertexExtra.size() == mesh.geom.size() && !mesh.vertexExtra.empty());
+    if (hasExtra) result.triVertexExtra.reserve(static_cast<size_t>(triCount) * 2);
     if (hasMotion) result.triMotion.reserve(triCount);
     uint32_t outPrimCount = 0;
     uint32_t leafSlotCount = 0;
@@ -594,6 +597,7 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
             tgOut.origTriIdx = pid;
             result.triGeom.push_back(tgOut);
             result.triShading.push_back(mesh.shading[pid]);
+            if (hasExtra) result.triVertexExtra.push_back(mesh.vertexExtra[pid]);
             if (hasMotion) result.triMotion.push_back((*triMotion)[pid]);
         },
         leafSlotCount, maxDepth);
@@ -666,6 +670,13 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbree(const HostTriangleMesh& staticMe
     std::vector<uint32_t> blasTriOffsets(totalBlasSlots, 0u);
     std::vector<Bounds3f> blasLocalBounds(totalBlasSlots);
     std::vector<uint32_t> blasSourceTriCount(totalBlasSlots, 0u);
+    bool anyExtra = !staticMesh.vertexExtra.empty();
+    for (const auto& bm : blasMeshes) {
+        if (!bm.vertexExtra.empty()) {
+            anyExtra = true;
+            break;
+        }
+    }
 
     for (uint32_t bi = 0; bi < totalBlasSlots; ++bi) {
         const HostTriangleMesh& mesh = (bi < userBlasCount) ? blasMeshes[bi] : staticMesh;
@@ -689,6 +700,20 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbree(const HostTriangleMesh& staticMe
         result.triGeom.insert(result.triGeom.end(), blas.triGeom.begin(), blas.triGeom.end());
         result.triShading.insert(result.triShading.end(), blas.triShading.begin(),
                                  blas.triShading.end());
+        if (anyExtra) {
+            if (blas.triVertexExtra.size() == blas.triShading.size()) {
+                result.triVertexExtra.insert(result.triVertexExtra.end(),
+                                             blas.triVertexExtra.begin(),
+                                             blas.triVertexExtra.end());
+            } else {
+                TriVertexExtra def{};
+                def.vcol0 = 0xFFFFFFFFu;
+                def.vcol1 = 0xFFFFFFFFu;
+                def.vcol2 = 0xFFFFFFFFu;
+                result.triVertexExtra.insert(result.triVertexExtra.end(), blas.triShading.size(),
+                                             def);
+            }
+        }
     }
 
     std::vector<HostInstanceDesc> allInstances = instances;
@@ -850,6 +875,8 @@ void CWBVHBackend::BuildAndUploadTwoLevelWithMotion(const HostTriangleMesh& stat
 void CWBVHBackend::RefitFlat(const HostTriangleMesh& mesh) {
     if (isTwoLevel_ || hostData_.nodes.empty() || mesh.geom.empty()) return;
 
+    const bool hasExtra =
+        (!hostData_.triVertexExtra.empty() && mesh.vertexExtra.size() == mesh.geom.size());
     for (size_t k = 0; k < hostData_.triGeom.size(); ++k) {
         uint32_t src = hostData_.triGeom[k].origTriIdx;
         if (src < mesh.geom.size()) {
@@ -857,6 +884,7 @@ void CWBVHBackend::RefitFlat(const HostTriangleMesh& mesh) {
             tg.origTriIdx = src;
             hostData_.triGeom[k] = tg;
             hostData_.triShading[k] = mesh.shading[src];
+            if (hasExtra) hostData_.triVertexExtra[k] = mesh.vertexExtra[src];
         }
     }
 
@@ -914,6 +942,9 @@ void CWBVHBackend::RefitFlat(const HostTriangleMesh& mesh) {
     dNodes_.Upload(hostData_.nodes);
     dTriGeom_.Upload(hostData_.triGeom);
     dTriShading_.Upload(hostData_.triShading);
+    if (!hostData_.triVertexExtra.empty()) {
+        dTriVertexExtra_.Upload(hostData_.triVertexExtra);
+    }
 }
 
 void CWBVHBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances) {
@@ -1030,6 +1061,11 @@ void CWBVHBackend::UploadPrebuilt(CWBVHData&& data) {
     dNodes_.Upload(hostData_.nodes);
     dTriGeom_.Upload(hostData_.triGeom);
     dTriShading_.Upload(hostData_.triShading);
+    if (!hostData_.triVertexExtra.empty()) {
+        dTriVertexExtra_.Upload(hostData_.triVertexExtra);
+    } else {
+        dTriVertexExtra_.Free();
+    }
     if (!hostData_.triMotion.empty()) {
         dTriMotion_.Upload(hostData_.triMotion);
     } else {
@@ -1060,6 +1096,11 @@ void CWBVHBackend::UploadPrebuiltTwoLevel(TwoLevelCWBVHData&& data) {
     dNodes_.Upload(twoLevelHostData_.blasNodes);
     dTriGeom_.Upload(twoLevelHostData_.triGeom);
     dTriShading_.Upload(twoLevelHostData_.triShading);
+    if (!twoLevelHostData_.triVertexExtra.empty()) {
+        dTriVertexExtra_.Upload(twoLevelHostData_.triVertexExtra);
+    } else {
+        dTriVertexExtra_.Free();
+    }
 }
 
 } // namespace pbrt

@@ -66,6 +66,7 @@ struct SceneData {
     std::vector<HostTriangleMesh> blasMeshes;
     std::vector<HostInstanceDesc> instances;
     std::vector<GpuMaterial> materials;
+    std::vector<GpuMaterialExt> materialExt;
     std::vector<GpuAreaLight> areaLights;
     std::vector<GpuPunctualLight> punctualLights;
     std::vector<HostTexture> textures;
@@ -103,7 +104,9 @@ struct DeviceSceneView {
     uint32_t instanceCount = 0;
     const TriGeom* triGeom = nullptr;
     const TriShading* triShading = nullptr;
+    const TriVertexExtra* triVertexExtra = nullptr;
     const GpuMaterial* materials = nullptr;
+    const GpuMaterialExt* materialExt = nullptr;
     const cudaTextureObject_t* textures = nullptr;
     const float* textureDims = nullptr;
     uint32_t textureCount = 0;
@@ -134,6 +137,9 @@ struct DeviceSceneView {
     const GpuProceduralNode* proceduralNodes = nullptr;
     uint32_t proceduralNodeCount = 0u;
     const float* rgb2specLut = nullptr;
+    const float* dielectricELut = nullptr;
+    const float* dielectricEAvgLut = nullptr;
+    const float* sheenLtcLut = nullptr;
     const GpuSpectralCurve* spectralCurves = nullptr;
     uint32_t spectralCurveCount = 0u;
     const float2* spdSamples = nullptr;
@@ -195,6 +201,7 @@ private:
     DeviceBuffer<GpuPunctualLight> dPunctualLights_;
     uint32_t punctualLightCount_ = 0;
     DeviceBuffer<GpuMaterial> dMaterials_;
+    DeviceBuffer<GpuMaterialExt> dMaterialExt_;
     GpuTextureSet textures_;
     EnvMapResource envMap_;
     bool enableSky_ = false;
@@ -220,6 +227,9 @@ private:
     DeviceBuffer<GpuProceduralNode> dProceduralNodes_;
     uint32_t proceduralNodeCount_ = 0u;
     DeviceBuffer<float> dRgb2SpecLut_;
+    DeviceBuffer<float> dDielectricELut_;
+    DeviceBuffer<float> dDielectricEAvgLut_;
+    DeviceBuffer<float> dSheenLtcLut_;
     DeviceBuffer<GpuSpectralCurve> dSpectralCurves_;
     DeviceBuffer<float2> dSpdSamples_;
     DeviceBuffer<GpuMaterialSpectral> dMaterialSpectral_;

@@ -25,6 +25,8 @@ enum class MaterialType : uint8_t {
     kSubsurface = 8,
     kHair = 9,
     kLayered = 10,
+    kMix = 11,
+    kInterface = 12,
 };
 
 enum MaterialFlags : uint32_t {
@@ -40,6 +42,8 @@ enum MaterialFlags : uint32_t {
     kMatFlagSheenTex = 1u << 8,
     kMatFlagIridescenceTex = 1u << 9,
     kMatFlagProcedural = 1u << 10,
+    kMatFlagHasExt = 1u << 11,
+    kMatFlagSingleSided = 1u << 12,
 };
 
 struct alignas(16) GpuMaterial {
@@ -89,6 +93,85 @@ struct alignas(16) GpuMaterial {
 static_assert(sizeof(GpuMaterial) == 208, "GpuMaterial must be 208 bytes");
 static_assert(alignof(GpuMaterial) == 16, "GpuMaterial must be 16-byte aligned");
 
+// Cold extended material sidecar for P2.1+ Uber-material & Mix/Interface lobes (128 bytes)
+struct alignas(16) GpuMaterialExt {
+    Vec3f coatColor;           // 12B (OpenPBR / glTF coat tint, default 1,1,1)
+    float coatIor;             // 4B (Coat dielectric IOR, default 1.5f)
+    float coatAnisotropy;      // 4B (Coat GGX anisotropy [0..1), default 0.0f)
+    float coatDarkening;       // 4B (OpenPBR coat darkening weight [0..1], default 1.0f)
+    int32_t coatTexId;         // 4B (-1 if unset; fallback to extraTexId if kMatFlagClearcoatTex)
+    int32_t coatRoughTexId;    // 4B (-1 if unset; G channel)
+    int32_t coatNormalTexId;   // 4B (-1 if unset)
+    float coatNormalScale;     // 4B (1.0f default)
+    int32_t transmissionTexId; // 4B (-1 if unset; R channel)
+    int32_t sheenColorTexId;   // 4B (-1 if unset; RGB)
+    int32_t sheenRoughTexId;   // 4B (-1 if unset; A or G channel)
+    int32_t thicknessTexId;    // 4B (-1 if unset; G channel for Beer-Lambert / thin film)
+    int32_t iridescenceTexId;  // 4B (-1 if unset; R channel)
+    int32_t iridescenceThickTexId; // 4B (-1 if unset; G channel)
+    int32_t anisotropyTexId;       // 4B (-1 if unset; KHR_materials_anisotropy RG=dir, B=strength)
+    int32_t roughnessUTexId;       // 4B (-1 if unset; explicit U roughness map)
+    int32_t roughnessVTexId;       // 4B (-1 if unset; explicit V roughness map)
+    float anisotropyRotation;      // 4B (Tangent rotation in radians)
+    float transmissionWeight;      // 4B (Continuous glTF/OpenPBR transmission weight [0..1])
+    float subsurfaceWeight;   // 4B (Continuous subsurface / diffuse transmission weight [0..1])
+    float specularTintFactor; // 4B (OpenPBR specular color tint / F82 weight [0..1], 1.0f default)
+    float mixAmount;          // 4B (Blend weight for MaterialType::kMix [0..1])
+    uint32_t mixMatId0;       // 4B (First child material for MaterialType::kMix)
+    uint32_t mixMatId1;       // 4B (Second child material for MaterialType::kMix)
+    int32_t mixAmountTexId;   // 4B (-1 if unset; R channel blend weight for kMix)
+    uint32_t uvSetMask;       // 4B (Bitmask selecting UV1 per map slot when available)
+    Vec3f emissionColor;      // 12B (Material-level emission color factor)
+    float emissionScale;      // 4B (Scalar emission multiplier, 1.0f default)
+};
+static_assert(sizeof(GpuMaterialExt) == 128, "GpuMaterialExt must be 128 bytes");
+static_assert(alignof(GpuMaterialExt) == 16, "GpuMaterialExt must be 16-byte aligned");
+
+PBRT_HD void InitDefaultMaterialExt(GpuMaterialExt* ext) {
+    ext->coatColor = Vec3f(1.0f);
+    ext->coatIor = 1.5f;
+    ext->coatAnisotropy = 0.0f;
+    ext->coatDarkening = 1.0f;
+    ext->coatTexId = -1;
+    ext->coatRoughTexId = -1;
+    ext->coatNormalTexId = -1;
+    ext->coatNormalScale = 1.0f;
+    ext->transmissionTexId = -1;
+    ext->sheenColorTexId = -1;
+    ext->sheenRoughTexId = -1;
+    ext->thicknessTexId = -1;
+    ext->iridescenceTexId = -1;
+    ext->iridescenceThickTexId = -1;
+    ext->anisotropyTexId = -1;
+    ext->roughnessUTexId = -1;
+    ext->roughnessVTexId = -1;
+    ext->anisotropyRotation = 0.0f;
+    ext->transmissionWeight = 0.0f;
+    ext->subsurfaceWeight = 0.0f;
+    ext->specularTintFactor = 1.0f;
+    ext->mixAmount = 0.5f;
+    ext->mixMatId0 = 0u;
+    ext->mixMatId1 = 0u;
+    ext->mixAmountTexId = -1;
+    ext->uvSetMask = 0u;
+    ext->emissionColor = Vec3f(0.0f);
+    ext->emissionScale = 1.0f;
+}
+
+PBRT_HD bool MaterialExtHasNonDefault(const GpuMaterialExt& ext) {
+    return ext.coatColor.x != 1.0f || ext.coatColor.y != 1.0f || ext.coatColor.z != 1.0f ||
+           ext.coatIor != 1.5f || ext.coatAnisotropy != 0.0f || ext.coatDarkening != 1.0f ||
+           ext.coatTexId >= 0 || ext.coatRoughTexId >= 0 || ext.coatNormalTexId >= 0 ||
+           ext.coatNormalScale != 1.0f || ext.transmissionTexId >= 0 || ext.sheenColorTexId >= 0 ||
+           ext.sheenRoughTexId >= 0 || ext.thicknessTexId >= 0 || ext.iridescenceTexId >= 0 ||
+           ext.iridescenceThickTexId >= 0 || ext.anisotropyTexId >= 0 || ext.roughnessUTexId >= 0 ||
+           ext.roughnessVTexId >= 0 || ext.anisotropyRotation != 0.0f ||
+           ext.transmissionWeight > 0.0f || ext.subsurfaceWeight > 0.0f ||
+           ext.specularTintFactor != 1.0f || ext.mixAmountTexId >= 0 || ext.uvSetMask != 0u ||
+           ext.emissionScale != 1.0f || ext.emissionColor.x != 0.0f ||
+           ext.emissionColor.y != 0.0f || ext.emissionColor.z != 0.0f;
+}
+
 struct BSDFSample {
     Vec3f wiLocal;
     Vec3f f;
@@ -109,6 +192,8 @@ inline MaterialCategory CategoryForType(MaterialType t) {
     case MaterialType::kSubsurface:
     case MaterialType::kHair:
     case MaterialType::kLayered:
+    case MaterialType::kMix:
+    case MaterialType::kInterface:
         return MaterialCategory::kSpecial;
     case MaterialType::kMetal:
     case MaterialType::kPlastic:
@@ -317,6 +402,27 @@ inline GpuMaterial MakeLayeredMaterial(uint32_t bottomMatId, float coatEta = 1.5
     m.layerThickness = thickness;
     m.attenuationSigma = coatSigma;
     m.type = static_cast<uint32_t>(MaterialType::kLayered);
+    m.category = static_cast<uint32_t>(MaterialCategory::kSpecial);
+    return m;
+}
+
+inline GpuMaterial MakeMixMaterial(const Vec3f& approxAlbedo = Vec3f(0.5f)) {
+    GpuMaterial m{};
+    InitDefaultMaterialFields(&m);
+    m.albedo = approxAlbedo;
+    m.type = static_cast<uint32_t>(MaterialType::kMix);
+    m.category = static_cast<uint32_t>(MaterialCategory::kSpecial);
+    m.flags |= kMatFlagHasExt;
+    return m;
+}
+
+inline GpuMaterial MakeInterfaceMaterial(uint32_t priority = 10u) {
+    GpuMaterial m{};
+    InitDefaultMaterialFields(&m);
+    m.albedo = Vec3f(1.0f);
+    m.eta = 1.0f;
+    m.dielectricPriority = priority;
+    m.type = static_cast<uint32_t>(MaterialType::kInterface);
     m.category = static_cast<uint32_t>(MaterialCategory::kSpecial);
     return m;
 }

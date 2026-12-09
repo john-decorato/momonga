@@ -539,7 +539,7 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
     }
 }
 
-__global__ __launch_bounds__(128, 4) void TraceClosestHitKernel(
+__global__ __launch_bounds__(128, 3) void TraceClosestHitKernel(
     DeviceSceneView scene, RayQueue::View rays, const uint32_t* sortedRayIdx, uint32_t depth,
     uint32_t sampleIdx, MissQueue::View missQ, HitAreaLightQueue::View lightQ,
     MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
@@ -721,6 +721,163 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
     }
 }
 
+__device__ inline float ShadowTerminatorTerm(const Normal3f& ng, const Normal3f& ns,
+                                             const Vec3f& wiWorld) {
+    float cosD = Dot(ng, ns);
+    if (cosD >= 0.9999f || cosD <= 1e-4f) return 1.0f;
+    float cosI_ns = Dot(wiWorld, ns);
+    if (cosI_ns <= 1e-5f) return 1.0f;
+    float cosI_ng = Dot(wiWorld, ng);
+    if (cosI_ng <= 0.0f) return 0.0f;
+    float g = fminf(1.0f, cosI_ng / fmaxf(1e-6f, cosI_ns * cosD));
+    if (g >= 1.0f) return 1.0f;
+    return -g * g + 2.0f * g;
+}
+
+__device__ inline float4 SampleTexLodDev(const DeviceSceneView& scene, int32_t texId, float u,
+                                         float v, float footprint) {
+    float lod = 0.0f;
+    if (scene.textureDims != nullptr && footprint > 0.0f) {
+        lod = Clamp(log2f(fmaxf(1e-6f, footprint * scene.textureDims[texId])), 0.0f, 10.0f);
+    }
+    return tex2DLod<float4>(scene.textures[texId], u, v, lod);
+}
+
+__device__ __noinline__ void
+ApplySurfaceNormalAndBump(const DeviceSceneView& scene, const GpuMaterial& mat,
+                          const GpuMaterialExt* matExt, uint32_t matIdFlags, const Vec2f& uv,
+                          float footprint, const Normal3f& ng, uint32_t dpduOct, Normal3f* nsOut) {
+    if (scene.textureCount == 0u) return;
+    Normal3f ns = *nsOut;
+    Vec3f dpdu = ((matIdFlags & kMatFlagHasTangent) != 0u) ? DecodeOctUnit(dpduOct) : Vec3f(0.0f);
+    float bitangentSign = ((matIdFlags & kMatFlagBitangentSignNeg) != 0u) ? -1.0f : 1.0f;
+    if (mat.normalTexId >= 0 && static_cast<uint32_t>(mat.normalTexId) < scene.textureCount) {
+        Frame nFrame = Frame::FromZAndTangent(ns, dpdu);
+        float4 nTex = SampleTexLodDev(scene, mat.normalTexId, uv.x, uv.y, footprint);
+        float nx = nTex.x * 2.0f - 1.0f;
+        float ny = nTex.y * 2.0f - 1.0f;
+        float nz = (((mat.flags & kMatFlagNormalTwoChannel) != 0u) || (nTex.z == 0.0f))
+                       ? sqrtf(fmaxf(0.0f, 1.0f - nx * nx - ny * ny))
+                       : (nTex.z * 2.0f - 1.0f);
+        Vec3f nTS(nx * mat.normalScale, ny * mat.normalScale, nz);
+        if (LengthSquared(nTS) > 1e-8f) {
+            nTS = Normalize(nTS);
+            Normal3f nsMapped =
+                Normalize(nFrame.x * nTS.x + (nFrame.y * bitangentSign) * nTS.y + nFrame.z * nTS.z);
+            if (Dot(nsMapped, ng) * Dot(ns, ng) > 0.0f) {
+                ns = nsMapped;
+            }
+        }
+    }
+    if (matExt != nullptr && mat.clearcoat > 0.0f && matExt->coatNormalTexId >= 0 &&
+        static_cast<uint32_t>(matExt->coatNormalTexId) < scene.textureCount) {
+        Frame nFrame = Frame::FromZAndTangent(ns, dpdu);
+        float4 cTex = SampleTexLodDev(scene, matExt->coatNormalTexId, uv.x, uv.y, footprint);
+        float nx = cTex.x * 2.0f - 1.0f;
+        float ny = cTex.y * 2.0f - 1.0f;
+        float nz = (((mat.flags & kMatFlagNormalTwoChannel) != 0u) || (cTex.z == 0.0f))
+                       ? sqrtf(fmaxf(0.0f, 1.0f - nx * nx - ny * ny))
+                       : (cTex.z * 2.0f - 1.0f);
+        Vec3f nTS(nx * matExt->coatNormalScale, ny * matExt->coatNormalScale, nz);
+        if (LengthSquared(nTS) > 1e-8f) {
+            nTS = Normalize(nTS);
+            Normal3f nsCoat =
+                Normalize(nFrame.x * nTS.x + (nFrame.y * bitangentSign) * nTS.y + nFrame.z * nTS.z);
+            if (Dot(nsCoat, ng) * Dot(ns, ng) > 0.0f) {
+                ns = Normalize(Lerp(Clamp(mat.clearcoat, 0.0f, 1.0f) * 0.5f, ns, nsCoat));
+            }
+        }
+    }
+    if (mat.bumpTexId >= 0 && static_cast<uint32_t>(mat.bumpTexId) < scene.textureCount) {
+        Frame bumpFrame = Frame::FromZAndTangent(ns, dpdu);
+        float texDim =
+            (scene.textureDims != nullptr) ? fmaxf(1.0f, scene.textureDims[mat.bumpTexId]) : 512.0f;
+        float bumpEps = 1.0f / texDim;
+        float scale = (mat.normalScale > 0.0f) ? mat.normalScale : 1.0f;
+        float h0 = SampleTexLodDev(scene, mat.bumpTexId, uv.x, uv.y, footprint).x;
+        float hU = SampleTexLodDev(scene, mat.bumpTexId, uv.x + bumpEps, uv.y, footprint).x;
+        float hV = SampleTexLodDev(scene, mat.bumpTexId, uv.x, uv.y + bumpEps, footprint).x;
+        float dHdU = Clamp((hU - h0) * scale / bumpEps, -8.0f, 8.0f);
+        float dHdV = Clamp((hV - h0) * scale / bumpEps, -8.0f, 8.0f);
+        Normal3f nsBumped =
+            Normalize(ns - dHdU * bumpFrame.x - (dHdV * bitangentSign) * bumpFrame.y);
+        if (Dot(nsBumped, ng) * Dot(ns, ng) > 0.0f) {
+            ns = nsBumped;
+        }
+    }
+    *nsOut = ns;
+}
+
+__device__ __noinline__ void ApplyMaterialExtTextures(const DeviceSceneView& scene,
+                                                      const GpuMaterialExt* matExt, const Vec2f& uv,
+                                                      float footprint, const Normal3f& ns,
+                                                      GpuMaterial* matOut, uint32_t* dpduOctOut,
+                                                      GpuMaterialExt* extOut = nullptr) {
+    if (matExt == nullptr || scene.textureCount == 0u) return;
+    if (matExt->coatTexId >= 0 && static_cast<uint32_t>(matExt->coatTexId) < scene.textureCount) {
+        float4 t = SampleTexLodDev(scene, matExt->coatTexId, uv.x, uv.y, footprint);
+        matOut->clearcoat = Clamp(matOut->clearcoat * t.x, 0.0f, 1.0f);
+    }
+    if (matExt->coatRoughTexId >= 0 &&
+        static_cast<uint32_t>(matExt->coatRoughTexId) < scene.textureCount) {
+        float4 t = SampleTexLodDev(scene, matExt->coatRoughTexId, uv.x, uv.y, footprint);
+        matOut->clearcoatRoughness = Clamp(matOut->clearcoatRoughness * t.y, 0.01f, 1.0f);
+    }
+    if (matExt->sheenColorTexId >= 0 &&
+        static_cast<uint32_t>(matExt->sheenColorTexId) < scene.textureCount) {
+        float4 t = SampleTexLodDev(scene, matExt->sheenColorTexId, uv.x, uv.y, footprint);
+        matOut->sheenColor *= Vec3f(t.x, t.y, t.z);
+    }
+    if (matExt->sheenRoughTexId >= 0 &&
+        static_cast<uint32_t>(matExt->sheenRoughTexId) < scene.textureCount) {
+        float4 t = SampleTexLodDev(scene, matExt->sheenRoughTexId, uv.x, uv.y, footprint);
+        matOut->sheenRoughness = Clamp(matOut->sheenRoughness * (t.y * t.w), 0.01f, 1.0f);
+    }
+    if (matExt->iridescenceTexId >= 0 &&
+        static_cast<uint32_t>(matExt->iridescenceTexId) < scene.textureCount) {
+        float4 t = SampleTexLodDev(scene, matExt->iridescenceTexId, uv.x, uv.y, footprint);
+        matOut->iridescence = Clamp(matOut->iridescence * t.x, 0.0f, 1.0f);
+    }
+    if (matExt->iridescenceThickTexId >= 0 &&
+        static_cast<uint32_t>(matExt->iridescenceThickTexId) < scene.textureCount) {
+        float4 t = SampleTexLodDev(scene, matExt->iridescenceThickTexId, uv.x, uv.y, footprint);
+        matOut->iridescenceThicknessNm = fmaxf(0.0f, matOut->iridescenceThicknessNm * t.y);
+    }
+    if (matExt->roughnessUTexId >= 0 &&
+        static_cast<uint32_t>(matExt->roughnessUTexId) < scene.textureCount) {
+        float4 t = SampleTexLodDev(scene, matExt->roughnessUTexId, uv.x, uv.y, footprint);
+        matOut->roughness = fmaxf(0.02f, matOut->roughness * t.y);
+    }
+    if (matExt->roughnessVTexId >= 0 &&
+        static_cast<uint32_t>(matExt->roughnessVTexId) < scene.textureCount) {
+        float4 t = SampleTexLodDev(scene, matExt->roughnessVTexId, uv.x, uv.y, footprint);
+        matOut->roughnessV = fmaxf(0.02f, matOut->roughnessV * t.y);
+    }
+    if (matExt->anisotropyTexId >= 0 &&
+        static_cast<uint32_t>(matExt->anisotropyTexId) < scene.textureCount &&
+        dpduOctOut != nullptr) {
+        float4 t = SampleTexLodDev(scene, matExt->anisotropyTexId, uv.x, uv.y, footprint);
+        Vec2f dir(t.x * 2.0f - 1.0f, t.y * 2.0f - 1.0f);
+        float len = sqrtf(dir.x * dir.x + dir.y * dir.y);
+        if (len > 1e-5f) {
+            dir.x /= len;
+            dir.y /= len;
+            Frame tf = Frame::FromZAndTangent(ns, DecodeOctUnit(*dpduOctOut));
+            *dpduOctOut = EncodeOctUnit(Normalize(dir.x * tf.x + dir.y * tf.y));
+        }
+    } else if (matExt->anisotropyRotation != 0.0f && dpduOctOut != nullptr) {
+        Frame tf = Frame::FromZAndTangent(ns, DecodeOctUnit(*dpduOctOut));
+        float c = cosf(matExt->anisotropyRotation);
+        float s = sinf(matExt->anisotropyRotation);
+        *dpduOctOut = EncodeOctUnit(Normalize(c * tf.x + s * tf.y));
+    }
+    if (extOut != nullptr && matExt->transmissionTexId >= 0 &&
+        static_cast<uint32_t>(matExt->transmissionTexId) < scene.textureCount) {
+        float4 t = SampleTexLodDev(scene, matExt->transmissionTexId, uv.x, uv.y, footprint);
+        extOut->transmissionWeight = Clamp(extOut->transmissionWeight * t.x, 0.0f, 1.0f);
+    }
+}
+
 template <int kCategoryMode, bool kRestirMode>
 __device__ void
 ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth,
@@ -744,6 +901,10 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     Vec2f uv(q.uvX[i], q.uvY[i]);
     float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
     GpuMaterial mat = scene.materials[matId];
+    const GpuMaterialExt* matExtPtr =
+        (scene.materialExt != nullptr && (mat.flags & kMatFlagHasExt) != 0u)
+            ? &scene.materialExt[matId]
+            : nullptr;
 
     bool isTranslucent = false;
     if constexpr (kCategoryMode == 0) {
@@ -752,49 +913,15 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
 
     Vec3f mirrorAlbTex(1.0f);
     float footprint = (q.coneFootprint != nullptr) ? q.coneFootprint[i] : 0.0f;
+    uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
     auto sampleTexLod = [&](int32_t texId, float u, float v) -> float4 {
-        float lod = 0.0f;
-        if (scene.textureDims != nullptr && footprint > 0.0f) {
-            lod = Clamp(log2f(fmaxf(1e-6f, footprint * scene.textureDims[texId])), 0.0f, 10.0f);
-        }
-        return tex2DLod<float4>(scene.textures[texId], u, v, lod);
+        return SampleTexLodDev(scene, texId, u, v, footprint);
     };
     if (scene.textureCount > 0u) {
-        if (mat.normalTexId >= 0 || mat.bumpTexId >= 0) {
-            float bitangentSign = ((matIdFlags & kMatFlagBitangentSignNeg) != 0u) ? -1.0f : 1.0f;
-            Vec3f dpdu = hasTangent ? DecodeOctUnit(q.dpduOct[i]) : Vec3f(0.0f);
-            if (mat.normalTexId >= 0 &&
-                static_cast<uint32_t>(mat.normalTexId) < scene.textureCount) {
-                Frame nFrame = Frame::FromZAndTangent(ns, dpdu);
-                float4 nTex = sampleTexLod(mat.normalTexId, uv.x, uv.y);
-                float nx = nTex.x * 2.0f - 1.0f;
-                float ny = nTex.y * 2.0f - 1.0f;
-                float nz = (((mat.flags & kMatFlagNormalTwoChannel) != 0u) || (nTex.z == 0.0f))
-                               ? sqrtf(fmaxf(0.0f, 1.0f - nx * nx - ny * ny))
-                               : (nTex.z * 2.0f - 1.0f);
-                Vec3f nTS(nx * mat.normalScale, ny * mat.normalScale, nz);
-                if (LengthSquared(nTS) > 1e-8f) {
-                    nTS = Normalize(nTS);
-                    Normal3f nsMapped = Normalize(
-                        nFrame.x * nTS.x + (nFrame.y * bitangentSign) * nTS.y + nFrame.z * nTS.z);
-                    if (Dot(nsMapped, ng) * Dot(ns, ng) > 0.0f) {
-                        ns = nsMapped;
-                    }
-                }
-            }
-            if (mat.bumpTexId >= 0 && static_cast<uint32_t>(mat.bumpTexId) < scene.textureCount) {
-                Frame bumpFrame = Frame::FromZAndTangent(ns, dpdu);
-                constexpr float kBumpEps = 0.002f;
-                float h0 = sampleTexLod(mat.bumpTexId, uv.x, uv.y).x;
-                float hU = sampleTexLod(mat.bumpTexId, uv.x + kBumpEps, uv.y).x;
-                float hV = sampleTexLod(mat.bumpTexId, uv.x, uv.y + kBumpEps).x;
-                float dHdU = Clamp((hU - h0) / kBumpEps, -8.0f, 8.0f);
-                float dHdV = Clamp((hV - h0) / kBumpEps, -8.0f, 8.0f);
-                Normal3f nsBumped = Normalize(ns - dHdU * bumpFrame.x - dHdV * bumpFrame.y);
-                if (Dot(nsBumped, ng) * Dot(ns, ng) > 0.0f) {
-                    ns = nsBumped;
-                }
-            }
+        if (mat.normalTexId >= 0 || mat.bumpTexId >= 0 ||
+            (matExtPtr != nullptr && matExtPtr->coatNormalTexId >= 0)) {
+            ApplySurfaceNormalAndBump(scene, mat, matExtPtr, matIdFlags, uv, footprint, ng, dpduOct,
+                                      &ns);
         }
 
         if (mat.albedoTexId >= 0 && static_cast<uint32_t>(mat.albedoTexId) < scene.textureCount) {
@@ -809,29 +936,35 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 mirrorAlbTex = texCol;
             }
         }
+        if (mat.roughMetalTexId >= 0 &&
+            static_cast<uint32_t>(mat.roughMetalTexId) < scene.textureCount) {
+            float4 rm = sampleTexLod(mat.roughMetalTexId, uv.x, uv.y);
+            if constexpr (kCategoryMode == 0) {
+                mat.roughness = Clamp(mat.roughness * rm.y, 0.0f, 1.0f);
+                mat.roughnessV = mat.roughness;
+            } else if ((mat.flags & kMatFlagAnisoRoughTex) != 0u) {
+                mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
+                mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.x);
+            } else {
+                mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
+                mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.y);
+                mat.metallic = Clamp(mat.metallic * rm.z, 0.0f, 1.0f);
+            }
+        }
         if constexpr (kCategoryMode != 0) {
             if (mat.specularTexId >= 0 &&
                 static_cast<uint32_t>(mat.specularTexId) < scene.textureCount) {
                 float4 texel = sampleTexLod(mat.specularTexId, uv.x, uv.y);
                 mat.specular *= Vec3f(texel.x, texel.y, texel.z);
             }
-            if (mat.roughMetalTexId >= 0 &&
-                static_cast<uint32_t>(mat.roughMetalTexId) < scene.textureCount) {
-                float4 rm = sampleTexLod(mat.roughMetalTexId, uv.x, uv.y);
-                if ((mat.flags & kMatFlagAnisoRoughTex) != 0u) {
-                    mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
-                    mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.x);
-                } else {
-                    mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
-                    mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.y);
-                    mat.metallic = Clamp(mat.metallic * rm.z, 0.0f, 1.0f);
-                }
-            }
             if (mat.extraTexId >= 0 && static_cast<uint32_t>(mat.extraTexId) < scene.textureCount) {
                 if constexpr (kCategoryMode == 1) {
                     if ((mat.flags & kMatFlagClearcoatTex) != 0u) {
                         float ccTex = sampleTexLod(mat.extraTexId, uv.x, uv.y).x;
                         mat.clearcoat = Clamp(mat.clearcoat * ccTex, 0.0f, 1.0f);
+                    } else if ((mat.flags & kMatFlagSheenTex) != 0u) {
+                        float4 shTex = sampleTexLod(mat.extraTexId, uv.x, uv.y);
+                        mat.sheenColor *= Vec3f(shTex.x, shTex.y, shTex.z);
                     }
                 } else if constexpr (kCategoryMode == 2) {
                     if ((mat.flags & kMatFlagTransmissionTex) != 0u) {
@@ -840,6 +973,10 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                     }
                 }
             }
+        }
+        if (matExtPtr != nullptr) {
+            ApplyMaterialExtTextures(scene, matExtPtr, uv, footprint, ns, &mat,
+                                     hasTangent ? &dpduOct : nullptr, nullptr);
         }
     }
     float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
@@ -975,15 +1112,17 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
             }
         }
     } else {
+        if ((mat.flags & kMatFlagSingleSided) != 0u && !isTranslucent && Dot(ng, wo) < 0.0f) {
+            return;
+        }
         if (Dot(ng, wo) < 0.0f) ng = -ng;
         if (Dot(ns, wo) < 0.0f) ns = -ns;
     }
 
     Frame frame = Frame::FromZ(ns);
     if constexpr (kCategoryMode != 0) {
-        if (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) {
-            Vec3f dpduAniso = hasTangent ? DecodeOctUnit(q.dpduOct[i]) : Vec3f(0.0f);
-            frame = Frame::FromZAndTangent(ns, dpduAniso);
+        if (fabsf(mat.roughness - mat.roughnessV) > 1e-4f && hasTangent) {
+            frame = Frame::FromZAndTangent(ns, DecodeOctUnit(dpduOct));
         }
     }
     Vec3f woLocal = frame.ToLocal(wo);
@@ -1097,12 +1236,16 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                     scene, mat, matId, woLocal, wiLocal, heroLambda, 0u, etaIOver, etaTOver,
                     mediumStack, enteringGlass, &bsdfPdf);
                 if ((neeIsDelta || bsdfPdf > 1e-6f) && MaxComponent4(f4) > 0.0f) {
+                    float stTerm = (!isGlass && !isTranslucent && Dot(ns, neeWi) > 0.0f)
+                                       ? ShadowTerminatorTerm(ng, ns, neeWi)
+                                       : 1.0f;
                     float misWeight = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
                     float4 rad4 = EvalRgbOrSpd4(scene, neeRad, neeSpdId, heroLambda);
                     if (neeSpdId >= 0 && neeHasTex) {
                         rad4 = Mul4(rad4, EvalRgbOrSpd4(scene, neeTexScale, -1, heroLambda));
                     }
-                    float4 ld4 = Scale4(Mul4(Mul4(beta4, f4), rad4), cosSurf * misWeight / neePdf);
+                    float4 ld4 =
+                        Scale4(Mul4(Mul4(beta4, f4), rad4), cosSurf * stTerm * misWeight / neePdf);
                     if (depth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
                     if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
                         uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
@@ -1116,13 +1259,18 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 if constexpr (kCategoryMode == 0) {
                     f = EvalMatteBSDF(mat, woLocal, wiLocal, &bsdfPdf);
                 } else if constexpr (kCategoryMode == 1) {
-                    f = EvalGlossyBSDF(mat, woLocal, wiLocal, &bsdfPdf);
+                    f = EvalGlossyBSDF(mat, woLocal, wiLocal, &bsdfPdf, matExtPtr,
+                                       scene.sheenLtcLut);
                 } else {
-                    f = EvalGlassMirrorBSDF(mat, woLocal, wiLocal, &bsdfPdf, etaIOver, etaTOver);
+                    f = EvalGlassMirrorBSDF(mat, woLocal, wiLocal, &bsdfPdf, etaIOver, etaTOver,
+                                            scene.dielectricELut, scene.dielectricEAvgLut);
                 }
                 if ((neeIsDelta || bsdfPdf > 1e-6f) && Luminance(f) > 0.0f) {
+                    float stTerm = (!isGlass && !isTranslucent && Dot(ns, neeWi) > 0.0f)
+                                       ? ShadowTerminatorTerm(ng, ns, neeWi)
+                                       : 1.0f;
                     float misWeight = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
-                    Vec3f ld = beta * f * neeRad * (cosSurf * misWeight / neePdf);
+                    Vec3f ld = beta * f * neeRad * (cosSurf * stTerm * misWeight / neePdf);
                     if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
                     if (IsFinite(ld) && Luminance(ld) > 0.0f) {
                         uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
@@ -1164,7 +1312,8 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 if (wiLoc.z > 1e-4f || (isTranslucent && fabsf(wiLoc.z) > 1e-4f)) {
                     float bsdfPdf = 0.0f;
                     Vec3f f = (kCategoryMode == 0) ? EvalMatteBSDF(mat, woLocal, wiLoc, &bsdfPdf)
-                                                   : EvalGlossyBSDF(mat, woLocal, wiLoc, &bsdfPdf);
+                                                   : EvalGlossyBSDF(mat, woLocal, wiLoc, &bsdfPdf,
+                                                                    matExtPtr, scene.sheenLtcLut);
                     float combPdf = (1.0f - alphaGuide) * bsdfPdf + alphaGuide * guidePdf;
                     if (combPdf > 1e-6f && Luminance(f) > 0.0f) {
                         bs.valid = true;
@@ -1179,7 +1328,8 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 float uChoice = SampleQmc1D(sampleKey, basePair * 2u + 6u,
                                             HashCombine(seed, 0x27D4EB2Du), film.samplerCfg);
                 bs = (kCategoryMode == 0) ? SampleMatteBSDF(mat, woLocal, uBsdf, uChoice)
-                                          : SampleGlossyBSDF(mat, woLocal, uBsdf, uChoice);
+                                          : SampleGlossyBSDF(mat, woLocal, uBsdf, uChoice,
+                                                             matExtPtr, scene.sheenLtcLut);
                 if (bs.valid && bs.pdf > 1e-6f) {
                     wiWorld = Normalize(frame.ToWorld(bs.wiLocal));
                     float guidePdf = EvalGuidingCellPdfHemisphere(guidingCells[gSlot], ns,
@@ -1192,14 +1342,16 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                                 ? SampleQmc1D(sampleKey, basePair * 2u + 6u,
                                               HashCombine(seed, 0x27D4EB2Du), film.samplerCfg)
                                 : 0.5f;
-            bs = (kCategoryMode == 0) ? SampleMatteBSDF(mat, woLocal, uBsdf, uChoice)
-                                      : SampleGlossyBSDF(mat, woLocal, uBsdf, uChoice);
+            bs = (kCategoryMode == 0)
+                     ? SampleMatteBSDF(mat, woLocal, uBsdf, uChoice)
+                     : SampleGlossyBSDF(mat, woLocal, uBsdf, uChoice, matExtPtr, scene.sheenLtcLut);
             if (bs.valid) wiWorld = Normalize(frame.ToWorld(bs.wiLocal));
         }
     } else {
         float uChoice = SampleQmc1D(sampleKey, basePair * 2u + 6u, HashCombine(seed, 0x27D4EB2Du),
                                     film.samplerCfg);
-        bs = SampleGlassMirrorBSDF(mat, woLocal, uBsdf, uChoice, etaIOver, etaTOver);
+        bs = SampleGlassMirrorBSDF(mat, woLocal, uBsdf, uChoice, etaIOver, etaTOver,
+                                   scene.dielectricELut, scene.dielectricEAvgLut);
         if (bs.valid) wiWorld = Normalize(frame.ToWorld(bs.wiLocal));
     }
     if (!bs.valid || bs.pdf <= 1e-6f) {
@@ -1577,14 +1729,99 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
         float betaW = (q.betaW != nullptr) ? q.betaW[i] : 0.0f;
         float4 beta4 = MakeBeta4(beta, betaW);
 
-        if (mat.albedoTexId >= 0 && static_cast<uint32_t>(mat.albedoTexId) < scene.textureCount) {
-            float lod =
-                (scene.textureDims != nullptr && footprint > 0.0f)
-                    ? Clamp(log2f(fmaxf(1e-6f, footprint * scene.textureDims[mat.albedoTexId])),
-                            0.0f, 10.0f)
-                    : 0.0f;
-            float4 t = tex2DLod<float4>(scene.textures[mat.albedoTexId], uv.x, uv.y, lod);
-            mat.albedo *= Vec3f(t.x, t.y, t.z);
+        uint32_t basePair = 4u + depth * 8u;
+        uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
+        uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
+
+        for (int mixDepth = 0;
+             mixDepth < 4 && static_cast<MaterialType>(mat.type) == MaterialType::kMix;
+             ++mixDepth) {
+            if (scene.materialExt == nullptr) break;
+            GpuMaterialExt mixExt = scene.materialExt[matId];
+            float wMix = Clamp(mixExt.mixAmount, 0.0f, 1.0f);
+            if (mixExt.mixAmountTexId >= 0 &&
+                static_cast<uint32_t>(mixExt.mixAmountTexId) < scene.textureCount) {
+                wMix = Clamp(
+                    wMix * SampleTexLodDev(scene, mixExt.mixAmountTexId, uv.x, uv.y, footprint).x,
+                    0.0f, 1.0f);
+            }
+            float uMix =
+                SampleQmc1D(sampleKey, basePair * 2u + 10u + static_cast<uint32_t>(mixDepth), seed,
+                            film.samplerCfg);
+            matId = (uMix < wMix) ? mixExt.mixMatId1 : mixExt.mixMatId0;
+            mat = scene.materials[matId];
+        }
+
+        const GpuMaterialExt* matExtPtr =
+            (scene.materialExt != nullptr && (mat.flags & kMatFlagHasExt) != 0u)
+                ? &scene.materialExt[matId]
+                : nullptr;
+        GpuMaterialExt matExtLoc{};
+        if (matExtPtr != nullptr) {
+            matExtLoc = *matExtPtr;
+        } else {
+            InitDefaultMaterialExt(&matExtLoc);
+        }
+
+        bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
+        uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
+
+        if (scene.textureCount > 0u) {
+            if (mat.normalTexId >= 0 || mat.bumpTexId >= 0 ||
+                (matExtPtr != nullptr && matExtPtr->coatNormalTexId >= 0)) {
+                ApplySurfaceNormalAndBump(scene, mat, matExtPtr, matIdFlags, uv, footprint, ng,
+                                          dpduOct, &ns);
+            }
+            if (mat.albedoTexId >= 0 &&
+                static_cast<uint32_t>(mat.albedoTexId) < scene.textureCount) {
+                float4 t = SampleTexLodDev(scene, mat.albedoTexId, uv.x, uv.y, footprint);
+                mat.albedo *= Vec3f(t.x, t.y, t.z);
+                if (static_cast<MaterialType>(mat.type) == MaterialType::kTranslucent) {
+                    mat.k *= Vec3f(t.x, t.y, t.z);
+                }
+            }
+            if (mat.specularTexId >= 0 &&
+                static_cast<uint32_t>(mat.specularTexId) < scene.textureCount) {
+                float4 t = SampleTexLodDev(scene, mat.specularTexId, uv.x, uv.y, footprint);
+                mat.specular *= Vec3f(t.x, t.y, t.z);
+            }
+            if (mat.roughMetalTexId >= 0 &&
+                static_cast<uint32_t>(mat.roughMetalTexId) < scene.textureCount) {
+                float4 rm = SampleTexLodDev(scene, mat.roughMetalTexId, uv.x, uv.y, footprint);
+                if ((mat.flags & kMatFlagAnisoRoughTex) != 0u) {
+                    mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
+                    mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.x);
+                } else {
+                    mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
+                    mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.y);
+                    mat.metallic = Clamp(mat.metallic * rm.z, 0.0f, 1.0f);
+                }
+            }
+            if (mat.extraTexId >= 0 && static_cast<uint32_t>(mat.extraTexId) < scene.textureCount) {
+                if ((mat.flags & kMatFlagTransmissionTex) != 0u) {
+                    float trTex = SampleTexLodDev(scene, mat.extraTexId, uv.x, uv.y, footprint).x;
+                    if (static_cast<MaterialType>(mat.type) == MaterialType::kPrincipled) {
+                        matExtLoc.transmissionWeight =
+                            Clamp(matExtLoc.transmissionWeight * trTex, 0.0f, 1.0f);
+                    } else {
+                        mat.albedo *= trTex;
+                    }
+                } else if ((mat.flags & kMatFlagClearcoatTex) != 0u) {
+                    float ccTex = SampleTexLodDev(scene, mat.extraTexId, uv.x, uv.y, footprint).x;
+                    mat.clearcoat = Clamp(mat.clearcoat * ccTex, 0.0f, 1.0f);
+                }
+            }
+            if (matExtPtr != nullptr) {
+                ApplyMaterialExtTextures(scene, matExtPtr, uv, footprint, ns, &mat,
+                                         hasTangent ? &dpduOct : nullptr, &matExtLoc);
+            }
+        }
+        if ((mat.flags & kMatFlagProcedural) != 0u && mat.proceduralNodeIdx >= 0 &&
+            scene.proceduralNodeCount > 0u) {
+            Vec3f procCol = EvalProceduralNode(scene.proceduralNodes, scene.proceduralNodeCount,
+                                               mat.proceduralNodeIdx, p, ns, scene.textures,
+                                               scene.textureCount);
+            mat.albedo *= procCol;
         }
 
         if (depth == 0u) {
@@ -1600,25 +1837,74 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
             if (film.metalAccum != nullptr) film.metalAccum[pix] += mat.metallic;
         }
 
-        if (Dot(ng, wo) < 0.0f) ng = -ng;
-        if (Dot(ns, wo) < 0.0f) ns = -ns;
-
         auto mType = static_cast<MaterialType>(mat.type);
-        bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
-        Frame frame = (mType == MaterialType::kHair && hasTangent)
-                          ? Frame::FromZAndTangent(ns, DecodeOctUnit(q.dpduOct[i]))
-                          : Frame::FromZ(ns);
+        if (mType == MaterialType::kInterface) {
+            if (static_cast<int>(depth) + 1 < maxDepth) {
+                Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, -wo);
+                PushNextRay(nextRays, Ray(nextOrig, -wo, kInfinity), beta, ns, 1.0f, pix,
+                            kPixelFlagSpecular, mediumStack, coneWidth, coneSpread, rayTime,
+                            heroLambda, betaW);
+            }
+            continue;
+        }
+
+        bool isTransDielectric =
+            (mType == MaterialType::kGlass) ||
+            (mType == MaterialType::kPrincipled && matExtLoc.transmissionWeight > 1e-5f);
+        bool enteringGlass = true;
+        bool isDispersive = false;
+        uint64_t nextTransmittedStack = mediumStack;
+        float etaIOver = -1.0f;
+        float etaTOver = -1.0f;
+
+        if (!isTransDielectric) {
+            if ((mat.flags & kMatFlagSingleSided) != 0u && mType != MaterialType::kTranslucent &&
+                mType != MaterialType::kSubsurface && Dot(ng, wo) < 0.0f) {
+                continue;
+            }
+            if (Dot(ng, wo) < 0.0f) ng = -ng;
+            if (Dot(ns, wo) < 0.0f) ns = -ns;
+        } else {
+            if (Dot(ng, ns) < 0.0f) ns = -ns;
+            enteringGlass = (Dot(ng, wo) > 0.0f);
+            if ((mat.flags & kMatFlagThinWalled) == 0u) {
+                DielectricInterfaceInfo di =
+                    (heroLambda != 0.0f)
+                        ? ResolveDielectricInterfaceSpectral(
+                              mediumStack, matId, enteringGlass, scene.materials,
+                              scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
+                              scene.materialSpectral, scene.materialSpectralCount,
+                              fabsf(heroLambda), &isDispersive)
+                        : ResolveDielectricInterface(mediumStack, matId, enteringGlass,
+                                                     scene.materials);
+                if (di.isFalseInterface) {
+                    if (static_cast<int>(depth) + 1 < maxDepth) {
+                        Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, -wo);
+                        PushNextRay(nextRays, Ray(nextOrig, -wo, kInfinity), beta, ns, 1.0f, pix,
+                                    kPixelFlagSpecular, di.transmittedStack, coneWidth, coneSpread,
+                                    rayTime, heroLambda, betaW);
+                    }
+                    continue;
+                }
+                etaIOver = di.etaI;
+                etaTOver = di.etaT;
+                nextTransmittedStack = di.transmittedStack;
+            }
+        }
+
+        Frame frame =
+            hasTangent ? Frame::FromZAndTangent(ns, DecodeOctUnit(dpduOct)) : Frame::FromZ(ns);
         Vec3f woLocal = frame.ToLocal(wo);
 
-        uint32_t basePair = 4u + depth * 8u;
-        uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
-        uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
-
-        // NEE for Hair & Layered (Subsurface handles Fresnel entry then exits via NEE)
+        // NEE for Hair, Layered, Uber-Principled, & Mix-resolved materials
         bool hasArea = (scene.lightCount > 0u);
         bool hasEnv = scene.envMap.valid;
         bool hasPunctual = (scene.punctualLightCount > 0u);
-        if (mType != MaterialType::kSubsurface && (hasArea || hasEnv || hasPunctual)) {
+        bool isSmoothGlass =
+            isTransDielectric && (mat.roughness < 0.005f && mat.roughnessV < 0.005f) &&
+            (mType == MaterialType::kGlass || matExtLoc.transmissionWeight >= 0.999f);
+        if (mType != MaterialType::kSubsurface && mType != MaterialType::kMirror &&
+            !isSmoothGlass && (hasArea || hasEnv || hasPunctual)) {
             Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
             float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
             float pCat = LightCategoryProb(scene);
@@ -1647,10 +1933,13 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                 }
             } else if (hasArea && uLightPick < (pEnv + pArea)) {
                 float uArea = Clamp((uLightPick - pEnv) / fmaxf(pArea, 1e-6f), 0.0f, 0.999999f);
-                Point3f bvhOrig = OffsetRayOriginDist(p, errDist, ng, ns);
+                Normal3f nRef = isTransDielectric ? FaceForward(ns, wo) : ns;
+                Point3f bvhOrig = OffsetRayOriginDist(p, errDist, ng, nRef);
+                bool twoSidedCull = (mType != MaterialType::kHair) && !isTransDielectric &&
+                                    (mType != MaterialType::kTranslucent);
                 LightSampleResult ls =
                     SampleLightBVH(scene.lightNodes, scene.lights, scene.lightNodeCount, bvhOrig,
-                                   ns, mType != MaterialType::kHair, uArea, uLightPos);
+                                   nRef, twoSidedCull, uArea, uLightPos);
                 float lightPdf = ls.areaPdf * pArea;
                 if (ls.valid && lightPdf > 1e-6f) {
                     Vec3f toLight = ls.lightPoint - bvhOrig;
@@ -1660,12 +1949,21 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                         Vec3f seg = ls.lightPoint - shadowOrig;
                         float segLen = Length(seg);
                         if (segLen > 1e-4f) {
-                            neeValid = true;
-                            neeWi = seg / segLen;
-                            neeRad = ls.radiance;
-                            neeSpdId = scene.lights[ls.lightIdx].spdId;
-                            neePdf = lightPdf;
-                            neeTMax = segLen * 0.999f;
+                            Vec3f rad = ls.radiance;
+                            if (ls.emissiveTexId >= 0 &&
+                                static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
+                                float4 emTex = tex2D<float4>(scene.textures[ls.emissiveTexId],
+                                                             ls.uv.x, ls.uv.y);
+                                rad *= Vec3f(emTex.x, emTex.y, emTex.z);
+                            }
+                            if (Luminance(rad) > 0.0f || scene.lights[ls.lightIdx].spdId >= 0) {
+                                neeValid = true;
+                                neeWi = seg / segLen;
+                                neeRad = rad;
+                                neeSpdId = scene.lights[ls.lightIdx].spdId;
+                                neePdf = lightPdf;
+                                neeTMax = segLen * 0.999f;
+                            }
                         }
                     }
                 }
@@ -1694,15 +1992,32 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
             if (neeValid) {
                 Vec3f wiLocal = frame.ToLocal(neeWi);
                 float cosSurf = fabsf(Dot(ns, neeWi));
+                float stTerm = (!isTransDielectric && mType != MaterialType::kHair &&
+                                mType != MaterialType::kTranslucent && Dot(ns, neeWi) > 0.0f)
+                                   ? ShadowTerminatorTerm(ng, ns, neeWi)
+                                   : 1.0f;
                 if (heroLambda != 0.0f && cosSurf > 0.0f) {
                     float bsdfPdf = 0.0f;
-                    float4 f4 = EvalMaterialBsdfSpectral4<3>(scene, mat, matId, woLocal, wiLocal,
-                                                             heroLambda, seed, 1.0f, mat.eta,
-                                                             mediumStack, true, &bsdfPdf);
+                    SampledWavelengths sw = ReconstructHeroWavelengths(heroLambda);
+                    float4 f4;
+                    if (mType == MaterialType::kPrincipled) {
+                        f4 = EvalPrincipledUberBsdfSpectral4(scene, mat, matExtLoc, matId, woLocal,
+                                                             wiLocal, sw, etaIOver, etaTOver,
+                                                             &bsdfPdf);
+                    } else if (mType == MaterialType::kHair || mType == MaterialType::kLayered) {
+                        f4 = EvalMaterialBsdfSpectral4<3>(scene, mat, matId, woLocal, wiLocal,
+                                                          heroLambda, seed, etaIOver, etaTOver,
+                                                          mediumStack, enteringGlass, &bsdfPdf);
+                    } else {
+                        f4 = EvalMaterialBsdfSpectral4<-1>(scene, mat, matId, woLocal, wiLocal,
+                                                           heroLambda, seed, etaIOver, etaTOver,
+                                                           mediumStack, enteringGlass, &bsdfPdf);
+                    }
                     if ((neeIsDelta || bsdfPdf > 1e-6f) && MaxComponent4(f4) > 0.0f) {
                         float misW = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
                         float4 rad4 = EvalRgbOrSpd4(scene, neeRad, neeSpdId, heroLambda);
-                        float4 ld4 = Scale4(Mul4(Mul4(beta4, f4), rad4), cosSurf * misW / neePdf);
+                        float4 ld4 =
+                            Scale4(Mul4(Mul4(beta4, f4), rad4), cosSurf * stTerm * misW / neePdf);
                         if (depth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
                         if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
                             uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
@@ -1712,13 +2027,23 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                     }
                 } else if (cosSurf > 0.0f) {
                     float bsdfPdf = 0.0f;
-                    Vec3f f = (mType == MaterialType::kHair)
-                                  ? EvalHairBSDF(mat, woLocal, wiLocal, &bsdfPdf)
-                                  : EvalLayeredBSDF(mat, scene.materials, woLocal, wiLocal, seed,
-                                                    &bsdfPdf);
+                    Vec3f f(0.0f);
+                    if (mType == MaterialType::kHair) {
+                        f = EvalHairBSDF(mat, woLocal, wiLocal, &bsdfPdf);
+                    } else if (mType == MaterialType::kLayered) {
+                        f = EvalLayeredBSDF(mat, scene.materials, woLocal, wiLocal, seed, &bsdfPdf);
+                    } else if (mType == MaterialType::kPrincipled) {
+                        f = EvalPrincipledUberBSDF(mat, matExtLoc, woLocal, wiLocal, &bsdfPdf,
+                                                   etaIOver, etaTOver, scene.dielectricELut,
+                                                   scene.dielectricEAvgLut, scene.sheenLtcLut);
+                    } else {
+                        f = EvalBSDF(mat, woLocal, wiLocal, &bsdfPdf, &matExtLoc,
+                                     scene.dielectricELut, scene.dielectricEAvgLut,
+                                     scene.sheenLtcLut);
+                    }
                     if ((neeIsDelta || bsdfPdf > 1e-6f) && Luminance(f) > 0.0f) {
                         float misW = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
-                        Vec3f ld = beta * f * neeRad * (cosSurf * misW / neePdf);
+                        Vec3f ld = beta * f * neeRad * (cosSurf * stTerm * misW / neePdf);
                         if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
                         if (IsFinite(ld) && Luminance(ld) > 0.0f) {
                             uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
@@ -1760,10 +2085,22 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
             continue;
         }
 
-        BSDFSample bs =
-            (mType == MaterialType::kHair)
-                ? SampleHairBSDF(mat, woLocal, uBsdf, uChoice)
-                : SampleLayeredBSDF(mat, scene.materials, woLocal, uBsdf, uChoice, seed);
+        BSDFSample bs{};
+        if (mType == MaterialType::kHair) {
+            bs = SampleHairBSDF(mat, woLocal, uBsdf, uChoice);
+        } else if (mType == MaterialType::kLayered) {
+            bs = SampleLayeredBSDF(mat, scene.materials, woLocal, uBsdf, uChoice, seed);
+        } else if (mType == MaterialType::kPrincipled) {
+            bs = SamplePrincipledUberBSDF(mat, matExtLoc, woLocal, uBsdf, uChoice, etaIOver,
+                                          etaTOver, scene.dielectricELut, scene.dielectricEAvgLut,
+                                          scene.sheenLtcLut);
+        } else if (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kGlassMirror) {
+            bs = SampleGlassMirrorBSDF(mat, woLocal, uBsdf, uChoice, etaIOver, etaTOver,
+                                       scene.dielectricELut, scene.dielectricEAvgLut);
+        } else {
+            bs = SampleBSDF(mat, woLocal, uBsdf, uChoice, &matExtLoc, scene.dielectricELut,
+                            scene.dielectricEAvgLut, scene.sheenLtcLut);
+        }
         if (!bs.valid || bs.pdf <= 1e-6f) continue;
 
         Vec3f wiWorld = Normalize(frame.ToWorld(bs.wiLocal));
@@ -1771,9 +2108,27 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
         float4 newBeta4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (heroLambda != 0.0f) {
             bool termSec = false;
-            float4 w4 = EvalSampledBsdfWeight4<3>(scene, mat, matId, woLocal, bs, mediumStack, true,
-                                                  false, 1.0f, mat.eta, heroLambda, seed, &termSec);
+            float4 w4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (mType == MaterialType::kPrincipled && !bs.isDelta) {
+                SampledWavelengths sw = ReconstructHeroWavelengths(heroLambda);
+                float4 f4 =
+                    EvalPrincipledUberBsdfSpectral4(scene, mat, matExtLoc, matId, woLocal,
+                                                    bs.wiLocal, sw, etaIOver, etaTOver, nullptr);
+                w4 = Scale4(f4, cosTerm / fmaxf(1e-7f, bs.pdf));
+                if (isDispersive && bs.isTransmission) {
+                    termSec = true;
+                    w4 = TerminateSecondary4(w4);
+                }
+            } else {
+                w4 = EvalSampledBsdfWeight4<3>(scene, mat, matId, woLocal, bs, mediumStack,
+                                               enteringGlass, isDispersive, etaIOver, etaTOver,
+                                               heroLambda, seed, &termSec);
+            }
             newBeta4 = Mul4(beta4, w4);
+            if (termSec && heroLambda > 0.0f) {
+                heroLambda = -heroLambda;
+                newBeta4 = TerminateSecondary4(newBeta4);
+            }
         } else {
             Vec3f nb = beta * bs.f * (cosTerm / bs.pdf);
             newBeta4 = make_float4(nb.x, nb.y, nb.z, 0.0f);
@@ -1789,9 +2144,11 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
         }
 
         Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
+        uint64_t outStack = bs.isTransmission ? nextTransmittedStack : mediumStack;
         PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(newBeta4), ns, bs.pdf,
-                    pix, bs.isDelta ? kPixelFlagSpecular : 0u, mediumStack, coneWidth,
-                    coneSpread + mat.roughness * 0.25f, rayTime, heroLambda, newBeta4.w);
+                    pix, bs.isDelta ? kPixelFlagSpecular : 0u, outStack, coneWidth,
+                    coneSpread + (bs.isDelta ? 0.0f : mat.roughness * 0.25f), rayTime, heroLambda,
+                    newBeta4.w);
     }
 }
 
@@ -2846,7 +3203,7 @@ __global__ __launch_bounds__(128, 6) void ReSTIRApplyInitialVisKernel(
     }
 }
 
-__global__ __launch_bounds__(128, 4) void ReSTIRTemporalPrepKernel(
+__global__ __launch_bounds__(128, 3) void ReSTIRTemporalPrepKernel(
     DeviceSceneView scene, GpuCamera curCam, GpuCamera prevCam, uint32_t width, uint32_t height,
     PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb, const float* linearMotion,
     const float* objMotionX, const float* objMotionY, const uint32_t* hitSamples,
@@ -3771,7 +4128,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
     outRes.valid[pix] = 2u;
 }
 
-__global__ __launch_bounds__(128, 4) void RestirGiSpatialPrepKernel(
+__global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
     DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t height, uint32_t sampleIdx,
     uint32_t passIdx, uint32_t spatialK, PrimaryGBuffer::View gb, GiReservoirBuffer::View inRes,
     uint32_t* neighborPix, uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
@@ -3892,7 +4249,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiSpatialPrepKernel(
         (curVisMask & 0xFFu) | ((neighVisMask & 0xFFu) << 8u) | ((kAcc & 0xFFu) << 16u);
 }
 
-__global__ __launch_bounds__(128, 4) void RestirGiSpatialCombineKernel(
+__global__ __launch_bounds__(128, 3) void RestirGiSpatialCombineKernel(
     DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t sampleIdx, uint32_t passIdx,
     uint32_t spatialK, PrimaryGBuffer::View gb, GiReservoirBuffer::View inRes,
     GiReservoirBuffer::View outRes, const uint32_t* neighborPix, const uint32_t* visMaskIn,

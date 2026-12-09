@@ -107,7 +107,36 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
         RemapTexId(&m.emissiveTexId, texOffset);
         RemapTexId(&m.extraTexId, texOffset);
         RemapTexId(&m.proceduralNodeIdx, procOffset);
+        if (m.layerBottomMatId != 0xFFFFFFFFu) {
+            m.layerBottomMatId += matOffset;
+        }
         targetScene->materials.push_back(m);
+    }
+    if (!targetScene->materialExt.empty() || !part.materialExt.empty()) {
+        GpuMaterialExt defExt{};
+        InitDefaultMaterialExt(&defExt);
+        if (targetScene->materialExt.size() < matOffset) {
+            targetScene->materialExt.resize(matOffset, defExt);
+        }
+        for (size_t i = 0; i < part.materials.size(); ++i) {
+            GpuMaterialExt ext = (i < part.materialExt.size()) ? part.materialExt[i] : defExt;
+            RemapTexId(&ext.coatTexId, texOffset);
+            RemapTexId(&ext.coatRoughTexId, texOffset);
+            RemapTexId(&ext.coatNormalTexId, texOffset);
+            RemapTexId(&ext.transmissionTexId, texOffset);
+            RemapTexId(&ext.sheenColorTexId, texOffset);
+            RemapTexId(&ext.sheenRoughTexId, texOffset);
+            RemapTexId(&ext.thicknessTexId, texOffset);
+            RemapTexId(&ext.iridescenceTexId, texOffset);
+            RemapTexId(&ext.iridescenceThickTexId, texOffset);
+            RemapTexId(&ext.anisotropyTexId, texOffset);
+            RemapTexId(&ext.roughnessUTexId, texOffset);
+            RemapTexId(&ext.roughnessVTexId, texOffset);
+            RemapTexId(&ext.mixAmountTexId, texOffset);
+            if (ext.mixMatId0 < part.materials.size()) ext.mixMatId0 += matOffset;
+            if (ext.mixMatId1 < part.materials.size()) ext.mixMatId1 += matOffset;
+            targetScene->materialExt.push_back(ext);
+        }
     }
 
     targetScene->areaLights.reserve(targetScene->areaLights.size() + part.areaLights.size());
@@ -133,6 +162,22 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
             ts.lightId += lightOffset;
         }
         targetScene->mesh.shading.push_back(ts);
+    }
+    if (!targetScene->mesh.vertexExtra.empty() || !part.mesh.vertexExtra.empty()) {
+        TriVertexExtra defVe{};
+        defVe.vcol0 = 0xFFFFFFFFu;
+        defVe.vcol1 = 0xFFFFFFFFu;
+        defVe.vcol2 = 0xFFFFFFFFu;
+        if (targetScene->mesh.vertexExtra.size() < triOffset) {
+            targetScene->mesh.vertexExtra.resize(triOffset, defVe);
+        }
+        if (part.mesh.vertexExtra.size() == part.mesh.shading.size()) {
+            targetScene->mesh.vertexExtra.insert(targetScene->mesh.vertexExtra.end(),
+                                                 part.mesh.vertexExtra.begin(),
+                                                 part.mesh.vertexExtra.end());
+        } else {
+            targetScene->mesh.vertexExtra.resize(targetScene->mesh.shading.size(), defVe);
+        }
     }
 
     targetScene->blasMeshes.reserve(targetScene->blasMeshes.size() + part.blasMeshes.size());

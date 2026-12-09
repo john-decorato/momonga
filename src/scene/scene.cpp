@@ -1,6 +1,7 @@
 #include "scene/scene.hpp"
 
 #include "accel/bvh_cache.hpp"
+#include "materials/p2_luts.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -305,12 +306,44 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
     } else {
         dPunctualLights_.Free();
     }
-    dMaterials_.Upload(scene.materials);
+    std::vector<GpuMaterial> mats = scene.materials;
+    if (!scene.materialExt.empty()) {
+        std::vector<GpuMaterialExt> exts = scene.materialExt;
+        GpuMaterialExt defExt{};
+        InitDefaultMaterialExt(&defExt);
+        if (exts.size() < mats.size()) {
+            exts.resize(mats.size(), defExt);
+        }
+        for (size_t i = 0; i < mats.size(); ++i) {
+            if (MaterialExtHasNonDefault(exts[i])) {
+                mats[i].flags |= kMatFlagHasExt;
+            }
+            if (mats[i].type == static_cast<uint32_t>(MaterialType::kPrincipled)) {
+                const bool hasTrans =
+                    (exts[i].transmissionWeight > 0.0f) || (exts[i].subsurfaceWeight > 0.0f) ||
+                    (exts[i].transmissionTexId >= 0) ||
+                    ((mats[i].flags & kMatFlagTransmissionTex) != 0u && mats[i].extraTexId >= 0);
+                if (hasTrans) {
+                    mats[i].category = static_cast<uint32_t>(MaterialCategory::kSpecial);
+                }
+            }
+        }
+        dMaterialExt_.Upload(exts);
+    } else {
+        dMaterialExt_.Free();
+    }
+    for (GpuMaterial& m : mats) {
+        if (m.type == static_cast<uint32_t>(MaterialType::kMix) ||
+            m.type == static_cast<uint32_t>(MaterialType::kInterface)) {
+            m.category = static_cast<uint32_t>(MaterialCategory::kSpecial);
+        }
+    }
+    dMaterials_.Upload(mats);
     hasMatte_ = false;
     hasGlossy_ = false;
     hasGlassMirror_ = false;
     hasSpecial_ = false;
-    for (const GpuMaterial& m : scene.materials) {
+    for (const GpuMaterial& m : mats) {
         auto cat = static_cast<MaterialCategory>(m.category);
         if (cat == MaterialCategory::kMatte) {
             hasMatte_ = true;
@@ -367,6 +400,9 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
     }
 
     dRgb2SpecLut_.Upload(kRgb2SpecLutHost, kRgb2SpecLutFloats);
+    dDielectricELut_.Upload(kDielectricELutHost, kDielectricLutFloats);
+    dDielectricEAvgLut_.Upload(kDielectricEAvgHost, kDielectricAvgFloats);
+    dSheenLtcLut_.Upload(kSheenLtcLutHost, kSheenLtcFloats);
 
     spectralCurveCount_ = static_cast<uint32_t>(scene.spectralCurves.size());
     if (spectralCurveCount_ > 0u) {
@@ -404,6 +440,7 @@ DeviceSceneView SceneResource::View() const {
         v.instanceCount = optix_.InstanceCount();
         v.triGeom = optix_.DeviceTriGeom();
         v.triShading = optix_.DeviceTriShading();
+        v.triVertexExtra = optix_.DeviceTriVertexExtra();
     } else {
         v.bvhNodes = accel_.DeviceNodes();
         v.tlasNodes = accel_.DeviceTLASNodes();
@@ -411,8 +448,10 @@ DeviceSceneView SceneResource::View() const {
         v.instanceCount = accel_.InstanceCount();
         v.triGeom = accel_.DeviceTriGeom();
         v.triShading = accel_.DeviceTriShading();
+        v.triVertexExtra = accel_.DeviceTriVertexExtra();
     }
     v.materials = dMaterials_.Data();
+    v.materialExt = dMaterialExt_.Data();
     v.textures = textures_.DeviceTextures();
     v.textureDims = textures_.DeviceTextureDims();
     v.textureCount = textures_.Count();
@@ -443,6 +482,9 @@ DeviceSceneView SceneResource::View() const {
     v.proceduralNodes = dProceduralNodes_.Data();
     v.proceduralNodeCount = proceduralNodeCount_;
     v.rgb2specLut = dRgb2SpecLut_.Data();
+    v.dielectricELut = dDielectricELut_.Data();
+    v.dielectricEAvgLut = dDielectricEAvgLut_.Data();
+    v.sheenLtcLut = dSheenLtcLut_.Data();
     v.spectralCurves = dSpectralCurves_.Data();
     v.spectralCurveCount = spectralCurveCount_;
     v.spdSamples = dSpdSamples_.Data();

@@ -545,9 +545,13 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         return pHat;
     }
 
+    const GpuMaterialExt* matExt =
+        (scene.materialExt != nullptr && (mat.flags & kMatFlagHasExt) != 0u)
+            ? &scene.materialExt[gb.matId[pix]]
+            : nullptr;
     Vec3f f = (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
                   ? EvalMatteBSDF(mat, woLocal, wiLocal, nullptr)
-                  : EvalGlossyBSDF(mat, woLocal, wiLocal, nullptr);
+                  : EvalGlossyBSDF(mat, woLocal, wiLocal, nullptr, matExt, scene.sheenLtcLut);
     Vec3f contrib = f * rad * geomTerm;
     if (!IsFinite(contrib)) return 0.0f;
     float pHat = Luminance(contrib);

@@ -203,6 +203,7 @@ void OptixBackend::ClearSceneAccel() {
     dInstances_.Free();
     dTriGeom_.Free();
     dTriShading_.Free();
+    dTriVertexExtra_.Free();
     dTriMotion_.Free();
     dInstanceMotion_.Free();
 }
@@ -853,6 +854,11 @@ bool OptixBackend::BuildFlat(const HostTriangleMesh& mesh,
 
         dTriGeom_.Upload(mesh.geom);
         dTriShading_.Upload(mesh.shading);
+        if (mesh.vertexExtra.size() == mesh.geom.size() && !mesh.vertexExtra.empty()) {
+            dTriVertexExtra_.Upload(mesh.vertexExtra);
+        } else {
+            dTriVertexExtra_.Free();
+        }
         impl_->dFlatSbtOffsets.Upload(sbtOffsets);
 
         const TriGeom* endVertPtr = nullptr;
@@ -963,6 +969,9 @@ bool OptixBackend::RefitFlat(const HostTriangleMesh& mesh, cudaStream_t stream) 
 
     dTriGeom_.Upload(mesh.geom);
     dTriShading_.Upload(mesh.shading);
+    if (mesh.vertexExtra.size() == mesh.geom.size() && !mesh.vertexExtra.empty()) {
+        dTriVertexExtra_.Upload(mesh.vertexExtra);
+    }
     impl_->dFlatSbtOffsets.Upload(sbtOffsets);
 
     CUdeviceptr vertPtr = reinterpret_cast<CUdeviceptr>(dTriGeom_.Data());
@@ -1048,14 +1057,18 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
 
     std::vector<TriGeom> packedGeom;
     std::vector<TriShading> packedShading;
+    std::vector<TriVertexExtra> packedVertexExtra;
     std::vector<uint8_t> packedSbtOffsets;
 
+    bool anyExtra = !staticMesh.vertexExtra.empty();
     size_t totalUnique = hasStatic ? staticMesh.geom.size() : 0u;
     for (const auto& bm : blasMeshes) {
         totalUnique += bm.geom.size();
+        if (!bm.vertexExtra.empty()) anyExtra = true;
     }
     packedGeom.reserve(totalUnique);
     packedShading.reserve(totalUnique);
+    if (anyExtra) packedVertexExtra.reserve(totalUnique);
     packedSbtOffsets.reserve(totalUnique);
 
     for (uint32_t bi = 0; bi < totalBlasSlots; ++bi) {
@@ -1074,6 +1087,18 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
         blasLocalBounds[bi] = lb;
         packedGeom.insert(packedGeom.end(), mesh.geom.begin(), mesh.geom.end());
         packedShading.insert(packedShading.end(), mesh.shading.begin(), mesh.shading.end());
+        if (anyExtra) {
+            if (mesh.vertexExtra.size() == mesh.geom.size()) {
+                packedVertexExtra.insert(packedVertexExtra.end(), mesh.vertexExtra.begin(),
+                                         mesh.vertexExtra.end());
+            } else {
+                TriVertexExtra def{};
+                def.vcol0 = 0xFFFFFFFFu;
+                def.vcol1 = 0xFFFFFFFFu;
+                def.vcol2 = 0xFFFFFFFFu;
+                packedVertexExtra.insert(packedVertexExtra.end(), mesh.geom.size(), def);
+            }
+        }
     }
 
     if (packedGeom.empty() && !hasSpheres && !hasCurves) return true;
@@ -1082,6 +1107,11 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
     if (!packedGeom.empty()) {
         dTriGeom_.Upload(packedGeom);
         dTriShading_.Upload(packedShading);
+        if (!packedVertexExtra.empty()) {
+            dTriVertexExtra_.Upload(packedVertexExtra);
+        } else {
+            dTriVertexExtra_.Free();
+        }
         DeviceBuffer<uint8_t> dSbtOffsets;
         dSbtOffsets.Upload(packedSbtOffsets);
 

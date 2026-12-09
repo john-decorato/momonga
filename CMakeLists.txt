@@ -111,6 +111,7 @@ set(PBRT_CORE_SOURCES
     src/lights/ies_loader.cpp
     src/lights/physical_sky.cpp
     src/media/volume_grid.cpp
+    src/materials/p2_luts.cpp
     src/scene/animation.cpp
     src/scene/scene.cpp
     src/scene/builtin_scenes.cpp

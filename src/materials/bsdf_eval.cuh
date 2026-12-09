@@ -5,43 +5,82 @@
 #include "materials/material.cuh"
 #include "materials/microfacet.cuh"
 #include "materials/multiscatter_lut.cuh"
+#include "materials/p2_luts.cuh"
 #include "materials/thin_film.cuh"
 #include "sampling/distributions.cuh"
 
 namespace pbrt {
 
-PBRT_HD Vec3f EvalOrenNayar(const Vec3f& kd, float roughness, const Vec3f& wo, const Vec3f& wi) {
-    if (roughness <= 0.0f) {
+#if defined(__CUDA_ARCH__)
+#define PBRT_BSDF_NOINLINE __device__ __noinline__
+#else
+#define PBRT_BSDF_NOINLINE inline
+#endif
+
+enum class TransportMode : uint8_t {
+    kRadiance = 0,
+    kImportance = 1,
+};
+
+PBRT_HD float AdjointShadingNormalFactor(const Normal3f& ng, const Normal3f& ns,
+                                         const Vec3f& woWorld, const Vec3f& wiWorld,
+                                         TransportMode mode) {
+    if (mode == TransportMode::kRadiance) return 1.0f;
+    float denom = fabsf(Dot(wiWorld, ng)) * fabsf(Dot(woWorld, ns));
+    if (denom <= 1e-8f) return 0.0f;
+    return (fabsf(Dot(woWorld, ng)) * fabsf(Dot(wiWorld, ns))) / denom;
+}
+
+// Energy-Preserving Oren-Nayar (EON, Portanier / Hermes 2024, OpenPBR Diffuse)
+PBRT_HD float EonDirectionalAlbedo(float mu, float r) {
+    float c1 = 0.5f - 2.0f / (3.0f * kPi);
+    float af = 1.0f / (1.0f + c1 * r);
+    float g = 0.289203f + mu * (-0.325200f + mu * (-0.096477f + mu * (0.083425f + mu * 0.050200f)));
+    return Clamp(af * (1.0f + r * g), 0.01f, 1.0f);
+}
+
+PBRT_HD Vec3f EvalEonDiffuse(const Vec3f& kd, float roughness, const Vec3f& wo, const Vec3f& wi) {
+    float r = Clamp(roughness, 0.0f, 1.0f);
+    if (r <= 0.0f) {
         return kd * kInvPi;
     }
-    float sigma = roughness * kPiOver2;
-    float sigma2 = sigma * sigma;
-    float A = 1.0f - (sigma2 / (2.0f * (sigma2 + 0.33f)));
-    float B = 0.45f * sigma2 / (sigma2 + 0.09f);
+    float c1 = 0.5f - 2.0f / (3.0f * kPi);
+    float af = 1.0f / (1.0f + c1 * r);
+    float muI = Clamp(AbsCosTheta(wi), 1e-6f, 1.0f);
+    float muO = Clamp(AbsCosTheta(wo), 1e-6f, 1.0f);
+    float s = wi.x * wo.x + wi.y * wo.y;
+    float t = (s > 0.0f) ? fmaxf(muI, muO) : 1.0f;
+    float fSs = af * (1.0f + r * (s / t)) * kInvPi;
 
-    float sinThetaI = SinTheta(wi);
-    float sinThetaO = SinTheta(wo);
-    float maxCos = 0.0f;
-    if (sinThetaI > 1e-4f && sinThetaO > 1e-4f) {
-        float dCos = CosPhi(wi) * CosPhi(wo) + SinPhi(wi) * SinPhi(wo);
-        maxCos = fmaxf(0.0f, dCos);
-    }
-    float sinAlpha = 0.0f;
-    float tanBeta = 0.0f;
-    if (AbsCosTheta(wi) > AbsCosTheta(wo)) {
-        sinAlpha = sinThetaO;
-        tanBeta = sinThetaI / fmaxf(1e-6f, AbsCosTheta(wi));
-    } else {
-        sinAlpha = sinThetaI;
-        tanBeta = sinThetaO / fmaxf(1e-6f, AbsCosTheta(wo));
-    }
-    return kd * kInvPi * (A + B * maxCos * sinAlpha * tanBeta);
+    float eO = EonDirectionalAlbedo(muO, r);
+    float eI = EonDirectionalAlbedo(muI, r);
+    float eAvg = Clamp(af * (1.0f + r * 0.074260f), 0.01f, 0.9999f);
+    Vec3f kdC = ClampVec(kd, 0.0f, 1.0f);
+    Vec3f rhoMs = (kdC * kdC * eAvg) / Max(Vec3f(1e-5f), Vec3f(1.0f) - kdC * (1.0f - eAvg));
+    Vec3f fMs = rhoMs * ((1.0f - eO) * (1.0f - eI) / (kPi * fmaxf(1e-5f, 1.0f - eAvg)));
+    return Max(Vec3f(0.0f), kd * fSs + fMs);
+}
+
+PBRT_HD Vec3f EvalOrenNayar(const Vec3f& kd, float roughness, const Vec3f& wo, const Vec3f& wi) {
+    return EvalEonDiffuse(kd, roughness, wo, wi);
 }
 
 PBRT_HD float SchlickPow5(float cosTheta) {
     float u = Clamp(1.0f - cosTheta, 0.0f, 1.0f);
     float u2 = u * u;
     return u2 * u2 * u;
+}
+
+// OpenPBR F82-tint conductor Fresnel (f82Tint == 1,1,1 reduces identically to Schlick)
+PBRT_HD Vec3f FresnelF82(float cosTheta, const Vec3f& f0, const Vec3f& f82Tint) {
+    float c = Clamp(cosTheta, 0.0f, 1.0f);
+    Vec3f fSchlick = f0 + (Vec3f(1.0f) - f0) * SchlickPow5(c);
+    Vec3f fSchlick82 = f0 + (Vec3f(1.0f) - f0) * 0.46266437f;
+    Vec3f b = (fSchlick82 - f82Tint * fSchlick82) * 17.651385f;
+    float om = 1.0f - c;
+    float om2 = om * om;
+    float weight = c * om2 * om2 * om2;
+    return ClampVec(fSchlick - b * weight, 0.0f, 1.0f);
 }
 
 PBRT_HD Vec3f ComputeConductorFAvg(const Vec3f& eta, const Vec3f& k) {
@@ -77,7 +116,13 @@ PBRT_HD float TranslucentReflectProb(const GpuMaterial& mat) {
 PBRT_HD float ClearcoatProb(const GpuMaterial& mat) {
     if (static_cast<MaterialType>(mat.type) != MaterialType::kPrincipled) return 0.0f;
     float cc = Clamp(mat.clearcoat, 0.0f, 1.0f);
-    return (cc > 1e-4f) ? (cc * 0.25f) : 0.0f;
+    return (cc > 1e-4f) ? Clamp(cc * 0.25f, 0.0f, 0.4f) : 0.0f;
+}
+
+PBRT_HD float SheenProb(const GpuMaterial& mat) {
+    if (static_cast<MaterialType>(mat.type) != MaterialType::kPrincipled) return 0.0f;
+    if (Luminance(mat.sheenColor) <= 1e-4f) return 0.0f;
+    return Clamp(0.25f * MaxComponent(mat.sheenColor), 0.05f, 0.35f);
 }
 
 PBRT_HD float GlossySpecProb(const GpuMaterial& mat) {
@@ -106,11 +151,11 @@ PBRT_HD Vec3f EvalMatteBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f
         float pRefl = TranslucentReflectProb(mat);
         if (wi.z > 0.0f) {
             if (pdfOut != nullptr) *pdfOut = pRefl * CosineHemispherePdf(wi.z);
-            return mat.albedo * kInvPi;
+            return EvalEonDiffuse(mat.albedo, mat.roughness, wo, wi);
         }
         if (wi.z < 0.0f) {
             if (pdfOut != nullptr) *pdfOut = (1.0f - pRefl) * CosineHemispherePdf(-wi.z);
-            return mat.k * kInvPi;
+            return EvalEonDiffuse(mat.k, mat.roughness, wo, Vec3f(wi.x, wi.y, -wi.z));
         }
         return Vec3f(0.0f);
     }
@@ -155,10 +200,82 @@ PBRT_HD Vec3f ComputeReciprocalDiffAtten(float cosO, float cosI, float rMean, co
     return Max(Vec3f(0.0f), Vec3f(1.0f) - Max(specEO, specEI));
 }
 
+PBRT_BSDF_NOINLINE float4 ApplyPrincipledSheenAndCoat(float coatAlbLum, Vec3f sheenColor,
+                                                      float sheenRoughness, float clearcoat,
+                                                      float clearcoatRoughness,
+                                                      const GpuMaterialExt* matExt,
+                                                      const float* sheenLtcLut, Vec3f baseBrdfIn,
+                                                      float basePdfIn, Vec3f wo, Vec3f wi) {
+    Vec3f wh = Normalize(wo + wi);
+    float woDotWh = fmaxf(1e-6f, Dot(wo, wh));
+    Vec3f baseBrdf = baseBrdfIn;
+    float cosO = wo.z;
+    float cosI = wi.z;
+    float shProb = (Luminance(sheenColor) > 1e-4f)
+                       ? Clamp(0.25f * MaxComponent(sheenColor), 0.05f, 0.35f)
+                       : 0.0f;
+    float basePdf = basePdfIn;
+    if (shProb > 0.0f) {
+        float sheenPdf = 0.0f;
+        Vec3f fSheen = EvalLtcSheen(sheenLtcLut, sheenColor, sheenRoughness, wo, wi, &sheenPdf);
+        float sheenAtten =
+            1.0f - MaxComponent(sheenColor) *
+                       fmaxf(SheenDirectionalAlbedoLtc(sheenLtcLut, cosO, sheenRoughness),
+                             SheenDirectionalAlbedoLtc(sheenLtcLut, cosI, sheenRoughness));
+        baseBrdf = baseBrdf * Clamp(sheenAtten, 0.0f, 1.0f) + fSheen;
+        basePdf = Lerp(shProb, basePdf, sheenPdf);
+    }
+
+    float cc = Clamp(clearcoat, 0.0f, 1.0f);
+    float ccProb = (cc > 1e-4f) ? Clamp(cc * 0.25f, 0.0f, 0.4f) : 0.0f;
+    if (ccProb > 0.0f) {
+        float aCC = RoughnessToAlpha(clearcoatRoughness);
+        float coatAniso = (matExt != nullptr) ? Clamp(matExt->coatAnisotropy, -0.95f, 0.95f) : 0.0f;
+        float aspect = sqrtf(1.0f - 0.9f * fabsf(coatAniso));
+        float axC = fmaxf(1e-4f, (coatAniso >= 0.0f) ? (aCC / aspect) : (aCC * aspect));
+        float ayC = fmaxf(1e-4f, (coatAniso >= 0.0f) ? (aCC * aspect) : (aCC / aspect));
+        float Dc = GGX_D(wh, axC, ayC);
+        float Gc = GGX_G(wo, wi, axC, ayC);
+        float coatIor = (matExt != nullptr) ? fmaxf(1.01f, matExt->coatIor) : 1.5f;
+        float f0Coat = (coatIor - 1.0f) / (coatIor + 1.0f);
+        f0Coat *= f0Coat;
+        float Fc = f0Coat + (1.0f - f0Coat) * SchlickPow5(woDotWh);
+        float fCC = cc * Fc * Dc * Gc / (4.0f * cosO * cosI);
+        float coatAttenO = cc * (f0Coat + (1.0f - f0Coat) * SchlickPow5(cosO));
+        float coatAttenI = cc * (f0Coat + (1.0f - f0Coat) * SchlickPow5(cosI));
+        float baseAtten = 1.0f - fmaxf(coatAttenO, coatAttenI);
+
+        Vec3f coatMod(baseAtten);
+        if (matExt != nullptr) {
+            coatMod = coatMod * Lerp(cc, Vec3f(1.0f), ClampVec(matExt->coatColor, 0.0f, 1.0f));
+            float coatDarken = Clamp(matExt->coatDarkening, 0.0f, 1.0f);
+            if (coatDarken > 0.0f) {
+                float fAvgCoat = f0Coat + (1.0f - f0Coat) * (1.0f / 21.0f);
+                float kr = Clamp(1.0f - (1.0f - fAvgCoat) / (coatIor * coatIor), 0.0f, 0.95f);
+                float baseAlb = Clamp(coatAlbLum, 0.0f, 1.0f);
+                float darkenS = baseAlb / fmaxf(1e-4f, 1.0f - kr * (1.0f - baseAlb));
+                coatMod = coatMod * Lerp(cc * coatDarken, 1.0f, Clamp(darkenS, 0.0f, 1.0f));
+            }
+        }
+
+        float ccPdf = PdfGGXVNDF(wo, wh, axC, ayC) / fmaxf(1e-6f, 4.0f * woDotWh);
+        Vec3f out = baseBrdf * coatMod + Vec3f(fCC);
+        return make_float4(out.x, out.y, out.z, Lerp(ccProb, basePdf, ccPdf));
+    }
+
+    return make_float4(baseBrdf.x, baseBrdf.y, baseBrdf.z, basePdf);
+}
+
 PBRT_HD Vec3f EvalGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi,
-                             float* pdfOut = nullptr) {
+                             float* pdfOut = nullptr, const GpuMaterialExt* matExt = nullptr,
+                             const float* sheenLtcLut = nullptr) {
     if (pdfOut != nullptr) *pdfOut = 0.0f;
     if (!SameHemisphere(wo, wi) || wo.z <= 0.0f || wi.z <= 0.0f) {
+        return Vec3f(0.0f);
+    }
+
+    auto type = static_cast<MaterialType>(mat.type);
+    if (type == MaterialType::kMetal && mat.roughness < 0.005f && mat.roughnessV < 0.005f) {
         return Vec3f(0.0f);
     }
 
@@ -177,7 +294,6 @@ PBRT_HD Vec3f EvalGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3
     float vndfPdf = PdfGGXVNDF(wo, wh, ax, ay);
     float specPdf = vndfPdf / fmaxf(1e-6f, 4.0f * woDotWh);
 
-    auto type = static_cast<MaterialType>(mat.type);
     float rMean = 0.5f * (mat.roughness + mat.roughnessV);
     if (type == MaterialType::kMetal) {
         Vec3f F = FresnelConductor(woDotWh, Vec3f(1.0f), mat.specular, mat.k);
@@ -209,7 +325,9 @@ PBRT_HD Vec3f EvalGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3
         Vec3f diff = (28.0f / (23.0f * kPi)) * mat.albedo * (Vec3f(1.0f) - mat.specular) *
                      (1.0f - SchlickPow5(0.5f * cosI)) * (1.0f - SchlickPow5(0.5f * cosO));
         Vec3f F = mat.specular + (Vec3f(1.0f) - mat.specular) * SchlickPow5(woDotWh);
-        Vec3f spec = F * (D / (4.0f * fmaxf(1e-6f, fabsf(woDotWh) * fmaxf(cosI, cosO))));
+        Vec3f fAvgSub = mat.specular + (Vec3f(1.0f) - mat.specular) * (1.0f / 21.0f);
+        Vec3f spec = F * (D * G / (4.0f * cosO * cosI)) +
+                     EvalKullaContyMultiScatter(fAvgSub, cosO, cosI, rMean);
         float specProb = GlossySpecProb(mat);
         if (pdfOut != nullptr) {
             *pdfOut = Lerp(specProb, CosineHemispherePdf(cosI), specPdf);
@@ -217,16 +335,20 @@ PBRT_HD Vec3f EvalGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3
         return diff + spec;
     }
 
-    // kPrincipled: metallic-roughness PBRT/Disney blend + KHR_materials_specular + clearcoat +
-    // sheen + iridescence
+    // kPrincipled: EON diffuse + F82 metallic-roughness + KHR_materials_specular + clearcoat +
+    // Zeltner LTC sheen + iridescence
     float m = Clamp(mat.metallic, 0.0f, 1.0f);
     float f0Base = ((mat.eta - 1.0f) / (mat.eta + 1.0f));
     f0Base *= f0Base;
     float specFac = Clamp(mat.specularFactor, 0.0f, 1.0f);
+    float tintFac = (matExt != nullptr) ? Clamp(matExt->specularTintFactor, 0.0f, 1.0f) : 1.0f;
     Vec3f dielectricF0 = Min(Vec3f(f0Base) * mat.specular, Vec3f(1.0f)) * specFac;
     Vec3f f0 = Lerp(m, dielectricF0, mat.albedo);
     Vec3f f90 = Lerp(m, Vec3f(specFac), Vec3f(1.0f));
-    Vec3f F = f0 + (f90 - f0) * SchlickPow5(woDotWh);
+    Vec3f f82Tint = Lerp(tintFac, Vec3f(1.0f), ClampVec(mat.specular, 0.0f, 1.0f));
+    Vec3f F_diel = dielectricF0 + (Vec3f(specFac) - dielectricF0) * SchlickPow5(woDotWh);
+    Vec3f F_met = FresnelF82(woDotWh, mat.albedo, f82Tint);
+    Vec3f F = Lerp(m, F_diel, F_met);
     if (mat.iridescence > 1e-4f) {
         Vec3f fIrid = EvalIridescenceFresnel(woDotWh, mat.iridescenceIor,
                                              mat.iridescenceThicknessNm, f0, mat.eta);
@@ -242,72 +364,92 @@ PBRT_HD Vec3f EvalGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3
         fMacroI = Max(fMacroI, F);
     }
     Vec3f kD = ComputeReciprocalDiffAtten(cosO, cosI, rMean, fMacroO, fMacroI, fAvg);
-    Vec3f diff = mat.albedo * kD * ((1.0f - m) * kInvPi);
+    Vec3f diff = EvalEonDiffuse(mat.albedo * kD * (1.0f - m), mat.roughness, wo, wi);
     Vec3f spec = F * (D * G / (4.0f * cosO * cosI)) + fMs;
     Vec3f baseBrdf = diff + spec;
-    if (Luminance(mat.sheenColor) > 1e-4f) {
-        Vec3f fSheen = EvalCharlieSheen(mat.sheenColor, mat.sheenRoughness, wo, wi);
-        float sheenAtten = 1.0f - MaxComponent(mat.sheenColor) *
-                                      fmaxf(SheenDirectionalAlbedo(cosO, mat.sheenRoughness),
-                                            SheenDirectionalAlbedo(cosI, mat.sheenRoughness));
-        baseBrdf = baseBrdf * Clamp(sheenAtten, 0.0f, 1.0f) + fSheen;
-    }
 
     float specProb = GlossySpecProb(mat);
     float basePdf = Lerp(specProb, CosineHemispherePdf(cosI), specPdf);
-
-    float ccProb = ClearcoatProb(mat);
-    if (ccProb > 0.0f) {
-        float cc = Clamp(mat.clearcoat, 0.0f, 1.0f);
-        float aCC = RoughnessToAlpha(mat.clearcoatRoughness);
-        float Dc = GGX_D(wh, aCC, aCC);
-        float Gc = GGX_G(wo, wi, aCC, aCC);
-        float Fc = 0.04f + 0.96f * SchlickPow5(woDotWh);
-        float fCC = cc * Fc * Dc * Gc / (4.0f * cosO * cosI);
-        float coatAttenO = cc * (0.04f + 0.96f * SchlickPow5(cosO));
-        float coatAttenI = cc * (0.04f + 0.96f * SchlickPow5(cosI));
-        float baseAtten = 1.0f - fmaxf(coatAttenO, coatAttenI);
-
-        float ccPdf = PdfGGXVNDF(wo, wh, aCC, aCC) / fmaxf(1e-6f, 4.0f * woDotWh);
-        if (pdfOut != nullptr) {
-            *pdfOut = Lerp(ccProb, basePdf, ccPdf);
-        }
-        return baseBrdf * baseAtten + Vec3f(fCC);
+    if (SheenProb(mat) > 0.0f || ClearcoatProb(mat) > 0.0f || matExt != nullptr) {
+        float4 res = ApplyPrincipledSheenAndCoat(
+            Luminance(mat.albedo), mat.sheenColor, mat.sheenRoughness, mat.clearcoat,
+            mat.clearcoatRoughness, matExt, sheenLtcLut, baseBrdf, basePdf, wo, wi);
+        if (pdfOut != nullptr) *pdfOut = res.w;
+        return Vec3f(res.x, res.y, res.z);
     }
-
     if (pdfOut != nullptr) {
         *pdfOut = basePdf;
     }
     return baseBrdf;
 }
 
+PBRT_BSDF_NOINLINE Vec3f SamplePrincipledExtendedDir(float ccProb, float ccRough, float shProb,
+                                                     float shRough, float specProb, float roughU,
+                                                     float roughV, const GpuMaterialExt* matExt,
+                                                     const float* sheenLtcLut, Vec3f wo, Vec2f u,
+                                                     float uChoice) {
+    if (ccProb > 0.0f && uChoice < ccProb) {
+        float aCC = RoughnessToAlpha(ccRough);
+        float coatAniso = (matExt != nullptr) ? Clamp(matExt->coatAnisotropy, -0.95f, 0.95f) : 0.0f;
+        float aspect = sqrtf(1.0f - 0.9f * fabsf(coatAniso));
+        float axC = fmaxf(1e-4f, (coatAniso >= 0.0f) ? (aCC / aspect) : (aCC * aspect));
+        float ayC = fmaxf(1e-4f, (coatAniso >= 0.0f) ? (aCC * aspect) : (aCC / aspect));
+        Vec3f wh = SampleGGXVNDF(wo, axC, ayC, u);
+        return Reflect(wo, wh);
+    }
+    float uRem = (ccProb > 0.0f) ? ((uChoice - ccProb) / fmaxf(1e-6f, 1.0f - ccProb)) : uChoice;
+    if (shProb > 0.0f && uRem < shProb) {
+        return SampleLtcSheen(sheenLtcLut, shRough, wo, u, nullptr);
+    }
+    float uBase = (shProb > 0.0f) ? ((uRem - shProb) / fmaxf(1e-6f, 1.0f - shProb)) : uRem;
+    if (uBase < specProb) {
+        float ax = RoughnessToAlpha(roughU);
+        float ay = RoughnessToAlpha(roughV);
+        Vec3f wh = SampleGGXVNDF(wo, ax, ay, u);
+        return Reflect(wo, wh);
+    }
+    return SampleCosineHemisphere(u);
+}
+
 PBRT_HD BSDFSample SampleGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec2f& u,
-                                    float uChoice) {
+                                    float uChoice, const GpuMaterialExt* matExt = nullptr,
+                                    const float* sheenLtcLut = nullptr) {
     BSDFSample s;
     if (wo.z <= 0.0f) return s;
 
-    float ax = RoughnessToAlpha(mat.roughness);
-    float ay = RoughnessToAlpha(mat.roughnessV);
     auto type = static_cast<MaterialType>(mat.type);
     if (type == MaterialType::kMetal) {
+        if (mat.roughness < 0.005f && mat.roughnessV < 0.005f) {
+            s.wiLocal = Vec3f(-wo.x, -wo.y, wo.z);
+            Vec3f F = FresnelConductor(wo.z, Vec3f(1.0f), mat.specular, mat.k);
+            s.f = F / fmaxf(1e-6f, AbsCosTheta(s.wiLocal));
+            s.pdf = 1.0f;
+            s.isDelta = true;
+            s.valid = true;
+            return s;
+        }
+        float ax = RoughnessToAlpha(mat.roughness);
+        float ay = RoughnessToAlpha(mat.roughnessV);
         Vec3f wh = SampleGGXVNDF(wo, ax, ay, u);
         s.wiLocal = Reflect(wo, wh);
         if (s.wiLocal.z <= 0.0f) return s;
-        s.f = EvalGlossyBSDF(mat, wo, s.wiLocal, &s.pdf);
+        s.f = EvalGlossyBSDF(mat, wo, s.wiLocal, &s.pdf, matExt, sheenLtcLut);
         s.valid = (s.pdf > 1e-6f);
         return s;
     }
 
     float ccProb = ClearcoatProb(mat);
-    if (ccProb > 0.0f && uChoice < ccProb) {
-        float aCC = RoughnessToAlpha(mat.clearcoatRoughness);
-        Vec3f wh = SampleGGXVNDF(wo, aCC, aCC, u);
-        s.wiLocal = Reflect(wo, wh);
+    float shProb = SheenProb(mat);
+    if (ccProb > 0.0f || shProb > 0.0f || matExt != nullptr) {
+        s.wiLocal = SamplePrincipledExtendedDir(
+            ccProb, mat.clearcoatRoughness, shProb, mat.sheenRoughness, GlossySpecProb(mat),
+            mat.roughness, mat.roughnessV, matExt, sheenLtcLut, wo, u, uChoice);
         if (s.wiLocal.z <= 0.0f) return s;
     } else {
-        float uRem = (ccProb > 0.0f) ? ((uChoice - ccProb) / fmaxf(1e-6f, 1.0f - ccProb)) : uChoice;
         float specProb = GlossySpecProb(mat);
-        if (uRem < specProb) {
+        if (uChoice < specProb) {
+            float ax = RoughnessToAlpha(mat.roughness);
+            float ay = RoughnessToAlpha(mat.roughnessV);
             Vec3f wh = SampleGGXVNDF(wo, ax, ay, u);
             s.wiLocal = Reflect(wo, wh);
             if (s.wiLocal.z <= 0.0f) return s;
@@ -316,7 +458,7 @@ PBRT_HD BSDFSample SampleGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, con
         }
     }
 
-    s.f = EvalGlossyBSDF(mat, wo, s.wiLocal, &s.pdf);
+    s.f = EvalGlossyBSDF(mat, wo, s.wiLocal, &s.pdf, matExt, sheenLtcLut);
     s.valid = (s.pdf > 1e-6f);
     return s;
 }
@@ -326,7 +468,9 @@ PBRT_HD BSDFSample SampleGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, con
 // ---------------------------------------------------------------------------
 PBRT_HD float EvalGlassMirrorGeom(float roughness, float roughnessV, float etaMat, uint32_t flags,
                                   const Vec3f& wo, const Vec3f& wi, float* pdfOut = nullptr,
-                                  float etaIOverride = -1.0f, float etaTOverride = -1.0f) {
+                                  float etaIOverride = -1.0f, float etaTOverride = -1.0f,
+                                  const float* dielectricELut = nullptr,
+                                  const float* dielectricEAvgLut = nullptr) {
     if (pdfOut != nullptr) *pdfOut = 0.0f;
     if (roughness < 0.005f && roughnessV < 0.005f) {
         return 0.0f;
@@ -348,103 +492,128 @@ PBRT_HD float EvalGlassMirrorGeom(float roughness, float roughnessV, float etaMa
     Vec3f woPos = entering ? wo : -wo;
     Vec3f wiPos = (cosI > 0.0f) ? wi : -wi;
 
-    if (!reflect && thinWalled) {
+    float rMeanGlass = 0.5f * (roughness + roughnessV);
+    float etaRel = thinWalled ? etaMat : (etaT / fmaxf(1e-4f, etaI));
+    float etaBig = (etaRel >= 1.0f) ? etaRel : (1.0f / fmaxf(1e-4f, etaRel));
+    float f0B = (etaBig - 1.0f) / fmaxf(1e-4f, etaBig + 1.0f);
+    f0B *= f0B;
+    float fAvgEnter = f0B + (1.0f - f0B) * (1.0f / 21.0f);
+    float ratioR = thinWalled
+                       ? fAvgEnter
+                       : ((etaRel >= 1.0f)
+                              ? fAvgEnter
+                              : Clamp(1.0f - (1.0f - fAvgEnter) / (etaRel * etaRel), 0.0f, 0.99f));
+
+    float eO = 1.0f;
+    if (rMeanGlass > 0.02f) {
+        eO = thinWalled ? LookupGgxE(fabsf(cosO), rMeanGlass)
+                        : LookupDielectricE(dielectricELut, fabsf(cosO), rMeanGlass, etaRel);
+    }
+    float msProb = (rMeanGlass > 0.02f) ? Clamp(1.0f - eO, 0.0f, 0.5f) : 0.0f;
+
+    if (thinWalled && !reflect) {
         Vec3f wiMirroredPos = entering ? Vec3f(wi.x, wi.y, -wi.z) : Vec3f(-wi.x, -wi.y, wi.z);
+        float ssTerm = 0.0f;
+        float ssPdf = 0.0f;
         Vec3f whThin = woPos + wiMirroredPos;
         float whThinLen2 = LengthSquared(whThin);
-        if (whThinLen2 <= 1e-12f) return 0.0f;
-        whThin = whThin / sqrtf(whThinLen2);
-        if (whThin.z <= 0.0f) whThin = -whThin;
-        float woDotWhThin = Dot(woPos, whThin);
-        if (woDotWhThin <= 1e-6f) return 0.0f;
-        float Fthin = FresnelDielectric(woDotWhThin, 1.0f, etaMat);
-        float D = GGX_D(whThin, ax, ay);
-        float G = GGX_G(woPos, wiMirroredPos, ax, ay);
-        float thinPdf = PdfGGXVNDF(woPos, whThin, ax, ay);
-        float rMeanThin = 0.5f * (roughness + roughnessV);
+        if (whThinLen2 > 1e-12f) {
+            whThin = whThin / sqrtf(whThinLen2);
+            if (whThin.z <= 0.0f) whThin = -whThin;
+            float woDotWhThin = Dot(woPos, whThin);
+            if (woDotWhThin > 1e-6f) {
+                float Fthin = FresnelDielectric(woDotWhThin, 1.0f, etaMat);
+                float D = GGX_D(whThin, ax, ay);
+                float G = GGX_G(woPos, wiMirroredPos, ax, ay);
+                float thinPdf = PdfGGXVNDF(woPos, whThin, ax, ay);
+                ssTerm = (1.0f - Fthin) * D * G / (4.0f * fabsf(cosO) * fabsf(cosI));
+                ssPdf = (1.0f - Fthin) * thinPdf / fmaxf(1e-6f, 4.0f * woDotWhThin);
+            }
+        }
         float msThin = 0.0f;
-        if (rMeanThin > 0.02f) {
-            float eo = LookupGgxE(fabsf(cosO), rMeanThin);
-            float ei = LookupGgxE(fabsf(cosI), rMeanThin);
-            float eAvg = LookupGgxEAvg(rMeanThin);
-            float f0 = (etaMat - 1.0f) / fmaxf(1e-4f, etaMat + 1.0f);
-            float fAvg = f0 * f0 + (1.0f - f0 * f0) * (1.0f / 21.0f);
-            msThin = (1.0f - fAvg) * (1.0f - eo) * (1.0f - ei) / (kPi * fmaxf(1e-4f, 1.0f - eAvg));
+        if (rMeanGlass > 0.02f) {
+            float eI = LookupGgxE(fabsf(cosI), rMeanGlass);
+            float eAvg = LookupGgxEAvg(rMeanGlass);
+            msThin =
+                (1.0f - ratioR) * (1.0f - eO) * (1.0f - eI) / (kPi * fmaxf(1e-4f, 1.0f - eAvg));
         }
         if (pdfOut != nullptr) {
-            *pdfOut = (1.0f - Fthin) * thinPdf / fmaxf(1e-6f, 4.0f * woDotWhThin);
+            *pdfOut = Lerp(msProb, ssPdf, (1.0f - ratioR) * CosineHemispherePdf(fabsf(cosI)));
         }
-        return (1.0f - Fthin) * D * G / (4.0f * fabsf(cosO) * fabsf(cosI)) + msThin;
+        return ssTerm + msThin;
     }
 
+    float ssTerm = 0.0f;
+    float ssPdf = 0.0f;
     Vec3f whRaw = reflect ? (wo + wi) : (wo * etaI + wi * etaT);
     float whLen2 = LengthSquared(whRaw);
-    if (whLen2 <= 1e-12f) return 0.0f;
-    Vec3f wh = whRaw / sqrtf(whLen2);
-    if (wh.z < 0.0f) wh = -wh;
-
-    Vec3f whVis = entering ? wh : -wh;
-    float woDotWhVis = Dot(wo, whVis);
-    float wiDotWhVis = Dot(wi, whVis);
-    if (woDotWhVis <= 1e-6f) return 0.0f;
-
-    float F = FresnelDielectric(woDotWhVis, etaI, etaT);
-    float vndfPdf = PdfGGXVNDF(woPos, wh, ax, ay);
-    float rMeanGlass = 0.5f * (roughness + roughnessV);
-    float f0Glass = (etaT - etaI) / fmaxf(1e-4f, etaT + etaI);
-    f0Glass *= f0Glass;
-    float fAvgGlass = f0Glass + (1.0f - f0Glass) * (1.0f / 21.0f);
-    float msGeomGlass = 0.0f;
-    if (rMeanGlass > 0.02f) {
-        float eoGlass = LookupGgxE(fabsf(cosO), rMeanGlass);
-        float eiGlass = LookupGgxE(fabsf(cosI), rMeanGlass);
-        float eAvgGlass = LookupGgxEAvg(rMeanGlass);
-        msGeomGlass = (1.0f - eoGlass) * (1.0f - eiGlass) / (kPi * fmaxf(1e-4f, 1.0f - eAvgGlass));
-    }
-
-    if (reflect) {
-        if (wiDotWhVis <= 1e-6f) return 0.0f;
-        float D = GGX_D(wh, ax, ay);
-        float G = GGX_G(woPos, wiPos, ax, ay);
-        float fr = F * D * G / (4.0f * fabsf(cosO) * fabsf(cosI)) + fAvgGlass * msGeomGlass;
-        if (pdfOut != nullptr) {
-            *pdfOut = F * vndfPdf / fmaxf(1e-6f, 4.0f * woDotWhVis);
+    if (whLen2 > 1e-12f) {
+        Vec3f wh = whRaw / sqrtf(whLen2);
+        if (wh.z < 0.0f) wh = -wh;
+        Vec3f whVis = entering ? wh : -wh;
+        float woDotWhVis = Dot(wo, whVis);
+        float wiDotWhVis = Dot(wi, whVis);
+        if (woDotWhVis > 1e-6f) {
+            float F = FresnelDielectric(woDotWhVis, etaI, etaT);
+            float vndfPdf = PdfGGXVNDF(woPos, wh, ax, ay);
+            if (reflect) {
+                if (wiDotWhVis > 1e-6f) {
+                    float D = GGX_D(wh, ax, ay);
+                    float G = GGX_G(woPos, wiPos, ax, ay);
+                    ssTerm = F * D * G / (4.0f * fabsf(cosO) * fabsf(cosI));
+                    ssPdf = F * vndfPdf / fmaxf(1e-6f, 4.0f * woDotWhVis);
+                }
+            } else if (wiDotWhVis < -1e-6f) {
+                float denom = woDotWhVis * etaI + wiDotWhVis * etaT;
+                if (fabsf(denom) >= 1e-6f) {
+                    float D = GGX_D(wh, ax, ay);
+                    float G = GGX_G(woPos, wiPos, ax, ay);
+                    float dwhDwi = (etaT * etaT * fabsf(wiDotWhVis)) / (denom * denom);
+                    ssTerm = (1.0f - F) * D * G * fabsf(woDotWhVis) * fabsf(wiDotWhVis) *
+                             (etaI * etaI) / (fabsf(cosO) * fabsf(cosI) * denom * denom);
+                    ssPdf = (1.0f - F) * vndfPdf * dwhDwi;
+                }
+            }
         }
-        return fr;
     }
 
-    if (wiDotWhVis >= -1e-6f) return 0.0f;
-    float denom = woDotWhVis * etaI + wiDotWhVis * etaT;
-    if (fabsf(denom) < 1e-6f) return 0.0f;
-    float D = GGX_D(wh, ax, ay);
-    float G = GGX_G(woPos, wiPos, ax, ay);
-    float dwhDwi = (etaT * etaT * fabsf(wiDotWhVis)) / (denom * denom);
-    float radScale = (etaI * etaI) / (etaT * etaT);
-    float ft = (1.0f - F) * D * G * fabsf(woDotWhVis) * fabsf(wiDotWhVis) * (etaI * etaI) /
-                   (fabsf(cosO) * fabsf(cosI) * denom * denom) +
-               (1.0f - fAvgGlass) * msGeomGlass * radScale;
-    if (pdfOut != nullptr) {
-        *pdfOut = (1.0f - F) * vndfPdf * dwhDwi;
+    float msTerm = 0.0f;
+    float msBranchProb = reflect ? ratioR : (1.0f - ratioR);
+    if (rMeanGlass > 0.02f) {
+        float etaRelI = (thinWalled || reflect) ? etaRel : (etaI / fmaxf(1e-4f, etaT));
+        float eI = thinWalled ? LookupGgxE(fabsf(cosI), rMeanGlass)
+                              : LookupDielectricE(dielectricELut, fabsf(cosI), rMeanGlass, etaRelI);
+        float eAvg = thinWalled ? LookupGgxEAvg(rMeanGlass)
+                                : LookupDielectricEAvg(dielectricEAvgLut, rMeanGlass, etaRelI);
+        float radScale = reflect ? 1.0f : ((etaI * etaI) / (etaT * etaT));
+        msTerm =
+            msBranchProb * (1.0f - eO) * (1.0f - eI) * radScale / (kPi * fmaxf(1e-4f, 1.0f - eAvg));
     }
-    return ft;
+    if (pdfOut != nullptr) {
+        *pdfOut = Lerp(msProb, ssPdf, msBranchProb * CosineHemispherePdf(fabsf(cosI)));
+    }
+    return ssTerm + msTerm;
 }
 
 PBRT_HD Vec3f EvalGlassMirrorBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi,
                                   float* pdfOut = nullptr, float etaIOverride = -1.0f,
-                                  float etaTOverride = -1.0f) {
+                                  float etaTOverride = -1.0f, const float* dielectricELut = nullptr,
+                                  const float* dielectricEAvgLut = nullptr) {
     if (pdfOut != nullptr) *pdfOut = 0.0f;
     auto type = static_cast<MaterialType>(mat.type);
     if (type == MaterialType::kMirror) {
         return Vec3f(0.0f);
     }
     float g = EvalGlassMirrorGeom(mat.roughness, mat.roughnessV, mat.eta, mat.flags, wo, wi, pdfOut,
-                                  etaIOverride, etaTOverride);
+                                  etaIOverride, etaTOverride, dielectricELut, dielectricEAvgLut);
     return (SameHemisphere(wo, wi) ? mat.specular : mat.albedo) * g;
 }
 
 PBRT_HD BSDFSample SampleGlassMirrorBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec2f& u,
                                          float uChoice, float etaIOverride = -1.0f,
-                                         float etaTOverride = -1.0f) {
+                                         float etaTOverride = -1.0f,
+                                         const float* dielectricELut = nullptr,
+                                         const float* dielectricEAvgLut = nullptr) {
     BSDFSample s;
     auto type = static_cast<MaterialType>(mat.type);
 
@@ -470,6 +639,9 @@ PBRT_HD BSDFSample SampleGlassMirrorBSDF(const GpuMaterial& mat, const Vec3f& wo
 
     if (mat.roughness < 0.005f && mat.roughnessV < 0.005f) {
         float F = FresnelDielectric(fabsf(cosO), etaI, etaT);
+        if (thinWalled && F < 1.0f) {
+            F = (2.0f * F) / (1.0f + F);
+        }
         if (uChoice < F) {
             s.wiLocal = Vec3f(-wo.x, -wo.y, wo.z);
             s.f = mat.specular * (F / fabsf(s.wiLocal.z));
@@ -502,6 +674,37 @@ PBRT_HD BSDFSample SampleGlassMirrorBSDF(const GpuMaterial& mat, const Vec3f& wo
         return s;
     }
 
+    float rMeanGlass = 0.5f * (mat.roughness + mat.roughnessV);
+    float etaRel = thinWalled ? mat.eta : (etaT / fmaxf(1e-4f, etaI));
+    float etaBig = (etaRel >= 1.0f) ? etaRel : (1.0f / fmaxf(1e-4f, etaRel));
+    float f0B = (etaBig - 1.0f) / fmaxf(1e-4f, etaBig + 1.0f);
+    f0B *= f0B;
+    float fAvgEnter = f0B + (1.0f - f0B) * (1.0f / 21.0f);
+    float ratioR = thinWalled
+                       ? fAvgEnter
+                       : ((etaRel >= 1.0f)
+                              ? fAvgEnter
+                              : Clamp(1.0f - (1.0f - fAvgEnter) / (etaRel * etaRel), 0.0f, 0.99f));
+    float eO = 1.0f;
+    if (rMeanGlass > 0.02f) {
+        eO = thinWalled ? LookupGgxE(fabsf(cosO), rMeanGlass)
+                        : LookupDielectricE(dielectricELut, fabsf(cosO), rMeanGlass, etaRel);
+    }
+    float msProb = (rMeanGlass > 0.02f) ? Clamp(1.0f - eO, 0.0f, 0.5f) : 0.0f;
+
+    if (msProb > 0.0f && uChoice < msProb) {
+        float uBranch = uChoice / msProb;
+        Vec3f wiCos = SampleCosineHemisphere(u);
+        bool chooseReflect = (uBranch < ratioR);
+        s.wiLocal = chooseReflect ? (entering ? wiCos : -wiCos) : (entering ? -wiCos : wiCos);
+        s.isTransmission = !chooseReflect;
+        s.f = EvalGlassMirrorBSDF(mat, wo, s.wiLocal, &s.pdf, etaI, etaT, dielectricELut,
+                                  dielectricEAvgLut);
+        s.valid = (s.pdf > 1e-6f);
+        return s;
+    }
+
+    float uRem = (msProb > 0.0f) ? ((uChoice - msProb) / fmaxf(1e-6f, 1.0f - msProb)) : uChoice;
     float ax = RoughnessToAlpha(mat.roughness);
     float ay = RoughnessToAlpha(mat.roughnessV);
     Vec3f woPos = entering ? wo : -wo;
@@ -512,10 +715,11 @@ PBRT_HD BSDFSample SampleGlassMirrorBSDF(const GpuMaterial& mat, const Vec3f& wo
     if (woDotWhVis <= 1e-6f) return s;
 
     float F = FresnelDielectric(woDotWhVis, etaI, etaT);
-    if (uChoice < F) {
+    if (uRem < F) {
         s.wiLocal = Reflect(wo, whVis);
         if (!SameHemisphere(wo, s.wiLocal)) return s;
-        s.f = EvalGlassMirrorBSDF(mat, wo, s.wiLocal, &s.pdf, etaI, etaT);
+        s.f = EvalGlassMirrorBSDF(mat, wo, s.wiLocal, &s.pdf, etaI, etaT, dielectricELut,
+                                  dielectricEAvgLut);
         s.valid = (s.pdf > 1e-6f);
         return s;
     }
@@ -525,7 +729,8 @@ PBRT_HD BSDFSample SampleGlassMirrorBSDF(const GpuMaterial& mat, const Vec3f& wo
         if (!SameHemisphere(wo, wiRefl)) return s;
         s.wiLocal = Vec3f(wiRefl.x, wiRefl.y, -wiRefl.z);
         s.isTransmission = true;
-        s.f = EvalGlassMirrorBSDF(mat, wo, s.wiLocal, &s.pdf, etaI, etaT);
+        s.f = EvalGlassMirrorBSDF(mat, wo, s.wiLocal, &s.pdf, etaI, etaT, dielectricELut,
+                                  dielectricEAvgLut);
         s.valid = (s.pdf > 1e-6f);
         return s;
     }
@@ -535,7 +740,194 @@ PBRT_HD BSDFSample SampleGlassMirrorBSDF(const GpuMaterial& mat, const Vec3f& wo
     }
     if (SameHemisphere(wo, s.wiLocal)) return s;
     s.isTransmission = true;
-    s.f = EvalGlassMirrorBSDF(mat, wo, s.wiLocal, &s.pdf, etaI, etaT);
+    s.f = EvalGlassMirrorBSDF(mat, wo, s.wiLocal, &s.pdf, etaI, etaT, dielectricELut,
+                              dielectricEAvgLut);
+    s.valid = (s.pdf > 1e-6f);
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Category 3: Special / Uber-Principled / Interface / Mix helpers
+// ---------------------------------------------------------------------------
+PBRT_HD Vec3f EvalInterfaceBSDF(float* pdfOut = nullptr) {
+    if (pdfOut != nullptr) *pdfOut = 0.0f;
+    return Vec3f(0.0f);
+}
+
+PBRT_HD BSDFSample SampleInterfaceBSDF(const Vec3f& wo) {
+    BSDFSample s;
+    if (fabsf(wo.z) < 1e-6f) return s;
+    s.wiLocal = -wo;
+    s.f = Vec3f(1.0f / fmaxf(1e-6f, fabsf(s.wiLocal.z)));
+    s.pdf = 1.0f;
+    s.isDelta = true;
+    s.isTransmission = true;
+    s.valid = true;
+    return s;
+}
+
+PBRT_BSDF_NOINLINE Vec3f EvalPrincipledUberBSDF(const GpuMaterial& mat, const GpuMaterialExt& ext,
+                                                const Vec3f& wo, const Vec3f& wi,
+                                                float* pdfOut = nullptr, float etaIOverride = -1.0f,
+                                                float etaTOverride = -1.0f,
+                                                const float* dielectricELut = nullptr,
+                                                const float* dielectricEAvgLut = nullptr,
+                                                const float* sheenLtcLut = nullptr) {
+    if (pdfOut != nullptr) *pdfOut = 0.0f;
+    if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return Vec3f(0.0f);
+
+    float transW = Clamp(ext.transmissionWeight, 0.0f, 1.0f);
+    float sssW = Clamp(ext.subsurfaceWeight, 0.0f, 1.0f);
+    float m = Clamp(mat.metallic, 0.0f, 1.0f);
+    float glassWeight = (1.0f - m) * transW;
+    float sssTransWeight = (1.0f - m) * (1.0f - transW) * sssW;
+
+    if (wo.z <= 0.0f) {
+        // Exiting dielectric back-face only uses the transmissive dielectric portion
+        if (glassWeight <= 1e-5f) return Vec3f(0.0f);
+        float gPdf = 0.0f;
+        float g =
+            EvalGlassMirrorGeom(mat.roughness, mat.roughnessV, mat.eta, mat.flags, wo, wi, &gPdf,
+                                etaIOverride, etaTOverride, dielectricELut, dielectricEAvgLut);
+        if (pdfOut != nullptr) *pdfOut = gPdf;
+        Vec3f tint = SameHemisphere(wo, wi) ? mat.specular : mat.albedo;
+        return tint * (g * glassWeight);
+    }
+
+    // Entering front-face
+    if (wi.z > 0.0f) {
+        if (transW > 1e-5f) {
+            float opPdf = 0.0f;
+            GpuMaterial dielMat = mat;
+            dielMat.metallic = 0.0f;
+            dielMat.albedo = mat.albedo * ((1.0f - transW) * (1.0f - sssW * 0.5f));
+            Vec3f fDiel = EvalGlossyBSDF(dielMat, wo, wi, &opPdf, &ext, sheenLtcLut);
+            float gPdf = 0.0f;
+            float g = EvalGlassMirrorGeom(mat.roughness, mat.roughnessV, mat.eta, mat.flags, wo, wi,
+                                          &gPdf, etaIOverride, etaTOverride, dielectricELut,
+                                          dielectricEAvgLut);
+            Vec3f fGlassRefl = mat.specular * g;
+            Vec3f fBaseDiel = Lerp(transW, fDiel, fGlassRefl);
+            float pDiel = Lerp(transW, opPdf, gPdf);
+            if (m > 1e-5f) {
+                float mPdf = 0.0f;
+                GpuMaterial metMat = mat;
+                metMat.metallic = 1.0f;
+                Vec3f fMet = EvalGlossyBSDF(metMat, wo, wi, &mPdf, &ext, sheenLtcLut);
+                if (pdfOut != nullptr) *pdfOut = Lerp(m, pDiel, mPdf);
+                return Lerp(m, fBaseDiel, fMet);
+            }
+            if (pdfOut != nullptr) *pdfOut = pDiel;
+            return fBaseDiel;
+        }
+        float opPdf = 0.0f;
+        GpuMaterial opaqueMat = mat;
+        opaqueMat.albedo = Lerp(m, mat.albedo * (1.0f - sssW * 0.5f), mat.albedo);
+        Vec3f fOpaque = EvalGlossyBSDF(opaqueMat, wo, wi, &opPdf, &ext, sheenLtcLut);
+        if (pdfOut != nullptr) *pdfOut = opPdf;
+        return fOpaque;
+    }
+
+    // Transmission (wi.z < 0)
+    Vec3f fTotal(0.0f);
+    float pdfTotal = 0.0f;
+    if (glassWeight > 1e-5f) {
+        float gPdf = 0.0f;
+        float g =
+            EvalGlassMirrorGeom(mat.roughness, mat.roughnessV, mat.eta, mat.flags, wo, wi, &gPdf,
+                                etaIOverride, etaTOverride, dielectricELut, dielectricEAvgLut);
+        fTotal += mat.albedo * (g * glassWeight);
+        pdfTotal += glassWeight * gPdf;
+    }
+    if (sssTransWeight > 1e-5f) {
+        Vec3f fDiffT = EvalEonDiffuse(mat.albedo, mat.roughness, wo, Vec3f(wi.x, wi.y, -wi.z));
+        float pDiffT = CosineHemispherePdf(-wi.z);
+        fTotal += fDiffT * sssTransWeight;
+        pdfTotal += sssTransWeight * pDiffT;
+    }
+    if (pdfOut != nullptr) *pdfOut = pdfTotal;
+    return fTotal;
+}
+
+PBRT_BSDF_NOINLINE BSDFSample SamplePrincipledUberBSDF(
+    const GpuMaterial& mat, const GpuMaterialExt& ext, const Vec3f& wo, const Vec2f& u,
+    float uChoice, float etaIOverride = -1.0f, float etaTOverride = -1.0f,
+    const float* dielectricELut = nullptr, const float* dielectricEAvgLut = nullptr,
+    const float* sheenLtcLut = nullptr) {
+    BSDFSample s;
+    if (fabsf(wo.z) < 1e-6f) return s;
+
+    float transW = Clamp(ext.transmissionWeight, 0.0f, 1.0f);
+    float sssW = Clamp(ext.subsurfaceWeight, 0.0f, 1.0f);
+    float m = Clamp(mat.metallic, 0.0f, 1.0f);
+    float glassWeight = (1.0f - m) * transW;
+    float sssTransWeight = (1.0f - m) * (1.0f - transW) * sssW * 0.5f;
+
+    if (wo.z <= 0.0f) {
+        if (glassWeight <= 1e-5f) return s;
+        s = SampleGlassMirrorBSDF(mat, wo, u, uChoice, etaIOverride, etaTOverride, dielectricELut,
+                                  dielectricEAvgLut);
+        if (s.valid) s.f = s.f * glassWeight;
+        return s;
+    }
+
+    bool smoothGlass = (mat.roughness < 0.005f && mat.roughnessV < 0.005f && glassWeight > 1e-5f);
+    if (smoothGlass) {
+        if (uChoice < glassWeight) {
+            float uG = uChoice / fmaxf(1e-6f, glassWeight);
+            GpuMaterial glassMat = mat;
+            glassMat.specular = Vec3f(1.0f);
+            s = SampleGlassMirrorBSDF(glassMat, wo, u, uG, etaIOverride, etaTOverride,
+                                      dielectricELut, dielectricEAvgLut);
+            if (s.valid) {
+                s.f = s.f * glassWeight;
+                s.pdf *= glassWeight;
+            }
+            return s;
+        }
+        float uRem = (uChoice - glassWeight) / fmaxf(1e-6f, 1.0f - glassWeight);
+        s = SampleGlossyBSDF(mat, wo, u, uRem, &ext, sheenLtcLut);
+        if (s.valid) {
+            s.f = s.f * (1.0f - glassWeight);
+            s.pdf *= (1.0f - glassWeight);
+        }
+        return s;
+    }
+
+    if (uChoice < glassWeight) {
+        float uG = uChoice / fmaxf(1e-6f, glassWeight);
+        s = SampleGlassMirrorBSDF(mat, wo, u, uG, etaIOverride, etaTOverride, dielectricELut,
+                                  dielectricEAvgLut);
+        if (!s.valid) return s;
+        s.f = EvalPrincipledUberBSDF(mat, ext, wo, s.wiLocal, &s.pdf, etaIOverride, etaTOverride,
+                                     dielectricELut, dielectricEAvgLut, sheenLtcLut);
+        s.valid = (s.pdf > 1e-6f);
+        return s;
+    }
+
+    float uRem = (glassWeight > 0.0f) ? ((uChoice - glassWeight) / fmaxf(1e-6f, 1.0f - glassWeight))
+                                      : uChoice;
+    if (uRem < sssTransWeight) {
+        Vec3f wiCos = SampleCosineHemisphere(u);
+        s.wiLocal = Vec3f(wiCos.x, wiCos.y, -wiCos.z);
+        s.isTransmission = true;
+    } else {
+        float uG = (sssTransWeight > 0.0f)
+                       ? ((uRem - sssTransWeight) / fmaxf(1e-6f, 1.0f - sssTransWeight))
+                       : uRem;
+        BSDFSample sg = SampleGlossyBSDF(mat, wo, u, uG, &ext, sheenLtcLut);
+        if (!sg.valid) return s;
+        s.wiLocal = sg.wiLocal;
+        s.isDelta = sg.isDelta;
+        if (s.isDelta) {
+            s.f = sg.f * (1.0f - glassWeight);
+            s.pdf = sg.pdf * (1.0f - glassWeight);
+            s.valid = true;
+            return s;
+        }
+    }
+    s.f = EvalPrincipledUberBSDF(mat, ext, wo, s.wiLocal, &s.pdf, etaIOverride, etaTOverride,
+                                 dielectricELut, dielectricEAvgLut, sheenLtcLut);
     s.valid = (s.pdf > 1e-6f);
     return s;
 }
@@ -544,39 +936,63 @@ PBRT_HD BSDFSample SampleGlassMirrorBSDF(const GpuMaterial& mat, const Vec3f& wo
 // Generic Dispatchers (used by host/unit tests)
 // ---------------------------------------------------------------------------
 PBRT_HD Vec3f EvalBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi,
-                       float* pdfOut = nullptr) {
+                       float* pdfOut = nullptr, const GpuMaterialExt* matExt = nullptr,
+                       const float* dielectricELut = nullptr,
+                       const float* dielectricEAvgLut = nullptr,
+                       const float* sheenLtcLut = nullptr) {
     auto cat = static_cast<MaterialCategory>(mat.category);
     if (cat == MaterialCategory::kMatte) {
         return EvalMatteBSDF(mat, wo, wi, pdfOut);
     }
     if (cat == MaterialCategory::kGlossy) {
-        return EvalGlossyBSDF(mat, wo, wi, pdfOut);
+        return EvalGlossyBSDF(mat, wo, wi, pdfOut, matExt, sheenLtcLut);
     }
     if (cat == MaterialCategory::kSpecial) {
         auto type = static_cast<MaterialType>(mat.type);
         if (type == MaterialType::kHair) return EvalHairBSDF(mat, wo, wi, pdfOut);
-        if (type == MaterialType::kLayered) return EvalGlossyBSDF(mat, wo, wi, pdfOut);
+        if (type == MaterialType::kInterface) return EvalInterfaceBSDF(pdfOut);
+        if (type == MaterialType::kPrincipled && matExt != nullptr) {
+            return EvalPrincipledUberBSDF(mat, *matExt, wo, wi, pdfOut, -1.0f, -1.0f,
+                                          dielectricELut, dielectricEAvgLut, sheenLtcLut);
+        }
+        if (type == MaterialType::kLayered || type == MaterialType::kPrincipled) {
+            return EvalGlossyBSDF(mat, wo, wi, pdfOut, matExt, sheenLtcLut);
+        }
         return EvalMatteBSDF(mat, wo, wi, pdfOut);
     }
-    return EvalGlassMirrorBSDF(mat, wo, wi, pdfOut);
+    return EvalGlassMirrorBSDF(mat, wo, wi, pdfOut, -1.0f, -1.0f, dielectricELut,
+                               dielectricEAvgLut);
 }
 
 PBRT_HD BSDFSample SampleBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec2f& u,
-                              float uChoice) {
+                              float uChoice, const GpuMaterialExt* matExt = nullptr,
+                              const float* dielectricELut = nullptr,
+                              const float* dielectricEAvgLut = nullptr,
+                              const float* sheenLtcLut = nullptr) {
     auto cat = static_cast<MaterialCategory>(mat.category);
     if (cat == MaterialCategory::kMatte) {
         return SampleMatteBSDF(mat, wo, u, uChoice);
     }
     if (cat == MaterialCategory::kGlossy) {
-        return SampleGlossyBSDF(mat, wo, u, uChoice);
+        return SampleGlossyBSDF(mat, wo, u, uChoice, matExt, sheenLtcLut);
     }
     if (cat == MaterialCategory::kSpecial) {
         auto type = static_cast<MaterialType>(mat.type);
         if (type == MaterialType::kHair) return SampleHairBSDF(mat, wo, u, uChoice);
-        if (type == MaterialType::kLayered) return SampleGlossyBSDF(mat, wo, u, uChoice);
+        if (type == MaterialType::kInterface) return SampleInterfaceBSDF(wo);
+        if (type == MaterialType::kPrincipled && matExt != nullptr) {
+            return SamplePrincipledUberBSDF(mat, *matExt, wo, u, uChoice, -1.0f, -1.0f,
+                                            dielectricELut, dielectricEAvgLut, sheenLtcLut);
+        }
+        if (type == MaterialType::kLayered || type == MaterialType::kPrincipled) {
+            return SampleGlossyBSDF(mat, wo, u, uChoice, matExt, sheenLtcLut);
+        }
         return SampleMatteBSDF(mat, wo, u, uChoice);
     }
-    return SampleGlassMirrorBSDF(mat, wo, u, uChoice);
+    return SampleGlassMirrorBSDF(mat, wo, u, uChoice, -1.0f, -1.0f, dielectricELut,
+                                 dielectricEAvgLut);
 }
+
+#undef PBRT_BSDF_NOINLINE
 
 } // namespace pbrt

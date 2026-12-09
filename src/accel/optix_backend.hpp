@@ -66,6 +66,7 @@ public:
 
     const TriGeom* DeviceTriGeom() const { return dTriGeom_.Data(); }
     const TriShading* DeviceTriShading() const { return dTriShading_.Data(); }
+    const TriVertexExtra* DeviceTriVertexExtra() const { return dTriVertexExtra_.Data(); }
     const GpuInstance* DeviceInstances() const { return dInstances_.Data(); }
     const TriGeomMotion* DeviceTriMotion() const { return dTriMotion_.Data(); }
     const GpuInstanceMotion* DeviceInstanceMotion() const { return dInstanceMotion_.Data(); }
@@ -84,6 +85,7 @@ private:
 
     DeviceBuffer<TriGeom> dTriGeom_;
     DeviceBuffer<TriShading> dTriShading_;
+    DeviceBuffer<TriVertexExtra> dTriVertexExtra_;
     DeviceBuffer<GpuInstance> dInstances_;
     DeviceBuffer<TriGeomMotion> dTriMotion_;
     DeviceBuffer<GpuInstanceMotion> dInstanceMotion_;

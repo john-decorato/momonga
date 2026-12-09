@@ -2,6 +2,8 @@
 
 #include "core/math.cuh"
 #include "materials/microfacet.cuh"
+#include "materials/p2_luts.cuh"
+#include "sampling/distributions.cuh"
 
 namespace pbrt {
 
@@ -116,6 +118,79 @@ PBRT_THINFILM_NOINLINE Vec3f EvalIridescenceFresnel(float cosTheta, float filmIo
     // Order m = 1, 2 Airy summation
     Vec3f I = R + c1 * s0 + (rStar * rStar * (r12 * r12)) * s1;
     return ClampVec(I, 0.0f, 1.0f);
+}
+
+PBRT_HD float SheenDirectionalAlbedoLtc(const float* sheenLtcLut, float cosTheta, float roughness) {
+    if (sheenLtcLut != nullptr) {
+        return LookupSheenLtc(sheenLtcLut, cosTheta, roughness).z;
+    }
+    return SheenDirectionalAlbedo(cosTheta, roughness);
+}
+
+PBRT_HD float EvalLtcSheenPdf(const float* sheenLtcLut, float sheenRoughness, const Vec3f& wo,
+                              const Vec3f& wi, float* outAlbedo = nullptr,
+                              float* outCosFreeRatio = nullptr) {
+    if (wo.z <= 1e-5f || wi.z <= 1e-5f) {
+        if (outAlbedo != nullptr) *outAlbedo = 0.0f;
+        if (outCosFreeRatio != nullptr) *outCosFreeRatio = 0.0f;
+        return 0.0f;
+    }
+    Vec3f p = (sheenLtcLut != nullptr)
+                  ? LookupSheenLtc(sheenLtcLut, wo.z, sheenRoughness)
+                  : Vec3f(1.0f, 0.0f, SheenDirectionalAlbedo(wo.z, sheenRoughness));
+    float aInv = p.x;
+    float bInv = p.y;
+    if (outAlbedo != nullptr) *outAlbedo = p.z;
+    float lenXY2 = wo.x * wo.x + wo.y * wo.y;
+    Vec3f T1 = (lenXY2 > 1e-10f) ? Normalize(Vec3f(wo.x, wo.y, 0.0f)) : Vec3f(1.0f, 0.0f, 0.0f);
+    Vec3f T2(-T1.y, T1.x, 0.0f);
+    float wiX = Dot(wi, T1);
+    float wiY = Dot(wi, T2);
+    float wiZ = wi.z;
+    float tx = aInv * wiX + bInv * wiZ;
+    float ty = aInv * wiY;
+    float tz = wiZ;
+    float l2 = tx * tx + ty * ty + tz * tz;
+    if (l2 <= 1e-12f) {
+        if (outCosFreeRatio != nullptr) *outCosFreeRatio = 0.0f;
+        return 0.0f;
+    }
+    float ratio = (aInv * aInv) / (kPi * l2 * l2);
+    if (outCosFreeRatio != nullptr) *outCosFreeRatio = ratio;
+    return ratio * tz;
+}
+
+PBRT_HD Vec3f EvalLtcSheen(const float* sheenLtcLut, const Vec3f& sheenColor, float sheenRoughness,
+                           const Vec3f& wo, const Vec3f& wi, float* pdfOut = nullptr) {
+    float albedo = 0.0f;
+    float ratio = 0.0f;
+    float pdf = EvalLtcSheenPdf(sheenLtcLut, sheenRoughness, wo, wi, &albedo, &ratio);
+    if (pdfOut != nullptr) *pdfOut = pdf;
+    if (pdf <= 0.0f) return Vec3f(0.0f);
+    return sheenColor * (albedo * ratio);
+}
+
+PBRT_THINFILM_NOINLINE Vec3f SampleLtcSheen(const float* sheenLtcLut, float sheenRoughness,
+                                            const Vec3f& wo, const Vec2f& u,
+                                            float* pdfOut = nullptr) {
+    if (pdfOut != nullptr) *pdfOut = 0.0f;
+    if (wo.z <= 1e-5f) return Vec3f(0.0f, 0.0f, 1.0f);
+    Vec3f p = (sheenLtcLut != nullptr)
+                  ? LookupSheenLtc(sheenLtcLut, wo.z, sheenRoughness)
+                  : Vec3f(1.0f, 0.0f, SheenDirectionalAlbedo(wo.z, sheenRoughness));
+    float aInv = fmaxf(1e-4f, p.x);
+    float bInv = p.y;
+    Vec3f L = SampleCosineHemisphere(u);
+    Vec3f wRot = Normalize(Vec3f((L.x - bInv * L.z) / aInv, L.y / aInv, L.z));
+    if (wRot.z <= 1e-5f) return Vec3f(0.0f, 0.0f, 1.0f);
+    float lenXY2 = wo.x * wo.x + wo.y * wo.y;
+    Vec3f T1 = (lenXY2 > 1e-10f) ? Normalize(Vec3f(wo.x, wo.y, 0.0f)) : Vec3f(1.0f, 0.0f, 0.0f);
+    Vec3f T2(-T1.y, T1.x, 0.0f);
+    Vec3f wi = Normalize(T1 * wRot.x + T2 * wRot.y + Vec3f(0.0f, 0.0f, wRot.z));
+    if (pdfOut != nullptr) {
+        *pdfOut = EvalLtcSheenPdf(sheenLtcLut, sheenRoughness, wo, wi, nullptr);
+    }
+    return wi;
 }
 
 #undef PBRT_THINFILM_NOINLINE

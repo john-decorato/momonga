@@ -48,7 +48,7 @@ struct alignas(16) TriShading {
     Normal3f n1;
     int32_t lightId; // -1 if not emissive
     Normal3f n2;
-    uint32_t pad0;
+    uint32_t objectId;
     Vec3f geomNormal;
     uint32_t pad1;
     Vec2f uv0;
@@ -58,6 +58,31 @@ struct alignas(16) TriShading {
 };
 static_assert(sizeof(TriShading) == 96, "TriShading must be 96 bytes");
 static_assert(alignof(TriShading) == 16, "TriShading must be 16-byte aligned");
+
+// Optional per-triangle extended vertex attributes (96 bytes = 6 x float4)
+// Allocated and uploaded only when a scene uses MikkTSpace tangents, UV1, or vertex colors.
+enum TriExtraFlags : uint32_t {
+    kTriExtraNone = 0u,
+    kTriExtraTangents = 1u << 0,
+    kTriExtraUv1 = 1u << 1,
+    kTriExtraVcol = 1u << 2,
+};
+
+struct alignas(16) TriVertexExtra {
+    Vec4f tangent0; // xyz = tangent, w = bitangent sign (+1 / -1)
+    Vec4f tangent1;
+    Vec4f tangent2;
+    Vec2f uv1_0;
+    Vec2f uv1_1;
+    Vec2f uv1_2;
+    uint32_t vcol0; // RGBA8 packed vertex color (default 0xFFFFFFFFu = white)
+    uint32_t vcol1;
+    uint32_t vcol2;
+    uint32_t extraFlags; // TriExtraFlags
+    Vec2f extraPad;
+};
+static_assert(sizeof(TriVertexExtra) == 96, "TriVertexExtra must be 96 bytes");
+static_assert(alignof(TriVertexExtra) == 16, "TriVertexExtra must be 16-byte aligned");
 
 enum InstanceFlags : uint32_t {
     kInstFlagNone = 0u,

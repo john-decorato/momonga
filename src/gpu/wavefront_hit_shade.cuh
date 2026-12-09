@@ -264,6 +264,51 @@ ProcessExtraPrimitiveHit(const DeviceSceneView& scene, const Ray& ray, Vec3f bet
                            hitConeWidth, coneSpread, hitConeWidth, rayTime, heroLambda, betaW);
 }
 
+struct TriExtraEval {
+    Vec2f uv1;
+    Vec3f vcolMul;
+    Vec3f dpdu;
+    uint32_t mask; // kTriExtra* bits + bit 4 = negative MikkTSpace bitangent sign
+};
+
+__device__ __noinline__ TriExtraEval EvalTriVertexExtra(const TriVertexExtra* extraArr,
+                                                        const GpuMaterialExt* extArr,
+                                                        uint32_t triIdx, uint32_t matId,
+                                                        uint32_t matFlags, float b1, float b2) {
+    TriExtraEval out{};
+    out.vcolMul = Vec3f(1.0f);
+    const TriVertexExtra ve = extraArr[triIdx];
+    uint32_t flags = ve.extraFlags;
+    if (flags == kTriExtraNone) return out;
+    float b0 = 1.0f - b1 - b2;
+    if ((flags & kTriExtraUv1) != 0u && extArr != nullptr && (matFlags & kMatFlagHasExt) != 0u &&
+        (extArr[matId].uvSetMask & 1u) != 0u) {
+        out.uv1 = b0 * ve.uv1_0 + b1 * ve.uv1_1 + b2 * ve.uv1_2;
+        out.mask |= kTriExtraUv1;
+    }
+    if ((flags & kTriExtraVcol) != 0u) {
+        auto unpackVcol = [](uint32_t c) -> Vec3f {
+            return Vec3f(static_cast<float>(c & 0xFFu) * (1.0f / 255.0f),
+                         static_cast<float>((c >> 8) & 0xFFu) * (1.0f / 255.0f),
+                         static_cast<float>((c >> 16) & 0xFFu) * (1.0f / 255.0f));
+        };
+        out.vcolMul =
+            b0 * unpackVcol(ve.vcol0) + b1 * unpackVcol(ve.vcol1) + b2 * unpackVcol(ve.vcol2);
+        out.mask |= kTriExtraVcol;
+    }
+    if ((flags & kTriExtraTangents) != 0u) {
+        Vec3f tInterp = b0 * Vec3f(ve.tangent0.x, ve.tangent0.y, ve.tangent0.z) +
+                        b1 * Vec3f(ve.tangent1.x, ve.tangent1.y, ve.tangent1.z) +
+                        b2 * Vec3f(ve.tangent2.x, ve.tangent2.y, ve.tangent2.z);
+        if (LengthSquared(tInterp) > 1e-8f) {
+            out.dpdu = Normalize(tInterp);
+            out.mask |= kTriExtraTangents;
+            if (ve.tangent0.w < 0.0f) out.mask |= (1u << 4);
+        }
+    }
+    return out;
+}
+
 template <bool kTwoLevel>
 PBRT_D void ProcessClosestHitSurface(
     const DeviceSceneView& scene, const Ray& ray, uint32_t prevNOct, float prevPdf,
@@ -293,16 +338,32 @@ PBRT_D void ProcessClosestHitSurface(
     Vec3f wo = -ray.d;
 
     const GpuMaterial mat = scene.materials[ts.matId];
+    Vec3f dpdu(0.0f);
+    Vec3f dpdv(0.0f);
+    bool usedMikkTangent = false;
+    float mikkSign = 1.0f;
+    if (scene.triVertexExtra != nullptr) {
+        TriExtraEval te = EvalTriVertexExtra(scene.triVertexExtra, scene.materialExt, triIdx,
+                                             ts.matId, mat.flags, b1, b2);
+        if ((te.mask & kTriExtraUv1) != 0u) uv = te.uv1;
+        if ((te.mask & kTriExtraVcol) != 0u) beta *= te.vcolMul;
+        if ((te.mask & kTriExtraTangents) != 0u) {
+            dpdu = te.dpdu;
+            mikkSign = ((te.mask & (1u << 4)) != 0u) ? -1.0f : 1.0f;
+            dpdv = Cross(ns, dpdu) * mikkSign;
+            usedMikkTangent = true;
+        }
+    }
     bool needTangent = (mat.normalTexId >= 0) || (mat.bumpTexId >= 0) ||
                        (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) ||
+                       ((mat.flags & (kMatFlagAnisoRoughTex | kMatFlagHasExt)) != 0u) ||
                        (static_cast<MaterialType>(mat.type) == MaterialType::kHair);
     bool hasAnyTex = (mat.albedoTexId >= 0) || (mat.normalTexId >= 0) || (mat.bumpTexId >= 0) ||
                      (mat.roughMetalTexId >= 0) || (mat.specularTexId >= 0) ||
-                     (mat.extraTexId >= 0);
+                     (mat.extraTexId >= 0) || (mat.emissiveTexId >= 0) ||
+                     ((mat.flags & kMatFlagHasExt) != 0u);
 
-    Vec3f dpdu(0.0f);
-    Vec3f dpdv(0.0f);
-    if (needTangent) {
+    if (needTangent && !usedMikkTangent) {
         Vec2f duv02 = ts.uv0 - ts.uv2;
         Vec2f duv12 = ts.uv1 - ts.uv2;
         float det = duv02.x * duv12.y - duv02.y * duv12.x;
@@ -385,7 +446,8 @@ PBRT_D void ProcessClosestHitSurface(
             film.posZ[pix] += p.z;
         }
         if (film.objectId != nullptr) {
-            film.objectId[pix] = (instIdx != 0xFFFFFFFFu) ? (instIdx + 1u) : (ts.matId + 1u);
+            uint32_t objId = (ts.objectId != 0u) ? ts.objectId : (ts.matId + 1u);
+            film.objectId[pix] = (instIdx != 0xFFFFFFFFu) ? (instIdx + 1u) : objId;
         }
     }
     if (ts.lightId >= 0) {
@@ -437,7 +499,9 @@ PBRT_D void ProcessClosestHitSurface(
         Frame tFrame = Frame::FromZAndTangent(ns, dpdu);
         dpduOct = EncodeOctUnit(tFrame.x);
         matIdFlags |= kMatFlagHasTangent;
-        if (Dot(tFrame.y, dpdv) > 0.0f) {
+        if (usedMikkTangent) {
+            if (mikkSign < 0.0f) matIdFlags |= kMatFlagBitangentSignNeg;
+        } else if (Dot(tFrame.y, dpdv) > 0.0f) {
             matIdFlags |= kMatFlagBitangentSignNeg;
         }
     }
