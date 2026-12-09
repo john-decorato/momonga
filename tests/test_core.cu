@@ -4035,7 +4035,17 @@ bool TestPhase6UsdaMtlxProceduralAndPbrtV4() {
                     fabsf(mtlxMat.dispersionAbbe - 32.0f) < 1e-4f && mtlxMat.clearcoat > 0.7f,
                 "MaterialX standard_surface parser failed");
 
-    // 4. Expanded PBRT v4 directives check (MakeNamedMedium, Camera realistic, Shape curve, abbe)
+    // 4. Expanded PBRT v4 directives check (MakeNamedMedium, Camera realistic, Shape curve, abbe,
+    //    PFM infinite env map, distant light, glass-BK7 Sellmeier spectrum)
+    const std::string pfmPath = std::string(PBRT_SOURCE_DIR) + "/build/test_pbrtv4_sky.pfm";
+    TempFileGuard pfmGuard(pfmPath);
+    {
+        std::ofstream pfOut(pfmPath, std::ios::binary);
+        pfOut << "PF\n2 2\n-1.0\n";
+        const float px[12] = {1.0f, 0.5f, 0.25f, 0.8f, 0.8f, 0.8f,
+                              0.2f, 0.4f, 0.9f,  0.5f, 0.6f, 0.7f};
+        pfOut.write(reinterpret_cast<const char*>(px), sizeof(px));
+    }
     const std::string pbrtPath = std::string(PBRT_SOURCE_DIR) + "/build/test_pbrtv4_phase6.pbrt";
     TempFileGuard pbrtGuard(pbrtPath);
     {
@@ -4045,7 +4055,11 @@ bool TestPhase6UsdaMtlxProceduralAndPbrtV4() {
         pf << "PixelFilter \"mitchell\"\n";
         pf << "MakeNamedMedium \"haze\" \"float g\" 0.4 \"rgb sigma_s\" [0.1 0.1 0.1]\n";
         pf << "WorldBegin\n";
-        pf << "Material \"dielectric\" \"float eta\" 1.55 \"float abbe\" 28.0\n";
+        pf << "LightSource \"infinite\" \"string filename\" \"test_pbrtv4_sky.pfm\" \"float "
+              "scale\" [2]\n";
+        pf << "LightSource \"distant\" \"point3 from\" [1 2 1] \"point3 to\" [0 0 0] \"rgb L\" "
+              "[5 5 5]\n";
+        pf << "Material \"dielectric\" \"spectrum eta\" \"glass-BK7\"\n";
         pf << "Shape \"curve\" \"point3 P\" [0 0 0  0.1 0.4 0  0.2 0.8 0  0.3 1.2 0] \"float "
               "width0\" 0.04 \"float width1\" 0.01\n";
         pf << "Shape \"sphere\" \"float radius\" 0.5\n";
@@ -4053,10 +4067,41 @@ bool TestPhase6UsdaMtlxProceduralAndPbrtV4() {
     }
     SceneData pbrtScene;
     bool pbrtOk = LoadSceneFromFile(pbrtPath, &pbrtScene);
-    TEST_ASSERT(pbrtOk && pbrtScene.defaultCamera.type == CameraType::kRealistic &&
-                    pbrtScene.defaultCamera.lensPresetId == 2u && !pbrtScene.media.empty() &&
-                    !pbrtScene.curves.empty(),
-                "PBRT v4 directives loader check failed");
+    bool hasBk7 = false;
+    for (size_t mi = 0u; mi < pbrtScene.materials.size(); ++mi) {
+        const auto& m = pbrtScene.materials[mi];
+        if (m.type == static_cast<uint32_t>(MaterialType::kGlass) &&
+            fabsf(m.eta - 1.5168f) < 0.01f && m.dispersionAbbe > 60.0f &&
+            mi < pbrtScene.materialSpectral.size() &&
+            pbrtScene.materialSpectral[mi].sellmeierSpdId >= 0) {
+            hasBk7 = true;
+            break;
+        }
+    }
+    bool pbrtCheckOk = pbrtOk && pbrtScene.defaultCamera.type == CameraType::kRealistic &&
+                       pbrtScene.defaultCamera.lensPresetId == 2u && !pbrtScene.media.empty() &&
+                       !pbrtScene.curves.empty() && pbrtScene.envMap.width == 2u &&
+                       pbrtScene.envMap.height == 2u && pbrtScene.punctualLights.size() == 1u &&
+                       pbrtScene.punctualLights[0].type ==
+                           static_cast<uint32_t>(PunctualLightType::kDirectional) &&
+                       hasBk7;
+    if (!pbrtCheckOk) {
+        std::printf("  [DIAG PbrtV4] ok=%d camType=%u lens=%u media=%zu curves=%zu env=%ux%u "
+                    "punctual=%zu mats=%zu hasBk7=%d\n",
+                    pbrtOk ? 1 : 0, static_cast<unsigned>(pbrtScene.defaultCamera.type),
+                    pbrtScene.defaultCamera.lensPresetId, pbrtScene.media.size(),
+                    pbrtScene.curves.size(), pbrtScene.envMap.width, pbrtScene.envMap.height,
+                    pbrtScene.punctualLights.size(), pbrtScene.materials.size(), hasBk7 ? 1 : 0);
+        for (size_t mi = 0u; mi < pbrtScene.materials.size(); ++mi) {
+            const auto& m = pbrtScene.materials[mi];
+            int32_t smId = (mi < pbrtScene.materialSpectral.size())
+                               ? pbrtScene.materialSpectral[mi].sellmeierSpdId
+                               : -99;
+            std::printf("    mat[%zu]: type=%u eta=%.4f abbe=%.2f smId=%d\n", mi, m.type, m.eta,
+                        m.dispersionAbbe, smId);
+        }
+    }
+    TEST_ASSERT(pbrtCheckOk, "PBRT v4 directives loader check failed");
 
     std::printf(
         "[PASS] TestPhase6UsdaMtlxProceduralAndPbrtV4 (usdTris=%zu, pbrtCurves=%zu, abbe=%.1f)\n",

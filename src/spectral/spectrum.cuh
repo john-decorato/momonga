@@ -305,10 +305,15 @@ PBRT_HD float SellmeierIOR(float B0, float C0, float B1, float C1, float B2, flo
                            float lambdaNm) {
     float lamUm = Clamp(lambdaNm * 0.001f, 0.35f, 0.78f);
     float l2 = lamUm * lamUm;
-    float term0 = (l2 * B0) / fmaxf(1e-4f, l2 - C0);
-    float term1 = (l2 * B1) / fmaxf(1e-4f, l2 - C1);
-    float term2 = (l2 * B2) / fmaxf(1e-4f, l2 - C2);
-    return sqrtf(fmaxf(1.02f, 1.0f + term0 + term1 + term2));
+    auto sellmeierTerm = [&](float B, float C) -> float {
+        float d = l2 - C;
+        if (fabsf(d) < 1e-4f) {
+            d = (d < 0.0f) ? -1e-4f : 1e-4f;
+        }
+        return (l2 * B) / d;
+    };
+    float sum = sellmeierTerm(B0, C0) + sellmeierTerm(B1, C1) + sellmeierTerm(B2, C2);
+    return sqrtf(fmaxf(1.02f, 1.0f + sum));
 }
 
 #if defined(__CUDA_ARCH__)

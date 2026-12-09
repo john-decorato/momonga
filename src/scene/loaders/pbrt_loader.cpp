@@ -798,6 +798,53 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
             gm.eta = SellmeierIOR(smIt->second.floats[0], smIt->second.floats[1],
                                   smIt->second.floats[2], smIt->second.floats[3],
                                   smIt->second.floats[4], smIt->second.floats[5], 587.56f);
+        } else {
+            std::string etaName = ToLower(GetString(params, "eta"));
+            struct SchottGlassSpec {
+                const char* name;
+                float bc[6];
+                float abbeVd;
+            };
+            static constexpr SchottGlassSpec kSchottGlasses[] = {
+                {"glass-bk7",
+                 {1.03961212f, 0.00600069867f, 0.231792344f, 0.0200179144f, 1.01046945f,
+                  103.560653f},
+                 64.17f},
+                {"glass-baf10",
+                 {1.5851495f, 0.00926681282f, 0.143559385f, 0.0424489805f, 1.08521269f,
+                  105.613573f},
+                 47.11f},
+                {"glass-fk51a",
+                 {0.971247817f, 0.00472301995f, 0.216901417f, 0.0153575612f, 0.904651666f,
+                  168.68133f},
+                 84.47f},
+                {"glass-lasf9",
+                 {2.00029547f, 0.0121426017f, 0.298926886f, 0.0538736236f, 1.80691843f,
+                  156.530829f},
+                 32.17f},
+                {"glass-f5",
+                 {1.3104463f, 0.00958633048f, 0.19603426f, 0.0457627627f, 0.96612977f, 115.011883f},
+                 38.03f},
+                {"glass-f10",
+                 {1.73759695f, 0.013188707f, 0.313747346f, 0.0623068142f, 1.89878101f, 155.23629f},
+                 25.76f},
+                {"glass-f11",
+                 {1.73759695f, 0.013188707f, 0.313747346f, 0.0623068142f, 1.89878101f, 155.23629f},
+                 25.76f},
+                {"glass-sf11",
+                 {1.73759695f, 0.013188707f, 0.313747346f, 0.0623068142f, 1.89878101f, 155.23629f},
+                 25.76f},
+            };
+            for (const auto& g : kSchottGlasses) {
+                if (etaName == g.name) {
+                    std::vector<float> bc(std::begin(g.bc), std::end(g.bc));
+                    matSpec.sellmeierSpdId = RegisterSellmeierSpd(out, bc);
+                    gm.eta =
+                        SellmeierIOR(g.bc[0], g.bc[1], g.bc[2], g.bc[3], g.bc[4], g.bc[5], 587.56f);
+                    if (gm.dispersionAbbe <= 0.0f) gm.dispersionAbbe = g.abbeVd;
+                    break;
+                }
+            }
         }
         if (albedoTex < 0) matSpec.albedoSpdId = TryRegisterParamSpd(params, "Kt", baseDir, out);
         if (roughTex >= 0) gm.flags |= kMatFlagAnisoRoughTex;
@@ -1531,19 +1578,59 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             std::string ltype = ToLower((pos < tokens.size()) ? tokens[pos++].text : "");
             ParamMap params = ParseParams(tokens, pos);
             if (ltype == "infinite") {
-                std::string mapName = GetString(params, "mapname");
+                std::string mapName = GetString(params, "filename");
+                if (mapName.empty()) mapName = GetString(params, "mapname");
                 Vec3f L = GetSpectrum(params, "L", baseDir, Vec3f(1.0f));
                 Vec3f scale = GetSpectrum(params, "scale", baseDir, Vec3f(1.0f));
                 float intensity = std::max(0.01f, (L.x + L.y + L.z) / 3.0f *
                                                       (scale.x + scale.y + scale.z) / 3.0f);
-                if (!mapName.empty()) {
+                if (!mapName.empty() &&
+                    LoadEnvMapFromFile((baseDir / mapName).string(), &out->envMap)) {
                     out->envMapPath = (baseDir / mapName).string();
-                    LoadEnvMapFromFile(out->envMapPath, &out->envMap);
                     out->envIntensity = intensity;
                 } else {
                     out->enableSky = true;
                     out->skyIntensity = intensity;
                 }
+            } else if (ltype == "distant") {
+                auto getPt = [&](const std::string& key, const Point3f& defPt) -> Point3f {
+                    auto it = params.find(key);
+                    if (it != params.end() && it->second.floats.size() >= 3u) {
+                        return Point3f(it->second.floats[0], it->second.floats[1],
+                                       it->second.floats[2]);
+                    }
+                    return defPt;
+                };
+                Point3f wFrom = state.ctm.TransformPoint(getPt("from", Point3f(0.0f, 0.0f, 0.0f)));
+                Point3f wTo = state.ctm.TransformPoint(getPt("to", Point3f(0.0f, 0.0f, 1.0f)));
+                Vec3f dir = wTo - wFrom;
+                float lenSq = LengthSquared(dir);
+                dir = (lenSq > 1e-12f) ? (dir / std::sqrt(lenSq)) : Vec3f(0.0f, -1.0f, 0.0f);
+                Vec3f L = GetSpectrum(params, "L", baseDir, Vec3f(1.0f));
+                Vec3f scale = GetSpectrum(params, "scale", baseDir, Vec3f(1.0f));
+                GpuPunctualLight pl{};
+                pl.type = static_cast<uint32_t>(PunctualLightType::kDirectional);
+                pl.direction = dir;
+                pl.colorIntensity = L * scale;
+                float avgScale = (scale.x + scale.y + scale.z) * (1.0f / 3.0f);
+                pl.spdId = TryRegisterParamSpd(params, "L", baseDir, out, avgScale);
+                out->punctualLights.push_back(pl);
+            } else if (ltype == "point") {
+                auto itF = params.find("from");
+                Point3f pLocal = (itF != params.end() && itF->second.floats.size() >= 3u)
+                                     ? Point3f(itF->second.floats[0], itF->second.floats[1],
+                                               itF->second.floats[2])
+                                     : Point3f(0.0f);
+                Vec3f I = GetSpectrum(params, "I", baseDir,
+                                      GetSpectrum(params, "L", baseDir, Vec3f(1.0f)));
+                Vec3f scale = GetSpectrum(params, "scale", baseDir, Vec3f(1.0f));
+                GpuPunctualLight pl{};
+                pl.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+                pl.position = state.ctm.TransformPoint(pLocal);
+                pl.colorIntensity = I * scale;
+                float avgScale = (scale.x + scale.y + scale.z) * (1.0f / 3.0f);
+                pl.spdId = TryRegisterParamSpd(params, "I", baseDir, out, avgScale);
+                out->punctualLights.push_back(pl);
             }
         } else if (cmd == "Shape") {
             std::string stype = ToLower((pos < tokens.size()) ? tokens[pos++].text : "");

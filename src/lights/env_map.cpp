@@ -18,8 +18,11 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fstream>
 
 namespace pbrt {
 
@@ -60,6 +63,68 @@ bool LoadEnvMapFromFile(const std::string& path, HostEnvMap* out) {
         for (size_t i = 0; i < count; ++i) {
             if (!std::isfinite(out->rgbaFloat[i]) || out->rgbaFloat[i] < 0.0f) {
                 out->rgbaFloat[i] = 0.0f;
+            }
+        }
+        return true;
+    }
+
+    if (ext == ".pfm") {
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) {
+            std::fprintf(stderr, "[EnvMap] Failed to open PFM %s\n", path.c_str());
+            return false;
+        }
+        std::string magic;
+        int w = 0;
+        int h = 0;
+        float scale = 0.0f;
+        if (!(ifs >> magic >> w >> h >> scale) || (magic != "PF" && magic != "Pf") || w <= 0 ||
+            h <= 0 || scale == 0.0f) {
+            std::fprintf(stderr, "[EnvMap] Invalid PFM header in %s\n", path.c_str());
+            return false;
+        }
+        char ws = 0;
+        ifs.get(ws);
+        const int ch = (magic == "PF") ? 3 : 1;
+        const size_t rawCount = static_cast<size_t>(w) * static_cast<size_t>(h) * ch;
+        std::vector<uint32_t> rawWords(rawCount);
+        ifs.read(reinterpret_cast<char*>(rawWords.data()),
+                 static_cast<std::streamsize>(rawCount * sizeof(uint32_t)));
+        if (!ifs) {
+            std::fprintf(stderr, "[EnvMap] Truncated PFM pixel data in %s\n", path.c_str());
+            return false;
+        }
+        const bool bigEndian = (scale > 0.0f);
+        const float absScale = std::fabs(scale);
+        out->width = static_cast<uint32_t>(w);
+        out->height = static_cast<uint32_t>(h);
+        out->rgbaFloat.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        auto readPfmFloat = [&](uint32_t word) -> float {
+            if (bigEndian) {
+                word = ((word & 0xFF000000u) >> 24u) | ((word & 0x00FF0000u) >> 8u) |
+                       ((word & 0x0000FF00u) << 8u) | ((word & 0x000000FFu) << 24u);
+            }
+            float v = 0.0f;
+            std::memcpy(&v, &word, sizeof(float));
+            v *= absScale;
+            return (std::isfinite(v) && v > 0.0f) ? v : 0.0f;
+        };
+        for (int y = 0; y < h; ++y) {
+            // PFM stores scanlines bottom-to-top; HostEnvMap expects top-to-bottom
+            int dstY = h - 1 - y;
+            for (int x = 0; x < w; ++x) {
+                size_t srcBase =
+                    (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * ch;
+                size_t dstBase =
+                    (static_cast<size_t>(dstY) * static_cast<size_t>(w) + static_cast<size_t>(x)) *
+                    4u;
+                float r = readPfmFloat(rawWords[srcBase]);
+                float g = (ch == 3) ? readPfmFloat(rawWords[srcBase + 1u]) : r;
+                float b = (ch == 3) ? readPfmFloat(rawWords[srcBase + 2u]) : r;
+                out->rgbaFloat[dstBase + 0u] = r;
+                out->rgbaFloat[dstBase + 1u] = g;
+                out->rgbaFloat[dstBase + 2u] = b;
+                out->rgbaFloat[dstBase + 3u] = 1.0f;
             }
         }
         return true;
