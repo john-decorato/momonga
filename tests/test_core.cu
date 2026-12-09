@@ -6097,12 +6097,17 @@ bool TestP13RestirDiHardeningParity() {
     smsSc.materials.push_back(MakeMatteMaterial(Vec3f(0.8f, 0.8f, 0.8f)));
     uint32_t mGlass = static_cast<uint32_t>(smsSc.materials.size());
     smsSc.materials.push_back(MakeGlassMaterial(Vec3f(1.0f), 1.5f));
+    uint32_t mMirror = static_cast<uint32_t>(smsSc.materials.size());
+    smsSc.materials.push_back(MakeMirrorMaterial(Vec3f(1.0f)));
     AddQuad(smsSc, Point3f(-2.0f, 0.0f, 2.0f), Point3f(2.0f, 0.0f, 2.0f),
             Point3f(2.0f, 0.0f, -2.0f), Point3f(-2.0f, 0.0f, -2.0f), mFloor);
-    AddSphere(smsSc, Point3f(0.0f, 0.55f, 0.0f), 0.35f, mGlass, 16, 8);
+    AddSphere(smsSc, Point3f(-0.55f, 0.55f, 0.0f), 0.35f, mGlass, 16, 8);
+    // Overhead mirror quad providing a physically valid 1-bounce two-segment SMS caustic onto floor
+    AddQuad(smsSc, Point3f(-0.9f, 1.4f, -0.7f), Point3f(0.9f, 1.4f, -0.7f),
+            Point3f(0.9f, 1.4f, 0.7f), Point3f(-0.9f, 1.4f, 0.7f), mMirror);
     GpuPunctualLight ptLight{};
     ptLight.type = static_cast<uint32_t>(PunctualLightType::kPoint);
-    ptLight.position = Point3f(0.0f, 2.2f, 0.0f);
+    ptLight.position = Point3f(0.0f, 0.9f, 0.9f);
     ptLight.colorIntensity = Vec3f(12.0f, 12.0f, 12.0f);
     smsSc.punctualLights.push_back(ptLight);
     SceneResource smsRes;
@@ -6131,6 +6136,10 @@ bool TestP13RestirDiHardeningParity() {
     smsInteg.ResolveAOVs();
     std::vector<float> yesSmsImg = smsInteg.Film().linearColor.DownloadVector();
     float smsDiff = computeRmse(noSmsImg, yesSmsImg);
+    if (smsDiff <= 1e-4f) {
+        std::printf("  [DIAG P13 SMS] smsDiff=%.6f specPrims=%u optix=%d\n", smsDiff,
+                    smsRes.SpecularPrimCount(), smsRes.UsingOptix() ? 1 : 0);
+    }
     TEST_ASSERT(smsDiff > 1e-4f, "Primary SMS caustics were suppressed under ReSTIR DI");
 
     // 4. Adaptive sampling G-buffer preservation + motion vector temporal reprojection check
@@ -6692,6 +6701,551 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
     return true;
 }
 
+bool TestP15PathGuidingAndSmsProductionOracle() {
+    const std::string outDir = "C:/Users/jd537/Projects/pbrt-wavefront/build/p15_after";
+    std::filesystem::create_directories(outDir);
+
+    auto computeRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
+        if (a.size() != b.size() || a.empty()) return 1e9f;
+        float err = 0.0f;
+        for (size_t i = 0u; i < a.size(); ++i) {
+            float d = Clamp(a[i], 0.0f, 8.0f) - Clamp(b[i], 0.0f, 8.0f);
+            err += d * d;
+        }
+        return sqrtf(err / static_cast<float>(a.size()));
+    };
+
+    auto renderToPng = [&](const SceneResource& res, const CameraParams& cam, uint32_t w,
+                           uint32_t h, const RenderSettings& set, uint32_t spp,
+                           const std::string& pngPath,
+                           float* meanLumOut = nullptr) -> std::vector<float> {
+        WavefrontIntegrator integ;
+        integ.Initialize(w, h);
+        integ.RenderSamples(res, cam, set, spp);
+        integ.ResolveAOVs();
+        std::vector<float> lin = integ.Film().linearColor.DownloadVector();
+        if (meanLumOut != nullptr) {
+            float sum = 0.0f;
+            for (uint32_t i = 0u; i < w * h; ++i) {
+                Vec3f c(lin[i * 3u], lin[i * 3u + 1u], lin[i * 3u + 2u]);
+                if (!IsFinite(c)) return {};
+                sum += Luminance(c);
+            }
+            *meanLumOut = sum / static_cast<float>(w * h);
+        }
+        if (!pngPath.empty()) {
+            DeviceBuffer<uchar4> dRgba(w * h);
+            integ.TonemapToRGBA8(dRgba.Data(), set, false);
+            std::vector<uchar4> hRgba = dRgba.DownloadVector();
+            SavePNG(pngPath, w, h, reinterpret_cast<const uint8_t*>(hRgba.data()));
+        }
+        return lin;
+    };
+
+    auto renderToPngOffset = [&](const SceneResource& res, const CameraParams& cam, uint32_t w,
+                                 uint32_t h, const RenderSettings& set, uint32_t startSpp,
+                                 uint32_t spp, const std::string& pngPath,
+                                 float* meanLumOut = nullptr) -> std::vector<float> {
+        WavefrontIntegrator integ;
+        integ.Initialize(w, h);
+        integ.RenderTileSamples(res, cam, set, RenderTile{0u, 0u, w, h}, startSpp, spp);
+        integ.SetCompletedSampleCount(spp);
+        integ.ResolveAOVs();
+        std::vector<float> lin = integ.Film().linearColor.DownloadVector();
+        if (meanLumOut != nullptr) {
+            float sum = 0.0f;
+            for (uint32_t i = 0u; i < w * h; ++i) {
+                Vec3f c(lin[i * 3u], lin[i * 3u + 1u], lin[i * 3u + 2u]);
+                if (!IsFinite(c)) return {};
+                sum += Luminance(c);
+            }
+            *meanLumOut = sum / static_cast<float>(w * h);
+        }
+        if (!pngPath.empty()) {
+            DeviceBuffer<uchar4> dRgba(w * h);
+            integ.TonemapToRGBA8(dRgba.Data(), set, false);
+            std::vector<uchar4> hRgba = dRgba.DownloadVector();
+            SavePNG(pngPath, w, h, reinterpret_cast<const uint8_t*>(hRgba.data()));
+        }
+        return lin;
+    };
+
+    // 1. Guiding Unit 1: Bimodal 2-Lobe EM Separation
+    {
+        GuidingCell cell{};
+        Vec3f dA = Normalize(Vec3f(1.0f, 1.0f, 0.0f));
+        Vec3f dB = Normalize(Vec3f(-1.0f, 1.0f, 0.0f));
+        for (int iter = 0; iter < 2; ++iter) {
+            for (int i = 0; i < 64; ++i) {
+                float dx = 0.03f * static_cast<float>((i & 3) - 1);
+                float dz = 0.03f * static_cast<float>(((i >> 2) & 3) - 1);
+                Vec3f sA = Normalize(dA + Vec3f(dx, 0.0f, dz));
+                Vec3f sB = Normalize(dB + Vec3f(-dx, 0.0f, dz));
+                RecordGuidingSampleAtomic(&cell, 0u, sA, 2.0f);
+                RecordGuidingSampleAtomic(&cell, 0u, sB, 2.0f);
+            }
+            FinalizeGuidingCellStats(&cell);
+        }
+        float alignA = fmaxf(Dot(cell.dir0, dA), Dot(cell.dir1, dA));
+        float alignB = fmaxf(Dot(cell.dir0, dB), Dot(cell.dir1, dB));
+        TEST_ASSERT(alignA > 0.90f && alignB > 0.90f && cell.kappa0 > 5.0f && cell.kappa1 > 5.0f &&
+                        cell.mixWeight >= 0.30f && cell.mixWeight <= 0.70f,
+                    "2-lobe EM guiding failed bimodal separation");
+    }
+
+    // 2. Guiding Unit 2: Collision-Checked Spatial Hash Linear Probing
+    {
+        std::vector<GuidingCell> grid(kGuidingGridCells);
+        Point3f bMin(-2.0f, -2.0f, -2.0f);
+        Vec3f invDiag(0.25f, 0.25f, 0.25f);
+        Point3f p1(-0.5f, 0.5f, 0.25f);
+        uint32_t k1 = 0u, h1 = 0u;
+        HashGuidingKeyAndSlot(p1, bMin, invDiag, &k1, &h1);
+        uint32_t slot1 = ClaimOrFindGuidingCell(grid.data(), k1, h1);
+        uint32_t k2 = k1 + 1u;
+        uint32_t slot2 = ClaimOrFindGuidingCell(grid.data(), k2, h1);
+        uint32_t found1 = FindGuidingCell(grid.data(), p1, bMin, invDiag);
+        TEST_ASSERT(slot1 == h1 && slot2 == ((h1 + 1u) & (kGuidingGridCells - 1u)) &&
+                        slot1 != slot2 && grid[slot1].cellKey == k1 && grid[slot2].cellKey == k2 &&
+                        found1 == slot1,
+                    "Guiding spatial hash linear probing failed collision isolation");
+    }
+
+    // 3. Guiding E2E: Occluded Indirect Baffle Box (96x96)
+    float lumGOff = 0.0f, lumGOn = 0.0f, rmseGOff = 0.0f, rmseGOn = 0.0f;
+    {
+        SceneData gSc;
+        uint32_t mWall = static_cast<uint32_t>(gSc.materials.size());
+        gSc.materials.push_back(MakeMatteMaterial(Vec3f(0.75f, 0.75f, 0.75f)));
+        uint32_t mRed = static_cast<uint32_t>(gSc.materials.size());
+        gSc.materials.push_back(MakeMatteMaterial(Vec3f(0.8f, 0.2f, 0.2f)));
+        uint32_t mGreen = static_cast<uint32_t>(gSc.materials.size());
+        gSc.materials.push_back(MakeMatteMaterial(Vec3f(0.2f, 0.8f, 0.2f)));
+        uint32_t mEmit = static_cast<uint32_t>(gSc.materials.size());
+        gSc.materials.push_back(MakeMatteMaterial(Vec3f(1.0f, 1.0f, 1.0f)));
+
+        // Outer closed box [-1.2, 1.2] x [0, 2.0] x [-1.2, 2.5]
+        AddQuad(gSc, Point3f(-1.2f, 0.0f, 2.5f), Point3f(1.2f, 0.0f, 2.5f),
+                Point3f(1.2f, 0.0f, -1.2f), Point3f(-1.2f, 0.0f, -1.2f), mWall);
+        AddQuad(gSc, Point3f(-1.2f, 2.0f, -1.2f), Point3f(1.2f, 2.0f, -1.2f),
+                Point3f(1.2f, 2.0f, 2.5f), Point3f(-1.2f, 2.0f, 2.5f), mWall);
+        AddQuad(gSc, Point3f(-1.2f, 0.0f, -1.2f), Point3f(1.2f, 0.0f, -1.2f),
+                Point3f(1.2f, 2.0f, -1.2f), Point3f(-1.2f, 2.0f, -1.2f), mWall);
+        AddQuad(gSc, Point3f(-1.2f, 0.0f, 2.5f), Point3f(-1.2f, 0.0f, -1.2f),
+                Point3f(-1.2f, 2.0f, -1.2f), Point3f(-1.2f, 2.0f, 2.5f), mRed);
+        AddQuad(gSc, Point3f(1.2f, 0.0f, -1.2f), Point3f(1.2f, 0.0f, 2.5f),
+                Point3f(1.2f, 2.0f, 2.5f), Point3f(1.2f, 2.0f, -1.2f), mGreen);
+        AddQuad(gSc, Point3f(1.2f, 0.0f, 2.5f), Point3f(-1.2f, 0.0f, 2.5f),
+                Point3f(-1.2f, 2.0f, 2.5f), Point3f(1.2f, 2.0f, 2.5f), mWall);
+
+        // Opaque baffle at x = -0.25 from y=0 to y=1.68 (narrow 0.32m slit near ceiling)
+        AddBox(gSc, Point3f(-0.30f, 0.0f, -1.2f), Point3f(-0.20f, 1.68f, 2.5f), Point3f(0.0f), 0.0f,
+               mWall);
+
+        // Bright hidden area light in left alcove facing +Y into alcove ceiling
+        AddQuad(gSc, Point3f(-1.1f, 0.4f, 0.5f), Point3f(-0.4f, 0.4f, 0.5f),
+                Point3f(-0.4f, 0.4f, -0.5f), Point3f(-1.1f, 0.4f, -0.5f), mEmit,
+                Vec3f(75.0f, 70.0f, 60.0f));
+
+        SceneResource gRes;
+        gRes.Build(gSc, 0u, "", RayTraceBackend::kCWBVH8);
+
+        CameraParams gCam;
+        gCam.position = Point3f(0.45f, 0.75f, 1.9f);
+        gCam.lookAt = Point3f(0.25f, 0.55f, -0.2f);
+        gCam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        gCam.vfovDeg = 55.0f;
+
+        RenderSettings gBase;
+        gBase.maxDepth = 5;
+        gBase.rrStartDepth = 4;
+        gBase.enablePathGuiding = false;
+
+        RenderSettings gGuided = gBase;
+        gGuided.enablePathGuiding = true;
+
+        float lumGRef = 0.0f;
+        std::vector<float> imgRef = renderToPng(gRes, gCam, 96u, 96u, gBase, 512u,
+                                                outDir + "/p15_guiding_ref.png", &lumGRef);
+        std::vector<float> imgOff = renderToPngOffset(gRes, gCam, 96u, 96u, gBase, 512u, 32u,
+                                                      outDir + "/p15_guiding_off.png", &lumGOff);
+        std::vector<float> imgOn = renderToPngOffset(gRes, gCam, 96u, 96u, gGuided, 512u, 32u,
+                                                     outDir + "/p15_guiding_on.png", &lumGOn);
+
+        rmseGOff = computeRmse(imgRef, imgOff);
+        rmseGOn = computeRmse(imgRef, imgOn);
+        float relLumDiff = fabsf(lumGOn - lumGRef) / fmaxf(1e-4f, lumGRef);
+        if (lumGRef <= 0.02f || relLumDiff >= 0.08f || rmseGOn >= rmseGOff * 0.92f) {
+            std::printf("  [DIAG Guiding] lumRef=%.4f lumOff=%.4f lumOn=%.4f rel=%.4f "
+                        "rmseOff=%.4f rmseOn=%.4f\n",
+                        lumGRef, lumGOff, lumGOn, relLumDiff, rmseGOff, rmseGOn);
+        }
+        TEST_ASSERT(!imgRef.empty() && !imgOff.empty() && !imgOn.empty() && lumGRef > 0.02f &&
+                        relLumDiff < 0.08f && rmseGOn < rmseGOff * 0.92f,
+                    "Path guiding baffle box unbiasedness or variance reduction failed");
+    }
+
+    // 4. SMS Unit 1: Exact Flat Mirror Point-Light Radiometry
+    float mirrorRelErr = 1.0f;
+    {
+        std::vector<GpuMaterial> mats{
+            MakeMatteMaterial(Vec3f(0.8f, 0.8f, 0.8f)),
+            MakeMirrorMaterial(Vec3f(1.0f, 1.0f, 1.0f)),
+        };
+        std::vector<TriGeom> tgs(1);
+        tgs[0].v0 = Point3f(-2.0f, 1.0f, -2.0f);
+        tgs[0].v1 = Point3f(2.0f, 1.0f, -2.0f);
+        tgs[0].v2 = Point3f(0.0f, 1.0f, 2.0f);
+        std::vector<TriShading> tss(1);
+        tss[0].n0 = tss[0].n1 = tss[0].n2 = Normal3f(0.0f, -1.0f, 0.0f);
+        tss[0].geomNormal = Normal3f(0.0f, -1.0f, 0.0f);
+        tss[0].matId = 1u;
+        tss[0].lightId = -1;
+
+        std::vector<GpuSpecularPrim> sprims{GpuSpecularPrim{0u, 0xFFFFFFFFu, 1.0f, 1.0f}};
+        GpuPunctualLight pl{};
+        pl.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+        pl.position = Point3f(0.6f, 0.0f, 0.0f);
+        pl.colorIntensity = Vec3f(10.0f, 10.0f, 10.0f);
+        std::vector<GpuPunctualLight> pls{pl};
+
+        DeviceSceneView sv{};
+        sv.triGeom = tgs.data();
+        sv.triShading = tss.data();
+        sv.materials = mats.data();
+        sv.specularPrims = sprims.data();
+        sv.specularPrimCount = 1u;
+        sv.punctualLights = pls.data();
+        sv.punctualLightCount = 1u;
+
+        Point3f pDiff(-0.6f, 0.0f, 0.0f);
+        Normal3f nFloor(0.0f, 1.0f, 0.0f);
+        Vec3f wo = Normalize(Vec3f(0.0f, 1.0f, 0.3f));
+        SmsCausticResult res{};
+        bool ok = TrySolveSmsCaustic<0>(sv, pDiff, 1e-4f, nFloor, nFloor, mats[0], 0u, wo, 0u, 123u,
+                                        0.0f, 0.0f, kEmptyMediumStack, &res);
+        float d0 = sqrtf(0.6f * 0.6f + 1.0f);
+        float d2 = d0;
+        float cosTheta0 = 1.0f / d0;
+        float refVal = (0.8f * kInvPi) * 10.0f * cosTheta0 / ((d0 + d2) * (d0 + d2));
+        mirrorRelErr = fabsf(res.ld4.x - refVal) / fmaxf(1e-6f, refVal);
+        TEST_ASSERT(ok && mirrorRelErr < 0.015f,
+                    "SMS flat mirror point-light radiometry failed 1.5% tolerance");
+    }
+
+    // 5. SMS Unit 2: Flat Glass Refraction Radiometry & Off-Axis Snell's Law
+    float glassRelErr = 1.0f;
+    float snellErr = 1.0f;
+    {
+        std::vector<GpuMaterial> mats{
+            MakeMatteMaterial(Vec3f(0.8f, 0.8f, 0.8f)),
+            MakeGlassMaterial(Vec3f(1.0f, 1.0f, 1.0f), 1.5f),
+        };
+        std::vector<TriGeom> tgs(1);
+        tgs[0].v0 = Point3f(-3.0f, 1.0f, 3.0f);
+        tgs[0].v1 = Point3f(3.0f, 1.0f, 3.0f);
+        tgs[0].v2 = Point3f(0.0f, 1.0f, -3.0f);
+        std::vector<TriShading> tss(1);
+        tss[0].n0 = tss[0].n1 = tss[0].n2 = Normal3f(0.0f, 1.0f, 0.0f);
+        tss[0].geomNormal = Normal3f(0.0f, 1.0f, 0.0f);
+        tss[0].matId = 1u;
+        tss[0].lightId = -1;
+
+        std::vector<GpuSpecularPrim> sprims{GpuSpecularPrim{0u, 0xFFFFFFFFu, 1.0f, 1.0f}};
+        GpuPunctualLight pl{};
+        pl.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+        pl.position = Point3f(0.0f, 2.5f, 0.0f);
+        pl.colorIntensity = Vec3f(12.0f, 12.0f, 12.0f);
+        std::vector<GpuPunctualLight> pls{pl};
+
+        DeviceSceneView sv{};
+        sv.triGeom = tgs.data();
+        sv.triShading = tss.data();
+        sv.materials = mats.data();
+        sv.specularPrims = sprims.data();
+        sv.specularPrimCount = 1u;
+        sv.punctualLights = pls.data();
+        sv.punctualLightCount = 1u;
+
+        // Try multiple sample indices to hit transmission branch (uMode >= 0.5)
+        SmsCausticResult res{};
+        bool foundTrans = false;
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            if (TrySolveSmsCaustic<0>(sv, Point3f(0.0f, 0.0f, 0.0f), 1e-4f,
+                                      Normal3f(0.0f, 1.0f, 0.0f), Normal3f(0.0f, 1.0f, 0.0f),
+                                      mats[0], 0u, Vec3f(0.0f, 1.0f, 0.0f), s, 777u, 0.0f, 0.0f,
+                                      kEmptyMediumStack, &res)) {
+                foundTrans = true;
+                break;
+            }
+        }
+        float F0 = ((1.5f - 1.0f) / (1.5f + 1.0f)) * ((1.5f - 1.0f) / (1.5f + 1.0f));
+        float d0 = 1.0f;
+        float d2 = 1.5f;
+        float refVal = (0.8f * kInvPi) * (1.0f - F0) * 12.0f * (1.5f * 1.5f) /
+                       ((d0 + 1.5f * d2) * (d0 + 1.5f * d2));
+        glassRelErr = fabsf(0.5f * res.ld4.x - refVal) / fmaxf(1e-6f, refVal);
+        if (!foundTrans || glassRelErr >= 0.02f) {
+            std::printf("  [DIAG SMS Unit 2] found=%d ld4.x=%.5f refVal=%.5f relErr=%.5f\n",
+                        foundTrans ? 1 : 0, res.ld4.x, refVal, glassRelErr);
+        }
+        TEST_ASSERT(foundTrans && glassRelErr < 0.02f,
+                    "SMS normal-incidence refraction radiometry failed 2% tolerance");
+
+        Point3f xDiff(-0.4f, 0.0f, 0.0f);
+        Point3f xLight(0.9f, 2.5f, 0.0f);
+        Point3f xSpec(0.0f);
+        Normal3f nSpec(0.0f);
+        float detST = 0.0f;
+        bool snellOk =
+            SolveSpecularManifoldTriangle(tgs[0], tss[0], mats[1], xDiff, xLight, &xSpec, &nSpec,
+                                          &detST, false, Vec3f(0.0f, 1.0f, 0.0f), false);
+        float sinAir = Length(Cross(Normalize(xLight - xSpec), nSpec));
+        float sinGlass = Length(Cross(Normalize(xDiff - xSpec), nSpec));
+        snellErr = fabsf(1.0f * sinAir - 1.5f * sinGlass);
+        TEST_ASSERT(snellOk && snellErr < 1e-3f, "SMS off-axis refraction violated Snell's law");
+    }
+
+    // 6. SMS Unit 3: Analytic Sphere Solver (Mirror & Glass)
+    {
+        GpuSpherePrim sph{Point3f(0.0f, 0.6f, 0.0f), 0.35f, 0u, 0u, 0u, 0u};
+        GpuMaterial mMir = MakeMirrorMaterial(Vec3f(1.0f));
+        GpuMaterial mGls = MakeGlassMaterial(Vec3f(1.0f), 1.5f);
+        Point3f xSpecM(0.0f), xSpecG(0.0f);
+        Normal3f nSpecM(0.0f), nSpecG(0.0f);
+        float detM = 0.0f, detG = 0.0f;
+        bool okM = SolveSpecularManifoldSphere(sph, mMir, Point3f(-0.7f, 0.0f, 0.0f),
+                                               Point3f(0.7f, 0.0f, 0.0f), &xSpecM, &nSpecM, &detM);
+        bool okG = SolveSpecularManifoldSphere(sph, mGls, Point3f(0.0f, 0.0f, 0.0f),
+                                               Point3f(0.2f, 2.0f, 0.0f), &xSpecG, &nSpecG, &detG);
+        TEST_ASSERT(okM && detM > 0.0f && fabsf(Length(xSpecM - sph.center) - sph.radius) < 1e-3f &&
+                        okG && detG > 0.0f &&
+                        fabsf(Length(xSpecG - sph.center) - sph.radius) < 1e-3f,
+                    "Analytic sphere SMS solver failed convergence or radius check");
+    }
+
+    // 7. SMS E2E 1: Area-Light Mirror Caustic Energy Parity (Zero Double-Counting, 96x96)
+    float mirrorE2ERel = 1.0f, mirrorE2ERmse = 1.0f;
+    {
+        SceneData smSc;
+        uint32_t mFloor = static_cast<uint32_t>(smSc.materials.size());
+        smSc.materials.push_back(MakeMatteMaterial(Vec3f(0.75f, 0.75f, 0.75f)));
+        uint32_t mMir = static_cast<uint32_t>(smSc.materials.size());
+        smSc.materials.push_back(MakeMirrorMaterial(Vec3f(0.95f, 0.95f, 0.95f)));
+        uint32_t mEmit = static_cast<uint32_t>(smSc.materials.size());
+        smSc.materials.push_back(MakeMatteMaterial(Vec3f(1.0f, 1.0f, 1.0f)));
+
+        AddQuad(smSc, Point3f(-2.0f, 0.0f, 2.0f), Point3f(2.0f, 0.0f, 2.0f),
+                Point3f(2.0f, 0.0f, -2.0f), Point3f(-2.0f, 0.0f, -2.0f), mFloor);
+        // Large tilted mirror quad behind floor reflecting area light onto floor
+        AddQuad(smSc, Point3f(-1.2f, 0.1f, -0.7f), Point3f(1.2f, 0.1f, -0.7f),
+                Point3f(1.2f, 1.7f, -1.2f), Point3f(-1.2f, 1.7f, -1.2f), mMir);
+        // Large overhead quad light facing down toward floor & mirror
+        AddQuad(smSc, Point3f(-0.6f, 2.2f, -0.2f), Point3f(0.6f, 2.2f, -0.2f),
+                Point3f(0.6f, 2.2f, 1.0f), Point3f(-0.6f, 2.2f, 1.0f), mEmit,
+                Vec3f(10.0f, 10.0f, 10.0f));
+
+        SceneResource smRes;
+        smRes.Build(smSc, 0u, "", RayTraceBackend::kCWBVH8);
+
+        CameraParams smCam;
+        smCam.position = Point3f(0.0f, 1.3f, 2.3f);
+        smCam.lookAt = Point3f(0.0f, 0.45f, -0.3f);
+        smCam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        smCam.vfovDeg = 48.0f;
+
+        RenderSettings ptSet;
+        ptSet.maxDepth = 5;
+        ptSet.enableSmsCaustics = false;
+        RenderSettings smsSet = ptSet;
+        smsSet.enableSmsCaustics = true;
+
+        float lumPt = 0.0f, lumSms = 0.0f;
+        std::vector<float> imgPt = renderToPng(smRes, smCam, 96u, 96u, ptSet, 256u,
+                                               outDir + "/p15_sms_mirror_pt.png", &lumPt);
+        std::vector<float> imgSms = renderToPng(smRes, smCam, 96u, 96u, smsSet, 64u,
+                                                outDir + "/p15_sms_mirror_sms.png", &lumSms);
+        mirrorE2ERel = fabsf(lumSms - lumPt) / fmaxf(1e-4f, lumPt);
+        mirrorE2ERmse = computeRmse(imgPt, imgSms);
+        if (mirrorE2ERel >= 0.06f || mirrorE2ERmse >= 0.06f) {
+            std::printf("  [DIAG SMS E2E 1] lumPt=%.5f lumSms=%.5f rel=%.5f rmse=%.5f\n", lumPt,
+                        lumSms, mirrorE2ERel, mirrorE2ERmse);
+        }
+        TEST_ASSERT(!imgPt.empty() && !imgSms.empty() && mirrorE2ERel < 0.06f &&
+                        mirrorE2ERmse < 0.06f,
+                    "SMS area-light mirror energy parity failed or double-counted");
+    }
+
+    // 8. SMS E2E 2: Two-Segment Blocker Occlusion (xDiff -> xSpec blocked, xSpec -> xLight clear)
+    float unblockedLum = 0.0f, blockedLum = 0.0f;
+    {
+        auto buildOcclusionScene = [&](bool addBlocker) -> SceneData {
+            SceneData sc;
+            uint32_t mFloor = static_cast<uint32_t>(sc.materials.size());
+            sc.materials.push_back(MakeMatteMaterial(Vec3f(0.8f, 0.8f, 0.8f)));
+            uint32_t mMir = static_cast<uint32_t>(sc.materials.size());
+            sc.materials.push_back(MakeMirrorMaterial(Vec3f(1.0f, 1.0f, 1.0f)));
+            uint32_t mBlack = static_cast<uint32_t>(sc.materials.size());
+            sc.materials.push_back(MakeMatteMaterial(Vec3f(0.0f, 0.0f, 0.0f)));
+
+            AddQuad(sc, Point3f(-2.0f, 0.0f, 2.0f), Point3f(2.0f, 0.0f, 2.0f),
+                    Point3f(2.0f, 0.0f, -2.0f), Point3f(-2.0f, 0.0f, -2.0f), mFloor);
+            // Overhead flat mirror at y = 1.6 facing -Y
+            AddQuad(sc, Point3f(-1.0f, 1.6f, -1.0f), Point3f(1.0f, 1.6f, -1.0f),
+                    Point3f(1.0f, 1.6f, 1.0f), Point3f(-1.0f, 1.6f, 1.0f), mMir);
+            // Shield flush to floor (y=0..1.5, width [-2.5,2.5]) so direct NEE to z<0.2 floor is 0
+            AddQuad(sc, Point3f(-2.5f, 0.0f, 0.2f), Point3f(2.5f, 0.0f, 0.2f),
+                    Point3f(2.5f, 1.5f, 0.2f), Point3f(-2.5f, 1.5f, 0.2f), mBlack);
+            if (addBlocker) {
+                // Horizontal baffle blocking xDiff (y=0, z<0) <-> xSpec (y=1.6) without touching
+                // xSpec <-> xLight (z>0.2)
+                AddQuad(sc, Point3f(-2.5f, 0.7f, 0.1f), Point3f(2.5f, 0.7f, 0.1f),
+                        Point3f(2.5f, 0.7f, -2.2f), Point3f(-2.5f, 0.7f, -2.2f), mBlack);
+            }
+            GpuPunctualLight pt{};
+            pt.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+            pt.position = Point3f(0.0f, 0.2f, 0.9f);
+            pt.colorIntensity = Vec3f(25.0f, 25.0f, 25.0f);
+            sc.punctualLights.push_back(pt);
+            return sc;
+        };
+
+        CameraParams occCam;
+        occCam.position = Point3f(0.0f, 0.35f, -1.2f);
+        occCam.lookAt = Point3f(0.0f, 0.0f, -0.35f);
+        occCam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        occCam.vfovDeg = 35.0f;
+
+        RenderSettings occSet;
+        occSet.maxDepth = 3;
+        occSet.enableSmsCaustics = true;
+
+        SceneData unblkSc = buildOcclusionScene(false);
+        SceneResource unblkRes;
+        unblkRes.Build(unblkSc, 0u, "", RayTraceBackend::kCWBVH8);
+        renderToPng(unblkRes, occCam, 32u, 32u, occSet, 4u, "", &unblockedLum);
+
+        SceneData blkSc = buildOcclusionScene(true);
+        SceneResource blkRes;
+        blkRes.Build(blkSc, 0u, "", RayTraceBackend::kCWBVH8);
+        renderToPng(blkRes, occCam, 32u, 32u, occSet, 4u, "", &blockedLum);
+        if (unblockedLum <= 0.02f || blockedLum >= 1e-4f) {
+            std::printf("  [DIAG SMS E2E 2] unblockedLum=%.6f blockedLum=%.6f\n", unblockedLum,
+                        blockedLum);
+        }
+        TEST_ASSERT(unblockedLum > 0.02f && blockedLum < 1e-4f,
+                    "SMS two-segment visibility leaked through xDiff->xSpec blocker");
+    }
+
+    // 9. SMS E2E 3: Point Light + TLAS Mirror + Dispersive Analytic Sphere + Spectral + OptiX
+    // Parity
+    float causticPtLum = 0.0f, causticSmsLum = 0.0f, optixParityRel = 1.0f;
+    {
+        SceneData cSc;
+        uint32_t mFloor = static_cast<uint32_t>(cSc.materials.size());
+        cSc.materials.push_back(MakeMatteMaterial(Vec3f(0.75f, 0.75f, 0.75f)));
+        uint32_t mMir = static_cast<uint32_t>(cSc.materials.size());
+        cSc.materials.push_back(MakeMirrorMaterial(Vec3f(0.95f, 0.92f, 0.85f)));
+        uint32_t mDispGlass = static_cast<uint32_t>(cSc.materials.size());
+        GpuMaterial dg = MakeGlassMaterial(Vec3f(1.0f, 1.0f, 1.0f), 1.55f);
+        dg.dispersionAbbe = 25.0f;
+        cSc.materials.push_back(dg);
+
+        // Static floor mesh + BLAS instanced tilted mirror
+        AddQuad(cSc, Point3f(-2.2f, 0.0f, 2.2f), Point3f(2.2f, 0.0f, 2.2f),
+                Point3f(2.2f, 0.0f, -2.2f), Point3f(-2.2f, 0.0f, -2.2f), mFloor);
+        HostTriangleMesh mirBlas;
+        TriGeom tg0{}, tg1{};
+        tg0.v0 = Point3f(-0.7f, -0.5f, 0.0f);
+        tg0.v1 = Point3f(0.7f, -0.5f, 0.0f);
+        tg0.v2 = Point3f(0.7f, 0.5f, 0.0f);
+        tg1.v0 = tg0.v0;
+        tg1.v1 = tg0.v2;
+        tg1.v2 = Point3f(-0.7f, 0.5f, 0.0f);
+        TriShading ts0{};
+        ts0.n0 = ts0.n1 = ts0.n2 = Normal3f(0.0f, 0.0f, 1.0f);
+        ts0.geomNormal = Normal3f(0.0f, 0.0f, 1.0f);
+        ts0.matId = mMir;
+        ts0.lightId = -1;
+        mirBlas.geom.push_back(tg0);
+        mirBlas.geom.push_back(tg1);
+        mirBlas.shading.push_back(ts0);
+        mirBlas.shading.push_back(ts0);
+        cSc.blasMeshes.push_back(std::move(mirBlas));
+        cSc.instances.push_back(
+            HostInstanceDesc{0u, Mat4f::Translate(Vec3f(-0.75f, 0.7f, -0.8f)) *
+                                     Mat4f::Rotate(23.0f, Vec3f(0.0f, 1.0f, 0.0f))});
+
+        // Analytic dispersive glass sphere
+        cSc.spherePrims.push_back(
+            GpuSpherePrim{Point3f(0.55f, 0.45f, -0.15f), 0.35f, mDispGlass, 0u, 0u, 0u});
+
+        GpuPunctualLight pt{};
+        pt.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+        pt.position = Point3f(0.15f, 2.0f, -0.15f);
+        pt.colorIntensity = Vec3f(14.0f, 14.0f, 14.0f);
+        cSc.punctualLights.push_back(pt);
+
+        CameraParams cCam;
+        cCam.position = Point3f(0.0f, 1.35f, 2.25f);
+        cCam.lookAt = Point3f(0.0f, 0.45f, -0.2f);
+        cCam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        cCam.vfovDeg = 46.0f;
+
+        SceneResource cwRes;
+        cwRes.Build(cSc, 0u, "", RayTraceBackend::kCWBVH8);
+
+        RenderSettings ptSet;
+        ptSet.maxDepth = 5;
+        ptSet.enableSmsCaustics = false;
+        RenderSettings smsSet = ptSet;
+        smsSet.enableSmsCaustics = true;
+        RenderSettings specSet = smsSet;
+        specSet.enableSpectral = true;
+
+        std::vector<float> imgOff = renderToPng(cwRes, cCam, 96u, 96u, ptSet, 32u,
+                                                outDir + "/p15_sms_caustic_pt.png", &causticPtLum);
+        std::vector<float> imgSms =
+            renderToPng(cwRes, cCam, 96u, 96u, smsSet, 32u, outDir + "/p15_sms_caustic_sms.png",
+                        &causticSmsLum);
+        float causticSpecLum = 0.0f;
+        std::vector<float> imgSpec = renderToPng(cwRes, cCam, 96u, 96u, specSet, 32u,
+                                                 outDir + "/p15_sms_spectral.png", &causticSpecLum);
+
+        if (causticSmsLum <= causticPtLum + 0.02f || causticSpecLum <= 0.05f) {
+            std::printf("  [DIAG SMS E2E 3] ptLum=%.5f smsLum=%.5f specLum=%.5f specPrims=%u\n",
+                        causticPtLum, causticSmsLum, causticSpecLum, cwRes.SpecularPrimCount());
+        }
+        TEST_ASSERT(!imgOff.empty() && !imgSms.empty() && !imgSpec.empty() &&
+                        causticSmsLum > causticPtLum + 0.02f && causticSpecLum > 0.05f,
+                    "Point-light TLAS mirror + analytic sphere SMS caustic failed");
+
+        SceneResource oxRes;
+        oxRes.Build(cSc, 0u, "", RayTraceBackend::kAuto);
+        if (oxRes.UsingOptix()) {
+            float lumOx = 0.0f;
+            std::vector<float> imgOx = renderToPng(oxRes, cCam, 96u, 96u, smsSet, 32u, "", &lumOx);
+            optixParityRel = fabsf(lumOx - causticSmsLum) / fmaxf(1e-4f, causticSmsLum);
+            float rmseOx = computeRmse(imgSms, imgOx);
+            if (optixParityRel >= 0.05f || rmseOx >= 0.05f) {
+                std::printf("  [DIAG SMS OptiX] lumCw=%.5f lumOx=%.5f rel=%.5f rmse=%.5f\n",
+                            causticSmsLum, lumOx, optixParityRel, rmseOx);
+            }
+            TEST_ASSERT(!imgOx.empty() && optixParityRel < 0.05f && rmseOx < 0.05f,
+                        "OptiX vs CWBVH8 SMS parity failed");
+        } else {
+            optixParityRel = 0.0f;
+        }
+    }
+
+    std::printf("[PASS] TestP15PathGuidingAndSmsProductionOracle (rmseOff=%.4f->rmseOn=%.4f, "
+                "mirErr=%.4f, glsErr=%.4f, snell=%.5f, areaRel=%.4f, blk=%.5f, "
+                "caustic=+%.3f, oxRel=%.4f)\n",
+                rmseGOff, rmseGOn, mirrorRelErr, glassRelErr, snellErr, mirrorE2ERel, blockedLum,
+                causticSmsLum - causticPtLum, optixParityRel);
+    return true;
+}
+
 struct TestRunner {
     bool strictOracles = false;
     std::string filter;
@@ -6824,6 +7378,10 @@ int main(int argc, char** argv) {
 
     // P1.4 Oracles & Tests (4-Wavelength HWSS & RGB2Spec Pipeline)
     runner.Run("TestP14SpectralHWSSAndRgb2SpecOracle", TestP14SpectralHWSSAndRgb2SpecOracle);
+
+    // P1.5 Oracles & Tests (Online EM Path Guiding & Physically-Based SMS Caustics)
+    runner.Run("TestP15PathGuidingAndSmsProductionOracle",
+               TestP15PathGuidingAndSmsProductionOracle);
 
     std::printf("Summary: passed=%d, xfailed=%d, xpassed=%d, failed=%d\n", runner.passed,
                 runner.xfailed, runner.xpassed, runner.failed);

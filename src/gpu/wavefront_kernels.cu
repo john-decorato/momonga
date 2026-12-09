@@ -128,10 +128,11 @@ PBRT_D void PushNextRay(RayQueue::View q, const Ray& ray, const Vec3f& beta, con
     if (q.betaW != nullptr) q.betaW[idx] = betaW;
 }
 
-PBRT_D void PushShadowRay(ShadowRayQueue::View q, const Ray& ray, const Vec3f& ld, uint32_t pix,
-                          float rayTime = 0.0f, float heroLambda = 0.0f, float ldW = 0.0f) {
+PBRT_D uint32_t PushShadowRaySlot(ShadowRayQueue::View q, const Ray& ray, const Vec3f& ld,
+                                  uint32_t pix, float rayTime = 0.0f, float heroLambda = 0.0f,
+                                  float ldW = 0.0f) {
     uint32_t idx = WarpAtomicInc(q.count);
-    if (idx >= q.capacity) return;
+    if (idx >= q.capacity) return 0xFFFFFFFFu;
     q.ox[idx] = ray.o.x;
     q.oy[idx] = ray.o.y;
     q.oz[idx] = ray.o.z;
@@ -146,6 +147,12 @@ PBRT_D void PushShadowRay(ShadowRayQueue::View q, const Ray& ray, const Vec3f& l
     if (q.heroLambda != nullptr) q.heroLambda[idx] = heroLambda;
     if (q.ldW != nullptr) q.ldW[idx] = ldW;
     q.pixelIdx[idx] = pix;
+    return idx;
+}
+
+PBRT_D void PushShadowRay(ShadowRayQueue::View q, const Ray& ray, const Vec3f& ld, uint32_t pix,
+                          float rayTime = 0.0f, float heroLambda = 0.0f, float ldW = 0.0f) {
+    PushShadowRaySlot(q, ray, ld, pix, rayTime, heroLambda, ldW);
 }
 
 __global__ __launch_bounds__(1, 1) void ResetBounceQueuesKernel(
@@ -656,6 +663,7 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         uint32_t flags = lightQ.flags[i];
         if (depth > 0u && (flags & kPixelFlagRestirHandled) != 0u) continue;
+        if (depth >= 2u && (flags & kPixelFlagSpecular) != 0u && lightQ.prevPdf[i] < 0.0f) continue;
         uint32_t lid = lightQ.lightId[i];
         const GpuAreaLight light = scene.lights[lid];
         Vec3f wi(lightQ.dirX[i], lightQ.dirY[i], lightQ.dirZ[i]);
@@ -708,18 +716,6 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
     }
 }
 
-__device__ __noinline__ void PushGuidingTrain(GuidingTrainQueue::View q, uint32_t cellIdx,
-                                              const Vec3f& wi, float w) {
-    if (q.cellIdx == nullptr || w <= 1e-5f || !isfinite(w)) return;
-    uint32_t idx = WarpAtomicInc(q.count);
-    if (idx >= q.capacity) return;
-    q.cellIdx[idx] = cellIdx;
-    q.wx[idx] = wi.x;
-    q.wy[idx] = wi.y;
-    q.wz[idx] = wi.z;
-    q.weight[idx] = w;
-}
-
 template <int kCategoryMode, bool kRestirMode>
 __device__ void
 ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth,
@@ -727,7 +723,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                   RayQueue::View nextRays, ShadowRayQueue::View shadowQ, FilmBuffer::View film,
                   PrimaryGBuffer::View restirGb, uint32_t restirFlags,
                   GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells = nullptr,
-                  GuidingTrainQueue::View guidingTrain = {}, bool enableSmsCaustics = false) {
+                  GuidingPathBuffer::View guidingPaths = {}, bool enableSmsCaustics = false) {
     uint32_t pix = q.pixelIdx[i];
     Point3f p(q.px[i], q.py[i], q.pz[i]);
     float errDist = q.errDist[i];
@@ -1106,14 +1102,6 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                         uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
                         PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax), BetaVec3(ld4),
                                       shadowPix, rayTime, heroLambda, ld4.w);
-                        if constexpr (kCategoryMode < 2) {
-                            if (guidingTrain.cellIdx != nullptr) {
-                                uint32_t gCell = HashGuidingCell(p, scene.worldBoundsMin,
-                                                                 scene.worldBoundsInvDiag);
-                                PushGuidingTrain(guidingTrain, gCell, neeWi,
-                                                 MeanActive4(ld4, heroLambda));
-                            }
-                        }
                     }
                 }
             } else if (cosSurf > 0.0f) {
@@ -1134,31 +1122,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                         uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
                         PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax), ld, shadowPix,
                                       rayTime, heroLambda);
-                        if constexpr (kCategoryMode < 2) {
-                            if (guidingTrain.cellIdx != nullptr) {
-                                uint32_t gCell = HashGuidingCell(p, scene.worldBoundsMin,
-                                                                 scene.worldBoundsInvDiag);
-                                PushGuidingTrain(guidingTrain, gCell, neeWi, Luminance(ld));
-                            }
-                        }
                     }
-                }
-            }
-        }
-    }
-    if constexpr (kCategoryMode < 2) {
-        if (!isSmoothDelta && enableSmsCaustics && scene.specularTriCount > 0u) {
-            Ray smsRay;
-            Vec3f smsRad(0.0f);
-            float4 smsRad4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (TrySmsCausticShadowRay(scene, p, ng, ns, mat, wo, sampleIdx, seed, &smsRay, &smsRad,
-                                       heroLambda, &smsRad4)) {
-                float4 ld4 = Mul4(beta4, smsRad4);
-                if (depth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
-                if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
-                    uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
-                    PushShadowRay(shadowQ, smsRay, BetaVec3(ld4), shadowPix, rayTime, heroLambda,
-                                  ld4.w);
                 }
             }
         }
@@ -1173,28 +1137,36 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     BSDFSample bs;
     Vec3f wiWorld(0.0f);
     if constexpr (kCategoryMode < 2) {
-        if (guidingCells != nullptr) {
-            uint32_t gCell = HashGuidingCell(p, scene.worldBoundsMin, scene.worldBoundsInvDiag);
+        uint32_t gSlot =
+            (guidingCells != nullptr)
+                ? FindGuidingCell(guidingCells, p, scene.worldBoundsMin, scene.worldBoundsInvDiag)
+                : kGuidingInvalidCell;
+        float alphaGuide = (gSlot != kGuidingInvalidCell)
+                               ? ComputeGuidingAlpha(guidingCells[gSlot], ns, isTranslucent,
+                                                     kCategoryMode == 1, mat.roughness)
+                               : 0.0f;
+        if (alphaGuide > 0.0f) {
             float uBranch =
                 SobolSample1D(sampleIdx, basePair * 2u + 7u, HashCombine(seed, 0x7F4A7C15u));
-            if (uBranch < 0.5f) {
+            if (uBranch < alphaGuide) {
                 float uPick =
                     SobolSample1D(sampleIdx, basePair * 2u + 5u, HashCombine(seed, 0x94D049BBu));
                 float guidePdf = 0.0f;
-                wiWorld = SampleGuidingMixture(guidingCells, gCell, uBsdf, uPick, &guidePdf);
+                wiWorld = SampleGuidingMixtureHemisphere(guidingCells[gSlot], ns, isTranslucent,
+                                                         uBsdf, uPick, &guidePdf);
                 Vec3f wiLoc = frame.ToLocal(wiWorld);
-                if (wiLoc.z > 1e-4f || isTranslucent) {
+                if (wiLoc.z > 1e-4f || (isTranslucent && fabsf(wiLoc.z) > 1e-4f)) {
                     float bsdfPdf = 0.0f;
                     Vec3f f = (kCategoryMode == 0) ? EvalMatteBSDF(mat, woLocal, wiLoc, &bsdfPdf)
                                                    : EvalGlossyBSDF(mat, woLocal, wiLoc, &bsdfPdf);
-                    float combPdf = 0.5f * bsdfPdf + 0.5f * guidePdf;
+                    float combPdf = (1.0f - alphaGuide) * bsdfPdf + alphaGuide * guidePdf;
                     if (combPdf > 1e-6f && Luminance(f) > 0.0f) {
                         bs.valid = true;
                         bs.f = f;
                         bs.wiLocal = wiLoc;
                         bs.pdf = combPdf;
                         bs.isDelta = false;
-                        bs.isTransmission = false;
+                        bs.isTransmission = (wiLoc.z < 0.0f);
                     }
                 }
             } else {
@@ -1204,8 +1176,9 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                                           : SampleGlossyBSDF(mat, woLocal, uBsdf, uChoice);
                 if (bs.valid && bs.pdf > 1e-6f) {
                     wiWorld = Normalize(frame.ToWorld(bs.wiLocal));
-                    float guidePdf = EvalGuidingCellPdf(guidingCells[gCell], wiWorld);
-                    bs.pdf = 0.5f * bs.pdf + 0.5f * guidePdf;
+                    float guidePdf = EvalGuidingCellPdfHemisphere(guidingCells[gSlot], ns,
+                                                                  isTranslucent, wiWorld);
+                    bs.pdf = (1.0f - alphaGuide) * bs.pdf + alphaGuide * guidePdf;
                 }
             }
         } else {
@@ -1258,12 +1231,6 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         }
         return;
     }
-    if constexpr (kCategoryMode < 2) {
-        if (guidingTrain.cellIdx != nullptr) {
-            uint32_t gCell = HashGuidingCell(p, scene.worldBoundsMin, scene.worldBoundsInvDiag);
-            PushGuidingTrain(guidingTrain, gCell, wiWorld, MaxComponent4(newBeta4) * 0.25f);
-        }
-    }
 
     // Russian Roulette
     float rrProb = 1.0f;
@@ -1281,6 +1248,32 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         }
         rrProb = qProb;
         newBeta4 = Scale4(newBeta4, 1.0f / fmaxf(qProb, 1e-4f));
+    }
+
+    if constexpr (kCategoryMode < 2) {
+        if (guidingPaths.cellKey != nullptr && depth < kGuidingMaxTrainDepth &&
+            guidingPaths.frameWidth > 0u && guidingPaths.tileW > 0u) {
+            uint32_t gx = pix % guidingPaths.frameWidth;
+            uint32_t gy = pix / guidingPaths.frameWidth;
+            if (gx >= guidingPaths.tileX && gy >= guidingPaths.tileY) {
+                uint32_t lx = gx - guidingPaths.tileX;
+                uint32_t ly = gy - guidingPaths.tileY;
+                uint32_t localPix = ly * guidingPaths.tileW + lx;
+                if (lx < guidingPaths.tileW && localPix < guidingPaths.capacity) {
+                    uint32_t gKey = 0u;
+                    uint32_t gSlotBase = 0u;
+                    HashGuidingKeyAndSlot(p, scene.worldBoundsMin, scene.worldBoundsInvDiag, &gKey,
+                                          &gSlotBase);
+                    float bEnterLum =
+                        (heroLambda != 0.0f) ? MeanActive4(beta4, heroLambda) : Luminance(beta);
+                    size_t vIdx = static_cast<size_t>(depth) * guidingPaths.capacity + localPix;
+                    guidingPaths.cellKey[vIdx] = gKey;
+                    guidingPaths.hashBase[vIdx] = gSlotBase;
+                    guidingPaths.wiOct[vIdx] = EncodeOctUnit(wiWorld);
+                    guidingPaths.betaNextLum[vIdx] = bEnterLum;
+                }
+            }
+        }
     }
 
     float4 outBeta4 = newBeta4;
@@ -1305,15 +1298,23 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         (bs.isDelta ? kPixelFlagSpecular : 0u) | (handleByRestir ? kPixelFlagRestirHandled : 0u);
     uint64_t outStack = bs.isTransmission ? nextTransmittedStack : mediumStack;
     float outSpread = nextConeSpread + (bs.isDelta ? 0.0f : (mat.roughness * 0.25f));
-    PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(outBeta4), ns, bs.pdf, pix,
-                nextFlags, outStack, nextConeWidth, outSpread, rayTime, heroLambda, outBeta4.w);
+    float outPrevPdf = bs.pdf;
+    if constexpr (kCategoryMode == 2) {
+        if (bs.isDelta && enableSmsCaustics && scene.specularPrimCount > 0u && depth >= 1u &&
+            (matIdFlags & kMatFlagFromNonSms) == 0u && mat.roughness < 0.05f) {
+            outPrevPdf = -1.0f;
+        }
+    }
+    PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(outBeta4), ns, outPrevPdf,
+                pix, nextFlags, outStack, nextConeWidth, outSpread, rayTime, heroLambda,
+                outBeta4.w);
 }
 
 __global__ __launch_bounds__(128, 3) void EvalMatteKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, const GuidingCell* guidingCells,
-    GuidingTrainQueue::View guidingTrain, bool enableSmsCaustics) {
+    GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics) {
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
@@ -1324,7 +1325,7 @@ __global__ __launch_bounds__(128, 3) void EvalMatteKernel(
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         ShadeMaterialItem<0, false>(i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth,
                                     indirectClamp, nextRays, shadowQ, film, unusedGb, 0u, unusedGi,
-                                    guidingCells, guidingTrain, enableSmsCaustics);
+                                    guidingCells, guidingPaths, enableSmsCaustics);
     }
 }
 
@@ -1333,7 +1334,7 @@ __global__ __launch_bounds__(128, 3) void EvalMatteRestirKernel(
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, PrimaryGBuffer::View restirGb,
     uint32_t restirFlags, GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
-    GuidingTrainQueue::View guidingTrain, bool enableSmsCaustics) {
+    GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics) {
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
@@ -1342,7 +1343,7 @@ __global__ __launch_bounds__(128, 3) void EvalMatteRestirKernel(
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         ShadeMaterialItem<0, true>(i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth,
                                    indirectClamp, nextRays, shadowQ, film, restirGb, restirFlags,
-                                   giCap, guidingCells, guidingTrain, enableSmsCaustics);
+                                   giCap, guidingCells, guidingPaths, enableSmsCaustics);
     }
 }
 
@@ -1350,7 +1351,7 @@ __global__ __launch_bounds__(128, 3) void EvalGlossyKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, const GuidingCell* guidingCells,
-    GuidingTrainQueue::View guidingTrain, bool enableSmsCaustics) {
+    GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics) {
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
@@ -1361,7 +1362,7 @@ __global__ __launch_bounds__(128, 3) void EvalGlossyKernel(
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         ShadeMaterialItem<1, false>(i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth,
                                     indirectClamp, nextRays, shadowQ, film, unusedGb, 0u, unusedGi,
-                                    guidingCells, guidingTrain, enableSmsCaustics);
+                                    guidingCells, guidingPaths, enableSmsCaustics);
     }
 }
 
@@ -1370,7 +1371,7 @@ __global__ __launch_bounds__(128, 3) void EvalGlossyRestirKernel(
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, PrimaryGBuffer::View restirGb,
     uint32_t restirFlags, GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
-    GuidingTrainQueue::View guidingTrain, bool enableSmsCaustics) {
+    GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics) {
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
@@ -1379,24 +1380,163 @@ __global__ __launch_bounds__(128, 3) void EvalGlossyRestirKernel(
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         ShadeMaterialItem<1, true>(i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth,
                                    indirectClamp, nextRays, shadowQ, film, restirGb, restirFlags,
-                                   giCap, guidingCells, guidingTrain, enableSmsCaustics);
+                                   giCap, guidingCells, guidingPaths, enableSmsCaustics);
     }
 }
 
 __global__ __launch_bounds__(128, 3) void EvalGlassMirrorKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
-    ShadowRayQueue::View shadowQ, FilmBuffer::View film) {
+    ShadowRayQueue::View shadowQ, FilmBuffer::View film, bool enableSmsCaustics) {
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
 
     PrimaryGBuffer::View unusedGb{};
     GiSnapshotBuffer::CaptureView unusedGi{};
+    GuidingPathBuffer::View unusedGp{};
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         ShadeMaterialItem<2, false>(i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth,
-                                    indirectClamp, nextRays, shadowQ, film, unusedGb, 0u, unusedGi);
+                                    indirectClamp, nextRays, shadowQ, film, unusedGb, 0u, unusedGi,
+                                    nullptr, unusedGp, enableSmsCaustics);
+    }
+}
+
+template <int kCategoryMode>
+__global__ __launch_bounds__(128, 3) void EvalSmsCausticsKernel(
+    DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
+    float indirectClamp, ShadowRayQueue::View shadowQ, SmsCausticBuffer::View smsBuf) {
+    uint32_t rawCount = *q.count;
+    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
+    if (count == 0u) return;
+
+    uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
+        uint32_t matIdFlags = q.matIdFlags[i];
+        uint32_t matId = matIdFlags & kMatIdMask;
+        GpuMaterial mat = scene.materials[matId];
+        if constexpr (kCategoryMode == 0) {
+            if (static_cast<MaterialType>(mat.type) == MaterialType::kTranslucent) continue;
+        }
+        uint32_t pix = q.pixelIdx[i];
+        Point3f p(q.px[i], q.py[i], q.pz[i]);
+        float errDist = q.errDist[i];
+        Vec3f wo = DecodeOctUnit(q.woOct[i]);
+        Normal3f ng = DecodeOctUnit(q.ngOct[i]);
+        Normal3f ns = DecodeOctUnit(q.nsOct[i]);
+        if (Dot(ng, wo) < 0.0f) ng = -ng;
+        if (Dot(ns, wo) < 0.0f) ns = -ns;
+
+        Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
+        float betaW = (q.betaW != nullptr) ? q.betaW[i] : 0.0f;
+        float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
+        float4 beta4 = MakeBeta4(beta, betaW);
+        if (MaxComponent4(beta4) <= 1e-6f) continue;
+
+        Vec2f uv(q.uvX[i], q.uvY[i]);
+        float footprint = (q.coneFootprint != nullptr) ? q.coneFootprint[i] : 0.0f;
+        if (scene.textureCount > 0u) {
+            auto sampleTexLod = [&](int32_t texId) -> float4 {
+                float lod = 0.0f;
+                if (scene.textureDims != nullptr && footprint > 0.0f) {
+                    lod = Clamp(log2f(fmaxf(1e-6f, footprint * scene.textureDims[texId])), 0.0f,
+                                10.0f);
+                }
+                return tex2DLod<float4>(scene.textures[texId], uv.x, uv.y, lod);
+            };
+            if (mat.albedoTexId >= 0 &&
+                static_cast<uint32_t>(mat.albedoTexId) < scene.textureCount) {
+                float4 t = sampleTexLod(mat.albedoTexId);
+                mat.albedo *= Vec3f(t.x, t.y, t.z);
+            }
+            if constexpr (kCategoryMode == 1) {
+                if (mat.specularTexId >= 0 &&
+                    static_cast<uint32_t>(mat.specularTexId) < scene.textureCount) {
+                    float4 t = sampleTexLod(mat.specularTexId);
+                    mat.specular *= Vec3f(t.x, t.y, t.z);
+                }
+                if (mat.roughMetalTexId >= 0 &&
+                    static_cast<uint32_t>(mat.roughMetalTexId) < scene.textureCount) {
+                    float4 rm = sampleTexLod(mat.roughMetalTexId);
+                    if ((mat.flags & kMatFlagAnisoRoughTex) != 0u) {
+                        mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
+                        mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.x);
+                    } else {
+                        mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
+                        mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.y);
+                        mat.metallic = Clamp(mat.metallic * rm.z, 0.0f, 1.0f);
+                    }
+                }
+            }
+        }
+
+        uint64_t mediumStack = (q.mediumStack != nullptr) ? q.mediumStack[i] : kEmptyMediumStack;
+        float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
+        uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
+
+        SmsCausticResult res{};
+        if (!TrySolveSmsCaustic<kCategoryMode>(scene, p, errDist, ng, ns, mat, matId, wo, sampleIdx,
+                                               seed, rayTime, heroLambda, mediumStack, &res)) {
+            continue;
+        }
+        float4 ld4 = Mul4(beta4, res.ld4);
+        if (depth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
+        if (!IsFinite4(ld4) || MeanActive4(ld4, heroLambda) <= 1e-6f) continue;
+
+        uint32_t cIdx = WarpAtomicInc(smsBuf.count);
+        if (cIdx >= smsBuf.capacity) continue;
+        uint32_t s1 = PushShadowRaySlot(shadowQ, res.seg1, Vec3f(0.0f), cIdx * 2u + 0u, rayTime,
+                                        heroLambda, 0.0f);
+        uint32_t s2 = PushShadowRaySlot(shadowQ, res.seg2, Vec3f(0.0f), cIdx * 2u + 1u, rayTime,
+                                        heroLambda, 0.0f);
+        smsBuf.radR[cIdx] = ld4.x;
+        smsBuf.radG[cIdx] = ld4.y;
+        smsBuf.radB[cIdx] = ld4.z;
+        smsBuf.radW[cIdx] = ld4.w;
+        smsBuf.heroLambda[cIdx] = heroLambda;
+        smsBuf.rayTime[cIdx] = rayTime;
+        smsBuf.pixelIdx[cIdx] = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
+        smsBuf.seg1Slot[cIdx] = s1;
+        smsBuf.seg2Slot[cIdx] = s2;
+    }
+}
+
+__global__ __launch_bounds__(128, 4) void ApplySmsCausticsKernel(
+    DeviceSceneView scene, SmsCausticBuffer::View smsBuf, ShadowRayQueue::View shadowQ,
+    const uint8_t* smsOccluded, uint32_t sampleIdx, FilmBuffer::View film) {
+    uint32_t rawCount = *smsBuf.count;
+    uint32_t count = (rawCount < smsBuf.capacity) ? rawCount : smsBuf.capacity;
+    if (count == 0u) return;
+
+    uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t cIdx = blockIdx.x * blockDim.x + threadIdx.x; cIdx < count; cIdx += stride) {
+        uint32_t s1 = smsBuf.seg1Slot[cIdx];
+        uint32_t s2 = smsBuf.seg2Slot[cIdx];
+        if (s1 == 0xFFFFFFFFu || s2 == 0xFFFFFFFFu) continue;
+        if (smsOccluded[cIdx * 2u + 0u] != 0u || smsOccluded[cIdx * 2u + 1u] != 0u) continue;
+
+        uint32_t rawPix = smsBuf.pixelIdx[cIdx];
+        uint32_t pix = UnpackRayPixel(rawPix);
+        bool isDirect = (rawPix & kShadowFlagDirect) != 0u;
+        float heroLambda = smsBuf.heroLambda[cIdx];
+        float4 ld4 =
+            make_float4(smsBuf.radR[cIdx], smsBuf.radG[cIdx], smsBuf.radB[cIdx], smsBuf.radW[cIdx]);
+
+        if (scene.mediumCount > 0u) {
+            Ray r1(Point3f(shadowQ.ox[s1], shadowQ.oy[s1], shadowQ.oz[s1]),
+                   Vec3f(shadowQ.dx[s1], shadowQ.dy[s1], shadowQ.dz[s1]), shadowQ.tMax[s1]);
+            Ray r2(Point3f(shadowQ.ox[s2], shadowQ.oy[s2], shadowQ.oz[s2]),
+                   Vec3f(shadowQ.dx[s2], shadowQ.dy[s2], shadowQ.dz[s2]), shadowQ.tMax[s2]);
+            uint32_t h1 = HashCombine(rawPix, HashCombine(sampleIdx, 0x9E3779B9u));
+            uint32_t h2 = HashCombine(rawPix, HashCombine(sampleIdx, 0x517CC1B7u));
+            ld4 = Mul4(ld4, EvaluateMediaTransmittance4(scene, r1, h1, heroLambda));
+            ld4 = Mul4(ld4, EvaluateMediaTransmittance4(scene, r2, h2, heroLambda));
+            if (MeanActive4(ld4, heroLambda) <= 0.0f) continue;
+        }
+
+        Vec3f rgb = (heroLambda != 0.0f) ? SpectralToLinearRGB4(ld4, heroLambda) : BetaVec3(ld4);
+        AddFilmRadiance(film, pix, rgb, isDirect);
     }
 }
 
@@ -3870,14 +4010,67 @@ __global__ __launch_bounds__(128, 4) void RestirGiApplyKernel(
     }
 }
 
-__global__ __launch_bounds__(128, 4) void ApplyGuidingTrainKernel(GuidingCell* cells,
-                                                                  GuidingTrainQueue::View q) {
-    uint32_t rawCount = *q.count;
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
+__global__ __launch_bounds__(256, 4) void InitGuidingPathBufferKernel(FilmBuffer::View film,
+                                                                      GuidingPathBuffer::View gp,
+                                                                      uint32_t tilePixels) {
     uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        RecordGuidingSampleAtomic(cells, q.cellIdx[i], Vec3f(q.wx[i], q.wy[i], q.wz[i]),
-                                  q.weight[i]);
+    for (uint32_t localPix = blockIdx.x * blockDim.x + threadIdx.x; localPix < tilePixels;
+         localPix += stride) {
+        uint32_t lx = localPix % gp.tileW;
+        uint32_t ly = localPix / gp.tileW;
+        uint32_t pix = (gp.tileY + ly) * gp.frameWidth + (gp.tileX + lx);
+        gp.prevFilmLum[localPix] =
+            Luminance(Vec3f(film.accumR[pix], film.accumG[pix], film.accumB[pix]));
+        for (uint32_t d = 0u; d < kGuidingMaxTrainDepth; ++d) {
+            size_t slot = static_cast<size_t>(d) * gp.capacity + localPix;
+            gp.cellKey[slot] = 0u;
+            gp.betaNextLum[slot] = 0.0f;
+            gp.depthDeltaLum[slot] = 0.0f;
+        }
+        gp.depthDeltaLum[static_cast<size_t>(kGuidingMaxTrainDepth) * gp.capacity + localPix] =
+            0.0f;
+    }
+}
+
+__global__ __launch_bounds__(256, 4) void SnapshotGuidingDepthLumKernel(FilmBuffer::View film,
+                                                                        GuidingPathBuffer::View gp,
+                                                                        uint32_t depth,
+                                                                        uint32_t tilePixels) {
+    uint32_t dSlot = (depth < kGuidingMaxTrainDepth) ? depth : kGuidingMaxTrainDepth;
+    size_t rowOff = static_cast<size_t>(dSlot) * gp.capacity;
+    uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t localPix = blockIdx.x * blockDim.x + threadIdx.x; localPix < tilePixels;
+         localPix += stride) {
+        uint32_t lx = localPix % gp.tileW;
+        uint32_t ly = localPix / gp.tileW;
+        uint32_t pix = (gp.tileY + ly) * gp.frameWidth + (gp.tileX + lx);
+        float curLum = Luminance(Vec3f(film.accumR[pix], film.accumG[pix], film.accumB[pix]));
+        float delta = fmaxf(0.0f, curLum - gp.prevFilmLum[localPix]);
+        gp.prevFilmLum[localPix] = curLum;
+        gp.depthDeltaLum[rowOff + localPix] += delta;
+    }
+}
+
+__global__ __launch_bounds__(128, 4) void CommitGuidingPathsKernel(GuidingCell* cells,
+                                                                   GuidingPathBuffer::View gp,
+                                                                   uint32_t tilePixels) {
+    uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t localPix = blockIdx.x * blockDim.x + threadIdx.x; localPix < tilePixels;
+         localPix += stride) {
+        float suffixLum = 0.0f;
+        for (int d = static_cast<int>(kGuidingMaxTrainDepth) - 1; d >= 0; --d) {
+            suffixLum += gp.depthDeltaLum[static_cast<size_t>(d + 1) * gp.capacity + localPix];
+            size_t vIdx = static_cast<size_t>(d) * gp.capacity + localPix;
+            uint32_t key = gp.cellKey[vIdx];
+            float bNext = gp.betaNextLum[vIdx];
+            if (key != 0u && bNext > 1e-6f && suffixLum > 1e-6f) {
+                uint32_t slot = ClaimOrFindGuidingCell(cells, key, gp.hashBase[vIdx]);
+                if (slot != kGuidingInvalidCell) {
+                    Vec3f wi = DecodeOctUnit(gp.wiOct[vIdx]);
+                    RecordGuidingSampleAtomic(cells, slot, wi, suffixLum / bNext);
+                }
+            }
+        }
     }
 }
 
@@ -4334,7 +4527,15 @@ void WavefrontIntegrator::EnsureRestirGiAllocated(uint32_t pixelCount, uint32_t 
 
 void WavefrontIntegrator::EnsureGuidingAllocated(uint32_t tilePixels) {
     guidingGrid_.EnsureAllocated();
-    guidingTrainQueue_.Resize(tilePixels * 2u);
+    guidingPathBuf_.Resize(tilePixels);
+}
+
+void WavefrontIntegrator::EnsureSmsAllocated(uint32_t tilePixels) {
+    smsBuf_.Resize(tilePixels);
+    uint32_t occNeed = tilePixels * 2u;
+    if (dSmsOccluded_.Size() < occNeed) dSmsOccluded_.Resize(occNeed);
+    if (shadowQueue_.capacity < occNeed) shadowQueue_.Resize(occNeed);
+    smsAllocatedPixels_ = tilePixels;
 }
 
 void WavefrontIntegrator::EnsureSpectralAllocated() {
@@ -4387,6 +4588,7 @@ void WavefrontIntegrator::ResetFilmAsync() {
         hasPrevFrameCam_ = true;
     }
     film_.ResetAsync(stream_);
+    guidingGrid_.ResetAsync(stream_);
 }
 
 void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
@@ -4444,8 +4646,10 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     if (restirGiActive) {
         EnsureRestirGiAllocated(framePixels, visSlotsPerPixel);
     }
-    if (settings.enableSmsCaustics && shadowQueue_.capacity < tilePixels * 2u) {
-        shadowQueue_.Resize(tilePixels * 2u);
+    const bool smsActive = settings.enableSmsCaustics && (sceneView.specularPrimCount > 0u) &&
+                           (sceneView.lightCount > 0u || sceneView.punctualLightCount > 0u);
+    if (smsActive) {
+        EnsureSmsAllocated(tilePixels);
     }
     if (hasMedia) {
         mediumRayQueue_.Resize(tilePixels);
@@ -4501,6 +4705,14 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     bool useOptix = scene.UsingOptix();
     bool twoLevel = scene.IsTwoLevel();
     const GuidingCell* guidingCellsPtr = guidingActive ? guidingGrid_.Data() : nullptr;
+    GuidingPathBuffer::View guidingPathView =
+        guidingActive ? guidingPathBuf_.GetView(tile.x, tile.y, tile.w, width)
+                      : GuidingPathBuffer::View{};
+    if (guidingActive && clampedStart == 0) {
+        InitGuidingPathBufferKernel<<<sortGrid, 256, 0, stream_>>>(filmView, guidingPathView,
+                                                                   tilePixels);
+        CUDA_CHECK_LAST();
+    }
 
     for (int depth = clampedStart; depth < clampedEnd; ++depth) {
         int cur = depth & 1;
@@ -4517,9 +4729,6 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             hasMedia ? mediumRayQueue_.count.Data() : nullptr, shadowQueue_.count.Data(),
             rayQueues_[next].count.Data(), dRayCursor_.Data());
         CUDA_CHECK_LAST();
-        if (guidingActive) {
-            guidingTrainQueue_.count.ZeroAsync(stream_);
-        }
 
         const uint32_t* sortedIdxPtr = nullptr;
         if (depth > 0 && settings.sortRays && tilePixels > 4096u &&
@@ -4635,23 +4844,19 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             CUDA_CHECK_LAST();
         }
 
-        GuidingTrainQueue::View guidingTrainView =
-            guidingActive ? guidingTrainQueue_.GetView() : GuidingTrainQueue::View{};
-
         if (scene.HasMatte()) {
             if (restirGbThisBounce) {
                 EvalMatteRestirKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                     sceneView, matteQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
                     settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
                     rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, activeGbView,
-                    restirBounceFlags, giCapView, guidingCellsPtr, guidingTrainView,
-                    settings.enableSmsCaustics);
+                    restirBounceFlags, giCapView, guidingCellsPtr, guidingPathView, smsActive);
             } else {
                 EvalMatteKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                     sceneView, matteQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
                     settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
                     rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, guidingCellsPtr,
-                    guidingTrainView, settings.enableSmsCaustics);
+                    guidingPathView, smsActive);
             }
             CUDA_CHECK_LAST();
         }
@@ -4662,21 +4867,14 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                     sceneView, glossyQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
                     settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
                     rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, activeGbView,
-                    restirBounceFlags, giCapView, guidingCellsPtr, guidingTrainView,
-                    settings.enableSmsCaustics);
+                    restirBounceFlags, giCapView, guidingCellsPtr, guidingPathView, smsActive);
             } else {
                 EvalGlossyKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                     sceneView, glossyQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
                     settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
                     rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, guidingCellsPtr,
-                    guidingTrainView, settings.enableSmsCaustics);
+                    guidingPathView, smsActive);
             }
-            CUDA_CHECK_LAST();
-        }
-
-        if (guidingActive) {
-            ApplyGuidingTrainKernel<<<tileGrid, kBlockSize, 0, stream_>>>(guidingGrid_.Data(),
-                                                                          guidingTrainView);
             CUDA_CHECK_LAST();
         }
 
@@ -4684,7 +4882,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             EvalGlassMirrorKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
                 sceneView, glassMirrorQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
                 settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
-                rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView);
+                rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, smsActive);
             CUDA_CHECK_LAST();
         }
 
@@ -4724,10 +4922,37 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             }
         };
 
-        // Trace any non-ReSTIR shadow rays queued during this bounce (glass/translucent/SMS or
-        // depth>0)
-        uint32_t normalShadowLaunch = settings.enableSmsCaustics ? (tilePixels * 2u) : tilePixels;
-        traceShadows(normalShadowLaunch, nullptr);
+        // Trace regular NEE shadow rays queued during this bounce
+        traceShadows(tilePixels, nullptr);
+
+        if (smsActive) {
+            shadowQueue_.count.ZeroAsync(stream_);
+            uint32_t* shadowCurPtr = dRayCursor_.Data() + 1;
+            CUDA_CHECK(cudaMemsetAsync(shadowCurPtr, 0, sizeof(uint32_t), stream_));
+            smsBuf_.count.ZeroAsync(stream_);
+            CUDA_CHECK(cudaMemsetAsync(dSmsOccluded_.Data(), 0,
+                                       static_cast<size_t>(tilePixels) * 2u, stream_));
+
+            if (scene.HasMatte()) {
+                EvalSmsCausticsKernel<0><<<tileGrid, kBlockSize, 0, stream_>>>(
+                    sceneView, matteQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
+                    settings.indirectClamp, shadowQueue_.GetView(), smsBuf_.GetView());
+                CUDA_CHECK_LAST();
+            }
+            if (scene.HasGlossy()) {
+                EvalSmsCausticsKernel<1><<<tileGrid, kBlockSize, 0, stream_>>>(
+                    sceneView, glossyQueue_.GetView(), static_cast<uint32_t>(depth), sampleIdx,
+                    settings.indirectClamp, shadowQueue_.GetView(), smsBuf_.GetView());
+                CUDA_CHECK_LAST();
+            }
+
+            traceShadows(tilePixels * 2u, dSmsOccluded_.Data());
+
+            ApplySmsCausticsKernel<<<tileGrid, kBlockSize, 0, stream_>>>(
+                sceneView, smsBuf_.GetView(), shadowQueue_.GetView(), dSmsOccluded_.Data(),
+                sampleIdx, filmView);
+            CUDA_CHECK_LAST();
+        }
 
         if (restirDiThisBounce) {
             shadowQueue_.count.ZeroAsync(stream_);
@@ -4819,6 +5044,12 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             hasPrevRestirFrame_ = true;
         }
 
+        if (guidingActive) {
+            SnapshotGuidingDepthLumKernel<<<sortGrid, 256, 0, stream_>>>(
+                filmView, guidingPathView, static_cast<uint32_t>(depth), tilePixels);
+            CUDA_CHECK_LAST();
+        }
+
         if (restirGiActive && depth == 0) {
             dim3 snapBlk(16, 8);
             dim3 snapGrid((tile.w + snapBlk.x - 1u) / snapBlk.x,
@@ -4829,7 +5060,11 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
         }
     }
 
-    if (guidingActive) {
+    if (guidingActive && clampedEnd >= settings.maxDepth) {
+        uint32_t cGrid = std::max(1u, std::min(fixedGrid_, (tilePixels + 127u) / 128u));
+        CommitGuidingPathsKernel<<<cGrid, 128, 0, stream_>>>(guidingGrid_.Data(), guidingPathView,
+                                                             tilePixels);
+        CUDA_CHECK_LAST();
         uint32_t gGrid = (kGuidingGridCells + 255u) / 256u;
         FinalizeGuidingGridKernel<<<gGrid, 256, 0, stream_>>>(guidingGrid_.Data(),
                                                               kGuidingGridCells);

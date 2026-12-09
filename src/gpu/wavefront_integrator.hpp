@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/caustics_sms.cuh"
 #include "gpu/path_guiding.cuh"
 #include "gpu/restir_di.cuh"
 #include "gpu/restir_gi.cuh"
@@ -179,9 +180,10 @@ private:
     uint32_t restirAllocatedPixels_ = 0u;
     uint32_t restirAllocatedVisSlots_ = 0u;
 
-    // Phase 5: ReSTIR GI & Online vMF Path Guiding state
+    // Phase 5: ReSTIR GI, Online vMF Path Guiding & SMS Caustics state
     void EnsureRestirGiAllocated(uint32_t pixelCount, uint32_t visSlotsPerPixel = 6u);
     void EnsureGuidingAllocated(uint32_t tilePixels);
+    void EnsureSmsAllocated(uint32_t tilePixels);
     GiReservoirBuffer restirGiRes_[2];
     GiReservoirBuffer giCurCapture_;
     GiSnapshotBuffer giSnap_;
@@ -192,7 +194,10 @@ private:
     RenderTile restirGiActiveTile_{};
     GpuCamera prevGiCam_{};
     GuidingGridBuffer guidingGrid_;
-    GuidingTrainQueue guidingTrainQueue_;
+    GuidingPathBuffer guidingPathBuf_;
+    SmsCausticBuffer smsBuf_;
+    DeviceBuffer<uint8_t> dSmsOccluded_;
+    uint32_t smsAllocatedPixels_ = 0u;
 
     // Phase 6: Spectral sidecar allocation + GPU Bloom ping-pong buffers
     void EnsureSpectralAllocated();

@@ -56,6 +56,7 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
             worldBoundsInvDiag_ = Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f,
                                         diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
                                         diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+            BuildSpecularPrims(scene);
             return;
         }
     }
@@ -104,6 +105,7 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     worldBoundsInvDiag_ =
         Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
               diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+    BuildSpecularPrims(scene);
 }
 
 void SceneResource::RefitInstances(const SceneData& scene) {
@@ -124,6 +126,7 @@ void SceneResource::RefitInstances(const SceneData& scene) {
     worldBoundsInvDiag_ =
         Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
               diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+    BuildSpecularPrims(scene);
 }
 
 void SceneResource::RefitFlatMesh(const SceneData& scene) {
@@ -147,6 +150,148 @@ void SceneResource::RefitFlatMesh(const SceneData& scene) {
         worldBoundsInvDiag_ =
             Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
                   diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+    }
+    BuildSpecularPrims(scene);
+}
+
+void SceneResource::BuildSpecularPrims(const SceneData& scene) {
+    auto isSmoothSpec = [&](uint32_t mid) -> bool {
+        if (mid >= scene.materials.size()) return false;
+        const GpuMaterial& mat = scene.materials[mid];
+        return (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kGlassMirror &&
+                mat.roughness < 0.05f);
+    };
+
+    std::vector<GpuSpecularPrim> prims;
+    std::vector<double> areas;
+    auto pushTri = [&](uint32_t primIdx, uint32_t instIdx, const Point3f& a, const Point3f& b,
+                       const Point3f& c) {
+        double ax = static_cast<double>(b.x) - static_cast<double>(a.x);
+        double ay = static_cast<double>(b.y) - static_cast<double>(a.y);
+        double az = static_cast<double>(b.z) - static_cast<double>(a.z);
+        double bx = static_cast<double>(c.x) - static_cast<double>(a.x);
+        double by = static_cast<double>(c.y) - static_cast<double>(a.y);
+        double bz = static_cast<double>(c.z) - static_cast<double>(a.z);
+        double cx = ay * bz - az * by;
+        double cy = az * bx - ax * bz;
+        double cz = ax * by - ay * bx;
+        double area = 0.5 * std::sqrt(cx * cx + cy * cy + cz * cz);
+        if (area > 1e-10) {
+            prims.push_back(GpuSpecularPrim{primIdx, instIdx, 0.0f, 0.0f});
+            areas.push_back(area);
+        }
+    };
+
+    if (IsTwoLevel()) {
+        if (usingOptix_) {
+            const uint32_t userBlasCount = static_cast<uint32_t>(scene.blasMeshes.size());
+            const bool hasStatic = !scene.mesh.geom.empty();
+            const uint32_t totalBlasSlots = userBlasCount + (hasStatic ? 1u : 0u);
+            std::vector<uint32_t> blasTriOffsets(totalBlasSlots, 0u);
+            std::vector<uint32_t> blasTriCounts(totalBlasSlots, 0u);
+            uint32_t packedSize = 0u;
+            for (uint32_t bi = 0u; bi < totalBlasSlots; ++bi) {
+                const HostTriangleMesh& mesh =
+                    (bi < userBlasCount) ? scene.blasMeshes[bi] : scene.mesh;
+                if (mesh.geom.empty()) continue;
+                blasTriOffsets[bi] = packedSize;
+                blasTriCounts[bi] = static_cast<uint32_t>(mesh.geom.size());
+                packedSize += static_cast<uint32_t>(mesh.geom.size());
+            }
+
+            std::vector<HostInstanceDesc> allInstances = scene.instances;
+            if (hasStatic) {
+                allInstances.push_back(HostInstanceDesc{userBlasCount, Mat4f::Identity()});
+            }
+            uint32_t instId = 0u;
+            for (const HostInstanceDesc& desc : allInstances) {
+                if (desc.blasIdx >= totalBlasSlots || blasTriCounts[desc.blasIdx] == 0u) {
+                    continue;
+                }
+                const HostTriangleMesh& mesh =
+                    (desc.blasIdx < userBlasCount) ? scene.blasMeshes[desc.blasIdx] : scene.mesh;
+                uint32_t off = blasTriOffsets[desc.blasIdx];
+                for (uint32_t li = 0u; li < static_cast<uint32_t>(mesh.shading.size()); ++li) {
+                    if (!isSmoothSpec(mesh.shading[li].matId)) continue;
+                    const TriGeom& tg = mesh.geom[li];
+                    Point3f v0 = desc.objToWorld.TransformPoint(tg.v0);
+                    Point3f v1 = desc.objToWorld.TransformPoint(tg.v1);
+                    Point3f v2 = desc.objToWorld.TransformPoint(tg.v2);
+                    pushTri(off + li, instId, v0, v1, v2);
+                }
+                ++instId;
+            }
+        } else {
+            const TwoLevelCWBVHData& tl = accel_.TwoLevelHostData();
+            std::vector<uint32_t> sortedStarts = tl.blasTriOffsets;
+            for (const GpuInstance& inst : tl.instances) {
+                sortedStarts.push_back(inst.blasTriOffset);
+            }
+            sortedStarts.push_back(static_cast<uint32_t>(tl.triShading.size()));
+            std::sort(sortedStarts.begin(), sortedStarts.end());
+            sortedStarts.erase(std::unique(sortedStarts.begin(), sortedStarts.end()),
+                               sortedStarts.end());
+
+            for (uint32_t instIdx = 0u; instIdx < static_cast<uint32_t>(tl.instances.size());
+                 ++instIdx) {
+                const GpuInstance& inst = tl.instances[instIdx];
+                uint32_t triStart = inst.blasTriOffset;
+                auto it = std::upper_bound(sortedStarts.begin(), sortedStarts.end(), triStart);
+                uint32_t triEnd =
+                    (it != sortedStarts.end()) ? *it : static_cast<uint32_t>(tl.triShading.size());
+                triEnd = std::min(triEnd, static_cast<uint32_t>(tl.triShading.size()));
+                for (uint32_t t = triStart; t < triEnd; ++t) {
+                    if (!isSmoothSpec(tl.triShading[t].matId)) continue;
+                    const TriGeom& tg = tl.triGeom[t];
+                    Point3f v0 = TransformPoint3x4(inst.objToWorld, tg.v0);
+                    Point3f v1 = TransformPoint3x4(inst.objToWorld, tg.v1);
+                    Point3f v2 = TransformPoint3x4(inst.objToWorld, tg.v2);
+                    pushTri(t, instIdx, v0, v1, v2);
+                }
+            }
+        }
+    } else {
+        const auto& geomVec = usingOptix_ ? scene.mesh.geom : accel_.HostReorderedGeom();
+        const auto& shadingVec = usingOptix_ ? scene.mesh.shading : accel_.HostReorderedShading();
+        const size_t nTris = std::min(geomVec.size(), shadingVec.size());
+        for (size_t i = 0; i < nTris; ++i) {
+            if (!isSmoothSpec(shadingVec[i].matId)) continue;
+            const TriGeom& tg = geomVec[i];
+            pushTri(static_cast<uint32_t>(i), 0xFFFFFFFFu, tg.v0, tg.v1, tg.v2);
+        }
+    }
+
+    for (uint32_t si = 0u; si < static_cast<uint32_t>(scene.spherePrims.size()); ++si) {
+        const GpuSpherePrim& sp = scene.spherePrims[si];
+        if (!isSmoothSpec(sp.matId) || sp.radius <= 1e-5f) continue;
+        double r = static_cast<double>(sp.radius);
+        double area = 4.0 * 3.14159265358979323846 * r * r;
+        if (area > 1e-10) {
+            prims.push_back(GpuSpecularPrim{si | kSpecPrimSphereFlag, 0xFFFFFFFFu, 0.0f, 0.0f});
+            areas.push_back(area);
+        }
+    }
+
+    specularPrimCount_ = static_cast<uint32_t>(prims.size());
+    if (specularPrimCount_ > 0u) {
+        double totalArea = 0.0;
+        for (double a : areas)
+            totalArea += a;
+        if (totalArea > 0.0) {
+            double running = 0.0;
+            for (size_t i = 0; i < prims.size(); ++i) {
+                running += areas[i];
+                prims[i].pmf = static_cast<float>(areas[i] / totalArea);
+                prims[i].areaCdf = static_cast<float>(running / totalArea);
+            }
+            prims.back().areaCdf = 1.0f;
+            dSpecularPrims_.Upload(prims);
+        } else {
+            specularPrimCount_ = 0u;
+            dSpecularPrims_.Free();
+        }
+    } else {
+        dSpecularPrims_.Free();
     }
 }
 
@@ -212,37 +357,7 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
         dSpherePrims_.Free();
     }
 
-    std::vector<uint32_t> specTris;
-    auto collectSpec = [&](const std::vector<TriShading>& shadingVec, uint32_t baseOff) {
-        for (size_t i = 0; i < shadingVec.size(); ++i) {
-            uint32_t mid = shadingVec[i].matId;
-            if (mid < scene.materials.size() &&
-                static_cast<MaterialCategory>(scene.materials[mid].category) ==
-                    MaterialCategory::kGlassMirror) {
-                specTris.push_back(baseOff + static_cast<uint32_t>(i));
-            }
-        }
-    };
-    if (usingOptix_) {
-        if (IsTwoLevel()) {
-            uint32_t off = 0u;
-            for (const auto& bm : scene.blasMeshes) {
-                collectSpec(bm.shading, off);
-                off += static_cast<uint32_t>(bm.shading.size());
-            }
-            collectSpec(scene.mesh.shading, off);
-        } else {
-            collectSpec(scene.mesh.shading, 0u);
-        }
-    } else {
-        collectSpec(accel_.HostReorderedShading(), 0u);
-    }
-    specularTriCount_ = static_cast<uint32_t>(specTris.size());
-    if (specularTriCount_ > 0u) {
-        dSpecularTris_.Upload(specTris);
-    } else {
-        dSpecularTris_.Free();
-    }
+    BuildSpecularPrims(scene);
 
     proceduralNodeCount_ = static_cast<uint32_t>(scene.proceduralNodes.size());
     if (proceduralNodeCount_ > 0u) {
@@ -323,8 +438,8 @@ DeviceSceneView SceneResource::View() const {
     v.triMotion = usingOptix_ ? optix_.DeviceTriMotion() : accel_.DeviceTriMotion();
     v.instanceMotion = usingOptix_ ? optix_.DeviceInstanceMotion() : accel_.DeviceInstanceMotion();
     v.hasGeomMotionBlur = hasGeomMotionBlur_ ? 1u : 0u;
-    v.specularTris = dSpecularTris_.Data();
-    v.specularTriCount = specularTriCount_;
+    v.specularPrims = dSpecularPrims_.Data();
+    v.specularPrimCount = specularPrimCount_;
     v.proceduralNodes = dProceduralNodes_.Data();
     v.proceduralNodeCount = proceduralNodeCount_;
     v.rgb2specLut = dRgb2SpecLut_.Data();

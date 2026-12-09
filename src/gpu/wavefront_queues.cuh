@@ -15,7 +15,8 @@ inline constexpr uint32_t kPixelFlagSpecular = 1u << 30u;
 inline constexpr uint32_t kPixelFlagRestirHandled = 1u << 31u;
 inline constexpr uint32_t kShadowFlagDirect = 1u << 30u;
 
-inline constexpr uint32_t kMatIdMask = 0x3FFFFFFFu;
+inline constexpr uint32_t kMatIdMask = 0x1FFFFFFFu;
+inline constexpr uint32_t kMatFlagFromNonSms = 1u << 29u;
 inline constexpr uint32_t kMatFlagBitangentSignNeg = 1u << 30u;
 inline constexpr uint32_t kMatFlagHasTangent = 1u << 31u;
 
@@ -254,7 +255,7 @@ struct MaterialEvalQueue {
     DeviceBuffer<uint32_t> dpduOct;
     DeviceBuffer<float> betaR, betaG, betaB;
     DeviceBuffer<float> uvX, uvY;
-    DeviceBuffer<uint32_t> matIdFlags; // bits 0..29: matId, bit 30: bitangentNeg, bit 31: tangent
+    DeviceBuffer<uint32_t> matIdFlags; // bits 0..28: matId, 29: fromNonSms, 30: bitanNeg, 31: tan
     DeviceBuffer<uint32_t> pixelIdx;
     DeviceBuffer<uint64_t> mediumStack;
     DeviceBuffer<float> coneWidth;

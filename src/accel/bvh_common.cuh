@@ -181,4 +181,17 @@ struct RayHit {
     bool hit = false;
 };
 
+inline constexpr uint32_t kSpecPrimSphereFlag = 1u << 31u;
+inline constexpr uint32_t kSpecPrimIdxMask = 0x7FFFFFFFu;
+
+// Area-importance-sampled specular primitive descriptor for SMS caustics (16 bytes)
+struct alignas(16) GpuSpecularPrim {
+    uint32_t primIdx; // Bit 31: analytic sphere flag; bits 0..30: triangle or sphere index
+    uint32_t instIdx; // 0xFFFFFFFFu if flat/world space, else TLAS instance index
+    float areaCdf;
+    float pmf;
+};
+static_assert(sizeof(GpuSpecularPrim) == 16, "GpuSpecularPrim must be 16 bytes");
+static_assert(alignof(GpuSpecularPrim) == 16, "GpuSpecularPrim must be 16-byte aligned");
+
 } // namespace pbrt

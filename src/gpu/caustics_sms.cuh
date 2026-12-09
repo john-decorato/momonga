@@ -1,6 +1,7 @@
 #pragma once
 
 #include "accel/bvh_common.cuh"
+#include "core/device_buffer.cuh"
 #include "core/math.cuh"
 #include "lights/light_eval.cuh"
 #include "materials/bsdf_eval.cuh"
@@ -14,27 +15,121 @@
 
 namespace pbrt {
 
-// Specular Manifold Sampling (Zeltner et al. 2020) half-vector residual in tangent plane
-PBRT_HD Vec2f EvalManifoldConstraint(const Point3f& xDiff, const Point3f& xLight,
-                                     const Point3f& xSpec, const Normal3f& nSpec, float etaGlass,
-                                     bool isMirror) {
+// SoA queue for pending two-segment SMS caustic visibility verification
+struct SmsCausticBuffer {
+    DeviceBuffer<float> radR, radG, radB, radW;
+    DeviceBuffer<float> heroLambda;
+    DeviceBuffer<float> rayTime;
+    DeviceBuffer<uint32_t> pixelIdx;
+    DeviceBuffer<uint32_t> seg1Slot;
+    DeviceBuffer<uint32_t> seg2Slot;
+    DeviceBuffer<uint32_t> count;
+    uint32_t capacity = 0u;
+
+    void Resize(uint32_t cap) {
+        if (cap <= capacity) return;
+        capacity = cap;
+        radR.Resize(cap);
+        radG.Resize(cap);
+        radB.Resize(cap);
+        radW.Resize(cap);
+        heroLambda.Resize(cap);
+        rayTime.Resize(cap);
+        pixelIdx.Resize(cap);
+        seg1Slot.Resize(cap);
+        seg2Slot.Resize(cap);
+        count.Resize(1);
+    }
+
+    struct View {
+        float* radR;
+        float* radG;
+        float* radB;
+        float* radW;
+        float* heroLambda;
+        float* rayTime;
+        uint32_t* pixelIdx;
+        uint32_t* seg1Slot;
+        uint32_t* seg2Slot;
+        uint32_t* count;
+        uint32_t capacity;
+    };
+
+    View GetView() {
+        return {radR.Data(),       radG.Data(),    radB.Data(),     radW.Data(),
+                heroLambda.Data(), rayTime.Data(), pixelIdx.Data(), seg1Slot.Data(),
+                seg2Slot.Data(),   count.Data(),   capacity};
+    }
+};
+
+struct SmsCausticResult {
+    float4 ld4{0.0f, 0.0f, 0.0f, 0.0f};
+    Ray seg1;
+    Ray seg2;
+    float pad0 = 0.0f;
+    float pad1 = 0.0f;
+};
+
+// Generalized specular half-vector H = etaI * wi + etaO * wo (oriented along +nSpec)
+PBRT_HD bool EvalManifoldHalfVector(const Point3f& xDiff, const Point3f& xLight, bool isDirectional,
+                                    const Vec3f& lightDir, const Point3f& xSpec,
+                                    const Normal3f& nSpec, float etaGlass, bool isMirror,
+                                    Vec3f* outHUnit, float* outHNorm, float* outEtaI,
+                                    float* outEtaO) {
     Vec3f wo = Normalize(xDiff - xSpec);
-    Vec3f wi = Normalize(xLight - xSpec);
+    Vec3f wi = isDirectional ? lightDir : Normalize(xLight - xSpec);
+    Vec3f h;
+    float etaI = 1.0f;
+    float etaO = 1.0f;
+    if (isMirror) {
+        h = wi + wo;
+    } else {
+        float gEta = fmaxf(1.01f, etaGlass);
+        etaI = (Dot(nSpec, wi) > 0.0f) ? 1.0f : gEta;
+        etaO = (Dot(nSpec, wo) > 0.0f) ? 1.0f : gEta;
+        h = etaI * wi + etaO * wo;
+        if (Dot(nSpec, h) < 0.0f) h = -h;
+    }
+    float len2 = LengthSquared(h);
+    if (len2 < 1e-12f) return false;
+    float len = sqrtf(len2);
+    *outHUnit = h / len;
+    if (outHNorm != nullptr) *outHNorm = len;
+    if (outEtaI != nullptr) *outEtaI = etaI;
+    if (outEtaO != nullptr) *outEtaO = etaO;
+    return true;
+}
+
+// Tangent-plane component of unnormalized generalized half-vector H (C^inf smooth during Newton)
+PBRT_HD Vec3f EvalManifoldRawResidual(const Point3f& xDiff, const Point3f& xLight,
+                                      bool isDirectional, const Vec3f& lightDir,
+                                      const Point3f& xSpec, const Normal3f& nSpec, float etaGlass,
+                                      bool isMirror) {
+    Vec3f wo = Normalize(xDiff - xSpec);
+    Vec3f wi = isDirectional ? lightDir : Normalize(xLight - xSpec);
     Vec3f h;
     if (isMirror) {
         h = wi + wo;
     } else {
-        // Glass refraction half-vector pointing toward higher-IOR interior or flipped normal
-        float eta =
-            (Dot(nSpec, wi) > 0.0f) ? (1.0f / fmaxf(1.01f, etaGlass)) : fmaxf(1.01f, etaGlass);
-        h = wi + eta * wo;
-        if (Dot(nSpec, h) < 0.0f) h = -h;
+        float gEta = fmaxf(1.01f, etaGlass);
+        float etaI = (Dot(nSpec, wi) > 0.0f) ? 1.0f : gEta;
+        float etaO = (Dot(nSpec, wo) > 0.0f) ? 1.0f : gEta;
+        h = etaI * wi + etaO * wo;
     }
-    float len2 = LengthSquared(h);
-    if (len2 < 1e-12f) return Vec2f(10.0f, 10.0f);
-    h = h / sqrtf(len2);
+    return h - Dot(nSpec, h) * nSpec;
+}
+
+// Half-vector residual in tangent plane (Zeltner et al. 2020)
+PBRT_HD Vec2f EvalManifoldConstraint(const Point3f& xDiff, const Point3f& xLight,
+                                     const Point3f& xSpec, const Normal3f& nSpec, float etaGlass,
+                                     bool isMirror) {
+    Vec3f hUnit(0.0f);
+    if (!EvalManifoldHalfVector(xDiff, xLight, false, Vec3f(0.0f, 1.0f, 0.0f), xSpec, nSpec,
+                                etaGlass, isMirror, &hUnit, nullptr, nullptr, nullptr)) {
+        return Vec2f(10.0f, 10.0f);
+    }
     Frame f = Frame::FromZ(nSpec);
-    Vec3f hLoc = f.ToLocal(h);
+    Vec3f hLoc = f.ToLocal(hUnit);
     return Vec2f(hLoc.x, hLoc.y);
 }
 
@@ -47,62 +142,121 @@ inline
     SolveSpecularManifoldTriangle(const TriGeom& tg, const TriShading& ts,
                                   const GpuMaterial& specMat, const Point3f& xDiff,
                                   const Point3f& xLight, Point3f* outSpecPos, Normal3f* outSpecNorm,
-                                  float* outJacobianFactor) {
-    bool isMirror = (static_cast<MaterialType>(specMat.type) == MaterialType::kMirror);
+                                  float* outDetST, bool isDirectional = false,
+                                  const Vec3f& lightDir = Vec3f(0.0f, 1.0f, 0.0f),
+                                  bool forceReflection = false) {
+    bool isMirror =
+        forceReflection || (static_cast<MaterialType>(specMat.type) == MaterialType::kMirror);
     float u = 1.0f / 3.0f;
     float v = 1.0f / 3.0f;
 
-    constexpr int kMaxIters = 8;
+    constexpr int kMaxIters = 10;
+    constexpr float kEps = 1e-3f;
     bool converged = false;
-    Vec2f lastC(0.0f);
+    Vec2f lastC(10.0f);
+
     for (int it = 0; it < kMaxIters; ++it) {
         float w = 1.0f - u - v;
         Point3f p = w * tg.v0 + u * tg.v1 + v * tg.v2;
         Normal3f n = Normalize(w * ts.n0 + u * ts.n1 + v * ts.n2);
-        Vec2f c = EvalManifoldConstraint(xDiff, xLight, p, n, specMat.eta, isMirror);
+        Vec3f r0 = EvalManifoldRawResidual(xDiff, xLight, isDirectional, lightDir, p, n,
+                                           specMat.eta, isMirror);
+        Frame f0 = Frame::FromZ(n);
+        Vec2f c(Dot(f0.x, r0), Dot(f0.y, r0));
         lastC = c;
-        if (fabsf(c.x) < 1e-3f && fabsf(c.y) < 1e-3f) {
+        if (fabsf(c.x) < 5e-4f && fabsf(c.y) < 5e-4f) {
             converged = true;
             break;
         }
 
-        constexpr float kEps = 1e-3f;
         float wU = 1.0f - (u + kEps) - v;
         Point3f pU = wU * tg.v0 + (u + kEps) * tg.v1 + v * tg.v2;
         Normal3f nU = Normalize(wU * ts.n0 + (u + kEps) * ts.n1 + v * ts.n2);
-        Vec2f cU = EvalManifoldConstraint(xDiff, xLight, pU, nU, specMat.eta, isMirror);
+        Vec3f rU = EvalManifoldRawResidual(xDiff, xLight, isDirectional, lightDir, pU, nU,
+                                           specMat.eta, isMirror);
+        Vec2f cU(Dot(f0.x, rU), Dot(f0.y, rU));
 
         float wV = 1.0f - u - (v + kEps);
         Point3f pV = wV * tg.v0 + u * tg.v1 + (v + kEps) * tg.v2;
         Normal3f nV = Normalize(wV * ts.n0 + u * ts.n1 + (v + kEps) * ts.n2);
-        Vec2f cV = EvalManifoldConstraint(xDiff, xLight, pV, nV, specMat.eta, isMirror);
+        Vec3f rV = EvalManifoldRawResidual(xDiff, xLight, isDirectional, lightDir, pV, nV,
+                                           specMat.eta, isMirror);
+        Vec2f cV(Dot(f0.x, rV), Dot(f0.y, rV));
 
         float j00 = (cU.x - c.x) * (1.0f / kEps);
         float j10 = (cU.y - c.y) * (1.0f / kEps);
         float j01 = (cV.x - c.x) * (1.0f / kEps);
         float j11 = (cV.y - c.y) * (1.0f / kEps);
         float det = j00 * j11 - j01 * j10;
-        if (fabsf(det) < 1e-8f) break;
+        if (fabsf(det) < 1e-10f) break;
 
         float du = (-j11 * c.x + j01 * c.y) / det;
         float dv = (j10 * c.x - j00 * c.y) / det;
         float stepMag = sqrtf(du * du + dv * dv);
-        float damp = (stepMag > 0.25f) ? (0.25f / stepMag) : 1.0f;
+        float damp = (stepMag > 0.35f) ? (0.35f / stepMag) : 1.0f;
         u += du * damp;
         v += dv * damp;
         if (u < -0.5f || u > 1.5f || v < -0.5f || v > 1.5f) break;
     }
 
-    if (!converged && (fabsf(lastC.x) >= 5e-3f || fabsf(lastC.y) >= 5e-3f)) {
+    if (!converged && (fabsf(lastC.x) >= 2e-3f || fabsf(lastC.y) >= 2e-3f)) {
         return false;
     }
     if (u < 0.0f || v < 0.0f || (u + v) > 1.0f) return false;
 
     float w = 1.0f - u - v;
-    *outSpecPos = w * tg.v0 + u * tg.v1 + v * tg.v2;
-    *outSpecNorm = Normalize(w * ts.n0 + u * ts.n1 + v * ts.n2);
-    Vec3f areaVec = Cross(tg.v1 - tg.v0, tg.v2 - tg.v0);
-    *outJacobianFactor = Clamp(0.5f * Length(areaVec), 1e-4f, 10.0f);
+    Point3f p = w * tg.v0 + u * tg.v1 + v * tg.v2;
+    Normal3f n = Normalize(w * ts.n0 + u * ts.n1 + v * ts.n2);
+
+    Vec3f wo = Normalize(xDiff - p);
+    Vec3f wi = isDirectional ? lightDir : Normalize(xLight - p);
+    float cosSide = Dot(n, wo) * Dot(n, wi);
+    if (isMirror) {
+        if (cosSide <= 1e-6f) return false;
+    } else {
+        if (cosSide >= -1e-6f) return false;
+    }
+
+    Vec3f hUnit(0.0f);
+    if (!EvalManifoldHalfVector(xDiff, xLight, isDirectional, lightDir, p, n, specMat.eta, isMirror,
+                                &hUnit, nullptr, nullptr, nullptr)) {
+        return false;
+    }
+    Frame f0 = Frame::FromZ(n);
+    Vec2f c(Dot(f0.x, hUnit), Dot(f0.y, hUnit));
+    if (fabsf(c.x) >= 2e-3f || fabsf(c.y) >= 2e-3f) return false;
+
+    float wU = 1.0f - (u + kEps) - v;
+    Point3f pU = wU * tg.v0 + (u + kEps) * tg.v1 + v * tg.v2;
+    Normal3f nU = Normalize(wU * ts.n0 + (u + kEps) * ts.n1 + v * ts.n2);
+    Vec3f hU(0.0f);
+    if (!EvalManifoldHalfVector(xDiff, xLight, isDirectional, lightDir, pU, nU, specMat.eta,
+                                isMirror, &hU, nullptr, nullptr, nullptr)) {
+        return false;
+    }
+    Vec3f dU = hU - nU;
+
+    float wV = 1.0f - u - (v + kEps);
+    Point3f pV = wV * tg.v0 + u * tg.v1 + (v + kEps) * tg.v2;
+    Normal3f nV = Normalize(wV * ts.n0 + u * ts.n1 + (v + kEps) * ts.n2);
+    Vec3f hV(0.0f);
+    if (!EvalManifoldHalfVector(xDiff, xLight, isDirectional, lightDir, pV, nV, specMat.eta,
+                                isMirror, &hV, nullptr, nullptr, nullptr)) {
+        return false;
+    }
+    Vec3f dV = hV - nV;
+
+    float j00 = (Dot(f0.x, dU) - c.x) * (1.0f / kEps);
+    float j10 = (Dot(f0.y, dU) - c.y) * (1.0f / kEps);
+    float j01 = (Dot(f0.x, dV) - c.x) * (1.0f / kEps);
+    float j11 = (Dot(f0.y, dV) - c.y) * (1.0f / kEps);
+    float detUV = fabsf(j00 * j11 - j01 * j10);
+    float twoArea = Length(Cross(tg.v1 - tg.v0, tg.v2 - tg.v0));
+    if (twoArea <= 1e-10f || detUV <= 1e-7f * twoArea) return false;
+
+    *outSpecPos = p;
+    *outSpecNorm = n;
+    *outDetST = detUV / twoArea;
     return true;
 }
 
@@ -112,121 +266,443 @@ __device__ __noinline__
 inline
 #endif
     bool
-    TrySmsCausticShadowRay(const DeviceSceneView& scene, const Point3f& pDiff,
-                           const Normal3f& ngDiff, const Normal3f& nsDiff,
-                           const GpuMaterial& matDiff, const Vec3f& woDiff, uint32_t sampleIdx,
-                           uint32_t seed, Ray* outShadowRay, Vec3f* outRad, float heroLambda = 0.0f,
-                           float4* outRad4 = nullptr) {
-    if (outRad4 != nullptr) *outRad4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (scene.specularTris == nullptr || scene.specularTriCount == 0u) return false;
-    if (scene.lightCount == 0u && scene.punctualLightCount == 0u) return false;
+    SolveSpecularManifoldSphere(const GpuSpherePrim& sp, const GpuMaterial& specMat,
+                                const Point3f& xDiff, const Point3f& xLight, Point3f* outSpecPos,
+                                Normal3f* outSpecNorm, float* outDetST, bool isDirectional = false,
+                                const Vec3f& lightDir = Vec3f(0.0f, 1.0f, 0.0f),
+                                bool forceReflection = false) {
+    float r = fmaxf(1e-5f, sp.radius);
+    bool isMirror =
+        forceReflection || (static_cast<MaterialType>(specMat.type) == MaterialType::kMirror);
 
+    Vec3f toDiff = xDiff - sp.center;
+    if (LengthSquared(toDiff) < 1e-12f) return false;
+    Vec3f dirDiff = Normalize(toDiff);
+    Vec3f dirLight = isDirectional ? lightDir : (xLight - sp.center);
+    if (!isDirectional) {
+        if (LengthSquared(dirLight) < 1e-12f) return false;
+        dirLight = Normalize(dirLight);
+    }
+
+    int maxSeeds = isMirror ? 1 : 2;
+    constexpr int kMaxIters = 10;
+    constexpr float kEps = 1e-3f;
+
+    for (int seedIdx = 0; seedIdx < maxSeeds; ++seedIdx) {
+        Normal3f n(0.0f, 1.0f, 0.0f);
+        if (isMirror) {
+            Vec3f sum = dirDiff + dirLight;
+            n = (LengthSquared(sum) > 1e-10f) ? Normalize(sum) : dirDiff;
+        } else {
+            n = (seedIdx == 0) ? dirDiff : dirLight;
+        }
+
+        bool converged = false;
+        Vec2f lastC(10.0f);
+
+        for (int it = 0; it < kMaxIters; ++it) {
+            Point3f p = sp.center + r * n;
+            Vec3f r0 = EvalManifoldRawResidual(xDiff, xLight, isDirectional, lightDir, p, n,
+                                               specMat.eta, isMirror);
+            Frame f = Frame::FromZ(n);
+            Vec2f c(Dot(f.x, r0), Dot(f.y, r0));
+            lastC = c;
+            if (fabsf(c.x) < 5e-4f && fabsf(c.y) < 5e-4f) {
+                converged = true;
+                break;
+            }
+
+            Normal3f nU = Normalize(n + kEps * f.x);
+            Point3f pU = sp.center + r * nU;
+            Vec3f rU = EvalManifoldRawResidual(xDiff, xLight, isDirectional, lightDir, pU, nU,
+                                               specMat.eta, isMirror);
+
+            Normal3f nV = Normalize(n + kEps * f.y);
+            Point3f pV = sp.center + r * nV;
+            Vec3f rV = EvalManifoldRawResidual(xDiff, xLight, isDirectional, lightDir, pV, nV,
+                                               specMat.eta, isMirror);
+
+            float ds = r * kEps;
+            float j00 = (Dot(f.x, rU) - c.x) / ds;
+            float j10 = (Dot(f.y, rU) - c.y) / ds;
+            float j01 = (Dot(f.x, rV) - c.x) / ds;
+            float j11 = (Dot(f.y, rV) - c.y) / ds;
+            float det = j00 * j11 - j01 * j10;
+            if (fabsf(det) < 1e-10f) break;
+
+            float duM = (-j11 * c.x + j01 * c.y) / det;
+            float dvM = (j10 * c.x - j00 * c.y) / det;
+            float stepAng = sqrtf(duM * duM + dvM * dvM) / r;
+            float damp = (stepAng > 0.35f) ? (0.35f / stepAng) : 1.0f;
+            float angU = (duM / r) * damp;
+            float angV = (dvM / r) * damp;
+            n = Normalize(n + angU * f.x + angV * f.y);
+        }
+
+        if (!converged && (fabsf(lastC.x) >= 2e-3f || fabsf(lastC.y) >= 2e-3f)) continue;
+
+        Point3f p = sp.center + r * n;
+        Vec3f wo = Normalize(xDiff - p);
+        Vec3f wi = isDirectional ? lightDir : Normalize(xLight - p);
+        float cosSide = Dot(n, wo) * Dot(n, wi);
+        if (isMirror ? (cosSide <= 1e-6f) : (cosSide >= -1e-6f)) continue;
+
+        Vec3f hUnit(0.0f);
+        if (!EvalManifoldHalfVector(xDiff, xLight, isDirectional, lightDir, p, n, specMat.eta,
+                                    isMirror, &hUnit, nullptr, nullptr, nullptr)) {
+            continue;
+        }
+        Frame f = Frame::FromZ(n);
+        Vec2f c(Dot(f.x, hUnit), Dot(f.y, hUnit));
+        if (fabsf(c.x) >= 2e-3f || fabsf(c.y) >= 2e-3f) continue;
+
+        Normal3f nU = Normalize(n + kEps * f.x);
+        Point3f pU = sp.center + r * nU;
+        Vec3f hU(0.0f);
+        if (!EvalManifoldHalfVector(xDiff, xLight, isDirectional, lightDir, pU, nU, specMat.eta,
+                                    isMirror, &hU, nullptr, nullptr, nullptr)) {
+            continue;
+        }
+        Vec3f dU = hU - nU;
+
+        Normal3f nV = Normalize(n + kEps * f.y);
+        Point3f pV = sp.center + r * nV;
+        Vec3f hV(0.0f);
+        if (!EvalManifoldHalfVector(xDiff, xLight, isDirectional, lightDir, pV, nV, specMat.eta,
+                                    isMirror, &hV, nullptr, nullptr, nullptr)) {
+            continue;
+        }
+        Vec3f dV = hV - nV;
+
+        float ds = r * kEps;
+        float j00 = (Dot(f.x, dU) - c.x) / ds;
+        float j10 = (Dot(f.y, dU) - c.y) / ds;
+        float j01 = (Dot(f.x, dV) - c.x) / ds;
+        float j11 = (Dot(f.y, dV) - c.y) / ds;
+        float detST = fabsf(j00 * j11 - j01 * j10);
+        if (detST <= 1e-7f) continue;
+
+        *outSpecPos = p;
+        *outSpecNorm = n;
+        *outDetST = detST;
+        return true;
+    }
+    return false;
+}
+
+template <int kCategoryMode>
+#if defined(__CUDA_ARCH__)
+__device__ __noinline__
+#else
+inline
+#endif
+    bool
+    TrySolveSmsCaustic(const DeviceSceneView& scene, const Point3f& pDiff, float errDistDiff,
+                       const Normal3f& ngDiff, const Normal3f& nsDiff, const GpuMaterial& matDiff,
+                       uint32_t matIdDiff, const Vec3f& woDiff, uint32_t sampleIdx, uint32_t seed,
+                       float rayTime, float heroLambda, uint64_t mediumStack,
+                       SmsCausticResult* outRes) {
+    outRes->ld4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (scene.specularPrims == nullptr || scene.specularPrimCount == 0u) return false;
+    bool hasPunct = (scene.punctualLightCount > 0u);
+    bool hasArea = (scene.lightCount > 0u);
+    if (!hasPunct && !hasArea) return false;
+
+    // 1. Area-importance sample a smooth specular primitive via CDF binary search
     float uSpec = SobolSample1D(sampleIdx, 19u, HashCombine(seed, 0xD15EA5E5u));
-    uint32_t sIdx = static_cast<uint32_t>(uSpec * static_cast<float>(scene.specularTriCount));
-    if (sIdx >= scene.specularTriCount) sIdx = scene.specularTriCount - 1u;
-    uint32_t triIdx = scene.specularTris[sIdx];
+    uint32_t lo = 0u;
+    uint32_t hi = scene.specularPrimCount - 1u;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1u);
+        if (scene.specularPrims[mid].areaCdf < uSpec) {
+            lo = mid + 1u;
+        } else {
+            hi = mid;
+        }
+    }
+    const GpuSpecularPrim sp = scene.specularPrims[lo];
+    if (sp.pmf <= 1e-9f) return false;
+    float specInvPdf = 1.0f / sp.pmf;
+
+    bool isSpherePrim = (sp.primIdx & kSpecPrimSphereFlag) != 0u;
+    uint32_t rawPrimIdx = sp.primIdx & kSpecPrimIdxMask;
+
+    TriGeom tg{};
+    TriShading ts{};
+    GpuSpherePrim sph{};
+    uint32_t specMatId = 0u;
+    Point3f pSpecApprox(0.0f, 0.0f, 0.0f);
+
+    if (isSpherePrim) {
+        sph = scene.spherePrims[rawPrimIdx];
+        specMatId = sph.matId;
+        pSpecApprox = sph.center;
+    } else {
+        tg = scene.triGeom[rawPrimIdx];
+        ts = scene.triShading[rawPrimIdx];
+        specMatId = ts.matId;
+        if (scene.triMotion != nullptr && rayTime > 0.0f) {
+            const TriGeomMotion& tm = scene.triMotion[rawPrimIdx];
+            tg.v0 += tm.dv0 * rayTime;
+            tg.v1 += tm.dv1 * rayTime;
+            tg.v2 += tm.dv2 * rayTime;
+        }
+        if (sp.instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
+            const GpuInstance inst = scene.instances[sp.instIdx];
+            float o2w[12];
+            float w2o[12];
+            if (scene.instanceMotion != nullptr && rayTime > 0.0f) {
+                LerpMatrix3x4(inst.objToWorld, scene.instanceMotion[sp.instIdx].objToWorldEnd,
+                              rayTime, o2w);
+                InvertAffine3x4(o2w, w2o);
+            } else {
+                for (int k = 0; k < 12; ++k) {
+                    o2w[k] = inst.objToWorld[k];
+                    w2o[k] = inst.worldToObj[k];
+                }
+            }
+            tg.v0 = TransformPoint3x4(o2w, tg.v0);
+            tg.v1 = TransformPoint3x4(o2w, tg.v1);
+            tg.v2 = TransformPoint3x4(o2w, tg.v2);
+            ts.n0 = TransformNormalInvT3x4(w2o, ts.n0);
+            ts.n1 = TransformNormalInvT3x4(w2o, ts.n1);
+            ts.n2 = TransformNormalInvT3x4(w2o, ts.n2);
+        }
+        pSpecApprox = (tg.v0 + tg.v1 + tg.v2) * (1.0f / 3.0f);
+    }
+
+    GpuMaterial specMat = scene.materials[specMatId];
+    auto specType = static_cast<MaterialType>(specMat.type);
+    bool isGlass = (specType == MaterialType::kGlass);
+    bool forceReflection = !isGlass;
+    float branchWeight = 1.0f;
+    if (isGlass) {
+        float uMode = SobolSample1D(sampleIdx, 22u, HashCombine(seed, 0x9E3779B9u));
+        forceReflection = (uMode < 0.5f);
+        branchWeight = 2.0f;
+    }
+
+    // 2. Sample punctual or area light (including spot, directional, textured area)
+    bool usePunctual = false;
+    float lightCatInvPdf = 1.0f;
+    if (hasPunct && hasArea) {
+        float uCat = SobolSample1D(sampleIdx, 23u, HashCombine(seed, 0xA24BAED4u));
+        usePunctual = (uCat < 0.5f);
+        lightCatInvPdf = 2.0f;
+    } else {
+        usePunctual = hasPunct;
+    }
 
     Point3f xLight(0.0f, 0.0f, 0.0f);
     Vec3f lightRad(0.0f);
+    Vec3f lightTexScale(1.0f);
     int32_t lightSpdId = -1;
-    float lightAreaScale = 1.0f;
-    float lightInvPdf = 0.0f;
-    if (scene.punctualLightCount > 0u) {
+    bool isDirectional = false;
+    Vec3f dirToLight(0.0f, 1.0f, 0.0f);
+    float lightInvPdf = lightCatInvPdf;
+    uint32_t chosenLightIdx = 0u;
+    PunctualLightType chosenPunctType = PunctualLightType::kPoint;
+
+    if (usePunctual) {
         float uP = SobolSample1D(sampleIdx, 20u, seed);
         uint32_t pIdx = static_cast<uint32_t>(uP * static_cast<float>(scene.punctualLightCount));
         if (pIdx >= scene.punctualLightCount) pIdx = scene.punctualLightCount - 1u;
+        chosenLightIdx = pIdx;
         const GpuPunctualLight& pl = scene.punctualLights[pIdx];
-        if (static_cast<PunctualLightType>(pl.type) == PunctualLightType::kDirectional) {
+        chosenPunctType = static_cast<PunctualLightType>(pl.type);
+        if (chosenPunctType == PunctualLightType::kDirectional) {
+            isDirectional = true;
+            dirToLight = -Normalize(pl.direction);
+            lightRad = pl.colorIntensity;
+            lightSpdId = pl.spdId;
+            lightInvPdf *= static_cast<float>(scene.punctualLightCount);
+        } else if (chosenPunctType == PunctualLightType::kPoint ||
+                   chosenPunctType == PunctualLightType::kSpot) {
+            xLight = pl.position;
+            lightRad = pl.colorIntensity;
+            lightSpdId = pl.spdId;
+            lightInvPdf *= static_cast<float>(scene.punctualLightCount);
+        } else {
             return false;
         }
-        xLight = pl.position;
-        lightRad = pl.colorIntensity;
-        lightSpdId = pl.spdId;
-        lightInvPdf = static_cast<float>(scene.punctualLightCount);
     } else {
         Vec2f uL = SobolSample2D(sampleIdx, 11u, seed);
         float uPick = SobolSample1D(sampleIdx, 21u, seed);
-        LightSampleResult ls = SampleLightBVH(scene.lightNodes, scene.lights, scene.lightNodeCount,
-                                              pDiff, nsDiff, true, uPick, uL);
+        LightSampleResult ls =
+            SampleLightBVH(scene.lightNodes, scene.lights, scene.lightNodeCount, pSpecApprox,
+                           Normal3f(0.0f, 1.0f, 0.0f), false, uPick, uL);
         if (!ls.valid || ls.pmf <= 1e-6f) return false;
+        chosenLightIdx = ls.lightIdx;
         xLight = ls.lightPoint;
-        lightAreaScale = scene.lights[ls.lightIdx].area;
-        lightRad = ls.radiance * lightAreaScale;
+        lightRad = ls.radiance;
+        if (ls.emissiveTexId >= 0 && static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
+#if defined(__CUDA_ARCH__)
+            float4 emTex =
+                tex2DLod<float4>(scene.textures[ls.emissiveTexId], ls.uv.x, ls.uv.y, 0.0f);
+            lightTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
+            if (scene.lights[ls.lightIdx].spdId < 0) lightRad *= lightTexScale;
+#endif
+        }
         lightSpdId = scene.lights[ls.lightIdx].spdId;
-        lightInvPdf = 1.0f / ls.pmf;
+        lightInvPdf *= 1.0f / ls.pmf;
     }
 
-    const TriGeom& tg = scene.triGeom[triIdx];
-    const TriShading& ts = scene.triShading[triIdx];
-    GpuMaterial specMat = scene.materials[ts.matId];
+    // 3. Spectral dispersion IOR update on specular primitive
     bool isSpecDispersive = false;
     if (heroLambda != 0.0f) {
         float lam0 = fabsf(heroLambda);
-        uint16_t smId = static_cast<uint16_t>(ts.matId & 0xFFFFu);
+        uint16_t smId = static_cast<uint16_t>(specMatId & 0xFFFFu);
         isSpecDispersive = IsMaterialDispersive(specMat, scene.materialSpectral,
                                                 scene.materialSpectralCount, smId);
         specMat.eta = EvalDielectricEtaAtLambda(
             specMat, scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
             scene.materialSpectral, scene.materialSpectralCount, smId, lam0);
     }
+
+    // 4. Solve manifold constraint on triangle or analytic sphere
     Point3f xSpec(0.0f, 0.0f, 0.0f);
     Normal3f nSpec(0.0f, 1.0f, 0.0f);
-    float areaScale = 1.0f;
-    if (!SolveSpecularManifoldTriangle(tg, ts, specMat, pDiff, xLight, &xSpec, &nSpec,
-                                       &areaScale)) {
-        return false;
-    }
+    float detST = 1.0f;
+    bool solved =
+        isSpherePrim
+            ? SolveSpecularManifoldSphere(sph, specMat, pDiff, xLight, &xSpec, &nSpec, &detST,
+                                          isDirectional, dirToLight, forceReflection)
+            : SolveSpecularManifoldTriangle(tg, ts, specMat, pDiff, xLight, &xSpec, &nSpec, &detST,
+                                            isDirectional, dirToLight, forceReflection);
+    if (!solved || detST <= 1e-8f) return false;
 
     Vec3f toSpec = xSpec - pDiff;
     float dSpec = Length(toSpec);
-    Vec3f toLight = xLight - xSpec;
-    float dLight = Length(toLight);
-    if (dSpec < 1e-4f || dLight < 1e-4f) return false;
+    if (dSpec < 1e-4f) return false;
     Vec3f wiDiff = toSpec / dSpec;
-    Vec3f wiLight = toLight / dLight;
+    Vec3f woSpec = -wiDiff;
+
     float cosDiff = fmaxf(0.0f, Dot(nsDiff, wiDiff));
     if (cosDiff <= 1e-4f) return false;
 
+    Vec3f wiLight = dirToLight;
+    float dLight = 1.0f;
+    if (!isDirectional) {
+        Vec3f toLight = xLight - xSpec;
+        dLight = Length(toLight);
+        if (dLight < 1e-4f) return false;
+        wiLight = toLight / dLight;
+    }
+
+    // Apply punctual spotlight / range / IES profile attenuation or area cosLight factor
+    float areaCosWeight = 1.0f;
+    if (usePunctual) {
+        const GpuPunctualLight& pl = scene.punctualLights[chosenLightIdx];
+        if (!isDirectional && pl.range > 0.0f) {
+            float r = dLight / pl.range;
+            float r2 = r * r;
+            float w = Clamp(1.0f - r2 * r2, 0.0f, 1.0f);
+            lightRad *= w * w;
+        }
+        if (chosenPunctType == PunctualLightType::kSpot) {
+            float cosAngle = Dot(pl.direction, -wiLight);
+            float angleScale = 1.0f / fmaxf(0.001f, pl.cosInner - pl.cosOuter);
+            float spot = Clamp((cosAngle - pl.cosOuter) * angleScale, 0.0f, 1.0f);
+            lightRad *= spot * spot;
+        }
+        if (chosenPunctType == PunctualLightType::kPoint ||
+            chosenPunctType == PunctualLightType::kSpot) {
+            lightRad *= EvalPhotometricProfile(pl, -wiLight, scene.textures, scene.textureCount);
+        }
+    } else {
+        const GpuAreaLight& light = scene.lights[chosenLightIdx];
+        float dotLight = Dot(light.normal, -wiLight);
+        float cosLight = light.IsDoubleSided() ? fabsf(dotLight) : dotLight;
+        if (cosLight <= 1e-5f) return false;
+        areaCosWeight = light.area * cosLight;
+    }
+
+    // 5. Generalized SMS path-space Jacobian geometry term G_SMS
+    Vec3f hUnit(0.0f);
+    float hNorm = 0.0f;
+    float etaI = 1.0f;
+    float etaO = 1.0f;
+    if (!EvalManifoldHalfVector(pDiff, xLight, isDirectional, dirToLight, xSpec, nSpec, specMat.eta,
+                                forceReflection, &hUnit, &hNorm, &etaI, &etaO)) {
+        return false;
+    }
+    if (hNorm <= 1e-6f) return false;
+
+    float cosSpecO = fabsf(Dot(nSpec, woSpec));
+    float cosSpecI = fabsf(Dot(nSpec, wiLight));
+    float denomLight = isDirectional ? 1.0f : (dLight * dLight);
+    float gSms = (cosSpecO / fmaxf(1e-6f, dSpec * dSpec)) *
+                 ((etaO * etaO * cosSpecI) / fmaxf(1e-8f, denomLight * hNorm * hNorm)) /
+                 fmaxf(1e-7f, detST);
+    if (!isfinite(gSms) || gSms <= 0.0f) return false;
+    float maxG = isDirectional ? 1e3f : (1e3f / fmaxf(1e-4f, (dSpec + dLight) * (dSpec + dLight)));
+    gSms = fminf(gSms, maxG);
+
+    float specThru = 1.0f;
+    if (isGlass) {
+        float F = FresnelDielectric(cosSpecI, etaI, etaO);
+        specThru = forceReflection ? F : (1.0f - F);
+    }
+    if (specThru <= 1e-6f) return false;
+
+    float scalarScale =
+        cosDiff * specThru * branchWeight * gSms * specInvPdf * lightInvPdf * areaCosWeight;
+    if (!isfinite(scalarScale) || scalarScale <= 0.0f) return false;
+
+    // 6. Build BOTH visibility segments (pDiff -> xSpec and xSpec -> xLight)
+    Vec3f pErrSpec = Gamma(7) * Max(Abs(xSpec), Vec3f(1.0f));
+    Point3f orig1 = OffsetRayOriginDist(pDiff, errDistDiff, ngDiff, wiDiff);
+    Point3f target1 = OffsetRayOrigin(xSpec, pErrSpec, nSpec, -wiDiff);
+    Vec3f seg1Vec = target1 - orig1;
+    float seg1Dist = Length(seg1Vec);
+    if (seg1Dist < 1e-4f) return false;
+
+    Point3f orig2 = OffsetRayOrigin(xSpec, pErrSpec, nSpec, wiLight);
+    float seg2Dist = kInfinity;
+    if (!isDirectional) {
+        float rawD2 = Length(xLight - orig2);
+        if (rawD2 < 1e-4f) return false;
+        seg2Dist = rawD2 * 0.999f;
+    }
+
+    // 7. Receiver BSDF evaluation (no duplicate matDiff.albedo) + spectral 4-lambda support
     Frame fDiff = Frame::FromZ(nsDiff);
-    float dummyPdf = 0.0f;
-    Vec3f fVal = EvalMatteBSDF(matDiff, fDiff.ToLocal(woDiff), fDiff.ToLocal(wiDiff), &dummyPdf);
-    float F = FresnelDielectric(fabsf(Dot(nSpec, wiLight)), 1.0f, specMat.eta);
-    float specThru =
-        (static_cast<MaterialType>(specMat.type) == MaterialType::kMirror) ? 1.0f : (1.0f - F);
-    float geomTerm =
-        fmaxf(0.0f, fabsf(Dot(nSpec, wiDiff))) / fmaxf(1e-3f, dSpec * dSpec + dLight * dLight);
-    float scalarScale = cosDiff * specThru * geomTerm * areaScale *
-                        static_cast<float>(scene.specularTriCount) * lightInvPdf * 0.05f;
+    Vec3f woLocal = fDiff.ToLocal(woDiff);
+    Vec3f wiLocal = fDiff.ToLocal(wiDiff);
+    Vec3f specColor = forceReflection ? specMat.specular : specMat.albedo;
 
     if (heroLambda != 0.0f) {
-        SampledWavelengths sw = ReconstructHeroWavelengths(heroLambda);
-        float4 f4 = EvalRgbOrSpd4Sw(scene, fVal * matDiff.albedo, -1, sw);
-        GpuMaterialSpectral sMs = LookupMaterialSpectral(scene, ts.matId);
-        float4 specAlb4 = EvalRgbOrSpd4Sw(scene, specMat.albedo, sMs.albedoSpdId, sw);
-        Vec3f baseLightRad = (lightSpdId >= 0) ? Vec3f(lightAreaScale) : lightRad;
-        float4 light4 = EvalRgbOrSpd4Sw(scene, baseLightRad, lightSpdId, sw);
-        if (lightSpdId >= 0) light4 = Scale4(light4, lightAreaScale);
-        float4 contrib4 = Scale4(Mul4(Mul4(f4, specAlb4), light4), scalarScale);
-        if (isSpecDispersive && static_cast<MaterialType>(specMat.type) != MaterialType::kMirror) {
+        float dummyPdf = 0.0f;
+        float4 f4 = EvalMaterialBsdfSpectral4<kCategoryMode>(
+            scene, matDiff, matIdDiff, woLocal, wiLocal, heroLambda, 0u, 1.0f, matDiff.eta,
+            mediumStack, true, &dummyPdf);
+        GpuMaterialSpectral sMs = LookupMaterialSpectral(scene, specMatId);
+        int32_t sSpdId = forceReflection ? -1 : sMs.albedoSpdId;
+        float4 specCol4 = EvalRgbOrSpd4(scene, specColor, sSpdId, heroLambda);
+        float4 light4 = EvalRgbOrSpd4(scene, lightRad, lightSpdId, heroLambda);
+        if (lightSpdId >= 0) {
+            light4 = Mul4(light4, EvalRgbOrSpd4(scene, lightTexScale, -1, heroLambda));
+        }
+        float4 contrib4 = Scale4(Mul4(Mul4(f4, specCol4), light4), scalarScale);
+        if (isSpecDispersive && isGlass && !forceReflection) {
             contrib4 = TerminateSecondary4(contrib4);
         }
-        if (!IsFinite4(contrib4) || MeanActive4(contrib4, heroLambda) <= 1e-5f) return false;
-        *outShadowRay =
-            Ray(OffsetRayOrigin(xSpec, Vec3f(1e-4f), nSpec, wiLight), wiLight, dLight * 0.999f);
-        *outRad = BetaVec3(contrib4);
-        if (outRad4 != nullptr) *outRad4 = contrib4;
-        (void)ngDiff;
+        if (!IsFinite4(contrib4) || MeanActive4(contrib4, heroLambda) <= 1e-6f) return false;
+        outRes->seg1 = Ray(orig1, seg1Vec / seg1Dist, seg1Dist);
+        outRes->seg2 = Ray(orig2, wiLight, seg2Dist);
+        outRes->ld4 = contrib4;
         return true;
     }
 
-    Vec3f contrib = fVal * matDiff.albedo * specMat.albedo * lightRad * scalarScale;
-    if (!IsFinite(contrib) || Luminance(contrib) <= 1e-5f) return false;
+    float dummyPdf = 0.0f;
+    Vec3f fVal = (kCategoryMode == 0) ? EvalMatteBSDF(matDiff, woLocal, wiLocal, &dummyPdf)
+                                      : EvalGlossyBSDF(matDiff, woLocal, wiLocal, &dummyPdf);
+    Vec3f contrib = fVal * specColor * lightRad * scalarScale;
+    if (!IsFinite(contrib) || Luminance(contrib) <= 1e-6f) return false;
 
-    *outShadowRay =
-        Ray(OffsetRayOrigin(xSpec, Vec3f(1e-4f), nSpec, wiLight), wiLight, dLight * 0.999f);
-    *outRad = contrib;
-    if (outRad4 != nullptr) *outRad4 = make_float4(contrib.x, contrib.y, contrib.z, 0.0f);
-    (void)ngDiff;
+    outRes->seg1 = Ray(orig1, seg1Vec / seg1Dist, seg1Dist);
+    outRes->seg2 = Ray(orig2, wiLight, seg2Dist);
+    outRes->ld4 = make_float4(contrib.x, contrib.y, contrib.z, 0.0f);
     return true;
 }
 

@@ -252,6 +252,9 @@ ProcessExtraPrimitiveHit(const DeviceSceneView& scene, const Ray& ray, Vec3f bet
     }
 
     uint32_t matIdFlags = (eh.matId & kMatIdMask) | kMatFlagHasTangent;
+    if ((rayFlags & (kPixelFlagSpecular | kPixelFlagMediumScatter | kPixelFlagSubsurface)) != 0u) {
+        matIdFlags |= kMatFlagFromNonSms;
+    }
     Frame tFrame = Frame::FromZAndTangent(eh.ng, eh.dpdu);
     uint32_t dpduOct = EncodeOctUnit(tFrame.x);
     PushMaterialByCategory(mat, matteQ, glossyQ, glassMirrorQ, specialMatQ, eh.p, errDist, wo,
@@ -424,6 +427,9 @@ PBRT_D void ProcessClosestHitSurface(
     }
 
     uint32_t matIdFlags = ts.matId & kMatIdMask;
+    if ((rayFlags & (kPixelFlagSpecular | kPixelFlagMediumScatter | kPixelFlagSubsurface)) != 0u) {
+        matIdFlags |= kMatFlagFromNonSms;
+    }
     uint32_t dpduOct = 0u;
     if (needTangent) {
         Frame tFrame = Frame::FromZAndTangent(ns, dpdu);

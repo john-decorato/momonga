@@ -129,8 +129,8 @@ struct DeviceSceneView {
     const TriGeomMotion* triMotion = nullptr;
     const GpuInstanceMotion* instanceMotion = nullptr;
     uint32_t hasGeomMotionBlur = 0u;
-    const uint32_t* specularTris = nullptr;
-    uint32_t specularTriCount = 0u;
+    const GpuSpecularPrim* specularPrims = nullptr;
+    uint32_t specularPrimCount = 0u;
     const GpuProceduralNode* proceduralNodes = nullptr;
     uint32_t proceduralNodeCount = 0u;
     const float* rgb2specLut = nullptr;
@@ -182,6 +182,7 @@ public:
     uint32_t MediumCount() const { return mediumCount_; }
     bool HasExtraPrims() const { return curveCount_ > 0u || spherePrimCount_ > 0u; }
     bool HasGeomMotionBlur() const { return hasGeomMotionBlur_; }
+    uint32_t SpecularPrimCount() const { return specularPrimCount_; }
     const CWBVHBackend& Accel() const { return accel_; }
     const LightBVHResource& LightBVH() const { return lightBvh_; }
     const EnvMapResource& EnvMap() const { return envMap_; }
@@ -213,8 +214,9 @@ private:
     uint32_t curveCount_ = 0u;
     uint32_t spherePrimCount_ = 0u;
     bool hasGeomMotionBlur_ = false;
-    DeviceBuffer<uint32_t> dSpecularTris_;
-    uint32_t specularTriCount_ = 0u;
+    void BuildSpecularPrims(const SceneData& scene);
+    DeviceBuffer<GpuSpecularPrim> dSpecularPrims_;
+    uint32_t specularPrimCount_ = 0u;
     DeviceBuffer<GpuProceduralNode> dProceduralNodes_;
     uint32_t proceduralNodeCount_ = 0u;
     DeviceBuffer<float> dRgb2SpecLut_;
