@@ -3338,6 +3338,7 @@ __global__ __launch_bounds__(128, 6) void UpdateAdaptiveVarianceKernel(FilmBuffe
                 film.rgbM2G[pix] = m2G;
                 film.rgbM2B[pix] = m2B;
 
+                float normMean = sqrtf(mR * mR + mG * mG + mB * mB);
                 float relErr = 1.0f;
                 if (n >= 2u) {
                     float denom = static_cast<float>(n * (n - 1u));
@@ -3345,8 +3346,15 @@ __global__ __launch_bounds__(128, 6) void UpdateAdaptiveVarianceKernel(FilmBuffe
                     float seG = sqrtf(fmaxf(0.0f, m2G) / denom);
                     float seB = sqrtf(fmaxf(0.0f, m2B) / denom);
                     float normSe = sqrtf(seR * seR + seG * seG + seB * seB);
-                    float normMean = sqrtf(mR * mR + mG * mG + mB * mB);
-                    relErr = normSe / fmaxf(normMean, 0.08660254f);
+                    relErr = normSe / fmaxf(normMean, 0.015f);
+                }
+                bool darkGeometry =
+                    (film.hitSamples != nullptr && film.hitSamples[pix] > 0u && normMean < 0.003f);
+                if (darkGeometry) {
+                    // Laplace upper confidence bound for near-zero shadowed geometry:
+                    // requires ~100 samples at threshold=0.05 before locking dark surfaces,
+                    // eliminating false-converged black pinholes on indirect-lit faces.
+                    relErr = fmaxf(relErr, 5.0f * invN);
                 }
                 if (film.linearError != nullptr) {
                     film.linearError[pix] = relErr;
@@ -3354,11 +3362,8 @@ __global__ __launch_bounds__(128, 6) void UpdateAdaptiveVarianceKernel(FilmBuffe
 
                 uint32_t effMin = (minSpp >= 2u) ? minSpp : 2u;
                 uint32_t cadence = (effMin >= 8u) ? 4u : 2u;
-                bool darkGeometry =
-                    (film.hitSamples != nullptr && film.hitSamples[pix] > 0u &&
-                     Luminance(Vec3f(mR, mG, mB)) < 1e-4f && (m2R + m2G + m2B) < 1e-10f);
                 uint32_t gateMin =
-                    darkGeometry ? ((effMin * 2u > 16u) ? (effMin * 2u) : 16u) : effMin;
+                    darkGeometry ? ((effMin * 8u > 64u) ? (effMin * 8u) : 64u) : effMin;
                 if (n >= gateMin && (n % cadence == 0u) && relErr <= threshold) {
                     film.pixelConverged[pix] = 1u;
                     justConverged = true;

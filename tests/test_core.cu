@@ -6661,15 +6661,46 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
     lensScene.defaultCamera.lensPresetId = 1u;
     lensScene.defaultCamera.apertureBlades = 6;
     lensScene.defaultCamera.vignetteStrength = 0.2f;
+    RenderSettings lensAchSet = rgbSet;
+    lensAchSet.samplerType = SamplerType::kZSobol;
+    lensAchSet.targetSpp = 256u;
+    lensAchSet.indirectClamp = 10.0f;
+    RenderSettings lensDispSet = hwssSet;
+    lensDispSet.samplerType = SamplerType::kZSobol;
+    lensDispSet.targetSpp = 256u;
+    lensDispSet.indirectClamp = 10.0f;
     float lumLensAch = 0.0f, lumLensDisp = 0.0f;
     std::vector<float> lensAch =
-        renderScene(lensScene, lensScene.defaultCamera, 96u, 96u, rgbSet, 16u,
+        renderScene(lensScene, lensScene.defaultCamera, 96u, 96u, lensAchSet, 256u,
                     outDir + "/p14_lens_achromatic.png", nullptr, &lumLensAch);
     std::vector<float> lensDisp =
-        renderScene(lensScene, lensScene.defaultCamera, 96u, 96u, hwssSet, 16u,
+        renderScene(lensScene, lensScene.defaultCamera, 96u, 96u, lensDispSet, 256u,
                     outDir + "/p14_lens_dispersive.png", nullptr, &lumLensDisp);
     float lensDiff = computeRmse(lensAch, lensDisp);
-    TEST_ASSERT(!lensAch.empty() && !lensDisp.empty() && lumLensDisp > 0.05f && lensDiff > 0.002f,
+    float skyHfNoiseSq = 0.0f;
+    uint32_t skyHfCount = 0u;
+    if (lensDisp.size() == 96u * 96u * 3u) {
+        for (uint32_t y = 2u; y < 16u; ++y) {
+            for (uint32_t x = 24u; x < 84u; ++x) {
+                uint32_t i0 = (y * 96u + x) * 3u;
+                uint32_t i1 = (y * 96u + x + 1u) * 3u;
+                for (uint32_t c = 0u; c < 3u; ++c) {
+                    float d =
+                        Clamp(lensDisp[i1 + c], 0.0f, 4.0f) - Clamp(lensDisp[i0 + c], 0.0f, 4.0f);
+                    skyHfNoiseSq += d * d;
+                }
+                ++skyHfCount;
+            }
+        }
+    }
+    float skyHfNoise = sqrtf(skyHfNoiseSq / fmaxf(1.0f, static_cast<float>(skyHfCount) * 6.0f));
+    if (lensAch.empty() || lensDisp.empty() || lumLensDisp <= 0.05f || lensDiff <= 0.002f ||
+        lensDiff >= 0.08f || skyHfNoise >= 0.04f) {
+        std::printf("  [DIAG Lens] lumDisp=%.4f lensDiff=%.4f skyHfNoise=%.4f\n", lumLensDisp,
+                    lensDiff, skyHfNoise);
+    }
+    TEST_ASSERT(!lensAch.empty() && !lensDisp.empty() && lumLensDisp > 0.05f && lensDiff > 0.002f &&
+                    lensDiff < 0.08f && skyHfNoise < 0.04f,
                 "Dispersive vs achromatic lens comparison failed");
 
     // 5. Spectral Participating Media + Beer-Lambert Glass Parity
@@ -6696,8 +6727,8 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
                 "Spectral participating media + Beer-Lambert parity failed");
 
     std::printf("[PASS] TestP14SpectralHWSSAndRgb2SpecOracle (lutMae=%.5f, rms4/rms1=%.3f, "
-                "cornellRmse=%.4f, mediaRmse=%.4f, lensDiff=%.4f)\n",
-                meanLutMae, rms4 / fmaxf(1e-6f, rms1), cornellRmse, medRmse, lensDiff);
+                "cornellRmse=%.4f, mediaRmse=%.4f, lensDiff=%.4f, skyHf=%.4f)\n",
+                meanLutMae, rms4 / fmaxf(1e-6f, rms1), cornellRmse, medRmse, lensDiff, skyHfNoise);
     return true;
 }
 
@@ -7567,6 +7598,7 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
     float rmseZSobolBox = 0.0f;
     float adaptRmse = 0.0f;
     float adaptRayFrac = 1.0f;
+    uint32_t falseBlackPinholes = 0u;
     {
         SceneData sd = CreateBuiltinScene(BuiltinSceneId::kCornell);
         SceneResource res;
@@ -7615,6 +7647,13 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         adaptRmse = computeRmse(adRef, adCol);
         adaptRayFrac = static_cast<float>(adaptSt.raysTraced) /
                        fmaxf(1.0f, static_cast<float>(refSt.raysTraced));
+        for (uint32_t i = 0u; i < 128u * 128u; ++i) {
+            float rLum = Luminance(Vec3f(adRef[i * 3u], adRef[i * 3u + 1u], adRef[i * 3u + 2u]));
+            float aLum = Luminance(Vec3f(adCol[i * 3u], adCol[i * 3u + 1u], adCol[i * 3u + 2u]));
+            if (rLum > 0.03f && aLum < 0.004f) {
+                ++falseBlackPinholes;
+            }
+        }
 
         DeviceBuffer<uchar4> dRgba(128u * 128u);
         auto saveAov = [&](AOVViewMode mode, const std::string& path) {
@@ -7628,12 +7667,14 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         saveAov(AOVViewMode::kSampleCount, outDir + "/p16_adaptive_samples.png");
         saveAov(AOVViewMode::kAdaptiveError, outDir + "/p16_adaptive_error.png");
 
-        if (adaptSt.convergedPixels <= 3000u || adaptRayFrac >= 0.85f || adaptRmse >= 0.035f) {
-            std::printf("  [DIAG Adaptive] converged=%u rayFrac=%.3f rmse=%.4f\n",
-                        adaptSt.convergedPixels, adaptRayFrac, adaptRmse);
+        if (adaptSt.convergedPixels <= 3000u || adaptRayFrac >= 0.85f || adaptRmse >= 0.035f ||
+            falseBlackPinholes > 2u) {
+            std::printf("  [DIAG Adaptive] converged=%u rayFrac=%.3f rmse=%.4f pinholes=%u\n",
+                        adaptSt.convergedPixels, adaptRayFrac, adaptRmse, falseBlackPinholes);
         }
-        TEST_ASSERT(adaptSt.convergedPixels > 3000u && adaptRayFrac < 0.85f && adaptRmse < 0.035f,
-                    "Adaptive 128x128 Cornell failed ray reduction or RMSE parity");
+        TEST_ASSERT(adaptSt.convergedPixels > 3000u && adaptRayFrac < 0.85f && adaptRmse < 0.035f &&
+                        falseBlackPinholes <= 2u,
+                    "Adaptive 128x128 Cornell failed ray reduction, pinhole check, or RMSE parity");
     }
 
     // 5. Adaptive Early-Exit + Tiled Adaptive + Dark-Pixel Anti-False-Convergence
@@ -7732,12 +7773,13 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
                     "Dark hit pixels falsely converged at minSpp=4 before 16-sample floor");
     }
 
-    std::printf("[PASS] TestP16QmcFiltersAndAdaptiveOracle (dim256Err=%.4f, pairBuckets>=%u, "
-                "bnVar=%.5f vs %.5f/%.5f, filterNormErr=%.4f, negMitchell=%u, "
-                "box2x2=%.4f<%.4f/%.4f, adRays=%.0f%%, adRmse=%.4f, earlyExit=%u/64)\n",
-                worst256MeanErr, worstPairBuckets, bnVarZSobol, bnVarOwen, bnVarIndep,
-                worstFilterNormErr, mitchellNegCount, rmseZSobolBox, rmseSobolBox, rmseIndepBox,
-                100.0f * adaptRayFrac, adaptRmse, earlyExitSpp);
+    std::printf(
+        "[PASS] TestP16QmcFiltersAndAdaptiveOracle (dim256Err=%.4f, pairBuckets>=%u, "
+        "bnVar=%.5f vs %.5f/%.5f, filterNormErr=%.4f, negMitchell=%u, "
+        "box2x2=%.4f<%.4f/%.4f, adRays=%.0f%%, adRmse=%.4f, pinholes=%u, earlyExit=%u/64)\n",
+        worst256MeanErr, worstPairBuckets, bnVarZSobol, bnVarOwen, bnVarIndep, worstFilterNormErr,
+        mitchellNegCount, rmseZSobolBox, rmseSobolBox, rmseIndepBox, 100.0f * adaptRayFrac,
+        adaptRmse, falseBlackPinholes, earlyExitSpp);
     return true;
 }
 
