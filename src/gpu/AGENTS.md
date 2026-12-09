@@ -1,6 +1,6 @@
 # GPU Hot-Path Rules (`src/gpu/`)
 
-All `.cu` and `.cuh` files in `src/gpu/` (and device headers under `src/accel/`, `src/materials/`, `src/lights/`, `src/sampling/`, `src/core/`) must obey these strict performance and correctness rules:
+All `.cu` and `.cuh` files in `src/gpu/` (and device headers under `src/accel/`, `src/materials/`, `src/lights/`, `src/sampling/`, `src/spectral/`, `src/media/`, `src/camera/`, `src/core/`) must obey these strict performance and correctness rules:
 
 1. **Zero FP64 in Device Code**:
    - RTX 3080 (`sm_86`) FP64 throughput is 1/64th of FP32.
