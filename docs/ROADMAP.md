@@ -160,7 +160,7 @@
 
 *Bring every core rendering model up to PBRT v4 / OpenPBR 1.0 / production quality.*
 
-### [x] P2.1 Unified Uber-Material (`GpuMaterial` v2) & Core BSDFs (`262d34c`)
+### [x] P2.1 Unified Uber-Material (`GpuMaterial` v2) & Core BSDFs (`262d34c`, quality-pass hardening on `main`)
 1. **Expand `GpuMaterial` & `TriShading` Attributes** ([material.cuh](../src/materials/material.cuh), [bvh_common.cuh](../src/accel/bvh_common.cuh)):
    - Remove `extraTexId` slot contention; add dedicated texture slots (or compact texture descriptor table) for opacity/alpha, clearcoat roughness/normal, specular factor, sheen color/roughness, iridescence/thickness, anisotropy, volume thickness, occlusion, SSS weight/radius, plus per-texture UV channel & UV transform.
    - Expand `TriShading` (or sidecar vertex attribute stream) with secondary UV (`TEXCOORD_1`), vertex color (`COLOR_0`), MikkTSpace vertex tangents (`TANGENT`), and per-mesh object IDs.

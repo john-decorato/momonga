@@ -831,7 +831,14 @@ __device__ __noinline__ void ApplyMaterialExtTextures(const DeviceSceneView& sce
     if (matExt->sheenRoughTexId >= 0 &&
         static_cast<uint32_t>(matExt->sheenRoughTexId) < scene.textureCount) {
         float4 t = SampleTexLodDev(scene, matExt->sheenRoughTexId, uv.x, uv.y, footprint);
-        matOut->sheenRoughness = Clamp(matOut->sheenRoughness * (t.y * t.w), 0.01f, 1.0f);
+        matOut->sheenRoughness = Clamp(matOut->sheenRoughness * t.w, 0.01f, 1.0f);
+    }
+    if (matExt->thicknessTexId >= 0 &&
+        static_cast<uint32_t>(matExt->thicknessTexId) < scene.textureCount) {
+        float4 t = SampleTexLodDev(scene, matExt->thicknessTexId, uv.x, uv.y, footprint);
+        float thickScale = fmaxf(0.0f, t.y);
+        matOut->layerThickness *= thickScale;
+        matOut->attenuationSigma *= thickScale;
     }
     if (matExt->iridescenceTexId >= 0 &&
         static_cast<uint32_t>(matExt->iridescenceTexId) < scene.textureCount) {
@@ -876,6 +883,70 @@ __device__ __noinline__ void ApplyMaterialExtTextures(const DeviceSceneView& sce
         float4 t = SampleTexLodDev(scene, matExt->transmissionTexId, uv.x, uv.y, footprint);
         extOut->transmissionWeight = Clamp(extOut->transmissionWeight * t.x, 0.0f, 1.0f);
     }
+}
+
+__device__ inline void ApplyVertexColorModulation(const MaterialEvalQueue::View& q, uint32_t i,
+                                                  GpuMaterial* mat, bool isTranslucent) {
+    if (q.vcolPacked == nullptr) return;
+    uint32_t vp = q.vcolPacked[i];
+    if (vp == 0xFFFFFFFFu) return;
+    Vec3f vc(static_cast<float>(vp & 0xFFu) * (1.0f / 255.0f),
+             static_cast<float>((vp >> 8u) & 0xFFu) * (1.0f / 255.0f),
+             static_cast<float>((vp >> 16u) & 0xFFu) * (1.0f / 255.0f));
+    mat->albedo *= vc;
+    if (isTranslucent) mat->k *= vc;
+}
+
+__device__ __noinline__ void
+EmitMaterialSurfaceRadiance(const DeviceSceneView& scene, const GpuMaterial& mat,
+                            const GpuMaterialExt* matExtPtr, const Vec2f& uv, float footprint,
+                            const Vec3f& beta, float betaW, float heroLambda, uint32_t depth,
+                            uint32_t pix, FilmBuffer::View film) {
+    Vec3f emitCol = matExtPtr->emissionColor * matExtPtr->emissionScale;
+    if (mat.emissiveTexId >= 0 && static_cast<uint32_t>(mat.emissiveTexId) < scene.textureCount) {
+        float4 t = SampleTexLodDev(scene, mat.emissiveTexId, uv.x, uv.y, footprint);
+        emitCol *= Vec3f(t.x, t.y, t.z);
+    }
+    if (Luminance(emitCol) <= 0.0f) return;
+    bool isDirect = (depth == 0u);
+    if (heroLambda != 0.0f) {
+        float4 le4 = EvalRgbOrSpd4(scene, emitCol, -1, heroLambda);
+        float4 contrib4 = Mul4(MakeBeta4(beta, betaW), le4);
+        AddFilmRadiance(film, pix, SpectralToLinearRGB4(contrib4, heroLambda), isDirect);
+    } else {
+        AddFilmRadiance(film, pix, beta * emitCol, isDirect);
+    }
+}
+
+__device__ __noinline__ void
+PopulateRestirGBuffer(PrimaryGBuffer::View restirGb, uint32_t pix, const Point3f& p, float errDist,
+                      const Vec3f& wo, const Normal3f& ng, const Normal3f& ns,
+                      const GpuMaterial& mat, const Vec3f& beta, float betaW, float heroLambda,
+                      float rayTime, uint32_t matId, bool hasTangent, uint32_t dpduOct,
+                      bool anisoFrame, bool canDi, bool canGi) {
+    Normal3f gbNg = (Dot(ng, wo) < 0.0f) ? -ng : ng;
+    Normal3f gbNs = (Dot(ns, wo) < 0.0f) ? -ns : ns;
+    Frame gbFrame = Frame::FromZ(gbNs);
+    if (anisoFrame && fabsf(mat.roughness - mat.roughnessV) > 1e-4f) {
+        Vec3f dpduAniso = hasTangent ? DecodeOctUnit(dpduOct) : Vec3f(0.0f);
+        gbFrame = Frame::FromZAndTangent(gbNs, dpduAniso);
+    }
+    restirGb.posErr[pix] = make_float4(p.x, p.y, p.z, errDist);
+    restirGb.octFrames[pix] = make_uint4(EncodeOctUnit(gbNg), EncodeOctUnit(gbNs),
+                                         EncodeOctUnit(wo), EncodeOctUnit(gbFrame.x));
+    restirGb.albedoRoughU[pix] =
+        make_float4(mat.albedo.x, mat.albedo.y, mat.albedo.z, mat.roughness);
+    restirGb.specRoughV[pix] =
+        make_float4(mat.specular.x, mat.specular.y, mat.specular.z, mat.roughnessV);
+    restirGb.kEta[pix] = make_float4(mat.k.x, mat.k.y, mat.k.z, mat.eta);
+    restirGb.sheenIrid[pix] =
+        make_float4(mat.sheenColor.x, mat.sheenColor.y, mat.sheenColor.z, mat.iridescence);
+    restirGb.metalCoatTime[pix] =
+        make_float4(mat.metallic, mat.clearcoat, mat.clearcoatRoughness, rayTime);
+    restirGb.betaLambda[pix] = make_float4(beta.x, beta.y, beta.z, heroLambda);
+    if (restirGb.betaW != nullptr) restirGb.betaW[pix] = betaW;
+    restirGb.matId[pix] = matId;
+    restirGb.valid[pix] = (canDi ? kGbFlagDiValid : 0u) | (canGi ? kGbFlagGiValid : 0u);
 }
 
 template <int kCategoryMode, bool kRestirMode>
@@ -988,6 +1059,12 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                                mat.proceduralNodeIdx, p, ns, scene.textures, scene.textureCount);
         mat.albedo *= procCol;
     }
+    ApplyVertexColorModulation(q, i, &mat, isTranslucent);
+    if ((matIdFlags & kMatFlagFromAreaLight) == 0u && matExtPtr != nullptr &&
+        matExtPtr->emissionScale > 0.0f && Luminance(matExtPtr->emissionColor) > 0.0f) {
+        EmitMaterialSurfaceRadiance(scene, mat, matExtPtr, uv, footprint, beta, betaW, heroLambda,
+                                    depth, pix, film);
+    }
 
     bool hasArea = (scene.lightCount > 0u);
     bool hasEnv = scene.envMap.valid;
@@ -1009,36 +1086,14 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 (static_cast<int>(depth) + 1 < maxDepth) && (pix < restirGb.capacity) &&
                 (pix < giCap.capacity);
         if (canDi || canGi) {
-            Normal3f gbNg = (Dot(ng, wo) < 0.0f) ? -ng : ng;
-            Normal3f gbNs = (Dot(ns, wo) < 0.0f) ? -ns : ns;
-            Frame gbFrame = Frame::FromZ(gbNs);
-            if constexpr (kCategoryMode != 0) {
-                if (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) {
-                    Vec3f dpduAniso = hasTangent ? DecodeOctUnit(q.dpduOct[i]) : Vec3f(0.0f);
-                    gbFrame = Frame::FromZAndTangent(gbNs, dpduAniso);
-                }
-            }
-            restirGb.posErr[pix] = make_float4(p.x, p.y, p.z, errDist);
-            restirGb.octFrames[pix] = make_uint4(EncodeOctUnit(gbNg), EncodeOctUnit(gbNs),
-                                                 EncodeOctUnit(wo), EncodeOctUnit(gbFrame.x));
-            restirGb.albedoRoughU[pix] =
-                make_float4(mat.albedo.x, mat.albedo.y, mat.albedo.z, mat.roughness);
-            restirGb.specRoughV[pix] =
-                make_float4(mat.specular.x, mat.specular.y, mat.specular.z, mat.roughnessV);
-            restirGb.kEta[pix] = make_float4(mat.k.x, mat.k.y, mat.k.z, mat.eta);
-            restirGb.sheenIrid[pix] =
-                make_float4(mat.sheenColor.x, mat.sheenColor.y, mat.sheenColor.z, mat.iridescence);
-            restirGb.metalCoatTime[pix] =
-                make_float4(mat.metallic, mat.clearcoat, mat.clearcoatRoughness, rayTime);
-            restirGb.betaLambda[pix] = make_float4(beta.x, beta.y, beta.z, heroLambda);
-            if (restirGb.betaW != nullptr) restirGb.betaW[pix] = betaW;
-            restirGb.matId[pix] = matId;
-            restirGb.valid[pix] = (canDi ? kGbFlagDiValid : 0u) | (canGi ? kGbFlagGiValid : 0u);
+            PopulateRestirGBuffer(restirGb, pix, p, errDist, wo, ng, ns, mat, beta, betaW,
+                                  heroLambda, rayTime, matId, hasTangent, dpduOct,
+                                  (kCategoryMode != 0), canDi, canGi);
             handleByRestir = canDi;
         }
     }
 
-    if (depth == 0u) {
+    if ((matIdFlags & kMatFlagPrimaryAov) != 0u) {
         Vec3f alb = mat.albedo;
         if constexpr (kCategoryMode == 2) {
             if (static_cast<MaterialType>(mat.type) == MaterialType::kMirror) {
@@ -1091,9 +1146,12 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 if (di.isFalseInterface) {
                     if (static_cast<int>(depth) + 1 < maxDepth) {
                         Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, -wo);
+                        uint32_t ifaceFlags =
+                            kPixelFlagSpecular |
+                            (((matIdFlags & kMatFlagPrimaryAov) != 0u) ? kPixelFlagPrimaryAov : 0u);
                         PushNextRay(nextRays, Ray(nextOrig, -wo, kInfinity), beta, ns, 1.0f, pix,
-                                    kPixelFlagSpecular, di.transmittedStack, nextConeWidth,
-                                    nextConeSpread, rayTime, heroLambda, betaW);
+                                    ifaceFlags, di.transmittedStack, nextConeWidth, nextConeSpread,
+                                    rayTime, heroLambda, betaW);
                     }
                     return;
                 }
@@ -1752,6 +1810,20 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
             mat = scene.materials[matId];
         }
 
+        auto mType = static_cast<MaterialType>(mat.type);
+        if (mType == MaterialType::kInterface) {
+            if (static_cast<int>(depth) + 1 < maxDepth) {
+                Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, -wo);
+                uint32_t ifaceFlags =
+                    kPixelFlagSpecular |
+                    (((matIdFlags & kMatFlagPrimaryAov) != 0u) ? kPixelFlagPrimaryAov : 0u);
+                PushNextRay(nextRays, Ray(nextOrig, -wo, kInfinity), beta, ns, 1.0f, pix,
+                            ifaceFlags, mediumStack, coneWidth, coneSpread, rayTime, heroLambda,
+                            betaW);
+            }
+            continue;
+        }
+
         const GpuMaterialExt* matExtPtr =
             (scene.materialExt != nullptr && (mat.flags & kMatFlagHasExt) != 0u)
                 ? &scene.materialExt[matId]
@@ -1823,8 +1895,14 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                                                scene.textureCount);
             mat.albedo *= procCol;
         }
+        ApplyVertexColorModulation(q, i, &mat, mType == MaterialType::kTranslucent);
+        if ((matIdFlags & kMatFlagFromAreaLight) == 0u && matExtPtr != nullptr &&
+            matExtPtr->emissionScale > 0.0f && Luminance(matExtPtr->emissionColor) > 0.0f) {
+            EmitMaterialSurfaceRadiance(scene, mat, matExtPtr, uv, footprint, beta, betaW,
+                                        heroLambda, depth, pix, film);
+        }
 
-        if (depth == 0u) {
+        if ((matIdFlags & kMatFlagPrimaryAov) != 0u) {
             Vec3f alb = ClampVec(mat.albedo, 0.0f, 1.0f);
             Normal3f nVis = FaceForward(ns, wo);
             film.albedoR[pix] += alb.x;
@@ -1835,17 +1913,6 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
             film.normalZ[pix] += nVis.z;
             if (film.roughAccum != nullptr) film.roughAccum[pix] += mat.roughness;
             if (film.metalAccum != nullptr) film.metalAccum[pix] += mat.metallic;
-        }
-
-        auto mType = static_cast<MaterialType>(mat.type);
-        if (mType == MaterialType::kInterface) {
-            if (static_cast<int>(depth) + 1 < maxDepth) {
-                Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, -wo);
-                PushNextRay(nextRays, Ray(nextOrig, -wo, kInfinity), beta, ns, 1.0f, pix,
-                            kPixelFlagSpecular, mediumStack, coneWidth, coneSpread, rayTime,
-                            heroLambda, betaW);
-            }
-            continue;
         }
 
         bool isTransDielectric =
@@ -1880,9 +1947,12 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                 if (di.isFalseInterface) {
                     if (static_cast<int>(depth) + 1 < maxDepth) {
                         Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, -wo);
+                        uint32_t ifaceFlags =
+                            kPixelFlagSpecular |
+                            (((matIdFlags & kMatFlagPrimaryAov) != 0u) ? kPixelFlagPrimaryAov : 0u);
                         PushNextRay(nextRays, Ray(nextOrig, -wo, kInfinity), beta, ns, 1.0f, pix,
-                                    kPixelFlagSpecular, di.transmittedStack, coneWidth, coneSpread,
-                                    rayTime, heroLambda, betaW);
+                                    ifaceFlags, di.transmittedStack, coneWidth, coneSpread, rayTime,
+                                    heroLambda, betaW);
                     }
                     continue;
                 }
@@ -1998,21 +2068,9 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                                    : 1.0f;
                 if (heroLambda != 0.0f && cosSurf > 0.0f) {
                     float bsdfPdf = 0.0f;
-                    SampledWavelengths sw = ReconstructHeroWavelengths(heroLambda);
-                    float4 f4;
-                    if (mType == MaterialType::kPrincipled) {
-                        f4 = EvalPrincipledUberBsdfSpectral4(scene, mat, matExtLoc, matId, woLocal,
-                                                             wiLocal, sw, etaIOver, etaTOver,
-                                                             &bsdfPdf);
-                    } else if (mType == MaterialType::kHair || mType == MaterialType::kLayered) {
-                        f4 = EvalMaterialBsdfSpectral4<3>(scene, mat, matId, woLocal, wiLocal,
-                                                          heroLambda, seed, etaIOver, etaTOver,
-                                                          mediumStack, enteringGlass, &bsdfPdf);
-                    } else {
-                        f4 = EvalMaterialBsdfSpectral4<-1>(scene, mat, matId, woLocal, wiLocal,
-                                                           heroLambda, seed, etaIOver, etaTOver,
-                                                           mediumStack, enteringGlass, &bsdfPdf);
-                    }
+                    float4 f4 = EvalMaterialBsdfSpectral4<-1>(
+                        scene, mat, matId, woLocal, wiLocal, heroLambda, seed, etaIOver, etaTOver,
+                        mediumStack, enteringGlass, &bsdfPdf, &matExtLoc);
                     if ((neeIsDelta || bsdfPdf > 1e-6f) && MaxComponent4(f4) > 0.0f) {
                         float misW = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
                         float4 rad4 = EvalRgbOrSpd4(scene, neeRad, neeSpdId, heroLambda);
@@ -2108,22 +2166,9 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
         float4 newBeta4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if (heroLambda != 0.0f) {
             bool termSec = false;
-            float4 w4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            if (mType == MaterialType::kPrincipled && !bs.isDelta) {
-                SampledWavelengths sw = ReconstructHeroWavelengths(heroLambda);
-                float4 f4 =
-                    EvalPrincipledUberBsdfSpectral4(scene, mat, matExtLoc, matId, woLocal,
-                                                    bs.wiLocal, sw, etaIOver, etaTOver, nullptr);
-                w4 = Scale4(f4, cosTerm / fmaxf(1e-7f, bs.pdf));
-                if (isDispersive && bs.isTransmission) {
-                    termSec = true;
-                    w4 = TerminateSecondary4(w4);
-                }
-            } else {
-                w4 = EvalSampledBsdfWeight4<3>(scene, mat, matId, woLocal, bs, mediumStack,
-                                               enteringGlass, isDispersive, etaIOver, etaTOver,
-                                               heroLambda, seed, &termSec);
-            }
+            float4 w4 = EvalSampledBsdfWeight4<-1>(scene, mat, matId, woLocal, bs, mediumStack,
+                                                   enteringGlass, isDispersive, etaIOver, etaTOver,
+                                                   heroLambda, seed, &termSec, &matExtLoc);
             newBeta4 = Mul4(beta4, w4);
             if (termSec && heroLambda > 0.0f) {
                 heroLambda = -heroLambda;

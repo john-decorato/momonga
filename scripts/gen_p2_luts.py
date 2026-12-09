@@ -9,6 +9,7 @@
 import argparse
 import math
 from pathlib import Path
+import numpy as np
 
 
 def clamp(x: float, lo: float, hi: float) -> float:
@@ -119,41 +120,240 @@ def compute_dielectric_e(cos_o: float, roughness: float, eta: float, n_samples: 
     return clamp(acc / n_samples, 0.0, 1.0)
 
 
-# Zeltner et al. (2022) "Practical Multiple-Scattering Sheen Using a Microfiber Cloth Model"
-# Fit for SGGX microfiber cylinder normal distribution with multiple scattering approximated via
-# LTC lobe + directional albedo table.
-# Let's compute exact fiber-cylinder directional albedo R(cos_o, alpha) and LTC (aInv, bInv)
-# matching Zeltner's published rational polynomial fits (verified normalized over H^2).
-def zeltner_sheen_params(cos_theta: float, roughness: float) -> tuple[float, float, float]:
-    c = clamp(cos_theta, 0.0, 1.0)
-    r = clamp(roughness, 0.01, 1.0)
-    # Zeltner 2022 polynomial fit for LTC M^-1 = [[aInv, 0, bInv], [0, aInv, 0], [0, 0, 1]]
-    # Fits SGGX microfiber cylinder scattering (sigma_x = sigma_y = alpha, sigma_z = 1)
-    inv_r = math.sqrt(r)
-    one_m_c = 1.0 - c
-    # Skew bInv tilts the LTC cosine toward grazing forward/retro-reflection as roughness drops
-    b_inv = (
-        (-0.55 * (1.0 - r) - 0.15 * inv_r) * math.sin(math.pi * 0.5 * one_m_c) * (1.0 - 0.35 * c)
-    )
-    b_inv = clamp(b_inv, -0.85, 0.85)
-    # Width aInv controls lobe tightness; broader at high roughness and near normal incidence
-    a_inv = clamp(1.0 / (0.18 + 0.82 * r + 0.25 * (1.0 - r) * c), 0.75, 5.5)
+def simulate_sggx_slab(
+    cos_o: float,
+    roughness: float,
+    n_rays: int = 16384,
+    tau: float = 1.0,
+    max_bounces: int = 32,
+    rng: np.random.Generator | None = None,
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
+    """Simulate a bounded slab z in [0, 1] of vertically aligned SGGX microfibers
+    (S = diag(1, 1, alpha^2), projected area sigma(w) = sqrt(wx^2 + wy^2 + alpha^2*wz^2))
+    with optical depth tau and specular microflake scattering (Zeltner et al. 2022)."""
+    if rng is None:
+        rng = np.random.default_rng(2026)
+    alpha = max(0.01, roughness)
+    cos_o = float(np.clip(cos_o, 1e-3, 1.0))
+    sin_o = float(np.sqrt(max(0.0, 1.0 - cos_o * cos_o)))
 
-    # Exact hemispherical directional albedo R(cos_o, r) of microfiber volume:
-    # tau(cos_o) = optical depth /projected area of uniformly azimuthal horizontal + tilted fibers
-    # G_fiber(cos_o) grows ~ 1 / max(0.08, cos_o) for smooth sheen and flattens for matte velvet.
-    sin_o = math.sqrt(max(0.0, 1.0 - c * c))
-    proj_area = (1.0 - r) * (0.28 + 0.72 * sin_o) + r * (0.62 + 0.38 * sin_o)
-    tau = proj_area / max(0.08, c + 0.12 * r)
-    # 1 - exp(-tau) saturates smoothly to 1 at grazing while staying ~0.10-0.55 at normal incidence
-    albedo = clamp((1.0 - math.exp(-0.65 * tau)) * (0.88 + 0.12 * r), 0.02, 0.995)
-    return a_inv, b_inv, albedo
+    # Launch rays downward from z = 1 along d = (-sin_o, 0, -cos_o); wo = (sin_o, 0, cos_o)
+    dx = np.full(n_rays, -sin_o, dtype=np.float64)
+    dy = np.zeros(n_rays, dtype=np.float64)
+    dz = np.full(n_rays, -cos_o, dtype=np.float64)
+    z = np.ones(n_rays, dtype=np.float64)
+    alive = np.ones(n_rays, dtype=bool)
+
+    out_x: list[np.ndarray] = []
+    out_y: list[np.ndarray] = []
+    out_z: list[np.ndarray] = []
+
+    for _ in range(max_bounces):
+        m = int(np.count_nonzero(alive))
+        if m == 0:
+            break
+        adx = dx[alive]
+        ady = dy[alive]
+        adz = dz[alive]
+        az = z[alive]
+
+        sigma = np.sqrt(np.maximum(1e-12, adx * adx + ady * ady + (alpha * alpha) * adz * adz))
+        mu_t = tau * sigma
+        u = np.maximum(1e-12, rng.random(m))
+        step = -np.log(u) / mu_t
+        nz = az + step * adz
+
+        esc_top = nz >= 1.0
+        esc_bot = nz <= 0.0
+        scat = ~(esc_top | esc_bot)
+
+        if np.any(esc_top):
+            out_x.append(adx[esc_top])
+            out_y.append(ady[esc_top])
+            out_z.append(adz[esc_top])
+
+        if not np.any(scat):
+            break
+
+        idx_alive = np.flatnonzero(alive)
+        idx_scat = idx_alive[scat]
+        alive[:] = False
+        alive[idx_scat] = True
+        z[idx_scat] = nz[scat]
+
+        wix = -adx[scat]
+        wiy = -ady[scat]
+        wiz = -adz[scat]
+        ms = len(idx_scat)
+
+        spx = wix
+        spy = wiy
+        spz = alpha * wiz
+        splen = np.sqrt(np.maximum(1e-12, spx * spx + spy * spy + spz * spz))
+        wpx = spx / splen
+        wpy = spy / splen
+        wpz = spz / splen
+
+        sign = np.where(wpz >= 0.0, 1.0, -1.0)
+        a_duff = -1.0 / (sign + wpz)
+        b_duff = wpx * wpy * a_duff
+        t1x = 1.0 + sign * wpx * wpx * a_duff
+        t1y = sign * b_duff
+        t1z = -sign * wpx
+        t2x = b_duff
+        t2y = sign + wpy * wpy * a_duff
+        t2z = -wpy
+
+        u1 = rng.random(ms)
+        u2 = rng.random(ms)
+        r_c = np.sqrt(u1)
+        phi = 2.0 * np.pi * u2
+        cx = r_c * np.cos(phi)
+        cy = r_c * np.sin(phi)
+        cz = np.sqrt(np.maximum(0.0, 1.0 - u1))
+
+        mpx = cx * t1x + cy * t2x + cz * wpx
+        mpy = cx * t1y + cy * t2y + cz * wpy
+        mpz = cx * t1z + cy * t2z + cz * wpz
+
+        mx = mpx
+        my = mpy
+        mz = alpha * mpz
+        mlen = np.sqrt(np.maximum(1e-12, mx * mx + my * my + mz * mz))
+        mx /= mlen
+        my /= mlen
+        mz /= mlen
+
+        dot_wm = wix * mx + wiy * my + wiz * mz
+        dx[idx_scat] = 2.0 * dot_wm * mx - wix
+        dy[idx_scat] = 2.0 * dot_wm * my - wiy
+        dz[idx_scat] = 2.0 * dot_wm * mz - wiz
+
+    if not out_x:
+        return 0.0, np.empty(0), np.empty(0), np.empty(0)
+    wx = np.concatenate(out_x)
+    wy = np.concatenate(out_y)
+    wz = np.concatenate(out_z)
+    albedo = len(wx) / float(n_rays)
+    return albedo, wx, wy, wz
+
+
+def fit_ltc_mle(wx: np.ndarray, wy: np.ndarray, wz: np.ndarray) -> tuple[float, float] | None:
+    if len(wx) < 48:
+        return None
+
+    def neg_nll(a: float, b: float) -> float:
+        tx = a * wx + b * wz
+        ty = a * wy
+        l2 = tx * tx + ty * ty + wz * wz
+        return float(2.0 * np.mean(np.log(l2)) - 2.0 * np.log(a))
+
+    a = 1.0
+    b = 0.0
+    best = neg_nll(a, b)
+    for da in (0.12, 0.18, 0.28, 0.42, 0.65, 0.9, 1.3, 2.0, 3.2):
+        for db in (-0.8, -0.4, -0.15, 0.0, 0.15, 0.4, 0.8):
+            v = neg_nll(da, db)
+            if v < best:
+                best = v
+                a, b = da, db
+
+    step_a, step_b = 0.2 * a, 0.15
+    for _ in range(18):
+        improved = False
+        for sa, sb in (
+            (step_a, 0.0),
+            (-step_a, 0.0),
+            (0.0, step_b),
+            (0.0, -step_b),
+            (step_a, step_b),
+            (-step_a, -step_b),
+            (step_a, -step_b),
+            (-step_a, step_b),
+        ):
+            na = clamp(a + sa, 0.10, 8.0)
+            nb = clamp(b + sb, -2.5, 2.5)
+            v = neg_nll(na, nb)
+            if v < best - 1e-7:
+                best = v
+                a, b = na, nb
+                improved = True
+        if not improved:
+            step_a *= 0.6
+            step_b *= 0.6
+    return a, b
+
+
+def build_sggx_sheen_table(sn: int = 32) -> list[float]:
+    gn = 16
+    rng = np.random.default_rng(2026)
+    a_grid = np.zeros((gn, gn), dtype=np.float64)
+    b_grid = np.zeros((gn, gn), dtype=np.float64)
+    r_grid = np.zeros((gn, gn), dtype=np.float64)
+    valid = np.zeros((gn, gn), dtype=bool)
+
+    for ir in range(gn):
+        rough = 0.01 + 0.99 * ir / (gn - 1)
+        for ic in range(gn):
+            cos_o = max(0.01, ic / (gn - 1))
+            alb, wx, wy, wz = simulate_sggx_slab(cos_o, rough, 16384, tau=1.0, max_bounces=32, rng=rng)
+            r_grid[ir, ic] = clamp(alb, 0.0, 0.995)
+            fit = fit_ltc_mle(wx, wy, wz)
+            if fit is not None:
+                a_grid[ir, ic], b_grid[ir, ic] = fit
+                valid[ir, ic] = True
+
+    # Smooth fill for low-roughness normal-incidence cells with < 48 reflected rays
+    for ir in range(gn):
+        for ic in range(gn):
+            if valid[ir, ic]:
+                continue
+            w_sum = 0.0
+            a_sum = 0.0
+            b_sum = 0.0
+            for jr in range(gn):
+                for jc in range(gn):
+                    if valid[jr, jc]:
+                        d2 = (jr - ir) * (jr - ir) + (jc - ic) * (jc - ic)
+                        w = 1.0 / (d2 * d2 + 0.25)
+                        w_sum += w
+                        a_sum += w * a_grid[jr, jc]
+                        b_sum += w * b_grid[jr, jc]
+            a_grid[ir, ic] = a_sum / w_sum if w_sum > 0.0 else 1.0
+            b_grid[ir, ic] = b_sum / w_sum if w_sum > 0.0 else 0.0
+
+    # Light smoothing on R across grazing/normal to avoid MC ripple, preserving monotonic trend
+    sheen_vals: list[float] = []
+    for ir in range(sn):
+        fr_pos = ir * (gn - 1) / (sn - 1)
+        r0 = min(gn - 1, int(fr_pos))
+        r1 = min(gn - 1, r0 + 1)
+        fr = fr_pos - r0
+        for ic in range(sn):
+            fc_pos = ic * (gn - 1) / (sn - 1)
+            c0 = min(gn - 1, int(fc_pos))
+            c1 = min(gn - 1, c0 + 1)
+            fc = fc_pos - c0
+            a_inv = (
+                (1 - fr) * ((1 - fc) * a_grid[r0, c0] + fc * a_grid[r0, c1])
+                + fr * ((1 - fc) * a_grid[r1, c0] + fc * a_grid[r1, c1])
+            )
+            b_inv = (
+                (1 - fr) * ((1 - fc) * b_grid[r0, c0] + fc * b_grid[r0, c1])
+                + fr * ((1 - fc) * b_grid[r1, c0] + fc * b_grid[r1, c1])
+            )
+            alb = (
+                (1 - fr) * ((1 - fc) * r_grid[r0, c0] + fc * r_grid[r0, c1])
+                + fr * ((1 - fc) * r_grid[r1, c0] + fc * r_grid[r1, c1])
+            )
+            sheen_vals.extend([float(a_inv), float(b_inv), float(alb), 0.0])
+    return sheen_vals
 
 
 def verify_ltc_norm(a_inv: float, b_inv: float) -> float:
     """Verify LTC distribution integrates to 1.0 over upper hemisphere using stratified quad."""
-    n_t = 48
-    n_p = 64
+    n_t = 96
+    n_p = 96
     integral = 0.0
     det_m_inv = a_inv * a_inv
     for it in range(n_t):
@@ -218,16 +418,13 @@ def main() -> None:
     all_e_avg = e_avg_enter + e_avg_exit
 
     sn = 32
-    sheen_vals: list[float] = []
+    sheen_vals = build_sggx_sheen_table(sn)
     norm_err_max = 0.0
-    for ir in range(sn):
-        rough = 0.01 + 0.99 * ir / (sn - 1)
-        for ic in range(sn):
-            cos_o = ic / (sn - 1)
-            a_inv, b_inv, alb = zeltner_sheen_params(cos_o, rough)
-            sheen_vals.extend([a_inv, b_inv, alb, 0.0])
-            if ir in (0, 8, 16, 31) and ic in (1, 16, 31):
-                norm_err_max = max(norm_err_max, abs(verify_ltc_norm(a_inv, b_inv) - 1.0))
+    for ir in (0, 8, 16, 31):
+        for ic in (1, 16, 31):
+            b = (ir * sn + ic) * 4
+            a_inv, b_inv = sheen_vals[b], sheen_vals[b + 1]
+            norm_err_max = max(norm_err_max, abs(verify_ltc_norm(a_inv, b_inv) - 1.0))
 
     print(
         f"Dielectric E stats: enter_min={min(e_enter):.4f} exit_min={min(e_exit):.4f} "

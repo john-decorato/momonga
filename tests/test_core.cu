@@ -374,7 +374,8 @@ bool TestGGXWhiteFurnace() {
         float sum = 0.0f;
         for (int i = 0; i < kSamples; ++i) {
             Vec2f u = SobolSample2D(static_cast<uint32_t>(i), 0, 777u);
-            BSDFSample bs = SampleBSDF(metal, wo, u, 0.5f);
+            float uc = SobolSample1D(static_cast<uint32_t>(i), 2u, 777u);
+            BSDFSample bs = SampleBSDF(metal, wo, u, uc);
             if (!bs.valid) continue;
             TEST_ASSERT(IsFinite(bs.f) && bs.pdf > 0.0f, "NaN/Inf in BSDFSample");
             float contrib = bs.f.x * fabsf(bs.wiLocal.z) / bs.pdf;
@@ -606,7 +607,8 @@ bool TestAnisotropicGGXAndSubstrate() {
     float metalSum = 0.0f;
     for (int i = 0; i < kSamples; ++i) {
         Vec2f u = SobolSample2D(static_cast<uint32_t>(i), 0u, 888u);
-        BSDFSample bs = SampleBSDF(anisoMetal, wo, u, 0.5f);
+        float uc = SobolSample1D(static_cast<uint32_t>(i), 2u, 888u);
+        BSDFSample bs = SampleBSDF(anisoMetal, wo, u, uc);
         if (!bs.valid) continue;
         TEST_ASSERT(IsFinite(bs.f) && bs.pdf > 0.0f, "Invalid anisotropic metal sample");
         float pdfCheck = 0.0f;
@@ -642,14 +644,14 @@ bool TestAnisotropicGGXAndSubstrate() {
     TEST_ASSERT(subAlbedo > 0.5f && subAlbedo <= 1.03f,
                 "Substrate white-furnace energy conservation violated");
 
-    // Plastic with Ks == 0 pure diffuse
+    // Plastic with Ks == 0 pure diffuse (uses EON diffuse base)
     GpuMaterial diffusePlastic = MakePlasticMaterial(Vec3f(0.6f, 0.3f, 0.2f), Vec3f(0.0f), 0.2f);
     for (int i = 0; i < 64; ++i) {
         Vec2f u = SobolSample2D(static_cast<uint32_t>(i), 0u, 333u);
         BSDFSample bs = SampleBSDF(diffusePlastic, wo, u, 0.9f);
         TEST_ASSERT(bs.valid && IsFinite(bs.f), "Diffuse plastic sample invalid");
-        TEST_ASSERT(Length(bs.f - Vec3f(0.6f, 0.3f, 0.2f) * kInvPi) < 1e-4f,
-                    "Diffuse plastic BSDF mismatch");
+        Vec3f expEon = EvalEonDiffuse(Vec3f(0.6f, 0.3f, 0.2f), 0.2f, wo, bs.wiLocal);
+        TEST_ASSERT(Length(bs.f - expEon) < 1e-4f, "Diffuse plastic BSDF mismatch");
     }
 
     std::printf("[PASS] TestAnisotropicGGXAndSubstrate\n");
@@ -2872,7 +2874,8 @@ bool TestPhase1MultiScatterWhiteFurnace() {
         float sum = 0.0f;
         for (int i = 0; i < kSamples; ++i) {
             Vec2f u = SobolSample2D(static_cast<uint32_t>(i), 0u, 991u);
-            BSDFSample bs = SampleBSDF(metal, wo, u, 0.5f);
+            float uc = SobolSample1D(static_cast<uint32_t>(i), 2u, 991u);
+            BSDFSample bs = SampleBSDF(metal, wo, u, uc);
             if (!bs.valid) continue;
             TEST_ASSERT(IsFinite(bs.f) && bs.pdf > 0.0f, "NaN/Inf in multi-scatter BSDF");
             sum += bs.f.x * fabsf(bs.wiLocal.z) / bs.pdf;
@@ -7923,6 +7926,166 @@ bool TestP21UberMaterialAndBsdfsOracle() {
     TEST_ASSERT(fabsf(glassFurnaceExit - 1.0f) < 0.05f,
                 "Exiting rough glass (TIR) 3D MS white furnace out of bounds");
 
+    // Verify exiting rough glass MS internal reflectance ratioR > 0.50 (not clamped to 0)
+    {
+        GpuMaterial roughGlassExit = MakeGlassMaterial(Vec3f(1.0f), 1.5f, 0.75f);
+        roughGlassExit.specular = Vec3f(1.0f);
+        Vec3f woExit = Normalize(Vec3f(0.3f, 0.0f, -0.9539f));
+        int msRefl = 0;
+        for (int i = 0; i < 128; ++i) {
+            Vec2f u((i % 16 + 0.5f) / 16.0f, (i / 16 + 0.5f) / 8.0f);
+            BSDFSample bs = SampleGlassMirrorBSDF(roughGlassExit, woExit, u, 0.01f, 1.5f, 1.0f,
+                                                  kDielectricELutHost, kDielectricEAvgHost);
+            if (bs.valid && !bs.isTransmission) ++msRefl;
+        }
+        TEST_ASSERT(msRefl > 64, "Exiting rough glass MS internal reflectance ratioR was clamped");
+    }
+
+    // 4b. EvalPrincipledUberBSDF vs SamplePrincipledUberBSDF unbiasedness + white furnace
+    {
+        struct UberCase {
+            float m, tw, sw, r;
+            const char* name;
+        };
+        const UberCase uCases[4] = {
+            {0.0f, 0.0f, 0.8f, 0.45f, "dielectric+sss"},
+            {0.0f, 0.5f, 0.5f, 0.45f, "glass+sss"},
+            {0.5f, 0.5f, 0.2f, 0.45f, "metal+glass+sss"},
+            {0.0f, 0.8f, 0.0f, 0.001f, "smooth-glass+diffuse"},
+        };
+        Vec3f woU = Normalize(Vec3f(0.4f, 0.2f, 0.8944f));
+        for (const auto& uc : uCases) {
+            GpuMaterial um = MakePrincipledMaterial(Vec3f(1.0f), uc.m, uc.r, 1.5f);
+            um.specular = Vec3f(1.0f);
+            GpuMaterialExt uext{};
+            InitDefaultMaterialExt(&uext);
+            uext.transmissionWeight = uc.tw;
+            uext.subsurfaceWeight = uc.sw;
+            float furnaceAcc = 0.0f;
+            uint32_t validCount = 0u;
+            bool mixedSolidSss = (uc.tw > 0.0f && uc.sw > 0.0f);
+            GpuMaterial umFurn = um;
+            if (mixedSolidSss) umFurn.flags |= kMatFlagThinWalled;
+            constexpr uint32_t kN = 4096u;
+            for (uint32_t s = 0u; s < kN; ++s) {
+                Vec2f u = SobolSample2D(s, 0u, 31415u);
+                float uC = SobolSample1D(s, 2u, 31415u);
+                BSDFSample bs =
+                    SamplePrincipledUberBSDF(um, uext, woU, u, uC, 1.0f, 1.5f, kDielectricELutHost,
+                                             kDielectricEAvgHost, kSheenLtcLutHost);
+                if (bs.valid) {
+                    ++validCount;
+                    TEST_ASSERT(IsFinite(bs.f) && bs.pdf > 0.0f,
+                                "SamplePrincipledUberBSDF non-finite sample");
+                    if (!bs.isDelta) {
+                        float ePdf = 0.0f;
+                        Vec3f eF = EvalPrincipledUberBSDF(um, uext, woU, bs.wiLocal, &ePdf, 1.0f,
+                                                          1.5f, kDielectricELutHost,
+                                                          kDielectricEAvgHost, kSheenLtcLutHost);
+                        TEST_ASSERT(fabsf(ePdf - bs.pdf) < 1e-4f * fmaxf(1.0f, bs.pdf),
+                                    "Principled Uber Sample/Eval PDF mismatch");
+                        TEST_ASSERT(Length(eF - bs.f) < 1e-4f * fmaxf(1.0f, Length(bs.f)),
+                                    "Principled Uber Sample/Eval value mismatch");
+                    }
+                }
+                if (mixedSolidSss) {
+                    BSDFSample bsF = SamplePrincipledUberBSDF(
+                        umFurn, uext, woU, u, uC, 1.0f, 1.5f, kDielectricELutHost,
+                        kDielectricEAvgHost, kSheenLtcLutHost);
+                    if (bsF.valid && bsF.pdf > 0.0f) {
+                        TEST_ASSERT(IsFinite(bsF.f), "Thin-walled Uber sample non-finite");
+                        furnaceAcc += bsF.f.x * fabsf(bsF.wiLocal.z) / bsF.pdf;
+                    }
+                } else if (bs.valid) {
+                    float radScale = (uc.tw > 0.0f && bs.isTransmission) ? (1.5f * 1.5f) : 1.0f;
+                    furnaceAcc += bs.f.x * fabsf(bs.wiLocal.z) * radScale / bs.pdf;
+                }
+            }
+            TEST_ASSERT(validCount > kN / 2u, "Principled Uber valid sample count too low");
+            float fMean = furnaceAcc / static_cast<float>(kN);
+            TEST_ASSERT(fabsf(fMean - 1.0f) < 0.04f,
+                        "Principled Uber white furnace diverged from 1.0");
+        }
+        // Colored specular tint on smooth glass must NOT be overwritten to white
+        GpuMaterial umCol = MakePrincipledMaterial(Vec3f(1.0f), 0.0f, 0.001f, 1.5f);
+        umCol.specular = Vec3f(0.2f, 0.5f, 0.95f);
+        GpuMaterialExt uextCol{};
+        InitDefaultMaterialExt(&uextCol);
+        uextCol.transmissionWeight = 0.8f;
+        BSDFSample bsCol = SamplePrincipledUberBSDF(
+            umCol, uextCol, Vec3f(0.0f, 0.0f, 1.0f), Vec2f(0.5f, 0.5f), 0.001f, 1.0f, 1.5f,
+            kDielectricELutHost, kDielectricEAvgHost, kSheenLtcLutHost);
+        TEST_ASSERT(bsCol.valid && bsCol.isDelta && !bsCol.isTransmission && bsCol.f.z > bsCol.f.x,
+                    "Smooth Principled glass reflection must preserve colored mat.specular");
+    }
+
+    // 4c. kMetal MS IS, rough ThinDielectric (2F/(1+F)), and glossy kTranslucent checks
+    {
+        GpuMaterial mRough = MakeMetalMaterial(Vec3f(0.0f), Vec3f(1.0f), 0.85f);
+        Vec3f woM = Normalize(Vec3f(0.75f, 0.0f, 0.6614f));
+        float mAcc = 0.0f;
+        uint32_t mValid = 0u;
+        constexpr uint32_t kN = 4096u;
+        for (uint32_t s = 0u; s < kN; ++s) {
+            Vec2f u = SobolSample2D(s, 0u, 2718u);
+            float uC = SobolSample1D(s, 2u, 2718u);
+            BSDFSample bs = SampleGlossyBSDF(mRough, woM, u, uC);
+            if (!bs.valid) continue;
+            ++mValid;
+            TEST_ASSERT(IsFinite(bs.f) && bs.pdf > 0.0f, "Rough kMetal IS non-finite");
+            float ePdf = 0.0f;
+            EvalGlossyBSDF(mRough, woM, bs.wiLocal, &ePdf);
+            TEST_ASSERT(fabsf(ePdf - bs.pdf) < 1e-4f, "kMetal MS IS PDF mismatch");
+            mAcc += bs.f.x * bs.wiLocal.z / bs.pdf;
+        }
+        TEST_ASSERT(mValid > kN / 2u, "Rough kMetal IS valid count too low");
+        float mMean = mAcc / static_cast<float>(kN);
+        TEST_ASSERT(fabsf(mMean - 1.0f) < 0.03f, "kMetal MS IS white furnace diverged");
+
+        GpuMaterial rThin = MakeGlassMaterial(Vec3f(1.0f), 1.5f, 0.4f);
+        rThin.specular = Vec3f(1.0f);
+        rThin.flags |= kMatFlagThinWalled;
+        float tAcc = 0.0f;
+        uint32_t tValid = 0u;
+        for (uint32_t s = 0u; s < kN; ++s) {
+            Vec2f u = SobolSample2D(s, 0u, 1618u);
+            float uC = SobolSample1D(s, 2u, 1618u);
+            BSDFSample bs = SampleGlassMirrorBSDF(rThin, woM, u, uC);
+            if (!bs.valid) continue;
+            ++tValid;
+            TEST_ASSERT(IsFinite(bs.f) && bs.pdf > 0.0f, "Rough ThinDielectric non-finite");
+            float ePdf = 0.0f;
+            EvalGlassMirrorBSDF(rThin, woM, bs.wiLocal, &ePdf);
+            TEST_ASSERT(fabsf(ePdf - bs.pdf) < 1e-4f, "Rough ThinDielectric PDF mismatch");
+            tAcc += bs.f.x * fabsf(bs.wiLocal.z) / bs.pdf;
+        }
+        TEST_ASSERT(tValid > kN / 2u, "Rough ThinDielectric valid count too low");
+        float tMean = tAcc / static_cast<float>(kN);
+        TEST_ASSERT(fabsf(tMean - 1.0f) < 0.04f, "Rough ThinDielectric white furnace diverged");
+
+        GpuMaterial trSpec = MakeTranslucentMaterial(Vec3f(0.4f), Vec3f(0.4f));
+        trSpec.specular = Vec3f(0.8f);
+        trSpec.roughness = 0.4f;
+        trSpec.roughnessV = 0.4f;
+        float trAcc = 0.0f;
+        uint32_t trValid = 0u;
+        for (uint32_t s = 0u; s < kN; ++s) {
+            Vec2f u = SobolSample2D(s, 0u, 4242u);
+            float uC = SobolSample1D(s, 2u, 4242u);
+            BSDFSample bs = SampleMatteBSDF(trSpec, woM, u, uC);
+            if (!bs.valid) continue;
+            ++trValid;
+            TEST_ASSERT(IsFinite(bs.f) && bs.pdf > 0.0f, "Glossy kTranslucent non-finite");
+            float ePdf = 0.0f;
+            EvalMatteBSDF(trSpec, woM, bs.wiLocal, &ePdf);
+            TEST_ASSERT(fabsf(ePdf - bs.pdf) < 1e-4f, "Glossy kTranslucent PDF mismatch");
+            trAcc += bs.f.x * fabsf(bs.wiLocal.z) / bs.pdf;
+        }
+        TEST_ASSERT(trValid > kN / 2u, "Glossy kTranslucent valid count too low");
+        float trMean = trAcc / static_cast<float>(kN);
+        TEST_ASSERT(trMean > 0.35f && trMean <= 1.03f, "Glossy kTranslucent energy out of range");
+    }
+
     // 5. Exact ThinDielectric (2F/(1+F)) & Smooth Conductor delta branch
     GpuMaterial thinGlass = MakeGlassMaterial(Vec3f(1.0f), 1.5f, 0.0f);
     thinGlass.specular = Vec3f(1.0f);
@@ -8004,7 +8167,7 @@ bool TestP21UberMaterialAndBsdfsOracle() {
         fs.enableRestirDI = false;
         fs.enableRestirGI = false;
         float furnLum = 0.0f;
-        std::vector<float> furnImg = renderToPng(fRes, fSc.defaultCamera, 128u, 128u, fs, 32u,
+        std::vector<float> furnImg = renderToPng(fRes, fSc.defaultCamera, 128u, 128u, fs, 64u,
                                                  outDir + "/p21_rough_glass_furnace.png", &furnLum);
         TEST_ASSERT(!furnImg.empty() && fabsf(furnLum - 1.0f) < 0.08f,
                     "GPU rough glass white furnace radiance diverged from 1.0");
@@ -8162,10 +8325,127 @@ bool TestP21UberMaterialAndBsdfsOracle() {
         rs.exposure = 0.0f;
         rs.tonemap = TonemapMode::kACES;
         float showLum = 0.0f;
-        std::vector<float> showImg = renderToPng(scRes, sc.defaultCamera, 384u, 256u, rs, 32u,
+        std::vector<float> showImg = renderToPng(scRes, sc.defaultCamera, 384u, 256u, rs, 64u,
                                                  outDir + "/p21_uber_showcase.png", &showLum);
         TEST_ASSERT(!showImg.empty() && showLum > 0.05f && showLum < 10.0f,
                     "P2.1 uber showcase luminance out of expected range");
+    }
+
+    // 7. GPU AOV pass-through for kInterface, Spectral/RGB COLOR_0 parity, and Spectral kMix parity
+    {
+        SceneData ifSc;
+        uint32_t mRed = static_cast<uint32_t>(ifSc.materials.size());
+        ifSc.materials.push_back(MakeMatteMaterial(Vec3f(0.85f, 0.20f, 0.15f)));
+        uint32_t mIf = static_cast<uint32_t>(ifSc.materials.size());
+        ifSc.materials.push_back(MakeInterfaceMaterial());
+        AddQuad(ifSc, Point3f(-2.0f, -2.0f, 0.0f), Point3f(2.0f, -2.0f, 0.0f),
+                Point3f(2.0f, 2.0f, 0.0f), Point3f(-2.0f, 2.0f, 0.0f), mRed);
+        AddQuad(ifSc, Point3f(-2.0f, -2.0f, 1.0f), Point3f(2.0f, -2.0f, 1.0f),
+                Point3f(2.0f, 2.0f, 1.0f), Point3f(-2.0f, 2.0f, 1.0f), mIf);
+        ifSc.defaultCamera.position = Point3f(0.0f, 0.0f, 3.0f);
+        ifSc.defaultCamera.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        ifSc.defaultCamera.vfovDeg = 40.0f;
+        SceneResource ifRes;
+        ifRes.Build(ifSc, 0u, "", RayTraceBackend::kCWBVH8);
+        WavefrontIntegrator ifInteg;
+        ifInteg.Initialize(16u, 16u);
+        RenderSettings ifSet;
+        ifSet.maxDepth = 4;
+        ifSet.enableRestirDI = false;
+        ifSet.enableRestirGI = false;
+        ifInteg.RenderSamples(ifRes, ifSc.defaultCamera, ifSet, 4u);
+        std::vector<float> aR = ifInteg.Film().albedoR.DownloadVector();
+        std::vector<float> aG = ifInteg.Film().albedoG.DownloadVector();
+        std::vector<float> aB = ifInteg.Film().albedoB.DownloadVector();
+        std::vector<uint32_t> hits = ifInteg.Film().hitSamples.DownloadVector();
+        uint32_t cPix = 8u * 16u + 8u;
+        TEST_ASSERT(hits[cPix] == 4u, "kInterface should pass primary hitSamples to background");
+        float rAov = aR[cPix] / static_cast<float>(hits[cPix]);
+        float gAov = aG[cPix] / static_cast<float>(hits[cPix]);
+        float bAov = aB[cPix] / static_cast<float>(hits[cPix]);
+        TEST_ASSERT(fabsf(rAov - 0.85f) < 0.02f && fabsf(gAov - 0.20f) < 0.02f &&
+                        fabsf(bAov - 0.15f) < 0.02f,
+                    "kInterface corrupted primary albedo AOV instead of passing through");
+    }
+
+    auto renderMeanRgb = [&](const SceneResource& res, const CameraParams& cam, bool spectral,
+                             uint32_t w, uint32_t h, uint32_t spp) -> Vec3f {
+        WavefrontIntegrator integ;
+        integ.Initialize(w, h);
+        RenderSettings s;
+        s.maxDepth = 4;
+        s.rrStartDepth = 3;
+        s.enableSpectral = spectral;
+        s.enableRestirDI = false;
+        s.enableRestirGI = false;
+        integ.RenderSamples(res, cam, s, spp);
+        integ.ResolveAOVs();
+        std::vector<float> lin = integ.Film().linearColor.DownloadVector();
+        float sr = 0.0f, sg = 0.0f, sb = 0.0f;
+        for (uint32_t i = 0u; i < w * h; ++i) {
+            sr += lin[i * 3u + 0u];
+            sg += lin[i * 3u + 1u];
+            sb += lin[i * 3u + 2u];
+        }
+        float invN = 1.0f / static_cast<float>(w * h);
+        return Vec3f(static_cast<float>(sr) * invN, static_cast<float>(sg) * invN,
+                     static_cast<float>(sb) * invN);
+    };
+
+    {
+        SceneData vcSc;
+        uint32_t mWhite = static_cast<uint32_t>(vcSc.materials.size());
+        vcSc.materials.push_back(MakeMatteMaterial(Vec3f(1.0f, 1.0f, 1.0f)));
+        AddQuad(vcSc, Point3f(-2.0f, -2.0f, 0.0f), Point3f(2.0f, -2.0f, 0.0f),
+                Point3f(2.0f, 2.0f, 0.0f), Point3f(-2.0f, 2.0f, 0.0f), mWhite);
+        vcSc.mesh.vertexExtra.resize(vcSc.mesh.shading.size());
+        for (auto& ve : vcSc.mesh.vertexExtra) {
+            ve.vcol0 = 0xFF0000FFu;
+            ve.vcol1 = 0xFF0000FFu;
+            ve.vcol2 = 0xFF0000FFu;
+            ve.extraFlags = kTriExtraVcol;
+        }
+        vcSc.envMap.width = 4u;
+        vcSc.envMap.height = 2u;
+        vcSc.envMap.rgbaFloat.assign(4u * 2u * 4u, 1.0f);
+        vcSc.defaultCamera.position = Point3f(0.0f, 0.0f, 2.5f);
+        vcSc.defaultCamera.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        vcSc.defaultCamera.vfovDeg = 40.0f;
+        SceneResource vcRes;
+        vcRes.Build(vcSc, 0u, "", RayTraceBackend::kCWBVH8);
+        Vec3f rgbMean = renderMeanRgb(vcRes, vcSc.defaultCamera, false, 32u, 32u, 64u);
+        Vec3f specMean = renderMeanRgb(vcRes, vcSc.defaultCamera, true, 32u, 32u, 64u);
+        TEST_ASSERT(rgbMean.x > 0.45f && rgbMean.y < 0.03f && rgbMean.z < 0.03f,
+                    "COLOR_0 red quad should render red in RGB mode");
+        TEST_ASSERT(Length(rgbMean - specMean) < 0.04f,
+                    "COLOR_0 vertex color spectral vs RGB parity mismatch");
+    }
+
+    {
+        SceneData mxSc;
+        mxSc.materialExt.resize(3u);
+        for (auto& e : mxSc.materialExt)
+            InitDefaultMaterialExt(&e);
+        mxSc.materials.push_back(
+            MakeMetalMaterial(Vec3f(0.18f, 0.42f, 1.37f), Vec3f(3.42f, 2.35f, 1.77f), 0.15f));
+        mxSc.materials.push_back(MakeMatteMaterial(Vec3f(0.15f, 0.30f, 0.85f), 0.2f));
+        mxSc.materials.push_back(MakeMixMaterial());
+        mxSc.materialExt[2].mixMatId0 = 0u;
+        mxSc.materialExt[2].mixMatId1 = 1u;
+        mxSc.materialExt[2].mixAmount = 0.5f;
+        AddSphere(mxSc, Point3f(0.0f, 0.0f, 0.0f), 1.0f, 2u, 18u, 28u);
+        mxSc.envMap.width = 4u;
+        mxSc.envMap.height = 2u;
+        mxSc.envMap.rgbaFloat.assign(4u * 2u * 4u, 1.0f);
+        mxSc.defaultCamera.position = Point3f(0.0f, 0.0f, 2.4f);
+        mxSc.defaultCamera.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        mxSc.defaultCamera.vfovDeg = 42.0f;
+        SceneResource mxRes;
+        mxRes.Build(mxSc, 0u, "", RayTraceBackend::kCWBVH8);
+        Vec3f rgbMean = renderMeanRgb(mxRes, mxSc.defaultCamera, false, 32u, 32u, 64u);
+        Vec3f specMean = renderMeanRgb(mxRes, mxSc.defaultCamera, true, 32u, 32u, 64u);
+        TEST_ASSERT(MaxComponent(Abs(rgbMean - specMean)) < 0.05f,
+                    "kMix (metal + matte) spectral vs RGB parity mismatch");
     }
 
     std::printf("[PASS] TestP21UberMaterialAndBsdfsOracle (glassEnter=%.4f, glassExit=%.4f)\n",

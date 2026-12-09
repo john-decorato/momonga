@@ -8,14 +8,17 @@
 
 namespace pbrt {
 
-inline constexpr uint32_t kPixelIdxMask = 0x0FFFFFFFu;
+inline constexpr uint32_t kPixelIdxMask = 0x07FFFFFFu;
+inline constexpr uint32_t kPixelFlagPrimaryAov = 1u << 27u;
 inline constexpr uint32_t kPixelFlagMediumScatter = 1u << 28u;
 inline constexpr uint32_t kPixelFlagSubsurface = 1u << 29u;
 inline constexpr uint32_t kPixelFlagSpecular = 1u << 30u;
 inline constexpr uint32_t kPixelFlagRestirHandled = 1u << 31u;
 inline constexpr uint32_t kShadowFlagDirect = 1u << 30u;
 
-inline constexpr uint32_t kMatIdMask = 0x1FFFFFFFu;
+inline constexpr uint32_t kMatIdMask = 0x07FFFFFFu;
+inline constexpr uint32_t kMatFlagFromAreaLight = 1u << 27u;
+inline constexpr uint32_t kMatFlagPrimaryAov = 1u << 28u;
 inline constexpr uint32_t kMatFlagFromNonSms = 1u << 29u;
 inline constexpr uint32_t kMatFlagBitangentSignNeg = 1u << 30u;
 inline constexpr uint32_t kMatFlagHasTangent = 1u << 31u;
@@ -253,6 +256,7 @@ struct MaterialEvalQueue {
     DeviceBuffer<uint32_t> ngOct;
     DeviceBuffer<uint32_t> nsOct;
     DeviceBuffer<uint32_t> dpduOct;
+    DeviceBuffer<uint32_t> vcolPacked;
     DeviceBuffer<float> betaR, betaG, betaB;
     DeviceBuffer<float> uvX, uvY;
     DeviceBuffer<uint32_t> matIdFlags; // bits 0..28: matId, 29: fromNonSms, 30: bitanNeg, 31: tan
@@ -278,6 +282,7 @@ struct MaterialEvalQueue {
         ngOct.Resize(cap);
         nsOct.Resize(cap);
         dpduOct.Resize(cap);
+        vcolPacked.Resize(cap);
         betaR.Resize(cap);
         betaG.Resize(cap);
         betaB.Resize(cap);
@@ -309,6 +314,7 @@ struct MaterialEvalQueue {
         uint32_t* ngOct;
         uint32_t* nsOct;
         uint32_t* dpduOct;
+        uint32_t* vcolPacked;
         float* betaR;
         float* betaG;
         float* betaB;
@@ -336,6 +342,7 @@ struct MaterialEvalQueue {
                 ngOct.Data(),
                 nsOct.Data(),
                 dpduOct.Data(),
+                vcolPacked.Data(),
                 betaR.Data(),
                 betaG.Data(),
                 betaB.Data(),
