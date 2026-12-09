@@ -1,14 +1,17 @@
 ---
 name: pbrt-dev-tools
 description: >-
-  Fast code navigation (rg/fd), HDR EXR/PNG render inspection (stats, SSIM diff,
+  Fast code navigation (rg/fd), canonical HDR EXR/PNG render inspection via
+  scripts/tools/render_inspector.py (stats, SSIM/PSNR regression diff heatmaps,
   4x2 AOV contact sheets, crops, PBRT winding check), and CUDA profiling
-  (ptxas/cuobjdump occupancy, benchmarks, nsys/ncu) for Momonga.
+  (ptxas/cuobjdump register pressure and occupancy after incremental builds,
+  benchmarks, nsys/ncu) for Momonga. Use whenever inspecting rendered PNG/EXR
+  stats, diagnosing visual diff heatmaps, or auditing GPU register pressure.
 ---
 
 # `pbrt-dev-tools` Runbook
 
-Use these tools (either directly via `pbrt-dev-tools-mcp` MCP tools or via Python CLI scripts) whenever navigating the C++/CUDA codebase, debugging visual regressions/EXR layers, validating `.pbrt` lighting winding, or inspecting GPU occupancy and throughput.
+Use these tools (either directly via `pbrt-dev-tools-mcp` MCP tools or via Python CLI scripts) whenever navigating the C++/CUDA codebase, debugging visual regressions/EXR layers, validating `.pbrt` lighting winding, or inspecting GPU occupancy and throughput. `scripts/tools/render_inspector.py` is the canonical image-inspection CLI for PNG/EXR stats, diff heatmaps, AOV sheets, and crops.
 
 ## 1. MCP Server Tools (`pbrt-dev-tools-mcp`)
 

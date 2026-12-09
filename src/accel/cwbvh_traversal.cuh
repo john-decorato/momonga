@@ -216,6 +216,8 @@ PBRT_HD bool IntersectTriangleWatertight(const Ray& ray, const TriGeom& tri, uin
     return IntersectTriangleWatertightPrecomputed(ray, wray, tri.v0, tri.v1, tri.v2, triIdx, hit);
 }
 
+#if defined(__CUDACC__)
+
 PBRT_D float DecodeCWBVHScale(uint8_t biasedExp) {
     return (biasedExp == 0) ? 0.0f : __uint_as_float(static_cast<uint32_t>(biasedExp) << 23);
 }
@@ -1076,5 +1078,7 @@ PBRT_D bool OccludedTLASShared(
 
     return false;
 }
+
+#endif // defined(__CUDACC__)
 
 } // namespace pbrt

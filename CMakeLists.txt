@@ -101,9 +101,9 @@ set_target_properties(oidn PROPERTIES
 )
 
 # ---------------------------------------------------------------------------
-# Core Engine Library
+# Pure-Host Engine Library (no CUDA .cu / OptiX PTX dependency for fast host tests)
 # ---------------------------------------------------------------------------
-set(PBRT_CORE_SOURCES
+set(PBRT_HOST_SOURCES
     src/accel/bvh_cache.cpp
     src/accel/embree_bvh_builder.cpp
     src/lights/light_bvh_builder.cpp
@@ -113,7 +113,7 @@ set(PBRT_CORE_SOURCES
     src/media/volume_grid.cpp
     src/materials/p2_luts.cpp
     src/scene/animation.cpp
-    src/scene/scene.cpp
+    src/scene/scene_geometry.cpp
     src/scene/builtin_scenes.cpp
     src/scene/subdiv_displace.cpp
     src/scene/texture.cpp
@@ -125,10 +125,47 @@ set(PBRT_CORE_SOURCES
     src/scene/loaders/pbrt_loader.cpp
     src/scene/loaders/usd_loader.cpp
     src/scene/loaders/mtlx_loader.cpp
-    src/denoise/oidn_denoiser.cpp
     src/display/image_io.cpp
-    src/display/preview_window.cpp
     src/spectral/rgb2spec_lut.cpp
+)
+
+add_library(pbrt_host STATIC ${PBRT_HOST_SOURCES})
+
+target_include_directories(pbrt_host PUBLIC
+    "${CMAKE_SOURCE_DIR}/src"
+)
+target_include_directories(pbrt_host SYSTEM PUBLIC
+    "${THIRD_PARTY_DIR}/embree/include"
+    "${THIRD_PARTY_DIR}/oidn/include"
+    "${THIRD_PARTY_DIR}/stb"
+    "${THIRD_PARTY_DIR}/tinyexr"
+    "${THIRD_PARTY_DIR}/tinyobjloader"
+    "${THIRD_PARTY_DIR}/cgltf"
+    "${THIRD_PARTY_DIR}/miniply"
+)
+target_compile_definitions(pbrt_host PRIVATE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    _CRT_SECURE_NO_WARNINGS
+)
+target_link_libraries(pbrt_host PUBLIC
+    embree4
+    third_party_parsers
+    CUDA::cudart
+)
+if(MSVC)
+    target_compile_options(pbrt_host PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /permissive- /external:anglebrackets /external:W0 /EHsc>
+    )
+endif()
+
+# ---------------------------------------------------------------------------
+# Core Engine Library (GPU Wavefront Kernels, OptiX, OIDN, Preview)
+# ---------------------------------------------------------------------------
+set(PBRT_CORE_SOURCES
+    src/scene/scene.cpp
+    src/denoise/oidn_denoiser.cpp
+    src/display/preview_window.cpp
     src/gpu/wavefront_kernels.cu
 )
 
@@ -202,19 +239,6 @@ endif()
 
 add_library(pbrt_core STATIC ${PBRT_CORE_SOURCES})
 
-target_include_directories(pbrt_core PUBLIC
-    "${CMAKE_SOURCE_DIR}/src"
-)
-target_include_directories(pbrt_core SYSTEM PUBLIC
-    "${THIRD_PARTY_DIR}/embree/include"
-    "${THIRD_PARTY_DIR}/oidn/include"
-    "${THIRD_PARTY_DIR}/stb"
-    "${THIRD_PARTY_DIR}/tinyexr"
-    "${THIRD_PARTY_DIR}/tinyobjloader"
-    "${THIRD_PARTY_DIR}/cgltf"
-    "${THIRD_PARTY_DIR}/miniply"
-)
-
 target_compile_definitions(pbrt_core PRIVATE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
@@ -222,13 +246,11 @@ target_compile_definitions(pbrt_core PRIVATE
 )
 
 target_link_libraries(pbrt_core PUBLIC
-    embree4
+    pbrt_host
     oidn
     imgui
     glfw
-    third_party_parsers
     OpenGL::GL
-    CUDA::cudart
 )
 
 if(PBRT_OPTIX_AVAILABLE)
@@ -258,15 +280,44 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# Test Executable
+# Test Executables (Fast Host C++ Target + Complete CUDA/GPU Suite)
 # ---------------------------------------------------------------------------
+add_library(test_host_lib STATIC
+    tests/test_bsdf_host.cpp
+    tests/test_math_loaders_host.cpp
+)
+target_include_directories(test_host_lib PUBLIC "${CMAKE_SOURCE_DIR}/tests")
+target_compile_definitions(test_host_lib PRIVATE
+    NOMINMAX
+    WIN32_LEAN_AND_MEAN
+    PBRT_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+)
+target_link_libraries(test_host_lib PUBLIC pbrt_host)
+if(MSVC)
+    target_compile_options(test_host_lib PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /permissive- /external:anglebrackets /external:W0 /EHsc>
+    )
+endif()
+
+add_executable(test_host
+    tests/test_host_main.cpp
+)
+target_compile_definitions(test_host PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN PBRT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+target_link_libraries(test_host PRIVATE test_host_lib pbrt_host)
+if(MSVC)
+    target_compile_options(test_host PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /permissive- /external:anglebrackets /external:W0 /EHsc>
+    )
+endif()
+
 add_executable(test_core
     tests/test_core.cu
 )
 target_compile_definitions(test_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN PBRT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(test_core PRIVATE pbrt_core)
+target_link_libraries(test_core PRIVATE test_host_lib pbrt_core)
 if(MSVC)
     target_compile_options(test_core PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /permissive- /external:anglebrackets /external:W0 /EHsc>
         $<$<COMPILE_LANGUAGE:CUDA>:--ptxas-options=-v -Werror=cross-execution-space-call --expt-relaxed-constexpr -lineinfo -Xcompiler=/W4,/WX,/EHsc,/permissive->
     )
 endif()
@@ -283,6 +334,7 @@ add_custom_target(copy_runtime_dlls
     COMMENT "Copying OIDN and Embree runtime DLLs to build directory"
 )
 add_dependencies(momonga copy_runtime_dlls)
+add_dependencies(test_host copy_runtime_dlls)
 add_dependencies(test_core copy_runtime_dlls)
 
 # ---------------------------------------------------------------------------
@@ -296,6 +348,9 @@ file(GLOB_RECURSE PROJECT_SOURCES
     "${CMAKE_SOURCE_DIR}/src/*.cpp"
     "${CMAKE_SOURCE_DIR}/src/*.cuh"
     "${CMAKE_SOURCE_DIR}/src/*.cu"
+    "${CMAKE_SOURCE_DIR}/tests/*.h"
+    "${CMAKE_SOURCE_DIR}/tests/*.hpp"
+    "${CMAKE_SOURCE_DIR}/tests/*.cpp"
     "${CMAKE_SOURCE_DIR}/tests/*.cu"
     "${CMAKE_SOURCE_DIR}/tests/*.cuh"
 )

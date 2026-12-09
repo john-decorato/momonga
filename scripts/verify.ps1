@@ -2,7 +2,8 @@ param(
     [switch]$SkipSanitizer,
     [switch]$StrictOracles,
     [switch]$ExtendedSanitizer,
-    [switch]$RequirePtxas
+    [switch]$RequirePtxas,
+    [switch]$FastKernelGate
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,8 +13,13 @@ $ClangFormat = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\L
 $ClangTidy = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang-tidy.exe"
 $Sanitizer = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\compute-sanitizer\compute-sanitizer.exe"
 
-Write-Host "=== 1. Configure & Build ==="
-$buildCmd = "set `"PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin;%PATH%`" && call `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" > nul && cd /d `"$Root`" && cmake --preset windows-release && cmake --build build > build\build.log 2>&1"
+if ($FastKernelGate) {
+    Write-Host "=== 1. Configure & Fast Kernel Build (--target momonga) ==="
+    $buildCmd = "set `"PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin;%PATH%`" && call `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" > nul && cd /d `"$Root`" && cmake --preset windows-release && cmake --build build --target momonga > build\build.log 2>&1"
+} else {
+    Write-Host "=== 1. Configure & Build ==="
+    $buildCmd = "set `"PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin;%PATH%`" && call `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" > nul && cd /d `"$Root`" && cmake --preset windows-release && cmake --build build > build\build.log 2>&1"
+}
 cmd /c $buildCmd
 if ($LASTEXITCODE -ne 0) {
     Get-Content "$Root\build\build.log" -Tail 60
@@ -27,8 +33,10 @@ $gpuLintArgs = @(
     "--check-ptxas", "$Root\build\build.log",
     "--check-warnings", "$Root\build\build.log"
 )
-if ($RequirePtxas) {
+if ($RequirePtxas -or $FastKernelGate) {
     $gpuLintArgs += "--require-ptxas"
+    $gpuLintArgs += "--ptxas-exe"
+    $gpuLintArgs += "$Root\build\momonga.exe"
 }
 & $Python @gpuLintArgs
 if ($LASTEXITCODE -ne 0) { throw "GPU lint, warning, or ptxas spill check failed" }
@@ -38,6 +46,11 @@ $srcFiles = Get-ChildItem -Path "$Root\src","$Root\tests" -Recurse -Include *.h,
 & $ClangFormat --dry-run --Werror $srcFiles
 if ($LASTEXITCODE -ne 0) { throw "clang-format check failed" }
 Write-Host "clang-format: OK ($($srcFiles.Count) files)"
+
+if ($FastKernelGate) {
+    Write-Host "Fast kernel gate passed!"
+    return
+}
 
 Write-Host "=== 4. clang-tidy Check ==="
 $hostCpp = Get-ChildItem -Path "$Root\src" -Recurse -Filter "*.cpp" | Sort-Object FullName | ForEach-Object { $_.FullName }
