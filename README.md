@@ -16,6 +16,18 @@ All renders below were rendered at **800×600** on an NVIDIA GeForce RTX 3080 (`
 | ![ReSTIR](docs/renders/05_many_lights_restir_di_gi.png)<br><sub>**Many-Lights Sampling**<br>128 area lights with ReSTIR DI & ReSTIR GI</sub> | ![Caustics](docs/renders/06_path_guiding_sms_caustics.png)<br><sub>**SMS Caustics & Path Guiding**<br>Specular Manifold Sampling & online vMF guiding</sub> | ![Spectral](docs/renders/07_spectral_prism_dispersion.png)<br><sub>**Spectral Dispersion**<br>Hero-wavelength spectral transport & Cauchy flint prism</sub> |
 | ![Bokeh](docs/renders/09_bokeh_polygonal_vignette.png)<br><sub>**Polygonal Bokeh & DoF**<br>6-blade aperture stop, shallow DoF & optical vignetting</sub> | ![Nishita Sky](docs/renders/01_nishita_sky_agx.png)<br><sub>**Nishita Physical Sky**<br>Rayleigh/Mie sky dome, AgX tonemapping & Mitchell filter</sub> | ![PBRT v4](docs/renders/12_pbrtv4_curves_medium.png)<br><sub>**PBRT v4 Scene Loader**<br>`Shape "curve"`, `hair`, `MakeNamedMedium` & dispersion</sub> |
 
+### PBRT v4 Asset Showcase
+
+Rendered directly from native PBRT v4 assets at **1280×720** / **1280×560 @ 256 spp** on an NVIDIA GeForce RTX 3080 (`Backend=OptiX`, 256D Z-Sobol, Mitchell filter, OptiX AI Denoiser):
+
+| | | |
+| :---: | :---: | :---: |
+| ![Kitchen](docs/renders/pbrt4_kitchen.png)<br><sub>**Kitchen** (`10.96 s`)<br>1.41M tris, 18 textures, ReSTIR DI, vMF guiding & AgX</sub> | ![Breakfast Room](docs/renders/pbrt4_breakfast_room.png)<br><sub>**Breakfast Room** (`2.57 s`)<br>270K tris, `distant` sun, `.pfm` IBL, vMF guiding & ACES</sub> | ![Breakfast God-Rays](docs/renders/pbrt4_breakfast_godrays.png)<br><sub>**Breakfast Room (God-Rays)** (`4.12 s`)<br>Henyey–Greenstein fog (`g=0.86`), bloom & AgX</sub> |
+
+| | |
+| :---: | :---: |
+| ![Transparent Machines 675](docs/renders/pbrt4_transparent_machines_675_spectral.png)<br><sub>**Transparent Machines — Frame 675** (`2.36 s`)<br>1.58M tris, 32-bounce 4-λ HWSS Schott `glass-BK7` Sellmeier dispersion</sub> | ![Transparent Machines 542](docs/renders/pbrt4_transparent_machines_542_spectral.png)<br><sub>**Transparent Machines — Frame 542** (`1.32 s`)<br>1.31M tris, 32-bounce 4-λ HWSS Schott `glass-BK7` Sellmeier dispersion</sub> |
+
 ## Architecture & Capabilities
 
 - **Wavefront SoA Pipeline**: Split GPU kernels (`GenerateCameraRays`, closest-hit tracing, `HandleMissRays`, `HandleAreaLightHits`, `EvalMatte`, `EvalGlossy`, `EvalGlassMirror`, `EvalSpecialMaterials`, `StepSubsurface`, `SampleMedium`, `TraceShadowRays`, `UpdateAdaptiveVariance`, `ResolveAOV` & tonemap) using Structure-of-Arrays queues and material-category partitioning (`kMatte`, `kGlossy`, `kGlassMirror`, `kSpecial`) with zero GPU virtual dispatch.
@@ -33,7 +45,7 @@ All renders below were rendered at **800×600** on an NVIDIA GeForce RTX 3080 (`
   - Catmull–Clark subdivision / displacement and cubic B-spline curve primitives (`Shape "curve"`).
 - **Camera, Environment & Post-Processing**:
   - Thin-lens DoF, multi-element spherical lens prescriptions (`--lens-preset double_gauss_50mm`), polygonal aperture stops (`--aperture-blades`), and cosine-4th optical vignetting.
-  - Analytical Nishita sky (`--physical-sky`), `.hdr`/`.exr` IBL, and `.ies` photometric profiles.
+  - Analytical Nishita sky (`--physical-sky`), `.hdr`/`.exr`/`.pfm` IBL, and `.ies` photometric profiles.
   - Physically exact Box, edge-zeroed Gaussian, **signed Mitchell–Netravali** (with negative sharpening lobes via `|f(x)|` importance sampling), and Blackman–Harris pixel filters (`--filter`, `--filter-radius`, `--filter-sigma`, `--filter-b`, `--filter-c`); **ACES**, **AgX**, **Khronos PBR Neutral**, **Reinhard**, and linear tonemappers; HDR bloom; temporal & tiled **OptiX AI** (with 2D motion vectors) & **OIDN 2.3** denoising; and single- or **13-layer** uncompressed OpenEXR output (`--exr-multilayer`).
 - **Scene Format Support**:
   - Built-in scenes (`cornell`, `materials`, `many_lights`, `volumes`, `showcase`) plus loaders for **PBRT v3/v4**, **OpenUSD ASCII (`.usda`)**, **glTF 2.0 / GLB**, **MaterialX (`.mtlx`)**, **Wavefront OBJ/MTL**, and **PLY**, with interactive GLFW + ImGui preview.
