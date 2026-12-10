@@ -41,6 +41,7 @@ enum class AOVViewMode : int {
 struct RenderSettings {
     int maxDepth = 8;
     int rrStartDepth = 3;
+    int sssMaxSteps = 128;
     TonemapMode tonemap = TonemapMode::kACES;
     AOVViewMode aovMode = AOVViewMode::kBeauty;
     float exposure = 0.0f;
@@ -155,6 +156,7 @@ private:
     MaterialEvalQueue glossyQueue_;
     MaterialEvalQueue glassMirrorQueue_;
     MaterialEvalQueue specialMatQueue_;
+    SssRayQueue sssRayQueues_[2];
     SubsurfaceWalkQueue sssWalkQueue_;
     MediumRayQueue mediumRayQueue_;
     ShadowRayQueue shadowQueue_;
@@ -212,6 +214,7 @@ private:
     uint32_t smsAllocatedPixels_ = 0u;
 
     // Phase 6: Spectral sidecar allocation + GPU Bloom ping-pong buffers
+    void EnsureSssAllocated(uint32_t capacity, bool spectral);
     void EnsureSpectralAllocated();
     void EnsureBloomAllocated(uint32_t pixelCount);
     DeviceBuffer<float> bloomBufA_;
@@ -224,6 +227,7 @@ private:
     cudaStream_t stream_ = nullptr;
     unsigned long long* hPinnedRays_ = nullptr;
     uint32_t* hPinnedConverged_ = nullptr;
+    uint32_t* hPinnedSssCount_ = nullptr;
 };
 
 } // namespace pbrt

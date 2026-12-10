@@ -774,6 +774,9 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
     bool remapRoughness = GetBool(params, "remaproughness", true);
     GpuMaterial gm{};
     GpuMaterialSpectral matSpec{};
+    GpuMaterialExt matExt{};
+    InitDefaultMaterialExt(&matExt);
+    bool hasMatExt = false;
 
     if (lower == "none" || lower.empty()) {
         gm = MakeGlassMaterial(Vec3f(0.0f), Vec3f(1.0f), 1.0f, 0.0f);
@@ -864,31 +867,209 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
             matSpec.albedoSpdId = TryRegisterParamSpd(params, "reflectance", baseDir, out);
         }
         if (roughTex >= 0) gm.flags |= kMatFlagAnisoRoughTex;
-    } else if (lower == "coateddiffuse") {
-        Vec3f alb = resolveColor("reflectance", GetSpectrum(params, "Kd", baseDir, Vec3f(0.5f)),
-                                 &albedoTex);
-        float rU = 0.1f;
-        float rV = 0.1f;
-        resolveRoughPair(0.1f, 0.1f, remapRoughness, false, &rU, &rV, &roughTex);
-        gm = MakePrincipledMaterial(alb, 0.0f, rU, GetFloat(params, "eta", 1.5f), rV);
-        gm.clearcoat = Clamp(GetFloat(params, "thickness", 0.6f), 0.1f, 1.0f);
-        gm.clearcoatRoughness = Clamp(GetFloat(params, "roughness", 0.08f), 0.02f, 1.0f);
-    } else if (lower == "hair") {
-        float melanin = 0.0f;
-        if (params.find("eumelanin") != params.end()) {
-            melanin = Clamp(GetFloat(params, "eumelanin", 0.4f), 0.05f, 1.0f);
+    } else if (lower == "coateddiffuse" || lower == "coatedconductor") {
+        auto resolvePrefixedRoughPair = [&](const std::string& prefix, bool fallbackUnprefixed,
+                                            float defU, float defV, bool remap, bool allowZero,
+                                            float* outU, float* outV, int32_t* roughTexOut) {
+            std::string kU = prefix + "uroughness";
+            std::string kV = prefix + "vroughness";
+            std::string kR = prefix + "roughness";
+            bool hasPref = (params.find(kU) != params.end()) || (params.find(kV) != params.end()) ||
+                           (params.find(kR) != params.end());
+            if (!hasPref && fallbackUnprefixed) {
+                resolveRoughPair(defU, defV, remap, allowZero, outU, outV, roughTexOut);
+                return;
+            }
+            std::string uRef = GetTextureRef(params, kU);
+            std::string vRef = GetTextureRef(params, kV);
+            std::string rRef = GetTextureRef(params, kR);
+            if (uRef.empty()) uRef = rRef;
+            if (vRef.empty()) vRef = rRef;
+
+            bool uHasImg = !uRef.empty() && texMap.count(uRef) > 0 && texMap.at(uRef).hasImage;
+            bool vHasImg = !vRef.empty() && texMap.count(vRef) > 0 && texMap.at(vRef).hasImage;
+
+            float uDef = GetFloat(params, kR, defU);
+            float vDef = GetFloat(params, kR, defV);
+            PbrtTexture uTex = ResolveTexOrFloat(params, kU, texMap, GetFloat(params, kU, uDef));
+            PbrtTexture vTex = ResolveTexOrFloat(params, kV, texMap, GetFloat(params, kV, vDef));
+            if (uRef == rRef && !rRef.empty()) {
+                auto it = texMap.find(rRef);
+                if (it != texMap.end()) uTex = it->second;
+            }
+            if (vRef == rRef && !rRef.empty()) {
+                auto it = texMap.find(rRef);
+                if (it != texMap.end()) vTex = it->second;
+            }
+
+            if (uHasImg || vHasImg) {
+                *outU = 1.0f;
+                *outV = 1.0f;
+                if (roughTexOut != nullptr) {
+                    *roughTexOut = BakeRoughnessTexture(uTex, vTex, remap, out);
+                }
+            } else {
+                *outU = ConvertPbrtRoughness(uTex.constFloat, remap, allowZero);
+                *outV = ConvertPbrtRoughness(vTex.constFloat, remap, allowZero);
+            }
+        };
+
+        auto pushChildMaterial = [&](const GpuMaterial& childMat,
+                                     const GpuMaterialSpectral& childSpec) -> uint32_t {
+            uint32_t childId = static_cast<uint32_t>(out->materials.size());
+            out->materials.push_back(childMat);
+            if (out->materialSpectral.size() < out->materials.size()) {
+                out->materialSpectral.resize(out->materials.size());
+            }
+            out->materialSpectral[childId] = childSpec;
+            if (!out->materialExt.empty()) {
+                GpuMaterialExt defExt{};
+                InitDefaultMaterialExt(&defExt);
+                if (out->materialExt.size() < out->materials.size()) {
+                    out->materialExt.resize(out->materials.size(), defExt);
+                }
+            }
+            return childId;
+        };
+
+        GpuMaterial botMat{};
+        GpuMaterialSpectral botSpec{};
+        if (lower == "coateddiffuse") {
+            int32_t botAlbedoTex = -1;
+            Vec3f kd = resolveColor("reflectance", GetSpectrum(params, "Kd", baseDir, Vec3f(0.5f)),
+                                    &botAlbedoTex);
+            if (botAlbedoTex < 0) kd = resolveColor("Kd", kd, &botAlbedoTex);
+            float diffRough = Clamp(GetFloat(params, "sigma", 0.0f) / 90.0f, 0.0f, 1.0f);
+            if (params.find("diffuse.roughness") != params.end()) {
+                diffRough = Clamp(GetFloat(params, "diffuse.roughness", diffRough), 0.0f, 1.0f);
+            }
+            botMat = MakeMatteMaterial(kd, diffRough);
+            botMat.albedoTexId = botAlbedoTex;
+            if (botAlbedoTex < 0) {
+                botSpec.albedoSpdId = TryRegisterParamSpd(params, "reflectance", baseDir, out);
+                if (botSpec.albedoSpdId < 0) {
+                    botSpec.albedoSpdId = TryRegisterParamSpd(params, "Kd", baseDir, out);
+                }
+            }
         } else {
-            Vec3f sig = GetSpectrum(params, "sigma_a", baseDir, Vec3f(0.3f));
-            melanin = Clamp(Luminance(sig), 0.05f, 1.0f);
+            // coatedconductor
+            Vec3f cEta = GetSpectrum(params, "conductor.eta", baseDir, Vec3f(0.27f, 0.68f, 1.22f));
+            Vec3f cK = GetSpectrum(params, "conductor.k", baseDir, Vec3f(3.60f, 2.63f, 2.29f));
+            int32_t cReflTex = -1;
+            Vec3f cRefl = resolveColor("conductor.reflectance", Vec3f(-1.0f), &cReflTex);
+            float cRU = 0.01f;
+            float cRV = 0.01f;
+            int32_t cRoughTex = -1;
+            resolvePrefixedRoughPair("conductor.", false, 0.01f, 0.01f, remapRoughness, true, &cRU,
+                                     &cRV, &cRoughTex);
+            if (cRefl.x >= 0.0f) {
+                Vec3f r = ClampVec(cRefl, 1e-4f, 0.9999f);
+                Vec3f nMet((1.0f - r.x) / (1.0f + r.x), (1.0f - r.y) / (1.0f + r.y),
+                           (1.0f - r.z) / (1.0f + r.z));
+                Vec3f kMet(2.0f * sqrtf(r.x) / (1.0f + r.x), 2.0f * sqrtf(r.y) / (1.0f + r.y),
+                           2.0f * sqrtf(r.z) / (1.0f + r.z));
+                botMat = MakeMetalMaterial(nMet, kMet, cRU, cRV);
+                botMat.albedo = cRefl;
+                botMat.albedoTexId = cReflTex;
+            } else {
+                botMat = MakeMetalMaterial(cEta, cK, cRU, cRV);
+                botSpec.etaSpdId = TryRegisterParamSpd(params, "conductor.eta", baseDir, out);
+                botSpec.kSpdId = TryRegisterParamSpd(params, "conductor.k", baseDir, out);
+            }
+            botMat.roughMetalTexId = cRoughTex;
+            if (cRoughTex >= 0) botMat.flags |= kMatFlagAnisoRoughTex;
         }
-        float pheo = Clamp(GetFloat(params, "pheomelanin", 0.5f), 0.0f, 1.0f);
-        gm = MakeHairMaterial(melanin, pheo, GetFloat(params, "beta_m", 0.3f),
-                              GetFloat(params, "beta_n", 0.3f));
+
+        uint32_t childId = pushChildMaterial(botMat, botSpec);
+        float coatEta =
+            fmaxf(1.0f, GetFloat(params, "interface.eta", GetFloat(params, "eta", 1.5f)));
+        float coatRU = 0.02f;
+        float coatRV = 0.02f;
+        resolvePrefixedRoughPair("interface.", true, 0.02f, 0.02f, remapRoughness, true, &coatRU,
+                                 &coatRV, &roughTex);
+        float thickness = fmaxf(0.0f, GetFloat(params, "thickness", 0.01f));
+        Vec3f sigmaA(0.0f);
+        if (params.find("sigma_a") != params.end()) {
+            sigmaA = Max(GetSpectrum(params, "sigma_a", baseDir, Vec3f(0.0f)), Vec3f(0.0f));
+        } else if (params.find("albedo") != params.end()) {
+            Vec3f lAlb = ClampVec(GetSpectrum(params, "albedo", baseDir, Vec3f(1.0f)), 1e-4f, 1.0f);
+            sigmaA = Vec3f(-logf(lAlb.x), -logf(lAlb.y), -logf(lAlb.z));
+        }
+        gm = MakeLayeredMaterial(childId, coatEta, coatRU, thickness, sigmaA);
+        gm.roughnessV = coatRV;
+        gm.albedo = botMat.albedo;
+        if (roughTex >= 0) gm.flags |= kMatFlagAnisoRoughTex;
+    } else if (lower == "hair") {
+        float betaM = GetFloat(params, "beta_m", 0.3f);
+        float betaN = GetFloat(params, "beta_n", 0.3f);
+        float eta = GetFloat(params, "eta", 1.55f);
+        float alpha = GetFloat(params, "alpha", 2.0f);
+        matExt.hairCuticleAngle = alpha;
+        matExt.hairMedullaWeight = Clamp(GetFloat(params, "medulla", 0.0f), 0.0f, 1.0f);
+        matExt.hairMedullaRadius = Clamp(GetFloat(params, "medulla_radius", 0.5f), 0.05f, 0.95f);
+        matExt.hairDualScatter = Clamp(GetFloat(params, "dual_scatter", 0.0f), 0.0f, 1.0f);
+        if (params.find("sigma_a") != params.end()) {
+            Vec3f sig = Max(GetSpectrum(params, "sigma_a", baseDir, Vec3f(0.0f)), Vec3f(0.0f));
+            gm = MakeHairMaterial(0.0f, 0.0f, betaM, betaN, eta);
+            matExt.hairSigmaA = sig;
+            matExt.hairColorMode = 1u;
+            gm.albedo = Vec3f(expf(-sig.x * 2.0f), expf(-sig.y * 2.0f), expf(-sig.z * 2.0f));
+        } else if (params.find("color") != params.end()) {
+            Vec3f col =
+                ClampVec(GetSpectrum(params, "color", baseDir, Vec3f(0.3f)), 1e-4f, 0.9999f);
+            gm = MakeHairMaterial(0.0f, 0.0f, betaM, betaN, eta);
+            matExt.hairSigmaA = col;
+            matExt.hairColorMode = 2u;
+            gm.albedo = col;
+        } else if (params.find("eumelanin") != params.end() ||
+                   params.find("pheomelanin") != params.end()) {
+            float eu = (params.find("eumelanin") != params.end())
+                           ? fmaxf(0.0f, GetFloat(params, "eumelanin", 0.0f))
+                           : 0.0f;
+            float ph = (params.find("pheomelanin") != params.end())
+                           ? fmaxf(0.0f, GetFloat(params, "pheomelanin", 0.0f))
+                           : 0.0f;
+            gm = MakeHairMaterial(eu, ph, betaM, betaN, eta);
+            matExt.hairColorMode = 3u;
+            Vec3f approxSig = eu * Vec3f(0.419f, 0.697f, 1.37f) + ph * Vec3f(0.187f, 0.400f, 1.05f);
+            gm.albedo = Vec3f(expf(-approxSig.x), expf(-approxSig.y), expf(-approxSig.z));
+        } else {
+            float eu = 1.3f;
+            float ph = 0.0f;
+            gm = MakeHairMaterial(eu, ph, betaM, betaN, eta);
+            matExt.hairColorMode = 3u;
+            Vec3f approxSig = eu * Vec3f(0.419f, 0.697f, 1.37f);
+            gm.albedo = Vec3f(expf(-approxSig.x), expf(-approxSig.y), expf(-approxSig.z));
+        }
+        gm.flags |= kMatFlagHasExt;
+        hasMatExt = true;
     } else if (lower == "subsurface") {
         Vec3f alb = resolveColor("reflectance", GetSpectrum(params, "Kd", baseDir, Vec3f(0.75f)),
                                  &albedoTex);
-        Vec3f mfp = GetSpectrum(params, "mfp", baseDir, Vec3f(0.05f));
-        gm = MakeSubsurfaceMaterial(alb, mfp, GetFloat(params, "eta", 1.4f));
+        int32_t mfpTex = -1;
+        Vec3f mfp = resolveColor("mfp", Vec3f(0.05f), &mfpTex);
+        float eta = fmaxf(1.001f, GetFloat(params, "eta", 1.4f));
+        float g = Clamp(GetFloat(params, "g", 0.0f), -0.99f, 0.99f);
+        float rU = 0.0f;
+        float rV = 0.0f;
+        resolveRoughPair(0.0f, 0.0f, remapRoughness, true, &rU, &rV, &roughTex);
+        gm = MakeSubsurfaceMaterial(alb, mfp, eta, g);
+        gm.roughness = rU;
+        gm.roughnessV = rV;
+        if (roughTex >= 0) gm.flags |= kMatFlagAnisoRoughTex;
+        matExt.sssScale = fmaxf(1e-4f, GetFloat(params, "scale", 1.0f));
+        matExt.sssMfpTexId = mfpTex;
+        std::string modeStr =
+            ToLower(GetString(params, "mode", GetString(params, "method", "randomwalk")));
+        if (modeStr == "diffusion" || modeStr == "burley") {
+            matExt.sssMode = 2u;
+        } else if (modeStr == "standard" || modeStr == "classical") {
+            matExt.sssMode = 1u;
+        } else {
+            matExt.sssMode = 0u;
+        }
+        gm.flags |= kMatFlagHasExt;
+        hasMatExt = true;
     } else if (lower == "plastic") {
         Vec3f kd = resolveColor("Kd", Vec3f(0.25f), &albedoTex);
         Vec3f ks = resolveColor("Ks", Vec3f(0.25f), &specTex);
@@ -1039,6 +1220,16 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         gm = MakeMatteMaterial(kd, Clamp(sigma / 90.0f, 0.0f, 1.0f));
     }
 
+    float tfThick =
+        GetFloat(params, "thinfilm_thickness", GetFloat(params, "iridescence_thickness", 0.0f));
+    float tfIrid = GetFloat(params, "iridescence", (tfThick > 1.0f) ? 1.0f : 0.0f);
+    if (tfIrid > 1e-4f && tfThick > 1e-3f) {
+        gm.iridescence = Clamp(tfIrid, 0.0f, 1.0f);
+        gm.iridescenceIor = fmaxf(
+            1.01f, GetFloat(params, "thinfilm_ior", GetFloat(params, "iridescence_ior", 1.38f)));
+        gm.iridescenceThicknessNm = tfThick;
+    }
+
     gm.albedoTexId = albedoTex;
     gm.specularTexId = specTex;
     gm.roughMetalTexId = roughTex;
@@ -1050,6 +1241,14 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         out->materialSpectral.resize(out->materials.size());
     }
     out->materialSpectral[id] = matSpec;
+    if (hasMatExt || !out->materialExt.empty()) {
+        GpuMaterialExt defExt{};
+        InitDefaultMaterialExt(&defExt);
+        if (out->materialExt.size() < out->materials.size()) {
+            out->materialExt.resize(out->materials.size(), defExt);
+        }
+        out->materialExt[id] = matExt;
+    }
     return id;
 }
 

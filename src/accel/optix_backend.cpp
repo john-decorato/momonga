@@ -96,24 +96,31 @@ struct OptixBackend::Impl {
 
     OptixProgramGroup raygenClosestPg = nullptr;
     OptixProgramGroup raygenShadowPg = nullptr;
+    OptixProgramGroup raygenSssPg = nullptr;
     OptixProgramGroup missClosestPg = nullptr;
     OptixProgramGroup missShadowPg = nullptr;
     OptixProgramGroup hitOpaqueClosestPg = nullptr;
     OptixProgramGroup hitOpaqueShadowPg = nullptr;
+    OptixProgramGroup hitOpaqueSssPg = nullptr;
     OptixProgramGroup hitAlphaClosestPg = nullptr;
     OptixProgramGroup hitAlphaShadowPg = nullptr;
+    OptixProgramGroup hitAlphaSssPg = nullptr;
     OptixProgramGroup hitSphereClosestPg = nullptr;
     OptixProgramGroup hitSphereShadowPg = nullptr;
+    OptixProgramGroup hitSphereSssPg = nullptr;
     OptixProgramGroup hitCurveClosestPg = nullptr;
     OptixProgramGroup hitCurveShadowPg = nullptr;
+    OptixProgramGroup hitCurveSssPg = nullptr;
 
     DeviceBuffer<uint8_t> raygenClosestSbt;
     DeviceBuffer<uint8_t> raygenShadowSbt;
+    DeviceBuffer<uint8_t> raygenSssSbt;
     DeviceBuffer<uint8_t> missSbt;
     DeviceBuffer<uint8_t> hitgroupSbt;
 
     OptixShaderBindingTable sbtClosest{};
     OptixShaderBindingTable sbtShadow{};
+    OptixShaderBindingTable sbtSss{};
 
     DeviceBuffer<OptixLaunchParams> dParamsRing;
     OptixLaunchParams* hParamsRing = nullptr;
@@ -226,24 +233,30 @@ void OptixBackend::Shutdown() {
         impl_->tempBuffer.Free();
         impl_->raygenClosestSbt.Free();
         impl_->raygenShadowSbt.Free();
+        impl_->raygenSssSbt.Free();
         impl_->missSbt.Free();
         impl_->hitgroupSbt.Free();
 
         if (impl_->pipeline != nullptr) optixPipelineDestroy(impl_->pipeline);
         if (impl_->raygenClosestPg != nullptr) optixProgramGroupDestroy(impl_->raygenClosestPg);
         if (impl_->raygenShadowPg != nullptr) optixProgramGroupDestroy(impl_->raygenShadowPg);
+        if (impl_->raygenSssPg != nullptr) optixProgramGroupDestroy(impl_->raygenSssPg);
         if (impl_->missClosestPg != nullptr) optixProgramGroupDestroy(impl_->missClosestPg);
         if (impl_->missShadowPg != nullptr) optixProgramGroupDestroy(impl_->missShadowPg);
         if (impl_->hitOpaqueClosestPg != nullptr)
             optixProgramGroupDestroy(impl_->hitOpaqueClosestPg);
         if (impl_->hitOpaqueShadowPg != nullptr) optixProgramGroupDestroy(impl_->hitOpaqueShadowPg);
+        if (impl_->hitOpaqueSssPg != nullptr) optixProgramGroupDestroy(impl_->hitOpaqueSssPg);
         if (impl_->hitAlphaClosestPg != nullptr) optixProgramGroupDestroy(impl_->hitAlphaClosestPg);
         if (impl_->hitAlphaShadowPg != nullptr) optixProgramGroupDestroy(impl_->hitAlphaShadowPg);
+        if (impl_->hitAlphaSssPg != nullptr) optixProgramGroupDestroy(impl_->hitAlphaSssPg);
         if (impl_->hitSphereClosestPg != nullptr)
             optixProgramGroupDestroy(impl_->hitSphereClosestPg);
         if (impl_->hitSphereShadowPg != nullptr) optixProgramGroupDestroy(impl_->hitSphereShadowPg);
+        if (impl_->hitSphereSssPg != nullptr) optixProgramGroupDestroy(impl_->hitSphereSssPg);
         if (impl_->hitCurveClosestPg != nullptr) optixProgramGroupDestroy(impl_->hitCurveClosestPg);
         if (impl_->hitCurveShadowPg != nullptr) optixProgramGroupDestroy(impl_->hitCurveShadowPg);
+        if (impl_->hitCurveSssPg != nullptr) optixProgramGroupDestroy(impl_->hitCurveSssPg);
         if (impl_->curveIsModule != nullptr) optixModuleDestroy(impl_->curveIsModule);
         if (impl_->module != nullptr) optixModuleDestroy(impl_->module);
         impl_->context = nullptr; // Owned by shared OptixBackend cache
@@ -327,6 +340,11 @@ bool OptixBackend::Initialize() {
     rgShadowDesc.raygen.module = impl_->module;
     rgShadowDesc.raygen.entryFunctionName = "__raygen__shadow";
 
+    OptixProgramGroupDesc rgSssDesc{};
+    rgSssDesc.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    rgSssDesc.raygen.module = impl_->module;
+    rgSssDesc.raygen.entryFunctionName = "__raygen__sss";
+
     OptixProgramGroupDesc missClosestDesc{};
     missClosestDesc.kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
     missClosestDesc.miss.module = impl_->module;
@@ -345,6 +363,13 @@ bool OptixBackend::Initialize() {
     OptixProgramGroupDesc hgOpaqueShadowDesc{};
     hgOpaqueShadowDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
 
+    OptixProgramGroupDesc hgOpaqueSssDesc{};
+    hgOpaqueSssDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    hgOpaqueSssDesc.hitgroup.moduleCH = impl_->module;
+    hgOpaqueSssDesc.hitgroup.entryFunctionNameCH = "__closesthit__closest";
+    hgOpaqueSssDesc.hitgroup.moduleAH = impl_->module;
+    hgOpaqueSssDesc.hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
+
     OptixProgramGroupDesc hgAlphaClosestDesc{};
     hgAlphaClosestDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
     hgAlphaClosestDesc.hitgroup.moduleCH = impl_->module;
@@ -357,6 +382,13 @@ bool OptixBackend::Initialize() {
     hgAlphaShadowDesc.hitgroup.moduleAH = impl_->module;
     hgAlphaShadowDesc.hitgroup.entryFunctionNameAH = "__anyhit__alpha_shadow";
 
+    OptixProgramGroupDesc hgAlphaSssDesc{};
+    hgAlphaSssDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    hgAlphaSssDesc.hitgroup.moduleCH = impl_->module;
+    hgAlphaSssDesc.hitgroup.entryFunctionNameCH = "__closesthit__closest";
+    hgAlphaSssDesc.hitgroup.moduleAH = impl_->module;
+    hgAlphaSssDesc.hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
+
     OptixProgramGroupDesc hgSphereClosestDesc{};
     hgSphereClosestDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
     hgSphereClosestDesc.hitgroup.moduleCH = impl_->module;
@@ -368,6 +400,15 @@ bool OptixBackend::Initialize() {
     hgSphereShadowDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
     hgSphereShadowDesc.hitgroup.moduleIS = impl_->module;
     hgSphereShadowDesc.hitgroup.entryFunctionNameIS = "__intersection__sphere";
+
+    OptixProgramGroupDesc hgSphereSssDesc{};
+    hgSphereSssDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    hgSphereSssDesc.hitgroup.moduleCH = impl_->module;
+    hgSphereSssDesc.hitgroup.entryFunctionNameCH = "__closesthit__sphere";
+    hgSphereSssDesc.hitgroup.moduleAH = impl_->module;
+    hgSphereSssDesc.hitgroup.entryFunctionNameAH = "__anyhit__sss_sphere";
+    hgSphereSssDesc.hitgroup.moduleIS = impl_->module;
+    hgSphereSssDesc.hitgroup.entryFunctionNameIS = "__intersection__sphere";
 
     OptixProgramGroupDesc hgCurveClosestDesc{};
     hgCurveClosestDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
@@ -383,27 +424,39 @@ bool OptixBackend::Initialize() {
     hgCurveShadowDesc.hitgroup.entryFunctionNameAH = "__anyhit__curve_shadow";
     hgCurveShadowDesc.hitgroup.moduleIS = impl_->curveIsModule;
 
+    OptixProgramGroupDesc hgCurveSssDesc{};
+    hgCurveSssDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    hgCurveSssDesc.hitgroup.moduleAH = impl_->module;
+    hgCurveSssDesc.hitgroup.entryFunctionNameAH = "__anyhit__sss_ignore";
+    hgCurveSssDesc.hitgroup.moduleIS = impl_->curveIsModule;
+
     if (!makePg(rgClosestDesc, &impl_->raygenClosestPg) ||
-        !makePg(rgShadowDesc, &impl_->raygenShadowPg) ||
+        !makePg(rgShadowDesc, &impl_->raygenShadowPg) || !makePg(rgSssDesc, &impl_->raygenSssPg) ||
         !makePg(missClosestDesc, &impl_->missClosestPg) ||
         !makePg(missShadowDesc, &impl_->missShadowPg) ||
         !makePg(hgOpaqueClosestDesc, &impl_->hitOpaqueClosestPg) ||
         !makePg(hgOpaqueShadowDesc, &impl_->hitOpaqueShadowPg) ||
+        !makePg(hgOpaqueSssDesc, &impl_->hitOpaqueSssPg) ||
         !makePg(hgAlphaClosestDesc, &impl_->hitAlphaClosestPg) ||
         !makePg(hgAlphaShadowDesc, &impl_->hitAlphaShadowPg) ||
+        !makePg(hgAlphaSssDesc, &impl_->hitAlphaSssPg) ||
         !makePg(hgSphereClosestDesc, &impl_->hitSphereClosestPg) ||
         !makePg(hgSphereShadowDesc, &impl_->hitSphereShadowPg) ||
+        !makePg(hgSphereSssDesc, &impl_->hitSphereSssPg) ||
         !makePg(hgCurveClosestDesc, &impl_->hitCurveClosestPg) ||
-        !makePg(hgCurveShadowDesc, &impl_->hitCurveShadowPg)) {
+        !makePg(hgCurveShadowDesc, &impl_->hitCurveShadowPg) ||
+        !makePg(hgCurveSssDesc, &impl_->hitCurveSssPg)) {
         Shutdown();
         return false;
     }
 
     OptixProgramGroup allPgs[] = {
-        impl_->raygenClosestPg,   impl_->raygenShadowPg,     impl_->missClosestPg,
-        impl_->missShadowPg,      impl_->hitOpaqueClosestPg, impl_->hitOpaqueShadowPg,
-        impl_->hitAlphaClosestPg, impl_->hitAlphaShadowPg,   impl_->hitSphereClosestPg,
-        impl_->hitSphereShadowPg, impl_->hitCurveClosestPg,  impl_->hitCurveShadowPg,
+        impl_->raygenClosestPg,   impl_->raygenShadowPg, impl_->raygenSssPg,
+        impl_->missClosestPg,     impl_->missShadowPg,   impl_->hitOpaqueClosestPg,
+        impl_->hitOpaqueShadowPg, impl_->hitOpaqueSssPg, impl_->hitAlphaClosestPg,
+        impl_->hitAlphaShadowPg,  impl_->hitAlphaSssPg,  impl_->hitSphereClosestPg,
+        impl_->hitSphereShadowPg, impl_->hitSphereSssPg, impl_->hitCurveClosestPg,
+        impl_->hitCurveShadowPg,  impl_->hitCurveSssPg,
     };
 
     OptixPipelineLinkOptions linkOpts{};
@@ -447,23 +500,29 @@ bool OptixBackend::Initialize() {
         return false;
     }
 
-    // Build compact SBT records
+    // Build compact SBT records (3 ray types: 0=closest, 1=shadow, 2=sss)
     EmptyRecord rgClosestRec{};
     EmptyRecord rgShadowRec{};
+    EmptyRecord rgSssRec{};
     EmptyRecord missRecs[2]{};
-    EmptyRecord hgRecs[8]{};
+    EmptyRecord hgRecs[12]{};
     if (!OPTIX_OK(optixSbtRecordPackHeader(impl_->raygenClosestPg, &rgClosestRec)) ||
         !OPTIX_OK(optixSbtRecordPackHeader(impl_->raygenShadowPg, &rgShadowRec)) ||
+        !OPTIX_OK(optixSbtRecordPackHeader(impl_->raygenSssPg, &rgSssRec)) ||
         !OPTIX_OK(optixSbtRecordPackHeader(impl_->missClosestPg, &missRecs[0])) ||
         !OPTIX_OK(optixSbtRecordPackHeader(impl_->missShadowPg, &missRecs[1])) ||
         !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitOpaqueClosestPg, &hgRecs[0])) ||
         !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitOpaqueShadowPg, &hgRecs[1])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitAlphaClosestPg, &hgRecs[2])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitAlphaShadowPg, &hgRecs[3])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitSphereClosestPg, &hgRecs[4])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitSphereShadowPg, &hgRecs[5])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitCurveClosestPg, &hgRecs[6])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitCurveShadowPg, &hgRecs[7]))) {
+        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitOpaqueSssPg, &hgRecs[2])) ||
+        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitAlphaClosestPg, &hgRecs[3])) ||
+        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitAlphaShadowPg, &hgRecs[4])) ||
+        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitAlphaSssPg, &hgRecs[5])) ||
+        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitSphereClosestPg, &hgRecs[6])) ||
+        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitSphereShadowPg, &hgRecs[7])) ||
+        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitSphereSssPg, &hgRecs[8])) ||
+        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitCurveClosestPg, &hgRecs[9])) ||
+        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitCurveShadowPg, &hgRecs[10])) ||
+        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitCurveSssPg, &hgRecs[11]))) {
         Shutdown();
         return false;
     }
@@ -472,6 +531,7 @@ bool OptixBackend::Initialize() {
                                    sizeof(rgClosestRec));
     impl_->raygenShadowSbt.Upload(reinterpret_cast<const uint8_t*>(&rgShadowRec),
                                   sizeof(rgShadowRec));
+    impl_->raygenSssSbt.Upload(reinterpret_cast<const uint8_t*>(&rgSssRec), sizeof(rgSssRec));
     impl_->missSbt.Upload(reinterpret_cast<const uint8_t*>(missRecs), sizeof(missRecs));
     impl_->hitgroupSbt.Upload(reinterpret_cast<const uint8_t*>(hgRecs), sizeof(hgRecs));
 
@@ -481,10 +541,13 @@ bool OptixBackend::Initialize() {
     impl_->sbtClosest.missRecordCount = 2u;
     impl_->sbtClosest.hitgroupRecordBase = reinterpret_cast<CUdeviceptr>(impl_->hitgroupSbt.Data());
     impl_->sbtClosest.hitgroupRecordStrideInBytes = sizeof(EmptyRecord);
-    impl_->sbtClosest.hitgroupRecordCount = 8u;
+    impl_->sbtClosest.hitgroupRecordCount = 12u;
 
     impl_->sbtShadow = impl_->sbtClosest;
     impl_->sbtShadow.raygenRecord = reinterpret_cast<CUdeviceptr>(impl_->raygenShadowSbt.Data());
+
+    impl_->sbtSss = impl_->sbtClosest;
+    impl_->sbtSss.raygenRecord = reinterpret_cast<CUdeviceptr>(impl_->raygenSssSbt.Data());
 
     impl_->dParamsRing.Resize(kParamRingSize);
     CUDA_CHECK(cudaHostAlloc(&impl_->hParamsRing, kParamRingSize * sizeof(OptixLaunchParams),
@@ -763,7 +826,7 @@ static void AppendExtraPrimOptixInstances(OptixTraversableHandle sphereGasHandle
         OptixInstance si{};
         SetIdentityOptixTransform(si.transform);
         si.instanceId = 0u;
-        si.sbtOffset = 4u;
+        si.sbtOffset = 6u;
         si.visibilityMask = 255u;
         si.flags = OPTIX_INSTANCE_FLAG_NONE;
         si.traversableHandle = sphereGasHandle;
@@ -773,7 +836,7 @@ static void AppendExtraPrimOptixInstances(OptixTraversableHandle sphereGasHandle
         OptixInstance ci{};
         SetIdentityOptixTransform(ci.transform);
         ci.instanceId = 0u;
-        ci.sbtOffset = 6u;
+        ci.sbtOffset = 9u;
         ci.visibilityMask = 255u;
         ci.flags = OPTIX_INSTANCE_FLAG_NONE;
         ci.traversableHandle = curveGasHandle;
@@ -1418,6 +1481,14 @@ void OptixBackend::LaunchShadowRays(const OptixLaunchParams& params, uint32_t la
     LaunchOptixPipeline(impl_->pipeline, impl_->hParamsRing, impl_->dParamsRing.Data(),
                         impl_->ringEvents, impl_->ringEventRecorded, ringIdx_, impl_->sbtShadow,
                         params, launchWidth, stream, "Shadow-ray");
+}
+
+void OptixBackend::LaunchSssRays(const OptixLaunchParams& params, uint32_t launchWidth,
+                                 cudaStream_t stream) const {
+    if (!IsReady() || launchWidth == 0u) return;
+    LaunchOptixPipeline(impl_->pipeline, impl_->hParamsRing, impl_->dParamsRing.Data(),
+                        impl_->ringEvents, impl_->ringEventRecorded, ringIdx_, impl_->sbtSss,
+                        params, launchWidth, stream, "SSS-ray");
 }
 
 } // namespace pbrt

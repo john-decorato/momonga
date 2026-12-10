@@ -133,6 +133,7 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
             RemapTexId(&ext.roughnessUTexId, texOffset);
             RemapTexId(&ext.roughnessVTexId, texOffset);
             RemapTexId(&ext.mixAmountTexId, texOffset);
+            RemapTexId(&ext.sssMfpTexId, texOffset);
             if (ext.mixMatId0 < part.materials.size()) ext.mixMatId0 += matOffset;
             if (ext.mixMatId1 < part.materials.size()) ext.mixMatId1 += matOffset;
             targetScene->materialExt.push_back(ext);

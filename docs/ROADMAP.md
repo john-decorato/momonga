@@ -3,7 +3,7 @@
 ## Session pickup
 
 - Read this file (`docs/ROADMAP.md`) for the current milestone order and acceptance targets, and read [`../decisions.tsv`](../decisions.tsv) for recorded choices and measurements.
-- Pick up at milestone **P2.2** (`Hair, Layered, SSS & Thin-Film Overhaul`), which is the next pending item after **P2.1** (`262d34c`).
+- Pick up at milestone **P2.3** (`Lighting, Light BVH, Environment Maps, Sky & IES`), which is the next pending item after **P2.2**.
 - Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -ExtendedSanitizer -StrictOracles -RequirePtxas` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
 
 ## Milestone status
@@ -20,8 +20,8 @@
 | P1.5 | Path Guiding & SMS Caustics Production Upgrades | Done | `fd5f206` | Online EM vMF path guiding and physical SMS caustics |
 | P1.6 | Sampler & Adaptive Sampling Polish | Done | `271d590` | 256D ZSobol, signed filters, tiled adaptive; follow-ups `08652f7`, `937ad33`, `12816d1`, `875ff2c` |
 | P2.1 | Unified Uber-Material (`GpuMaterial` v2) & Core BSDFs | Done | `262d34c` | `GpuMaterialExt`, EON diffuse, F82, LTC sheen, 3D glass MS, Mix/Interface |
-| P2.2 | Hair, Layered, SSS & Thin-Film Overhaul | Next | Pending | Depends on P2.1 |
-| P2.3 | Lighting, Light BVH, Environment Maps, Sky & IES | Pending | Pending | Depends on P2.1 |
+| P2.2 | Hair, Layered, SSS & Thin-Film Overhaul | Done | `main` | Polarized Airy thin-film, full Chiang hair + curve `h`, Guo stochastic `LayeredBxDF`, 128-step Dwivedi/Burley SSS with `objectId` filtering |
+| P2.3 | Lighting, Light BVH, Environment Maps, Sky & IES | Next | Pending | Depends on P2.1 |
 | P2.4 | Participating Media, Sparse Volumes & Nested Dielectrics | Pending | Pending | Depends on P2.1, P1.4 |
 | P2.5 | Camera, Multi-Element Lenses, Motion Blur & Ray Differentials | Pending | Pending | Depends on P1.2, P1.4 |
 | P3.1 | Geometry, Instancing, Animation & Subdivision | Pending | Pending | Depends on P1.2 |
@@ -172,7 +172,7 @@
    - Add runtime stochastic `MixMaterial` (supporting textured masks & heterogeneous BSDFs), zero-bounce `InterfaceMaterial`, and optional Beckmann/GTR/SGGX/measured/Fourier BSDFs.
    - Wire full texture/normal/bump/procedural/emissive-texture support into `EvalSpecialMaterialsKernel` and `roughMetalTexId` into `EvalMatteKernel`.
 
-### [ ] P2.2 Hair, Layered, SSS & Thin-Film Overhaul
+### [x] P2.2 Hair, Layered, SSS & Thin-Film Overhaul
 3. **Hair BSDF** ([hair_bsdf.cuh](../src/materials/hair_bsdf.cuh)):
    - Pass cross-sectional offset `h ∈ [-1, 1]` from curve intersection; implement full Marschner/Chiang (`gammaO`/`gammaT`, Bravais `eta'`, cuticle tilt `alpha`, longitudinal path lengthening, `-ln(1-melanin)` & direct `sigma_a`/color-inversion modes, accurate Bessel I0, spectral support, Dual Scattering, medulla).
 4. **True Stochastic Random-Walk Layered BSDF** ([layered_bsdf.cuh](../src/materials/layered_bsdf.cuh)):

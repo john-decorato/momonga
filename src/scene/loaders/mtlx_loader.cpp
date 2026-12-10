@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -52,10 +53,14 @@ Vec3f ParseVec3Attr(const std::string& s, const Vec3f& defVal) {
 
 } // namespace
 
-bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat) {
+bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat,
+                         std::vector<GpuMaterial>* outMaterials, GpuMaterialExt* outExt) {
     if (outMat == nullptr || xmlContent.empty()) return false;
+    GpuMaterialExt matExt{};
+    InitDefaultMaterialExt(&matExt);
 
     bool foundSurface = false;
+    bool isExplicitLayer = false;
     std::unordered_map<std::string, std::string> inputs;
 
     size_t pos = 0;
@@ -70,6 +75,10 @@ bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat) {
         if (tag.find("standard_surface") != std::string::npos ||
             tag.find("open_pbr_surface") != std::string::npos) {
             foundSurface = true;
+        } else if (tag.rfind("layer ", 0) == 0 || tag == "layer" ||
+                   tag.find("dielectric_bsdf") != std::string::npos) {
+            foundSurface = true;
+            isExplicitLayer = true;
         } else if (foundSurface && (tag.rfind("/standard_surface", 0) == 0 ||
                                     tag.rfind("/open_pbr_surface", 0) == 0)) {
             break;
@@ -98,44 +107,116 @@ bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat) {
     float transmission = Clamp(
         ParseFloatAttr(inputs["transmission"], ParseFloatAttr(inputs["transmission_weight"], 0.0f)),
         0.0f, 1.0f);
-    float sssW = ParseFloatAttr(inputs["subsurface"], 0.0f);
+    float sssW =
+        ParseFloatAttr(inputs["subsurface"], ParseFloatAttr(inputs["subsurface_weight"], 0.0f));
 
+    float coatWeight = Clamp(
+        ParseFloatAttr(inputs["coat"], ParseFloatAttr(inputs["coat_weight"], 0.0f)), 0.0f, 1.0f);
+    float coatRough = Clamp(ParseFloatAttr(inputs["coat_roughness"], 0.1f), 0.0f, 1.0f);
+    float coatIor =
+        fmaxf(1.0f, ParseFloatAttr(inputs["coat_IOR"], ParseFloatAttr(inputs["coat_ior"], 1.5f)));
+    float coatThickness = fmaxf(
+        0.0f, ParseFloatAttr(inputs["coat_thickness"], ParseFloatAttr(inputs["thickness"], 0.01f)));
+    Vec3f coatColor = ClampVec(ParseVec3Attr(inputs["coat_color"], Vec3f(1.0f)), 1e-4f, 1.0f);
+    Vec3f coatSigma(0.0f);
+    if (inputs.count("attenuation_sigma") > 0) {
+        coatSigma = Max(ParseVec3Attr(inputs["attenuation_sigma"], Vec3f(0.0f)), Vec3f(0.0f));
+    } else if (coatColor.x < 0.999f || coatColor.y < 0.999f || coatColor.z < 0.999f) {
+        coatSigma = Vec3f(-std::log(coatColor.x), -std::log(coatColor.y), -std::log(coatColor.z));
+    }
+
+    GpuMaterial baseMat{};
     if (sssW > 0.1f) {
         Vec3f sssRad = ParseVec3Attr(inputs["subsurface_radius"], Vec3f(0.05f));
-        *outMat = MakeSubsurfaceMaterial(baseColor, sssRad * sssW, ior);
+        float sssScale = fmaxf(1e-4f, ParseFloatAttr(inputs["subsurface_scale"], 1.0f));
+        float sssAniso =
+            Clamp(ParseFloatAttr(inputs["subsurface_anisotropy"], 0.0f), -0.99f, 0.99f);
+        baseMat = MakeSubsurfaceMaterial(baseColor, sssRad * sssW, ior, sssAniso);
+        baseMat.roughness = rough;
+        baseMat.roughnessV = rough;
+        matExt.sssScale = sssScale;
+        std::string sssType;
+        if (inputs.count("subsurface_type") > 0) {
+            sssType = inputs["subsurface_type"];
+        } else if (inputs.count("subsurface_mode") > 0) {
+            sssType = inputs["subsurface_mode"];
+        }
+        std::transform(sssType.begin(), sssType.end(), sssType.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (sssType == "diffusion" || sssType == "burley") {
+            matExt.sssMode = 2u;
+        } else if (sssType == "standard" || sssType == "classical") {
+            matExt.sssMode = 1u;
+        } else {
+            matExt.sssMode = 0u;
+        }
+        if (MaterialExtHasNonDefault(matExt)) {
+            baseMat.flags |= kMatFlagHasExt;
+        }
     } else if (transmission > 0.5f && metalness < 0.2f) {
-        *outMat = MakeGlassMaterial(baseColor, ior, rough);
+        baseMat = MakeGlassMaterial(baseColor, ior, rough);
+    } else if (isExplicitLayer && metalness <= 0.01f) {
+        baseMat = MakeMatteMaterial(
+            baseColor, Clamp(ParseFloatAttr(inputs["diffuse_roughness"], 0.0f), 0.0f, 1.0f));
     } else {
-        *outMat = MakePrincipledMaterial(baseColor, metalness, rough, ior);
+        baseMat = MakePrincipledMaterial(baseColor, metalness, rough, ior);
     }
 
-    outMat->clearcoat = Clamp(
-        ParseFloatAttr(inputs["coat"], ParseFloatAttr(inputs["coat_weight"], 0.0f)), 0.0f, 1.0f);
-    outMat->clearcoatRoughness = Clamp(ParseFloatAttr(inputs["coat_roughness"], 0.1f), 0.01f, 1.0f);
-
-    float sheenW = Clamp(ParseFloatAttr(inputs["sheen"], 0.0f), 0.0f, 1.0f);
+    float sheenW = Clamp(
+        ParseFloatAttr(inputs["sheen"], ParseFloatAttr(inputs["fuzz_weight"], 0.0f)), 0.0f, 1.0f);
     if (sheenW > 0.0f) {
-        outMat->sheenColor = ParseVec3Attr(inputs["sheen_color"], Vec3f(1.0f)) * sheenW;
-        outMat->sheenRoughness =
-            Clamp(ParseFloatAttr(inputs["sheen_roughness"], 0.35f), 0.02f, 1.0f);
+        baseMat.sheenColor =
+            ParseVec3Attr(inputs["sheen_color"], ParseVec3Attr(inputs["fuzz_color"], Vec3f(1.0f))) *
+            sheenW;
+        baseMat.sheenRoughness =
+            Clamp(ParseFloatAttr(inputs["sheen_roughness"],
+                                 ParseFloatAttr(inputs["fuzz_roughness"], 0.35f)),
+                  0.02f, 1.0f);
     }
 
-    outMat->iridescenceThicknessNm = ParseFloatAttr(inputs["thin_film_thickness"], 0.0f);
-    if (outMat->iridescenceThicknessNm > 1.0f) {
-        outMat->iridescence = 1.0f;
-        outMat->iridescenceIor = fmaxf(1.05f, ParseFloatAttr(inputs["thin_film_ior"], 1.4f));
+    float thinFilmThick = ParseFloatAttr(inputs["thin_film_thickness"], 0.0f);
+    float thinFilmW = ParseFloatAttr(inputs["thin_film_weight"], 1.0f);
+    float thinFilmIor = fmaxf(1.05f, ParseFloatAttr(inputs["thin_film_ior"], 1.4f));
+    if (thinFilmThick > 1.0f && thinFilmW > 1e-4f) {
+        baseMat.iridescenceThicknessNm = thinFilmThick;
+        baseMat.iridescence = Clamp(thinFilmW, 0.0f, 1.0f);
+        baseMat.iridescenceIor = thinFilmIor;
     }
 
-    outMat->dispersionAbbe = fmaxf(0.0f, ParseFloatAttr(inputs["dispersion_abbe_number"], 0.0f));
+    baseMat.dispersionAbbe = fmaxf(0.0f, ParseFloatAttr(inputs["dispersion_abbe_number"], 0.0f));
+
+    bool promoteToLayered =
+        isExplicitLayer || (outMaterials != nullptr && coatWeight >= 0.99f && sssW <= 0.1f);
+    if (promoteToLayered) {
+        uint32_t botId = 0xFFFFFFFFu;
+        if (outMaterials != nullptr) {
+            botId = static_cast<uint32_t>(outMaterials->size());
+            outMaterials->push_back(baseMat);
+        }
+        *outMat = MakeLayeredMaterial(botId, coatIor, coatRough, coatThickness, coatSigma);
+        outMat->albedo = baseMat.albedo;
+        if (thinFilmThick > 1.0f && thinFilmW > 1e-4f) {
+            outMat->iridescenceThicknessNm = thinFilmThick;
+            outMat->iridescence = Clamp(thinFilmW, 0.0f, 1.0f);
+            outMat->iridescenceIor = thinFilmIor;
+        }
+        return true;
+    }
+
+    baseMat.clearcoat = coatWeight;
+    baseMat.clearcoatRoughness = Clamp(coatRough, 0.01f, 1.0f);
+    *outMat = baseMat;
+    if (outExt != nullptr) *outExt = matExt;
     return true;
 }
 
-bool LoadMaterialXFile(const std::string& path, GpuMaterial* outMat) {
+bool LoadMaterialXFile(const std::string& path, GpuMaterial* outMat,
+                       std::vector<GpuMaterial>* outMaterials, GpuMaterialExt* outExt) {
     std::ifstream in(path);
     if (!in.is_open()) return false;
     std::ostringstream ss;
     ss << in.rdbuf();
-    return LoadMaterialXString(ss.str(), outMat);
+    return LoadMaterialXString(ss.str(), outMat, outMaterials, outExt);
 }
 
 } // namespace pbrt

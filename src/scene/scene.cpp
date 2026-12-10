@@ -343,6 +343,7 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
     hasGlossy_ = false;
     hasGlassMirror_ = false;
     hasSpecial_ = false;
+    hasSubsurface_ = false;
     for (const GpuMaterial& m : mats) {
         auto cat = static_cast<MaterialCategory>(m.category);
         if (cat == MaterialCategory::kMatte) {
@@ -353,6 +354,9 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
             hasGlassMirror_ = true;
         } else {
             hasSpecial_ = true;
+        }
+        if (m.type == static_cast<uint32_t>(MaterialType::kSubsurface)) {
+            hasSubsurface_ = true;
         }
     }
     textures_.BuildAndUpload(scene.textures, maxTextureDim);

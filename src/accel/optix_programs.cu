@@ -59,7 +59,7 @@ extern "C" __global__ void __raygen__closest_hit() {
 
     optixTrace(static_cast<OptixTraversableHandle>(params.traversable),
                make_float3(ray.o.x, ray.o.y, ray.o.z), make_float3(ray.d.x, ray.d.y, ray.d.z), 0.0f,
-               kInfinity, rayTime, OptixVisibilityMask(255), OPTIX_RAY_FLAG_NONE, 0u, 2u, 0u,
+               kInfinity, rayTime, OptixVisibilityMask(255), OPTIX_RAY_FLAG_NONE, 0u, 3u, 0u,
                triIdx, instIdx, tBits, uBits, vBits, alphaHash);
 
     float prevPdf = params.rays.prevPdf[rIdx];
@@ -104,13 +104,20 @@ extern "C" __global__ void __raygen__closest_hit() {
             float surfResidual = fabsf(Length(diff) - rMid);
             float curveScale = fmaxf(MaxComponent(Abs(pHit)), fmaxf(rMid, 1e-4f));
 
+            Vec3f woDir = -ray.d;
+            Vec3f side = Cross(dpdu, woDir);
+            float h = 0.0f;
+            if (LengthSquared(side) > 1e-10f) {
+                h = Clamp(Dot(n, Normalize(side)), -1.0f, 1.0f);
+            }
+
             Vec3f pErr = Gamma(7) * Max(Abs(pHit), Vec3f(curveScale)) + Vec3f(surfResidual);
             eh.matId = c.matId;
             eh.errDist = Dot(Abs(n), pErr);
             eh.p = pHit;
             eh.ng = n;
             eh.dpdu = dpdu;
-            eh.uv = Vec2f(u, 0.5f);
+            eh.uv = Vec2f(u, 0.5f + 0.5f * h);
         }
         if (params.scene.mediumCount > 0u) {
             float4 b4 = MakeBeta4(beta, betaW);
@@ -124,7 +131,7 @@ extern "C" __global__ void __raygen__closest_hit() {
             ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, params.depth, rayFlags, eh,
                                      mediumStack, coneWidth, coneSpread, params.matteQ,
                                      params.glossyQ, params.glassMirrorQ, params.specialMatQ,
-                                     params.sssWalkQ, params.film, rayTime, heroLambda, betaW);
+                                     params.film, rayTime, heroLambda, betaW);
         }
         return;
     }
@@ -148,7 +155,7 @@ extern "C" __global__ void __raygen__closest_hit() {
                 ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, params.depth, rayFlags, eh,
                                          mediumStack, coneWidth, coneSpread, params.matteQ,
                                          params.glossyQ, params.glassMirrorQ, params.specialMatQ,
-                                         params.sssWalkQ, params.film, rayTime, heroLambda, betaW);
+                                         params.film, rayTime, heroLambda, betaW);
             }
             return;
         }
@@ -183,17 +190,17 @@ extern "C" __global__ void __raygen__closest_hit() {
     }
 
     if (params.twoLevel != 0u) {
-        ProcessClosestHitSurface<true>(
-            params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, params.depth, triIdx,
-            instIdx, hitT, b1, b2, objPError, mediumStack, coneWidth, coneSpread, params.lightQ,
-            params.matteQ, params.glossyQ, params.glassMirrorQ, params.specialMatQ, params.sssWalkQ,
-            params.film, rayTime, heroLambda, betaW);
+        ProcessClosestHitSurface<true>(params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix,
+                                       params.depth, triIdx, instIdx, hitT, b1, b2, objPError,
+                                       mediumStack, coneWidth, coneSpread, params.lightQ,
+                                       params.matteQ, params.glossyQ, params.glassMirrorQ,
+                                       params.specialMatQ, params.film, rayTime, heroLambda, betaW);
     } else {
         ProcessClosestHitSurface<false>(
             params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, params.depth, triIdx,
             0xFFFFFFFFu, hitT, b1, b2, objPError, mediumStack, coneWidth, coneSpread, params.lightQ,
-            params.matteQ, params.glossyQ, params.glassMirrorQ, params.specialMatQ, params.sssWalkQ,
-            params.film, rayTime, heroLambda, betaW);
+            params.matteQ, params.glossyQ, params.glassMirrorQ, params.specialMatQ, params.film,
+            rayTime, heroLambda, betaW);
     }
 }
 
@@ -301,7 +308,7 @@ extern "C" __global__ void __raygen__shadow() {
     uint32_t occluded = 1u;
     optixTrace(static_cast<OptixTraversableHandle>(params.traversable), orig, dir, 0.0f, tMax,
                rayTime, OptixVisibilityMask(255),
-               OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 1u, 2u,
+               OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 1u, 3u,
                1u, occluded, alphaHash);
     if (params.hasHwExtraPrims == 0u && occluded == 0u &&
         (params.scene.curveCount > 0u || params.scene.spherePrimCount > 0u)) {
@@ -359,4 +366,172 @@ extern "C" __global__ void __anyhit__curve_shadow() {
     } else {
         optixTerminateRay();
     }
+}
+
+extern "C" __global__ void __anyhit__sss_local() {
+    uint32_t triIdx = ResolveOptixGlobalTriIdx();
+    uint32_t instIdx = (params.twoLevel != 0u) ? optixGetInstanceId() : 0xFFFFFFFFu;
+    uint32_t targetObjId = optixGetPayload_5();
+    uint32_t hitObjId = ComputeHitObjectId(params.scene.triShading[triIdx], instIdx);
+    if (hitObjId != targetObjId) {
+        optixIgnoreIntersection();
+    }
+}
+
+extern "C" __global__ void __anyhit__sss_sphere() {
+    uint32_t primIdx = optixGetPrimitiveIndex();
+    uint32_t targetObjId = optixGetPayload_5();
+    uint32_t hitObjId = params.scene.spherePrims[primIdx].matId + 1u;
+    if (hitObjId != targetObjId) {
+        optixIgnoreIntersection();
+    }
+}
+
+extern "C" __global__ void __anyhit__sss_ignore() {
+    optixIgnoreIntersection();
+}
+
+extern "C" __global__ void __raygen__sss() {
+    uint32_t idx = optixGetLaunchIndex().x;
+    uint32_t rawCount = *params.sssRays.count;
+    uint32_t rayCount = (rawCount < params.sssRays.capacity) ? rawCount : params.sssRays.capacity;
+    if (idx == 0u && rayCount > 0u) {
+        atomicAdd(params.totalRays, static_cast<unsigned long long>(rayCount));
+    }
+    if (idx >= rayCount) return;
+
+    Ray ray(Point3f(params.sssRays.ox[idx], params.sssRays.oy[idx], params.sssRays.oz[idx]),
+            Vec3f(params.sssRays.dx[idx], params.sssRays.dy[idx], params.sssRays.dz[idx]),
+            params.sssRays.tMax[idx]);
+    float rayTime = (params.sssRays.rayTime != nullptr) ? params.sssRays.rayTime[idx] : 0.0f;
+    uint32_t targetObjId = params.sssRays.sssObjId[idx];
+
+    uint32_t triIdx = 0xFFFFFFFFu;
+    uint32_t instIdx = 0xFFFFFFFFu;
+    uint32_t tBits = 0u;
+    uint32_t uBits = 0u;
+    uint32_t vBits = 0u;
+
+    optixTrace(static_cast<OptixTraversableHandle>(params.traversable),
+               make_float3(ray.o.x, ray.o.y, ray.o.z), make_float3(ray.d.x, ray.d.y, ray.d.z), 0.0f,
+               ray.tMax, rayTime, OptixVisibilityMask(255), OPTIX_RAY_FLAG_ENFORCE_ANYHIT, 2u, 3u,
+               0u, triIdx, instIdx, tBits, uBits, vBits, targetObjId);
+
+    float hitT = (triIdx == 0xFFFFFFFFu) ? ray.tMax : __uint_as_float(tBits);
+    float coneWidth = params.sssRays.coneWidth[idx];
+    float coneSpread = params.sssRays.coneSpread[idx];
+    Point3f entryP(params.sssRays.entryPx[idx], params.sssRays.entryPy[idx],
+                   params.sssRays.entryPz[idx]);
+    uint32_t entryNOct = params.sssRays.entryNOct[idx];
+    Vec3f alb(params.sssRays.albR[idx], params.sssRays.albG[idx], params.sssRays.albB[idx]);
+    Vec3f mfp(params.sssRays.mfpR[idx], params.sssRays.mfpG[idx], params.sssRays.mfpB[idx]);
+    Vec3f beta(params.sssRays.betaR[idx], params.sssRays.betaG[idx], params.sssRays.betaB[idx]);
+    uint32_t sssMatId = params.sssRays.sssMatId[idx];
+    uint32_t sssFlags = params.sssRays.sssFlags[idx];
+    uint32_t pix = params.sssRays.pixelIdx[idx];
+    uint64_t mediumStack = params.sssRays.mediumStack[idx];
+    float heroLambda =
+        (params.sssRays.heroLambda != nullptr) ? params.sssRays.heroLambda[idx] : 0.0f;
+    float betaW = (params.sssRays.betaW != nullptr) ? params.sssRays.betaW[idx] : 0.0f;
+
+    if (instIdx == kOptixHitSphereInst) {
+        const GpuSpherePrim sp = params.scene.spherePrims[triIdx];
+        float r = fmaxf(1e-6f, sp.radius);
+        Point3f pRaw = ray.o + hitT * ray.d;
+        Vec3f n = Normalize(pRaw - sp.center);
+        Point3f pRefined = sp.center + n * r;
+        float phi = atan2f(n.z, n.x);
+        if (phi < 0.0f) phi += 2.0f * kPi;
+        float theta = acosf(Clamp(n.y, -1.0f, 1.0f));
+        Vec3f pErr = Gamma(5) * Max(Abs(pRefined), Vec3f(r));
+        float errDist = Dot(Abs(n), pErr);
+        float hitConeWidth = coneWidth + hitT * coneSpread;
+        PushSssWalkHit(params.sssWalkQ, pRefined, hitT, errDist, -ray.d, n, n, entryP, entryNOct,
+                       alb, mfp, Vec2f(phi * (0.5f * kInvPi), theta * kInvPi), hitConeWidth, beta,
+                       targetObjId, sssMatId, sssFlags, pix, mediumStack, hitConeWidth, coneSpread,
+                       rayTime, heroLambda, betaW);
+        return;
+    }
+
+    if (params.hasHwExtraPrims == 0u && params.scene.spherePrimCount > 0u) {
+        Ray extRay(ray.o, ray.d, hitT);
+        ExtraPrimHit bestSp{};
+        bestSp.t = hitT;
+        for (uint32_t s = 0u; s < params.scene.spherePrimCount; ++s) {
+            if ((params.scene.spherePrims[s].matId + 1u) != targetObjId) continue;
+            ExtraPrimHit cand{};
+            if (IntersectSpherePrim(extRay, params.scene.spherePrims[s], s, &cand)) {
+                bestSp = cand;
+                extRay.tMax = cand.t;
+            }
+        }
+        if (bestSp.hit) {
+            float hitConeWidth = coneWidth + bestSp.t * coneSpread;
+            PushSssWalkHit(params.sssWalkQ, bestSp.p, bestSp.t, bestSp.errDist, -ray.d, bestSp.ng,
+                           bestSp.ng, entryP, entryNOct, alb, mfp, bestSp.uv, hitConeWidth, beta,
+                           targetObjId, sssMatId, sssFlags, pix, mediumStack, hitConeWidth,
+                           coneSpread, rayTime, heroLambda, betaW);
+            return;
+        }
+    }
+
+    if (triIdx == 0xFFFFFFFFu) return;
+
+    float b1 = __uint_as_float(uBits);
+    float b2 = __uint_as_float(vBits);
+    float b0 = 1.0f - b1 - b2;
+    const TriShading ts = params.scene.triShading[triIdx];
+    TriGeom tg = params.scene.triGeom[triIdx];
+    if (params.scene.triMotion != nullptr && rayTime > 0.0f) {
+        const TriGeomMotion& tm = params.scene.triMotion[triIdx];
+        tg.v0 += tm.dv0 * rayTime;
+        tg.v1 += tm.dv1 * rayTime;
+        tg.v2 += tm.dv2 * rayTime;
+    }
+    Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
+    float triScale =
+        fmaxf(MaxComponent(Abs(tg.v0)), fmaxf(MaxComponent(Abs(tg.v1)), MaxComponent(Abs(tg.v2))));
+    Vec3f objPError = Gamma(7) * (Abs(b0 * tg.v0) + Abs(b1 * tg.v1) + Abs(b2 * tg.v2));
+    float minErr = Gamma(7) * triScale;
+    Vec3f pErr(fmaxf(objPError.x, minErr), fmaxf(objPError.y, minErr), fmaxf(objPError.z, minErr));
+    Normal3f ns = Normalize(b0 * ts.n0 + b1 * ts.n1 + b2 * ts.n2);
+    Normal3f ng = ts.geomNormal;
+    Vec2f uv = b0 * ts.uv0 + b1 * ts.uv1 + b2 * ts.uv2;
+
+    Vec3f e0 = tg.v1 - tg.v0;
+    Vec3f e1 = tg.v2 - tg.v0;
+    if (params.twoLevel != 0u && instIdx != 0xFFFFFFFFu) {
+        const GpuInstance inst = params.scene.instances[instIdx];
+        float o2w[12];
+        float w2o[12];
+        if (params.scene.instanceMotion != nullptr && rayTime > 0.0f) {
+            LerpMatrix3x4(inst.objToWorld, params.scene.instanceMotion[instIdx].objToWorldEnd,
+                          rayTime, o2w);
+            InvertAffine3x4(o2w, w2o);
+        } else {
+            for (int k = 0; k < 12; ++k) {
+                o2w[k] = inst.objToWorld[k];
+                w2o[k] = inst.worldToObj[k];
+            }
+        }
+        pErr = TransformPointError3x4(o2w, p, pErr);
+        p = TransformPoint3x4(o2w, p);
+        ns = TransformNormalInvT3x4(w2o, ns);
+        ng = TransformNormalInvT3x4(w2o, ng);
+        e0 = TransformVector3x4(o2w, e0);
+        e1 = TransformVector3x4(o2w, e1);
+    }
+    if (Dot(ns, ng) < 0.0f) ns = -ns;
+
+    float hitConeWidth = coneWidth + hitT * coneSpread;
+    float errDist = Dot(Abs(ng), pErr);
+    float uvArea = fabsf((ts.uv1.x - ts.uv0.x) * (ts.uv2.y - ts.uv0.y) -
+                         (ts.uv1.y - ts.uv0.y) * (ts.uv2.x - ts.uv0.x));
+    float worldArea = Length(Cross(e0, e1));
+    float uvScale = sqrtf(fmaxf(1e-12f, uvArea) / fmaxf(1e-12f, worldArea));
+    float coneFootprint = hitConeWidth * uvScale / fmaxf(0.15f, fabsf(Dot(ns, -ray.d)));
+
+    PushSssWalkHit(params.sssWalkQ, p, hitT, errDist, -ray.d, ng, ns, entryP, entryNOct, alb, mfp,
+                   uv, coneFootprint, beta, targetObjId, sssMatId, sssFlags, pix, mediumStack,
+                   hitConeWidth, coneSpread, rayTime, heroLambda, betaW);
 }

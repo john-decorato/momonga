@@ -53,6 +53,8 @@ public:
                           cudaStream_t stream) const;
     void LaunchShadowRays(const OptixLaunchParams& params, uint32_t launchWidth,
                           cudaStream_t stream) const;
+    void LaunchSssRays(const OptixLaunchParams& params, uint32_t launchWidth,
+                       cudaStream_t stream) const;
 
     bool IsInitialized() const { return initialized_; }
     bool IsReady() const { return initialized_ && traversable_ != 0ull; }

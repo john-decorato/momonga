@@ -350,6 +350,7 @@ PBRT_D bool PopCWBVHStack(int& stackPtr, uint32_t oct, float rayTMax, uint32_t& 
     return true;
 }
 
+template <bool kFilterObjId = false>
 PBRT_D RayHit IntersectCWBVHShared(
     const CWBVHNode* __restrict__ nodes, const TriGeom* __restrict__ triGeom, Ray ray,
     uint32_t* __restrict__ sStackBase, uint16_t* __restrict__ sStackMask, uint32_t stackStride,
@@ -358,7 +359,7 @@ PBRT_D RayHit IntersectCWBVHShared(
     uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {}, uint32_t alphaHash = 0u,
     uint16_t* __restrict__ sStackTMin = nullptr,
     const TriGeomMotion* __restrict__ triMotion = nullptr, float rayTime = 0.0f,
-    uint32_t* __restrict__ gOverflowCount = nullptr) {
+    uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t filterObjId = 0u) {
     RayHit best;
     best.t = ray.tMax;
     if (nodes == nullptr) return best;
@@ -437,6 +438,11 @@ PBRT_D RayHit IntersectCWBVHShared(
                 uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(triBits)) - 1);
                 triBits &= ~(1u << bit);
                 uint32_t tIdx = triBase + bit;
+                if constexpr (kFilterObjId) {
+                    const TriShading& ts = alphaTest.triShading[tIdx];
+                    uint32_t hitObjId = (ts.objectId != 0u) ? ts.objectId : (ts.matId + 1u);
+                    if (hitObjId != filterObjId) continue;
+                }
                 Vec3f v0;
                 Vec3f v1;
                 Vec3f v2;
@@ -622,6 +628,7 @@ OccludedCWBVHShared(const CWBVHNode* __restrict__ nodes, const TriGeom* __restri
 }
 
 // Unified single-loop two-level TLAS + BLAS traversal (zero __noinline__ call ABI spills)
+template <bool kFilterObjId = false>
 PBRT_D RayHit IntersectTLASShared(
     const CWBVHNode* __restrict__ tlasNodes, const GpuInstance* __restrict__ instances,
     const CWBVHNode* __restrict__ blasNodes, const TriGeom* __restrict__ triGeom, Ray ray,
@@ -631,7 +638,7 @@ PBRT_D RayHit IntersectTLASShared(
     uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {}, uint32_t alphaHash = 0u,
     uint16_t* __restrict__ sStackTMin = nullptr,
     const GpuInstanceMotion* __restrict__ instMotion = nullptr, float rayTime = 0.0f,
-    uint32_t* __restrict__ gOverflowCount = nullptr) {
+    uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t filterObjId = 0u) {
     RayHit best;
     best.t = ray.tMax;
     if (tlasNodes == nullptr || instances == nullptr || blasNodes == nullptr) return best;
@@ -826,6 +833,15 @@ PBRT_D RayHit IntersectTLASShared(
                     haveNode = false;
                 }
             } else {
+                if constexpr (kFilterObjId) {
+                    if (leafBits != 0u) {
+                        if (filterObjId > leafBase && (filterObjId - 1u - leafBase) < 32u) {
+                            leafBits &= (1u << (filterObjId - 1u - leafBase));
+                        } else {
+                            leafBits = 0u;
+                        }
+                    }
+                }
                 if (leafBits != 0u) {
                     if (internalOrderMask != 0u) {
                         PushCWBVHStack(stackPtr, childBase,

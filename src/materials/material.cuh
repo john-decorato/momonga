@@ -93,7 +93,7 @@ struct alignas(16) GpuMaterial {
 static_assert(sizeof(GpuMaterial) == 208, "GpuMaterial must be 208 bytes");
 static_assert(alignof(GpuMaterial) == 16, "GpuMaterial must be 16-byte aligned");
 
-// Cold extended material sidecar for P2.1+ Uber-material & Mix/Interface lobes (128 bytes)
+// Cold extended material sidecar for P2.1+ Uber-material, Hair, SSS, & Mix/Interface lobes (176B)
 struct alignas(16) GpuMaterialExt {
     Vec3f coatColor;           // 12B (OpenPBR / glTF coat tint, default 1,1,1)
     float coatIor;             // 4B (Coat dielectric IOR, default 1.5f)
@@ -123,8 +123,18 @@ struct alignas(16) GpuMaterialExt {
     uint32_t uvSetMask;       // 4B (Bitmask selecting UV1 per map slot when available)
     Vec3f emissionColor;      // 12B (Material-level emission color factor)
     float emissionScale;      // 4B (Scalar emission multiplier, 1.0f default)
+    Vec3f hairSigmaA;         // 12B (Direct sigma_a or target color for kHair)
+    uint32_t hairColorMode;   // 4B (0=Chiang melanin, 1=direct sigma_a, 2=color inv, 3=PBRT eu/ph)
+    float hairCuticleAngle;   // 4B (Cuticle tilt alpha in degrees, default 2.0f)
+    float hairMedullaWeight;  // 4B (Medulla scattering blend weight [0..1], default 0.0f)
+    float hairMedullaRadius;  // 4B (Inner medulla radius fraction [0..0.95], default 0.5f)
+    float hairDualScatter;    // 4B (Dual Scattering multi-fiber lobe weight [0..1], default 0.0f)
+    uint32_t sssMode;         // 4B (0=RW+Dwivedi, 1=RW standard, 2=Burley Normalized Diffusion)
+    int32_t sssMfpTexId;      // 4B (-1 if unset; RGB/scalar texture modulating sssMeanFreePath)
+    float sssScale;           // 4B (Physical multiplier on sssMeanFreePath, default 1.0f)
+    float sssDwivediWeight;   // 4B (Dwivedi MIS blend weight [0..1] when sssMode==0, default 0.5f)
 };
-static_assert(sizeof(GpuMaterialExt) == 128, "GpuMaterialExt must be 128 bytes");
+static_assert(sizeof(GpuMaterialExt) == 176, "GpuMaterialExt must be 176 bytes");
 static_assert(alignof(GpuMaterialExt) == 16, "GpuMaterialExt must be 16-byte aligned");
 
 PBRT_HD void InitDefaultMaterialExt(GpuMaterialExt* ext) {
@@ -156,6 +166,16 @@ PBRT_HD void InitDefaultMaterialExt(GpuMaterialExt* ext) {
     ext->uvSetMask = 0u;
     ext->emissionColor = Vec3f(0.0f);
     ext->emissionScale = 1.0f;
+    ext->hairSigmaA = Vec3f(0.0f);
+    ext->hairColorMode = 0u;
+    ext->hairCuticleAngle = 2.0f;
+    ext->hairMedullaWeight = 0.0f;
+    ext->hairMedullaRadius = 0.5f;
+    ext->hairDualScatter = 0.0f;
+    ext->sssMode = 0u;
+    ext->sssMfpTexId = -1;
+    ext->sssScale = 1.0f;
+    ext->sssDwivediWeight = 0.5f;
 }
 
 PBRT_HD bool MaterialExtHasNonDefault(const GpuMaterialExt& ext) {
@@ -169,7 +189,11 @@ PBRT_HD bool MaterialExtHasNonDefault(const GpuMaterialExt& ext) {
            ext.transmissionWeight > 0.0f || ext.subsurfaceWeight > 0.0f ||
            ext.specularTintFactor != 1.0f || ext.mixAmountTexId >= 0 || ext.uvSetMask != 0u ||
            ext.emissionScale != 1.0f || ext.emissionColor.x != 0.0f ||
-           ext.emissionColor.y != 0.0f || ext.emissionColor.z != 0.0f;
+           ext.emissionColor.y != 0.0f || ext.emissionColor.z != 0.0f || ext.hairSigmaA.x != 0.0f ||
+           ext.hairSigmaA.y != 0.0f || ext.hairSigmaA.z != 0.0f || ext.hairColorMode != 0u ||
+           ext.hairCuticleAngle != 2.0f || ext.hairMedullaWeight != 0.0f ||
+           ext.hairMedullaRadius != 0.5f || ext.hairDualScatter != 0.0f || ext.sssMode != 0u ||
+           ext.sssMfpTexId >= 0 || ext.sssScale != 1.0f || ext.sssDwivediWeight != 0.5f;
 }
 
 struct BSDFSample {

@@ -35,6 +35,10 @@ int main(int argc, char** argv) {
                OracleP0_HairBSDFSymmetryAndPdfConsistency);
     runner.Run("TestP21BsdfHostOracles", TestP21BsdfHostOracles);
     runner.Run("TestBsdfMatrixOracle", TestBsdfMatrixOracle);
+    runner.Run("TestP22Slice1PolarizedThinFilmOracle", TestP22Slice1PolarizedThinFilmOracle);
+    runner.Run("TestP22Slice2HairBsdfOracle", TestP22Slice2HairBsdfOracle);
+    runner.Run("TestP22Slice3LayeredBsdfOracle", TestP22Slice3LayeredBsdfOracle);
+    runner.Run("TestP22Slice4SssOracle", TestP22Slice4SssOracle);
 
     return runner.PrintSummaryAndExitCode();
 }

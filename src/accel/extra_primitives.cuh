@@ -239,6 +239,13 @@ PBRT_HD bool IntersectCubicBezierCurve(const Ray& ray, const GpuCurve& c, uint32
         float surfResidual = fabsf(Length(diff) - rMid);
         float curveScale = fmaxf(MaxComponent(Abs(pHit)), fmaxf(rMid, 1e-4f));
 
+        Vec3f woDir = -ray.d;
+        Vec3f side = Cross(dpdu, woDir);
+        float h = 0.0f;
+        if (LengthSquared(side) > 1e-10f) {
+            h = Clamp(Dot(n, Normalize(side)), -1.0f, 1.0f);
+        }
+
         Vec3f pErr = Gamma(7) * Max(Abs(pHit), Vec3f(curveScale)) + Vec3f(surfResidual);
         outHit->hit = true;
         outHit->t = bestT;
@@ -247,7 +254,7 @@ PBRT_HD bool IntersectCubicBezierCurve(const Ray& ray, const GpuCurve& c, uint32
         outHit->p = pHit;
         outHit->ng = n;
         outHit->dpdu = dpdu;
-        outHit->uv = Vec2f(bestU, 0.5f);
+        outHit->uv = Vec2f(bestU, 0.5f + 0.5f * h);
     }
     return true;
 }

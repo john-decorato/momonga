@@ -77,6 +77,7 @@ struct CliOptions {
     bool hasFocalDistance = false;
     uint32_t spp = 64;
     int maxDepth = 8;
+    int sssMaxSteps = 128;
     bool physicalSky = false;
     float sunElevationDeg = 25.0f;
     float sunAzimuthDeg = 45.0f;
@@ -225,6 +226,8 @@ CliOptions ParseArgs(int argc, char** argv) {
             opt.spp = static_cast<uint32_t>(std::stoul(nextStr("--spp")));
         } else if (a == "--max-depth") {
             opt.maxDepth = std::stoi(nextStr("--max-depth"));
+        } else if (a == "--sss-max-steps") {
+            opt.sssMaxSteps = std::max(0, std::stoi(nextStr("--sss-max-steps")));
         } else if (a == "--denoise") {
             opt.denoise = (std::stoi(nextStr("--denoise")) != 0);
             opt.hasDenoiseFlag = true;
@@ -462,6 +465,7 @@ int RunHeadless(const CliOptions& opt) {
 
     pbrt::RenderSettings settings;
     settings.maxDepth = opt.maxDepth;
+    settings.sssMaxSteps = opt.sssMaxSteps;
     settings.rrStartDepth = 3;
     settings.tonemap = opt.tonemap;
     settings.exposure = opt.exposure;

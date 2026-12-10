@@ -166,7 +166,12 @@ set(PBRT_CORE_SOURCES
     src/scene/scene.cpp
     src/denoise/oidn_denoiser.cpp
     src/display/preview_window.cpp
-    src/gpu/wavefront_kernels.cu
+    src/gpu/wavefront_integrator.cpp
+    src/gpu/wavefront_trace.cu
+    src/gpu/wavefront_shade.cu
+    src/gpu/wavefront_special.cu
+    src/gpu/wavefront_restir.cu
+    src/gpu/wavefront_post.cu
 )
 
 set(PBRT_OPTIX_AVAILABLE OFF)

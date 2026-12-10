@@ -222,4 +222,21 @@ PBRT_HD DielectricInterfaceInfo ResolveDielectricInterfaceSpectral(
     return info;
 }
 
+PBRT_HD float ResolveIncidentEta(uint64_t stack, const GpuMaterial* materials) {
+    uint16_t topId = TopMediumMatId(stack);
+    if (topId == kAirMediumMatId || materials == nullptr) return 1.0f;
+    return fmaxf(1.0f, materials[topId].eta);
+}
+
+PBRT_HD float ResolveIncidentEtaSpectral(uint64_t stack, const GpuMaterial* materials,
+                                         const GpuSpectralCurve* curves, uint32_t curveCount,
+                                         const float2* spdSamples,
+                                         const GpuMaterialSpectral* matSpectral,
+                                         uint32_t matSpectralCount, float lambdaNm) {
+    uint16_t topId = TopMediumMatId(stack);
+    if (topId == kAirMediumMatId || materials == nullptr) return 1.0f;
+    return fmaxf(1.0f, EvalDielectricEtaAtLambda(materials[topId], curves, curveCount, spdSamples,
+                                                 matSpectral, matSpectralCount, topId, lambdaNm));
+}
+
 } // namespace pbrt

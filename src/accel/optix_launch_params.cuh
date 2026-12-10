@@ -14,6 +14,7 @@ struct OptixLaunchParams {
     unsigned long long traversable = 0ull;
     DeviceSceneView scene{};
     RayQueue::View rays{};
+    SssRayQueue::View sssRays{};
     const uint32_t* sortedRayIdx = nullptr;
     uint32_t depth = 0u;
     uint32_t sampleIdx = 0u;

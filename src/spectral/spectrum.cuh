@@ -411,34 +411,151 @@ PBRT_HD float CauchyIOR(float etaD, float abbeVd, float lambdaNm) {
     return fmaxf(1.01f, eta);
 }
 
-// Single-wavelength Airy thin-film reflectance modulation at lambdaNm
+// Exact polarized Airy thin-film interface amplitudes for dielectric film (eta2) between
+// incident dielectric medium (eta1) and arbitrary dielectric or complex conductor base (eta3 +
+// i*k3).
+struct ThinFilmInterfaceAmps {
+    float r12s = 0.0f;
+    float r12p = 0.0f;
+    float r23sRe = 0.0f;
+    float r23sIm = 0.0f;
+    float r23pRe = 0.0f;
+    float r23pIm = 0.0f;
+    float opdNm = 0.0f;
+    float uncoatedR = 0.0f;
+    bool directReturn = false;
+};
+
+PBRT_HD ThinFilmInterfaceAmps ComputeThinFilmInterface(float cosTheta1, float eta1, float eta2,
+                                                       float eta3, float k3, float thicknessNm) {
+    ThinFilmInterfaceAmps out{};
+    float c1 = Clamp(fabsf(cosTheta1), 0.0f, 1.0f);
+    eta1 = fmaxf(1e-4f, eta1);
+    eta2 = fmaxf(1e-4f, eta2);
+    eta3 = fmaxf(0.0f, eta3);
+    k3 = fmaxf(0.0f, k3);
+
+    float sin2Theta1 = fmaxf(0.0f, 1.0f - c1 * c1);
+    float s1Sq = eta1 * eta1 * sin2Theta1;
+    float eta3SqMinusK3Sq = eta3 * eta3 - k3 * k3;
+    float twoEta3K3 = 2.0f * eta3 * k3;
+    float A = eta3SqMinusK3Sq - s1Sq;
+    float B = twoEta3K3;
+    float M = sqrtf(fmaxf(0.0f, A * A + B * B));
+    float a = sqrtf(fmaxf(0.0f, 0.5f * (M + A)));
+    float b = sqrtf(fmaxf(0.0f, 0.5f * (M - A)));
+
+    // Zero-thickness limit reduces exactly to uncoated interface 1->3
+    if (thicknessNm <= 1e-3f) {
+        out.directReturn = true;
+        if (fabsf(eta1 - eta3) < 1e-6f && k3 < 1e-6f) {
+            out.uncoatedR = 0.0f;
+            return out;
+        }
+        float e1c1 = eta1 * c1;
+        float rsNum = (e1c1 - a) * (e1c1 - a) + b * b;
+        float rsDen = (e1c1 + a) * (e1c1 + a) + b * b;
+        float Rs = (rsDen > 1e-12f) ? (rsNum / rsDen) : 1.0f;
+
+        float rpNumRe = eta3SqMinusK3Sq * c1 - eta1 * a;
+        float rpNumIm = twoEta3K3 * c1 - eta1 * b;
+        float rpDenRe = eta3SqMinusK3Sq * c1 + eta1 * a;
+        float rpDenIm = twoEta3K3 * c1 + eta1 * b;
+        float rpDen = rpDenRe * rpDenRe + rpDenIm * rpDenIm;
+        float Rp = (rpDen > 1e-12f) ? ((rpNumRe * rpNumRe + rpNumIm * rpNumIm) / rpDen) : 1.0f;
+        out.uncoatedR = Clamp(0.5f * (Rs + Rp), 0.0f, 1.0f);
+        return out;
+    }
+
+    // Interface 1->2 (dielectric eta1 -> dielectric eta2)
+    float sin2Theta2 = s1Sq / (eta2 * eta2);
+    if (sin2Theta2 >= 1.0f) {
+        out.directReturn = true;
+        out.uncoatedR = 1.0f;
+        return out;
+    }
+    float c2 = sqrtf(fmaxf(0.0f, 1.0f - sin2Theta2));
+
+    float e1c1 = eta1 * c1;
+    float e2c2 = eta2 * c2;
+    float e2c1 = eta2 * c1;
+    float e1c2 = eta1 * c2;
+    out.r12s = (e1c1 + e2c2 > 1e-12f) ? ((e1c1 - e2c2) / (e1c1 + e2c2)) : 0.0f;
+    out.r12p = (e2c1 + e1c2 > 1e-12f) ? ((e2c1 - e1c2) / (e2c1 + e1c2)) : 0.0f;
+
+    // Interface 2->3 (dielectric eta2 -> complex eta3 + i*k3)
+    float sNumRe = e2c2 - a;
+    float sNumIm = -b;
+    float sDenRe = e2c2 + a;
+    float sDenIm = b;
+    float sDenSq = sDenRe * sDenRe + sDenIm * sDenIm;
+    if (sDenSq > 1e-12f) {
+        float invSDen = 1.0f / sDenSq;
+        out.r23sRe = (sNumRe * sDenRe + sNumIm * sDenIm) * invSDen;
+        out.r23sIm = (sNumIm * sDenRe - sNumRe * sDenIm) * invSDen;
+    }
+
+    float pNumRe = eta3SqMinusK3Sq * c2 - eta2 * a;
+    float pNumIm = twoEta3K3 * c2 - eta2 * b;
+    float pDenRe = eta3SqMinusK3Sq * c2 + eta2 * a;
+    float pDenIm = twoEta3K3 * c2 + eta2 * b;
+    float pDenSq = pDenRe * pDenRe + pDenIm * pDenIm;
+    if (pDenSq > 1e-12f) {
+        float invPDen = 1.0f / pDenSq;
+        out.r23pRe = (pNumRe * pDenRe + pNumIm * pDenIm) * invPDen;
+        out.r23pIm = (pNumIm * pDenRe - pNumRe * pDenIm) * invPDen;
+    }
+
+    out.opdNm = 2.0f * eta2 * thicknessNm * c2;
+    out.directReturn = false;
+    return out;
+}
+
+// Exact monochromatic polarized Airy thin-film reflectance at lambdaNm (inline core)
+PBRT_HD float EvalThinFilmAirySpectralImpl(float cosTheta1, float eta1, float eta2, float eta3,
+                                           float k3, float thicknessNm, float lambdaNm) {
+    ThinFilmInterfaceAmps iface =
+        ComputeThinFilmInterface(cosTheta1, eta1, eta2, eta3, k3, thicknessNm);
+    if (iface.directReturn) {
+        return iface.uncoatedR;
+    }
+
+    float delta = 2.0f * kPi * iface.opdNm / fmaxf(1.0f, lambdaNm);
+    float cosD = cosf(delta);
+    float sinD = sinf(delta);
+
+    auto evalPol = [&](float r12, float r23Re, float r23Im) -> float {
+        float zRe = r23Re * cosD - r23Im * sinD;
+        float zIm = r23Re * sinD + r23Im * cosD;
+        float nRe = r12 + zRe;
+        float nIm = zIm;
+        float dRe = 1.0f + r12 * zRe;
+        float dIm = r12 * zIm;
+        float denSq = dRe * dRe + dIm * dIm;
+        return (denSq > 1e-12f) ? ((nRe * nRe + nIm * nIm) / denSq) : 1.0f;
+    };
+
+    float Rs = evalPol(iface.r12s, iface.r23sRe, iface.r23sIm);
+    float Rp = evalPol(iface.r12p, iface.r23pRe, iface.r23pIm);
+    return Clamp(0.5f * (Rs + Rp), 0.0f, 1.0f);
+}
+
+// Exact monochromatic polarized Airy thin-film reflectance at lambdaNm (noinline boundary)
 #if defined(__CUDA_ARCH__)
 __device__ __noinline__
 #else
 inline
 #endif
     float
-    EvalThinFilmSpectral(float cosThetaI, float eta1, float eta2, float eta3, float thicknessNm,
-                         float lambdaNm) {
-    if (thicknessNm <= 1.0f) return 1.0f;
-    float sin2I = fmaxf(0.0f, 1.0f - cosThetaI * cosThetaI);
-    float sin2T = (eta1 * eta1 / fmaxf(1e-4f, eta2 * eta2)) * sin2I;
-    if (sin2T >= 1.0f) return 1.0f;
-    float cosTheta2 = sqrtf(1.0f - sin2T);
+    EvalThinFilmAirySpectral(float cosTheta1, float eta1, float eta2, float eta3, float k3,
+                             float thicknessNm, float lambdaNm) {
+    return EvalThinFilmAirySpectralImpl(cosTheta1, eta1, eta2, eta3, k3, thicknessNm, lambdaNm);
+}
 
-    float opd = 2.0f * eta2 * thicknessNm * cosTheta2;
-    float dphi = 2.0f * kPi * opd / fmaxf(300.0f, lambdaNm);
-    if (eta2 > eta1) dphi += kPi;
-    if (eta3 < eta2) dphi += kPi;
-
-    float r12 = fabsf((eta1 - eta2) / fmaxf(1e-4f, eta1 + eta2));
-    float r23 = fabsf((eta2 - eta3) / fmaxf(1e-4f, eta2 + eta3));
-    float R12 = r12 * r12;
-    float R23 = r23 * r23;
-    float num = R12 + R23 + 2.0f * r12 * r23 * cosf(dphi);
-    float den = 1.0f + R12 * R23 + 2.0f * r12 * r23 * cosf(dphi);
-    float refl = Clamp(num / fmaxf(1e-6f, den), 0.0f, 1.0f);
-    return 0.35f + 1.30f * refl;
+// Single-wavelength dielectric Airy thin-film reflectance at lambdaNm
+PBRT_HD float EvalThinFilmSpectral(float cosThetaI, float eta1, float eta2, float eta3,
+                                   float thicknessNm, float lambdaNm) {
+    return EvalThinFilmAirySpectral(cosThetaI, eta1, eta2, eta3, 0.0f, thicknessNm, lambdaNm);
 }
 
 } // namespace pbrt

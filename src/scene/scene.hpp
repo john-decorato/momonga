@@ -184,6 +184,7 @@ public:
     bool HasGlossy() const { return hasGlossy_; }
     bool HasGlassMirror() const { return hasGlassMirror_; }
     bool HasSpecial() const { return hasSpecial_; }
+    bool HasSubsurface() const { return hasSubsurface_; }
     bool HasMedia() const { return mediumCount_ > 0u; }
     uint32_t MediumCount() const { return mediumCount_; }
     bool HasExtraPrims() const { return curveCount_ > 0u || spherePrimCount_ > 0u; }
@@ -210,6 +211,7 @@ private:
     bool hasGlossy_ = false;
     bool hasGlassMirror_ = false;
     bool hasSpecial_ = false;
+    bool hasSubsurface_ = false;
     bool loadedFromCache_ = false;
     Point3f worldBoundsMin_{0.0f, 0.0f, 0.0f};
     Vec3f worldBoundsInvDiag_{1.0f, 1.0f, 1.0f};

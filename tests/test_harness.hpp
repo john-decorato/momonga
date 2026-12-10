@@ -82,6 +82,10 @@ bool OracleP0_HairBSDFSymmetryAndPdfConsistency();
 bool RunP21HostBsdfChecks(float* glassEnterOut = nullptr, float* glassExitOut = nullptr);
 bool TestP21BsdfHostOracles();
 bool TestBsdfMatrixOracle();
+bool TestP22Slice1PolarizedThinFilmOracle();
+bool TestP22Slice2HairBsdfOracle();
+bool TestP22Slice3LayeredBsdfOracle();
+bool TestP22Slice4SssOracle();
 
 // Pure-host math, sampling, LUT, and scene-loader tests (tests/test_math_loaders_host.cpp)
 bool TestFrameAndOffsetOrigin();

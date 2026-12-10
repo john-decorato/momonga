@@ -4,6 +4,7 @@
 #include "materials/microfacet.cuh"
 #include "materials/p2_luts.cuh"
 #include "sampling/distributions.cuh"
+#include "spectral/spectrum.cuh"
 
 namespace pbrt {
 
@@ -77,47 +78,97 @@ PBRT_HD Vec3f EvalSensitivity(float opdNm, float shift) {
              expf(-4.5282e+09f * phase * phase);
     xyz = xyz * (1.0f / 1.0685e-7f);
 
-    // XYZ -> Linear sRGB
-    return Vec3f(3.2404542f * xyz.x - 1.5371385f * xyz.y - 0.4985314f * xyz.z,
-                 -0.9692660f * xyz.x + 1.8760108f * xyz.y + 0.0415560f * xyz.z,
-                 0.0556434f * xyz.x - 0.2040259f * xyz.y + 1.0572252f * xyz.z);
+    // Belcour & Barla (2017) EvalSensitivity(0, 0) yields Equal-Energy XYZ (1, 1, 1);
+    // scale by D65 white point so flat reflectance 1.0 maps to linear sRGB (1, 1, 1).
+    xyz = Vec3f(xyz.x * 0.95047f, xyz.y * 1.00000f, xyz.z * 1.08883f);
+    return XYZToLinearRGB(xyz);
+}
+
+PBRT_HD Vec3f EvalThinFilmAiryRGBChannelImpl(float cosTheta1, float eta1, float eta2, float eta3,
+                                             float k3, float thicknessNm) {
+    ThinFilmInterfaceAmps iface =
+        ComputeThinFilmInterface(cosTheta1, eta1, eta2, eta3, k3, thicknessNm);
+    if (iface.directReturn) {
+        return Vec3f(iface.uncoatedR);
+    }
+
+    auto evalPol = [&](float a, float r23Re, float r23Im) -> Vec3f {
+        float b2 = r23Re * r23Re + r23Im * r23Im;
+        float b = sqrtf(b2);
+        if (fabsf(a) >= 0.99999f || b >= 0.99999f) {
+            return Vec3f(1.0f);
+        }
+        float a2 = a * a;
+        float c = a * b;
+        float c2 = c * c;
+        float invDen = 1.0f / fmaxf(1e-6f, 1.0f - c2);
+        float c0 = (a2 + b2 - 2.0f * a2 * b2) * invDen;
+        float scale = (1.0f - a2) * (1.0f - b2) * invDen;
+        float phi23 = (b > 1e-7f) ? atan2f(r23Im, r23Re) : 0.0f;
+
+        Vec3f R(c0);
+        if (fabsf(c) > 1e-6f && scale > 1e-7f) {
+            float negCPow = -c;
+            for (int m = 1; m <= 3; ++m) {
+                float coeff = -2.0f * scale * negCPow;
+                R += EvalSensitivity(static_cast<float>(m) * iface.opdNm,
+                                     static_cast<float>(m) * phi23) *
+                     coeff;
+                negCPow *= -c;
+            }
+        }
+        return R;
+    };
+
+    Vec3f Rs = evalPol(iface.r12s, iface.r23sRe, iface.r23sIm);
+    Vec3f Rp = evalPol(iface.r12p, iface.r23pRe, iface.r23pIm);
+    return ClampVec(0.5f * (Rs + Rp), 0.0f, 1.0f);
+}
+
+PBRT_THINFILM_NOINLINE Vec3f EvalThinFilmAiryRGBChannel(float cosTheta1, float eta1, float eta2,
+                                                        float eta3, float k3, float thicknessNm) {
+    return EvalThinFilmAiryRGBChannelImpl(cosTheta1, eta1, eta2, eta3, k3, thicknessNm);
+}
+
+PBRT_HD Vec3f EvalThinFilmDielectricRGB(float cosTheta1, float eta1, float eta2, float eta3,
+                                        float thicknessNm) {
+    return EvalThinFilmAiryRGBChannel(cosTheta1, eta1, eta2, eta3, 0.0f, thicknessNm);
+}
+
+PBRT_THINFILM_NOINLINE Vec3f EvalThinFilmConductorRGB(float cosTheta1, float eta1, float eta2,
+                                                      Vec3f eta3, Vec3f k3, float thicknessNm) {
+    if (fabsf(eta3.x - eta3.y) < 1e-6f && fabsf(eta3.y - eta3.z) < 1e-6f &&
+        fabsf(k3.x - k3.y) < 1e-6f && fabsf(k3.y - k3.z) < 1e-6f) {
+        return EvalThinFilmAiryRGBChannelImpl(cosTheta1, eta1, eta2, eta3.x, k3.x, thicknessNm);
+    }
+    float r = EvalThinFilmAiryRGBChannelImpl(cosTheta1, eta1, eta2, eta3.x, k3.x, thicknessNm).x;
+    float g = EvalThinFilmAiryRGBChannelImpl(cosTheta1, eta1, eta2, eta3.y, k3.y, thicknessNm).y;
+    float b = EvalThinFilmAiryRGBChannelImpl(cosTheta1, eta1, eta2, eta3.z, k3.z, thicknessNm).z;
+    return Vec3f(r, g, b);
 }
 
 PBRT_THINFILM_NOINLINE Vec3f EvalIridescenceFresnel(float cosTheta, float filmIor,
                                                     float thicknessNm, Vec3f baseF0,
-                                                    float baseIor = 1.5f) {
-    float n2 = fmaxf(1.01f, filmIor);
-    float cosTheta1 = Clamp(cosTheta, 0.0f, 1.0f);
-    float sinTheta2Sq = (1.0f - cosTheta1 * cosTheta1) / (n2 * n2);
-    if (sinTheta2Sq >= 1.0f) return Vec3f(1.0f);
-    float cosTheta2 = sqrtf(fmaxf(0.0f, 1.0f - sinTheta2Sq));
-
-    // Optical path difference in nm
-    float opd = 2.0f * n2 * thicknessNm * cosTheta2;
-
-    // Air -> Film interface
-    float r12 = sqrtf(FresnelDielectric(cosTheta1, 1.0f, n2));
-    float t121 = 1.0f - r12 * r12;
-    float phi12 = (n2 < 1.0f) ? kPi : 0.0f;
-    float phi21 = kPi - phi12;
-
-    // Film -> Base interface (approximate phase shift 0 for dielectrics, pi for conductor-like high
-    // F0)
-    float r23 = sqrtf(Clamp(MaxComponent(baseF0), 0.0f, 0.999f));
-    Vec3f r23v(sqrtf(Clamp(baseF0.x, 0.0f, 0.999f)), sqrtf(Clamp(baseF0.y, 0.0f, 0.999f)),
-               sqrtf(Clamp(baseF0.z, 0.0f, 0.999f)));
-    (void)r23;
-    Vec3f rStar = (t121 * r23v) / Max(Vec3f(1e-4f), Vec3f(1.0f) - r12 * r23v);
-    float phi23 = (n2 < baseIor) ? kPi : 0.0f;
-    float phiShift = phi21 + phi23;
-
-    Vec3f R = Vec3f(r12 * r12) + rStar * rStar;
-    Vec3f c1 = 2.0f * r12 * rStar;
-    Vec3f s0 = EvalSensitivity(opd, phiShift);
-    Vec3f s1 = EvalSensitivity(2.0f * opd, 2.0f * phiShift);
-    // Order m = 1, 2 Airy summation
-    Vec3f I = R + c1 * s0 + (rStar * rStar * (r12 * r12)) * s1;
-    return ClampVec(I, 0.0f, 1.0f);
+                                                    float baseIor = 1.5f, float eta1 = 1.0f,
+                                                    float metallic = 0.0f) {
+    float m = Clamp(metallic, 0.0f, 1.0f);
+    Vec3f fDiel(0.0f);
+    if (m < 1.0f - 1e-4f) {
+        fDiel = EvalThinFilmAiryRGBChannelImpl(cosTheta, eta1, filmIor, baseIor, 0.0f, thicknessNm);
+        if (m <= 1e-4f) return fDiel;
+    }
+    // Gulbrandsen conductor conversion (g = 0): n = (1-R)/(1+R), k = 2*sqrt(R)/(1+R)
+    Vec3f rC = ClampVec(baseF0, 0.0f, 0.9999f);
+    Vec3f nMet((1.0f - rC.x) / (1.0f + rC.x), (1.0f - rC.y) / (1.0f + rC.y),
+               (1.0f - rC.z) / (1.0f + rC.z));
+    Vec3f kMet(2.0f * sqrtf(rC.x) / (1.0f + rC.x), 2.0f * sqrtf(rC.y) / (1.0f + rC.y),
+               2.0f * sqrtf(rC.z) / (1.0f + rC.z));
+    Vec3f fMet(
+        EvalThinFilmAiryRGBChannelImpl(cosTheta, eta1, filmIor, nMet.x, kMet.x, thicknessNm).x,
+        EvalThinFilmAiryRGBChannelImpl(cosTheta, eta1, filmIor, nMet.y, kMet.y, thicknessNm).y,
+        EvalThinFilmAiryRGBChannelImpl(cosTheta, eta1, filmIor, nMet.z, kMet.z, thicknessNm).z);
+    if (m >= 1.0f - 1e-4f) return fMet;
+    return ClampVec(Lerp(m, fDiel, fMet), 0.0f, 1.0f);
 }
 
 PBRT_HD float SheenDirectionalAlbedoLtc(const float* sheenLtcLut, float cosTheta, float roughness) {

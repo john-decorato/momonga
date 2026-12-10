@@ -2566,16 +2566,26 @@ bool TestPhase2SheenIridescenceHairLayered() {
         TEST_ASSERT(bs.valid && IsFinite(bs.f) && bs.pdf > 0.0f, "Invalid Hair BSDF sample");
     }
 
-    // 3. Layered BSDF (dielectric coat over matte red)
+    // 3. Layered BSDF (dielectric coat over matte red; stochastic random walk may absorb/RR)
     GpuMaterial mats[2];
     mats[0] = MakeMatteMaterial(Vec3f(0.75f, 0.15f, 0.12f));
     mats[1] = MakeLayeredMaterial(0u, 1.5f, 0.08f, 0.2f, Vec3f(0.1f, 0.5f, 0.5f));
-    for (uint32_t s = 0u; s < 32u; ++s) {
+    uint32_t layeredValidCount = 0u;
+    Vec3f layeredThroughputSum(0.0f);
+    for (uint32_t s = 0u; s < 64u; ++s) {
         Vec2f u = SobolSample2D(s, 0u, 888u);
         float uc = SobolSample1D(s, 2u, 888u);
         BSDFSample bs = SampleLayeredBSDF(mats[1], mats, wo, u, uc, s);
-        TEST_ASSERT(bs.valid && IsFinite(bs.f) && bs.pdf > 0.0f, "Invalid Layered BSDF sample");
+        if (bs.valid) {
+            TEST_ASSERT(IsFinite(bs.f) && bs.pdf > 0.0f, "Invalid Layered BSDF sample");
+            ++layeredValidCount;
+            layeredThroughputSum += bs.f * (fabsf(bs.wiLocal.z) / bs.pdf);
+        }
     }
+    Vec3f layeredAvgAlb = layeredThroughputSum * (1.0f / 64.0f);
+    TEST_ASSERT(layeredValidCount >= 24u && IsFinite(layeredAvgAlb) &&
+                    Luminance(layeredAvgAlb) > 0.05f && MaxComponent(layeredAvgAlb) <= 1.05f,
+                "Stochastic Layered BSDF sample statistics out of bounds");
 
     // 4. End-to-end wavefront render with Hair + Layered + Sheen + Iridescence
     SceneData sd;
@@ -7268,6 +7278,451 @@ bool TestGpuBsdfSpectralMatrixOracle() {
     return true;
 }
 
+bool TestP22Slice4SssGpuOracle() {
+    auto makeWhiteEnv = [](SceneData* sc) {
+        sc->envMap.width = 4u;
+        sc->envMap.height = 2u;
+        sc->envMap.rgbaFloat.assign(4u * 2u * 4u, 1.0f);
+    };
+
+    auto renderCenterRgb = [](const SceneData& sc, const CameraParams& cam,
+                              const RenderSettings& settings, RayTraceBackend be, uint32_t spp,
+                              uint32_t w = 32u, uint32_t h = 32u,
+                              std::vector<float>* outImg = nullptr) -> Vec3f {
+        SceneResource res;
+        res.Build(sc, 0u, "", be);
+        WavefrontIntegrator integ;
+        integ.Initialize(w, h);
+        integ.RenderSamples(res, cam, settings, spp);
+        integ.ResolveAOVs();
+        std::vector<float> col = integ.Film().linearColor.DownloadVector();
+        if (outImg != nullptr) *outImg = col;
+        Vec3f acc(0.0f);
+        uint32_t cnt = 0u;
+        uint32_t x0 = w / 3u;
+        uint32_t x1 = (w * 2u) / 3u;
+        uint32_t y0 = h / 3u;
+        uint32_t y1 = (h * 2u) / 3u;
+        for (uint32_t y = 0u; y < h; ++y) {
+            for (uint32_t x = 0u; x < w; ++x) {
+                size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
+                Vec3f c(col[idx], col[idx + 1u], col[idx + 2u]);
+                if (!IsFinite(c)) return Vec3f(-1.0f);
+                if (x >= x0 && x < x1 && y >= y0 && y < y1) {
+                    acc += c;
+                    ++cnt;
+                }
+            }
+        }
+        return (cnt > 0u) ? (acc / static_cast<float>(cnt)) : Vec3f(0.0f);
+    };
+
+    // -----------------------------------------------------------------------
+    // (a) Embedded-object isolation (CWBVH8 & OptiX):
+    //     White SSS box (objId=1) with embedded pure-red matte sphere (objId=2)
+    //     right behind the front face -> front face must stay neutral white!
+    // -----------------------------------------------------------------------
+    Vec3f isoCwbvh(0.0f);
+    Vec3f isoOptix(0.0f);
+    float isoNeutralCwbvh = 0.0f;
+    float isoNeutralOptix = 0.0f;
+    {
+        SceneData sc;
+        GpuMaterial mSss = MakeSubsurfaceMaterial(Vec3f(0.95f), Vec3f(0.15f), 1.35f, 0.0f);
+        mSss.roughness = 0.15f;
+        mSss.roughnessV = 0.15f;
+        GpuMaterial mRed = MakeMatteMaterial(Vec3f(1.0f, 0.0f, 0.0f));
+        sc.materials.push_back(mSss);
+        sc.materials.push_back(mRed);
+
+        AddBox(sc, Point3f(-0.8f, -0.8f, -0.8f), Point3f(0.8f, 0.8f, 0.8f), Point3f(0.0f), 0.0f,
+               0u);
+        size_t boxTriEnd = sc.mesh.shading.size();
+        for (size_t i = 0u; i < boxTriEnd; ++i)
+            sc.mesh.shading[i].objectId = 1u;
+
+        AddSphere(sc, Point3f(0.0f, 0.0f, 0.55f), 0.22f, 1u, 16, 8);
+        for (size_t i = boxTriEnd; i < sc.mesh.shading.size(); ++i) {
+            sc.mesh.shading[i].objectId = 2u;
+        }
+        makeWhiteEnv(&sc);
+
+        CameraParams cam;
+        cam.position = Point3f(0.0f, 0.0f, 2.3f);
+        cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        cam.vfovDeg = 36.0f;
+
+        RenderSettings settings;
+        settings.maxDepth = 6;
+        settings.sssMaxSteps = 128;
+
+        isoCwbvh = renderCenterRgb(sc, cam, settings, RayTraceBackend::kCWBVH8, 16u);
+        TEST_ASSERT(isoCwbvh.x >= 0.0f && Luminance(isoCwbvh) > 0.30f,
+                    "CWBVH8 SSS embedded-object render failed or too dark");
+        isoNeutralCwbvh = fabsf(isoCwbvh.x - isoCwbvh.z) / fmaxf(1e-4f, isoCwbvh.y);
+        if (isoNeutralCwbvh >= 0.05f) {
+            std::fprintf(stderr,
+                         "FAIL: CWBVH8 SSS objectId bleed RGB=(%.4f,%.4f,%.4f) neutral=%.4f\n",
+                         isoCwbvh.x, isoCwbvh.y, isoCwbvh.z, isoNeutralCwbvh);
+            return false;
+        }
+
+#if defined(PBRT_HAS_OPTIX)
+        if (OptixBackend::IsAvailable()) {
+            isoOptix = renderCenterRgb(sc, cam, settings, RayTraceBackend::kOptiX, 16u);
+            TEST_ASSERT(isoOptix.x >= 0.0f && Luminance(isoOptix) > 0.30f,
+                        "OptiX SSS embedded-object render failed or too dark");
+            isoNeutralOptix = fabsf(isoOptix.x - isoOptix.z) / fmaxf(1e-4f, isoOptix.y);
+            float parityDiff = MaxComponent(Abs(isoOptix - isoCwbvh));
+            if (isoNeutralOptix >= 0.05f || parityDiff >= 0.08f) {
+                std::fprintf(stderr,
+                             "FAIL: OptiX SSS objectId isolation/parity optix=(%.4f,%.4f,%.4f) "
+                             "cwbvh=(%.4f,%.4f,%.4f) neutral=%.4f diff=%.4f\n",
+                             isoOptix.x, isoOptix.y, isoOptix.z, isoCwbvh.x, isoCwbvh.y, isoCwbvh.z,
+                             isoNeutralOptix, parityDiff);
+                return false;
+            }
+        }
+#endif
+    }
+
+    // -----------------------------------------------------------------------
+    // (b) Textured SSS exit & spectral parity (albedoTexId + sssMfpTexId)
+    // -----------------------------------------------------------------------
+    float texContrastRatio = 0.0f;
+    float specDiff = 0.0f;
+    {
+        SceneData sc;
+        HostTexture albTex = MakeCheckerTexture(32u, 32u, Vec3f(0.95f, 0.85f, 0.75f),
+                                                Vec3f(0.15f, 0.12f, 0.10f), 2.0f, 2.0f);
+        HostTexture mfpTex = MakeCheckerTexture(32u, 32u, Vec3f(1.0f, 0.8f, 0.6f),
+                                                Vec3f(0.25f, 0.25f, 0.25f), 2.0f, 2.0f);
+        sc.textures.push_back(albTex);
+        sc.textures.push_back(mfpTex);
+
+        GpuMaterial mSss = MakeSubsurfaceMaterial(Vec3f(1.0f), Vec3f(0.08f), 1.35f, 0.0f);
+        mSss.albedoTexId = 0;
+        mSss.roughness = 0.1f;
+        mSss.roughnessV = 0.1f;
+        mSss.flags |= kMatFlagHasExt;
+        GpuMaterialExt ext{};
+        InitDefaultMaterialExt(&ext);
+        ext.sssMfpTexId = 1;
+        ext.sssScale = 1.0f;
+        sc.materials.push_back(mSss);
+        sc.materialExt.push_back(ext);
+
+        AddBox(sc, Point3f(-1.0f, -1.0f, -0.5f), Point3f(1.0f, 1.0f, 0.5f), Point3f(0.0f), 0.0f,
+               0u);
+        makeWhiteEnv(&sc);
+
+        CameraParams cam;
+        cam.position = Point3f(0.0f, 0.0f, 2.2f);
+        cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        cam.vfovDeg = 42.0f;
+
+        RenderSettings sRgb;
+        sRgb.maxDepth = 6;
+        sRgb.sssMaxSteps = 128;
+        sRgb.enableSpectral = false;
+        std::vector<float> imgRgb;
+        Vec3f rgbMean =
+            renderCenterRgb(sc, cam, sRgb, RayTraceBackend::kCWBVH8, 16u, 32u, 32u, &imgRgb);
+        TEST_ASSERT(rgbMean.x >= 0.0f, "Textured SSS RGB render non-finite");
+
+        // Compare top-left vs top-right quadrants of the front face (different checker cells)
+        auto quadLum = [&](uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1) -> float {
+            float acc = 0.0f;
+            uint32_t n = 0u;
+            for (uint32_t y = y0; y < y1; ++y) {
+                for (uint32_t x = x0; x < x1; ++x) {
+                    size_t idx = (static_cast<size_t>(y) * 32u + x) * 3u;
+                    acc += Luminance(Vec3f(imgRgb[idx], imgRgb[idx + 1u], imgRgb[idx + 2u]));
+                    ++n;
+                }
+            }
+            return acc / static_cast<float>(n);
+        };
+        float lA = quadLum(9u, 14u, 9u, 14u);
+        float lB = quadLum(18u, 23u, 9u, 14u);
+        float hiL = fmaxf(lA, lB);
+        float loL = fminf(lA, lB);
+        texContrastRatio = hiL / fmaxf(1e-4f, loL);
+        TEST_ASSERT(texContrastRatio > 1.35f,
+                    "Textured SSS checkerboard failed to preserve bright vs dark exit contrast");
+
+        RenderSettings sSpec = sRgb;
+        sSpec.enableSpectral = true;
+        Vec3f specMean = renderCenterRgb(sc, cam, sSpec, RayTraceBackend::kCWBVH8, 16u, 32u, 32u);
+        TEST_ASSERT(specMean.x >= 0.0f, "Textured SSS spectral render non-finite");
+        specDiff = MaxComponent(Abs(rgbMean - specMean));
+        if (specDiff >= 0.08f) {
+            std::fprintf(stderr,
+                         "FAIL: Textured SSS RGB=(%.4f,%.4f,%.4f) vs Spec=(%.4f,%.4f,%.4f) "
+                         "diff=%.4f\n",
+                         rgbMean.x, rgbMean.y, rgbMean.z, specMean.x, specMean.y, specMean.z,
+                         specDiff);
+            return false;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // (c) Dedicated walk-step decoupling: maxDepth=4 with sssMaxSteps=128 vs 8
+    // -----------------------------------------------------------------------
+    float lumSteps128 = 0.0f;
+    float lumSteps8 = 0.0f;
+    {
+        SceneData sc;
+        GpuMaterial mSss = MakeSubsurfaceMaterial(Vec3f(0.99f), Vec3f(0.04f), 1.35f, 0.0f);
+        mSss.flags |= kMatFlagHasExt;
+        GpuMaterialExt ext{};
+        InitDefaultMaterialExt(&ext);
+        ext.sssMode = kSssModeRandomWalkStandard;
+        sc.materials.push_back(mSss);
+        sc.materialExt.push_back(ext);
+
+        AddBox(sc, Point3f(-1.2f, -1.2f, -1.2f), Point3f(1.2f, 1.2f, 1.2f), Point3f(0.0f), 0.0f,
+               0u);
+        makeWhiteEnv(&sc);
+
+        CameraParams cam;
+        cam.position = Point3f(0.0f, 0.0f, 2.8f);
+        cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        cam.vfovDeg = 35.0f;
+
+        RenderSettings s128;
+        s128.maxDepth = 4;
+        s128.sssMaxSteps = 128;
+        Vec3f rgb128 = renderCenterRgb(sc, cam, s128, RayTraceBackend::kCWBVH8, 16u);
+
+        RenderSettings s8 = s128;
+        s8.sssMaxSteps = 8;
+        Vec3f rgb8 = renderCenterRgb(sc, cam, s8, RayTraceBackend::kCWBVH8, 16u);
+
+        lumSteps128 = Luminance(rgb128);
+        lumSteps8 = Luminance(rgb8);
+        if (lumSteps128 <= 0.65f || lumSteps128 <= lumSteps8 * 1.15f) {
+            std::fprintf(stderr, "FAIL: SSS walk decoupling maxDepth=4 lum128=%.4f lum8=%.4f\n",
+                         lumSteps128, lumSteps8);
+            return false;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // (d) Burley mode (sssMode == 2) GPU render & thick-slab RW comparison
+    // -----------------------------------------------------------------------
+    Vec3f burleyRgb(0.0f);
+    Vec3f rwSlabRgb(0.0f);
+    {
+        auto makeSlabScene = [&](uint32_t mode) {
+            SceneData sc;
+            GpuMaterial mSss = MakeSubsurfaceMaterial(Vec3f(0.80f, 0.55f, 0.35f),
+                                                      Vec3f(0.12f, 0.06f, 0.03f), 1.35f, 0.0f);
+            mSss.flags |= kMatFlagHasExt;
+            GpuMaterialExt ext{};
+            InitDefaultMaterialExt(&ext);
+            ext.sssMode = mode;
+            sc.materials.push_back(mSss);
+            sc.materialExt.push_back(ext);
+            AddBox(sc, Point3f(-2.0f, -2.0f, -1.5f), Point3f(2.0f, 2.0f, 0.5f), Point3f(0.0f), 0.0f,
+                   0u);
+            makeWhiteEnv(&sc);
+            return sc;
+        };
+        CameraParams cam;
+        cam.position = Point3f(0.0f, 0.0f, 2.5f);
+        cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        cam.vfovDeg = 32.0f;
+        RenderSettings settings;
+        settings.maxDepth = 6;
+        settings.sssMaxSteps = 128;
+
+        burleyRgb = renderCenterRgb(makeSlabScene(kSssModeBurleyDiffusion), cam, settings,
+                                    RayTraceBackend::kCWBVH8, 32u);
+        rwSlabRgb = renderCenterRgb(makeSlabScene(kSssModeRandomWalkDwivedi), cam, settings,
+                                    RayTraceBackend::kCWBVH8, 32u);
+        float burleyDiff = MaxComponent(Abs(burleyRgb - rwSlabRgb));
+        if (burleyRgb.x < 0.0f || !(burleyRgb.x > burleyRgb.y && burleyRgb.y > burleyRgb.z) ||
+            burleyDiff >= 0.15f) {
+            std::fprintf(stderr,
+                         "FAIL: Burley GPU render burley=(%.4f,%.4f,%.4f) rw=(%.4f,%.4f,%.4f) "
+                         "diff=%.4f\n",
+                         burleyRgb.x, burleyRgb.y, burleyRgb.z, rwSlabRgb.x, rwSlabRgb.y,
+                         rwSlabRgb.z, burleyDiff);
+            return false;
+        }
+    }
+
+    std::printf("[PASS] TestP22Slice4SssGpuOracle (isoCwbvh=%.4f isoOptix=%.4f texRatio=%.2f "
+                "specDiff=%.4f lum128=%.4f lum8=%.4f burley=(%.3f,%.3f,%.3f) "
+                "rw=(%.3f,%.3f,%.3f))\n",
+                isoNeutralCwbvh, isoNeutralOptix, texContrastRatio, specDiff, lumSteps128,
+                lumSteps8, burleyRgb.x, burleyRgb.y, burleyRgb.z, rwSlabRgb.x, rwSlabRgb.y,
+                rwSlabRgb.z);
+    return true;
+}
+
+bool TestP22LayeredMultiSppConvergenceOracle() {
+    struct PatchStats {
+        bool allFinite = true;
+        Vec3f meanRgb = Vec3f(0.0f);
+        float meanLum = 0.0f;
+        float minLum = 1e30f;
+        float varLum = 0.0f;
+    };
+
+    auto buildStudioScene = [](const GpuMaterial& bottomMat) -> SceneData {
+        SceneData sc;
+        sc.materials.push_back(bottomMat);
+        GpuMaterial layered = MakeLayeredMaterial(0u, 1.5f, 0.08f, 0.03f, Vec3f(0.08f));
+        sc.materials.push_back(layered);
+        GpuMaterial lightMat = MakeMatteMaterial(Vec3f(0.0f));
+        sc.materials.push_back(lightMat);
+
+        // Flat studio-lit target box whose front face sits at z = 0
+        AddBox(sc, Point3f(-1.5f, -1.5f, -0.2f), Point3f(1.5f, 1.5f, 0.0f), Point3f(0.0f), 0.0f,
+               1u);
+
+        // Wide front studio softbox area light behind the camera facing the target (-Z)
+        AddQuad(sc, Point3f(-2.0f, -2.0f, 3.8f), Point3f(-2.0f, 2.0f, 3.8f),
+                Point3f(2.0f, 2.0f, 3.8f), Point3f(2.0f, -2.0f, 3.8f), 2u, Vec3f(2.2f, 2.2f, 2.2f));
+
+        // Moderate uniform studio environment map so both NEE and indirect layered bounces converge
+        sc.envMap.width = 4u;
+        sc.envMap.height = 2u;
+        sc.envMap.rgbaFloat.assign(4u * 2u * 4u, 0.45f);
+        return sc;
+    };
+
+    auto evalPatch = [](const SceneResource& res, const CameraParams& cam, bool spectral,
+                        uint32_t spp, uint32_t w = 64u, uint32_t h = 64u) -> PatchStats {
+        RenderSettings settings;
+        settings.maxDepth = 4;
+        settings.rrStartDepth = 3;
+        settings.enableSpectral = spectral;
+        settings.targetSpp = spp;
+
+        WavefrontIntegrator integ;
+        integ.Initialize(w, h);
+        integ.RenderSamples(res, cam, settings, spp);
+        integ.ResolveAOVs();
+        std::vector<float> col = integ.Film().linearColor.DownloadVector();
+
+        PatchStats st{};
+        const uint32_t x0 = w / 4u;
+        const uint32_t x1 = (w * 3u) / 4u;
+        const uint32_t y0 = h / 4u;
+        const uint32_t y1 = (h * 3u) / 4u;
+        std::vector<float> lums;
+        lums.reserve(static_cast<size_t>(x1 - x0) * (y1 - y0));
+
+        Vec3f sumRgb(0.0f);
+        float sumLum = 0.0f;
+        for (uint32_t y = 0u; y < h; ++y) {
+            for (uint32_t x = 0u; x < w; ++x) {
+                size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
+                Vec3f c(col[idx], col[idx + 1u], col[idx + 2u]);
+                if (!IsFinite(c)) {
+                    st.allFinite = false;
+                    return st;
+                }
+                if (x >= x0 && x < x1 && y >= y0 && y < y1) {
+                    float lum = Luminance(c);
+                    sumRgb += c;
+                    sumLum += lum;
+                    if (lum < st.minLum) st.minLum = lum;
+                    lums.push_back(lum);
+                }
+            }
+        }
+        float invN = 1.0f / static_cast<float>(lums.size());
+        st.meanRgb = sumRgb * invN;
+        st.meanLum = sumLum * invN;
+        float varAcc = 0.0f;
+        for (float l : lums) {
+            float d = l - st.meanLum;
+            varAcc += d * d;
+        }
+        st.varLum = varAcc * invN;
+        return st;
+    };
+
+    CameraParams cam;
+    cam.position = Point3f(0.0f, 0.0f, 3.0f);
+    cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+    cam.vfovDeg = 20.0f;
+
+    const char* caseNames[2] = {"coateddiffuse", "coatedconductor"};
+    const GpuMaterial caseBottoms[2] = {
+        MakeMatteMaterial(Vec3f(0.75f, 0.35f, 0.22f)),
+        MakeMetalMaterial(Vec3f(0.27f, 0.67f, 1.31f), Vec3f(3.60f, 2.62f, 2.29f), 0.22f),
+    };
+
+    for (int caseIdx = 0; caseIdx < 2; ++caseIdx) {
+        const char* caseName = caseNames[caseIdx];
+        SceneData sc = buildStudioScene(caseBottoms[caseIdx]);
+        SceneResource res;
+        res.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+
+        Vec3f mean64Modes[2] = {Vec3f(0.0f), Vec3f(0.0f)};
+        for (int specIdx = 0; specIdx < 2; ++specIdx) {
+            bool spectral = (specIdx == 1);
+            const char* modeStr = spectral ? "spectral" : "rgb";
+
+            PatchStats s1 = evalPatch(res, cam, spectral, 1u);
+            PatchStats s16 = evalPatch(res, cam, spectral, 16u);
+            PatchStats s64 = evalPatch(res, cam, spectral, 64u);
+            mean64Modes[specIdx] = s64.meanRgb;
+
+            if (!s1.allFinite || !s16.allFinite || !s64.allFinite) {
+                std::fprintf(stderr, "FAIL: %s (%s) produced NaN/Inf pixels\n", caseName, modeStr);
+                return false;
+            }
+            if (s64.minLum <= 0.05f) {
+                std::fprintf(stderr,
+                             "FAIL: %s (%s) black-speckle detected at 64 spp: minCenterLum=%.4f\n",
+                             caseName, modeStr, s64.minLum);
+                return false;
+            }
+            if (!(s1.varLum > 1e-4f && s16.varLum < 0.6f * s1.varLum &&
+                  s64.varLum < 0.25f * s1.varLum && s64.varLum < s16.varLum)) {
+                std::fprintf(stderr,
+                             "FAIL: %s (%s) variance did not decay (frozen layerSeed?): "
+                             "var1=%.6f var16=%.6f var64=%.6f\n",
+                             caseName, modeStr, s1.varLum, s16.varLum, s64.varLum);
+                return false;
+            }
+            float rel1 = fabsf(s1.meanLum - s64.meanLum) / fmaxf(0.05f, s64.meanLum);
+            float rel16 = fabsf(s16.meanLum - s64.meanLum) / fmaxf(0.05f, s64.meanLum);
+            if (rel1 >= 0.20f || rel16 >= 0.08f) {
+                std::fprintf(stderr,
+                             "FAIL: %s (%s) mean radiance drift across SPP: "
+                             "m1=%.4f m16=%.4f m64=%.4f (rel1=%.3f rel16=%.3f)\n",
+                             caseName, modeStr, s1.meanLum, s16.meanLum, s64.meanLum, rel1, rel16);
+                return false;
+            }
+            std::printf("  [P2.2 Layered %s %s] mean=(%.4f,%.4f,%.4f) min64=%.4f "
+                        "var: 1spp=%.6f -> 16spp=%.6f (%.3fx) -> 64spp=%.6f (%.3fx)\n",
+                        caseName, modeStr, s64.meanRgb.x, s64.meanRgb.y, s64.meanRgb.z, s64.minLum,
+                        s1.varLum, s16.varLum, s16.varLum / s1.varLum, s64.varLum,
+                        s64.varLum / s1.varLum);
+        }
+
+        float rgbSpecDiff = MaxComponent(Abs(mean64Modes[0] - mean64Modes[1]));
+        if (rgbSpecDiff >= 0.12f) {
+            std::fprintf(stderr,
+                         "FAIL: %s RGB vs spectral 64-SPP mismatch: rgb=(%.4f,%.4f,%.4f) "
+                         "spec=(%.4f,%.4f,%.4f) diff=%.4f\n",
+                         caseName, mean64Modes[0].x, mean64Modes[0].y, mean64Modes[0].z,
+                         mean64Modes[1].x, mean64Modes[1].y, mean64Modes[1].z, rgbSpecDiff);
+            return false;
+        }
+    }
+
+    std::printf("[PASS] TestP22LayeredMultiSppConvergenceOracle\n");
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -7386,7 +7841,13 @@ int main(int argc, char** argv) {
 
     // Table-Driven BSDF & Spectral Parity Matrix Oracles
     runner.Run("TestBsdfMatrixOracle", TestBsdfMatrixOracle);
+    runner.Run("TestP22Slice1PolarizedThinFilmOracle", TestP22Slice1PolarizedThinFilmOracle);
+    runner.Run("TestP22Slice2HairBsdfOracle", TestP22Slice2HairBsdfOracle);
+    runner.Run("TestP22Slice3LayeredBsdfOracle", TestP22Slice3LayeredBsdfOracle);
+    runner.Run("TestP22Slice4SssOracle", TestP22Slice4SssOracle);
     runner.Run("TestGpuBsdfSpectralMatrixOracle", TestGpuBsdfSpectralMatrixOracle);
+    runner.Run("TestP22Slice4SssGpuOracle", TestP22Slice4SssGpuOracle);
+    runner.Run("TestP22LayeredMultiSppConvergenceOracle", TestP22LayeredMultiSppConvergenceOracle);
 
     return runner.PrintSummaryAndExitCode();
 }
