@@ -1,0 +1,37 @@
+#include "test_harness.hpp"
+
+#include <cstdio>
+
+int main(int argc, char** argv) {
+    using namespace pbrt_tests;
+    TestRunner runner;
+    runner.ParseArgs(argc, argv);
+
+    std::printf("=== Momonga GPU Test Suite ===\n");
+
+    runner.Run("TestCWBVHOracleAllScenes", TestCWBVHOracleAllScenes);
+    runner.Run("TestAlphaMaskTraversalAndShadows", TestAlphaMaskTraversalAndShadows);
+    runner.Run("TestOptixBackendOracle", TestOptixBackendOracle);
+    runner.Run("TestPhase3HomogeneousMediumBeerLambert", TestPhase3HomogeneousMediumBeerLambert);
+    runner.Run("TestNestedDielectricsAndOptixVolumesParity",
+               TestNestedDielectricsAndOptixVolumesParity);
+    runner.Run("TestP1AovHitSampleNormalization", TestP1AovHitSampleNormalization);
+    runner.Run("TestP1TemporalAndTiledOptixDenoiser", TestP1TemporalAndTiledOptixDenoiser);
+    runner.Run("TestP12OptixMotionBlurAndRefitParity", TestP12OptixMotionBlurAndRefitParity);
+    runner.Run("TestP12OptixHardwareCurvesAndSpheresParity",
+               TestP12OptixHardwareCurvesAndSpheresParity);
+    runner.Run("TestP12BvhCacheTwoLevelRefitAndFingerprint",
+               TestP12BvhCacheTwoLevelRefitAndFingerprint);
+
+    runner.Run("TestP13RestirDiHardeningParity", TestP13RestirDiHardeningParity);
+    runner.Run("TestP13RestirGiOverhaulAndTiersE2E", TestP13RestirGiOverhaulAndTiersE2E);
+    runner.Run("TestP14SpectralHWSSAndRgb2SpecOracle", TestP14SpectralHWSSAndRgb2SpecOracle);
+    runner.Run("TestP15PathGuidingAndSmsProductionOracle",
+               TestP15PathGuidingAndSmsProductionOracle);
+    runner.Run("TestP16QmcFiltersAndAdaptiveOracle", TestP16QmcFiltersAndAdaptiveOracle);
+    runner.Run("TestGpuBsdfSpectralMatrixOracle", TestGpuBsdfSpectralMatrixOracle);
+    runner.Run("TestP22Slice4SssGpuOracle", TestP22Slice4SssGpuOracle);
+    runner.Run("TestP22LayeredMultiSppConvergenceOracle", TestP22LayeredMultiSppConvergenceOracle);
+
+    return runner.PrintSummaryAndExitCode();
+}

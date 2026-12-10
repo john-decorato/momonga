@@ -174,6 +174,7 @@ set(PBRT_CORE_SOURCES
     src/gpu/wavefront_post.cu
 )
 
+option(PBRT_REQUIRE_OPTIX "Fail CMake configure if OptiX SDK headers are missing" ON)
 set(PBRT_OPTIX_AVAILABLE OFF)
 if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
     set(PBRT_OPTIX_AVAILABLE ON)
@@ -202,12 +203,21 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
             "${CMAKE_SOURCE_DIR}/src/accel/cwbvh_traversal.cuh"
             "${CMAKE_SOURCE_DIR}/src/accel/bvh_common.cuh"
             "${CMAKE_SOURCE_DIR}/src/accel/extra_primitives.cuh"
+            "${CMAKE_SOURCE_DIR}/src/core/math.cuh"
             "${CMAKE_SOURCE_DIR}/src/gpu/wavefront_hit_shade.cuh"
             "${CMAKE_SOURCE_DIR}/src/gpu/wavefront_queues.cuh"
             "${CMAKE_SOURCE_DIR}/src/lights/light_bvh.cuh"
             "${CMAKE_SOURCE_DIR}/src/lights/physical_sky.hpp"
+            "${CMAKE_SOURCE_DIR}/src/materials/bsdf_eval.cuh"
+            "${CMAKE_SOURCE_DIR}/src/materials/hair_bsdf.cuh"
+            "${CMAKE_SOURCE_DIR}/src/materials/layered_bsdf.cuh"
             "${CMAKE_SOURCE_DIR}/src/materials/material.cuh"
             "${CMAKE_SOURCE_DIR}/src/materials/medium_stack.cuh"
+            "${CMAKE_SOURCE_DIR}/src/materials/microfacet.cuh"
+            "${CMAKE_SOURCE_DIR}/src/materials/multiscatter_lut.cuh"
+            "${CMAKE_SOURCE_DIR}/src/materials/p2_luts.cuh"
+            "${CMAKE_SOURCE_DIR}/src/materials/sss.cuh"
+            "${CMAKE_SOURCE_DIR}/src/materials/thin_film.cuh"
             "${CMAKE_SOURCE_DIR}/src/media/medium.cuh"
             "${CMAKE_SOURCE_DIR}/src/media/volume_grid.hpp"
             "${CMAKE_SOURCE_DIR}/src/sampling/sampler.cuh"
@@ -240,6 +250,8 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
         src/denoise/optix_denoiser.cpp
         "${OPTIX_EMBED_HEADER}"
     )
+elseif(PBRT_REQUIRE_OPTIX)
+    message(FATAL_ERROR "OptiX SDK headers missing at ${THIRD_PARTY_DIR}/optix/include/optix.h (set -DPBRT_REQUIRE_OPTIX=OFF only on non-OptiX hosts)")
 endif()
 
 add_library(pbrt_core STATIC ${PBRT_CORE_SOURCES})
@@ -316,10 +328,14 @@ if(MSVC)
 endif()
 
 add_executable(test_core
-    tests/test_core.cu
+    tests/test_kernels.cu
+    tests/test_gpu_scene_accel.cpp
+    tests/test_gpu_integrators.cpp
+    tests/test_core_main.cpp
 )
+target_include_directories(test_core PRIVATE "${CMAKE_SOURCE_DIR}/tests")
 target_compile_definitions(test_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN PBRT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(test_core PRIVATE test_host_lib pbrt_core)
+target_link_libraries(test_core PRIVATE pbrt_core)
 if(MSVC)
     target_compile_options(test_core PRIVATE
         $<$<COMPILE_LANGUAGE:CXX>:/W4 /WX /permissive- /external:anglebrackets /external:W0 /EHsc>
@@ -361,8 +377,14 @@ file(GLOB_RECURSE PROJECT_SOURCES
 )
 
 add_custom_target(lint
-    COMMAND "${MOMONGA_PYTHON_EXE}" "${CMAKE_SOURCE_DIR}/scripts/check_gpu_rules.py" --root "${CMAKE_SOURCE_DIR}"
+    COMMAND "${MOMONGA_PYTHON_EXE}" "${CMAKE_SOURCE_DIR}/scripts/check_gpu_rules.py"
+        --root "${CMAKE_SOURCE_DIR}"
+        --ptxas-exe "${CMAKE_BINARY_DIR}/momonga.exe"
+        --require-ptxas
+    COMMAND "${MOMONGA_PYTHON_EXE}" "${CMAKE_SOURCE_DIR}/scripts/audit_test_signal.py"
+        --root "${CMAKE_SOURCE_DIR}"
+        --fail-on-hazards
     COMMAND "${CLANG_FORMAT_EXE}" --dry-run --Werror ${PROJECT_SOURCES}
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    COMMENT "Running GPU lint rules and clang-format verification"
+    COMMENT "Running GPU lint rules, full-binary ptxas check, test-signal audit, and clang-format"
 )

@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 
 namespace pbrt {
@@ -55,23 +56,92 @@ bool CheckOptix(OptixResult res, const char* expr) {
 
 #define OPTIX_OK(call) CheckOptix((call), #call)
 
+struct SharedOptixPipeline {
+    CUcontext cudaCtx = nullptr;
+    OptixDeviceContext context = nullptr;
+    OptixModule module = nullptr;
+    OptixModule curveIsModule = nullptr;
+    OptixPipeline pipeline = nullptr;
+    OptixProgramGroup pgs[17]{};
+    void* dRaygenClosestSbt = nullptr;
+    void* dRaygenShadowSbt = nullptr;
+    void* dRaygenSssSbt = nullptr;
+    void* dMissSbt = nullptr;
+    void* dHitgroupSbt = nullptr;
+    OptixShaderBindingTable sbtClosest{};
+    OptixShaderBindingTable sbtShadow{};
+    OptixShaderBindingTable sbtSss{};
+    bool valid = false;
+
+    SharedOptixPipeline() = default;
+    ~SharedOptixPipeline() { Destroy(); }
+    SharedOptixPipeline(const SharedOptixPipeline&) = delete;
+    SharedOptixPipeline& operator=(const SharedOptixPipeline&) = delete;
+
+    void Destroy() noexcept {
+        bool pushed = false;
+        CUcontext curCtx = nullptr;
+        if (cudaCtx != nullptr && cuCtxGetCurrent(&curCtx) == CUDA_SUCCESS && curCtx != cudaCtx) {
+            if (cuCtxPushCurrent(cudaCtx) == CUDA_SUCCESS) {
+                pushed = true;
+            }
+        }
+        auto freeSbt = [](void*& ptr) noexcept {
+            if (ptr != nullptr) {
+                cudaError_t err = cudaFree(ptr); // gpu-lint: allow-unchecked-cuda (no-exit dtor)
+                if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
+                    std::fprintf(stderr, "[OptiX] SBT cudaFree warning: %s\n",
+                                 cudaGetErrorString(err));
+                }
+                ptr = nullptr;
+            }
+        };
+        freeSbt(dRaygenClosestSbt);
+        freeSbt(dRaygenShadowSbt);
+        freeSbt(dRaygenSssSbt);
+        freeSbt(dMissSbt);
+        freeSbt(dHitgroupSbt);
+        if (pipeline != nullptr) {
+            optixPipelineDestroy(pipeline);
+            pipeline = nullptr;
+        }
+        for (OptixProgramGroup& pg : pgs) {
+            if (pg != nullptr) {
+                optixProgramGroupDestroy(pg);
+                pg = nullptr;
+            }
+        }
+        if (curveIsModule != nullptr) {
+            optixModuleDestroy(curveIsModule);
+            curveIsModule = nullptr;
+        }
+        if (module != nullptr) {
+            optixModuleDestroy(module);
+            module = nullptr;
+        }
+        if (pushed) {
+            CUcontext popped = nullptr;
+            (void)cuCtxPopCurrent(&popped);
+        }
+        cudaCtx = nullptr;
+        context = nullptr;
+        sbtClosest = {};
+        sbtShadow = {};
+        sbtSss = {};
+        valid = false;
+    }
+};
+
 static std::mutex gSharedOptixCtxMtx;
 static OptixDeviceContext gSharedOptixCtx = nullptr;
 static CUcontext gSharedOptixCudaCtx = nullptr;
+static std::shared_ptr<SharedOptixPipeline> gSharedPipeline;
 
-} // namespace
-
-void* OptixBackend::AcquireSharedOptixContext() {
-    CUDA_CHECK(cudaFree(nullptr));
-    if (!IsAvailable()) return nullptr;
-    CUcontext cuCtx = nullptr;
-    if (cuCtxGetCurrent(&cuCtx) != CUDA_SUCCESS || cuCtx == nullptr) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(gSharedOptixCtxMtx);
+OptixDeviceContext AcquireSharedOptixContextLocked(CUcontext cuCtx) {
     if (gSharedOptixCtx != nullptr && gSharedOptixCudaCtx == cuCtx) {
-        return reinterpret_cast<void*>(gSharedOptixCtx);
+        return gSharedOptixCtx;
     }
+    gSharedPipeline.reset();
     if (gSharedOptixCtx != nullptr) {
         optixDeviceContextDestroy(gSharedOptixCtx);
         gSharedOptixCtx = nullptr;
@@ -85,38 +155,244 @@ void* OptixBackend::AcquireSharedOptixContext() {
         return nullptr;
     }
     gSharedOptixCudaCtx = cuCtx;
-    return reinterpret_cast<void*>(gSharedOptixCtx);
+    return gSharedOptixCtx;
+}
+
+std::shared_ptr<SharedOptixPipeline> EnsureSharedOptixPipelineLocked(OptixDeviceContext ctx,
+                                                                     CUcontext cuCtx) {
+    if (gSharedPipeline && gSharedPipeline->valid && gSharedPipeline->context == ctx &&
+        gSharedPipeline->cudaCtx == cuCtx) {
+        return gSharedPipeline;
+    }
+    auto next = std::make_shared<SharedOptixPipeline>();
+    next->cudaCtx = cuCtx;
+    next->context = ctx;
+
+    OptixPipelineCompileOptions pipeCompileOpts{};
+    pipeCompileOpts.usesMotionBlur = 1;
+    pipeCompileOpts.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY;
+    pipeCompileOpts.numPayloadValues = 6;
+    pipeCompileOpts.numAttributeValues = 2;
+    pipeCompileOpts.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
+    pipeCompileOpts.pipelineLaunchParamsVariableName = "params";
+    pipeCompileOpts.usesPrimitiveTypeFlags = static_cast<unsigned int>(
+        OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM |
+        OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BEZIER);
+
+    OptixModuleCompileOptions modOpts{};
+    modOpts.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
+    modOpts.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
+    modOpts.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
+
+    char logBuf[4096]{};
+    size_t logSize = sizeof(logBuf);
+    if (!OPTIX_OK(optixModuleCreate(ctx, &modOpts, &pipeCompileOpts,
+                                    reinterpret_cast<const char*>(kOptixProgramsIR),
+                                    kOptixProgramsIRSize, logBuf, &logSize, &next->module))) {
+        if (logSize > 1) std::fprintf(stderr, "[OptiX] Module log: %s\n", logBuf);
+        return nullptr;
+    }
+
+    OptixBuiltinISOptions curveIsOpts{};
+    curveIsOpts.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BEZIER;
+    curveIsOpts.usesMotionBlur = 0;
+    curveIsOpts.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
+    curveIsOpts.curveEndcapFlags = OPTIX_CURVE_ENDCAP_DEFAULT;
+    if (!OPTIX_OK(optixBuiltinISModuleGet(ctx, &modOpts, &pipeCompileOpts, &curveIsOpts,
+                                          &next->curveIsModule))) {
+        return nullptr;
+    }
+
+    OptixProgramGroupOptions pgOpts{};
+    auto makePg = [&](const OptixProgramGroupDesc& desc, OptixProgramGroup* outPg) -> bool {
+        size_t sz = sizeof(logBuf);
+        if (!OPTIX_OK(optixProgramGroupCreate(ctx, &desc, 1, &pgOpts, logBuf, &sz, outPg))) {
+            if (sz > 1) std::fprintf(stderr, "[OptiX] PG log: %s\n", logBuf);
+            return false;
+        }
+        return true;
+    };
+
+    OptixModule mod = next->module;
+    OptixModule curveMod = next->curveIsModule;
+
+    OptixProgramGroupDesc descs[17]{};
+    descs[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    descs[0].raygen.module = mod;
+    descs[0].raygen.entryFunctionName = "__raygen__closest_hit";
+
+    descs[1].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    descs[1].raygen.module = mod;
+    descs[1].raygen.entryFunctionName = "__raygen__shadow";
+
+    descs[2].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    descs[2].raygen.module = mod;
+    descs[2].raygen.entryFunctionName = "__raygen__sss";
+
+    descs[3].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+    descs[3].miss.module = mod;
+    descs[3].miss.entryFunctionName = "__miss__closest";
+
+    descs[4].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+    descs[4].miss.module = mod;
+    descs[4].miss.entryFunctionName = "__miss__shadow";
+
+    descs[5].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[5].hitgroup.moduleCH = mod;
+    descs[5].hitgroup.entryFunctionNameCH = "__closesthit__closest";
+
+    descs[6].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+
+    descs[7].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[7].hitgroup.moduleCH = mod;
+    descs[7].hitgroup.entryFunctionNameCH = "__closesthit__closest";
+    descs[7].hitgroup.moduleAH = mod;
+    descs[7].hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
+
+    descs[8].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[8].hitgroup.moduleCH = mod;
+    descs[8].hitgroup.entryFunctionNameCH = "__closesthit__closest";
+    descs[8].hitgroup.moduleAH = mod;
+    descs[8].hitgroup.entryFunctionNameAH = "__anyhit__alpha_closest";
+
+    descs[9].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[9].hitgroup.moduleAH = mod;
+    descs[9].hitgroup.entryFunctionNameAH = "__anyhit__alpha_shadow";
+
+    descs[10].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[10].hitgroup.moduleCH = mod;
+    descs[10].hitgroup.entryFunctionNameCH = "__closesthit__closest";
+    descs[10].hitgroup.moduleAH = mod;
+    descs[10].hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
+
+    descs[11].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[11].hitgroup.moduleCH = mod;
+    descs[11].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
+    descs[11].hitgroup.moduleIS = mod;
+    descs[11].hitgroup.entryFunctionNameIS = "__intersection__sphere";
+
+    descs[12].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[12].hitgroup.moduleIS = mod;
+    descs[12].hitgroup.entryFunctionNameIS = "__intersection__sphere";
+
+    descs[13].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[13].hitgroup.moduleCH = mod;
+    descs[13].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
+    descs[13].hitgroup.moduleAH = mod;
+    descs[13].hitgroup.entryFunctionNameAH = "__anyhit__sss_sphere";
+    descs[13].hitgroup.moduleIS = mod;
+    descs[13].hitgroup.entryFunctionNameIS = "__intersection__sphere";
+
+    descs[14].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[14].hitgroup.moduleCH = mod;
+    descs[14].hitgroup.entryFunctionNameCH = "__closesthit__curve";
+    descs[14].hitgroup.moduleAH = mod;
+    descs[14].hitgroup.entryFunctionNameAH = "__anyhit__curve_closest";
+    descs[14].hitgroup.moduleIS = curveMod;
+
+    descs[15].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[15].hitgroup.moduleAH = mod;
+    descs[15].hitgroup.entryFunctionNameAH = "__anyhit__curve_shadow";
+    descs[15].hitgroup.moduleIS = curveMod;
+
+    descs[16].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[16].hitgroup.moduleAH = mod;
+    descs[16].hitgroup.entryFunctionNameAH = "__anyhit__sss_ignore";
+    descs[16].hitgroup.moduleIS = curveMod;
+
+    for (size_t i = 0; i < 17; ++i) {
+        if (!makePg(descs[i], &next->pgs[i])) {
+            return nullptr;
+        }
+    }
+
+    OptixPipelineLinkOptions linkOpts{};
+    linkOpts.maxTraceDepth = 1;
+    logSize = sizeof(logBuf);
+    if (!OPTIX_OK(optixPipelineCreate(ctx, &pipeCompileOpts, &linkOpts, next->pgs, 17u, logBuf,
+                                      &logSize, &next->pipeline))) {
+        if (logSize > 1) std::fprintf(stderr, "[OptiX] Pipeline log: %s\n", logBuf);
+        return nullptr;
+    }
+
+    OptixStackSizes stackSizes{};
+    for (OptixProgramGroup pg : next->pgs) {
+        OptixStackSizes ss{};
+        if (!OPTIX_OK(optixProgramGroupGetStackSize(pg, &ss, next->pipeline))) {
+            return nullptr;
+        }
+        stackSizes.cssRG = std::max(stackSizes.cssRG, ss.cssRG);
+        stackSizes.cssMS = std::max(stackSizes.cssMS, ss.cssMS);
+        stackSizes.cssCH = std::max(stackSizes.cssCH, ss.cssCH);
+        stackSizes.cssAH = std::max(stackSizes.cssAH, ss.cssAH);
+        stackSizes.cssIS = std::max(stackSizes.cssIS, ss.cssIS);
+        stackSizes.cssCC = std::max(stackSizes.cssCC, ss.cssCC);
+        stackSizes.dssDC = std::max(stackSizes.dssDC, ss.dssDC);
+    }
+
+    unsigned int dcStackTrav = 0;
+    unsigned int dcStackState = 0;
+    unsigned int contStack = 0;
+    if (!OPTIX_OK(optixUtilComputeStackSizes(&stackSizes, 1u, 0u, 0u, &dcStackTrav, &dcStackState,
+                                             &contStack)) ||
+        !OPTIX_OK(
+            optixPipelineSetStackSize(next->pipeline, dcStackTrav, dcStackState, contStack, 3u))) {
+        return nullptr;
+    }
+
+    EmptyRecord recs[17]{};
+    for (size_t i = 0; i < 17; ++i) {
+        if (!OPTIX_OK(optixSbtRecordPackHeader(next->pgs[i], &recs[i]))) {
+            return nullptr;
+        }
+    }
+
+    auto allocUpload = [](void** dst, const void* src, size_t bytes) {
+        CUDA_CHECK(cudaMalloc(dst, bytes));
+        CUDA_CHECK(cudaMemcpy(*dst, src, bytes, cudaMemcpyHostToDevice));
+    };
+    allocUpload(&next->dRaygenClosestSbt, &recs[0], sizeof(EmptyRecord));
+    allocUpload(&next->dRaygenShadowSbt, &recs[1], sizeof(EmptyRecord));
+    allocUpload(&next->dRaygenSssSbt, &recs[2], sizeof(EmptyRecord));
+    allocUpload(&next->dMissSbt, &recs[3], 2u * sizeof(EmptyRecord));
+    allocUpload(&next->dHitgroupSbt, &recs[5], 12u * sizeof(EmptyRecord));
+
+    next->sbtClosest.raygenRecord = reinterpret_cast<CUdeviceptr>(next->dRaygenClosestSbt);
+    next->sbtClosest.missRecordBase = reinterpret_cast<CUdeviceptr>(next->dMissSbt);
+    next->sbtClosest.missRecordStrideInBytes = sizeof(EmptyRecord);
+    next->sbtClosest.missRecordCount = 2u;
+    next->sbtClosest.hitgroupRecordBase = reinterpret_cast<CUdeviceptr>(next->dHitgroupSbt);
+    next->sbtClosest.hitgroupRecordStrideInBytes = sizeof(EmptyRecord);
+    next->sbtClosest.hitgroupRecordCount = 12u;
+
+    next->sbtShadow = next->sbtClosest;
+    next->sbtShadow.raygenRecord = reinterpret_cast<CUdeviceptr>(next->dRaygenShadowSbt);
+
+    next->sbtSss = next->sbtClosest;
+    next->sbtSss.raygenRecord = reinterpret_cast<CUdeviceptr>(next->dRaygenSssSbt);
+
+    next->valid = true;
+    gSharedPipeline = next;
+    return gSharedPipeline;
+}
+
+} // namespace
+
+void* OptixBackend::AcquireSharedOptixContext() {
+    CUDA_CHECK(cudaFree(nullptr));
+    if (!IsAvailable()) return nullptr;
+    CUcontext cuCtx = nullptr;
+    if (cuCtxGetCurrent(&cuCtx) != CUDA_SUCCESS || cuCtx == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(gSharedOptixCtxMtx);
+    return reinterpret_cast<void*>(AcquireSharedOptixContextLocked(cuCtx));
 }
 
 struct OptixBackend::Impl {
+    std::shared_ptr<SharedOptixPipeline> sharedPipeline;
     OptixDeviceContext context = nullptr;
-    OptixModule module = nullptr;
-    OptixModule curveIsModule = nullptr;
     OptixPipeline pipeline = nullptr;
-
-    OptixProgramGroup raygenClosestPg = nullptr;
-    OptixProgramGroup raygenShadowPg = nullptr;
-    OptixProgramGroup raygenSssPg = nullptr;
-    OptixProgramGroup missClosestPg = nullptr;
-    OptixProgramGroup missShadowPg = nullptr;
-    OptixProgramGroup hitOpaqueClosestPg = nullptr;
-    OptixProgramGroup hitOpaqueShadowPg = nullptr;
-    OptixProgramGroup hitOpaqueSssPg = nullptr;
-    OptixProgramGroup hitAlphaClosestPg = nullptr;
-    OptixProgramGroup hitAlphaShadowPg = nullptr;
-    OptixProgramGroup hitAlphaSssPg = nullptr;
-    OptixProgramGroup hitSphereClosestPg = nullptr;
-    OptixProgramGroup hitSphereShadowPg = nullptr;
-    OptixProgramGroup hitSphereSssPg = nullptr;
-    OptixProgramGroup hitCurveClosestPg = nullptr;
-    OptixProgramGroup hitCurveShadowPg = nullptr;
-    OptixProgramGroup hitCurveSssPg = nullptr;
-
-    DeviceBuffer<uint8_t> raygenClosestSbt;
-    DeviceBuffer<uint8_t> raygenShadowSbt;
-    DeviceBuffer<uint8_t> raygenSssSbt;
-    DeviceBuffer<uint8_t> missSbt;
-    DeviceBuffer<uint8_t> hitgroupSbt;
 
     OptixShaderBindingTable sbtClosest{};
     OptixShaderBindingTable sbtShadow{};
@@ -231,35 +507,8 @@ void OptixBackend::Shutdown() {
         }
         impl_->dParamsRing.Free();
         impl_->tempBuffer.Free();
-        impl_->raygenClosestSbt.Free();
-        impl_->raygenShadowSbt.Free();
-        impl_->raygenSssSbt.Free();
-        impl_->missSbt.Free();
-        impl_->hitgroupSbt.Free();
-
-        if (impl_->pipeline != nullptr) optixPipelineDestroy(impl_->pipeline);
-        if (impl_->raygenClosestPg != nullptr) optixProgramGroupDestroy(impl_->raygenClosestPg);
-        if (impl_->raygenShadowPg != nullptr) optixProgramGroupDestroy(impl_->raygenShadowPg);
-        if (impl_->raygenSssPg != nullptr) optixProgramGroupDestroy(impl_->raygenSssPg);
-        if (impl_->missClosestPg != nullptr) optixProgramGroupDestroy(impl_->missClosestPg);
-        if (impl_->missShadowPg != nullptr) optixProgramGroupDestroy(impl_->missShadowPg);
-        if (impl_->hitOpaqueClosestPg != nullptr)
-            optixProgramGroupDestroy(impl_->hitOpaqueClosestPg);
-        if (impl_->hitOpaqueShadowPg != nullptr) optixProgramGroupDestroy(impl_->hitOpaqueShadowPg);
-        if (impl_->hitOpaqueSssPg != nullptr) optixProgramGroupDestroy(impl_->hitOpaqueSssPg);
-        if (impl_->hitAlphaClosestPg != nullptr) optixProgramGroupDestroy(impl_->hitAlphaClosestPg);
-        if (impl_->hitAlphaShadowPg != nullptr) optixProgramGroupDestroy(impl_->hitAlphaShadowPg);
-        if (impl_->hitAlphaSssPg != nullptr) optixProgramGroupDestroy(impl_->hitAlphaSssPg);
-        if (impl_->hitSphereClosestPg != nullptr)
-            optixProgramGroupDestroy(impl_->hitSphereClosestPg);
-        if (impl_->hitSphereShadowPg != nullptr) optixProgramGroupDestroy(impl_->hitSphereShadowPg);
-        if (impl_->hitSphereSssPg != nullptr) optixProgramGroupDestroy(impl_->hitSphereSssPg);
-        if (impl_->hitCurveClosestPg != nullptr) optixProgramGroupDestroy(impl_->hitCurveClosestPg);
-        if (impl_->hitCurveShadowPg != nullptr) optixProgramGroupDestroy(impl_->hitCurveShadowPg);
-        if (impl_->hitCurveSssPg != nullptr) optixProgramGroupDestroy(impl_->hitCurveSssPg);
-        if (impl_->curveIsModule != nullptr) optixModuleDestroy(impl_->curveIsModule);
-        if (impl_->module != nullptr) optixModuleDestroy(impl_->module);
-        impl_->context = nullptr; // Owned by shared OptixBackend cache
+        impl_->pipeline = nullptr; // Owned by shared OptixBackend pipeline cache
+        impl_->context = nullptr;  // Owned by shared OptixBackend context cache
 
         delete impl_;
         impl_ = nullptr;
@@ -272,282 +521,34 @@ bool OptixBackend::Initialize() {
     if (!IsAvailable()) return false;
 
     CUDA_CHECK(cudaFree(nullptr));
-    OptixDeviceContext sharedCtx =
-        reinterpret_cast<OptixDeviceContext>(AcquireSharedOptixContext());
-    if (sharedCtx == nullptr) {
-        std::fprintf(stderr, "[OptiX] Failed to acquire shared OptiX device context.\n");
+    CUcontext cuCtx = nullptr;
+    if (cuCtxGetCurrent(&cuCtx) != CUDA_SUCCESS || cuCtx == nullptr) {
+        std::fprintf(stderr, "[OptiX] Failed to query current CUDA context.\n");
         return false;
+    }
+
+    OptixDeviceContext sharedCtx = nullptr;
+    std::shared_ptr<SharedOptixPipeline> pinnedPipeline;
+    {
+        std::lock_guard<std::mutex> lock(gSharedOptixCtxMtx);
+        sharedCtx = AcquireSharedOptixContextLocked(cuCtx);
+        if (sharedCtx == nullptr) {
+            std::fprintf(stderr, "[OptiX] Failed to acquire shared OptiX device context.\n");
+            return false;
+        }
+        pinnedPipeline = EnsureSharedOptixPipelineLocked(sharedCtx, cuCtx);
+        if (!pinnedPipeline) {
+            return false;
+        }
     }
 
     impl_ = new Impl();
+    impl_->sharedPipeline = pinnedPipeline;
     impl_->context = sharedCtx;
-
-    OptixPipelineCompileOptions pipeCompileOpts{};
-    pipeCompileOpts.usesMotionBlur = 1;
-    pipeCompileOpts.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY;
-    pipeCompileOpts.numPayloadValues = 6;
-    pipeCompileOpts.numAttributeValues = 2;
-    pipeCompileOpts.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
-    pipeCompileOpts.pipelineLaunchParamsVariableName = "params";
-    pipeCompileOpts.usesPrimitiveTypeFlags = static_cast<unsigned int>(
-        OPTIX_PRIMITIVE_TYPE_FLAGS_TRIANGLE | OPTIX_PRIMITIVE_TYPE_FLAGS_CUSTOM |
-        OPTIX_PRIMITIVE_TYPE_FLAGS_ROUND_CUBIC_BEZIER);
-
-    OptixModuleCompileOptions modOpts{};
-    modOpts.maxRegisterCount = OPTIX_COMPILE_DEFAULT_MAX_REGISTER_COUNT;
-    modOpts.optLevel = OPTIX_COMPILE_OPTIMIZATION_DEFAULT;
-    modOpts.debugLevel = OPTIX_COMPILE_DEBUG_LEVEL_NONE;
-
-    char logBuf[4096]{};
-    size_t logSize = sizeof(logBuf);
-    if (!OPTIX_OK(optixModuleCreate(impl_->context, &modOpts, &pipeCompileOpts,
-                                    reinterpret_cast<const char*>(kOptixProgramsIR),
-                                    kOptixProgramsIRSize, logBuf, &logSize, &impl_->module))) {
-        if (logSize > 1) std::fprintf(stderr, "[OptiX] Module log: %s\n", logBuf);
-        Shutdown();
-        return false;
-    }
-
-    OptixBuiltinISOptions curveIsOpts{};
-    curveIsOpts.builtinISModuleType = OPTIX_PRIMITIVE_TYPE_ROUND_CUBIC_BEZIER;
-    curveIsOpts.usesMotionBlur = 0;
-    curveIsOpts.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_COMPACTION;
-    curveIsOpts.curveEndcapFlags = OPTIX_CURVE_ENDCAP_DEFAULT;
-    if (!OPTIX_OK(optixBuiltinISModuleGet(impl_->context, &modOpts, &pipeCompileOpts, &curveIsOpts,
-                                          &impl_->curveIsModule))) {
-        Shutdown();
-        return false;
-    }
-
-    OptixProgramGroupOptions pgOpts{};
-    auto makePg = [&](const OptixProgramGroupDesc& desc, OptixProgramGroup* outPg) -> bool {
-        size_t sz = sizeof(logBuf);
-        if (!OPTIX_OK(
-                optixProgramGroupCreate(impl_->context, &desc, 1, &pgOpts, logBuf, &sz, outPg))) {
-            if (sz > 1) std::fprintf(stderr, "[OptiX] PG log: %s\n", logBuf);
-            return false;
-        }
-        return true;
-    };
-
-    OptixProgramGroupDesc rgClosestDesc{};
-    rgClosestDesc.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    rgClosestDesc.raygen.module = impl_->module;
-    rgClosestDesc.raygen.entryFunctionName = "__raygen__closest_hit";
-
-    OptixProgramGroupDesc rgShadowDesc{};
-    rgShadowDesc.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    rgShadowDesc.raygen.module = impl_->module;
-    rgShadowDesc.raygen.entryFunctionName = "__raygen__shadow";
-
-    OptixProgramGroupDesc rgSssDesc{};
-    rgSssDesc.kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    rgSssDesc.raygen.module = impl_->module;
-    rgSssDesc.raygen.entryFunctionName = "__raygen__sss";
-
-    OptixProgramGroupDesc missClosestDesc{};
-    missClosestDesc.kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-    missClosestDesc.miss.module = impl_->module;
-    missClosestDesc.miss.entryFunctionName = "__miss__closest";
-
-    OptixProgramGroupDesc missShadowDesc{};
-    missShadowDesc.kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-    missShadowDesc.miss.module = impl_->module;
-    missShadowDesc.miss.entryFunctionName = "__miss__shadow";
-
-    OptixProgramGroupDesc hgOpaqueClosestDesc{};
-    hgOpaqueClosestDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hgOpaqueClosestDesc.hitgroup.moduleCH = impl_->module;
-    hgOpaqueClosestDesc.hitgroup.entryFunctionNameCH = "__closesthit__closest";
-
-    OptixProgramGroupDesc hgOpaqueShadowDesc{};
-    hgOpaqueShadowDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-
-    OptixProgramGroupDesc hgOpaqueSssDesc{};
-    hgOpaqueSssDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hgOpaqueSssDesc.hitgroup.moduleCH = impl_->module;
-    hgOpaqueSssDesc.hitgroup.entryFunctionNameCH = "__closesthit__closest";
-    hgOpaqueSssDesc.hitgroup.moduleAH = impl_->module;
-    hgOpaqueSssDesc.hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
-
-    OptixProgramGroupDesc hgAlphaClosestDesc{};
-    hgAlphaClosestDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hgAlphaClosestDesc.hitgroup.moduleCH = impl_->module;
-    hgAlphaClosestDesc.hitgroup.entryFunctionNameCH = "__closesthit__closest";
-    hgAlphaClosestDesc.hitgroup.moduleAH = impl_->module;
-    hgAlphaClosestDesc.hitgroup.entryFunctionNameAH = "__anyhit__alpha_closest";
-
-    OptixProgramGroupDesc hgAlphaShadowDesc{};
-    hgAlphaShadowDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hgAlphaShadowDesc.hitgroup.moduleAH = impl_->module;
-    hgAlphaShadowDesc.hitgroup.entryFunctionNameAH = "__anyhit__alpha_shadow";
-
-    OptixProgramGroupDesc hgAlphaSssDesc{};
-    hgAlphaSssDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hgAlphaSssDesc.hitgroup.moduleCH = impl_->module;
-    hgAlphaSssDesc.hitgroup.entryFunctionNameCH = "__closesthit__closest";
-    hgAlphaSssDesc.hitgroup.moduleAH = impl_->module;
-    hgAlphaSssDesc.hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
-
-    OptixProgramGroupDesc hgSphereClosestDesc{};
-    hgSphereClosestDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hgSphereClosestDesc.hitgroup.moduleCH = impl_->module;
-    hgSphereClosestDesc.hitgroup.entryFunctionNameCH = "__closesthit__sphere";
-    hgSphereClosestDesc.hitgroup.moduleIS = impl_->module;
-    hgSphereClosestDesc.hitgroup.entryFunctionNameIS = "__intersection__sphere";
-
-    OptixProgramGroupDesc hgSphereShadowDesc{};
-    hgSphereShadowDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hgSphereShadowDesc.hitgroup.moduleIS = impl_->module;
-    hgSphereShadowDesc.hitgroup.entryFunctionNameIS = "__intersection__sphere";
-
-    OptixProgramGroupDesc hgSphereSssDesc{};
-    hgSphereSssDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hgSphereSssDesc.hitgroup.moduleCH = impl_->module;
-    hgSphereSssDesc.hitgroup.entryFunctionNameCH = "__closesthit__sphere";
-    hgSphereSssDesc.hitgroup.moduleAH = impl_->module;
-    hgSphereSssDesc.hitgroup.entryFunctionNameAH = "__anyhit__sss_sphere";
-    hgSphereSssDesc.hitgroup.moduleIS = impl_->module;
-    hgSphereSssDesc.hitgroup.entryFunctionNameIS = "__intersection__sphere";
-
-    OptixProgramGroupDesc hgCurveClosestDesc{};
-    hgCurveClosestDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hgCurveClosestDesc.hitgroup.moduleCH = impl_->module;
-    hgCurveClosestDesc.hitgroup.entryFunctionNameCH = "__closesthit__curve";
-    hgCurveClosestDesc.hitgroup.moduleAH = impl_->module;
-    hgCurveClosestDesc.hitgroup.entryFunctionNameAH = "__anyhit__curve_closest";
-    hgCurveClosestDesc.hitgroup.moduleIS = impl_->curveIsModule;
-
-    OptixProgramGroupDesc hgCurveShadowDesc{};
-    hgCurveShadowDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hgCurveShadowDesc.hitgroup.moduleAH = impl_->module;
-    hgCurveShadowDesc.hitgroup.entryFunctionNameAH = "__anyhit__curve_shadow";
-    hgCurveShadowDesc.hitgroup.moduleIS = impl_->curveIsModule;
-
-    OptixProgramGroupDesc hgCurveSssDesc{};
-    hgCurveSssDesc.kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    hgCurveSssDesc.hitgroup.moduleAH = impl_->module;
-    hgCurveSssDesc.hitgroup.entryFunctionNameAH = "__anyhit__sss_ignore";
-    hgCurveSssDesc.hitgroup.moduleIS = impl_->curveIsModule;
-
-    if (!makePg(rgClosestDesc, &impl_->raygenClosestPg) ||
-        !makePg(rgShadowDesc, &impl_->raygenShadowPg) || !makePg(rgSssDesc, &impl_->raygenSssPg) ||
-        !makePg(missClosestDesc, &impl_->missClosestPg) ||
-        !makePg(missShadowDesc, &impl_->missShadowPg) ||
-        !makePg(hgOpaqueClosestDesc, &impl_->hitOpaqueClosestPg) ||
-        !makePg(hgOpaqueShadowDesc, &impl_->hitOpaqueShadowPg) ||
-        !makePg(hgOpaqueSssDesc, &impl_->hitOpaqueSssPg) ||
-        !makePg(hgAlphaClosestDesc, &impl_->hitAlphaClosestPg) ||
-        !makePg(hgAlphaShadowDesc, &impl_->hitAlphaShadowPg) ||
-        !makePg(hgAlphaSssDesc, &impl_->hitAlphaSssPg) ||
-        !makePg(hgSphereClosestDesc, &impl_->hitSphereClosestPg) ||
-        !makePg(hgSphereShadowDesc, &impl_->hitSphereShadowPg) ||
-        !makePg(hgSphereSssDesc, &impl_->hitSphereSssPg) ||
-        !makePg(hgCurveClosestDesc, &impl_->hitCurveClosestPg) ||
-        !makePg(hgCurveShadowDesc, &impl_->hitCurveShadowPg) ||
-        !makePg(hgCurveSssDesc, &impl_->hitCurveSssPg)) {
-        Shutdown();
-        return false;
-    }
-
-    OptixProgramGroup allPgs[] = {
-        impl_->raygenClosestPg,   impl_->raygenShadowPg, impl_->raygenSssPg,
-        impl_->missClosestPg,     impl_->missShadowPg,   impl_->hitOpaqueClosestPg,
-        impl_->hitOpaqueShadowPg, impl_->hitOpaqueSssPg, impl_->hitAlphaClosestPg,
-        impl_->hitAlphaShadowPg,  impl_->hitAlphaSssPg,  impl_->hitSphereClosestPg,
-        impl_->hitSphereShadowPg, impl_->hitSphereSssPg, impl_->hitCurveClosestPg,
-        impl_->hitCurveShadowPg,  impl_->hitCurveSssPg,
-    };
-
-    OptixPipelineLinkOptions linkOpts{};
-    linkOpts.maxTraceDepth = 1;
-    logSize = sizeof(logBuf);
-    if (!OPTIX_OK(optixPipelineCreate(impl_->context, &pipeCompileOpts, &linkOpts, allPgs,
-                                      sizeof(allPgs) / sizeof(allPgs[0]), logBuf, &logSize,
-                                      &impl_->pipeline))) {
-        if (logSize > 1) std::fprintf(stderr, "[OptiX] Pipeline log: %s\n", logBuf);
-        Shutdown();
-        return false;
-    }
-
-    OptixStackSizes stackSizes{};
-    for (OptixProgramGroup pg : allPgs) {
-        OptixStackSizes ss{};
-        if (!OPTIX_OK(optixProgramGroupGetStackSize(pg, &ss, impl_->pipeline))) {
-            Shutdown();
-            return false;
-        }
-        stackSizes.cssRG = std::max(stackSizes.cssRG, ss.cssRG);
-        stackSizes.cssMS = std::max(stackSizes.cssMS, ss.cssMS);
-        stackSizes.cssCH = std::max(stackSizes.cssCH, ss.cssCH);
-        stackSizes.cssAH = std::max(stackSizes.cssAH, ss.cssAH);
-        stackSizes.cssIS = std::max(stackSizes.cssIS, ss.cssIS);
-        stackSizes.cssCC = std::max(stackSizes.cssCC, ss.cssCC);
-        stackSizes.dssDC = std::max(stackSizes.dssDC, ss.dssDC);
-    }
-
-    unsigned int dcStackTrav = 0;
-    unsigned int dcStackState = 0;
-    unsigned int contStack = 0;
-    if (!OPTIX_OK(optixUtilComputeStackSizes(&stackSizes, 1u, 0u, 0u, &dcStackTrav, &dcStackState,
-                                             &contStack))) {
-        Shutdown();
-        return false;
-    }
-    if (!OPTIX_OK(
-            optixPipelineSetStackSize(impl_->pipeline, dcStackTrav, dcStackState, contStack, 3u))) {
-        Shutdown();
-        return false;
-    }
-
-    // Build compact SBT records (3 ray types: 0=closest, 1=shadow, 2=sss)
-    EmptyRecord rgClosestRec{};
-    EmptyRecord rgShadowRec{};
-    EmptyRecord rgSssRec{};
-    EmptyRecord missRecs[2]{};
-    EmptyRecord hgRecs[12]{};
-    if (!OPTIX_OK(optixSbtRecordPackHeader(impl_->raygenClosestPg, &rgClosestRec)) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->raygenShadowPg, &rgShadowRec)) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->raygenSssPg, &rgSssRec)) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->missClosestPg, &missRecs[0])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->missShadowPg, &missRecs[1])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitOpaqueClosestPg, &hgRecs[0])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitOpaqueShadowPg, &hgRecs[1])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitOpaqueSssPg, &hgRecs[2])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitAlphaClosestPg, &hgRecs[3])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitAlphaShadowPg, &hgRecs[4])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitAlphaSssPg, &hgRecs[5])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitSphereClosestPg, &hgRecs[6])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitSphereShadowPg, &hgRecs[7])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitSphereSssPg, &hgRecs[8])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitCurveClosestPg, &hgRecs[9])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitCurveShadowPg, &hgRecs[10])) ||
-        !OPTIX_OK(optixSbtRecordPackHeader(impl_->hitCurveSssPg, &hgRecs[11]))) {
-        Shutdown();
-        return false;
-    }
-
-    impl_->raygenClosestSbt.Upload(reinterpret_cast<const uint8_t*>(&rgClosestRec),
-                                   sizeof(rgClosestRec));
-    impl_->raygenShadowSbt.Upload(reinterpret_cast<const uint8_t*>(&rgShadowRec),
-                                  sizeof(rgShadowRec));
-    impl_->raygenSssSbt.Upload(reinterpret_cast<const uint8_t*>(&rgSssRec), sizeof(rgSssRec));
-    impl_->missSbt.Upload(reinterpret_cast<const uint8_t*>(missRecs), sizeof(missRecs));
-    impl_->hitgroupSbt.Upload(reinterpret_cast<const uint8_t*>(hgRecs), sizeof(hgRecs));
-
-    impl_->sbtClosest.raygenRecord = reinterpret_cast<CUdeviceptr>(impl_->raygenClosestSbt.Data());
-    impl_->sbtClosest.missRecordBase = reinterpret_cast<CUdeviceptr>(impl_->missSbt.Data());
-    impl_->sbtClosest.missRecordStrideInBytes = sizeof(EmptyRecord);
-    impl_->sbtClosest.missRecordCount = 2u;
-    impl_->sbtClosest.hitgroupRecordBase = reinterpret_cast<CUdeviceptr>(impl_->hitgroupSbt.Data());
-    impl_->sbtClosest.hitgroupRecordStrideInBytes = sizeof(EmptyRecord);
-    impl_->sbtClosest.hitgroupRecordCount = 12u;
-
-    impl_->sbtShadow = impl_->sbtClosest;
-    impl_->sbtShadow.raygenRecord = reinterpret_cast<CUdeviceptr>(impl_->raygenShadowSbt.Data());
-
-    impl_->sbtSss = impl_->sbtClosest;
-    impl_->sbtSss.raygenRecord = reinterpret_cast<CUdeviceptr>(impl_->raygenSssSbt.Data());
+    impl_->pipeline = pinnedPipeline->pipeline;
+    impl_->sbtClosest = pinnedPipeline->sbtClosest;
+    impl_->sbtShadow = pinnedPipeline->sbtShadow;
+    impl_->sbtSss = pinnedPipeline->sbtSss;
 
     impl_->dParamsRing.Resize(kParamRingSize);
     CUDA_CHECK(cudaHostAlloc(&impl_->hParamsRing, kParamRingSize * sizeof(OptixLaunchParams),
@@ -1275,7 +1276,14 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
                 wb.Expand(endM.TransformPoint(c));
             }
 
-            if (std::memcmp(desc.objToWorld.m.data(), endM.m.data(), 12u * sizeof(float)) != 0) {
+            bool instMoved = false;
+            for (int i = 0; i < 12; ++i) {
+                if (desc.objToWorld.m[i] != endM.m[i]) {
+                    instMoved = true;
+                    break;
+                }
+            }
+            if (instMoved) {
                 SetIdentityOptixTransform(oi.transform);
                 oi.traversableHandle = 0ull;
 

@@ -22,11 +22,16 @@ This workspace builds **Momonga**, a **PBRT v3-inspired C++20 + CUDA 13.5 Wavefr
    - `compute-sanitizer`: `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\compute-sanitizer\compute-sanitizer.exe`
 
 ## Mandatory Verification Before Completion
-After any code edit to `src/` or `tests/`:
-1. Build with Ninja (`build/build.log`) with zero warnings.
-2. Run `C:\Users\jd537\AppData\Local\Python\bin\python.exe scripts/check_gpu_rules.py --root . --check-ptxas build/build.log --check-warnings build/build.log --require-ptxas` — must report 0 violations, 0 warnings, and 0 kernel register spills.
-3. Run `build/test_core.exe --strict-oracles` — all unit and oracle tests must pass.
-4. For GPU kernel/memory changes, run `compute-sanitizer --tool memcheck` and `--tool racecheck` on `build/momonga.exe --headless --scene cornell --width 256 --height 256 --spp 4 --output build/sanity_memcheck.png` (or run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -ExtendedSanitizer -StrictOracles -RequirePtxas` for the complete gate).
+After any code edit to `src/` or `tests/`, run the unconditional full gate (zero skip switches):
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
+```
+This enforces all 6 gates in one command:
+1. Clean Ninja build (`build/build.log`) with zero warnings.
+2. `scripts/check_gpu_rules.py --root . --check-ptxas build/build.log --check-warnings build/build.log --require-ptxas --ptxas-exe build/momonga.exe` (0 GPU lint violations, 0 warnings, 0 spills across all production kernels in `momonga.exe`, and 0 test/gate integrity violations) plus `scripts/audit_test_signal.py --root . --fail-on-hazards`.
+3. `clang-format --dry-run --Werror` across `src/` and `tests/`, and parallel `scripts/run_clang_tidy.py --root .` with `WarningsAsErrors: '*'`.
+4. Full unfiltered `build/test_host.exe` and `build/test_core.exe` (`--filter` always exits non-zero code 2 so filtered runs cannot pass).
+5. `compute-sanitizer` matrix (`memcheck`, `racecheck`, `initcheck`, `synccheck`) across OptiX, CWBVH8, volumes, spectral HWSS, and ReSTIR.
 
 ## Session Pickup
 - Check `docs/ROADMAP.md` for milestone order, completion status, dependencies, and exit criteria.

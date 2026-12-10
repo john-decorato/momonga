@@ -251,8 +251,6 @@ def tool_symbol_lookup(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def tool_build_and_test(args: dict[str, Any]) -> dict[str, Any]:
-    run_tests = bool(args.get("run_tests", True))
-    run_gpu_lint = bool(args.get("run_gpu_lint", True))
     clean_log = bool(args.get("clean_log", False))
 
     build_log = WORKSPACE_ROOT / "build" / "build.log"
@@ -309,11 +307,23 @@ def tool_build_and_test(args: dict[str, Any]) -> dict[str, Any]:
             except json.JSONDecodeError:
                 pass
 
-    if b_proc.returncode == 0 and run_gpu_lint:
+    if b_proc.returncode == 0:
         lint_script = WORKSPACE_ROOT / "scripts" / "check_gpu_rules.py"
         if lint_script.exists():
             lp = subprocess.run(
-                [PYTHON_EXE, str(lint_script), "--root", str(WORKSPACE_ROOT), "--check-ptxas", str(build_log)],
+                [
+                    PYTHON_EXE,
+                    str(lint_script),
+                    "--root",
+                    str(WORKSPACE_ROOT),
+                    "--check-ptxas",
+                    str(build_log),
+                    "--check-warnings",
+                    str(build_log),
+                    "--require-ptxas",
+                    "--ptxas-exe",
+                    str(WORKSPACE_ROOT / "build" / "momonga.exe"),
+                ],
                 cwd=str(WORKSPACE_ROOT),
                 capture_output=True,
                 text=True,
@@ -323,16 +333,42 @@ def tool_build_and_test(args: dict[str, Any]) -> dict[str, Any]:
             if lp.returncode != 0:
                 res["gpu_lint_output"] = (lp.stdout + "\n" + lp.stderr).strip()[:1200]
 
-    if b_proc.returncode == 0 and run_tests:
-        test_exe = WORKSPACE_ROOT / "build" / "test_core.exe"
-        if test_exe.exists():
-            tp = subprocess.run([str(test_exe)], cwd=str(WORKSPACE_ROOT), capture_output=True, text=True, check=False)
-            lines = tp.stdout.splitlines()
-            res["tests_ok"] = tp.returncode == 0
-            res["test_tail"] = lines[-25:]
+        audit_script = WORKSPACE_ROOT / "scripts" / "audit_test_signal.py"
+        if audit_script.exists():
+            ap = subprocess.run(
+                [PYTHON_EXE, str(audit_script), "--root", str(WORKSPACE_ROOT), "--fail-on-hazards"],
+                cwd=str(WORKSPACE_ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            res["test_signal_ok"] = ap.returncode == 0
+            if ap.returncode != 0:
+                res["test_signal_output"] = (ap.stdout + "\n" + ap.stderr).strip()[:1200]
+
+        host_exe = WORKSPACE_ROOT / "build" / "test_host.exe"
+        core_exe = WORKSPACE_ROOT / "build" / "test_core.exe"
+        host_ok = False
+        core_ok = False
+        if host_exe.exists():
+            hp = subprocess.run([str(host_exe)], cwd=str(WORKSPACE_ROOT), capture_output=True, text=True, check=False)
+            host_ok = hp.returncode == 0
+            res["host_tests_ok"] = host_ok
+            res["host_test_tail"] = hp.stdout.splitlines()[-10:]
         else:
-            res["tests_ok"] = False
+            res["host_tests_ok"] = False
+            res["host_test_error"] = "build/test_host.exe not found"
+
+        if core_exe.exists():
+            tp = subprocess.run([str(core_exe)], cwd=str(WORKSPACE_ROOT), capture_output=True, text=True, check=False)
+            core_ok = tp.returncode == 0
+            res["gpu_tests_ok"] = core_ok
+            res["test_tail"] = tp.stdout.splitlines()[-25:]
+        else:
+            res["gpu_tests_ok"] = False
             res["test_error"] = "build/test_core.exe not found"
+
+        res["tests_ok"] = host_ok and core_ok
 
     return res
 
@@ -511,12 +547,10 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "build_and_test",
-        "description": "Build Momonga with MSVC + CUDA 13.5, parse build errors/ptxas spills, and optionally run GPU lint and test_core.exe.",
+        "description": "Build Momonga with MSVC + CUDA 13.5 and unconditionally run full GPU/ptxas lint, test-signal hazard audit, test_host.exe, and test_core.exe.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "run_tests": {"type": "boolean", "default": True},
-                "run_gpu_lint": {"type": "boolean", "default": True},
                 "clean_log": {"type": "boolean", "default": False},
             },
         },

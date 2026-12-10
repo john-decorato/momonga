@@ -11,27 +11,30 @@ description: >-
 
 Run these exact verification steps from `C:\Users\jd537\Projects\pbrt-wavefront`. Always invoke Python via `C:\Users\jd537\AppData\Local\Python\bin\python.exe` (never bare `python`).
 
-## Fast Pre-Check Order (Before Full `verify.ps1`)
+## Fast Iteration Order (Before Full `verify.ps1`)
 
-Iterate fast before paying for a full CUDA test rebuild and sanitizer matrix:
+Iterate fast using the real split suites (never throwaway `%TEMP%` harnesses or skipped gates):
 
 1. **Host+Device BSDF & Math Changes (`src/materials/*.cuh`, `src/core/math.cuh`, `src/sampling/*.cuh`)**:
-   - Rebuild and run the standalone MSVC host C++ test target first (seconds instead of a multi-minute NVCC rebuild; or use a `%TEMP%` `cl.exe` harness for isolated micro-checks):
+   - Rebuild and run the full standalone MSVC host C++ test target (zero NVCC rebuild):
      ```powershell
      cmd /c 'call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" > nul && cmake --build build --target test_host'
      .\build\test_host.exe
      ```
-2. **CUDA Kernel & Shading Changes (`src/gpu/*.cu`, `src/gpu/*.cuh`, `src/accel/*.cu`)**:
-   - Run the fast kernel gate (`--target momonga` + zero-warning/zero-spill PTXAS gate + `clang-format`, skipping `test_core` / `clang-tidy` / sanitizer) while iterating on register pressure:
+2. **CUDA Kernel, Shading & GPU Oracle Changes (`src/gpu/*.cu`, `src/gpu/*.cuh`, `src/accel/*.cu`, `tests/test_gpu_*.cpp`)**:
+   - Build `momonga` + `test_core`, verify zero warnings/zero spills on the full binary, and run the full `test_core.exe`:
      ```powershell
-     powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -FastKernelGate
+     cmd /c 'set "PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin;%PATH%" && call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" > nul && cmake --build build --target momonga test_core > build\build.log 2>&1'
+     C:\Users\jd537\AppData\Local\Python\bin\python.exe scripts/check_gpu_rules.py --root . --check-ptxas build/build.log --check-warnings build/build.log --require-ptxas --ptxas-exe build/momonga.exe
+     .\build\test_core.exe
      ```
-3. **Fast Visual & Diff Check (Before Paying for Full Sanitizer Matrix)**:
-   - Whenever shading, material, or integrator kernels change, run a quick headless `verify-momonga` render + diff heatmap (and visually inspect the PNGs) right after `-FastKernelGate` and *before* the full sanitizer run so visual bugs (frozen seeds, miswired textures, black pixels) are caught before paying for a full `test_core` + `clang-tidy` + extended sanitizer cycle.
-4. **Full Mandatory Gate (Once Fast Loops and Visual Checks Are Green)**:
+   - Note: `--filter` in `test_host.exe` / `test_core.exe` always exits with code 2 (`INCOMPLETE`) so filtered runs can never be treated as a passing gate.
+3. **Fast Visual & Diff Check (Before Full Sanitizer Matrix)**:
+   - Whenever shading, material, or integrator kernels change, run a quick headless `verify-momonga` render + diff heatmap (and visually inspect the PNGs) before the full `verify.ps1` run so visual bugs (frozen seeds, miswired textures, black pixels) are caught early.
+4. **Full Mandatory Gate (Unconditional, Zero Skip Flags)**:
    - Run the complete automated verification suite before claiming completion:
      ```powershell
-     powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -ExtendedSanitizer -StrictOracles -RequirePtxas
+     powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
      ```
 
 ## Oracle & Pre-Commit Audit Gate
@@ -58,14 +61,19 @@ Before declaring any BSDF, material, integrator, or milestone change complete:
    Confirm **0 violations**, **0 compiler warnings**, and **0 bytes spill stores/loads** for all wavefront kernels (when an incremental build skips `wavefront_kernels.cu`, `--ptxas-exe build/momonga.exe` inspects the live production binary via `cuobjdump`).
 3. **Formatting & Static Analysis**:
    - `clang-format.exe --dry-run --Werror` on all `src/` and `tests/` files (or `cmake --build build --target lint`).
-   - `clang-tidy.exe` on host `.cpp` files using `build/compile_commands.json`.
-4. **Unit & Oracle Tests**:
-   - Fast host check: `build/test_host.exe`
-   - Complete suite: `build/test_core.exe --strict-oracles` (verifying all host + GPU/CUDA oracles pass with `failed=0`).
+   - `scripts/run_clang_tidy.py --root .` (parallel `clang-tidy` across CPU cores with `WarningsAsErrors: '*'`).
+   - `scripts/audit_test_signal.py --root . --fail-on-hazards` (verifies zero silent skips, zero smoke-only tests, zero orphan/duplicate tests, zero untracked artifact dumps).
+4. **Unit & Oracle Tests (Full Unfiltered Suites)**:
+   - Host suite: `build/test_host.exe`
+   - GPU suite: `build/test_core.exe` (both suites run all oracles strictly with zero skips and fail non-zero if `--filter` skips any test).
 5. **CUDA Compute Sanitizer**:
-   Run `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\compute-sanitizer\compute-sanitizer.exe`:
-   - `--tool memcheck --error-exitcode 1 build/momonga.exe --headless --scene cornell --width 256 --height 256 --spp 4 --output build/sanity_memcheck.png`
-   - `--tool racecheck --error-exitcode 1 build/momonga.exe --headless --scene cornell --width 256 --height 256 --spp 4 --output build/sanity_racecheck.png`
-   Or run the full automated verification runner (`powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -ExtendedSanitizer -StrictOracles -RequirePtxas`).
+   Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` to execute all 6 unconditional gates including `memcheck`, `racecheck`, `initcheck`, and `synccheck` across `cornell`, `volumes`, `showcase --spectral 1`, and `many_lights --restir 1`.
 6. **Headless Benchmarks & Visual Verification**:
    Render `cornell`, `materials`, and `many_lights` at `800x600`, `64 SPP`, `--denoise 1 --benchmark`, inspect Mrays/sec, and perform end-to-end visual/EXR/heatmap verification using the [`verify-momonga`](../verify-momonga/SKILL.md) skill and [`scripts/tools/render_inspector.py`](../../../scripts/tools/render_inspector.py) (`stats`, `diff`, `aov-sheet`, `crop`).
+
+## Windows & CUDA Toolchain Gotchas
+
+- **PowerShell 5.1 & `cmd /c` Quoting**: Pass `vcvars64.bat` chains via a single-quoted PowerShell string variable (`$cmd = 'call "..." && ...'; cmd /c $cmd`) or Python `subprocess.run(cmd, shell=True)`. For multi-line Python snippets, pipe a here-string to stdin (`@' ... '@ | & $Python -`) or run a script file instead of inline `-c "..."`.
+- **No Anonymous-Namespace `__global__` Kernels**: Never place `__global__` kernels inside `namespace { ... }` in `.cu` files; `nvcc` host stubs trigger MSVC `C4211` (`redefined extern to static`) under `/W4 /WX`. Use a named namespace instead.
+- **Byte-Exact File Restoration**: Scripts that temporarily modify and restore repo files (e.g. mutation probes) must use `Path.read_bytes()` / `Path.write_bytes()` so `core.autocrlf=true` line endings stay untouched.
+- **Verification Denominators & Post-Edit Re-Runs**: Treat skipped, unmatched, or build-failed probes in any test or mutation harness as failures rather than shrinking the denominator, and re-run `scripts/verify.ps1` on the actual final tree after any post-review fix.

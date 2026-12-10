@@ -120,7 +120,8 @@ public:
 private:
     void FreeNoThrow() noexcept {
         if (ptr_ != nullptr) {
-            cudaError_t err = cudaFree(ptr_); // cuda_check: no-exit inside destructor
+            cudaError_t err =
+                cudaFree(ptr_); // gpu-lint: allow-unchecked-cuda (no-exit inside destructor)
             if (err != cudaSuccess) {
                 std::fprintf(stderr, "CUDA free warning in ~DeviceBuffer: %s\n",
                              cudaGetErrorString(err));

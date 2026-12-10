@@ -220,8 +220,9 @@ struct GlCudaViewport {
         gl.BufferData(kGlElementArrayBuffer, sizeof(indices), indices, kGlStaticDraw);
         gl.VertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
         gl.EnableVertexAttribArray(0);
-        gl.VertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
-                               reinterpret_cast<void*>(2 * sizeof(float)));
+        gl.VertexAttribPointer(
+            1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+            reinterpret_cast<void*>(2 * sizeof(float))); // NOLINT(performance-no-int-to-ptr)
         gl.EnableVertexAttribArray(1);
         gl.BindVertexArray(0);
 
@@ -315,8 +316,8 @@ struct DisplayExchange {
     uint64_t consumedSeq = 0;
 
     void Init() {
-        for (int i = 0; i < 3; ++i) {
-            CUDA_CHECK(cudaEventCreateWithFlags(&stagingReady[i], cudaEventDisableTiming));
+        for (auto& ev : stagingReady) {
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
         }
     }
 
@@ -412,7 +413,7 @@ struct DisplayExchange {
     }
 };
 
-enum class RenderCommandType {
+enum class RenderCommandType : uint8_t {
     kLoadBuiltin,
     kLoadFile,
     kAppendFile,

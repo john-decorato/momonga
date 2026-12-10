@@ -436,10 +436,10 @@ def check_file(path: Path) -> list[str]:
             continue
 
         # Check CUDA API calls (all C++/CUDA files except cuda_check.cuh)
-        if not is_cuda_check_header:
+        if not is_cuda_check_header and "// gpu-lint: allow-unchecked-cuda" not in raw:
             for m in CUDA_CALL_RE.finditer(code):
                 prefix = code[: m.start()]
-                if "CUDA_CHECK" not in prefix and "cuda_check" not in raw.lower():
+                if "CUDA_CHECK" not in prefix:
                     errors.append(
                         f"{path}:{line_no}: unchecked CUDA API call '{m.group(1)}' "
                         "(wrap in CUDA_CHECK(...))"
@@ -610,26 +610,115 @@ def check_ptxas_log(
             pending_spills = (0, 0)
 
     has_prod_kernels = any(_is_production_kernel(e) for e in compiled_entries)
-    if not has_prod_kernels:
-        if require_ptxas:
-            if ptxas_exe is not None:
-                fb_errors, fb_summary = check_cuobjdump_exe(ptxas_exe)
-                errors.extend(fb_errors)
-                summary.extend(fb_summary)
-            else:
-                msg = (
-                    f"0 production wavefront_*.cu ptxas entries found in '{log_path}' "
-                    "(pass --ptxas-exe build/momonga.exe or rebuild wavefront_*.cu)"
-                )
-                errors.append(msg)
-        elif not summary:
-            msg = f"0 ptxas kernel entries found in '{log_path}' (incremental build skipped .cu compilation)"
-            print(
-                f"[WARN] check_gpu_rules: {msg} (pass --require-ptxas after a .cu rebuild to enforce)",
-                file=sys.stderr,
+    if require_ptxas:
+        if ptxas_exe is not None:
+            # Always inspect the full linked production binary via cuobjdump so a partial
+            # incremental rebuild (e.g. 1 of 5 wavefront_*.cu files) cannot hide spills in
+            # uncompiled translation units.
+            fb_errors, fb_summary = check_cuobjdump_exe(ptxas_exe)
+            errors.extend(fb_errors)
+            summary.extend(fb_summary)
+        elif not has_prod_kernels:
+            msg = (
+                f"0 production wavefront_*.cu ptxas entries found in '{log_path}' "
+                "(pass --ptxas-exe build/momonga.exe or rebuild wavefront_*.cu)"
             )
+            errors.append(msg)
+    elif not has_prod_kernels and not summary:
+        msg = f"0 ptxas kernel entries found in '{log_path}' (incremental build skipped .cu compilation)"
+        print(
+            f"[WARN] check_gpu_rules: {msg} (pass --require-ptxas after a .cu rebuild to enforce)",
+            file=sys.stderr,
+        )
 
     return errors, summary
+
+
+TEST_FUNC_DEF_RE = re.compile(
+    r"^\s*(?:static\s+)?bool\s+((?:Test|Oracle)[A-Za-z0-9_]*)\s*\(\s*\)\s*\{", re.MULTILINE
+)
+RUNNER_REG_RE = re.compile(r'runner\.Run\s*\(\s*"([^"]+)"\s*,\s*([A-Za-z0-9_]+)\s*\)')
+
+
+def check_test_and_gate_integrity(root: Path) -> list[str]:
+    """Prevent silent test skips, orphan/duplicate tests, artifact dumps, and gate-skirting flags."""
+    errors: list[str] = []
+
+    tests_dir = root / "tests"
+    if tests_dir.exists():
+        defined: dict[str, list[str]] = {}
+        registered: dict[str, list[str]] = {}
+        for p in sorted(tests_dir.rglob("*")):
+            if not p.is_file() or p.suffix.lower() not in CPP_EXTS:
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            rel = p.relative_to(root).as_posix()
+
+            # 1. Forbid silent skip markers and hardcoded user paths in tests
+            for ln, raw in enumerate(txt.splitlines(), start=1):
+                if "[SKIP]" in raw or "skipped)" in raw:
+                    errors.append(
+                        f"{rel}:{ln}: silent test skip marker forbidden; assert required runtime/hardware"
+                    )
+                if "C:/Users/" in raw or "C:\\Users\\" in raw:
+                    errors.append(
+                        f"{rel}:{ln}: hardcoded user path forbidden in test source"
+                    )
+                if re.search(r"build/p\d+_after", raw):
+                    errors.append(
+                        f"{rel}:{ln}: untracked milestone PNG dump directory forbidden in tests"
+                    )
+
+            # 2. Track test function definitions and registrations (on comment-stripped code)
+            code_only = "\n".join(c for _, c, _ in strip_comments_and_strings(txt))
+            for m in TEST_FUNC_DEF_RE.finditer(code_only):
+                defined.setdefault(m.group(1), []).append(rel)
+            # Match runner.Run on comment-stripped text with string literals intact
+            no_comments = re.sub(r"/\*.*?\*/", "", txt, flags=re.DOTALL)
+            no_comments = re.sub(r"//[^\n]*", "", no_comments)
+            for m in RUNNER_REG_RE.finditer(no_comments):
+                registered.setdefault(m.group(2), []).append(rel)
+
+        for fn, files in sorted(defined.items()):
+            regs = registered.get(fn, [])
+            if not regs:
+                errors.append(
+                    f"{files[0]}: test function '{fn}' is defined but never registered in test_host_main.cpp or test_core_main.cpp"
+                )
+            elif len(regs) > 1:
+                errors.append(
+                    f"{', '.join(regs)}: test function '{fn}' is registered {len(regs)} times (duplicate execution)"
+                )
+
+    # 3. Forbid gate-skirting switches/param blocks in verify.ps1 and pbrt_mcp_server.py
+    verify_ps1 = root / "scripts" / "verify.ps1"
+    if verify_ps1.exists():
+        vtxt = verify_ps1.read_text(encoding="utf-8", errors="replace")
+        if re.search(r"^param\s*\(", vtxt, re.MULTILINE | re.IGNORECASE):
+            errors.append("scripts/verify.ps1: top-level param(...) bypass switches are forbidden")
+        for forbidden in ("FastKernelGate", "SkipSanitizer", "SkipTests", "SkipTidy"):
+            if forbidden in vtxt:
+                errors.append(
+                    f"scripts/verify.ps1: gate-skirting switch '{forbidden}' is forbidden"
+                )
+
+    mcp_py = root / "scripts" / "tools" / "pbrt_mcp_server.py"
+    if mcp_py.exists():
+        mtxt = mcp_py.read_text(encoding="utf-8", errors="replace")
+        for forbidden in ('"run_tests"', '"run_gpu_lint"', "args.get(\"run_tests\"", "args.get(\"run_gpu_lint\""):
+            if forbidden in mtxt:
+                errors.append(
+                    f"scripts/tools/pbrt_mcp_server.py: gate-skirting option {forbidden} is forbidden"
+                )
+
+    # 4. Require explicit WarningsAsErrors: '*' in .clang-tidy
+    tidy_cfg = root / ".clang-tidy"
+    if tidy_cfg.exists():
+        ttxt = tidy_cfg.read_text(encoding="utf-8", errors="replace")
+        if not re.search(r"^\s*WarningsAsErrors\s*:\s*['\"]\*['\"]\s*$", ttxt, re.MULTILINE):
+            errors.append(".clang-tidy: must explicitly set WarningsAsErrors: '*'")
+
+    return errors
 
 
 def check_warnings_log(log_path: Path) -> list[str]:
@@ -693,6 +782,7 @@ def main() -> int:
         for f in collect_files(args.root):
             all_errors.extend(check_file(f))
         all_errors.extend(check_unwired_material_ext_fields(args.root))
+        all_errors.extend(check_test_and_gate_integrity(args.root))
 
     if args.check_ptxas is not None:
         fallback_exe = args.ptxas_exe
@@ -703,6 +793,14 @@ def main() -> int:
             require_ptxas=args.require_ptxas,
             ptxas_exe=fallback_exe,
         )
+        if ptx_summary:
+            print("ptxas kernel summary:")
+            for line in ptx_summary:
+                print(line)
+        all_errors.extend(ptx_errors)
+    elif args.require_ptxas:
+        fallback_exe = args.ptxas_exe or (args.root / "build" / "momonga.exe")
+        ptx_errors, ptx_summary = check_cuobjdump_exe(fallback_exe)
         if ptx_summary:
             print("ptxas kernel summary:")
             for line in ptx_summary:

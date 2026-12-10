@@ -197,9 +197,9 @@ bool OptixDenoiserWrapper::EnsureSize(uint32_t width, uint32_t height, bool temp
         impl_->dPrevDenoised.ZeroAsync(stream);
         size_t guideBytes = static_cast<size_t>(width) * height *
                             std::max<size_t>(1u, impl_->internalGuidePixelBytes);
-        for (int i = 0; i < 2; ++i) {
-            impl_->dInternalGuide[i].Resize(guideBytes);
-            impl_->dInternalGuide[i].ZeroAsync(stream);
+        for (auto& guide : impl_->dInternalGuide) {
+            guide.Resize(guideBytes);
+            guide.ZeroAsync(stream);
         }
         impl_->guideIdx = 0u;
         impl_->hasTemporalHistory = false;
