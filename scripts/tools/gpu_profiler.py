@@ -187,6 +187,28 @@ def parse_cuobjdump_fallback(exe_path: Path) -> list[dict[str, Any]]:
     return kernels
 
 
+def parse_launch_bounds_map(root: Path) -> dict[str, tuple[int, int, int]]:
+    """Map kernel short name -> (threads_per_block, min_blocks_per_sm, sm86_max_regs_per_thread)."""
+    lb_re = re.compile(
+        r"__global__\s+__launch_bounds__\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)\s*void\s+([A-Za-z_][A-Za-z0-9_]*)"
+    )
+    out: dict[str, tuple[int, int, int]] = {}
+    gpu_dir = root / "src" / "gpu"
+    if not gpu_dir.exists():
+        return out
+    for p in sorted(gpu_dir.rglob("*.cu")):
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for m in lb_re.finditer(txt):
+            tpb = int(m.group(1))
+            min_blks = int(m.group(2)) if m.group(2) else 1
+            kname = m.group(3)
+            warps = max(1, ((tpb + 31) // 32) * min_blks)
+            regs_per_warp = 65536 // warps
+            max_regs = min(255, ((regs_per_warp // 32) // 8) * 8)
+            out[kname] = (tpb, min_blks, max_regs)
+    return out
+
+
 def cmd_ptxas(args: argparse.Namespace) -> dict[str, Any]:
     log_path = Path(args.log)
     kernels = parse_ptxas_log(log_path)
@@ -206,7 +228,27 @@ def cmd_ptxas(args: argparse.Namespace) -> dict[str, Any]:
             source = "none"
             note = f"No ptxas lines in {log_path} and cuobjdump fallback unavailable."
 
+    lb_map = parse_launch_bounds_map(REPO_ROOT)
     kernels_sorted = sorted(kernels, key=lambda k: (-k["registers"], k["kernel"]))
+    zero_headroom: list[dict[str, Any]] = []
+    for k in kernels_sorted:
+        short_fn = k["kernel"].split("::")[-1]
+        lb = lb_map.get(short_fn)
+        if lb is not None:
+            tpb, min_blks, ceiling = lb
+            headroom = ceiling - k["registers"]
+            k["launch_bounds"] = f"({tpb}, {min_blks})"
+            k["launch_bounds_ceiling"] = ceiling
+            k["reg_headroom"] = headroom
+            if headroom <= 0:
+                zero_headroom.append(
+                    {
+                        "kernel": k["kernel"],
+                        "registers": k["registers"],
+                        "ceiling": ceiling,
+                        "launch_bounds": k["launch_bounds"],
+                    }
+                )
     spill_kernels = [
         k for k in kernels_sorted if k["spill_stores"] > 0 or k["spill_loads"] > 0
     ]
@@ -216,6 +258,7 @@ def cmd_ptxas(args: argparse.Namespace) -> dict[str, Any]:
         "kernel_count": len(kernels_sorted),
         "spill_kernel_count": len(spill_kernels),
         "spills_detected": spill_kernels,
+        "zero_headroom_kernels": zero_headroom,
         "max_registers": max((k["registers"] for k in kernels_sorted), default=0),
         "kernels": kernels_sorted,
     }

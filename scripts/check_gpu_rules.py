@@ -27,6 +27,9 @@ STRUCT_HEADERS = {
     "medium.cuh",
     "procedural_shader.cuh",
     "path_guiding.cuh",
+    "env_map.cuh",
+    "physical_sky.cuh",
+    "alias_table.cuh",
 }
 
 UNCHECKED_CUDA_CALLS = [
@@ -326,92 +329,378 @@ def check_test_aov_downloads(
     return errors
 
 
-def check_unwired_material_ext_fields(root: Path) -> list[str]:
-    """Fail if any GpuMaterialExt field (excl pad*) is written/remapped in src/scene/ but unread in src/gpu/ or src/materials/."""
-    mat_header = root / "src" / "materials" / "material.cuh"
-    if not mat_header.exists():
-        return []
+def _extract_gpu_structs(
+    header_path: Path,
+) -> tuple[list[tuple[str, list[tuple[str, list[str]]]]], str]:
+    """Return ([(struct_name, [(field_name, [getter_method_names]), ...]), ...], code_outside_structs)."""
+    text = header_path.read_text(encoding="utf-8", errors="replace")
+    stripped_lines = strip_comments_and_strings(text)
+    allow_host_fields: set[str] = set()
+    code_lines: list[str] = []
+    for _ln, code, raw in stripped_lines:
+        code_lines.append(code)
+        if "// gpu-lint: allow-host-only" in raw:
+            m_f = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?\s*(?:=[^;]+)?;", code)
+            if m_f:
+                allow_host_fields.add(m_f.group(1))
+    full_code = "\n".join(code_lines)
 
-    mat_text = mat_header.read_text(encoding="utf-8", errors="replace")
-    mat_code = "\n".join(c for _, c, _ in strip_comments_and_strings(mat_text))
-    m_struct = re.search(
-        r"struct\s+(?:alignas\s*\([^)]*\)\s+)?GpuMaterialExt\s*\{(.*?)\}\s*;",
-        mat_code,
-        re.DOTALL,
-    )
-    if not m_struct:
-        return []
-
-    fields: list[str] = []
-    for stmt in m_struct.group(1).split(";"):
-        s = stmt.strip()
-        if not s or "static_assert" in s:
+    results: list[tuple[str, list[tuple[str, list[str]]]]] = []
+    struct_spans: list[tuple[int, int]] = []
+    struct_hdr_re = re.compile(r"\bstruct\s+(?:alignas\s*\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\{")
+    for m in struct_hdr_re.finditer(full_code):
+        sname = m.group(1)
+        start = m.end()
+        depth = 1
+        idx = start
+        while idx < len(full_code) and depth > 0:
+            if full_code[idx] == "{":
+                depth += 1
+            elif full_code[idx] == "}":
+                depth -= 1
+            idx += 1
+        if depth != 0:
             continue
-        m_field = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?$", s)
-        if m_field:
-            fname = m_field.group(1)
-            if not fname.startswith("pad"):
-                fields.append(fname)
+        struct_spans.append((m.start(), idx))
+        body = full_code[start : idx - 1]
 
-    if not fields:
+        # Extract inline methods inside the struct body (at brace depth 0 -> 1)
+        methods: list[tuple[str, str]] = []
+        top_level_chunks: list[str] = []
+        cur_depth = 0
+        seg_start = 0
+        method_hdr_start = 0
+        cur_mname = ""
+        cur_mbody_start = 0
+        for pos, ch in enumerate(body):
+            if ch == "{":
+                if cur_depth == 0:
+                    hdr = body[method_hdr_start:pos]
+                    if "(" in hdr:
+                        m_fn = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:const\s*)?$", hdr.strip())
+                        cur_mname = m_fn.group(1) if m_fn else ""
+                        cur_mbody_start = pos + 1
+                    else:
+                        cur_mname = ""
+                        cur_mbody_start = pos + 1
+                        top_level_chunks.append(body[seg_start:pos])
+                cur_depth += 1
+            elif ch == "}":
+                cur_depth -= 1
+                if cur_depth == 0:
+                    if cur_mname:
+                        methods.append((cur_mname, body[cur_mbody_start:pos]))
+                    seg_start = pos + 1
+                    method_hdr_start = pos + 1
+            elif ch == ";" and cur_depth == 0:
+                top_level_chunks.append(body[seg_start : pos + 1])
+                seg_start = pos + 1
+                method_hdr_start = pos + 1
+        if seg_start < len(body) and cur_depth == 0:
+            top_level_chunks.append(body[seg_start:])
+
+        top_level = "".join(top_level_chunks)
+        fields: list[tuple[str, list[str]]] = []
+        for stmt in top_level.split(";"):
+            s = stmt.strip()
+            if not s or "static_assert" in s or "using " in s or "(" in s:
+                continue
+            s_no_init = re.split(r"=", s, maxsplit=1)[0].strip()
+            m_field = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?$", s_no_init)
+            if not m_field:
+                continue
+            fname = m_field.group(1)
+            if fname in allow_host_fields or fname.startswith("pad") or fname.endswith("Pad"):
+                continue
+            if fname in {"const", "static", "constexpr", "inline", "struct", "enum"}:
+                continue
+            getters = [
+                mname
+                for mname, mbody in methods
+                if re.search(rf"\b{re.escape(fname)}\b", mbody)
+                and not re.search(rf"\b{re.escape(fname)}\s*(?:[+\-*/%&|^]?=)(?!=)", mbody)
+            ]
+            fields.append((fname, getters))
+        if fields:
+            results.append((sname, fields))
+
+    # Build header code with struct definitions blanked out so helper functions in the same header count as consumers
+    outside_chunks: list[str] = []
+    cursor = 0
+    for s_start, s_end in sorted(struct_spans):
+        if s_start > cursor:
+            outside_chunks.append(full_code[cursor:s_start])
+        cursor = max(cursor, s_end)
+    if cursor < len(full_code):
+        outside_chunks.append(full_code[cursor:])
+    return results, "\n".join(outside_chunks)
+
+
+def check_unwired_gpu_struct_fields(root: Path) -> list[str]:
+    """Fail if any GPU struct field in STRUCT_HEADERS is written on host but never read in GPU/device consumers."""
+    src_dir = root / "src"
+    if not src_dir.exists():
         return []
 
-    write_patterns = {
+    header_paths: list[Path] = []
+    for dirpath, _, filenames in os.walk(src_dir):
+        for name in sorted(filenames):
+            if name in STRUCT_HEADERS:
+                header_paths.append(Path(dirpath) / name)
+
+    struct_fields: list[tuple[str, Path, str, list[str]]] = []
+    outside_code_by_header: dict[Path, str] = {}
+    for hp in header_paths:
+        structs, outside_code = _extract_gpu_structs(hp)
+        outside_code_by_header[hp.resolve()] = outside_code
+        for sname, fields in structs:
+            for fname, getters in fields:
+                struct_fields.append((sname, hp, fname, getters))
+    if not struct_fields:
+        return []
+
+    host_files: list[tuple[Path, list[tuple[int, str, str]]]] = []
+    device_code_by_file: dict[Path, str] = {}
+    device_dirs = {"gpu", "materials", "lights", "media", "sampling", "spectral", "camera", "accel", "scene"}
+
+    for dirpath, _, filenames in os.walk(src_dir):
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            ext = p.suffix.lower()
+            if ext not in CPP_EXTS:
+                continue
+            rel_parts = p.relative_to(src_dir).parts
+            top_sub = rel_parts[0] if rel_parts else ""
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            stripped = strip_comments_and_strings(txt)
+            if ext == ".cpp" and (top_sub in {"scene", "lights", "accel", "media"} or p.name == "main.cpp"):
+                host_files.append((p, stripped))
+            if ext in CUDA_EXTS or top_sub == "gpu":
+                if top_sub in device_dirs:
+                    pres = p.resolve()
+                    if pres in outside_code_by_header:
+                        device_code_by_file[pres] = outside_code_by_header[pres]
+                    else:
+                        device_code_by_file[pres] = "\n".join(c for _, c, _ in stripped)
+
+    unique_names = sorted({f for _, _, f, _ in struct_fields})
+    write_res = {
         f: (
             re.compile(r"(?:\.|->)\s*" + re.escape(f) + r"\s*(?:[+\-*/%&|^]?=)(?!=)"),
             re.compile(r"&\s*[A-Za-z0-9_\[\].>-]+(?:\.|->)\s*" + re.escape(f) + r"\b"),
         )
-        for f in fields
+        for f in unique_names
     }
-    read_patterns = {
-        f: re.compile(r"(?:\.|->)\s*" + re.escape(f) + r"\b") for f in fields
+    lhs_assign_res = {
+        f: re.compile(r"(?:\.|->)\s*" + re.escape(f) + r"\s*=(?!=)") for f in unique_names
     }
+    read_res = {f: re.compile(r"(?:\.|->)\s*" + re.escape(f) + r"\b") for f in unique_names}
 
-    written_in_scene: dict[str, list[str]] = {}
-    scene_dir = root / "src" / "scene"
-    if scene_dir.exists():
-        for dirpath, _, filenames in os.walk(scene_dir):
-            for name in sorted(filenames):
-                p = Path(dirpath) / name
-                if p.suffix.lower() not in CPP_EXTS:
-                    continue
-                txt = p.read_text(encoding="utf-8", errors="replace")
-                for line_no, code, _ in strip_comments_and_strings(txt):
-                    if not code.strip():
-                        continue
-                    for f, (assign_re, addr_re) in write_patterns.items():
-                        if assign_re.search(code) or addr_re.search(code):
-                            written_in_scene.setdefault(f, []).append(f"{p}:{line_no}")
+    written_sites: dict[str, list[str]] = {}
+    for p, stripped in host_files:
+        for line_no, code, _ in stripped:
+            if not code.strip():
+                continue
+            for f, (assign_re, addr_re) in write_res.items():
+                if assign_re.search(code) or addr_re.search(code):
+                    written_sites.setdefault(f, []).append(f"{p}:{line_no}")
 
-    if not written_in_scene:
+    if not written_sites:
         return []
 
-    referenced_in_consumers: set[str] = set()
-    for sub in ("src/gpu", "src/materials"):
-        base = root / sub
-        if not base.exists():
-            continue
-        for dirpath, _, filenames in os.walk(base):
-            for name in sorted(filenames):
-                p = Path(dirpath) / name
-                if p.suffix.lower() not in CPP_EXTS:
-                    continue
-                if p.resolve() == mat_header.resolve():
-                    continue
-                txt = p.read_text(encoding="utf-8", errors="replace")
-                code_full = "\n".join(c for _, c, _ in strip_comments_and_strings(txt))
-                for f in list(written_in_scene.keys()):
-                    if f not in referenced_in_consumers and read_patterns[f].search(code_full):
-                        referenced_in_consumers.add(f)
-
     errors: list[str] = []
-    for f in sorted(written_in_scene.keys()):
-        if f not in referenced_in_consumers:
-            first_site = written_in_scene[f][0]
+    seen_field_err: set[tuple[str, str]] = set()
+    for sname, hp, fname, getters in struct_fields:
+        if fname not in written_sites:
+            continue
+        is_read = False
+        getter_res = [re.compile(rf"(?:\.|->)\s*{re.escape(g)}\s*\(") for g in getters]
+        for dev_code in device_code_by_file.values():
+            cleaned = lhs_assign_res[fname].sub("", dev_code)
+            if read_res[fname].search(cleaned):
+                is_read = True
+                break
+            if any(gr.search(dev_code) for gr in getter_res):
+                is_read = True
+                break
+        if not is_read and (sname, fname) not in seen_field_err:
+            seen_field_err.add((sname, fname))
             errors.append(
-                f"{first_site}: GpuMaterialExt::{f} is written/remapped in src/scene/ "
-                "but never referenced in src/gpu/ or src/materials/"
+                f"{written_sites[fname][0]}: {sname}::{fname} is written on host "
+                "but never read in any GPU/device consumer (add '// gpu-lint: allow-host-only' if host-only)"
             )
+    return errors
+
+
+def check_optix_cmake_depends(root: Path) -> list[str]:
+    """Verify every workspace header transitively included by optix_programs.cu is listed in CMakeLists.txt DEPENDS."""
+    optix_src = root / "src" / "accel" / "optix_programs.cu"
+    cmake_path = root / "CMakeLists.txt"
+    if not optix_src.exists() or not cmake_path.exists():
+        return []
+
+    inc_re = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
+    src_root = root / "src"
+    visited: set[Path] = set()
+    stack: list[Path] = [optix_src.resolve()]
+    included_rel: set[str] = set()
+
+    while stack:
+        cur = stack.pop()
+        if cur in visited or not cur.exists():
+            continue
+        visited.add(cur)
+        txt = cur.read_text(encoding="utf-8", errors="replace")
+        for m in inc_re.finditer(txt):
+            inc = m.group(1)
+            cand = (src_root / inc).resolve()
+            if not cand.exists():
+                cand = (cur.parent / inc).resolve()
+            if cand.exists():
+                try:
+                    rel = cand.relative_to(root.resolve()).as_posix()
+                except ValueError:
+                    continue
+                if rel.startswith("src/"):
+                    included_rel.add(rel)
+                    if cand not in visited:
+                        stack.append(cand)
+
+    cmake_txt = cmake_path.read_text(encoding="utf-8", errors="replace")
+    m_cmd = re.search(
+        r'add_custom_command\s*\(\s*OUTPUT\s+"\$\{OPTIX_IR_FILE\}".*?DEPENDS(.*?)COMMENT',
+        cmake_txt,
+        re.DOTALL,
+    )
+    if not m_cmd:
+        return ["CMakeLists.txt: could not locate OPTIX_IR_FILE DEPENDS block"]
+
+    dep_block = m_cmd.group(1)
+    listed = set(re.findall(r"\$\{CMAKE_SOURCE_DIR\}/(src/[^\s\"')]+)", dep_block))
+    missing = sorted(included_rel - listed)
+    return [
+        f"CMakeLists.txt: OPTIX_IR_FILE DEPENDS is missing transitively included header '{m}'"
+        for m in missing
+    ]
+
+
+def _parse_launch_bounds_map(root: Path) -> dict[str, tuple[int, int, int]]:
+    """Map kernel short name -> (threads_per_block, min_blocks_per_sm, sm86_max_regs)."""
+    lb_re = re.compile(
+        r"__global__\s+__launch_bounds__\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)\s*void\s+([A-Za-z_][A-Za-z0-9_]*)"
+    )
+    out: dict[str, tuple[int, int, int]] = {}
+    gpu_dir = root / "src" / "gpu"
+    if not gpu_dir.exists():
+        return out
+    for p in sorted(gpu_dir.rglob("*.cu")):
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for m in lb_re.finditer(txt):
+            tpb = int(m.group(1))
+            min_blks = int(m.group(2)) if m.group(2) else 1
+            kname = m.group(3)
+            warps = max(1, ((tpb + 31) // 32) * min_blks)
+            regs_per_warp = 65536 // warps
+            max_regs = min(255, ((regs_per_warp // 32) // 8) * 8)
+            out[kname] = (tpb, min_blks, max_regs)
+    return out
+
+
+def _demangle_kernel_base(symbol: str) -> str:
+    s = symbol.strip()
+    if s.startswith("_ZN"):
+        idx = 3
+        parts: list[str] = []
+        while idx < len(s) and s[idx] != "E":
+            m = re.match(r"(\d+)", s[idx:])
+            if not m:
+                break
+            length = int(m.group(1))
+            idx += len(m.group(1))
+            parts.append(s[idx : idx + length])
+            idx += length
+        if parts:
+            return parts[-1]
+    return s
+
+
+def check_decisions_and_repo_hygiene(root: Path) -> list[str]:
+    """Validate decisions.tsv format and warn on mixed timezone offsets or untracked source files."""
+    errors: list[str] = []
+    decisions_path = root / "decisions.tsv"
+    if decisions_path.exists():
+        raw_lines = decisions_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if raw_lines:
+            expected_hdr = "ts\tphase\tdecision\twhy\tevidence\tresult"
+            if raw_lines[0].strip() != expected_hdr:
+                errors.append(
+                    f"decisions.tsv:1: invalid header (expected '{expected_hdr}')"
+                )
+            iso_re = re.compile(
+                r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$"
+            )
+            latest_start_idx = 1
+            for idx in range(1, len(raw_lines)):
+                ln = raw_lines[idx]
+                if not ln.strip():
+                    continue
+                cols = ln.split("\t")
+                if len(cols) != 6:
+                    errors.append(
+                        f"decisions.tsv:{idx + 1}: expected 6 tab-separated columns, got {len(cols)}"
+                    )
+                    continue
+                ts, phase, decision, why, evidence, result = cols
+                if not iso_re.match(ts):
+                    errors.append(
+                        f"decisions.tsv:{idx + 1}: invalid ISO8601 timestamp '{ts}'"
+                    )
+                if not all(c.strip() for c in (phase, decision, why, evidence, result)):
+                    errors.append(f"decisions.tsv:{idx + 1}: empty required cell")
+                if phase.strip() == "start":
+                    latest_start_idx = idx
+
+            tz_set: set[str] = set()
+            for idx in range(latest_start_idx, len(raw_lines)):
+                ln = raw_lines[idx]
+                if not ln.strip():
+                    continue
+                cols = ln.split("\t")
+                if len(cols) == 6 and iso_re.match(cols[0]):
+                    tz_set.add("Z" if cols[0].endswith("Z") else cols[0][-6:])
+            if len(tz_set) > 1:
+                print(
+                    f"[WARN] decisions.tsv: mixed timestamp offsets in latest run stretch: {sorted(tz_set)} (prefer uniform UTC 'Z')",
+                    file=sys.stderr,
+                )
+
+    roadmap_path = root / "docs" / "ROADMAP.md"
+    if roadmap_path.exists():
+        rtxt = roadmap_path.read_text(encoding="utf-8", errors="replace")
+        has_uncommitted_done = "| Done | `main` |" in rtxt
+        try:
+            proc = subprocess.run(
+                ["git", "status", "--porcelain", "--", "src", "tests"],
+                cwd=root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                untracked = [
+                    line[3:].strip()
+                    for line in proc.stdout.splitlines()
+                    if line.startswith("?? ")
+                    and Path(line[3:].strip()).suffix.lower() in CPP_EXTS
+                ]
+                if untracked and has_uncommitted_done:
+                    print(
+                        f"[WARN] repo-hygiene: docs/ROADMAP.md marks a milestone Done while untracked source files exist: {untracked}",
+                        file=sys.stderr,
+                    )
+        except OSError:
+            pass
+
     return errors
 
 
@@ -489,7 +778,7 @@ def _is_production_kernel(symbol: str) -> bool:
     return "_ZN4pbrt7kernels" in symbol or "pbrt::kernels::" in symbol
 
 
-def check_cuobjdump_exe(exe_path: Path) -> tuple[list[str], list[str]]:
+def check_cuobjdump_exe(exe_path: Path, root: Path | None = None) -> tuple[list[str], list[str]]:
     """Inspect compiled CUDA kernels inside an executable using cuobjdump -res-usage."""
     errors: list[str] = []
     summary: list[str] = []
@@ -544,6 +833,26 @@ def check_cuobjdump_exe(exe_path: Path) -> tuple[list[str], list[str]]:
     )
     for sym, regs, local_b in sorted(prod_kernels, key=lambda x: (-x[1], x[0]))[:8]:
         summary.append(f"    {sym}: {regs} regs, {local_b}B local/spill")
+
+    if root is not None:
+        lb_map = _parse_launch_bounds_map(root)
+        tight: list[tuple[int, str, int, int, int, int]] = []
+        for sym, regs, _local_b in prod_kernels:
+            base = _demangle_kernel_base(sym)
+            lb = lb_map.get(base)
+            if lb is not None:
+                tpb, min_blks, ceiling = lb
+                headroom = ceiling - regs
+                if headroom <= 6:
+                    tight.append((headroom, base, regs, ceiling, tpb, min_blks))
+        if tight:
+            tight.sort(key=lambda x: (x[0], -x[2], x[1]))
+            summary.append("  [HEADROOM] Tight sm_86 register headroom (<=6 regs to launch_bounds ceiling):")
+            for headroom, base, regs, ceiling, tpb, min_blks in tight:
+                tag = "ZERO HEADROOM" if headroom <= 0 else f"+{headroom} regs"
+                summary.append(
+                    f"    {base}: {regs}/{ceiling} regs for __launch_bounds__({tpb}, {min_blks}) [{tag}]"
+                )
     return errors, summary
 
 
@@ -551,6 +860,7 @@ def check_ptxas_log(
     log_path: Path,
     require_ptxas: bool = False,
     ptxas_exe: Path | None = None,
+    root: Path | None = None,
 ) -> tuple[list[str], list[str]]:
     errors: list[str] = []
     summary: list[str] = []
@@ -615,7 +925,7 @@ def check_ptxas_log(
             # Always inspect the full linked production binary via cuobjdump so a partial
             # incremental rebuild (e.g. 1 of 5 wavefront_*.cu files) cannot hide spills in
             # uncompiled translation units.
-            fb_errors, fb_summary = check_cuobjdump_exe(ptxas_exe)
+            fb_errors, fb_summary = check_cuobjdump_exe(ptxas_exe, root=root)
             errors.extend(fb_errors)
             summary.extend(fb_summary)
         elif not has_prod_kernels:
@@ -781,8 +1091,10 @@ def main() -> int:
     else:
         for f in collect_files(args.root):
             all_errors.extend(check_file(f))
-        all_errors.extend(check_unwired_material_ext_fields(args.root))
+        all_errors.extend(check_unwired_gpu_struct_fields(args.root))
+        all_errors.extend(check_optix_cmake_depends(args.root))
         all_errors.extend(check_test_and_gate_integrity(args.root))
+        all_errors.extend(check_decisions_and_repo_hygiene(args.root))
 
     if args.check_ptxas is not None:
         fallback_exe = args.ptxas_exe
@@ -792,6 +1104,7 @@ def main() -> int:
             args.check_ptxas,
             require_ptxas=args.require_ptxas,
             ptxas_exe=fallback_exe,
+            root=args.root,
         )
         if ptx_summary:
             print("ptxas kernel summary:")
@@ -800,7 +1113,7 @@ def main() -> int:
         all_errors.extend(ptx_errors)
     elif args.require_ptxas:
         fallback_exe = args.ptxas_exe or (args.root / "build" / "momonga.exe")
-        ptx_errors, ptx_summary = check_cuobjdump_exe(fallback_exe)
+        ptx_errors, ptx_summary = check_cuobjdump_exe(fallback_exe, root=args.root)
         if ptx_summary:
             print("ptxas kernel summary:")
             for line in ptx_summary:

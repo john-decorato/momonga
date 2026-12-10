@@ -98,6 +98,7 @@ Proof standards:
 3. **Visual verification:** Inspect generated `.png` renders, `_aov_sheet.png` contact sheets, and `_diff.png` heatmaps visually (using `read_file` on the PNG) alongside JSON metrics — a non-zero exit-0 PNG can still be black, misframed, or blown out.
 4. **Effect & side-effect verification:** When testing a feature toggle (tonemapper, denoiser, spectral dispersion, bloom, lens preset, backend parity), capture both baseline and modified renders and run `diff` to prove the toggle produced the expected visual delta (or parity). When testing `--bvh-cache` or `--exr-multilayer`, assert the cache file / 13 EXR layers on disk.
 5. **Honest error & skip reporting:** `momonga.exe` silently ignores unknown CLI flags (`ParseArgs` in `src/main.cpp` has no unknown-flag error). Never assume a misspelled flag took effect without observing the telemetry line or a visual `diff`. If a scene or feature cannot run (e.g., an optional asset in `assets/scenes/` is absent), report the unmet precondition instead of weakening the check.
+6. **Post-fix ordering & freshness audit:** Finish any read-only diff audit and resulting `src/` fixes before capturing final `verify-momonga` proof artifacts. Any visual/benchmark run recorded before a `src/` edit or binary rebuild is stale and must be re-run against the final `build/momonga.exe` before citing it; verify freshness with `verify_momonga.py audit --run-id $RUN_ID`.
 
 ## Cleanup
 
@@ -116,5 +117,5 @@ What cleanup does:
 
 | Helper | Purpose | Invocation |
 | --- | --- | --- |
-| [`scripts/verify_momonga.py`](scripts/verify_momonga.py) | Isolated run init, read-only doctor, headless render driver, SSIM diff, PBRT check, and safe cleanup | `C:\Users\jd537\AppData\Local\Python\bin\python.exe .agents/skills/verify-momonga/scripts/verify_momonga.py <init\|doctor\|render\|diff\|check-pbrt\|cleanup> ...` |
+| [`scripts/verify_momonga.py`](scripts/verify_momonga.py) | Isolated run init, read-only doctor, headless render driver, SSIM diff, PBRT check, freshness audit, and safe cleanup | `C:\Users\jd537\AppData\Local\Python\bin\python.exe .agents/skills/verify-momonga/scripts/verify_momonga.py <init\|doctor\|render\|diff\|check-pbrt\|audit\|cleanup> ...` |
 | [`scripts/tools/render_inspector.py`](../../../scripts/tools/render_inspector.py) | Underlying HDR EXR/PNG stats, SSIM/PSNR diff heatmaps, 4x2 AOV contact sheets, crops, and `.pbrt` winding validator (called automatically by `verify_momonga.py`) | `C:\Users\jd537\AppData\Local\Python\bin\python.exe scripts/tools/render_inspector.py <stats\|diff\|aov-sheet\|crop\|check-pbrt> ...` |

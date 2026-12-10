@@ -5,8 +5,10 @@ description: >-
   scripts/tools/render_inspector.py (stats, SSIM/PSNR regression diff heatmaps,
   4x2 AOV contact sheets, crops, PBRT winding check), and CUDA profiling
   (ptxas/cuobjdump register pressure and occupancy after incremental builds,
-  benchmarks, nsys/ncu) for Momonga. Use whenever inspecting rendered PNG/EXR
-  stats, diagnosing visual diff heatmaps, or auditing GPU register pressure.
+  benchmarks, nsys/ncu) for Momonga. Use whenever searching or auditing the
+  C++/CUDA codebase (instead of shell Select-String/grep), checking git diffs,
+  inspecting rendered PNG/EXR stats, diagnosing visual diff heatmaps, or
+  auditing GPU register pressure.
 ---
 
 # `pbrt-dev-tools` Runbook

@@ -685,6 +685,111 @@ def cmd_check_pbrt(args: argparse.Namespace) -> int:
     return 0 if ok else 1
 
 
+def _parse_utc_epoch(ts: str) -> float | None:
+    if not ts:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        return None
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    rdir = _run_dir(args.run_id)
+    ev_dir = rdir / "evidence"
+    errors: list[str] = []
+    stale_records: list[dict[str, Any]] = []
+    missing_files: list[str] = []
+    failed_records: list[str] = []
+
+    if not ev_dir.exists():
+        errors.append(f"Evidence directory not found: {ev_dir}")
+
+    bin_exists = BINARY_PATH.exists() and BINARY_PATH.stat().st_size > 0
+    bin_mtime = BINARY_PATH.stat().st_mtime if bin_exists else 0.0
+    newest_src, newest_src_mtime = _newest_src_file()
+    if not bin_exists:
+        errors.append(f"Binary missing or empty: {BINARY_PATH}")
+    elif newest_src_mtime > bin_mtime + 1.0:
+        errors.append(
+            f"Binary build/momonga.exe is older than {newest_src}; rebuild and re-verify."
+        )
+
+    json_files = sorted(ev_dir.rglob("*.json")) if ev_dir.exists() else []
+    if not json_files:
+        errors.append(f"No evidence JSON transcripts found in {ev_dir}")
+
+    for jf in json_files:
+        rel = str(jf.relative_to(REPO_ROOT))
+        try:
+            rec = json.loads(jf.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            errors.append(f"Unreadable evidence JSON {rel}: {exc}")
+            continue
+
+        if rec.get("ok") is not True:
+            failed_records.append(rel)
+
+        rec_ts = _parse_utc_epoch(str(rec.get("timestamp_utc", "")))
+        if rec_ts is None:
+            rec_ts = jf.stat().st_mtime
+
+        reasons: list[str] = []
+        if bin_exists and rec_ts < bin_mtime - 1.0:
+            reasons.append("older_than_binary")
+        if newest_src_mtime > 0.0 and rec_ts < newest_src_mtime - 1.0:
+            reasons.append(f"older_than_src:{newest_src}")
+        if reasons:
+            stale_records.append(
+                {
+                    "transcript": rel,
+                    "timestamp_utc": rec.get("timestamp_utc"),
+                    "reasons": reasons,
+                }
+            )
+
+        files_map = rec.get("files")
+        if isinstance(files_map, dict):
+            for fkey, fmeta in files_map.items():
+                if fkey == "bvh_cache":
+                    continue
+                if isinstance(fmeta, dict) and fmeta.get("path"):
+                    fp = (REPO_ROOT / str(fmeta["path"])).resolve()
+                    if not fp.exists() or fp.stat().st_size == 0:
+                        missing_files.append(str(fmeta["path"]))
+        heatmap = rec.get("heatmap")
+        if isinstance(heatmap, str) and heatmap:
+            hp = (REPO_ROOT / heatmap).resolve()
+            if not hp.exists() or hp.stat().st_size == 0:
+                missing_files.append(heatmap)
+
+    if stale_records:
+        errors.append(f"{len(stale_records)} evidence record(s) are stale relative to binary or src/")
+    if failed_records:
+        errors.append(f"{len(failed_records)} evidence record(s) have ok != true")
+    if missing_files:
+        errors.append(f"{len(missing_files)} referenced output artifact(s) are missing or empty")
+
+    result = {
+        "ok": len(errors) == 0,
+        "audited_utc": _utc_now(),
+        "run_id": args.run_id,
+        "checked_count": len(json_files),
+        "binary_mtime": bin_mtime,
+        "newest_src": newest_src,
+        "newest_src_mtime": newest_src_mtime,
+        "stale_records": stale_records,
+        "failed_records": failed_records,
+        "missing_files": missing_files,
+        "errors": errors,
+    }
+    print(json.dumps(result, indent=2))
+    return 0 if result["ok"] else 1
+
+
 def cmd_cleanup(args: argparse.Namespace) -> int:
     rdir = _run_dir(args.run_id)
     sc_dir = rdir / "scratch"
@@ -770,6 +875,12 @@ def main() -> int:
     p_pbrt.add_argument("--step", required=True)
     p_pbrt.add_argument("--scene", required=True)
 
+    p_audit = sub.add_parser(
+        "audit",
+        help="Verify all evidence JSON records are newer than build/momonga.exe and src/.",
+    )
+    p_audit.add_argument("--run-id", required=True)
+
     p_clean = sub.add_parser("cleanup", help="Terminate run PIDs and delete scratch while keeping evidence.")
     p_clean.add_argument("--run-id", required=True)
 
@@ -784,6 +895,8 @@ def main() -> int:
         return cmd_diff(args)
     if args.cmd == "check-pbrt":
         return cmd_check_pbrt(args)
+    if args.cmd == "audit":
+        return cmd_audit(args)
     if args.cmd == "cleanup":
         return cmd_cleanup(args)
     return 1
