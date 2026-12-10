@@ -475,7 +475,44 @@ def cmd_render(args: argparse.Namespace) -> int:
         return 1
     out_png_path.parent.mkdir(parents=True, exist_ok=True)
 
+    if "--exr-multilayer" in momonga_args:
+        ml_idx = momonga_args.index("--exr-multilayer")
+        if ml_idx + 1 < len(momonga_args) and not momonga_args[ml_idx + 1].startswith("-"):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "--exr-multilayer is a boolean flag and takes no value "
+                        f"(got '{momonga_args[ml_idx + 1]}'). Pass '--exr <path.exr> --exr-multilayer'.",
+                    }
+                ),
+                file=sys.stderr,
+            )
+            return 1
+        if "--exr" not in momonga_args:
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "error": "--exr-multilayer requires '--exr <path.exr>'.",
+                    }
+                ),
+                file=sys.stderr,
+            )
+            return 1
+
     out_exr = _extract_flag_value(momonga_args, "--exr")
+    if args.aov_sheet and out_exr is None:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "--aov-sheet requires '--exr <path.exr> --exr-multilayer' in momonga args.",
+                }
+            ),
+            file=sys.stderr,
+        )
+        return 1
     out_exr_path: Path | None = None
     if out_exr is not None:
         out_exr_path = (REPO_ROOT / out_exr).resolve()

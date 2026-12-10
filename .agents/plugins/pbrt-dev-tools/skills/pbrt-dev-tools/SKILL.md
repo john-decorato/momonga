@@ -34,8 +34,9 @@ Always invoke Python via `C:\Users\jd537\AppData\Local\Python\bin\python.exe`.
   `... python.exe scripts/tools/render_inspector.py stats <image> --json`
 - Multi-layer EXR 4×2 contact sheet:
   `... python.exe scripts/tools/render_inspector.py aov-sheet <render.exr> --out build/aov_sheet.png --json`
-- Visual regression diff + amplified false-color heatmap:
+- Visual regression diff + amplified false-color heatmap (writes a 3-panel `Reference | Test | Amplified Diff` composite PNG; crop the right third when embedding only the heatmap in a custom comparison strip):
   `... python.exe scripts/tools/render_inspector.py diff <ref.png> <test.png> --out build/diff.png --gain 4.0 --json`
+- Python scripting note: when importing `render_inspector` directly, `load_image(Path(path), layer="beauty")` takes a `pathlib.Path` and returns `(ndarray, is_hdr, avail_layers)`.
 - Nearest-neighbor inspection crop:
   `... python.exe scripts/tools/render_inspector.py crop <image> --x 240 --y 180 --w 160 --h 120 --scale 4 --out build/crop.png --json`
 - Pre-render `.pbrt` camera & area-light winding validator:
@@ -44,7 +45,7 @@ Always invoke Python via `C:\Users\jd537\AppData\Local\Python\bin\python.exe`.
 ### CUDA & Benchmark Profiler (`scripts/tools/gpu_profiler.py`)
 - Kernel register pressure, spills, and `sm_86` occupancy (with automatic `cuobjdump` fallback when `build.log` is a C++-only incremental link):
   `... python.exe scripts/tools/gpu_profiler.py ptxas --log build/build.log --exe build/momonga.exe --json`
-- Headless benchmark with optional baseline comparison (`--save-baseline` / `--compare`):
+- Headless benchmark with optional baseline comparison and regression gate (`--save-baseline` / `--compare` / `--max-regression-pct`):
   `... python.exe scripts/tools/gpu_profiler.py bench --scene cornell --width 800 --height 600 --spp 64 --json`
 - Nsight Systems kernel timeline summary:
   `... python.exe scripts/tools/gpu_profiler.py nsys --scene cornell --width 256 --height 256 --spp 4 --out build/nsys_profile --json`

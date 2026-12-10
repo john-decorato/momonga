@@ -298,33 +298,30 @@ def cmd_ptxas(args: argparse.Namespace) -> dict[str, Any]:
     return res
 
 
-def cmd_bench(args: argparse.Namespace) -> dict[str, Any]:
-    exe = Path(args.exe)
-    if not exe.exists():
-        raise FileNotFoundError(f"Renderer binary not found: {exe}")
-
+def _run_single_bench(exe: Path, scene: str, file_arg: str | None, width: int, height: int,
+                      spp: int, denoise: int, extra: str) -> dict[str, Any]:
     out_png = REPO_ROOT / "build" / "bench_tmp.png"
     cmd = [
         str(exe),
         "--headless",
         "--benchmark",
         "--width",
-        str(args.width),
+        str(width),
         "--height",
-        str(args.height),
+        str(height),
         "--spp",
-        str(args.spp),
+        str(spp),
         "--denoise",
-        str(args.denoise),
+        str(denoise),
         "--output",
         str(out_png),
     ]
-    if args.file:
-        cmd.extend(["--file", str(args.file)])
+    if file_arg:
+        cmd.extend(["--file", str(file_arg)])
     else:
-        cmd.extend(["--scene", str(args.scene)])
-    if args.extra:
-        cmd.extend(shlex.split(args.extra))
+        cmd.extend(["--scene", str(scene)])
+    if extra:
+        cmd.extend(shlex.split(extra))
 
     proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
     combined = proc.stdout + "\n" + proc.stderr
@@ -342,7 +339,7 @@ def cmd_bench(args: argparse.Namespace) -> dict[str, Any]:
     if not m:
         return {"raw_output": combined.strip(), "parsed": False}
 
-    res: dict[str, Any] = {
+    return {
         "parsed": True,
         "scene": m.group("scene").strip(),
         "gpu": m.group("gpu").strip(),
@@ -362,26 +359,80 @@ def cmd_bench(args: argparse.Namespace) -> dict[str, Any]:
         "output_png": str(out_png),
     }
 
+
+def _compare_bench_entry(res: dict[str, Any], base: dict[str, Any], cp: Path,
+                         max_reg_pct: float | None) -> dict[str, Any]:
+    b_mrays = float(base.get("mrays_per_sec", 0.0))
+    b_ms = float(base.get("gpu_ms", 0.0))
+    mr_delta = round(((res["mrays_per_sec"] - b_mrays) / b_mrays) * 100.0, 2) if b_mrays > 0 else 0.0
+    ms_delta = round(((res["gpu_ms"] - b_ms) / b_ms) * 100.0, 2) if b_ms > 0 else 0.0
+    comp: dict[str, Any] = {
+        "baseline": str(cp),
+        "baseline_mrays_per_sec": b_mrays,
+        "mrays_delta_pct": mr_delta,
+        "baseline_gpu_ms": b_ms,
+        "gpu_ms_delta_pct": ms_delta,
+    }
+    if max_reg_pct is not None:
+        comp["max_regression_pct"] = max_reg_pct
+        comp["regression_failed"] = bool(mr_delta < -max_reg_pct)
+    return comp
+
+
+def cmd_bench(args: argparse.Namespace) -> dict[str, Any]:
+    exe = Path(args.exe)
+    if not exe.exists():
+        raise FileNotFoundError(f"Renderer binary not found: {exe}")
+
+    if args.scenes:
+        scene_list = [s.strip() for s in args.scenes.split(",") if s.strip()]
+        results: dict[str, dict[str, Any]] = {}
+        for sc in scene_list:
+            results[sc] = _run_single_bench(
+                exe, sc, None, args.width, args.height, args.spp, args.denoise, args.extra
+            )
+        out: dict[str, Any] = {
+            "mode": "multi_scene",
+            "scenes": results,
+            "regression_failed": False,
+        }
+        if args.save_baseline:
+            bp = Path(args.save_baseline)
+            bp.parent.mkdir(parents=True, exist_ok=True)
+            bp.write_text(json.dumps(out, indent=2), encoding="utf-8")
+            out["saved_baseline"] = str(bp)
+        if args.compare:
+            cp = Path(args.compare)
+            base_all = json.loads(cp.read_text(encoding="utf-8"))
+            base_scenes = base_all.get("scenes", {})
+            any_fail = False
+            for sc, r in results.items():
+                if sc in base_scenes and r.get("parsed"):
+                    comp = _compare_bench_entry(r, base_scenes[sc], cp, args.max_regression_pct)
+                    r["comparison"] = comp
+                    if comp.get("regression_failed"):
+                        any_fail = True
+            out["regression_failed"] = any_fail
+        return out
+
+    res = _run_single_bench(
+        exe, str(args.scene), args.file, args.width, args.height, args.spp, args.denoise, args.extra
+    )
     if args.save_baseline:
         bp = Path(args.save_baseline)
         bp.parent.mkdir(parents=True, exist_ok=True)
         bp.write_text(json.dumps(res, indent=2), encoding="utf-8")
         res["saved_baseline"] = str(bp)
 
-    if args.compare:
+    if args.compare and res.get("parsed"):
         cp = Path(args.compare)
         base = json.loads(cp.read_text(encoding="utf-8"))
-        b_mrays = float(base.get("mrays_per_sec", 0.0))
-        b_ms = float(base.get("gpu_ms", 0.0))
-        mr_delta = round(((res["mrays_per_sec"] - b_mrays) / b_mrays) * 100.0, 2) if b_mrays > 0 else 0.0
-        ms_delta = round(((res["gpu_ms"] - b_ms) / b_ms) * 100.0, 2) if b_ms > 0 else 0.0
-        res["comparison"] = {
-            "baseline": str(cp),
-            "baseline_mrays_per_sec": b_mrays,
-            "mrays_delta_pct": mr_delta,
-            "baseline_gpu_ms": b_ms,
-            "gpu_ms_delta_pct": ms_delta,
-        }
+        if "scenes" in base and res["scene"] in base["scenes"]:
+            base = base["scenes"][res["scene"]]
+        comp = _compare_bench_entry(res, base, cp, args.max_regression_pct)
+        res["comparison"] = comp
+        if comp.get("regression_failed"):
+            res["regression_failed"] = True
     return res
 
 
@@ -564,6 +615,7 @@ def main() -> int:
     p_bench = sub.add_parser("bench", help="Run headless benchmark and parse throughput metrics.")
     p_bench.add_argument("--exe", default=str(DEFAULT_RENDERER))
     p_bench.add_argument("--scene", default="cornell")
+    p_bench.add_argument("--scenes", default=None, help="Comma-separated scene list (e.g. cornell,materials)")
     p_bench.add_argument("--file", default=None)
     p_bench.add_argument("--width", type=int, default=800)
     p_bench.add_argument("--height", type=int, default=600)
@@ -572,6 +624,7 @@ def main() -> int:
     p_bench.add_argument("--extra", default="")
     p_bench.add_argument("--save-baseline", default=None)
     p_bench.add_argument("--compare", default=None)
+    p_bench.add_argument("--max-regression-pct", type=float, default=None)
     p_bench.add_argument("--json", action="store_true")
 
     p_ncu = sub.add_parser("ncu", help="Run Nsight Compute kernel metrics.")
@@ -609,6 +662,8 @@ def main() -> int:
         return 1
 
     print(json.dumps(res, indent=2))
+    if isinstance(res, dict) and res.get("regression_failed"):
+        return 1
     return 0
 
 

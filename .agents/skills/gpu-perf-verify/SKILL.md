@@ -22,10 +22,11 @@ Iterate fast using the real split suites (never throwaway `%TEMP%` harnesses or 
      .\build\test_host.exe
      ```
 2. **CUDA Kernel, Shading & GPU Oracle Changes (`src/gpu/*.cu`, `src/gpu/*.cuh`, `src/accel/*.cu`, `tests/test_gpu_*.cpp`)**:
-   - Build `momonga` + `test_core`, verify zero warnings/zero spills on the full binary, and run the full `test_core.exe`:
+   - Build `momonga` + `test_core`, verify zero warnings/zero spills on the full binary, run `run_clang_tidy.py` whenever adding or editing host `.cpp` files (especially new TUs in `pbrt_host`), and run the full `test_core.exe`:
      ```powershell
      cmd /c 'set "PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin;%PATH%" && call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" > nul && cmake --build build --target momonga test_core > build\build.log 2>&1'
      C:\Users\jd537\AppData\Local\Python\bin\python.exe scripts/check_gpu_rules.py --root . --check-ptxas build/build.log --check-warnings build/build.log --require-ptxas --ptxas-exe build/momonga.exe
+     C:\Users\jd537\AppData\Local\Python\bin\python.exe scripts/run_clang_tidy.py --root .
      .\build\test_core.exe
      ```
    - Note: `--filter` in `test_host.exe` / `test_core.exe` always exits with code 2 (`INCOMPLETE`) so filtered runs can never be treated as a passing gate.
@@ -48,6 +49,7 @@ Before declaring any BSDF, material, integrator, or milestone change complete:
   - Primary AOV buffer assertions (`linearAlbedo`, `linearNormal`, `hitSamples`) whenever touching primary hits, alpha/opacity, or pass-through interfaces.
 - **No Unverified Noise Dismissals**: Never dismiss structured regions in a diff heatmap or AOV error map as Monte Carlo noise without isolating per-region signed mean bias against a higher-SPP or reference render.
 - **No Unmeasured Launch-Bounds Occupancy Drops**: Never lower `__launch_bounds__` occupancy (for example `(128, 3)` -> `(128, 2)`) to clear a register spill without benchmarking before/after Mrays/s on `cornell` and `materials` and reporting the occupancy tradeoff.
+- **No Unchecked Per-Sample Syncs or Baseline Throughput Regressions**: Never add unconditional per-sample `cudaStreamSynchronize()` calls inside `WavefrontIntegrator::EnqueueTileBounceRange` or allocate optional per-ray queue buffers for features inactive in a scene. Immediately after modifying `wavefront_integrator.cpp` or `wavefront_queues.cuh` (before running full `verify.ps1`), benchmark `cornell` and `materials` against saved baselines via `scripts/tools/gpu_profiler.py bench --compare ... --max-regression-pct 10` to catch pipelining stalls early.
 - **Read-Only Diff Audit**: Run one read-only `git diff` audit against the milestone spec before the final verification gate to catch unwired struct/material fields, channel mismatches, and untested branches.
 
 ## Full Verification Steps
