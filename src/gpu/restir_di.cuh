@@ -235,12 +235,6 @@ PBRT_HD float ComputeSceneDiag(const Vec3f& invDiag) {
     return fmaxf(1.0f, sqrtf(dx * dx + dy * dy + dz * dz));
 }
 
-PBRT_HD float LightCategoryProbRestir(const DeviceSceneView& scene) {
-    int n = (scene.envMap.valid ? 1 : 0) + (scene.lightCount > 0u ? 1 : 0) +
-            (scene.punctualLightCount > 0u ? 1 : 0);
-    return (n > 0) ? (1.0f / static_cast<float>(n)) : 0.0f;
-}
-
 PBRT_HD bool GpuCameraMatches(const GpuCamera& a, const GpuCamera& b) {
     if (a.type != b.type || a.width != b.width || a.height != b.height ||
         a.lensPresetId != b.lensPresetId || a.apertureBlades != b.apertureBlades) {
@@ -498,6 +492,7 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         if (!ps.valid) return 0.0f;
         wi = ps.wi;
         rad = ps.radiance;
+        lightTexScale = ps.profileScale;
         lightSpdId = scene.punctualLights[lIdx].spdId;
         float cosSurf = fabsf(Dot(ns, wi));
         if (cosSurf <= 0.0f) return 0.0f;
@@ -505,11 +500,16 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         tMax = ps.tMax;
         shadowOrig = ps.shadowOrig;
     } else if (lType == kRestirLightEnv) {
-        if (!scene.envMap.valid) return 0.0f;
         wi = DecodeOctUnitFloat2(sampleUV);
         float cosSurf = fabsf(Dot(ns, wi));
         if (cosSurf <= 0.0f) return 0.0f;
-        rad = EvalEnvMap(scene.envMap, wi);
+        if (lIdx == 1u) {
+            if (scene.sunDisk == nullptr || scene.sunDisk->enabled == 0u) return 0.0f;
+            rad = EvalSunDiskRadiance(*scene.sunDisk, wi);
+        } else {
+            if (scene.infiniteLightCount == 0u || scene.infiniteLights == nullptr) return 0.0f;
+            rad = EvalAllInfiniteLightsList(scene.infiniteLights, scene.infiniteLightCount, wi);
+        }
         geomTerm = cosSurf;
         tMax = kInfinity;
         shadowOrig = OffsetRayOriginDist(p, errDist, ng, wi);
@@ -529,7 +529,7 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
             EvalMaterialBsdfSpectral4<4>(scene, mat, gb.matId[pix], woLocal, wiLocal, heroLambda,
                                          0u, 1.0f, mat.eta, kEmptyMediumStack, true, nullptr);
         float4 rad4 = EvalRgbOrSpd4Sw(scene, rad, lightSpdId, sw);
-        if (lightSpdId >= 0 && lType == kRestirLightArea &&
+        if (lightSpdId >= 0 && (lType == kRestirLightArea || lType == kRestirLightPunctual) &&
             (lightTexScale.x != 1.0f || lightTexScale.y != 1.0f || lightTexScale.z != 1.0f)) {
             rad4 = Mul4(rad4, EvalRgbOrSpd4Sw(scene, lightTexScale, -1, sw));
         }

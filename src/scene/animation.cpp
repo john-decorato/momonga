@@ -294,7 +294,24 @@ void EvaluateSceneAnimation(SceneData* scene, float timeSec) {
             scene->mesh.shading[gTri].n2 = outNorm[i2];
             Vec3f gn = Cross(outPos[i1] - outPos[i0], outPos[i2] - outPos[i0]);
             float gl = Length(gn);
-            if (gl > 1e-10f) scene->mesh.shading[gTri].geomNormal = gn / gl;
+            if (gl > 1e-10f) {
+                Vec3f nrm = gn / gl;
+                scene->mesh.shading[gTri].geomNormal = nrm;
+                int32_t lid = scene->mesh.shading[gTri].lightId;
+                if (lid >= 0 && static_cast<size_t>(lid) < scene->areaLights.size()) {
+                    GpuAreaLight& al = scene->areaLights[lid];
+                    float oldArea = al.area;
+                    float newArea = 0.5f * gl;
+                    al.v0 = outPos[i0];
+                    al.v1 = outPos[i1];
+                    al.v2 = outPos[i2];
+                    al.normal = nrm;
+                    al.area = newArea;
+                    if (oldArea > 1e-12f) {
+                        al.power *= (newArea / oldArea);
+                    }
+                }
+            }
         }
     }
 }

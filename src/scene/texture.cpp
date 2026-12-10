@@ -242,11 +242,16 @@ Vec4f HostTexture::FetchLinearTexel(uint32_t x, uint32_t y) const {
     }
     x = std::min(x, width - 1u);
     y = std::min(y, height - 1u);
-    size_t idx = (static_cast<size_t>(y) * width + x) * 4;
     if (HasRgbaLinear()) {
+        size_t idx = (static_cast<size_t>(y) * width + x) * 4;
         return {rgbaLinear[idx + 0], rgbaLinear[idx + 1], rgbaLinear[idx + 2], rgbaLinear[idx + 3]};
     }
+    if (HasRLinear()) {
+        float r = rLinear[static_cast<size_t>(y) * width + x];
+        return {r, r, r, 1.0f};
+    }
     if (HasRgba8()) {
+        size_t idx = (static_cast<size_t>(y) * width + x) * 4;
         float r = static_cast<float>(rgba8[idx + 0]) / 255.0f;
         float g = static_cast<float>(rgba8[idx + 1]) / 255.0f;
         float b = static_cast<float>(rgba8[idx + 2]) / 255.0f;
@@ -263,6 +268,20 @@ Vec4f HostTexture::FetchLinearTexel(uint32_t x, uint32_t y) const {
 
 void HostTexture::EnsureRgbaLinear() {
     if (HasRgbaLinear()) return;
+    if (HasRLinear()) {
+        size_t count = static_cast<size_t>(width) * height;
+        rgbaLinear.resize(count * 4);
+        for (size_t i = 0; i < count; ++i) {
+            float r = rLinear[i];
+            rgbaLinear[i * 4 + 0] = r;
+            rgbaLinear[i * 4 + 1] = r;
+            rgbaLinear[i * 4 + 2] = r;
+            rgbaLinear[i * 4 + 3] = 1.0f;
+        }
+        rLinear.clear();
+        rLinear.shrink_to_fit();
+        return;
+    }
     if (!HasRgba8()) return;
     size_t count = static_cast<size_t>(width) * height;
     rgbaLinear.resize(count * 4);
@@ -408,6 +427,13 @@ void GpuTextureSet::BuildAndUpload(const std::vector<HostTexture>& textures,
 
     const cudaChannelFormatDesc u8Desc = cudaCreateChannelDesc<uchar4>();
     const cudaChannelFormatDesc f32Desc = cudaCreateChannelDesc<float4>();
+    const cudaChannelFormatDesc r32Desc = cudaCreateChannelDesc<float>();
+
+    auto toCudaWrap = [](TextureWrap w) -> cudaTextureAddressMode {
+        if (w == TextureWrap::kClamp) return cudaAddressModeClamp;
+        if (w == TextureWrap::kBlack) return cudaAddressModeBorder;
+        return cudaAddressModeWrap;
+    };
 
     auto countMipLevels = [](uint32_t w, uint32_t h) -> uint32_t {
         uint32_t lv = 1u;
@@ -433,16 +459,10 @@ void GpuTextureSet::BuildAndUpload(const std::vector<HostTexture>& textures,
                               1u, maxTextureDim);
         }
 
-        cudaTextureAddressMode addrMode = cudaAddressModeWrap;
-        if (tex.wrap == TextureWrap::kClamp) {
-            addrMode = cudaAddressModeClamp;
-        } else if (tex.wrap == TextureWrap::kBlack) {
-            addrMode = cudaAddressModeBorder;
-        }
-
+        TextureWrap wrapV = (tex.wrapV == TextureWrap::kSameAsU) ? tex.wrap : tex.wrapV;
         cudaTextureDesc texDesc{};
-        texDesc.addressMode[0] = addrMode;
-        texDesc.addressMode[1] = addrMode;
+        texDesc.addressMode[0] = toCudaWrap(tex.wrap);
+        texDesc.addressMode[1] = toCudaWrap(wrapV);
         texDesc.filterMode = cudaFilterModeLinear;
         texDesc.normalizedCoords = 1;
 
@@ -512,6 +532,15 @@ void GpuTextureSet::BuildAndUpload(const std::vector<HostTexture>& textures,
                 bcInfo.isBC6H ? cudaReadModeElementType : cudaReadModeNormalizedFloat;
             texDesc.sRGB = bcInfo.isSRGB ? 1 : 0;
             totalVramBytes_ += mip0.byteSize;
+        } else if (tex.HasRLinear()) {
+            baseDimMax = std::max(srcW, srcH);
+            CUDA_CHECK(cudaMallocArray(&cuArray, &r32Desc, srcW, srcH));
+            const size_t rowBytes = static_cast<size_t>(srcW) * sizeof(float);
+            CUDA_CHECK(cudaMemcpy2DToArray(cuArray, 0, 0, tex.rLinear.data(), rowBytes, rowBytes,
+                                           srcH, cudaMemcpyHostToDevice));
+            texDesc.readMode = cudaReadModeElementType;
+            texDesc.sRGB = 0;
+            totalVramBytes_ += static_cast<size_t>(srcW) * srcH * sizeof(float);
         } else if (tex.HasRgba8() && !tex.HasRgbaLinear()) {
             std::vector<uint8_t> lvlBuf;
             if (dstW == srcW && dstH == srcH) {

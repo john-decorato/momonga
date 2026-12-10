@@ -1,14 +1,19 @@
 #include "scene/scene_loader.hpp"
 
 #include "core/transform.hpp"
+#include "lights/env_map.hpp"
+#include "lights/ies_loader.hpp"
+#include "media/medium.cuh"
 #include "scene/loaders/gltf_loader.hpp"
 #include "scene/loaders/obj_loader.hpp"
 #include "scene/loaders/pbrt_loader.hpp"
 #include "scene/loaders/ply_loader.hpp"
 #include "scene/loaders/usd_loader.hpp"
+#include "scene/texture.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
@@ -54,16 +59,23 @@ bool LoadRawSceneFromFile(const std::string& path, SceneData* outScene) {
     return true;
 }
 
-void FinalizeLoadedScene(SceneData* outScene) {
-    if (!outScene->hasCamera) {
-        outScene->defaultCamera = AutoFrameCamera(*outScene);
-        outScene->hasCamera = true;
+bool HasInstancedAreaLights(const SceneData& scene) {
+    if (scene.instances.empty() || scene.blasMeshes.empty()) return false;
+    std::vector<uint8_t> blasHasEmissive(scene.blasMeshes.size(), 0u);
+    for (size_t bi = 0u; bi < scene.blasMeshes.size(); ++bi) {
+        for (const TriShading& ts : scene.blasMeshes[bi].shading) {
+            if (ts.lightId >= 0) {
+                blasHasEmissive[bi] = 1u;
+                break;
+            }
+        }
     }
-    if (outScene->areaLights.empty() && outScene->punctualLights.empty() &&
-        outScene->envMap.rgbaFloat.empty() && !outScene->enableSky) {
-        outScene->enableSky = true;
-        outScene->skyIntensity = 1.0f;
+    for (const HostInstanceDesc& inst : scene.instances) {
+        if (inst.blasIdx < blasHasEmissive.size() && blasHasEmissive[inst.blasIdx] != 0u) {
+            return true;
+        }
     }
+    return false;
 }
 
 void RemapTexId(int32_t* texId, int32_t texOffset) {
@@ -73,6 +85,152 @@ void RemapTexId(int32_t* texId, int32_t texOffset) {
 }
 
 } // namespace
+
+void FinalizeLoadedScene(SceneData* outScene) {
+    if (outScene == nullptr) return;
+    if (!outScene->hasCamera) {
+        outScene->defaultCamera = AutoFrameCamera(*outScene);
+        outScene->hasCamera = true;
+    }
+    if (outScene->areaLights.empty() && !HasInstancedAreaLights(*outScene) &&
+        outScene->punctualLights.empty() && outScene->envMap.rgbaFloat.empty() &&
+        outScene->infiniteLights.empty() && !outScene->usePhysicalSky && !outScene->enableSky) {
+        outScene->enableSky = true;
+        outScene->skyIntensity = 1.0f;
+    }
+}
+
+bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sceneData) {
+    if (sceneData == nullptr) return false;
+    if (!opt.envMapPath.empty()) {
+        if (!LoadEnvMapFromFile(opt.envMapPath, &sceneData->envMap)) {
+            return false;
+        }
+        sceneData->envMapPath = opt.envMapPath;
+    }
+    if (opt.hasEnvIntensity) {
+        sceneData->envIntensity = opt.envIntensity;
+    }
+    if (opt.hasEnvRot) {
+        sceneData->envRotationDeg = opt.envRotDeg;
+    }
+    if (opt.hasEnvTint) {
+        sceneData->envTint = opt.envTint;
+    }
+    if (opt.hasEnvRot3D) {
+        sceneData->envRotEulerDeg = opt.envRotEulerDeg;
+    }
+    if (!opt.portals.empty()) {
+        sceneData->portals.insert(sceneData->portals.end(), opt.portals.begin(), opt.portals.end());
+    }
+    if (opt.hasSkyIntensity) {
+        sceneData->enableSky = true;
+        sceneData->skyIntensity = opt.skyIntensity;
+    } else if (opt.hasEnvIntensity && opt.envMapPath.empty() && sceneData->enableSky) {
+        sceneData->skyIntensity = opt.envIntensity;
+    }
+    if (opt.physicalSky) {
+        sceneData->usePhysicalSky = true;
+    }
+    if (sceneData->usePhysicalSky) {
+        if (opt.hasSunElevation) sceneData->physicalSky.sunElevationDeg = opt.sunElevationDeg;
+        if (opt.hasSunAzimuth) sceneData->physicalSky.sunAzimuthDeg = opt.sunAzimuthDeg;
+        if (opt.hasSkyTurbidity) sceneData->physicalSky.turbidity = opt.skyTurbidity;
+        if (opt.hasSkyGroundAlbedo) sceneData->physicalSky.groundAlbedo = opt.skyGroundAlbedo;
+        if (opt.hasSkyOzone) sceneData->physicalSky.ozoneScale = opt.skyOzone;
+        if (opt.hasSkyAerosol) sceneData->physicalSky.aerosolScale = opt.skyAerosol;
+        if (opt.hasSkyAltitude) sceneData->physicalSky.altitudeMeters = opt.skyAltitude;
+        if (opt.hasSkySunRadius) sceneData->physicalSky.sunAngularRadiusDeg = opt.skySunRadius;
+        if (opt.hasSkySunIntensity) sceneData->physicalSky.sunIntensity = opt.skySunIntensity;
+        if (opt.hasSkyIntensity) sceneData->physicalSky.skyIntensity = opt.skyIntensity;
+        if (opt.hasSkyAerial) sceneData->physicalSky.enableAerialPerspective = opt.skyAerial;
+        if (opt.hasSkyAerialScale) {
+            sceneData->physicalSky.aerialPerspectiveScale = opt.skyAerialScale;
+        }
+    }
+    if (opt.hasSun) {
+        if (sceneData->usePhysicalSky) {
+            if (opt.hasSunDir) {
+                float len2 = LengthSquared(opt.sunDir);
+                Vec3f toSun = (len2 > 1e-12f) ? Normalize(opt.sunDir) : Vec3f(0.0f, 1.0f, 0.0f);
+                sceneData->physicalSky.sunElevationDeg =
+                    std::asin(std::clamp(toSun.y, -1.0f, 1.0f)) * (180.0f / kPi);
+                sceneData->physicalSky.sunAzimuthDeg =
+                    std::atan2(toSun.z, toSun.x) * (180.0f / kPi);
+            }
+            if (opt.hasSunColor) sceneData->physicalSky.sunTint = opt.sunColor;
+            if (opt.hasSunIntensity && !opt.hasSkySunIntensity) {
+                sceneData->physicalSky.sunIntensity = opt.sunIntensity;
+            }
+        } else if (opt.sunIntensity > 0.0f) {
+            GpuPunctualLight sun{};
+            sun.type = static_cast<uint32_t>(PunctualLightType::kDirectional);
+            float len2 = LengthSquared(opt.sunDir);
+            Vec3f toSun = (len2 > 1e-12f) ? Normalize(opt.sunDir) : Vec3f(0.0f, 1.0f, 0.0f);
+            sun.direction = -toSun;
+            sun.colorIntensity = opt.sunColor * opt.sunIntensity;
+            sceneData->punctualLights.push_back(sun);
+        }
+    }
+    if (!opt.iesFile.empty()) {
+        HostTexture iesTex;
+        IESProfileInfo info{};
+        if (!LoadIESProfileFromFile(opt.iesFile, &iesTex, nullptr, &info, opt.iesTiltDeg)) {
+            std::fprintf(stderr, "Failed to load IES profile '%s'\n", opt.iesFile.c_str());
+            return false;
+        }
+        int32_t texId = static_cast<int32_t>(sceneData->textures.size());
+        sceneData->textures.push_back(std::move(iesTex));
+        GpuPunctualLight pl{};
+        pl.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+        pl.position = Point3f(opt.iesPos.x, opt.iesPos.y, opt.iesPos.z);
+        pl.direction =
+            (LengthSquared(opt.iesDir) > 1e-12f) ? Normalize(opt.iesDir) : Vec3f(0.0f, -1.0f, 0.0f);
+        Frame f = Frame::FromZ(pl.direction);
+        pl.edgeU = f.x;
+        pl.colorIntensity = opt.iesColor * (opt.iesIntensity * info.tiltMultiplier);
+        pl.SetProfileTexId(texId);
+        pl.flags |= kPunctualFlagScalarProfile;
+        sceneData->punctualLights.push_back(pl);
+    }
+    if (!opt.goboFile.empty()) {
+        HostTexture goboTex;
+        if (!LoadTextureFromFile(opt.goboFile, true, &goboTex)) {
+            std::fprintf(stderr, "Failed to load gobo texture '%s'\n", opt.goboFile.c_str());
+            return false;
+        }
+        goboTex.wrap = TextureWrap::kBlack;
+        goboTex.wrapV = TextureWrap::kBlack;
+        float texAspect =
+            (goboTex.height > 0u)
+                ? (static_cast<float>(goboTex.width) / static_cast<float>(goboTex.height))
+                : 1.0f;
+        int32_t texId = static_cast<int32_t>(sceneData->textures.size());
+        sceneData->textures.push_back(std::move(goboTex));
+        GpuPunctualLight pl{};
+        pl.type = static_cast<uint32_t>(PunctualLightType::kSpot);
+        pl.flags |= kPunctualFlagGobo;
+        pl.position = Point3f(opt.goboPos.x, opt.goboPos.y, opt.goboPos.z);
+        pl.direction = (LengthSquared(opt.goboDir) > 1e-12f) ? Normalize(opt.goboDir)
+                                                             : Vec3f(0.0f, -1.0f, 0.0f);
+        Frame f = Frame::FromZ(pl.direction);
+        pl.edgeU = f.x;
+        float fovDeg = std::clamp(opt.goboFovDeg, 0.1f, 179.0f);
+        pl.cosOuter = std::cos(Radians(0.5f * fovDeg));
+        pl.cosInner = pl.cosOuter;
+        pl.goboAspect = opt.hasGoboAspect ? std::max(1e-4f, opt.goboAspect) : texAspect;
+        pl.goboRollRad = Radians(opt.goboRollDeg);
+        pl.colorIntensity = opt.goboColor * opt.goboIntensity;
+        pl.SetProfileTexId(texId);
+        sceneData->punctualLights.push_back(pl);
+    }
+    if (opt.fogDensity > 0.0f) {
+        Vec3f sigmaS(opt.fogDensity * 0.9f);
+        Vec3f sigmaA(opt.fogDensity * 0.1f);
+        sceneData->media.push_back(MakeHomogeneousMedium(sigmaA, sigmaS, opt.fogG, 60.0f));
+    }
+    return true;
+}
 
 bool LoadSceneFromFile(const std::string& path, SceneData* outScene) {
     if (!LoadRawSceneFromFile(path, outScene)) return false;
@@ -92,6 +250,8 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     const uint32_t blasOffset = static_cast<uint32_t>(targetScene->blasMeshes.size());
     const int32_t volOffset = static_cast<int32_t>(targetScene->volumes.size());
     const int32_t procOffset = static_cast<int32_t>(targetScene->proceduralNodes.size());
+    const int32_t spdOffset = static_cast<int32_t>(targetScene->spectralCurves.size());
+    const uint32_t spdSampleOffset = static_cast<uint32_t>(targetScene->spdSamples.size());
 
     targetScene->textures.insert(targetScene->textures.end(),
                                  std::make_move_iterator(part.textures.begin()),
@@ -143,11 +303,20 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     targetScene->areaLights.reserve(targetScene->areaLights.size() + part.areaLights.size());
     for (GpuAreaLight l : part.areaLights) {
         RemapTexId(&l.emissiveTexId, texOffset);
+        RemapTexId(&l.spdId, spdOffset);
         targetScene->areaLights.push_back(l);
     }
 
-    targetScene->punctualLights.insert(targetScene->punctualLights.end(),
-                                       part.punctualLights.begin(), part.punctualLights.end());
+    targetScene->punctualLights.reserve(targetScene->punctualLights.size() +
+                                        part.punctualLights.size());
+    for (GpuPunctualLight pl : part.punctualLights) {
+        int32_t pid = pl.ProfileTexId();
+        if (pid >= 0) {
+            pl.SetProfileTexId(pid + texOffset);
+        }
+        RemapTexId(&pl.spdId, spdOffset);
+        targetScene->punctualLights.push_back(pl);
+    }
 
     targetScene->mesh.geom.reserve(targetScene->mesh.geom.size() + part.mesh.geom.size());
     for (size_t i = 0; i < part.mesh.geom.size(); ++i) {
@@ -185,9 +354,6 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     for (HostTriangleMesh& bm : part.blasMeshes) {
         for (TriShading& ts : bm.shading) {
             ts.matId += matOffset;
-            if (ts.lightId >= 0) {
-                ts.lightId += lightOffset;
-            }
         }
         targetScene->blasMeshes.push_back(std::move(bm));
     }
@@ -205,16 +371,44 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
         targetScene->defaultCamera = part.defaultCamera;
         targetScene->hasCamera = true;
     }
-    if (targetScene->envMap.rgbaFloat.empty() && !part.envMap.rgbaFloat.empty()) {
-        targetScene->envMap = std::move(part.envMap);
-        targetScene->envMapPath = part.envMapPath;
-        targetScene->envIntensity = part.envIntensity;
-        targetScene->envRotationDeg = part.envRotationDeg;
+    if (!part.envMap.rgbaFloat.empty()) {
+        if (targetScene->envMap.rgbaFloat.empty() && !targetScene->usePhysicalSky) {
+            targetScene->envMap = std::move(part.envMap);
+            targetScene->envMapPath = part.envMapPath;
+            targetScene->envIntensity = part.envIntensity;
+            targetScene->envRotationDeg = part.envRotationDeg;
+            targetScene->envTint = part.envTint;
+            targetScene->envRotEulerDeg = part.envRotEulerDeg;
+            targetScene->envLightToWorld = part.envLightToWorld;
+            targetScene->hasEnvLightToWorld = part.hasEnvLightToWorld;
+        } else {
+            HostInfiniteLight il;
+            il.envMap = std::move(part.envMap);
+            il.envMapPath = part.envMapPath;
+            il.intensity = part.envIntensity;
+            il.rotDeg = part.envRotationDeg;
+            il.tint = part.envTint;
+            il.rotEulerDeg = part.envRotEulerDeg;
+            il.lightToWorld = part.envLightToWorld;
+            il.hasMatrix = part.hasEnvLightToWorld;
+            targetScene->infiniteLights.push_back(std::move(il));
+        }
+    }
+    for (HostInfiniteLight& il : part.infiniteLights) {
+        targetScene->infiniteLights.push_back(std::move(il));
+    }
+    for (const GpuPortalLight& portal : part.portals) {
+        targetScene->portals.push_back(portal);
     }
     if (!targetScene->hasFilmResolution && part.hasFilmResolution) {
         targetScene->filmWidth = part.filmWidth;
         targetScene->filmHeight = part.filmHeight;
         targetScene->hasFilmResolution = true;
+    }
+    if (part.usePhysicalSky && !targetScene->usePhysicalSky &&
+        targetScene->envMap.rgbaFloat.empty()) {
+        targetScene->usePhysicalSky = true;
+        targetScene->physicalSky = part.physicalSky;
     }
     if (part.enableSky && !targetScene->enableSky) {
         targetScene->enableSky = true;
@@ -250,6 +444,27 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
                                               part.instanceEndTransforms.end());
     if (targetScene->animation.Empty() && !part.animation.Empty()) {
         targetScene->animation = std::move(part.animation);
+    }
+
+    for (GpuSpectralCurve sc : part.spectralCurves) {
+        sc.offset += spdSampleOffset;
+        targetScene->spectralCurves.push_back(sc);
+    }
+    targetScene->spdSamples.insert(targetScene->spdSamples.end(), part.spdSamples.begin(),
+                                   part.spdSamples.end());
+    if (!targetScene->materialSpectral.empty() || !part.materialSpectral.empty()) {
+        if (targetScene->materialSpectral.size() < matOffset) {
+            targetScene->materialSpectral.resize(matOffset, GpuMaterialSpectral{});
+        }
+        for (size_t i = 0; i < part.materials.size(); ++i) {
+            GpuMaterialSpectral ms = (i < part.materialSpectral.size()) ? part.materialSpectral[i]
+                                                                        : GpuMaterialSpectral{};
+            RemapTexId(&ms.albedoSpdId, spdOffset);
+            RemapTexId(&ms.etaSpdId, spdOffset);
+            RemapTexId(&ms.kSpdId, spdOffset);
+            RemapTexId(&ms.sellmeierSpdId, spdOffset);
+            targetScene->materialSpectral.push_back(ms);
+        }
     }
 
     if (targetScene->name.empty()) {

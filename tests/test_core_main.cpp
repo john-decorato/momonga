@@ -32,6 +32,10 @@ int main(int argc, char** argv) {
     runner.Run("TestGpuBsdfSpectralMatrixOracle", TestGpuBsdfSpectralMatrixOracle);
     runner.Run("TestP22Slice4SssGpuOracle", TestP22Slice4SssGpuOracle);
     runner.Run("TestP22LayeredMultiSppConvergenceOracle", TestP22LayeredMultiSppConvergenceOracle);
+    runner.Run("TestP23UnifiedLightAndAnalyticOracle", TestP23UnifiedLightAndAnalyticOracle);
+    runner.Run("TestP23IesAndGoboGpuOracle", TestP23IesAndGoboGpuOracle);
+    runner.Run("TestP23EnvPortalsAndHillaireSkyGpuOracle",
+               TestP23EnvPortalsAndHillaireSkyGpuOracle);
 
     return runner.PrintSummaryAndExitCode();
 }

@@ -1,6 +1,7 @@
 #include "scene/loaders/usd_loader.hpp"
 
 #include "core/transform.hpp"
+#include "lights/ies_loader.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -105,6 +106,27 @@ std::string ExtractAnglePath(const std::string& s) {
     return s.substr(a + 1, b - a - 1);
 }
 
+std::string ExtractUsdAssetPath(const std::string& s) {
+    size_t a = s.find('@');
+    if (a != std::string::npos) {
+        size_t b = s.find('@', a + 1);
+        if (b != std::string::npos) return s.substr(a + 1, b - a - 1);
+    }
+    std::string quoted = ExtractQuoted(s);
+    if (!quoted.empty()) return quoted;
+    return ExtractAnglePath(s);
+}
+
+bool ParseUsdBool(const std::string& s) {
+    std::string t = TrimStr(s);
+    for (char& c : t) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (t == "true") return true;
+    if (t == "false") return false;
+    return std::strtol(t.c_str(), nullptr, 10) != 0;
+}
+
 std::string ExtractAfterEquals(const std::string& stmt, const std::string& fullBody,
                                size_t stmtPos) {
     size_t eq = stmt.find('=');
@@ -142,10 +164,22 @@ struct UsdScope {
     float clearcoatRoughness = 0.1f;
     Vec3f emissiveColor{0.0f};
     float lightIntensity = 1.0f;
+    float lightExposure = 0.0f;
     float lightRadius = 0.25f;
     float rectWidth = 1.0f;
     float rectHeight = 1.0f;
     Vec3f lightColor{1.0f};
+    bool treatAsPoint = false;
+    bool hasConeAngle = false;
+    float coneAngleDeg = 90.0f;
+    float coneSoftness = 0.0f;
+    std::string iesFile;
+    bool iesNormalize = false;
+    std::string goboFile;
+    bool hasGoboAspect = false;
+    float goboAspect = 1.0f;
+    float goboRollDeg = 0.0f;
+    std::string rectTexFile;
     float focalLength = 50.0f;
     float focusDistance = 1e6f;
     float fStop = 0.0f;
@@ -331,6 +365,9 @@ void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::
                 } else if (line.find("inputs:intensity") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
                     if (!v.empty()) sc.lightIntensity = v[0];
+                } else if (line.find("inputs:exposure") != std::string::npos) {
+                    auto v = ParseNumberList(rhs);
+                    if (!v.empty()) sc.lightExposure = v[0];
                 } else if (line.find("inputs:radius") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
                     if (!v.empty()) sc.lightRadius = v[0];
@@ -340,9 +377,38 @@ void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::
                 } else if (line.find("inputs:height") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
                     if (!v.empty()) sc.rectHeight = v[0];
-                } else if (line.find("inputs:color") != std::string::npos) {
+                } else if (line.find("inputs:color") != std::string::npos &&
+                           line.find("colorTemperature") == std::string::npos) {
                     auto v = ParseNumberList(rhs);
                     if (v.size() >= 3) sc.lightColor = Vec3f(v[0], v[1], v[2]);
+                } else if (line.find("treatAsPoint") != std::string::npos) {
+                    sc.treatAsPoint = ParseUsdBool(rhs);
+                } else if (line.find("inputs:shaping:cone:angle") != std::string::npos) {
+                    auto v = ParseNumberList(rhs);
+                    if (!v.empty()) {
+                        sc.coneAngleDeg = v[0];
+                        sc.hasConeAngle = true;
+                    }
+                } else if (line.find("inputs:shaping:cone:softness") != std::string::npos) {
+                    auto v = ParseNumberList(rhs);
+                    if (!v.empty()) sc.coneSoftness = v[0];
+                } else if (line.find("inputs:shaping:ies:file") != std::string::npos) {
+                    sc.iesFile = ExtractUsdAssetPath(rhs);
+                } else if (line.find("inputs:shaping:ies:normalize") != std::string::npos) {
+                    sc.iesNormalize = ParseUsdBool(rhs);
+                } else if (line.find("inputs:shaping:gobo:file") != std::string::npos) {
+                    sc.goboFile = ExtractUsdAssetPath(rhs);
+                } else if (line.find("inputs:shaping:gobo:aspect") != std::string::npos) {
+                    auto v = ParseNumberList(rhs);
+                    if (!v.empty()) {
+                        sc.goboAspect = v[0];
+                        sc.hasGoboAspect = true;
+                    }
+                } else if (line.find("inputs:shaping:gobo:roll") != std::string::npos) {
+                    auto v = ParseNumberList(rhs);
+                    if (!v.empty()) sc.goboRollDeg = v[0];
+                } else if (line.find("inputs:texture:file") != std::string::npos) {
+                    sc.rectTexFile = ExtractUsdAssetPath(rhs);
                 } else if (line.find("focalLength") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
                     if (!v.empty()) sc.focalLength = v[0];
@@ -373,7 +439,6 @@ void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::
 
 bool LoadUsdFromString(const std::string& content, const std::string& baseDir,
                        SceneData* outScene) {
-    (void)baseDir;
     if (outScene == nullptr || content.empty()) return false;
     std::string clean = StripUsdComments(content);
 
@@ -454,28 +519,149 @@ bool LoadUsdFromString(const std::string& content, const std::string& baseDir,
                 }
                 idxCursor += static_cast<size_t>(fc);
             }
-        } else if (s.type == "SphereLight") {
+        } else if (s.type == "SphereLight" || s.type == "DiskLight") {
+            auto resolveAsset = [&](const std::string& rel) -> std::string {
+                if (rel.empty()) return "";
+                std::filesystem::path p(rel);
+                if (p.is_relative() && !baseDir.empty()) {
+                    return (std::filesystem::path(baseDir) / p).string();
+                }
+                return p.string();
+            };
+            Vec3f baseColorInt = s.lightColor * s.lightIntensity * std::exp2(s.lightExposure);
             GpuPunctualLight pl{};
-            pl.type = static_cast<uint32_t>(PunctualLightType::kSphere);
+            if (s.type == "DiskLight") {
+                pl.type = static_cast<uint32_t>(PunctualLightType::kDisk);
+            } else {
+                pl.type = static_cast<uint32_t>(s.treatAsPoint ? PunctualLightType::kPoint
+                                                               : PunctualLightType::kSphere);
+            }
             pl.position = s.worldXform.TransformPoint(Point3f(0.0f));
-            pl.colorIntensity = s.lightColor * s.lightIntensity;
+            Vec3f dir = s.worldXform.TransformVector(Vec3f(0.0f, 0.0f, -1.0f));
+            pl.direction =
+                (LengthSquared(dir) > 1e-12f) ? Normalize(dir) : Vec3f(0.0f, 0.0f, -1.0f);
+            Vec3f eu = s.worldXform.TransformVector(Vec3f(1.0f, 0.0f, 0.0f));
+            pl.edgeU = (LengthSquared(eu) > 1e-12f) ? Normalize(eu) : Vec3f(1.0f, 0.0f, 0.0f);
+            pl.colorIntensity = baseColorInt;
             pl.radius = std::max(0.01f, s.lightRadius);
+
+            if (s.hasConeAngle) {
+                pl.type = static_cast<uint32_t>(PunctualLightType::kSpot);
+                float outerDeg = Clamp(s.coneAngleDeg, 0.0f, 180.0f);
+                float soft = Clamp(s.coneSoftness, 0.0f, 1.0f);
+                float innerDeg = outerDeg * (1.0f - soft);
+                pl.cosOuter = std::cos(Radians(outerDeg));
+                pl.cosInner = std::cos(Radians(innerDeg));
+            }
+            const std::string goboRel =
+                !s.goboFile.empty() ? s.goboFile : (s.hasConeAngle ? s.rectTexFile : "");
+            if (!s.iesFile.empty()) {
+                std::string iesPath = resolveAsset(s.iesFile);
+                HostTexture iesTex;
+                IESProfileInfo info{};
+                if (LoadIESProfileFromFile(iesPath, &iesTex, nullptr, &info, 0.0f, baseDir)) {
+                    int32_t texId = static_cast<int32_t>(outScene->textures.size());
+                    outScene->textures.push_back(std::move(iesTex));
+                    pl.SetProfileTexId(texId);
+                    pl.flags |= kPunctualFlagScalarProfile;
+                    if (s.iesNormalize) {
+                        pl.colorIntensity =
+                            pl.colorIntensity * (1.0f / std::max(1e-6f, info.fluxScale));
+                    } else {
+                        pl.colorIntensity *= info.tiltMultiplier;
+                    }
+                }
+            } else if (!goboRel.empty()) {
+                std::string goboPath = resolveAsset(goboRel);
+                HostTexture goboTex;
+                if (LoadTextureFromFile(goboPath, true, &goboTex)) {
+                    goboTex.wrap = TextureWrap::kBlack;
+                    goboTex.wrapV = TextureWrap::kBlack;
+                    float texAspect = (goboTex.height > 0u) ? (static_cast<float>(goboTex.width) /
+                                                               static_cast<float>(goboTex.height))
+                                                            : 1.0f;
+                    int32_t texId = static_cast<int32_t>(outScene->textures.size());
+                    outScene->textures.push_back(std::move(goboTex));
+                    pl.SetProfileTexId(texId);
+                    pl.type = static_cast<uint32_t>(PunctualLightType::kSpot);
+                    pl.flags |= kPunctualFlagGobo;
+                    pl.goboAspect = s.hasGoboAspect ? std::max(1e-4f, s.goboAspect) : texAspect;
+                    pl.goboRollRad = Radians(s.goboRollDeg);
+                    if (!s.hasConeAngle) {
+                        pl.cosOuter = std::cos(Radians(45.0f));
+                        pl.cosInner = pl.cosOuter;
+                    }
+                }
+            }
             outScene->punctualLights.push_back(pl);
+        } else if (s.type == "PortalLight") {
+            Vec3f edgeU = s.worldXform.TransformVector(Vec3f(s.rectWidth, 0.0f, 0.0f));
+            Vec3f edgeV = s.worldXform.TransformVector(Vec3f(0.0f, s.rectHeight, 0.0f));
+            Point3f center = s.worldXform.TransformPoint(Point3f(0.0f));
+            Point3f v0 = center - 0.5f * edgeU - 0.5f * edgeV;
+            Point3f v1 = v0 + edgeU;
+            Point3f v2 = v1 + edgeV;
+            Point3f v3 = v0 + edgeV;
+            GpuPortalLight portal = MakePortalLight(v0, v1, v2, v3);
+            if (portal.area > 1e-8f) {
+                outScene->portals.push_back(portal);
+            }
         } else if (s.type == "DistantLight") {
             GpuPunctualLight pl{};
             pl.type = static_cast<uint32_t>(PunctualLightType::kDirectional);
-            pl.direction = Normalize(s.worldXform.TransformVector(Vec3f(0.0f, 0.0f, 1.0f)));
-            pl.colorIntensity = s.lightColor * s.lightIntensity;
+            Vec3f dir = s.worldXform.TransformVector(Vec3f(0.0f, 0.0f, -1.0f));
+            pl.direction =
+                (LengthSquared(dir) > 1e-12f) ? Normalize(dir) : Vec3f(0.0f, 0.0f, -1.0f);
+            pl.colorIntensity = s.lightColor * s.lightIntensity * std::exp2(s.lightExposure);
             outScene->punctualLights.push_back(pl);
         } else if (s.type == "RectLight") {
             GpuPunctualLight pl{};
             pl.type = static_cast<uint32_t>(PunctualLightType::kQuad);
-            pl.position = s.worldXform.TransformPoint(Point3f(0.0f));
-            pl.direction = Normalize(s.worldXform.TransformVector(Vec3f(0.0f, 0.0f, -1.0f)));
+            Vec3f dir = s.worldXform.TransformVector(Vec3f(0.0f, 0.0f, -1.0f));
+            pl.direction =
+                (LengthSquared(dir) > 1e-12f) ? Normalize(dir) : Vec3f(0.0f, 0.0f, -1.0f);
             pl.edgeU = s.worldXform.TransformVector(Vec3f(s.rectWidth, 0.0f, 0.0f));
             pl.edgeV = s.worldXform.TransformVector(Vec3f(0.0f, s.rectHeight, 0.0f));
-            pl.colorIntensity = s.lightColor * s.lightIntensity;
+            Point3f center = s.worldXform.TransformPoint(Point3f(0.0f));
+            pl.position = center - 0.5f * pl.edgeU - 0.5f * pl.edgeV;
+            pl.colorIntensity = s.lightColor * s.lightIntensity * std::exp2(s.lightExposure);
+            if (!s.rectTexFile.empty()) {
+                std::filesystem::path p(s.rectTexFile);
+                std::string texPath = (p.is_relative() && !baseDir.empty())
+                                          ? (std::filesystem::path(baseDir) / p).string()
+                                          : p.string();
+                HostTexture tex;
+                if (LoadTextureFromFile(texPath, true, &tex)) {
+                    tex.wrap = TextureWrap::kClamp;
+                    int32_t texId = static_cast<int32_t>(outScene->textures.size());
+                    outScene->textures.push_back(std::move(tex));
+                    pl.SetProfileTexId(texId);
+                }
+            }
             outScene->punctualLights.push_back(pl);
+        } else if (s.type == "DomeLight") {
+            HostInfiniteLight il;
+            il.intensity = 1.0f;
+            il.tint = s.lightColor * s.lightIntensity * std::exp2(s.lightExposure);
+            il.lightToWorld = s.worldXform;
+            il.hasMatrix = true;
+            bool loaded = false;
+            if (!s.rectTexFile.empty()) {
+                std::filesystem::path p(s.rectTexFile);
+                std::string texPath = (p.is_relative() && !baseDir.empty())
+                                          ? (std::filesystem::path(baseDir) / p).string()
+                                          : p.string();
+                if (LoadEnvMapFromFile(texPath, &il.envMap)) {
+                    il.envMapPath = texPath;
+                    loaded = true;
+                }
+            }
+            if (!loaded) {
+                il.envMap.width = 4u;
+                il.envMap.height = 2u;
+                il.envMap.rgbaFloat.assign(32ull, 1.0f);
+            }
+            outScene->infiniteLights.push_back(std::move(il));
         } else if (s.type == "Camera") {
             CameraParams cam;
             cam.position = s.worldXform.TransformPoint(Point3f(0.0f));

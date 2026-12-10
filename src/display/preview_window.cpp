@@ -670,39 +670,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
     } else {
         sceneData = CreateBuiltinScene(currentBuiltinId);
     }
-    if (!opts.envMapPath.empty()) {
-        if (LoadEnvMapFromFile(opts.envMapPath, &sceneData.envMap)) {
-            sceneData.envMapPath = opts.envMapPath;
-        }
-    }
-    sceneData.envIntensity = opts.envIntensity;
-    sceneData.envRotationDeg = opts.envRotDeg;
-    if (opts.hasSkyIntensity) {
-        sceneData.enableSky = true;
-        sceneData.skyIntensity = opts.skyIntensity;
-    } else if (opts.hasEnvIntensity && opts.envMapPath.empty() && sceneData.enableSky) {
-        sceneData.skyIntensity = opts.envIntensity;
-    }
-    if (opts.physicalSky) {
-        sceneData.usePhysicalSky = true;
-        sceneData.physicalSky.sunElevationDeg = opts.sunElevationDeg;
-        sceneData.physicalSky.sunAzimuthDeg = opts.sunAzimuthDeg;
-        sceneData.physicalSky.turbidity = opts.skyTurbidity;
-    }
-    if (opts.hasSun && opts.sunIntensity > 0.0f) {
-        GpuPunctualLight sun{};
-        sun.type = static_cast<uint32_t>(PunctualLightType::kDirectional);
-        float len2 = LengthSquared(opts.sunDir);
-        Vec3f toSun = (len2 > 1e-12f) ? Normalize(opts.sunDir) : Vec3f(0.0f, 1.0f, 0.0f);
-        sun.direction = -toSun;
-        sun.colorIntensity = opts.sunColor * opts.sunIntensity;
-        sceneData.punctualLights.push_back(sun);
-    }
-    if (opts.fogDensity > 0.0f) {
-        Vec3f sigmaS(opts.fogDensity * 0.9f);
-        Vec3f sigmaA(opts.fogDensity * 0.1f);
-        sceneData.media.push_back(MakeHomogeneousMedium(sigmaA, sigmaS, opts.fogG, 60.0f));
-    }
+    (void)ApplyLightingOverrides(opts.lighting, &sceneData);
     if (!sceneData.animation.Empty() && opts.shutterTime > 0.0f) {
         EvaluateSceneAnimation(&sceneData, opts.animTime + opts.shutterTime);
         std::vector<TriGeom> endGeom = sceneData.mesh.geom;
@@ -1869,8 +1837,8 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     if (opts.enableDenoise) {
         ctrl.settings.aovMode = AOVViewMode::kDenoised;
     }
-    ctrl.envIntensity = opts.envIntensity;
-    ctrl.envRotDeg = opts.envRotDeg;
+    ctrl.envIntensity = opts.lighting.envIntensity;
+    ctrl.envRotDeg = opts.lighting.envRotDeg;
     ctrl.lastInteractTime = std::chrono::steady_clock::now() - std::chrono::seconds(2);
 
     TelemetrySnapshot telem;
@@ -1901,10 +1869,10 @@ int RunInteractivePreview(const LaunchOptions& opts) {
         std::snprintf(scenePathBuf, sizeof(scenePathBuf), "%s", opts.sceneFiles.front().c_str());
     }
     char envPathBuf[512]{};
-    std::snprintf(envPathBuf, sizeof(envPathBuf), "%s", opts.envMapPath.c_str());
+    std::snprintf(envPathBuf, sizeof(envPathBuf), "%s", opts.lighting.envMapPath.c_str());
 
-    float envIntensity = opts.envIntensity;
-    float envRotDeg = opts.envRotDeg;
+    float envIntensity = opts.lighting.envIntensity;
+    float envRotDeg = opts.lighting.envRotDeg;
     bool enableDenoise = opts.enableDenoise;
     int denoiserIdx = static_cast<int>(opts.denoiserPref);
     bool adaptiveEnabled = (opts.adaptiveThreshold > 0.0f);

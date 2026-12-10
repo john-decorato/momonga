@@ -5,6 +5,7 @@
 #include "core/cuda_check.cuh"
 #include "core/math.cuh"
 #include "gpu/wavefront_queues.cuh"
+#include "lights/light_eval.cuh"
 #include "materials/material.cuh"
 #include "materials/medium_stack.cuh"
 #include "media/medium.cuh"
@@ -12,6 +13,8 @@
 #include "spectral/spectral_eval.cuh"
 
 namespace pbrt {
+
+inline constexpr uint32_t kMediumHitAnalyticInst = 0xFFFFFFFCu;
 
 PBRT_D uint32_t WarpAtomicInc(uint32_t* counter) {
 #if defined(__CUDA_ARCH__)
@@ -191,7 +194,8 @@ PBRT_D void PushSssWalkHit(SubsurfaceWalkQueue::View q, const Point3f& p, float 
 
 PBRT_D void PushMissItem(MissQueue::View missQ, const Vec3f& dir, const Vec3f& beta, float prevPdf,
                          uint32_t rayFlags, uint32_t pix, float heroLambda = 0.0f,
-                         float betaW = 0.0f) {
+                         float betaW = 0.0f, const Point3f& prevO = Point3f(0.0f),
+                         uint32_t prevNOct = 0u) {
     uint32_t mIdx = WarpAtomicInc(missQ.count);
     if (mIdx < missQ.capacity) {
         missQ.dx[mIdx] = dir.x;
@@ -205,7 +209,88 @@ PBRT_D void PushMissItem(MissQueue::View missQ, const Vec3f& dir, const Vec3f& b
         missQ.pixelIdx[mIdx] = pix;
         if (missQ.heroLambda != nullptr) missQ.heroLambda[mIdx] = heroLambda;
         if (missQ.betaW != nullptr) missQ.betaW[mIdx] = betaW;
+        if (missQ.prevOx != nullptr) {
+            missQ.prevOx[mIdx] = prevO.x;
+            missQ.prevOy[mIdx] = prevO.y;
+            missQ.prevOz[mIdx] = prevO.z;
+            missQ.prevNOct[mIdx] = prevNOct;
+        }
     }
+}
+
+PBRT_D void AddFilmRadiancePtrs(float filterW, float* __restrict__ accumR,
+                                float* __restrict__ accumG, float* __restrict__ accumB,
+                                float* __restrict__ directR, float* __restrict__ directG,
+                                float* __restrict__ directB, uint32_t pix, const Vec3f& c,
+                                bool isDirect) {
+    if (!IsFinite(c)) return;
+#if defined(__CUDA_ARCH__)
+    Vec3f wc = c * filterW;
+    if (wc.x != 0.0f) atomicAdd(&accumR[pix], wc.x);
+    if (wc.y != 0.0f) atomicAdd(&accumG[pix], wc.y);
+    if (wc.z != 0.0f) atomicAdd(&accumB[pix], wc.z);
+    if (isDirect) {
+        if (wc.x != 0.0f && directR != nullptr) atomicAdd(&directR[pix], wc.x);
+        if (wc.y != 0.0f && directG != nullptr) atomicAdd(&directG[pix], wc.y);
+        if (wc.z != 0.0f && directB != nullptr) atomicAdd(&directB[pix], wc.z);
+    }
+#else
+    (void)filterW;
+    (void)accumR;
+    (void)accumG;
+    (void)accumB;
+    (void)directR;
+    (void)directG;
+    (void)directB;
+    (void)pix;
+    (void)isDirect;
+#endif
+}
+
+PBRT_D_NOINLINE float4 ApplyAerialPerspectiveHit(
+    const GpuAerialPerspective* __restrict__ apPtr, const float* __restrict__ rgb2specLut,
+    Point3f rayO, Vec3f rayD, float hitDist, float heroLambda, bool isDirect, uint32_t pix,
+    float filterW, float* __restrict__ accumR, float* __restrict__ accumG,
+    float* __restrict__ accumB, float* __restrict__ directR, float* __restrict__ directG,
+    float* __restrict__ directB, float4 b4) {
+    Vec3f trans(1.0f);
+    Vec3f inscatter(0.0f);
+    EvalAerialPerspectivePtr(apPtr, rayO, rayD, hitDist, &trans, &inscatter);
+    if (heroLambda != 0.0f) {
+        SampledWavelengths sw{};
+        ReconstructHeroWavelengths(heroLambda, &sw);
+        if (MaxComponent(inscatter) > 0.0f) {
+            float4 in4 = EvalRgbSpectrum4(rgb2specLut, inscatter, sw.lambda);
+            if (sw.secondaryTerminated) in4 = TerminateSecondary4(in4);
+            float4 contrib4 = Mul4(b4, in4);
+            AddFilmRadiancePtrs(filterW, accumR, accumG, accumB, directR, directG, directB, pix,
+                                SpectralToLinearRGB4(contrib4, heroLambda), isDirect);
+        }
+        float4 tr4 = EvalRgbSpectrum4(rgb2specLut, trans, sw.lambda);
+        if (sw.secondaryTerminated) tr4 = TerminateSecondary4(tr4);
+        return Mul4(b4, tr4);
+    }
+    if (MaxComponent(inscatter) > 0.0f) {
+        AddFilmRadiancePtrs(filterW, accumR, accumG, accumB, directR, directG, directB, pix,
+                            BetaVec3(b4) * inscatter, isDirect);
+    }
+    return make_float4(b4.x * trans.x, b4.y * trans.y, b4.z * trans.z, b4.w);
+}
+
+PBRT_D_NOINLINE float4 ApplyAerialPerspectiveShadow(const GpuAerialPerspective* __restrict__ apPtr,
+                                                    const float* __restrict__ rgb2specLut,
+                                                    Point3f rayO, Vec3f rayD, float hitDist,
+                                                    float heroLambda, float4 ld4) {
+    if (hitDist >= 1e20f) return ld4;
+    Vec3f trans = EvalAerialPerspectiveTransPtr(apPtr, rayO, rayD, hitDist);
+    if (heroLambda != 0.0f) {
+        SampledWavelengths sw{};
+        ReconstructHeroWavelengths(heroLambda, &sw);
+        float4 tr4 = EvalRgbSpectrum4(rgb2specLut, trans, sw.lambda);
+        if (sw.secondaryTerminated) tr4 = TerminateSecondary4(tr4);
+        return Mul4(ld4, tr4);
+    }
+    return make_float4(ld4.x * trans.x, ld4.y * trans.y, ld4.z * trans.z, ld4.w);
 }
 
 PBRT_D bool RayOverlapsAnyMedium(const DeviceSceneView& scene, const Ray& ray, float hitT) {
@@ -302,6 +387,15 @@ PBRT_D void ProcessExtraPrimitiveHit(
             beta = BetaVec3(b4);
             betaW = b4.w;
         }
+    }
+    if (scene.aerialPerspective != nullptr) {
+        float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+        float4 b4 = ApplyAerialPerspectiveHit(scene.aerialPerspective, scene.rgb2specLut, ray.o,
+                                              ray.d, eh.t, heroLambda, depth == 0u, pix, fw,
+                                              film.accumR, film.accumG, film.accumB, film.directR,
+                                              film.directG, film.directB, MakeBeta4(beta, betaW));
+        beta = BetaVec3(b4);
+        betaW = b4.w;
     }
     const GpuMaterial mat = scene.materials[eh.matId];
     bool isInterfaceMat = (static_cast<MaterialType>(mat.type) == MaterialType::kInterface);
@@ -502,6 +596,15 @@ PBRT_D void ProcessClosestHitSurface(
             betaW = b4.w;
         }
     }
+    if (scene.aerialPerspective != nullptr) {
+        float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+        float4 b4 = ApplyAerialPerspectiveHit(scene.aerialPerspective, scene.rgb2specLut, ray.o,
+                                              ray.d, hitT, heroLambda, depth == 0u, pix, fw,
+                                              film.accumR, film.accumG, film.accumB, film.directR,
+                                              film.directG, film.directB, MakeBeta4(beta, betaW));
+        beta = BetaVec3(b4);
+        betaW = b4.w;
+    }
     bool isInterfaceMat = (static_cast<MaterialType>(mat.type) == MaterialType::kInterface);
     bool isPrimaryAov = (depth == 0u) || ((rayFlags & kPixelFlagPrimaryAov) != 0u);
     if (isPrimaryAov && !isInterfaceMat) {
@@ -516,7 +619,13 @@ PBRT_D void ProcessClosestHitSurface(
             film.objectId[pix] = hitObjId;
         }
     }
-    if (ts.lightId >= 0) {
+    int32_t worldLightId = ts.lightId;
+    if constexpr (kTwoLevel) {
+        if (worldLightId >= 0 && instIdx != 0xFFFFFFFFu && scene.instanceLightOffsets != nullptr) {
+            worldLightId += static_cast<int32_t>(scene.instanceLightOffsets[instIdx]);
+        }
+    }
+    if (worldLightId >= 0) {
         Normal3f prevN = DecodeOctUnit(prevNOct);
         uint32_t lIdx = WarpAtomicInc(lightQ.count);
         if (lIdx < lightQ.capacity) {
@@ -534,9 +643,9 @@ PBRT_D void ProcessClosestHitSurface(
             lightQ.betaB[lIdx] = beta.z;
             lightQ.hitDist[lIdx] = hitT;
             lightQ.prevPdf[lIdx] = prevPdf;
-            lightQ.uvX[lIdx] = uv.x;
-            lightQ.uvY[lIdx] = uv.y;
-            lightQ.lightId[lIdx] = static_cast<uint32_t>(ts.lightId);
+            lightQ.uvX[lIdx] = b1;
+            lightQ.uvY[lIdx] = b2;
+            lightQ.lightId[lIdx] = static_cast<uint32_t>(worldLightId);
             lightQ.pixelIdx[lIdx] = pix;
             lightQ.flags[lIdx] = rayFlags;
             if (lightQ.heroLambda != nullptr) lightQ.heroLambda[lIdx] = heroLambda;
@@ -558,7 +667,7 @@ PBRT_D void ProcessClosestHitSurface(
 
     uint32_t matIdFlags = ts.matId & kMatIdMask;
     if (isPrimaryAov) matIdFlags |= kMatFlagPrimaryAov;
-    if (ts.lightId >= 0) matIdFlags |= kMatFlagFromAreaLight;
+    if (worldLightId >= 0) matIdFlags |= kMatFlagFromAreaLight;
     if ((rayFlags & (kPixelFlagSpecular | kPixelFlagMediumScatter | kPixelFlagSubsurface)) != 0u) {
         matIdFlags |= kMatFlagFromNonSms;
     }
@@ -581,6 +690,80 @@ PBRT_D void ProcessClosestHitSurface(
                            dpduOct, needTangent, beta, uv, matIdFlags, pix, mediumStack,
                            hitConeWidth, coneSpread, coneFootprint, rayTime, heroLambda, betaW,
                            vcolPacked, hitObjId);
+}
+
+PBRT_D void ProcessAnalyticLightHit(const DeviceSceneView& scene, const Ray& ray, uint32_t prevNOct,
+                                    float prevPdf, uint32_t rayFlags, Vec3f beta, uint32_t pix,
+                                    uint32_t depth, const AnalyticLightHit& ah,
+                                    uint64_t mediumStack, HitAreaLightQueue::View lightQ,
+                                    FilmBuffer::View film, float heroLambda = 0.0f,
+                                    float betaW = 0.0f) {
+    if (mediumStack != kEmptyMediumStack) {
+        uint16_t topId = TopMediumMatId(mediumStack);
+        if (topId != kAirMediumMatId) {
+            float4 b4 = MakeBeta4(beta, betaW);
+            b4 = Mul4(b4, EvalBeerLambertSpectral4(scene, topId, ah.t, heroLambda));
+            beta = BetaVec3(b4);
+            betaW = b4.w;
+        }
+    }
+    if (scene.aerialPerspective != nullptr) {
+        float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+        float4 b4 = ApplyAerialPerspectiveHit(scene.aerialPerspective, scene.rgb2specLut, ray.o,
+                                              ray.d, ah.t, heroLambda, depth == 0u, pix, fw,
+                                              film.accumR, film.accumG, film.accumB, film.directR,
+                                              film.directG, film.directB, MakeBeta4(beta, betaW));
+        beta = BetaVec3(b4);
+        betaW = b4.w;
+    }
+
+    bool isPrimaryAov = (depth == 0u) || ((rayFlags & kPixelFlagPrimaryAov) != 0u);
+    if (isPrimaryAov) {
+        Point3f p = ray.o + ah.t * ray.d;
+        if (film.hitSamples != nullptr) film.hitSamples[pix] += 1u;
+        if (film.depthAccum != nullptr) film.depthAccum[pix] += ah.t;
+        if (film.posX != nullptr) {
+            film.posX[pix] += p.x;
+            film.posY[pix] += p.y;
+            film.posZ[pix] += p.z;
+        }
+        if (film.objectId != nullptr) {
+            film.objectId[pix] = 0x40000000u | (ah.punctualIdx + 1u);
+        }
+        film.albedoR[pix] += 1.0f;
+        film.albedoG[pix] += 1.0f;
+        film.albedoB[pix] += 1.0f;
+        Normal3f nVis = FaceForward(ah.normal, -ray.d);
+        film.normalX[pix] += nVis.x;
+        film.normalY[pix] += nVis.y;
+        film.normalZ[pix] += nVis.z;
+    }
+
+    Normal3f prevN = DecodeOctUnit(prevNOct);
+    uint32_t lIdx = WarpAtomicInc(lightQ.count);
+    if (lIdx < lightQ.capacity) {
+        lightQ.prevOx[lIdx] = ray.o.x;
+        lightQ.prevOy[lIdx] = ray.o.y;
+        lightQ.prevOz[lIdx] = ray.o.z;
+        lightQ.prevNx[lIdx] = prevN.x;
+        lightQ.prevNy[lIdx] = prevN.y;
+        lightQ.prevNz[lIdx] = prevN.z;
+        lightQ.dirX[lIdx] = ray.d.x;
+        lightQ.dirY[lIdx] = ray.d.y;
+        lightQ.dirZ[lIdx] = ray.d.z;
+        lightQ.betaR[lIdx] = beta.x;
+        lightQ.betaG[lIdx] = beta.y;
+        lightQ.betaB[lIdx] = beta.z;
+        lightQ.hitDist[lIdx] = ah.t;
+        lightQ.prevPdf[lIdx] = prevPdf;
+        lightQ.uvX[lIdx] = ah.uv.x;
+        lightQ.uvY[lIdx] = ah.uv.y;
+        lightQ.lightId[lIdx] = ah.punctualIdx | kHitLightAnalyticFlag;
+        lightQ.pixelIdx[lIdx] = pix;
+        lightQ.flags[lIdx] = rayFlags;
+        if (lightQ.heroLambda != nullptr) lightQ.heroLambda[lIdx] = heroLambda;
+        if (lightQ.betaW != nullptr) lightQ.betaW[lIdx] = betaW;
+    }
 }
 
 } // namespace pbrt

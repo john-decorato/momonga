@@ -1,6 +1,7 @@
 #include "lights/env_map.hpp"
 
 #include "core/cuda_check.cuh"
+#include "lights/light_bvh_builder.hpp"
 
 #include <stb_image.h>
 
@@ -35,6 +36,79 @@ std::string LowerExt(const std::string& path) {
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return ext;
+}
+
+uint16_t FloatToHalfBits(float val) {
+    if (!std::isfinite(val) || val <= 0.0f) return 0u;
+    if (val >= 65504.0f) return 0x7BFFu;
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &val, sizeof(float));
+    uint32_t exp = (bits >> 23u) & 0xFFu;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp < 103u) {
+        return 0u;
+    }
+    if (exp < 113u) {
+        uint32_t sig = 0x800000u | mant;
+        uint32_t shift = 113u - exp + 13u;
+        uint32_t halfMant = sig >> shift;
+        uint32_t rem = sig & ((1u << shift) - 1u);
+        uint32_t halfway = 1u << (shift - 1u);
+        if (rem > halfway || (rem == halfway && (halfMant & 1u) != 0u)) {
+            ++halfMant;
+        }
+        return static_cast<uint16_t>(halfMant);
+    }
+    uint32_t halfExp = exp - 112u;
+    uint32_t halfMant = mant >> 13u;
+    uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (halfMant & 1u) != 0u)) {
+        ++halfMant;
+        if (halfMant >= 0x400u) {
+            halfMant = 0u;
+            ++halfExp;
+        }
+    }
+    if (halfExp >= 31u) return 0x7BFFu;
+    return static_cast<uint16_t>((halfExp << 10u) | halfMant);
+}
+
+Mat4f OrthonormalizeUpper3x3(const Mat4f& src) {
+    Vec3f c0(src(0, 0), src(1, 0), src(2, 0));
+    Vec3f c1(src(0, 1), src(1, 1), src(2, 1));
+    Vec3f c2(src(0, 2), src(1, 2), src(2, 2));
+
+    if (LengthSquared(c0) > 1e-12f) {
+        c0 = Normalize(c0);
+    } else {
+        c0 = Vec3f(1.0f, 0.0f, 0.0f);
+    }
+    c1 = c1 - Dot(c1, c0) * c0;
+    if (LengthSquared(c1) > 1e-12f) {
+        c1 = Normalize(c1);
+    } else {
+        Vec3f fallback =
+            (std::fabs(c0.y) < 0.9f) ? Vec3f(0.0f, 1.0f, 0.0f) : Vec3f(1.0f, 0.0f, 0.0f);
+        c1 = Normalize(Cross(c0, fallback));
+    }
+    Vec3f c2Ortho = c2 - Dot(c2, c0) * c0 - Dot(c2, c1) * c1;
+    if (LengthSquared(c2Ortho) > 1e-12f) {
+        c2 = Normalize(c2Ortho);
+    } else {
+        c2 = Normalize(Cross(c0, c1));
+    }
+
+    Mat4f out = Mat4f::Identity();
+    out(0, 0) = c0.x;
+    out(1, 0) = c0.y;
+    out(2, 0) = c0.z;
+    out(0, 1) = c1.x;
+    out(1, 1) = c1.y;
+    out(2, 1) = c1.z;
+    out(0, 2) = c2.x;
+    out(1, 2) = c2.y;
+    out(2, 2) = c2.z;
+    return out;
 }
 
 } // namespace
@@ -168,83 +242,150 @@ void EnvMapResource::Clear() {
         CUDA_CHECK(cudaFreeArray(cuArray_));
         cuArray_ = nullptr;
     }
-    dMarginalCdf_.Free();
-    dCondCdf_.Free();
-    marginalCdf_.clear();
-    condCdf_.clear();
-    width_ = 0;
-    height_ = 0;
+    dAliasTable_.Free();
+    aliasTable_.clear();
+    width_ = 0u;
+    height_ = 0u;
+    sampleW_ = 0u;
+    sampleH_ = 0u;
+    vramBytes_ = 0u;
+    usingHalf4_ = false;
+    unscaledFluxIntegral_ = 0.0f;
     valid_ = false;
 }
 
-void EnvMapResource::BuildAndUpload(const HostEnvMap& env, float intensity, float rotDeg) {
+void EnvMapResource::UpdateWorldToLight() {
+    Mat4f composed = baseLightToWorld_ * Mat4f::Rotate(rotDeg_, Vec3f(0.0f, 1.0f, 0.0f));
+    for (int r = 0; r < 3; ++r) {
+        worldToLight_[r * 4 + 0] = composed(0, r);
+        worldToLight_[r * 4 + 1] = composed(1, r);
+        worldToLight_[r * 4 + 2] = composed(2, r);
+        worldToLight_[r * 4 + 3] = 0.0f;
+    }
+}
+
+void EnvMapResource::SetRotationDeg(float rotDeg) {
+    rotDeg_ = rotDeg;
+    UpdateWorldToLight();
+}
+
+void EnvMapResource::BuildAndUpload(const HostEnvMap& env, float intensity, float rotDeg,
+                                    Vec3f tint, const Mat4f* lightToWorld) {
     Clear();
-    if (env.width == 0 || env.height == 0 ||
-        env.rgbaFloat.size() < static_cast<size_t>(env.width) * env.height * 4) {
+    if (env.width == 0u || env.height == 0u ||
+        env.rgbaFloat.size() < static_cast<size_t>(env.width) * env.height * 4u) {
         return;
     }
 
     width_ = env.width;
     height_ = env.height;
+    sampleW_ = std::min(width_, 1024u);
+    sampleH_ = std::min(height_, 512u);
     intensity_ = intensity;
-    rotRad_ = Radians(rotDeg);
+    rotDeg_ = rotDeg;
+    baseTint_ = Vec3f(std::max(0.0f, tint.x), std::max(0.0f, tint.y), std::max(0.0f, tint.z));
+    baseLightToWorld_ =
+        (lightToWorld != nullptr) ? OrthonormalizeUpper3x3(*lightToWorld) : Mat4f::Identity();
+    UpdateWorldToLight();
 
-    // Build sin(theta)-weighted 2D CDF for piecewise-constant importance sampling
-    marginalCdf_.assign(static_cast<size_t>(height_) + 1, 0.0f);
-    condCdf_.assign(static_cast<size_t>(height_) * (width_ + 1), 0.0f);
-
-    double marginalSum = 0.0;
-    for (uint32_t y = 0; y < height_; ++y) {
+    // Compute exact integrated spherical radiant flux (with baseTint_) and max channel value
+    double fluxSum = 0.0;
+    float maxChannel = 0.0f;
+    for (uint32_t y = 0u; y < height_; ++y) {
         float theta = (static_cast<float>(y) + 0.5f) / static_cast<float>(height_) * kPi;
-        float sinTheta = std::max(1e-4f, sinf(theta));
-
-        float* rowCdf = condCdf_.data() + static_cast<size_t>(y) * (width_ + 1);
-        rowCdf[0] = 0.0f;
+        float sinTheta = std::max(1e-4f, std::sin(theta));
         double rowSum = 0.0;
-        for (uint32_t x = 0; x < width_; ++x) {
-            size_t idx = (static_cast<size_t>(y) * width_ + x) * 4;
-            Vec3f c(env.rgbaFloat[idx + 0], env.rgbaFloat[idx + 1], env.rgbaFloat[idx + 2]);
-            float lum = std::max(1e-5f, Luminance(c));
-            rowSum += static_cast<double>(lum) * static_cast<double>(sinTheta);
-            rowCdf[x + 1] = static_cast<float>(rowSum);
+        for (uint32_t x = 0u; x < width_; ++x) {
+            size_t idx = (static_cast<size_t>(y) * width_ + x) * 4u;
+            float r = std::isfinite(env.rgbaFloat[idx + 0u])
+                          ? std::max(0.0f, env.rgbaFloat[idx + 0u])
+                          : 0.0f;
+            float g = std::isfinite(env.rgbaFloat[idx + 1u])
+                          ? std::max(0.0f, env.rgbaFloat[idx + 1u])
+                          : 0.0f;
+            float b = std::isfinite(env.rgbaFloat[idx + 2u])
+                          ? std::max(0.0f, env.rgbaFloat[idx + 2u])
+                          : 0.0f;
+            maxChannel = std::max(maxChannel, std::max(r, std::max(g, b)));
+            float rawLum = std::max(0.0f, Luminance(Vec3f(r, g, b) * baseTint_));
+            rowSum += static_cast<double>(rawLum) * static_cast<double>(sinTheta);
         }
+        fluxSum += rowSum / static_cast<double>(width_);
+    }
+    unscaledFluxIntegral_ =
+        static_cast<float>((2.0 * kPi * kPi / static_cast<double>(height_)) * fluxSum);
 
-        if (rowSum > 0.0) {
-            double invRow = 1.0 / rowSum;
-            for (uint32_t x = 1; x <= width_; ++x) {
-                rowCdf[x] = static_cast<float>(static_cast<double>(rowCdf[x]) * invRow);
+    // Build unbiased box-averaged O(1) Vose Alias Table on capped (sampleW_ x sampleH_) grid
+    const uint32_t nCells = sampleW_ * sampleH_;
+    std::vector<float> weights(nCells, 0.0f);
+    double totalWeight = 0.0;
+    for (uint32_t iy = 0u; iy < sampleH_; ++iy) {
+        uint32_t ty0 = static_cast<uint32_t>((static_cast<uint64_t>(iy) * height_) / sampleH_);
+        uint32_t ty1 = static_cast<uint32_t>((static_cast<uint64_t>(iy + 1u) * height_) / sampleH_);
+        if (ty1 <= ty0) ty1 = std::min(height_, ty0 + 1u);
+
+        for (uint32_t ix = 0u; ix < sampleW_; ++ix) {
+            uint32_t tx0 = static_cast<uint32_t>((static_cast<uint64_t>(ix) * width_) / sampleW_);
+            uint32_t tx1 =
+                static_cast<uint32_t>((static_cast<uint64_t>(ix + 1u) * width_) / sampleW_);
+            if (tx1 <= tx0) tx1 = std::min(width_, tx0 + 1u);
+
+            double cellSum = 0.0;
+            uint32_t cellCount = 0u;
+            for (uint32_t ty = ty0; ty < ty1; ++ty) {
+                float theta = (static_cast<float>(ty) + 0.5f) / static_cast<float>(height_) * kPi;
+                float sinTheta = std::max(1e-4f, std::sin(theta));
+                for (uint32_t tx = tx0; tx < tx1; ++tx) {
+                    size_t idx = (static_cast<size_t>(ty) * width_ + tx) * 4u;
+                    float r = std::max(0.0f, env.rgbaFloat[idx + 0u]);
+                    float g = std::max(0.0f, env.rgbaFloat[idx + 1u]);
+                    float b = std::max(0.0f, env.rgbaFloat[idx + 2u]);
+                    float rawLum = std::max(0.0f, Luminance(Vec3f(r, g, b) * baseTint_));
+                    cellSum += static_cast<double>(rawLum) * static_cast<double>(sinTheta);
+                    ++cellCount;
+                }
             }
-        } else {
-            for (uint32_t x = 1; x <= width_; ++x) {
-                rowCdf[x] = static_cast<float>(x) / static_cast<float>(width_);
-            }
+            float avg = (cellCount > 0u)
+                            ? static_cast<float>(cellSum / static_cast<double>(cellCount))
+                            : 0.0f;
+            weights[iy * sampleW_ + ix] = avg;
+            totalWeight += static_cast<double>(avg);
         }
-        rowCdf[width_] = 1.0f;
-
-        marginalSum += rowSum / static_cast<double>(width_);
-        marginalCdf_[y + 1] = static_cast<float>(marginalSum);
     }
 
-    if (marginalSum > 0.0) {
-        double invMarg = 1.0 / marginalSum;
-        for (uint32_t y = 1; y <= height_; ++y) {
-            marginalCdf_[y] = static_cast<float>(static_cast<double>(marginalCdf_[y]) * invMarg);
+    if (totalWeight > 0.0) {
+        const float floorW = static_cast<float>(1e-6 * (totalWeight / static_cast<double>(nCells)));
+        for (float& w : weights) {
+            if (w < floorW) w = floorW;
         }
+    }
+
+    BuildAliasTable(weights, &aliasTable_);
+    dAliasTable_.Upload(aliasTable_);
+
+    // Use IEEE FP16 half4 texture for >2K env maps when max channel fits in FP16 range
+    const uint64_t texelCount = static_cast<uint64_t>(width_) * static_cast<uint64_t>(height_);
+    usingHalf4_ = (texelCount > 2048ull * 1024ull) && (maxChannel <= 65000.0f);
+    size_t texBytes = 0u;
+    if (usingHalf4_) {
+        std::vector<uint16_t> halfRgba(static_cast<size_t>(texelCount) * 4u);
+        for (size_t i = 0u; i < halfRgba.size(); ++i) {
+            halfRgba[i] = FloatToHalfBits(env.rgbaFloat[i]);
+        }
+        cudaChannelFormatDesc channelDesc = cudaCreateChannelDescHalf4();
+        CUDA_CHECK(cudaMallocArray(&cuArray_, &channelDesc, width_, height_));
+        const size_t rowBytes = static_cast<size_t>(width_) * sizeof(uint16_t) * 4u;
+        CUDA_CHECK(cudaMemcpy2DToArray(cuArray_, 0, 0, halfRgba.data(), rowBytes, rowBytes, height_,
+                                       cudaMemcpyHostToDevice));
+        texBytes = static_cast<size_t>(texelCount) * sizeof(uint16_t) * 4u;
     } else {
-        for (uint32_t y = 1; y <= height_; ++y) {
-            marginalCdf_[y] = static_cast<float>(y) / static_cast<float>(height_);
-        }
+        cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<float4>();
+        CUDA_CHECK(cudaMallocArray(&cuArray_, &channelDesc, width_, height_));
+        const size_t rowBytes = static_cast<size_t>(width_) * sizeof(float4);
+        CUDA_CHECK(cudaMemcpy2DToArray(cuArray_, 0, 0, env.rgbaFloat.data(), rowBytes, rowBytes,
+                                       height_, cudaMemcpyHostToDevice));
+        texBytes = static_cast<size_t>(texelCount) * sizeof(float4);
     }
-    marginalCdf_[height_] = 1.0f;
-
-    dMarginalCdf_.Upload(marginalCdf_);
-    dCondCdf_.Upload(condCdf_);
-
-    cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<float4>();
-    CUDA_CHECK(cudaMallocArray(&cuArray_, &channelDesc, width_, height_));
-    const size_t rowBytes = static_cast<size_t>(width_) * sizeof(float4);
-    CUDA_CHECK(cudaMemcpy2DToArray(cuArray_, 0, 0, env.rgbaFloat.data(), rowBytes, rowBytes,
-                                   height_, cudaMemcpyHostToDevice));
 
     cudaResourceDesc resDesc{};
     resDesc.resType = cudaResourceTypeArray;
@@ -258,20 +399,40 @@ void EnvMapResource::BuildAndUpload(const HostEnvMap& env, float intensity, floa
     texDesc.normalizedCoords = 1;
 
     CUDA_CHECK(cudaCreateTextureObject(&texObj_, &resDesc, &texDesc, nullptr));
+    vramBytes_ = texBytes + aliasTable_.size() * sizeof(AliasEntry);
     valid_ = true;
 }
 
 DeviceEnvMapView EnvMapResource::View() const {
     DeviceEnvMapView v;
     v.texObj = texObj_;
-    v.marginalCdf = dMarginalCdf_.Data();
-    v.condCdf = dCondCdf_.Data();
-    v.width = width_;
-    v.height = height_;
-    v.intensity = intensity_;
-    v.rotRad = rotRad_;
+    v.aliasTable = dAliasTable_.Data();
+    v.sampleW = sampleW_;
+    v.sampleH = sampleH_;
+    v.tint = EffectiveTint();
+    for (int i = 0; i < 12; ++i) {
+        v.worldToLight[i] = worldToLight_[i];
+    }
     v.valid = valid_;
     return v;
+}
+
+GpuInfiniteLight EnvMapResource::ToGpuInfiniteLight(float selectionPmf, float sceneRadius,
+                                                    uint32_t flags) const {
+    GpuInfiniteLight il{};
+    il.texObj = texObj_;
+    il.aliasTable = dAliasTable_.Data();
+    il.sampleW = sampleW_;
+    il.sampleH = sampleH_;
+    il.tint = EffectiveTint();
+    il.selectionPmf = selectionPmf;
+    for (int i = 0; i < 12; ++i) {
+        il.worldToLight[i] = worldToLight_[i];
+    }
+    il.flags = flags;
+    il.skyIntensity = 1.0f;
+    il.power = TotalFlux(sceneRadius);
+    return il;
 }
 
 } // namespace pbrt

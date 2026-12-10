@@ -361,27 +361,46 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
                                            scene.triMotion, rayTime, gOverflowCount);
             }
             float hitT = hit.hit ? hit.t : kInfinity;
+            ExtraPrimHit eh{};
             if (scene.curveCount > 0u || scene.spherePrimCount > 0u) {
                 Ray extRay(ray.o, ray.d, hitT);
-                ExtraPrimHit eh =
-                    IntersectExtraPrimitives(extRay, scene.curves, scene.curveCount,
-                                             scene.spherePrims, scene.spherePrimCount);
-                if (eh.hit) {
-                    if (scene.mediumCount > 0u) {
-                        float4 b4 = MakeBeta4(beta, betaW);
-                        b4 = Mul4(b4, EvaluateMediaTransmittance4(scene, Ray(ray.o, ray.d, eh.t),
-                                                                  alphaHash, heroLambda));
-                        beta = BetaVec3(b4);
-                        betaW = b4.w;
-                    }
-                    if (MaxComponent4(MakeBeta4(beta, betaW)) > 1e-6f) {
-                        ProcessExtraPrimitiveHit(scene, ray, beta, pix, depth, rayFlags, eh,
-                                                 mediumStack, coneWidth, coneSpread, matteQ,
-                                                 glossyQ, glassMirrorQ, specialMatQ, film, rayTime,
-                                                 heroLambda, betaW);
+                eh = IntersectExtraPrimitives(extRay, scene.curves, scene.curveCount,
+                                              scene.spherePrims, scene.spherePrimCount);
+            }
+            float bestT = eh.hit ? eh.t : hitT;
+            if (scene.hasAnalyticLights != 0u) {
+                AnalyticLightHit ah{};
+                if (IntersectAnalyticLightsBVH(scene, Ray(ray.o, ray.d, bestT), &ah)) {
+                    if (scene.mediumCount > 0u && mediumQ.ox != nullptr &&
+                        RayOverlapsAnyMedium(scene, ray, ah.t)) {
+                        PushMediumRayItem(mediumQ, ray, prevNOct, prevPdf, packedPix, mediumStack,
+                                          coneWidth, coneSpread, beta, ah.t, ah.punctualIdx,
+                                          kMediumHitAnalyticInst, ah.uv.x, ah.uv.y,
+                                          Vec3f(ah.normal.x, ah.normal.y, ah.normal.z), rayTime,
+                                          heroLambda, betaW);
+                    } else {
+                        ProcessAnalyticLightHit(scene, ray, prevNOct, prevPdf, rayFlags, beta, pix,
+                                                depth, ah, mediumStack, lightQ, film, heroLambda,
+                                                betaW);
                     }
                     continue;
                 }
+            }
+            if (eh.hit) {
+                if (scene.mediumCount > 0u) {
+                    float4 b4 = MakeBeta4(beta, betaW);
+                    b4 = Mul4(b4, EvaluateMediaTransmittance4(scene, Ray(ray.o, ray.d, eh.t),
+                                                              alphaHash, heroLambda));
+                    beta = BetaVec3(b4);
+                    betaW = b4.w;
+                }
+                if (MaxComponent4(MakeBeta4(beta, betaW)) > 1e-6f) {
+                    ProcessExtraPrimitiveHit(scene, ray, beta, pix, depth, rayFlags, eh,
+                                             mediumStack, coneWidth, coneSpread, matteQ, glossyQ,
+                                             glassMirrorQ, specialMatQ, film, rayTime, heroLambda,
+                                             betaW);
+                }
+                continue;
             }
             if (scene.mediumCount > 0u && mediumQ.ox != nullptr &&
                 RayOverlapsAnyMedium(scene, ray, hitT)) {
@@ -391,7 +410,8 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
                                   hit.hit ? hit.instIdx : 0xFFFFFFFFu, hit.u, hit.v, hit.pError,
                                   rayTime, heroLambda, betaW);
             } else if (!hit.hit) {
-                PushMissItem(missQ, ray.d, beta, prevPdf, rayFlags, pix, heroLambda, betaW);
+                PushMissItem(missQ, ray.d, beta, prevPdf, rayFlags, pix, heroLambda, betaW, ray.o,
+                             prevNOct);
             } else {
                 ProcessClosestHitSurface<kTwoLevel>(
                     scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, depth, hit.triIdx,
@@ -613,16 +633,71 @@ __global__ __launch_bounds__(128, 3) void TraceSssRaysTLASKernel(
                            gOverflowMaskTMin, gOverflowCount, sStackBase, sStackMask, sStackTMin);
 }
 
+PBRT_D void AccumulateMissEmission(const float* __restrict__ rgb2specLut, const Vec3f& le,
+                                   float weight, float4 beta4, float heroLambda, uint32_t depth,
+                                   float indirectClamp, uint32_t pix, bool isDirect,
+                                   FilmBuffer::View film) {
+    if (heroLambda != 0.0f) {
+        SampledWavelengths sw{};
+        ReconstructHeroWavelengths(heroLambda, &sw);
+        float4 le4 = EvalRgbSpectrum4(rgb2specLut, le, sw.lambda);
+        if (sw.secondaryTerminated) le4 = TerminateSecondary4(le4);
+        float4 rad4 = Scale4(Mul4(beta4, le4), weight);
+        if (depth > 0u) rad4 = ClampRadiance4(rad4, indirectClamp);
+        AddFilmRadiance(film, pix, SpectralToLinearRGB4(rad4, heroLambda), isDirect);
+    } else {
+        Vec3f rad = BetaVec3(beta4) * le * weight;
+        if (depth > 0u) rad = ClampRadiance(rad, indirectClamp);
+        AddFilmRadiance(film, pix, rad, isDirect);
+    }
+}
+
+PBRT_D_NOINLINE void EvalMissInfiniteAndSun(
+    const GpuInfiniteLight* __restrict__ infiniteLights, uint32_t infiniteLightCount,
+    const GpuPortalLight* __restrict__ portals, uint32_t portalCount,
+    const GpuSunDisk* __restrict__ sunDisk, const float* __restrict__ rgb2specLut, float probEnv,
+    float probSunDisk, const Vec3f& dir, const Point3f& prevO, const Normal3f& prevN,
+    bool hasPrevNormal, bool applyMis, float prevPdf, float4 beta4, float heroLambda,
+    uint32_t depth, float indirectClamp, uint32_t pix, bool isDirect, FilmBuffer::View film) {
+    if (infiniteLights != nullptr && infiniteLightCount > 0u) {
+        Vec3f le = EvalAllInfiniteLightsList(infiniteLights, infiniteLightCount, dir);
+        if (MaxComponent(le) > 0.0f) {
+            float weight = 1.0f;
+            if (applyMis && probEnv > 0.0f) {
+                float envPdf = (portalCount > 0u && portals != nullptr)
+                                   ? InfiniteLightsPdfWithPortalsList(
+                                         infiniteLights, infiniteLightCount, portals, portalCount,
+                                         prevO, prevN, hasPrevNormal, dir)
+                                   : InfiniteLightsPdfList(infiniteLights, infiniteLightCount, dir);
+                weight = PowerHeuristic(1, prevPdf, 1, envPdf * probEnv);
+            }
+            AccumulateMissEmission(rgb2specLut, le, weight, beta4, heroLambda, depth, indirectClamp,
+                                   pix, isDirect, film);
+        }
+    }
+    if (sunDisk != nullptr && sunDisk->enabled != 0u) {
+        Vec3f sunLe = EvalSunDiskRadiance(*sunDisk, dir);
+        if (MaxComponent(sunLe) > 0.0f) {
+            float weight = 1.0f;
+            if (applyMis && probSunDisk > 0.0f) {
+                float sunPdf = SunDiskPdf(*sunDisk, dir) * probSunDisk;
+                weight = PowerHeuristic(1, prevPdf, 1, sunPdf);
+            }
+            AccumulateMissEmission(rgb2specLut, sunLe, weight, beta4, heroLambda, depth,
+                                   indirectClamp, pix, isDirect, film);
+        }
+    }
+}
+
 __global__ __launch_bounds__(128, 6) void HandleMissRaysKernel(DeviceSceneView scene,
                                                                MissQueue::View missQ,
                                                                uint32_t depth, float indirectClamp,
                                                                FilmBuffer::View film) {
-    if (!scene.envMap.valid && !scene.enableSky) return;
+    if (!SceneHasInfiniteOrSunLight(scene)) return;
     uint32_t rawCount = *missQ.count;
     uint32_t count = (rawCount < missQ.capacity) ? rawCount : missQ.capacity;
     if (count == 0u) return;
 
-    float pEnv = LightCategoryProb(scene);
     bool isDirect = (depth <= 1u);
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
@@ -633,39 +708,23 @@ __global__ __launch_bounds__(128, 6) void HandleMissRaysKernel(DeviceSceneView s
         float betaW = (missQ.betaW != nullptr) ? missQ.betaW[i] : 0.0f;
         float heroLambda = (missQ.heroLambda != nullptr) ? missQ.heroLambda[i] : 0.0f;
         float4 beta4 = MakeBeta4(beta, betaW);
-        if (scene.envMap.valid) {
-            Vec3f le = EvalEnvMap(scene.envMap, dir);
-            bool isSpec = (flags & kPixelFlagSpecular) != 0u;
-            float weight = 1.0f;
-            if (depth > 0u && !isSpec) {
-                float envPdf = EnvMapPdf(scene.envMap, dir) * pEnv;
-                weight = PowerHeuristic(1, missQ.prevPdf[i], 1, envPdf);
-            }
-            if (heroLambda != 0.0f) {
-                float4 le4 = EvalRgbOrSpd4(scene, le, -1, heroLambda);
-                float4 rad4 = Scale4(Mul4(beta4, le4), weight);
-                if (depth > 0u) rad4 = ClampRadiance4(rad4, indirectClamp);
-                AddFilmRadiance(film, missQ.pixelIdx[i], SpectralToLinearRGB4(rad4, heroLambda),
-                                isDirect);
-            } else {
-                Vec3f rad = beta * le * weight;
-                if (depth > 0u) rad = ClampRadiance(rad, indirectClamp);
-                AddFilmRadiance(film, missQ.pixelIdx[i], rad, isDirect);
-            }
-        } else {
-            Vec3f le = EvaluateEnvLight(dir, scene.enableSky, scene.skyIntensity);
-            if (heroLambda != 0.0f) {
-                float4 le4 = EvalRgbOrSpd4(scene, le, -1, heroLambda);
-                float4 rad4 = Mul4(beta4, le4);
-                if (depth > 0u) rad4 = ClampRadiance4(rad4, indirectClamp);
-                AddFilmRadiance(film, missQ.pixelIdx[i], SpectralToLinearRGB4(rad4, heroLambda),
-                                isDirect);
-            } else {
-                Vec3f rad = beta * le;
-                if (depth > 0u) rad = ClampRadiance(rad, indirectClamp);
-                AddFilmRadiance(film, missQ.pixelIdx[i], rad, isDirect);
+        bool isSpec = (flags & kPixelFlagSpecular) != 0u;
+        bool applyMis = (depth > 0u) && !isSpec;
+        Point3f prevO(0.0f);
+        Normal3f prevN(0.0f, 1.0f, 0.0f);
+        bool hasPrevNormal = false;
+        if (missQ.prevOx != nullptr) {
+            prevO = Point3f(missQ.prevOx[i], missQ.prevOy[i], missQ.prevOz[i]);
+            hasPrevNormal = (flags & (kPixelFlagMediumScatter | kPixelFlagTwoSided)) == 0u;
+            if (hasPrevNormal) {
+                prevN = DecodeOctUnit(missQ.prevNOct[i]);
             }
         }
+        EvalMissInfiniteAndSun(scene.infiniteLights, scene.infiniteLightCount, scene.portals,
+                               scene.portalCount, scene.sunDisk, scene.rgb2specLut, scene.probEnv,
+                               scene.probSunDisk, dir, prevO, prevN, hasPrevNormal, applyMis,
+                               missQ.prevPdf[i], beta4, heroLambda, depth, indirectClamp,
+                               missQ.pixelIdx[i], isDirect, film);
     }
 }
 
@@ -678,7 +737,7 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
     uint32_t count = (rawCount < lightQ.capacity) ? rawCount : lightQ.capacity;
     if (count == 0u) return;
 
-    float pArea = LightCategoryProb(scene);
+    float pArea = scene.probLightBvh;
     bool isDirect = (depth <= 1u);
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
@@ -686,44 +745,114 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
         if (depth > 0u && (flags & kPixelFlagRestirHandled) != 0u) continue;
         if (depth >= 2u && (flags & kPixelFlagSpecular) != 0u && lightQ.prevPdf[i] < 0.0f) continue;
         uint32_t lid = lightQ.lightId[i];
-        const GpuAreaLight light = scene.lights[lid];
-        Vec3f wi(lightQ.dirX[i], lightQ.dirY[i], lightQ.dirZ[i]);
-        float dotLight = Dot(light.normal, -wi);
-        float cosLight = light.IsDoubleSided() ? fabsf(dotLight) : dotLight;
-        if (cosLight <= 0.0f) continue;
 
-        Vec3f rad = light.radiance;
+        Vec3f rad(0.0f);
         Vec3f texCol(1.0f);
-        if (light.emissiveTexId >= 0 &&
-            static_cast<uint32_t>(light.emissiveTexId) < scene.textureCount) {
-            float4 emTex =
-                tex2D<float4>(scene.textures[light.emissiveTexId], lightQ.uvX[i], lightQ.uvY[i]);
-            texCol = Vec3f(emTex.x, emTex.y, emTex.z);
-            rad *= texCol;
+        bool hasTexCol = false;
+        bool isScalarTex = false;
+        int32_t lightSpdId = -1;
+        float weight = 1.0f;
+
+        if ((lid & kHitLightAnalyticFlag) != 0u) {
+            uint32_t pIdx = lid & ~kHitLightAnalyticFlag;
+            if (pIdx >= scene.punctualLightCount || scene.punctualLights == nullptr) continue;
+            const GpuPunctualLight pl = scene.punctualLights[pIdx];
+            auto type = static_cast<PunctualLightType>(pl.type);
+            Vec3f wi(lightQ.dirX[i], lightQ.dirY[i], lightQ.dirZ[i]);
+            if (type == PunctualLightType::kDisk || type == PunctualLightType::kQuad) {
+                Normal3f ln = (type == PunctualLightType::kQuad) ? QuadLightNormal(pl)
+                                                                 : Normalize(pl.direction);
+                bool doubleSided = (pl.flags & kPunctualFlagDoubleSided) != 0u;
+                float dotL = Dot(ln, -wi);
+                if (!doubleSided && dotL <= 0.0f) continue;
+            }
+            if (pl.ProfileTexId() >= 0 &&
+                static_cast<uint32_t>(pl.ProfileTexId()) < scene.textureCount) {
+                if (type == PunctualLightType::kSphere || type == PunctualLightType::kDisk) {
+                    texCol = EvalPhotometricProfile(pl, -wi, scene.textures, scene.textureCount);
+                    hasTexCol = true;
+                    isScalarTex = ((pl.flags & kPunctualFlagScalarProfile) != 0u);
+                } else if (type == PunctualLightType::kQuad) {
+                    int32_t tid = pl.ProfileTexId();
+                    if ((pl.flags & kPunctualFlagScalarProfile) != 0u) {
+                        texCol =
+                            Vec3f(tex2D<float>(scene.textures[tid], lightQ.uvX[i], lightQ.uvY[i]));
+                        isScalarTex = true;
+                    } else {
+                        float4 c = tex2D<float4>(scene.textures[tid], lightQ.uvX[i], lightQ.uvY[i]);
+                        texCol = Vec3f(c.x, c.y, c.z);
+                    }
+                    hasTexCol = true;
+                }
+            }
+            rad = pl.colorIntensity * texCol;
+            lightSpdId = pl.spdId;
+            if (Luminance(rad) <= 0.0f && (lightSpdId < 0 || Luminance(texCol) <= 0.0f)) continue;
+
+            if (depth > 0u && (flags & kPixelFlagSpecular) == 0u && scene.lightNodeCount > 0u) {
+                Point3f prevO(lightQ.prevOx[i], lightQ.prevOy[i], lightQ.prevOz[i]);
+                Normal3f prevN(lightQ.prevNx[i], lightQ.prevNy[i], lightQ.prevNz[i]);
+                bool hasPrevNormal = (flags & (kPixelFlagMediumScatter | kPixelFlagTwoSided)) == 0u;
+                float pmf =
+                    LightBVHPmfPunctual(scene.lightNodes, scene.punctualLights,
+                                        scene.lightNodeCount, prevO, prevN, hasPrevNormal, pIdx);
+                float solidPdf = AnalyticLightSolidAnglePdf(pl, prevO, wi);
+                float lightPdf = pmf * pArea * solidPdf;
+                weight = PowerHeuristic(1, lightQ.prevPdf[i], 1, lightPdf);
+            }
+        } else {
+            if (lid >= scene.lightCount || scene.lights == nullptr) continue;
+            const GpuAreaLight light = scene.lights[lid];
+            Vec3f wi(lightQ.dirX[i], lightQ.dirY[i], lightQ.dirZ[i]);
+            float dotLight = Dot(light.normal, -wi);
+            float cosLight = light.IsDoubleSided() ? fabsf(dotLight) : dotLight;
+            if (cosLight <= 0.0f) continue;
+
+            float b1 = lightQ.uvX[i];
+            float b2 = lightQ.uvY[i];
+            float b0 = 1.0f - b1 - b2;
+            Vec2f triUv = b0 * light.uv0 + b1 * light.uv1 + b2 * light.uv2;
+
+            rad = light.radiance;
+            lightSpdId = light.spdId;
+            if (light.emissiveTexId >= 0 &&
+                static_cast<uint32_t>(light.emissiveTexId) < scene.textureCount) {
+                float4 emTex = tex2D<float4>(scene.textures[light.emissiveTexId], triUv.x, triUv.y);
+                texCol = Vec3f(emTex.x, emTex.y, emTex.z);
+                hasTexCol = true;
+                rad *= texCol;
+            }
+            if (Luminance(rad) <= 0.0f && lightSpdId < 0) continue;
+
+            if (depth > 0u && (flags & kPixelFlagSpecular) == 0u && scene.lightNodeCount > 0u) {
+                Point3f prevO(lightQ.prevOx[i], lightQ.prevOy[i], lightQ.prevOz[i]);
+                Normal3f prevN(lightQ.prevNx[i], lightQ.prevNy[i], lightQ.prevNz[i]);
+                bool hasPrevNormal = (flags & (kPixelFlagMediumScatter | kPixelFlagTwoSided)) == 0u;
+                float pmf = LightBVHPmf(scene.lightNodes, scene.lights, scene.lightNodeCount, prevO,
+                                        prevN, hasPrevNormal, lid);
+                float texPdf = 1.0f;
+                if (light.distId >= 0 && scene.lightAliasEntries != nullptr &&
+                    scene.lightAliasDescs != nullptr &&
+                    static_cast<uint32_t>(light.distId) < scene.lightAliasDescCount) {
+                    Vec2f uSquare = InvertUniformTriangle(b0, b1);
+                    texPdf = AliasTable2DPdf(scene.lightAliasEntries,
+                                             scene.lightAliasDescs[light.distId], uSquare);
+                }
+                float dist = lightQ.hitDist[i];
+                float lightPdf =
+                    pmf * pArea * (texPdf * dist * dist) / (fmaxf(light.area, 1e-10f) * cosLight);
+                weight = PowerHeuristic(1, lightQ.prevPdf[i], 1, lightPdf);
+            }
         }
-        if (Luminance(rad) <= 0.0f && light.spdId < 0) continue;
 
         Vec3f beta(lightQ.betaR[i], lightQ.betaG[i], lightQ.betaB[i]);
         float betaW = (lightQ.betaW != nullptr) ? lightQ.betaW[i] : 0.0f;
-        float weight = 1.0f;
-
-        if (depth > 0u && (flags & kPixelFlagSpecular) == 0u && scene.lightCount > 0u) {
-            Point3f prevO(lightQ.prevOx[i], lightQ.prevOy[i], lightQ.prevOz[i]);
-            Normal3f prevN(lightQ.prevNx[i], lightQ.prevNy[i], lightQ.prevNz[i]);
-            bool hasPrevNormal = (flags & kPixelFlagMediumScatter) == 0u;
-            float pmf = LightBVHPmf(scene.lightNodes, scene.lights, scene.lightNodeCount, prevO,
-                                    prevN, hasPrevNormal, lid);
-            float dist = lightQ.hitDist[i];
-            float lightPdf = pmf * pArea * (dist * dist) / (fmaxf(light.area, 1e-10f) * cosLight);
-            weight = PowerHeuristic(1, lightQ.prevPdf[i], 1, lightPdf);
-        }
-
         float heroLambda = (lightQ.heroLambda != nullptr) ? lightQ.heroLambda[i] : 0.0f;
         if (heroLambda != 0.0f) {
-            float4 le4 = EvalRgbOrSpd4(scene, rad, light.spdId, heroLambda);
-            if (light.spdId >= 0 && light.emissiveTexId >= 0 &&
-                static_cast<uint32_t>(light.emissiveTexId) < scene.textureCount) {
-                le4 = Mul4(le4, EvalRgbOrSpd4(scene, texCol, -1, heroLambda));
+            float4 le4 = EvalRgbOrSpd4(scene, rad, lightSpdId, heroLambda);
+            if (lightSpdId >= 0 && hasTexCol) {
+                le4 = isScalarTex ? Scale4(le4, texCol.x)
+                                  : Mul4(le4, EvalRgbOrSpd4(scene, texCol, -1, heroLambda));
             }
             float4 contrib4 = Scale4(Mul4(MakeBeta4(beta, betaW), le4), weight);
             if (depth > 0u) contrib4 = ClampRadiance4(contrib4, indirectClamp);
@@ -787,6 +916,9 @@ TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_
                 occ = OccludedExtraPrimitives(ray, scene.curves, scene.curveCount,
                                               scene.spherePrims, scene.spherePrimCount);
             }
+            if (!occ && scene.hasAnalyticLights != 0u) {
+                occ = OccludedAnalyticLightsBVH(scene, ray);
+            }
             if (restirOccluded != nullptr) {
                 restirOccluded[shadowQ.pixelIdx[i]] = occ ? 1u : 0u;
             } else if (!occ) {
@@ -799,6 +931,10 @@ TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_
                 float4 ld4 = MakeBeta4(ld, ldW);
                 if (scene.mediumCount > 0u) {
                     ld4 = Mul4(ld4, EvaluateMediaTransmittance4(scene, ray, alphaHash, heroLambda));
+                }
+                if (scene.aerialPerspective != nullptr && ray.tMax < 1e20f) {
+                    ld4 = ApplyAerialPerspectiveShadow(scene.aerialPerspective, scene.rgb2specLut,
+                                                       ray.o, ray.d, ray.tMax, heroLambda, ld4);
                 }
                 if (MeanActive4(ld4, heroLambda) > 0.0f) {
                     Vec3f rgb = (heroLambda != 0.0f) ? SpectralToLinearRGB4(ld4, heroLambda)
@@ -1068,112 +1204,40 @@ __device__ __noinline__ void EvalVolumeNEE(const DeviceSceneView& scene, const P
                                            uint32_t sampleKey, uint32_t pix, uint32_t seed,
                                            uint32_t samplerCfg, float indirectClamp, float rayTime,
                                            float heroLambda, ShadowRayQueue::View shadowQ) {
-    bool hasArea = (scene.lightCount > 0u && scene.lightNodes != nullptr);
-    bool hasEnv = scene.envMap.valid;
-    bool hasPunctual = (scene.punctualLightCount > 0u && scene.punctualLights != nullptr);
-    if (!hasArea && !hasEnv && !hasPunctual) return;
+    if (!SceneHasAnyLight(scene)) return;
 
     uint32_t basePair = 4u + depth * 8u;
     Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, samplerCfg);
     float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, samplerCfg);
-    float pCat = LightCategoryProb(scene);
-    float pEnv = hasEnv ? pCat : 0.0f;
-    float pArea = hasArea ? pCat : 0.0f;
-    float pPunct = hasPunctual ? pCat : 0.0f;
 
-    bool neeValid = false;
-    bool neeIsDelta = false;
-    Vec3f neeWi(0.0f);
-    Vec3f neeRad(0.0f);
-    int32_t neeSpdId = -1;
-    Vec3f neeTexScale(1.0f);
-    bool neeHasTex = false;
-    float neePdf = 0.0f;
-    float neeTMax = kInfinity;
+    UnifiedNeeSample nee = SampleUnifiedLightNEE(scene, p, 0.0f, Normal3f(0.0f, 1.0f, 0.0f),
+                                                 Normal3f(0.0f, 1.0f, 0.0f), false, uLightPick,
+                                                 uLightPos, heroLambda != 0.0f);
 
-    if (hasEnv && uLightPick < pEnv) {
-        EnvMapSample es = SampleEnvMap(scene.envMap, uLightPos);
-        float lightPdf = es.pdf * pEnv;
-        if (es.valid && lightPdf > 1e-6f) {
-            neeValid = true;
-            neeWi = es.wi;
-            neeRad = es.radiance;
-            neePdf = lightPdf;
-            neeTMax = kInfinity;
-        }
-    } else if (hasArea && uLightPick < (pEnv + pArea)) {
-        float uArea = Clamp((uLightPick - pEnv) / fmaxf(pArea, 1e-6f), 0.0f, 0.999999f);
-        LightSampleResult ls =
-            SampleLightBVH(scene.lightNodes, scene.lights, scene.lightNodeCount, p,
-                           Normal3f(0.0f, 1.0f, 0.0f), false, uArea, uLightPos);
-        float lightPdf = ls.areaPdf * pArea;
-        if (ls.valid && lightPdf > 1e-6f) {
-            Vec3f seg = ls.lightPoint - p;
-            float segLen = Length(seg);
-            if (segLen > 1e-4f) {
-                Vec3f rad = ls.radiance;
-                int32_t spd = scene.lights[ls.lightIdx].spdId;
-                if (ls.emissiveTexId >= 0 &&
-                    static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
-                    float4 emTex =
-                        tex2D<float4>(scene.textures[ls.emissiveTexId], ls.uv.x, ls.uv.y);
-                    neeTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
-                    neeHasTex = true;
-                    rad *= neeTexScale;
-                }
-                if (Luminance(rad) > 0.0f || spd >= 0) {
-                    neeValid = true;
-                    neeWi = seg / segLen;
-                    neeRad = rad;
-                    neeSpdId = spd;
-                    neePdf = lightPdf;
-                    neeTMax = segLen * 0.999f;
-                }
-            }
-        }
-    } else if (hasPunctual) {
-        float uPunct = Clamp((uLightPick - pEnv - pArea) / fmaxf(pPunct, 1e-6f), 0.0f, 0.999999f);
-        uint32_t pIdx =
-            static_cast<uint32_t>(uPunct * static_cast<float>(scene.punctualLightCount));
-        if (pIdx >= scene.punctualLightCount) pIdx = scene.punctualLightCount - 1u;
-        PunctualSampleResult ps =
-            SamplePunctualLightDist(scene.punctualLights[pIdx], p, 0.0f, Normal3f(0.0f, 1.0f, 0.0f),
-                                    uLightPos, scene.textures, scene.textureCount);
-        if (ps.valid) {
-            neeValid = true;
-            neeIsDelta = true;
-            neeWi = ps.wi;
-            neeRad = ps.radiance;
-            neeSpdId = scene.punctualLights[pIdx].spdId;
-            neePdf = (pPunct / static_cast<float>(scene.punctualLightCount)) * fmaxf(ps.pdf, 1e-8f);
-            neeTMax = ps.tMax;
-        }
-    }
-
-    if (neeValid) {
-        float phase = EvalHenyeyGreenstein(Dot(wo, neeWi), g);
+    if (nee.valid) {
+        float phase = EvalHenyeyGreenstein(Dot(wo, nee.wi), g);
         if (phase > 0.0f) {
-            float misWeight = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, phase);
-            float scalarW = phase * misWeight / neePdf;
+            float misWeight = nee.isDelta ? 1.0f : PowerHeuristic(1, nee.pdf, 1, phase);
+            float scalarW = phase * misWeight / nee.pdf;
             if (heroLambda != 0.0f) {
-                float4 rad4 = EvalRgbOrSpd4(scene, neeRad, neeSpdId, heroLambda);
-                if (neeSpdId >= 0 && neeHasTex) {
-                    rad4 = Mul4(rad4, EvalRgbOrSpd4(scene, neeTexScale, -1, heroLambda));
+                float4 rad4 = EvalRgbOrSpd4(scene, nee.radiance, nee.spdId, heroLambda);
+                if (nee.hasTexScale) {
+                    rad4 = Mul4(rad4, EvalRgbOrSpd4(scene, nee.radiance, -1, heroLambda));
                 }
                 float4 ld4 = Scale4(Mul4(beta4, rad4), scalarW);
                 if (depth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
                 if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
                     uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
-                    PushShadowRay(shadowQ, Ray(p, neeWi, neeTMax), BetaVec3(ld4), shadowPix,
-                                  rayTime, heroLambda, ld4.w);
+                    PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), BetaVec3(ld4),
+                                  shadowPix, rayTime, heroLambda, ld4.w);
                 }
             } else {
-                Vec3f ld = BetaVec3(beta4) * neeRad * scalarW;
+                Vec3f ld = BetaVec3(beta4) * nee.radiance * scalarW;
                 if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
                 if (IsFinite(ld) && Luminance(ld) > 0.0f) {
                     uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
-                    PushShadowRay(shadowQ, Ray(p, neeWi, neeTMax), ld, shadowPix, rayTime,
-                                  heroLambda);
+                    PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), ld, shadowPix,
+                                  rayTime, heroLambda);
                 }
             }
         }
@@ -1261,16 +1325,26 @@ SampleMediumImpl(DeviceSceneView scene, MediumRayQueue::View mediumQ, uint32_t d
 
         if (MaxComponent4(beta4) <= 1e-6f || !IsFinite4(beta4)) continue;
         uint32_t triIdx = mediumQ.triIdx[i];
+        uint32_t instIdx = mediumQ.instIdx[i];
         if (triIdx == 0xFFFFFFFFu) {
-            PushMissItem(missQ, ray.d, BetaVec3(beta4), prevPdf, rayFlags, pix, heroLambda,
-                         beta4.w);
+            PushMissItem(missQ, ray.d, BetaVec3(beta4), prevPdf, rayFlags, pix, heroLambda, beta4.w,
+                         ray.o, prevNOct);
+        } else if (instIdx == kMediumHitAnalyticInst) {
+            AnalyticLightHit ah{};
+            ah.punctualIdx = triIdx;
+            ah.t = hitT;
+            ah.normal = Normal3f(mediumQ.errX[i], mediumQ.errY[i], mediumQ.errZ[i]);
+            ah.uv = Vec2f(mediumQ.b1[i], mediumQ.b2[i]);
+            ah.hit = true;
+            ProcessAnalyticLightHit(scene, ray, prevNOct, prevPdf, rayFlags, BetaVec3(beta4), pix,
+                                    depth, ah, mediumStack, lightQ, film, heroLambda, beta4.w);
         } else {
             Vec3f pErr(mediumQ.errX[i], mediumQ.errY[i], mediumQ.errZ[i]);
             ProcessClosestHitSurface<kTwoLevel>(
                 scene, ray, prevNOct, prevPdf, rayFlags, BetaVec3(beta4), pix, depth, triIdx,
-                mediumQ.instIdx[i], hitT, mediumQ.b1[i], mediumQ.b2[i], pErr, mediumStack,
-                coneWidth, coneSpread, lightQ, matteQ, glossyQ, glassMirrorQ, specialMatQ, film,
-                rayTime, heroLambda, beta4.w);
+                instIdx, hitT, mediumQ.b1[i], mediumQ.b2[i], pErr, mediumStack, coneWidth,
+                coneSpread, lightQ, matteQ, glossyQ, glassMirrorQ, specialMatQ, film, rayTime,
+                heroLambda, beta4.w);
         }
     }
 }

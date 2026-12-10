@@ -11,7 +11,7 @@ namespace pbrt {
 namespace {
 
 constexpr std::array<char, 8> kCacheMagic = {'P', 'B', 'R', 'T', 'B', 'V', 'H', '5'};
-constexpr uint32_t kCacheVersion = 3u;
+constexpr uint32_t kCacheVersion = 4u;
 
 uint64_t Fnv1aBytes(uint64_t h, const void* data, size_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
@@ -67,6 +67,11 @@ struct CacheHeader {
     uint32_t triCount = 0;
     uint32_t lightNodeCount = 0;
     uint32_t lightCount = 0;
+    uint32_t punctualLightCount = 0;
+    uint32_t lightAliasEntryCount = 0;
+    uint32_t lightAliasDescCount = 0;
+    uint32_t lightDirCount = 0;
+    uint32_t hasAnalyticLights = 0;
 
     uint32_t statsNodeCount = 0;
     uint32_t statsTriCount = 0;
@@ -111,7 +116,8 @@ uint64_t ComputeSceneAccelFingerprint(const HostTriangleMesh& staticMesh,
                                       const std::vector<HostInstanceDesc>& instances,
                                       const std::vector<GpuAreaLight>& areaLights,
                                       const std::vector<TriGeomMotion>* triMotion,
-                                      const std::vector<Mat4f>* instanceEndTransforms) {
+                                      const std::vector<Mat4f>* instanceEndTransforms,
+                                      const std::vector<GpuPunctualLight>* punctualLights) {
     uint64_t h = 14695981039346656037ull;
     h = HashMesh(h, staticMesh);
     uint64_t nb = blasMeshes.size();
@@ -139,9 +145,31 @@ uint64_t ComputeSceneAccelFingerprint(const HostTriangleMesh& staticMesh,
         h = Fnv1aVal(h, l.uv1);
         h = Fnv1aVal(h, l.uv2);
         h = Fnv1aVal(h, l.emissiveTexId);
+        h = Fnv1aVal(h, l.spdId);
         h = Fnv1aVal(h, l.power);
         uint32_t ds = l.IsDoubleSided() ? 1u : 0u;
         h = Fnv1aVal(h, ds);
+    }
+    const uint64_t np = (punctualLights != nullptr) ? punctualLights->size() : 0ull;
+    h = Fnv1aVal(h, np);
+    if (punctualLights != nullptr) {
+        for (const GpuPunctualLight& pl : *punctualLights) {
+            h = Fnv1aVal(h, pl.position);
+            h = Fnv1aVal(h, pl.type);
+            h = Fnv1aVal(h, pl.direction);
+            h = Fnv1aVal(h, pl.range);
+            h = Fnv1aVal(h, pl.colorIntensity);
+            h = Fnv1aVal(h, pl.cosOuter);
+            h = Fnv1aVal(h, pl.cosInner);
+            h = Fnv1aVal(h, pl.profileTexIdPlusOne);
+            h = Fnv1aVal(h, pl.radius);
+            h = Fnv1aVal(h, pl.flags);
+            h = Fnv1aVal(h, pl.edgeU);
+            h = Fnv1aVal(h, pl.spdId);
+            h = Fnv1aVal(h, pl.edgeV);
+            h = Fnv1aVal(h, pl.goboAspect);
+            h = Fnv1aVal(h, pl.goboRollRad);
+        }
     }
     const uint64_t ntm = (triMotion != nullptr) ? triMotion->size() : 0ull;
     h = Fnv1aVal(h, ntm);
@@ -191,6 +219,11 @@ bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBack
     hdr.uniqueTriCount = accel.UniqueTriCount();
     hdr.lightNodeCount = lightBvh.NodeCount();
     hdr.lightCount = lightBvh.LightCount();
+    hdr.punctualLightCount = lightBvh.PunctualLightCount();
+    hdr.lightAliasEntryCount = static_cast<uint32_t>(lightBvh.HostAliasEntries().size());
+    hdr.lightAliasDescCount = lightBvh.AliasDescCount();
+    hdr.lightDirCount = lightBvh.DirectionalCount();
+    hdr.hasAnalyticLights = lightBvh.HasAnalyticLights() ? 1u : 0u;
     hdr.lightMaxDepth = lightBvh.MaxDepth();
     hdr.totalLightPower = lightBvh.TotalPower();
     hdr.worldBoundsMin[0] = wb.pMin.x;
@@ -238,7 +271,13 @@ bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBack
         }
     }
 
-    return WriteVector(out, lightBvh.HostNodes()) && WriteVector(out, lightBvh.HostLights());
+    return WriteVector(out, lightBvh.HostNodes()) && WriteVector(out, lightBvh.HostLights()) &&
+           WriteVector(out, lightBvh.HostPunctualLights()) &&
+           WriteVector(out, lightBvh.HostAliasEntries()) &&
+           WriteVector(out, lightBvh.HostAliasDescs()) &&
+           WriteVector(out, lightBvh.HostDirectionalIndices()) &&
+           WriteVector(out, lightBvh.HostDirectionalCdf()) &&
+           WriteVector(out, lightBvh.HostDirectionalPmf());
 }
 
 bool LoadBVHCache(const std::string& path, uint64_t expectedFingerprint, CWBVHBackend* accelOut,
@@ -299,12 +338,20 @@ bool LoadBVHCache(const std::string& path, uint64_t expectedFingerprint, CWBVHBa
     }
 
     LightBVHBuildResult lb;
+    uint32_t dirCdfCount = (hdr.lightDirCount > 0u) ? (hdr.lightDirCount + 1u) : 0u;
     if (!ReadVector(in, hdr.lightNodeCount, lb.nodes) ||
-        !ReadVector(in, hdr.lightCount, lb.lights)) {
+        !ReadVector(in, hdr.lightCount, lb.lights) ||
+        !ReadVector(in, hdr.punctualLightCount, lb.punctualLights) ||
+        !ReadVector(in, hdr.lightAliasEntryCount, lb.aliasEntries) ||
+        !ReadVector(in, hdr.lightAliasDescCount, lb.aliasDescs) ||
+        !ReadVector(in, hdr.lightDirCount, lb.directionalLightIndices) ||
+        !ReadVector(in, dirCdfCount, lb.directionalCdf) ||
+        !ReadVector(in, hdr.lightDirCount, lb.directionalPmf)) {
         return false;
     }
     lb.totalPower = hdr.totalLightPower;
     lb.maxDepth = hdr.lightMaxDepth;
+    lb.hasAnalyticLights = (hdr.hasAnalyticLights != 0u);
 
     if (hdr.isTwoLevel != 0u) {
         accelOut->UploadPrebuiltTwoLevel(std::move(tl));

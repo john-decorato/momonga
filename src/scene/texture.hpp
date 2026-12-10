@@ -15,6 +15,7 @@ enum class TextureWrap : uint8_t {
     kRepeat = 0,
     kClamp = 1,
     kBlack = 2,
+    kSameAsU = 3,
 };
 
 enum class CompressedTexFormat : uint8_t {
@@ -43,11 +44,13 @@ struct HostTexture {
     uint32_t width = 0;
     uint32_t height = 0;
     TextureWrap wrap = TextureWrap::kRepeat;
+    TextureWrap wrapV = TextureWrap::kSameAsU;
     bool isSRGB = false;
     bool isHDR = false;
     CompressedTexFormat bcFormat = CompressedTexFormat::kNone;
     std::vector<uint8_t> rgba8;    // 4 bytes per pixel (LDR RGBA)
     std::vector<float> rgbaLinear; // 4 floats per pixel (HDR/baked linear RGBA)
+    std::vector<float> rLinear;    // 1 float per pixel (1-channel linear scalar profile)
     std::vector<uint8_t> bcData;   // Block-compressed DDS payload (mip 0..N-1)
     std::vector<CompressedMipSlice> bcMips;
 
@@ -58,11 +61,14 @@ struct HostTexture {
         return width > 0 && height > 0 &&
                rgbaLinear.size() >= static_cast<size_t>(width) * height * 4;
     }
+    bool HasRLinear() const {
+        return width > 0 && height > 0 && rLinear.size() >= static_cast<size_t>(width) * height;
+    }
     bool HasCompressed() const {
         return width > 0 && height > 0 && bcFormat != CompressedTexFormat::kNone &&
                !bcData.empty() && !bcMips.empty();
     }
-    bool Valid() const { return HasRgbaLinear() || HasRgba8() || HasCompressed(); }
+    bool Valid() const { return HasRLinear() || HasRgbaLinear() || HasRgba8() || HasCompressed(); }
     Vec4f FetchLinearTexel(uint32_t x, uint32_t y) const;
     void EnsureRgbaLinear();
 };

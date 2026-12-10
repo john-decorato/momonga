@@ -8,7 +8,8 @@
 
 namespace pbrt {
 
-inline constexpr uint32_t kPixelIdxMask = 0x07FFFFFFu;
+inline constexpr uint32_t kPixelIdxMask = 0x03FFFFFFu;
+inline constexpr uint32_t kPixelFlagTwoSided = 1u << 26u;
 inline constexpr uint32_t kPixelFlagPrimaryAov = 1u << 27u;
 inline constexpr uint32_t kPixelFlagMediumScatter = 1u << 28u;
 inline constexpr uint32_t kPixelFlagSubsurface = 1u << 29u;
@@ -122,6 +123,8 @@ struct MissQueue {
     DeviceBuffer<uint32_t> pixelIdx;
     DeviceBuffer<float> heroLambda;
     DeviceBuffer<float> betaW;
+    DeviceBuffer<float> prevOx, prevOy, prevOz;
+    DeviceBuffer<uint32_t> prevNOct;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -139,12 +142,27 @@ struct MissQueue {
         pixelIdx.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
         if (betaW.Size() > 0u) betaW.Resize(cap);
+        if (prevOx.Size() > 0u) {
+            prevOx.Resize(cap);
+            prevOy.Resize(cap);
+            prevOz.Resize(cap);
+            prevNOct.Resize(cap);
+        }
         count.Resize(1);
     }
 
     void EnsureSpectral() {
         if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
         if (capacity > 0u && betaW.Size() < capacity) betaW.Resize(capacity);
+    }
+
+    void EnsurePortal() {
+        if (capacity > 0u && prevOx.Size() < capacity) {
+            prevOx.Resize(capacity);
+            prevOy.Resize(capacity);
+            prevOz.Resize(capacity);
+            prevNOct.Resize(capacity);
+        }
     }
 
     struct View {
@@ -159,14 +177,19 @@ struct MissQueue {
         uint32_t* pixelIdx;
         float* heroLambda;
         float* betaW;
+        float* prevOx;
+        float* prevOy;
+        float* prevOz;
+        uint32_t* prevNOct;
         uint32_t* count;
         uint32_t capacity;
     };
 
     View GetView() {
-        return {dx.Data(),    dy.Data(),      dz.Data(),    betaR.Data(),    betaG.Data(),
-                betaB.Data(), prevPdf.Data(), flags.Data(), pixelIdx.Data(), heroLambda.Data(),
-                betaW.Data(), count.Data(),   capacity};
+        return {dx.Data(),    dy.Data(),      dz.Data(),     betaR.Data(),    betaG.Data(),
+                betaB.Data(), prevPdf.Data(), flags.Data(),  pixelIdx.Data(), heroLambda.Data(),
+                betaW.Data(), prevOx.Data(),  prevOy.Data(), prevOz.Data(),   prevNOct.Data(),
+                count.Data(), capacity};
     }
 };
 

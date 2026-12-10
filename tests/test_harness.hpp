@@ -138,6 +138,9 @@ bool TestLightBVHNormalization();
 bool TestEnvMapNormalization();
 bool TestSamplingFiltersCameraAndAnimHost();
 bool TestSpectralLightsGuidingAndSmsHost();
+bool TestP23LightBvhAndAnalyticHost();
+bool TestP23IesGoboAndLoadersHost();
+bool TestP23EnvPortalsAndHillaireSkyHost();
 
 // GPU scene, acceleration, OptiX, volumes, AOV, and denoiser tests (tests/test_gpu_scene_accel.cpp)
 bool TestCWBVHOracleAllScenes();
@@ -161,5 +164,8 @@ bool TestP16QmcFiltersAndAdaptiveOracle();
 bool TestGpuBsdfSpectralMatrixOracle();
 bool TestP22Slice4SssGpuOracle();
 bool TestP22LayeredMultiSppConvergenceOracle();
+bool TestP23UnifiedLightAndAnalyticOracle();
+bool TestP23IesAndGoboGpuOracle();
+bool TestP23EnvPortalsAndHillaireSkyGpuOracle();
 
 } // namespace pbrt_tests

@@ -90,8 +90,7 @@ void AddTriangle(SceneData& scene, const Point3f& v0, const Point3f& v1, const P
         light.emissiveTexId = (mat != nullptr) ? mat->emissiveTexId : -1;
         bool ds = (mat != nullptr && (mat->flags & kMatFlagDoubleSided) != 0u);
         light.SetDoubleSided(ds);
-        light.power = (ds ? 2.0f : 1.0f) * kPi * area * (emission.x + emission.y + emission.z) *
-                      emissionFluxScale;
+        light.power = (ds ? 2.0f : 1.0f) * kPi * area * Luminance(emission) * emissionFluxScale;
         scene.areaLights.push_back(light);
     }
 

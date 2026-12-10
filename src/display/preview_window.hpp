@@ -5,6 +5,7 @@
 #include "denoise/oidn_denoiser.hpp"
 #include "gpu/wavefront_integrator.hpp"
 #include "scene/builtin_scenes.hpp"
+#include "scene/scene_loader.hpp"
 
 #include <cstdint>
 #include <string>
@@ -15,9 +16,7 @@ namespace pbrt {
 struct LaunchOptions {
     BuiltinSceneId initialScene = BuiltinSceneId::kCornell;
     std::vector<std::string> sceneFiles;
-    std::string envMapPath;
-    float envIntensity = 1.0f;
-    float envRotDeg = 0.0f;
+    SceneLightingCliOverrides lighting;
     uint32_t width = 1280;
     uint32_t height = 720;
     uint32_t maxTexRes = 0;
@@ -42,20 +41,9 @@ struct LaunchOptions {
     float lensRadius = 0.0f;
     bool hasFocalDistance = false;
     float focalDistance = 3.5f;
-    bool hasSkyIntensity = false;
-    float skyIntensity = 1.0f;
-    bool hasEnvIntensity = false;
-    bool hasSun = false;
-    Vec3f sunDir{0.25f, 0.95f, 0.20f};
-    Vec3f sunColor{1.0f, 0.94f, 0.84f};
-    float sunIntensity = 12.0f;
     bool sortRays = true;
     RayTraceBackend backend = RayTraceBackend::kAuto;
     std::string bvhCachePath;
-    bool physicalSky = false;
-    float sunElevationDeg = 25.0f;
-    float sunAzimuthDeg = 45.0f;
-    float skyTurbidity = 2.0f;
     PixelFilterType pixelFilter = PixelFilterType::kGaussian;
     float filterRadius = 1.5f;
     float filterSigma = 0.5f;
@@ -65,8 +53,6 @@ struct LaunchOptions {
     TonemapMode tonemap = TonemapMode::kACES;
     float animTime = 0.0f;
     float shutterTime = 0.0f;
-    float fogDensity = 0.0f;
-    float fogG = 0.3f;
     bool enableRestirGI = false;
     bool enablePathGuiding = false;
     bool enableSmsCaustics = false;

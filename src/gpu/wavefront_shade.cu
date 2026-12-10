@@ -197,9 +197,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         }
     }
 
-    bool hasArea = (scene.lightCount > 0u);
-    bool hasEnv = scene.envMap.valid;
-    bool hasPunctual = (scene.punctualLightCount > 0u);
+    bool hasAnyLight = SceneHasAnyLight(scene);
     bool handleByRestir = false;
     bool canGi = false;
     if constexpr (kCategoryMode != 2 && kRestirMode) {
@@ -212,7 +210,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         }
         bool hasBeta = (MaxComponent4(beta4) > 0.0f);
         bool canDi = ((restirFlags & 1u) != 0u) && !isTranslucent && roughEnoughForRestir &&
-                     (hasArea || hasEnv || hasPunctual) && hasBeta && (pix < restirGb.capacity);
+                     hasAnyLight && hasBeta && (pix < restirGb.capacity);
         canGi = ((restirFlags & 2u) != 0u) && !isTranslucent && roughEnoughForGi && hasBeta &&
                 (static_cast<int>(depth) + 1 < maxDepth) && (pix < restirGb.capacity) &&
                 (pix < giCap.capacity);
@@ -325,126 +323,41 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
     uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
 
-    // 1. Direct Lighting (ReSTIR DI at depth 0 if active, else NEE via Light BVH / Env / Punctual)
-    if (!handleByRestir && !isSmoothDelta && (hasArea || hasEnv || hasPunctual)) {
+    bool twoSidedCull = !isGlass && !isTranslucent;
+
+    // 1. Direct Lighting (ReSTIR DI at depth 0 if active, else NEE via Unified Light BVH / Env /
+    // Dir)
+    if (!handleByRestir && !isSmoothDelta && hasAnyLight) {
         Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
         float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
-        float pCat = LightCategoryProb(scene);
-        float pEnv = hasEnv ? pCat : 0.0f;
-        float pArea = hasArea ? pCat : 0.0f;
-        float pPunct = hasPunctual ? pCat : 0.0f;
+        Normal3f nRef = isGlass ? FaceForward(ns, wo) : ns;
+        UnifiedNeeSample nee = SampleUnifiedLightNEE(scene, p, errDist, ng, nRef, twoSidedCull,
+                                                     uLightPick, uLightPos, heroLambda != 0.0f);
 
-        bool neeValid = false;
-        bool neeIsDelta = false;
-        Vec3f neeWi(0.0f);
-        Vec3f neeRad(0.0f);
-        int32_t neeSpdId = -1;
-        Vec3f neeTexScale(1.0f);
-        bool neeHasTex = false;
-        float neePdf = 0.0f;
-        float neeTMax = kInfinity;
-        Point3f shadowOrig(0.0f);
-
-        if (hasEnv && uLightPick < pEnv) {
-            EnvMapSample es = SampleEnvMap(scene.envMap, uLightPos);
-            float lightPdf = es.pdf * pEnv;
-            if (es.valid && lightPdf > 1e-6f) {
-                neeValid = true;
-                neeWi = es.wi;
-                neeRad = es.radiance;
-                neePdf = lightPdf;
-                neeTMax = kInfinity;
-                shadowOrig = OffsetRayOriginDist(p, errDist, ng, neeWi);
-            }
-        } else if (hasArea && uLightPick < (pEnv + pArea)) {
-            float uArea = Clamp((uLightPick - pEnv) / fmaxf(pArea, 1e-6f), 0.0f, 0.999999f);
-            Normal3f nRef = isGlass ? FaceForward(ns, wo) : ns;
-            Point3f bvhOrig = OffsetRayOriginDist(p, errDist, ng, nRef);
-            bool twoSidedCull = !isGlass && !isTranslucent;
-            LightSampleResult ls =
-                SampleLightBVH(scene.lightNodes, scene.lights, scene.lightNodeCount, bvhOrig, nRef,
-                               twoSidedCull, uArea, uLightPos);
-            float lightPdf = ls.areaPdf * pArea;
-            if (ls.valid && lightPdf > 1e-6f) {
-                Vec3f toLight = ls.lightPoint - bvhOrig;
-                float dist = Length(toLight);
-                if (dist > 1e-4f) {
-                    Vec3f dirEst = toLight / dist;
-                    shadowOrig = OffsetRayOriginDist(p, errDist, ng, dirEst);
-                    Vec3f seg = ls.lightPoint - shadowOrig;
-                    float segLen = Length(seg);
-                    if (segLen > 1e-4f) {
-                        Vec3f rad = ls.radiance;
-                        int32_t spd = scene.lights[ls.lightIdx].spdId;
-                        if (ls.emissiveTexId >= 0 &&
-                            static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
-                            float4 emTex =
-                                tex2D<float4>(scene.textures[ls.emissiveTexId], ls.uv.x, ls.uv.y);
-                            neeTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
-                            neeHasTex = true;
-                            rad *= neeTexScale;
-                        }
-                        if (Luminance(rad) > 0.0f || spd >= 0) {
-                            neeValid = true;
-                            neeWi = seg / segLen;
-                            neeRad = rad;
-                            neeSpdId = spd;
-                            neePdf = lightPdf;
-                            neeTMax = segLen * 0.999f;
-                        }
-                    }
-                }
-            }
-        } else if (hasPunctual) {
-            float uPunct =
-                Clamp((uLightPick - pEnv - pArea) / fmaxf(pPunct, 1e-6f), 0.0f, 0.999999f);
-            uint32_t pIdx =
-                static_cast<uint32_t>(uPunct * static_cast<float>(scene.punctualLightCount));
-            if (pIdx >= scene.punctualLightCount) {
-                pIdx = scene.punctualLightCount - 1u;
-            }
-            PunctualSampleResult ps =
-                SamplePunctualLightDist(scene.punctualLights[pIdx], p, errDist, ng, uLightPos,
-                                        scene.textures, scene.textureCount);
-            if (ps.valid) {
-                neeValid = true;
-                // Analytic punctual lights are not in the triangle BVH, so BSDF rays cannot hit
-                // them.
-                neeIsDelta = true;
-                neeWi = ps.wi;
-                neeRad = ps.radiance;
-                neeSpdId = scene.punctualLights[pIdx].spdId;
-                neePdf =
-                    (pPunct / static_cast<float>(scene.punctualLightCount)) * fmaxf(ps.pdf, 1e-8f);
-                neeTMax = ps.tMax;
-                shadowOrig = ps.shadowOrig;
-            }
-        }
-
-        if (neeValid) {
-            Vec3f wiLocal = frame.ToLocal(neeWi);
-            float cosSurf = fabsf(Dot(ns, neeWi));
+        if (nee.valid) {
+            Vec3f wiLocal = frame.ToLocal(nee.wi);
+            float cosSurf = fabsf(Dot(ns, nee.wi));
             if (heroLambda != 0.0f && cosSurf > 0.0f) {
                 float bsdfPdf = 0.0f;
                 uint64_t curMedStack = (kCategoryMode == 2) ? glassMedStack : loadMediumStack();
                 float4 f4 = EvalMaterialBsdfSpectral4<kCategoryMode>(
                     scene, mat, matId, woLocal, wiLocal, heroLambda, 0u, etaIOver, etaTOver,
                     curMedStack, enteringGlass, &bsdfPdf);
-                if ((neeIsDelta || bsdfPdf > 1e-6f) && MaxComponent4(f4) > 0.0f) {
-                    float stTerm = (!isGlass && !isTranslucent && Dot(ns, neeWi) > 0.0f)
-                                       ? ShadowTerminatorTerm(ng, ns, neeWi)
+                if ((nee.isDelta || bsdfPdf > 1e-6f) && MaxComponent4(f4) > 0.0f) {
+                    float stTerm = (!isGlass && !isTranslucent && Dot(ns, nee.wi) > 0.0f)
+                                       ? ShadowTerminatorTerm(ng, ns, nee.wi)
                                        : 1.0f;
-                    float misWeight = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
-                    float4 rad4 = EvalRgbOrSpd4(scene, neeRad, neeSpdId, heroLambda);
-                    if (neeSpdId >= 0 && neeHasTex) {
-                        rad4 = Mul4(rad4, EvalRgbOrSpd4(scene, neeTexScale, -1, heroLambda));
+                    float misWeight = nee.isDelta ? 1.0f : PowerHeuristic(1, nee.pdf, 1, bsdfPdf);
+                    float4 rad4 = EvalRgbOrSpd4(scene, nee.radiance, nee.spdId, heroLambda);
+                    if (nee.hasTexScale) {
+                        rad4 = Mul4(rad4, EvalRgbOrSpd4(scene, nee.radiance, -1, heroLambda));
                     }
                     float4 ld4 =
-                        Scale4(Mul4(Mul4(beta4, f4), rad4), cosSurf * stTerm * misWeight / neePdf);
+                        Scale4(Mul4(Mul4(beta4, f4), rad4), cosSurf * stTerm * misWeight / nee.pdf);
                     if (depth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
                     if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
                         uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
-                        PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax), BetaVec3(ld4),
+                        PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), BetaVec3(ld4),
                                       shadowPix, loadRayTime(), heroLambda, ld4.w);
                     }
                 }
@@ -461,16 +374,16 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                     f = EvalGlassMirrorBSDF(mat, woLocal, wiLocal, &bsdfPdf, etaIOver, etaTOver,
                                             scene.dielectricELut, scene.dielectricEAvgLut);
                 }
-                if ((neeIsDelta || bsdfPdf > 1e-6f) && Luminance(f) > 0.0f) {
-                    float stTerm = (!isGlass && !isTranslucent && Dot(ns, neeWi) > 0.0f)
-                                       ? ShadowTerminatorTerm(ng, ns, neeWi)
+                if ((nee.isDelta || bsdfPdf > 1e-6f) && Luminance(f) > 0.0f) {
+                    float stTerm = (!isGlass && !isTranslucent && Dot(ns, nee.wi) > 0.0f)
+                                       ? ShadowTerminatorTerm(ng, ns, nee.wi)
                                        : 1.0f;
-                    float misWeight = neeIsDelta ? 1.0f : PowerHeuristic(1, neePdf, 1, bsdfPdf);
-                    Vec3f ld = beta * f * neeRad * (cosSurf * stTerm * misWeight / neePdf);
+                    float misWeight = nee.isDelta ? 1.0f : PowerHeuristic(1, nee.pdf, 1, bsdfPdf);
+                    Vec3f ld = beta * f * nee.radiance * (cosSurf * stTerm * misWeight / nee.pdf);
                     if (depth > 0u) ld = ClampRadiance(ld, indirectClamp);
                     if (IsFinite(ld) && Luminance(ld) > 0.0f) {
                         uint32_t shadowPix = (depth == 0u) ? (pix | kShadowFlagDirect) : pix;
-                        PushShadowRay(shadowQ, Ray(shadowOrig, neeWi, neeTMax), ld, shadowPix,
+                        PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), ld, shadowPix,
                                       loadRayTime(), heroLambda);
                     }
                 }
@@ -637,8 +550,9 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     }
 
     Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
-    uint32_t nextFlags =
-        (bs.isDelta ? kPixelFlagSpecular : 0u) | (handleByRestir ? kPixelFlagRestirHandled : 0u);
+    uint32_t nextFlags = (bs.isDelta ? kPixelFlagSpecular : 0u) |
+                         (handleByRestir ? kPixelFlagRestirHandled : 0u) |
+                         (twoSidedCull ? 0u : kPixelFlagTwoSided);
     uint64_t outStack = (kCategoryMode == 2)
                             ? (bs.isTransmission ? nextTransmittedStack : glassMedStack)
                             : loadMediumStack();

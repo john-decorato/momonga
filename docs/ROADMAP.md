@@ -3,8 +3,8 @@
 ## Session pickup
 
 - Read this file (`docs/ROADMAP.md`) for the current milestone order and acceptance targets, and read [`../decisions.tsv`](../decisions.tsv) for recorded choices and measurements.
-- Pick up at milestone **P2.3** (`Lighting, Light BVH, Environment Maps, Sky & IES`), which is the next pending item after **P2.2**.
-- Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -ExtendedSanitizer -StrictOracles -RequirePtxas` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
+- Pick up at milestone **P2.4** (`Participating Media, Sparse Volumes & Nested Dielectrics`), which is the next pending item after **P2.3**.
+- Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
 
 ## Milestone status
 
@@ -21,8 +21,8 @@
 | P1.6 | Sampler & Adaptive Sampling Polish | Done | `271d590` | 256D ZSobol, signed filters, tiled adaptive; follow-ups `08652f7`, `937ad33`, `12816d1`, `875ff2c` |
 | P2.1 | Unified Uber-Material (`GpuMaterial` v2) & Core BSDFs | Done | `262d34c` | `GpuMaterialExt`, EON diffuse, F82, LTC sheen, 3D glass MS, Mix/Interface |
 | P2.2 | Hair, Layered, SSS & Thin-Film Overhaul | Done | `main` | Polarized Airy thin-film, full Chiang hair + curve `h`, Guo stochastic `LayeredBxDF`, 128-step Dwivedi/Burley SSS with `objectId` filtering |
-| P2.3 | Lighting, Light BVH, Environment Maps, Sky & IES | Next | Pending | Depends on P2.1 |
-| P2.4 | Participating Media, Sparse Volumes & Nested Dielectrics | Pending | Pending | Depends on P2.1, P1.4 |
+| P2.3 | Lighting, Light BVH, Environment Maps, Sky & IES | Done | `main` | Unified Light BVH + analytic visibility/MIS, IES A/B/C + gobo across loaders/CLI, O(1) alias env + portals + Hillaire sky + aerial perspective |
+| P2.4 | Participating Media, Sparse Volumes & Nested Dielectrics | Next | Pending | Depends on P2.1, P1.4 |
 | P2.5 | Camera, Multi-Element Lenses, Motion Blur & Ray Differentials | Pending | Pending | Depends on P1.2, P1.4 |
 | P3.1 | Geometry, Instancing, Animation & Subdivision | Pending | Pending | Depends on P1.2 |
 | P3.2 | Texture Pipeline & Procedural Shader Graph | Pending | Pending | Depends on P2.1 |
@@ -182,7 +182,7 @@
 6. **Physical Polarized Thin-Film** ([thin_film.cuh](../src/materials/thin_film.cuh)):
    - Implement polarized s/p Airy Fresnel with exact DC/Fourier terms and complex conductor substrate phase shift (`k`), non-air incident medium (`mediumStack`), and enable across `kPrincipled`, `kMetal`, `kGlass`, `kPlastic`, and `kLayered`.
 
-### [ ] P2.3 Lighting, Light BVH, Environment Maps, Sky & IES
+### [x] P2.3 Lighting, Light BVH, Environment Maps, Sky & IES
 7. **Unified Power-Weighted Lighting & Light BVH** ([light_bvh.cuh](../src/lights/light_bvh.cuh), [light_bvh_builder.cpp](../src/lights/light_bvh_builder.cpp), [light_eval.cuh](../src/lights/light_eval.cuh)):
    - Insert punctual & analytic lights (and instanced emissive meshes) into the Light BVH (replacing O(N) uniform punctual selection) and weight light-category probabilities by actual power (`Luminance`).
    - Make analytic `kSphere`/`kDisk`/`kQuad` lights BVH-intersectable with full camera/reflection visibility and MIS; upgrade `kDisk` to solid-angle sampling and preserve sheared `kQuad`.

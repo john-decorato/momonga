@@ -2,6 +2,7 @@
 
 #include "camera/lens_presets.hpp"
 #include "core/transform.hpp"
+#include "lights/ies_loader.hpp"
 #include "materials/microfacet.cuh"
 #include "scene/loaders/ply_loader.hpp"
 
@@ -1781,15 +1782,55 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 if (mapName.empty()) mapName = GetString(params, "mapname");
                 Vec3f L = GetSpectrum(params, "L", baseDir, Vec3f(1.0f));
                 Vec3f scale = GetSpectrum(params, "scale", baseDir, Vec3f(1.0f));
-                float intensity = std::max(0.01f, (L.x + L.y + L.z) / 3.0f *
-                                                      (scale.x + scale.y + scale.z) / 3.0f);
-                if (!mapName.empty() &&
-                    LoadEnvMapFromFile((baseDir / mapName).string(), &out->envMap)) {
-                    out->envMapPath = (baseDir / mapName).string();
-                    out->envIntensity = intensity;
+                Vec3f tint = L * scale;
+
+                auto pit = params.find("portal");
+                if (pit != params.end() && pit->second.floats.size() >= 12u) {
+                    const auto& pf = pit->second.floats;
+                    Point3f p0 = state.ctm.TransformPoint(Point3f(pf[0], pf[1], pf[2]));
+                    Point3f p1 = state.ctm.TransformPoint(Point3f(pf[3], pf[4], pf[5]));
+                    Point3f p2 = state.ctm.TransformPoint(Point3f(pf[6], pf[7], pf[8]));
+                    Point3f p3 = state.ctm.TransformPoint(Point3f(pf[9], pf[10], pf[11]));
+                    GpuPortalLight portal = MakePortalLight(p0, p1, p2, p3);
+                    if (portal.area > 1e-8f) {
+                        out->portals.push_back(portal);
+                    }
+                }
+
+                HostEnvMap loadedEnv;
+                std::string envPath;
+                bool haveEnv = false;
+                if (!mapName.empty()) {
+                    envPath = (baseDir / mapName).string();
+                    haveEnv = LoadEnvMapFromFile(envPath, &loadedEnv);
+                } else {
+                    loadedEnv.width = 4u;
+                    loadedEnv.height = 2u;
+                    loadedEnv.rgbaFloat.assign(32ull, 1.0f);
+                    haveEnv = true;
+                }
+
+                if (haveEnv) {
+                    if (out->envMap.rgbaFloat.empty() && !out->usePhysicalSky) {
+                        out->envMap = std::move(loadedEnv);
+                        out->envMapPath = envPath;
+                        out->envIntensity = 1.0f;
+                        out->envTint = tint;
+                        out->envLightToWorld = state.ctm;
+                        out->hasEnvLightToWorld = true;
+                    } else {
+                        HostInfiniteLight il;
+                        il.envMap = std::move(loadedEnv);
+                        il.envMapPath = envPath;
+                        il.intensity = 1.0f;
+                        il.tint = tint;
+                        il.lightToWorld = state.ctm;
+                        il.hasMatrix = true;
+                        out->infiniteLights.push_back(std::move(il));
+                    }
                 } else {
                     out->enableSky = true;
-                    out->skyIntensity = intensity;
+                    out->skyIntensity = std::max(0.01f, Luminance(tint));
                 }
             } else if (ltype == "distant") {
                 auto getPt = [&](const std::string& key, const Point3f& defPt) -> Point3f {
@@ -1829,6 +1870,126 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 pl.colorIntensity = I * scale;
                 float avgScale = (scale.x + scale.y + scale.z) * (1.0f / 3.0f);
                 pl.spdId = TryRegisterParamSpd(params, "I", baseDir, out, avgScale);
+                if (pl.spdId < 0) {
+                    pl.spdId = TryRegisterParamSpd(params, "L", baseDir, out, avgScale);
+                }
+                out->punctualLights.push_back(pl);
+            } else if (ltype == "spot") {
+                auto getPt = [&](const std::string& key, const Point3f& defPt) -> Point3f {
+                    auto it = params.find(key);
+                    if (it != params.end() && it->second.floats.size() >= 3u) {
+                        return Point3f(it->second.floats[0], it->second.floats[1],
+                                       it->second.floats[2]);
+                    }
+                    return defPt;
+                };
+                Point3f wFrom = state.ctm.TransformPoint(getPt("from", Point3f(0.0f, 0.0f, 0.0f)));
+                Point3f wTo = state.ctm.TransformPoint(getPt("to", Point3f(0.0f, 0.0f, 1.0f)));
+                Vec3f dir = wTo - wFrom;
+                float lenSq = LengthSquared(dir);
+                dir = (lenSq > 1e-12f) ? (dir / std::sqrt(lenSq)) : Vec3f(0.0f, 0.0f, 1.0f);
+                float coneAngle = Clamp(GetFloat(params, "coneangle", 30.0f), 0.0f, 180.0f);
+                float coneDelta = std::max(0.0f, GetFloat(params, "conedeltaangle", 5.0f));
+                Vec3f I = GetSpectrum(params, "I", baseDir,
+                                      GetSpectrum(params, "L", baseDir, Vec3f(1.0f)));
+                Vec3f scale = GetSpectrum(params, "scale", baseDir, Vec3f(1.0f));
+                GpuPunctualLight pl{};
+                pl.type = static_cast<uint32_t>(PunctualLightType::kSpot);
+                pl.position = wFrom;
+                pl.direction = dir;
+                pl.cosOuter = std::cos(Radians(coneAngle));
+                pl.cosInner = std::cos(Radians(std::max(0.0f, coneAngle - coneDelta)));
+                pl.colorIntensity = I * scale;
+                float avgScale = (scale.x + scale.y + scale.z) * (1.0f / 3.0f);
+                pl.spdId = TryRegisterParamSpd(params, "I", baseDir, out, avgScale);
+                if (pl.spdId < 0) {
+                    pl.spdId = TryRegisterParamSpd(params, "L", baseDir, out, avgScale);
+                }
+                out->punctualLights.push_back(pl);
+            } else if (ltype == "goniometric") {
+                std::string mapName = GetString(params, "filename");
+                if (mapName.empty()) mapName = GetString(params, "mapname");
+                Vec3f I = GetSpectrum(params, "I", baseDir,
+                                      GetSpectrum(params, "L", baseDir, Vec3f(1.0f)));
+                Vec3f scale = GetSpectrum(params, "scale", baseDir, Vec3f(1.0f));
+                GpuPunctualLight pl{};
+                pl.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+                pl.position = state.ctm.TransformPoint(Point3f(0.0f));
+                Vec3f dir = state.ctm.TransformVector(Vec3f(0.0f, 0.0f, 1.0f));
+                pl.direction =
+                    (LengthSquared(dir) > 1e-12f) ? Normalize(dir) : Vec3f(0.0f, 0.0f, 1.0f);
+                Vec3f eu = state.ctm.TransformVector(Vec3f(1.0f, 0.0f, 0.0f));
+                pl.edgeU = (LengthSquared(eu) > 1e-12f) ? Normalize(eu) : Vec3f(1.0f, 0.0f, 0.0f);
+                pl.colorIntensity = I * scale;
+                float avgScale = (scale.x + scale.y + scale.z) * (1.0f / 3.0f);
+                pl.spdId = TryRegisterParamSpd(params, "I", baseDir, out, avgScale);
+                if (pl.spdId < 0) {
+                    pl.spdId = TryRegisterParamSpd(params, "L", baseDir, out, avgScale);
+                }
+                if (!mapName.empty()) {
+                    std::filesystem::path resolved = baseDir / mapName;
+                    std::string ext = ToLower(resolved.extension().string());
+                    HostTexture tex;
+                    if (ext == ".ies") {
+                        IESProfileInfo info{};
+                        if (LoadIESProfileFromFile(resolved.string(), &tex, nullptr, &info, 0.0f,
+                                                   baseDir.string())) {
+                            int32_t texId = static_cast<int32_t>(out->textures.size());
+                            out->textures.push_back(std::move(tex));
+                            pl.SetProfileTexId(texId);
+                            pl.flags |= kPunctualFlagScalarProfile;
+                            pl.colorIntensity *= info.tiltMultiplier;
+                        }
+                    } else if (LoadTextureFromFile(resolved.string(), false, &tex)) {
+                        tex.wrap = TextureWrap::kRepeat;
+                        tex.wrapV = TextureWrap::kClamp;
+                        int32_t texId = static_cast<int32_t>(out->textures.size());
+                        out->textures.push_back(std::move(tex));
+                        pl.SetProfileTexId(texId);
+                    }
+                }
+                out->punctualLights.push_back(pl);
+            } else if (ltype == "projection") {
+                std::string mapName = GetString(params, "filename");
+                if (mapName.empty()) mapName = GetString(params, "mapname");
+                float fovDeg = Clamp(GetFloat(params, "fov", 45.0f), 0.1f, 179.0f);
+                Vec3f I = GetSpectrum(params, "I", baseDir,
+                                      GetSpectrum(params, "L", baseDir, Vec3f(1.0f)));
+                Vec3f scale = GetSpectrum(params, "scale", baseDir, Vec3f(1.0f));
+                GpuPunctualLight pl{};
+                pl.type = static_cast<uint32_t>(PunctualLightType::kSpot);
+                pl.flags |= kPunctualFlagGobo;
+                pl.position = state.ctm.TransformPoint(Point3f(0.0f));
+                Vec3f dir = state.ctm.TransformVector(Vec3f(0.0f, 0.0f, 1.0f));
+                pl.direction =
+                    (LengthSquared(dir) > 1e-12f) ? Normalize(dir) : Vec3f(0.0f, 0.0f, 1.0f);
+                Vec3f eu = state.ctm.TransformVector(Vec3f(1.0f, 0.0f, 0.0f));
+                pl.edgeU = (LengthSquared(eu) > 1e-12f) ? Normalize(eu) : Vec3f(1.0f, 0.0f, 0.0f);
+                pl.cosOuter = std::cos(Radians(0.5f * fovDeg));
+                pl.cosInner = pl.cosOuter;
+                pl.goboRollRad = Radians(GetFloat(params, "roll", 0.0f));
+                pl.colorIntensity = I * scale;
+                float avgScale = (scale.x + scale.y + scale.z) * (1.0f / 3.0f);
+                pl.spdId = TryRegisterParamSpd(params, "I", baseDir, out, avgScale);
+                if (pl.spdId < 0) {
+                    pl.spdId = TryRegisterParamSpd(params, "L", baseDir, out, avgScale);
+                }
+                float texAspect = 1.0f;
+                if (!mapName.empty()) {
+                    HostTexture tex;
+                    if (LoadTextureFromFile((baseDir / mapName).string(), true, &tex)) {
+                        tex.wrap = TextureWrap::kBlack;
+                        tex.wrapV = TextureWrap::kBlack;
+                        if (tex.height > 0u) {
+                            texAspect =
+                                static_cast<float>(tex.width) / static_cast<float>(tex.height);
+                        }
+                        int32_t texId = static_cast<int32_t>(out->textures.size());
+                        out->textures.push_back(std::move(tex));
+                        pl.SetProfileTexId(texId);
+                    }
+                }
+                pl.goboAspect = std::max(1e-4f, GetFloat(params, "aspect", texAspect));
                 out->punctualLights.push_back(pl);
             }
         } else if (cmd == "Shape") {

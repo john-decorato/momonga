@@ -10,6 +10,16 @@
 
 namespace pbrt {
 
+namespace {
+
+Mat4f MakeEulerLightToWorld(const Vec3f& eulerDeg) {
+    return Mat4f::Rotate(eulerDeg.z, Vec3f(0.0f, 0.0f, 1.0f)) *
+           Mat4f::Rotate(eulerDeg.y, Vec3f(0.0f, 1.0f, 0.0f)) *
+           Mat4f::Rotate(eulerDeg.x, Vec3f(1.0f, 0.0f, 0.0f));
+}
+
+} // namespace
+
 void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhCachePath,
                                  RayTraceBackend requestedBackend) {
     loadedFromCache_ = false;
@@ -37,6 +47,10 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     const std::vector<GpuSpherePrim>* spheresPtr =
         scene.spherePrims.empty() ? nullptr : &scene.spherePrims;
 
+    std::vector<GpuAreaLight> expandedAreaLights;
+    ExpandSceneAreaLights(scene, &expandedAreaLights);
+    const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
+
     if (tryOptix) {
         accel_.Clear();
         bool ok = false;
@@ -49,24 +63,27 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
                                   spheresPtr);
         }
         if (ok) {
-            lightBvh_.BuildAndUpload(scene.areaLights);
+            lightBvh_.BuildAndUpload(std::move(expandedAreaLights), scene.punctualLights, texPtr);
             usingOptix_ = true;
+            UpdateInstanceLightOffsets(scene);
             Bounds3f wb = optix_.WorldBounds();
+            worldBounds_ = wb;
             worldBoundsMin_ = wb.pMin;
             Vec3f diag = wb.Diagonal();
             worldBoundsInvDiag_ = Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f,
                                         diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
                                         diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
             BuildSpecularPrims(scene);
+            UpdateLightCategoryProbs();
             return;
         }
     }
 
     optix_.ClearSceneAccel();
-    const uint64_t fp =
-        ComputeSceneAccelFingerprint(scene.mesh, scene.blasMeshes, scene.instances,
-                                     scene.areaLights, hasTriMotion ? &scene.triMotion : nullptr,
-                                     hasInstMotion ? &scene.instanceEndTransforms : nullptr);
+    const uint64_t fp = ComputeSceneAccelFingerprint(
+        scene.mesh, scene.blasMeshes, scene.instances, expandedAreaLights,
+        hasTriMotion ? &scene.triMotion : nullptr,
+        hasInstMotion ? &scene.instanceEndTransforms : nullptr, &scene.punctualLights);
     if (!bvhCachePath.empty()) {
         auto t0 = std::chrono::high_resolution_clock::now();
         if (LoadBVHCache(bvhCachePath, fp, &accel_, &lightBvh_)) {
@@ -92,7 +109,7 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
                 accel_.BuildAndUpload(scene.mesh);
             }
         }
-        lightBvh_.BuildAndUpload(scene.areaLights);
+        lightBvh_.BuildAndUpload(std::move(expandedAreaLights), scene.punctualLights, texPtr);
         if (!bvhCachePath.empty()) {
             if (SaveBVHCache(bvhCachePath, fp, accel_, lightBvh_)) {
                 std::printf("[BVHCache] Saved %s\n", bvhCachePath.c_str());
@@ -100,13 +117,16 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
         }
     }
 
+    UpdateInstanceLightOffsets(scene);
     Bounds3f wb = accel_.WorldBounds();
+    worldBounds_ = wb;
     worldBoundsMin_ = wb.pMin;
     Vec3f diag = wb.Diagonal();
     worldBoundsInvDiag_ =
         Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
               diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
     BuildSpecularPrims(scene);
+    UpdateLightCategoryProbs();
 }
 
 void SceneResource::RefitInstances(const SceneData& scene) {
@@ -122,12 +142,24 @@ void SceneResource::RefitInstances(const SceneData& scene) {
         accel_.RefitTLAS(scene.instances);
         wb = accel_.WorldBounds();
     }
+    worldBounds_ = wb;
     worldBoundsMin_ = wb.pMin;
     Vec3f diag = wb.Diagonal();
     worldBoundsInvDiag_ =
         Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
               diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+    std::vector<GpuAreaLight> expandedArea;
+    ExpandSceneAreaLights(scene, &expandedArea);
+    if (expandedArea.size() != lightBvh_.LightCount() ||
+        scene.punctualLights.size() != lightBvh_.PunctualLightCount()) {
+        const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
+        lightBvh_.BuildAndUpload(std::move(expandedArea), scene.punctualLights, texPtr);
+    } else {
+        lightBvh_.Refit(expandedArea, scene.punctualLights);
+    }
+    UpdateInstanceLightOffsets(scene);
     BuildSpecularPrims(scene);
+    UpdateLightCategoryProbs();
 }
 
 void SceneResource::RefitFlatMesh(const SceneData& scene) {
@@ -138,6 +170,7 @@ void SceneResource::RefitFlatMesh(const SceneData& scene) {
             return;
         }
         Bounds3f wb = optix_.WorldBounds();
+        worldBounds_ = wb;
         worldBoundsMin_ = wb.pMin;
         Vec3f diag = wb.Diagonal();
         worldBoundsInvDiag_ =
@@ -146,13 +179,252 @@ void SceneResource::RefitFlatMesh(const SceneData& scene) {
     } else {
         accel_.RefitFlat(scene.mesh);
         Bounds3f wb = accel_.WorldBounds();
+        worldBounds_ = wb;
         worldBoundsMin_ = wb.pMin;
         Vec3f diag = wb.Diagonal();
         worldBoundsInvDiag_ =
             Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
                   diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
     }
+    std::vector<GpuAreaLight> expandedArea;
+    ExpandSceneAreaLights(scene, &expandedArea);
+    if (expandedArea.size() != lightBvh_.LightCount() ||
+        scene.punctualLights.size() != lightBvh_.PunctualLightCount()) {
+        const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
+        lightBvh_.BuildAndUpload(std::move(expandedArea), scene.punctualLights, texPtr);
+    } else {
+        lightBvh_.Refit(expandedArea, scene.punctualLights);
+    }
     BuildSpecularPrims(scene);
+    UpdateLightCategoryProbs();
+}
+
+void SceneResource::ExpandSceneAreaLights(const SceneData& scene,
+                                          std::vector<GpuAreaLight>* outAreaLights) {
+    *outAreaLights = scene.areaLights;
+    allInstLightOffsets_.assign(scene.instances.size() + 1u, 0u);
+    if (scene.instances.empty() || scene.blasMeshes.empty()) {
+        return;
+    }
+
+    std::vector<std::vector<uint32_t>> blasLightTris(scene.blasMeshes.size());
+    for (size_t bi = 0; bi < scene.blasMeshes.size(); ++bi) {
+        const HostTriangleMesh& bm = scene.blasMeshes[bi];
+        int32_t maxLid = -1;
+        const size_t nTris = std::min(bm.geom.size(), bm.shading.size());
+        for (size_t ti = 0; ti < nTris; ++ti) {
+            if (bm.shading[ti].lightId > maxLid) {
+                maxLid = bm.shading[ti].lightId;
+            }
+        }
+        if (maxLid < 0) continue;
+        blasLightTris[bi].assign(static_cast<size_t>(maxLid) + 1u, 0xFFFFFFFFu);
+        for (size_t ti = 0; ti < nTris; ++ti) {
+            int32_t lid = bm.shading[ti].lightId;
+            if (lid >= 0) {
+                blasLightTris[bi][static_cast<size_t>(lid)] = static_cast<uint32_t>(ti);
+            }
+        }
+    }
+
+    for (size_t ii = 0; ii < scene.instances.size(); ++ii) {
+        const HostInstanceDesc& inst = scene.instances[ii];
+        if (inst.blasIdx >= blasLightTris.size() || blasLightTris[inst.blasIdx].empty()) {
+            continue;
+        }
+        allInstLightOffsets_[ii] = static_cast<uint32_t>(outAreaLights->size());
+        const HostTriangleMesh& bm = scene.blasMeshes[inst.blasIdx];
+        const Mat4f& xf = inst.objToWorld;
+        const Mat4f inv = xf.Inverse();
+        const bool flipDet = (xf.Determinant3x3() < 0.0f);
+
+        for (uint32_t triIdx : blasLightTris[inst.blasIdx]) {
+            if (triIdx == 0xFFFFFFFFu || triIdx >= bm.geom.size() || triIdx >= bm.shading.size()) {
+                outAreaLights->push_back(GpuAreaLight{});
+                continue;
+            }
+            const TriGeom& tg = bm.geom[triIdx];
+            const TriShading& ts = bm.shading[triIdx];
+            Point3f wv0 = xf.TransformPoint(tg.v0);
+            Point3f wv1 = xf.TransformPoint(tg.v1);
+            Point3f wv2 = xf.TransformPoint(tg.v2);
+            Vec3f crossVec = Cross(wv1 - wv0, wv2 - wv0);
+            float area = 0.5f * Length(crossVec);
+            Normal3f wNorm = (area > 1e-10f)
+                                 ? (crossVec / (2.0f * area))
+                                 : Normalize(TransformNormalInvT3x4(inv.m.data(), ts.geomNormal));
+            if (flipDet && area > 1e-10f) {
+                wNorm = -wNorm;
+            }
+
+            Vec3f emission(0.0f);
+            int32_t emissiveTexId = -1;
+            bool doubleSided = false;
+            int32_t spdId = -1;
+            if (ts.matId < scene.materials.size()) {
+                const GpuMaterial& mat = scene.materials[ts.matId];
+                doubleSided = (mat.flags & kMatFlagDoubleSided) != 0u;
+                emissiveTexId = mat.emissiveTexId;
+            }
+            if (ts.matId < scene.materialExt.size()) {
+                const GpuMaterialExt& ext = scene.materialExt[ts.matId];
+                emission = ext.emissionColor * ext.emissionScale;
+            }
+
+            GpuAreaLight light{};
+            light.v0 = wv0;
+            light.v1 = wv1;
+            light.v2 = wv2;
+            light.normal = wNorm;
+            light.area = area;
+            light.radiance = emission;
+            light.uv0 = ts.uv0;
+            light.uv1 = ts.uv1;
+            light.uv2 = ts.uv2;
+            light.emissiveTexId = emissiveTexId;
+            light.spdId = spdId;
+            light.SetDoubleSided(doubleSided);
+            light.power = (doubleSided ? 2.0f : 1.0f) * kPi * area * Luminance(emission);
+            outAreaLights->push_back(light);
+        }
+    }
+}
+
+void SceneResource::UpdateInstanceLightOffsets(const SceneData& scene) {
+    std::vector<uint32_t> gpuOffsets;
+    if (usingOptix_) {
+        if (!scene.instances.empty()) {
+            const uint32_t userBlasCount = static_cast<uint32_t>(scene.blasMeshes.size());
+            for (size_t ii = 0; ii < scene.instances.size(); ++ii) {
+                uint32_t bi = scene.instances[ii].blasIdx;
+                if (bi >= userBlasCount || scene.blasMeshes[bi].geom.empty()) continue;
+                uint32_t off = (ii < allInstLightOffsets_.size()) ? allInstLightOffsets_[ii] : 0u;
+                gpuOffsets.push_back(off);
+            }
+            if (!scene.mesh.geom.empty()) {
+                gpuOffsets.push_back(0u);
+            }
+        }
+    } else if (accel_.IsTwoLevel()) {
+        const auto& tlInsts = accel_.TwoLevelHostData().instances;
+        gpuOffsets.reserve(tlInsts.size());
+        for (const GpuInstance& gi : tlInsts) {
+            uint32_t off = (gi.instanceId < allInstLightOffsets_.size())
+                               ? allInstLightOffsets_[gi.instanceId]
+                               : 0u;
+            gpuOffsets.push_back(off);
+        }
+    }
+
+    if (gpuOffsets.empty()) {
+        dInstanceLightOffsets_.Free();
+    } else {
+        dInstanceLightOffsets_.Upload(gpuOffsets);
+    }
+}
+
+void SceneResource::UpdatePhysicalSkyOrientationAndScale() {
+    if (!usePhysicalSky_) return;
+    const Vec3f effTint = envMap_.EffectiveTint();
+    const Vec3f worldSunDir =
+        Normalize(EnvTransformLightToWorld(envMap_.WorldToLight(), basePhysicalSunDir_));
+    if (hasSunDisk_) {
+        sunDisk_.sunDir = worldSunDir;
+        sunDisk_.sunRadiance = baseSunRadiance_ * effTint;
+        sunDisk_.power = Luminance(sunDisk_.sunRadiance) * sunDisk_.solidAngle * 0.8f;
+        sunDisk_.enabled =
+            (Luminance(sunDisk_.sunRadiance) > 0.0f && worldSunDir.y >= 0.0f) ? 1u : 0u;
+    }
+    if (hasAerialPerspective_) {
+        aerialPerspective_.sunDir = worldSunDir;
+        aerialPerspective_.sunColor = baseApSunColor_ * effTint;
+        dAerialPerspective_.Upload(&aerialPerspective_, 1u);
+    }
+}
+
+void SceneResource::UpdateLightCategoryProbs() {
+    float rScene = 0.5f * Length(worldBounds_.Diagonal());
+    if (!std::isfinite(rScene) || rScene < 1e-3f) rScene = 1.0f;
+
+    hostInfiniteLights_.clear();
+    if (envMap_.Valid()) {
+        uint32_t flags = usePhysicalSky_ ? kInfLightPhysicalSky : kInfLightTexEnv;
+        hostInfiniteLights_.push_back(envMap_.ToGpuInfiniteLight(0.0f, rScene, flags));
+    }
+    for (const std::unique_ptr<EnvMapResource>& ilRes : infiniteLightRes_) {
+        if (ilRes && ilRes->Valid()) {
+            hostInfiniteLights_.push_back(ilRes->ToGpuInfiniteLight(0.0f, rScene, kInfLightTexEnv));
+        }
+    }
+    if (hostInfiniteLights_.empty() && enableSky_ && skyIntensity_ > 0.0f) {
+        GpuInfiniteLight skyIl{};
+        skyIl.flags = kInfLightProceduralSky;
+        skyIl.skyIntensity = skyIntensity_;
+        skyIl.tint = Vec3f(1.0f);
+        skyIl.power =
+            kPi * rScene * rScene * (4.0f * kPi * ProceduralSkyIntegral() * skyIntensity_);
+        hostInfiniteLights_.push_back(skyIl);
+    }
+
+    double sumInfPower = 0.0;
+    for (const GpuInfiniteLight& il : hostInfiniteLights_) {
+        sumInfPower += std::max(0.0, static_cast<double>(il.power));
+    }
+    if (!hostInfiniteLights_.empty()) {
+        if (sumInfPower > 0.0) {
+            for (GpuInfiniteLight& il : hostInfiniteLights_) {
+                il.selectionPmf =
+                    static_cast<float>(std::max(0.0, static_cast<double>(il.power)) / sumInfPower);
+            }
+        } else {
+            float uni = 1.0f / static_cast<float>(hostInfiniteLights_.size());
+            for (GpuInfiniteLight& il : hostInfiniteLights_) {
+                il.selectionPmf = uni;
+            }
+        }
+        dInfiniteLights_.Upload(hostInfiniteLights_);
+    } else {
+        dInfiniteLights_.Free();
+    }
+
+    const bool hasBvh = (lightBvh_.NodeCount() > 0u);
+    const bool hasDir = (lightBvh_.DirectionalCount() > 0u);
+    const bool hasEnv = !hostInfiniteLights_.empty();
+    const bool hasSun = hasSunDisk_ && (sunDisk_.enabled != 0u);
+    if (!hasBvh && !hasDir && !hasEnv && !hasSun) {
+        probLightBvh_ = 0.0f;
+        probDirectional_ = 0.0f;
+        probEnv_ = 0.0f;
+        probSunDisk_ = 0.0f;
+        return;
+    }
+
+    float phiBvh = hasBvh ? std::max(lightBvh_.TotalPower(), 1e-6f) : 0.0f;
+    float phiDir = hasDir ? std::max(lightBvh_.ComputeDirectionalPower(rScene), 1e-6f) : 0.0f;
+    float phiEnv = hasEnv ? std::max(static_cast<float>(sumInfPower), 1e-6f) : 0.0f;
+    float phiSun = hasSun ? std::max(kPi * rScene * rScene * sunDisk_.power, 1e-6f) : 0.0f;
+    float totalPhi = phiBvh + phiDir + phiEnv + phiSun;
+    if (totalPhi <= 0.0f) {
+        probLightBvh_ = 0.0f;
+        probDirectional_ = 0.0f;
+        probEnv_ = 0.0f;
+        probSunDisk_ = 0.0f;
+        return;
+    }
+
+    float pB = hasBvh ? std::max(phiBvh / totalPhi, 1e-4f) : 0.0f;
+    float pD = hasDir ? std::max(phiDir / totalPhi, 1e-4f) : 0.0f;
+    float pE = hasEnv ? std::max(phiEnv / totalPhi, 1e-4f) : 0.0f;
+    float pS = hasSun ? std::max(phiSun / totalPhi, 1e-4f) : 0.0f;
+    float sum = pB + pD + pE + pS;
+    probLightBvh_ = hasBvh ? (pB / sum) : 0.0f;
+    probDirectional_ = hasDir ? (pD / sum) : 0.0f;
+    probEnv_ = hasEnv ? (pE / sum) : 0.0f;
+    probSunDisk_ = hasSun ? (pS / sum) : 0.0f;
+
+    if (hasSunDisk_) {
+        dSunDisk_.Upload(&sunDisk_, 1u);
+    }
 }
 
 void SceneResource::BuildSpecularPrims(const SceneData& scene) {
@@ -300,12 +572,6 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
                           const std::string& bvhCachePath, RayTraceBackend requestedBackend) {
     RebuildAccel(scene, bvhCachePath, requestedBackend);
 
-    punctualLightCount_ = static_cast<uint32_t>(scene.punctualLights.size());
-    if (punctualLightCount_ > 0u) {
-        dPunctualLights_.Upload(scene.punctualLights);
-    } else {
-        dPunctualLights_.Free();
-    }
     std::vector<GpuMaterial> mats = scene.materials;
     if (!scene.materialExt.empty()) {
         std::vector<GpuMaterialExt> exts = scene.materialExt;
@@ -360,16 +626,64 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
         }
     }
     textures_.BuildAndUpload(scene.textures, maxTextureDim);
+    infiniteLightRes_.clear();
+    usePhysicalSky_ = false;
+    hasSunDisk_ = false;
+    hasAerialPerspective_ = false;
+    dSunDisk_.Free();
+    dAerialPerspective_.Free();
+    dTransLut_.Free();
+    dMultiScatterLut_.Free();
+
+    const Mat4f primaryL2W =
+        scene.hasEnvLightToWorld
+            ? (scene.envLightToWorld * MakeEulerLightToWorld(scene.envRotEulerDeg))
+            : MakeEulerLightToWorld(scene.envRotEulerDeg);
     if (scene.envMap.width > 0 && scene.envMap.height > 0) {
-        envMap_.BuildAndUpload(scene.envMap, scene.envIntensity, scene.envRotationDeg);
+        envMap_.BuildAndUpload(scene.envMap, scene.envIntensity, scene.envRotationDeg,
+                               scene.envTint, &primaryL2W);
     } else if (scene.usePhysicalSky) {
-        HostEnvMap skyEnv = GenerateNishitaSkyEnvMap(scene.physicalSky);
-        envMap_.BuildAndUpload(skyEnv, scene.envIntensity, scene.envRotationDeg);
+        HillaireSkyData skyData;
+        GenerateHillaireSkyData(scene.physicalSky, &skyData);
+        usePhysicalSky_ = true;
+        envMap_.BuildAndUpload(skyData.skyEnv, scene.envIntensity, scene.envRotationDeg,
+                               scene.envTint, &primaryL2W);
+        dTransLut_.Upload(skyData.transLut);
+        dMultiScatterLut_.Upload(skyData.multiScatterLut);
+        basePhysicalSunDir_ = skyData.sunDisk.sunDir;
+        baseSunRadiance_ = skyData.sunDisk.sunRadiance;
+        sunDisk_ = skyData.sunDisk;
+        hasSunDisk_ = (sunDisk_.enabled != 0u);
+        aerialPerspective_ = skyData.aerialPerspective;
+        aerialPerspective_.transmittanceLut = dTransLut_.Data();
+        aerialPerspective_.multiScatterLut = dMultiScatterLut_.Data();
+        baseApSunColor_ = aerialPerspective_.sunColor;
+        hasAerialPerspective_ = (aerialPerspective_.enabled != 0u);
+        UpdatePhysicalSkyOrientationAndScale();
     } else {
         envMap_.Clear();
     }
+
+    for (const HostInfiniteLight& il : scene.infiniteLights) {
+        if (il.envMap.width == 0u || il.envMap.height == 0u) continue;
+        auto res = std::make_unique<EnvMapResource>();
+        Mat4f l2w = il.hasMatrix ? il.lightToWorld : MakeEulerLightToWorld(il.rotEulerDeg);
+        res->BuildAndUpload(il.envMap, il.intensity, il.rotDeg, il.tint, &l2w);
+        if (res->Valid()) {
+            infiniteLightRes_.push_back(std::move(res));
+        }
+    }
+
+    portalCount_ = static_cast<uint32_t>(scene.portals.size());
+    if (portalCount_ > 0u) {
+        dPortals_.Upload(scene.portals);
+    } else {
+        dPortals_.Free();
+    }
+
     enableSky_ = scene.enableSky;
     skyIntensity_ = scene.skyIntensity;
+    UpdateLightCategoryProbs();
 
     mediumCount_ = static_cast<uint32_t>(scene.media.size());
     if (mediumCount_ > 0u) {
@@ -428,11 +742,39 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
 }
 
 void SceneResource::SetEnvMap(const HostEnvMap& env, float intensity, float rotDeg) {
+    usePhysicalSky_ = false;
+    hasSunDisk_ = false;
+    hasAerialPerspective_ = false;
+    dSunDisk_.Free();
+    dAerialPerspective_.Free();
+    dTransLut_.Free();
+    dMultiScatterLut_.Free();
     if (env.width > 0 && env.height > 0) {
         envMap_.BuildAndUpload(env, intensity, rotDeg);
     } else {
         envMap_.Clear();
     }
+    UpdateLightCategoryProbs();
+}
+
+void SceneResource::SetEnvIntensity(float intensity) {
+    envMap_.SetIntensity(intensity);
+    UpdatePhysicalSkyOrientationAndScale();
+    UpdateLightCategoryProbs();
+}
+
+void SceneResource::SetEnvRotationDeg(float rotDeg) {
+    envMap_.SetRotationDeg(rotDeg);
+    UpdatePhysicalSkyOrientationAndScale();
+    UpdateLightCategoryProbs();
+}
+
+size_t SceneResource::EnvVramBytes() const {
+    size_t total = envMap_.VramBytes();
+    for (const std::unique_ptr<EnvMapResource>& ilRes : infiniteLightRes_) {
+        if (ilRes) total += ilRes->VramBytes();
+    }
+    return total;
 }
 
 DeviceSceneView SceneResource::View() const {
@@ -463,9 +805,29 @@ DeviceSceneView SceneResource::View() const {
     v.lights = lightBvh_.DeviceLights();
     v.lightNodeCount = lightBvh_.NodeCount();
     v.lightCount = lightBvh_.LightCount();
-    v.punctualLights = dPunctualLights_.Data();
-    v.punctualLightCount = punctualLightCount_;
-    v.envMap = envMap_.View();
+    v.punctualLights = lightBvh_.DevicePunctualLights();
+    v.punctualLightCount = lightBvh_.PunctualLightCount();
+    v.instanceLightOffsets = dInstanceLightOffsets_.Data();
+    v.lightAliasEntries = lightBvh_.DeviceAliasEntries();
+    v.lightAliasDescs = lightBvh_.DeviceAliasDescs();
+    v.lightAliasDescCount = lightBvh_.AliasDescCount();
+    v.directionalIndices = lightBvh_.DeviceDirectionalIndices();
+    v.directionalCdf = lightBvh_.DeviceDirectionalCdf();
+    v.directionalPmf = lightBvh_.DeviceDirectionalPmf();
+    v.directionalCount = lightBvh_.DirectionalCount();
+    v.probLightBvh = probLightBvh_;
+    v.probDirectional = probDirectional_;
+    v.probEnv = probEnv_;
+    v.probSunDisk = probSunDisk_;
+    v.hasAnalyticLights = lightBvh_.HasAnalyticLights() ? 1u : 0u;
+    v.infiniteLights = dInfiniteLights_.Data();
+    v.infiniteLightCount = static_cast<uint32_t>(hostInfiniteLights_.size());
+    v.portals = dPortals_.Data();
+    v.portalCount = portalCount_;
+    v.sunDisk = (hasSunDisk_ && sunDisk_.enabled != 0u) ? dSunDisk_.Data() : nullptr;
+    v.aerialPerspective = (hasAerialPerspective_ && aerialPerspective_.enabled != 0u)
+                              ? dAerialPerspective_.Data()
+                              : nullptr;
     v.enableSky = enableSky_;
     v.skyIntensity = skyIntensity_;
     v.worldBoundsMin = worldBoundsMin_;

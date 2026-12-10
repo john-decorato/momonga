@@ -8,6 +8,7 @@
 #include "core/math.cuh"
 #include "lights/env_map.hpp"
 #include "lights/light_bvh_builder.hpp"
+#include "lights/physical_sky.cuh"
 #include "lights/physical_sky.hpp"
 #include "materials/material.cuh"
 #include "media/medium.cuh"
@@ -18,6 +19,7 @@
 #include "spectral/spectrum.cuh"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -74,6 +76,12 @@ struct SceneData {
     std::string envMapPath;
     float envIntensity = 1.0f;
     float envRotationDeg = 0.0f;
+    Vec3f envTint{1.0f, 1.0f, 1.0f};
+    Vec3f envRotEulerDeg{0.0f, 0.0f, 0.0f};
+    Mat4f envLightToWorld = Mat4f::Identity();
+    bool hasEnvLightToWorld = false;
+    std::vector<HostInfiniteLight> infiniteLights;
+    std::vector<GpuPortalLight> portals;
     CameraParams defaultCamera;
     std::vector<NamedCamera> cameras;
     bool hasCamera = false;
@@ -116,7 +124,25 @@ struct DeviceSceneView {
     uint32_t lightCount = 0;
     const GpuPunctualLight* punctualLights = nullptr;
     uint32_t punctualLightCount = 0;
-    DeviceEnvMapView envMap;
+    const uint32_t* instanceLightOffsets = nullptr;
+    const AliasEntry* lightAliasEntries = nullptr;
+    const AliasTable2DDesc* lightAliasDescs = nullptr;
+    uint32_t lightAliasDescCount = 0u;
+    const uint32_t* directionalIndices = nullptr;
+    const float* directionalCdf = nullptr;
+    const float* directionalPmf = nullptr;
+    uint32_t directionalCount = 0u;
+    float probLightBvh = 0.0f;
+    float probDirectional = 0.0f;
+    float probEnv = 0.0f;
+    float probSunDisk = 0.0f;
+    uint32_t hasAnalyticLights = 0u;
+    const GpuInfiniteLight* infiniteLights = nullptr;
+    uint32_t infiniteLightCount = 0u;
+    const GpuPortalLight* portals = nullptr;
+    uint32_t portalCount = 0u;
+    const GpuSunDisk* sunDisk = nullptr;
+    const GpuAerialPerspective* aerialPerspective = nullptr;
     bool enableSky = false;
     float skyIntensity = 1.0f;
     Point3f worldBoundsMin{0.0f, 0.0f, 0.0f};
@@ -157,8 +183,8 @@ public:
     void RefitInstances(const SceneData& scene);
     void RefitFlatMesh(const SceneData& scene);
     void SetEnvMap(const HostEnvMap& env, float intensity, float rotDeg);
-    void SetEnvIntensity(float intensity) { envMap_.SetIntensity(intensity); }
-    void SetEnvRotationDeg(float rotDeg) { envMap_.SetRotationDeg(rotDeg); }
+    void SetEnvIntensity(float intensity);
+    void SetEnvRotationDeg(float rotDeg);
 
     DeviceSceneView View() const;
     bool UsingOptix() const { return usingOptix_; }
@@ -176,10 +202,17 @@ public:
     bool LoadedFromCache() const { return loadedFromCache_; }
     uint32_t LightCount() const { return lightBvh_.LightCount(); }
     uint32_t LightNodeCount() const { return lightBvh_.NodeCount(); }
-    uint32_t PunctualLightCount() const { return punctualLightCount_; }
+    uint32_t PunctualLightCount() const { return lightBvh_.PunctualLightCount(); }
+    bool HasAnalyticLights() const { return lightBvh_.HasAnalyticLights(); }
     uint32_t TextureCount() const { return textures_.Count(); }
     size_t TextureVramBytes() const { return textures_.TotalVramBytes(); }
-    bool HasEnvMap() const { return envMap_.Valid(); }
+    bool HasEnvMap() const { return envMap_.Valid() || !infiniteLightRes_.empty(); }
+    uint32_t InfiniteLightCount() const {
+        return static_cast<uint32_t>(hostInfiniteLights_.size());
+    }
+    uint32_t PortalCount() const { return portalCount_; }
+    bool HasSunDisk() const { return hasSunDisk_ && sunDisk_.enabled != 0u; }
+    size_t EnvVramBytes() const;
     bool HasMatte() const { return hasMatte_; }
     bool HasGlossy() const { return hasGlossy_; }
     bool HasGlassMirror() const { return hasGlassMirror_; }
@@ -199,12 +232,38 @@ private:
     OptixBackend optix_;
     bool usingOptix_ = false;
     LightBVHResource lightBvh_;
-    DeviceBuffer<GpuPunctualLight> dPunctualLights_;
-    uint32_t punctualLightCount_ = 0;
+    DeviceBuffer<uint32_t> dInstanceLightOffsets_;
+    std::vector<uint32_t> allInstLightOffsets_;
+    float probLightBvh_ = 0.0f;
+    float probDirectional_ = 0.0f;
+    float probEnv_ = 0.0f;
+    float probSunDisk_ = 0.0f;
+    Bounds3f worldBounds_;
+    void ExpandSceneAreaLights(const SceneData& scene, std::vector<GpuAreaLight>* outAreaLights);
+    void UpdateInstanceLightOffsets(const SceneData& scene);
+    void UpdateLightCategoryProbs();
+    void UpdatePhysicalSkyOrientationAndScale();
     DeviceBuffer<GpuMaterial> dMaterials_;
     DeviceBuffer<GpuMaterialExt> dMaterialExt_;
     GpuTextureSet textures_;
     EnvMapResource envMap_;
+    std::vector<std::unique_ptr<EnvMapResource>> infiniteLightRes_;
+    std::vector<GpuInfiniteLight> hostInfiniteLights_;
+    DeviceBuffer<GpuInfiniteLight> dInfiniteLights_;
+    DeviceBuffer<GpuPortalLight> dPortals_;
+    uint32_t portalCount_ = 0u;
+    DeviceBuffer<float4> dTransLut_;
+    DeviceBuffer<float4> dMultiScatterLut_;
+    DeviceBuffer<GpuSunDisk> dSunDisk_;
+    GpuSunDisk sunDisk_{};
+    bool hasSunDisk_ = false;
+    DeviceBuffer<GpuAerialPerspective> dAerialPerspective_;
+    GpuAerialPerspective aerialPerspective_{};
+    bool hasAerialPerspective_ = false;
+    bool usePhysicalSky_ = false;
+    Vec3f basePhysicalSunDir_{0.0f, 1.0f, 0.0f};
+    Vec3f baseSunRadiance_{0.0f};
+    Vec3f baseApSunColor_{0.0f};
     bool enableSky_ = false;
     float skyIntensity_ = 1.0f;
     bool hasMatte_ = false;
@@ -241,6 +300,17 @@ private:
 
 // Compute bounding-box camera framing for scenes without an explicit camera
 CameraParams AutoFrameCamera(const SceneData& scene);
+
+PBRT_HD bool SceneHasInfiniteOrSunLight(const DeviceSceneView& scene) {
+    return (scene.infiniteLightCount > 0u && scene.infiniteLights != nullptr) ||
+           (scene.sunDisk != nullptr && scene.sunDisk->enabled != 0u);
+}
+
+PBRT_HD bool SceneHasAnyLight(const DeviceSceneView& scene) {
+    return (scene.lightNodeCount > 0u && scene.lightNodes != nullptr) ||
+           (scene.directionalCount > 0u && scene.directionalIndices != nullptr) ||
+           SceneHasInfiniteOrSunLight(scene);
+}
 
 // Mesh construction helpers
 void AddTriangle(SceneData& scene, const Point3f& v0, const Point3f& v1, const Point3f& v2,

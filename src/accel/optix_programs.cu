@@ -67,6 +67,50 @@ extern "C" __global__ void __raygen__closest_hit() {
     uint64_t mediumStack =
         (params.rays.mediumStack != nullptr) ? params.rays.mediumStack[rIdx] : kEmptyMediumStack;
     float hitT = (triIdx == 0xFFFFFFFFu) ? kInfinity : __uint_as_float(tBits);
+    ExtraPrimHit swEh{};
+    if (params.hasHwExtraPrims == 0u &&
+        (params.scene.curveCount > 0u || params.scene.spherePrimCount > 0u)) {
+        Ray extRay(ray.o, ray.d, hitT);
+        swEh = IntersectExtraPrimitives(extRay, params.scene.curves, params.scene.curveCount,
+                                        params.scene.spherePrims, params.scene.spherePrimCount);
+    }
+    float bestT = swEh.hit ? swEh.t : hitT;
+    if (params.scene.hasAnalyticLights != 0u) {
+        AnalyticLightHit ah{};
+        if (IntersectAnalyticLightsBVH(params.scene, Ray(ray.o, ray.d, bestT), &ah)) {
+            if (params.scene.mediumCount > 0u && params.mediumQ.ox != nullptr &&
+                RayOverlapsAnyMedium(params.scene, ray, ah.t)) {
+                PushMediumRayItem(params.mediumQ, ray, prevNOct, prevPdf, packedPix, mediumStack,
+                                  coneWidth, coneSpread, beta, ah.t, ah.punctualIdx,
+                                  kMediumHitAnalyticInst, ah.uv.x, ah.uv.y,
+                                  Vec3f(ah.normal.x, ah.normal.y, ah.normal.z), rayTime, heroLambda,
+                                  betaW);
+            } else {
+                ProcessAnalyticLightHit(params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix,
+                                        params.depth, ah, mediumStack, params.lightQ, params.film,
+                                        heroLambda, betaW);
+            }
+            return;
+        }
+    }
+
+    if (swEh.hit) {
+        if (params.scene.mediumCount > 0u) {
+            float4 b4 = MakeBeta4(beta, betaW);
+            float4 tr4 = EvaluateMediaTransmittance4(params.scene, Ray(ray.o, ray.d, swEh.t),
+                                                     alphaHash, heroLambda);
+            b4 = Mul4(b4, tr4);
+            beta = BetaVec3(b4);
+            betaW = b4.w;
+        }
+        if (MaxComponent4(MakeBeta4(beta, betaW)) > 1e-6f) {
+            ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, params.depth, rayFlags, swEh,
+                                     mediumStack, coneWidth, coneSpread, params.matteQ,
+                                     params.glossyQ, params.glassMirrorQ, params.specialMatQ,
+                                     params.film, rayTime, heroLambda, betaW);
+        }
+        return;
+    }
 
     if (instIdx == kOptixHitSphereInst || instIdx == kOptixHitCurveInst) {
         ExtraPrimHit eh{};
@@ -136,31 +180,6 @@ extern "C" __global__ void __raygen__closest_hit() {
         return;
     }
 
-    if (params.hasHwExtraPrims == 0u &&
-        (params.scene.curveCount > 0u || params.scene.spherePrimCount > 0u)) {
-        Ray extRay(ray.o, ray.d, hitT);
-        ExtraPrimHit eh =
-            IntersectExtraPrimitives(extRay, params.scene.curves, params.scene.curveCount,
-                                     params.scene.spherePrims, params.scene.spherePrimCount);
-        if (eh.hit) {
-            if (params.scene.mediumCount > 0u) {
-                float4 b4 = MakeBeta4(beta, betaW);
-                float4 tr4 = EvaluateMediaTransmittance4(params.scene, Ray(ray.o, ray.d, eh.t),
-                                                         alphaHash, heroLambda);
-                b4 = Mul4(b4, tr4);
-                beta = BetaVec3(b4);
-                betaW = b4.w;
-            }
-            if (MaxComponent4(MakeBeta4(beta, betaW)) > 1e-6f) {
-                ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, params.depth, rayFlags, eh,
-                                         mediumStack, coneWidth, coneSpread, params.matteQ,
-                                         params.glossyQ, params.glassMirrorQ, params.specialMatQ,
-                                         params.film, rayTime, heroLambda, betaW);
-            }
-            return;
-        }
-    }
-
     float b1 = (triIdx == 0xFFFFFFFFu) ? 0.0f : __uint_as_float(uBits);
     float b2 = (triIdx == 0xFFFFFFFFu) ? 0.0f : __uint_as_float(vBits);
     Vec3f objPError(0.0f);
@@ -185,7 +204,8 @@ extern "C" __global__ void __raygen__closest_hit() {
     }
 
     if (triIdx == 0xFFFFFFFFu) {
-        PushMissItem(params.missQ, ray.d, beta, prevPdf, rayFlags, pix, heroLambda, betaW);
+        PushMissItem(params.missQ, ray.d, beta, prevPdf, rayFlags, pix, heroLambda, betaW, ray.o,
+                     prevNOct);
         return;
     }
 
@@ -310,11 +330,16 @@ extern "C" __global__ void __raygen__shadow() {
                rayTime, OptixVisibilityMask(255),
                OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 1u, 3u,
                1u, occluded, alphaHash);
-    if (params.hasHwExtraPrims == 0u && occluded == 0u &&
-        (params.scene.curveCount > 0u || params.scene.spherePrimCount > 0u)) {
+    if (occluded == 0u) {
         Ray sRay(Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax);
-        if (OccludedExtraPrimitives(sRay, params.scene.curves, params.scene.curveCount,
+        if (params.hasHwExtraPrims == 0u &&
+            (params.scene.curveCount > 0u || params.scene.spherePrimCount > 0u) &&
+            OccludedExtraPrimitives(sRay, params.scene.curves, params.scene.curveCount,
                                     params.scene.spherePrims, params.scene.spherePrimCount)) {
+            occluded = 1u;
+        }
+        if (occluded == 0u && params.scene.hasAnalyticLights != 0u &&
+            OccludedAnalyticLightsBVH(params.scene, sRay)) {
             occluded = 1u;
         }
     }
@@ -332,6 +357,12 @@ extern "C" __global__ void __raygen__shadow() {
         if (params.scene.mediumCount > 0u) {
             Ray sRay(Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax);
             ld4 = Mul4(ld4, EvaluateMediaTransmittance4(params.scene, sRay, alphaHash, heroLambda));
+            if (MeanActive4(ld4, heroLambda) <= 0.0f) return;
+        }
+        if (params.scene.aerialPerspective != nullptr && tMax < 1e20f) {
+            ld4 = ApplyAerialPerspectiveShadow(
+                params.scene.aerialPerspective, params.scene.rgb2specLut,
+                Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax, heroLambda, ld4);
             if (MeanActive4(ld4, heroLambda) <= 0.0f) return;
         }
         if (heroLambda != 0.0f) {

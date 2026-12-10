@@ -5,6 +5,9 @@
 #include "gpu/wavefront_hit_shade.cuh"
 #include "gpu/wavefront_launchers.hpp"
 #include "gpu/wavefront_queues.cuh"
+#include "lights/env_map.cuh"
+#include "lights/light_eval.cuh"
+#include "lights/physical_sky.cuh"
 #include "materials/material.cuh"
 #include "materials/medium_stack.cuh"
 #include "scene/scene.hpp"
@@ -70,10 +73,154 @@ PBRT_D void PushShadowRay(ShadowRayQueue::View q, const Ray& ray, const Vec3f& l
     PushShadowRaySlot(q, ray, ld, pix, rayTime, heroLambda, ldW);
 }
 
-PBRT_HD float LightCategoryProb(const DeviceSceneView& scene) {
-    int n = (scene.envMap.valid ? 1 : 0) + (scene.lightCount > 0u ? 1 : 0) +
-            (scene.punctualLightCount > 0u ? 1 : 0);
-    return (n > 0) ? (1.0f / static_cast<float>(n)) : 0.0f;
+struct UnifiedNeeSample {
+    Vec3f wi{0.0f};
+    Vec3f radiance{0.0f};
+    Point3f shadowOrig{0.0f};
+    float tMax = kInfinity;
+    float pdf = 0.0f;
+    int32_t spdId = -1;
+    bool hasTexScale = false;
+    bool isDelta = false;
+    bool valid = false;
+};
+
+PBRT_D UnifiedNeeSample SampleUnifiedLightNEE(const DeviceSceneView& scene, const Point3f& p,
+                                              float errDist, const Normal3f& ng,
+                                              const Normal3f& nRef, bool hasNormal,
+                                              float uLightPick, const Vec2f& uLightPos,
+                                              bool spectralMode) {
+    UnifiedNeeSample res;
+    bool hasEnv =
+        (scene.infiniteLightCount > 0u && scene.infiniteLights != nullptr && scene.probEnv > 0.0f);
+    bool hasSun =
+        (scene.sunDisk != nullptr && scene.sunDisk->enabled != 0u && scene.probSunDisk > 0.0f);
+    bool hasBvh =
+        (scene.lightNodeCount > 0u && scene.lightNodes != nullptr && scene.probLightBvh > 0.0f);
+    bool hasDir = (scene.directionalCount > 0u && scene.directionalIndices != nullptr &&
+                   scene.directionalCdf != nullptr && scene.directionalPmf != nullptr &&
+                   scene.probDirectional > 0.0f);
+    if (!hasEnv && !hasSun && !hasBvh && !hasDir) return res;
+
+    if (hasEnv && uLightPick < scene.probEnv) {
+        float uEnvPick = Clamp(uLightPick / fmaxf(scene.probEnv, 1e-6f), 0.0f, 0.999999f);
+        Vec3f wi(0.0f);
+        Vec3f rad(0.0f);
+        float envPdf = 0.0f;
+        bool ok = false;
+        if (scene.portalCount == 0u && scene.infiniteLightCount == 1u) {
+            EnvMapSample es = SampleSingleInfiniteLight(scene.infiniteLights[0], uLightPos);
+            ok = es.valid;
+            wi = es.wi;
+            rad = es.radiance;
+            envPdf = es.pdf;
+        } else {
+            ok = SampleInfiniteLightsWithPortalsList(
+                scene.infiniteLights, scene.infiniteLightCount, scene.portals, scene.portalCount, p,
+                nRef, hasNormal, uEnvPick, uLightPos, &wi, &rad, &envPdf);
+        }
+        if (ok) {
+            float lightPdf = envPdf * scene.probEnv;
+            if (lightPdf > 1e-10f) {
+                res.wi = wi;
+                res.radiance = rad;
+                res.shadowOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, wi) : p;
+                res.tMax = kInfinity;
+                res.pdf = lightPdf;
+                res.isDelta = false;
+                res.valid = true;
+            }
+        }
+        return res;
+    }
+
+    if (hasSun && uLightPick < (scene.probEnv + scene.probSunDisk)) {
+        float sunPdf = 0.0f;
+        const GpuSunDisk disk = *scene.sunDisk;
+        Vec3f wi = SampleSunDisk(disk, uLightPos, &sunPdf);
+        float lightPdf = sunPdf * scene.probSunDisk;
+        if (lightPdf > 1e-10f) {
+            Vec3f rad = EvalSunDiskRadiance(disk, wi);
+            if (Luminance(rad) > 0.0f) {
+                res.wi = wi;
+                res.radiance = rad;
+                res.shadowOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, wi) : p;
+                res.tMax = kInfinity;
+                res.pdf = lightPdf;
+                res.isDelta = false;
+                res.valid = true;
+            }
+        }
+        return res;
+    }
+
+    if (hasBvh && uLightPick < (scene.probEnv + scene.probSunDisk + scene.probLightBvh)) {
+        float uBvh = Clamp((uLightPick - scene.probEnv - scene.probSunDisk) /
+                               fmaxf(scene.probLightBvh, 1e-6f),
+                           0.0f, 0.999999f);
+        LightSampleResult ls = SampleLightBVH(
+            scene.lightNodes, scene.lights, scene.punctualLights, scene.lightAliasEntries,
+            scene.lightAliasDescs, scene.textures, scene.textureCount, scene.lightNodeCount, p,
+            errDist, ng, nRef, hasNormal, uBvh, uLightPos);
+        float lightPdf = ls.areaPdf * scene.probLightBvh;
+        if (ls.valid && lightPdf > 1e-9f) {
+            Vec3f rad = ls.radiance;
+            bool hasTex = false;
+            Vec3f texCol(1.0f);
+            if (ls.isPunctual) {
+                if (ls.texScale.x != 1.0f || ls.texScale.y != 1.0f || ls.texScale.z != 1.0f) {
+                    texCol = ls.texScale;
+                    hasTex = true;
+                }
+            } else if (ls.emissiveTexId >= 0 &&
+                       static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
+                float4 emTex = tex2D<float4>(scene.textures[ls.emissiveTexId], ls.uv.x, ls.uv.y);
+                texCol = Vec3f(emTex.x, emTex.y, emTex.z);
+                hasTex = true;
+                rad *= texCol;
+            }
+            if (Luminance(rad) > 0.0f || ls.spdId >= 0) {
+                bool useSpd = (spectralMode && ls.spdId >= 0 && scene.spectralCurves != nullptr &&
+                               static_cast<uint32_t>(ls.spdId) < scene.spectralCurveCount);
+                res.wi = ls.wi;
+                res.radiance = (useSpd && hasTex) ? texCol : rad;
+                res.hasTexScale = (useSpd && hasTex);
+                res.shadowOrig = ls.shadowOrig;
+                res.tMax = ls.tMax;
+                res.pdf = lightPdf;
+                res.spdId = ls.spdId;
+                res.isDelta = ls.isDelta;
+                res.valid = true;
+            }
+        }
+        return res;
+    }
+
+    if (hasDir) {
+        float uDir = Clamp((uLightPick - scene.probEnv - scene.probSunDisk - scene.probLightBvh) /
+                               fmaxf(scene.probDirectional, 1e-6f),
+                           0.0f, 0.999999f);
+        uint32_t dirSlot =
+            SampleDirectionalIndex(scene.directionalCdf, scene.directionalCount, uDir);
+        uint32_t pIdx = scene.directionalIndices[dirSlot];
+        float dirPmf = scene.directionalPmf[dirSlot];
+        if (pIdx < scene.punctualLightCount && scene.punctualLights != nullptr) {
+            const GpuPunctualLight pl = scene.punctualLights[pIdx];
+            float lightPdf = scene.probDirectional * dirPmf;
+            if ((Luminance(pl.colorIntensity) > 0.0f || pl.spdId >= 0) && lightPdf > 1e-10f) {
+                Vec3f dirWi = -Normalize(pl.direction);
+                res.wi = dirWi;
+                res.radiance = pl.colorIntensity;
+                res.shadowOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, dirWi) : p;
+                res.tMax = kInfinity;
+                res.pdf = lightPdf;
+                res.spdId = pl.spdId;
+                res.isDelta = true;
+                res.valid = true;
+            }
+        }
+    }
+    return res;
 }
 
 PBRT_D Vec3f ClampRadiance(const Vec3f& c, float maxLum) {

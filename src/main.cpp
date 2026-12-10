@@ -11,6 +11,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -46,9 +47,7 @@ struct CliOptions {
     std::string bvhCachePath;
     pbrt::BuiltinSceneId scene = pbrt::BuiltinSceneId::kCornell;
     std::vector<std::string> sceneFiles;
-    std::string envFile;
-    float envIntensity = 1.0f;
-    float envRotDeg = 0.0f;
+    pbrt::SceneLightingCliOverrides lighting;
     uint32_t width = 1280;
     uint32_t height = 720;
     bool widthSpecified = false;
@@ -64,13 +63,6 @@ struct CliOptions {
     bool hasCamFov = false;
     float camFov = 42.0f;
     float exposure = 0.0f;
-    bool hasSkyIntensity = false;
-    float skyIntensity = 1.0f;
-    bool hasEnvIntensity = false;
-    bool hasSun = false;
-    pbrt::Vec3f sunDir{0.25f, 0.95f, 0.20f};
-    pbrt::Vec3f sunColor{1.0f, 0.94f, 0.84f};
-    float sunIntensity = 12.0f;
     float lensRadius = 0.0f;
     float focalDistance = 1e6f;
     bool hasLensRadius = false;
@@ -78,10 +70,6 @@ struct CliOptions {
     uint32_t spp = 64;
     int maxDepth = 8;
     int sssMaxSteps = 128;
-    bool physicalSky = false;
-    float sunElevationDeg = 25.0f;
-    float sunAzimuthDeg = 45.0f;
-    float skyTurbidity = 2.0f;
     pbrt::PixelFilterType pixelFilter = pbrt::PixelFilterType::kGaussian;
     float filterRadius = 1.5f;
     bool filterRadiusSpecified = false;
@@ -91,67 +79,43 @@ struct CliOptions {
     float indirectClamp = 0.0f;
     pbrt::TonemapMode tonemap = pbrt::TonemapMode::kACES;
     bool exrMultilayer = false;
-    float fogDensity = 0.0f;
-    float fogG = 0.3f;
     float animTime = 0.0f;
     float shutterTime = 0.0f;
     std::string outputPng = "render.png";
     std::string outputExr;
 };
 
-pbrt::Vec3f ParseVec3Arg(const std::string& val, const char* flag) {
+std::vector<float> ParseFloatListArg(const std::string& val, int expectedCount, const char* flag) {
     const char* cur = val.c_str();
     char* endPtr = nullptr;
-    float comps[3]{};
-    for (int i = 0; i < 3; ++i) {
-        comps[i] = std::strtof(cur, &endPtr);
+    std::vector<float> vals(static_cast<size_t>(expectedCount), 0.0f);
+    for (int i = 0; i < expectedCount; ++i) {
+        vals[static_cast<size_t>(i)] = std::strtof(cur, &endPtr);
         if (endPtr == cur) {
-            std::fprintf(stderr, "Invalid %s value '%s' (expected x,y,z)\n", flag, val.c_str());
+            std::fprintf(stderr, "Invalid %s value '%s' (expected %d comma-separated floats)\n",
+                         flag, val.c_str(), expectedCount);
             std::exit(EXIT_FAILURE);
         }
-        if (i < 2) {
+        if (i + 1 < expectedCount) {
             if (*endPtr != ',') {
-                std::fprintf(stderr, "Invalid %s value '%s' (expected x,y,z)\n", flag, val.c_str());
+                std::fprintf(stderr, "Invalid %s value '%s' (expected %d comma-separated floats)\n",
+                             flag, val.c_str(), expectedCount);
                 std::exit(EXIT_FAILURE);
             }
             cur = endPtr + 1;
         }
     }
     if (*endPtr != '\0') {
-        std::fprintf(stderr, "Invalid %s value '%s' (expected x,y,z)\n", flag, val.c_str());
+        std::fprintf(stderr, "Invalid %s value '%s' (expected %d comma-separated floats)\n", flag,
+                     val.c_str(), expectedCount);
         std::exit(EXIT_FAILURE);
     }
-    return pbrt::Vec3f(comps[0], comps[1], comps[2]);
+    return vals;
 }
 
-void ApplyLightingOverrides(const CliOptions& opt, pbrt::SceneData* sceneData) {
-    if (opt.hasSkyIntensity) {
-        sceneData->enableSky = true;
-        sceneData->skyIntensity = opt.skyIntensity;
-    } else if (opt.hasEnvIntensity && opt.envFile.empty() && sceneData->enableSky) {
-        sceneData->skyIntensity = opt.envIntensity;
-    }
-    if (opt.physicalSky) {
-        sceneData->usePhysicalSky = true;
-        sceneData->physicalSky.sunElevationDeg = opt.sunElevationDeg;
-        sceneData->physicalSky.sunAzimuthDeg = opt.sunAzimuthDeg;
-        sceneData->physicalSky.turbidity = opt.skyTurbidity;
-    }
-    if (opt.hasSun && opt.sunIntensity > 0.0f) {
-        pbrt::GpuPunctualLight sun{};
-        sun.type = static_cast<uint32_t>(pbrt::PunctualLightType::kDirectional);
-        float len2 = pbrt::LengthSquared(opt.sunDir);
-        pbrt::Vec3f toSun =
-            (len2 > 1e-12f) ? pbrt::Normalize(opt.sunDir) : pbrt::Vec3f(0.0f, 1.0f, 0.0f);
-        sun.direction = -toSun;
-        sun.colorIntensity = opt.sunColor * opt.sunIntensity;
-        sceneData->punctualLights.push_back(sun);
-    }
-    if (opt.fogDensity > 0.0f) {
-        pbrt::Vec3f sigmaS(opt.fogDensity * 0.9f);
-        pbrt::Vec3f sigmaA(opt.fogDensity * 0.1f);
-        sceneData->media.push_back(pbrt::MakeHomogeneousMedium(sigmaA, sigmaS, opt.fogG, 60.0f));
-    }
+pbrt::Vec3f ParseVec3Arg(const std::string& val, const char* flag) {
+    std::vector<float> comps = ParseFloatListArg(val, 3, flag);
+    return pbrt::Vec3f(comps[0], comps[1], comps[2]);
 }
 
 CliOptions ParseArgs(int argc, char** argv) {
@@ -188,26 +152,73 @@ CliOptions ParseArgs(int argc, char** argv) {
             opt.camFov = std::stof(nextStr("--cam-fov"));
             opt.hasCamFov = true;
         } else if (a == "--env") {
-            opt.envFile = nextStr("--env");
+            opt.lighting.envMapPath = nextStr("--env");
         } else if (a == "--env-intensity") {
-            opt.envIntensity = std::stof(nextStr("--env-intensity"));
-            opt.hasEnvIntensity = true;
+            opt.lighting.envIntensity = std::stof(nextStr("--env-intensity"));
+            opt.lighting.hasEnvIntensity = true;
         } else if (a == "--env-rot") {
-            opt.envRotDeg = std::stof(nextStr("--env-rot"));
+            opt.lighting.envRotDeg = std::stof(nextStr("--env-rot"));
+            opt.lighting.hasEnvRot = true;
+        } else if (a == "--env-tint") {
+            opt.lighting.envTint = ParseVec3Arg(nextStr("--env-tint"), "--env-tint");
+            opt.lighting.hasEnvTint = true;
+        } else if (a == "--env-rot3d") {
+            opt.lighting.envRotEulerDeg = ParseVec3Arg(nextStr("--env-rot3d"), "--env-rot3d");
+            opt.lighting.hasEnvRot3D = true;
+        } else if (a == "--portal") {
+            std::vector<float> f = ParseFloatListArg(nextStr("--portal"), 12, "--portal");
+            pbrt::GpuPortalLight portal = pbrt::MakePortalLight(
+                pbrt::Point3f(f[0], f[1], f[2]), pbrt::Point3f(f[3], f[4], f[5]),
+                pbrt::Point3f(f[6], f[7], f[8]), pbrt::Point3f(f[9], f[10], f[11]));
+            if (portal.area > 1e-8f) {
+                opt.lighting.portals.push_back(portal);
+            }
         } else if (a == "--exposure") {
             opt.exposure = std::stof(nextStr("--exposure"));
         } else if (a == "--sky-intensity") {
-            opt.skyIntensity = std::stof(nextStr("--sky-intensity"));
-            opt.hasSkyIntensity = true;
+            opt.lighting.skyIntensity = std::stof(nextStr("--sky-intensity"));
+            opt.lighting.hasSkyIntensity = true;
         } else if (a == "--sun-dir") {
-            opt.sunDir = ParseVec3Arg(nextStr("--sun-dir"), "--sun-dir");
-            opt.hasSun = true;
+            opt.lighting.sunDir = ParseVec3Arg(nextStr("--sun-dir"), "--sun-dir");
+            opt.lighting.hasSun = true;
+            opt.lighting.hasSunDir = true;
         } else if (a == "--sun-intensity") {
-            opt.sunIntensity = std::stof(nextStr("--sun-intensity"));
-            opt.hasSun = true;
+            opt.lighting.sunIntensity = std::stof(nextStr("--sun-intensity"));
+            opt.lighting.hasSun = true;
+            opt.lighting.hasSunIntensity = true;
         } else if (a == "--sun-color") {
-            opt.sunColor = ParseVec3Arg(nextStr("--sun-color"), "--sun-color");
-            opt.hasSun = true;
+            opt.lighting.sunColor = ParseVec3Arg(nextStr("--sun-color"), "--sun-color");
+            opt.lighting.hasSun = true;
+            opt.lighting.hasSunColor = true;
+        } else if (a == "--ies") {
+            opt.lighting.iesFile = nextStr("--ies");
+        } else if (a == "--ies-pos") {
+            opt.lighting.iesPos = ParseVec3Arg(nextStr("--ies-pos"), "--ies-pos");
+        } else if (a == "--ies-dir") {
+            opt.lighting.iesDir = ParseVec3Arg(nextStr("--ies-dir"), "--ies-dir");
+        } else if (a == "--ies-intensity") {
+            opt.lighting.iesIntensity = std::stof(nextStr("--ies-intensity"));
+        } else if (a == "--ies-color") {
+            opt.lighting.iesColor = ParseVec3Arg(nextStr("--ies-color"), "--ies-color");
+        } else if (a == "--ies-tilt") {
+            opt.lighting.iesTiltDeg = std::stof(nextStr("--ies-tilt"));
+        } else if (a == "--gobo") {
+            opt.lighting.goboFile = nextStr("--gobo");
+        } else if (a == "--gobo-pos") {
+            opt.lighting.goboPos = ParseVec3Arg(nextStr("--gobo-pos"), "--gobo-pos");
+        } else if (a == "--gobo-dir") {
+            opt.lighting.goboDir = ParseVec3Arg(nextStr("--gobo-dir"), "--gobo-dir");
+        } else if (a == "--gobo-fov") {
+            opt.lighting.goboFovDeg = std::stof(nextStr("--gobo-fov"));
+        } else if (a == "--gobo-aspect") {
+            opt.lighting.goboAspect = std::stof(nextStr("--gobo-aspect"));
+            opt.lighting.hasGoboAspect = true;
+        } else if (a == "--gobo-roll") {
+            opt.lighting.goboRollDeg = std::stof(nextStr("--gobo-roll"));
+        } else if (a == "--gobo-intensity") {
+            opt.lighting.goboIntensity = std::stof(nextStr("--gobo-intensity"));
+        } else if (a == "--gobo-color") {
+            opt.lighting.goboColor = ParseVec3Arg(nextStr("--gobo-color"), "--gobo-color");
         } else if (a == "--width") {
             opt.width = static_cast<uint32_t>(std::stoul(nextStr("--width")));
             opt.widthSpecified = true;
@@ -288,16 +299,52 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--bvh-cache") {
             opt.bvhCachePath = nextStr("--bvh-cache");
         } else if (a == "--physical-sky") {
-            opt.physicalSky = true;
+            opt.lighting.physicalSky = true;
         } else if (a == "--sun-elevation") {
-            opt.sunElevationDeg = std::stof(nextStr("--sun-elevation"));
-            opt.physicalSky = true;
+            opt.lighting.sunElevationDeg = std::stof(nextStr("--sun-elevation"));
+            opt.lighting.hasSunElevation = true;
+            opt.lighting.physicalSky = true;
         } else if (a == "--sun-azimuth") {
-            opt.sunAzimuthDeg = std::stof(nextStr("--sun-azimuth"));
-            opt.physicalSky = true;
+            opt.lighting.sunAzimuthDeg = std::stof(nextStr("--sun-azimuth"));
+            opt.lighting.hasSunAzimuth = true;
+            opt.lighting.physicalSky = true;
         } else if (a == "--sky-turbidity") {
-            opt.skyTurbidity = std::stof(nextStr("--sky-turbidity"));
-            opt.physicalSky = true;
+            opt.lighting.skyTurbidity = std::stof(nextStr("--sky-turbidity"));
+            opt.lighting.hasSkyTurbidity = true;
+            opt.lighting.physicalSky = true;
+        } else if (a == "--sky-ground-albedo") {
+            opt.lighting.skyGroundAlbedo =
+                ParseVec3Arg(nextStr("--sky-ground-albedo"), "--sky-ground-albedo");
+            opt.lighting.hasSkyGroundAlbedo = true;
+            opt.lighting.physicalSky = true;
+        } else if (a == "--sky-ozone") {
+            opt.lighting.skyOzone = std::stof(nextStr("--sky-ozone"));
+            opt.lighting.hasSkyOzone = true;
+            opt.lighting.physicalSky = true;
+        } else if (a == "--sky-aerosol") {
+            opt.lighting.skyAerosol = std::stof(nextStr("--sky-aerosol"));
+            opt.lighting.hasSkyAerosol = true;
+            opt.lighting.physicalSky = true;
+        } else if (a == "--sky-altitude") {
+            opt.lighting.skyAltitude = std::stof(nextStr("--sky-altitude"));
+            opt.lighting.hasSkyAltitude = true;
+            opt.lighting.physicalSky = true;
+        } else if (a == "--sky-sun-radius") {
+            opt.lighting.skySunRadius = std::stof(nextStr("--sky-sun-radius"));
+            opt.lighting.hasSkySunRadius = true;
+            opt.lighting.physicalSky = true;
+        } else if (a == "--sky-sun-intensity") {
+            opt.lighting.skySunIntensity = std::stof(nextStr("--sky-sun-intensity"));
+            opt.lighting.hasSkySunIntensity = true;
+            opt.lighting.physicalSky = true;
+        } else if (a == "--sky-aerial-perspective") {
+            opt.lighting.skyAerial = (std::stoi(nextStr("--sky-aerial-perspective")) != 0);
+            opt.lighting.hasSkyAerial = true;
+            opt.lighting.physicalSky = true;
+        } else if (a == "--sky-aerial-scale") {
+            opt.lighting.skyAerialScale = std::stof(nextStr("--sky-aerial-scale"));
+            opt.lighting.hasSkyAerialScale = true;
+            opt.lighting.physicalSky = true;
         } else if (a == "--filter") {
             std::string flt = nextStr("--filter");
             if (flt == "box") {
@@ -340,9 +387,9 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--exr-multilayer") {
             opt.exrMultilayer = true;
         } else if (a == "--fog-density") {
-            opt.fogDensity = std::stof(nextStr("--fog-density"));
+            opt.lighting.fogDensity = std::stof(nextStr("--fog-density"));
         } else if (a == "--fog-g") {
-            opt.fogG = std::stof(nextStr("--fog-g"));
+            opt.lighting.fogG = std::stof(nextStr("--fog-g"));
         } else if (a == "--anim-time") {
             opt.animTime = std::stof(nextStr("--anim-time"));
         } else if (a == "--shutter-time") {
@@ -369,15 +416,9 @@ int RunHeadless(const CliOptions& opt) {
         sceneData = pbrt::CreateBuiltinScene(opt.scene);
     }
 
-    if (!opt.envFile.empty()) {
-        if (!pbrt::LoadEnvMapFromFile(opt.envFile, &sceneData.envMap)) {
-            return 1;
-        }
-        sceneData.envMapPath = opt.envFile;
+    if (!pbrt::ApplyLightingOverrides(opt.lighting, &sceneData)) {
+        return 1;
     }
-    sceneData.envIntensity = opt.envIntensity;
-    sceneData.envRotationDeg = opt.envRotDeg;
-    ApplyLightingOverrides(opt, &sceneData);
     if (!sceneData.animation.Empty() && opt.shutterTime > 0.0f) {
         pbrt::EvaluateSceneAnimation(&sceneData, opt.animTime + opt.shutterTime);
         std::vector<pbrt::TriGeom> endGeom = sceneData.mesh.geom;
@@ -602,9 +643,7 @@ int main(int argc, char** argv) try {
     pbrt::LaunchOptions lo;
     lo.initialScene = opt.scene;
     lo.sceneFiles = opt.sceneFiles;
-    lo.envMapPath = opt.envFile;
-    lo.envIntensity = opt.envIntensity;
-    lo.envRotDeg = opt.envRotDeg;
+    lo.lighting = opt.lighting;
     lo.width = opt.width;
     lo.height = opt.height;
     lo.maxTexRes = opt.maxTexRes;
@@ -629,22 +668,11 @@ int main(int argc, char** argv) try {
     lo.lensRadius = opt.lensRadius;
     lo.hasFocalDistance = opt.hasFocalDistance;
     lo.focalDistance = opt.focalDistance;
-    lo.hasSkyIntensity = opt.hasSkyIntensity;
-    lo.skyIntensity = opt.skyIntensity;
-    lo.hasEnvIntensity = opt.hasEnvIntensity;
-    lo.hasSun = opt.hasSun;
-    lo.sunDir = opt.sunDir;
-    lo.sunColor = opt.sunColor;
-    lo.sunIntensity = opt.sunIntensity;
     lo.sortRays = opt.sortRays;
     lo.backend = opt.backend;
     lo.bvhCachePath = (opt.bvhCachePath == "auto" && !opt.sceneFiles.empty())
                           ? (opt.sceneFiles.front() + ".bvhcache")
                           : opt.bvhCachePath;
-    lo.physicalSky = opt.physicalSky;
-    lo.sunElevationDeg = opt.sunElevationDeg;
-    lo.sunAzimuthDeg = opt.sunAzimuthDeg;
-    lo.skyTurbidity = opt.skyTurbidity;
     lo.pixelFilter = opt.pixelFilter;
     lo.filterRadius = opt.filterRadius;
     lo.filterSigma = opt.filterSigma;
@@ -654,8 +682,6 @@ int main(int argc, char** argv) try {
     lo.tonemap = opt.tonemap;
     lo.animTime = opt.animTime;
     lo.shutterTime = opt.shutterTime;
-    lo.fogDensity = opt.fogDensity;
-    lo.fogG = opt.fogG;
     lo.enableRestirGI = opt.enableRestirGI;
     lo.enablePathGuiding = opt.enablePathGuiding;
     lo.enableSmsCaustics = opt.enableSmsCaustics;

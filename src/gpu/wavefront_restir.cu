@@ -106,6 +106,80 @@ __global__ __launch_bounds__(128, 6) void CopyGiReservoirTileKernel(RenderTile t
     }
 }
 
+PBRT_D_NOINLINE float4 SampleRestirEnvOrSunCandidate(const DeviceSceneView& scene, float4 pe,
+                                                     uint4 of, float4 pEnvSunPickU2x, float u2y) {
+    float pEnv = pEnvSunPickU2x.x;
+    float pSun = pEnvSunPickU2x.y;
+    float uPick = pEnvSunPickU2x.z;
+    Vec2f u2(pEnvSunPickU2x.w, u2y);
+    uint32_t candLight = 0u;
+    float2 candUV = make_float2(0.0f, 0.0f);
+    float srcPdf = 0.0f;
+    if (scene.infiniteLightCount > 0u && scene.infiniteLights != nullptr && pEnv > 0.0f &&
+        uPick < pEnv) {
+        Point3f p(pe.x, pe.y, pe.z);
+        float errDist = pe.w;
+        Normal3f ng = DecodeOctUnit(of.x);
+        Normal3f ns = DecodeOctUnit(of.y);
+        Vec3f wo = DecodeOctUnit(of.z);
+        if (Dot(ng, wo) < 0.0f) ng = -ng;
+        if (Dot(ns, wo) < 0.0f) ns = -ns;
+        float uEnv = Clamp(uPick / fmaxf(pEnv, 1e-6f), 0.0f, 0.999999f);
+        Point3f infOrig = OffsetRayOriginDist(p, errDist, ng, ns);
+        Vec3f wi(0.0f);
+        float envPdf = 0.0f;
+        if (SampleInfiniteLightsWithPortalsList(scene.infiniteLights, scene.infiniteLightCount,
+                                                scene.portals, scene.portalCount, infOrig, ns, true,
+                                                uEnv, u2, &wi, nullptr, &envPdf) &&
+            envPdf > 1e-8f) {
+            candLight = PackRestirLight(kRestirLightEnv, 0u);
+            candUV = EncodeOctUnitFloat2(wi);
+            srcPdf = envPdf * pEnv;
+        }
+    } else if (scene.sunDisk != nullptr && scene.sunDisk->enabled != 0u && pSun > 0.0f) {
+        float sunPdf = 0.0f;
+        Vec3f wi = SampleSunDisk(*scene.sunDisk, u2, &sunPdf);
+        if (sunPdf > 1e-8f) {
+            candLight = PackRestirLight(kRestirLightEnv, 1u);
+            candUV = EncodeOctUnitFloat2(wi);
+            srcPdf = sunPdf * pSun;
+        }
+    }
+    return make_float4(__uint_as_float(candLight), candUV.x, candUV.y, srcPdf);
+}
+
+PBRT_D_NOINLINE float4 SampleRestirBvhCandidate(const DeviceSceneView& scene, float4 pe, uint4 of,
+                                                float pBvh, float uBvh, Vec2f u2) {
+    Point3f p(pe.x, pe.y, pe.z);
+    float errDist = pe.w;
+    Normal3f ng = DecodeOctUnit(of.x);
+    Normal3f ns = DecodeOctUnit(of.y);
+    Vec3f wo = DecodeOctUnit(of.z);
+    if (Dot(ng, wo) < 0.0f) ng = -ng;
+    if (Dot(ns, wo) < 0.0f) ns = -ns;
+    Point3f bvhOrig = OffsetRayOriginDist(p, errDist, ng, ns);
+    LightSampleResult ls = SampleLightBVH(scene.lightNodes, scene.lights, scene.punctualLights,
+                                          scene.lightAliasEntries, scene.lightAliasDescs,
+                                          scene.textures, scene.textureCount, scene.lightNodeCount,
+                                          bvhOrig, 0.0f, ng, ns, true, uBvh, u2);
+    uint32_t candLight = 0u;
+    float2 candUV = make_float2(0.0f, 0.0f);
+    float srcPdf = 0.0f;
+    if (ls.pmf > 1e-10f) {
+        if (ls.isPunctual) {
+            candLight = PackRestirLight(kRestirLightPunctual, ls.lightIdx);
+            candUV = make_float2(u2.x, u2.y);
+            srcPdf = pBvh * ls.pmf;
+        } else if (ls.valid) {
+            float area = fmaxf(scene.lights[ls.lightIdx].area, 1e-10f);
+            candLight = PackRestirLight(kRestirLightArea, ls.lightIdx);
+            candUV = make_float2(ls.b0, ls.b1);
+            srcPdf = (pBvh * ls.pmf * ls.texPdf) / area;
+        }
+    }
+    return make_float4(__uint_as_float(candLight), candUV.x, candUV.y, srcPdf);
+}
+
 __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
     DeviceSceneView scene, PrimaryGBuffer::View gb, uint32_t pixelCount, uint32_t sampleIdx,
     uint32_t candidateCount, DiReservoirBuffer::View outRes, ShadowRayQueue::View shadowQ) {
@@ -120,23 +194,20 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
     }
 
     float4 pe = gb.posErr[pix];
-    Point3f p(pe.x, pe.y, pe.z);
-    float errDist = pe.w;
     uint4 of = gb.octFrames[pix];
-    Normal3f ng = DecodeOctUnit(of.x);
-    Normal3f ns = DecodeOctUnit(of.y);
-    Vec3f wo = DecodeOctUnit(of.z);
-    if (Dot(ng, wo) < 0.0f) ng = -ng;
-    if (Dot(ns, wo) < 0.0f) ns = -ns;
-    float rayTime = gb.metalCoatTime[pix].w;
 
-    bool hasArea = (scene.lightCount > 0u);
-    bool hasEnv = scene.envMap.valid;
-    bool hasPunctual = (scene.punctualLightCount > 0u);
-    float pCat = LightCategoryProbRestir(scene);
-    float pEnv = hasEnv ? pCat : 0.0f;
-    float pArea = hasArea ? pCat : 0.0f;
-    float pPunct = hasPunctual ? pCat : 0.0f;
+    bool hasEnv =
+        (scene.infiniteLightCount > 0u && scene.infiniteLights != nullptr && scene.probEnv > 0.0f);
+    bool hasSun =
+        (scene.sunDisk != nullptr && scene.sunDisk->enabled != 0u && scene.probSunDisk > 0.0f);
+    bool hasBvh =
+        (scene.lightNodeCount > 0u && scene.lightNodes != nullptr && scene.probLightBvh > 0.0f);
+    bool hasDir = (scene.directionalCount > 0u && scene.directionalIndices != nullptr &&
+                   scene.directionalCdf != nullptr && scene.directionalPmf != nullptr &&
+                   scene.probDirectional > 0.0f);
+    float pEnv = hasEnv ? scene.probEnv : 0.0f;
+    float pSun = hasSun ? scene.probSunDisk : 0.0f;
+    float pBvh = hasBvh ? scene.probLightBvh : 0.0f;
 
     uint32_t seed = HashCombine(pix, 0xA3C59AC3u);
     uint32_t cands = (candidateCount > 0u) ? candidateCount : 1u;
@@ -160,35 +231,28 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
         float2 candUV = make_float2(0.0f, 0.0f);
         float srcPdf = 0.0f;
 
-        if (hasEnv && uPick < pEnv) {
-            EnvMapSample es = SampleEnvMapDir(scene.envMap, u2);
-            if (es.valid && es.pdf > 1e-8f) {
-                candLight = PackRestirLight(kRestirLightEnv, 0u);
-                candUV = EncodeOctUnitFloat2(es.wi);
-                srcPdf = es.pdf * pEnv;
-            }
-        } else if (hasArea && uPick < (pEnv + pArea)) {
-            float uArea = Clamp((uPick - pEnv) / fmaxf(pArea, 1e-6f), 0.0f, 0.999999f);
-            Point3f bvhOrig = OffsetRayOriginDist(p, errDist, ng, ns);
-            LightSampleResult ls = SampleLightBVH(
-                scene.lightNodes, scene.lights, scene.lightNodeCount, bvhOrig, ns, true, uArea, u2);
-            if (ls.valid && ls.pmf > 1e-10f) {
-                float area = fmaxf(scene.lights[ls.lightIdx].area, 1e-10f);
-                Vec2f bary = SampleUniformTriangle(u2);
-                candLight = PackRestirLight(kRestirLightArea, ls.lightIdx);
-                candUV = make_float2(bary.x, bary.y);
-                srcPdf = (pArea * ls.pmf) / area;
-            }
-        } else if (hasPunctual) {
-            float uPunct = Clamp((uPick - pEnv - pArea) / fmaxf(pPunct, 1e-6f), 0.0f, 0.999999f);
-            uint32_t pIdx =
-                static_cast<uint32_t>(uPunct * static_cast<float>(scene.punctualLightCount));
-            if (pIdx >= scene.punctualLightCount) {
-                pIdx = scene.punctualLightCount - 1u;
-            }
+        if ((hasEnv && uPick < pEnv) || (hasSun && uPick < (pEnv + pSun))) {
+            float4 res = SampleRestirEnvOrSunCandidate(scene, pe, of,
+                                                       make_float4(pEnv, pSun, uPick, u2.x), u2.y);
+            candLight = __float_as_uint(res.x);
+            candUV = make_float2(res.y, res.z);
+            srcPdf = res.w;
+        } else if (hasBvh && uPick < (pEnv + pSun + pBvh)) {
+            float uBvh = Clamp((uPick - pEnv - pSun) / fmaxf(pBvh, 1e-6f), 0.0f, 0.999999f);
+            float4 res = SampleRestirBvhCandidate(scene, pe, of, pBvh, uBvh, u2);
+            candLight = __float_as_uint(res.x);
+            candUV = make_float2(res.y, res.z);
+            srcPdf = res.w;
+        } else if (hasDir) {
+            float uDir = Clamp((uPick - pEnv - pSun - pBvh) / fmaxf(scene.probDirectional, 1e-6f),
+                               0.0f, 0.999999f);
+            uint32_t dirSlot =
+                SampleDirectionalIndex(scene.directionalCdf, scene.directionalCount, uDir);
+            uint32_t pIdx = scene.directionalIndices[dirSlot];
+            float dirPmf = scene.directionalPmf[dirSlot];
             candLight = PackRestirLight(kRestirLightPunctual, pIdx);
             candUV = make_float2(u2.x, u2.y);
-            srcPdf = pPunct / static_cast<float>(scene.punctualLightCount);
+            srcPdf = scene.probDirectional * dirPmf;
         }
 
         if (candLight != 0u && srcPdf > 1e-12f) {
@@ -214,6 +278,7 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
     outRes.M[pix] = 1u;
 
     if (W > 0.0f) {
+        float rayTime = gb.metalCoatTime[pix].w;
         float pHat = EvalReSTIRLightSample(scene, gb, pix, chosenLight, chosenUV, &tmpWi,
                                            &tmpContrib, &tmpTMax, &tmpOrig);
         if (pHat > 0.0f) {

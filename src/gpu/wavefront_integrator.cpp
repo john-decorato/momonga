@@ -308,8 +308,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     const uint32_t framePixels = width * height;
     const bool isFullFrame = (tile.x == 0u && tile.y == 0u && tile.w == width && tile.h == height);
     const bool adaptiveActive = (settings.adaptiveThreshold > 0.0f);
-    const bool hasAnyLight =
-        (sceneView.lightCount > 0u || sceneView.punctualLightCount > 0u || sceneView.envMap.valid);
+    const bool hasAnyLight = SceneHasAnyLight(sceneView);
     const bool restirActive = settings.enableRestirDI && isFullFrame && hasAnyLight;
     const uint32_t tilePixels = tile.w * tile.h;
     const bool hasMedia = scene.HasMedia();
@@ -347,7 +346,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
         EnsureRestirGiAllocated(framePixels, visSlotsPerPixel);
     }
     const bool smsActive = settings.enableSmsCaustics && (sceneView.specularPrimCount > 0u) &&
-                           (sceneView.lightCount > 0u || sceneView.punctualLightCount > 0u);
+                           (sceneView.lightNodeCount > 0u || sceneView.directionalCount > 0u);
     if (smsActive) {
         EnsureSmsAllocated(tilePixels);
     }
@@ -362,6 +361,9 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     }
     if (settings.enableSpectral) {
         EnsureSpectralAllocated();
+    }
+    if (sceneView.portalCount > 0u) {
+        missQueue_.EnsurePortal();
     }
 
     PrimaryGBuffer::View activeGbView = (restirActive || restirGiActive)
@@ -482,13 +484,13 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                 filmView, stream_);
         }
 
-        if (sceneView.envMap.valid || sceneView.enableSky) {
+        if (SceneHasInfiniteOrSunLight(sceneView)) {
             kernels::LaunchHandleMissRays(tileGrid, sceneView, missQueue_.GetView(),
                                           static_cast<uint32_t>(depth), settings.indirectClamp,
                                           filmView, stream_);
         }
 
-        if (sceneView.lightCount > 0u) {
+        if (sceneView.lightCount > 0u || sceneView.hasAnalyticLights != 0u) {
             kernels::LaunchHandleAreaLightHits(tileGrid, sceneView, hitLightQueue_.GetView(),
                                                static_cast<uint32_t>(depth), settings.indirectClamp,
                                                filmView, stream_);

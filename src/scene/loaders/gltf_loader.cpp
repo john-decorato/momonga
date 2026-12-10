@@ -1,6 +1,7 @@
 #include "scene/loaders/gltf_loader.hpp"
 
 #include "core/transform.hpp"
+#include "lights/ies_loader.hpp"
 
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
@@ -146,6 +147,65 @@ float SampleWrappedTexLum(const HostTexture& tex, const Vec2f& uv) {
         std::min(tex.height - 1u, static_cast<uint32_t>(v * static_cast<float>(tex.height)));
     Vec4f c = tex.FetchLinearTexel(ix, iy);
     return Luminance(Vec3f(c.x, c.y, c.z));
+}
+
+std::string ExtractExtrasJson(const cgltf_data* data, const cgltf_extras& ex) {
+    if (data != nullptr && data->json != nullptr && ex.start_offset < ex.end_offset) {
+        return std::string(data->json + ex.start_offset, ex.end_offset - ex.start_offset);
+    }
+    if (ex.data != nullptr) {
+        return std::string(ex.data);
+    }
+    return "";
+}
+
+bool TryFindJsonKeyColon(const std::string& json, const char* key, size_t* outValPos) {
+    std::string quoted = std::string("\"") + key + "\"";
+    size_t pos = json.find(quoted);
+    while (pos != std::string::npos) {
+        size_t cur = pos + quoted.size();
+        while (cur < json.size() && std::isspace(static_cast<unsigned char>(json[cur])) != 0) {
+            ++cur;
+        }
+        if (cur < json.size() && json[cur] == ':') {
+            ++cur;
+            while (cur < json.size() && std::isspace(static_cast<unsigned char>(json[cur])) != 0) {
+                ++cur;
+            }
+            *outValPos = cur;
+            return true;
+        }
+        pos = json.find(quoted, pos + quoted.size());
+    }
+    return false;
+}
+
+bool TryExtractJsonString(const std::string& json, const char* key, std::string* outStr) {
+    size_t cur = 0;
+    if (!TryFindJsonKeyColon(json, key, &cur)) return false;
+    if (cur >= json.size() || json[cur] != '"') return false;
+    ++cur;
+    std::string res;
+    while (cur < json.size() && json[cur] != '"') {
+        if (json[cur] == '\\' && cur + 1 < json.size()) {
+            ++cur;
+        }
+        res.push_back(json[cur++]);
+    }
+    if (cur >= json.size() || json[cur] != '"') return false;
+    *outStr = std::move(res);
+    return !outStr->empty();
+}
+
+bool TryExtractJsonFloat(const std::string& json, const char* key, float* outVal) {
+    size_t cur = 0;
+    if (!TryFindJsonKeyColon(json, key, &cur)) return false;
+    const char* start = json.c_str() + cur;
+    char* endPtr = nullptr;
+    float v = std::strtof(start, &endPtr);
+    if (endPtr == start) return false;
+    *outVal = v;
+    return true;
 }
 
 } // namespace
@@ -373,6 +433,16 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
         }
 
         out->materials.push_back(gm);
+        if (Luminance(emit) > 0.0f) {
+            GpuMaterialExt defExt{};
+            InitDefaultMaterialExt(&defExt);
+            if (out->materialExt.size() < out->materials.size()) {
+                out->materialExt.resize(out->materials.size(), defExt);
+            }
+            out->materialExt[meta.matId].emissionColor = emit;
+            out->materialExt[meta.matId].emissionScale = 1.0f;
+            out->materials[meta.matId].flags |= kMatFlagHasExt;
+        }
         matMetaMap[&m] = meta;
     }
 
@@ -496,8 +566,10 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
         }
     }
 
+    int32_t nextBlasLightId = 0;
     auto extractMesh = [&](const cgltf_mesh* mesh, const Mat4f& worldMat, HostTriangleMesh* dstMesh,
                            int32_t animNodeIdx = -1) {
+        if (dstMesh != nullptr) nextBlasLightId = 0;
         Mat4f invMat = worldMat.Inverse();
         bool flipWinding = (worldMat.Determinant3x3() < 0.0f);
         for (cgltf_size pi = 0; pi < mesh->primitives_count; ++pi) {
@@ -624,7 +696,7 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
 
             const GpuMaterial* matPtr =
                 (meta.matId < out->materials.size()) ? &out->materials[meta.matId] : nullptr;
-            bool hasEmit = (dstMesh == nullptr) && (Luminance(meta.emission) > 0.0f);
+            bool hasEmit = (Luminance(meta.emission) > 0.0f);
             auto emitTri = [&](cgltf_size i0, cgltf_size i1, cgltf_size i2) {
                 if (i0 >= vertCount || i1 >= vertCount || i2 >= vertCount) return;
                 if (flipWinding) {
@@ -647,32 +719,6 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                                   ? normals[i2]
                                   : flatN;
 
-                if (dstMesh != nullptr) {
-                    TriGeom tg{};
-                    tg.v0 = p0;
-                    tg.origTriIdx = static_cast<uint32_t>(dstMesh->geom.size());
-                    tg.v1 = p1;
-                    tg.flags = (matPtr != nullptr &&
-                                (matPtr->flags & (kMatFlagAlphaMask | kMatFlagAlphaBlend)) != 0u)
-                                   ? kTriFlagAlphaMask
-                                   : kTriFlagNone;
-                    tg.v2 = p2;
-                    dstMesh->geom.push_back(tg);
-
-                    TriShading ts{};
-                    ts.n0 = Normalize(n0);
-                    ts.n1 = Normalize(n1);
-                    ts.n2 = Normalize(n2);
-                    ts.matId = meta.matId;
-                    ts.lightId = -1;
-                    ts.geomNormal = flatN;
-                    ts.uv0 = uvs[i0];
-                    ts.uv1 = uvs[i1];
-                    ts.uv2 = uvs[i2];
-                    dstMesh->shading.push_back(ts);
-                    return;
-                }
-
                 Vec3f triEmission = meta.emission;
                 float fluxScale = 1.0f;
                 if (hasEmit && meta.emissiveTexId >= 0 &&
@@ -694,6 +740,33 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                     } else {
                         fluxScale = avgLum;
                     }
+                }
+
+                if (dstMesh != nullptr) {
+                    TriGeom tg{};
+                    tg.v0 = p0;
+                    tg.origTriIdx = static_cast<uint32_t>(dstMesh->geom.size());
+                    tg.v1 = p1;
+                    tg.flags = (matPtr != nullptr &&
+                                (matPtr->flags & (kMatFlagAlphaMask | kMatFlagAlphaBlend)) != 0u)
+                                   ? kTriFlagAlphaMask
+                                   : kTriFlagNone;
+                    tg.v2 = p2;
+                    dstMesh->geom.push_back(tg);
+
+                    TriShading ts{};
+                    ts.n0 = Normalize(n0);
+                    ts.n1 = Normalize(n1);
+                    ts.n2 = Normalize(n2);
+                    ts.matId = meta.matId;
+                    ts.lightId =
+                        (hasEmit && Luminance(triEmission) > 0.0f) ? nextBlasLightId++ : -1;
+                    ts.geomNormal = flatN;
+                    ts.uv0 = uvs[i0];
+                    ts.uv1 = uvs[i1];
+                    ts.uv2 = uvs[i2];
+                    dstMesh->shading.push_back(ts);
+                    return;
                 }
 
                 AddTriangle(*out, p0, p1, p2, n0, n1, n2, uvs[i0], uvs[i1], uvs[i2], meta.matId,
@@ -756,16 +829,9 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
         if (useIt == meshUseCount.end() || useIt->second < 2u) continue;
         uint32_t usageCount = useIt->second;
         cgltf_size triCount = 0;
-        bool hasEmissive = false;
         for (cgltf_size pi = 0; pi < mesh->primitives_count; ++pi) {
             const cgltf_primitive& prim = mesh->primitives[pi];
             if (prim.type != cgltf_primitive_type_triangles) continue;
-            if (prim.material != nullptr) {
-                auto mit = matMetaMap.find(prim.material);
-                if (mit != matMetaMap.end() && Luminance(mit->second.emission) > 0.0f) {
-                    hasEmissive = true;
-                }
-            }
             if (prim.indices != nullptr) {
                 triCount += prim.indices->count / 3;
             } else {
@@ -778,7 +844,7 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                 }
             }
         }
-        if (!hasEmissive && (triCount * usageCount >= 64u || usageCount >= 8u)) {
+        if (triCount * usageCount >= 64u || usageCount >= 8u) {
             HostTriangleMesh localMesh;
             extractMesh(mesh, Mat4f::Identity(), &localMesh);
             if (!localMesh.geom.empty()) {
@@ -863,6 +929,8 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                 Vec3f dir = worldMat.TransformVector(Vec3f(0.0f, 0.0f, -1.0f));
                 pl.direction =
                     (LengthSquared(dir) > 1e-12f) ? Normalize(dir) : Vec3f(0.0f, -1.0f, 0.0f);
+                Vec3f eu = worldMat.TransformVector(Vec3f(1.0f, 0.0f, 0.0f));
+                pl.edgeU = (LengthSquared(eu) > 1e-12f) ? Normalize(eu) : Vec3f(1.0f, 0.0f, 0.0f);
                 pl.colorIntensity = colorInt;
                 pl.range = (l->range > 0.0f) ? l->range : 0.0f;
                 if (l->type == cgltf_light_type_directional) {
@@ -876,6 +944,57 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                     if (cosIn < cosOut + 1e-4f) cosIn = cosOut + 1e-4f;
                     pl.cosOuter = cosOut;
                     pl.cosInner = cosIn;
+                }
+
+                std::string extrasJson = ExtractExtrasJson(data, l->extras);
+                if (extrasJson.empty()) {
+                    extrasJson = ExtractExtrasJson(data, node->extras);
+                }
+                if (!extrasJson.empty()) {
+                    std::string iesPathRel;
+                    std::string goboPathRel;
+                    if (TryExtractJsonString(extrasJson, "ies", &iesPathRel) ||
+                        TryExtractJsonString(extrasJson, "iesProfile", &iesPathRel)) {
+                        std::filesystem::path p(iesPathRel);
+                        std::string fullPath =
+                            p.is_relative() ? (baseDir / p).string() : p.string();
+                        HostTexture iesTex;
+                        IESProfileInfo info{};
+                        if (LoadIESProfileFromFile(fullPath, &iesTex, nullptr, &info, 0.0f,
+                                                   baseDir.string())) {
+                            int32_t texId = static_cast<int32_t>(out->textures.size());
+                            out->textures.push_back(std::move(iesTex));
+                            pl.SetProfileTexId(texId);
+                            pl.flags |= kPunctualFlagScalarProfile;
+                            pl.colorIntensity *= info.tiltMultiplier;
+                        }
+                    } else if (TryExtractJsonString(extrasJson, "gobo", &goboPathRel) ||
+                               TryExtractJsonString(extrasJson, "goboTexture", &goboPathRel)) {
+                        std::filesystem::path p(goboPathRel);
+                        std::string fullPath =
+                            p.is_relative() ? (baseDir / p).string() : p.string();
+                        HostTexture goboTex;
+                        if (LoadTextureFromFile(fullPath, true, &goboTex)) {
+                            goboTex.wrap = TextureWrap::kBlack;
+                            goboTex.wrapV = TextureWrap::kBlack;
+                            if (goboTex.height > 0u) {
+                                pl.goboAspect = static_cast<float>(goboTex.width) /
+                                                static_cast<float>(goboTex.height);
+                            }
+                            int32_t texId = static_cast<int32_t>(out->textures.size());
+                            out->textures.push_back(std::move(goboTex));
+                            pl.SetProfileTexId(texId);
+                            pl.flags |= kPunctualFlagGobo;
+                        }
+                    }
+                    float aspectVal = 0.0f;
+                    if (TryExtractJsonFloat(extrasJson, "goboAspect", &aspectVal)) {
+                        pl.goboAspect = std::max(1e-4f, aspectVal);
+                    }
+                    float rollDeg = 0.0f;
+                    if (TryExtractJsonFloat(extrasJson, "goboRoll", &rollDeg)) {
+                        pl.goboRollRad = Radians(rollDeg);
+                    }
                 }
                 out->punctualLights.push_back(pl);
             }

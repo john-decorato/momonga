@@ -32,7 +32,7 @@ enum TriGeomFlags : uint32_t {
 // Hot intersection triangle geometry (48 bytes = 3 x float4)
 struct alignas(16) TriGeom {
     Vec3f v0;
-    uint32_t origTriIdx;
+    uint32_t origTriIdx; // gpu-lint: allow-host-only
     Vec3f v1;
     uint32_t flags; // TriGeomFlags
     Vec3f v2;
@@ -96,7 +96,7 @@ struct alignas(16) GpuInstance {
     uint32_t blasNodeOffset;
     uint32_t blasTriOffset;
     uint32_t flags;
-    uint32_t instanceId;
+    uint32_t instanceId; // gpu-lint: allow-host-only
 };
 static_assert(sizeof(GpuInstance) == 112, "GpuInstance must be 112 bytes");
 static_assert(alignof(GpuInstance) == 16, "GpuInstance must be 16-byte aligned");

@@ -404,9 +404,12 @@ inline
                        SmsCausticResult* outRes) {
     outRes->ld4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (scene.specularPrims == nullptr || scene.specularPrimCount == 0u) return false;
-    bool hasPunct = (scene.punctualLightCount > 0u);
-    bool hasArea = (scene.lightCount > 0u);
-    if (!hasPunct && !hasArea) return false;
+    bool hasBvh =
+        (scene.lightNodeCount > 0u && scene.lightNodes != nullptr && scene.probLightBvh > 0.0f);
+    bool hasDir = (scene.directionalCount > 0u && scene.directionalIndices != nullptr &&
+                   scene.directionalCdf != nullptr && scene.directionalPmf != nullptr &&
+                   scene.probDirectional > 0.0f);
+    if (!hasBvh && !hasDir) return false;
 
     // 1. Area-importance sample a smooth specular primitive via CDF binary search
     float uSpec = SobolSample1D(sampleIdx, 19u, HashCombine(seed, 0xD15EA5E5u));
@@ -482,15 +485,17 @@ inline
         branchWeight = 2.0f;
     }
 
-    // 2. Sample punctual or area light (including spot, directional, textured area)
-    bool usePunctual = false;
-    float lightCatInvPdf = 1.0f;
-    if (hasPunct && hasArea) {
+    // 2. Sample Light BVH (area + finite punctual/analytic) or power-weighted directional light
+    float pSum = (hasBvh ? scene.probLightBvh : 0.0f) + (hasDir ? scene.probDirectional : 0.0f);
+    if (pSum <= 0.0f) return false;
+    float pSelBvh = hasBvh ? (scene.probLightBvh / pSum) : 0.0f;
+    float pSelDir = hasDir ? (scene.probDirectional / pSum) : 0.0f;
+    bool useDir = false;
+    if (hasBvh && hasDir) {
         float uCat = SobolSample1D(sampleIdx, 23u, HashCombine(seed, 0xA24BAED4u));
-        usePunctual = (uCat < 0.5f);
-        lightCatInvPdf = 2.0f;
+        useDir = (uCat >= pSelBvh);
     } else {
-        usePunctual = hasPunct;
+        useDir = hasDir;
     }
 
     Point3f xLight(0.0f, 0.0f, 0.0f);
@@ -499,52 +504,94 @@ inline
     int32_t lightSpdId = -1;
     bool isDirectional = false;
     Vec3f dirToLight(0.0f, 1.0f, 0.0f);
-    float lightInvPdf = lightCatInvPdf;
+    float lightInvPdf = 1.0f;
     uint32_t chosenLightIdx = 0u;
+    bool chosenIsPunctual = false;
     PunctualLightType chosenPunctType = PunctualLightType::kPoint;
+    Normal3f analyticNormal(0.0f, 1.0f, 0.0f);
+    float analyticArea = 0.0f;
+    bool analyticDoubleSided = false;
 
-    if (usePunctual) {
+    if (useDir) {
         float uP = SobolSample1D(sampleIdx, 20u, seed);
-        uint32_t pIdx = static_cast<uint32_t>(uP * static_cast<float>(scene.punctualLightCount));
-        if (pIdx >= scene.punctualLightCount) pIdx = scene.punctualLightCount - 1u;
+        uint32_t loDir = SampleDirectionalIndex(scene.directionalCdf, scene.directionalCount, uP);
+        uint32_t pIdx = scene.directionalIndices[loDir];
+        float dirPmf = scene.directionalPmf[loDir];
+        if (pIdx >= scene.punctualLightCount || scene.punctualLights == nullptr) return false;
+        chosenIsPunctual = true;
         chosenLightIdx = pIdx;
         const GpuPunctualLight& pl = scene.punctualLights[pIdx];
         chosenPunctType = static_cast<PunctualLightType>(pl.type);
-        if (chosenPunctType == PunctualLightType::kDirectional) {
-            isDirectional = true;
-            dirToLight = -Normalize(pl.direction);
-            lightRad = pl.colorIntensity;
-            lightSpdId = pl.spdId;
-            lightInvPdf *= static_cast<float>(scene.punctualLightCount);
-        } else if (chosenPunctType == PunctualLightType::kPoint ||
-                   chosenPunctType == PunctualLightType::kSpot) {
-            xLight = pl.position;
-            lightRad = pl.colorIntensity;
-            lightSpdId = pl.spdId;
-            lightInvPdf *= static_cast<float>(scene.punctualLightCount);
-        } else {
-            return false;
-        }
+        isDirectional = true;
+        dirToLight = -Normalize(pl.direction);
+        lightRad = pl.colorIntensity;
+        lightSpdId = pl.spdId;
+        lightInvPdf = 1.0f / fmaxf(1e-10f, pSelDir * dirPmf);
     } else {
         Vec2f uL = SobolSample2D(sampleIdx, 11u, seed);
         float uPick = SobolSample1D(sampleIdx, 21u, seed);
-        LightSampleResult ls =
-            SampleLightBVH(scene.lightNodes, scene.lights, scene.lightNodeCount, pSpecApprox,
-                           Normal3f(0.0f, 1.0f, 0.0f), false, uPick, uL);
-        if (!ls.valid || ls.pmf <= 1e-6f) return false;
-        chosenLightIdx = ls.lightIdx;
-        xLight = ls.lightPoint;
-        lightRad = ls.radiance;
-        if (ls.emissiveTexId >= 0 && static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
+        LightSampleResult ls = SampleLightBVH(
+            scene.lightNodes, scene.lights, scene.punctualLights, scene.lightAliasEntries,
+            scene.lightAliasDescs, scene.textures, scene.textureCount, scene.lightNodeCount,
+            pSpecApprox, 0.0f, Normal3f(0.0f, 1.0f, 0.0f), Normal3f(0.0f, 1.0f, 0.0f), false, uPick,
+            uL);
+        if (ls.pmf <= 1e-6f) return false;
+        if (ls.isPunctual) {
+            if (ls.lightIdx >= scene.punctualLightCount || scene.punctualLights == nullptr) {
+                return false;
+            }
+            chosenIsPunctual = true;
+            chosenLightIdx = ls.lightIdx;
+            const GpuPunctualLight& pl = scene.punctualLights[ls.lightIdx];
+            chosenPunctType = static_cast<PunctualLightType>(pl.type);
+            lightRad = pl.colorIntensity;
+            lightSpdId = pl.spdId;
+            lightInvPdf = 1.0f / fmaxf(1e-10f, pSelBvh * ls.pmf);
+            analyticDoubleSided = ((pl.flags & kPunctualFlagDoubleSided) != 0u);
+            if (chosenPunctType == PunctualLightType::kPoint ||
+                chosenPunctType == PunctualLightType::kSpot) {
+                xLight = pl.position;
+            } else if (chosenPunctType == PunctualLightType::kSphere) {
+                if (pl.radius <= 1e-5f) return false;
+                analyticNormal = Normalize(SampleUniformSphere(uL));
+                xLight = pl.position + pl.radius * analyticNormal;
+                analyticArea = 4.0f * kPi * pl.radius * pl.radius;
+                analyticDoubleSided = false;
+            } else if (chosenPunctType == PunctualLightType::kDisk) {
+                if (pl.radius <= 1e-5f) return false;
+                analyticNormal = (LengthSquared(pl.direction) > 1e-12f)
+                                     ? Normalize(pl.direction)
+                                     : Normal3f(0.0f, 1.0f, 0.0f);
+                Frame df = Frame::FromZ(analyticNormal);
+                Vec2f d = SampleConcentricDisk(uL) * pl.radius;
+                xLight = pl.position + d.x * df.x + d.y * df.y;
+                analyticArea = kPi * pl.radius * pl.radius;
+            } else if (chosenPunctType == PunctualLightType::kQuad) {
+                Vec3f cProd = Cross(pl.edgeU, pl.edgeV);
+                analyticArea = Length(cProd);
+                if (analyticArea <= 1e-8f) return false;
+                analyticNormal = QuadLightNormal(pl);
+                xLight = pl.position + uL.x * pl.edgeU + uL.y * pl.edgeV;
+            } else {
+                return false;
+            }
+        } else {
+            if (!ls.valid) return false;
+            chosenLightIdx = ls.lightIdx;
+            xLight = ls.lightPoint;
+            lightRad = ls.radiance;
+            if (ls.emissiveTexId >= 0 &&
+                static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
 #if defined(__CUDA_ARCH__)
-            float4 emTex =
-                tex2DLod<float4>(scene.textures[ls.emissiveTexId], ls.uv.x, ls.uv.y, 0.0f);
-            lightTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
-            if (scene.lights[ls.lightIdx].spdId < 0) lightRad *= lightTexScale;
+                float4 emTex =
+                    tex2DLod<float4>(scene.textures[ls.emissiveTexId], ls.uv.x, ls.uv.y, 0.0f);
+                lightTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
+                if (scene.lights[ls.lightIdx].spdId < 0) lightRad *= lightTexScale;
 #endif
+            }
+            lightSpdId = scene.lights[ls.lightIdx].spdId;
+            lightInvPdf = 1.0f / fmaxf(1e-10f, pSelBvh * ls.pmf * ls.texPdf);
         }
-        lightSpdId = scene.lights[ls.lightIdx].spdId;
-        lightInvPdf *= 1.0f / ls.pmf;
     }
 
     // 3. Spectral dispersion IOR update on specular primitive
@@ -589,25 +636,52 @@ inline
         wiLight = toLight / dLight;
     }
 
-    // Apply punctual spotlight / range / IES profile attenuation or area cosLight factor
+    // Apply punctual spotlight / range / IES profile attenuation or area/analytic cosLight factor
     float areaCosWeight = 1.0f;
-    if (usePunctual) {
+    if (chosenIsPunctual) {
         const GpuPunctualLight& pl = scene.punctualLights[chosenLightIdx];
-        if (!isDirectional && pl.range > 0.0f) {
-            float r = dLight / pl.range;
-            float r2 = r * r;
-            float w = Clamp(1.0f - r2 * r2, 0.0f, 1.0f);
-            lightRad *= w * w;
-        }
-        if (chosenPunctType == PunctualLightType::kSpot) {
-            float cosAngle = Dot(pl.direction, -wiLight);
-            float angleScale = 1.0f / fmaxf(0.001f, pl.cosInner - pl.cosOuter);
-            float spot = Clamp((cosAngle - pl.cosOuter) * angleScale, 0.0f, 1.0f);
-            lightRad *= spot * spot;
-        }
-        if (chosenPunctType == PunctualLightType::kPoint ||
-            chosenPunctType == PunctualLightType::kSpot) {
-            lightRad *= EvalPhotometricProfile(pl, -wiLight, scene.textures, scene.textureCount);
+        if (chosenPunctType == PunctualLightType::kSphere ||
+            chosenPunctType == PunctualLightType::kDisk ||
+            chosenPunctType == PunctualLightType::kQuad) {
+            float dotLight = Dot(analyticNormal, -wiLight);
+            float cosLight = analyticDoubleSided ? fabsf(dotLight) : dotLight;
+            if (cosLight <= 1e-5f) return false;
+            areaCosWeight = analyticArea * cosLight;
+            if ((chosenPunctType == PunctualLightType::kSphere ||
+                 chosenPunctType == PunctualLightType::kDisk) &&
+                pl.ProfileTexId() >= 0) {
+                Vec3f prof =
+                    EvalPhotometricProfile(pl, -wiLight, scene.textures, scene.textureCount);
+                lightRad *= prof;
+                lightTexScale *= prof;
+            } else if (chosenPunctType == PunctualLightType::kQuad && pl.ProfileTexId() >= 0) {
+                Vec3f prof = EvalQuadProfileTex(pl, xLight, scene.textures, scene.textureCount);
+                lightRad *= prof;
+                lightTexScale *= prof;
+            }
+        } else {
+            if (!isDirectional && pl.range > 0.0f) {
+                float r = dLight / pl.range;
+                float r2 = r * r;
+                float w = Clamp(1.0f - r2 * r2, 0.0f, 1.0f);
+                lightRad *= w * w;
+                lightTexScale *= w * w;
+            }
+            if (chosenPunctType == PunctualLightType::kSpot &&
+                (pl.flags & kPunctualFlagGobo) == 0u) {
+                float cosAngle = Dot(pl.direction, -wiLight);
+                float angleScale = 1.0f / fmaxf(0.001f, pl.cosInner - pl.cosOuter);
+                float spot = Clamp((cosAngle - pl.cosOuter) * angleScale, 0.0f, 1.0f);
+                lightRad *= spot * spot;
+                lightTexScale *= spot * spot;
+            }
+            if (chosenPunctType == PunctualLightType::kPoint ||
+                chosenPunctType == PunctualLightType::kSpot) {
+                Vec3f prof =
+                    EvalPhotometricProfile(pl, -wiLight, scene.textures, scene.textureCount);
+                lightRad *= prof;
+                lightTexScale *= prof;
+            }
         }
     } else {
         const GpuAreaLight& light = scene.lights[chosenLightIdx];

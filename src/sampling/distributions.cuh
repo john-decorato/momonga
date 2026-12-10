@@ -43,6 +43,13 @@ PBRT_HD Vec2f SampleUniformTriangle(const Vec2f& u) {
     return {1.0f - su0, u.y * su0};
 }
 
+PBRT_HD Vec2f InvertUniformTriangle(float b0, float b1) {
+    float su0 = Clamp(1.0f - b0, 0.0f, 1.0f);
+    float ux = su0 * su0;
+    float uy = (su0 > 1e-7f) ? Clamp(b1 / su0, 0.0f, 1.0f) : 0.0f;
+    return {ux, uy};
+}
+
 PBRT_HD float PowerHeuristic(int nf, float fPdf, int ng, float gPdf) {
     float f = static_cast<float>(nf) * fPdf;
     float g = static_cast<float>(ng) * gPdf;
