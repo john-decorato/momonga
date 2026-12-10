@@ -26,7 +26,9 @@ Iterate fast before paying for a full CUDA test rebuild and sanitizer matrix:
      ```powershell
      powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -FastKernelGate
      ```
-3. **Full Mandatory Gate (Once Fast Loops Are Green)**:
+3. **Fast Visual & Diff Check (Before Paying for Full Sanitizer Matrix)**:
+   - Whenever shading, material, or integrator kernels change, run a quick headless `verify-momonga` render + diff heatmap (and visually inspect the PNGs) right after `-FastKernelGate` and *before* the full sanitizer run so visual bugs (frozen seeds, miswired textures, black pixels) are caught before paying for a full `test_core` + `clang-tidy` + extended sanitizer cycle.
+4. **Full Mandatory Gate (Once Fast Loops and Visual Checks Are Green)**:
    - Run the complete automated verification suite before claiming completion:
      ```powershell
      powershell -ExecutionPolicy Bypass -File scripts/verify.ps1 -ExtendedSanitizer -StrictOracles -RequirePtxas
@@ -42,6 +44,7 @@ Before declaring any BSDF, material, integrator, or milestone change complete:
   - GPU RGB-vs-`--spectral` parity,
   - Primary AOV buffer assertions (`linearAlbedo`, `linearNormal`, `hitSamples`) whenever touching primary hits, alpha/opacity, or pass-through interfaces.
 - **No Unverified Noise Dismissals**: Never dismiss structured regions in a diff heatmap or AOV error map as Monte Carlo noise without isolating per-region signed mean bias against a higher-SPP or reference render.
+- **No Unmeasured Launch-Bounds Occupancy Drops**: Never lower `__launch_bounds__` occupancy (for example `(128, 3)` -> `(128, 2)`) to clear a register spill without benchmarking before/after Mrays/s on `cornell` and `materials` and reporting the occupancy tradeoff.
 - **Read-Only Diff Audit**: Run one read-only `git diff` audit against the milestone spec before the final verification gate to catch unwired struct/material fields, channel mismatches, and untested branches.
 
 ## Full Verification Steps

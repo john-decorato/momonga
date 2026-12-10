@@ -319,6 +319,11 @@ def compute_diff(ref_path: Path, test_path: Path, out_path: Path | None, gain: f
     rmse = math.sqrt(mse)
     mae = float(np.mean(abs_diff))
     max_abs = float(np.max(abs_diff))
+    signed_mean_rgb = [round(float(np.mean(diff[..., c])), 6) for c in range(3)]
+    signed_mean_lum = round(
+        float(0.2126 * signed_mean_rgb[0] + 0.7152 * signed_mean_rgb[1] + 0.0722 * signed_mean_rgb[2]),
+        6,
+    )
 
     peak = float(max(1.0, np.percentile(ref_safe, 99))) if ref_hdr else 1.0
     psnr_db = 120.0 if mse <= 1e-12 else float(20.0 * math.log10(peak) - 10.0 * math.log10(mse))
@@ -352,14 +357,33 @@ def compute_diff(ref_path: Path, test_path: Path, out_path: Path | None, gain: f
     else:
         ssim_val = 1.0
 
-    # Worst 32x32 tile
-    worst_tile = {"tile_x": 0, "tile_y": 0, "pixel_x": 0, "pixel_y": 0, "tile_rmse": round(rmse, 6)}
+    # Worst 32x32 tile by RMSE and by signed per-channel mean bias
+    worst_tile = {
+        "tile_x": 0,
+        "tile_y": 0,
+        "pixel_x": 0,
+        "pixel_y": 0,
+        "tile_rmse": round(rmse, 6),
+        "tile_signed_diff_rgb": signed_mean_rgb,
+    }
+    worst_bias_tile = {
+        "tile_x": 0,
+        "tile_y": 0,
+        "pixel_x": 0,
+        "pixel_y": 0,
+        "tile_max_abs_bias": round(max(abs(v) for v in signed_mean_rgb), 6),
+        "tile_signed_diff_rgb": signed_mean_rgb,
+        "tile_rmse": round(rmse, 6),
+    }
     th = 32
     max_t_rmse = -1.0
+    max_t_bias = -1.0
     for ty in range(0, h, th):
         for tx in range(0, w, th):
             patch = diff[ty : min(ty + th, h), tx : min(tx + th, w)]
             t_rmse = float(np.sqrt(np.mean(patch * patch)))
+            t_bias_rgb = [round(float(np.mean(patch[..., c])), 6) for c in range(3)]
+            t_max_bias = max(abs(v) for v in t_bias_rgb)
             if t_rmse > max_t_rmse:
                 max_t_rmse = t_rmse
                 worst_tile = {
@@ -367,6 +391,18 @@ def compute_diff(ref_path: Path, test_path: Path, out_path: Path | None, gain: f
                     "tile_y": ty // th,
                     "pixel_x": tx,
                     "pixel_y": ty,
+                    "tile_rmse": round(t_rmse, 6),
+                    "tile_signed_diff_rgb": t_bias_rgb,
+                }
+            if t_max_bias > max_t_bias:
+                max_t_bias = t_max_bias
+                worst_bias_tile = {
+                    "tile_x": tx // th,
+                    "tile_y": ty // th,
+                    "pixel_x": tx,
+                    "pixel_y": ty,
+                    "tile_max_abs_bias": round(t_max_bias, 6),
+                    "tile_signed_diff_rgb": t_bias_rgb,
                     "tile_rmse": round(t_rmse, 6),
                 }
 
@@ -392,10 +428,13 @@ def compute_diff(ref_path: Path, test_path: Path, out_path: Path | None, gain: f
         "mae": round(mae, 6),
         "psnr_db": round(psnr_db, 3),
         "ssim": round(ssim_val, 6),
+        "signed_mean_diff_rgb": signed_mean_rgb,
+        "signed_mean_diff_lum": signed_mean_lum,
         "perceptual_srgb_mae": round(perc_mae, 6),
         "perceptual_srgb_p95": round(perc_p95, 6),
         "max_abs_diff": round(max_abs, 6),
         "worst_tile": worst_tile,
+        "worst_bias_tile": worst_bias_tile,
         "heatmap_out": saved_out,
     }
 

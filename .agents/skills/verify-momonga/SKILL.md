@@ -68,7 +68,18 @@ C:\Users\jd537\AppData\Local\Python\bin\python.exe .agents/skills/verify-momonga
   --stats `
   -- --headless --scene cornell --width 256 --height 256 --spp 16 `
      --output build/verify-runs/$RUN_ID/evidence/<feature-id>/<step-name>.png
+
+# Diff two renders (use --ref and --test; optionally assert --min-ssim or --max-ssim):
+C:\Users\jd537\AppData\Local\Python\bin\python.exe .agents/skills/verify-momonga/scripts/verify_momonga.py diff `
+  --run-id $RUN_ID `
+  --feature <feature-id> `
+  --step <diff-step-name> `
+  --ref build/verify-runs/$RUN_ID/evidence/<feature-id>/<ref>.png `
+  --test build/verify-runs/$RUN_ID/evidence/<feature-id>/<test>.png `
+  --min-ssim 0.99
 ```
+
+> **Scene flag gotcha:** `--scene` accepts only built-in scene names (`cornell`, `materials`, `many_lights`, `volumes`, `showcase`) and silently falls back to `cornell` on unrecognized strings. Always pass external `.pbrt`, `.obj`, `.glb`, `.ply`, or `.usda` paths with `--file <path>`.
 
 Harness capabilities:
 - **`render`**: Invokes `build/momonga.exe` with `--headless` (or `--benchmark`), enforces output/cache containment inside `build/verify-runs/<run-id>/`, tracks the child PID in `scratch/pids.json`, enforces `--timeout` (default `120` s), parses Momonga's telemetry line (`GPU`, `Backend`, `Accel`, `Rays`, `Mrays/s`, `Denoise`, `[Adaptive]`, `[TLAS]`), optionally runs `render_inspector.py stats` (`--stats`) and 4x2 AOV contact-sheet export (`--aov-sheet`), and writes a structured proof transcript to `evidence/<feature-id>/<step-name>.json`. Use `--expect-exit 1` when verifying error paths (such as missing scene files or out-of-range `--camera`).

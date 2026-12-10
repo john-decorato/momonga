@@ -95,6 +95,77 @@ CUOBJ_FN_RE = re.compile(r"^\s*Function\s+(\S+):\s*$")
 CUOBJ_REG_RE = re.compile(r"REG:(\d+)")
 CUOBJ_LOCAL_RE = re.compile(r"LOCAL:(\d+)")
 
+STOCHASTIC_SEED_SINK_RE = re.compile(
+    r"\b(EvalLayeredLevel0|EvalLayeredLevel1|EvalLayeredBSDF|EvalLayeredBSDFWithBottom|"
+    r"SampleLayeredBSDF|SampleLayeredBSDFWithBottom|LayeredSpecCall)\s*[({]"
+)
+UINT32_DECL_RE = re.compile(r"\buint32_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);")
+
+
+def check_stochastic_rng_seeds(path: Path, lines: list[tuple[int, str, str]]) -> list[str]:
+    """Catch QMC scramble seeds (missing sampleIdx) passed into stochastic layered PRNG sinks."""
+    parts_low = [part.lower() for part in path.parts]
+    if "gpu" not in parts_low:
+        return []
+
+    errors: list[str] = []
+    # Scan multi-line statements grouped by ';' within each __global__ kernel body
+    in_global = False
+    brace_depth = 0
+    static_seeds: set[str] = set()
+    stmt_buf: list[str] = []
+    stmt_start_line = 1
+
+    def flush_stmt(stmt: str, start_line: int) -> None:
+        m_decl = UINT32_DECL_RE.search(stmt)
+        if m_decl:
+            var_name = m_decl.group(1)
+            rhs = m_decl.group(2)
+            if "seed" in var_name.lower():
+                if "sampleidx" in rhs.lower() or "samplekey" in rhs.lower():
+                    static_seeds.discard(var_name)
+                else:
+                    static_seeds.add(var_name)
+        if static_seeds:
+            m_sink = STOCHASTIC_SEED_SINK_RE.search(stmt)
+            if m_sink:
+                args_part = stmt[m_sink.end() :]
+                for s_var in sorted(static_seeds):
+                    if re.search(rf"(?<![A-Za-z0-9_.>]){re.escape(s_var)}(?![A-Za-z0-9_])", args_part):
+                        errors.append(
+                            f"{path}:{start_line}: static per-pixel seed '{s_var}' (no sampleIdx) "
+                            f"passed into stochastic '{m_sink.group(1)}'; mix sampleIdx into a "
+                            "per-sample seed"
+                        )
+
+    for line_no, code, _raw in lines:
+        stripped = code.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "__global__" in code:
+            in_global = True
+            brace_depth = 0
+            static_seeds.clear()
+            stmt_buf.clear()
+        if not in_global:
+            continue
+
+        if not stmt_buf:
+            stmt_start_line = line_no
+        stmt_buf.append(stripped)
+        if ";" in stripped:
+            full_stmt = " ".join(stmt_buf)
+            flush_stmt(full_stmt, stmt_start_line)
+            stmt_buf.clear()
+
+        brace_depth += code.count("{") - code.count("}")
+        if brace_depth <= 0 and "}" in code:
+            in_global = False
+            static_seeds.clear()
+            stmt_buf.clear()
+
+    return errors
+
 
 def strip_comments_and_strings(text: str) -> list[tuple[int, str, str]]:
     """Return list of (1-based line_num, stripped_code, raw_line)."""
@@ -402,6 +473,9 @@ def check_file(path: Path) -> list[str]:
     if "tests" in [part.lower() for part in path.parts]:
         errors.extend(check_test_aov_downloads(path, lines))
 
+    if is_cuda_file:
+        errors.extend(check_stochastic_rng_seeds(path, lines))
+
     return errors
 
 
@@ -544,8 +618,8 @@ def check_ptxas_log(
                 summary.extend(fb_summary)
             else:
                 msg = (
-                    f"0 production wavefront_kernels.cu ptxas entries found in '{log_path}' "
-                    "(pass --ptxas-exe build/momonga.exe or rebuild wavefront_kernels.cu)"
+                    f"0 production wavefront_*.cu ptxas entries found in '{log_path}' "
+                    "(pass --ptxas-exe build/momonga.exe or rebuild wavefront_*.cu)"
                 )
                 errors.append(msg)
         elif not summary:
@@ -601,7 +675,7 @@ def main() -> int:
         "--ptxas-exe",
         type=Path,
         default=None,
-        help="Binary to inspect via cuobjdump -res-usage when --require-ptxas sees an incremental build without wavefront_kernels.cu (defaults to <root>/build/momonga.exe).",
+        help="Binary to inspect via cuobjdump -res-usage when --require-ptxas sees an incremental build without wavefront_*.cu (defaults to <root>/build/momonga.exe).",
     )
     parser.add_argument(
         "--check-warnings",
