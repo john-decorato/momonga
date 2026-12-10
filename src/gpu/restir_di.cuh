@@ -527,7 +527,7 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         SampledWavelengths sw = ReconstructHeroWavelengths(heroLambda);
         float4 f4 =
             EvalMaterialBsdfSpectral4<4>(scene, mat, gb.matId[pix], woLocal, wiLocal, heroLambda,
-                                         0u, 1.0f, mat.eta, kEmptyMediumStack, true, nullptr);
+                                         0u, 1.0f, mat.eta, kAirSpectralMediumIds, true, nullptr);
         float4 rad4 = EvalRgbOrSpd4Sw(scene, rad, lightSpdId, sw);
         if (lightSpdId >= 0 && (lType == kRestirLightArea || lType == kRestirLightPunctual) &&
             (lightTexScale.x != 1.0f || lightTexScale.y != 1.0f || lightTexScale.z != 1.0f)) {

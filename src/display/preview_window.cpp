@@ -1112,6 +1112,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 if (inInteractiveMode) {
                     dispSettings.maxDepth =
                         std::min(snap.settings.maxDepth, snap.interactiveMaxDepth);
+                    dispSettings.volumeMaxDepth =
+                        std::min(snap.settings.volumeMaxDepth, snap.interactiveMaxDepth);
                 }
                 bool preserveEmpty = (!inInteractiveMode && completedSpp == 0u &&
                                       activeW == fullW && activeH == fullH);
@@ -1157,6 +1159,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
 
             RenderSettings interSettings = snap.settings;
             interSettings.maxDepth = std::min(snap.settings.maxDepth, snap.interactiveMaxDepth);
+            interSettings.volumeMaxDepth =
+                std::min(snap.settings.volumeMaxDepth, snap.interactiveMaxDepth);
             if (interSettings.aovMode == AOVViewMode::kDenoised) {
                 interSettings.aovMode = AOVViewMode::kBeauty;
             }
@@ -1814,6 +1818,8 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     ctrl.width = width;
     ctrl.height = height;
     ctrl.settings.maxDepth = std::clamp(opts.maxDepth, 1, 64);
+    ctrl.settings.volumeMaxDepth = std::clamp(opts.volumeMaxDepth, 0, 64);
+    ctrl.settings.enableEquiangular = opts.enableEquiangular;
     ctrl.settings.exposure = opts.exposure;
     ctrl.settings.sortRays = opts.sortRays;
     ctrl.settings.enableRestirDI = opts.enableRestir;
@@ -2261,7 +2267,13 @@ int RunInteractivePreview(const LaunchOptions& opts) {
             if (ImGui::SliderInt("Max Bounces", &uiSettings.maxDepth, 1, 64)) {
                 resetChanged = true;
             }
+            if (ImGui::SliderInt("Volume Max Depth", &uiSettings.volumeMaxDepth, 0, 64)) {
+                resetChanged = true;
+            }
             if (ImGui::SliderInt("RR Start Depth", &uiSettings.rrStartDepth, 1, 32)) {
+                resetChanged = true;
+            }
+            if (ImGui::Checkbox("Equiangular Sampling", &uiSettings.enableEquiangular)) {
                 resetChanged = true;
             }
 
@@ -2371,12 +2383,13 @@ int RunInteractivePreview(const LaunchOptions& opts) {
                                    "%.3f");
             }
 
-            const char* aovNames[] = {"Beauty",       "Denoised",      "Albedo AOV", "Normal AOV",
-                                      "Depth Z",      "World Pos",     "Roughness",  "Metallic",
-                                      "Object ID",    "Direct",        "Indirect",   "Motion Vec",
-                                      "Sample Count", "Adaptive Error"};
+            const char* aovNames[] = {
+                "Beauty",       "Denoised",       "Albedo AOV", "Normal AOV",
+                "Depth Z",      "World Pos",      "Roughness",  "Metallic",
+                "Object ID",    "Direct",         "Indirect",   "Motion Vec",
+                "Sample Count", "Adaptive Error", "Volume",     "Volume Scatter"};
             int aovIdx = static_cast<int>(uiSettings.aovMode);
-            if (ImGui::Combo("View AOV", &aovIdx, aovNames, 14)) {
+            if (ImGui::Combo("View AOV", &aovIdx, aovNames, 16)) {
                 uiSettings.aovMode = static_cast<AOVViewMode>(aovIdx);
                 displayChanged = true;
             }

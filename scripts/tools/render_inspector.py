@@ -138,6 +138,8 @@ def read_exr(path: Path) -> dict[str, Any]:
     _add_scalar_layer("depth", "depth.Z")
     _add_rgb_layer("direct", "direct.R", "direct.G", "direct.B")
     _add_rgb_layer("indirect", "indirect.R", "indirect.G", "indirect.B")
+    _add_rgb_layer("volume", "volume.R", "volume.G", "volume.B")
+    _add_rgb_layer("volumeScatter", "volumeScatter.R", "volumeScatter.G", "volumeScatter.B")
     _add_scalar_layer("roughness", "roughness.Y")
 
     # Group any remaining channels by dotted prefix
@@ -454,6 +456,10 @@ def make_aov_sheet(exr_path: Path, out_path: Path) -> dict[str, Any]:
         ("roughness", "Roughness"),
         ("diagnostics", "Diagnostics (G=ok,R=NaN/Inf,M=Neg,Y=FF)"),
     ]
+    if "volume" in layers and float(np.max(np.nan_to_num(layers["volume"], nan=0.0))) > 1e-6:
+        panel_specs.append(("volume", "Volume"))
+        if "volumeScatter" in layers:
+            panel_specs.append(("volumeScatter", "Volume Scatter"))
 
     tiles: list[Image.Image] = []
     included: list[str] = []
@@ -486,7 +492,7 @@ def make_aov_sheet(exr_path: Path, out_path: Path) -> dict[str, Any]:
             continue
 
         included.append(key)
-        if key in ("beauty", "direct", "indirect"):
+        if key in ("beauty", "direct", "indirect", "volume", "volumeScatter"):
             vis = tonemap_aces_approx(arr)
         elif key == "albedo":
             vis = linear_to_srgb(np.nan_to_num(arr, nan=0.0))
@@ -509,7 +515,8 @@ def make_aov_sheet(exr_path: Path, out_path: Path) -> dict[str, Any]:
         tiles.append(_draw_labeled_tile(vis, label))
 
     tw, th = tiles[0].size
-    sheet = Image.new("RGB", (tw * 4, th * 2), (16, 16, 20))
+    rows = (len(tiles) + 3) // 4
+    sheet = Image.new("RGB", (tw * 4, th * rows), (16, 16, 20))
     for i, tile in enumerate(tiles):
         col = i % 4
         row = i // 4

@@ -133,8 +133,12 @@ struct alignas(16) GpuMaterialExt {
     int32_t sssMfpTexId;      // 4B (-1 if unset; RGB/scalar texture modulating sssMeanFreePath)
     float sssScale;           // 4B (Physical multiplier on sssMeanFreePath, default 1.0f)
     float sssDwivediWeight;   // 4B (Dwivedi MIS blend weight [0..1] when sssMode==0, default 0.5f)
+    int32_t insideMediumId;   // 4B (-1 if unset; mesh-bounded interior medium)
+    int32_t outsideMediumId;  // 4B (-1 if unset; exterior medium on back-face exit)
+    uint32_t padMedium0;      // 4B
+    uint32_t padMedium1;      // 4B
 };
-static_assert(sizeof(GpuMaterialExt) == 176, "GpuMaterialExt must be 176 bytes");
+static_assert(sizeof(GpuMaterialExt) == 192, "GpuMaterialExt must be 192 bytes");
 static_assert(alignof(GpuMaterialExt) == 16, "GpuMaterialExt must be 16-byte aligned");
 
 PBRT_HD void InitDefaultMaterialExt(GpuMaterialExt* ext) {
@@ -176,6 +180,10 @@ PBRT_HD void InitDefaultMaterialExt(GpuMaterialExt* ext) {
     ext->sssMfpTexId = -1;
     ext->sssScale = 1.0f;
     ext->sssDwivediWeight = 0.5f;
+    ext->insideMediumId = -1;
+    ext->outsideMediumId = -1;
+    ext->padMedium0 = 0u;
+    ext->padMedium1 = 0u;
 }
 
 PBRT_HD bool MaterialExtHasNonDefault(const GpuMaterialExt& ext) {
@@ -193,7 +201,8 @@ PBRT_HD bool MaterialExtHasNonDefault(const GpuMaterialExt& ext) {
            ext.hairSigmaA.y != 0.0f || ext.hairSigmaA.z != 0.0f || ext.hairColorMode != 0u ||
            ext.hairCuticleAngle != 2.0f || ext.hairMedullaWeight != 0.0f ||
            ext.hairMedullaRadius != 0.5f || ext.hairDualScatter != 0.0f || ext.sssMode != 0u ||
-           ext.sssMfpTexId >= 0 || ext.sssScale != 1.0f || ext.sssDwivediWeight != 0.5f;
+           ext.sssMfpTexId >= 0 || ext.sssScale != 1.0f || ext.sssDwivediWeight != 0.5f ||
+           ext.insideMediumId >= 0 || ext.outsideMediumId >= 0;
 }
 
 struct BSDFSample {

@@ -3,6 +3,7 @@
 #include "core/cuda_check.cuh"
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
+#include "materials/medium_stack.cuh"
 
 #include <cstdint>
 
@@ -15,6 +16,8 @@ inline constexpr uint32_t kPixelFlagMediumScatter = 1u << 28u;
 inline constexpr uint32_t kPixelFlagSubsurface = 1u << 29u;
 inline constexpr uint32_t kPixelFlagSpecular = 1u << 30u;
 inline constexpr uint32_t kPixelFlagRestirHandled = 1u << 31u;
+inline constexpr uint32_t kShadowFlagPrimaryVolScatter = 1u << 28u;
+inline constexpr uint32_t kShadowFlagVolume = 1u << 29u;
 inline constexpr uint32_t kShadowFlagDirect = 1u << 30u;
 
 inline constexpr uint32_t kMatIdMask = 0x07FFFFFFu;
@@ -28,6 +31,8 @@ inline constexpr uint32_t kSssFlagBurleyProbe = 1u << 0u;
 inline constexpr uint32_t kSssFlagBurleyAxisShift = 1u;
 inline constexpr uint32_t kSssFlagBurleyAxisMask = 3u << kSssFlagBurleyAxisShift;
 
+inline constexpr uint32_t kMaxInterfacePassThrough = 16u;
+
 PBRT_HD uint32_t PackRayPixelFlags(uint32_t pix, uint32_t flags) {
     return (pix & kPixelIdxMask) | (flags & ~kPixelIdxMask);
 }
@@ -37,6 +42,30 @@ PBRT_HD uint32_t UnpackRayPixel(uint32_t packed) {
 PBRT_HD uint32_t UnpackRayFlags(uint32_t packed) {
     return packed & ~kPixelIdxMask;
 }
+PBRT_HD uint32_t PackRayDepthState(uint32_t surfaceDepth, uint32_t passThroughCount,
+                                   uint32_t volDepth = 0u) {
+    return (surfaceDepth & 0xFFu) | ((passThroughCount & 0xFFu) << 8u) |
+           ((volDepth & 0xFFu) << 16u);
+}
+PBRT_HD uint32_t UnpackSurfaceDepth(uint32_t depthState) {
+    return depthState & 0xFFu;
+}
+PBRT_HD uint32_t UnpackPassThroughCount(uint32_t depthState) {
+    return (depthState >> 8u) & 0xFFu;
+}
+PBRT_HD uint32_t UnpackVolDepth(uint32_t depthState) {
+    return (depthState >> 16u) & 0xFFu;
+}
+PBRT_HD uint32_t PackHitFlagsWithDepth(uint32_t rayFlags, uint32_t surfaceDepth,
+                                       uint32_t volDepth = 0u) {
+    return (rayFlags & ~kPixelIdxMask) | (surfaceDepth & 0xFFu) | ((volDepth & 0xFFu) << 8u);
+}
+PBRT_HD uint32_t UnpackHitSurfaceDepth(uint32_t hitFlags) {
+    return hitFlags & 0xFFu;
+}
+PBRT_HD uint32_t UnpackHitVolDepth(uint32_t hitFlags) {
+    return (hitFlags >> 8u) & 0xFFu;
+}
 
 struct RayQueue {
     DeviceBuffer<float> ox, oy, oz;
@@ -44,8 +73,10 @@ struct RayQueue {
     DeviceBuffer<float> betaR, betaG, betaB;
     DeviceBuffer<uint32_t> prevNOct;
     DeviceBuffer<float> prevPdf;
-    DeviceBuffer<uint32_t> pixelIdx; // bits 0..28: pixelIdx, 29: SSS, 30: spec, 31: ReSTIR
-    DeviceBuffer<uint64_t> mediumStack;
+    DeviceBuffer<uint32_t> pixelIdx; // bits 0..25: pixelIdx, 26..31: flags
+    DeviceBuffer<uint32_t> medStackIds;
+    DeviceBuffer<uint64_t> medStackMeta;
+    DeviceBuffer<uint32_t> rayDepthState;
     DeviceBuffer<float> coneWidth;
     DeviceBuffer<float> coneSpread;
     DeviceBuffer<float> rayTime;
@@ -69,13 +100,23 @@ struct RayQueue {
         prevNOct.Resize(cap);
         prevPdf.Resize(cap);
         pixelIdx.Resize(cap);
-        mediumStack.Resize(cap);
+        rayDepthState.Resize(cap);
+        if (medStackMeta.Size() > 0u) {
+            medStackMeta.Resize(cap);
+            medStackIds.Resize(static_cast<size_t>(cap) * kMaxMediumStackDepth);
+        }
         coneWidth.Resize(cap);
         coneSpread.Resize(cap);
         rayTime.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
         if (betaW.Size() > 0u) betaW.Resize(cap);
         count.Resize(1);
+    }
+
+    void EnsureMediumStackAllocated() {
+        if (capacity > 0u && medStackMeta.Size() < capacity) medStackMeta.Resize(capacity);
+        size_t needIds = static_cast<size_t>(capacity) * kMaxMediumStackDepth;
+        if (needIds > 0u && medStackIds.Size() < needIds) medStackIds.Resize(needIds);
     }
 
     void EnsureSpectral() {
@@ -96,7 +137,9 @@ struct RayQueue {
         uint32_t* prevNOct;
         float* prevPdf;
         uint32_t* pixelIdx;
-        uint64_t* mediumStack;
+        uint32_t* medStackIds;
+        uint64_t* medStackMeta;
+        uint32_t* rayDepthState;
         float* coneWidth;
         float* coneSpread;
         float* rayTime;
@@ -107,11 +150,28 @@ struct RayQueue {
     };
 
     View GetView() {
-        return {ox.Data(),          oy.Data(),        oz.Data(),         dx.Data(),
-                dy.Data(),          dz.Data(),        betaR.Data(),      betaG.Data(),
-                betaB.Data(),       prevNOct.Data(),  prevPdf.Data(),    pixelIdx.Data(),
-                mediumStack.Data(), coneWidth.Data(), coneSpread.Data(), rayTime.Data(),
-                heroLambda.Data(),  betaW.Data(),     count.Data(),      capacity};
+        return {ox.Data(),
+                oy.Data(),
+                oz.Data(),
+                dx.Data(),
+                dy.Data(),
+                dz.Data(),
+                betaR.Data(),
+                betaG.Data(),
+                betaB.Data(),
+                prevNOct.Data(),
+                prevPdf.Data(),
+                pixelIdx.Data(),
+                medStackIds.Data(),
+                medStackMeta.Data(),
+                rayDepthState.Data(),
+                coneWidth.Data(),
+                coneSpread.Data(),
+                rayTime.Data(),
+                heroLambda.Data(),
+                betaW.Data(),
+                count.Data(),
+                capacity};
     }
 };
 
@@ -288,7 +348,9 @@ struct MaterialEvalQueue {
     DeviceBuffer<float> uvX, uvY;
     DeviceBuffer<uint32_t> matIdFlags; // bits 0..28: matId, 29: fromNonSms, 30: bitanNeg, 31: tan
     DeviceBuffer<uint32_t> pixelIdx;
-    DeviceBuffer<uint64_t> mediumStack;
+    DeviceBuffer<uint32_t> medStackIds;
+    DeviceBuffer<uint64_t> medStackMeta;
+    DeviceBuffer<uint32_t> rayDepthState;
     DeviceBuffer<float> coneWidth;
     DeviceBuffer<float> coneSpread;
     DeviceBuffer<float> coneFootprint;
@@ -318,7 +380,11 @@ struct MaterialEvalQueue {
         uvY.Resize(cap);
         matIdFlags.Resize(cap);
         pixelIdx.Resize(cap);
-        mediumStack.Resize(cap);
+        rayDepthState.Resize(cap);
+        if (medStackMeta.Size() > 0u) {
+            medStackMeta.Resize(cap);
+            medStackIds.Resize(static_cast<size_t>(cap) * kMaxMediumStackDepth);
+        }
         coneWidth.Resize(cap);
         coneSpread.Resize(cap);
         coneFootprint.Resize(cap);
@@ -327,6 +393,12 @@ struct MaterialEvalQueue {
         if (betaW.Size() > 0u) betaW.Resize(cap);
         if (objectId.Size() > 0u) objectId.Resize(cap);
         count.Resize(1);
+    }
+
+    void EnsureMediumStackAllocated() {
+        if (capacity > 0u && medStackMeta.Size() < capacity) medStackMeta.Resize(capacity);
+        size_t needIds = static_cast<size_t>(capacity) * kMaxMediumStackDepth;
+        if (needIds > 0u && medStackIds.Size() < needIds) medStackIds.Resize(needIds);
     }
 
     void EnsureSpectral() {
@@ -355,7 +427,9 @@ struct MaterialEvalQueue {
         float* uvY;
         uint32_t* matIdFlags;
         uint32_t* pixelIdx;
-        uint64_t* mediumStack;
+        uint32_t* medStackIds;
+        uint64_t* medStackMeta;
+        uint32_t* rayDepthState;
         float* coneWidth;
         float* coneSpread;
         float* coneFootprint;
@@ -368,13 +442,34 @@ struct MaterialEvalQueue {
     };
 
     View GetView() {
-        return {px.Data(),          py.Data(),         pz.Data(),         errDist.Data(),
-                woOct.Data(),       ngOct.Data(),      nsOct.Data(),      dpduOct.Data(),
-                vcolPacked.Data(),  betaR.Data(),      betaG.Data(),      betaB.Data(),
-                uvX.Data(),         uvY.Data(),        matIdFlags.Data(), pixelIdx.Data(),
-                mediumStack.Data(), coneWidth.Data(),  coneSpread.Data(), coneFootprint.Data(),
-                rayTime.Data(),     heroLambda.Data(), betaW.Data(),      objectId.Data(),
-                count.Data(),       capacity};
+        return {px.Data(),
+                py.Data(),
+                pz.Data(),
+                errDist.Data(),
+                woOct.Data(),
+                ngOct.Data(),
+                nsOct.Data(),
+                dpduOct.Data(),
+                vcolPacked.Data(),
+                betaR.Data(),
+                betaG.Data(),
+                betaB.Data(),
+                uvX.Data(),
+                uvY.Data(),
+                matIdFlags.Data(),
+                pixelIdx.Data(),
+                medStackIds.Data(),
+                medStackMeta.Data(),
+                rayDepthState.Data(),
+                coneWidth.Data(),
+                coneSpread.Data(),
+                coneFootprint.Data(),
+                rayTime.Data(),
+                heroLambda.Data(),
+                betaW.Data(),
+                objectId.Data(),
+                count.Data(),
+                capacity};
     }
 };
 
@@ -391,7 +486,9 @@ struct SssRayQueue {
     DeviceBuffer<uint32_t> sssMatId;
     DeviceBuffer<uint32_t> sssFlags;
     DeviceBuffer<uint32_t> pixelIdx;
-    DeviceBuffer<uint64_t> mediumStack;
+    DeviceBuffer<uint32_t> medStackIds;
+    DeviceBuffer<uint64_t> medStackMeta;
+    DeviceBuffer<uint32_t> rayDepthState;
     DeviceBuffer<float> coneWidth;
     DeviceBuffer<float> coneSpread;
     DeviceBuffer<float> rayTime;
@@ -427,13 +524,23 @@ struct SssRayQueue {
         sssMatId.Resize(cap);
         sssFlags.Resize(cap);
         pixelIdx.Resize(cap);
-        mediumStack.Resize(cap);
+        rayDepthState.Resize(cap);
+        if (medStackMeta.Size() > 0u) {
+            medStackMeta.Resize(cap);
+            medStackIds.Resize(static_cast<size_t>(cap) * kMaxMediumStackDepth);
+        }
         coneWidth.Resize(cap);
         coneSpread.Resize(cap);
         rayTime.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
         if (betaW.Size() > 0u) betaW.Resize(cap);
         count.Resize(1);
+    }
+
+    void EnsureMediumStackAllocated() {
+        if (capacity > 0u && medStackMeta.Size() < capacity) medStackMeta.Resize(capacity);
+        size_t needIds = static_cast<size_t>(capacity) * kMaxMediumStackDepth;
+        if (needIds > 0u && medStackIds.Size() < needIds) medStackIds.Resize(needIds);
     }
 
     void EnsureSpectral() {
@@ -466,7 +573,9 @@ struct SssRayQueue {
         uint32_t* sssMatId;
         uint32_t* sssFlags;
         uint32_t* pixelIdx;
-        uint64_t* mediumStack;
+        uint32_t* medStackIds;
+        uint64_t* medStackMeta;
+        uint32_t* rayDepthState;
         float* coneWidth;
         float* coneSpread;
         float* rayTime;
@@ -477,14 +586,40 @@ struct SssRayQueue {
     };
 
     View GetView() {
-        return {ox.Data(),          oy.Data(),        oz.Data(),         dx.Data(),
-                dy.Data(),          dz.Data(),        tMax.Data(),       entryPx.Data(),
-                entryPy.Data(),     entryPz.Data(),   entryNOct.Data(),  albR.Data(),
-                albG.Data(),        albB.Data(),      mfpR.Data(),       mfpG.Data(),
-                mfpB.Data(),        betaR.Data(),     betaG.Data(),      betaB.Data(),
-                sssObjId.Data(),    sssMatId.Data(),  sssFlags.Data(),   pixelIdx.Data(),
-                mediumStack.Data(), coneWidth.Data(), coneSpread.Data(), rayTime.Data(),
-                heroLambda.Data(),  betaW.Data(),     count.Data(),      capacity};
+        return {ox.Data(),
+                oy.Data(),
+                oz.Data(),
+                dx.Data(),
+                dy.Data(),
+                dz.Data(),
+                tMax.Data(),
+                entryPx.Data(),
+                entryPy.Data(),
+                entryPz.Data(),
+                entryNOct.Data(),
+                albR.Data(),
+                albG.Data(),
+                albB.Data(),
+                mfpR.Data(),
+                mfpG.Data(),
+                mfpB.Data(),
+                betaR.Data(),
+                betaG.Data(),
+                betaB.Data(),
+                sssObjId.Data(),
+                sssMatId.Data(),
+                sssFlags.Data(),
+                pixelIdx.Data(),
+                medStackIds.Data(),
+                medStackMeta.Data(),
+                rayDepthState.Data(),
+                coneWidth.Data(),
+                coneSpread.Data(),
+                rayTime.Data(),
+                heroLambda.Data(),
+                betaW.Data(),
+                count.Data(),
+                capacity};
     }
 };
 
@@ -506,7 +641,9 @@ struct SubsurfaceWalkQueue {
     DeviceBuffer<uint32_t> sssMatId;
     DeviceBuffer<uint32_t> sssFlags;
     DeviceBuffer<uint32_t> pixelIdx;
-    DeviceBuffer<uint64_t> mediumStack;
+    DeviceBuffer<uint32_t> medStackIds;
+    DeviceBuffer<uint64_t> medStackMeta;
+    DeviceBuffer<uint32_t> rayDepthState;
     DeviceBuffer<float> coneWidth;
     DeviceBuffer<float> coneSpread;
     DeviceBuffer<float> rayTime;
@@ -546,13 +683,23 @@ struct SubsurfaceWalkQueue {
         sssMatId.Resize(cap);
         sssFlags.Resize(cap);
         pixelIdx.Resize(cap);
-        mediumStack.Resize(cap);
+        rayDepthState.Resize(cap);
+        if (medStackMeta.Size() > 0u) {
+            medStackMeta.Resize(cap);
+            medStackIds.Resize(static_cast<size_t>(cap) * kMaxMediumStackDepth);
+        }
         coneWidth.Resize(cap);
         coneSpread.Resize(cap);
         rayTime.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
         if (betaW.Size() > 0u) betaW.Resize(cap);
         count.Resize(1);
+    }
+
+    void EnsureMediumStackAllocated() {
+        if (capacity > 0u && medStackMeta.Size() < capacity) medStackMeta.Resize(capacity);
+        size_t needIds = static_cast<size_t>(capacity) * kMaxMediumStackDepth;
+        if (needIds > 0u && medStackIds.Size() < needIds) medStackIds.Resize(needIds);
     }
 
     void EnsureSpectral() {
@@ -589,7 +736,9 @@ struct SubsurfaceWalkQueue {
         uint32_t* sssMatId;
         uint32_t* sssFlags;
         uint32_t* pixelIdx;
-        uint64_t* mediumStack;
+        uint32_t* medStackIds;
+        uint64_t* medStackMeta;
+        uint32_t* rayDepthState;
         float* coneWidth;
         float* coneSpread;
         float* rayTime;
@@ -600,18 +749,44 @@ struct SubsurfaceWalkQueue {
     };
 
     View GetView() {
-        return {px.Data(),         py.Data(),          pz.Data(),
-                hitDist.Data(),    errDist.Data(),     woOct.Data(),
-                ngOct.Data(),      nsOct.Data(),       entryPx.Data(),
-                entryPy.Data(),    entryPz.Data(),     sssEntryNOct.Data(),
-                sssAlbR.Data(),    sssAlbG.Data(),     sssAlbB.Data(),
-                sssMfpR.Data(),    sssMfpG.Data(),     sssMfpB.Data(),
-                sssExitUvX.Data(), sssExitUvY.Data(),  sssConeFootprint.Data(),
-                betaR.Data(),      betaG.Data(),       betaB.Data(),
-                sssObjId.Data(),   sssMatId.Data(),    sssFlags.Data(),
-                pixelIdx.Data(),   mediumStack.Data(), coneWidth.Data(),
-                coneSpread.Data(), rayTime.Data(),     heroLambda.Data(),
-                betaW.Data(),      count.Data(),       capacity};
+        return {px.Data(),
+                py.Data(),
+                pz.Data(),
+                hitDist.Data(),
+                errDist.Data(),
+                woOct.Data(),
+                ngOct.Data(),
+                nsOct.Data(),
+                entryPx.Data(),
+                entryPy.Data(),
+                entryPz.Data(),
+                sssEntryNOct.Data(),
+                sssAlbR.Data(),
+                sssAlbG.Data(),
+                sssAlbB.Data(),
+                sssMfpR.Data(),
+                sssMfpG.Data(),
+                sssMfpB.Data(),
+                sssExitUvX.Data(),
+                sssExitUvY.Data(),
+                sssConeFootprint.Data(),
+                betaR.Data(),
+                betaG.Data(),
+                betaB.Data(),
+                sssObjId.Data(),
+                sssMatId.Data(),
+                sssFlags.Data(),
+                pixelIdx.Data(),
+                medStackIds.Data(),
+                medStackMeta.Data(),
+                rayDepthState.Data(),
+                coneWidth.Data(),
+                coneSpread.Data(),
+                rayTime.Data(),
+                heroLambda.Data(),
+                betaW.Data(),
+                count.Data(),
+                capacity};
     }
 };
 
@@ -622,7 +797,9 @@ struct MediumRayQueue {
     DeviceBuffer<uint32_t> prevNOct;
     DeviceBuffer<float> prevPdf;
     DeviceBuffer<uint32_t> pixelIdx;
-    DeviceBuffer<uint64_t> mediumStack;
+    DeviceBuffer<uint32_t> medStackIds;
+    DeviceBuffer<uint64_t> medStackMeta;
+    DeviceBuffer<uint32_t> rayDepthState;
     DeviceBuffer<float> coneWidth;
     DeviceBuffer<float> coneSpread;
     DeviceBuffer<float> hitT;
@@ -651,7 +828,11 @@ struct MediumRayQueue {
         prevNOct.Resize(cap);
         prevPdf.Resize(cap);
         pixelIdx.Resize(cap);
-        mediumStack.Resize(cap);
+        rayDepthState.Resize(cap);
+        if (medStackMeta.Size() > 0u) {
+            medStackMeta.Resize(cap);
+            medStackIds.Resize(static_cast<size_t>(cap) * kMaxMediumStackDepth);
+        }
         coneWidth.Resize(cap);
         coneSpread.Resize(cap);
         hitT.Resize(cap);
@@ -666,6 +847,12 @@ struct MediumRayQueue {
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
         if (betaW.Size() > 0u) betaW.Resize(cap);
         count.Resize(1);
+    }
+
+    void EnsureMediumStackAllocated() {
+        if (capacity > 0u && medStackMeta.Size() < capacity) medStackMeta.Resize(capacity);
+        size_t needIds = static_cast<size_t>(capacity) * kMaxMediumStackDepth;
+        if (needIds > 0u && medStackIds.Size() < needIds) medStackIds.Resize(needIds);
     }
 
     void EnsureSpectral() {
@@ -686,7 +873,9 @@ struct MediumRayQueue {
         uint32_t* prevNOct;
         float* prevPdf;
         uint32_t* pixelIdx;
-        uint64_t* mediumStack;
+        uint32_t* medStackIds;
+        uint64_t* medStackMeta;
+        uint32_t* rayDepthState;
         float* coneWidth;
         float* coneSpread;
         float* hitT;
@@ -705,13 +894,127 @@ struct MediumRayQueue {
     };
 
     View GetView() {
-        return {ox.Data(),          oy.Data(),        oz.Data(),         dx.Data(),
-                dy.Data(),          dz.Data(),        betaR.Data(),      betaG.Data(),
-                betaB.Data(),       prevNOct.Data(),  prevPdf.Data(),    pixelIdx.Data(),
-                mediumStack.Data(), coneWidth.Data(), coneSpread.Data(), hitT.Data(),
-                triIdx.Data(),      instIdx.Data(),   b1.Data(),         b2.Data(),
-                errX.Data(),        errY.Data(),      errZ.Data(),       rayTime.Data(),
-                heroLambda.Data(),  betaW.Data(),     count.Data(),      capacity};
+        return {ox.Data(),          oy.Data(),           oz.Data(),
+                dx.Data(),          dy.Data(),           dz.Data(),
+                betaR.Data(),       betaG.Data(),        betaB.Data(),
+                prevNOct.Data(),    prevPdf.Data(),      pixelIdx.Data(),
+                medStackIds.Data(), medStackMeta.Data(), rayDepthState.Data(),
+                coneWidth.Data(),   coneSpread.Data(),   hitT.Data(),
+                triIdx.Data(),      instIdx.Data(),      b1.Data(),
+                b2.Data(),          errX.Data(),         errY.Data(),
+                errZ.Data(),        rayTime.Data(),      heroLambda.Data(),
+                betaW.Data(),       count.Data(),        capacity};
+    }
+};
+
+struct VolumeScatterQueue {
+    DeviceBuffer<float> px, py, pz;
+    DeviceBuffer<float> wox, woy, woz;
+    DeviceBuffer<float> betaR, betaG, betaB;
+    DeviceBuffer<float> betaW;
+    DeviceBuffer<uint32_t> pixelIdx;
+    DeviceBuffer<uint32_t> rayDepthState;
+    DeviceBuffer<uint32_t> mediumIdx;
+    DeviceBuffer<float> gLocal;
+    DeviceBuffer<float> rayTime;
+    DeviceBuffer<float> heroLambda;
+    DeviceBuffer<float> coneWidth;
+    DeviceBuffer<float> coneSpread;
+    DeviceBuffer<float> segOx, segOy, segOz;
+    DeviceBuffer<float> segT0, segT1, scatterT;
+    DeviceBuffer<float> pdfTrans;
+    DeviceBuffer<uint32_t> medStackIds;
+    DeviceBuffer<uint64_t> medStackMeta;
+    DeviceBuffer<uint32_t> count;
+    uint32_t capacity = 0;
+
+    void Resize(uint32_t cap) {
+        if (cap <= capacity) return;
+        capacity = cap;
+        px.Resize(cap);
+        py.Resize(cap);
+        pz.Resize(cap);
+        wox.Resize(cap);
+        woy.Resize(cap);
+        woz.Resize(cap);
+        betaR.Resize(cap);
+        betaG.Resize(cap);
+        betaB.Resize(cap);
+        if (betaW.Size() > 0u) betaW.Resize(cap);
+        pixelIdx.Resize(cap);
+        rayDepthState.Resize(cap);
+        mediumIdx.Resize(cap);
+        gLocal.Resize(cap);
+        rayTime.Resize(cap);
+        if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
+        coneWidth.Resize(cap);
+        coneSpread.Resize(cap);
+        segOx.Resize(cap);
+        segOy.Resize(cap);
+        segOz.Resize(cap);
+        segT0.Resize(cap);
+        segT1.Resize(cap);
+        scatterT.Resize(cap);
+        pdfTrans.Resize(cap);
+        if (medStackMeta.Size() > 0u) {
+            medStackMeta.Resize(cap);
+            medStackIds.Resize(static_cast<size_t>(cap) * kMaxMediumStackDepth);
+        }
+        count.Resize(1);
+    }
+
+    void EnsureMediumStackAllocated() {
+        if (capacity > 0u && medStackMeta.Size() < capacity) medStackMeta.Resize(capacity);
+        size_t needIds = static_cast<size_t>(capacity) * kMaxMediumStackDepth;
+        if (needIds > 0u && medStackIds.Size() < needIds) medStackIds.Resize(needIds);
+    }
+
+    void EnsureSpectral() {
+        if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
+        if (capacity > 0u && betaW.Size() < capacity) betaW.Resize(capacity);
+    }
+
+    struct View {
+        float* px;
+        float* py;
+        float* pz;
+        float* wox;
+        float* woy;
+        float* woz;
+        float* betaR;
+        float* betaG;
+        float* betaB;
+        float* betaW;
+        uint32_t* pixelIdx;
+        uint32_t* rayDepthState;
+        uint32_t* mediumIdx;
+        float* gLocal;
+        float* rayTime;
+        float* heroLambda;
+        float* coneWidth;
+        float* coneSpread;
+        float* segOx;
+        float* segOy;
+        float* segOz;
+        float* segT0;
+        float* segT1;
+        float* scatterT;
+        float* pdfTrans;
+        uint32_t* medStackIds;
+        uint64_t* medStackMeta;
+        uint32_t* count;
+        uint32_t capacity;
+    };
+
+    View GetView() {
+        return {px.Data(),        py.Data(),          pz.Data(),           wox.Data(),
+                woy.Data(),       woz.Data(),         betaR.Data(),        betaG.Data(),
+                betaB.Data(),     betaW.Data(),       pixelIdx.Data(),     rayDepthState.Data(),
+                mediumIdx.Data(), gLocal.Data(),      rayTime.Data(),      heroLambda.Data(),
+                coneWidth.Data(), coneSpread.Data(),  segOx.Data(),        segOy.Data(),
+                segOz.Data(),     segT0.Data(),       segT1.Data(),        scatterT.Data(),
+                pdfTrans.Data(),  medStackIds.Data(), medStackMeta.Data(), count.Data(),
+                capacity};
     }
 };
 
@@ -724,6 +1027,8 @@ struct ShadowRayQueue {
     DeviceBuffer<float> heroLambda;
     DeviceBuffer<float> ldW;
     DeviceBuffer<uint32_t> pixelIdx;
+    DeviceBuffer<uint32_t> medStackIds;
+    DeviceBuffer<uint64_t> medStackMeta;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -744,7 +1049,17 @@ struct ShadowRayQueue {
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
         if (ldW.Size() > 0u) ldW.Resize(cap);
         pixelIdx.Resize(cap);
+        if (medStackMeta.Size() > 0u) {
+            medStackMeta.Resize(cap);
+            medStackIds.Resize(static_cast<size_t>(cap) * kMaxMediumStackDepth);
+        }
         count.Resize(1);
+    }
+
+    void EnsureMediumStackAllocated() {
+        if (capacity > 0u && medStackMeta.Size() < capacity) medStackMeta.Resize(capacity);
+        size_t needIds = static_cast<size_t>(capacity) * kMaxMediumStackDepth;
+        if (needIds > 0u && medStackIds.Size() < needIds) medStackIds.Resize(needIds);
     }
 
     void EnsureSpectral() {
@@ -767,21 +1082,26 @@ struct ShadowRayQueue {
         float* heroLambda;
         float* ldW;
         uint32_t* pixelIdx;
+        uint32_t* medStackIds;
+        uint64_t* medStackMeta;
         uint32_t* count;
         uint32_t capacity;
     };
 
     View GetView() {
-        return {ox.Data(),  oy.Data(),       oz.Data(),      dx.Data(),
-                dy.Data(),  dz.Data(),       tMax.Data(),    ldR.Data(),
-                ldG.Data(), ldB.Data(),      rayTime.Data(), heroLambda.Data(),
-                ldW.Data(), pixelIdx.Data(), count.Data(),   capacity};
+        return {ox.Data(),    oy.Data(),       oz.Data(),          dx.Data(),
+                dy.Data(),    dz.Data(),       tMax.Data(),        ldR.Data(),
+                ldG.Data(),   ldB.Data(),      rayTime.Data(),     heroLambda.Data(),
+                ldW.Data(),   pixelIdx.Data(), medStackIds.Data(), medStackMeta.Data(),
+                count.Data(), capacity};
     }
 };
 
 struct FilmBuffer {
     DeviceBuffer<float> accumR, accumG, accumB;
     DeviceBuffer<float> directR, directG, directB;
+    DeviceBuffer<float> volumeR, volumeG, volumeB;
+    DeviceBuffer<float> volumeScatterR, volumeScatterG, volumeScatterB;
     DeviceBuffer<float> albedoR, albedoG, albedoB;
     DeviceBuffer<float> normalX, normalY, normalZ;
     DeviceBuffer<float> posX, posY, posZ;
@@ -794,6 +1114,8 @@ struct FilmBuffer {
     DeviceBuffer<float> linearColor;
     DeviceBuffer<float> linearDirect;
     DeviceBuffer<float> linearIndirect;
+    DeviceBuffer<float> linearVolume;
+    DeviceBuffer<float> linearVolumeScatter;
     DeviceBuffer<float> linearAlbedo;
     DeviceBuffer<float> linearNormal;
     DeviceBuffer<float> linearPos;
@@ -834,6 +1156,12 @@ struct FilmBuffer {
         directR.Resize(n);
         directG.Resize(n);
         directB.Resize(n);
+        volumeR.Resize(n);
+        volumeG.Resize(n);
+        volumeB.Resize(n);
+        volumeScatterR.Resize(n);
+        volumeScatterG.Resize(n);
+        volumeScatterB.Resize(n);
         albedoR.Resize(n);
         albedoG.Resize(n);
         albedoB.Resize(n);
@@ -852,6 +1180,8 @@ struct FilmBuffer {
         linearColor.Resize(static_cast<size_t>(n) * 3);
         linearDirect.Resize(static_cast<size_t>(n) * 3);
         linearIndirect.Resize(static_cast<size_t>(n) * 3);
+        linearVolume.Resize(static_cast<size_t>(n) * 3);
+        linearVolumeScatter.Resize(static_cast<size_t>(n) * 3);
         linearAlbedo.Resize(static_cast<size_t>(n) * 3);
         linearNormal.Resize(static_cast<size_t>(n) * 3);
         linearPos.Resize(static_cast<size_t>(n) * 3);
@@ -897,6 +1227,12 @@ struct FilmBuffer {
         directR.Zero();
         directG.Zero();
         directB.Zero();
+        volumeR.Zero();
+        volumeG.Zero();
+        volumeB.Zero();
+        volumeScatterR.Zero();
+        volumeScatterG.Zero();
+        volumeScatterB.Zero();
         albedoR.Zero();
         albedoG.Zero();
         albedoB.Zero();
@@ -940,6 +1276,12 @@ struct FilmBuffer {
         directR.ZeroAsync(stream);
         directG.ZeroAsync(stream);
         directB.ZeroAsync(stream);
+        volumeR.ZeroAsync(stream);
+        volumeG.ZeroAsync(stream);
+        volumeB.ZeroAsync(stream);
+        volumeScatterR.ZeroAsync(stream);
+        volumeScatterG.ZeroAsync(stream);
+        volumeScatterB.ZeroAsync(stream);
         albedoR.ZeroAsync(stream);
         albedoG.ZeroAsync(stream);
         albedoB.ZeroAsync(stream);
@@ -983,6 +1325,12 @@ struct FilmBuffer {
         float* directR;
         float* directG;
         float* directB;
+        float* volumeR;
+        float* volumeG;
+        float* volumeB;
+        float* volumeScatterR;
+        float* volumeScatterG;
+        float* volumeScatterB;
         float* albedoR;
         float* albedoG;
         float* albedoB;
@@ -1001,6 +1349,8 @@ struct FilmBuffer {
         float* linearColor;
         float* linearDirect;
         float* linearIndirect;
+        float* linearVolume;
+        float* linearVolumeScatter;
         float* linearAlbedo;
         float* linearNormal;
         float* linearPos;
@@ -1041,6 +1391,12 @@ struct FilmBuffer {
                 directR.Data(),
                 directG.Data(),
                 directB.Data(),
+                volumeR.Data(),
+                volumeG.Data(),
+                volumeB.Data(),
+                volumeScatterR.Data(),
+                volumeScatterG.Data(),
+                volumeScatterB.Data(),
                 albedoR.Data(),
                 albedoG.Data(),
                 albedoB.Data(),
@@ -1059,6 +1415,8 @@ struct FilmBuffer {
                 linearColor.Data(),
                 linearDirect.Data(),
                 linearIndirect.Data(),
+                linearVolume.Data(),
+                linearVolumeScatter.Data(),
                 linearAlbedo.Data(),
                 linearNormal.Data(),
                 linearPos.Data(),

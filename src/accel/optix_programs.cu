@@ -64,8 +64,15 @@ extern "C" __global__ void __raygen__closest_hit() {
 
     float prevPdf = params.rays.prevPdf[rIdx];
     uint32_t prevNOct = params.rays.prevNOct[rIdx];
-    uint64_t mediumStack =
-        (params.rays.mediumStack != nullptr) ? params.rays.mediumStack[rIdx] : kEmptyMediumStack;
+    MediumStackRef medRef{params.rays.medStackIds, params.rays.medStackMeta, params.rays.capacity,
+                          rIdx};
+    uint32_t depthState = (params.rays.rayDepthState != nullptr)
+                              ? params.rays.rayDepthState[rIdx]
+                              : PackRayDepthState(params.depth, 0u);
+    uint32_t surfDepth = UnpackSurfaceDepth(depthState);
+    uint32_t volDepth = UnpackVolDepth(depthState);
+    int32_t stackMedId =
+        LoadTopMediumIdRef(medRef, params.scene.materials, params.scene.materialExt);
     float hitT = (triIdx == 0xFFFFFFFFu) ? kInfinity : __uint_as_float(tBits);
     ExtraPrimHit swEh{};
     if (params.hasHwExtraPrims == 0u &&
@@ -79,15 +86,15 @@ extern "C" __global__ void __raygen__closest_hit() {
         AnalyticLightHit ah{};
         if (IntersectAnalyticLightsBVH(params.scene, Ray(ray.o, ray.d, bestT), &ah)) {
             if (params.scene.mediumCount > 0u && params.mediumQ.ox != nullptr &&
-                RayOverlapsAnyMedium(params.scene, ray, ah.t)) {
-                PushMediumRayItem(params.mediumQ, ray, prevNOct, prevPdf, packedPix, mediumStack,
-                                  coneWidth, coneSpread, beta, ah.t, ah.punctualIdx,
+                RayOverlapsAnyMedium(params.scene, ray, ah.t, stackMedId)) {
+                PushMediumRayItem(params.mediumQ, ray, prevNOct, prevPdf, packedPix, medRef,
+                                  depthState, coneWidth, coneSpread, beta, ah.t, ah.punctualIdx,
                                   kMediumHitAnalyticInst, ah.uv.x, ah.uv.y,
                                   Vec3f(ah.normal.x, ah.normal.y, ah.normal.z), rayTime, heroLambda,
                                   betaW);
             } else {
                 ProcessAnalyticLightHit(params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix,
-                                        params.depth, ah, mediumStack, params.lightQ, params.film,
+                                        depthState, ah, medRef, params.lightQ, params.film,
                                         heroLambda, betaW);
             }
             return;
@@ -98,16 +105,23 @@ extern "C" __global__ void __raygen__closest_hit() {
         if (params.scene.mediumCount > 0u) {
             float4 b4 = MakeBeta4(beta, betaW);
             float4 tr4 = EvaluateMediaTransmittance4(params.scene, Ray(ray.o, ray.d, swEh.t),
-                                                     alphaHash, heroLambda);
+                                                     alphaHash, heroLambda, rayTime);
+            if (stackMedId >= 0 && static_cast<uint32_t>(stackMedId) < params.scene.mediumCount &&
+                params.scene.media[stackMedId].isMeshBounded != 0u) {
+                tr4 = Mul4(tr4, EvaluateSingleMediumTransmittance4(
+                                    params.scene, static_cast<uint32_t>(stackMedId),
+                                    Ray(ray.o, ray.d, swEh.t), alphaHash ^ 0x517CC1B7u, heroLambda,
+                                    rayTime));
+            }
             b4 = Mul4(b4, tr4);
             beta = BetaVec3(b4);
             betaW = b4.w;
         }
         if (MaxComponent4(MakeBeta4(beta, betaW)) > 1e-6f) {
-            ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, params.depth, rayFlags, swEh,
-                                     mediumStack, coneWidth, coneSpread, params.matteQ,
-                                     params.glossyQ, params.glassMirrorQ, params.specialMatQ,
-                                     params.film, rayTime, heroLambda, betaW);
+            ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, depthState, rayFlags, swEh,
+                                     medRef, coneWidth, coneSpread, params.matteQ, params.glossyQ,
+                                     params.glassMirrorQ, params.specialMatQ, params.film, rayTime,
+                                     heroLambda, betaW);
         }
         return;
     }
@@ -166,16 +180,23 @@ extern "C" __global__ void __raygen__closest_hit() {
         if (params.scene.mediumCount > 0u) {
             float4 b4 = MakeBeta4(beta, betaW);
             float4 tr4 = EvaluateMediaTransmittance4(params.scene, Ray(ray.o, ray.d, eh.t),
-                                                     alphaHash, heroLambda);
+                                                     alphaHash, heroLambda, rayTime);
+            if (stackMedId >= 0 && static_cast<uint32_t>(stackMedId) < params.scene.mediumCount &&
+                params.scene.media[stackMedId].isMeshBounded != 0u) {
+                tr4 = Mul4(tr4, EvaluateSingleMediumTransmittance4(
+                                    params.scene, static_cast<uint32_t>(stackMedId),
+                                    Ray(ray.o, ray.d, eh.t), alphaHash ^ 0x517CC1B7u, heroLambda,
+                                    rayTime));
+            }
             b4 = Mul4(b4, tr4);
             beta = BetaVec3(b4);
             betaW = b4.w;
         }
         if (MaxComponent4(MakeBeta4(beta, betaW)) > 1e-6f) {
-            ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, params.depth, rayFlags, eh,
-                                     mediumStack, coneWidth, coneSpread, params.matteQ,
-                                     params.glossyQ, params.glassMirrorQ, params.specialMatQ,
-                                     params.film, rayTime, heroLambda, betaW);
+            ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, depthState, rayFlags, eh, medRef,
+                                     coneWidth, coneSpread, params.matteQ, params.glossyQ,
+                                     params.glassMirrorQ, params.specialMatQ, params.film, rayTime,
+                                     heroLambda, betaW);
         }
         return;
     }
@@ -196,31 +217,31 @@ extern "C" __global__ void __raygen__closest_hit() {
     }
 
     if (params.scene.mediumCount > 0u && params.mediumQ.ox != nullptr &&
-        RayOverlapsAnyMedium(params.scene, ray, hitT)) {
-        PushMediumRayItem(params.mediumQ, ray, prevNOct, prevPdf, packedPix, mediumStack, coneWidth,
-                          coneSpread, beta, hitT, triIdx, instIdx, b1, b2, objPError, rayTime,
-                          heroLambda, betaW);
+        RayOverlapsAnyMedium(params.scene, ray, hitT, stackMedId)) {
+        PushMediumRayItem(params.mediumQ, ray, prevNOct, prevPdf, packedPix, medRef, depthState,
+                          coneWidth, coneSpread, beta, hitT, triIdx, instIdx, b1, b2, objPError,
+                          rayTime, heroLambda, betaW);
         return;
     }
 
     if (triIdx == 0xFFFFFFFFu) {
-        PushMissItem(params.missQ, ray.d, beta, prevPdf, rayFlags, pix, heroLambda, betaW, ray.o,
-                     prevNOct);
+        PushMissItem(params.missQ, ray.d, beta, prevPdf, rayFlags, pix, surfDepth, heroLambda,
+                     betaW, ray.o, prevNOct, volDepth);
         return;
     }
 
     if (params.twoLevel != 0u) {
         ProcessClosestHitSurface<true>(params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix,
-                                       params.depth, triIdx, instIdx, hitT, b1, b2, objPError,
-                                       mediumStack, coneWidth, coneSpread, params.lightQ,
-                                       params.matteQ, params.glossyQ, params.glassMirrorQ,
-                                       params.specialMatQ, params.film, rayTime, heroLambda, betaW);
+                                       depthState, triIdx, instIdx, hitT, b1, b2, objPError, medRef,
+                                       coneWidth, coneSpread, params.lightQ, params.matteQ,
+                                       params.glossyQ, params.glassMirrorQ, params.specialMatQ,
+                                       params.film, rayTime, heroLambda, betaW);
     } else {
-        ProcessClosestHitSurface<false>(
-            params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, params.depth, triIdx,
-            0xFFFFFFFFu, hitT, b1, b2, objPError, mediumStack, coneWidth, coneSpread, params.lightQ,
-            params.matteQ, params.glossyQ, params.glassMirrorQ, params.specialMatQ, params.film,
-            rayTime, heroLambda, betaW);
+        ProcessClosestHitSurface<false>(params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix,
+                                        depthState, triIdx, 0xFFFFFFFFu, hitT, b1, b2, objPError,
+                                        medRef, coneWidth, coneSpread, params.lightQ, params.matteQ,
+                                        params.glossyQ, params.glassMirrorQ, params.specialMatQ,
+                                        params.film, rayTime, heroLambda, betaW);
     }
 }
 
@@ -325,24 +346,260 @@ extern "C" __global__ void __raygen__shadow() {
     uint32_t pix = params.shadowQ.pixelIdx[idx];
     uint32_t alphaHash = HashCombine(pix, HashCombine(params.sampleIdx, 0x9E3779B9u));
 
-    uint32_t occluded = 1u;
-    optixTrace(static_cast<OptixTraversableHandle>(params.traversable), orig, dir, 0.0f, tMax,
-               rayTime, OptixVisibilityMask(255),
-               OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 1u, 3u,
-               1u, occluded, alphaHash);
-    if (occluded == 0u) {
-        Ray sRay(Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax);
-        if (params.hasHwExtraPrims == 0u &&
-            (params.scene.curveCount > 0u || params.scene.spherePrimCount > 0u) &&
-            OccludedExtraPrimitives(sRay, params.scene.curves, params.scene.curveCount,
-                                    params.scene.spherePrims, params.scene.spherePrimCount)) {
-            occluded = 1u;
+    bool useInterfaceLoop = (params.scene.volumeRes != nullptr &&
+                             (params.scene.volumeRes->hasInterfaceMaterials != 0u ||
+                              params.scene.volumeRes->hasMeshBoundedMedia != 0u));
+
+    if (!useInterfaceLoop) {
+        uint32_t occluded = 1u;
+        optixTrace(static_cast<OptixTraversableHandle>(params.traversable), orig, dir, 0.0f, tMax,
+                   rayTime, OptixVisibilityMask(255),
+                   OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 1u,
+                   3u, 1u, occluded, alphaHash);
+        if (occluded == 0u) {
+            Ray sRay(Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax);
+            if (params.hasHwExtraPrims == 0u &&
+                (params.scene.curveCount > 0u || params.scene.spherePrimCount > 0u) &&
+                OccludedExtraPrimitives(sRay, params.scene.curves, params.scene.curveCount,
+                                        params.scene.spherePrims, params.scene.spherePrimCount)) {
+                occluded = 1u;
+            }
+            if (occluded == 0u && params.scene.hasAnalyticLights != 0u &&
+                OccludedAnalyticLightsBVH(params.scene, sRay)) {
+                occluded = 1u;
+            }
         }
-        if (occluded == 0u && params.scene.hasAnalyticLights != 0u &&
-            OccludedAnalyticLightsBVH(params.scene, sRay)) {
-            occluded = 1u;
+
+        if (params.restirOccluded != nullptr) {
+            params.restirOccluded[pix] = static_cast<uint8_t>(occluded);
+        } else if (occluded == 0u) {
+            uint32_t dstPix = UnpackRayPixel(pix);
+            bool isDirect = (pix & kShadowFlagDirect) != 0u;
+            Vec3f ld(params.shadowQ.ldR[idx], params.shadowQ.ldG[idx], params.shadowQ.ldB[idx]);
+            float heroLambda =
+                (params.shadowQ.heroLambda != nullptr) ? params.shadowQ.heroLambda[idx] : 0.0f;
+            float ldW = (params.shadowQ.ldW != nullptr) ? params.shadowQ.ldW[idx] : 0.0f;
+            float4 ld4 = MakeBeta4(ld, ldW);
+            if (params.scene.mediumCount > 0u) {
+                Ray sRay(Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax);
+                ld4 = Mul4(ld4, EvaluateMediaTransmittance4(params.scene, sRay, alphaHash,
+                                                            heroLambda, rayTime));
+                if (MeanActive4(ld4, heroLambda) <= 0.0f) return;
+            }
+            if (params.shadowQ.medStackMeta != nullptr && tMax < 1e20f) {
+                uint32_t topDielId =
+                    LoadTopDielectricMatId(params.shadowQ.medStackIds, params.shadowQ.medStackMeta,
+                                           params.shadowQ.capacity, idx, params.scene.materials);
+                if (topDielId != kAirMediumEntry) {
+                    ld4 = Mul4(ld4,
+                               EvalBeerLambertSpectral4(params.scene, topDielId, tMax, heroLambda));
+                    if (MeanActive4(ld4, heroLambda) <= 0.0f) return;
+                }
+            }
+            if (params.scene.aerialPerspective != nullptr && tMax < 1e20f) {
+                ld4 = ApplyAerialPerspectiveShadow(
+                    params.scene.aerialPerspective, params.scene.rgb2specLut,
+                    Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax, heroLambda,
+                    ld4);
+                if (MeanActive4(ld4, heroLambda) <= 0.0f) return;
+            }
+            if (heroLambda != 0.0f) {
+                ld = SpectralToLinearRGB4(ld4, heroLambda);
+            } else {
+                ld = BetaVec3(ld4);
+            }
+            AddFilmRadiance(params.film, dstPix, ld, isDirect);
+            if ((pix & kShadowFlagVolume) != 0u) {
+                AddFilmVolumeRadiance(params.film, dstPix, ld,
+                                      (pix & kShadowFlagPrimaryVolScatter) != 0u);
+            }
         }
+        return;
     }
+
+    // Bounded 16-crossing kInterface + mesh-bounded medium shadow traversal
+    Point3f orig0(orig.x, orig.y, orig.z);
+    Vec3f dirV(dir.x, dir.y, dir.z);
+    Point3f curO = orig0;
+    float remT = tMax;
+    float heroLambda =
+        (params.shadowQ.heroLambda != nullptr) ? params.shadowQ.heroLambda[idx] : 0.0f;
+    MediumStack curStack = LoadMediumStack(params.shadowQ.medStackIds, params.shadowQ.medStackMeta,
+                                           params.shadowQ.capacity, idx);
+    float4 totalTr4 = (heroLambda == 0.0f)
+                          ? make_float4(1.0f, 1.0f, 1.0f, 0.0f)
+                          : ((heroLambda < 0.0f) ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
+                                                 : make_float4(1.0f, 1.0f, 1.0f, 1.0f));
+    uint32_t occluded = 0u;
+    bool finished = false;
+
+    for (uint32_t crossing = 0u; crossing < kMaxInterfacePassThrough; ++crossing) {
+        uint32_t triIdx = 0xFFFFFFFFu;
+        uint32_t instIdx = 0xFFFFFFFFu;
+        uint32_t tBits = 0u;
+        uint32_t uBits = 0u;
+        uint32_t vBits = 0u;
+        optixTrace(static_cast<OptixTraversableHandle>(params.traversable),
+                   make_float3(curO.x, curO.y, curO.z), dir, 0.0f, remT, rayTime,
+                   OptixVisibilityMask(255), OPTIX_RAY_FLAG_NONE, 0u, 3u, 0u, triIdx, instIdx,
+                   tBits, uBits, vBits, alphaHash);
+
+        bool optixHit = (triIdx != 0xFFFFFFFFu);
+        float hitT = optixHit ? __uint_as_float(tBits) : remT;
+        ExtraPrimHit swEh{};
+        if (params.hasHwExtraPrims == 0u &&
+            (params.scene.curveCount > 0u || params.scene.spherePrimCount > 0u)) {
+            swEh = IntersectExtraPrimitives(Ray(curO, dirV, hitT), params.scene.curves,
+                                            params.scene.curveCount, params.scene.spherePrims,
+                                            params.scene.spherePrimCount);
+        }
+        float bestT = swEh.hit ? swEh.t : hitT;
+        if (params.scene.hasAnalyticLights != 0u &&
+            OccludedAnalyticLightsBVH(params.scene, Ray(curO, dirV, bestT))) {
+            occluded = 1u;
+            finished = true;
+            break;
+        }
+
+        bool hasHit = swEh.hit || optixHit;
+        float segT = hasHit ? bestT : remT;
+        if (params.restirOccluded == nullptr) {
+            uint32_t segSeed = alphaHash ^ (crossing * 0x9E3779B9u);
+            totalTr4 = Mul4(
+                totalTr4, EvalShadowSegmentTransmittance4(params.scene, Ray(curO, dirV, segT),
+                                                          curStack, segSeed, heroLambda, rayTime));
+            if (MaxComponent4(totalTr4) < 1e-5f) {
+                occluded = 1u;
+                finished = true;
+                break;
+            }
+        }
+        if (!hasHit) {
+            finished = true;
+            break;
+        }
+
+        if (swEh.hit) {
+            if (static_cast<MaterialType>(params.scene.materials[swEh.matId].type) !=
+                MaterialType::kInterface) {
+                occluded = 1u;
+                finished = true;
+                break;
+            }
+            bool entering = (Dot(swEh.ng, -dirV) > 0.0f);
+            curStack = ResolveMediumInterfaceTransition(
+                curStack, swEh.matId, entering, params.scene.materials, params.scene.materialExt,
+                0xFFFFFFFFu, params.scene.media);
+            Point3f nextO = OffsetRayOriginDist(swEh.p, swEh.errDist, swEh.ng, dirV);
+            if (remT < 1e20f) {
+                float adv = fmaxf(swEh.t, Dot(nextO - curO, dirV));
+                remT -= adv;
+                if (remT <= 1e-5f) {
+                    finished = true;
+                    break;
+                }
+            }
+            curO = nextO;
+            continue;
+        }
+
+        if (instIdx == kOptixHitSphereInst) {
+            const GpuSpherePrim sp = params.scene.spherePrims[triIdx];
+            if (static_cast<MaterialType>(params.scene.materials[sp.matId].type) !=
+                MaterialType::kInterface) {
+                occluded = 1u;
+                finished = true;
+                break;
+            }
+            float r = fmaxf(1e-6f, sp.radius);
+            Point3f pRaw = curO + hitT * dirV;
+            Normal3f n = Normalize(pRaw - sp.center);
+            Point3f pRef = sp.center + n * r;
+            Vec3f pErr = Gamma(5) * Max(Abs(pRef), Vec3f(r));
+            float errDist = Dot(Abs(n), pErr);
+            bool entering = (Dot(n, -dirV) > 0.0f);
+            curStack = ResolveMediumInterfaceTransition(
+                curStack, sp.matId, entering, params.scene.materials, params.scene.materialExt,
+                0xFFFFFFFFu, params.scene.media);
+            Point3f nextO = OffsetRayOriginDist(pRef, errDist, n, dirV);
+            if (remT < 1e20f) {
+                float adv = fmaxf(hitT, Dot(nextO - curO, dirV));
+                remT -= adv;
+                if (remT <= 1e-5f) {
+                    finished = true;
+                    break;
+                }
+            }
+            curO = nextO;
+            continue;
+        }
+
+        if (instIdx == kOptixHitCurveInst) {
+            occluded = 1u;
+            finished = true;
+            break;
+        }
+
+        const TriShading ts = params.scene.triShading[triIdx];
+        if (static_cast<MaterialType>(params.scene.materials[ts.matId].type) !=
+            MaterialType::kInterface) {
+            occluded = 1u;
+            finished = true;
+            break;
+        }
+        float b1 = __uint_as_float(uBits);
+        float b2 = __uint_as_float(vBits);
+        float b0 = 1.0f - b1 - b2;
+        TriGeom tg = params.scene.triGeom[triIdx];
+        if (params.scene.triMotion != nullptr && rayTime > 0.0f) {
+            const TriGeomMotion& tm = params.scene.triMotion[triIdx];
+            tg.v0 += tm.dv0 * rayTime;
+            tg.v1 += tm.dv1 * rayTime;
+            tg.v2 += tm.dv2 * rayTime;
+        }
+        Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
+        float triScale = fmaxf(MaxComponent(Abs(tg.v0)),
+                               fmaxf(MaxComponent(Abs(tg.v1)), MaxComponent(Abs(tg.v2))));
+        Vec3f objPError = Gamma(7) * (Abs(b0 * tg.v0) + Abs(b1 * tg.v1) + Abs(b2 * tg.v2));
+        float minErr = Gamma(7) * triScale;
+        Vec3f pErr(fmaxf(objPError.x, minErr), fmaxf(objPError.y, minErr),
+                   fmaxf(objPError.z, minErr));
+        Normal3f ng = ts.geomNormal;
+        if (params.twoLevel != 0u && instIdx != 0xFFFFFFFFu) {
+            const GpuInstance inst = params.scene.instances[instIdx];
+            float o2w[12];
+            float w2o[12];
+            if (params.scene.instanceMotion != nullptr && rayTime > 0.0f) {
+                LerpMatrix3x4(inst.objToWorld, params.scene.instanceMotion[instIdx].objToWorldEnd,
+                              rayTime, o2w);
+                InvertAffine3x4(o2w, w2o);
+            } else {
+                for (int k = 0; k < 12; ++k) {
+                    o2w[k] = inst.objToWorld[k];
+                    w2o[k] = inst.worldToObj[k];
+                }
+            }
+            pErr = TransformPointError3x4(o2w, p, pErr);
+            p = TransformPoint3x4(o2w, p);
+            ng = TransformNormalInvT3x4(w2o, ng);
+        }
+        float errDist = Dot(Abs(ng), pErr);
+        bool entering = (Dot(ng, -dirV) > 0.0f);
+        curStack = ResolveMediumInterfaceTransition(
+            curStack, ts.matId, entering, params.scene.materials, params.scene.materialExt,
+            0xFFFFFFFFu, params.scene.media);
+        Point3f nextO = OffsetRayOriginDist(p, errDist, ng, dirV);
+        if (remT < 1e20f) {
+            float adv = fmaxf(hitT, Dot(nextO - curO, dirV));
+            remT -= adv;
+            if (remT <= 1e-5f) {
+                finished = true;
+                break;
+            }
+        }
+        curO = nextO;
+    }
+    if (!finished) occluded = 1u;
 
     if (params.restirOccluded != nullptr) {
         params.restirOccluded[pix] = static_cast<uint8_t>(occluded);
@@ -350,27 +607,24 @@ extern "C" __global__ void __raygen__shadow() {
         uint32_t dstPix = UnpackRayPixel(pix);
         bool isDirect = (pix & kShadowFlagDirect) != 0u;
         Vec3f ld(params.shadowQ.ldR[idx], params.shadowQ.ldG[idx], params.shadowQ.ldB[idx]);
-        float heroLambda =
-            (params.shadowQ.heroLambda != nullptr) ? params.shadowQ.heroLambda[idx] : 0.0f;
         float ldW = (params.shadowQ.ldW != nullptr) ? params.shadowQ.ldW[idx] : 0.0f;
-        float4 ld4 = MakeBeta4(ld, ldW);
-        if (params.scene.mediumCount > 0u) {
-            Ray sRay(Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax);
-            ld4 = Mul4(ld4, EvaluateMediaTransmittance4(params.scene, sRay, alphaHash, heroLambda));
-            if (MeanActive4(ld4, heroLambda) <= 0.0f) return;
-        }
+        float4 ld4 = Mul4(MakeBeta4(ld, ldW), totalTr4);
         if (params.scene.aerialPerspective != nullptr && tMax < 1e20f) {
-            ld4 = ApplyAerialPerspectiveShadow(
-                params.scene.aerialPerspective, params.scene.rgb2specLut,
-                Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax, heroLambda, ld4);
-            if (MeanActive4(ld4, heroLambda) <= 0.0f) return;
+            ld4 = ApplyAerialPerspectiveShadow(params.scene.aerialPerspective,
+                                               params.scene.rgb2specLut, orig0, dirV, tMax,
+                                               heroLambda, ld4);
         }
+        if (MeanActive4(ld4, heroLambda) <= 0.0f) return;
         if (heroLambda != 0.0f) {
             ld = SpectralToLinearRGB4(ld4, heroLambda);
         } else {
             ld = BetaVec3(ld4);
         }
         AddFilmRadiance(params.film, dstPix, ld, isDirect);
+        if ((pix & kShadowFlagVolume) != 0u) {
+            AddFilmVolumeRadiance(params.film, dstPix, ld,
+                                  (pix & kShadowFlagPrimaryVolScatter) != 0u);
+        }
     }
 }
 
@@ -460,7 +714,11 @@ extern "C" __global__ void __raygen__sss() {
     uint32_t sssMatId = params.sssRays.sssMatId[idx];
     uint32_t sssFlags = params.sssRays.sssFlags[idx];
     uint32_t pix = params.sssRays.pixelIdx[idx];
-    uint64_t mediumStack = params.sssRays.mediumStack[idx];
+    MediumStackRef medRef{params.sssRays.medStackIds, params.sssRays.medStackMeta,
+                          params.sssRays.capacity, idx};
+    uint32_t depthState = (params.sssRays.rayDepthState != nullptr)
+                              ? params.sssRays.rayDepthState[idx]
+                              : PackRayDepthState(0u, 0u);
     float heroLambda =
         (params.sssRays.heroLambda != nullptr) ? params.sssRays.heroLambda[idx] : 0.0f;
     float betaW = (params.sssRays.betaW != nullptr) ? params.sssRays.betaW[idx] : 0.0f;
@@ -479,8 +737,8 @@ extern "C" __global__ void __raygen__sss() {
         float hitConeWidth = coneWidth + hitT * coneSpread;
         PushSssWalkHit(params.sssWalkQ, pRefined, hitT, errDist, -ray.d, n, n, entryP, entryNOct,
                        alb, mfp, Vec2f(phi * (0.5f * kInvPi), theta * kInvPi), hitConeWidth, beta,
-                       targetObjId, sssMatId, sssFlags, pix, mediumStack, hitConeWidth, coneSpread,
-                       rayTime, heroLambda, betaW);
+                       targetObjId, sssMatId, sssFlags, pix, medRef, depthState, hitConeWidth,
+                       coneSpread, rayTime, heroLambda, betaW);
         return;
     }
 
@@ -500,7 +758,7 @@ extern "C" __global__ void __raygen__sss() {
             float hitConeWidth = coneWidth + bestSp.t * coneSpread;
             PushSssWalkHit(params.sssWalkQ, bestSp.p, bestSp.t, bestSp.errDist, -ray.d, bestSp.ng,
                            bestSp.ng, entryP, entryNOct, alb, mfp, bestSp.uv, hitConeWidth, beta,
-                           targetObjId, sssMatId, sssFlags, pix, mediumStack, hitConeWidth,
+                           targetObjId, sssMatId, sssFlags, pix, medRef, depthState, hitConeWidth,
                            coneSpread, rayTime, heroLambda, betaW);
             return;
         }
@@ -563,6 +821,6 @@ extern "C" __global__ void __raygen__sss() {
     float coneFootprint = hitConeWidth * uvScale / fmaxf(0.15f, fabsf(Dot(ns, -ray.d)));
 
     PushSssWalkHit(params.sssWalkQ, p, hitT, errDist, -ray.d, ng, ns, entryP, entryNOct, alb, mfp,
-                   uv, coneFootprint, beta, targetObjId, sssMatId, sssFlags, pix, mediumStack,
-                   hitConeWidth, coneSpread, rayTime, heroLambda, betaW);
+                   uv, coneFootprint, beta, targetObjId, sssMatId, sssFlags, pix, medRef,
+                   depthState, hitConeWidth, coneSpread, rayTime, heroLambda, betaW);
 }

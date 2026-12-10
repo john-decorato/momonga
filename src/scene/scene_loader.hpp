@@ -67,6 +67,19 @@ struct SceneLightingCliOverrides {
     float skyAerialScale = 1.0f;
     float fogDensity = 0.0f;
     float fogG = 0.3f;
+    std::string fogPhase = "hg";
+    std::string volumePath;
+    float volumeDensityScale = 1.0f;
+    float volumeG = 0.0f;
+    std::string volumePhase = "hg";
+    float volumePhaseG2 = -0.3f;
+    float volumePhaseBlend = 0.5f;
+    float volumePhaseAlpha = 10.0f;
+    Vec3f volumePos{0.0f, 0.0f, 0.0f};
+    Vec3f volumeScale{1.0f, 1.0f, 1.0f};
+    Vec3f volumeRotDeg{0.0f, 0.0f, 0.0f};
+    float volumeTempScale = 2800.0f;
+    float volumeBlackbodyIntensity = 0.0f;
 };
 
 void FinalizeLoadedScene(SceneData* outScene);

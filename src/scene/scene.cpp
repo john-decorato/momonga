@@ -399,11 +399,14 @@ void SceneResource::UpdateLightCategoryProbs() {
         return;
     }
 
+    const bool hasEmissiveVol =
+        (volumes_.EmissiveCellCount() > 0u && volumes_.EmissiveTotalPower() > 0.0f);
     float phiBvh = hasBvh ? std::max(lightBvh_.TotalPower(), 1e-6f) : 0.0f;
     float phiDir = hasDir ? std::max(lightBvh_.ComputeDirectionalPower(rScene), 1e-6f) : 0.0f;
     float phiEnv = hasEnv ? std::max(static_cast<float>(sumInfPower), 1e-6f) : 0.0f;
     float phiSun = hasSun ? std::max(kPi * rScene * rScene * sunDisk_.power, 1e-6f) : 0.0f;
-    float totalPhi = phiBvh + phiDir + phiEnv + phiSun;
+    float phiVol = hasEmissiveVol ? std::max(volumes_.EmissiveTotalPower(), 1e-6f) : 0.0f;
+    float totalPhi = phiBvh + phiDir + phiEnv + phiSun + phiVol;
     if (totalPhi <= 0.0f) {
         probLightBvh_ = 0.0f;
         probDirectional_ = 0.0f;
@@ -416,7 +419,8 @@ void SceneResource::UpdateLightCategoryProbs() {
     float pD = hasDir ? std::max(phiDir / totalPhi, 1e-4f) : 0.0f;
     float pE = hasEnv ? std::max(phiEnv / totalPhi, 1e-4f) : 0.0f;
     float pS = hasSun ? std::max(phiSun / totalPhi, 1e-4f) : 0.0f;
-    float sum = pB + pD + pE + pS;
+    float pV = hasEmissiveVol ? std::max(phiVol / totalPhi, 1e-4f) : 0.0f;
+    float sum = pB + pD + pE + pS + pV;
     probLightBvh_ = hasBvh ? (pB / sum) : 0.0f;
     probDirectional_ = hasDir ? (pD / sum) : 0.0f;
     probEnv_ = hasEnv ? (pE / sum) : 0.0f;
@@ -610,6 +614,11 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
     hasGlassMirror_ = false;
     hasSpecial_ = false;
     hasSubsurface_ = false;
+    hasInterfaceMaterials_ = false;
+    hasAbsorbingDielectrics_ = false;
+    hasMultiPriorityDielectrics_ = false;
+    bool seenDielectricPrio = false;
+    uint32_t firstDielectricPrio = 0u;
     for (const GpuMaterial& m : mats) {
         auto cat = static_cast<MaterialCategory>(m.category);
         if (cat == MaterialCategory::kMatte) {
@@ -623,6 +632,27 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
         }
         if (m.type == static_cast<uint32_t>(MaterialType::kSubsurface)) {
             hasSubsurface_ = true;
+        }
+        if (m.type == static_cast<uint32_t>(MaterialType::kInterface)) {
+            hasInterfaceMaterials_ = true;
+        }
+        if (MaxComponent(m.attenuationSigma) > 0.0f) {
+            hasAbsorbingDielectrics_ = true;
+        }
+        const bool isTransmissiveDielectric =
+            (m.type == static_cast<uint32_t>(MaterialType::kGlass)) ||
+            (m.type == static_cast<uint32_t>(MaterialType::kSubsurface)) ||
+            (m.type == static_cast<uint32_t>(MaterialType::kLayered)) ||
+            (m.type == static_cast<uint32_t>(MaterialType::kMix)) ||
+            (m.type == static_cast<uint32_t>(MaterialType::kPrincipled) &&
+             cat == MaterialCategory::kSpecial);
+        if (isTransmissiveDielectric) {
+            if (!seenDielectricPrio) {
+                seenDielectricPrio = true;
+                firstDielectricPrio = m.dielectricPriority;
+            } else if (m.dielectricPriority != firstDielectricPrio) {
+                hasMultiPriorityDielectrics_ = true;
+            }
         }
     }
     textures_.BuildAndUpload(scene.textures, maxTextureDim);
@@ -683,17 +713,43 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
 
     enableSky_ = scene.enableSky;
     skyIntensity_ = scene.skyIntensity;
-    UpdateLightCategoryProbs();
 
     mediumCount_ = static_cast<uint32_t>(scene.media.size());
-    if (mediumCount_ > 0u) {
+    cameraMediumId_ =
+        (scene.cameraMediumId >= 0 && static_cast<uint32_t>(scene.cameraMediumId) < mediumCount_)
+            ? scene.cameraMediumId
+            : -1;
+    hasMeshBoundedMedia_ = false;
+    for (const GpuMedium& med : scene.media) {
+        if (med.isMeshBounded != 0u) {
+            hasMeshBoundedMedia_ = true;
+            break;
+        }
+    }
+    if (!hasMeshBoundedMedia_) {
+        for (const GpuMaterialExt& ext : scene.materialExt) {
+            if (ext.insideMediumId >= 0 || ext.outsideMediumId >= 0) {
+                hasMeshBoundedMedia_ = true;
+                break;
+            }
+        }
+    }
+    if (mediumCount_ > 0u || hasInterfaceMaterials_ || hasMeshBoundedMedia_ ||
+        cameraMediumId_ >= 0) {
         std::vector<GpuMedium> resolvedMedia;
-        volumes_.BuildAndUpload(scene.volumes, scene.media, &resolvedMedia);
-        dMedia_.Upload(resolvedMedia);
+        volumes_.BuildAndUpload(scene.volumes, scene.media, scene.mediumTransforms, &resolvedMedia,
+                                cameraMediumId_, hasInterfaceMaterials_, hasMeshBoundedMedia_);
+        if (!resolvedMedia.empty()) {
+            dMedia_.Upload(resolvedMedia);
+        } else {
+            dMedia_.Free();
+        }
     } else {
         volumes_.Clear();
         dMedia_.Free();
     }
+
+    UpdateLightCategoryProbs();
 
     curveCount_ = static_cast<uint32_t>(scene.curves.size());
     if (curveCount_ > 0u) {
@@ -834,8 +890,7 @@ DeviceSceneView SceneResource::View() const {
     v.worldBoundsInvDiag = worldBoundsInvDiag_;
     v.media = dMedia_.Data();
     v.mediumCount = mediumCount_;
-    v.volumeTextures = volumes_.DeviceTextures();
-    v.volumeMajorants = volumes_.DeviceMajorants();
+    v.volumeRes = volumes_.DeviceVolumeResources();
     v.curves = dCurves_.Data();
     v.curveCount = curveCount_;
     v.spherePrims = dSpherePrims_.Data();

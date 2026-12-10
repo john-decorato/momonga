@@ -68,14 +68,18 @@ struct DeltaWeightResult {
     bool termSec;
 };
 
-PBRT_HD uint64_t MakeTopMediumStack(uint32_t topMedMatId) {
-    return (static_cast<uint64_t>(topMedMatId) & 0xFFFFull) | 0xFFFFFFFFFFFF0000ull;
+inline constexpr uint64_t kAirSpectralMediumIds = 0xFFFFFFFFFFFFFFFFull;
+
+PBRT_HD uint64_t PackSpectralMediumIds(uint32_t etaIMatId, uint32_t etaTMatId = kAirMediumEntry) {
+    return static_cast<uint64_t>(etaIMatId) | (static_cast<uint64_t>(etaTMatId) << 32ull);
 }
 
-PBRT_HD uint32_t PackGlossyTopMedAndSplit(uint64_t mediumStack, float diffSplitScale) {
-    uint32_t topId = static_cast<uint32_t>(TopMediumMatId(mediumStack));
-    uint32_t q16 = static_cast<uint32_t>(Clamp(diffSplitScale, 0.0f, 1.0f) * 65535.0f + 0.5f);
-    return (q16 << 16u) | (topId & 0xFFFFu);
+PBRT_HD uint32_t UnpackSpectralEtaIMatId(uint64_t packed) {
+    return static_cast<uint32_t>(packed & 0xFFFFFFFFull);
+}
+
+PBRT_HD uint32_t UnpackSpectralEtaTMatId(uint64_t packed) {
+    return static_cast<uint32_t>(packed >> 32ull);
 }
 
 PBRT_SPEC_BSDF_NOINLINE float4 EvalThinFilmMetalSpectral4(const DeviceSceneView& scene,
@@ -83,11 +87,10 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalThinFilmMetalSpectral4(const DeviceSceneView&
                                                           float filmIor, float thicknessNm,
                                                           float4 eta3, float4 k3, float4 lam4,
                                                           bool secondaryTerminated) {
-    uint64_t mediumStack = MakeTopMediumStack(topMedMatId);
     float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     auto evalLane = [&](float lam, float e3, float kk) -> float {
-        float eta1 = ResolveIncidentEtaSpectral(
-            mediumStack, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+        float eta1 = ResolveIncidentEtaSpectralFromTopMatId(
+            topMedMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
             scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
         return EvalThinFilmAirySpectralImpl(cosTheta1, eta1, filmIor, e3, kk, thicknessNm, lam);
     };
@@ -103,11 +106,10 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalThinFilmMetalSpectral4(const DeviceSceneView&
 PBRT_SPEC_BSDF_NOINLINE float4 EvalThinFilmDielectricSpectral4(
     const DeviceSceneView& scene, uint32_t topMedMatId, float cosTheta1, float filmIor,
     float thicknessNm, float eta3, float4 lam4, bool secondaryTerminated) {
-    uint64_t mediumStack = MakeTopMediumStack(topMedMatId);
     float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     auto evalLane = [&](float lam) -> float {
-        float eta1 = ResolveIncidentEtaSpectral(
-            mediumStack, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+        float eta1 = ResolveIncidentEtaSpectralFromTopMatId(
+            topMedMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
             scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
         return EvalThinFilmAirySpectralImpl(cosTheta1, eta1, filmIor, eta3, 0.0f, thicknessNm, lam);
     };
@@ -124,12 +126,11 @@ PBRT_SPEC_BSDF_NOINLINE float4
 EvalThinFilmPrincipledSpectral4(const DeviceSceneView& scene, uint32_t topMedMatId, float cosTheta1,
                                 float filmIor, float thicknessNm, float baseIor, float metallic,
                                 float4 baseAlb4, float4 lam4, bool secondaryTerminated) {
-    uint64_t mediumStack = MakeTopMediumStack(topMedMatId);
     float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float m = Clamp(metallic, 0.0f, 1.0f);
     auto evalLane = [&](float lam, float albVal) -> float {
-        float eta1 = ResolveIncidentEtaSpectral(
-            mediumStack, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+        float eta1 = ResolveIncidentEtaSpectralFromTopMatId(
+            topMedMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
             scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
         float fDiel = (m < 1.0f - 1e-4f)
                           ? EvalThinFilmAirySpectralImpl(cosTheta1, eta1, filmIor, baseIor, 0.0f,
@@ -155,9 +156,17 @@ EvalThinFilmPrincipledSpectral4(const DeviceSceneView& scene, uint32_t topMedMat
     return out;
 }
 
+PBRT_SPEC_BSDF_NOINLINE float ResolveIncidentEtaSpectralDev(const DeviceSceneView& scene,
+                                                            uint32_t topMedMatId, float lambda) {
+    return ResolveIncidentEtaSpectralFromTopMatId(
+        topMedMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+        scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lambda);
+}
+
 PBRT_HD float4 EvalMatteBsdfSpectral4(const DeviceSceneView& scene, const GpuMaterial& mat,
                                       uint32_t matId, const Vec3f& woLocal, const Vec3f& wiLocal,
-                                      const SampledWavelengths& sw, float* outPdf) {
+                                      const SampledWavelengths& sw, float* outPdf,
+                                      uint32_t topMedMatId = kAirMediumEntry) {
     if (outPdf != nullptr) *outPdf = 0.0f;
     if (woLocal.z <= 0.0f) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
@@ -191,17 +200,20 @@ PBRT_HD float4 EvalMatteBsdfSpectral4(const DeviceSceneView& scene, const GpuMat
             }
             return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
+        float eta1 = (topMedMatId == kAirMediumEntry)
+                         ? 1.0f
+                         : ResolveIncidentEtaSpectralDev(scene, topMedMatId, sw.lambda[0]);
         float cosO = woLocal.z;
         float rMean = 0.5f * (mat.roughness + mat.roughnessV);
-        float f0 = (mat.eta - 1.0f) / fmaxf(1e-4f, mat.eta + 1.0f);
+        float f0 = (mat.eta - eta1) / fmaxf(1e-4f, mat.eta + eta1);
         f0 *= f0;
         float fAvg = f0 + (1.0f - f0) * (1.0f / 21.0f);
-        float fO = FresnelDielectric(cosO, 1.0f, mat.eta);
+        float fO = FresnelDielectric(cosO, eta1, mat.eta);
         float4 spec4 = EvalRgbOrSpd4Sw(scene, mat.specular, -1, sw);
         Vec3f s012(spec4.x, spec4.y, spec4.z);
         if (wiLocal.z > 0.0f) {
             float cosI = wiLocal.z;
-            float fI = FresnelDielectric(cosI, 1.0f, mat.eta);
+            float fI = FresnelDielectric(cosI, eta1, mat.eta);
             Vec3f wh = woLocal + wiLocal;
             float whLen2 = LengthSquared(wh);
             float specPdf = 0.0f;
@@ -211,7 +223,7 @@ PBRT_HD float4 EvalMatteBsdfSpectral4(const DeviceSceneView& scene, const GpuMat
                 float woDotWh = Dot(woLocal, wh);
                 float ax = RoughnessToAlpha(mat.roughness);
                 float ay = RoughnessToAlpha(mat.roughnessV);
-                float F = FresnelDielectric(woDotWh, 1.0f, mat.eta);
+                float F = FresnelDielectric(woDotWh, eta1, mat.eta);
                 float D = GGX_D(wh, ax, ay);
                 float G = GGX_G(woLocal, wiLocal, ax, ay);
                 specPdf = PdfGGXVNDF(woLocal, wh, ax, ay) / fmaxf(1e-6f, 4.0f * woDotWh);
@@ -241,7 +253,7 @@ PBRT_HD float4 EvalMatteBsdfSpectral4(const DeviceSceneView& scene, const GpuMat
         }
         if (wiLocal.z < 0.0f) {
             float absCosI = -wiLocal.z;
-            float fI = FresnelDielectric(absCosI, 1.0f, mat.eta);
+            float fI = FresnelDielectric(absCosI, eta1, mat.eta);
             if (outPdf != nullptr) {
                 *outPdf = (1.0f - specProb) * (1.0f - pRefl) * CosineHemispherePdf(absCosI);
             }
@@ -277,25 +289,14 @@ PBRT_HD float4 EvalMatteBsdfSpectral4(const DeviceSceneView& scene, const GpuMat
                            : EvalEonDiffuseScalar(alb4.w, mat.roughness, woLocal, wiLocal));
 }
 
-PBRT_SPEC_BSDF_NOINLINE float ResolveIncidentEtaSpectralDev(const DeviceSceneView& scene,
-                                                            uint32_t topMedMatId, float lambda) {
-    return ResolveIncidentEtaSpectral(MakeTopMediumStack(topMedMatId), scene.materials,
-                                      scene.spectralCurves, scene.spectralCurveCount,
-                                      scene.spdSamples, scene.materialSpectral,
-                                      scene.materialSpectralCount, lambda);
-}
-
-PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval
-EvalGlossyBsdfSpectral4Impl(const DeviceSceneView& scene, const GpuMaterial& mat, uint32_t matId,
-                            Vec3f woLocal, Vec3f wiLocal, float encodedHeroLambda,
-                            const GpuMaterialExt* matExtOverride, uint32_t topMedAndSplit) {
+PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalGlossyBsdfSpectral4Impl(
+    const DeviceSceneView& scene, const GpuMaterial& mat, uint32_t matId, Vec3f woLocal,
+    Vec3f wiLocal, float encodedHeroLambda, const GpuMaterialExt* matExtOverride,
+    uint32_t topMedMatId, float diffSplitScale) {
     SpectralBsdfEval res{make_float4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f};
     if (!SameHemisphere(woLocal, wiLocal) || woLocal.z <= 0.0f || wiLocal.z <= 0.0f) {
         return res;
     }
-
-    uint32_t topMedMatId = topMedAndSplit & 0xFFFFu;
-    float diffSplitScale = static_cast<float>(topMedAndSplit >> 16u) * (1.0f / 65535.0f);
 
     SampledWavelengths sw{};
     ReconstructHeroWavelengths(encodedHeroLambda, &sw);
@@ -322,7 +323,7 @@ EvalGlossyBsdfSpectral4Impl(const DeviceSceneView& scene, const GpuMaterial& mat
     float specPdf = vndfPdf / fmaxf(1e-6f, 4.0f * woDotWh);
     float rMean = 0.5f * (mat.roughness + mat.roughnessV);
     float specGeom = D * G / (4.0f * cosO * cosI);
-    float eta1 = (topMedMatId == static_cast<uint32_t>(kAirMediumMatId))
+    float eta1 = (topMedMatId == kAirMediumEntry)
                      ? 1.0f
                      : ResolveIncidentEtaSpectralDev(scene, topMedMatId, sw.lambda[0]);
 
@@ -616,18 +617,18 @@ PBRT_HD float4 EvalGlossyBsdfSpectral4(const DeviceSceneView& scene, const GpuMa
                                        const SampledWavelengths& sw, float* outPdf,
                                        const GpuMaterialExt* matExtOverride = nullptr,
                                        float diffSplitScale = 1.0f,
-                                       uint64_t mediumStack = kEmptyMediumStack) {
+                                       uint64_t packedMedIds = kAirSpectralMediumIds) {
     float encLam = sw.secondaryTerminated ? -sw.lambda[0] : sw.lambda[0];
     SpectralBsdfEval r =
         EvalGlossyBsdfSpectral4Impl(scene, mat, matId, woLocal, wiLocal, encLam, matExtOverride,
-                                    PackGlossyTopMedAndSplit(mediumStack, diffSplitScale));
+                                    UnpackSpectralEtaIMatId(packedMedIds), diffSplitScale);
     if (outPdf != nullptr) *outPdf = r.pdf;
     return r.f4;
 }
 
 PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalGlassMirrorBsdfSpectral4Impl(
     const DeviceSceneView& scene, const GpuMaterial& mat, uint32_t matId, Vec3f woLocal,
-    Vec3f wiLocal, float encodedHeroLambda, float etaI0, float etaT0, uint64_t mediumStack,
+    Vec3f wiLocal, float encodedHeroLambda, float etaI0, float etaT0, uint64_t packedMedIds,
     bool entering) {
     SpectralBsdfEval res{make_float4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f};
     if (static_cast<MaterialType>(mat.type) == MaterialType::kMirror ||
@@ -639,10 +640,11 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalGlassMirrorBsdfSpectral4Impl(
     ReconstructHeroWavelengths(encodedHeroLambda, &sw);
 
     bool reflect = SameHemisphere(woLocal, wiLocal);
-    uint16_t gmId = static_cast<uint16_t>(matId & 0xFFFFu);
     bool isDisp =
-        IsMaterialDispersive(mat, scene.materialSpectral, scene.materialSpectralCount, gmId);
+        IsMaterialDispersive(mat, scene.materialSpectral, scene.materialSpectralCount, matId);
     GpuMaterialSpectral ms = LookupMaterialSpectral(scene, matId);
+    uint32_t etaIMatId = UnpackSpectralEtaIMatId(packedMedIds);
+    uint32_t etaTMatId = UnpackSpectralEtaTMatId(packedMedIds);
 
     if (mat.iridescence > 1e-4f) {
         bool thinWalled = (mat.flags & kMatFlagThinWalled) != 0u;
@@ -656,7 +658,7 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalGlassMirrorBsdfSpectral4Impl(
                 isDisp
                     ? EvalDielectricEtaAtLambda(mat, scene.spectralCurves, scene.spectralCurveCount,
                                                 scene.spdSamples, scene.materialSpectral,
-                                                scene.materialSpectralCount, gmId, lam)
+                                                scene.materialSpectralCount, matId, lam)
                     : mat.eta;
             float etaI = 1.0f;
             float etaT = etaMat;
@@ -664,17 +666,21 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalGlassMirrorBsdfSpectral4Impl(
                 etaI = etaI0;
                 etaT = etaT0;
             } else if (thinWalled) {
-                etaI = ResolveIncidentEtaSpectral(
-                    mediumStack, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+                etaI = ResolveIncidentEtaSpectralFromTopMatId(
+                    etaIMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
                     scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
                 etaT = etaMat;
-            } else if (isDisp && scene.materials != nullptr) {
-                DielectricInterfaceInfo di = ResolveDielectricInterfaceSpectral(
-                    mediumStack, matId, entering, scene.materials, scene.spectralCurves,
-                    scene.spectralCurveCount, scene.spdSamples, scene.materialSpectral,
-                    scene.materialSpectralCount, lam);
-                etaI = di.etaI;
-                etaT = di.etaT;
+            } else if (isDisp && scene.materials != nullptr &&
+                       (etaIMatId != kAirMediumEntry || etaTMatId != kAirMediumEntry)) {
+                etaI = ResolveIncidentEtaSpectralFromTopMatId(
+                    etaIMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+                    scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
+                etaT = ResolveIncidentEtaSpectralFromTopMatId(
+                    etaTMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+                    scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
+            } else if (isDisp) {
+                etaI = entering ? 1.0f : etaMat;
+                etaT = entering ? etaMat : 1.0f;
             } else {
                 etaI = (etaI0 > 0.0f) ? etaI0 : (ent ? 1.0f : etaMat);
                 etaT = (etaT0 > 0.0f) ? etaT0 : (ent ? etaMat : 1.0f);
@@ -717,7 +723,7 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalGlassMirrorBsdfSpectral4Impl(
     float eta0 =
         isDisp ? EvalDielectricEtaAtLambda(mat, scene.spectralCurves, scene.spectralCurveCount,
                                            scene.spdSamples, scene.materialSpectral,
-                                           scene.materialSpectralCount, gmId, sw.lambda[0])
+                                           scene.materialSpectralCount, matId, sw.lambda[0])
                : mat.eta;
     float pdf0 = 0.0f;
     float g0 =
@@ -738,16 +744,22 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalGlassMirrorBsdfSpectral4Impl(
     }
 
     auto evalDisp = [&](float lam) -> float {
-        DielectricInterfaceInfo di = ResolveDielectricInterfaceSpectral(
-            mediumStack, matId, entering, scene.materials, scene.spectralCurves,
-            scene.spectralCurveCount, scene.spdSamples, scene.materialSpectral,
-            scene.materialSpectralCount, lam);
         float ek = EvalDielectricEtaAtLambda(mat, scene.spectralCurves, scene.spectralCurveCount,
                                              scene.spdSamples, scene.materialSpectral,
-                                             scene.materialSpectralCount, gmId, lam);
+                                             scene.materialSpectralCount, matId, lam);
+        float eI = entering ? 1.0f : ek;
+        float eT = entering ? ek : 1.0f;
+        if (scene.materials != nullptr &&
+            (etaIMatId != kAirMediumEntry || etaTMatId != kAirMediumEntry)) {
+            eI = ResolveIncidentEtaSpectralFromTopMatId(
+                etaIMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+                scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
+            eT = ResolveIncidentEtaSpectralFromTopMatId(
+                etaTMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+                scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
+        }
         return EvalGlassMirrorGeom(mat.roughness, mat.roughnessV, ek, mat.flags, woLocal, wiLocal,
-                                   nullptr, di.etaI, di.etaT, scene.dielectricELut,
-                                   scene.dielectricEAvgLut);
+                                   nullptr, eI, eT, scene.dielectricELut, scene.dielectricEAvgLut);
     };
     float g1 = evalDisp(sw.lambda[1]);
     float g2 = evalDisp(sw.lambda[2]);
@@ -759,11 +771,11 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalGlassMirrorBsdfSpectral4Impl(
 PBRT_HD float4 EvalGlassMirrorBsdfSpectral4(const DeviceSceneView& scene, const GpuMaterial& mat,
                                             uint32_t matId, const Vec3f& woLocal,
                                             const Vec3f& wiLocal, const SampledWavelengths& sw,
-                                            float etaI0, float etaT0, uint64_t mediumStack,
+                                            float etaI0, float etaT0, uint64_t packedMedIds,
                                             bool entering, float* outPdf) {
     float encLam = sw.secondaryTerminated ? -sw.lambda[0] : sw.lambda[0];
     SpectralBsdfEval r = EvalGlassMirrorBsdfSpectral4Impl(
-        scene, mat, matId, woLocal, wiLocal, encLam, etaI0, etaT0, mediumStack, entering);
+        scene, mat, matId, woLocal, wiLocal, encLam, etaI0, etaT0, packedMedIds, entering);
     if (outPdf != nullptr) *outPdf = r.pdf;
     return r.f4;
 }
@@ -846,7 +858,7 @@ struct LayeredSpecCall {
     const GpuMaterialExt* botExtOverride = nullptr;
     float encodedHeroLambda = 0.0f;
     uint32_t layerSeed = 0u;
-    uint64_t mediumStack = kEmptyMediumStack;
+    uint32_t topMedMatId = kAirMediumEntry;
     int nSamples = kDefaultLayeredSamples;
     int maxDepth = kDefaultLayeredMaxDepth;
 };
@@ -858,9 +870,11 @@ template <bool kIncludeLayered = true>
 PBRT_HD float4 EvalSpecialBsdfSpectral4(const DeviceSceneView& scene, const GpuMaterial& mat,
                                         uint32_t matId, const Vec3f& woLocal, const Vec3f& wiLocal,
                                         const SampledWavelengths& sw, uint32_t layerSeed,
-                                        float* outPdf, uint64_t mediumStack = kEmptyMediumStack,
+                                        float* outPdf,
+                                        uint64_t packedMedIds = kAirSpectralMediumIds,
                                         const GpuMaterialExt* matExtOverride = nullptr,
                                         float hairH = 0.0f) {
+    uint32_t topMedMatId = UnpackSpectralEtaIMatId(packedMedIds);
     auto type = static_cast<MaterialType>(mat.type);
     if (type == MaterialType::kHair) {
         const GpuMaterialExt* extPtr =
@@ -898,7 +912,7 @@ PBRT_HD float4 EvalSpecialBsdfSpectral4(const DeviceSceneView& scene, const GpuM
                                  nullptr,
                                  encLam,
                                  layerSeed,
-                                 mediumStack,
+                                 topMedMatId,
                                  kDefaultLayeredSamples,
                                  kDefaultLayeredMaxDepth};
             SpectralBsdfEval r = EvalLayeredBsdfSpectral4Impl(&call, woLocal, wiLocal);
@@ -908,10 +922,9 @@ PBRT_HD float4 EvalSpecialBsdfSpectral4(const DeviceSceneView& scene, const GpuM
     }
 
     (void)layerSeed;
-    (void)mediumStack;
     (void)matExtOverride;
     (void)hairH;
-    return EvalMatteBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf);
+    return EvalMatteBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf, topMedMatId);
 }
 
 PBRT_SPEC_BSDF_NOINLINE float4 EvalPrincipledSssTransSpectral4(const GpuMaterial& mat,
@@ -951,7 +964,8 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalPrincipledSssTransSpectral4(const GpuMaterial
 PBRT_SPEC_BSDF_NOINLINE float4 EvalPrincipledUberBsdfSpectral4(
     const DeviceSceneView& scene, const GpuMaterial& mat, const GpuMaterialExt& ext, uint32_t matId,
     const Vec3f& woLocal, const Vec3f& wiLocal, const SampledWavelengths& sw, float etaI0,
-    float etaT0, float* outPdf, uint64_t mediumStack = kEmptyMediumStack, bool entering = true) {
+    float etaT0, float* outPdf, uint64_t packedMedIds = kAirSpectralMediumIds,
+    bool entering = true) {
     if (outPdf != nullptr) *outPdf = 0.0f;
     if (fabsf(woLocal.z) < 1e-6f || fabsf(wiLocal.z) < 1e-6f) {
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -973,7 +987,7 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalPrincipledUberBsdfSpectral4(
         if (glassWeight <= 1e-5f) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float gPdf = 0.0f;
         float4 fg = EvalGlassMirrorBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, etaI0,
-                                                 etaT0, mediumStack, entering, &gPdf);
+                                                 etaT0, packedMedIds, entering, &gPdf);
         if (outPdf != nullptr) *outPdf = gPdf;
         float4 out4 = Scale4(fg, glassWeight);
         return sw.secondaryTerminated ? TerminateSecondary4(out4) : out4;
@@ -986,13 +1000,13 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalPrincipledUberBsdfSpectral4(
             GpuMaterial opMat = mat;
             opMat.metallic = mEff;
             fOpaque = EvalGlossyBsdfSpectral4(scene, opMat, matId, woLocal, wiLocal, sw, &opPdf,
-                                              &ext, 1.0f - 0.5f * sssW, mediumStack);
+                                              &ext, 1.0f - 0.5f * sssW, packedMedIds);
         }
         float4 fGlass = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float gPdf = 0.0f;
         if (glassWeight > 1e-5f) {
             float4 fg = EvalGlassMirrorBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, etaI0,
-                                                     etaT0, mediumStack, entering, &gPdf);
+                                                     etaT0, packedMedIds, entering, &gPdf);
             fGlass = Scale4(fg, glassWeight);
         }
         if (outPdf != nullptr) *outPdf = glassWeight * gPdf + opaqueProb * opPdf;
@@ -1005,7 +1019,7 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalPrincipledUberBsdfSpectral4(
     if (glassWeight > 1e-5f) {
         float gPdf = 0.0f;
         float4 fg = EvalGlassMirrorBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, etaI0,
-                                                 etaT0, mediumStack, entering, &gPdf);
+                                                 etaT0, packedMedIds, entering, &gPdf);
         fTotal = Add4(fTotal, Scale4(fg, glassWeight));
         pdfTotal += glassWeight * gPdf;
     }
@@ -1023,7 +1037,7 @@ template <int kCategoryMode, bool kIncludeLayered = true>
 PBRT_HD float4 EvalMaterialBsdfSpectral4(const DeviceSceneView& scene, const GpuMaterial& mat,
                                          uint32_t matId, const Vec3f& woLocal, const Vec3f& wiLocal,
                                          float encodedHeroLambda, uint32_t layerSeed, float etaI0,
-                                         float etaT0, uint64_t mediumStack, bool entering,
+                                         float etaT0, uint64_t packedMedIds, bool entering,
                                          float* outPdf,
                                          const GpuMaterialExt* matExtOverride = nullptr,
                                          float hairH = 0.0f) {
@@ -1035,7 +1049,7 @@ PBRT_HD float4 EvalMaterialBsdfSpectral4(const DeviceSceneView& scene, const Gpu
         (void)hairH;
         SpectralBsdfEval r = EvalGlossyBsdfSpectral4Impl(
             scene, mat, matId, woLocal, wiLocal, encodedHeroLambda, matExtOverride,
-            PackGlossyTopMedAndSplit(mediumStack, 1.0f));
+            UnpackSpectralEtaIMatId(packedMedIds), 1.0f);
         if (outPdf != nullptr) *outPdf = r.pdf;
         return r.f4;
     } else if constexpr (kCategoryMode == 2) {
@@ -1044,7 +1058,7 @@ PBRT_HD float4 EvalMaterialBsdfSpectral4(const DeviceSceneView& scene, const Gpu
         (void)hairH;
         SpectralBsdfEval r =
             EvalGlassMirrorBsdfSpectral4Impl(scene, mat, matId, woLocal, wiLocal, encodedHeroLambda,
-                                             etaI0, etaT0, mediumStack, entering);
+                                             etaI0, etaT0, packedMedIds, entering);
         if (outPdf != nullptr) *outPdf = r.pdf;
         return r.f4;
     } else {
@@ -1054,11 +1068,11 @@ PBRT_HD float4 EvalMaterialBsdfSpectral4(const DeviceSceneView& scene, const Gpu
             (void)layerSeed;
             (void)etaI0;
             (void)etaT0;
-            (void)mediumStack;
             (void)entering;
             (void)matExtOverride;
             (void)hairH;
-            return EvalMatteBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf);
+            return EvalMatteBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf,
+                                          UnpackSpectralEtaIMatId(packedMedIds));
         } else if constexpr (kCategoryMode == 3) {
             auto type = static_cast<MaterialType>(mat.type);
             if (type == MaterialType::kInterface) {
@@ -1073,11 +1087,11 @@ PBRT_HD float4 EvalMaterialBsdfSpectral4(const DeviceSceneView& scene, const Gpu
                            : nullptr);
             if (type == MaterialType::kPrincipled && extPtr != nullptr) {
                 return EvalPrincipledUberBsdfSpectral4(scene, mat, *extPtr, matId, woLocal, wiLocal,
-                                                       sw, etaI0, etaT0, outPdf, mediumStack,
+                                                       sw, etaI0, etaT0, outPdf, packedMedIds,
                                                        entering);
             }
             return EvalSpecialBsdfSpectral4<kIncludeLayered>(scene, mat, matId, woLocal, wiLocal,
-                                                             sw, layerSeed, outPdf, mediumStack,
+                                                             sw, layerSeed, outPdf, packedMedIds,
                                                              extPtr, hairH);
         } else if constexpr (kCategoryMode == 4) {
             (void)layerSeed;
@@ -1086,10 +1100,11 @@ PBRT_HD float4 EvalMaterialBsdfSpectral4(const DeviceSceneView& scene, const Gpu
             (void)entering;
             (void)hairH;
             if (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte) {
-                return EvalMatteBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf);
+                return EvalMatteBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf,
+                                              UnpackSpectralEtaIMatId(packedMedIds));
             }
             return EvalGlossyBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf,
-                                           matExtOverride, 1.0f, mediumStack);
+                                           matExtOverride, 1.0f, packedMedIds);
         } else {
             auto type = static_cast<MaterialType>(mat.type);
             auto cat = static_cast<MaterialCategory>(mat.category);
@@ -1105,31 +1120,32 @@ PBRT_HD float4 EvalMaterialBsdfSpectral4(const DeviceSceneView& scene, const Gpu
                            : nullptr);
             if (type == MaterialType::kPrincipled && extPtr != nullptr) {
                 return EvalPrincipledUberBsdfSpectral4(scene, mat, *extPtr, matId, woLocal, wiLocal,
-                                                       sw, etaI0, etaT0, outPdf, mediumStack,
+                                                       sw, etaI0, etaT0, outPdf, packedMedIds,
                                                        entering);
             }
             if (cat == MaterialCategory::kGlassMirror) {
                 return EvalGlassMirrorBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, etaI0,
-                                                    etaT0, mediumStack, entering, outPdf);
+                                                    etaT0, packedMedIds, entering, outPdf);
             }
             if (type == MaterialType::kHair ||
                 (kIncludeLayered && type == MaterialType::kLayered)) {
                 return EvalSpecialBsdfSpectral4<kIncludeLayered>(scene, mat, matId, woLocal,
                                                                  wiLocal, sw, layerSeed, outPdf,
-                                                                 mediumStack, extPtr, hairH);
+                                                                 packedMedIds, extPtr, hairH);
             }
             if (cat == MaterialCategory::kGlossy || type == MaterialType::kPrincipled) {
                 return EvalGlossyBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf,
-                                               extPtr, 1.0f, mediumStack);
+                                               extPtr, 1.0f, packedMedIds);
             }
-            return EvalMatteBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf);
+            return EvalMatteBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf,
+                                          UnpackSpectralEtaIMatId(packedMedIds));
         }
     }
 }
 
 PBRT_SPEC_BSDF_NOINLINE DeltaWeightResult
 EvalDeltaGlassWeight4Impl(const DeviceSceneView& scene, const GpuMaterial& mat, uint32_t matId,
-                          Vec3f woLocal, bool isTransmission, uint64_t mediumStack, bool entering,
+                          Vec3f woLocal, bool isTransmission, uint64_t packedMedIds, bool entering,
                           bool isDispersive, float etaI0, float etaT0, float encodedHeroLambda) {
     DeltaWeightResult res{make_float4(0.0f, 0.0f, 0.0f, 0.0f), false};
     SampledWavelengths sw{};
@@ -1140,6 +1156,9 @@ EvalDeltaGlassWeight4Impl(const DeviceSceneView& scene, const GpuMaterial& mat, 
         res.w4 = EvalRgbOrSpd4Sw(scene, mat.specular, -1, sw);
         return res;
     }
+
+    uint32_t etaIMatId = UnpackSpectralEtaIMatId(packedMedIds);
+    uint32_t etaTMatId = UnpackSpectralEtaTMatId(packedMedIds);
 
     if (mat.iridescence > 1e-4f) {
         float cosO = fabsf(woLocal.z);
@@ -1164,27 +1183,31 @@ EvalDeltaGlassWeight4Impl(const DeviceSceneView& scene, const GpuMaterial& mat, 
         GpuMaterialSpectral ms = LookupMaterialSpectral(scene, matId);
         float4 col4 = isTransmission ? EvalRgbOrSpd4Sw(scene, mat.albedo, ms.albedoSpdId, sw)
                                      : EvalRgbOrSpd4Sw(scene, mat.specular, -1, sw);
-        uint16_t gmId = static_cast<uint16_t>(matId & 0xFFFFu);
 
         auto evalLane = [&](int k, float lam, float colVal) -> float {
             float etaI = etaI0Eff;
             float etaT = etaT0Eff;
             if (k > 0 && isDispersive && scene.materials != nullptr) {
                 if (thinWalled) {
-                    etaI = ResolveIncidentEtaSpectral(
-                        mediumStack, scene.materials, scene.spectralCurves,
-                        scene.spectralCurveCount, scene.spdSamples, scene.materialSpectral,
-                        scene.materialSpectralCount, lam);
+                    etaI = ResolveIncidentEtaSpectralFromTopMatId(
+                        etaIMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+                        scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
                     etaT = EvalDielectricEtaAtLambda(
                         mat, scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
-                        scene.materialSpectral, scene.materialSpectralCount, gmId, lam);
+                        scene.materialSpectral, scene.materialSpectralCount, matId, lam);
+                } else if (etaIMatId != kAirMediumEntry || etaTMatId != kAirMediumEntry) {
+                    etaI = ResolveIncidentEtaSpectralFromTopMatId(
+                        etaIMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+                        scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
+                    etaT = ResolveIncidentEtaSpectralFromTopMatId(
+                        etaTMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+                        scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
                 } else {
-                    DielectricInterfaceInfo di = ResolveDielectricInterfaceSpectral(
-                        mediumStack, matId, entering, scene.materials, scene.spectralCurves,
-                        scene.spectralCurveCount, scene.spdSamples, scene.materialSpectral,
-                        scene.materialSpectralCount, lam);
-                    etaI = di.etaI;
-                    etaT = di.etaT;
+                    float ek = EvalDielectricEtaAtLambda(
+                        mat, scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
+                        scene.materialSpectral, scene.materialSpectralCount, matId, lam);
+                    etaI = entering ? 1.0f : ek;
+                    etaT = entering ? ek : 1.0f;
                 }
             }
             float fDiel = FresnelDielectric(cosO, etaI, etaT);
@@ -1232,11 +1255,21 @@ EvalDeltaGlassWeight4Impl(const DeviceSceneView& scene, const GpuMaterial& mat, 
     if (thinWalled && f0 < 1.0f) f0 = (2.0f * f0) / (1.0f + f0);
     f0 = fmaxf(1e-6f, f0);
     auto scaleRefl = [&](float lam, float sVal) -> float {
-        DielectricInterfaceInfo di = ResolveDielectricInterfaceSpectral(
-            mediumStack, matId, entering, scene.materials, scene.spectralCurves,
-            scene.spectralCurveCount, scene.spdSamples, scene.materialSpectral,
-            scene.materialSpectralCount, lam);
-        float fk = FresnelDielectric(cosO, di.etaI, di.etaT);
+        float ek = EvalDielectricEtaAtLambda(mat, scene.spectralCurves, scene.spectralCurveCount,
+                                             scene.spdSamples, scene.materialSpectral,
+                                             scene.materialSpectralCount, matId, lam);
+        float eI = entering ? 1.0f : ek;
+        float eT = entering ? ek : 1.0f;
+        if (scene.materials != nullptr &&
+            (etaIMatId != kAirMediumEntry || etaTMatId != kAirMediumEntry)) {
+            eI = ResolveIncidentEtaSpectralFromTopMatId(
+                etaIMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+                scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
+            eT = ResolveIncidentEtaSpectralFromTopMatId(
+                etaTMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+                scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lam);
+        }
+        float fk = FresnelDielectric(cosO, eI, eT);
         if (thinWalled && fk < 1.0f) fk = (2.0f * fk) / (1.0f + fk);
         return sVal * Clamp(fk / f0, 0.0f, 4.0f);
     };
@@ -1247,7 +1280,7 @@ EvalDeltaGlassWeight4Impl(const DeviceSceneView& scene, const GpuMaterial& mat, 
 
 PBRT_SPEC_BSDF_NOINLINE float4 EvalDeltaMetalWeight4Impl(const DeviceSceneView& scene,
                                                          const GpuMaterial& mat, uint32_t matId,
-                                                         float cosOIn, uint64_t mediumStack,
+                                                         float cosOIn, uint64_t packedMedIds,
                                                          float encodedHeroLambda) {
     SampledWavelengths sw{};
     ReconstructHeroWavelengths(encodedHeroLambda, &sw);
@@ -1255,8 +1288,8 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalDeltaMetalWeight4Impl(const DeviceSceneView& 
     float4 eta4 = EvalRgbOrSpd4Sw(scene, mat.specular, ms.etaSpdId, sw);
     float4 k4 = EvalRgbOrSpd4Sw(scene, mat.k, ms.kSpdId, sw);
     float cosO = fmaxf(1e-6f, fabsf(cosOIn));
-    uint32_t topMedMatId = static_cast<uint32_t>(TopMediumMatId(mediumStack));
-    float eta1 = (topMedMatId == static_cast<uint32_t>(kAirMediumMatId))
+    uint32_t topMedMatId = UnpackSpectralEtaIMatId(packedMedIds);
+    float eta1 = (topMedMatId == kAirMediumEntry)
                      ? 1.0f
                      : ResolveIncidentEtaSpectralDev(scene, topMedMatId, sw.lambda[0]);
     Vec3f f012 =
@@ -1418,7 +1451,7 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalLayeredBottomSpectral4(const Layere
         GpuMaterial gMat = botMat;
         if (matched) gMat.flags |= kMatFlagThinWalled;
         out.f4 = EvalGlassMirrorBsdfSpectral4(scene, gMat, botId, wo, wi, sw, bEtaI, bEtaT,
-                                              kEmptyMediumStack, entering, &out.pdf);
+                                              kAirSpectralMediumIds, entering, &out.pdf);
         return out;
     }
     if (bType == MaterialType::kMatte || bType == MaterialType::kTranslucent) {
@@ -1432,7 +1465,7 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalLayeredBottomSpectral4(const Layere
         float bEtaI = entering ? etaIn : bEta;
         float bEtaT = entering ? bEta : etaIn;
         out.f4 = EvalPrincipledUberBsdfSpectral4(scene, botMat, *botExt, botId, wo, wi, sw, bEtaI,
-                                                 bEtaT, &out.pdf, kEmptyMediumStack, entering);
+                                                 bEtaT, &out.pdf, kAirSpectralMediumIds, entering);
         return out;
     }
     if (bType == MaterialType::kMetal) {
@@ -1477,7 +1510,7 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalLayeredBottomSpectral4(const Layere
     if (bType == MaterialType::kPlastic || bType == MaterialType::kSubstrate ||
         bType == MaterialType::kPrincipled) {
         out.f4 = EvalGlossyBsdfSpectral4(scene, botMat, botId, wo, wi, sw, &out.pdf, botExt, 1.0f,
-                                         kEmptyMediumStack);
+                                         kAirSpectralMediumIds);
         return out;
     }
     out.f4 = EvalMatteBsdfSpectral4(scene, botMat, botId, wo, wi, sw, &out.pdf);
@@ -1588,7 +1621,7 @@ PBRT_SPEC_BSDF_NOINLINE SpectralLayeredSample SampleLayeredBottomSpectral4(
         GpuMaterial gMat = botMat;
         if (matched) gMat.flags |= kMatFlagThinWalled;
         DeltaWeightResult dr = EvalDeltaGlassWeight4Impl(
-            scene, gMat, botId, wo, out.bs.isTransmission, kEmptyMediumStack, entering, false,
+            scene, gMat, botId, wo, out.bs.isTransmission, kAirSpectralMediumIds, entering, false,
             bEtaI, bEtaT, encodedHeroLambda);
         out.w4 = dr.w4;
         return out;
@@ -1640,11 +1673,9 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalLayeredBsdfSpectral4Impl(const Laye
                                               : nullptr);
 
     float eta1 =
-        (call->mediumStack == kEmptyMediumStack)
+        (call->topMedMatId == kAirMediumEntry)
             ? 1.0f
-            : fmaxf(1.0f, ResolveIncidentEtaSpectralDev(
-                              scene, static_cast<uint32_t>(TopMediumMatId(call->mediumStack)),
-                              sw.lambda[0]));
+            : fmaxf(1.0f, ResolveIncidentEtaSpectralDev(scene, call->topMedMatId, sw.lambda[0]));
     float eta2 = fmaxf(1.0f, topMat.eta);
 
     LayeredSpecCtx sctx{
@@ -1928,11 +1959,9 @@ SampleLayeredBsdfSpectral4Impl(const LayeredSpecCall* call, Vec3f woLocal, Vec2f
                                               : nullptr);
 
     float eta1 =
-        (call->mediumStack == kEmptyMediumStack)
+        (call->topMedMatId == kAirMediumEntry)
             ? 1.0f
-            : fmaxf(1.0f, ResolveIncidentEtaSpectralDev(
-                              scene, static_cast<uint32_t>(TopMediumMatId(call->mediumStack)),
-                              sw.lambda[0]));
+            : fmaxf(1.0f, ResolveIncidentEtaSpectralDev(scene, call->topMedMatId, sw.lambda[0]));
     float eta2 = fmaxf(1.0f, topMat.eta);
 
     LayeredSpecCtx sctx{
@@ -2051,7 +2080,7 @@ SampleLayeredBsdfSpectral4Impl(const LayeredSpecCall* call, Vec3f woLocal, Vec2f
 PBRT_HD float4 EvalLayeredBsdfSpectral4(
     const DeviceSceneView& scene, const GpuMaterial& topMat, uint32_t topMatId,
     const Vec3f& woLocal, const Vec3f& wiLocal, const SampledWavelengths& sw, uint32_t layerSeed,
-    float* outPdf = nullptr, uint64_t mediumStack = kEmptyMediumStack,
+    float* outPdf = nullptr, uint64_t packedMedIds = kAirSpectralMediumIds,
     const GpuMaterial* botMatOverride = nullptr, uint32_t botIdOverride = 0xFFFFFFFFu,
     const GpuMaterialExt* botExtOverride = nullptr, int nSamples = kDefaultLayeredSamples,
     int maxDepth = kDefaultLayeredMaxDepth) {
@@ -2074,8 +2103,10 @@ PBRT_HD float4 EvalLayeredBsdfSpectral4(
     if (static_cast<MaterialType>(botPtr->type) == MaterialType::kLayered) {
         botPtr = ResolveLayeredInnerBottomPtr(*botPtr, scene.materials, &botFallback);
     }
-    LayeredSpecCall call{&scene, &topMat,   topMatId,    botPtr,   botId,   botExtOverride,
-                         encLam, layerSeed, mediumStack, nSamples, maxDepth};
+    LayeredSpecCall call{&scene,   &topMat,   topMatId,
+                         botPtr,   botId,     botExtOverride,
+                         encLam,   layerSeed, UnpackSpectralEtaIMatId(packedMedIds),
+                         nSamples, maxDepth};
     SpectralBsdfEval r = EvalLayeredBsdfSpectral4Impl(&call, woLocal, wiLocal);
     if (outPdf != nullptr) *outPdf = r.pdf;
     return r.f4;
@@ -2084,7 +2115,7 @@ PBRT_HD float4 EvalLayeredBsdfSpectral4(
 PBRT_HD SpectralLayeredSample SampleLayeredBsdfSpectral4(
     const DeviceSceneView& scene, const GpuMaterial& topMat, uint32_t topMatId,
     const Vec3f& woLocal, const Vec2f& u, float uChoice, float encodedHeroLambda,
-    uint32_t layerSeed, uint64_t mediumStack = kEmptyMediumStack,
+    uint32_t layerSeed, uint64_t packedMedIds = kAirSpectralMediumIds,
     const GpuMaterial* botMatOverride = nullptr, uint32_t botIdOverride = 0xFFFFFFFFu,
     const GpuMaterialExt* botExtOverride = nullptr, int maxDepth = kDefaultLayeredMaxDepth) {
     uint32_t botId = (botIdOverride != 0xFFFFFFFFu)
@@ -2105,8 +2136,16 @@ PBRT_HD SpectralLayeredSample SampleLayeredBsdfSpectral4(
     if (static_cast<MaterialType>(botPtr->type) == MaterialType::kLayered) {
         botPtr = ResolveLayeredInnerBottomPtr(*botPtr, scene.materials, &botFallback);
     }
-    LayeredSpecCall call{&scene,         &topMat,           topMatId,  botPtr,      botId,
-                         botExtOverride, encodedHeroLambda, layerSeed, mediumStack, 1,
+    LayeredSpecCall call{&scene,
+                         &topMat,
+                         topMatId,
+                         botPtr,
+                         botId,
+                         botExtOverride,
+                         encodedHeroLambda,
+                         layerSeed,
+                         UnpackSpectralEtaIMatId(packedMedIds),
+                         1,
                          maxDepth};
     return SampleLayeredBsdfSpectral4Impl(&call, woLocal, u, uChoice);
 }
@@ -2114,7 +2153,7 @@ PBRT_HD SpectralLayeredSample SampleLayeredBsdfSpectral4(
 template <int kCategoryMode, bool kIncludeLayered = true>
 PBRT_HD float4 EvalSampledBsdfWeight4(const DeviceSceneView& scene, const GpuMaterial& mat,
                                       uint32_t matId, const Vec3f& woLocal, const BSDFSample& bs,
-                                      uint64_t mediumStack, bool entering, bool isDispersive,
+                                      uint64_t packedMedIds, bool entering, bool isDispersive,
                                       float etaI0, float etaT0, float encodedHeroLambda,
                                       uint32_t layerSeed, bool* outTerminateSecondary,
                                       const GpuMaterialExt* matExtOverride = nullptr,
@@ -2138,22 +2177,22 @@ PBRT_HD float4 EvalSampledBsdfWeight4(const DeviceSceneView& scene, const GpuMat
         }
         if (cat == MaterialCategory::kGlassMirror || (bs.isDelta && bs.isTransmission)) {
             return EvalSampledBsdfWeight4<2, kIncludeLayered>(
-                scene, mat, matId, woLocal, bs, mediumStack, entering, isDispersive, etaI0, etaT0,
+                scene, mat, matId, woLocal, bs, packedMedIds, entering, isDispersive, etaI0, etaT0,
                 encodedHeroLambda, layerSeed, outTerminateSecondary, matExtOverride, hairH);
         }
         if (bs.isDelta && type == MaterialType::kMetal) {
             return EvalSampledBsdfWeight4<1, kIncludeLayered>(
-                scene, mat, matId, woLocal, bs, mediumStack, entering, isDispersive, etaI0, etaT0,
+                scene, mat, matId, woLocal, bs, packedMedIds, entering, isDispersive, etaI0, etaT0,
                 encodedHeroLambda, layerSeed, outTerminateSecondary, matExtOverride, hairH);
         }
         if (bs.isDelta && (type == MaterialType::kPrincipled || type == MaterialType::kGlass)) {
             return EvalSampledBsdfWeight4<2, kIncludeLayered>(
-                scene, mat, matId, woLocal, bs, mediumStack, entering, isDispersive, etaI0, etaT0,
+                scene, mat, matId, woLocal, bs, packedMedIds, entering, isDispersive, etaI0, etaT0,
                 encodedHeroLambda, layerSeed, outTerminateSecondary, matExtOverride, hairH);
         }
         float4 f4 = EvalMaterialBsdfSpectral4<-1, kIncludeLayered>(
             scene, mat, matId, woLocal, bs.wiLocal, encodedHeroLambda, layerSeed, etaI0, etaT0,
-            mediumStack, entering, nullptr, matExtOverride, hairH);
+            packedMedIds, entering, nullptr, matExtOverride, hairH);
         float fac = fabsf(bs.wiLocal.z) / fmaxf(1e-7f, bs.pdf);
         float4 w4 = Scale4(f4, fac);
         return secTerm ? TerminateSecondary4(w4) : w4;
@@ -2165,14 +2204,14 @@ PBRT_HD float4 EvalSampledBsdfWeight4(const DeviceSceneView& scene, const GpuMat
         if (termHere && outTerminateSecondary != nullptr) *outTerminateSecondary = true;
         float4 f4 = EvalMaterialBsdfSpectral4<kCategoryMode>(
             scene, mat, matId, woLocal, bs.wiLocal, encodedHeroLambda, layerSeed, etaI0, etaT0,
-            mediumStack, entering, nullptr, matExtOverride, hairH);
+            packedMedIds, entering, nullptr, matExtOverride, hairH);
         float fac = fabsf(bs.wiLocal.z) / fmaxf(1e-7f, bs.pdf);
         float4 w4 = Scale4(f4, fac);
         return (termHere || secTerm) ? TerminateSecondary4(w4) : w4;
     } else if constexpr (kCategoryMode == 2) {
         (void)hairH;
         DeltaWeightResult r =
-            EvalDeltaGlassWeight4Impl(scene, mat, matId, woLocal, bs.isTransmission, mediumStack,
+            EvalDeltaGlassWeight4Impl(scene, mat, matId, woLocal, bs.isTransmission, packedMedIds,
                                       entering, isDispersive, etaI0, etaT0, encodedHeroLambda);
         if (r.termSec && outTerminateSecondary != nullptr) *outTerminateSecondary = true;
         return r.w4;
@@ -2183,14 +2222,14 @@ PBRT_HD float4 EvalSampledBsdfWeight4(const DeviceSceneView& scene, const GpuMat
         (void)etaT0;
         (void)hairH;
         if (static_cast<MaterialType>(mat.type) == MaterialType::kMetal) {
-            return EvalDeltaMetalWeight4Impl(scene, mat, matId, woLocal.z, mediumStack,
+            return EvalDeltaMetalWeight4Impl(scene, mat, matId, woLocal.z, packedMedIds,
                                              encodedHeroLambda);
         }
         float fac = fabsf(bs.wiLocal.z) / fmaxf(1e-7f, bs.pdf);
         float4 w4 = Scale4(EvalRgbOrSpd4(scene, bs.f, -1, encodedHeroLambda), fac);
         return secTerm ? TerminateSecondary4(w4) : w4;
     } else {
-        (void)mediumStack;
+        (void)packedMedIds;
         (void)entering;
         (void)isDispersive;
         (void)etaI0;

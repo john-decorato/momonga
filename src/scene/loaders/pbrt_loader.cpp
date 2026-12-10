@@ -4,6 +4,7 @@
 #include "core/transform.hpp"
 #include "lights/ies_loader.hpp"
 #include "materials/microfacet.cuh"
+#include "media/volume_grid.hpp"
 #include "scene/loaders/ply_loader.hpp"
 
 #include <algorithm>
@@ -13,8 +14,10 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -779,8 +782,9 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
     InitDefaultMaterialExt(&matExt);
     bool hasMatExt = false;
 
-    if (lower == "none" || lower.empty()) {
-        gm = MakeGlassMaterial(Vec3f(0.0f), Vec3f(1.0f), 1.0f, 0.0f);
+    if (lower == "none" || lower == "interface" || lower.empty()) {
+        uint32_t prio = static_cast<uint32_t>(std::max(0, GetInt(params, "priority", 10)));
+        gm = MakeInterfaceMaterial(prio);
     } else if (lower == "mirror") {
         Vec3f kr = resolveColor("Kr", Vec3f(0.9f), &specTex);
         gm = MakeMirrorMaterial(kr);
@@ -1270,6 +1274,8 @@ struct GraphicsState {
     Vec3f areaLightEmission{0.0f};
     int32_t areaLightSpdId = -1;
     bool reverseOrientation = false;
+    std::string insideMedium;
+    std::string outsideMedium;
 };
 
 void EmitTriTarget(SceneData* out, std::vector<ObjectTri>* objCapture, const Point3f& v0,
@@ -1304,6 +1310,8 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
     std::vector<Mat4f> xformStack;
 
     std::unordered_map<std::string, uint32_t> namedMaterials;
+    std::unordered_map<std::string, uint32_t> namedMedia;
+    std::map<std::tuple<uint32_t, int32_t, int32_t>, uint32_t> mediumMatCache;
     PbrtTexMap texMap;
     std::unordered_map<std::string, std::vector<ObjectTri>> objects;
 
@@ -1398,16 +1406,179 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             std::string mode = ToLower((pos < tokens.size()) ? tokens[pos++].text : "all");
             activeEndTransform = (mode == "endtime");
         } else if (cmd == "MakeNamedMedium") {
-            if (pos < tokens.size()) ++pos;
+            std::string medName;
+            if (pos < tokens.size() && tokens[pos].kind == Token::Kind::kString) {
+                medName = tokens[pos++].text;
+            }
             ParamMap params = ParseParams(tokens, pos);
-            float g = GetFloat(params, "g", 0.0f);
-            float scale = GetFloat(params, "scale", 1.0f);
-            Vec3f sa = GetSpectrum(params, "sigma_a", baseDir, Vec3f(0.05f)) * scale;
-            Vec3f ss = GetSpectrum(params, "sigma_s", baseDir, Vec3f(0.25f)) * scale;
-            GpuMedium med = MakeBoundedHomogeneousMedium(Point3f(-10.0f, -10.0f, -10.0f),
-                                                         Point3f(10.0f, 10.0f, 10.0f), sa, ss, g);
-            med.sigmaASpdId = TryRegisterParamSpd(params, "sigma_a", baseDir, out, scale);
+            std::string mtype = ToLower(GetString(params, "type", "homogeneous"));
+            float g = Clamp(GetFloat(params, "g", 0.0f), -0.99f, 0.99f);
+            float scale = std::max(0.0f, GetFloat(params, "scale", 1.0f));
+            Vec3f sa = GetSpectrum(params, "sigma_a", baseDir, Vec3f(0.05f));
+            Vec3f ss = GetSpectrum(params, "sigma_s", baseDir, Vec3f(0.25f));
+            Vec3f le = GetSpectrum(params, "Le", baseDir, Vec3f(0.0f));
+            float tempScale = GetFloat(params, "temperaturescale", 2800.0f);
+            float tempOffset = GetFloat(params, "temperatureoffset", 0.0f);
+            float leScale = GetFloat(params, "Lescale", GetFloat(params, "lescale", 0.0f));
+
+            Point3f p0(-10.0f, -10.0f, -10.0f);
+            Point3f p1(10.0f, 10.0f, 10.0f);
+            bool hasBounds = false;
+            auto p0It = params.find("p0");
+            auto p1It = params.find("p1");
+            if (p0It != params.end() && p0It->second.floats.size() >= 3 && p1It != params.end() &&
+                p1It->second.floats.size() >= 3) {
+                p0 =
+                    Point3f(p0It->second.floats[0], p0It->second.floats[1], p0It->second.floats[2]);
+                p1 =
+                    Point3f(p1It->second.floats[0], p1It->second.floats[1], p1It->second.floats[2]);
+                hasBounds = true;
+            }
+
+            std::string filename = GetString(params, "filename", "");
+            if (filename.empty()) filename = GetString(params, "densityfile", "");
+            auto densIt = params.find("density");
+            const bool hasInlineDensity =
+                (densIt != params.end() && !densIt->second.floats.empty());
+            const bool isHetero =
+                (mtype == "heterogeneous" || mtype == "nanovdb" || mtype == "cloud" ||
+                 mtype == "uniformgrid" || !filename.empty() || hasInlineDensity);
+
+            auto attachCtmIfNonIdentity = [&](GpuMedium* mPtr) {
+                bool nonId = false;
+                for (int r = 0; r < 3; ++r) {
+                    for (int c = 0; c < 4; ++c) {
+                        float expected = (r == c) ? 1.0f : 0.0f;
+                        if (std::fabs(state.ctm(r, c) - expected) > 1e-6f) nonId = true;
+                    }
+                }
+                if (nonId) {
+                    float m3x4[12];
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 4; ++c) {
+                            m3x4[r * 4 + c] = state.ctm(r, c);
+                        }
+                    }
+                    mPtr->transformIdx = static_cast<int32_t>(out->mediumTransforms.size());
+                    out->mediumTransforms.push_back(MakeGpuMediumTransformFrom3x4(m3x4));
+                }
+            };
+
+            GpuMedium med{};
+            if (isHetero) {
+                HostVolumeGrid vol;
+                bool loaded = false;
+                if (!filename.empty()) {
+                    std::filesystem::path fPath(filename);
+                    std::string resolved =
+                        fPath.is_relative() ? (baseDir / fPath).string() : fPath.string();
+                    loaded = LoadVolumeFile(resolved, &vol);
+                    if (!loaded && fPath.is_relative()) {
+                        loaded = LoadVolumeFile(filename, &vol);
+                    }
+                } else if (hasInlineDensity) {
+                    int nx = std::max(1, GetInt(params, "nx", 1));
+                    int ny = std::max(1, GetInt(params, "ny", 1));
+                    int nz = std::max(1, GetInt(params, "nz", 1));
+                    const size_t expected =
+                        static_cast<size_t>(nx) * static_cast<size_t>(ny) * static_cast<size_t>(nz);
+                    if (densIt->second.floats.size() >= expected) {
+                        vol.nx = static_cast<uint32_t>(nx);
+                        vol.ny = static_cast<uint32_t>(ny);
+                        vol.nz = static_cast<uint32_t>(nz);
+                        vol.bMin = hasBounds ? p0 : Point3f(0.0f, 0.0f, 0.0f);
+                        vol.bMax = hasBounds ? p1 : Point3f(1.0f, 1.0f, 1.0f);
+                        vol.density.assign(densIt->second.floats.begin(),
+                                           densIt->second.floats.begin() +
+                                               static_cast<std::ptrdiff_t>(expected));
+                        auto tempIt = params.find("temperature");
+                        if (tempIt != params.end() && tempIt->second.floats.size() >= expected) {
+                            vol.temperature.assign(tempIt->second.floats.begin(),
+                                                   tempIt->second.floats.begin() +
+                                                       static_cast<std::ptrdiff_t>(expected));
+                        }
+                        loaded = true;
+                    }
+                } else if (mtype == "cloud") {
+                    Point3f cMin = hasBounds ? p0 : Point3f(-1.0f, -1.0f, -1.0f);
+                    Point3f cMax = hasBounds ? p1 : Point3f(1.0f, 1.0f, 1.0f);
+                    vol = MakeProceduralCloudVolume(32u, 32u, 32u, cMin, cMax, 1337u);
+                    loaded = true;
+                }
+
+                if (loaded) {
+                    if (hasBounds) {
+                        vol.bMin = p0;
+                        vol.bMax = p1;
+                    }
+                    if (!vol.temperature.empty() && tempOffset != 0.0f) {
+                        for (float& tv : vol.temperature) {
+                            tv = std::max(0.0f, tv + tempOffset);
+                        }
+                    }
+                    const bool hasTemperature = !vol.temperature.empty();
+                    med.type = static_cast<uint32_t>(MediumType::kHeterogeneousGrid);
+                    med.sigmaA = sa;
+                    med.sigmaS = ss;
+                    med.g = g;
+                    med.densityScale = scale;
+                    med.bMin = vol.bMin;
+                    med.bMax = vol.bMax;
+                    med.isBounded = 1u;
+                    med.blackbodyTempScale = std::max(1.0f, tempScale);
+                    if (hasTemperature && leScale > 0.0f) {
+                        med.blackbodyIntensity = leScale;
+                        med.emission = Vec3f(0.0f);
+                    } else if (hasTemperature && Luminance(le) > 0.0f) {
+                        med.blackbodyIntensity = Luminance(le);
+                        med.emission = Vec3f(0.0f);
+                    } else {
+                        med.blackbodyIntensity = 0.0f;
+                        med.emission = le;
+                    }
+                    med.sigmaASpdId = TryRegisterParamSpd(params, "sigma_a", baseDir, out, 1.0f);
+                    med.volumeIdx = static_cast<int32_t>(out->volumes.size());
+                    attachCtmIfNonIdentity(&med);
+                    out->volumes.push_back(std::move(vol));
+                } else {
+                    med = MakeBoundedHomogeneousMedium(p0, p1, sa * scale, ss * scale, g, le);
+                    med.sigmaASpdId = TryRegisterParamSpd(params, "sigma_a", baseDir, out, scale);
+                    attachCtmIfNonIdentity(&med);
+                }
+            } else {
+                med = MakeBoundedHomogeneousMedium(p0, p1, sa * scale, ss * scale, g, le);
+                med.sigmaASpdId = TryRegisterParamSpd(params, "sigma_a", baseDir, out, scale);
+                attachCtmIfNonIdentity(&med);
+            }
+            med.priority = static_cast<uint32_t>(std::max(0, GetInt(params, "priority", 10)));
+            if (!medName.empty()) {
+                namedMedia[medName] = static_cast<uint32_t>(out->media.size());
+            }
             out->media.push_back(med);
+        } else if (cmd == "MediumInterface") {
+            std::string insideName;
+            std::string outsideName;
+            if (pos < tokens.size() && tokens[pos].kind == Token::Kind::kString) {
+                insideName = tokens[pos++].text;
+            }
+            if (pos < tokens.size() && tokens[pos].kind == Token::Kind::kString) {
+                outsideName = tokens[pos++].text;
+            }
+            if (!inWorld) {
+                const std::string& camMedName = !outsideName.empty() ? outsideName : insideName;
+                if (!camMedName.empty()) {
+                    auto mit = namedMedia.find(camMedName);
+                    if (mit != namedMedia.end()) {
+                        out->cameraMediumId = static_cast<int32_t>(mit->second);
+                        if (mit->second < out->media.size()) {
+                            out->media[mit->second].isMeshBounded = 1u;
+                        }
+                    }
+                }
+            } else {
+                state.insideMedium = insideName;
+                state.outsideMedium = outsideName;
+            }
         } else if (cmd == "Film") {
             if (pos < tokens.size() && tokens[pos].kind == Token::Kind::kString) ++pos;
             ParamMap params = ParseParams(tokens, pos);
@@ -1443,6 +1614,8 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             state.currentMatId = defaultMatId;
             state.areaLightEmission = Vec3f(0.0f);
             state.reverseOrientation = false;
+            state.insideMedium.clear();
+            state.outsideMedium.clear();
         } else if (cmd == "WorldEnd") {
             break;
         } else if (cmd == "Identity") {
@@ -1997,18 +2170,73 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             ParamMap params = ParseParams(tokens, pos);
             bool flipWinding = (Determinant3x3(state.ctm) < 0.0f) ^ state.reverseOrientation;
 
+            uint32_t shapeMatId = state.currentMatId;
+            if (!state.insideMedium.empty() || !state.outsideMedium.empty()) {
+                int32_t inId = -1;
+                int32_t outId = -1;
+                if (!state.insideMedium.empty()) {
+                    auto it = namedMedia.find(state.insideMedium);
+                    if (it != namedMedia.end()) inId = static_cast<int32_t>(it->second);
+                }
+                if (!state.outsideMedium.empty()) {
+                    auto it = namedMedia.find(state.outsideMedium);
+                    if (it != namedMedia.end()) outId = static_cast<int32_t>(it->second);
+                }
+                if (inId >= 0 || outId >= 0) {
+                    if (inId >= 0 && static_cast<size_t>(inId) < out->media.size()) {
+                        out->media[static_cast<size_t>(inId)].isMeshBounded = 1u;
+                    }
+                    if (outId >= 0 && static_cast<size_t>(outId) < out->media.size()) {
+                        out->media[static_cast<size_t>(outId)].isMeshBounded = 1u;
+                    }
+                    auto key = std::make_tuple(shapeMatId, inId, outId);
+                    auto cit = mediumMatCache.find(key);
+                    if (cit != mediumMatCache.end()) {
+                        shapeMatId = cit->second;
+                    } else if (shapeMatId < out->materials.size()) {
+                        GpuMaterial clonedMat = out->materials[shapeMatId];
+                        clonedMat.flags |= kMatFlagHasExt;
+                        GpuMaterialExt defExt{};
+                        InitDefaultMaterialExt(&defExt);
+                        GpuMaterialExt clonedExt = (shapeMatId < out->materialExt.size())
+                                                       ? out->materialExt[shapeMatId]
+                                                       : defExt;
+                        clonedExt.insideMediumId = inId;
+                        clonedExt.outsideMediumId = outId;
+                        if (out->materialExt.size() < out->materials.size()) {
+                            out->materialExt.resize(out->materials.size(), defExt);
+                        }
+                        uint32_t newMatId = static_cast<uint32_t>(out->materials.size());
+                        out->materials.push_back(clonedMat);
+                        out->materialExt.push_back(clonedExt);
+                        if (!out->materialSpectral.empty()) {
+                            GpuMaterialSpectral clonedSpec =
+                                (shapeMatId < out->materialSpectral.size())
+                                    ? out->materialSpectral[shapeMatId]
+                                    : GpuMaterialSpectral{};
+                            if (out->materialSpectral.size() < newMatId) {
+                                out->materialSpectral.resize(newMatId, GpuMaterialSpectral{});
+                            }
+                            out->materialSpectral.push_back(clonedSpec);
+                        }
+                        mediumMatCache[key] = newMatId;
+                        shapeMatId = newMatId;
+                    }
+                }
+            }
+
             size_t prevAreaCount = out->areaLights.size();
             if (stype == "plymesh") {
                 std::string fname = GetString(params, "filename");
                 if (!fname.empty()) {
                     if (objCapture == nullptr) {
-                        LoadPlyMesh((baseDir / fname).string(), state.ctm, state.currentMatId,
+                        LoadPlyMesh((baseDir / fname).string(), state.ctm, shapeMatId,
                                     state.areaLightEmission, out, flipWinding,
                                     state.reverseOrientation);
                     } else {
                         SceneData tmp;
                         tmp.materials = out->materials;
-                        if (LoadPlyMesh((baseDir / fname).string(), state.ctm, state.currentMatId,
+                        if (LoadPlyMesh((baseDir / fname).string(), state.ctm, shapeMatId,
                                         state.areaLightEmission, &tmp, flipWinding,
                                         state.reverseOrientation)) {
                             for (size_t k = 0; k < tmp.mesh.geom.size(); ++k) {
@@ -2081,7 +2309,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                         Normal3f n1 = xNorm.empty() ? flatN : xNorm[i1];
                         Normal3f n2 = xNorm.empty() ? flatN : xNorm[i2];
                         EmitTriTarget(out, objCapture, v0, v1, v2, n0, n1, n2, uvs[i0], uvs[i1],
-                                      uvs[i2], state.currentMatId, state.areaLightEmission);
+                                      uvs[i2], shapeMatId, state.areaLightEmission);
                     }
                 }
             } else if (stype == "sphere") {
@@ -2116,10 +2344,10 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                             if (LengthSquared(gn) < 1e-16f) return;
                             if (Dot(gn, na + nb + nc) < 0.0f) {
                                 EmitTriTarget(out, objCapture, a, c, b, na, nc, nb, ta, tc, tb,
-                                              state.currentMatId, state.areaLightEmission);
+                                              shapeMatId, state.areaLightEmission);
                             } else {
                                 EmitTriTarget(out, objCapture, a, b, c, na, nb, nc, ta, tb, tc,
-                                              state.currentMatId, state.areaLightEmission);
+                                              shapeMatId, state.areaLightEmission);
                             }
                         };
                         if (iv > 0)
@@ -2142,7 +2370,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                         cv.p3 = state.ctm.TransformPoint(Point3f(P[k + 9], P[k + 10], P[k + 11]));
                         cv.w0 = w0;
                         cv.w1 = w1;
-                        cv.matId = state.currentMatId;
+                        cv.matId = shapeMatId;
                         out->curves.push_back(cv);
                     }
                 }
@@ -2164,13 +2392,13 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                     if (flipWinding) {
                         EmitTriTarget(out, objCapture, center, p1, p0, n, n, n, {0.5f, 0.5f},
                                       {0.5f + 0.5f * cosf(a1), 0.5f + 0.5f * sinf(a1)},
-                                      {0.5f + 0.5f * cosf(a0), 0.5f + 0.5f * sinf(a0)},
-                                      state.currentMatId, state.areaLightEmission);
+                                      {0.5f + 0.5f * cosf(a0), 0.5f + 0.5f * sinf(a0)}, shapeMatId,
+                                      state.areaLightEmission);
                     } else {
                         EmitTriTarget(out, objCapture, center, p0, p1, n, n, n, {0.5f, 0.5f},
                                       {0.5f + 0.5f * cosf(a0), 0.5f + 0.5f * sinf(a0)},
-                                      {0.5f + 0.5f * cosf(a1), 0.5f + 0.5f * sinf(a1)},
-                                      state.currentMatId, state.areaLightEmission);
+                                      {0.5f + 0.5f * cosf(a1), 0.5f + 0.5f * sinf(a1)}, shapeMatId,
+                                      state.areaLightEmission);
                     }
                 }
             }
@@ -2182,7 +2410,8 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
         }
     }
 
-    return !out->mesh.geom.empty() || !out->curves.empty() || !out->spherePrims.empty();
+    return !out->mesh.geom.empty() || !out->curves.empty() || !out->spherePrims.empty() ||
+           !out->media.empty();
 }
 
 } // namespace pbrt

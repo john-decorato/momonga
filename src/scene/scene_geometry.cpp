@@ -8,7 +8,7 @@ namespace pbrt {
 
 CameraParams AutoFrameCamera(const SceneData& scene) {
     CameraParams cam;
-    if (scene.mesh.geom.empty() && scene.instances.empty()) return cam;
+    if (scene.mesh.geom.empty() && scene.instances.empty() && scene.media.empty()) return cam;
 
     Bounds3f bounds;
     for (const TriGeom& tg : scene.mesh.geom) {
@@ -38,6 +38,37 @@ CameraParams AutoFrameCamera(const SceneData& scene) {
             }
         }
     }
+    if (bounds.pMin.x > bounds.pMax.x) {
+        for (const GpuMedium& med : scene.media) {
+            Point3f bMin = med.bMin;
+            Point3f bMax = med.bMax;
+            const HostVolumeGrid* vol =
+                (med.volumeIdx >= 0 && static_cast<size_t>(med.volumeIdx) < scene.volumes.size())
+                    ? &scene.volumes[static_cast<size_t>(med.volumeIdx)]
+                    : nullptr;
+            if (vol != nullptr) {
+                bMin = vol->bMin;
+                bMax = vol->bMax;
+            } else if (med.isBounded == 0u) {
+                continue;
+            }
+            for (int mask = 0; mask < 8; ++mask) {
+                Point3f corner((mask & 1) ? bMax.x : bMin.x, (mask & 2) ? bMax.y : bMin.y,
+                               (mask & 4) ? bMax.z : bMin.z);
+                if (vol != nullptr && vol->HasNonIdentityTransform()) {
+                    corner = TransformPoint3x4(vol->worldFromVolume, corner);
+                }
+                if (med.transformIdx >= 0 &&
+                    static_cast<size_t>(med.transformIdx) < scene.mediumTransforms.size()) {
+                    corner = TransformPoint3x4(
+                        scene.mediumTransforms[static_cast<size_t>(med.transformIdx)].localToWorld,
+                        corner);
+                }
+                bounds.Expand(corner);
+            }
+        }
+    }
+    if (bounds.pMin.x > bounds.pMax.x) return cam;
     Point3f center = bounds.Centroid();
     Vec3f diag = bounds.Diagonal();
     float radius = std::max(0.25f, 0.5f * Length(diag));

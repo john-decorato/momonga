@@ -141,6 +141,9 @@ bool TestSpectralLightsGuidingAndSmsHost();
 bool TestP23LightBvhAndAnalyticHost();
 bool TestP23IesGoboAndLoadersHost();
 bool TestP23EnvPortalsAndHillaireSkyHost();
+bool TestP24VolumeFormatsAndSparseBricks();
+bool TestP24MediumStackAndInterfaceHost();
+bool TestP24PhasePlanckAndEquiangularHost();
 
 // GPU scene, acceleration, OptiX, volumes, AOV, and denoiser tests (tests/test_gpu_scene_accel.cpp)
 bool TestCWBVHOracleAllScenes();
@@ -153,6 +156,8 @@ bool TestP1TemporalAndTiledOptixDenoiser();
 bool TestP12OptixMotionBlurAndRefitParity();
 bool TestP12OptixHardwareCurvesAndSpheresParity();
 bool TestP12BvhCacheTwoLevelRefitAndFingerprint();
+bool TestP24SparseVolumeTransformsAndInstancing();
+bool TestP24MeshBoundedMediaAndNestedDielectricsOracle();
 
 // GPU integrator, ReSTIR, spectral, guiding/SMS, QMC, and BSDF/SSS oracles
 // (tests/test_gpu_integrators.cpp)
@@ -167,5 +172,6 @@ bool TestP22LayeredMultiSppConvergenceOracle();
 bool TestP23UnifiedLightAndAnalyticOracle();
 bool TestP23IesAndGoboGpuOracle();
 bool TestP23EnvPortalsAndHillaireSkyGpuOracle();
+bool TestP24VolumetricTransportOracles();
 
 } // namespace pbrt_tests

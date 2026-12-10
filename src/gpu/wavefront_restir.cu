@@ -208,6 +208,17 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
     float pEnv = hasEnv ? scene.probEnv : 0.0f;
     float pSun = hasSun ? scene.probSunDisk : 0.0f;
     float pBvh = hasBvh ? scene.probLightBvh : 0.0f;
+    float pDir = hasDir ? scene.probDirectional : 0.0f;
+    float totalRestirProb = pEnv + pSun + pBvh + pDir;
+    if (totalRestirProb <= 1e-12f) {
+        ZeroDiReservoirSlot(outRes, pix);
+        return;
+    }
+    float invTotal = 1.0f / totalRestirProb;
+    pEnv *= invTotal;
+    pSun *= invTotal;
+    pBvh *= invTotal;
+    pDir *= invTotal;
 
     uint32_t seed = HashCombine(pix, 0xA3C59AC3u);
     uint32_t cands = (candidateCount > 0u) ? candidateCount : 1u;
@@ -243,16 +254,15 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
             candLight = __float_as_uint(res.x);
             candUV = make_float2(res.y, res.z);
             srcPdf = res.w;
-        } else if (hasDir) {
-            float uDir = Clamp((uPick - pEnv - pSun - pBvh) / fmaxf(scene.probDirectional, 1e-6f),
-                               0.0f, 0.999999f);
+        } else if (hasDir && uPick < (pEnv + pSun + pBvh + pDir + 1e-6f)) {
+            float uDir = Clamp((uPick - pEnv - pSun - pBvh) / fmaxf(pDir, 1e-6f), 0.0f, 0.999999f);
             uint32_t dirSlot =
                 SampleDirectionalIndex(scene.directionalCdf, scene.directionalCount, uDir);
             uint32_t pIdx = scene.directionalIndices[dirSlot];
             float dirPmf = scene.directionalPmf[dirSlot];
             candLight = PackRestirLight(kRestirLightPunctual, pIdx);
             candUV = make_float2(u2.x, u2.y);
-            srcPdf = scene.probDirectional * dirPmf;
+            srcPdf = pDir * dirPmf;
         }
 
         if (candLight != 0u && srcPdf > 1e-12f) {
@@ -741,8 +751,9 @@ __global__ __launch_bounds__(128, 4) void ReSTIRSpatialResolveAndShadeKernel(
                                               : MakeBeta4(beta * contrib * W, 0.0f);
             if (scene.mediumCount > 0u) {
                 uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, 0x517CC1B7u));
+                float rayTime = gb.metalCoatTime[pix].w;
                 ld4 = Mul4(ld4, EvaluateMediaTransmittance4(scene, Ray(sOrig, wi, tMax), alphaHash,
-                                                            heroLambda));
+                                                            heroLambda, rayTime));
             }
             if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
                 Vec3f ld =
@@ -1533,9 +1544,9 @@ __global__ __launch_bounds__(128, 4) void RestirGiApplyKernel(
     Vec3f ld = beta * contrib * lw.w;
     if (scene.mediumCount > 0u) {
         uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, 0xA24BAED4u));
-        Vec3f tr =
-            EvaluateMediaTransmittance(scene.media, scene.mediumCount, scene.volumeTextures,
-                                       scene.volumeMajorants, Ray(sOrig, wi, tMax), alphaHash);
+        float rayTime = gb.metalCoatTime[pix].w;
+        Vec3f tr = EvaluateMediaTransmittance(scene.media, scene.mediumCount, scene.volumeRes,
+                                              Ray(sOrig, wi, tMax), alphaHash, rayTime);
         ld *= tr;
     }
     if (IsFinite(ld) && (Luminance(ld) > 0.0f || MaxComponent(ld) > 0.0f)) {

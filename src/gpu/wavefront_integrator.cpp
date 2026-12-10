@@ -232,6 +232,23 @@ void WavefrontIntegrator::EnsureSssAllocated(uint32_t capacity, bool spectral) {
     }
 }
 
+void WavefrontIntegrator::EnsureMediumStackAllocated(bool includeShadows) {
+    rayQueues_[0].EnsureMediumStackAllocated();
+    rayQueues_[1].EnsureMediumStackAllocated();
+    matteQueue_.EnsureMediumStackAllocated();
+    glossyQueue_.EnsureMediumStackAllocated();
+    glassMirrorQueue_.EnsureMediumStackAllocated();
+    specialMatQueue_.EnsureMediumStackAllocated();
+    sssRayQueues_[0].EnsureMediumStackAllocated();
+    sssRayQueues_[1].EnsureMediumStackAllocated();
+    sssWalkQueue_.EnsureMediumStackAllocated();
+    mediumRayQueue_.EnsureMediumStackAllocated();
+    volumeScatterQueue_.EnsureMediumStackAllocated();
+    if (includeShadows) {
+        shadowQueue_.EnsureMediumStackAllocated();
+    }
+}
+
 void WavefrontIntegrator::EnsureSpectralAllocated() {
     rayQueues_[0].EnsureSpectral();
     rayQueues_[1].EnsureSpectral();
@@ -245,6 +262,7 @@ void WavefrontIntegrator::EnsureSpectralAllocated() {
     sssRayQueues_[1].EnsureSpectral();
     sssWalkQueue_.EnsureSpectral();
     mediumRayQueue_.EnsureSpectral();
+    volumeScatterQueue_.EnsureSpectral();
     shadowQueue_.EnsureSpectral();
     restirGb_[0].EnsureSpectral(restirGb_[0].capacity);
     restirGb_[1].EnsureSpectral(restirGb_[1].capacity);
@@ -308,7 +326,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     const uint32_t framePixels = width * height;
     const bool isFullFrame = (tile.x == 0u && tile.y == 0u && tile.w == width && tile.h == height);
     const bool adaptiveActive = (settings.adaptiveThreshold > 0.0f);
-    const bool hasAnyLight = SceneHasAnyLight(sceneView);
+    const bool hasAnyLight = scene.HasAnyLight();
     const bool restirActive = settings.enableRestirDI && isFullFrame && hasAnyLight;
     const uint32_t tilePixels = tile.w * tile.h;
     const bool hasMedia = scene.HasMedia();
@@ -352,6 +370,11 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     }
     if (hasMedia) {
         mediumRayQueue_.Resize(tilePixels);
+        volumeScatterQueue_.Resize(tilePixels);
+        uint32_t volShadowNeed = tilePixels * 3u;
+        if (shadowQueue_.capacity < volShadowNeed) {
+            shadowQueue_.Resize(volShadowNeed);
+        }
     }
     if (hasSss) {
         EnsureSssAllocated(tilePixels, settings.enableSpectral);
@@ -361,6 +384,9 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     }
     if (settings.enableSpectral) {
         EnsureSpectralAllocated();
+    }
+    if (scene.HasMediumStackUsers()) {
+        EnsureMediumStackAllocated(scene.HasShadowMediumStack());
     }
     if (sceneView.portalCount > 0u) {
         missQueue_.EnsurePortal();
@@ -393,8 +419,8 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
         }
         kernels::LaunchGenerateCameraRays(
             gpuCam, tile, sampleIdx, settings.pixelFilter, settings.filterRadius,
-            settings.filterSigma, settings.filterB, settings.filterC, rayQueues_[0].GetView(),
-            filmView, adaptiveActive, settings.enableSpectral, stream_);
+            settings.filterSigma, settings.filterB, settings.filterC, sceneView.volumeRes,
+            rayQueues_[0].GetView(), filmView, adaptiveActive, settings.enableSpectral, stream_);
     }
 
     uint32_t tileGrid = std::max(
@@ -412,9 +438,26 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                                              stream_);
     }
 
-    for (int depth = clampedStart; depth < clampedEnd; ++depth) {
+    const bool useInterfaceShadow = scene.HasInterfaceMaterials() || scene.HasMeshBoundedMedia();
+    const bool hasPassThrough = scene.HasPassThroughPotential();
+    int extraBounces = hasPassThrough ? static_cast<int>(kMaxInterfacePassThrough) : 0;
+    if (hasMedia && settings.volumeMaxDepth > 0) {
+        extraBounces += settings.volumeMaxDepth;
+    }
+    const int loopEnd = (extraBounces > 0 && clampedEnd >= settings.maxDepth)
+                            ? (clampedEnd + extraBounces)
+                            : clampedEnd;
+
+    for (int depth = clampedStart; depth < loopEnd; ++depth) {
         int cur = depth & 1;
         int next = 1 - cur;
+        if (depth >= clampedEnd) {
+            const uint32_t* cntPtr = rayQueues_[cur].count.Data();
+            CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_, cntPtr, sizeof(uint32_t),
+                                       cudaMemcpyDeviceToHost, stream_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            if (*hPinnedSssCount_ == 0u) break;
+        }
         bool restirDiThisBounce = restirActive && (depth == 0);
         bool restirGbThisBounce = (restirActive || restirGiActive) && (depth == 0);
         uint32_t restirBounceFlags =
@@ -424,7 +467,8 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             missQueue_.count.Data(), hitLightQueue_.count.Data(), matteQueue_.count.Data(),
             glossyQueue_.count.Data(), glassMirrorQueue_.count.Data(),
             specialMatQueue_.count.Data(), hasSss ? sssRayQueues_[0].count.Data() : nullptr,
-            hasMedia ? mediumRayQueue_.count.Data() : nullptr, shadowQueue_.count.Data(),
+            hasMedia ? mediumRayQueue_.count.Data() : nullptr,
+            hasMedia ? volumeScatterQueue_.count.Data() : nullptr, shadowQueue_.count.Data(),
             rayQueues_[next].count.Data(), dRayCursor_.Data(), stream_);
 
         const uint32_t* sortedIdxPtr = nullptr;
@@ -477,10 +521,15 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
         if (hasMedia) {
             kernels::LaunchSampleMedium(
                 twoLevel, tileGrid, sceneView, mediumRayQueue_.GetView(),
-                static_cast<uint32_t>(depth), sampleIdx, settings.maxDepth, settings.rrStartDepth,
-                settings.indirectClamp, missQueue_.GetView(), hitLightQueue_.GetView(),
+                static_cast<uint32_t>(depth), sampleIdx, settings.indirectClamp,
+                settings.enableEquiangular, missQueue_.GetView(), hitLightQueue_.GetView(),
                 matteQueue_.GetView(), glossyQueue_.GetView(), glassMirrorQueue_.GetView(),
-                specialMatQueue_.GetView(), rayQueues_[next].GetView(), shadowQueue_.GetView(),
+                specialMatQueue_.GetView(), volumeScatterQueue_.GetView(), shadowQueue_.GetView(),
+                filmView, stream_);
+            kernels::LaunchShadeVolumeScatter(
+                tileGrid, sceneView, volumeScatterQueue_.GetView(), static_cast<uint32_t>(depth),
+                sampleIdx, settings.volumeMaxDepth, settings.rrStartDepth, settings.indirectClamp,
+                settings.enableEquiangular, rayQueues_[next].GetView(), shadowQueue_.GetView(),
                 filmView, stream_);
         }
 
@@ -564,7 +613,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                                               static_cast<uint32_t>(depth), sampleIdx,
                                               settings.indirectClamp, shadowQueue_.GetView(),
                                               filmView, stream_);
-                if (depth + 1 < settings.maxDepth) {
+                if (hasPassThrough || depth + 1 < settings.maxDepth) {
                     kernels::LaunchSampleLayeredBounce(
                         true, tileGrid, sceneView, specialMatQueue_.GetView(),
                         static_cast<uint32_t>(depth), sampleIdx, settings.maxDepth,
@@ -580,7 +629,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                     tileGrid, sceneView, specialMatQueue_.GetView(), static_cast<uint32_t>(depth),
                     sampleIdx, settings.indirectClamp, shadowQueue_.GetView(), filmView.activeWidth,
                     filmView.samplerCfg, stream_);
-                if (depth + 1 < settings.maxDepth) {
+                if (hasPassThrough || depth + 1 < settings.maxDepth) {
                     kernels::LaunchSampleLayeredBounce(
                         false, tileGrid, sceneView, specialMatQueue_.GetView(),
                         static_cast<uint32_t>(depth), sampleIdx, settings.maxDepth,
@@ -588,7 +637,8 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                         filmView.samplerCfg, stream_);
                 }
             }
-            if (hasSss && depth + 1 < settings.maxDepth && settings.sssMaxSteps > 0) {
+            if (hasSss && (hasPassThrough || depth + 1 < settings.maxDepth) &&
+                settings.sssMaxSteps > 0) {
                 int curSss = 0;
                 uint32_t activeBound = tilePixels;
                 for (int sssStep = 0; sssStep < settings.sssMaxSteps; ++sssStep) {
@@ -641,15 +691,19 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                 scene.Optix().LaunchShadowRays(optixParams, launchW, stream_);
 #endif
             } else {
-                kernels::LaunchTraceShadowRays(
-                    twoLevel, tileGrid, sceneView, shadowQueue_.GetView(), sampleIdx, filmView,
-                    dTotalRaysTraced_.Data(), dRayCursor_.Data() + 1, dBvhOverflowBase_.Data(),
-                    dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), restirOccPtr, stream_);
+                kernels::LaunchTraceShadowRays(twoLevel, useInterfaceShadow, tileGrid, sceneView,
+                                               shadowQueue_.GetView(), sampleIdx, filmView,
+                                               dTotalRaysTraced_.Data(), dRayCursor_.Data() + 1,
+                                               dBvhOverflowBase_.Data(), dBvhOverflowMask_.Data(),
+                                               dBvhOverflowCount_.Data(), restirOccPtr, stream_);
             }
         };
 
         // Trace regular NEE shadow rays queued during this bounce
-        traceShadows(hasSss ? (tilePixels * 2u) : tilePixels, nullptr);
+        uint32_t shadowLaunch = tilePixels;
+        if (hasSss) shadowLaunch = std::max(shadowLaunch, tilePixels * 2u);
+        if (hasMedia) shadowLaunch = std::max(shadowLaunch, tilePixels * 3u);
+        traceShadows(shadowLaunch, nullptr);
 
         if (smsActive) {
             shadowQueue_.count.ZeroAsync(stream_);
@@ -814,10 +868,10 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                     std::max(1u, std::min(fixedGrid_, (giTilePixels + kernels::kBlockSize - 1u) /
                                                           kernels::kBlockSize));
                 kernels::LaunchTraceShadowRays(
-                    twoLevel, giGrid1D, sceneView, shadowQueue_.GetView(), sampleIdx, filmView,
-                    dTotalRaysTraced_.Data(), shadowCurPtr, dBvhOverflowBase_.Data(),
-                    dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), dRestirOccluded_.Data(),
-                    stream_);
+                    twoLevel, useInterfaceShadow, giGrid1D, sceneView, shadowQueue_.GetView(),
+                    sampleIdx, filmView, dTotalRaysTraced_.Data(), shadowCurPtr,
+                    dBvhOverflowBase_.Data(), dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(),
+                    dRestirOccluded_.Data(), stream_);
             }
         };
 

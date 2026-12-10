@@ -51,8 +51,9 @@ bool LoadRawSceneFromFile(const std::string& path, SceneData* outScene) {
         return false;
     }
 
-    if (!ok || (outScene->mesh.geom.empty() && outScene->instances.empty() &&
-                outScene->curves.empty() && outScene->spherePrims.empty())) {
+    if (!ok ||
+        (outScene->mesh.geom.empty() && outScene->instances.empty() && outScene->curves.empty() &&
+         outScene->spherePrims.empty() && outScene->media.empty())) {
         std::fprintf(stderr, "[SceneLoader] Failed to load geometry from %s\n", path.c_str());
         return false;
     }
@@ -82,6 +83,25 @@ void RemapTexId(int32_t* texId, int32_t texOffset) {
     if (*texId >= 0) {
         *texId += texOffset;
     }
+}
+
+uint32_t ParsePhaseFunctionName(const std::string& name) {
+    std::string low = name;
+    std::transform(low.begin(), low.end(), low.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (low == "dual-hg" || low == "dual_hg" || low == "dualhg") {
+        return static_cast<uint32_t>(PhaseFunctionType::kDualHenyeyGreenstein);
+    }
+    if (low == "rayleigh") {
+        return static_cast<uint32_t>(PhaseFunctionType::kRayleigh);
+    }
+    if (low == "mie") {
+        return static_cast<uint32_t>(PhaseFunctionType::kMie);
+    }
+    if (low == "hg-draine" || low == "hg_draine" || low == "draine") {
+        return static_cast<uint32_t>(PhaseFunctionType::kHgDraine);
+    }
+    return static_cast<uint32_t>(PhaseFunctionType::kHenyeyGreenstein);
 }
 
 } // namespace
@@ -227,7 +247,59 @@ bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sce
     if (opt.fogDensity > 0.0f) {
         Vec3f sigmaS(opt.fogDensity * 0.9f);
         Vec3f sigmaA(opt.fogDensity * 0.1f);
-        sceneData->media.push_back(MakeHomogeneousMedium(sigmaA, sigmaS, opt.fogG, 60.0f));
+        GpuMedium fogMed = MakeHomogeneousMedium(sigmaA, sigmaS, opt.fogG, kInfinity);
+        fogMed.phaseType = ParsePhaseFunctionName(opt.fogPhase);
+        fogMed.phaseG2 = Clamp(opt.volumePhaseG2, -0.99f, 0.99f);
+        fogMed.phaseBlend = Clamp(opt.volumePhaseBlend, 0.0f, 1.0f);
+        fogMed.phaseAlpha = std::max(0.0f, opt.volumePhaseAlpha);
+        sceneData->media.push_back(fogMed);
+    }
+    if (!opt.volumePath.empty()) {
+        HostVolumeGrid vol;
+        if (!LoadVolumeFile(opt.volumePath, &vol)) {
+            std::fprintf(stderr, "Failed to load volume file '%s'\n", opt.volumePath.c_str());
+            return false;
+        }
+        GpuMedium med{};
+        med.type = static_cast<uint32_t>(MediumType::kHeterogeneousGrid);
+        med.sigmaA = Vec3f(0.05f);
+        med.sigmaS = Vec3f(1.0f);
+        med.g = Clamp(opt.volumeG, -0.99f, 0.99f);
+        med.phaseType = ParsePhaseFunctionName(opt.volumePhase);
+        med.phaseG2 = Clamp(opt.volumePhaseG2, -0.99f, 0.99f);
+        med.phaseBlend = Clamp(opt.volumePhaseBlend, 0.0f, 1.0f);
+        med.phaseAlpha = std::max(0.0f, opt.volumePhaseAlpha);
+        med.densityScale = std::max(0.0f, opt.volumeDensityScale);
+        med.blackbodyTempScale = std::max(1.0f, opt.volumeTempScale);
+        med.blackbodyIntensity = std::max(0.0f, opt.volumeBlackbodyIntensity);
+        med.bMin = vol.bMin;
+        med.bMax = vol.bMax;
+        med.isBounded = 1u;
+        med.volumeIdx = static_cast<int32_t>(sceneData->volumes.size());
+
+        const bool hasXform = LengthSquared(opt.volumePos) > 1e-12f ||
+                              LengthSquared(opt.volumeRotDeg) > 1e-12f ||
+                              std::fabs(opt.volumeScale.x - 1.0f) > 1e-6f ||
+                              std::fabs(opt.volumeScale.y - 1.0f) > 1e-6f ||
+                              std::fabs(opt.volumeScale.z - 1.0f) > 1e-6f;
+        if (hasXform) {
+            Mat4f xfMat = Mat4f::Translate(opt.volumePos) *
+                          Mat4f::Rotate(opt.volumeRotDeg.z, Vec3f(0.0f, 0.0f, 1.0f)) *
+                          Mat4f::Rotate(opt.volumeRotDeg.y, Vec3f(0.0f, 1.0f, 0.0f)) *
+                          Mat4f::Rotate(opt.volumeRotDeg.x, Vec3f(1.0f, 0.0f, 0.0f)) *
+                          Mat4f::Scale(opt.volumeScale);
+            float m3x4[12];
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 4; ++c) {
+                    m3x4[r * 4 + c] = xfMat(r, c);
+                }
+            }
+            med.transformIdx = static_cast<int32_t>(sceneData->mediumTransforms.size());
+            sceneData->mediumTransforms.push_back(MakeGpuMediumTransformFrom3x4(m3x4));
+        }
+
+        sceneData->volumes.push_back(std::move(vol));
+        sceneData->media.push_back(med);
     }
     return true;
 }
@@ -249,6 +321,8 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     const int32_t lightOffset = static_cast<int32_t>(targetScene->areaLights.size());
     const uint32_t blasOffset = static_cast<uint32_t>(targetScene->blasMeshes.size());
     const int32_t volOffset = static_cast<int32_t>(targetScene->volumes.size());
+    const int32_t medOffset = static_cast<int32_t>(targetScene->media.size());
+    const int32_t medXformOffset = static_cast<int32_t>(targetScene->mediumTransforms.size());
     const int32_t procOffset = static_cast<int32_t>(targetScene->proceduralNodes.size());
     const int32_t spdOffset = static_cast<int32_t>(targetScene->spectralCurves.size());
     const uint32_t spdSampleOffset = static_cast<uint32_t>(targetScene->spdSamples.size());
@@ -294,6 +368,8 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
             RemapTexId(&ext.roughnessVTexId, texOffset);
             RemapTexId(&ext.mixAmountTexId, texOffset);
             RemapTexId(&ext.sssMfpTexId, texOffset);
+            RemapTexId(&ext.insideMediumId, medOffset);
+            RemapTexId(&ext.outsideMediumId, medOffset);
             if (ext.mixMatId0 < part.materials.size()) ext.mixMatId0 += matOffset;
             if (ext.mixMatId1 < part.materials.size()) ext.mixMatId1 += matOffset;
             targetScene->materialExt.push_back(ext);
@@ -418,10 +494,17 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     for (HostVolumeGrid& vg : part.volumes) {
         targetScene->volumes.push_back(std::move(vg));
     }
+    for (const GpuMediumTransform& mxf : part.mediumTransforms) {
+        targetScene->mediumTransforms.push_back(mxf);
+    }
     for (GpuMedium med : part.media) {
-        RemapTexId(&med.densityTexId, volOffset);
-        RemapTexId(&med.temperatureTexId, volOffset);
+        RemapTexId(&med.volumeIdx, volOffset);
+        RemapTexId(&med.transformIdx, medXformOffset);
+        RemapTexId(&med.sigmaASpdId, spdOffset);
         targetScene->media.push_back(med);
+    }
+    if (targetScene->cameraMediumId < 0 && part.cameraMediumId >= 0) {
+        targetScene->cameraMediumId = part.cameraMediumId + medOffset;
     }
     for (GpuCurve cv : part.curves) {
         cv.matId += matOffset;

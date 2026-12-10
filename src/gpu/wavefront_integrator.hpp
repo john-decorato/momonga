@@ -36,12 +36,16 @@ enum class AOVViewMode : int {
     kMotionVec = 11,
     kSampleCount = 12,
     kAdaptiveError = 13,
+    kVolume = 14,
+    kVolumeScatter = 15,
 };
 
 struct RenderSettings {
     int maxDepth = 8;
+    int volumeMaxDepth = 8;
     int rrStartDepth = 3;
     int sssMaxSteps = 128;
+    bool enableEquiangular = true;
     TonemapMode tonemap = TonemapMode::kACES;
     AOVViewMode aovMode = AOVViewMode::kBeauty;
     float exposure = 0.0f;
@@ -159,6 +163,7 @@ private:
     SssRayQueue sssRayQueues_[2];
     SubsurfaceWalkQueue sssWalkQueue_;
     MediumRayQueue mediumRayQueue_;
+    VolumeScatterQueue volumeScatterQueue_;
     ShadowRayQueue shadowQueue_;
     FilmBuffer film_;
 
@@ -215,6 +220,7 @@ private:
 
     // Phase 6: Spectral sidecar allocation + GPU Bloom ping-pong buffers
     void EnsureSssAllocated(uint32_t capacity, bool spectral);
+    void EnsureMediumStackAllocated(bool includeShadows);
     void EnsureSpectralAllocated();
     void EnsureBloomAllocated(uint32_t pixelCount);
     DeviceBuffer<float> bloomBufA_;

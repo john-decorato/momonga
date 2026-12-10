@@ -1,6 +1,7 @@
 #include "media/volume_grid.hpp"
 
 #include "core/cuda_check.cuh"
+#include "lights/light_bvh_builder.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -68,39 +69,6 @@ float Fbm3D(float x, float y, float z, uint32_t seed, int octaves = 4) {
     return sum;
 }
 
-cudaTextureObject_t UploadFloat3DTexture(const float* data, uint32_t nx, uint32_t ny, uint32_t nz,
-                                         cudaArray_t* outArray) {
-    cudaChannelFormatDesc desc = cudaCreateChannelDesc<float>();
-    cudaExtent extent = make_cudaExtent(nx, ny, nz);
-    cudaArray_t arr = nullptr;
-    CUDA_CHECK(cudaMalloc3DArray(&arr, &desc, extent));
-
-    cudaMemcpy3DParms parms{};
-    parms.srcPtr =
-        make_cudaPitchedPtr(const_cast<float*>(data), static_cast<size_t>(nx) * 4u, nx, ny);
-    parms.dstArray = arr;
-    parms.extent = extent;
-    parms.kind = cudaMemcpyHostToDevice;
-    CUDA_CHECK(cudaMemcpy3D(&parms));
-
-    cudaResourceDesc resDesc{};
-    resDesc.resType = cudaResourceTypeArray;
-    resDesc.res.array.array = arr;
-
-    cudaTextureDesc texDesc{};
-    texDesc.addressMode[0] = cudaAddressModeClamp;
-    texDesc.addressMode[1] = cudaAddressModeClamp;
-    texDesc.addressMode[2] = cudaAddressModeClamp;
-    texDesc.filterMode = cudaFilterModeLinear;
-    texDesc.readMode = cudaReadModeElementType;
-    texDesc.normalizedCoords = 1;
-
-    cudaTextureObject_t tex = 0;
-    CUDA_CHECK(cudaCreateTextureObject(&tex, &resDesc, &texDesc, nullptr));
-    *outArray = arr;
-    return tex;
-}
-
 std::string LowerExt(const std::string& path) {
     size_t dot = path.find_last_of('.');
     if (dot == std::string::npos) return "";
@@ -111,7 +79,189 @@ std::string LowerExt(const std::string& path) {
     return ext;
 }
 
+void MultiplyAffine3x4(const float a[12], const float b[12], float out[12]) {
+    for (int r = 0; r < 3; ++r) {
+        const int rOff = r * 4;
+        for (int c = 0; c < 3; ++c) {
+            out[rOff + c] =
+                a[rOff + 0] * b[0 + c] + a[rOff + 1] * b[4 + c] + a[rOff + 2] * b[8 + c];
+        }
+        out[rOff + 3] = a[rOff + 0] * b[3] + a[rOff + 1] * b[7] + a[rOff + 2] * b[11] + a[rOff + 3];
+    }
+}
+
+void BuildScalarChannelBricks(const std::vector<float>& values, uint32_t nx, uint32_t ny,
+                              uint32_t nz, uint32_t bx, uint32_t by, uint32_t bz, bool sparse,
+                              std::vector<int32_t>* brickTables, std::vector<uint16_t>* brickPool,
+                              int32_t* outTableOffset, float* outValScale,
+                              uint32_t* outAllocatedBricks, uint32_t* outTotalBricks) {
+    *outTableOffset = -1;
+    *outValScale = 1.0f;
+    const size_t totalVoxels = static_cast<size_t>(nx) * ny * nz;
+    if (values.size() != totalVoxels || totalVoxels == 0u) return;
+
+    float maxAbs = 0.0f;
+    for (float v : values) {
+        if (std::isfinite(v)) {
+            maxAbs = std::max(maxAbs, std::fabs(v));
+        }
+    }
+    if (maxAbs <= 1e-6f) return;
+
+    const float valScale = maxAbs;
+    const float invScale = 1.0f / valScale;
+    const size_t numBricks = static_cast<size_t>(bx) * by * bz;
+    const int32_t tableOffset = static_cast<int32_t>(brickTables->size());
+    brickTables->resize(brickTables->size() + numBricks, -1);
+    if (outTotalBricks != nullptr) {
+        *outTotalBricks += static_cast<uint32_t>(numBricks);
+    }
+
+    std::vector<uint16_t> tempBrick(kVolumeBrickStride, 0u);
+    for (uint32_t bcz = 0u; bcz < bz; ++bcz) {
+        for (uint32_t bcy = 0u; bcy < by; ++bcy) {
+            for (uint32_t bcx = 0u; bcx < bx; ++bcx) {
+                bool anyNonZero = !sparse;
+                for (uint32_t lz = 0u; lz < kVolumeBrickPaddedDim; ++lz) {
+                    const uint32_t gz = std::min(bcz * kVolumeBrickDim + lz, nz - 1u);
+                    for (uint32_t ly = 0u; ly < kVolumeBrickPaddedDim; ++ly) {
+                        const uint32_t gy = std::min(bcy * kVolumeBrickDim + ly, ny - 1u);
+                        const size_t rowBase = (static_cast<size_t>(gz) * ny + gy) * nx;
+                        for (uint32_t lx = 0u; lx < kVolumeBrickPaddedDim; ++lx) {
+                            const uint32_t gx = std::min(bcx * kVolumeBrickDim + lx, nx - 1u);
+                            float raw = values[rowBase + gx];
+                            if (!std::isfinite(raw)) raw = 0.0f;
+                            if (std::fabs(raw) > 1e-6f) {
+                                anyNonZero = true;
+                            }
+                            const size_t localIdx =
+                                (static_cast<size_t>(lz) * kVolumeBrickPaddedDim + ly) *
+                                    kVolumeBrickPaddedDim +
+                                lx;
+                            tempBrick[localIdx] = VolumeFloatToHalf(raw * invScale);
+                        }
+                    }
+                }
+                if (!anyNonZero) continue;
+                const int32_t brickIdx =
+                    static_cast<int32_t>(brickPool->size() / kVolumeBrickStride);
+                brickPool->insert(brickPool->end(), tempBrick.begin(), tempBrick.end());
+                const size_t bFlat = (static_cast<size_t>(bcz) * by + bcy) * bx + bcx;
+                (*brickTables)[static_cast<size_t>(tableOffset) + bFlat] = brickIdx;
+                if (outAllocatedBricks != nullptr) {
+                    ++(*outAllocatedBricks);
+                }
+            }
+        }
+    }
+
+    *outTableOffset = tableOffset;
+    *outValScale = valScale;
+}
+
+void BuildVec3ChannelBricks(const std::vector<float>& values, uint32_t nx, uint32_t ny, uint32_t nz,
+                            uint32_t bx, uint32_t by, uint32_t bz, bool sparse,
+                            std::vector<int32_t>* brickTables, std::vector<uint16_t>* brickPool,
+                            int32_t* outTableOffset, float* outValScale,
+                            uint32_t* outAllocatedBricks, uint32_t* outTotalBricks) {
+    *outTableOffset = -1;
+    *outValScale = 1.0f;
+    const size_t totalVoxels = static_cast<size_t>(nx) * ny * nz;
+    if (values.size() != totalVoxels * 3u || totalVoxels == 0u) return;
+
+    float maxAbs = 0.0f;
+    for (float v : values) {
+        if (std::isfinite(v)) {
+            maxAbs = std::max(maxAbs, std::fabs(v));
+        }
+    }
+    if (maxAbs <= 1e-6f) return;
+
+    const float valScale = maxAbs;
+    const float invScale = 1.0f / valScale;
+    const size_t numBricks = static_cast<size_t>(bx) * by * bz;
+    const int32_t tableOffset = static_cast<int32_t>(brickTables->size());
+    brickTables->resize(brickTables->size() + numBricks, -1);
+    if (outTotalBricks != nullptr) {
+        *outTotalBricks += static_cast<uint32_t>(numBricks * 3u);
+    }
+
+    std::vector<uint16_t> tempBricks(static_cast<size_t>(kVolumeBrickStride) * 3u, 0u);
+    for (uint32_t bcz = 0u; bcz < bz; ++bcz) {
+        for (uint32_t bcy = 0u; bcy < by; ++bcy) {
+            for (uint32_t bcx = 0u; bcx < bx; ++bcx) {
+                bool anyNonZero = !sparse;
+                for (uint32_t lz = 0u; lz < kVolumeBrickPaddedDim; ++lz) {
+                    const uint32_t gz = std::min(bcz * kVolumeBrickDim + lz, nz - 1u);
+                    for (uint32_t ly = 0u; ly < kVolumeBrickPaddedDim; ++ly) {
+                        const uint32_t gy = std::min(bcy * kVolumeBrickDim + ly, ny - 1u);
+                        const size_t rowBase = (static_cast<size_t>(gz) * ny + gy) * nx;
+                        for (uint32_t lx = 0u; lx < kVolumeBrickPaddedDim; ++lx) {
+                            const uint32_t gx = std::min(bcx * kVolumeBrickDim + lx, nx - 1u);
+                            const size_t vOff = (rowBase + gx) * 3u;
+                            float vx = values[vOff + 0u];
+                            float vy = values[vOff + 1u];
+                            float vz = values[vOff + 2u];
+                            if (!std::isfinite(vx)) vx = 0.0f;
+                            if (!std::isfinite(vy)) vy = 0.0f;
+                            if (!std::isfinite(vz)) vz = 0.0f;
+                            if (std::fabs(vx) > 1e-6f || std::fabs(vy) > 1e-6f ||
+                                std::fabs(vz) > 1e-6f) {
+                                anyNonZero = true;
+                            }
+                            const size_t localIdx =
+                                (static_cast<size_t>(lz) * kVolumeBrickPaddedDim + ly) *
+                                    kVolumeBrickPaddedDim +
+                                lx;
+                            tempBricks[localIdx] = VolumeFloatToHalf(vx * invScale);
+                            tempBricks[kVolumeBrickStride + localIdx] =
+                                VolumeFloatToHalf(vy * invScale);
+                            tempBricks[static_cast<size_t>(2u) * kVolumeBrickStride + localIdx] =
+                                VolumeFloatToHalf(vz * invScale);
+                        }
+                    }
+                }
+                if (!anyNonZero) continue;
+                const int32_t brickIdx =
+                    static_cast<int32_t>(brickPool->size() / kVolumeBrickStride);
+                brickPool->insert(brickPool->end(), tempBricks.begin(), tempBricks.end());
+                const size_t bFlat = (static_cast<size_t>(bcz) * by + bcy) * bx + bcx;
+                (*brickTables)[static_cast<size_t>(tableOffset) + bFlat] = brickIdx;
+                if (outAllocatedBricks != nullptr) {
+                    *outAllocatedBricks += 3u;
+                }
+            }
+        }
+    }
+
+    *outTableOffset = tableOffset;
+    *outValScale = valScale;
+}
+
 } // namespace
+
+bool HostVolumeGrid::HasNonIdentityTransform() const {
+    static constexpr float kIdentity[12] = {
+        1.0f, 0.0f, 0.0f, 0.0f, //
+        0.0f, 1.0f, 0.0f, 0.0f, //
+        0.0f, 0.0f, 1.0f, 0.0f,
+    };
+    for (int i = 0; i < 12; ++i) {
+        if (std::fabs(worldFromVolume[i] - kIdentity[i]) > 1e-6f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+GpuMediumTransform MakeGpuMediumTransformFrom3x4(const float localToWorld[12]) {
+    GpuMediumTransform xf{};
+    for (int i = 0; i < 12; ++i) {
+        xf.localToWorld[i] = localToWorld[i];
+    }
+    InvertAffine3x4(xf.localToWorld, xf.worldToLocal);
+    return xf;
+}
 
 HostVolumeGrid MakeProceduralCloudVolume(uint32_t nx, uint32_t ny, uint32_t nz, const Point3f& bMin,
                                          const Point3f& bMax, uint32_t seed) {
@@ -184,171 +334,283 @@ HostVolumeGrid MakeProceduralFireVolume(uint32_t nx, uint32_t ny, uint32_t nz, c
     return g;
 }
 
-bool SaveVolFile(const std::string& path, const HostVolumeGrid& grid) {
-    if (grid.nx == 0u || grid.ny == 0u || grid.nz == 0u ||
-        grid.density.size() != static_cast<size_t>(grid.nx) * grid.ny * grid.nz) {
+bool SaveVolFile(const std::string& path, const HostVolumeGrid& grid, int32_t encoding) {
+    const size_t totalVoxels = static_cast<size_t>(grid.nx) * grid.ny * grid.nz;
+    if (grid.nx == 0u || grid.ny == 0u || grid.nz == 0u || grid.density.size() != totalVoxels) {
         return false;
     }
+    if (encoding != 1 && encoding != 2 && encoding != 3) {
+        return false;
+    }
+
+    const bool hasTemp = (grid.temperature.size() == totalVoxels);
+    const bool hasAlbedo = (grid.albedo.size() == totalVoxels * 3u);
+    const bool hasVel = (grid.velocity.size() == totalVoxels * 3u);
+
+    int32_t channels = 1;
+    if (hasVel) {
+        channels = 8;
+    } else if (hasAlbedo && hasTemp) {
+        channels = 5;
+    } else if (hasAlbedo) {
+        channels = 4;
+    } else if (hasTemp) {
+        channels = 2;
+    }
+
     std::ofstream out(path, std::ios::binary);
     if (!out.is_open()) return false;
 
     const char magic[4] = {'V', 'O', 'L', '\x03'};
-    int32_t encoding = 1; // float32
-    int32_t dims[3] = {static_cast<int32_t>(grid.nx), static_cast<int32_t>(grid.ny),
-                       static_cast<int32_t>(grid.nz)};
-    int32_t channels = 1;
-    float bbox[6] = {grid.bMin.x, grid.bMin.y, grid.bMin.z, grid.bMax.x, grid.bMax.y, grid.bMax.z};
+    const int32_t dims[3] = {static_cast<int32_t>(grid.nx), static_cast<int32_t>(grid.ny),
+                             static_cast<int32_t>(grid.nz)};
+    const float bbox[6] = {grid.bMin.x, grid.bMin.y, grid.bMin.z,
+                           grid.bMax.x, grid.bMax.y, grid.bMax.z};
 
     out.write(magic, 4);
     out.write(reinterpret_cast<const char*>(&encoding), 4);
     out.write(reinterpret_cast<const char*>(dims), 12);
     out.write(reinterpret_cast<const char*>(&channels), 4);
     out.write(reinterpret_cast<const char*>(bbox), 24);
-    out.write(reinterpret_cast<const char*>(grid.density.data()),
-              static_cast<std::streamsize>(grid.density.size() * sizeof(float)));
+
+    std::vector<float> interleaved(totalVoxels * static_cast<size_t>(channels), 0.0f);
+    for (size_t i = 0; i < totalVoxels; ++i) {
+        float* dst = interleaved.data() + i * static_cast<size_t>(channels);
+        dst[0] = grid.density[i];
+        if (channels == 2) {
+            dst[1] = grid.temperature[i];
+        } else if (channels == 4) {
+            dst[1] = grid.albedo[i * 3u + 0u];
+            dst[2] = grid.albedo[i * 3u + 1u];
+            dst[3] = grid.albedo[i * 3u + 2u];
+        } else if (channels == 5) {
+            dst[1] = grid.temperature[i];
+            dst[2] = grid.albedo[i * 3u + 0u];
+            dst[3] = grid.albedo[i * 3u + 1u];
+            dst[4] = grid.albedo[i * 3u + 2u];
+        } else if (channels == 8) {
+            dst[1] = hasTemp ? grid.temperature[i] : 0.0f;
+            dst[2] = hasAlbedo ? grid.albedo[i * 3u + 0u] : 1.0f;
+            dst[3] = hasAlbedo ? grid.albedo[i * 3u + 1u] : 1.0f;
+            dst[4] = hasAlbedo ? grid.albedo[i * 3u + 2u] : 1.0f;
+            dst[5] = grid.velocity[i * 3u + 0u];
+            dst[6] = grid.velocity[i * 3u + 1u];
+            dst[7] = grid.velocity[i * 3u + 2u];
+        }
+    }
+
+    if (encoding == 1) {
+        out.write(reinterpret_cast<const char*>(interleaved.data()),
+                  static_cast<std::streamsize>(interleaved.size() * sizeof(float)));
+    } else if (encoding == 2) {
+        std::vector<uint16_t> halfBuf(interleaved.size());
+        for (size_t i = 0; i < interleaved.size(); ++i) {
+            halfBuf[i] = VolumeFloatToHalf(interleaved[i]);
+        }
+        out.write(reinterpret_cast<const char*>(halfBuf.data()),
+                  static_cast<std::streamsize>(halfBuf.size() * sizeof(uint16_t)));
+    } else {
+        std::vector<uint8_t> u8Buf(interleaved.size());
+        for (size_t i = 0; i < interleaved.size(); ++i) {
+            float c = Clamp(interleaved[i], 0.0f, 1.0f);
+            u8Buf[i] = static_cast<uint8_t>(std::lround(c * 255.0f));
+        }
+        out.write(reinterpret_cast<const char*>(u8Buf.data()),
+                  static_cast<std::streamsize>(u8Buf.size()));
+    }
     return out.good();
 }
 
-bool LoadVolumeFile(const std::string& path, HostVolumeGrid* outGrid) {
+bool LoadVolFile(const std::string& path, HostVolumeGrid* outGrid) {
     if (outGrid == nullptr) return false;
     std::ifstream in(path, std::ios::binary);
     if (!in.is_open()) return false;
 
-    std::string ext = LowerExt(path);
-    if (ext == ".vol") {
-        char magic[4]{};
-        in.read(magic, 4);
-        if (magic[0] != 'V' || magic[1] != 'O' || magic[2] != 'L' || magic[3] != '\x03') {
-            return false;
-        }
-        int32_t encoding = 0;
-        int32_t dims[3]{};
-        int32_t channels = 0;
-        float bbox[6]{};
-        in.read(reinterpret_cast<char*>(&encoding), 4);
-        in.read(reinterpret_cast<char*>(dims), 12);
-        in.read(reinterpret_cast<char*>(&channels), 4);
-        in.read(reinterpret_cast<char*>(bbox), 24);
-        if (!in.good() || encoding != 1 || dims[0] <= 0 || dims[1] <= 0 || dims[2] <= 0 ||
-            channels < 1 || channels > 4) {
-            return false;
-        }
-        size_t totalVoxels = static_cast<size_t>(dims[0]) * static_cast<size_t>(dims[1]) *
-                             static_cast<size_t>(dims[2]);
-        std::vector<float> raw(totalVoxels * static_cast<size_t>(channels));
-        in.read(reinterpret_cast<char*>(raw.data()),
-                static_cast<std::streamsize>(raw.size() * sizeof(float)));
-        if (!in.good()) return false;
-
-        outGrid->nx = static_cast<uint32_t>(dims[0]);
-        outGrid->ny = static_cast<uint32_t>(dims[1]);
-        outGrid->nz = static_cast<uint32_t>(dims[2]);
-        outGrid->bMin = Point3f(bbox[0], bbox[1], bbox[2]);
-        outGrid->bMax = Point3f(bbox[3], bbox[4], bbox[5]);
-        outGrid->density.resize(totalVoxels);
-        outGrid->temperature.clear();
-        for (size_t i = 0; i < totalVoxels; ++i) {
-            outGrid->density[i] = raw[i * static_cast<size_t>(channels)];
-        }
-        return true;
+    char magic[4]{};
+    in.read(magic, 4);
+    if (magic[0] != 'V' || magic[1] != 'O' || magic[2] != 'L' || magic[3] != '\x03') {
+        return false;
     }
-
-    if (ext == ".nvdb") {
-        // Basic uncompressed NanoVDB header + dense voxel payload fallback reader
-        uint64_t magic = 0ull;
-        in.read(reinterpret_cast<char*>(&magic), 8);
-        // "NanoVDB0" magic = 0x304244566f6e614EULL or 0x4E616E6F56444230ULL
-        if (!in.good() || (magic != 0x304244566f6e614EULL && magic != 0x4E616E6F56444230ULL)) {
-            std::fprintf(stderr, "LoadVolumeFile: unsupported NanoVDB header in %s\n",
-                         path.c_str());
-            return false;
-        }
-        // Minimal custom uncompressed dense float extension after 8-byte magic if present
-        uint32_t dims[3]{};
-        float bbox[6]{};
-        in.read(reinterpret_cast<char*>(dims), 12);
-        in.read(reinterpret_cast<char*>(bbox), 24);
-        if (in.good() && dims[0] > 0u && dims[0] <= 2048u && dims[1] > 0u && dims[1] <= 2048u &&
-            dims[2] > 0u && dims[2] <= 2048u) {
-            size_t totalVoxels = static_cast<size_t>(dims[0]) * dims[1] * dims[2];
-            std::vector<float> vals(totalVoxels);
-            in.read(reinterpret_cast<char*>(vals.data()),
-                    static_cast<std::streamsize>(totalVoxels * sizeof(float)));
-            if (in.good()) {
-                outGrid->nx = dims[0];
-                outGrid->ny = dims[1];
-                outGrid->nz = dims[2];
-                outGrid->bMin = Point3f(bbox[0], bbox[1], bbox[2]);
-                outGrid->bMax = Point3f(bbox[3], bbox[4], bbox[5]);
-                outGrid->density = std::move(vals);
-                return true;
-            }
-        }
-        std::fprintf(stderr,
-                     "LoadVolumeFile: compressed/sparse NanoVDB codec not supported for %s\n",
-                     path.c_str());
+    int32_t encoding = 0;
+    int32_t dims[3]{};
+    int32_t channels = 0;
+    float bbox[6]{};
+    in.read(reinterpret_cast<char*>(&encoding), 4);
+    in.read(reinterpret_cast<char*>(dims), 12);
+    in.read(reinterpret_cast<char*>(&channels), 4);
+    in.read(reinterpret_cast<char*>(bbox), 24);
+    if (!in.good() || (encoding != 1 && encoding != 2 && encoding != 3) || dims[0] <= 0 ||
+        dims[1] <= 0 || dims[2] <= 0 || dims[0] > 4096 || dims[1] > 4096 || dims[2] > 4096) {
+        return false;
+    }
+    if (channels != 1 && channels != 2 && channels != 3 && channels != 4 && channels != 5 &&
+        channels != 8) {
         return false;
     }
 
+    const size_t totalVoxels =
+        static_cast<size_t>(dims[0]) * static_cast<size_t>(dims[1]) * static_cast<size_t>(dims[2]);
+    const size_t totalScalars = totalVoxels * static_cast<size_t>(channels);
+    std::vector<float> raw(totalScalars, 0.0f);
+
+    if (encoding == 1) {
+        in.read(reinterpret_cast<char*>(raw.data()),
+                static_cast<std::streamsize>(totalScalars * sizeof(float)));
+        if (!in.good()) return false;
+    } else if (encoding == 2) {
+        std::vector<uint16_t> halfBuf(totalScalars);
+        in.read(reinterpret_cast<char*>(halfBuf.data()),
+                static_cast<std::streamsize>(totalScalars * sizeof(uint16_t)));
+        if (!in.good()) return false;
+        for (size_t i = 0; i < totalScalars; ++i) {
+            raw[i] = VolumeHalfToFloat(halfBuf[i]);
+        }
+    } else {
+        std::vector<uint8_t> u8Buf(totalScalars);
+        in.read(reinterpret_cast<char*>(u8Buf.data()), static_cast<std::streamsize>(totalScalars));
+        if (!in.good()) return false;
+        for (size_t i = 0; i < totalScalars; ++i) {
+            raw[i] = static_cast<float>(u8Buf[i]) * (1.0f / 255.0f);
+        }
+    }
+
+    *outGrid = HostVolumeGrid{};
+    outGrid->nx = static_cast<uint32_t>(dims[0]);
+    outGrid->ny = static_cast<uint32_t>(dims[1]);
+    outGrid->nz = static_cast<uint32_t>(dims[2]);
+    outGrid->bMin = Point3f(bbox[0], bbox[1], bbox[2]);
+    outGrid->bMax = Point3f(bbox[3], bbox[4], bbox[5]);
+    outGrid->density.resize(totalVoxels, 0.0f);
+
+    if (channels == 1) {
+        for (size_t i = 0; i < totalVoxels; ++i) {
+            outGrid->density[i] = raw[i];
+        }
+    } else if (channels == 2) {
+        outGrid->temperature.resize(totalVoxels, 0.0f);
+        for (size_t i = 0; i < totalVoxels; ++i) {
+            outGrid->density[i] = raw[i * 2u + 0u];
+            outGrid->temperature[i] = raw[i * 2u + 1u];
+        }
+    } else if (channels == 3) {
+        outGrid->albedo.resize(totalVoxels * 3u, 0.0f);
+        for (size_t i = 0; i < totalVoxels; ++i) {
+            float r = raw[i * 3u + 0u];
+            float g = raw[i * 3u + 1u];
+            float b = raw[i * 3u + 2u];
+            outGrid->albedo[i * 3u + 0u] = r;
+            outGrid->albedo[i * 3u + 1u] = g;
+            outGrid->albedo[i * 3u + 2u] = b;
+            outGrid->density[i] = std::max(r, std::max(g, b));
+        }
+    } else if (channels == 4) {
+        outGrid->albedo.resize(totalVoxels * 3u, 0.0f);
+        for (size_t i = 0; i < totalVoxels; ++i) {
+            outGrid->density[i] = raw[i * 4u + 0u];
+            outGrid->albedo[i * 3u + 0u] = raw[i * 4u + 1u];
+            outGrid->albedo[i * 3u + 1u] = raw[i * 4u + 2u];
+            outGrid->albedo[i * 3u + 2u] = raw[i * 4u + 3u];
+        }
+    } else if (channels == 5) {
+        outGrid->temperature.resize(totalVoxels, 0.0f);
+        outGrid->albedo.resize(totalVoxels * 3u, 0.0f);
+        for (size_t i = 0; i < totalVoxels; ++i) {
+            outGrid->density[i] = raw[i * 5u + 0u];
+            outGrid->temperature[i] = raw[i * 5u + 1u];
+            outGrid->albedo[i * 3u + 0u] = raw[i * 5u + 2u];
+            outGrid->albedo[i * 3u + 1u] = raw[i * 5u + 3u];
+            outGrid->albedo[i * 3u + 2u] = raw[i * 5u + 4u];
+        }
+    } else if (channels == 8) {
+        outGrid->temperature.resize(totalVoxels, 0.0f);
+        outGrid->albedo.resize(totalVoxels * 3u, 0.0f);
+        outGrid->velocity.resize(totalVoxels * 3u, 0.0f);
+        for (size_t i = 0; i < totalVoxels; ++i) {
+            outGrid->density[i] = raw[i * 8u + 0u];
+            outGrid->temperature[i] = raw[i * 8u + 1u];
+            outGrid->albedo[i * 3u + 0u] = raw[i * 8u + 2u];
+            outGrid->albedo[i * 3u + 1u] = raw[i * 8u + 3u];
+            outGrid->albedo[i * 3u + 2u] = raw[i * 8u + 4u];
+            outGrid->velocity[i * 3u + 0u] = raw[i * 8u + 5u];
+            outGrid->velocity[i * 3u + 1u] = raw[i * 8u + 6u];
+            outGrid->velocity[i * 3u + 2u] = raw[i * 8u + 7u];
+        }
+    }
+    return true;
+}
+
+bool LoadVolumeFile(const std::string& path, HostVolumeGrid* outGrid) {
+    if (outGrid == nullptr) return false;
+    std::string ext = LowerExt(path);
+    if (ext == ".vol") {
+        return LoadVolFile(path, outGrid);
+    }
+    if (ext == ".vdb") {
+        return LoadVdbFile(path, outGrid);
+    }
+    if (ext == ".nvdb") {
+        return LoadNanoVdbFile(path, outGrid);
+    }
     return false;
 }
 
-GpuVolumeSet::~GpuVolumeSet() {
-    Clear();
-}
-
-void GpuVolumeSet::Clear() {
-    for (cudaTextureObject_t tex : texObjects_) {
-        if (tex != 0) {
-            CUDA_CHECK(cudaDestroyTextureObject(tex));
-        }
-    }
-    texObjects_.clear();
-    for (cudaArray_t arr : arrays_) {
-        if (arr != nullptr) {
-            CUDA_CHECK(cudaFreeArray(arr));
-        }
-    }
-    arrays_.clear();
-    dTextures_.Free();
-    dMajorants_.Free();
-}
-
-void GpuVolumeSet::BuildAndUpload(const std::vector<HostVolumeGrid>& volumes,
-                                  const std::vector<GpuMedium>& inMedia,
-                                  std::vector<GpuMedium>* outMedia) {
-    Clear();
-    *outMedia = inMedia;
-    if (inMedia.empty()) return;
-
-    std::vector<int32_t> densityTexIds(volumes.size(), -1);
-    std::vector<int32_t> tempTexIds(volumes.size(), -1);
-    std::vector<uint32_t> majorantOffsets(volumes.size(), 0u);
-    std::vector<float> allMajorants;
+void BuildHostSparseVolumes(const std::vector<HostVolumeGrid>& volumes,
+                            HostSparseVolumeData* outData) {
+    if (outData == nullptr) return;
+    *outData = HostSparseVolumeData{};
+    outData->descs.resize(volumes.size());
+    outData->maxAlbedoScales.assign(volumes.size(), 1.0f);
 
     for (size_t v = 0; v < volumes.size(); ++v) {
         const HostVolumeGrid& g = volumes[v];
-        if (g.nx == 0u || g.ny == 0u || g.nz == 0u || g.density.empty()) continue;
-
-        cudaArray_t dArr = nullptr;
-        cudaTextureObject_t dTex = UploadFloat3DTexture(g.density.data(), g.nx, g.ny, g.nz, &dArr);
-        arrays_.push_back(dArr);
-        densityTexIds[v] = static_cast<int32_t>(texObjects_.size());
-        texObjects_.push_back(dTex);
-
-        if (g.temperature.size() == g.density.size()) {
-            cudaArray_t tArr = nullptr;
-            cudaTextureObject_t tTex =
-                UploadFloat3DTexture(g.temperature.data(), g.nx, g.ny, g.nz, &tArr);
-            arrays_.push_back(tArr);
-            tempTexIds[v] = static_cast<int32_t>(texObjects_.size());
-            texObjects_.push_back(tTex);
+        GpuSparseVolumeDesc desc{};
+        const size_t totalVoxels = static_cast<size_t>(g.nx) * g.ny * g.nz;
+        if (g.nx == 0u || g.ny == 0u || g.nz == 0u || g.density.size() != totalVoxels) {
+            outData->descs[v] = desc;
+            continue;
         }
 
-        majorantOffsets[v] = static_cast<uint32_t>(allMajorants.size());
-        size_t base = allMajorants.size();
-        allMajorants.resize(base + kMajorantGridVoxels, 0.0f);
+        desc.nx = g.nx;
+        desc.ny = g.ny;
+        desc.nz = g.nz;
+        desc.bx = (g.nx + kVolumeBrickDim - 1u) / kVolumeBrickDim;
+        desc.by = (g.ny + kVolumeBrickDim - 1u) / kVolumeBrickDim;
+        desc.bz = (g.nz + kVolumeBrickDim - 1u) / kVolumeBrickDim;
 
+        BuildScalarChannelBricks(g.density, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
+                                 &outData->brickTables, &outData->brickPool,
+                                 &desc.densityTableOffset, &desc.densityValScale,
+                                 &outData->allocatedBricks, &outData->totalBricks);
+        BuildScalarChannelBricks(g.temperature, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz,
+                                 g.sparse, &outData->brickTables, &outData->brickPool,
+                                 &desc.tempTableOffset, &desc.tempValScale,
+                                 &outData->allocatedBricks, &outData->totalBricks);
+        BuildVec3ChannelBricks(g.albedo, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
+                               &outData->brickTables, &outData->brickPool, &desc.albedoTableOffset,
+                               &desc.albedoValScale, &outData->allocatedBricks,
+                               &outData->totalBricks);
+        BuildVec3ChannelBricks(g.velocity, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
+                               &outData->brickTables, &outData->brickPool,
+                               &desc.velocityTableOffset, &desc.velocityValScale,
+                               &outData->allocatedBricks, &outData->totalBricks);
+        BuildScalarChannelBricks(g.gGrid, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
+                                 &outData->brickTables, &outData->brickPool, &desc.gTableOffset,
+                                 &desc.gValScale, &outData->allocatedBricks, &outData->totalBricks);
+
+        if (desc.albedoTableOffset >= 0) {
+            outData->maxAlbedoScales[v] = std::max(1.0f, desc.albedoValScale);
+        }
+
+        // Build 2-level majorant grid: 4x4x4 coarse + 16x16x16 fine (including density &
+        // temperature)
+        desc.majorantCoarseOffset = static_cast<uint32_t>(outData->majorants.size());
+        outData->majorants.resize(outData->majorants.size() + kMajorantCoarseVoxels, 0.0f);
+        desc.majorantFineOffset = static_cast<uint32_t>(outData->majorants.size());
+        const size_t fineBase = outData->majorants.size();
+        outData->majorants.resize(fineBase + kMajorantGridVoxels, 0.0f);
+
+        const bool hasTemp = (g.temperature.size() == totalVoxels);
+        std::vector<float> fineRaw(kMajorantGridVoxels, 0.0f);
         for (uint32_t z = 0u; z < g.nz; ++z) {
             uint32_t cz =
                 std::min(kMajorantGridDim - 1u, (z * kMajorantGridDim) / std::max(1u, g.nz));
@@ -358,67 +620,293 @@ void GpuVolumeSet::BuildAndUpload(const std::vector<HostVolumeGrid>& volumes,
                 for (uint32_t x = 0u; x < g.nx; ++x) {
                     uint32_t cx = std::min(kMajorantGridDim - 1u,
                                            (x * kMajorantGridDim) / std::max(1u, g.nx));
-                    float dVal = g.density[(static_cast<size_t>(z) * g.ny + y) * g.nx + x];
+                    const size_t vIdx = (static_cast<size_t>(z) * g.ny + y) * g.nx + x;
+                    float dVal = std::max(0.0f, g.density[vIdx]);
+                    if (hasTemp) {
+                        float tVal = std::max(0.0f, g.temperature[vIdx]);
+                        if (tVal > 1e-4f) {
+                            dVal = std::max(dVal, std::min(1.0f, tVal) * 0.25f);
+                        }
+                    }
                     uint32_t cIdx = (cz * kMajorantGridDim + cy) * kMajorantGridDim + cx;
-                    allMajorants[base + cIdx] = std::max(allMajorants[base + cIdx], dVal);
+                    fineRaw[cIdx] = std::max(fineRaw[cIdx], dVal);
                 }
             }
         }
-        // Dilate macro-cell maxima by 1 cell in 3x3x3 neighborhood so trilinear filter bleed never
-        // crosses into a zero-majorant macro-cell, and add 5% headroom without an artificial 1.05
-        // cap.
-        std::vector<float> dilated(kMajorantGridVoxels, 0.0f);
+
+        // 3x3x3 dilation so trilinear filter bleed never enters a zero-majorant macro-cell
         for (uint32_t cz = 0u; cz < kMajorantGridDim; ++cz) {
             for (uint32_t cy = 0u; cy < kMajorantGridDim; ++cy) {
                 for (uint32_t cx = 0u; cx < kMajorantGridDim; ++cx) {
                     float mVal = 0.0f;
                     for (int dz = -1; dz <= 1; ++dz) {
-                        int nz = static_cast<int>(cz) + dz;
-                        if (nz < 0 || nz >= static_cast<int>(kMajorantGridDim)) continue;
+                        int ncz = static_cast<int>(cz) + dz;
+                        if (ncz < 0 || ncz >= static_cast<int>(kMajorantGridDim)) continue;
                         for (int dy = -1; dy <= 1; ++dy) {
-                            int ny = static_cast<int>(cy) + dy;
-                            if (ny < 0 || ny >= static_cast<int>(kMajorantGridDim)) continue;
+                            int ncy = static_cast<int>(cy) + dy;
+                            if (ncy < 0 || ncy >= static_cast<int>(kMajorantGridDim)) continue;
                             for (int dx = -1; dx <= 1; ++dx) {
-                                int nx = static_cast<int>(cx) + dx;
-                                if (nx < 0 || nx >= static_cast<int>(kMajorantGridDim)) continue;
-                                uint32_t nIdx = (static_cast<uint32_t>(nz) * kMajorantGridDim +
-                                                 static_cast<uint32_t>(ny)) *
+                                int ncx = static_cast<int>(cx) + dx;
+                                if (ncx < 0 || ncx >= static_cast<int>(kMajorantGridDim)) continue;
+                                uint32_t nIdx = (static_cast<uint32_t>(ncz) * kMajorantGridDim +
+                                                 static_cast<uint32_t>(ncy)) *
                                                     kMajorantGridDim +
-                                                static_cast<uint32_t>(nx);
-                                mVal = std::max(mVal, allMajorants[base + nIdx]);
+                                                static_cast<uint32_t>(ncx);
+                                mVal = std::max(mVal, fineRaw[nIdx]);
                             }
                         }
                     }
                     uint32_t cIdx = (cz * kMajorantGridDim + cy) * kMajorantGridDim + cx;
-                    dilated[cIdx] = (mVal > 0.0f) ? (mVal * 1.05f + 1e-4f) : 0.0f;
+                    float dilatedVal = (mVal > 0.0f) ? (mVal * 1.05f + 1e-4f) : 0.0f;
+                    outData->majorants[fineBase + cIdx] = dilatedVal;
+
+                    uint32_t gx = cx / 4u;
+                    uint32_t gy = cy / 4u;
+                    uint32_t gz = cz / 4u;
+                    uint32_t coarseIdx = (gz * kMajorantCoarseDim + gy) * kMajorantCoarseDim + gx;
+                    float& coarseSlot = outData->majorants[desc.majorantCoarseOffset + coarseIdx];
+                    coarseSlot = std::max(coarseSlot, dilatedVal);
                 }
             }
         }
-        std::copy(dilated.begin(), dilated.end(),
-                  allMajorants.begin() + static_cast<std::ptrdiff_t>(base));
+
+        outData->descs[v] = desc;
+    }
+}
+
+GpuVolumeSet::~GpuVolumeSet() {
+    Clear();
+}
+
+void GpuVolumeSet::Clear() {
+    dSparseDescs_.Free();
+    dBrickTables_.Free();
+    dBrickPool_.Free();
+    dTransforms_.Free();
+    dMajorants_.Free();
+    dEmissiveCells_.Free();
+    dEmissiveAlias_.Free();
+    dVolumeRes_.Free();
+    sparseVolumeCount_ = 0u;
+    transformCount_ = 0u;
+    emissiveCellCount_ = 0u;
+    emissiveTotalPower_ = 0.0f;
+    allocatedBricks_ = 0u;
+    totalBricks_ = 0u;
+    gpuMemoryBytes_ = 0u;
+}
+
+void GpuVolumeSet::BuildAndUpload(const std::vector<HostVolumeGrid>& volumes,
+                                  const std::vector<GpuMedium>& inMedia,
+                                  const std::vector<GpuMediumTransform>& inTransforms,
+                                  std::vector<GpuMedium>* outMedia, int32_t cameraMediumId,
+                                  bool hasInterfaceMaterials, bool hasMeshBoundedMedia) {
+    Clear();
+    *outMedia = inMedia;
+    if (inMedia.empty()) {
+        if (cameraMediumId >= 0 || hasInterfaceMaterials || hasMeshBoundedMedia) {
+            GpuVolumeResources res{};
+            res.cameraMediumId = cameraMediumId;
+            res.hasInterfaceMaterials = hasInterfaceMaterials ? 1u : 0u;
+            res.hasMeshBoundedMedia = hasMeshBoundedMedia ? 1u : 0u;
+            dVolumeRes_.Upload(&res, 1u);
+        }
+        return;
+    }
+
+    HostSparseVolumeData hostData;
+    BuildHostSparseVolumes(volumes, &hostData);
+
+    std::vector<GpuMediumTransform> finalTransforms = inTransforms;
+    for (GpuMediumTransform& xf : finalTransforms) {
+        InvertAffine3x4(xf.localToWorld, xf.worldToLocal);
     }
 
     for (GpuMedium& m : *outMedia) {
         if (static_cast<MediumType>(m.type) != MediumType::kHeterogeneousGrid) continue;
-        if (m.densityTexId >= 0 && static_cast<size_t>(m.densityTexId) < volumes.size()) {
-            size_t volIdx = static_cast<size_t>(m.densityTexId);
-            m.bMin = volumes[volIdx].bMin;
-            m.bMax = volumes[volIdx].bMax;
+        if (m.volumeIdx >= 0 && static_cast<size_t>(m.volumeIdx) < volumes.size()) {
+            const size_t volIdx = static_cast<size_t>(m.volumeIdx);
+            const HostVolumeGrid& vol = volumes[volIdx];
+            m.bMin = vol.bMin;
+            m.bMax = vol.bMax;
             m.isBounded = 1u;
-            m.densityTexId = densityTexIds[volIdx];
-            m.temperatureTexId = tempTexIds[volIdx];
-            m.majorantOffset = majorantOffsets[volIdx];
-            float maxSigmaT = MaxComponent((m.sigmaA + m.sigmaS) * m.densityScale);
+
+            if (vol.HasNonIdentityTransform()) {
+                GpuMediumTransform combined{};
+                if (m.transformIdx >= 0 &&
+                    static_cast<size_t>(m.transformIdx) < finalTransforms.size()) {
+                    MultiplyAffine3x4(
+                        finalTransforms[static_cast<size_t>(m.transformIdx)].localToWorld,
+                        vol.worldFromVolume, combined.localToWorld);
+                } else {
+                    std::memcpy(combined.localToWorld, vol.worldFromVolume, sizeof(float) * 12u);
+                }
+                InvertAffine3x4(combined.localToWorld, combined.worldToLocal);
+                m.transformIdx = static_cast<int32_t>(finalTransforms.size());
+                finalTransforms.push_back(combined);
+            }
+
+            const float maxAlb = (volIdx < hostData.maxAlbedoScales.size())
+                                     ? hostData.maxAlbedoScales[volIdx]
+                                     : 1.0f;
+            float maxSigmaT = MaxComponent((m.sigmaA + m.sigmaS * maxAlb) * m.densityScale);
             m.majorantSigmaT = std::max(1e-4f, maxSigmaT);
             m.gridDim = kMajorantGridDim;
         }
     }
 
-    if (!texObjects_.empty()) {
-        dTextures_.Upload(texObjects_);
+    // Build Emissive-Volume Vose Alias Table over non-empty 16^3 macro-cells (sorted by
+    // (mediumIdx, cellIdx) for O(log N) bounce-ray MIS lookup).
+    std::vector<GpuEmissiveVolCell> emissiveCells;
+    std::vector<float> emissiveWeights;
+    double emissivePowerSum = 0.0;
+
+    for (uint32_t mIdx = 0u; mIdx < static_cast<uint32_t>(outMedia->size()); ++mIdx) {
+        const GpuMedium& m = (*outMedia)[mIdx];
+        if (static_cast<MediumType>(m.type) != MediumType::kHeterogeneousGrid) continue;
+        if (m.volumeIdx < 0 || static_cast<size_t>(m.volumeIdx) >= volumes.size()) continue;
+        const bool hasBlackbody = (m.blackbodyIntensity > 0.0f);
+        const bool hasConstEmit = (Luminance(m.emission) > 0.0f);
+        if (!hasBlackbody && !hasConstEmit) continue;
+
+        const HostVolumeGrid& vol = volumes[static_cast<size_t>(m.volumeIdx)];
+        const size_t totalVoxels = static_cast<size_t>(vol.nx) * vol.ny * vol.nz;
+        if (totalVoxels == 0u || vol.density.size() != totalVoxels) continue;
+        const bool hasTemp = (vol.temperature.size() == totalVoxels);
+        if (!hasTemp && !hasConstEmit) continue;
+
+        float detScale = 1.0f;
+        if (m.transformIdx >= 0 && static_cast<size_t>(m.transformIdx) < finalTransforms.size()) {
+            const float* a = finalTransforms[static_cast<size_t>(m.transformIdx)].localToWorld;
+            float det = a[0] * (a[5] * a[10] - a[6] * a[9]) - a[1] * (a[4] * a[10] - a[6] * a[8]) +
+                        a[2] * (a[4] * a[9] - a[5] * a[8]);
+            detScale = std::max(1e-6f, std::fabs(det));
+        }
+
+        Vec3f diag = Max(Vec3f(1e-6f), m.bMax - m.bMin);
+        float invN = 1.0f / static_cast<float>(kMajorantGridDim);
+        float cellWorldVol = (diag.x * invN) * (diag.y * invN) * (diag.z * invN) * detScale;
+
+        std::vector<double> cellSum(kMajorantGridVoxels, 0.0);
+        std::vector<uint32_t> cellCnt(kMajorantGridVoxels, 0u);
+
+        auto evalVoxelLum = [&](uint32_t vx, uint32_t vy, uint32_t vz) -> double {
+            const size_t vIdx = (static_cast<size_t>(vz) * vol.ny + vy) * vol.nx + vx;
+            float rho = std::max(0.0f, vol.density[vIdx]) * m.densityScale;
+            Vec3f le(0.0f);
+            if (hasTemp && hasBlackbody) {
+                float tempK = std::max(0.0f, vol.temperature[vIdx]) * m.blackbodyTempScale;
+                if (tempK >= 600.0f && rho > 0.0f) {
+                    le += (m.sigmaA * rho) * BlackbodyPlanckRGB(tempK) * m.blackbodyIntensity;
+                }
+            }
+            if (hasConstEmit && rho > 0.0f) {
+                le += m.emission * rho;
+            }
+            return static_cast<double>(std::max(0.0f, Luminance(le)));
+        };
+
+        for (uint32_t z = 0u; z < vol.nz; ++z) {
+            uint32_t cz =
+                std::min(kMajorantGridDim - 1u, (z * kMajorantGridDim) / std::max(1u, vol.nz));
+            for (uint32_t y = 0u; y < vol.ny; ++y) {
+                uint32_t cy =
+                    std::min(kMajorantGridDim - 1u, (y * kMajorantGridDim) / std::max(1u, vol.ny));
+                for (uint32_t x = 0u; x < vol.nx; ++x) {
+                    uint32_t cx = std::min(kMajorantGridDim - 1u,
+                                           (x * kMajorantGridDim) / std::max(1u, vol.nx));
+                    uint32_t cIdx = (cz * kMajorantGridDim + cy) * kMajorantGridDim + cx;
+                    cellSum[cIdx] += evalVoxelLum(x, y, z);
+                    cellCnt[cIdx] += 1u;
+                }
+            }
+        }
+
+        for (uint32_t cz = 0u; cz < kMajorantGridDim; ++cz) {
+            for (uint32_t cy = 0u; cy < kMajorantGridDim; ++cy) {
+                for (uint32_t cx = 0u; cx < kMajorantGridDim; ++cx) {
+                    uint32_t cIdx = (cz * kMajorantGridDim + cy) * kMajorantGridDim + cx;
+                    double meanLum = 0.0;
+                    if (cellCnt[cIdx] > 0u) {
+                        meanLum = cellSum[cIdx] / static_cast<double>(cellCnt[cIdx]);
+                    } else {
+                        uint32_t vx = std::min(vol.nx - 1u, (cx * vol.nx) / kMajorantGridDim);
+                        uint32_t vy = std::min(vol.ny - 1u, (cy * vol.ny) / kMajorantGridDim);
+                        uint32_t vz = std::min(vol.nz - 1u, (cz * vol.nz) / kMajorantGridDim);
+                        meanLum = evalVoxelLum(vx, vy, vz);
+                    }
+                    double power = 4.0 * static_cast<double>(kPi) * meanLum *
+                                   static_cast<double>(cellWorldVol);
+                    if (power > 1e-6) {
+                        GpuEmissiveVolCell cell{};
+                        cell.mediumIdx = mIdx;
+                        cell.cellIdx = cIdx;
+                        cell.worldVolume = cellWorldVol;
+                        cell.power = static_cast<float>(power);
+                        emissiveCells.push_back(cell);
+                        emissiveWeights.push_back(cell.power);
+                        emissivePowerSum += power;
+                    }
+                }
+            }
+        }
     }
-    if (!allMajorants.empty()) {
-        dMajorants_.Upload(allMajorants);
+
+    std::vector<AliasEntry> emissiveAlias;
+    if (!emissiveCells.empty() && emissivePowerSum > 0.0) {
+        BuildAliasTable(emissiveWeights, &emissiveAlias);
+        emissiveCellCount_ = static_cast<uint32_t>(emissiveCells.size());
+        emissiveTotalPower_ = static_cast<float>(emissivePowerSum);
+        dEmissiveCells_.Upload(emissiveCells);
+        dEmissiveAlias_.Upload(emissiveAlias);
+        gpuMemoryBytes_ += emissiveCells.size() * sizeof(GpuEmissiveVolCell) +
+                           emissiveAlias.size() * sizeof(AliasEntry);
+    }
+
+    allocatedBricks_ = hostData.allocatedBricks;
+    totalBricks_ = hostData.totalBricks;
+    sparseVolumeCount_ = static_cast<uint32_t>(hostData.descs.size());
+    transformCount_ = static_cast<uint32_t>(finalTransforms.size());
+
+    if (!hostData.descs.empty()) {
+        dSparseDescs_.Upload(hostData.descs);
+        gpuMemoryBytes_ += hostData.descs.size() * sizeof(GpuSparseVolumeDesc);
+    }
+    if (!hostData.brickTables.empty()) {
+        dBrickTables_.Upload(hostData.brickTables);
+        gpuMemoryBytes_ += hostData.brickTables.size() * sizeof(int32_t);
+    }
+    if (!hostData.brickPool.empty()) {
+        dBrickPool_.Upload(hostData.brickPool);
+        gpuMemoryBytes_ += hostData.brickPool.size() * sizeof(uint16_t);
+    }
+    if (!finalTransforms.empty()) {
+        dTransforms_.Upload(finalTransforms);
+        gpuMemoryBytes_ += finalTransforms.size() * sizeof(GpuMediumTransform);
+    }
+    if (!hostData.majorants.empty()) {
+        dMajorants_.Upload(hostData.majorants);
+        gpuMemoryBytes_ += hostData.majorants.size() * sizeof(float);
+    }
+
+    if (sparseVolumeCount_ > 0u || transformCount_ > 0u || emissiveCellCount_ > 0u ||
+        cameraMediumId >= 0 || hasInterfaceMaterials || hasMeshBoundedMedia) {
+        GpuVolumeResources res{};
+        res.sparseVolumes = dSparseDescs_.Data();
+        res.brickTables = dBrickTables_.Data();
+        res.brickPool = dBrickPool_.Data();
+        res.transforms = dTransforms_.Data();
+        res.majorants = dMajorants_.Data();
+        res.emissiveCells = dEmissiveCells_.Data();
+        res.emissiveAlias = dEmissiveAlias_.Data();
+        res.sparseVolumeCount = sparseVolumeCount_;
+        res.transformCount = transformCount_;
+        res.cameraMediumId = cameraMediumId;
+        res.hasInterfaceMaterials = hasInterfaceMaterials ? 1u : 0u;
+        res.hasMeshBoundedMedia = hasMeshBoundedMedia ? 1u : 0u;
+        res.emissiveCellCount = emissiveCellCount_;
+        res.emissiveTotalPower = emissiveTotalPower_;
+        dVolumeRes_.Upload(&res, 1u);
     }
 }
 

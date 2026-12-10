@@ -738,7 +738,7 @@ bool TestP22Slice1PolarizedThinFilmOracle() {
                 f4 = EvalGlossyBsdfSpectral4(hostScene, mat, 0u, wo, wiDir, sw, nullptr);
             } else {
                 f4 = EvalGlassMirrorBsdfSpectral4(hostScene, mat, 0u, wo, wiDir, sw, etaI, etaT,
-                                                  kEmptyMediumStack, true, nullptr);
+                                                  kAirSpectralMediumIds, true, nullptr);
             }
             const float vals[4] = {f4.x, f4.y, f4.z, f4.w};
             rgbAcc += SpectralToLinearRGB(vals, sw.lambda, sw.pdf);
@@ -797,7 +797,7 @@ bool TestP22Slice1PolarizedThinFilmOracle() {
             float u = (static_cast<float>(i) + 0.5f) / 128.0f;
             SampledWavelengths sw = SampleHeroWavelengths(u);
             float4 w4 = EvalSampledBsdfWeight4<1>(hostScene, tfMetalSmoothNeutral, 0u, wo, bsMet,
-                                                  kEmptyMediumStack, true, false, 1.0f, 1.5f,
+                                                  kAirSpectralMediumIds, true, false, 1.0f, 1.5f,
                                                   sw.lambda[0], 0u, nullptr);
             const float vals[4] = {w4.x, w4.y, w4.z, w4.w};
             specAcc += SpectralToLinearRGB(vals, sw.lambda, sw.pdf);
@@ -820,10 +820,10 @@ bool TestP22Slice1PolarizedThinFilmOracle() {
             float u = (static_cast<float>(i) + 0.5f) / 128.0f;
             SampledWavelengths sw = SampleHeroWavelengths(u);
             float4 wR = EvalSampledBsdfWeight4<2>(hostScene, tfGlassSmooth, 0u, wo, bsGlassR,
-                                                  kEmptyMediumStack, true, false, 1.0f, 1.5f,
+                                                  kAirSpectralMediumIds, true, false, 1.0f, 1.5f,
                                                   sw.lambda[0], 0u, nullptr);
             float4 wT = EvalSampledBsdfWeight4<2>(hostScene, tfGlassSmooth, 0u, wo, bsGlassT,
-                                                  kEmptyMediumStack, true, false, 1.0f, 1.5f,
+                                                  kAirSpectralMediumIds, true, false, 1.0f, 1.5f,
                                                   sw.lambda[0], 0u, nullptr);
             const float vR[4] = {wR.x, wR.y, wR.z, wR.w};
             const float vT[4] = {wT.x, wT.y, wT.z, wT.w};
@@ -1264,7 +1264,7 @@ bool TestP22Slice2HairBsdfOracle() {
                 float pdfSpec = 0.0f;
                 float4 f4 = EvalMaterialBsdfSpectral4<3>(
                     hostScene, *hc.mat, 0u, woSp, wiSp, sw.lambda[0], 0u, 1.0f, 1.55f,
-                    kEmptyMediumStack, true, &pdfSpec, hc.ext, hSpec);
+                    kAirSpectralMediumIds, true, &pdfSpec, hc.ext, hSpec);
                 TEST_ASSERT(fabsf(pdfSpec - pdfRgb) < 1e-5f,
                             "Spectral Hair PDF diverged from RGB Hair PDF");
                 const float vals[4] = {f4.x, f4.y, f4.z, f4.w};
@@ -1641,9 +1641,9 @@ bool TestP22Slice3LayeredBsdfOracle() {
 
             float uLam = (static_cast<float>(i) + 0.5f) / static_cast<float>(kSpecSamples);
             SampledWavelengths sw = SampleHeroWavelengths(uLam);
-            float4 f4 =
-                EvalLayeredBsdfSpectral4(hostScene, mats[1], 1u, woRecip, wiRecip, sw, seed,
-                                         nullptr, kEmptyMediumStack, &mats[0], 0u, nullptr, 2, 10);
+            float4 f4 = EvalLayeredBsdfSpectral4(hostScene, mats[1], 1u, woRecip, wiRecip, sw, seed,
+                                                 nullptr, kAirSpectralMediumIds, &mats[0], 0u,
+                                                 nullptr, 2, 10);
             const float vals[4] = {f4.x, f4.y, f4.z, f4.w};
             specRgb += SpectralToLinearRGB(vals, sw.lambda, sw.pdf);
         }

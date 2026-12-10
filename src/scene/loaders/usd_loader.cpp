@@ -2,6 +2,7 @@
 
 #include "core/transform.hpp"
 #include "lights/ies_loader.hpp"
+#include "media/volume_grid.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -146,6 +147,7 @@ struct UsdScope {
     std::string type;
     std::string name;
     std::string primPath;
+    std::string parentPath;
     Mat4f localXform = Mat4f::Identity();
     Mat4f worldXform = Mat4f::Identity();
     std::vector<Point3f> points;
@@ -183,6 +185,8 @@ struct UsdScope {
     float focalLength = 50.0f;
     float focusDistance = 1e6f;
     float fStop = 0.0f;
+    std::string vdbFilePath;
+    std::string vdbFieldName;
 };
 
 void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::string& parentPath,
@@ -234,6 +238,7 @@ void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::
             sc.type = primType;
             sc.name = primName;
             sc.primPath = (parentPath == "/" ? "" : parentPath) + "/" + primName;
+            sc.parentPath = parentPath;
             sc.worldXform = parentXform;
 
             // Pre-scan attributes in [brace+1, blockClose) before child defs to get local xform
@@ -418,6 +423,10 @@ void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::
                 } else if (line.find("fStop") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
                     if (!v.empty()) sc.fStop = v[0];
+                } else if (line.find("filePath") != std::string::npos) {
+                    sc.vdbFilePath = ExtractUsdAssetPath(rhs);
+                } else if (line.find("fieldName") != std::string::npos) {
+                    sc.vdbFieldName = ExtractQuoted(rhs);
                 }
                 p = advancePos;
             }
@@ -675,10 +684,60 @@ bool LoadUsdFromString(const std::string& content, const std::string& baseDir,
             outScene->defaultCamera = cam;
             outScene->cameras.push_back({s.name, cam});
             outScene->hasCamera = true;
+        } else if (s.type == "Volume") {
+            std::string vdbRel = s.vdbFilePath;
+            for (const UsdScope& child : prims) {
+                if (child.type == "OpenVDBAsset" && child.parentPath == s.primPath &&
+                    !child.vdbFilePath.empty()) {
+                    vdbRel = child.vdbFilePath;
+                    if (child.vdbFieldName == "density" || child.vdbFieldName.empty()) {
+                        break;
+                    }
+                }
+            }
+            if (!vdbRel.empty()) {
+                std::filesystem::path fp(vdbRel);
+                std::string resolved = (fp.is_relative() && !baseDir.empty())
+                                           ? (std::filesystem::path(baseDir) / fp).string()
+                                           : fp.string();
+                HostVolumeGrid vol;
+                if (LoadVolumeFile(resolved, &vol) ||
+                    (fp.is_relative() && LoadVolumeFile(vdbRel, &vol))) {
+                    GpuMedium med{};
+                    med.type = static_cast<uint32_t>(MediumType::kHeterogeneousGrid);
+                    med.sigmaA = Vec3f(0.05f);
+                    med.sigmaS = Vec3f(1.0f);
+                    med.g = 0.0f;
+                    med.densityScale = 1.0f;
+                    med.bMin = vol.bMin;
+                    med.bMax = vol.bMax;
+                    med.isBounded = 1u;
+                    med.volumeIdx = static_cast<int32_t>(outScene->volumes.size());
+                    bool nonId = false;
+                    for (int r = 0; r < 3; ++r) {
+                        for (int c = 0; c < 4; ++c) {
+                            float expected = (r == c) ? 1.0f : 0.0f;
+                            if (std::fabs(s.worldXform(r, c) - expected) > 1e-6f) nonId = true;
+                        }
+                    }
+                    if (nonId) {
+                        float m3x4[12];
+                        for (int r = 0; r < 3; ++r) {
+                            for (int c = 0; c < 4; ++c) {
+                                m3x4[r * 4 + c] = s.worldXform(r, c);
+                            }
+                        }
+                        med.transformIdx = static_cast<int32_t>(outScene->mediumTransforms.size());
+                        outScene->mediumTransforms.push_back(MakeGpuMediumTransformFrom3x4(m3x4));
+                    }
+                    outScene->volumes.push_back(std::move(vol));
+                    outScene->media.push_back(med);
+                }
+            }
         }
     }
 
-    return !outScene->mesh.geom.empty();
+    return !outScene->mesh.geom.empty() || !outScene->media.empty();
 }
 
 bool LoadUsdScene(const std::string& path, SceneData* outScene) {

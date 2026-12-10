@@ -20,17 +20,18 @@ uint32_t CWBVHOverflowDepth();
 void LaunchResetBounceQueues(uint32_t* missCount, uint32_t* hitLightCount, uint32_t* matteCount,
                              uint32_t* glossyCount, uint32_t* glassMirrorCount,
                              uint32_t* specialMatCount, uint32_t* sssRay0Count,
-                             uint32_t* mediumRayCount, uint32_t* shadowCount,
-                             uint32_t* nextRayCount, uint32_t* rayCursors, cudaStream_t stream);
+                             uint32_t* mediumRayCount, uint32_t* volScatterCount,
+                             uint32_t* shadowCount, uint32_t* nextRayCount, uint32_t* rayCursors,
+                             cudaStream_t stream);
 
 void LaunchResetSssStep(uint32_t* sssWalkCount, uint32_t* nextSssRayCount, uint32_t* sssRayCursor,
                         cudaStream_t stream);
 
 void LaunchGenerateCameraRays(const GpuCamera& cam, RenderTile tile, uint32_t sampleIdx,
                               PixelFilterType pixelFilter, float filterRadius, float filterSigma,
-                              float filterB, float filterC, RayQueue::View outRays,
-                              FilmBuffer::View film, bool adaptiveActive, bool enableSpectral,
-                              cudaStream_t stream);
+                              float filterB, float filterC, const GpuVolumeResources* volumeRes,
+                              RayQueue::View outRays, FilmBuffer::View film, bool adaptiveActive,
+                              bool enableSpectral, cudaStream_t stream);
 
 void LaunchSortRays(uint32_t sortGrid, RayQueue::View rays, Point3f bMin, Vec3f invDiag,
                     uint32_t* rayBuckets, uint32_t* bucketCounts, uint32_t* bucketOffsets,
@@ -61,19 +62,27 @@ void LaunchHandleAreaLightHits(uint32_t grid, DeviceSceneView scene, HitAreaLigh
                                uint32_t depth, float indirectClamp, FilmBuffer::View film,
                                cudaStream_t stream);
 
-void LaunchTraceShadowRays(bool twoLevel, uint32_t grid, DeviceSceneView scene,
-                           ShadowRayQueue::View shadowQ, uint32_t sampleIdx, FilmBuffer::View film,
-                           unsigned long long* totalRays, uint32_t* rayCursor,
-                           uint32_t* gOverflowBase, uint32_t* gOverflowMaskTMin,
-                           uint32_t* gOverflowCount, uint8_t* restirOccluded, cudaStream_t stream);
+void LaunchTraceShadowRays(bool twoLevel, bool useInterfaceShadow, uint32_t grid,
+                           DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_t sampleIdx,
+                           FilmBuffer::View film, unsigned long long* totalRays,
+                           uint32_t* rayCursor, uint32_t* gOverflowBase,
+                           uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount,
+                           uint8_t* restirOccluded, cudaStream_t stream);
 
 void LaunchSampleMedium(bool twoLevel, uint32_t grid, DeviceSceneView scene,
                         MediumRayQueue::View mediumQ, uint32_t depth, uint32_t sampleIdx,
-                        int maxDepth, int rrStartDepth, float indirectClamp, MissQueue::View missQ,
+                        float indirectClamp, bool enableEquiangular, MissQueue::View missQ,
                         HitAreaLightQueue::View lightQ, MaterialEvalQueue::View matteQ,
                         MaterialEvalQueue::View glossyQ, MaterialEvalQueue::View glassMirrorQ,
-                        MaterialEvalQueue::View specialMatQ, RayQueue::View nextRays,
+                        MaterialEvalQueue::View specialMatQ, VolumeScatterQueue::View volScatterQ,
                         ShadowRayQueue::View shadowQ, FilmBuffer::View film, cudaStream_t stream);
+
+void LaunchShadeVolumeScatter(uint32_t grid, DeviceSceneView scene,
+                              VolumeScatterQueue::View volScatterQ, uint32_t depth,
+                              uint32_t sampleIdx, int volumeMaxDepth, int rrStartDepth,
+                              float indirectClamp, bool enableEquiangular, RayQueue::View nextRays,
+                              ShadowRayQueue::View shadowQ, FilmBuffer::View film,
+                              cudaStream_t stream);
 
 // ---------------------------------------------------------------------------
 // Material Shading & SMS Caustics Launchers (wavefront_shade.cu)

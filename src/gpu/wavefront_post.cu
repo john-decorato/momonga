@@ -34,6 +34,16 @@ PBRT_D void ResolvePixelAOV(FilmBuffer::View film, uint32_t pix, const GpuCamera
             film.linearIndirect[base + 2u] = fmaxf(0.0f, totB - dirB);
         }
     }
+    if (film.linearVolume != nullptr && film.volumeR != nullptr) {
+        film.linearVolume[base + 0u] = fmaxf(0.0f, film.volumeR[pix] * invW);
+        film.linearVolume[base + 1u] = fmaxf(0.0f, film.volumeG[pix] * invW);
+        film.linearVolume[base + 2u] = fmaxf(0.0f, film.volumeB[pix] * invW);
+    }
+    if (film.linearVolumeScatter != nullptr && film.volumeScatterR != nullptr) {
+        film.linearVolumeScatter[base + 0u] = fmaxf(0.0f, film.volumeScatterR[pix] * invW);
+        film.linearVolumeScatter[base + 1u] = fmaxf(0.0f, film.volumeScatterG[pix] * invW);
+        film.linearVolumeScatter[base + 2u] = fmaxf(0.0f, film.volumeScatterB[pix] * invW);
+    }
 
     film.linearAlbedo[base + 0u] = Clamp(film.albedoR[pix] * invHits, 0.0f, 1.0f);
     film.linearAlbedo[base + 1u] = Clamp(film.albedoG[pix] * invHits, 0.0f, 1.0f);
@@ -242,6 +252,14 @@ PBRT_D Vec3f FetchFilmAOV(const FilmBuffer::View& film, uint32_t pix, AOVViewMod
         float t = film.linearError[pix] / 0.08f;
         return ViridisColormap(t);
     }
+    if (aovMode == AOVViewMode::kVolume && film.linearVolume != nullptr) {
+        return Vec3f(film.linearVolume[base], film.linearVolume[base + 1u],
+                     film.linearVolume[base + 2u]);
+    }
+    if (aovMode == AOVViewMode::kVolumeScatter && film.linearVolumeScatter != nullptr) {
+        return Vec3f(film.linearVolumeScatter[base], film.linearVolumeScatter[base + 1u],
+                     film.linearVolumeScatter[base + 2u]);
+    }
     if (aovMode == AOVViewMode::kDenoised && hasDenoised) {
         return Vec3f(film.denoisedColor[base], film.denoisedColor[base + 1u],
                      film.denoisedColor[base + 2u]);
@@ -251,8 +269,10 @@ PBRT_D Vec3f FetchFilmAOV(const FilmBuffer::View& film, uint32_t pix, AOVViewMod
 
 PBRT_D uchar4 ApplyTonemapRGBA8(Vec3f col, TonemapMode tonemap, AOVViewMode aovMode,
                                 float exposure) {
-    bool isRadiometricAov = (aovMode == AOVViewMode::kBeauty || aovMode == AOVViewMode::kDenoised ||
-                             aovMode == AOVViewMode::kDirect || aovMode == AOVViewMode::kIndirect);
+    bool isRadiometricAov =
+        (aovMode == AOVViewMode::kBeauty || aovMode == AOVViewMode::kDenoised ||
+         aovMode == AOVViewMode::kDirect || aovMode == AOVViewMode::kIndirect ||
+         aovMode == AOVViewMode::kVolume || aovMode == AOVViewMode::kVolumeScatter);
     if (isRadiometricAov) {
         col *= exp2f(exposure);
         if (tonemap == TonemapMode::kACES) {

@@ -94,6 +94,8 @@ struct SceneData {
     PhysicalSkyParams physicalSky;
     std::vector<GpuMedium> media;
     std::vector<HostVolumeGrid> volumes;
+    std::vector<GpuMediumTransform> mediumTransforms;
+    int32_t cameraMediumId = -1;
     std::vector<GpuCurve> curves;
     std::vector<GpuSpherePrim> spherePrims;
     std::vector<TriGeomMotion> triMotion;
@@ -149,8 +151,7 @@ struct DeviceSceneView {
     Vec3f worldBoundsInvDiag{1.0f, 1.0f, 1.0f};
     const GpuMedium* media = nullptr;
     uint32_t mediumCount = 0u;
-    const cudaTextureObject_t* volumeTextures = nullptr;
-    const float* volumeMajorants = nullptr;
+    const GpuVolumeResources* volumeRes = nullptr;
     const GpuCurve* curves = nullptr;
     uint32_t curveCount = 0u;
     const GpuSpherePrim* spherePrims = nullptr;
@@ -218,8 +219,27 @@ public:
     bool HasGlassMirror() const { return hasGlassMirror_; }
     bool HasSpecial() const { return hasSpecial_; }
     bool HasSubsurface() const { return hasSubsurface_; }
-    bool HasMedia() const { return mediumCount_ > 0u; }
+    bool HasMedia() const {
+        return mediumCount_ > 0u || hasMeshBoundedMedia_ || cameraMediumId_ >= 0;
+    }
+    bool HasAnyLight() const {
+        return LightNodeCount() > 0u || lightBvh_.DirectionalCount() > 0u ||
+               !hostInfiniteLights_.empty() || hasSunDisk_ || volumes_.EmissiveCellCount() > 0u;
+    }
+    bool HasInterfaceMaterials() const { return hasInterfaceMaterials_; }
+    bool HasMeshBoundedMedia() const { return hasMeshBoundedMedia_; }
+    bool HasPassThroughPotential() const {
+        return hasInterfaceMaterials_ || hasMultiPriorityDielectrics_;
+    }
+    bool HasShadowMediumStack() const {
+        return HasMedia() || hasInterfaceMaterials_ || hasAbsorbingDielectrics_;
+    }
+    int32_t CameraMediumId() const { return cameraMediumId_; }
+    bool HasMediumStackUsers() const {
+        return HasMedia() || hasGlassMirror_ || hasSpecial_ || hasInterfaceMaterials_;
+    }
     uint32_t MediumCount() const { return mediumCount_; }
+    const GpuVolumeSet& Volumes() const { return volumes_; }
     bool HasExtraPrims() const { return curveCount_ > 0u || spherePrimCount_ > 0u; }
     bool HasGeomMotionBlur() const { return hasGeomMotionBlur_; }
     uint32_t SpecularPrimCount() const { return specularPrimCount_; }
@@ -271,6 +291,11 @@ private:
     bool hasGlassMirror_ = false;
     bool hasSpecial_ = false;
     bool hasSubsurface_ = false;
+    bool hasInterfaceMaterials_ = false;
+    bool hasMeshBoundedMedia_ = false;
+    bool hasAbsorbingDielectrics_ = false;
+    bool hasMultiPriorityDielectrics_ = false;
+    int32_t cameraMediumId_ = -1;
     bool loadedFromCache_ = false;
     Point3f worldBoundsMin_{0.0f, 0.0f, 0.0f};
     Vec3f worldBoundsInvDiag_{1.0f, 1.0f, 1.0f};
@@ -301,14 +326,24 @@ private:
 // Compute bounding-box camera framing for scenes without an explicit camera
 CameraParams AutoFrameCamera(const SceneData& scene);
 
-PBRT_HD bool SceneHasInfiniteOrSunLight(const DeviceSceneView& scene) {
+PBRT_D bool SceneHasInfiniteOrSunLight(const DeviceSceneView& scene) {
     return (scene.infiniteLightCount > 0u && scene.infiniteLights != nullptr) ||
            (scene.sunDisk != nullptr && scene.sunDisk->enabled != 0u);
 }
 
-PBRT_HD bool SceneHasAnyLight(const DeviceSceneView& scene) {
+PBRT_D float ComputeEmissiveVolProb(const DeviceSceneView& scene) {
+    if (scene.volumeRes == nullptr || scene.volumeRes->emissiveCellCount == 0u ||
+        scene.volumeRes->emissiveTotalPower <= 0.0f) {
+        return 0.0f;
+    }
+    return fmaxf(0.0f, 1.0f - (scene.probEnv + scene.probSunDisk + scene.probLightBvh +
+                               scene.probDirectional));
+}
+
+PBRT_D bool SceneHasAnyLight(const DeviceSceneView& scene) {
     return (scene.lightNodeCount > 0u && scene.lightNodes != nullptr) ||
            (scene.directionalCount > 0u && scene.directionalIndices != nullptr) ||
+           (scene.volumeRes != nullptr && scene.volumeRes->emissiveCellCount > 0u) ||
            SceneHasInfiniteOrSunLight(scene);
 }
 

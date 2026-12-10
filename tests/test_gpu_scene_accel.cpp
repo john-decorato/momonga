@@ -1174,4 +1174,555 @@ bool TestP12BvhCacheTwoLevelRefitAndFingerprint() {
     return true;
 }
 
+bool TestP24SparseVolumeTransformsAndInstancing() {
+    // Build a sparse tapered diamond plume with spatially varying reddish albedo
+    HostVolumeGrid src;
+    src.nx = 48u;
+    src.ny = 48u;
+    src.nz = 48u;
+    src.bMin = Point3f(-0.75f, -0.75f, -0.75f);
+    src.bMax = Point3f(0.75f, 0.75f, 0.75f);
+    const size_t nVox = static_cast<size_t>(src.nx) * src.ny * src.nz;
+    src.density.assign(nVox, 0.0f);
+    src.albedo.assign(nVox * 3u, 0.0f);
+    for (uint32_t z = 0u; z < src.nz; ++z) {
+        float pz = ((static_cast<float>(z) + 0.5f) / static_cast<float>(src.nz)) * 2.0f - 1.0f;
+        for (uint32_t y = 0u; y < src.ny; ++y) {
+            float py = ((static_cast<float>(y) + 0.5f) / static_cast<float>(src.ny)) * 2.0f - 1.0f;
+            for (uint32_t x = 0u; x < src.nx; ++x) {
+                float px =
+                    ((static_cast<float>(x) + 0.5f) / static_cast<float>(src.nx)) * 2.0f - 1.0f;
+                float d = std::fabs(px) / 0.45f + std::fabs(py) / 0.90f + std::fabs(pz) / 0.45f;
+                if (d < 1.0f) {
+                    size_t idx = (static_cast<size_t>(z) * src.ny + y) * src.nx + x;
+                    src.density[idx] = 1.0f - d;
+                    src.albedo[idx * 3u + 0u] = 0.95f;
+                    src.albedo[idx * 3u + 1u] = 0.35f;
+                    src.albedo[idx * 3u + 2u] = 0.10f;
+                }
+            }
+        }
+    }
+
+    // Round-trip through BOTH real .vdb and real .nvdb on disk
+    std::string vdbPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_gpu.vdb";
+    std::string nvdbPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_gpu.nvdb";
+    TempFileGuard vdbGuard(vdbPath);
+    TempFileGuard nvdbGuard(nvdbPath);
+    TEST_ASSERT(SaveVdbFile(vdbPath, src, true), "SaveVdbFile failed in GPU test");
+    TEST_ASSERT(SaveNanoVdbFile(nvdbPath, src, true), "SaveNanoVdbFile failed in GPU test");
+
+    HostVolumeGrid loadedVdb;
+    HostVolumeGrid loadedNvdb;
+    TEST_ASSERT(LoadVolumeFile(vdbPath, &loadedVdb), "LoadVolumeFile(.vdb) failed in GPU test");
+    TEST_ASSERT(LoadVolumeFile(nvdbPath, &loadedNvdb), "LoadVolumeFile(.nvdb) failed in GPU test");
+    const size_t vdbVox = static_cast<size_t>(loadedVdb.nx) * loadedVdb.ny * loadedVdb.nz;
+    const size_t nvdbVox = static_cast<size_t>(loadedNvdb.nx) * loadedNvdb.ny * loadedNvdb.nz;
+    TEST_ASSERT(vdbVox > 0u && vdbVox == nvdbVox && loadedVdb.nx == loadedNvdb.nx &&
+                    loadedVdb.ny == loadedNvdb.ny && loadedVdb.nz == loadedNvdb.nz,
+                "Loaded VDB and NanoVDB active bounds mismatch");
+    TEST_ASSERT(loadedVdb.albedo.size() == vdbVox * 3u && loadedNvdb.albedo.size() == nvdbVox * 3u,
+                "Loaded VDB/NanoVDB missing albedo channel");
+    for (size_t i = 0u; i < vdbVox; ++i) {
+        TEST_ASSERT(std::fabs(loadedVdb.density[i] - loadedNvdb.density[i]) < 1e-4f,
+                    "VDB vs NanoVDB density mismatch");
+    }
+
+    // Create a scene with 1 shared volume (volumeIdx = 0) instanced twice with distinct affine
+    // xforms
+    SceneData sc;
+    uint32_t mDark = static_cast<uint32_t>(sc.materials.size());
+    sc.materials.push_back(MakeMatteMaterial(Vec3f(0.0f)));
+    AddQuad(sc, Point3f(-6.0f, -2.0f, -4.0f), Point3f(6.0f, -2.0f, -4.0f),
+            Point3f(6.0f, 4.0f, -4.0f), Point3f(-6.0f, 4.0f, -4.0f), mDark);
+
+    GpuPunctualLight keyLight{};
+    keyLight.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+    keyLight.position = Point3f(0.0f, 2.5f, 3.0f);
+    keyLight.colorIntensity = Vec3f(800.0f);
+    sc.punctualLights.push_back(keyLight);
+
+    sc.volumes.push_back(std::move(loadedVdb));
+
+    auto pushXform = [&](const Mat4f& m) -> int32_t {
+        float m3x4[12];
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                m3x4[r * 4 + c] = m(r, c);
+            }
+        }
+        int32_t idx = static_cast<int32_t>(sc.mediumTransforms.size());
+        sc.mediumTransforms.push_back(MakeGpuMediumTransformFrom3x4(m3x4));
+        return idx;
+    };
+
+    Mat4f leftXf = Mat4f::Translate(Vec3f(-1.25f, 0.0f, 0.0f)) *
+                   Mat4f::Rotate(35.0f, Vec3f(0.0f, 0.0f, 1.0f)) *
+                   Mat4f::Scale(Vec3f(1.1f, 1.1f, 1.1f));
+    Mat4f rightXf = Mat4f::Translate(Vec3f(1.25f, 0.0f, 0.0f)) *
+                    Mat4f::Rotate(-40.0f, Vec3f(0.0f, 0.0f, 1.0f)) *
+                    Mat4f::Scale(Vec3f(1.0f, 1.2f, 1.0f));
+
+    GpuMedium inst0{};
+    inst0.type = static_cast<uint32_t>(MediumType::kHeterogeneousGrid);
+    inst0.sigmaA = Vec3f(0.1f);
+    inst0.sigmaS = Vec3f(6.0f);
+    inst0.g = 0.2f;
+    inst0.densityScale = 1.0f;
+    inst0.volumeIdx = 0;
+    inst0.transformIdx = pushXform(leftXf);
+
+    GpuMedium inst1 = inst0;
+    inst1.transformIdx = pushXform(rightXf);
+
+    sc.media.push_back(inst0);
+    sc.media.push_back(inst1);
+
+    CameraParams cam;
+    cam.position = Point3f(0.0f, 0.0f, 4.8f);
+    cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 42.0f;
+
+    auto renderPass = [&](RayTraceBackend be, bool spectral, uint32_t* outSparseCount,
+                          uint32_t* outAllocBricks, uint32_t* outTotalBricks,
+                          std::vector<float>* outRgb) -> bool {
+        SceneResource res;
+        res.Build(sc, 0u, "", be);
+        if (outSparseCount != nullptr) *outSparseCount = res.Volumes().SparseVolumeCount();
+        if (outAllocBricks != nullptr) *outAllocBricks = res.Volumes().AllocatedBrickCount();
+        if (outTotalBricks != nullptr) *outTotalBricks = res.Volumes().TotalBrickCount();
+        TEST_ASSERT(res.Volumes().SparseVolumeCount() == 1u,
+                    "Instanced volumes must share a single GpuSparseVolumeDesc");
+        TEST_ASSERT(res.Volumes().TransformCount() == 2u, "Expected 2 GpuMediumTransform entries");
+        TEST_ASSERT(res.Volumes().AllocatedBrickCount() < res.Volumes().TotalBrickCount(),
+                    "Expected sparse brick allocation to skip empty bricks");
+        TEST_ASSERT(res.Volumes().GpuMemoryBytes() > 0u, "Expected non-zero GPU volume memory");
+
+        RenderSettings settings;
+        settings.maxDepth = 4;
+        settings.enableSpectral = spectral;
+        WavefrontIntegrator integ;
+        integ.Initialize(64u, 32u);
+        integ.RenderSamples(res, cam, settings, 16u);
+        integ.ResolveAOVs();
+        *outRgb = integ.Film().linearColor.DownloadVector();
+        return true;
+    };
+
+    uint32_t sparseCount = 0u;
+    uint32_t allocBricks = 0u;
+    uint32_t totalBricks = 0u;
+    std::vector<float> rgbCw;
+    std::vector<float> rgbOptix;
+    std::vector<float> rgbSpec;
+    if (!renderPass(RayTraceBackend::kCWBVH8, false, &sparseCount, &allocBricks, &totalBricks,
+                    &rgbCw)) {
+        return false;
+    }
+    if (!renderPass(RayTraceBackend::kCWBVH8, true, nullptr, nullptr, nullptr, &rgbSpec)) {
+        return false;
+    }
+
+#if !defined(PBRT_HAS_OPTIX)
+    TEST_ASSERT(false, "OptiX support is required for sparse volume parity");
+#else
+    TEST_ASSERT(OptixBackend::IsAvailable(), "OptiX runtime must be available");
+    if (!renderPass(RayTraceBackend::kOptiX, false, nullptr, nullptr, nullptr, &rgbOptix)) {
+        return false;
+    }
+#endif
+
+    auto regionMeanRgb = [](const std::vector<float>& buf, uint32_t x0, uint32_t x1, uint32_t y0,
+                            uint32_t y1) -> Vec3f {
+        Vec3f sum(0.0f);
+        uint32_t count = 0u;
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                size_t idx = (static_cast<size_t>(y) * 64u + x) * 3u;
+                sum.x += buf[idx + 0u];
+                sum.y += buf[idx + 1u];
+                sum.z += buf[idx + 2u];
+                ++count;
+            }
+        }
+        return sum * (1.0f / static_cast<float>(std::max(1u, count)));
+    };
+
+    for (float v : rgbCw)
+        TEST_ASSERT(std::isfinite(v), "NaN/Inf in CWBVH8 sparse volume render");
+    for (float v : rgbOptix)
+        TEST_ASSERT(std::isfinite(v), "NaN/Inf in OptiX sparse volume render");
+    for (float v : rgbSpec) {
+        TEST_ASSERT(std::isfinite(v), "NaN/Inf in Spectral sparse volume render");
+    }
+
+    Vec3f leftRgb = regionMeanRgb(rgbCw, 18u, 24u, 12u, 20u);
+    Vec3f midRgb = regionMeanRgb(rgbCw, 29u, 35u, 12u, 20u);
+    Vec3f rightRgb = regionMeanRgb(rgbCw, 40u, 46u, 12u, 20u);
+
+    TEST_ASSERT(Luminance(leftRgb) > 0.15f && Luminance(rightRgb) > 0.15f,
+                "Expected both rotated/translated volume instances to scatter brightly");
+    TEST_ASSERT(Luminance(midRgb) < 0.01f, "Expected empty gap between separated volume instances");
+    TEST_ASSERT(leftRgb.x > leftRgb.z * 4.0f && rightRgb.x > rightRgb.z * 4.0f,
+                "Expected spatially varying red-orange volume albedo channel on GPU");
+
+    Vec3f allCw = regionMeanRgb(rgbCw, 0u, 64u, 0u, 32u);
+    Vec3f allOptix = regionMeanRgb(rgbOptix, 0u, 64u, 0u, 32u);
+    Vec3f allSpec = regionMeanRgb(rgbSpec, 0u, 64u, 0u, 32u);
+    float optixRelDiff =
+        std::fabs(Luminance(allOptix) - Luminance(allCw)) / std::max(1e-4f, Luminance(allCw));
+    float specRelDiff =
+        std::fabs(Luminance(allSpec) - Luminance(allCw)) / std::max(1e-4f, Luminance(allCw));
+    TEST_ASSERT(optixRelDiff < 0.08f, "OptiX vs CWBVH8 sparse volume luminance diverged");
+    TEST_ASSERT(specRelDiff < 0.15f, "Spectral vs RGB sparse volume luminance diverged");
+
+    std::printf("[PASS] TestP24SparseVolumeTransformsAndInstancing (descs=%u bricks=%u/%u "
+                "left=%.3f mid=%.3f right=%.3f optixDiff=%.3f specDiff=%.3f)\n",
+                sparseCount, allocBricks, totalBricks, Luminance(leftRgb), Luminance(midRgb),
+                Luminance(rightRgb), optixRelDiff, specRelDiff);
+    return true;
+}
+
+bool TestP24MeshBoundedMediaAndNestedDielectricsOracle() {
+#if !defined(PBRT_HAS_OPTIX)
+    TEST_ASSERT(false, "OptiX support is required for Phase 2.4 mesh-bounded media parity");
+#else
+    TEST_ASSERT(OptixBackend::IsAvailable(), "OptiX runtime must be available");
+#endif
+
+    auto renderImage = [](const SceneData& sc, const CameraParams& cam, RayTraceBackend be,
+                          uint32_t w, uint32_t h, uint32_t spp, int maxDepth,
+                          bool spectral = false) -> std::vector<float> {
+        SceneResource res;
+        res.Build(sc, 0u, "", be);
+        RenderSettings settings;
+        settings.maxDepth = maxDepth;
+        settings.enableSpectral = spectral;
+        WavefrontIntegrator integ;
+        integ.Initialize(w, h);
+        integ.RenderSamples(res, cam, settings, spp);
+        integ.ResolveAOVs();
+        return integ.Film().linearColor.DownloadVector();
+    };
+
+    auto pixelRgb = [](const std::vector<float>& img, uint32_t w, uint32_t x, uint32_t y) -> Vec3f {
+        size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
+        return Vec3f(img[idx + 0u], img[idx + 1u], img[idx + 2u]);
+    };
+
+    auto regionMeanRgb = [](const std::vector<float>& img, uint32_t w, uint32_t x0, uint32_t x1,
+                            uint32_t y0, uint32_t y1) -> Vec3f {
+        Vec3f sum(0.0f);
+        uint32_t count = 0u;
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
+                sum.x += img[idx + 0u];
+                sum.y += img[idx + 1u];
+                sum.z += img[idx + 2u];
+                ++count;
+            }
+        }
+        return sum * (1.0f / static_cast<float>(std::max(1u, count)));
+    };
+
+    auto attachInterfaceMaterial = [](SceneData& sc, int32_t insideMedId,
+                                      int32_t outsideMedId = -1) -> uint32_t {
+        uint32_t matId = static_cast<uint32_t>(sc.materials.size());
+        GpuMaterial m = MakeInterfaceMaterial();
+        m.flags |= kMatFlagHasExt;
+        sc.materials.push_back(m);
+        GpuMaterialExt defExt{};
+        InitDefaultMaterialExt(&defExt);
+        if (sc.materialExt.size() < sc.materials.size()) {
+            sc.materialExt.resize(sc.materials.size(), defExt);
+        }
+        sc.materialExt[matId].insideMediumId = insideMedId;
+        sc.materialExt[matId].outsideMediumId = outsideMedId;
+        return matId;
+    };
+
+    // 1. Mesh-bounded absorbing/scattering/emissive cube with kInterface boundary
+    float beerLambertErrCw = 0.0f;
+    float beerLambertErrOptix = 0.0f;
+    {
+        SceneData base;
+        uint32_t mLight = static_cast<uint32_t>(base.materials.size());
+        base.materials.push_back(MakeMatteMaterial(Vec3f(0.0f)));
+        AddQuad(base, Point3f(-6.0f, -6.0f, -4.0f), Point3f(6.0f, -6.0f, -4.0f),
+                Point3f(6.0f, 6.0f, -4.0f), Point3f(-6.0f, 6.0f, -4.0f), mLight, Vec3f(10.0f));
+
+        CameraParams cam;
+        cam.position = Point3f(0.0f, 0.0f, 0.0f);
+        cam.lookAt = Point3f(0.0f, 0.0f, -1.0f);
+        cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        cam.vfovDeg = 60.0f;
+
+        std::vector<float> refImg =
+            renderImage(base, cam, RayTraceBackend::kCWBVH8, 32u, 32u, 4u, 4);
+        Vec3f refCenter = regionMeanRgb(refImg, 32u, 15u, 17u, 15u, 17u);
+        Vec3f refOutside = regionMeanRgb(refImg, 32u, 1u, 3u, 15u, 17u);
+
+        SceneData cubeSc = base;
+        int32_t medId = static_cast<int32_t>(cubeSc.media.size());
+        cubeSc.media.push_back(MakeMeshBoundedHomogeneousMedium(
+            Vec3f(0.45f, 0.25f, 0.70f), Vec3f(0.0f), 0.0f, Vec3f(0.0f), 10u));
+        uint32_t mIface = attachInterfaceMaterial(cubeSc, medId, -1);
+        AddBox(cubeSc, Point3f(-0.3f, -0.3f, -3.0f), Point3f(0.3f, 0.3f, -1.0f),
+               Point3f(0.0f, 0.0f, -2.0f), 0.0f, mIface);
+
+        std::vector<float> cwImg =
+            renderImage(cubeSc, cam, RayTraceBackend::kCWBVH8, 32u, 32u, 4u, 4);
+        std::vector<float> oxImg =
+            renderImage(cubeSc, cam, RayTraceBackend::kOptiX, 32u, 32u, 4u, 4);
+
+        Vec3f cwCenter = regionMeanRgb(cwImg, 32u, 15u, 17u, 15u, 17u);
+        Vec3f oxCenter = regionMeanRgb(oxImg, 32u, 15u, 17u, 15u, 17u);
+        Vec3f cwOutside = regionMeanRgb(cwImg, 32u, 1u, 3u, 15u, 17u);
+        Vec3f oxOutside = regionMeanRgb(oxImg, 32u, 1u, 3u, 15u, 17u);
+
+        Vec3f expTr(std::exp(-0.45f * 2.0f), std::exp(-0.25f * 2.0f), std::exp(-0.70f * 2.0f));
+        Vec3f gotCw(cwCenter.x / refCenter.x, cwCenter.y / refCenter.y, cwCenter.z / refCenter.z);
+        Vec3f gotOx(oxCenter.x / refCenter.x, oxCenter.y / refCenter.y, oxCenter.z / refCenter.z);
+        beerLambertErrCw = MaxComponent(Abs(gotCw - expTr));
+        beerLambertErrOptix = MaxComponent(Abs(gotOx - expTr));
+        TEST_ASSERT(beerLambertErrCw < 0.02f,
+                    "CWBVH8 mesh-bounded kInterface Beer-Lambert failed 2% analytical check");
+        TEST_ASSERT(beerLambertErrOptix < 0.02f,
+                    "OptiX mesh-bounded kInterface Beer-Lambert failed 2% analytical check");
+        float outCwErr = fabsf(cwOutside.x / refOutside.x - 1.0f);
+        float outOxErr = fabsf(oxOutside.x / refOutside.x - 1.0f);
+        TEST_ASSERT(outCwErr < 0.02f && outOxErr < 0.02f,
+                    "Mesh-bounded medium must not attenuate rays outside its mesh");
+
+        // Mesh-bounded scattering + emission inside kInterface cube (black backdrop)
+        SceneData emitSc;
+        uint32_t mBlack = static_cast<uint32_t>(emitSc.materials.size());
+        emitSc.materials.push_back(MakeMatteMaterial(Vec3f(0.0f)));
+        AddQuad(emitSc, Point3f(-6.0f, -6.0f, -4.0f), Point3f(6.0f, -6.0f, -4.0f),
+                Point3f(6.0f, 6.0f, -4.0f), Point3f(-6.0f, 6.0f, -4.0f), mBlack);
+        GpuPunctualLight sideLight{};
+        sideLight.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+        sideLight.position = Point3f(2.0f, 1.0f, -2.0f);
+        sideLight.colorIntensity = Vec3f(12.0f);
+        emitSc.punctualLights.push_back(sideLight);
+
+        GpuMedium emitMed = MakeMeshBoundedHomogeneousMedium(Vec3f(0.15f), Vec3f(0.25f), 0.1f,
+                                                             Vec3f(1.2f, 0.25f, 0.05f), 10u);
+        emitSc.media.push_back(emitMed);
+        uint32_t mEmitIface = attachInterfaceMaterial(emitSc, 0, -1);
+        AddBox(emitSc, Point3f(-0.3f, -0.3f, -3.0f), Point3f(0.3f, 0.3f, -1.0f),
+               Point3f(0.0f, 0.0f, -2.0f), 0.0f, mEmitIface);
+
+        std::vector<float> emCw =
+            renderImage(emitSc, cam, RayTraceBackend::kCWBVH8, 32u, 32u, 16u, 4);
+        std::vector<float> emOx =
+            renderImage(emitSc, cam, RayTraceBackend::kOptiX, 32u, 32u, 16u, 4);
+        Vec3f emInCw = regionMeanRgb(emCw, 32u, 14u, 18u, 14u, 18u);
+        Vec3f emOutCw = regionMeanRgb(emCw, 32u, 1u, 3u, 14u, 18u);
+        Vec3f emInOx = regionMeanRgb(emOx, 32u, 14u, 18u, 14u, 18u);
+        float emRelDiff =
+            fabsf(Luminance(emInOx) - Luminance(emInCw)) / std::max(1e-4f, Luminance(emInCw));
+        TEST_ASSERT(emInCw.x > 0.8f && emInCw.x > emInCw.z * 2.5f,
+                    "Expected warm emissive+scattering radiance inside mesh-bounded cube");
+        TEST_ASSERT(Luminance(emOutCw) < 1e-3f,
+                    "Expected zero radiance outside mesh-bounded emissive/scattering cube");
+        TEST_ASSERT(emRelDiff < 0.08f,
+                    "OptiX vs CWBVH8 mesh-bounded emissive/scattering cube diverged");
+    }
+
+    // 2. Shadow ray through kInterface colored absorbing mesh casts analytical colored shadow
+    float shadowRatioErrCw = 0.0f;
+    float shadowRatioErrOptix = 0.0f;
+    {
+        SceneData shSc;
+        uint32_t mFloor = static_cast<uint32_t>(shSc.materials.size());
+        shSc.materials.push_back(MakeMatteMaterial(Vec3f(0.8f)));
+        AddQuad(shSc, Point3f(-4.0f, 0.0f, 4.0f), Point3f(4.0f, 0.0f, 4.0f),
+                Point3f(4.0f, 0.0f, -4.0f), Point3f(-4.0f, 0.0f, -4.0f), mFloor);
+
+        GpuPunctualLight sun{};
+        sun.type = static_cast<uint32_t>(PunctualLightType::kDirectional);
+        sun.direction = Vec3f(0.0f, -1.0f, 0.0f);
+        sun.colorIntensity = Vec3f(10.0f);
+        shSc.punctualLights.push_back(sun);
+
+        shSc.media.push_back(MakeMeshBoundedHomogeneousMedium(Vec3f(0.2f, 1.2f, 2.0f), Vec3f(0.0f),
+                                                              0.0f, Vec3f(0.0f), 10u));
+        uint32_t mIface = attachInterfaceMaterial(shSc, 0, -1);
+        AddBox(shSc, Point3f(-0.6f, 1.0f, -0.6f), Point3f(0.6f, 2.0f, 0.6f),
+               Point3f(0.0f, 1.5f, 0.0f), 0.0f, mIface);
+
+        CameraParams cam;
+        cam.position = Point3f(0.0f, 0.9f, 2.2f);
+        cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        cam.vfovDeg = 50.0f;
+
+        // maxDepth = 1 isolates pure direct lighting + shadow ray transmittance
+        std::vector<float> shCw = renderImage(shSc, cam, RayTraceBackend::kCWBVH8, 32u, 32u, 4u, 1);
+        std::vector<float> shOx = renderImage(shSc, cam, RayTraceBackend::kOptiX, 32u, 32u, 4u, 1);
+
+        // Center pixel sees floor at (0,0,0) under box; far left sees unshadowed floor
+        Vec3f underCw = regionMeanRgb(shCw, 32u, 15u, 17u, 15u, 17u);
+        Vec3f underOx = regionMeanRgb(shOx, 32u, 15u, 17u, 15u, 17u);
+        Vec3f litCw = regionMeanRgb(shCw, 32u, 1u, 3u, 15u, 17u);
+
+        float expGR = std::exp(-(1.2f - 0.2f) * 1.0f);
+        float expBR = std::exp(-(2.0f - 0.2f) * 1.0f);
+        float expRTr = std::exp(-0.2f * 1.0f);
+        shadowRatioErrCw = std::max(fabsf((underCw.y / underCw.x) - expGR),
+                                    fabsf((underCw.z / underCw.x) - expBR));
+        shadowRatioErrOptix = std::max(fabsf((underOx.y / underOx.x) - expGR),
+                                       fabsf((underOx.z / underOx.x) - expBR));
+        TEST_ASSERT(shadowRatioErrCw < 0.02f && fabsf((underCw.x / litCw.x) - expRTr) < 0.02f,
+                    "CWBVH8 colored shadow through kInterface failed analytical channel ratio");
+        TEST_ASSERT(shadowRatioErrOptix < 0.02f && fabsf((underOx.x / litCw.x) - expRTr) < 0.02f,
+                    "OptiX colored shadow through kInterface failed analytical channel ratio");
+    }
+
+    // 3. Zero-bounce kInterface pass-through at maxDepth = 2 across 2 boxes (4 crossings)
+    float passErrCw = 0.0f;
+    float passErrOptix = 0.0f;
+    {
+        SceneData ptSc;
+        uint32_t mLight = static_cast<uint32_t>(ptSc.materials.size());
+        ptSc.materials.push_back(MakeMatteMaterial(Vec3f(0.0f)));
+        AddQuad(ptSc, Point3f(-4.0f, -4.0f, -5.0f), Point3f(4.0f, -4.0f, -5.0f),
+                Point3f(4.0f, 4.0f, -5.0f), Point3f(-4.0f, 4.0f, -5.0f), mLight, Vec3f(10.0f));
+
+        ptSc.media.push_back(
+            MakeMeshBoundedHomogeneousMedium(Vec3f(0.20f), Vec3f(0.0f), 0.0f, Vec3f(0.0f), 10u));
+        ptSc.media.push_back(
+            MakeMeshBoundedHomogeneousMedium(Vec3f(0.30f), Vec3f(0.0f), 0.0f, Vec3f(0.0f), 15u));
+        uint32_t mIf0 = attachInterfaceMaterial(ptSc, 0, -1);
+        uint32_t mIf1 = attachInterfaceMaterial(ptSc, 1, -1);
+        AddBox(ptSc, Point3f(-1.5f, -1.5f, -2.0f), Point3f(1.5f, 1.5f, -1.0f),
+               Point3f(0.0f, 0.0f, -1.5f), 0.0f, mIf0);
+        AddBox(ptSc, Point3f(-1.5f, -1.5f, -4.0f), Point3f(1.5f, 1.5f, -3.0f),
+               Point3f(0.0f, 0.0f, -3.5f), 0.0f, mIf1);
+
+        CameraParams cam;
+        cam.position = Point3f(0.0f, 0.0f, 0.0f);
+        cam.lookAt = Point3f(0.0f, 0.0f, -1.0f);
+        cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        cam.vfovDeg = 45.0f;
+
+        std::vector<float> ptCw = renderImage(ptSc, cam, RayTraceBackend::kCWBVH8, 16u, 16u, 4u, 2);
+        std::vector<float> ptOx = renderImage(ptSc, cam, RayTraceBackend::kOptiX, 16u, 16u, 4u, 2);
+        Vec3f cCw = pixelRgb(ptCw, 16u, 8u, 8u);
+        Vec3f cOx = pixelRgb(ptOx, 16u, 8u, 8u);
+        float expRad = 10.0f * std::exp(-(0.20f * 1.0f + 0.30f * 1.0f));
+        passErrCw = fabsf(cCw.x - expRad) / expRad;
+        passErrOptix = fabsf(cOx.x - expRad) / expRad;
+        TEST_ASSERT(passErrCw < 0.02f && passErrOptix < 0.02f,
+                    "Zero-bounce kInterface pass-through at maxDepth=2 failed across 4 crossings");
+    }
+
+    // 4. Camera initial medium (cameraMediumId >= 0) attenuates to exp(-sigma_t * d)
+    float camMedErrCw = 0.0f;
+    float camMedErrOptix = 0.0f;
+    {
+        SceneData cmSc;
+        uint32_t mLight = static_cast<uint32_t>(cmSc.materials.size());
+        cmSc.materials.push_back(MakeMatteMaterial(Vec3f(0.0f)));
+        AddQuad(cmSc, Point3f(-4.0f, -4.0f, -3.0f), Point3f(4.0f, -4.0f, -3.0f),
+                Point3f(4.0f, 4.0f, -3.0f), Point3f(-4.0f, 4.0f, -3.0f), mLight, Vec3f(10.0f));
+        cmSc.media.push_back(MakeMeshBoundedHomogeneousMedium(Vec3f(0.3f, 0.6f, 0.9f), Vec3f(0.0f),
+                                                              0.0f, Vec3f(0.0f), 5u));
+        cmSc.cameraMediumId = 0;
+
+        CameraParams cam;
+        cam.position = Point3f(0.0f, 0.0f, 0.0f);
+        cam.lookAt = Point3f(0.0f, 0.0f, -1.0f);
+        cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        cam.vfovDeg = 45.0f;
+
+        std::vector<float> cmCw = renderImage(cmSc, cam, RayTraceBackend::kCWBVH8, 16u, 16u, 4u, 2);
+        std::vector<float> cmOx = renderImage(cmSc, cam, RayTraceBackend::kOptiX, 16u, 16u, 4u, 2);
+        Vec3f cCw = pixelRgb(cmCw, 16u, 8u, 8u);
+        Vec3f cOx = pixelRgb(cmOx, 16u, 8u, 8u);
+        Vec3f expRad(10.0f * std::exp(-0.3f * 3.0f), 10.0f * std::exp(-0.6f * 3.0f),
+                     10.0f * std::exp(-0.9f * 3.0f));
+        camMedErrCw = MaxComponent(Abs(cCw - expRad) / expRad);
+        camMedErrOptix = MaxComponent(Abs(cOx - expRad) / expRad);
+        TEST_ASSERT(camMedErrCw < 0.02f && camMedErrOptix < 0.02f,
+                    "Camera initial medium (cameraMediumId) Beer-Lambert attenuation mismatch");
+    }
+
+    // 5. Submerged chrome sphere inside colored dielectric water + nested glass sphere
+    float subOptixDiff = 0.0f;
+    float subSpecDiff = 0.0f;
+    {
+        SceneData subSc;
+        uint32_t mFloor = static_cast<uint32_t>(subSc.materials.size());
+        subSc.materials.push_back(MakeMatteMaterial(Vec3f(0.7f)));
+
+        uint32_t mWater = static_cast<uint32_t>(subSc.materials.size());
+        GpuMaterial water = MakeGlassMaterial(Vec3f(1.0f), 1.33f, 0.01f);
+        water.dielectricPriority = 10u;
+        water.attenuationSigma = Vec3f(0.40f, 0.08f, 0.03f);
+        subSc.materials.push_back(water);
+
+        uint32_t mChrome = static_cast<uint32_t>(subSc.materials.size());
+        subSc.materials.push_back(MakeMetalMaterial(Vec3f(3.0f), Vec3f(3.5f), 0.15f));
+
+        uint32_t mGlass = static_cast<uint32_t>(subSc.materials.size());
+        GpuMaterial glass = MakeGlassMaterial(Vec3f(0.98f, 0.99f, 1.0f), 1.52f, 0.02f);
+        glass.dielectricPriority = 20u;
+        subSc.materials.push_back(glass);
+
+        AddQuad(subSc, Point3f(-5.0f, 0.0f, 5.0f), Point3f(5.0f, 0.0f, 5.0f),
+                Point3f(5.0f, 0.0f, -5.0f), Point3f(-5.0f, 0.0f, -5.0f), mFloor);
+        AddBox(subSc, Point3f(-1.6f, 0.02f, -1.2f), Point3f(1.6f, 1.4f, 1.2f),
+               Point3f(0.0f, 0.71f, 0.0f), 0.0f, mWater);
+        AddSphere(subSc, Point3f(-0.6f, 0.65f, 0.0f), 0.45f, mChrome, 24, 12);
+        AddSphere(subSc, Point3f(0.6f, 0.65f, 0.0f), 0.45f, mGlass, 24, 12);
+        subSc.enableSky = true;
+        subSc.skyIntensity = 1.5f;
+
+        CameraParams cam;
+        cam.position = Point3f(0.0f, 1.2f, 3.6f);
+        cam.lookAt = Point3f(0.0f, 0.65f, 0.0f);
+        cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        cam.vfovDeg = 45.0f;
+
+        std::vector<float> subCw =
+            renderImage(subSc, cam, RayTraceBackend::kCWBVH8, 32u, 32u, 16u, 8, false);
+        std::vector<float> subOx =
+            renderImage(subSc, cam, RayTraceBackend::kOptiX, 32u, 32u, 16u, 8, false);
+        std::vector<float> subSpec =
+            renderImage(subSc, cam, RayTraceBackend::kCWBVH8, 32u, 32u, 16u, 8, true);
+
+        for (float v : subCw)
+            TEST_ASSERT(std::isfinite(v), "NaN/Inf in CWBVH8 submerged dielectric scene");
+        for (float v : subOx)
+            TEST_ASSERT(std::isfinite(v), "NaN/Inf in OptiX submerged dielectric scene");
+        for (float v : subSpec)
+            TEST_ASSERT(std::isfinite(v), "NaN/Inf in Spectral submerged dielectric scene");
+
+        Vec3f meanCw = regionMeanRgb(subCw, 32u, 6u, 26u, 8u, 26u);
+        Vec3f meanOx = regionMeanRgb(subOx, 32u, 6u, 26u, 8u, 26u);
+        Vec3f meanSpec = regionMeanRgb(subSpec, 32u, 6u, 26u, 8u, 26u);
+        TEST_ASSERT(Luminance(meanCw) > 0.2f && meanCw.z > meanCw.x * 1.15f,
+                    "Expected cyan/blue Beer-Lambert water absorption around submerged spheres");
+        subOptixDiff =
+            fabsf(Luminance(meanOx) - Luminance(meanCw)) / std::max(1e-4f, Luminance(meanCw));
+        subSpecDiff =
+            fabsf(Luminance(meanSpec) - Luminance(meanCw)) / std::max(1e-4f, Luminance(meanCw));
+        TEST_ASSERT(subOptixDiff < 0.08f,
+                    "OptiX vs CWBVH8 submerged chrome + nested glass parity diverged");
+        TEST_ASSERT(subSpecDiff < 0.15f,
+                    "Spectral vs RGB submerged chrome + nested glass parity diverged");
+    }
+
+    std::printf("[PASS] TestP24MeshBoundedMediaAndNestedDielectricsOracle "
+                "(beerErr=%.4f/%.4f shErr=%.4f/%.4f ptErr=%.4f/%.4f camErr=%.4f/%.4f "
+                "subOx=%.3f subSpec=%.3f)\n",
+                beerLambertErrCw, beerLambertErrOptix, shadowRatioErrCw, shadowRatioErrOptix,
+                passErrCw, passErrOptix, camMedErrCw, camMedErrOptix, subOptixDiff, subSpecDiff);
+    return true;
+}
+
 } // namespace pbrt_tests

@@ -240,7 +240,7 @@ SceneData BuildVolumesScene() {
     cloudMed.sigmaS = Vec3f(3.2f);
     cloudMed.g = 0.55f;
     cloudMed.densityScale = 1.0f;
-    cloudMed.densityTexId = static_cast<int32_t>(s.volumes.size());
+    cloudMed.volumeIdx = static_cast<int32_t>(s.volumes.size());
     s.volumes.push_back(std::move(cloudVol));
     s.media.push_back(cloudMed);
 
@@ -254,8 +254,8 @@ SceneData BuildVolumesScene() {
     fireMed.g = 0.25f;
     fireMed.densityScale = 1.0f;
     fireMed.blackbodyTempScale = 3400.0f;
-    fireMed.blackbodyIntensity = 7.5f;
-    fireMed.densityTexId = static_cast<int32_t>(s.volumes.size());
+    fireMed.blackbodyIntensity = 2.0f;
+    fireMed.volumeIdx = static_cast<int32_t>(s.volumes.size());
     s.volumes.push_back(std::move(fireVol));
     s.media.push_back(fireMed);
 

@@ -86,8 +86,13 @@ PBRT_HD float4 EvalRgbOrSpd4(const DeviceSceneView& scene, const Vec3f& rgb, int
     return EvalRgbOrSpd4Sw(scene, rgb, spdId, sw);
 }
 
-PBRT_HD float4 EvalBeerLambertSpectral4(const DeviceSceneView& scene, uint16_t topMatId, float dist,
+PBRT_HD float4 EvalBeerLambertSpectral4(const DeviceSceneView& scene, uint32_t topMatId, float dist,
                                         float encodedHeroLambda) {
+    if (topMatId == kAirMediumEntry || scene.materials == nullptr) {
+        if (encodedHeroLambda == 0.0f) return make_float4(1.0f, 1.0f, 1.0f, 0.0f);
+        return (encodedHeroLambda < 0.0f) ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
+                                          : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    }
     const Vec3f sigma = scene.materials[topMatId].attenuationSigma;
     if (sigma.x <= 0.0f && sigma.y <= 0.0f && sigma.z <= 0.0f) {
         if (encodedHeroLambda == 0.0f) return make_float4(1.0f, 1.0f, 1.0f, 0.0f);
@@ -112,27 +117,17 @@ PBRT_HD float4 EvalBeerLambertSpectral4(const DeviceSceneView& scene, uint16_t t
 PBRT_D_NOINLINE float4 EvalBlackbody4(float tempK, float encodedHeroLambda) {
     if (tempK < 600.0f) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (encodedHeroLambda == 0.0f) {
-        Vec3f bb = BlackbodyRGB(tempK);
+        Vec3f bb = BlackbodyPlanckRGB(tempK);
         return make_float4(bb.x, bb.y, bb.z, 0.0f);
     }
-    float T = Clamp(tempK, 600.0f, 12000.0f);
-    float tNorm = T * (1.0f / 2800.0f);
-    float radScale = tNorm * tNorm * tNorm * tNorm;
-    float cieLum = 0.0f;
-    for (int i = 0; i < 4; ++i) {
-        float lam = 422.5f + 85.0f * static_cast<float>(i);
-        cieLum += EvalBlackbodyNormalized(T, lam) * EvalCieXYZ(lam).y;
-    }
-    float norm = radScale / fmaxf(1e-6f, 0.25f * kCieNormY * cieLum);
-
     SampledWavelengths sw = ReconstructHeroWavelengths(encodedHeroLambda);
-    float e0 = EvalBlackbodyNormalized(T, sw.lambda[0]) * norm;
+    float e0 = BlackbodyPlanckSpectral(sw.lambda[0], tempK);
     if (sw.secondaryTerminated) {
         return make_float4(e0, 0.0f, 0.0f, 0.0f);
     }
-    return make_float4(e0, EvalBlackbodyNormalized(T, sw.lambda[1]) * norm,
-                       EvalBlackbodyNormalized(T, sw.lambda[2]) * norm,
-                       EvalBlackbodyNormalized(T, sw.lambda[3]) * norm);
+    return make_float4(e0, BlackbodyPlanckSpectral(sw.lambda[1], tempK),
+                       BlackbodyPlanckSpectral(sw.lambda[2], tempK),
+                       BlackbodyPlanckSpectral(sw.lambda[3], tempK));
 }
 
 PBRT_D_NOINLINE void EvalMediumSpectralParams4(const DeviceSceneView& scene, const GpuMedium& med,
@@ -152,10 +147,10 @@ PBRT_D_NOINLINE void EvalMediumSpectralParams4(const DeviceSceneView& scene, con
 
 PBRT_D_NOINLINE float4 EvaluateMediaTransmittance4(const DeviceSceneView& scene,
                                                    const Ray& shadowRay, uint32_t seed,
-                                                   float encodedHeroLambda) {
+                                                   float encodedHeroLambda, float rayTime = 0.0f) {
     if (encodedHeroLambda == 0.0f) {
-        Vec3f tr = EvaluateMediaTransmittance(scene.media, scene.mediumCount, scene.volumeTextures,
-                                              scene.volumeMajorants, shadowRay, seed);
+        Vec3f tr = EvaluateMediaTransmittance(scene.media, scene.mediumCount, scene.volumeRes,
+                                              shadowRay, seed, rayTime);
         return make_float4(tr.x, tr.y, tr.z, 0.0f);
     }
     if (scene.media == nullptr || scene.mediumCount == 0u) {
@@ -163,42 +158,43 @@ PBRT_D_NOINLINE float4 EvaluateMediaTransmittance4(const DeviceSceneView& scene,
                                           : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
     }
 
-    SampledWavelengths sw = ReconstructHeroWavelengths(encodedHeroLambda);
-    float4 tr = sw.secondaryTerminated ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
-                                       : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+    const GpuVolumeResources* vr = scene.volumeRes;
+    const bool secTerm = (encodedHeroLambda < 0.0f);
+    float4 tr = secTerm ? make_float4(1.0f, 0.0f, 0.0f, 0.0f) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
     uint32_t rng = seed ^ 0xA511E9B3u;
 
     for (uint32_t m = 0u; m < scene.mediumCount; ++m) {
         const GpuMedium& med = scene.media[m];
+        if (med.isMeshBounded != 0u) continue;
         float t0 = 0.0f;
         float t1 = 0.0f;
-        if (!IntersectMediumAABB(shadowRay.o, shadowRay.d, shadowRay.tMax, med, &t0, &t1)) {
+        const GpuMediumTransform* transforms =
+            (vr != nullptr && vr->transformCount > 0u) ? vr->transforms : nullptr;
+        if (!IntersectMediumAABB(shadowRay.o, shadowRay.d, shadowRay.tMax, med, &t0, &t1,
+                                 transforms)) {
             continue;
         }
-        float4 sA4 = EvalRgbOrSpd4Sw(scene, med.sigmaA, med.sigmaASpdId, sw);
-        float4 sS4 = EvalRgbOrSpd4Sw(scene, med.sigmaS, -1, sw);
-        float4 baseSigmaT4 = Add4(sA4, sS4);
+        float4 sA4, sS4, baseSigmaT4;
+        EvalMediumSpectralParams4(scene, med, encodedHeroLambda, &sA4, &sS4, &baseSigmaT4);
 
         if (static_cast<MediumType>(med.type) == MediumType::kHomogeneous) {
             float dist = t1 - t0;
-            tr.x *= expf(-fmaxf(0.0f, baseSigmaT4.x) * dist);
-            if (!sw.secondaryTerminated) {
-                tr.y *= expf(-fmaxf(0.0f, baseSigmaT4.y) * dist);
-                tr.z *= expf(-fmaxf(0.0f, baseSigmaT4.z) * dist);
-                tr.w *= expf(-fmaxf(0.0f, baseSigmaT4.w) * dist);
+            tr.x *= SafeMediumExp(fmaxf(0.0f, baseSigmaT4.x), dist);
+            if (!secTerm) {
+                tr.y *= SafeMediumExp(fmaxf(0.0f, baseSigmaT4.y), dist);
+                tr.z *= SafeMediumExp(fmaxf(0.0f, baseSigmaT4.z), dist);
+                tr.w *= SafeMediumExp(fmaxf(0.0f, baseSigmaT4.w), dist);
             }
-        } else {
+        } else if (vr != nullptr && med.volumeIdx >= 0) {
             float rgbMaxSig = fmaxf(1e-6f, MaxComponent(med.sigmaA + med.sigmaS));
             float ratioScale = fmaxf(1.0f, MaxComponent4(baseSigmaT4) / rgbMaxSig);
             float t = t0;
             uint32_t steps = 0u;
-            while (t < t1 - 1e-5f && steps < 128u) {
+            while (t < t1 - 1e-5f && steps < 16384u) {
                 ++steps;
-                float muCell = 0.0f;
-                float tCellEnd = t1;
-                LookupMacroCellDDA(shadowRay.o, shadowRay.d, t, t1, med, scene.volumeMajorants,
-                                   &muCell, &tCellEnd);
-                muCell *= ratioScale;
+                float2 dda = LookupMacroCellDDA(shadowRay.o, shadowRay.d, t, t1, med, vr);
+                float muCell = dda.x * ratioScale;
+                float tCellEnd = dda.y;
                 if (muCell <= 1e-6f) {
                     t = tCellEnd;
                     continue;
@@ -209,22 +205,139 @@ PBRT_D_NOINLINE float4 EvaluateMediaTransmittance4(const DeviceSceneView& scene,
                     continue;
                 }
                 t += dt;
-                Vec3f uvw = WorldToVolumeUVW(shadowRay.o + t * shadowRay.d, med);
-                float rho =
-                    SampleVolTex3D(scene.volumeTextures, med.densityTexId, uvw) * med.densityScale;
-                float invMu = 1.0f / muCell;
-                tr.x *= fmaxf(0.0f, 1.0f - baseSigmaT4.x * rho * invMu);
-                if (!sw.secondaryTerminated) {
-                    tr.y *= fmaxf(0.0f, 1.0f - baseSigmaT4.y * rho * invMu);
-                    tr.z *= fmaxf(0.0f, 1.0f - baseSigmaT4.z * rho * invMu);
-                    tr.w *= fmaxf(0.0f, 1.0f - baseSigmaT4.w * rho * invMu);
+                float4 s =
+                    SampleSparseDensityAlbedo(vr, med, shadowRay.o + t * shadowRay.d, rayTime);
+                float4 localS = sS4;
+                if (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f) {
+                    localS = Mul4(
+                        sS4, EvalRgbOrSpd4(scene, Vec3f(s.x, s.y, s.z), -1, encodedHeroLambda));
                 }
-                if (MaxComponent4(tr) < 1e-4f) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                float invMu = s.w / muCell;
+                tr.x *= fmaxf(0.0f, 1.0f - (sA4.x + localS.x) * invMu);
+                if (!secTerm) {
+                    tr.y *= fmaxf(0.0f, 1.0f - (sA4.y + localS.y) * invMu);
+                    tr.z *= fmaxf(0.0f, 1.0f - (sA4.z + localS.z) * invMu);
+                    tr.w *= fmaxf(0.0f, 1.0f - (sA4.w + localS.w) * invMu);
+                }
+                float maxTr = MaxComponent4(tr);
+                if (maxTr <= 0.0f) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                if (maxTr < 0.05f) {
+                    float q = Clamp(maxTr, 0.05f, 0.95f);
+                    if (MediumRand01(rng) >= q) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    tr = Scale4(tr, 1.0f / q);
+                }
             }
         }
-        if (MaxComponent4(tr) < 1e-4f) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (MaxComponent4(tr) <= 0.0f) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
     return tr;
+}
+
+PBRT_D_NOINLINE float4 EvaluateSingleMediumTransmittance4(const DeviceSceneView& scene,
+                                                          uint32_t medIdx, const Ray& segRay,
+                                                          uint32_t seed, float encodedHeroLambda,
+                                                          float rayTime = 0.0f) {
+    const bool secTerm = (encodedHeroLambda < 0.0f);
+    float4 one4 = (encodedHeroLambda == 0.0f) ? make_float4(1.0f, 1.0f, 1.0f, 0.0f)
+                                              : (secTerm ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
+                                                         : make_float4(1.0f, 1.0f, 1.0f, 1.0f));
+    if (scene.media == nullptr || medIdx >= scene.mediumCount) return one4;
+    const GpuMedium& med = scene.media[medIdx];
+    const GpuVolumeResources* vr = scene.volumeRes;
+    const GpuMediumTransform* transforms =
+        (vr != nullptr && vr->transformCount > 0u) ? vr->transforms : nullptr;
+    float t0 = 0.0f;
+    float t1 = 0.0f;
+    if (!IntersectActiveMediumInterval(segRay.o, segRay.d, segRay.tMax, med, true, &t0, &t1,
+                                       transforms)) {
+        return one4;
+    }
+    float4 sA4, sS4, baseSigmaT4;
+    EvalMediumSpectralParams4(scene, med, encodedHeroLambda, &sA4, &sS4, &baseSigmaT4);
+    float4 tr = one4;
+    if (static_cast<MediumType>(med.type) == MediumType::kHomogeneous) {
+        float dist = t1 - t0;
+        tr.x = SafeMediumExp(fmaxf(0.0f, baseSigmaT4.x), dist);
+        if (!secTerm) {
+            tr.y = SafeMediumExp(fmaxf(0.0f, baseSigmaT4.y), dist);
+            tr.z = SafeMediumExp(fmaxf(0.0f, baseSigmaT4.z), dist);
+            if (encodedHeroLambda > 0.0f) {
+                tr.w = SafeMediumExp(fmaxf(0.0f, baseSigmaT4.w), dist);
+            }
+        }
+        return tr;
+    }
+    if (vr != nullptr && med.volumeIdx >= 0) {
+        uint32_t rng = seed ^ 0xA511E9B3u;
+        float rgbMaxSig = fmaxf(1e-6f, MaxComponent(med.sigmaA + med.sigmaS));
+        float ratioScale = (encodedHeroLambda != 0.0f)
+                               ? fmaxf(1.0f, MaxComponent4(baseSigmaT4) / rgbMaxSig)
+                               : 1.0f;
+        float t = t0;
+        uint32_t steps = 0u;
+        while (t < t1 - 1e-5f && steps < 16384u) {
+            ++steps;
+            float2 dda = LookupMacroCellDDA(segRay.o, segRay.d, t, t1, med, vr);
+            float muCell = dda.x * ratioScale;
+            float tCellEnd = dda.y;
+            if (muCell <= 1e-6f) {
+                t = tCellEnd;
+                continue;
+            }
+            float dt = -logf(fmaxf(1e-7f, 1.0f - MediumRand01(rng))) / muCell;
+            if (t + dt >= tCellEnd) {
+                t = tCellEnd;
+                continue;
+            }
+            t += dt;
+            float4 s = SampleSparseDensityAlbedo(vr, med, segRay.o + t * segRay.d, rayTime);
+            float4 localS = sS4;
+            if (s.x != 1.0f || s.y != 1.0f || s.z != 1.0f) {
+                localS =
+                    Mul4(sS4, EvalRgbOrSpd4(scene, Vec3f(s.x, s.y, s.z), -1, encodedHeroLambda));
+            }
+            float invMu = s.w / muCell;
+            tr.x *= fmaxf(0.0f, 1.0f - (sA4.x + localS.x) * invMu);
+            if (!secTerm) {
+                tr.y *= fmaxf(0.0f, 1.0f - (sA4.y + localS.y) * invMu);
+                tr.z *= fmaxf(0.0f, 1.0f - (sA4.z + localS.z) * invMu);
+                if (encodedHeroLambda > 0.0f) {
+                    tr.w *= fmaxf(0.0f, 1.0f - (sA4.w + localS.w) * invMu);
+                }
+            }
+            float maxTr = MaxComponent4(tr);
+            if (maxTr <= 0.0f) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (maxTr < 0.05f) {
+                float q = Clamp(maxTr, 0.05f, 0.95f);
+                if (MediumRand01(rng) >= q) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                tr = Scale4(tr, 1.0f / q);
+            }
+        }
+    }
+    return tr;
+}
+
+PBRT_D float4 EvalShadowSegmentTransmittance4(const DeviceSceneView& scene, const Ray& segRay,
+                                              const MediumStack& curStack, uint32_t seed,
+                                              float heroLambda, float rayTime = 0.0f) {
+    float4 tr4 = (heroLambda == 0.0f) ? make_float4(1.0f, 1.0f, 1.0f, 0.0f)
+                                      : ((heroLambda < 0.0f) ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
+                                                             : make_float4(1.0f, 1.0f, 1.0f, 1.0f));
+    if (scene.mediumCount > 0u) {
+        tr4 = Mul4(tr4, EvaluateMediaTransmittance4(scene, segRay, seed, heroLambda, rayTime));
+        int32_t stackMedId = ResolveTopMediumId(curStack, scene.materials, scene.materialExt);
+        if (stackMedId >= 0 && static_cast<uint32_t>(stackMedId) < scene.mediumCount &&
+            scene.media[stackMedId].isMeshBounded != 0u) {
+            tr4 = Mul4(tr4, EvaluateSingleMediumTransmittance4(
+                                scene, static_cast<uint32_t>(stackMedId), segRay,
+                                seed ^ 0x517CC1B7u, heroLambda, rayTime));
+        }
+    }
+    uint32_t topDielId = ResolveTopDielectricMatId(curStack, scene.materials);
+    if (topDielId != kAirMediumEntry && segRay.tMax < 1e20f) {
+        tr4 = Mul4(tr4, EvalBeerLambertSpectral4(scene, topDielId, segRay.tMax, heroLambda));
+    }
+    return tr4;
 }
 
 } // namespace pbrt

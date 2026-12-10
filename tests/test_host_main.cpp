@@ -14,6 +14,9 @@ int main(int argc, char** argv) {
     runner.Run("TestP23LightBvhAndAnalyticHost", TestP23LightBvhAndAnalyticHost);
     runner.Run("TestP23IesGoboAndLoadersHost", TestP23IesGoboAndLoadersHost);
     runner.Run("TestP23EnvPortalsAndHillaireSkyHost", TestP23EnvPortalsAndHillaireSkyHost);
+    runner.Run("TestP24VolumeFormatsAndSparseBricks", TestP24VolumeFormatsAndSparseBricks);
+    runner.Run("TestP24MediumStackAndInterfaceHost", TestP24MediumStackAndInterfaceHost);
+    runner.Run("TestP24PhasePlanckAndEquiangularHost", TestP24PhasePlanckAndEquiangularHost);
 
     runner.Run("TestBsdfMatrixOracle", TestBsdfMatrixOracle);
     runner.Run("TestP22Slice1PolarizedThinFilmOracle", TestP22Slice1PolarizedThinFilmOracle);

@@ -400,7 +400,7 @@ inline
     TrySolveSmsCaustic(const DeviceSceneView& scene, const Point3f& pDiff, float errDistDiff,
                        const Normal3f& ngDiff, const Normal3f& nsDiff, const GpuMaterial& matDiff,
                        uint32_t matIdDiff, const Vec3f& woDiff, uint32_t sampleIdx, uint32_t seed,
-                       float rayTime, float heroLambda, uint64_t mediumStack,
+                       float rayTime, float heroLambda, uint64_t packedMedIds,
                        SmsCausticResult* outRes) {
     outRes->ld4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (scene.specularPrims == nullptr || scene.specularPrimCount == 0u) return false;
@@ -598,12 +598,11 @@ inline
     bool isSpecDispersive = false;
     if (heroLambda != 0.0f) {
         float lam0 = fabsf(heroLambda);
-        uint16_t smId = static_cast<uint16_t>(specMatId & 0xFFFFu);
         isSpecDispersive = IsMaterialDispersive(specMat, scene.materialSpectral,
-                                                scene.materialSpectralCount, smId);
+                                                scene.materialSpectralCount, specMatId);
         specMat.eta = EvalDielectricEtaAtLambda(
             specMat, scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
-            scene.materialSpectral, scene.materialSpectralCount, smId, lam0);
+            scene.materialSpectral, scene.materialSpectralCount, specMatId, lam0);
     }
 
     // 4. Solve manifold constraint on triangle or analytic sphere
@@ -749,7 +748,7 @@ inline
         float dummyPdf = 0.0f;
         float4 f4 = EvalMaterialBsdfSpectral4<kCategoryMode>(
             scene, matDiff, matIdDiff, woLocal, wiLocal, heroLambda, 0u, 1.0f, matDiff.eta,
-            mediumStack, true, &dummyPdf);
+            packedMedIds, true, &dummyPdf);
         GpuMaterialSpectral sMs = LookupMaterialSpectral(scene, specMatId);
         int32_t sSpdId = forceReflection ? -1 : sMs.albedoSpdId;
         float4 specCol4 = EvalRgbOrSpd4(scene, specColor, sSpdId, heroLambda);

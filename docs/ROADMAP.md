@@ -3,7 +3,7 @@
 ## Session pickup
 
 - Read this file (`docs/ROADMAP.md`) for the current milestone order and acceptance targets, and read [`../decisions.tsv`](../decisions.tsv) for recorded choices and measurements.
-- Pick up at milestone **P2.4** (`Participating Media, Sparse Volumes & Nested Dielectrics`), which is the next pending item after **P2.3**.
+- Pick up at milestone **P2.5** (`Camera, Multi-Element Lenses, Motion Blur & Ray Differentials`), which is the next pending item after **P2.4**.
 - Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
 
 ## Milestone status
@@ -22,8 +22,8 @@
 | P2.1 | Unified Uber-Material (`GpuMaterial` v2) & Core BSDFs | Done | `262d34c` | `GpuMaterialExt`, EON diffuse, F82, LTC sheen, 3D glass MS, Mix/Interface |
 | P2.2 | Hair, Layered, SSS & Thin-Film Overhaul | Done | `main` | Polarized Airy thin-film, full Chiang hair + curve `h`, Guo stochastic `LayeredBxDF`, 128-step Dwivedi/Burley SSS with `objectId` filtering |
 | P2.3 | Lighting, Light BVH, Environment Maps, Sky & IES | Done | `main` | Unified Light BVH + analytic visibility/MIS, IES A/B/C + gobo across loaders/CLI, O(1) alias env + portals + Hillaire sky + aerial perspective |
-| P2.4 | Participating Media, Sparse Volumes & Nested Dielectrics | Next | Pending | Depends on P2.1, P1.4 |
-| P2.5 | Camera, Multi-Element Lenses, Motion Blur & Ray Differentials | Pending | Pending | Depends on P1.2, P1.4 |
+| P2.4 | Participating Media, Sparse Volumes & Nested Dielectrics | Done | `main` | Sparse FP16 brick volumes (`.vdb`/`.nvdb`/multi-ch `.vol`), affine transforms & instancing, 8-slot 32-bit ref-counted `MediumStack` + `kInterface` colored shadows, Miller spectral tracking, capless HDDA+RR, Planck * $\sigma_a$, 5 phase functions, equiangular MIS, emissive-volume NEE, `volumeMaxDepth`, volume AOVs |
+| P2.5 | Camera, Multi-Element Lenses, Motion Blur & Ray Differentials | Next | Pending | Depends on P1.2, P1.4 |
 | P3.1 | Geometry, Instancing, Animation & Subdivision | Pending | Pending | Depends on P1.2 |
 | P3.2 | Texture Pipeline & Procedural Shader Graph | Pending | Pending | Depends on P2.1 |
 | P3.3 | Scene Format Loaders Parity | Pending | Pending | Depends on P2.1, P3.1, P3.2 |
@@ -193,7 +193,7 @@
    - Add **Portal Light** importance sampling for interiors, O(1) alias table / hierarchical MIP env sampling (reducing 8K HDRI VRAM), 3D rotation + RGB tint + multiple infinite lights, and NEE for fallback procedural sky.
    - Upgrade Physical Sky to Hillaire (2020) multi-scattering LUT + analytic sun disk with MIS (deduplicated from `--sun`) + atmospheric aerial perspective + configurable ground albedo/ozone/aerosols.
 
-### [ ] P2.4 Participating Media, Sparse Volumes & Nested Dielectrics
+### [x] P2.4 Participating Media, Sparse Volumes & Nested Dielectrics
 10. **OpenVDB / Standard NanoVDB & Volume Pipeline** ([volume_grid.cpp](../src/media/volume_grid.cpp)):
     - Integrate real OpenVDB (`.vdb`) and standard sparse NanoVDB (`.nvdb`) readers + multi-channel `.vol` (`density`, `temperature`, `albedo`/`sigma_s`, `velocity`), FP16/sparse storage, affine transforms, instancing, and wire `LoadVolumeFile` into PBRT/USD/CLI.
 11. **Unbiased Volumetric Transport & Mesh-Bounded Media** ([medium.cuh](../src/media/medium.cuh), [medium_stack.cuh](../src/materials/medium_stack.cuh), [wavefront_kernels.cu](../src/gpu/wavefront_kernels.cu)):

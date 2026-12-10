@@ -69,7 +69,9 @@ struct CliOptions {
     bool hasFocalDistance = false;
     uint32_t spp = 64;
     int maxDepth = 8;
+    int volumeMaxDepth = 8;
     int sssMaxSteps = 128;
+    bool enableEquiangular = true;
     pbrt::PixelFilterType pixelFilter = pbrt::PixelFilterType::kGaussian;
     float filterRadius = 1.5f;
     bool filterRadiusSpecified = false;
@@ -237,6 +239,10 @@ CliOptions ParseArgs(int argc, char** argv) {
             opt.spp = static_cast<uint32_t>(std::stoul(nextStr("--spp")));
         } else if (a == "--max-depth") {
             opt.maxDepth = std::stoi(nextStr("--max-depth"));
+        } else if (a == "--volume-max-depth") {
+            opt.volumeMaxDepth = std::max(0, std::stoi(nextStr("--volume-max-depth")));
+        } else if (a == "--equiangular") {
+            opt.enableEquiangular = (std::stoi(nextStr("--equiangular")) != 0);
         } else if (a == "--sss-max-steps") {
             opt.sssMaxSteps = std::max(0, std::stoi(nextStr("--sss-max-steps")));
         } else if (a == "--denoise") {
@@ -390,6 +396,38 @@ CliOptions ParseArgs(int argc, char** argv) {
             opt.lighting.fogDensity = std::stof(nextStr("--fog-density"));
         } else if (a == "--fog-g") {
             opt.lighting.fogG = std::stof(nextStr("--fog-g"));
+        } else if (a == "--fog-phase") {
+            opt.lighting.fogPhase = nextStr("--fog-phase");
+        } else if (a == "--volume") {
+            opt.lighting.volumePath = nextStr("--volume");
+        } else if (a == "--volume-density") {
+            opt.lighting.volumeDensityScale = std::stof(nextStr("--volume-density"));
+        } else if (a == "--volume-g") {
+            opt.lighting.volumeG = std::stof(nextStr("--volume-g"));
+        } else if (a == "--volume-phase") {
+            opt.lighting.volumePhase = nextStr("--volume-phase");
+        } else if (a == "--volume-phase-g2") {
+            opt.lighting.volumePhaseG2 = std::stof(nextStr("--volume-phase-g2"));
+        } else if (a == "--volume-phase-blend") {
+            opt.lighting.volumePhaseBlend = std::stof(nextStr("--volume-phase-blend"));
+        } else if (a == "--volume-phase-alpha") {
+            opt.lighting.volumePhaseAlpha = std::stof(nextStr("--volume-phase-alpha"));
+        } else if (a == "--volume-pos") {
+            opt.lighting.volumePos = ParseVec3Arg(nextStr("--volume-pos"), "--volume-pos");
+        } else if (a == "--volume-scale") {
+            std::string scStr = nextStr("--volume-scale");
+            if (scStr.find(',') != std::string::npos) {
+                opt.lighting.volumeScale = ParseVec3Arg(scStr, "--volume-scale");
+            } else {
+                float u = std::stof(scStr);
+                opt.lighting.volumeScale = pbrt::Vec3f(u, u, u);
+            }
+        } else if (a == "--volume-rot") {
+            opt.lighting.volumeRotDeg = ParseVec3Arg(nextStr("--volume-rot"), "--volume-rot");
+        } else if (a == "--volume-temp-scale") {
+            opt.lighting.volumeTempScale = std::stof(nextStr("--volume-temp-scale"));
+        } else if (a == "--volume-bb-intensity") {
+            opt.lighting.volumeBlackbodyIntensity = std::stof(nextStr("--volume-bb-intensity"));
         } else if (a == "--anim-time") {
             opt.animTime = std::stof(nextStr("--anim-time"));
         } else if (a == "--shutter-time") {
@@ -398,6 +436,16 @@ CliOptions ParseArgs(int argc, char** argv) {
             opt.outputPng = nextStr("--output");
         } else if (a == "--exr") {
             opt.outputExr = nextStr("--exr");
+        } else {
+            if (a.size() >= 4u && a.compare(a.size() - 4u, 4u, ".exr") == 0) {
+                std::fprintf(stderr,
+                             "Unknown or unexpected CLI argument '%s' (note: --exr-multilayer is "
+                             "a boolean flag; pass --exr <path.exr> --exr-multilayer)\n",
+                             a.c_str());
+            } else {
+                std::fprintf(stderr, "Unknown or unexpected CLI argument '%s'\n", a.c_str());
+            }
+            std::exit(EXIT_FAILURE);
         }
     }
     return opt;
@@ -506,6 +554,8 @@ int RunHeadless(const CliOptions& opt) {
 
     pbrt::RenderSettings settings;
     settings.maxDepth = opt.maxDepth;
+    settings.volumeMaxDepth = opt.volumeMaxDepth;
+    settings.enableEquiangular = opt.enableEquiangular;
     settings.sssMaxSteps = opt.sssMaxSteps;
     settings.rrStartDepth = 3;
     settings.tonemap = opt.tonemap;
@@ -575,6 +625,8 @@ int RunHeadless(const CliOptions& opt) {
             std::vector<float> hDep = integrator.Film().linearDepth.DownloadVector();
             std::vector<float> hDir = integrator.Film().linearDirect.DownloadVector();
             std::vector<float> hInd = integrator.Film().linearIndirect.DownloadVector();
+            std::vector<float> hVol = integrator.Film().linearVolume.DownloadVector();
+            std::vector<float> hVolScat = integrator.Film().linearVolumeScatter.DownloadVector();
             std::vector<float> hRgh = integrator.Film().linearRoughness.DownloadVector();
             std::vector<float> hMet = integrator.Film().linearMetallic.DownloadVector();
             std::vector<float> hOid = integrator.Film().linearObjectId.DownloadVector();
@@ -586,12 +638,20 @@ int RunHeadless(const CliOptions& opt) {
             }
             std::vector<float> hErr = integrator.Film().linearError.DownloadVector();
             std::vector<pbrt::ExrLayer> layers = {
-                {"", hExr.data(), 3u},         {"albedo", hAlb.data(), 3u},
-                {"normal", hNrm.data(), 3u},   {"position", hPos.data(), 3u},
-                {"depth", hDep.data(), 1u},    {"direct", hDir.data(), 3u},
-                {"indirect", hInd.data(), 3u}, {"roughness", hRgh.data(), 1u},
-                {"metallic", hMet.data(), 1u}, {"objectId", hOid.data(), 1u},
-                {"motion", hMot.data(), 2u},   {"samples", hSmp.data(), 1u},
+                {"", hExr.data(), 3u},
+                {"albedo", hAlb.data(), 3u},
+                {"normal", hNrm.data(), 3u},
+                {"position", hPos.data(), 3u},
+                {"depth", hDep.data(), 1u},
+                {"direct", hDir.data(), 3u},
+                {"indirect", hInd.data(), 3u},
+                {"volume", hVol.data(), 3u},
+                {"volumeScatter", hVolScat.data(), 3u},
+                {"roughness", hRgh.data(), 1u},
+                {"metallic", hMet.data(), 1u},
+                {"objectId", hOid.data(), 1u},
+                {"motion", hMot.data(), 2u},
+                {"samples", hSmp.data(), 1u},
                 {"error", hErr.data(), 1u},
             };
             if (!pbrt::SaveMultiLayerEXR(opt.outputExr, renderWidth, renderHeight, layers)) {
@@ -658,6 +718,8 @@ int main(int argc, char** argv) try {
     lo.camFov = opt.camFov;
     lo.exposure = opt.exposure;
     lo.maxDepth = opt.maxDepth;
+    lo.volumeMaxDepth = opt.volumeMaxDepth;
+    lo.enableEquiangular = opt.enableEquiangular;
     lo.enableDenoise = opt.hasDenoiseFlag ? opt.denoise : pbrt::OptixBackend::IsAvailable();
     lo.enableRestir = opt.hasRestirFlag ? opt.enableRestir : true;
     lo.adaptiveThreshold = opt.adaptiveThreshold;

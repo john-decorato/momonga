@@ -31,6 +31,8 @@ struct LaunchOptions {
     float camFov = 42.0f;
     float exposure = 0.0f;
     int maxDepth = 8;
+    int volumeMaxDepth = 8;
+    bool enableEquiangular = true;
     bool enableDenoise = false;
     bool enableRestir = true;
     float adaptiveThreshold = 0.0f;

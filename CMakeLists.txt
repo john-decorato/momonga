@@ -111,6 +111,7 @@ set(PBRT_HOST_SOURCES
     src/lights/ies_loader.cpp
     src/lights/physical_sky.cpp
     src/media/volume_grid.cpp
+    src/media/vdb_reader.cpp
     src/materials/p2_luts.cpp
     src/scene/animation.cpp
     src/scene/scene_geometry.cpp
@@ -229,7 +230,9 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
             "${CMAKE_SOURCE_DIR}/src/materials/p2_luts.cuh"
             "${CMAKE_SOURCE_DIR}/src/materials/sss.cuh"
             "${CMAKE_SOURCE_DIR}/src/materials/thin_film.cuh"
+            "${CMAKE_SOURCE_DIR}/src/media/equiangular.cuh"
             "${CMAKE_SOURCE_DIR}/src/media/medium.cuh"
+            "${CMAKE_SOURCE_DIR}/src/media/phase.cuh"
             "${CMAKE_SOURCE_DIR}/src/media/volume_grid.hpp"
             "${CMAKE_SOURCE_DIR}/src/sampling/alias_table.cuh"
             "${CMAKE_SOURCE_DIR}/src/sampling/distributions.cuh"
