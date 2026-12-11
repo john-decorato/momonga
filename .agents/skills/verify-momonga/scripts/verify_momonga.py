@@ -759,13 +759,22 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if not json_files:
         errors.append(f"No evidence JSON transcripts found in {ev_dir}")
 
+    ignored_auxiliary_json: list[str] = []
+    checked_transcripts = 0
+
     for jf in json_files:
         rel = str(jf.relative_to(REPO_ROOT))
         try:
-            rec = json.loads(jf.read_text(encoding="utf-8"))
+            rec = json.loads(jf.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             errors.append(f"Unreadable evidence JSON {rel}: {exc}")
             continue
+
+        if not isinstance(rec, dict) or "run_id" not in rec:
+            ignored_auxiliary_json.append(rel)
+            continue
+
+        checked_transcripts += 1
 
         if rec.get("ok") is not True:
             failed_records.append(rel)
@@ -803,6 +812,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
             if not hp.exists() or hp.stat().st_size == 0:
                 missing_files.append(heatmap)
 
+    if json_files and checked_transcripts == 0:
+        errors.append(f"No verify_momonga evidence transcripts (with 'run_id') found in {ev_dir}")
     if stale_records:
         errors.append(f"{len(stale_records)} evidence record(s) are stale relative to binary or src/")
     if failed_records:
@@ -814,7 +825,8 @@ def cmd_audit(args: argparse.Namespace) -> int:
         "ok": len(errors) == 0,
         "audited_utc": _utc_now(),
         "run_id": args.run_id,
-        "checked_count": len(json_files),
+        "checked_count": checked_transcripts,
+        "ignored_auxiliary_json": ignored_auxiliary_json,
         "binary_mtime": bin_mtime,
         "newest_src": newest_src,
         "newest_src_mtime": newest_src_mtime,

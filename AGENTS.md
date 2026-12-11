@@ -1,39 +1,36 @@
 # `Momonga` — Project Rules & Architecture Invariants
 
-This workspace builds **Momonga**, a **PBRT v3-inspired C++20 + CUDA 13.5 Wavefront GPU Path Tracer** targeting NVIDIA Ampere (`sm_86`, RTX 3080).
+Momonga is a PBRT v3/v4-inspired C++20 + CUDA 13.5 wavefront GPU path tracer targeting NVIDIA Ampere (`sm_86`, RTX 3080).
 
-## Core Architecture Invariants
-1. **PBRT v3 Mathematical & Numerical Rigor**:
-   - Use right-handed coordinates (`Point3f`, `Vec3f`, `Normal3f`, `Bounds3f`, `Ray`).
-   - Always offset spawned shadow and bounce rays with `OffsetRayOrigin(p, pError, n, w)` using floating-point error bounds (`Gamma(n)`), never arbitrary magic epsilons.
-   - Use PBRT v3 watertight ray-triangle intersection (Woop et al. 2013) with sheared coordinates.
-2. **Wavefront SoA Architecture**:
-   - No mega-kernel path tracing. Keep pipeline stages separated (`GenerateCameraRays`, `TraceClosestHit`, `HandleMissRays`, `HandleAreaLightHits`, `EvalMatte`, `EvalGlossy`, `EvalGlassMirror`, `EvalSpecialMaterials`, `StepSubsurface`, `SampleMedium`, `TraceShadowRays`, `UpdateAdaptiveVariance`, `ResolveAOVAndTonemap`).
-   - All wavefront queues use Structure-of-Arrays (SoA) layouts for coalesced 128-byte warp memory transactions.
-   - Partition shading by `MaterialCategory` (`kMatte`, `kGlossy`, `kGlassMirror`, `kSpecial`) with zero virtual dispatch on the GPU.
-3. **Acceleration Structures**:
-   - Geometry: Primary **NVIDIA OptiX** hardware ray tracing backend with two-level TLAS/BLAS instancing, motion blur & refit, hardware curves, and custom two-sided sphere intersection, paired with an Intel Embree 4 CPU SAH BVH collapsed into 8-wide quantized **CWBVH8** (`CWBVHNode`, 80 bytes, `alignas(16)`), split into hot `TriGeom` and cold `TriShading`.
-   - Lights: Conty Estevez & Kulla **Light BVH** for $O(\log N)$ area light sampling and MIS evaluation via parent bit-trails.
-4. **Toolchain & Exact Paths (Windows)**:
-   - MSVC environment: `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"`
+## Core Invariants (Judgment Calls Not Caught by Static Lints)
+1. **Right-handed PBRT math**: Use `Point3f`/`Vec3f`/`Normal3f`/`Bounds3f`/`Ray`, watertight sheared ray-triangle intersection (Woop et al. 2013), and `OffsetRayOrigin(p, pError, n, w)` via `Gamma(n)` — never magic ray-offset epsilons.
+2. **Wavefront SoA pipeline**: Keep stages separated (no mega-kernel), store wavefront queues in coalesced SoA layouts, and partition shading by `MaterialCategory` with zero GPU virtual dispatch.
+3. **Dual backend parity**: Keep NVIDIA OptiX hardware ray tracing and Embree-built 8-wide CWBVH8 at numerical parity across geometry, motion blur, media, and curves/spheres.
+4. **Windows toolchain exact paths**:
+   - MSVC: `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"`
    - Ninja: `"C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe"`
-   - Python 3.14: `"C:\Users\jd537\AppData\Local\Python\bin\python.exe"` (NEVER invoke bare `python` on Windows — it hits a broken WindowsApps alias).
+   - Python 3.14: `"C:\Users\jd537\AppData\Local\Python\bin\python.exe"` (never invoke bare `python` on Windows — hits a broken WindowsApps alias)
    - `clang-format` / `clang-tidy`: `C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\`
    - `compute-sanitizer`: `C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\compute-sanitizer\compute-sanitizer.exe`
 
-## Mandatory Verification Before Completion
-After any code edit to `src/` or `tests/`, run the unconditional full gate (zero skip switches):
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
-```
-This enforces all 6 gates in one command:
-1. Clean Ninja build (`build/build.log`) with zero warnings.
-2. `scripts/check_gpu_rules.py --root . --check-ptxas build/build.log --check-warnings build/build.log --require-ptxas --ptxas-exe build/momonga.exe` (0 GPU lint violations, 0 warnings, 0 spills across all production kernels in `momonga.exe`, and 0 test/gate integrity violations) plus `scripts/audit_test_signal.py --root . --fail-on-hazards`.
-3. `clang-format --dry-run --Werror` across `src/` and `tests/`, and parallel `scripts/run_clang_tidy.py --root .` with `WarningsAsErrors: '*'`.
-4. Full unfiltered `build/test_host.exe` and `build/test_core.exe` (`--filter` always exits non-zero code 2 so filtered runs cannot pass).
-5. `compute-sanitizer` matrix (`memcheck`, `racecheck`, `initcheck`, `synccheck`) across OptiX, CWBVH8, volumes, spectral HWSS, and ReSTIR.
+## Rule Enforcement Table
+After any edit to `src/` or `tests/`, run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` (unconditional, zero skip switches).
+
+| Rule | Enforced By |
+|---|---|
+| Zero warnings (`/W4 /WX`, NVCC) | `scripts/check_gpu_rules.py --check-warnings` |
+| Zero FP64 / bare float literals in `.cu`/`.cuh` | `scripts/check_gpu_rules.py` |
+| `CUDA_CHECK` on all CUDA API calls | `scripts/check_gpu_rules.py` |
+| `static_assert` size/alignment & zero unwired fields on all `alignas(16)` GPU structs | `scripts/check_gpu_rules.py` (auto-discovered) |
+| Zero `ptxas`/`cuobjdump` register spills across all production kernels | `scripts/check_gpu_rules.py --require-ptxas --ptxas-exe build/momonga.exe` |
+| `optix_programs.cu` transitive headers listed in `CMakeLists.txt` `DEPENDS` | `scripts/check_gpu_rules.py` |
+| Headless `CliOptions` <-> Interactive `LaunchOptions` parity | `scripts/check_gpu_rules.py` + `CameraCliOverrides` / `SceneLightingCliOverrides` |
+| `SceneData` vector fields merged in `AppendSceneFromFile` | `scripts/check_gpu_rules.py` |
+| No unconditional `cudaStreamSynchronize` inside `EnqueueTileBounceRange` | `scripts/check_gpu_rules.py` |
+| No static per-pixel seeds in stochastic layered PRNG sinks; no unresolved AOV reads | `scripts/check_gpu_rules.py` |
+| No silent test skips, orphan/duplicate tests, smoke-only tests, or gate-skirting flags | `scripts/check_gpu_rules.py` + `scripts/audit_test_signal.py --fail-on-hazards` |
+| Formatting, `clang-tidy` (`WarningsAsErrors: '*'`), host/GPU oracles, 7-check `compute-sanitizer` | `scripts/verify.ps1` |
 
 ## Session Pickup
-- Check `docs/ROADMAP.md` for milestone order, completion status, dependencies, and exit criteria.
-- Check `decisions.tsv` for prior architectural choices, measured metrics, and verified parameters, and append one row per milestone or change.
-- Resume work in fresh focused sessions (one milestone per session, currently starting at `P2.2`).
+- Check `docs/ROADMAP.md` for the next pending milestone, dependencies, and exit criteria.
+- Check `decisions.tsv` for prior architectural choices and measured metrics, and append one row per milestone or architectural change.

@@ -19,18 +19,30 @@ CUOBJDUMP_CANDIDATE = (
     r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin\cuobjdump.exe"
 )
 
-STRUCT_HEADERS = {
-    "bvh_common.cuh",
-    "material.cuh",
-    "light_bvh.cuh",
-    "extra_primitives.cuh",
-    "medium.cuh",
-    "procedural_shader.cuh",
-    "path_guiding.cuh",
-    "env_map.cuh",
-    "physical_sky.cuh",
-    "alias_table.cuh",
+GPU_ALIGNAS16_STRUCT_RE = re.compile(
+    r"\bstruct\s+alignas\s*\(\s*16\s*\)\s+([A-Za-z_][A-Za-z0-9_]*)"
+)
+
+HEADLESS_ONLY_CLI_FIELDS = {
+    "headless",
+    "benchmark",
+    "hasDenoiseFlag",
+    "hasRestirFlag",
+    "widthSpecified",
+    "heightSpecified",
+    "filterRadiusSpecified",
+    "spp",
+    "exrMultilayer",
+    "outputPng",
+    "outputExr",
 }
+
+CLI_TO_LAUNCH_ALIASES = {
+    "scene": "initialScene",
+    "denoise": "enableDenoise",
+}
+
+SCENE_MERGE_SKIP_VECTORS: set[str] = set()
 
 UNCHECKED_CUDA_CALLS = [
     "cudaMalloc",
@@ -329,8 +341,90 @@ def check_test_aov_downloads(
     return errors
 
 
+def _extract_brace_body(text: str, start_after_open_brace: int) -> tuple[str, int]:
+    """Return (body_inside_braces, index_after_closing_brace) or ('', -1) if unmatched."""
+    depth = 1
+    idx = start_after_open_brace
+    n = len(text)
+    while idx < n and depth > 0:
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        idx += 1
+    if depth != 0:
+        return "", -1
+    return text[start_after_open_brace : idx - 1], idx
+
+
+def _extract_top_level_statements(body: str) -> list[str]:
+    """Split a struct/class body into top-level ';' statements, stripping nested '{...}' blocks."""
+    chunks: list[str] = []
+    depth = 0
+    seg_start = 0
+    for pos, ch in enumerate(body):
+        if ch == "{":
+            if depth == 0:
+                chunks.append(body[seg_start:pos])
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                seg_start = pos + 1
+        elif ch == ";" and depth == 0:
+            chunks.append(body[seg_start : pos + 1])
+            seg_start = pos + 1
+    if seg_start < len(body) and depth == 0:
+        chunks.append(body[seg_start:])
+    return [s.strip() for s in "".join(chunks).split(";") if s.strip()]
+
+
+def _extract_struct_field_names(text: str, struct_name: str) -> list[str]:
+    """Extract top-level member variable names from 'struct <struct_name> { ... }'."""
+    code_only = "\n".join(c for _, c, _ in strip_comments_and_strings(text))
+    m = re.search(rf"\bstruct\s+(?:alignas\s*\([^)]*\)\s+)?{re.escape(struct_name)}\s*\{{", code_only)
+    if not m:
+        return []
+    body, _ = _extract_brace_body(code_only, m.end())
+    fields: list[str] = []
+    for s in _extract_top_level_statements(body):
+        if "static_assert" in s or "using " in s or "(" in s:
+            continue
+        s_no_init = re.split(r"=", s, maxsplit=1)[0].strip()
+        m_field = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?$", s_no_init)
+        if not m_field:
+            continue
+        fname = m_field.group(1)
+        if fname in {"const", "static", "constexpr", "inline", "struct", "enum"}:
+            continue
+        fields.append(fname)
+    return fields
+
+
+def discover_gpu_struct_headers(root: Path) -> list[Path]:
+    """Auto-discover every .cuh/.hpp header under src/ declaring 'struct alignas(16) <Name>'."""
+    src_dir = root / "src"
+    if not src_dir.exists():
+        return []
+    headers: list[Path] = []
+    for dirpath, _, filenames in os.walk(src_dir):
+        if "third_party" in Path(dirpath).parts:
+            continue
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            if p.suffix.lower() not in {".cuh", ".hpp"}:
+                continue
+            txt = p.read_text(encoding="utf-8", errors="replace")
+            code_only = "\n".join(c for _, c, _ in strip_comments_and_strings(txt))
+            if GPU_ALIGNAS16_STRUCT_RE.search(code_only):
+                headers.append(p)
+    return headers
+
+
 def _extract_gpu_structs(
     header_path: Path,
+    alignas16_only: bool = True,
 ) -> tuple[list[tuple[str, list[tuple[str, list[str]]]]], str]:
     """Return ([(struct_name, [(field_name, [getter_method_names]), ...]), ...], code_outside_structs)."""
     text = header_path.read_text(encoding="utf-8", errors="replace")
@@ -347,22 +441,21 @@ def _extract_gpu_structs(
 
     results: list[tuple[str, list[tuple[str, list[str]]]]] = []
     struct_spans: list[tuple[int, int]] = []
-    struct_hdr_re = re.compile(r"\bstruct\s+(?:alignas\s*\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\{")
+    if alignas16_only:
+        struct_hdr_re = re.compile(
+            r"\bstruct\s+alignas\s*\(\s*16\s*\)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+        )
+    else:
+        struct_hdr_re = re.compile(
+            r"\bstruct\s+(?:alignas\s*\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\{"
+        )
     for m in struct_hdr_re.finditer(full_code):
         sname = m.group(1)
         start = m.end()
-        depth = 1
-        idx = start
-        while idx < len(full_code) and depth > 0:
-            if full_code[idx] == "{":
-                depth += 1
-            elif full_code[idx] == "}":
-                depth -= 1
-            idx += 1
-        if depth != 0:
+        body, end_idx = _extract_brace_body(full_code, start)
+        if end_idx < 0:
             continue
-        struct_spans.append((m.start(), idx))
-        body = full_code[start : idx - 1]
+        struct_spans.append((m.start(), end_idx))
 
         # Extract inline methods inside the struct body (at brace depth 0 -> 1)
         methods: list[tuple[str, str]] = []
@@ -377,7 +470,9 @@ def _extract_gpu_structs(
                 if cur_depth == 0:
                     hdr = body[method_hdr_start:pos]
                     if "(" in hdr:
-                        m_fn = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:const\s*)?$", hdr.strip())
+                        m_fn = re.search(
+                            r"([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*(?:const\s*)?$", hdr.strip()
+                        )
                         cur_mname = m_fn.group(1) if m_fn else ""
                         cur_mbody_start = pos + 1
                     else:
@@ -437,21 +532,16 @@ def _extract_gpu_structs(
 
 
 def check_unwired_gpu_struct_fields(root: Path) -> list[str]:
-    """Fail if any GPU struct field in STRUCT_HEADERS is written on host but never read in GPU/device consumers."""
+    """Fail if any GPU struct field in auto-discovered alignas(16) headers is written on host but never read on GPU."""
     src_dir = root / "src"
     if not src_dir.exists():
         return []
 
-    header_paths: list[Path] = []
-    for dirpath, _, filenames in os.walk(src_dir):
-        for name in sorted(filenames):
-            if name in STRUCT_HEADERS:
-                header_paths.append(Path(dirpath) / name)
-
+    header_paths = discover_gpu_struct_headers(root)
     struct_fields: list[tuple[str, Path, str, list[str]]] = []
     outside_code_by_header: dict[Path, str] = {}
     for hp in header_paths:
-        structs, outside_code = _extract_gpu_structs(hp)
+        structs, outside_code = _extract_gpu_structs(hp, alignas16_only=True)
         outside_code_by_header[hp.resolve()] = outside_code
         for sname, fields in structs:
             for fname, getters in fields:
@@ -459,11 +549,33 @@ def check_unwired_gpu_struct_fields(root: Path) -> list[str]:
     if not struct_fields:
         return []
 
-    host_files: list[tuple[Path, list[tuple[int, str, str]]]] = []
-    device_code_by_file: dict[Path, str] = {}
-    device_dirs = {"gpu", "materials", "lights", "media", "sampling", "spectral", "camera", "accel", "scene"}
+    host_dirs = {"scene", "lights", "accel", "media", "camera", "gpu", "display"}
+    device_dirs = {
+        "gpu",
+        "materials",
+        "lights",
+        "media",
+        "sampling",
+        "spectral",
+        "camera",
+        "accel",
+        "scene",
+        "core",
+    }
+
+    unique_names = {f for _, _, f, _ in struct_fields}
+    assign_any_re = re.compile(r"(?:\.|->)\s*([A-Za-z_][A-Za-z0-9_]*)\s*(?:[+\-*/%&|^]?=)(?!=)")
+    addr_any_re = re.compile(r"&\s*[A-Za-z0-9_\[\].>-]+(?:\.|->)\s*([A-Za-z_][A-Za-z0-9_]*)\b")
+    read_any_re = re.compile(r"(?:\.|->)\s*([A-Za-z_][A-Za-z0-9_]*)\b(?!\s*=(?!=))")
+    call_any_re = re.compile(r"(?:\.|->)\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+    written_sites: dict[str, list[str]] = {}
+    device_reads: set[str] = set()
+    device_calls: set[str] = set()
 
     for dirpath, _, filenames in os.walk(src_dir):
+        if "third_party" in Path(dirpath).parts:
+            continue
         for name in sorted(filenames):
             p = Path(dirpath) / name
             ext = p.suffix.lower()
@@ -473,37 +585,25 @@ def check_unwired_gpu_struct_fields(root: Path) -> list[str]:
             top_sub = rel_parts[0] if rel_parts else ""
             txt = p.read_text(encoding="utf-8", errors="replace")
             stripped = strip_comments_and_strings(txt)
-            if ext == ".cpp" and (top_sub in {"scene", "lights", "accel", "media"} or p.name == "main.cpp"):
-                host_files.append((p, stripped))
-            if ext in CUDA_EXTS or top_sub == "gpu":
-                if top_sub in device_dirs:
-                    pres = p.resolve()
-                    if pres in outside_code_by_header:
-                        device_code_by_file[pres] = outside_code_by_header[pres]
-                    else:
-                        device_code_by_file[pres] = "\n".join(c for _, c, _ in stripped)
-
-    unique_names = sorted({f for _, _, f, _ in struct_fields})
-    write_res = {
-        f: (
-            re.compile(r"(?:\.|->)\s*" + re.escape(f) + r"\s*(?:[+\-*/%&|^]?=)(?!=)"),
-            re.compile(r"&\s*[A-Za-z0-9_\[\].>-]+(?:\.|->)\s*" + re.escape(f) + r"\b"),
-        )
-        for f in unique_names
-    }
-    lhs_assign_res = {
-        f: re.compile(r"(?:\.|->)\s*" + re.escape(f) + r"\s*=(?!=)") for f in unique_names
-    }
-    read_res = {f: re.compile(r"(?:\.|->)\s*" + re.escape(f) + r"\b") for f in unique_names}
-
-    written_sites: dict[str, list[str]] = {}
-    for p, stripped in host_files:
-        for line_no, code, _ in stripped:
-            if not code.strip():
-                continue
-            for f, (assign_re, addr_re) in write_res.items():
-                if assign_re.search(code) or addr_re.search(code):
-                    written_sites.setdefault(f, []).append(f"{p}:{line_no}")
+            if ext == ".cpp" and (top_sub in host_dirs or p.name == "main.cpp"):
+                for line_no, code, _ in stripped:
+                    if not code.strip():
+                        continue
+                    for fn in assign_any_re.findall(code):
+                        if fn in unique_names:
+                            written_sites.setdefault(fn, []).append(f"{p}:{line_no}")
+                    for fn in addr_any_re.findall(code):
+                        if fn in unique_names:
+                            written_sites.setdefault(fn, []).append(f"{p}:{line_no}")
+            if ext in CUDA_EXTS and top_sub in device_dirs:
+                pres = p.resolve()
+                dev_code = (
+                    outside_code_by_header[pres]
+                    if pres in outside_code_by_header
+                    else "\n".join(c for _, c, _ in stripped)
+                )
+                device_reads.update(read_any_re.findall(dev_code))
+                device_calls.update(call_any_re.findall(dev_code))
 
     if not written_sites:
         return []
@@ -513,22 +613,176 @@ def check_unwired_gpu_struct_fields(root: Path) -> list[str]:
     for sname, hp, fname, getters in struct_fields:
         if fname not in written_sites:
             continue
-        is_read = False
-        getter_res = [re.compile(rf"(?:\.|->)\s*{re.escape(g)}\s*\(") for g in getters]
-        for dev_code in device_code_by_file.values():
-            cleaned = lhs_assign_res[fname].sub("", dev_code)
-            if read_res[fname].search(cleaned):
-                is_read = True
-                break
-            if any(gr.search(dev_code) for gr in getter_res):
-                is_read = True
-                break
+        is_read = (fname in device_reads) or any(g in device_calls for g in getters)
         if not is_read and (sname, fname) not in seen_field_err:
             seen_field_err.add((sname, fname))
             errors.append(
-                f"{written_sites[fname][0]}: {sname}::{fname} is written on host "
-                "but never read in any GPU/device consumer (add '// gpu-lint: allow-host-only' if host-only)"
+                f"{written_sites[fname][0]}: {sname}::{fname} ({hp.relative_to(root).as_posix()}) "
+                "is written on host but never read in any GPU/device consumer "
+                "(add '// gpu-lint: allow-host-only' if host-only)"
             )
+    return errors
+
+
+def check_cli_interactive_parity(root: Path) -> list[str]:
+    """Fail if any shared CliOptions field in src/main.cpp is missing from LaunchOptions."""
+    main_cpp = root / "src" / "main.cpp"
+    preview_hpp = root / "src" / "display" / "preview_window.hpp"
+    if not main_cpp.exists() or not preview_hpp.exists():
+        return []
+
+    cli_fields = _extract_struct_field_names(
+        main_cpp.read_text(encoding="utf-8", errors="replace"), "CliOptions"
+    )
+    launch_fields = set(
+        _extract_struct_field_names(
+            preview_hpp.read_text(encoding="utf-8", errors="replace"), "LaunchOptions"
+        )
+    )
+    if not cli_fields or not launch_fields:
+        return [
+            "src/main.cpp: could not parse CliOptions or LaunchOptions (src/display/preview_window.hpp) for parity check"
+        ]
+
+    errors: list[str] = []
+    for fname in cli_fields:
+        if fname in HEADLESS_ONLY_CLI_FIELDS:
+            continue
+        expected = CLI_TO_LAUNCH_ALIASES.get(fname, fname)
+        if expected not in launch_fields:
+            errors.append(
+                f"src/main.cpp: CliOptions::{fname} is missing from LaunchOptions "
+                "(src/display/preview_window.hpp); forward it in LaunchOptions or unify via "
+                "CameraCliOverrides / SceneLightingCliOverrides"
+            )
+    return errors
+
+
+def check_scene_merge_coverage(root: Path) -> list[str]:
+    """Fail if any std::vector member of SceneData is not referenced inside AppendSceneFromFile."""
+    scene_hpp = root / "src" / "scene" / "scene.hpp"
+    loader_cpp = root / "src" / "scene" / "scene_loader.cpp"
+    if not scene_hpp.exists() or not loader_cpp.exists():
+        return []
+
+    scene_code = "\n".join(
+        c for _, c, _ in strip_comments_and_strings(scene_hpp.read_text(encoding="utf-8", errors="replace"))
+    )
+    m_sd = re.search(r"\bstruct\s+SceneData\s*\{", scene_code)
+    if not m_sd:
+        return ["src/scene/scene.hpp: could not locate struct SceneData"]
+    sd_body, _ = _extract_brace_body(scene_code, m_sd.end())
+
+    vec_fields: list[str] = []
+    for stmt in _extract_top_level_statements(sd_body):
+        if "std::vector<" not in stmt:
+            continue
+        s_no_init = re.split(r"=", stmt, maxsplit=1)[0].strip()
+        m_field = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", s_no_init)
+        if m_field:
+            vec_fields.append(m_field.group(1))
+
+    loader_code = "\n".join(
+        c
+        for _, c, _ in strip_comments_and_strings(
+            loader_cpp.read_text(encoding="utf-8", errors="replace")
+        )
+    )
+    m_fn = re.search(r"\bbool\s+AppendSceneFromFile\s*\([^)]*\)\s*\{", loader_code)
+    if not m_fn:
+        return ["src/scene/scene_loader.cpp: could not locate AppendSceneFromFile"]
+    fn_body, _ = _extract_brace_body(loader_code, m_fn.end())
+
+    errors: list[str] = []
+    for vname in vec_fields:
+        if vname in SCENE_MERGE_SKIP_VECTORS:
+            continue
+        if not re.search(rf"\b{re.escape(vname)}\b", fn_body):
+            errors.append(
+                f"src/scene/scene.hpp: SceneData::{vname} (std::vector) is not referenced in "
+                "AppendSceneFromFile (src/scene/scene_loader.cpp); merge and remap it for multi-file scenes"
+            )
+    return errors
+
+
+def check_no_unconditional_tile_sync(root: Path) -> list[str]:
+    """Fail if cudaStreamSynchronize/cudaDeviceSynchronize sits unguarded inside EnqueueTileBounceRange."""
+    wf_cpp = root / "src" / "gpu" / "wavefront_integrator.cpp"
+    if not wf_cpp.exists():
+        return []
+
+    raw_text = wf_cpp.read_text(encoding="utf-8", errors="replace")
+    stripped_lines = strip_comments_and_strings(raw_text)
+    code_full = "\n".join(c for _, c, _ in stripped_lines)
+    line_starts = [0]
+    for _, c, _ in stripped_lines:
+        line_starts.append(line_starts[-1] + len(c) + 1)
+
+    m_fn = re.search(r"\bWavefrontIntegrator::EnqueueTileBounceRange\s*\([^)]*\)\s*\{", code_full)
+    if not m_fn:
+        return [
+            "src/gpu/wavefront_integrator.cpp: could not locate WavefrontIntegrator::EnqueueTileBounceRange"
+        ]
+    body_start = m_fn.end()
+    body, _ = _extract_brace_body(code_full, body_start)
+    if not body:
+        return []
+
+    sync_re = re.compile(r"\b(cudaStreamSynchronize|cudaDeviceSynchronize)\s*\(")
+    if not sync_re.search(body):
+        return []
+
+    # Map every offset inside body to the active control-flow stack at that point
+    scope_stack: list[str] = []
+    errors: list[str] = []
+    last_delim = 0
+    sync_matches = list(sync_re.finditer(body))
+    sync_idx = 0
+
+    def classify_block(hdr: str) -> str:
+        h = hdr.strip()
+        if re.match(r"^(?:else\s+)?if\s*\(", h) or re.match(r"^else\b", h):
+            return "if"
+        if re.match(r"^(?:for|while)\s*\(", h) or h == "do":
+            return "loop"
+        if _classify_scope_header(h) == "lambda":
+            return "lambda"
+        return "block"
+
+    for pos, ch in enumerate(body):
+        while sync_idx < len(sync_matches) and sync_matches[sync_idx].start() == pos:
+            sm = sync_matches[sync_idx]
+            sync_idx += 1
+            abs_pos = body_start + sm.start()
+            line_no = bisect.bisect_right(line_starts, abs_pos)
+            raw_line = stripped_lines[line_no - 1][2] if 1 <= line_no <= len(stripped_lines) else ""
+            if "// gpu-lint: allow-tile-sync" in raw_line:
+                continue
+            # Require an enclosing 'if' AFTER the innermost loop (or at function scope if not in a loop)
+            last_loop = -1
+            for si, kind in enumerate(scope_stack):
+                if kind == "loop":
+                    last_loop = si
+            inner_scopes = scope_stack[last_loop + 1 :]
+            stmt_prefix = body[last_delim:pos].strip()
+            inline_if = bool(re.match(r"^(?:else\s+)?if\s*\(", stmt_prefix))
+            if "if" not in inner_scopes and not inline_if:
+                errors.append(
+                    f"src/gpu/wavefront_integrator.cpp:{line_no}: unconditional '{sm.group(1)}' "
+                    "inside WavefrontIntegrator::EnqueueTileBounceRange without an enclosing "
+                    "'if (...)' guard at current loop/function depth "
+                    "(or annotate '// gpu-lint: allow-tile-sync')"
+                )
+        if ch == "{":
+            scope_stack.append(classify_block(body[last_delim:pos]))
+            last_delim = pos + 1
+        elif ch == "}":
+            if scope_stack:
+                scope_stack.pop()
+            last_delim = pos + 1
+        elif ch == ";":
+            last_delim = pos + 1
+
     return errors
 
 
@@ -754,9 +1008,17 @@ def check_file(path: Path) -> list[str]:
                 "(append 'f' suffix for FP32)"
             )
 
-    if path.name in STRUCT_HEADERS and "static_assert" not in text:
+    code_only_full = "\n".join(c for _, c, _ in lines)
+    if (
+        ext in {".cuh", ".hpp"}
+        and "third_party" not in path.parts
+        and "src" in [part.lower() for part in path.parts]
+        and GPU_ALIGNAS16_STRUCT_RE.search(code_only_full)
+        and "static_assert" not in code_only_full
+    ):
         errors.append(
-            f"{path}:1: GPU shared struct header must contain static_assert size/alignment checks"
+            f"{path}:1: GPU struct header declaring alignas(16) struct(s) must contain "
+            "static_assert size/alignment checks"
         )
 
     if "tests" in [part.lower() for part in path.parts]:
@@ -1092,6 +1354,9 @@ def main() -> int:
         for f in collect_files(args.root):
             all_errors.extend(check_file(f))
         all_errors.extend(check_unwired_gpu_struct_fields(args.root))
+        all_errors.extend(check_cli_interactive_parity(args.root))
+        all_errors.extend(check_scene_merge_coverage(args.root))
+        all_errors.extend(check_no_unconditional_tile_sync(args.root))
         all_errors.extend(check_optix_cmake_depends(args.root))
         all_errors.extend(check_test_and_gate_integrity(args.root))
         all_errors.extend(check_decisions_and_repo_hygiene(args.root))
