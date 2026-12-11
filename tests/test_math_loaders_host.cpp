@@ -4,6 +4,7 @@
 #include "accel/cwbvh_traversal.cuh"
 #include "camera/realistic_camera.cuh"
 #include "core/math.cuh"
+#include "core/ray_differential.cuh"
 #include "gpu/caustics_sms.cuh"
 #include "gpu/path_guiding.cuh"
 #include "gpu/wavefront_queues.cuh"
@@ -379,25 +380,35 @@ bool TestSamplingFiltersCameraAndAnimHost() {
                         "Polygonal aperture sample outside N-gon");
         }
     }
-    for (uint32_t pid = 1u; pid <= 3u; ++pid) {
-        Point3f lo(0.0f);
-        Vec3f ld(0.0f);
-        float w = 0.0f;
-        TEST_ASSERT(GenerateRealisticCameraRay(pid, 6, 0.0f, 36.0f, 0.75f, 0.35f, 0.45f,
-                                               {0.5f, 0.5f}, &lo, &ld, &w) &&
-                        ld.z > 0.25f && w > 0.05f,
+    for (LensPresetId pid :
+         {LensPresetId::kDoubleGauss50mm, LensPresetId::kWide22mm, LensPresetId::kTele250mm}) {
+        std::vector<LensElement> raw;
+        CompiledLensSystem compiled{};
+        TEST_ASSERT(LoadLensPresetElements(pid, &raw) &&
+                        CompileLensSystem(raw, 1e6f, 0.0f, 36.0f, 4.0f / 3.0f, &compiled),
+                    "Failed to compile realistic lens preset");
+        GpuCameraResources res = compiled.MakeHostResources();
+        float fx = -(0.35f - 0.5f) * 36.0f;
+        float fy = (0.45f - 0.5f) * 27.0f;
+        RealisticRaySample rs = GenerateRealisticCameraRay(&res, 6, 0.0f, fx, fy, {0.5f, 0.5f});
+        TEST_ASSERT(rs.valid && rs.localDir.z > 0.25f && rs.weight > 0.05f,
                     "Realistic lens preset ray tracing failed");
     }
     {
-        Point3f oB(0.0f), oR(0.0f);
-        Vec3f dB(0.0f), dR(0.0f);
-        float wB = 0.0f, wR = 0.0f;
-        bool dispB = false, dispR = false;
-        TEST_ASSERT(GenerateRealisticCameraRay(1u, 6, 0.0f, 36.0f, 1.0f, 0.15f, 0.2f, {0.5f, 0.5f},
-                                               &oB, &dB, &wB, 450.0f, &dispB) &&
-                        GenerateRealisticCameraRay(1u, 6, 0.0f, 36.0f, 1.0f, 0.15f, 0.2f,
-                                                   {0.5f, 0.5f}, &oR, &dR, &wR, 650.0f, &dispR) &&
-                        dispB && dispR && Length(dB - dR) > 1e-4f,
+        std::vector<LensElement> raw;
+        CompiledLensSystem compiled{};
+        TEST_ASSERT(LoadLensPresetElements(LensPresetId::kDoubleGauss50mm, &raw) &&
+                        CompileLensSystem(raw, 1e6f, 0.0f, 36.0f, 1.0f, &compiled),
+                    "Failed to compile 50mm lens for dispersion check");
+        GpuCameraResources res = compiled.MakeHostResources();
+        float fx = -(0.15f - 0.5f) * 36.0f;
+        float fy = (0.20f - 0.5f) * 36.0f;
+        RealisticRaySample rB =
+            GenerateRealisticCameraRay(&res, 6, 0.0f, fx, fy, {0.72f, 0.5f}, 450.0f);
+        RealisticRaySample rR =
+            GenerateRealisticCameraRay(&res, 6, 0.0f, fx, fy, {0.72f, 0.5f}, 650.0f);
+        TEST_ASSERT(rB.valid && rR.valid && rB.dispersed && rR.dispersed &&
+                        Length(rB.localDir - rR.localDir) > 1e-4f,
                     "RealisticCamera did not exhibit Abbe lens dispersion");
     }
 
@@ -3118,6 +3129,771 @@ bool TestP24PhasePlanckAndEquiangularHost() {
     std::printf("[PASS] TestP24PhasePlanckAndEquiangularHost (phaseNormErr=%.4f phasePdfErr=%.2e "
                 "phaseCosErr=%.4f bbSpecRel=%.4f eqPdfErr=%.2e eqVarRatio=%.1fx)\n",
                 maxNormErr, maxPdfErr, maxMeanCosErr, maxBbSpecRel, maxEqPdfErr, eqVarRatio);
+    return true;
+}
+
+bool TestP25LensParserFocusAndExitPupilHost() {
+    using namespace pbrt;
+
+    const std::string pbrtDat = R"(
+# Double Gauss 50mm prescription
+# radius  axpos  ior  aperture_diameter  [abbe_vd]
+166.4   4.5   1.670   35.0   47.2
+448.0   0.5   0       35.0
+121.6   5.5   1.670   29.0   47.2
+-153.6  3.0   0.0     29.0
+0.0     8.0   0       22.0   # aperture stop
+240.0   6.0   1.620   30.0   36.4
+-176.0  46.0  1.0     30.0
+)";
+    std::vector<LensElement> datElems;
+    TEST_ASSERT(ParsePbrtLensString(pbrtDat, &datElems), "ParsePbrtLensString failed");
+    TEST_ASSERT(datElems.size() == 7u, "Expected 7 elements from PBRT .dat");
+    TEST_ASSERT(fabsf(datElems[0].curvatureRadiusMm - 166.4f) < 1e-4f &&
+                    fabsf(datElems[0].semiDiameterMm - 17.5f) < 1e-4f &&
+                    fabsf(datElems[0].abbeVd - 47.2f) < 1e-4f,
+                "PBRT .dat front element mismatch");
+    TEST_ASSERT(fabsf(datElems[1].ior - 1.0f) < 1e-5f &&
+                    fabsf(datElems[4].curvatureRadiusMm) < 1e-5f &&
+                    fabsf(datElems[4].semiDiameterMm - 11.0f) < 1e-4f,
+                "PBRT .dat air IOR or stop element mismatch");
+
+    const std::string zmxText = R"(
+VERS 140124
+UNIT MM
+SURF 0
+  CURV 0.0
+  DISZ INFINITY
+SURF 1
+  CURV 0.0125
+  DISZ 6.0
+  GLAS N-BK7 0 0 1.5168 64.17
+  DIAM 16.0
+SURF 2
+  CURV -0.008
+  DISZ 4.0
+  DIAM 16.0
+SURF 3
+  STOP
+  CURV 0.0
+  DISZ 5.0
+  DIAM 9.0
+SURF 4
+  CURV 0.01
+  DISZ 5.0
+  GLAS N-SF11 0 0 1.7847 25.76
+  DIAM 15.0
+SURF 5
+  CURV -0.01
+  DISZ 40.0
+  DIAM 15.0
+SURF 6
+  CURV 0.0
+  DISZ 0.0
+  DIAM 21.6
+)";
+    std::vector<LensElement> zmxElems;
+    int zmxStop = -1;
+    TEST_ASSERT(ParseZemaxLensString(zmxText, &zmxElems, &zmxStop), "ParseZemaxLensString failed");
+    TEST_ASSERT(zmxElems.size() == 5u && zmxStop == 2,
+                "Zemax element count or STOP index mismatch");
+    TEST_ASSERT(fabsf(zmxElems[0].curvatureRadiusMm - 80.0f) < 1e-3f &&
+                    fabsf(zmxElems[0].ior - 1.5168f) < 1e-4f &&
+                    fabsf(zmxElems[0].abbeVd - 64.17f) < 1e-2f &&
+                    fabsf(zmxElems[0].semiDiameterMm - 16.0f) < 1e-4f,
+                "Zemax front glass element mismatch");
+    TEST_ASSERT(fabsf(zmxElems[3].ior - 1.7847f) < 1e-4f &&
+                    fabsf(zmxElems[3].abbeVd - 25.76f) < 1e-2f,
+                "Zemax flint glass element mismatch");
+
+    CompiledLensSystem lensInf{}, lens5m{}, lens2m{};
+    TEST_ASSERT(CompileLensSystem(datElems, 1e6f, 0.0f, 36.0f, 1.5f, &lensInf) &&
+                    CompileLensSystem(datElems, 5.0f, 0.0f, 36.0f, 1.5f, &lens5m) &&
+                    CompileLensSystem(datElems, 2.0f, 0.0f, 36.0f, 1.5f, &lens2m),
+                "Failed to compile Double Gauss at inf/5m/2m");
+    TEST_ASSERT(lensInf.cardinal.valid && lensInf.cardinal.effFocalLengthMm > 40.0f &&
+                    lensInf.cardinal.effFocalLengthMm < 65.0f,
+                "Double Gauss effective focal length out of physical range");
+    TEST_ASSERT(lens2m.filmZMm > lens5m.filmZMm && lens5m.filmZMm > lensInf.filmZMm,
+                "Focusing closer did not increase rear-element-to-film distance");
+
+    auto measureFocusErrMm = [](const CompiledLensSystem& sys, float targetDistM) -> float {
+        GpuCameraResources res = sys.MakeHostResources();
+        RealisticRaySample rs =
+            GenerateRealisticCameraRay(&res, 0, 0.0f, 0.0f, 0.0f, {0.55f, 0.5f});
+        if (!rs.valid) {
+            return 1e9f;
+        }
+        float tObj = (targetDistM - rs.localOrig.z) / rs.localDir.z;
+        Point3f pAtObj = rs.localOrig + tObj * rs.localDir;
+        return sqrtf(pAtObj.x * pAtObj.x + pAtObj.y * pAtObj.y) * 1000.0f;
+    };
+    float err2m = measureFocusErrMm(lens2m, 2.0f);
+    float err5m = measureFocusErrMm(lens5m, 5.0f);
+    TEST_ASSERT(err2m < 0.05f && err5m < 0.05f,
+                "Solved focus plane radial convergence error exceeded 0.05 mm");
+
+    CompiledLensSystem zmx3m{};
+    TEST_ASSERT(CompileLensSystem(zmxElems, 3.0f, 0.0f, 36.0f, 1.5f, &zmx3m, zmxStop) &&
+                    zmx3m.cardinal.valid,
+                "Zemax lens compilation or cardinal points failed");
+    float errZmx3m = measureFocusErrMm(zmx3m, 3.0f);
+    TEST_ASSERT(errZmx3m < 0.05f, "Zemax lens focus error exceeded 0.05 mm");
+
+    CompiledLensSystem apOpen{}, ap8mm{}, ap4mm{};
+    TEST_ASSERT(CompileLensSystem(datElems, 2.0f, 0.0f, 36.0f, 1.5f, &apOpen) &&
+                    CompileLensSystem(datElems, 2.0f, 0.008f, 36.0f, 1.5f, &ap8mm) &&
+                    CompileLensSystem(datElems, 2.0f, 0.004f, 36.0f, 1.5f, &ap4mm),
+                "Aperture-scaled lens compilations failed");
+    TEST_ASSERT(apOpen.effectiveStopSemiDiamMm > ap8mm.effectiveStopSemiDiamMm &&
+                    ap8mm.effectiveStopSemiDiamMm > ap4mm.effectiveStopSemiDiamMm &&
+                    fabsf(ap4mm.effectiveStopSemiDiamMm - 4.0f) < 1e-4f,
+                "Aperture scaling did not clamp stop semi-diameter monotonically");
+    TEST_ASSERT(apOpen.exitPupilArea0 > ap8mm.exitPupilArea0 &&
+                    ap8mm.exitPupilArea0 > ap4mm.exitPupilArea0,
+                "Exit-pupil zone-0 area did not shrink monotonically with smaller aperture");
+
+    TEST_ASSERT(ap4mm.exitPupils.size() == kExitPupilZones, "Expected 64 exit pupil zones");
+    const float rearR = ap4mm.elements.back().semiDiameterMm;
+    int falseNegatives = 0;
+    int totalPassingDense = 0;
+    for (int ri = 0; ri < 8; ++ri) {
+        float rFilm = (static_cast<float>(ri) + 0.5f) / 8.0f * ap4mm.halfDiagMm;
+        int zIdx = std::clamp(
+            static_cast<int>((rFilm / ap4mm.halfDiagMm) * static_cast<float>(kExitPupilZones)), 0,
+            static_cast<int>(kExitPupilZones) - 1);
+        const GpuExitPupilBound b = ap4mm.exitPupils[static_cast<size_t>(zIdx)];
+        for (int ix = 0; ix < 24; ++ix) {
+            float px = -rearR + (static_cast<float>(ix) + 0.5f) * (2.0f * rearR / 24.0f);
+            for (int iy = 0; iy < 24; ++iy) {
+                float py = -rearR + (static_cast<float>(iy) + 0.5f) * (2.0f * rearR / 24.0f);
+                if (px * px + py * py > rearR * rearR) continue;
+                Point3f ro(rFilm, 0.0f, 0.0f);
+                Vec3f rd = Normalize(Point3f(px, py, ap4mm.filmZMm) - ro);
+                float zV = ap4mm.filmZMm;
+                float curIor = 1.0f;
+                bool passed = true;
+                for (int idx = static_cast<int>(ap4mm.elements.size()) - 1; idx >= 0; --idx) {
+                    const GpuLensElement& e = ap4mm.elements[static_cast<size_t>(idx)];
+                    float tH = 0.0f;
+                    Normal3f n(0.0f, 0.0f, -1.0f);
+                    if (!IntersectLensInterface(ro, rd, zV, e.curvatureRadiusMm, &tH, &n,
+                                                e.IsFlat())) {
+                        passed = false;
+                        break;
+                    }
+                    Point3f ph = ro + tH * rd;
+                    float maxR = ((e.flags & kLensElemFlagStop) != 0u)
+                                     ? ap4mm.effectiveStopSemiDiamMm
+                                     : e.semiDiameterMm;
+                    if (ph.x * ph.x + ph.y * ph.y > maxR * maxR) {
+                        passed = false;
+                        break;
+                    }
+                    float nextIor =
+                        (idx == 0) ? 1.0f : ap4mm.elements[static_cast<size_t>(idx - 1)].ior;
+                    if (fabsf(curIor - nextIor) > 1e-4f) {
+                        float eta = curIor / nextIor;
+                        float cosI = Clamp(Dot(-rd, n), 0.0f, 1.0f);
+                        float sin2T = eta * eta * fmaxf(0.0f, 1.0f - cosI * cosI);
+                        if (sin2T >= 1.0f) {
+                            passed = false;
+                            break;
+                        }
+                        float cosT = sqrtf(1.0f - sin2T);
+                        rd = Normalize(eta * rd + (eta * cosI - cosT) * Vec3f(n.x, n.y, n.z));
+                    }
+                    ro = ph;
+                    curIor = nextIor;
+                    if (idx > 0) zV += ap4mm.elements[static_cast<size_t>(idx - 1)].thicknessMm;
+                }
+                if (passed && rd.z > 0.05f) {
+                    ++totalPassingDense;
+                    if (px < b.minX || px > b.maxX || py < b.minY || py > b.maxY) {
+                        ++falseNegatives;
+                    }
+                }
+            }
+        }
+    }
+    TEST_ASSERT(totalPassingDense > 20 && falseNegatives == 0,
+                "Exit-pupil bounds had false-negative misses against dense lens trace");
+
+    GpuCameraResources boundedRes = ap4mm.MakeHostResources();
+    GpuCameraResources naiveRes = boundedRes;
+    naiveRes.exitPupils = nullptr;
+    naiveRes.exitPupilZones = 0u;
+    int passBounded = 0;
+    int passNaive = 0;
+    constexpr int kEffSamples = 512;
+    for (int i = 0; i < kEffSamples; ++i) {
+        Vec2f u(SobolSample1D(static_cast<uint32_t>(i), 0u, 101u),
+                SobolSample1D(static_cast<uint32_t>(i), 1u, 202u));
+        if (GenerateRealisticCameraRay(&boundedRes, 0, 0.0f, 10.0f, 0.0f, u).valid) {
+            ++passBounded;
+        }
+        if (GenerateRealisticCameraRay(&naiveRes, 0, 0.0f, 10.0f, 0.0f, u).valid) {
+            ++passNaive;
+        }
+    }
+    TEST_ASSERT(
+        passBounded > passNaive * 2,
+        "Exit-pupil bounding did not substantially improve ray pass efficiency vs naive disk");
+
+    GpuCameraResources openRes = apOpen.MakeHostResources();
+    double sumCenterW = 0.0;
+    double sumCornerW = 0.0;
+    constexpr int kRadSamples = 1024;
+    for (int i = 0; i < kRadSamples; ++i) {
+        Vec2f u(SobolSample1D(static_cast<uint32_t>(i), 0u, 303u),
+                SobolSample1D(static_cast<uint32_t>(i), 1u, 404u));
+        RealisticRaySample rc = GenerateRealisticCameraRay(&openRes, 0, 0.0f, 0.0f, 0.0f, u);
+        if (rc.valid) {
+            sumCenterW += static_cast<double>(rc.weight);
+        }
+        RealisticRaySample rk = GenerateRealisticCameraRay(&openRes, 0, 0.0f, 16.0f, 10.0f, u);
+        if (rk.valid) {
+            sumCornerW += static_cast<double>(rk.weight);
+        }
+    }
+    double meanCenterW = sumCenterW / static_cast<double>(kRadSamples);
+    double meanCornerW = sumCornerW / static_cast<double>(kRadSamples);
+    TEST_ASSERT(meanCenterW > 0.35 && meanCornerW > 0.01 && meanCornerW < 0.90 * meanCenterW,
+                "Double-Gauss 50mm natural cos^4*A_exit falloff did not match physical optics");
+
+    std::vector<LensElement> wideRaw;
+    CompiledLensSystem wideSys{};
+    TEST_ASSERT(LoadLensPresetElements(LensPresetId::kWide22mm, &wideRaw) &&
+                    CompileLensSystem(wideRaw, 2.0f, 0.0f, 36.0f, 1.5f, &wideSys),
+                "Wide 22mm lens compilation failed");
+    GpuCameraResources wideRes = wideSys.MakeHostResources();
+    double wideCenterW = 0.0, wideCornerW = 0.0;
+    for (int i = 0; i < kRadSamples; ++i) {
+        Vec2f u(SobolSample1D(static_cast<uint32_t>(i), 0u, 505u),
+                SobolSample1D(static_cast<uint32_t>(i), 1u, 606u));
+        RealisticRaySample rc = GenerateRealisticCameraRay(&wideRes, 0, 0.0f, 0.0f, 0.0f, u);
+        if (rc.valid) wideCenterW += static_cast<double>(rc.weight);
+        RealisticRaySample rk = GenerateRealisticCameraRay(&wideRes, 0, 0.0f, 16.0f, 10.0f, u);
+        if (rk.valid) wideCornerW += static_cast<double>(rk.weight);
+    }
+    wideCenterW /= static_cast<double>(kRadSamples);
+    wideCornerW /= static_cast<double>(kRadSamples);
+    TEST_ASSERT(wideCenterW > 0.25 && wideCornerW < 0.65 * wideCenterW,
+                "Wide 22mm natural cos^4*A_exit falloff was not steeper than 50mm");
+
+    {
+        const char* kMinMesh = "WorldBegin\n"
+                               "Shape \"trianglemesh\" \"point P\" [ 0 0 0  1 0 0  0 1 0 ] "
+                               "\"integer indices\" [ 0 1 2 ]\n"
+                               "WorldEnd\n";
+        TempFileGuard tmpReal("test_p25_cam_real.pbrt");
+        {
+            std::ofstream ofs(tmpReal.path);
+            ofs << "Film \"rgb\" \"integer xresolution\" [640] \"integer yresolution\" [480]\n"
+                << "LookAt 0 1 4  0 1 0  0 1 0\n"
+                << "Camera \"realistic\" \"string lensfile\" [\"double_gauss_50mm\"] "
+                << "\"float aperturediameter\" [10.0] \"float focusdistance\" [2.5] "
+                << "\"float sensorwidth\" [24.0] \"float shiftx\" [0.15] \"float tilty\" [12.0] "
+                << "\"float k1\" [-0.1] \"float catseye\" [0.4]\n"
+                << kMinMesh;
+        }
+        SceneData sdReal;
+        TEST_ASSERT(LoadPbrtScene(tmpReal.path, &sdReal), "LoadPbrtScene realistic failed");
+        TEST_ASSERT(
+            sdReal.defaultCamera.type == CameraType::kRealistic &&
+                sdReal.defaultCamera.lensPresetId == 1u &&
+                fabsf(sdReal.defaultCamera.lensRadius - 0.005f) < 1e-6f &&
+                fabsf(sdReal.defaultCamera.focalDistance - 2.5f) < 1e-4f &&
+                fabsf(sdReal.defaultCamera.sensorWidthMm - 24.0f) < 1e-4f &&
+                fabsf(sdReal.defaultCamera.shiftX - 0.15f) < 1e-4f &&
+                fabsf(sdReal.defaultCamera.tiltYDeg - 12.0f) < 1e-4f &&
+                fabsf(sdReal.defaultCamera.radialK1 - (-0.1f)) < 1e-4f &&
+                fabsf(sdReal.defaultCamera.catsEyeStrength - 0.4f) < 1e-4f,
+            "PBRT realistic camera parameters or mm->m aperturediameter conversion mismatch");
+
+        TempFileGuard tmpFish("test_p25_cam_fish.pbrt");
+        {
+            std::ofstream ofs(tmpFish.path);
+            ofs << "Camera \"fisheye\" \"float fov\" [210.0]\n" << kMinMesh;
+        }
+        SceneData sdFish;
+        TEST_ASSERT(LoadPbrtScene(tmpFish.path, &sdFish) &&
+                        sdFish.defaultCamera.type == CameraType::kFisheye &&
+                        fabsf(sdFish.defaultCamera.fisheyeFovDeg - 210.0f) < 1e-4f,
+                    "PBRT fisheye camera parsing failed");
+
+        TempFileGuard tmpOds("test_p25_cam_ods.pbrt");
+        {
+            std::ofstream ofs(tmpOds.path);
+            ofs << "Camera \"spherical\" \"float interoculardistance\" [0.072]\n" << kMinMesh;
+        }
+        SceneData sdOds;
+        TEST_ASSERT(LoadPbrtScene(tmpOds.path, &sdOds) &&
+                        sdOds.defaultCamera.type == CameraType::kSphericalStereo &&
+                        fabsf(sdOds.defaultCamera.interocularDist - 0.072f) < 1e-5f,
+                    "PBRT spherical stereo (ODS) camera parsing failed");
+
+        // Verify unified ApplyCameraCliOverrides semantics:
+        // 1) lensPresetId clears lensFile and forces kRealistic
+        // 2) shutterTime populates [0, shutterTime] when explicit open/close are absent
+        // 3) explicit shutterOpen/shutterClose take precedence over shutterTime
+        CameraParams camOv{};
+        camOv.lensFile = "custom.zmx";
+        camOv.lensPresetId = 0u;
+        camOv.type = CameraType::kPerspective;
+        CameraCliOverrides cliOv1{};
+        cliOv1.lensPresetId = 1u;
+        cliOv1.shutterTime = 0.25f;
+        cliOv1.shiftX = 0.1f;
+        ApplyCameraCliOverrides(cliOv1, &camOv);
+        TEST_ASSERT(camOv.lensFile.empty() && camOv.lensPresetId == 1u &&
+                        camOv.type == CameraType::kRealistic && fabsf(camOv.shutterOpen) < 1e-6f &&
+                        fabsf(camOv.shutterClose - 0.25f) < 1e-6f &&
+                        fabsf(camOv.shiftX - 0.1f) < 1e-6f,
+                    "ApplyCameraCliOverrides lensPresetId/shutterTime semantics failed");
+
+        CameraCliOverrides cliOv2{};
+        cliOv2.shutterTime = 0.5f;
+        cliOv2.hasShutterOpen = true;
+        cliOv2.shutterOpen = 0.1f;
+        cliOv2.hasShutterClose = true;
+        cliOv2.shutterClose = 0.35f;
+        ApplyCameraCliOverrides(cliOv2, &camOv);
+        TEST_ASSERT(fabsf(camOv.shutterOpen - 0.1f) < 1e-6f &&
+                        fabsf(camOv.shutterClose - 0.35f) < 1e-6f,
+                    "ApplyCameraCliOverrides shutterOpen/shutterClose precedence failed");
+    }
+
+    std::printf("[PASS] TestP25LensParserFocusAndExitPupilHost (efl=%.2fmm err2m=%.4fmm "
+                "err5m=%.4fmm errZmx=%.4fmm falseNeg=%d eff=%d/%d centerW=%.3f cornerW=%.3f)\n",
+                lensInf.cardinal.effFocalLengthMm, err2m, err5m, errZmx3m, falseNegatives,
+                passBounded, passNaive, meanCenterW, meanCornerW);
+    return true;
+}
+
+bool TestP25SlerpMotionAndStbvhHost() {
+    auto maxMat3x4Err = [](const float a[12], const float b[12]) -> float {
+        float mx = 0.0f;
+        for (int i = 0; i < 12; ++i) {
+            mx = std::max(mx, fabsf(a[i] - b[i]));
+        }
+        return mx;
+    };
+    auto det3x4 = [](const float m[12]) -> float {
+        return m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) +
+               m[2] * (m[4] * m[9] - m[5] * m[8]);
+    };
+
+    Mat4f mRigid = Mat4f::Translate(Vec3f(1.5f, -2.25f, 3.75f)) *
+                   Mat4f::Rotate(127.0f, Vec3f(1.0f, 2.0f, -0.5f));
+    Mat4f mScale = Mat4f::Translate(Vec3f(-0.8f, 0.4f, 1.2f)) *
+                   Mat4f::Rotate(53.0f, Vec3f(0.0f, 1.0f, 0.0f)) *
+                   Mat4f::Scale(Vec3f(2.5f, 0.4f, 1.7f));
+    Mat4f mShear = Mat4f::Identity();
+    mShear(0, 0) = 1.4f;
+    mShear(0, 1) = 0.35f;
+    mShear(0, 2) = -0.20f;
+    mShear(0, 3) = 2.0f;
+    mShear(1, 0) = -0.15f;
+    mShear(1, 1) = 0.9f;
+    mShear(1, 2) = 0.45f;
+    mShear(1, 3) = -1.0f;
+    mShear(2, 0) = 0.25f;
+    mShear(2, 1) = -0.30f;
+    mShear(2, 2) = 1.2f;
+    mShear(2, 3) = 0.5f;
+    Mat4f mReflect = Mat4f::Translate(Vec3f(0.3f, 0.6f, -0.9f)) *
+                     Mat4f::Rotate(40.0f, Vec3f(0.0f, 0.0f, 1.0f)) *
+                     Mat4f::Scale(Vec3f(-1.5f, 0.8f, 1.2f));
+
+    const Mat4f cases[4] = {mRigid, mScale, mShear, mReflect};
+    float maxRoundTripErr = 0.0f;
+    for (int ci = 0; ci < 4; ++ci) {
+        GpuDecomposedTransform d = DecomposeAffine3x4ToSRT(cases[ci].m.data(), 0.25f);
+        float rot[9];
+        Quaternion{d.qx, d.qy, d.qz, d.qw}.ToMat3x3(rot);
+        float rotDet = rot[0] * (rot[4] * rot[8] - rot[5] * rot[7]) -
+                       rot[1] * (rot[3] * rot[8] - rot[5] * rot[6]) +
+                       rot[2] * (rot[3] * rot[7] - rot[4] * rot[6]);
+        TEST_ASSERT(fabsf(rotDet - 1.0f) < 1e-5f,
+                    "Decomposed rotation matrix must always be proper SO(3) with det = +1");
+        if (ci == 3) {
+            TEST_ASSERT(d.sz < 0.0f,
+                        "Negative-determinant reflection must be absorbed into S_upper.sz");
+        }
+        float recomposed[12];
+        ComposeSRTToAffine3x4(d, recomposed);
+        float err = maxMat3x4Err(cases[ci].m.data(), recomposed);
+        maxRoundTripErr = std::max(maxRoundTripErr, err);
+        TEST_ASSERT(err < 1e-5f, "SRT decompose/recompose round-trip error exceeded 1e-5");
+    }
+
+    Mat4f r0 = Mat4f::Identity();
+    Mat4f r1 = Mat4f::Rotate(150.0f, Vec3f(0.0f, 0.0f, 1.0f));
+    GpuDecomposedTransform d0 = DecomposeAffine3x4ToSRT(r0.m.data(), 0.0f);
+    GpuDecomposedTransform d1 = DecomposeAffine3x4ToSRT(r1.m.data(), 1.0f);
+    float maxDetErr = 0.0f;
+    float maxLenErr = 0.0f;
+    for (int i = 0; i <= 20; ++i) {
+        float t = static_cast<float>(i) / 20.0f;
+        float mOut[12];
+        InterpolateSRT(d0, d1, t, mOut);
+        maxDetErr = std::max(maxDetErr, fabsf(det3x4(mOut) - 1.0f));
+        Vec3f vRot = TransformVector3x4(mOut, Vec3f(1.0f, 0.0f, 0.0f));
+        maxLenErr = std::max(maxLenErr, fabsf(Length(vRot) - 1.0f));
+        float expectedRad = Radians(150.0f * t);
+        TEST_ASSERT(fabsf(vRot.x - cosf(expectedRad)) < 1e-5f &&
+                        fabsf(vRot.y - sinf(expectedRad)) < 1e-5f && fabsf(vRot.z) < 1e-5f,
+                    "150 deg SLERP rotated vector deviated from exact circular arc");
+    }
+    TEST_ASSERT(maxDetErr < 1e-5f && maxLenErr < 1e-5f,
+                "150 deg rigid SLERP suffered determinant or length shrinkage");
+
+    std::vector<Mat4f> curvedMats = {
+        Mat4f::Translate(Vec3f(0.0f, 0.0f, 0.0f)),
+        Mat4f::Translate(Vec3f(1.0f, 2.0f, 0.0f)) * Mat4f::Rotate(60.0f, Vec3f(0.0f, 0.0f, 1.0f)),
+        Mat4f::Translate(Vec3f(2.0f, 0.0f, 0.0f)) * Mat4f::Rotate(120.0f, Vec3f(0.0f, 0.0f, 1.0f)),
+    };
+    AnimatedTransform curved = AnimatedTransform::FromMatrices(curvedMats, 0.25f, 0.75f);
+    Mat4f mAtStart = curved.Evaluate(0.25f);
+    Mat4f mAtMid = curved.Evaluate(0.50f);
+    Mat4f mAtEnd = curved.Evaluate(0.75f);
+    Mat4f mBefore = curved.Evaluate(0.0f);
+    Mat4f mAfter = curved.Evaluate(1.0f);
+    Mat4f mQuarter = curved.Evaluate(0.375f);
+    TEST_ASSERT(
+        maxMat3x4Err(mAtStart.m.data(), curvedMats[0].m.data()) < 1e-5f &&
+            maxMat3x4Err(mAtMid.m.data(), curvedMats[1].m.data()) < 1e-5f &&
+            maxMat3x4Err(mAtEnd.m.data(), curvedMats[2].m.data()) < 1e-5f,
+        "3-keyframe AnimatedTransform did not hit exact keyframe poses at [0.25,0.50,0.75]");
+    TEST_ASSERT(maxMat3x4Err(mBefore.m.data(), curvedMats[0].m.data()) < 1e-5f &&
+                    maxMat3x4Err(mAfter.m.data(), curvedMats[2].m.data()) < 1e-5f,
+                "AnimatedTransform failed to clamp outside [0.25, 0.75]");
+    Point3f pQuarter = mQuarter.TransformPoint(Point3f(0.0f, 0.0f, 0.0f));
+    TEST_ASSERT(fabsf(pQuarter.x - 0.5f) < 1e-5f && fabsf(pQuarter.y - 1.0f) < 1e-5f,
+                "3-keyframe midpoint at t=0.375 translation mismatch");
+
+    auto decodeNodeSurfaceArea = [](const CWBVHNode& node) -> float {
+        auto decodeScale = [](uint8_t e) -> float {
+            return BitsToFloat(static_cast<uint32_t>(e) << 23u);
+        };
+        float sx = decodeScale(node.e[0]);
+        float sy = decodeScale(node.e[1]);
+        float sz = decodeScale(node.e[2]);
+        Bounds3f b;
+        for (int s = 0; s < 8; ++s) {
+            if (node.meta[s] == 0) continue;
+            Point3f lo(node.pMin[0] + static_cast<float>(node.qloX[s]) * sx,
+                       node.pMin[1] + static_cast<float>(node.qloY[s]) * sy,
+                       node.pMin[2] + static_cast<float>(node.qloZ[s]) * sz);
+            Point3f hi(node.pMin[0] + static_cast<float>(node.qhiX[s]) * sx,
+                       node.pMin[1] + static_cast<float>(node.qhiY[s]) * sy,
+                       node.pMin[2] + static_cast<float>(node.qhiZ[s]) * sz);
+            b.Expand(lo);
+            b.Expand(hi);
+        }
+        Vec3f d = b.Diagonal();
+        return 2.0f * (d.x * d.y + d.y * d.z + d.z * d.x);
+    };
+
+    SceneData fastFlat;
+    fastFlat.materials.push_back(MakeMatteMaterial(Vec3f(0.8f)));
+    AddBox(fastFlat, Point3f(-0.25f, -0.25f, -0.25f), Point3f(0.25f, 0.25f, 0.25f), Point3f(0.0f),
+           0.0f, 0u);
+    std::vector<TriGeomMotion> fastTriMot(fastFlat.mesh.geom.size());
+    for (TriGeomMotion& tm : fastTriMot) {
+        tm.dv0 = Vec3f(12.0f, 0.0f, 0.0f);
+        tm.dv1 = Vec3f(12.0f, 0.0f, 0.0f);
+        tm.dv2 = Vec3f(12.0f, 0.0f, 0.0f);
+    }
+    FlatMotionBuildDesc flatNoSplit{};
+    flatNoSplit.triMotion = &fastTriMot;
+    flatNoSplit.allowTemporalSplits = false;
+    CWBVHData flatSingle = BuildCWBVH8FromEmbreeMotion(fastFlat.mesh, flatNoSplit);
+
+    FlatMotionBuildDesc flatSplit{};
+    flatSplit.triMotion = &fastTriMot;
+    flatSplit.allowTemporalSplits = true;
+    CWBVHData flatStbvh = BuildCWBVH8FromEmbreeMotion(fastFlat.mesh, flatSplit);
+
+    TEST_ASSERT(flatSingle.temporalBinCount == 1u && flatStbvh.temporalBinCount > 1u,
+                "STBVH flat temporal split did not activate on fast-moving mesh");
+    float flatSingleArea = decodeNodeSurfaceArea(flatSingle.nodes[0]);
+    float flatAvgBinArea = 0.0f;
+    for (uint32_t b = 0u; b < flatStbvh.temporalBinCount; ++b) {
+        flatAvgBinArea += decodeNodeSurfaceArea(flatStbvh.nodes[flatStbvh.temporalRootNodes[b]]);
+    }
+    flatAvgBinArea /= static_cast<float>(flatStbvh.temporalBinCount);
+    float flatAreaRatio = flatAvgBinArea / std::max(1e-6f, flatSingleArea);
+    TEST_ASSERT(flatAreaRatio < 0.6f,
+                "STBVH flat average per-bin root AABB area was not < 0.6x single-slab union");
+
+    std::vector<HostTriangleMesh> blasList = {fastFlat.mesh};
+    std::vector<HostInstanceDesc> insts = {
+        HostInstanceDesc{0u, Mat4f::Translate(Vec3f(-6.0f, 0.0f, 0.0f))},
+    };
+    std::vector<Mat4f> instEnds = {Mat4f::Translate(Vec3f(6.0f, 0.0f, 0.0f))};
+    HostTriangleMesh emptyStatic;
+    TwoLevelMotionBuildDesc tlNoSplit{};
+    tlNoSplit.instanceEndTransforms = &instEnds;
+    tlNoSplit.allowTemporalSplits = false;
+    TwoLevelCWBVHData tlSingle =
+        BuildTwoLevelCWBVH8FromEmbreeMotion(emptyStatic, blasList, insts, tlNoSplit);
+
+    TwoLevelMotionBuildDesc tlSplit{};
+    tlSplit.instanceEndTransforms = &instEnds;
+    tlSplit.allowTemporalSplits = true;
+    TwoLevelCWBVHData tlStbvh =
+        BuildTwoLevelCWBVH8FromEmbreeMotion(emptyStatic, blasList, insts, tlSplit);
+
+    TEST_ASSERT(tlSingle.temporalBinCount == 1u && tlStbvh.temporalBinCount > 1u,
+                "STBVH TLAS temporal split did not activate on fast-moving instance");
+    float tlSingleArea = decodeNodeSurfaceArea(tlSingle.tlasNodes[0]);
+    float tlAvgBinArea = 0.0f;
+    for (uint32_t b = 0u; b < tlStbvh.temporalBinCount; ++b) {
+        tlAvgBinArea += decodeNodeSurfaceArea(tlStbvh.tlasNodes[tlStbvh.temporalRootNodes[b]]);
+    }
+    tlAvgBinArea /= static_cast<float>(tlStbvh.temporalBinCount);
+    float tlAreaRatio = tlAvgBinArea / std::max(1e-6f, tlSingleArea);
+    TEST_ASSERT(tlAreaRatio < 0.6f,
+                "STBVH TLAS average per-bin root AABB area was not < 0.6x single-slab union");
+
+    {
+        TempFileGuard tmpShutter("test_p25_shutter.pbrt");
+        {
+            std::ofstream ofs(tmpShutter.path);
+            ofs << "ActiveTransform StartTime\n"
+                << "LookAt 0 1 4  0 1 0  0 1 0\n"
+                << "ActiveTransform EndTime\n"
+                << "LookAt 1 1 4  0 1 0  0 1 0\n"
+                << "ActiveTransform All\n"
+                << "Camera \"perspective\" \"float fov\" [45] \"float shutteropen\" [0.2] "
+                << "\"float shutterclose\" [0.8]\n"
+                << "WorldBegin\n"
+                << "Shape \"trianglemesh\" \"point P\" [ 0 0 0  1 0 0  0 1 0 ] "
+                << "\"integer indices\" [ 0 1 2 ]\n"
+                << "WorldEnd\n";
+        }
+        SceneData sd;
+        TEST_ASSERT(LoadPbrtScene(tmpShutter.path, &sd), "LoadPbrtScene shutter test failed");
+        TEST_ASSERT(sd.defaultCamera.hasEndPose &&
+                        fabsf(sd.defaultCamera.shutterOpen - 0.2f) < 1e-6f &&
+                        fabsf(sd.defaultCamera.shutterClose - 0.8f) < 1e-6f,
+                    "PBRT loader failed to preserve explicit shutteropen/shutterclose");
+        Vec3f startDir = Normalize(sd.defaultCamera.lookAt - sd.defaultCamera.position);
+        Vec3f endDir = Normalize(sd.defaultCamera.endLookAt - sd.defaultCamera.endPosition);
+        Vec3f expStartDir = Normalize(Point3f(0.0f, 1.0f, 0.0f) - Point3f(0.0f, 1.0f, 4.0f));
+        Vec3f expEndDir = Normalize(Point3f(0.0f, 1.0f, 0.0f) - Point3f(1.0f, 1.0f, 4.0f));
+        TEST_ASSERT(Length(sd.defaultCamera.position - Point3f(0.0f, 1.0f, 4.0f)) < 1e-4f &&
+                        Length(sd.defaultCamera.endPosition - Point3f(1.0f, 1.0f, 4.0f)) < 1e-4f &&
+                        Dot(startDir, expStartDir) > 0.9999f && Dot(endDir, expEndDir) > 0.9999f,
+                    "ActiveTransform StartTime/EndTime LookAt camera start/end poses mismatch");
+    }
+
+    std::printf("[PASS] TestP25SlerpMotionAndStbvhHost (rtErr=%.2e detErr=%.2e lenErr=%.2e "
+                "flatBins=%u ratio=%.3f tlBins=%u ratio=%.3f)\n",
+                maxRoundTripErr, maxDetErr, maxLenErr, flatStbvh.temporalBinCount, flatAreaRatio,
+                tlStbvh.temporalBinCount, tlAreaRatio);
+    return true;
+}
+
+bool TestP25RayDifferentialsHost() {
+    using namespace pbrt;
+
+    {
+        Point3f v0(-2.0f, 0.0f, 0.0f);
+        Point3f v1(2.0f, 0.0f, 0.0f);
+        Point3f v2(2.0f, 0.0f, -10.0f);
+        Vec2f uv0(0.0f, 0.0f);
+        Vec2f uv1(4.0f, 0.0f);
+        Vec2f uv2(4.0f, 5.0f);
+        Vec3f dpdu(0.0f);
+        Vec3f dpdv(0.0f);
+        TEST_ASSERT(ComputeTriangleSurfacePartials(v0, v1, v2, uv0, uv1, uv2, &dpdu, &dpdv),
+                    "ComputeTriangleSurfacePartials failed on valid ground triangle");
+        TEST_ASSERT(Length(dpdu - Vec3f(1.0f, 0.0f, 0.0f)) < 1e-5f &&
+                        Length(dpdv - Vec3f(0.0f, 0.0f, -2.0f)) < 1e-5f,
+                    "ComputeTriangleSurfacePartials did not preserve unnormalized world/UV scale");
+
+        Vec3f degU(0.0f);
+        Vec3f degV(0.0f);
+        TEST_ASSERT(!ComputeTriangleSurfacePartials(v0, v1, v2, Vec2f(0.5f, 0.5f),
+                                                    Vec2f(0.5f, 0.5f), Vec2f(0.5f, 0.5f), &degU,
+                                                    &degV),
+                    "ComputeTriangleSurfacePartials must reject degenerate UVs");
+    }
+
+    float anisoRatio = 0.0f;
+    float grazingGradErr = 0.0f;
+    {
+        Point3f camPos(0.0f, 0.30f, 0.0f);
+        Point3f hitP(0.0f, 0.0f, -2.0f);
+        Vec3f camFwd = Normalize(hitP - camPos);
+        Vec3f camRight = Normalize(Cross(camFwd, Vec3f(0.0f, 1.0f, 0.0f)));
+        Vec3f camUp = Normalize(Cross(camRight, camFwd));
+        float tanHalfFov = tanf(0.5f * Radians(45.0f));
+        float dPx = 2.0f / 512.0f;
+
+        Vec3f rxD = Normalize(camFwd + camRight * (dPx * tanHalfFov));
+        Vec3f ryD = Normalize(camFwd - camUp * (dPx * tanHalfFov));
+        GpuRayDiff diff = MakeRayDiff(camPos, rxD, camPos, ryD);
+
+        Normal3f ng(0.0f, 1.0f, 0.0f);
+        Vec3f dpdu(1.0f, 0.0f, 0.0f);
+        Vec3f dpdv(0.0f, 0.0f, -1.0f);
+        float4 g = ComputeSurfaceUvGrad(hitP, ng, dpdu, dpdv, diff, 0.01f);
+
+        float txRef = -camPos.y / rxD.y;
+        float tyRef = -camPos.y / ryD.y;
+        Point3f pxRef = camPos + txRef * rxD;
+        Point3f pyRef = camPos + tyRef * ryD;
+        float refDudx = pxRef.x - hitP.x;
+        float refDvdx = -(pxRef.z - hitP.z);
+        float refDudy = pyRef.x - hitP.x;
+        float refDvdy = -(pyRef.z - hitP.z);
+        grazingGradErr = fmaxf(fmaxf(fabsf(g.x - refDudx), fabsf(g.y - refDvdx)),
+                               fmaxf(fabsf(g.z - refDudy), fabsf(g.w - refDvdy)));
+
+        float lenX = hypotf(g.x, g.y);
+        float lenY = hypotf(g.z, g.w);
+        anisoRatio = lenY / fmaxf(1e-7f, lenX);
+
+        float4 iso = MakeIsoUvGrad(0.01f);
+        float isoRatio = hypotf(iso.z, iso.w) / fmaxf(1e-7f, hypotf(iso.x, iso.y));
+        TEST_ASSERT(grazingGradErr < 1e-4f && anisoRatio > 5.0f && fabsf(isoRatio - 1.0f) < 1e-6f,
+                    "Grazing-angle ComputeSurfaceUvGrad failed anisotropy or analytical accuracy");
+    }
+
+    float mirrorOrigErr = 0.0f;
+    float mirrorDirErr = 0.0f;
+    {
+        Point3f camPos(0.3f, 1.2f, 2.0f);
+        Point3f pMirror(0.1f, 0.0f, -1.5f);
+        Normal3f ng = Normalize(Vec3f(0.25f, 0.90f, 0.35f));
+        Vec3f d = Normalize(pMirror - camPos);
+        Vec3f wo = -d;
+        Vec3f wi = Normalize(d - (2.0f * Dot(d, ng)) * ng);
+
+        Frame cf = Frame::FromZ(d);
+        float eps = 1.5e-3f;
+        Vec3f rxD = Normalize(d + cf.x * eps);
+        Vec3f ryD = Normalize(d + cf.y * eps);
+        GpuRayDiff inDiff = MakeRayDiff(camPos, rxD, camPos, ryD);
+
+        GpuRayDiff outDiff =
+            TransferSpecularRayDiff(pMirror, ng, wo, wi, 1.0f, false, inDiff, 0.0f, 0.01f);
+        TEST_ASSERT(outDiff.IsValid(), "Mirror TransferSpecularRayDiff produced invalid diff");
+
+        float tx = Dot(ng, pMirror - camPos) / Dot(ng, rxD);
+        float ty = Dot(ng, pMirror - camPos) / Dot(ng, ryD);
+        Point3f pxRef = camPos + tx * rxD;
+        Point3f pyRef = camPos + ty * ryD;
+        Vec3f rxDRef = Normalize(rxD - (2.0f * Dot(rxD, ng)) * ng);
+        Vec3f ryDRef = Normalize(ryD - (2.0f * Dot(ryD, ng)) * ng);
+
+        mirrorOrigErr = fmaxf(Length(Point3f(outDiff.rxO.x, outDiff.rxO.y, outDiff.rxO.z) - pxRef),
+                              Length(Point3f(outDiff.ryO.x, outDiff.ryO.y, outDiff.ryO.z) - pyRef));
+        mirrorDirErr = fmaxf(Length(Vec3f(outDiff.rxD.x, outDiff.rxD.y, outDiff.rxD.z) - rxDRef),
+                             Length(Vec3f(outDiff.ryD.x, outDiff.ryD.y, outDiff.ryD.z) - ryDRef));
+        TEST_ASSERT(mirrorOrigErr < 1e-5f && mirrorDirErr < 1e-5f,
+                    "Mirror TransferSpecularRayDiff deviated from finite-difference reflection");
+    }
+
+    float refrEnterErr = 0.0f;
+    float refrExitErr = 0.0f;
+    {
+        auto testRefraction = [](float eta, float* maxDirErrOut) -> bool {
+            Point3f camPos(-0.15f, 2.2f, 0.6f);
+            Point3f pGlass(0.0f, 0.0f, 0.0f);
+            Normal3f ng = Normalize(Vec3f(-0.15f, 0.98f, 0.12f));
+            Vec3f d = Normalize(pGlass - camPos);
+            Vec3f wo = -d;
+            Normal3f nFace = FaceForward(ng, wo);
+
+            auto snellRefract = [&](const Vec3f& incDir, Vec3f* outDir) -> bool {
+                float cosI = Dot(-incDir, nFace);
+                float sin2T = eta * eta * fmaxf(0.0f, 1.0f - cosI * cosI);
+                if (sin2T >= 1.0f) return false;
+                float cosT = sqrtf(1.0f - sin2T);
+                *outDir = Normalize(eta * incDir + (eta * cosI - cosT) * nFace);
+                return true;
+            };
+
+            Vec3f wi(0.0f);
+            if (!snellRefract(d, &wi)) return false;
+
+            Frame cf = Frame::FromZ(d);
+            float eps = 1.0e-3f;
+            Vec3f rxD = Normalize(d + cf.x * eps);
+            Vec3f ryD = Normalize(d + cf.y * eps);
+            Vec3f rxDSnell(0.0f);
+            Vec3f ryDSnell(0.0f);
+            if (!snellRefract(rxD, &rxDSnell) || !snellRefract(ryD, &ryDSnell)) return false;
+
+            GpuRayDiff inDiff = MakeRayDiff(camPos, rxD, camPos, ryD);
+            GpuRayDiff outDiff =
+                TransferSpecularRayDiff(pGlass, ng, wo, wi, eta, true, inDiff, 0.0f, 0.01f);
+            if (!outDiff.IsValid()) return false;
+
+            float tx = Dot(nFace, pGlass - camPos) / Dot(nFace, rxD);
+            float ty = Dot(nFace, pGlass - camPos) / Dot(nFace, ryD);
+            Point3f pxRef = camPos + tx * rxD;
+            Point3f pyRef = camPos + ty * ryD;
+            float origErr =
+                fmaxf(Length(Point3f(outDiff.rxO.x, outDiff.rxO.y, outDiff.rxO.z) - pxRef),
+                      Length(Point3f(outDiff.ryO.x, outDiff.ryO.y, outDiff.ryO.z) - pyRef));
+            float dirErr =
+                fmaxf(Length(Vec3f(outDiff.rxD.x, outDiff.rxD.y, outDiff.rxD.z) - rxDSnell),
+                      Length(Vec3f(outDiff.ryD.x, outDiff.ryD.y, outDiff.ryD.z) - ryDSnell));
+            *maxDirErrOut = dirErr;
+            return (origErr < 1e-5f) && (dirErr < 1e-4f);
+        };
+        TEST_ASSERT(testRefraction(1.0f / 1.5f, &refrEnterErr),
+                    "Dielectric entering refraction (eta=1/1.5) RayDiff exceeded 1e-4 vs Snell FD");
+        TEST_ASSERT(testRefraction(1.5f, &refrExitErr),
+                    "Dielectric exiting refraction (eta=1.5) RayDiff exceeded 1e-4 vs Snell FD");
+    }
+
+    {
+        Point3f p(0.0f, 0.0f, 0.0f);
+        Normal3f ng(0.0f, 1.0f, 0.0f);
+        Vec3f dpdu(1.0f, 0.0f, 0.0f);
+        Vec3f dpdv(0.0f, 0.0f, -1.0f);
+
+        float4 gInv = ComputeSurfaceUvGrad(p, ng, dpdu, dpdv, GpuRayDiff::Invalid(), 0.025f);
+        TEST_ASSERT(fabsf(gInv.x - 0.025f) < 1e-6f && fabsf(gInv.w - 0.025f) < 1e-6f &&
+                        gInv.y == 0.0f && gInv.z == 0.0f,
+                    "Invalid GpuRayDiff did not fall back to MakeIsoUvGrad");
+
+        GpuRayDiff parallelDiff = MakeRayDiff(Point3f(0.0f, 1.0f, 0.0f), Vec3f(1.0f, 0.0f, 0.0f),
+                                              Point3f(0.0f, 1.0f, 0.0f), Vec3f(0.0f, 0.0f, -1.0f));
+        float4 gPar = ComputeSurfaceUvGrad(p, ng, dpdu, dpdv, parallelDiff, 0.03f);
+        TEST_ASSERT(std::isfinite(gPar.x) && std::isfinite(gPar.y) && std::isfinite(gPar.z) &&
+                        std::isfinite(gPar.w) && fabsf(gPar.x - 0.03f) < 1e-6f,
+                    "Parallel grazing ray did not fall back cleanly");
+
+        float4 gDeg = ComputeSurfaceUvGrad(
+            p, ng, Vec3f(0.0f), Vec3f(0.0f),
+            MakeRayDiff(Point3f(0.0f, 1.0f, 0.0f), Normalize(Vec3f(0.1f, -1.0f, 0.0f)),
+                        Point3f(0.0f, 1.0f, 0.0f), Normalize(Vec3f(0.0f, -1.0f, -0.1f))),
+            0.04f);
+        TEST_ASSERT(std::isfinite(gDeg.x) && fabsf(gDeg.x - 0.04f) < 1e-6f,
+                    "Degenerate dpdu/dpdv did not fall back cleanly");
+
+        GpuRayDiff tirFallback = TransferSpecularRayDiff(
+            p, ng, Normalize(Vec3f(0.0f, 0.7f, 0.7f)), Vec3f(0.0f, 0.0f, -1.0f), 1.5f, true,
+            MakeRayDiff(Point3f(0.0f, 1.0f, 1.0f), Normalize(Vec3f(0.01f, -0.7f, -0.7f)),
+                        Point3f(0.0f, 1.0f, 1.0f), Normalize(Vec3f(0.0f, -0.69f, -0.71f))),
+            0.01f, 0.005f);
+        TEST_ASSERT(tirFallback.IsValid() &&
+                        IsFinite(Vec3f(tirFallback.rxD.x, tirFallback.rxD.y, tirFallback.rxD.z)) &&
+                        IsFinite(Vec3f(tirFallback.ryD.x, tirFallback.ryD.y, tirFallback.ryD.z)),
+                    "Grazing/TIR TransferSpecularRayDiff fallback produced non-finite output");
+    }
+
+    std::printf("[PASS] TestP25RayDifferentialsHost (aniso=%.2fx gradErr=%.2e mirO=%.2e mirD=%.2e "
+                "refrIn=%.2e refrOut=%.2e)\n",
+                anisoRatio, grazingGradErr, mirrorOrigErr, mirrorDirErr, refrEnterErr, refrExitErr);
     return true;
 }
 

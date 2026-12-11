@@ -88,5 +88,8 @@ struct SceneAnimationData {
 };
 
 void EvaluateSceneAnimation(SceneData* scene, float timeSec);
+void CaptureSceneAnimationMotion(SceneData* scene, float animTime, float shutterTime,
+                                 float shutterOpen, float shutterClose, bool hasShutterOpen,
+                                 bool hasShutterClose, uint32_t motionSteps);
 
 } // namespace pbrt

@@ -359,7 +359,8 @@ PBRT_D RayHit IntersectCWBVHShared(
     uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {}, uint32_t alphaHash = 0u,
     uint16_t* __restrict__ sStackTMin = nullptr,
     const TriGeomMotion* __restrict__ triMotion = nullptr, float rayTime = 0.0f,
-    uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t filterObjId = 0u) {
+    uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t filterObjId = 0u,
+    const GpuMotionResources* __restrict__ motionRes = nullptr) {
     RayHit best;
     best.t = ray.tMax;
     if (nodes == nullptr) return best;
@@ -373,7 +374,7 @@ PBRT_D RayHit IntersectCWBVHShared(
     WatertightRay wray = MakeWatertightRay(ray.d);
 
     int stackPtr = 0;
-    uint32_t nodeIdx = 0u;
+    uint32_t nodeIdx = SelectTemporalRoot(motionRes, rayTime);
     bool haveNode = true;
 
     while (haveNode || stackPtr > 0) {
@@ -455,11 +456,11 @@ PBRT_D RayHit IntersectCWBVHShared(
                 v2 = triGeom[tIdx].v2;
                 triFlags = triGeom[tIdx].flags;
 #endif
-                if (triMotion != nullptr && rayTime > 0.0f) {
-                    const TriGeomMotion& tm = triMotion[tIdx];
-                    v0 += tm.dv0 * rayTime;
-                    v1 += tm.dv1 * rayTime;
-                    v2 += tm.dv2 * rayTime;
+                if (motionRes != nullptr && motionRes->GetTriMotionMode() != TriMotionMode::kNone) {
+                    TriVerts mv = EvalMotionTriVerts(triGeom, triMotion, motionRes, tIdx, rayTime);
+                    v0 = mv.v0;
+                    v1 = mv.v1;
+                    v2 = mv.v2;
                 }
                 if ((triFlags & kTriFlagAlphaMask) == 0u) {
                     if (IntersectTriangleWatertightPrecomputed(ray, wray, v0, v1, v2, tIdx,
@@ -508,7 +509,8 @@ OccludedCWBVHShared(const CWBVHNode* __restrict__ nodes, const TriGeom* __restri
                     uint32_t globalThreadIdx = 0u, uint32_t globalThreadStride = 0u,
                     AlphaTestData alphaTest = {}, uint32_t alphaHash = 0u,
                     const TriGeomMotion* __restrict__ triMotion = nullptr, float rayTime = 0.0f,
-                    uint32_t* __restrict__ gOverflowCount = nullptr) {
+                    uint32_t* __restrict__ gOverflowCount = nullptr,
+                    const GpuMotionResources* __restrict__ motionRes = nullptr) {
     if (nodes == nullptr) return false;
 
     auto safeInv = [](float v) { return 1.0f / (fabsf(v) > 1e-18f ? v : copysignf(1e-18f, v)); };
@@ -520,7 +522,7 @@ OccludedCWBVHShared(const CWBVHNode* __restrict__ nodes, const TriGeom* __restri
     WatertightRay wray = MakeWatertightRay(ray.d);
 
     int stackPtr = 0;
-    uint32_t nodeIdx = 0u;
+    uint32_t nodeIdx = SelectTemporalRoot(motionRes, rayTime);
     bool haveNode = true;
 
     while (haveNode || stackPtr > 0) {
@@ -583,11 +585,11 @@ OccludedCWBVHShared(const CWBVHNode* __restrict__ nodes, const TriGeom* __restri
                 v2 = triGeom[tIdx].v2;
                 triFlags = triGeom[tIdx].flags;
 #endif
-                if (triMotion != nullptr && rayTime > 0.0f) {
-                    const TriGeomMotion& tm = triMotion[tIdx];
-                    v0 += tm.dv0 * rayTime;
-                    v1 += tm.dv1 * rayTime;
-                    v2 += tm.dv2 * rayTime;
+                if (motionRes != nullptr && motionRes->GetTriMotionMode() != TriMotionMode::kNone) {
+                    TriVerts mv = EvalMotionTriVerts(triGeom, triMotion, motionRes, tIdx, rayTime);
+                    v0 = mv.v0;
+                    v1 = mv.v1;
+                    v2 = mv.v2;
                 }
                 if ((triFlags & kTriFlagAlphaMask) == 0u) {
                     if (IntersectTriangleWatertightPrecomputed(ray, wray, v0, v1, v2, tIdx,
@@ -637,7 +639,8 @@ PBRT_D RayHit IntersectTLASShared(
     uint32_t* __restrict__ gOverflowMaskTMin = nullptr, uint32_t globalThreadIdx = 0u,
     uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {}, uint32_t alphaHash = 0u,
     uint16_t* __restrict__ sStackTMin = nullptr,
-    const GpuInstanceMotion* __restrict__ instMotion = nullptr, float rayTime = 0.0f,
+    const TriGeomMotion* __restrict__ triMotion = nullptr,
+    const GpuMotionResources* __restrict__ motionRes = nullptr, float rayTime = 0.0f,
     uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t filterObjId = 0u) {
     RayHit best;
     best.t = ray.tMax;
@@ -661,7 +664,7 @@ PBRT_D RayHit IntersectTLASShared(
     uint32_t curInstIdx = 0xFFFFFFFFu;
     uint32_t pendingInstBits = 0u;
     uint32_t pendingInstBase = 0u;
-    uint32_t nodeIdx = 0u;
+    uint32_t nodeIdx = SelectTemporalRoot(motionRes, rayTime);
     bool haveNode = true;
 
     auto enterNextInstance = [&]() {
@@ -673,18 +676,14 @@ PBRT_D RayHit IntersectTLASShared(
 #else
         const GpuInstance inst = instances[instIdx];
 #endif
-        float worldToObjMat[12];
-        if (instMotion != nullptr && rayTime > 0.0f) {
-            float objToWorldMat[12];
-            LerpMatrix3x4(inst.objToWorld, instMotion[instIdx].objToWorldEnd, rayTime,
-                          objToWorldMat);
-            InvertAffine3x4(objToWorldMat, worldToObjMat);
+        if (InstanceHasMotionKeys(motionRes, inst.instanceId)) {
+            TransformedRayPair tr = TransformRayToMotionInstanceObj(
+                motionRes, inst.instanceId, rayTime, worldRay.o, worldRay.d);
+            activeRay = Ray(tr.o, tr.d, worldRay.tMax);
         } else {
-            for (int k = 0; k < 12; ++k)
-                worldToObjMat[k] = inst.worldToObj[k];
+            activeRay = Ray(TransformPoint3x4(inst.worldToObj, worldRay.o),
+                            TransformVector3x4(inst.worldToObj, worldRay.d), worldRay.tMax);
         }
-        activeRay = Ray(TransformPoint3x4(worldToObjMat, worldRay.o),
-                        TransformVector3x4(worldToObjMat, worldRay.d), worldRay.tMax);
         activeInvDir =
             Vec3f(safeInv(activeRay.d.x), safeInv(activeRay.d.y), safeInv(activeRay.d.z));
         activeOct = (activeInvDir.x < 0.0f ? 1u : 0u) | (activeInvDir.y < 0.0f ? 2u : 0u) |
@@ -795,6 +794,13 @@ PBRT_D RayHit IntersectTLASShared(
                     v2 = triGeom[tIdx].v2;
                     triFlags = triGeom[tIdx].flags;
 #endif
+                    if (motionRes != nullptr && motionRes->hasBlasTriMotion != 0u) {
+                        TriVerts mv =
+                            EvalMotionTriVerts(triGeom, triMotion, motionRes, tIdx, rayTime);
+                        v0 = mv.v0;
+                        v1 = mv.v1;
+                        v2 = mv.v2;
+                    }
                     if ((triFlags & kTriFlagAlphaMask) == 0u) {
                         if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
                                                                    tIdx, &best)) {
@@ -834,13 +840,16 @@ PBRT_D RayHit IntersectTLASShared(
                 }
             } else {
                 if constexpr (kFilterObjId) {
-                    if (leafBits != 0u) {
-                        if (filterObjId > leafBase && (filterObjId - 1u - leafBase) < 32u) {
-                            leafBits &= (1u << (filterObjId - 1u - leafBase));
-                        } else {
-                            leafBits = 0u;
+                    uint32_t filteredBits = 0u;
+                    uint32_t tmpBits = leafBits;
+                    while (tmpBits != 0u) {
+                        uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(tmpBits)) - 1);
+                        tmpBits &= ~(1u << b);
+                        if (instances[leafBase + b].instanceId + 1u == filterObjId) {
+                            filteredBits |= (1u << b);
                         }
                     }
+                    leafBits = filteredBits;
                 }
                 if (leafBits != 0u) {
                     if (internalOrderMask != 0u) {
@@ -885,7 +894,8 @@ PBRT_D bool OccludedTLASShared(
     uint32_t* __restrict__ gOverflowBase = nullptr,
     uint32_t* __restrict__ gOverflowMaskTMin = nullptr, uint32_t globalThreadIdx = 0u,
     uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {}, uint32_t alphaHash = 0u,
-    const GpuInstanceMotion* __restrict__ instMotion = nullptr, float rayTime = 0.0f,
+    const TriGeomMotion* __restrict__ triMotion = nullptr,
+    const GpuMotionResources* __restrict__ motionRes = nullptr, float rayTime = 0.0f,
     uint32_t* __restrict__ gOverflowCount = nullptr) {
     if (tlasNodes == nullptr || instances == nullptr || blasNodes == nullptr) return false;
 
@@ -906,7 +916,7 @@ PBRT_D bool OccludedTLASShared(
     int stackPtr = 0;
     uint32_t pendingInstBits = 0u;
     uint32_t pendingInstBase = 0u;
-    uint32_t nodeIdx = 0u;
+    uint32_t nodeIdx = SelectTemporalRoot(motionRes, rayTime);
     bool haveNode = true;
 
     auto enterNextInstance = [&]() {
@@ -918,18 +928,14 @@ PBRT_D bool OccludedTLASShared(
 #else
         const GpuInstance inst = instances[instIdx];
 #endif
-        float worldToObjMat[12];
-        if (instMotion != nullptr && rayTime > 0.0f) {
-            float objToWorldMat[12];
-            LerpMatrix3x4(inst.objToWorld, instMotion[instIdx].objToWorldEnd, rayTime,
-                          objToWorldMat);
-            InvertAffine3x4(objToWorldMat, worldToObjMat);
+        if (InstanceHasMotionKeys(motionRes, inst.instanceId)) {
+            TransformedRayPair tr = TransformRayToMotionInstanceObj(
+                motionRes, inst.instanceId, rayTime, worldRay.o, worldRay.d);
+            activeRay = Ray(tr.o, tr.d, worldRay.tMax);
         } else {
-            for (int k = 0; k < 12; ++k)
-                worldToObjMat[k] = inst.worldToObj[k];
+            activeRay = Ray(TransformPoint3x4(inst.worldToObj, worldRay.o),
+                            TransformVector3x4(inst.worldToObj, worldRay.d), worldRay.tMax);
         }
-        activeRay = Ray(TransformPoint3x4(worldToObjMat, worldRay.o),
-                        TransformVector3x4(worldToObjMat, worldRay.d), worldRay.tMax);
         activeInvDir =
             Vec3f(safeInv(activeRay.d.x), safeInv(activeRay.d.y), safeInv(activeRay.d.z));
         activeOct = (activeInvDir.x < 0.0f ? 1u : 0u) | (activeInvDir.y < 0.0f ? 2u : 0u) |
@@ -1025,6 +1031,13 @@ PBRT_D bool OccludedTLASShared(
                     v2 = triGeom[tIdx].v2;
                     triFlags = triGeom[tIdx].flags;
 #endif
+                    if (motionRes != nullptr && motionRes->hasBlasTriMotion != 0u) {
+                        TriVerts mv =
+                            EvalMotionTriVerts(triGeom, triMotion, motionRes, tIdx, rayTime);
+                        v0 = mv.v0;
+                        v1 = mv.v1;
+                        v2 = mv.v2;
+                    }
                     if ((triFlags & kTriFlagAlphaMask) == 0u) {
                         if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
                                                                    tIdx, nullptr)) {

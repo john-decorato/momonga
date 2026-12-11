@@ -3,7 +3,7 @@
 ## Session pickup
 
 - Read this file (`docs/ROADMAP.md`) for the current milestone order and acceptance targets, and read [`../decisions.tsv`](../decisions.tsv) for recorded choices and measurements.
-- Pick up at milestone **P2.5** (`Camera, Multi-Element Lenses, Motion Blur & Ray Differentials`), which is the next pending item after **P2.4**.
+- Pick up at milestone **P3.1** (`Geometry, Instancing, Animation & Subdivision`), which is the next pending item after **P2.5**.
 - Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
 
 ## Milestone status
@@ -23,8 +23,8 @@
 | P2.2 | Hair, Layered, SSS & Thin-Film Overhaul | Done | `main` | Polarized Airy thin-film, full Chiang hair + curve `h`, Guo stochastic `LayeredBxDF`, 128-step Dwivedi/Burley SSS with `objectId` filtering |
 | P2.3 | Lighting, Light BVH, Environment Maps, Sky & IES | Done | `main` | Unified Light BVH + analytic visibility/MIS, IES A/B/C + gobo across loaders/CLI, O(1) alias env + portals + Hillaire sky + aerial perspective |
 | P2.4 | Participating Media, Sparse Volumes & Nested Dielectrics | Done | `main` | Sparse FP16 brick volumes (`.vdb`/`.nvdb`/multi-ch `.vol`), affine transforms & instancing, 8-slot 32-bit ref-counted `MediumStack` + `kInterface` colored shadows, Miller spectral tracking, capless HDDA+RR, Planck * $\sigma_a$, 5 phase functions, equiangular MIS, emissive-volume NEE, `volumeMaxDepth`, volume AOVs |
-| P2.5 | Camera, Multi-Element Lenses, Motion Blur & Ray Differentials | Next | Pending | Depends on P1.2, P1.4 |
-| P3.1 | Geometry, Instancing, Animation & Subdivision | Pending | Pending | Depends on P1.2 |
+| P2.5 | Camera, Multi-Element Lenses, Motion Blur & Ray Differentials | Done | `main` | Unified `.dat`/`.zmx`/preset lens compiler, thick-lens focus solver, 64-zone exit-pupil radiometry, clipped-ray compaction, fisheye/ODS/tilt-shift/radial/cat's-eye/bokeh, SE(3) SLERP + `OptixSRTMotionTransform`, >2 keyframes + `[shutterOpen, shutterClose]`, vertex normal deltas + motion `uvScale`, combined deform+instance motion, STBVH temporal splits, full `GpuRayDiff` + anisotropic `tex2DGrad` (`maxAnisotropy=8`) |
+| P3.1 | Geometry, Instancing, Animation & Subdivision | Next | Pending | Depends on P1.2 |
 | P3.2 | Texture Pipeline & Procedural Shader Graph | Pending | Pending | Depends on P2.1 |
 | P3.3 | Scene Format Loaders Parity | Pending | Pending | Depends on P2.1, P3.1, P3.2 |
 | P4.1 | Advanced Light Transport & Production Passes | Pending | Pending | Depends on P1.1, P1.3, P1.4, P2.4 |
@@ -201,7 +201,7 @@
     - Replace unweighted RGB averages with Miller et al. (2019) / PBRT v4 path-throughput-weighted spectral tracking (`r_u`/`r_l`), remove 128/256 hard step caps (use RR + hierarchical HDDA), include temperature in majorants, multiply blackbody emission by $\sigma_a(x)$ with true Planck radiance, honor `med.emission` in heterogeneous grids, and remove `maxDist` horizon cutoff on unbounded fog.
     - Add **Equiangular Sampling**, dedicated volume bounce depth limit, volume/primary-scatter AOVs, emissive-volume NEE, and phase functions (dual-HG, Rayleigh, Mie, HG-Draine, spatially varying `g`).
 
-### [ ] P2.5 Camera, Multi-Element Lenses, Motion Blur & Ray Differentials
+### [x] P2.5 Camera, Multi-Element Lenses, Motion Blur & Ray Differentials
 12. **Realistic Multi-Element Camera** ([realistic_camera.cuh](../src/camera/realistic_camera.cuh), [lens_presets.hpp](../src/camera/lens_presets.hpp)):
     - Add PBRT `.dat` / Zemax lens file parser, Gaussian/binary-search focus adjustment (`focalDistance`), stop aperture scaling (`lensRadius`/`aperturediameter`), PBRT per-zone exit-pupil bounding + exact solid-angle radiometry (independent of `vignetteStrength`), skip launching clipped zero-weight rays, configurable sensor size/`screenWindow`/`flipX`, and spectral lens dispersion (chromatic aberration).
 13. **SE(3) SLERP Motion Blur & Ray Differentials** ([bvh_common.cuh](../src/accel/bvh_common.cuh), [wavefront_hit_shade.cuh](../src/gpu/wavefront_hit_shade.cuh)):

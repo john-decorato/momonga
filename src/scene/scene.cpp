@@ -20,16 +20,173 @@ Mat4f MakeEulerLightToWorld(const Vec3f& eulerDeg) {
 
 } // namespace
 
+void SceneResource::UploadMotionResources(const SceneData& scene) {
+    dMotionInstKeys_.Free();
+    dMotionInstKeyRanges_.Free();
+    dMotionTriKeyVerts_.Free();
+    dMotionTriKeyNormals_.Free();
+    dMotionResources_.Free();
+
+    if (!hasGeomMotionBlur_) {
+        return;
+    }
+
+    float tStart = scene.motionTimeStart;
+    float tEnd = scene.motionTimeEnd;
+    if (tEnd <= tStart) {
+        tStart = 0.0f;
+        tEnd = 1.0f;
+    }
+
+    GpuMotionResources desc{};
+    desc.timeStart = tStart;
+    desc.timeEnd = tEnd;
+    desc.temporalBinCount = 1u;
+    for (uint32_t& r : desc.temporalRootNodes) {
+        r = 0u;
+    }
+
+    const bool hasKeyInst = (!scene.instances.empty() && scene.instanceKeyTransforms.size() >= 2u &&
+                             scene.instanceKeyTransforms[0].size() == scene.instances.size());
+    const bool hasEndInst = (!hasKeyInst && !scene.instances.empty() &&
+                             scene.instanceEndTransforms.size() == scene.instances.size());
+    if (hasKeyInst || hasEndInst) {
+        const size_t canonicalCount = scene.instances.size() + (scene.mesh.geom.empty() ? 0u : 1u);
+        std::vector<GpuDecomposedTransform> flatKeys;
+        std::vector<GpuMotionKeyRange> ranges(canonicalCount, GpuMotionKeyRange{0u, 0u});
+        for (size_t ii = 0; ii < scene.instances.size(); ++ii) {
+            AnimatedTransform anim;
+            if (hasKeyInst) {
+                std::vector<Mat4f> mats(scene.instanceKeyTransforms.size());
+                for (size_t k = 0; k < scene.instanceKeyTransforms.size(); ++k) {
+                    mats[k] = (ii < scene.instanceKeyTransforms[k].size())
+                                  ? scene.instanceKeyTransforms[k][ii]
+                                  : scene.instances[ii].objToWorld;
+                }
+                anim = AnimatedTransform::FromMatrices(mats, tStart, tEnd);
+            } else {
+                std::vector<Mat4f> mats = {scene.instances[ii].objToWorld,
+                                           scene.instanceEndTransforms[ii]};
+                anim = AnimatedTransform::FromMatrices(mats, tStart, tEnd);
+            }
+            if (anim.HasMotion()) {
+                uint32_t off = static_cast<uint32_t>(flatKeys.size());
+                uint32_t cnt = static_cast<uint32_t>(anim.keys.size());
+                flatKeys.insert(flatKeys.end(), anim.keys.begin(), anim.keys.end());
+                ranges[ii] = GpuMotionKeyRange{off, cnt};
+            }
+        }
+        if (!flatKeys.empty()) {
+            dMotionInstKeys_.Upload(flatKeys);
+            dMotionInstKeyRanges_.Upload(ranges);
+            desc.instKeys = dMotionInstKeys_.Data();
+            desc.instKeyRanges = dMotionInstKeyRanges_.Data();
+            desc.instCount = static_cast<uint32_t>(canonicalCount);
+        }
+    }
+
+    const uint32_t origTriCount = static_cast<uint32_t>(scene.mesh.geom.size());
+    const bool hasFlatKeyVerts =
+        (scene.instances.empty() && origTriCount > 0u && scene.triKeyVerts.size() >= 2u &&
+         scene.triKeyVerts[0].size() == static_cast<size_t>(origTriCount) * 3u);
+    const bool hasFlatTriMotion2 = (scene.instances.empty() && origTriCount > 0u &&
+                                    (scene.triMotion.size() == scene.mesh.geom.size() ||
+                                     scene.triNormalMotion.size() == scene.mesh.geom.size()));
+
+    if (hasFlatKeyVerts) {
+        const uint32_t numKeys = static_cast<uint32_t>(scene.triKeyVerts.size());
+        const size_t vertsPerKey = static_cast<size_t>(origTriCount) * 3u;
+        std::vector<Vec3f> packedVerts(static_cast<size_t>(numKeys) * vertsPerKey);
+        for (uint32_t k = 0u; k < numKeys; ++k) {
+            std::copy(scene.triKeyVerts[k].begin(), scene.triKeyVerts[k].end(),
+                      packedVerts.begin() +
+                          static_cast<ptrdiff_t>(static_cast<size_t>(k) * vertsPerKey));
+        }
+        dMotionTriKeyVerts_.Upload(packedVerts);
+        desc.triKeyVerts = dMotionTriKeyVerts_.Data();
+        desc.triCount = origTriCount;
+        desc.triKeyCount = numKeys;
+
+        if (scene.triKeyNormals.size() == numKeys && scene.triKeyNormals[0].size() == vertsPerKey) {
+            std::vector<Normal3f> packedNorms(static_cast<size_t>(numKeys) * vertsPerKey);
+            for (uint32_t k = 0u; k < numKeys; ++k) {
+                std::copy(scene.triKeyNormals[k].begin(), scene.triKeyNormals[k].end(),
+                          packedNorms.begin() +
+                              static_cast<ptrdiff_t>(static_cast<size_t>(k) * vertsPerKey));
+            }
+            dMotionTriKeyNormals_.Upload(packedNorms);
+            desc.triKeyNormals = dMotionTriKeyNormals_.Data();
+        }
+    } else if (hasFlatTriMotion2) {
+        desc.triCount = origTriCount;
+        desc.triKeyCount = 2u;
+    }
+
+    desc.triNormalMotion =
+        usingOptix_ ? optix_.DeviceTriNormalMotion() : accel_.DeviceTriNormalMotion();
+    desc.hasBlasTriMotion =
+        (usingOptix_ ? optix_.HasBlasTriMotion() : accel_.HasBlasTriMotion()) ? 1u : 0u;
+
+    if (!usingOptix_) {
+        desc.temporalBinCount = std::max(1u, std::min(8u, accel_.TemporalBinCount()));
+        const uint32_t* roots = accel_.TemporalRootNodes();
+        for (uint32_t b = 0u; b < 8u; ++b) {
+            desc.temporalRootNodes[b] = roots[b];
+        }
+    }
+
+    dMotionResources_.Upload(&desc, 1u);
+}
+
 void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhCachePath,
                                  RayTraceBackend requestedBackend) {
     loadedFromCache_ = false;
     usingOptix_ = false;
+    const bool hasFlatKeyVerts =
+        (scene.instances.empty() && !scene.mesh.geom.empty() && scene.triKeyVerts.size() >= 2u &&
+         scene.triKeyVerts[0].size() == scene.mesh.geom.size() * 3u);
     const bool hasTriMotion =
         (!scene.triMotion.empty() && scene.triMotion.size() == scene.mesh.geom.size());
-    const bool hasInstMotion =
+    const bool hasTriNormalMotion =
+        (!scene.triNormalMotion.empty() && scene.triNormalMotion.size() == scene.mesh.geom.size());
+    const bool hasKeyInstMotion =
+        (!scene.instances.empty() && scene.instanceKeyTransforms.size() >= 2u &&
+         scene.instanceKeyTransforms[0].size() == scene.instances.size());
+    const bool hasEndInstMotion =
         (!scene.instanceEndTransforms.empty() &&
          scene.instanceEndTransforms.size() == scene.instances.size() && !scene.instances.empty());
-    hasGeomMotionBlur_ = hasTriMotion || hasInstMotion;
+    bool hasBlasMotion = false;
+    for (size_t bi = 0; bi < scene.blasMeshes.size(); ++bi) {
+        if (!scene.blasMeshes[bi].geom.empty()) {
+            if (bi < scene.blasTriMotion.size() &&
+                scene.blasTriMotion[bi].size() == scene.blasMeshes[bi].geom.size()) {
+                hasBlasMotion = true;
+            }
+            if (bi < scene.blasTriNormalMotion.size() &&
+                scene.blasTriNormalMotion[bi].size() == scene.blasMeshes[bi].geom.size()) {
+                hasBlasMotion = true;
+            }
+        }
+    }
+    const bool hasInstMotion = hasKeyInstMotion || hasEndInstMotion;
+    hasGeomMotionBlur_ =
+        hasFlatKeyVerts || hasTriMotion || hasTriNormalMotion || hasInstMotion || hasBlasMotion;
+
+    FlatMotionBuildDesc flatMotionDesc{};
+    flatMotionDesc.triMotion = hasTriMotion ? &scene.triMotion : nullptr;
+    flatMotionDesc.triNormalMotion = hasTriNormalMotion ? &scene.triNormalMotion : nullptr;
+    flatMotionDesc.triKeyVerts = hasFlatKeyVerts ? &scene.triKeyVerts : nullptr;
+    flatMotionDesc.timeStart = scene.motionTimeStart;
+    flatMotionDesc.timeEnd = scene.motionTimeEnd;
+
+    TwoLevelMotionBuildDesc tlMotionDesc{};
+    tlMotionDesc.instanceEndTransforms = hasEndInstMotion ? &scene.instanceEndTransforms : nullptr;
+    tlMotionDesc.instanceKeyTransforms = hasKeyInstMotion ? &scene.instanceKeyTransforms : nullptr;
+    tlMotionDesc.blasTriMotion = scene.blasTriMotion.empty() ? nullptr : &scene.blasTriMotion;
+    tlMotionDesc.blasTriNormalMotion =
+        scene.blasTriNormalMotion.empty() ? nullptr : &scene.blasTriNormalMotion;
+    tlMotionDesc.timeStart = scene.motionTimeStart;
+    tlMotionDesc.timeEnd = scene.motionTimeEnd;
 
     const bool hasExtraPrims = (!scene.curves.empty() || !scene.spherePrims.empty());
     bool tryOptix = false;
@@ -55,16 +212,15 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
         accel_.Clear();
         bool ok = false;
         if (!scene.instances.empty()) {
-            ok = optix_.BuildTwoLevel(scene.mesh, scene.blasMeshes, scene.instances,
-                                      hasInstMotion ? &scene.instanceEndTransforms : nullptr,
-                                      curvesPtr, spheresPtr);
+            ok = optix_.BuildTwoLevelMotion(scene.mesh, scene.blasMeshes, scene.instances,
+                                            tlMotionDesc, curvesPtr, spheresPtr);
         } else {
-            ok = optix_.BuildFlat(scene.mesh, hasTriMotion ? &scene.triMotion : nullptr, curvesPtr,
-                                  spheresPtr);
+            ok = optix_.BuildFlatMotion(scene.mesh, flatMotionDesc, curvesPtr, spheresPtr);
         }
         if (ok) {
             lightBvh_.BuildAndUpload(std::move(expandedAreaLights), scene.punctualLights, texPtr);
             usingOptix_ = true;
+            UploadMotionResources(scene);
             UpdateInstanceLightOffsets(scene);
             Bounds3f wb = optix_.WorldBounds();
             worldBounds_ = wb;
@@ -83,7 +239,14 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     const uint64_t fp = ComputeSceneAccelFingerprint(
         scene.mesh, scene.blasMeshes, scene.instances, expandedAreaLights,
         hasTriMotion ? &scene.triMotion : nullptr,
-        hasInstMotion ? &scene.instanceEndTransforms : nullptr, &scene.punctualLights);
+        hasEndInstMotion ? &scene.instanceEndTransforms : nullptr, &scene.punctualLights,
+        scene.motionTimeStart, scene.motionTimeEnd,
+        hasTriNormalMotion ? &scene.triNormalMotion : nullptr,
+        hasFlatKeyVerts ? &scene.triKeyVerts : nullptr,
+        scene.triKeyNormals.empty() ? nullptr : &scene.triKeyNormals,
+        hasKeyInstMotion ? &scene.instanceKeyTransforms : nullptr,
+        scene.blasTriMotion.empty() ? nullptr : &scene.blasTriMotion,
+        scene.blasTriNormalMotion.empty() ? nullptr : &scene.blasTriNormalMotion);
     if (!bvhCachePath.empty()) {
         auto t0 = std::chrono::high_resolution_clock::now();
         if (LoadBVHCache(bvhCachePath, fp, &accel_, &lightBvh_)) {
@@ -96,15 +259,15 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
 
     if (!loadedFromCache_) {
         if (!scene.instances.empty()) {
-            if (hasInstMotion) {
-                accel_.BuildAndUploadTwoLevelWithMotion(
-                    scene.mesh, scene.blasMeshes, scene.instances, scene.instanceEndTransforms);
+            if (hasInstMotion || hasBlasMotion) {
+                accel_.BuildAndUploadTwoLevelWithMotionDesc(scene.mesh, scene.blasMeshes,
+                                                            scene.instances, tlMotionDesc);
             } else {
                 accel_.BuildAndUploadTwoLevel(scene.mesh, scene.blasMeshes, scene.instances);
             }
         } else {
-            if (hasTriMotion) {
-                accel_.BuildAndUploadWithMotion(scene.mesh, scene.triMotion);
+            if (hasFlatKeyVerts || hasTriMotion || hasTriNormalMotion) {
+                accel_.BuildAndUploadWithMotionDesc(scene.mesh, flatMotionDesc);
             } else {
                 accel_.BuildAndUpload(scene.mesh);
             }
@@ -117,6 +280,7 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
         }
     }
 
+    UploadMotionResources(scene);
     UpdateInstanceLightOffsets(scene);
     Bounds3f wb = accel_.WorldBounds();
     worldBounds_ = wb;
@@ -131,6 +295,12 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
 
 void SceneResource::RefitInstances(const SceneData& scene) {
     if (scene.instances.empty()) return;
+    hasGeomMotionBlur_ = false;
+    dMotionInstKeys_.Free();
+    dMotionInstKeyRanges_.Free();
+    dMotionTriKeyVerts_.Free();
+    dMotionTriKeyNormals_.Free();
+    dMotionResources_.Free();
     Bounds3f wb;
     if (usingOptix_) {
         if (!optix_.RefitTLAS(scene.instances)) {
@@ -164,6 +334,12 @@ void SceneResource::RefitInstances(const SceneData& scene) {
 
 void SceneResource::RefitFlatMesh(const SceneData& scene) {
     if (scene.mesh.geom.empty()) return;
+    hasGeomMotionBlur_ = false;
+    dMotionInstKeys_.Free();
+    dMotionInstKeyRanges_.Free();
+    dMotionTriKeyVerts_.Free();
+    dMotionTriKeyNormals_.Free();
+    dMotionResources_.Free();
     if (usingOptix_) {
         if (!optix_.RefitFlat(scene.mesh)) {
             RebuildAccel(scene, "", RayTraceBackend::kOptiX);
@@ -509,9 +685,15 @@ void SceneResource::BuildSpecularPrims(const SceneData& scene) {
             sortedStarts.erase(std::unique(sortedStarts.begin(), sortedStarts.end()),
                                sortedStarts.end());
 
+            std::vector<uint8_t> seenInst;
             for (uint32_t instIdx = 0u; instIdx < static_cast<uint32_t>(tl.instances.size());
                  ++instIdx) {
                 const GpuInstance& inst = tl.instances[instIdx];
+                if (inst.instanceId >= seenInst.size()) {
+                    seenInst.resize(static_cast<size_t>(inst.instanceId) + 1u, 0u);
+                }
+                if (seenInst[inst.instanceId] != 0u) continue;
+                seenInst[inst.instanceId] = 1u;
                 uint32_t triStart = inst.blasTriOffset;
                 auto it = std::upper_bound(sortedStarts.begin(), sortedStarts.end(), triStart);
                 uint32_t triEnd =
@@ -531,9 +713,18 @@ void SceneResource::BuildSpecularPrims(const SceneData& scene) {
         const auto& geomVec = usingOptix_ ? scene.mesh.geom : accel_.HostReorderedGeom();
         const auto& shadingVec = usingOptix_ ? scene.mesh.shading : accel_.HostReorderedShading();
         const size_t nTris = std::min(geomVec.size(), shadingVec.size());
+        const bool dedupBins = (!usingOptix_ && accel_.TemporalBinCount() > 1u);
+        std::vector<uint8_t> seenOrig;
         for (size_t i = 0; i < nTris; ++i) {
             if (!isSmoothSpec(shadingVec[i].matId)) continue;
             const TriGeom& tg = geomVec[i];
+            if (dedupBins) {
+                if (tg.origTriIdx >= seenOrig.size()) {
+                    seenOrig.resize(static_cast<size_t>(tg.origTriIdx) + 1u, 0u);
+                }
+                if (seenOrig[tg.origTriIdx] != 0u) continue;
+                seenOrig[tg.origTriIdx] = 1u;
+            }
             pushTri(static_cast<uint32_t>(i), 0xFFFFFFFFu, tg.v0, tg.v1, tg.v2);
         }
     }
@@ -896,7 +1087,7 @@ DeviceSceneView SceneResource::View() const {
     v.spherePrims = dSpherePrims_.Data();
     v.spherePrimCount = spherePrimCount_;
     v.triMotion = usingOptix_ ? optix_.DeviceTriMotion() : accel_.DeviceTriMotion();
-    v.instanceMotion = usingOptix_ ? optix_.DeviceInstanceMotion() : accel_.DeviceInstanceMotion();
+    v.motionRes = hasGeomMotionBlur_ ? dMotionResources_.Data() : nullptr;
     v.hasGeomMotionBlur = hasGeomMotionBlur_ ? 1u : 0u;
     v.specularPrims = dSpecularPrims_.Data();
     v.specularPrimCount = specularPrimCount_;

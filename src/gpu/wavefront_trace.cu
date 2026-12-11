@@ -42,11 +42,206 @@ __global__ __launch_bounds__(1, 1) void ResetSssStepKernel(uint32_t* sssWalkCoun
     *sssRayCursor = 0u;
 }
 
+struct GeneratedCamRay {
+    Point3f orig;
+    Vec3f dir;
+    float weight;
+    bool valid;
+    bool dispersed;
+};
+
+PBRT_D_NOINLINE GeneratedCamRay GenerateSpecialCameraRayDev(
+    CameraType camType, float aspect, float fisheyeFovRad, float interocularDist, float lensRadius,
+    float focalDistance, int apertureBlades, float apertureRotation,
+    const GpuCameraResources* camRes, Point3f camPos, Vec3f camFwd, Vec3f camRight, Vec3f camUp,
+    float uPx, float vPx, float sx, float sy, Vec2f uLens) {
+    GeneratedCamRay out{camPos, camFwd, 1.0f, true, false};
+    if (camType == CameraType::kFisheye) {
+        float nx = (uPx - 0.5f) * 2.0f * fmaxf(aspect, 1.0f);
+        float ny = (0.5f - vPx) * 2.0f * fmaxf(1.0f / aspect, 1.0f);
+        float r = sqrtf(nx * nx + ny * ny);
+        if (r > 1.0f) {
+            out.valid = false;
+            return out;
+        }
+        float theta = r * 0.5f * fisheyeFovRad;
+        float sinT = sinf(theta);
+        float cosT = cosf(theta);
+        float cosPhi = (r > 1e-6f) ? (nx / r) : 1.0f;
+        float sinPhi = (r > 1e-6f) ? (ny / r) : 0.0f;
+        out.orig = camPos;
+        out.dir = Normalize(camFwd * cosT + (camRight * cosPhi + camUp * sinPhi) * sinT);
+        return out;
+    }
+    if (camType == CameraType::kSphericalStereo) {
+        bool isLeft = (vPx < 0.5f);
+        float eyeSign = isLeft ? -1.0f : 1.0f;
+        float vEye = isLeft ? (vPx * 2.0f) : ((vPx - 0.5f) * 2.0f);
+        float theta = kPi * Clamp(vEye, 0.0f, 1.0f);
+        float phi = (uPx - 0.5f) * 2.0f * kPi;
+        float sinT = sinf(theta);
+        float cosT = cosf(theta);
+        float sinP = sinf(phi);
+        float cosP = cosf(phi);
+        Vec3f gazeRight = camRight * cosP - camFwd * sinP;
+        out.orig = camPos + gazeRight * (0.5f * interocularDist * eyeSign);
+        out.dir = Normalize(camFwd * (sinT * cosP) + camRight * (sinT * sinP) + camUp * cosT);
+        return out;
+    }
+    if (camType == CameraType::kEnvironment) {
+        float theta = kPi * vPx;
+        float phi = 2.0f * kPi * uPx;
+        float sinTheta = sinf(theta);
+        out.orig = camPos;
+        out.dir = Normalize(camRight * (sinTheta * sinf(phi)) + camUp * cosf(theta) +
+                            camFwd * (sinTheta * cosf(phi)));
+        return out;
+    }
+    out.orig = camPos + camRight * sx + camUp * sy;
+    out.dir = camFwd;
+    if (lensRadius > 0.0f) {
+        Vec2f pLensUnit(0.0f);
+        if (camRes != nullptr && camRes->bokehAlias != nullptr && camRes->bokehW > 0u &&
+            camRes->bokehH > 0u) {
+            AliasTable2DDesc desc{0u, camRes->bokehW, camRes->bokehH, 1.0f};
+            Vec2f uv = SampleAliasTable2D(camRes->bokehAlias, desc, uLens, nullptr);
+            pLensUnit = Vec2f(uv.x * 2.0f - 1.0f, (1.0f - uv.y) * 2.0f - 1.0f);
+        } else {
+            pLensUnit = SamplePolygonalAperture(uLens, apertureBlades, apertureRotation);
+        }
+        Vec2f pLens = lensRadius * pLensUnit;
+        Point3f pFocus = out.orig + camFwd * focalDistance;
+        out.orig = camPos + camRight * pLens.x + camUp * pLens.y;
+        out.dir = Normalize(pFocus - out.orig);
+    }
+    return out;
+}
+
+PBRT_D_NOINLINE GeneratedCamRay GeneratePerspectiveOpticalRayDev(
+    float tanHalfFov, float shiftX, float shiftY, float tiltXRad, float tiltYRad, float radialK1,
+    float radialK2, float catsEyeStrength, float vignetteStrength, float lensRadius,
+    float focalDistance, int apertureBlades, float apertureRotation,
+    const GpuCameraResources* camRes, Point3f camPos, Vec3f camFwd, Vec3f camRight, Vec3f camUp,
+    float sx, float sy, Vec2f uLens) {
+    GeneratedCamRay out{camPos, camFwd, 1.0f, true, false};
+    float sxEff = sx + shiftX;
+    float syEff = sy + shiftY;
+    if (radialK1 != 0.0f || radialK2 != 0.0f) {
+        float r2 = sxEff * sxEff + syEff * syEff;
+        float scale = 1.0f + radialK1 * r2 + radialK2 * r2 * r2;
+        if (scale <= 0.05f) {
+            out.valid = false;
+            return out;
+        }
+        sxEff *= scale;
+        syEff *= scale;
+    }
+
+    float cx = sxEff * tanHalfFov;
+    float cy = syEff * tanHalfFov;
+    Vec3f rayCam = camFwd + camRight * cx + camUp * cy;
+    out.dir = Normalize(rayCam);
+    if (vignetteStrength > 0.0f) {
+        float cosAxis = Clamp(Dot(out.dir, camFwd), 0.0f, 1.0f);
+        float cos4 = cosAxis * cosAxis;
+        cos4 = cos4 * cos4;
+        out.weight = Lerp(Clamp(vignetteStrength, 0.0f, 1.0f), 1.0f, cos4);
+    }
+
+    if (lensRadius > 0.0f) {
+        Vec2f pLensUnit(0.0f);
+        if (camRes != nullptr && camRes->bokehAlias != nullptr && camRes->bokehW > 0u &&
+            camRes->bokehH > 0u) {
+            AliasTable2DDesc desc{0u, camRes->bokehW, camRes->bokehH, 1.0f};
+            Vec2f uv = SampleAliasTable2D(camRes->bokehAlias, desc, uLens, nullptr);
+            pLensUnit = Vec2f(uv.x * 2.0f - 1.0f, (1.0f - uv.y) * 2.0f - 1.0f);
+        } else {
+            pLensUnit = SamplePolygonalAperture(uLens, apertureBlades, apertureRotation);
+        }
+        if (catsEyeStrength > 0.0f) {
+            float cdx = pLensUnit.x - sxEff * catsEyeStrength;
+            float cdy = pLensUnit.y - syEff * catsEyeStrength;
+            if (cdx * cdx + cdy * cdy > 1.0f) {
+                out.valid = false;
+                return out;
+            }
+        }
+        float tFocus = focalDistance;
+        if (tiltXRad != 0.0f || tiltYRad != 0.0f) {
+            Vec3f nFocus =
+                Normalize(Vec3f(sinf(tiltYRad), sinf(tiltXRad), cosf(tiltXRad) * cosf(tiltYRad)));
+            float denom = cx * nFocus.x + cy * nFocus.y + nFocus.z;
+            if (denom > 1e-4f) {
+                tFocus = Clamp((focalDistance * nFocus.z) / denom, 1e-3f, 1e7f);
+            }
+        }
+        Point3f pFocus = camPos + rayCam * tFocus;
+        Vec2f pLens = lensRadius * pLensUnit;
+        out.orig = camPos + camRight * pLens.x + camUp * pLens.y;
+        out.dir = Normalize(pFocus - out.orig);
+    }
+    return out;
+}
+
+struct EvalCameraPose {
+    Point3f pos;
+    Vec3f fwd;
+    Vec3f right;
+    Vec3f up;
+};
+
+PBRT_D_NOINLINE EvalCameraPose EvaluateCameraPoseAtTimeDev(
+    Point3f startPos, Quaternion startQuat, Point3f endPos, Quaternion endQuat, float shutterOpen,
+    float shutterClose, uint32_t flipX, const GpuCameraResources* camRes, float rayTime) {
+    Point3f pos = startPos;
+    Quaternion q = startQuat;
+    if (camRes != nullptr && camRes->camKeys != nullptr && camRes->camKeyCount >= 2u) {
+        const GpuCameraKeyframe* keys = camRes->camKeys;
+        const uint32_t n = camRes->camKeyCount;
+        if (rayTime <= keys[0].time) {
+            pos = Point3f(keys[0].px, keys[0].py, keys[0].pz);
+            q = Quaternion{keys[0].qx, keys[0].qy, keys[0].qz, keys[0].qw};
+        } else if (rayTime >= keys[n - 1u].time) {
+            pos = Point3f(keys[n - 1u].px, keys[n - 1u].py, keys[n - 1u].pz);
+            q = Quaternion{keys[n - 1u].qx, keys[n - 1u].qy, keys[n - 1u].qz, keys[n - 1u].qw};
+        } else {
+            uint32_t lo = 0u;
+            uint32_t hi = n - 1u;
+            while (lo + 1u < hi) {
+                uint32_t mid = lo + ((hi - lo) >> 1u);
+                if (keys[mid].time <= rayTime) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            const GpuCameraKeyframe& k0 = keys[lo];
+            const GpuCameraKeyframe& k1 = keys[lo + 1u];
+            float dt = fmaxf(1e-8f, k1.time - k0.time);
+            float u = Clamp((rayTime - k0.time) / dt, 0.0f, 1.0f);
+            pos = Lerp(u, Point3f(k0.px, k0.py, k0.pz), Point3f(k1.px, k1.py, k1.pz));
+            q = Quaternion::Slerp({k0.qx, k0.qy, k0.qz, k0.qw}, {k1.qx, k1.qy, k1.qz, k1.qw}, u);
+        }
+    } else {
+        float span = shutterClose - shutterOpen;
+        float u = (span > 1e-8f) ? Clamp((rayTime - shutterOpen) / span, 0.0f, 1.0f)
+                                 : Clamp(rayTime, 0.0f, 1.0f);
+        pos = Lerp(u, startPos, endPos);
+        q = Quaternion::Slerp(startQuat, endQuat, u);
+    }
+
+    Vec3f camRight = q.Rotate(Vec3f(1.0f, 0.0f, 0.0f));
+    if (flipX != 0u) camRight = -camRight;
+    Vec3f camUp = q.Rotate(Vec3f(0.0f, 1.0f, 0.0f));
+    Vec3f camFwd = q.Rotate(Vec3f(0.0f, 0.0f, -1.0f));
+    return {pos, camFwd, camRight, camUp};
+}
+
 __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     GpuCamera cam, RenderTile tile, uint32_t sampleIdx, PixelFilterType pixelFilter,
     float filterRadius, float filterSigma, float filterB, float filterC,
-    const GpuVolumeResources* volumeRes, RayQueue::View outRays, FilmBuffer::View film,
-    bool adaptiveActive, bool enableSpectral) {
+    const GpuVolumeResources* volumeRes, const GpuCameraResources* camRes, RayQueue::View outRays,
+    FilmBuffer::View film, bool adaptiveActive, bool compactCameraRays, bool enableSpectral) {
     uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= tile.w || ly >= tile.h) return;
@@ -60,9 +255,6 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
         return;
     }
 
-    uint32_t raySlot = adaptiveActive ? WarpAtomicInc(outRays.count) : (ly * tile.w + lx);
-    if (raySlot >= outRays.capacity) return;
-
     uint32_t seed = HashCombine(pix, 0x9E3779B9u);
     uint32_t sampleKey = ComputeSampleKey(pix, cam.width, sampleIdx, film.samplerCfg);
     Vec2f jitter = SampleQmc2D(sampleKey, 0u, seed, film.samplerCfg);
@@ -70,22 +262,31 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
         SamplePixelFilterWeighted(pixelFilter, filterRadius, filterSigma, filterB, filterC, jitter);
     if (film.curFilterWeight != nullptr) film.curFilterWeight[pix] = fs.weight;
     if (film.filterWeightSum != nullptr) film.filterWeightSum[pix] += fs.weight;
+    if (film.pixelSamples != nullptr) film.pixelSamples[pix] += 1u;
 
     float uPx = (static_cast<float>(x) + 0.5f + fs.offset.x) / static_cast<float>(cam.width);
     float vPx = (static_cast<float>(y) + 0.5f + fs.offset.y) / static_cast<float>(cam.height);
     float sx = Lerp(uPx, cam.screenMinX, cam.screenMaxX);
     float sy = Lerp(vPx, cam.screenMaxY, cam.screenMinY);
 
-    float rayTime = 0.0f;
-    if (cam.hasMotion != 0u || cam.shutterClose > cam.shutterOpen) {
-        rayTime = SampleQmc1D(sampleKey, 4u, HashCombine(seed, 0xA24BAED4u), film.samplerCfg);
+    float rayTime = cam.shutterOpen;
+    if (cam.shutterClose > cam.shutterOpen) {
+        float uTime = SampleQmc1D(sampleKey, 4u, HashCombine(seed, 0xA24BAED4u), film.samplerCfg);
+        rayTime = Lerp(uTime, cam.shutterOpen, cam.shutterClose);
     }
-    Point3f camPos = (cam.hasMotion != 0u) ? Lerp(rayTime, cam.pos, cam.endPos) : cam.pos;
-    Vec3f camFwd =
-        (cam.hasMotion != 0u) ? Normalize(Lerp(rayTime, cam.forward, cam.endForward)) : cam.forward;
-    Vec3f camRight =
-        (cam.hasMotion != 0u) ? Normalize(Lerp(rayTime, cam.right, cam.endRight)) : cam.right;
-    Vec3f camUp = (cam.hasMotion != 0u) ? Normalize(Lerp(rayTime, cam.up, cam.endUp)) : cam.up;
+    Point3f camPos = cam.pos;
+    Vec3f camFwd = cam.forward;
+    Vec3f camRight = cam.right;
+    Vec3f camUp = cam.up;
+    if (cam.hasMotion != 0u) {
+        EvalCameraPose pose = EvaluateCameraPoseAtTimeDev(
+            cam.pos, cam.startQuat, cam.endPos, cam.endQuat, cam.shutterOpen, cam.shutterClose,
+            cam.flipX, camRes, rayTime);
+        camPos = pose.pos;
+        camFwd = pose.fwd;
+        camRight = pose.right;
+        camUp = pose.up;
+    }
 
     Point3f orig = camPos;
     Vec3f dir(0.0f, 0.0f, -1.0f);
@@ -100,63 +301,58 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     }
 
     if (camType == CameraType::kRealistic || cam.lensPresetId > 0u) {
-        uint32_t presetId = (cam.lensPresetId > 0u) ? cam.lensPresetId : 1u;
+        if (camRes == nullptr) return;
         Vec2f uLens = SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), film.samplerCfg);
-        float aspect = static_cast<float>(cam.height) / fmaxf(1.0f, static_cast<float>(cam.width));
-        Point3f locO(0.0f);
-        Vec3f locD(0.0f, 0.0f, 1.0f);
-        float lensW = 1.0f;
-        if (GenerateRealisticCameraRay(presetId, cam.apertureBlades, cam.apertureRotation, 36.0f,
-                                       aspect, uPx, vPx, uLens, &locO, &locD, &lensW, heroLambda,
-                                       &lensDispersed)) {
-            orig = camPos + camRight * locO.x + camUp * locO.y + camFwd * locO.z;
-            dir = Normalize(camRight * locD.x + camUp * locD.y + camFwd * locD.z);
-            camWeight = Lerp(Clamp(cam.vignetteStrength, 0.0f, 1.0f), 1.0f, lensW);
-        } else {
-            camWeight = 0.0f;
-            float cx = sx * cam.tanHalfFov;
-            float cy = sy * cam.tanHalfFov;
-            dir = Normalize(camFwd + camRight * cx + camUp * cy);
+        float filmXMm = -(sx + cam.shiftX) * cam.filmScaleMm;
+        float filmYMm = -(sy + cam.shiftY) * cam.filmScaleMm;
+        RealisticRaySample rs = GenerateRealisticCameraRay(
+            camRes, cam.apertureBlades, cam.apertureRotation, filmXMm, filmYMm, uLens, heroLambda);
+        if (!rs.valid) {
+            return;
         }
-    } else if (camType == CameraType::kEnvironment) {
-        float theta = kPi * vPx;
-        float phi = 2.0f * kPi * uPx;
-        float sinTheta = sinf(theta);
-        dir = Normalize(camRight * (sinTheta * sinf(phi)) + camUp * cosf(theta) +
-                        camFwd * (sinTheta * cosf(phi)));
-    } else if (camType == CameraType::kOrthographic) {
-        orig = camPos + camRight * sx + camUp * sy;
-        dir = camFwd;
-        if (cam.lensRadius > 0.0f) {
-            Vec2f uLens =
-                SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), film.samplerCfg);
-            Vec2f pLens = cam.lensRadius *
-                          SamplePolygonalAperture(uLens, cam.apertureBlades, cam.apertureRotation);
-            Point3f pFocus = orig + camFwd * cam.focalDistance;
-            orig = camPos + camRight * pLens.x + camUp * pLens.y;
-            dir = Normalize(pFocus - orig);
-        }
+        orig =
+            camPos + camRight * rs.localOrig.x + camUp * rs.localOrig.y + camFwd * rs.localOrig.z;
+        dir = Normalize(camRight * rs.localDir.x + camUp * rs.localDir.y + camFwd * rs.localDir.z);
+        camWeight = rs.weight;
+        lensDispersed = rs.dispersed;
+    } else if (camType != CameraType::kPerspective) {
+        Vec2f uLens =
+            (camType == CameraType::kOrthographic && cam.lensRadius > 0.0f)
+                ? SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), film.samplerCfg)
+                : Vec2f(0.5f, 0.5f);
+        float aspect = static_cast<float>(cam.width) / fmaxf(1.0f, static_cast<float>(cam.height));
+        GeneratedCamRay r = GenerateSpecialCameraRayDev(
+            camType, aspect, cam.fisheyeFovRad, cam.interocularDist, cam.lensRadius,
+            cam.focalDistance, cam.apertureBlades, cam.apertureRotation, camRes, camPos, camFwd,
+            camRight, camUp, uPx, vPx, sx, sy, uLens);
+        if (!r.valid) return;
+        orig = r.orig;
+        dir = r.dir;
+        camWeight = r.weight;
+    } else if (cam.lensRadius > 0.0f || cam.vignetteStrength > 0.0f || cam.shiftX != 0.0f ||
+               cam.shiftY != 0.0f || cam.tiltXRad != 0.0f || cam.tiltYRad != 0.0f ||
+               cam.radialK1 != 0.0f || cam.radialK2 != 0.0f || cam.catsEyeStrength > 0.0f) {
+        Vec2f uLens =
+            (cam.lensRadius > 0.0f)
+                ? SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), film.samplerCfg)
+                : Vec2f(0.5f, 0.5f);
+        GeneratedCamRay r = GeneratePerspectiveOpticalRayDev(
+            cam.tanHalfFov, cam.shiftX, cam.shiftY, cam.tiltXRad, cam.tiltYRad, cam.radialK1,
+            cam.radialK2, cam.catsEyeStrength, cam.vignetteStrength, cam.lensRadius,
+            cam.focalDistance, cam.apertureBlades, cam.apertureRotation, camRes, camPos, camFwd,
+            camRight, camUp, sx, sy, uLens);
+        if (!r.valid) return;
+        orig = r.orig;
+        dir = r.dir;
+        camWeight = r.weight;
     } else {
         float cx = sx * cam.tanHalfFov;
         float cy = sy * cam.tanHalfFov;
-        Vec3f rayCam = camFwd + camRight * cx + camUp * cy;
-        dir = Normalize(rayCam);
-        if (cam.vignetteStrength > 0.0f) {
-            float cosAxis = Clamp(Dot(dir, camFwd), 0.0f, 1.0f);
-            float cos4 = cosAxis * cosAxis;
-            cos4 = cos4 * cos4;
-            camWeight = Lerp(Clamp(cam.vignetteStrength, 0.0f, 1.0f), 1.0f, cos4);
-        }
-        if (cam.lensRadius > 0.0f) {
-            Vec2f uLens =
-                SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), film.samplerCfg);
-            Vec2f pLens = cam.lensRadius *
-                          SamplePolygonalAperture(uLens, cam.apertureBlades, cam.apertureRotation);
-            Point3f pFocus = camPos + rayCam * cam.focalDistance;
-            orig = camPos + camRight * pLens.x + camUp * pLens.y;
-            dir = Normalize(pFocus - orig);
-        }
+        dir = Normalize(camFwd + camRight * cx + camUp * cy);
     }
+
+    uint32_t raySlot = compactCameraRays ? WarpAtomicInc(outRays.count) : (ly * tile.w + lx);
+    if (raySlot >= outRays.capacity) return;
 
     outRays.ox[raySlot] = orig.x;
     outRays.oy[raySlot] = orig.y;
@@ -182,10 +378,31 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     if (outRays.rayDepthState != nullptr) {
         outRays.rayDepthState[raySlot] = PackRayDepthState(0u, 0u);
     }
-    if (outRays.coneWidth != nullptr) outRays.coneWidth[raySlot] = 0.0f;
+    float hCam = fmaxf(1.0f, static_cast<float>(cam.height));
+    float spanY = fabsf(cam.screenMaxY - cam.screenMinY);
+    if (outRays.coneWidth != nullptr) {
+        outRays.coneWidth[raySlot] = (camType == CameraType::kOrthographic) ? (spanY / hCam) : 0.0f;
+    }
     if (outRays.coneSpread != nullptr) {
-        float pixAngle = atanf(2.0f * cam.tanHalfFov / fmaxf(1.0f, static_cast<float>(cam.height)));
-        outRays.coneSpread[raySlot] = (camType == CameraType::kOrthographic) ? 0.0f : pixAngle;
+        float pixAngle = 0.0f;
+        if (camType == CameraType::kRealistic || cam.lensPresetId > 0u) {
+            float effF = (camRes != nullptr && camRes->lensEffFocalMm > 1.0f)
+                             ? camRes->lensEffFocalMm
+                             : cam.focalLengthMm;
+            float sensorH = cam.sensorWidthMm * hCam / fmaxf(1.0f, static_cast<float>(cam.width));
+            pixAngle = atanf(sensorH / fmaxf(1e-3f, hCam * fmaxf(1e-3f, effF)));
+        } else if (camType == CameraType::kOrthographic) {
+            pixAngle = 0.0f;
+        } else if (camType == CameraType::kEnvironment) {
+            pixAngle = kPi / hCam;
+        } else if (camType == CameraType::kFisheye) {
+            pixAngle = cam.fisheyeFovRad / fminf(fmaxf(1.0f, static_cast<float>(cam.width)), hCam);
+        } else if (camType == CameraType::kSphericalStereo) {
+            pixAngle = (2.0f * kPi) / hCam;
+        } else {
+            pixAngle = atanf(spanY * cam.tanHalfFov / hCam);
+        }
+        outRays.coneSpread[raySlot] = pixAngle;
     }
     if (outRays.rayTime != nullptr) outRays.rayTime[raySlot] = rayTime;
     if (enableSpectral) {
@@ -198,12 +415,248 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
         if (outRays.heroLambda != nullptr) outRays.heroLambda[raySlot] = 0.0f;
         if (outRays.betaW != nullptr) outRays.betaW[raySlot] = 0.0f;
     }
-    if (film.pixelSamples != nullptr) {
-        film.pixelSamples[pix] += 1u;
-    }
-    if (!adaptiveActive && raySlot == 0u) {
+    if (!compactCameraRays && raySlot == 0u) {
         *outRays.count = tile.w * tile.h;
     }
+}
+
+__global__ __launch_bounds__(128, 4) void GenerateCameraRayDiffsKernel(
+    GpuCamera cam, uint32_t sampleIdx, PixelFilterType pixelFilter, float filterRadius,
+    float filterSigma, float filterB, float filterC, const GpuCameraResources* camRes,
+    RayQueue::View rays, uint32_t samplerCfg) {
+    if (rays.rayDiff == nullptr) return;
+    uint32_t rawCount = *rays.count;
+    uint32_t rayCount = (rawCount < rays.capacity) ? rawCount : rays.capacity;
+    uint32_t raySlot = blockIdx.x * blockDim.x + threadIdx.x;
+    if (raySlot >= rayCount) return;
+
+    uint32_t pix = UnpackRayPixel(rays.pixelIdx[raySlot]);
+    uint32_t x = pix % cam.width;
+    uint32_t y = pix / cam.width;
+    uint32_t seed = HashCombine(pix, 0x9E3779B9u);
+    uint32_t sampleKey = ComputeSampleKey(pix, cam.width, sampleIdx, samplerCfg);
+    Vec2f jitter = SampleQmc2D(sampleKey, 0u, seed, samplerCfg);
+    FilterSample fs =
+        SamplePixelFilterWeighted(pixelFilter, filterRadius, filterSigma, filterB, filterC, jitter);
+
+    float w = fmaxf(1.0f, static_cast<float>(cam.width));
+    float h = fmaxf(1.0f, static_cast<float>(cam.height));
+    float du = 1.0f / w;
+    float dv = 1.0f / h;
+    float uPx = (static_cast<float>(x) + 0.5f + fs.offset.x) * du;
+    float vPx = (static_cast<float>(y) + 0.5f + fs.offset.y) * dv;
+    float sx = Lerp(uPx, cam.screenMinX, cam.screenMaxX);
+    float sy = Lerp(vPx, cam.screenMaxY, cam.screenMinY);
+    float dSx = (cam.screenMaxX - cam.screenMinX) * du;
+    float dSy = (cam.screenMinY - cam.screenMaxY) * dv;
+
+    Point3f camPos = cam.pos;
+    Vec3f camFwd = cam.forward;
+    Vec3f camRight = cam.right;
+    Vec3f camUp = cam.up;
+    if (cam.hasMotion != 0u) {
+        float rayTime = (rays.rayTime != nullptr) ? rays.rayTime[raySlot] : cam.shutterOpen;
+        EvalCameraPose pose = EvaluateCameraPoseAtTimeDev(
+            cam.pos, cam.startQuat, cam.endPos, cam.endQuat, cam.shutterOpen, cam.shutterClose,
+            cam.flipX, camRes, rayTime);
+        camPos = pose.pos;
+        camFwd = pose.fwd;
+        camRight = pose.right;
+        camUp = pose.up;
+    }
+
+    Point3f orig(rays.ox[raySlot], rays.oy[raySlot], rays.oz[raySlot]);
+    Vec3f dir(rays.dx[raySlot], rays.dy[raySlot], rays.dz[raySlot]);
+    float coneWidth = (rays.coneWidth != nullptr) ? rays.coneWidth[raySlot] : 0.0f;
+    float coneSpread = (rays.coneSpread != nullptr) ? rays.coneSpread[raySlot] : 0.0f;
+    auto camType = static_cast<CameraType>(cam.type);
+
+    if (camType == CameraType::kRealistic || cam.lensPresetId > 0u) {
+        Vec2f uLens = SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), samplerCfg);
+        float heroLambda = (rays.heroLambda != nullptr) ? fabsf(rays.heroLambda[raySlot]) : 0.0f;
+        float filmXMm = -(sx + cam.shiftX) * cam.filmScaleMm;
+        float filmYMm = -(sy + cam.shiftY) * cam.filmScaleMm;
+        float dFilmX = -dSx * cam.filmScaleMm;
+        float dFilmY = -dSy * cam.filmScaleMm;
+        auto traceWorld = [&](float fx, float fy, Point3f* outO, Vec3f* outD) -> bool {
+            RealisticRaySample rs = GenerateRealisticCameraRay(
+                camRes, cam.apertureBlades, cam.apertureRotation, fx, fy, uLens, heroLambda);
+            if (!rs.valid) return false;
+            *outO = camPos + camRight * rs.localOrig.x + camUp * rs.localOrig.y +
+                    camFwd * rs.localOrig.z;
+            *outD = Normalize(camRight * rs.localDir.x + camUp * rs.localDir.y +
+                              camFwd * rs.localDir.z);
+            return IsFinite(*outO) && IsFinite(*outD) && LengthSquared(*outD) > 0.25f;
+        };
+        Point3f rxO = orig;
+        Vec3f rxD = dir;
+        bool okX = traceWorld(filmXMm + dFilmX, filmYMm, &rxO, &rxD);
+        if (!okX) {
+            Point3f oNeg(0.0f);
+            Vec3f dNeg(0.0f);
+            if (traceWorld(filmXMm - dFilmX, filmYMm, &oNeg, &dNeg)) {
+                rxO = orig + (orig - oNeg);
+                rxD = Normalize(dir + (dir - dNeg));
+                okX = IsFinite(rxO) && IsFinite(rxD) && LengthSquared(rxD) > 0.25f;
+            }
+        }
+        Point3f ryO = orig;
+        Vec3f ryD = dir;
+        bool okY = traceWorld(filmXMm, filmYMm + dFilmY, &ryO, &ryD);
+        if (!okY) {
+            Point3f oNeg(0.0f);
+            Vec3f dNeg(0.0f);
+            if (traceWorld(filmXMm, filmYMm - dFilmY, &oNeg, &dNeg)) {
+                ryO = orig + (orig - oNeg);
+                ryD = Normalize(dir + (dir - dNeg));
+                okY = IsFinite(ryO) && IsFinite(ryD) && LengthSquared(ryD) > 0.25f;
+            }
+        }
+        rays.rayDiff[raySlot] = (okX && okY) ? MakeRayDiff(rxO, rxD, ryO, ryD)
+                                             : MakeConeRayDiff(orig, dir, coneWidth, coneSpread);
+        return;
+    }
+
+    if (camType == CameraType::kOrthographic) {
+        if (cam.lensRadius > 0.0f) {
+            Point3f pFocusX =
+                camPos + camRight * (sx + dSx) + camUp * sy + camFwd * cam.focalDistance;
+            Point3f pFocusY =
+                camPos + camRight * sx + camUp * (sy + dSy) + camFwd * cam.focalDistance;
+            rays.rayDiff[raySlot] =
+                MakeRayDiff(orig, Normalize(pFocusX - orig), orig, Normalize(pFocusY - orig));
+        } else {
+            rays.rayDiff[raySlot] =
+                MakeRayDiff(orig + camRight * dSx, dir, orig + camUp * dSy, dir);
+        }
+        return;
+    }
+
+    if (camType == CameraType::kEnvironment) {
+        auto evalEnvDir = [&](float u, float v) -> Vec3f {
+            float theta = kPi * Clamp(v, 0.0f, 1.0f);
+            float phi = 2.0f * kPi * u;
+            float sinT = sinf(theta);
+            return Normalize(camRight * (sinT * sinf(phi)) + camUp * cosf(theta) +
+                             camFwd * (sinT * cosf(phi)));
+        };
+        Vec3f rxD = evalEnvDir(uPx + du, vPx);
+        Vec3f ryD = (vPx + dv <= 1.0f) ? evalEnvDir(uPx, vPx + dv)
+                                       : Normalize(dir + (dir - evalEnvDir(uPx, vPx - dv)));
+        rays.rayDiff[raySlot] = MakeRayDiff(orig, rxD, orig, ryD);
+        return;
+    }
+
+    if (camType == CameraType::kFisheye) {
+        float aspect = w / h;
+        auto evalFish = [&](float u, float v, Vec3f* dOut) -> bool {
+            float nx = (u - 0.5f) * 2.0f * fmaxf(aspect, 1.0f);
+            float ny = (0.5f - v) * 2.0f * fmaxf(1.0f / aspect, 1.0f);
+            float r = sqrtf(nx * nx + ny * ny);
+            if (r > 1.0f) return false;
+            float theta = r * 0.5f * cam.fisheyeFovRad;
+            float sinT = sinf(theta);
+            float cosT = cosf(theta);
+            float cosPhi = (r > 1e-6f) ? (nx / r) : 1.0f;
+            float sinPhi = (r > 1e-6f) ? (ny / r) : 0.0f;
+            *dOut = Normalize(camFwd * cosT + (camRight * cosPhi + camUp * sinPhi) * sinT);
+            return true;
+        };
+        Vec3f rxD(0.0f);
+        Vec3f ryD(0.0f);
+        bool okX = evalFish(uPx + du, vPx, &rxD);
+        if (!okX && evalFish(uPx - du, vPx, &rxD)) {
+            rxD = Normalize(dir + (dir - rxD));
+            okX = IsFinite(rxD) && LengthSquared(rxD) > 0.25f;
+        }
+        bool okY = evalFish(uPx, vPx + dv, &ryD);
+        if (!okY && evalFish(uPx, vPx - dv, &ryD)) {
+            ryD = Normalize(dir + (dir - ryD));
+            okY = IsFinite(ryD) && LengthSquared(ryD) > 0.25f;
+        }
+        rays.rayDiff[raySlot] = (okX && okY) ? MakeRayDiff(orig, rxD, orig, ryD)
+                                             : MakeConeRayDiff(orig, dir, coneWidth, coneSpread);
+        return;
+    }
+
+    if (camType == CameraType::kSphericalStereo) {
+        bool isLeft = (vPx < 0.5f);
+        float eyeSign = isLeft ? -1.0f : 1.0f;
+        float vEye = isLeft ? (vPx * 2.0f) : ((vPx - 0.5f) * 2.0f);
+        float dvEye = dv * 2.0f;
+        auto evalOds = [&](float u, float ve, Point3f* oOut, Vec3f* dOut) {
+            float theta = kPi * Clamp(ve, 0.0f, 1.0f);
+            float phi = (u - 0.5f) * 2.0f * kPi;
+            float sinT = sinf(theta);
+            float cosT = cosf(theta);
+            float sinP = sinf(phi);
+            float cosP = cosf(phi);
+            Vec3f gazeRight = camRight * cosP - camFwd * sinP;
+            *oOut = camPos + gazeRight * (0.5f * cam.interocularDist * eyeSign);
+            *dOut = Normalize(camFwd * (sinT * cosP) + camRight * (sinT * sinP) + camUp * cosT);
+        };
+        Point3f rxO(0.0f);
+        Point3f ryO(0.0f);
+        Vec3f rxD(0.0f);
+        Vec3f ryD(0.0f);
+        evalOds(uPx + du, vEye, &rxO, &rxD);
+        if (vEye + dvEye <= 1.0f) {
+            evalOds(uPx, vEye + dvEye, &ryO, &ryD);
+        } else {
+            Point3f oNeg(0.0f);
+            Vec3f dNeg(0.0f);
+            evalOds(uPx, vEye - dvEye, &oNeg, &dNeg);
+            ryO = orig + (orig - oNeg);
+            ryD = Normalize(dir + (dir - dNeg));
+        }
+        rays.rayDiff[raySlot] = MakeRayDiff(rxO, rxD, ryO, ryD);
+        return;
+    }
+
+    auto evalPerspDir = [&](float sxi, float syi, Vec3f* dOut) -> bool {
+        float sxEff = sxi + cam.shiftX;
+        float syEff = syi + cam.shiftY;
+        if (cam.radialK1 != 0.0f || cam.radialK2 != 0.0f) {
+            float r2 = sxEff * sxEff + syEff * syEff;
+            float sc = 1.0f + cam.radialK1 * r2 + cam.radialK2 * r2 * r2;
+            if (sc <= 0.05f) return false;
+            sxEff *= sc;
+            syEff *= sc;
+        }
+        float cx = sxEff * cam.tanHalfFov;
+        float cy = syEff * cam.tanHalfFov;
+        Vec3f rayCam = camFwd + camRight * cx + camUp * cy;
+        if (cam.lensRadius > 0.0f) {
+            float tFocus = cam.focalDistance;
+            if (cam.tiltXRad != 0.0f || cam.tiltYRad != 0.0f) {
+                Vec3f nFocus = Normalize(Vec3f(sinf(cam.tiltYRad), sinf(cam.tiltXRad),
+                                               cosf(cam.tiltXRad) * cosf(cam.tiltYRad)));
+                float denom = cx * nFocus.x + cy * nFocus.y + nFocus.z;
+                if (denom > 1e-4f) {
+                    tFocus = Clamp((cam.focalDistance * nFocus.z) / denom, 1e-3f, 1e7f);
+                }
+            }
+            Point3f pFocus = camPos + rayCam * tFocus;
+            *dOut = Normalize(pFocus - orig);
+        } else {
+            *dOut = Normalize(rayCam);
+        }
+        return IsFinite(*dOut) && LengthSquared(*dOut) > 0.25f;
+    };
+    Vec3f rxD(0.0f);
+    Vec3f ryD(0.0f);
+    bool okX = evalPerspDir(sx + dSx, sy, &rxD);
+    if (!okX && evalPerspDir(sx - dSx, sy, &rxD)) {
+        rxD = Normalize(dir + (dir - rxD));
+        okX = IsFinite(rxD) && LengthSquared(rxD) > 0.25f;
+    }
+    bool okY = evalPerspDir(sx, sy + dSy, &ryD);
+    if (!okY && evalPerspDir(sx, sy - dSy, &ryD)) {
+        ryD = Normalize(dir + (dir - ryD));
+        okY = IsFinite(ryD) && LengthSquared(ryD) > 0.25f;
+    }
+    rays.rayDiff[raySlot] = (okX && okY) ? MakeRayDiff(orig, rxD, orig, ryD)
+                                         : MakeConeRayDiff(orig, dir, coneWidth, coneSpread);
 }
 
 PBRT_D uint32_t ComputeRayBucket10(const Point3f& o, const Vec3f& d, const Point3f& bMin,
@@ -372,13 +825,13 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
                 hit = IntersectTLASShared(scene.tlasNodes, scene.instances, scene.bvhNodes,
                                           scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
                                           gOverflowBase, gOverflowMaskTMin, globalTid, stride,
-                                          alphaTest, alphaHash, sStackTMin, scene.instanceMotion,
-                                          rayTime, gOverflowCount);
+                                          alphaTest, alphaHash, sStackTMin, scene.triMotion,
+                                          scene.motionRes, rayTime, gOverflowCount);
             } else {
-                hit = IntersectCWBVHShared(scene.bvhNodes, scene.triGeom, ray, sStackBase,
-                                           sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin,
-                                           globalTid, stride, alphaTest, alphaHash, sStackTMin,
-                                           scene.triMotion, rayTime, gOverflowCount);
+                hit = IntersectCWBVHShared(
+                    scene.bvhNodes, scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
+                    gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
+                    sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes);
             }
             float hitT = hit.hit ? hit.t : kInfinity;
             ExtraPrimHit eh{};
@@ -397,7 +850,7 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
                                           depthState, coneWidth, coneSpread, beta, ah.t,
                                           ah.punctualIdx, kMediumHitAnalyticInst, ah.uv.x, ah.uv.y,
                                           Vec3f(ah.normal.x, ah.normal.y, ah.normal.z), rayTime,
-                                          heroLambda, betaW);
+                                          heroLambda, betaW, rays.rayDiff, rIdx);
                     } else {
                         ProcessAnalyticLightHit(scene, ray, prevNOct, prevPdf, rayFlags, beta, pix,
                                                 depthState, ah, medRef, lightQ, film, heroLambda,
@@ -425,7 +878,7 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
                     ProcessExtraPrimitiveHit(scene, ray, beta, pix, depthState, rayFlags, eh,
                                              medRef, coneWidth, coneSpread, matteQ, glossyQ,
                                              glassMirrorQ, specialMatQ, film, rayTime, heroLambda,
-                                             betaW);
+                                             betaW, rays.rayDiff, rIdx);
                 }
                 continue;
             }
@@ -435,7 +888,7 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
                                   coneWidth, coneSpread, beta, hitT,
                                   hit.hit ? hit.triIdx : 0xFFFFFFFFu,
                                   hit.hit ? hit.instIdx : 0xFFFFFFFFu, hit.u, hit.v, hit.pError,
-                                  rayTime, heroLambda, betaW);
+                                  rayTime, heroLambda, betaW, rays.rayDiff, rIdx);
             } else if (!hit.hit) {
                 PushMissItem(missQ, ray.d, beta, prevPdf, rayFlags, pix, surfDepth, heroLambda,
                              betaW, ray.o, prevNOct, volDepth);
@@ -444,7 +897,7 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
                     scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, depthState, hit.triIdx,
                     hit.instIdx, hit.t, hit.u, hit.v, hit.pError, medRef, coneWidth, coneSpread,
                     lightQ, matteQ, glossyQ, glassMirrorQ, specialMatQ, film, rayTime, heroLambda,
-                    betaW);
+                    betaW, rays.rayDiff, rIdx);
             }
         }
     }
@@ -528,13 +981,14 @@ TraceSssRaysImpl(DeviceSceneView scene, SssRayQueue::View sssRays, uint32_t samp
                 hit = IntersectTLASShared<true>(
                     scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, ray,
                     sStackBase, sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin, globalTid,
-                    stride, alphaTest, alphaHash, sStackTMin, scene.instanceMotion, rayTime,
-                    gOverflowCount, targetObjId);
+                    stride, alphaTest, alphaHash, sStackTMin, scene.triMotion, scene.motionRes,
+                    rayTime, gOverflowCount, targetObjId);
             } else {
-                hit = IntersectCWBVHShared<true>(
-                    scene.bvhNodes, scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
-                    gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
-                    sStackTMin, scene.triMotion, rayTime, gOverflowCount, targetObjId);
+                hit = IntersectCWBVHShared<true>(scene.bvhNodes, scene.triGeom, ray, sStackBase,
+                                                 sStackMask, kBlockSize, gOverflowBase,
+                                                 gOverflowMaskTMin, globalTid, stride, alphaTest,
+                                                 alphaHash, sStackTMin, scene.triMotion, rayTime,
+                                                 gOverflowCount, targetObjId, scene.motionRes);
             }
 
             float hitT = hit.hit ? hit.t : ray.tMax;
@@ -577,23 +1031,34 @@ TraceSssRaysImpl(DeviceSceneView scene, SssRayQueue::View sssRays, uint32_t samp
 
             const TriShading ts = scene.triShading[hit.triIdx];
             TriGeom tg = scene.triGeom[hit.triIdx];
-            if (scene.triMotion != nullptr && rayTime > 0.0f) {
-                const TriGeomMotion& tm = scene.triMotion[hit.triIdx];
-                tg.v0 += tm.dv0 * rayTime;
-                tg.v1 += tm.dv1 * rayTime;
-                tg.v2 += tm.dv2 * rayTime;
-            }
             float b1 = hit.u;
             float b2 = hit.v;
             float b0 = 1.0f - b1 - b2;
+            Normal3f ns;
+            Normal3f ng;
+            if (scene.motionRes != nullptr &&
+                (scene.motionRes->GetTriMotionMode() != TriMotionMode::kNone ||
+                 scene.motionRes->hasBlasTriMotion != 0u)) {
+                TriVerts mv = EvalMotionTriVerts(scene.triGeom, scene.triMotion, scene.motionRes,
+                                                 hit.triIdx, rayTime);
+                tg.v0 = mv.v0;
+                tg.v1 = mv.v1;
+                tg.v2 = mv.v2;
+                MotionNormalPair mnp =
+                    EvalMotionNormalPair(scene.triGeom, scene.triShading, scene.triMotion,
+                                         scene.motionRes, hit.triIdx, b1, b2, rayTime);
+                ns = mnp.ns;
+                ng = mnp.ng;
+            } else {
+                ns = Normalize(b0 * ts.n0 + b1 * ts.n1 + b2 * ts.n2);
+                ng = ts.geomNormal;
+            }
             Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
             float triScale = fmaxf(MaxComponent(Abs(tg.v0)),
                                    fmaxf(MaxComponent(Abs(tg.v1)), MaxComponent(Abs(tg.v2))));
             float minErr = Gamma(7) * triScale;
             Vec3f pErr(fmaxf(hit.pError.x, minErr), fmaxf(hit.pError.y, minErr),
                        fmaxf(hit.pError.z, minErr));
-            Normal3f ns = Normalize(b0 * ts.n0 + b1 * ts.n1 + b2 * ts.n2);
-            Normal3f ng = ts.geomNormal;
             Vec2f uv = b0 * ts.uv0 + b1 * ts.uv1 + b2 * ts.uv2;
             Vec3f e0 = tg.v1 - tg.v0;
             Vec3f e1 = tg.v2 - tg.v0;
@@ -603,11 +1068,8 @@ TraceSssRaysImpl(DeviceSceneView scene, SssRayQueue::View sssRays, uint32_t samp
                     const GpuInstance inst = scene.instances[hit.instIdx];
                     float o2w[12];
                     float w2o[12];
-                    if (scene.instanceMotion != nullptr && rayTime > 0.0f) {
-                        LerpMatrix3x4(inst.objToWorld,
-                                      scene.instanceMotion[hit.instIdx].objToWorldEnd, rayTime,
-                                      o2w);
-                        InvertAffine3x4(o2w, w2o);
+                    if (InstanceHasMotionKeys(scene.motionRes, inst.instanceId)) {
+                        EvalInstanceMotionMats(scene.motionRes, inst.instanceId, rayTime, o2w, w2o);
                     } else {
                         for (int k = 0; k < 12; ++k) {
                             o2w[k] = inst.objToWorld[k];
@@ -957,15 +1419,16 @@ TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_
                 HashCombine(shadowQ.pixelIdx[i], HashCombine(sampleIdx, 0x9E3779B9u));
             bool occ = false;
             if constexpr (kTwoLevel) {
-                occ = OccludedTLASShared(
-                    scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, ray,
-                    sStackBase, sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin, globalTid,
-                    stride, alphaTest, alphaHash, scene.instanceMotion, rayTime, gOverflowCount);
+                occ = OccludedTLASShared(scene.tlasNodes, scene.instances, scene.bvhNodes,
+                                         scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
+                                         gOverflowBase, gOverflowMaskTMin, globalTid, stride,
+                                         alphaTest, alphaHash, scene.triMotion, scene.motionRes,
+                                         rayTime, gOverflowCount);
             } else {
                 occ = OccludedCWBVHShared(scene.bvhNodes, scene.triGeom, ray, sStackBase,
                                           sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin,
                                           globalTid, stride, alphaTest, alphaHash, scene.triMotion,
-                                          rayTime, gOverflowCount);
+                                          rayTime, gOverflowCount, scene.motionRes);
             }
             if (!occ && (scene.curveCount > 0u || scene.spherePrimCount > 0u)) {
                 occ = OccludedExtraPrimitives(ray, scene.curves, scene.curveCount,
@@ -1047,11 +1510,19 @@ ComputeInterfaceTriCrossing(const DeviceSceneView& scene, uint32_t triIdx, uint3
         return false;
     }
     TriGeom tg = scene.triGeom[triIdx];
-    if (scene.triMotion != nullptr && rayTime > 0.0f) {
-        const TriGeomMotion& tm = scene.triMotion[triIdx];
-        tg.v0 += tm.dv0 * rayTime;
-        tg.v1 += tm.dv1 * rayTime;
-        tg.v2 += tm.dv2 * rayTime;
+    Normal3f ng = ts.geomNormal;
+    if (scene.motionRes != nullptr &&
+        (scene.motionRes->GetTriMotionMode() != TriMotionMode::kNone ||
+         scene.motionRes->hasBlasTriMotion != 0u)) {
+        TriVerts mv =
+            EvalMotionTriVerts(scene.triGeom, scene.triMotion, scene.motionRes, triIdx, rayTime);
+        tg.v0 = mv.v0;
+        tg.v1 = mv.v1;
+        tg.v2 = mv.v2;
+        MotionNormalPair mnp =
+            EvalMotionNormalPair(scene.triGeom, scene.triShading, scene.triMotion, scene.motionRes,
+                                 triIdx, b1, b2, rayTime);
+        ng = mnp.ng;
     }
     float b0 = 1.0f - b1 - b2;
     Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
@@ -1059,16 +1530,13 @@ ComputeInterfaceTriCrossing(const DeviceSceneView& scene, uint32_t triIdx, uint3
         fmaxf(MaxComponent(Abs(tg.v0)), fmaxf(MaxComponent(Abs(tg.v1)), MaxComponent(Abs(tg.v2))));
     float minErr = Gamma(7) * triScale;
     Vec3f pErr(fmaxf(hitPError.x, minErr), fmaxf(hitPError.y, minErr), fmaxf(hitPError.z, minErr));
-    Normal3f ng = ts.geomNormal;
     if constexpr (kTwoLevel) {
         if (instIdx != 0xFFFFFFFFu) {
             const GpuInstance inst = scene.instances[instIdx];
             float o2w[12];
             float w2o[12];
-            if (scene.instanceMotion != nullptr && rayTime > 0.0f) {
-                LerpMatrix3x4(inst.objToWorld, scene.instanceMotion[instIdx].objToWorldEnd, rayTime,
-                              o2w);
-                InvertAffine3x4(o2w, w2o);
+            if (InstanceHasMotionKeys(scene.motionRes, inst.instanceId)) {
+                EvalInstanceMotionMats(scene.motionRes, inst.instanceId, rayTime, o2w, w2o);
             } else {
                 for (int k = 0; k < 12; ++k) {
                     o2w[k] = inst.objToWorld[k];
@@ -1137,16 +1605,16 @@ __device__ __forceinline__ void TraceShadowRaysInterfaceImpl(
                 Ray segRay(curO, dir, remT);
                 RayHit hit;
                 if constexpr (kTwoLevel) {
-                    hit = IntersectTLASShared(scene.tlasNodes, scene.instances, scene.bvhNodes,
-                                              scene.triGeom, segRay, sStackBase, sStackMask,
-                                              kBlockSize, gOverflowBase, gOverflowMaskTMin,
-                                              globalTid, stride, alphaTest, alphaHash, sStackTMin,
-                                              scene.instanceMotion, rayTime, gOverflowCount);
+                    hit = IntersectTLASShared(
+                        scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, segRay,
+                        sStackBase, sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin,
+                        globalTid, stride, alphaTest, alphaHash, sStackTMin, scene.triMotion,
+                        scene.motionRes, rayTime, gOverflowCount);
                 } else {
                     hit = IntersectCWBVHShared(
                         scene.bvhNodes, scene.triGeom, segRay, sStackBase, sStackMask, kBlockSize,
                         gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
-                        sStackTMin, scene.triMotion, rayTime, gOverflowCount);
+                        sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes);
                 }
                 float hitT = hit.hit ? hit.t : remT;
                 ExtraPrimHit eh{};
@@ -2424,11 +2892,15 @@ PBRT_D_NOINLINE void ShadeVolumeScatterBounceStep(
     float coneSpread = vq.coneSpread[i];
     float nextConeWidth = vq.coneWidth[i] + vq.scatterT[i] * coneSpread;
     MediumStackRef medRef{vq.medStackIds, vq.medStackMeta, vq.capacity, i};
-    PushNextRay(nextRays, Ray(pScatter, wi, kInfinity), BetaVec3(newBeta4),
-                Normal3f(0.0f, 1.0f, 0.0f), phasePdf, pix, kPixelFlagMediumScatter, medRef,
-                PackRayDepthState(UnpackSurfaceDepth(depthState),
-                                  UnpackPassThroughCount(depthState), volDepth + 1u),
-                nextConeWidth, coneSpread, vq.rayTime[i], heroLambda, newBeta4.w);
+    uint32_t dstIdx =
+        PushNextRay(nextRays, Ray(pScatter, wi, kInfinity), BetaVec3(newBeta4),
+                    Normal3f(0.0f, 1.0f, 0.0f), phasePdf, pix, kPixelFlagMediumScatter, medRef,
+                    PackRayDepthState(UnpackSurfaceDepth(depthState),
+                                      UnpackPassThroughCount(depthState), volDepth + 1u),
+                    nextConeWidth, coneSpread, vq.rayTime[i], heroLambda, newBeta4.w);
+    if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
+        StoreConeRayDiffDev(nextRays.rayDiff, dstIdx, pScatter, wi, nextConeWidth, coneSpread);
+    }
 }
 
 __global__ __launch_bounds__(128, 4) void ShadeVolumeScatterKernel(
@@ -2570,7 +3042,7 @@ __device__ __forceinline__ void SampleMediumImpl(
                 scene, ray, prevNOct, prevPdf, rayFlags, BetaVec3(tr.beta4), pix, depthState,
                 triIdx, instIdx, hitT, mediumQ.b1[i], mediumQ.b2[i], pErr, medRef, coneWidth,
                 coneSpread, lightQ, matteQ, glossyQ, glassMirrorQ, specialMatQ, film, rayTime,
-                heroLambda, tr.beta4.w);
+                heroLambda, tr.beta4.w, mediumQ.rayDiff, i);
         }
     }
 }
@@ -2653,14 +3125,25 @@ void LaunchResetSssStep(uint32_t* sssWalkCount, uint32_t* nextSssRayCount, uint3
 void LaunchGenerateCameraRays(const GpuCamera& cam, RenderTile tile, uint32_t sampleIdx,
                               PixelFilterType pixelFilter, float filterRadius, float filterSigma,
                               float filterB, float filterC, const GpuVolumeResources* volumeRes,
-                              RayQueue::View outRays, FilmBuffer::View film, bool adaptiveActive,
+                              const GpuCameraResources* camRes, RayQueue::View outRays,
+                              FilmBuffer::View film, bool adaptiveActive, bool compactCameraRays,
                               bool enableSpectral, cudaStream_t stream) {
     dim3 block2D(16, 8);
     dim3 grid2D((tile.w + block2D.x - 1u) / block2D.x, (tile.h + block2D.y - 1u) / block2D.y);
     GenerateCameraRaysKernel<<<grid2D, block2D, 0, stream>>>(
         cam, tile, sampleIdx, pixelFilter, filterRadius, filterSigma, filterB, filterC, volumeRes,
-        outRays, film, adaptiveActive, enableSpectral);
+        camRes, outRays, film, adaptiveActive, compactCameraRays, enableSpectral);
     CUDA_CHECK_LAST();
+    if (outRays.rayDiff != nullptr) {
+        uint32_t tilePixels = tile.w * tile.h;
+        uint32_t diffGrid = (tilePixels + kBlockSize - 1u) / kBlockSize;
+        if (diffGrid > 0u) {
+            GenerateCameraRayDiffsKernel<<<diffGrid, kBlockSize, 0, stream>>>(
+                cam, sampleIdx, pixelFilter, filterRadius, filterSigma, filterB, filterC, camRes,
+                outRays, film.samplerCfg);
+            CUDA_CHECK_LAST();
+        }
+    }
 }
 
 void LaunchSortRays(uint32_t sortGrid, RayQueue::View rays, Point3f bMin, Vec3f invDiag,

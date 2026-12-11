@@ -1318,9 +1318,50 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
     std::string activeObjectName;
     std::vector<ObjectTri>* objCapture = nullptr;
 
+    enum class ActiveTransformMode : uint8_t { kAll = 0, kStartTime = 1, kEndTime = 2 };
     bool inWorld = false;
     bool preWorldTransformDirty = false;
-    bool activeEndTransform = false;
+    bool preWorldEndDirty = false;
+    bool preWorldSplitMotion = false;
+    ActiveTransformMode activeTransformMode = ActiveTransformMode::kAll;
+    Mat4f preWorldEndCtm = Mat4f::Identity();
+
+    auto applyTransform = [&](const Mat4f& m, bool replace) {
+        if (inWorld) {
+            state.ctm = replace ? m : (state.ctm * m);
+            return;
+        }
+        preWorldTransformDirty = true;
+        if (activeTransformMode == ActiveTransformMode::kEndTime) {
+            preWorldEndCtm = replace ? m : (preWorldEndCtm * m);
+            preWorldEndDirty = true;
+            preWorldSplitMotion = true;
+        } else if (activeTransformMode == ActiveTransformMode::kStartTime) {
+            state.ctm = replace ? m : (state.ctm * m);
+            if (preWorldEndDirty) {
+                preWorldSplitMotion = true;
+            }
+        } else {
+            state.ctm = replace ? m : (state.ctm * m);
+            preWorldEndCtm = replace ? m : (preWorldEndCtm * m);
+            preWorldEndDirty = true;
+        }
+    };
+
+    auto syncPreWorldCamera = [&]() {
+        ExtractCameraFromWorldToCam(state.ctm, &out->defaultCamera);
+        if (preWorldSplitMotion) {
+            CameraParams endCam = out->defaultCamera;
+            ExtractCameraFromWorldToCam(preWorldEndCtm, &endCam);
+            out->defaultCamera.hasEndPose = true;
+            out->defaultCamera.endPosition = endCam.position;
+            out->defaultCamera.endLookAt = endCam.lookAt;
+            out->defaultCamera.endUp = endCam.up;
+            if (out->defaultCamera.shutterClose <= out->defaultCamera.shutterOpen) {
+                out->defaultCamera.shutterClose = out->defaultCamera.shutterOpen + 1.0f;
+            }
+        }
+    };
 
     auto readFloat = [&](size_t& p) -> float {
         if (p >= tokens.size()) return 0.0f;
@@ -1361,10 +1402,11 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             float uz = readFloat(pos);
             Mat4f lookMat =
                 MakeLookAtWorldToCam(Point3f(ex, ey, ez), Point3f(lx, ly, lz), Vec3f(ux, uy, uz));
-            state.ctm = state.ctm * lookMat;
-            preWorldTransformDirty = true;
-            ExtractCameraFromWorldToCam(state.ctm, &out->defaultCamera);
-            out->hasCamera = true;
+            applyTransform(lookMat, false);
+            if (!inWorld) {
+                syncPreWorldCamera();
+                out->hasCamera = true;
+            }
         } else if (cmd == "Camera") {
             std::string camTypeStr = "perspective";
             if (pos < tokens.size() && tokens[pos].kind == Token::Kind::kString) {
@@ -1375,13 +1417,48 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 out->defaultCamera.type = CameraType::kOrthographic;
             } else if (camTypeStr == "environment") {
                 out->defaultCamera.type = CameraType::kEnvironment;
+            } else if (camTypeStr == "fisheye") {
+                out->defaultCamera.type = CameraType::kFisheye;
+                out->defaultCamera.fisheyeFovDeg = GetFloat(params, "fov", 180.0f);
+            } else if (camTypeStr == "spherical" || camTypeStr == "ods" ||
+                       camTypeStr == "sphericalstereo") {
+                out->defaultCamera.type = CameraType::kSphericalStereo;
+                out->defaultCamera.interocularDist =
+                    GetFloat(params, "interoculardistance", GetFloat(params, "ipd", 0.065f));
             } else if (camTypeStr == "realistic") {
                 out->defaultCamera.type = CameraType::kRealistic;
                 std::string lensFile = GetString(params, "lensfile");
                 uint32_t lid = ParseLensPresetName(lensFile);
-                out->defaultCamera.lensPresetId = (lid > 0u) ? lid : 1u;
-                float apDiam = GetFloat(params, "aperturediameter", 0.0f);
-                if (apDiam > 0.0f) out->defaultCamera.lensRadius = apDiam * 0.5f;
+                if (!lensFile.empty() && lid == 0u) {
+                    std::filesystem::path resolved = baseDir / lensFile;
+                    std::error_code ec;
+                    out->defaultCamera.lensFile =
+                        std::filesystem::exists(resolved, ec) ? resolved.string() : lensFile;
+                    out->defaultCamera.lensPresetId = 0u;
+                } else {
+                    out->defaultCamera.lensFile = lensFile;
+                    out->defaultCamera.lensPresetId = (lid > 0u) ? lid : 1u;
+                }
+                float apDiamMm = GetFloat(params, "aperturediameter", 0.0f);
+                if (apDiamMm > 0.0f) {
+                    out->defaultCamera.lensRadius = 0.5f * apDiamMm * 0.001f;
+                }
+                float sensorW = GetFloat(params, "sensorwidth", 0.0f);
+                if (sensorW > 0.0f) {
+                    out->defaultCamera.sensorWidthMm = sensorW;
+                } else {
+                    float diagMm =
+                        GetFloat(params, "sensordiagonal", GetFloat(params, "filmdiagonal", 0.0f));
+                    if (diagMm > 0.0f) {
+                        float aspect =
+                            (out->hasFilmResolution && out->filmWidth > 0u && out->filmHeight > 0u)
+                                ? (static_cast<float>(out->filmWidth) /
+                                   static_cast<float>(out->filmHeight))
+                                : 1.5f;
+                        out->defaultCamera.sensorWidthMm =
+                            diagMm / std::sqrt(1.0f + 1.0f / (aspect * aspect));
+                    }
+                }
             } else {
                 out->defaultCamera.type = CameraType::kPerspective;
             }
@@ -1390,6 +1467,31 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 GetFloat(params, "lensradius", out->defaultCamera.lensRadius);
             out->defaultCamera.focalDistance =
                 GetFloat(params, "focusdistance", GetFloat(params, "focaldistance", 1e6f));
+            out->defaultCamera.shiftX = GetFloat(params, "shiftx", out->defaultCamera.shiftX);
+            out->defaultCamera.shiftY = GetFloat(params, "shifty", out->defaultCamera.shiftY);
+            out->defaultCamera.tiltXDeg = GetFloat(params, "tiltx", out->defaultCamera.tiltXDeg);
+            out->defaultCamera.tiltYDeg = GetFloat(params, "tilty", out->defaultCamera.tiltYDeg);
+            out->defaultCamera.radialK1 = GetFloat(params, "k1", out->defaultCamera.radialK1);
+            out->defaultCamera.radialK2 = GetFloat(params, "k2", out->defaultCamera.radialK2);
+            out->defaultCamera.catsEyeStrength =
+                GetFloat(params, "catseye", out->defaultCamera.catsEyeStrength);
+            std::string apMap = GetString(params, "aperturemap");
+            if (!apMap.empty()) {
+                std::filesystem::path resolved = baseDir / apMap;
+                std::error_code ec;
+                out->defaultCamera.apertureMapPath =
+                    std::filesystem::exists(resolved, ec) ? resolved.string() : apMap;
+            }
+            out->defaultCamera.apertureBlades = static_cast<int>(GetFloat(
+                params, "apertureblades", static_cast<float>(out->defaultCamera.apertureBlades)));
+            out->defaultCamera.apertureRotation =
+                GetFloat(params, "aperturerotation", out->defaultCamera.apertureRotation);
+            out->defaultCamera.vignetteStrength =
+                GetFloat(params, "vignette", out->defaultCamera.vignetteStrength);
+            out->defaultCamera.shutterOpen =
+                GetFloat(params, "shutteropen", out->defaultCamera.shutterOpen);
+            out->defaultCamera.shutterClose =
+                GetFloat(params, "shutterclose", out->defaultCamera.shutterClose);
             out->defaultCamera.fovShorterAxis = true;
             auto swIt = params.find("screenwindow");
             if (swIt != params.end() && swIt->second.floats.size() >= 4) {
@@ -1399,12 +1501,18 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 out->defaultCamera.hasScreenWindow = true;
             }
             if (preWorldTransformDirty) {
-                ExtractCameraFromWorldToCam(state.ctm, &out->defaultCamera);
+                syncPreWorldCamera();
             }
             out->hasCamera = true;
         } else if (cmd == "ActiveTransform") {
             std::string mode = ToLower((pos < tokens.size()) ? tokens[pos++].text : "all");
-            activeEndTransform = (mode == "endtime");
+            if (mode == "starttime") {
+                activeTransformMode = ActiveTransformMode::kStartTime;
+            } else if (mode == "endtime") {
+                activeTransformMode = ActiveTransformMode::kEndTime;
+            } else {
+                activeTransformMode = ActiveTransformMode::kAll;
+            }
         } else if (cmd == "MakeNamedMedium") {
             std::string medName;
             if (pos < tokens.size() && tokens[pos].kind == Token::Kind::kString) {
@@ -1595,20 +1703,13 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             ParseParams(tokens, pos);
         } else if (cmd == "WorldBegin") {
             if (preWorldTransformDirty) {
-                if (activeEndTransform) {
-                    CameraParams endCam = out->defaultCamera;
-                    ExtractCameraFromWorldToCam(state.ctm, &endCam);
-                    out->defaultCamera.hasEndPose = true;
-                    out->defaultCamera.endPosition = endCam.position;
-                    out->defaultCamera.endLookAt = endCam.lookAt;
-                    out->defaultCamera.endUp = endCam.up;
-                    out->defaultCamera.shutterClose = 1.0f;
-                } else {
-                    ExtractCameraFromWorldToCam(state.ctm, &out->defaultCamera);
-                }
+                syncPreWorldCamera();
                 out->hasCamera = true;
             }
-            activeEndTransform = false;
+            activeTransformMode = ActiveTransformMode::kAll;
+            preWorldEndDirty = false;
+            preWorldSplitMotion = false;
+            preWorldEndCtm = Mat4f::Identity();
             inWorld = true;
             state.ctm = Mat4f::Identity();
             state.currentMatId = defaultMatId;
@@ -1619,27 +1720,23 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
         } else if (cmd == "WorldEnd") {
             break;
         } else if (cmd == "Identity") {
-            state.ctm = Mat4f::Identity();
-            if (!inWorld) preWorldTransformDirty = true;
+            applyTransform(Mat4f::Identity(), true);
         } else if (cmd == "Translate") {
             float x = readFloat(pos);
             float y = readFloat(pos);
             float z = readFloat(pos);
-            state.ctm = state.ctm * Mat4f::Translate({x, y, z});
-            if (!inWorld) preWorldTransformDirty = true;
+            applyTransform(Mat4f::Translate({x, y, z}), false);
         } else if (cmd == "Scale") {
             float x = readFloat(pos);
             float y = readFloat(pos);
             float z = readFloat(pos);
-            state.ctm = state.ctm * Mat4f::Scale({x, y, z});
-            if (!inWorld) preWorldTransformDirty = true;
+            applyTransform(Mat4f::Scale({x, y, z}), false);
         } else if (cmd == "Rotate") {
             float ang = readFloat(pos);
             float ax = readFloat(pos);
             float ay = readFloat(pos);
             float az = readFloat(pos);
-            state.ctm = state.ctm * Mat4f::Rotate(ang, {ax, ay, az});
-            if (!inWorld) preWorldTransformDirty = true;
+            applyTransform(Mat4f::Rotate(ang, {ax, ay, az}), false);
         } else if (cmd == "Transform" || cmd == "ConcatTransform") {
             if (pos < tokens.size() && tokens[pos].kind == Token::Kind::kLBracket) ++pos;
             float m16[16]{};
@@ -1648,8 +1745,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             }
             if (pos < tokens.size() && tokens[pos].kind == Token::Kind::kRBracket) ++pos;
             Mat4f m = Mat4f::FromColMajor(m16);
-            state.ctm = (cmd == "Transform") ? m : (state.ctm * m);
-            if (!inWorld) preWorldTransformDirty = true;
+            applyTransform(m, cmd == "Transform");
         } else if (cmd == "AttributeBegin") {
             attrStack.push_back(state);
         } else if (cmd == "AttributeEnd") {

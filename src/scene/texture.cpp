@@ -517,7 +517,7 @@ void GpuTextureSet::BuildAndUpload(const std::vector<HostTexture>& textures,
                 texDesc.mipmapFilterMode = cudaFilterModeLinear;
                 texDesc.minMipmapLevelClamp = 0.0f;
                 texDesc.maxMipmapLevelClamp = static_cast<float>(availMips - 1u);
-                texDesc.maxAnisotropy = 4u;
+                texDesc.maxAnisotropy = 8u;
             } else {
                 uint32_t allocW = std::max(4u, (mip0.width + 3u) & ~3u);
                 uint32_t allocH = std::max(4u, (mip0.height + 3u) & ~3u);
@@ -571,7 +571,7 @@ void GpuTextureSet::BuildAndUpload(const std::vector<HostTexture>& textures,
                 texDesc.mipmapFilterMode = cudaFilterModeLinear;
                 texDesc.minMipmapLevelClamp = 0.0f;
                 texDesc.maxMipmapLevelClamp = static_cast<float>(levels - 1u);
-                texDesc.maxAnisotropy = 4u;
+                texDesc.maxAnisotropy = 8u;
             } else {
                 CUDA_CHECK(cudaMallocArray(&cuArray, &u8Desc, dstW, dstH));
                 const size_t rowBytes = static_cast<size_t>(dstW) * sizeof(uchar4);
@@ -611,7 +611,7 @@ void GpuTextureSet::BuildAndUpload(const std::vector<HostTexture>& textures,
                 texDesc.mipmapFilterMode = cudaFilterModeLinear;
                 texDesc.minMipmapLevelClamp = 0.0f;
                 texDesc.maxMipmapLevelClamp = static_cast<float>(levels - 1u);
-                texDesc.maxAnisotropy = 4u;
+                texDesc.maxAnisotropy = 8u;
             } else {
                 CUDA_CHECK(cudaMallocArray(&cuArray, &f32Desc, dstW, dstH));
                 const size_t rowBytes = static_cast<size_t>(dstW) * sizeof(float4);

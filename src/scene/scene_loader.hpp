@@ -2,10 +2,53 @@
 
 #include "scene/scene.hpp"
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace pbrt {
+
+struct CameraCliOverrides {
+    int cameraIdx = -1;
+    bool hasCamPos = false;
+    Vec3f camPos{0.0f};
+    bool hasCamLookAt = false;
+    Vec3f camLookAt{0.0f};
+    bool hasCamUp = false;
+    Vec3f camUp{0.0f, 1.0f, 0.0f};
+    bool hasCamFov = false;
+    float camFov = 42.0f;
+    bool hasLensRadius = false;
+    float lensRadius = 0.0f;
+    bool hasFocalDistance = false;
+    float focalDistance = 1e6f;
+    float shutterTime = 0.0f;
+    float shutterOpen = 0.0f;
+    float shutterClose = 0.0f;
+    bool hasShutterOpen = false;
+    bool hasShutterClose = false;
+    uint32_t motionSteps = 2u;
+    int apertureBlades = 0;
+    float vignetteStrength = 0.0f;
+    uint32_t lensPresetId = 0u;
+    bool hasCameraType = false;
+    CameraType cameraType = CameraType::kPerspective;
+    std::string lensFile;
+    bool hasSensorWidthMm = false;
+    float sensorWidthMm = 36.0f;
+    std::string apertureMapPath;
+    float shiftX = 0.0f;
+    float shiftY = 0.0f;
+    float tiltXDeg = 0.0f;
+    float tiltYDeg = 0.0f;
+    float radialK1 = 0.0f;
+    float radialK2 = 0.0f;
+    float catsEyeStrength = 0.0f;
+    bool hasFisheyeFov = false;
+    float fisheyeFovDeg = 180.0f;
+    bool hasIpd = false;
+    float interocularDist = 0.065f;
+};
 
 struct SceneLightingCliOverrides {
     std::string envMapPath;
@@ -83,6 +126,7 @@ struct SceneLightingCliOverrides {
 };
 
 void FinalizeLoadedScene(SceneData* outScene);
+void ApplyCameraCliOverrides(const CameraCliOverrides& opt, CameraParams* cam);
 bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sceneData);
 bool LoadSceneFromFile(const std::string& path, SceneData* outScene);
 bool AppendSceneFromFile(const std::string& path, SceneData* targetScene);

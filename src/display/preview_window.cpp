@@ -671,27 +671,10 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
         sceneData = CreateBuiltinScene(currentBuiltinId);
     }
     (void)ApplyLightingOverrides(opts.lighting, &sceneData);
-    if (!sceneData.animation.Empty() && opts.shutterTime > 0.0f) {
-        EvaluateSceneAnimation(&sceneData, opts.animTime + opts.shutterTime);
-        std::vector<TriGeom> endGeom = sceneData.mesh.geom;
-        std::vector<Mat4f> endInst;
-        endInst.reserve(sceneData.instances.size());
-        for (const auto& inst : sceneData.instances)
-            endInst.push_back(inst.objToWorld);
-
-        EvaluateSceneAnimation(&sceneData, opts.animTime);
-        if (!endGeom.empty() && endGeom.size() == sceneData.mesh.geom.size()) {
-            sceneData.triMotion.resize(sceneData.mesh.geom.size());
-            for (size_t ti = 0; ti < sceneData.mesh.geom.size(); ++ti) {
-                sceneData.triMotion[ti].dv0 = endGeom[ti].v0 - sceneData.mesh.geom[ti].v0;
-                sceneData.triMotion[ti].dv1 = endGeom[ti].v1 - sceneData.mesh.geom[ti].v1;
-                sceneData.triMotion[ti].dv2 = endGeom[ti].v2 - sceneData.mesh.geom[ti].v2;
-            }
-        }
-        sceneData.instanceEndTransforms = std::move(endInst);
-    } else if (!sceneData.animation.Empty() && opts.animTime > 0.0f) {
-        EvaluateSceneAnimation(&sceneData, opts.animTime);
-    }
+    CaptureSceneAnimationMotion(&sceneData, opts.animTime, opts.camera.shutterTime,
+                                opts.camera.shutterOpen, opts.camera.shutterClose,
+                                opts.camera.hasShutterOpen, opts.camera.hasShutterClose,
+                                opts.camera.motionSteps);
 
     RayTraceBackend activeBackend = opts.backend;
     SceneResource sceneRes;
@@ -699,28 +682,12 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
 
     int initCamIdx = 0;
     CameraParams initCam = sceneData.defaultCamera;
-    if (opts.cameraIdx >= 0 && static_cast<size_t>(opts.cameraIdx) < sceneData.cameras.size()) {
-        initCamIdx = opts.cameraIdx;
-        initCam = sceneData.cameras[opts.cameraIdx].params;
+    if (opts.camera.cameraIdx >= 0 &&
+        static_cast<size_t>(opts.camera.cameraIdx) < sceneData.cameras.size()) {
+        initCamIdx = opts.camera.cameraIdx;
+        initCam = sceneData.cameras[opts.camera.cameraIdx].params;
     }
-    if (opts.hasCamPos) initCam.position = Point3f(opts.camPos.x, opts.camPos.y, opts.camPos.z);
-    if (opts.hasCamLookAt) {
-        initCam.lookAt = Point3f(opts.camLookAt.x, opts.camLookAt.y, opts.camLookAt.z);
-    }
-    if (opts.hasCamUp) initCam.up = opts.camUp;
-    if (opts.hasCamFov) initCam.vfovDeg = opts.camFov;
-    if (opts.hasLensRadius) initCam.lensRadius = opts.lensRadius;
-    if (opts.hasFocalDistance) initCam.focalDistance = opts.focalDistance;
-    if (opts.shutterTime > 0.0f) {
-        initCam.shutterOpen = 0.0f;
-        initCam.shutterClose = opts.shutterTime;
-    }
-    if (opts.apertureBlades > 0) initCam.apertureBlades = opts.apertureBlades;
-    if (opts.vignetteStrength > 0.0f) initCam.vignetteStrength = opts.vignetteStrength;
-    if (opts.lensPresetId > 0u) {
-        initCam.lensPresetId = opts.lensPresetId;
-        initCam.type = CameraType::kRealistic;
-    }
+    ApplyCameraCliOverrides(opts.camera, &initCam);
 
     {
         std::lock_guard<std::mutex> lock(ctrl.mtx);
@@ -1819,11 +1786,14 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     ctrl.height = height;
     ctrl.settings.maxDepth = std::clamp(opts.maxDepth, 1, 64);
     ctrl.settings.volumeMaxDepth = std::clamp(opts.volumeMaxDepth, 0, 64);
+    ctrl.settings.sssMaxSteps = std::max(0, opts.sssMaxSteps);
     ctrl.settings.enableEquiangular = opts.enableEquiangular;
     ctrl.settings.exposure = opts.exposure;
     ctrl.settings.sortRays = opts.sortRays;
     ctrl.settings.enableRestirDI = opts.enableRestir;
     ctrl.settings.enableRestirGI = opts.enableRestirGI;
+    ctrl.settings.restirSpatialSamples = opts.restirSpatialSamples;
+    ctrl.settings.restirSpatialPasses = opts.restirSpatialPasses;
     ctrl.settings.enablePathGuiding = opts.enablePathGuiding;
     ctrl.settings.enableSmsCaustics = opts.enableSmsCaustics;
     ctrl.settings.enableSpectral = opts.enableSpectral;

@@ -316,4 +316,90 @@ void EvaluateSceneAnimation(SceneData* scene, float timeSec) {
     }
 }
 
+void CaptureSceneAnimationMotion(SceneData* scene, float animTime, float shutterTime,
+                                 float shutterOpen, float shutterClose, bool hasShutterOpen,
+                                 bool hasShutterClose, uint32_t motionSteps) {
+    if (scene == nullptr || scene->animation.Empty()) return;
+
+    float effShutterOpen = hasShutterOpen ? shutterOpen : 0.0f;
+    float effShutterClose =
+        hasShutterClose ? shutterClose : (shutterTime > 0.0f ? shutterTime : effShutterOpen);
+    if (effShutterClose > effShutterOpen) {
+        scene->motionTimeStart = effShutterOpen;
+        scene->motionTimeEnd = effShutterClose;
+        const uint32_t steps = std::max(2u, motionSteps);
+        if (steps > 2u) {
+            scene->triMotion.clear();
+            scene->triNormalMotion.clear();
+            scene->instanceEndTransforms.clear();
+            const size_t nTris = scene->mesh.geom.size();
+            const size_t nInst = scene->instances.size();
+            if (nTris > 0u) {
+                scene->triKeyVerts.assign(steps, std::vector<Vec3f>(nTris * 3u));
+                scene->triKeyNormals.assign(steps, std::vector<Normal3f>(nTris * 3u));
+            }
+            if (nInst > 0u) {
+                scene->instanceKeyTransforms.assign(steps, InstanceTransformsAtKey(nInst));
+            }
+            for (uint32_t k = 0u; k < steps; ++k) {
+                float u = static_cast<float>(k) / static_cast<float>(steps - 1u);
+                float sampleT = animTime + Lerp(u, effShutterOpen, effShutterClose);
+                EvaluateSceneAnimation(scene, sampleT);
+                if (nTris > 0u && scene->mesh.geom.size() == nTris) {
+                    for (size_t ti = 0; ti < nTris; ++ti) {
+                        scene->triKeyVerts[k][ti * 3u + 0u] = scene->mesh.geom[ti].v0;
+                        scene->triKeyVerts[k][ti * 3u + 1u] = scene->mesh.geom[ti].v1;
+                        scene->triKeyVerts[k][ti * 3u + 2u] = scene->mesh.geom[ti].v2;
+                        if (ti < scene->mesh.shading.size()) {
+                            scene->triKeyNormals[k][ti * 3u + 0u] = scene->mesh.shading[ti].n0;
+                            scene->triKeyNormals[k][ti * 3u + 1u] = scene->mesh.shading[ti].n1;
+                            scene->triKeyNormals[k][ti * 3u + 2u] = scene->mesh.shading[ti].n2;
+                        }
+                    }
+                }
+                if (nInst > 0u && scene->instances.size() == nInst) {
+                    for (size_t ii = 0; ii < nInst; ++ii) {
+                        scene->instanceKeyTransforms[k][ii] = scene->instances[ii].objToWorld;
+                    }
+                }
+            }
+            EvaluateSceneAnimation(scene, animTime + effShutterOpen);
+        } else {
+            scene->triKeyVerts.clear();
+            scene->triKeyNormals.clear();
+            scene->instanceKeyTransforms.clear();
+            EvaluateSceneAnimation(scene, animTime + effShutterClose);
+            std::vector<TriGeom> endGeom = scene->mesh.geom;
+            std::vector<TriShading> endShading = scene->mesh.shading;
+            std::vector<Mat4f> endInst;
+            endInst.reserve(scene->instances.size());
+            for (const auto& inst : scene->instances) {
+                endInst.push_back(inst.objToWorld);
+            }
+
+            EvaluateSceneAnimation(scene, animTime + effShutterOpen);
+            if (!endGeom.empty() && endGeom.size() == scene->mesh.geom.size()) {
+                scene->triMotion.resize(scene->mesh.geom.size());
+                scene->triNormalMotion.resize(scene->mesh.geom.size());
+                for (size_t ti = 0; ti < scene->mesh.geom.size(); ++ti) {
+                    scene->triMotion[ti].dv0 = endGeom[ti].v0 - scene->mesh.geom[ti].v0;
+                    scene->triMotion[ti].dv1 = endGeom[ti].v1 - scene->mesh.geom[ti].v1;
+                    scene->triMotion[ti].dv2 = endGeom[ti].v2 - scene->mesh.geom[ti].v2;
+                    if (ti < endShading.size() && ti < scene->mesh.shading.size()) {
+                        scene->triNormalMotion[ti].dn0 =
+                            endShading[ti].n0 - scene->mesh.shading[ti].n0;
+                        scene->triNormalMotion[ti].dn1 =
+                            endShading[ti].n1 - scene->mesh.shading[ti].n1;
+                        scene->triNormalMotion[ti].dn2 =
+                            endShading[ti].n2 - scene->mesh.shading[ti].n2;
+                    }
+                }
+            }
+            scene->instanceEndTransforms = std::move(endInst);
+        }
+    } else if (animTime > 0.0f) {
+        EvaluateSceneAnimation(scene, animTime);
+    }
+}
+
 } // namespace pbrt

@@ -1,9 +1,12 @@
 #pragma once
 
 #include "core/math.cuh"
+#include "core/quaternion.cuh"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <vector>
 
 namespace pbrt {
 
@@ -213,6 +216,130 @@ struct Mat4f {
                   inv(0, 1) * n.x + inv(1, 1) * n.y + inv(2, 1) * n.z,
                   inv(0, 2) * n.x + inv(1, 2) * n.y + inv(2, 2) * n.z);
         return Normalize(res);
+    }
+};
+
+using InstanceTransformsAtKey = std::vector<Mat4f>;
+using InstanceKeyframesByTime = std::vector<InstanceTransformsAtKey>;
+
+struct AnimatedTransform {
+    std::vector<GpuDecomposedTransform> keys;
+
+    static AnimatedTransform FromMatrices(const std::vector<Mat4f>& mats, float tStart = 0.0f,
+                                          float tEnd = 1.0f) {
+        AnimatedTransform at;
+        if (mats.empty()) return at;
+        at.keys.reserve(mats.size());
+        const size_t n = mats.size();
+        for (size_t i = 0; i < n; ++i) {
+            float u = (n > 1u) ? (static_cast<float>(i) / static_cast<float>(n - 1u)) : 0.0f;
+            float t = tStart + u * (tEnd - tStart);
+            GpuDecomposedTransform d = DecomposeAffine3x4ToSRT(mats[i].m.data(), t);
+            if (!at.keys.empty()) {
+                const GpuDecomposedTransform& prev = at.keys.back();
+                float dot = prev.qx * d.qx + prev.qy * d.qy + prev.qz * d.qz + prev.qw * d.qw;
+                if (dot < 0.0f) {
+                    d.qx = -d.qx;
+                    d.qy = -d.qy;
+                    d.qz = -d.qz;
+                    d.qw = -d.qw;
+                }
+            }
+            at.keys.push_back(d);
+        }
+        return at;
+    }
+
+    bool HasMotion() const {
+        if (keys.size() < 2u) return false;
+        const GpuDecomposedTransform& k0 = keys[0];
+        for (size_t i = 1; i < keys.size(); ++i) {
+            const GpuDecomposedTransform& ki = keys[i];
+            if (fabsf(ki.tx - k0.tx) > 1e-6f || fabsf(ki.ty - k0.ty) > 1e-6f ||
+                fabsf(ki.tz - k0.tz) > 1e-6f || fabsf(ki.sx - k0.sx) > 1e-6f ||
+                fabsf(ki.sy - k0.sy) > 1e-6f || fabsf(ki.sz - k0.sz) > 1e-6f ||
+                fabsf(ki.a - k0.a) > 1e-6f || fabsf(ki.b - k0.b) > 1e-6f ||
+                fabsf(ki.c - k0.c) > 1e-6f) {
+                return true;
+            }
+            float qdot = fabsf(ki.qx * k0.qx + ki.qy * k0.qy + ki.qz * k0.qz + ki.qw * k0.qw);
+            if (qdot < 0.999999f) return true;
+        }
+        return false;
+    }
+
+    Mat4f Evaluate(float t) const {
+        float m3x4[12];
+        EvaluateTransformKeysAtTime(keys.data(), static_cast<uint32_t>(keys.size()), t, m3x4);
+        Mat4f out = Mat4f::Identity();
+        for (int i = 0; i < 12; ++i) {
+            out.m[static_cast<size_t>(i)] = m3x4[i];
+        }
+        return out;
+    }
+
+    Bounds3f MotionBounds(const Bounds3f& localBounds, float t0, float t1) const {
+        Bounds3f out;
+        if (keys.empty()) return localBounds;
+        if (t1 < t0) std::swap(t0, t1);
+
+        auto expandAtTime = [&](float t) {
+            Mat4f m = Evaluate(t);
+            for (int mask = 0; mask < 8; ++mask) {
+                Point3f c((mask & 1) ? localBounds.pMax.x : localBounds.pMin.x,
+                          (mask & 2) ? localBounds.pMax.y : localBounds.pMin.y,
+                          (mask & 4) ? localBounds.pMax.z : localBounds.pMin.z);
+                out.Expand(m.TransformPoint(c));
+            }
+        };
+
+        if (keys.size() == 1u || t1 - t0 <= 1e-8f) {
+            expandAtTime(t0);
+            return out;
+        }
+
+        float totalRotRad = 0.0f;
+        for (size_t i = 0; i + 1u < keys.size(); ++i) {
+            Quaternion q0{keys[i].qx, keys[i].qy, keys[i].qz, keys[i].qw};
+            Quaternion q1{keys[i + 1u].qx, keys[i + 1u].qy, keys[i + 1u].qz, keys[i + 1u].qw};
+            totalRotRad += Quaternion::AngleBetween(q0, q1);
+        }
+        int steps = std::max(16, static_cast<int>(std::ceil(totalRotRad / 0.08f)));
+        steps = std::min(steps, 256);
+
+        for (int s = 0; s <= steps; ++s) {
+            float u = static_cast<float>(s) / static_cast<float>(steps);
+            expandAtTime(t0 + u * (t1 - t0));
+        }
+        for (const GpuDecomposedTransform& k : keys) {
+            if (k.time > t0 && k.time < t1) {
+                expandAtTime(k.time);
+            }
+        }
+
+        if (totalRotRad > 1e-4f) {
+            float maxStepAngle = totalRotRad / static_cast<float>(steps);
+            float sagittaFactor = 1.0f - cosf(0.5f * std::min(maxStepAngle, kPi));
+            float maxCornerR = 0.0f;
+            for (int mask = 0; mask < 8; ++mask) {
+                Point3f c((mask & 1) ? localBounds.pMax.x : localBounds.pMin.x,
+                          (mask & 2) ? localBounds.pMax.y : localBounds.pMin.y,
+                          (mask & 4) ? localBounds.pMax.z : localBounds.pMin.z);
+                maxCornerR = std::max(maxCornerR, Length(Vec3f(c.x, c.y, c.z)));
+            }
+            float maxScale = 1.0f;
+            for (const GpuDecomposedTransform& k : keys) {
+                float sc = std::max(std::max(fabsf(k.sx), fabsf(k.sy)), fabsf(k.sz)) + fabsf(k.a) +
+                           fabsf(k.b) + fabsf(k.c);
+                maxScale = std::max(maxScale, sc);
+            }
+            float pad = maxCornerR * maxScale * sagittaFactor * 1.5f;
+            if (pad > 0.0f) {
+                out.pMin -= Vec3f(pad);
+                out.pMax += Vec3f(pad);
+            }
+        }
+        return out;
     }
 };
 

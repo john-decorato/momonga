@@ -1,5 +1,6 @@
 #include "scene/scene_loader.hpp"
 
+#include "camera/lens_presets.hpp"
 #include "core/transform.hpp"
 #include "lights/env_map.hpp"
 #include "lights/ies_loader.hpp"
@@ -118,6 +119,69 @@ void FinalizeLoadedScene(SceneData* outScene) {
         outScene->enableSky = true;
         outScene->skyIntensity = 1.0f;
     }
+}
+
+void ApplyCameraCliOverrides(const CameraCliOverrides& opt, CameraParams* cam) {
+    if (cam == nullptr) return;
+    if (opt.hasCamPos) {
+        cam->position = Point3f(opt.camPos.x, opt.camPos.y, opt.camPos.z);
+    }
+    if (opt.hasCamLookAt) {
+        cam->lookAt = Point3f(opt.camLookAt.x, opt.camLookAt.y, opt.camLookAt.z);
+    }
+    if (opt.hasCamUp) {
+        cam->up = opt.camUp;
+    }
+    if (opt.hasCamFov) {
+        cam->vfovDeg = opt.camFov;
+    }
+    if (opt.hasLensRadius) {
+        cam->lensRadius = opt.lensRadius;
+    }
+    if (opt.hasFocalDistance) {
+        cam->focalDistance = opt.focalDistance;
+    }
+    if (opt.hasShutterOpen || opt.hasShutterClose) {
+        if (opt.hasShutterOpen) cam->shutterOpen = opt.shutterOpen;
+        if (opt.hasShutterClose) cam->shutterClose = opt.shutterClose;
+    } else if (opt.shutterTime > 0.0f) {
+        cam->shutterOpen = 0.0f;
+        cam->shutterClose = opt.shutterTime;
+    }
+    if (opt.apertureBlades > 0) {
+        cam->apertureBlades = opt.apertureBlades;
+    }
+    if (opt.vignetteStrength > 0.0f) {
+        cam->vignetteStrength = opt.vignetteStrength;
+    }
+    if (opt.hasCameraType) {
+        cam->type = opt.cameraType;
+    }
+    if (!opt.lensFile.empty()) {
+        cam->lensFile = opt.lensFile;
+        cam->lensPresetId = ParseLensPresetName(opt.lensFile);
+        cam->type = CameraType::kRealistic;
+    }
+    if (opt.lensPresetId > 0u) {
+        cam->lensFile.clear();
+        cam->lensPresetId = opt.lensPresetId;
+        cam->type = CameraType::kRealistic;
+    }
+    if (opt.hasSensorWidthMm) {
+        cam->sensorWidthMm = opt.sensorWidthMm;
+    }
+    if (!opt.apertureMapPath.empty()) {
+        cam->apertureMapPath = opt.apertureMapPath;
+    }
+    if (opt.shiftX != 0.0f) cam->shiftX = opt.shiftX;
+    if (opt.shiftY != 0.0f) cam->shiftY = opt.shiftY;
+    if (opt.tiltXDeg != 0.0f) cam->tiltXDeg = opt.tiltXDeg;
+    if (opt.tiltYDeg != 0.0f) cam->tiltYDeg = opt.tiltYDeg;
+    if (opt.radialK1 != 0.0f) cam->radialK1 = opt.radialK1;
+    if (opt.radialK2 != 0.0f) cam->radialK2 = opt.radialK2;
+    if (opt.catsEyeStrength > 0.0f) cam->catsEyeStrength = opt.catsEyeStrength;
+    if (opt.hasFisheyeFov) cam->fisheyeFovDeg = opt.fisheyeFovDeg;
+    if (opt.hasIpd) cam->interocularDist = opt.interocularDist;
 }
 
 bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sceneData) {
@@ -320,12 +384,30 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     const uint32_t triOffset = static_cast<uint32_t>(targetScene->mesh.geom.size());
     const int32_t lightOffset = static_cast<int32_t>(targetScene->areaLights.size());
     const uint32_t blasOffset = static_cast<uint32_t>(targetScene->blasMeshes.size());
+    const size_t instOffset = targetScene->instances.size();
     const int32_t volOffset = static_cast<int32_t>(targetScene->volumes.size());
     const int32_t medOffset = static_cast<int32_t>(targetScene->media.size());
     const int32_t medXformOffset = static_cast<int32_t>(targetScene->mediumTransforms.size());
     const int32_t procOffset = static_cast<int32_t>(targetScene->proceduralNodes.size());
     const int32_t spdOffset = static_cast<int32_t>(targetScene->spectralCurves.size());
     const uint32_t spdSampleOffset = static_cast<uint32_t>(targetScene->spdSamples.size());
+
+    auto sceneHasMotion = [](const SceneData& s) {
+        if (!s.triMotion.empty() || !s.triNormalMotion.empty() || !s.triKeyVerts.empty() ||
+            !s.triKeyNormals.empty() || !s.instanceEndTransforms.empty() ||
+            !s.instanceKeyTransforms.empty()) {
+            return true;
+        }
+        for (const auto& bm : s.blasTriMotion) {
+            if (!bm.empty()) return true;
+        }
+        for (const auto& bnm : s.blasTriNormalMotion) {
+            if (!bnm.empty()) return true;
+        }
+        return false;
+    };
+    const bool targetHadMotion = sceneHasMotion(*targetScene);
+    const bool partHasMotion = sceneHasMotion(part);
 
     targetScene->textures.insert(targetScene->textures.end(),
                                  std::make_move_iterator(part.textures.begin()),
@@ -520,11 +602,269 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
         RemapTexId(&pn.texId, texOffset);
         targetScene->proceduralNodes.push_back(pn);
     }
-    targetScene->triMotion.insert(targetScene->triMotion.end(), part.triMotion.begin(),
-                                  part.triMotion.end());
-    targetScene->instanceEndTransforms.insert(targetScene->instanceEndTransforms.end(),
-                                              part.instanceEndTransforms.begin(),
-                                              part.instanceEndTransforms.end());
+    if (partHasMotion && !targetHadMotion) {
+        targetScene->motionTimeStart = part.motionTimeStart;
+        targetScene->motionTimeEnd = part.motionTimeEnd;
+    }
+
+    const size_t newTriCount = targetScene->mesh.geom.size();
+    const size_t partTriCount = part.mesh.geom.size();
+    if (!targetScene->triMotion.empty() || !part.triMotion.empty()) {
+        if (targetScene->triMotion.size() < triOffset) {
+            targetScene->triMotion.resize(triOffset, TriGeomMotion{});
+        }
+        if (part.triMotion.size() == partTriCount) {
+            targetScene->triMotion.insert(targetScene->triMotion.end(), part.triMotion.begin(),
+                                          part.triMotion.end());
+        } else {
+            targetScene->triMotion.resize(newTriCount, TriGeomMotion{});
+        }
+    }
+    if (!targetScene->triNormalMotion.empty() || !part.triNormalMotion.empty()) {
+        if (targetScene->triNormalMotion.size() < triOffset) {
+            targetScene->triNormalMotion.resize(triOffset, TriNormalMotion{});
+        }
+        if (part.triNormalMotion.size() == partTriCount) {
+            targetScene->triNormalMotion.insert(targetScene->triNormalMotion.end(),
+                                                part.triNormalMotion.begin(),
+                                                part.triNormalMotion.end());
+        } else {
+            targetScene->triNormalMotion.resize(newTriCount, TriNormalMotion{});
+        }
+    }
+    if (!targetScene->blasTriMotion.empty() || !part.blasTriMotion.empty()) {
+        targetScene->blasTriMotion.resize(blasOffset);
+        const size_t copyCount = std::min(part.blasTriMotion.size(), part.blasMeshes.size());
+        for (size_t bi = 0; bi < copyCount; ++bi) {
+            targetScene->blasTriMotion.push_back(std::move(part.blasTriMotion[bi]));
+        }
+        targetScene->blasTriMotion.resize(targetScene->blasMeshes.size());
+    }
+    if (!targetScene->blasTriNormalMotion.empty() || !part.blasTriNormalMotion.empty()) {
+        targetScene->blasTriNormalMotion.resize(blasOffset);
+        const size_t copyCount = std::min(part.blasTriNormalMotion.size(), part.blasMeshes.size());
+        for (size_t bi = 0; bi < copyCount; ++bi) {
+            targetScene->blasTriNormalMotion.push_back(std::move(part.blasTriNormalMotion[bi]));
+        }
+        targetScene->blasTriNormalMotion.resize(targetScene->blasMeshes.size());
+    }
+    if (!targetScene->instanceEndTransforms.empty() || !part.instanceEndTransforms.empty()) {
+        if (targetScene->instanceEndTransforms.size() < instOffset) {
+            for (size_t ii = targetScene->instanceEndTransforms.size(); ii < instOffset; ++ii) {
+                targetScene->instanceEndTransforms.push_back(targetScene->instances[ii].objToWorld);
+            }
+        }
+        if (part.instanceEndTransforms.size() == part.instances.size()) {
+            targetScene->instanceEndTransforms.insert(targetScene->instanceEndTransforms.end(),
+                                                      part.instanceEndTransforms.begin(),
+                                                      part.instanceEndTransforms.end());
+        } else {
+            for (const HostInstanceDesc& inst : part.instances) {
+                targetScene->instanceEndTransforms.push_back(inst.objToWorld);
+            }
+        }
+    }
+
+    auto resampleVec3Keys = [](const std::vector<std::vector<Vec3f>>& src, size_t dstKeys) {
+        std::vector<std::vector<Vec3f>> out(dstKeys);
+        if (src.size() < 2u || dstKeys < 2u) return out;
+        const size_t n = src[0].size();
+        for (size_t k = 0; k < dstKeys; ++k) {
+            out[k].resize(n);
+            float pos = static_cast<float>(k) / static_cast<float>(dstKeys - 1u) *
+                        static_cast<float>(src.size() - 1u);
+            size_t k0 = static_cast<size_t>(pos);
+            size_t k1 = std::min(k0 + 1u, src.size() - 1u);
+            float f = pos - static_cast<float>(k0);
+            for (size_t i = 0; i < n; ++i) {
+                out[k][i] = Lerp(f, src[k0][i], src[k1][i]);
+            }
+        }
+        return out;
+    };
+    auto resampleNormalKeys = [](const std::vector<std::vector<Normal3f>>& src, size_t dstKeys) {
+        std::vector<std::vector<Normal3f>> out(dstKeys);
+        if (src.size() < 2u || dstKeys < 2u) return out;
+        const size_t n = src[0].size();
+        for (size_t k = 0; k < dstKeys; ++k) {
+            out[k].resize(n);
+            float pos = static_cast<float>(k) / static_cast<float>(dstKeys - 1u) *
+                        static_cast<float>(src.size() - 1u);
+            size_t k0 = static_cast<size_t>(pos);
+            size_t k1 = std::min(k0 + 1u, src.size() - 1u);
+            float f = pos - static_cast<float>(k0);
+            for (size_t i = 0; i < n; ++i) {
+                Normal3f nBlend = Lerp(f, src[k0][i], src[k1][i]);
+                float l2 = LengthSquared(nBlend);
+                out[k][i] = (l2 > 1e-12f) ? (nBlend / std::sqrt(l2)) : src[k0][i];
+            }
+        }
+        return out;
+    };
+    auto resampleInstKeys = [](const InstanceKeyframesByTime& src, size_t dstKeys) {
+        InstanceKeyframesByTime out(dstKeys);
+        if (src.size() < 2u || dstKeys < 2u) return out;
+        const size_t nInst = src[0].size();
+        for (size_t k = 0; k < dstKeys; ++k) {
+            out[k].resize(nInst);
+        }
+        std::vector<Mat4f> mats(src.size());
+        for (size_t ii = 0; ii < nInst; ++ii) {
+            for (size_t k = 0; k < src.size(); ++k) {
+                mats[k] = src[k][ii];
+            }
+            AnimatedTransform at = AnimatedTransform::FromMatrices(mats, 0.0f, 1.0f);
+            for (size_t k = 0; k < dstKeys; ++k) {
+                float u = static_cast<float>(k) / static_cast<float>(dstKeys - 1u);
+                out[k][ii] = at.Evaluate(u);
+            }
+        }
+        return out;
+    };
+
+    if (!targetScene->triKeyVerts.empty() || !part.triKeyVerts.empty()) {
+        const size_t numKeys = std::max(targetScene->triKeyVerts.size(), part.triKeyVerts.size());
+        if (numKeys >= 2u) {
+            const size_t prevVerts = static_cast<size_t>(triOffset) * 3u;
+            const bool tgtValid = (targetScene->triKeyVerts.size() >= 2u &&
+                                   targetScene->triKeyVerts[0].size() == prevVerts);
+            if (!tgtValid) {
+                targetScene->triKeyVerts.assign(numKeys, std::vector<Vec3f>(prevVerts));
+                for (size_t k = 0; k < numKeys; ++k) {
+                    for (size_t ti = 0; ti < triOffset; ++ti) {
+                        targetScene->triKeyVerts[k][ti * 3u + 0u] = targetScene->mesh.geom[ti].v0;
+                        targetScene->triKeyVerts[k][ti * 3u + 1u] = targetScene->mesh.geom[ti].v1;
+                        targetScene->triKeyVerts[k][ti * 3u + 2u] = targetScene->mesh.geom[ti].v2;
+                    }
+                }
+            } else if (targetScene->triKeyVerts.size() != numKeys) {
+                targetScene->triKeyVerts = resampleVec3Keys(targetScene->triKeyVerts, numKeys);
+            }
+            const bool partValid =
+                (part.triKeyVerts.size() >= 2u && part.triKeyVerts[0].size() == partTriCount * 3u);
+            std::vector<std::vector<Vec3f>> partResampled;
+            const std::vector<std::vector<Vec3f>>* partSrc = nullptr;
+            if (partValid) {
+                if (part.triKeyVerts.size() == numKeys) {
+                    partSrc = &part.triKeyVerts;
+                } else {
+                    partResampled = resampleVec3Keys(part.triKeyVerts, numKeys);
+                    partSrc = &partResampled;
+                }
+            }
+            for (size_t k = 0; k < numKeys; ++k) {
+                auto& dst = targetScene->triKeyVerts[k];
+                if (partSrc != nullptr) {
+                    dst.insert(dst.end(), (*partSrc)[k].begin(), (*partSrc)[k].end());
+                } else {
+                    dst.reserve(newTriCount * 3u);
+                    for (size_t ti = 0; ti < partTriCount; ++ti) {
+                        const TriGeom& tg = targetScene->mesh.geom[triOffset + ti];
+                        dst.push_back(tg.v0);
+                        dst.push_back(tg.v1);
+                        dst.push_back(tg.v2);
+                    }
+                }
+            }
+        }
+    }
+    if (!targetScene->triKeyNormals.empty() || !part.triKeyNormals.empty()) {
+        size_t numKeys = std::max(targetScene->triKeyNormals.size(), part.triKeyNormals.size());
+        if (targetScene->triKeyVerts.size() >= 2u) {
+            numKeys = targetScene->triKeyVerts.size();
+        }
+        if (numKeys >= 2u) {
+            const size_t prevVerts = static_cast<size_t>(triOffset) * 3u;
+            const bool tgtValid = (targetScene->triKeyNormals.size() >= 2u &&
+                                   targetScene->triKeyNormals[0].size() == prevVerts);
+            if (!tgtValid) {
+                targetScene->triKeyNormals.assign(numKeys, std::vector<Normal3f>(prevVerts));
+                for (size_t k = 0; k < numKeys; ++k) {
+                    for (size_t ti = 0; ti < triOffset; ++ti) {
+                        targetScene->triKeyNormals[k][ti * 3u + 0u] =
+                            targetScene->mesh.shading[ti].n0;
+                        targetScene->triKeyNormals[k][ti * 3u + 1u] =
+                            targetScene->mesh.shading[ti].n1;
+                        targetScene->triKeyNormals[k][ti * 3u + 2u] =
+                            targetScene->mesh.shading[ti].n2;
+                    }
+                }
+            } else if (targetScene->triKeyNormals.size() != numKeys) {
+                targetScene->triKeyNormals =
+                    resampleNormalKeys(targetScene->triKeyNormals, numKeys);
+            }
+            const bool partValid = (part.triKeyNormals.size() >= 2u &&
+                                    part.triKeyNormals[0].size() == partTriCount * 3u);
+            std::vector<std::vector<Normal3f>> partResampled;
+            const std::vector<std::vector<Normal3f>>* partSrc = nullptr;
+            if (partValid) {
+                if (part.triKeyNormals.size() == numKeys) {
+                    partSrc = &part.triKeyNormals;
+                } else {
+                    partResampled = resampleNormalKeys(part.triKeyNormals, numKeys);
+                    partSrc = &partResampled;
+                }
+            }
+            for (size_t k = 0; k < numKeys; ++k) {
+                auto& dst = targetScene->triKeyNormals[k];
+                if (partSrc != nullptr) {
+                    dst.insert(dst.end(), (*partSrc)[k].begin(), (*partSrc)[k].end());
+                } else {
+                    dst.reserve(newTriCount * 3u);
+                    for (size_t ti = 0; ti < partTriCount; ++ti) {
+                        const TriShading& ts = targetScene->mesh.shading[triOffset + ti];
+                        dst.push_back(ts.n0);
+                        dst.push_back(ts.n1);
+                        dst.push_back(ts.n2);
+                    }
+                }
+            }
+        }
+    }
+    if (!targetScene->instanceKeyTransforms.empty() || !part.instanceKeyTransforms.empty()) {
+        const size_t numKeys =
+            std::max(targetScene->instanceKeyTransforms.size(), part.instanceKeyTransforms.size());
+        if (numKeys >= 2u) {
+            const bool tgtValid = (targetScene->instanceKeyTransforms.size() >= 2u &&
+                                   targetScene->instanceKeyTransforms[0].size() == instOffset);
+            if (!tgtValid) {
+                targetScene->instanceKeyTransforms.assign(numKeys,
+                                                          InstanceTransformsAtKey(instOffset));
+                for (size_t k = 0; k < numKeys; ++k) {
+                    for (size_t ii = 0; ii < instOffset; ++ii) {
+                        targetScene->instanceKeyTransforms[k][ii] =
+                            targetScene->instances[ii].objToWorld;
+                    }
+                }
+            } else if (targetScene->instanceKeyTransforms.size() != numKeys) {
+                targetScene->instanceKeyTransforms =
+                    resampleInstKeys(targetScene->instanceKeyTransforms, numKeys);
+            }
+            const bool partValid = (part.instanceKeyTransforms.size() >= 2u &&
+                                    part.instanceKeyTransforms[0].size() == part.instances.size());
+            InstanceKeyframesByTime partResampled;
+            const InstanceKeyframesByTime* partSrc = nullptr;
+            if (partValid) {
+                if (part.instanceKeyTransforms.size() == numKeys) {
+                    partSrc = &part.instanceKeyTransforms;
+                } else {
+                    partResampled = resampleInstKeys(part.instanceKeyTransforms, numKeys);
+                    partSrc = &partResampled;
+                }
+            }
+            for (size_t k = 0; k < numKeys; ++k) {
+                auto& dst = targetScene->instanceKeyTransforms[k];
+                if (partSrc != nullptr) {
+                    dst.insert(dst.end(), (*partSrc)[k].begin(), (*partSrc)[k].end());
+                } else {
+                    dst.reserve(targetScene->instances.size());
+                    for (const HostInstanceDesc& inst : part.instances) {
+                        dst.push_back(inst.objToWorld);
+                    }
+                }
+            }
+        }
+    }
     if (targetScene->animation.Empty() && !part.animation.Empty()) {
         targetScene->animation = std::move(part.animation);
     }

@@ -91,7 +91,7 @@ extern "C" __global__ void __raygen__closest_hit() {
                                   depthState, coneWidth, coneSpread, beta, ah.t, ah.punctualIdx,
                                   kMediumHitAnalyticInst, ah.uv.x, ah.uv.y,
                                   Vec3f(ah.normal.x, ah.normal.y, ah.normal.z), rayTime, heroLambda,
-                                  betaW);
+                                  betaW, params.rays.rayDiff, rIdx);
             } else {
                 ProcessAnalyticLightHit(params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix,
                                         depthState, ah, medRef, params.lightQ, params.film,
@@ -121,7 +121,7 @@ extern "C" __global__ void __raygen__closest_hit() {
             ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, depthState, rayFlags, swEh,
                                      medRef, coneWidth, coneSpread, params.matteQ, params.glossyQ,
                                      params.glassMirrorQ, params.specialMatQ, params.film, rayTime,
-                                     heroLambda, betaW);
+                                     heroLambda, betaW, params.rays.rayDiff, rIdx);
         }
         return;
     }
@@ -196,7 +196,7 @@ extern "C" __global__ void __raygen__closest_hit() {
             ProcessExtraPrimitiveHit(params.scene, ray, beta, pix, depthState, rayFlags, eh, medRef,
                                      coneWidth, coneSpread, params.matteQ, params.glossyQ,
                                      params.glassMirrorQ, params.specialMatQ, params.film, rayTime,
-                                     heroLambda, betaW);
+                                     heroLambda, betaW, params.rays.rayDiff, rIdx);
         }
         return;
     }
@@ -207,20 +207,35 @@ extern "C" __global__ void __raygen__closest_hit() {
     if (triIdx != 0xFFFFFFFFu) {
         float b0 = 1.0f - b1 - b2;
         TriGeom tg = params.scene.triGeom[triIdx];
-        if (params.scene.triMotion != nullptr && rayTime > 0.0f) {
-            const TriGeomMotion& tm = params.scene.triMotion[triIdx];
-            tg.v0 += tm.dv0 * rayTime;
-            tg.v1 += tm.dv1 * rayTime;
-            tg.v2 += tm.dv2 * rayTime;
+        if (params.scene.motionRes != nullptr &&
+            (params.scene.motionRes->GetTriMotionMode() != TriMotionMode::kNone ||
+             params.scene.motionRes->hasBlasTriMotion != 0u)) {
+            TriVerts mv = EvalMotionTriVerts(params.scene.triGeom, params.scene.triMotion,
+                                             params.scene.motionRes, triIdx, rayTime);
+            tg.v0 = mv.v0;
+            tg.v1 = mv.v1;
+            tg.v2 = mv.v2;
         }
         objPError = Gamma(7) * (Abs(b0 * tg.v0) + Abs(b1 * tg.v1) + Abs(b2 * tg.v2));
+        if (params.twoLevel != 0u && instIdx != 0xFFFFFFFFu && params.scene.instances != nullptr) {
+            uint32_t canonicalInstId = params.scene.instances[instIdx].instanceId;
+            if (InstanceHasMotionKeys(params.scene.motionRes, canonicalInstId)) {
+                float o2w[12];
+                float w2o[12];
+                EvalInstanceMotionMats(params.scene.motionRes, canonicalInstId, rayTime, o2w, w2o);
+                Point3f pObj = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
+                Point3f pRay = ray.o + hitT * ray.d;
+                Point3f pRayObj = TransformPoint3x4(w2o, pRay);
+                objPError += Abs(pRayObj - pObj) + Gamma(7) * Abs(pRayObj);
+            }
+        }
     }
 
     if (params.scene.mediumCount > 0u && params.mediumQ.ox != nullptr &&
         RayOverlapsAnyMedium(params.scene, ray, hitT, stackMedId)) {
         PushMediumRayItem(params.mediumQ, ray, prevNOct, prevPdf, packedPix, medRef, depthState,
                           coneWidth, coneSpread, beta, hitT, triIdx, instIdx, b1, b2, objPError,
-                          rayTime, heroLambda, betaW);
+                          rayTime, heroLambda, betaW, params.rays.rayDiff, rIdx);
         return;
     }
 
@@ -231,17 +246,17 @@ extern "C" __global__ void __raygen__closest_hit() {
     }
 
     if (params.twoLevel != 0u) {
-        ProcessClosestHitSurface<true>(params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix,
-                                       depthState, triIdx, instIdx, hitT, b1, b2, objPError, medRef,
-                                       coneWidth, coneSpread, params.lightQ, params.matteQ,
-                                       params.glossyQ, params.glassMirrorQ, params.specialMatQ,
-                                       params.film, rayTime, heroLambda, betaW);
+        ProcessClosestHitSurface<true>(
+            params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, depthState, triIdx, instIdx,
+            hitT, b1, b2, objPError, medRef, coneWidth, coneSpread, params.lightQ, params.matteQ,
+            params.glossyQ, params.glassMirrorQ, params.specialMatQ, params.film, rayTime,
+            heroLambda, betaW, params.rays.rayDiff, rIdx);
     } else {
-        ProcessClosestHitSurface<false>(params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix,
-                                        depthState, triIdx, 0xFFFFFFFFu, hitT, b1, b2, objPError,
-                                        medRef, coneWidth, coneSpread, params.lightQ, params.matteQ,
-                                        params.glossyQ, params.glassMirrorQ, params.specialMatQ,
-                                        params.film, rayTime, heroLambda, betaW);
+        ProcessClosestHitSurface<false>(
+            params.scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, depthState, triIdx,
+            0xFFFFFFFFu, hitT, b1, b2, objPError, medRef, coneWidth, coneSpread, params.lightQ,
+            params.matteQ, params.glossyQ, params.glassMirrorQ, params.specialMatQ, params.film,
+            rayTime, heroLambda, betaW, params.rays.rayDiff, rIdx);
     }
 }
 
@@ -551,11 +566,19 @@ extern "C" __global__ void __raygen__shadow() {
         float b2 = __uint_as_float(vBits);
         float b0 = 1.0f - b1 - b2;
         TriGeom tg = params.scene.triGeom[triIdx];
-        if (params.scene.triMotion != nullptr && rayTime > 0.0f) {
-            const TriGeomMotion& tm = params.scene.triMotion[triIdx];
-            tg.v0 += tm.dv0 * rayTime;
-            tg.v1 += tm.dv1 * rayTime;
-            tg.v2 += tm.dv2 * rayTime;
+        Normal3f ng = ts.geomNormal;
+        if (params.scene.motionRes != nullptr &&
+            (params.scene.motionRes->GetTriMotionMode() != TriMotionMode::kNone ||
+             params.scene.motionRes->hasBlasTriMotion != 0u)) {
+            TriVerts mv = EvalMotionTriVerts(params.scene.triGeom, params.scene.triMotion,
+                                             params.scene.motionRes, triIdx, rayTime);
+            tg.v0 = mv.v0;
+            tg.v1 = mv.v1;
+            tg.v2 = mv.v2;
+            MotionNormalPair mnp = EvalMotionNormalPair(
+                params.scene.triGeom, params.scene.triShading, params.scene.triMotion,
+                params.scene.motionRes, triIdx, b1, b2, rayTime);
+            ng = mnp.ng;
         }
         Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
         float triScale = fmaxf(MaxComponent(Abs(tg.v0)),
@@ -564,15 +587,13 @@ extern "C" __global__ void __raygen__shadow() {
         float minErr = Gamma(7) * triScale;
         Vec3f pErr(fmaxf(objPError.x, minErr), fmaxf(objPError.y, minErr),
                    fmaxf(objPError.z, minErr));
-        Normal3f ng = ts.geomNormal;
         if (params.twoLevel != 0u && instIdx != 0xFFFFFFFFu) {
             const GpuInstance inst = params.scene.instances[instIdx];
             float o2w[12];
             float w2o[12];
-            if (params.scene.instanceMotion != nullptr && rayTime > 0.0f) {
-                LerpMatrix3x4(inst.objToWorld, params.scene.instanceMotion[instIdx].objToWorldEnd,
-                              rayTime, o2w);
-                InvertAffine3x4(o2w, w2o);
+            bool instHasMotion = InstanceHasMotionKeys(params.scene.motionRes, inst.instanceId);
+            if (instHasMotion) {
+                EvalInstanceMotionMats(params.scene.motionRes, inst.instanceId, rayTime, o2w, w2o);
             } else {
                 for (int k = 0; k < 12; ++k) {
                     o2w[k] = inst.objToWorld[k];
@@ -581,6 +602,10 @@ extern "C" __global__ void __raygen__shadow() {
             }
             pErr = TransformPointError3x4(o2w, p, pErr);
             p = TransformPoint3x4(o2w, p);
+            if (instHasMotion) {
+                Point3f pRay = curO + hitT * dirV;
+                pErr += Abs(p - pRay) + Gamma(7) * Abs(pRay);
+            }
             ng = TransformNormalInvT3x4(w2o, ng);
         }
         float errDist = Dot(Abs(ng), pErr);
@@ -656,8 +681,10 @@ extern "C" __global__ void __anyhit__curve_shadow() {
 extern "C" __global__ void __anyhit__sss_local() {
     uint32_t triIdx = ResolveOptixGlobalTriIdx();
     uint32_t instIdx = (params.twoLevel != 0u) ? optixGetInstanceId() : 0xFFFFFFFFu;
+    uint32_t canonicalInstId =
+        (instIdx != 0xFFFFFFFFu) ? params.scene.instances[instIdx].instanceId : 0xFFFFFFFFu;
     uint32_t targetObjId = optixGetPayload_5();
-    uint32_t hitObjId = ComputeHitObjectId(params.scene.triShading[triIdx], instIdx);
+    uint32_t hitObjId = ComputeHitObjectId(params.scene.triShading[triIdx], canonicalInstId);
     if (hitObjId != targetObjId) {
         optixIgnoreIntersection();
     }
@@ -771,11 +798,24 @@ extern "C" __global__ void __raygen__sss() {
     float b0 = 1.0f - b1 - b2;
     const TriShading ts = params.scene.triShading[triIdx];
     TriGeom tg = params.scene.triGeom[triIdx];
-    if (params.scene.triMotion != nullptr && rayTime > 0.0f) {
-        const TriGeomMotion& tm = params.scene.triMotion[triIdx];
-        tg.v0 += tm.dv0 * rayTime;
-        tg.v1 += tm.dv1 * rayTime;
-        tg.v2 += tm.dv2 * rayTime;
+    Normal3f ns;
+    Normal3f ng;
+    if (params.scene.motionRes != nullptr &&
+        (params.scene.motionRes->GetTriMotionMode() != TriMotionMode::kNone ||
+         params.scene.motionRes->hasBlasTriMotion != 0u)) {
+        TriVerts mv = EvalMotionTriVerts(params.scene.triGeom, params.scene.triMotion,
+                                         params.scene.motionRes, triIdx, rayTime);
+        tg.v0 = mv.v0;
+        tg.v1 = mv.v1;
+        tg.v2 = mv.v2;
+        MotionNormalPair mnp = EvalMotionNormalPair(params.scene.triGeom, params.scene.triShading,
+                                                    params.scene.triMotion, params.scene.motionRes,
+                                                    triIdx, b1, b2, rayTime);
+        ns = mnp.ns;
+        ng = mnp.ng;
+    } else {
+        ns = Normalize(b0 * ts.n0 + b1 * ts.n1 + b2 * ts.n2);
+        ng = ts.geomNormal;
     }
     Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
     float triScale =
@@ -783,8 +823,6 @@ extern "C" __global__ void __raygen__sss() {
     Vec3f objPError = Gamma(7) * (Abs(b0 * tg.v0) + Abs(b1 * tg.v1) + Abs(b2 * tg.v2));
     float minErr = Gamma(7) * triScale;
     Vec3f pErr(fmaxf(objPError.x, minErr), fmaxf(objPError.y, minErr), fmaxf(objPError.z, minErr));
-    Normal3f ns = Normalize(b0 * ts.n0 + b1 * ts.n1 + b2 * ts.n2);
-    Normal3f ng = ts.geomNormal;
     Vec2f uv = b0 * ts.uv0 + b1 * ts.uv1 + b2 * ts.uv2;
 
     Vec3f e0 = tg.v1 - tg.v0;
@@ -793,10 +831,8 @@ extern "C" __global__ void __raygen__sss() {
         const GpuInstance inst = params.scene.instances[instIdx];
         float o2w[12];
         float w2o[12];
-        if (params.scene.instanceMotion != nullptr && rayTime > 0.0f) {
-            LerpMatrix3x4(inst.objToWorld, params.scene.instanceMotion[instIdx].objToWorldEnd,
-                          rayTime, o2w);
-            InvertAffine3x4(o2w, w2o);
+        if (InstanceHasMotionKeys(params.scene.motionRes, inst.instanceId)) {
+            EvalInstanceMotionMats(params.scene.motionRes, inst.instanceId, rayTime, o2w, w2o);
         } else {
             for (int k = 0; k < 12; ++k) {
                 o2w[k] = inst.objToWorld[k];

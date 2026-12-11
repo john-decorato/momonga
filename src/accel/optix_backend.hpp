@@ -14,6 +14,8 @@ namespace pbrt {
 
 struct HostTriangleMesh;
 struct HostInstanceDesc;
+struct FlatMotionBuildDesc;
+struct TwoLevelMotionBuildDesc;
 struct OptixLaunchParams;
 struct GpuCurve;
 struct GpuSpherePrim;
@@ -39,6 +41,10 @@ public:
                    const std::vector<GpuCurve>* curves = nullptr,
                    const std::vector<GpuSpherePrim>* spheres = nullptr,
                    cudaStream_t stream = nullptr);
+    bool BuildFlatMotion(const HostTriangleMesh& mesh, const FlatMotionBuildDesc& motionDesc,
+                         const std::vector<GpuCurve>* curves = nullptr,
+                         const std::vector<GpuSpherePrim>* spheres = nullptr,
+                         cudaStream_t stream = nullptr);
     bool BuildTwoLevel(const HostTriangleMesh& staticMesh,
                        const std::vector<HostTriangleMesh>& blasMeshes,
                        const std::vector<HostInstanceDesc>& instances,
@@ -46,6 +52,13 @@ public:
                        const std::vector<GpuCurve>* curves = nullptr,
                        const std::vector<GpuSpherePrim>* spheres = nullptr,
                        cudaStream_t stream = nullptr);
+    bool BuildTwoLevelMotion(const HostTriangleMesh& staticMesh,
+                             const std::vector<HostTriangleMesh>& blasMeshes,
+                             const std::vector<HostInstanceDesc>& instances,
+                             const TwoLevelMotionBuildDesc& motionDesc,
+                             const std::vector<GpuCurve>* curves = nullptr,
+                             const std::vector<GpuSpherePrim>* spheres = nullptr,
+                             cudaStream_t stream = nullptr);
     bool RefitFlat(const HostTriangleMesh& mesh, cudaStream_t stream = nullptr);
     bool RefitTLAS(const std::vector<HostInstanceDesc>& instances, cudaStream_t stream = nullptr);
 
@@ -71,7 +84,8 @@ public:
     const TriVertexExtra* DeviceTriVertexExtra() const { return dTriVertexExtra_.Data(); }
     const GpuInstance* DeviceInstances() const { return dInstances_.Data(); }
     const TriGeomMotion* DeviceTriMotion() const { return dTriMotion_.Data(); }
-    const GpuInstanceMotion* DeviceInstanceMotion() const { return dInstanceMotion_.Data(); }
+    const TriNormalMotion* DeviceTriNormalMotion() const { return dTriNormalMotion_.Data(); }
+    bool HasBlasTriMotion() const { return isTwoLevel_ && hasBlasTriMotion_; }
 
 private:
     struct Impl;
@@ -79,6 +93,7 @@ private:
     bool initialized_ = false;
     bool isTwoLevel_ = false;
     bool hasHwExtraPrims_ = false;
+    bool hasBlasTriMotion_ = false;
     uint32_t instanceCount_ = 0;
     uint32_t uniqueTriCount_ = 0;
     uint64_t traversable_ = 0ull;
@@ -90,7 +105,7 @@ private:
     DeviceBuffer<TriVertexExtra> dTriVertexExtra_;
     DeviceBuffer<GpuInstance> dInstances_;
     DeviceBuffer<TriGeomMotion> dTriMotion_;
-    DeviceBuffer<GpuInstanceMotion> dInstanceMotion_;
+    DeviceBuffer<TriNormalMotion> dTriNormalMotion_;
     mutable uint32_t ringIdx_ = 0u;
 };
 

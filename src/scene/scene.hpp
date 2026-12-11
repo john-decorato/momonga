@@ -30,6 +30,15 @@ enum class CameraType : uint8_t {
     kOrthographic = 1,
     kEnvironment = 2,
     kRealistic = 3,
+    kFisheye = 4,
+    kSphericalStereo = 5,
+};
+
+struct CameraKeyframe {
+    float time = 0.0f;
+    Point3f position{0.0f, 1.0f, 3.6f};
+    Point3f lookAt{0.0f, 1.0f, 0.0f};
+    Vec3f up{0.0f, 1.0f, 0.0f};
 };
 
 struct CameraParams {
@@ -50,11 +59,25 @@ struct CameraParams {
     Point3f endPosition{0.0f, 1.0f, 3.6f};
     Point3f endLookAt{0.0f, 1.0f, 0.0f};
     Vec3f endUp{0.0f, 1.0f, 0.0f};
+    std::vector<CameraKeyframe> motionKeyframes;
     int apertureBlades = 0;
     float apertureRotation = 0.0f;
     float vignetteStrength = 0.0f;
     uint32_t lensPresetId = 0u;
     float focalLengthMm = 50.0f;
+    std::string lensFile;
+    float sensorWidthMm = 36.0f;
+    float shiftX = 0.0f;
+    float shiftY = 0.0f;
+    float tiltXDeg = 0.0f;
+    float tiltYDeg = 0.0f;
+    float radialK1 = 0.0f;
+    float radialK2 = 0.0f;
+    float catsEyeStrength = 0.0f;
+    float interocularDist = 0.065f;
+    float fisheyeFovDeg = 180.0f;
+    std::string apertureMapPath;
+    HostTexture apertureMap;
 };
 
 struct NamedCamera {
@@ -98,8 +121,16 @@ struct SceneData {
     int32_t cameraMediumId = -1;
     std::vector<GpuCurve> curves;
     std::vector<GpuSpherePrim> spherePrims;
+    float motionTimeStart = 0.0f;
+    float motionTimeEnd = 1.0f;
     std::vector<TriGeomMotion> triMotion;
+    std::vector<TriNormalMotion> triNormalMotion;
+    std::vector<std::vector<Vec3f>> triKeyVerts;
+    std::vector<std::vector<Normal3f>> triKeyNormals;
     std::vector<Mat4f> instanceEndTransforms;
+    InstanceKeyframesByTime instanceKeyTransforms;
+    std::vector<std::vector<TriGeomMotion>> blasTriMotion;
+    std::vector<std::vector<TriNormalMotion>> blasTriNormalMotion;
     SceneAnimationData animation;
     std::vector<GpuProceduralNode> proceduralNodes;
     std::vector<GpuSpectralCurve> spectralCurves;
@@ -157,7 +188,7 @@ struct DeviceSceneView {
     const GpuSpherePrim* spherePrims = nullptr;
     uint32_t spherePrimCount = 0u;
     const TriGeomMotion* triMotion = nullptr;
-    const GpuInstanceMotion* instanceMotion = nullptr;
+    const GpuMotionResources* motionRes = nullptr;
     uint32_t hasGeomMotionBlur = 0u;
     const GpuSpecularPrim* specularPrims = nullptr;
     uint32_t specularPrimCount = 0u;
@@ -307,6 +338,12 @@ private:
     uint32_t curveCount_ = 0u;
     uint32_t spherePrimCount_ = 0u;
     bool hasGeomMotionBlur_ = false;
+    DeviceBuffer<GpuDecomposedTransform> dMotionInstKeys_;
+    DeviceBuffer<GpuMotionKeyRange> dMotionInstKeyRanges_;
+    DeviceBuffer<Vec3f> dMotionTriKeyVerts_;
+    DeviceBuffer<Normal3f> dMotionTriKeyNormals_;
+    DeviceBuffer<GpuMotionResources> dMotionResources_;
+    void UploadMotionResources(const SceneData& scene);
     void BuildSpecularPrims(const SceneData& scene);
     DeviceBuffer<GpuSpecularPrim> dSpecularPrims_;
     uint32_t specularPrimCount_ = 0u;

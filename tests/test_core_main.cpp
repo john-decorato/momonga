@@ -26,6 +26,8 @@ int main(int argc, char** argv) {
                TestP24SparseVolumeTransformsAndInstancing);
     runner.Run("TestP24MeshBoundedMediaAndNestedDielectricsOracle",
                TestP24MeshBoundedMediaAndNestedDielectricsOracle);
+    runner.Run("TestP25MotionBlurSlerpMultiKeyAndParityOracle",
+               TestP25MotionBlurSlerpMultiKeyAndParityOracle);
 
     runner.Run("TestP13RestirDiHardeningParity", TestP13RestirDiHardeningParity);
     runner.Run("TestP13RestirGiOverhaulAndTiersE2E", TestP13RestirGiOverhaulAndTiersE2E);
@@ -41,6 +43,9 @@ int main(int argc, char** argv) {
     runner.Run("TestP23EnvPortalsAndHillaireSkyGpuOracle",
                TestP23EnvPortalsAndHillaireSkyGpuOracle);
     runner.Run("TestP24VolumetricTransportOracles", TestP24VolumetricTransportOracles);
+    runner.Run("TestP25RealisticCameraAndModesGpuOracle", TestP25RealisticCameraAndModesGpuOracle);
+    runner.Run("TestP25RayDiffAndAnisoTex2DGradGpuOracle",
+               TestP25RayDiffAndAnisoTex2DGradGpuOracle);
 
     return runner.PrintSummaryAndExitCode();
 }

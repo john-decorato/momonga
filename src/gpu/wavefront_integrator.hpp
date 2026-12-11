@@ -1,5 +1,6 @@
 #pragma once
 
+#include "camera/lens_system.hpp"
 #include "gpu/caustics_sms.cuh"
 #include "gpu/path_guiding.cuh"
 #include "gpu/restir_di.cuh"
@@ -10,6 +11,7 @@
 #include "scene/scene.hpp"
 
 #include <cstdint>
+#include <memory>
 
 namespace pbrt {
 
@@ -222,10 +224,33 @@ private:
     void EnsureSssAllocated(uint32_t capacity, bool spectral);
     void EnsureMediumStackAllocated(bool includeShadows);
     void EnsureSpectralAllocated();
+    void EnsureRayDiffAllocated(const SceneResource& scene);
     void EnsureBloomAllocated(uint32_t pixelCount);
     DeviceBuffer<float> bloomBufA_;
     DeviceBuffer<float> bloomBufB_;
     uint32_t bloomAllocatedPixels_ = 0u;
+
+    const GpuCameraResources* EnsureCameraResources(const CameraParams& cam, uint32_t width,
+                                                    uint32_t height);
+    DeviceBuffer<GpuLensElement> dLensElements_;
+    DeviceBuffer<GpuExitPupilBound> dExitPupils_;
+    DeviceBuffer<AliasEntry> dBokehAlias_;
+    DeviceBuffer<float> dBokehMask_;
+    DeviceBuffer<GpuCameraKeyframe> dCamKeys_;
+    DeviceBuffer<GpuCameraResources> dCameraResources_;
+    std::unique_ptr<GpuCameraResources> hostCameraResources_;
+    bool camLensCached_ = false;
+    std::string cachedLensFile_;
+    uint32_t cachedLensPresetId_ = 0u;
+    float cachedLensFocalDist_ = -1.0f;
+    float cachedLensRadius_ = -1.0f;
+    float cachedSensorWidthMm_ = -1.0f;
+    float cachedHalfDiagMm_ = -1.0f;
+    bool camBokehCached_ = false;
+    std::string cachedAperturePath_;
+    uint64_t cachedApertureHash_ = 0ull;
+    uint64_t cachedCamKeysHash_ = 0ull;
+    uint32_t cachedCamKeysCount_ = 0u;
 
     cudaEvent_t evStart_ = nullptr;
     cudaEvent_t evStop_ = nullptr;

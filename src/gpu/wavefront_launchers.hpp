@@ -30,7 +30,8 @@ void LaunchResetSssStep(uint32_t* sssWalkCount, uint32_t* nextSssRayCount, uint3
 void LaunchGenerateCameraRays(const GpuCamera& cam, RenderTile tile, uint32_t sampleIdx,
                               PixelFilterType pixelFilter, float filterRadius, float filterSigma,
                               float filterB, float filterC, const GpuVolumeResources* volumeRes,
-                              RayQueue::View outRays, FilmBuffer::View film, bool adaptiveActive,
+                              const GpuCameraResources* camRes, RayQueue::View outRays,
+                              FilmBuffer::View film, bool adaptiveActive, bool compactCameraRays,
                               bool enableSpectral, cudaStream_t stream);
 
 void LaunchSortRays(uint32_t sortGrid, RayQueue::View rays, Point3f bMin, Vec3f invDiag,

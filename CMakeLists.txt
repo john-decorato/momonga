@@ -106,6 +106,7 @@ set_target_properties(oidn PROPERTIES
 set(PBRT_HOST_SOURCES
     src/accel/bvh_cache.cpp
     src/accel/embree_bvh_builder.cpp
+    src/camera/lens_system.cpp
     src/lights/light_bvh_builder.cpp
     src/lights/env_map.cpp
     src/lights/ies_loader.cpp
@@ -210,6 +211,8 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
             "${CMAKE_SOURCE_DIR}/src/core/cuda_check.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/device_buffer.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/math.cuh"
+            "${CMAKE_SOURCE_DIR}/src/core/quaternion.cuh"
+            "${CMAKE_SOURCE_DIR}/src/core/ray_differential.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/transform.hpp"
             "${CMAKE_SOURCE_DIR}/src/gpu/wavefront_hit_shade.cuh"
             "${CMAKE_SOURCE_DIR}/src/gpu/wavefront_queues.cuh"

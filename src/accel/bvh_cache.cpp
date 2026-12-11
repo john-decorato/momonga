@@ -10,8 +10,8 @@ namespace pbrt {
 
 namespace {
 
-constexpr std::array<char, 8> kCacheMagic = {'P', 'B', 'R', 'T', 'B', 'V', 'H', '5'};
-constexpr uint32_t kCacheVersion = 4u;
+constexpr std::array<char, 8> kCacheMagic = {'P', 'B', 'R', 'T', 'B', 'V', 'H', '6'};
+constexpr uint32_t kCacheVersion = 5u;
 
 uint64_t Fnv1aBytes(uint64_t h, const void* data, size_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
@@ -84,9 +84,16 @@ struct CacheHeader {
     uint32_t blasSlotCount = 0;
     uint32_t userBlasCount = 0;
     uint32_t hasStaticMesh = 0;
+    uint32_t hasBlasTriMotion = 0;
     uint32_t triMotionCount = 0;
-    uint32_t instanceMotionCount = 0;
+    uint32_t triNormalMotionCount = 0;
     uint32_t triVertexExtraCount = 0;
+    uint32_t origTriCount = 0;
+    uint32_t canonicalInstanceCount = 0;
+    uint32_t temporalBinCount = 1;
+    uint32_t temporalRootNodes[8]{};
+    float timeStart = 0.0f;
+    float timeEnd = 1.0f;
 
     float totalLightPower = 0.0f;
     float worldBoundsMin[3]{};
@@ -111,13 +118,17 @@ template <typename T> bool ReadVector(std::ifstream& in, uint32_t count, std::ve
 
 } // namespace
 
-uint64_t ComputeSceneAccelFingerprint(const HostTriangleMesh& staticMesh,
-                                      const std::vector<HostTriangleMesh>& blasMeshes,
-                                      const std::vector<HostInstanceDesc>& instances,
-                                      const std::vector<GpuAreaLight>& areaLights,
-                                      const std::vector<TriGeomMotion>* triMotion,
-                                      const std::vector<Mat4f>* instanceEndTransforms,
-                                      const std::vector<GpuPunctualLight>* punctualLights) {
+uint64_t ComputeSceneAccelFingerprint(
+    const HostTriangleMesh& staticMesh, const std::vector<HostTriangleMesh>& blasMeshes,
+    const std::vector<HostInstanceDesc>& instances, const std::vector<GpuAreaLight>& areaLights,
+    const std::vector<TriGeomMotion>* triMotion, const std::vector<Mat4f>* instanceEndTransforms,
+    const std::vector<GpuPunctualLight>* punctualLights, float motionTimeStart, float motionTimeEnd,
+    const std::vector<TriNormalMotion>* triNormalMotion,
+    const std::vector<std::vector<Vec3f>>* triKeyVerts,
+    const std::vector<std::vector<Normal3f>>* triKeyNormals,
+    const InstanceKeyframesByTime* instanceKeyTransforms,
+    const std::vector<std::vector<TriGeomMotion>>* blasTriMotion,
+    const std::vector<std::vector<TriNormalMotion>>* blasTriNormalMotion) {
     uint64_t h = 14695981039346656037ull;
     h = HashMesh(h, staticMesh);
     uint64_t nb = blasMeshes.size();
@@ -187,6 +198,67 @@ uint64_t ComputeSceneAccelFingerprint(const HostTriangleMesh& staticMesh,
             h = Fnv1aVal(h, m.m);
         }
     }
+    h = Fnv1aVal(h, motionTimeStart);
+    h = Fnv1aVal(h, motionTimeEnd);
+    const uint64_t ntnm = (triNormalMotion != nullptr) ? triNormalMotion->size() : 0ull;
+    h = Fnv1aVal(h, ntnm);
+    if (triNormalMotion != nullptr) {
+        for (const TriNormalMotion& tnm : *triNormalMotion) {
+            h = Fnv1aVal(h, tnm.dn0);
+            h = Fnv1aVal(h, tnm.dn1);
+            h = Fnv1aVal(h, tnm.dn2);
+        }
+    }
+    const uint64_t ntkv = (triKeyVerts != nullptr) ? triKeyVerts->size() : 0ull;
+    h = Fnv1aVal(h, ntkv);
+    if (triKeyVerts != nullptr) {
+        for (const auto& kv : *triKeyVerts) {
+            h = Fnv1aVal(h, static_cast<uint64_t>(kv.size()));
+            if (!kv.empty()) h = Fnv1aBytes(h, kv.data(), kv.size() * sizeof(Vec3f));
+        }
+    }
+    const uint64_t ntkn = (triKeyNormals != nullptr) ? triKeyNormals->size() : 0ull;
+    h = Fnv1aVal(h, ntkn);
+    if (triKeyNormals != nullptr) {
+        for (const auto& kn : *triKeyNormals) {
+            h = Fnv1aVal(h, static_cast<uint64_t>(kn.size()));
+            if (!kn.empty()) h = Fnv1aBytes(h, kn.data(), kn.size() * sizeof(Normal3f));
+        }
+    }
+    const uint64_t nik = (instanceKeyTransforms != nullptr) ? instanceKeyTransforms->size() : 0ull;
+    h = Fnv1aVal(h, nik);
+    if (instanceKeyTransforms != nullptr) {
+        for (const auto& ik : *instanceKeyTransforms) {
+            h = Fnv1aVal(h, static_cast<uint64_t>(ik.size()));
+            for (const Mat4f& m : ik) {
+                h = Fnv1aVal(h, m.m);
+            }
+        }
+    }
+    const uint64_t nbm = (blasTriMotion != nullptr) ? blasTriMotion->size() : 0ull;
+    h = Fnv1aVal(h, nbm);
+    if (blasTriMotion != nullptr) {
+        for (const auto& bm : *blasTriMotion) {
+            h = Fnv1aVal(h, static_cast<uint64_t>(bm.size()));
+            for (const TriGeomMotion& tm : bm) {
+                h = Fnv1aVal(h, tm.dv0);
+                h = Fnv1aVal(h, tm.dv1);
+                h = Fnv1aVal(h, tm.dv2);
+            }
+        }
+    }
+    const uint64_t nbnm = (blasTriNormalMotion != nullptr) ? blasTriNormalMotion->size() : 0ull;
+    h = Fnv1aVal(h, nbnm);
+    if (blasTriNormalMotion != nullptr) {
+        for (const auto& bnm : *blasTriNormalMotion) {
+            h = Fnv1aVal(h, static_cast<uint64_t>(bnm.size()));
+            for (const TriNormalMotion& tnm : bnm) {
+                h = Fnv1aVal(h, tnm.dn0);
+                h = Fnv1aVal(h, tnm.dn1);
+                h = Fnv1aVal(h, tnm.dn2);
+            }
+        }
+    }
     return h;
 }
 
@@ -237,21 +309,28 @@ bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBack
         const TwoLevelCWBVHData& tl = accel.TwoLevelHostData();
         hdr.tlasNodeCount = static_cast<uint32_t>(tl.tlasNodes.size());
         hdr.instanceCount = static_cast<uint32_t>(tl.instances.size());
+        hdr.canonicalInstanceCount = tl.instanceCount;
         hdr.blasNodeCount = static_cast<uint32_t>(tl.blasNodes.size());
         hdr.triCount = static_cast<uint32_t>(tl.triGeom.size());
         hdr.blasSlotCount = static_cast<uint32_t>(tl.blasLocalBounds.size());
         hdr.userBlasCount = tl.userBlasCount;
         hdr.hasStaticMesh = tl.hasStaticMesh ? 1u : 0u;
-        hdr.instanceMotionCount = static_cast<uint32_t>(tl.instanceMotion.size());
+        hdr.hasBlasTriMotion = tl.hasBlasTriMotion ? 1u : 0u;
+        hdr.triMotionCount = static_cast<uint32_t>(tl.triMotion.size());
+        hdr.triNormalMotionCount = static_cast<uint32_t>(tl.triNormalMotion.size());
         hdr.triVertexExtraCount = static_cast<uint32_t>(tl.triVertexExtra.size());
+        hdr.temporalBinCount = tl.temporalBinCount;
+        std::memcpy(hdr.temporalRootNodes, tl.temporalRootNodes, sizeof(hdr.temporalRootNodes));
+        hdr.timeStart = tl.timeStart;
+        hdr.timeEnd = tl.timeEnd;
 
         out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         if (!WriteVector(out, tl.tlasNodes) || !WriteVector(out, tl.instances) ||
             !WriteVector(out, tl.blasNodes) || !WriteVector(out, tl.triGeom) ||
             !WriteVector(out, tl.triShading) || !WriteVector(out, tl.triVertexExtra) ||
+            !WriteVector(out, tl.triMotion) || !WriteVector(out, tl.triNormalMotion) ||
             !WriteVector(out, tl.blasLocalBounds) || !WriteVector(out, tl.blasNodeOffsets) ||
-            !WriteVector(out, tl.blasTriOffsets) || !WriteVector(out, tl.blasSourceTriCounts) ||
-            !WriteVector(out, tl.instanceMotion)) {
+            !WriteVector(out, tl.blasTriOffsets) || !WriteVector(out, tl.blasSourceTriCounts)) {
             return false;
         }
     } else {
@@ -260,13 +339,19 @@ bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBack
         hdr.instanceCount = 0u;
         hdr.blasNodeCount = static_cast<uint32_t>(sl.nodes.size());
         hdr.triCount = static_cast<uint32_t>(sl.triGeom.size());
+        hdr.origTriCount = sl.origTriCount;
         hdr.triMotionCount = static_cast<uint32_t>(sl.triMotion.size());
+        hdr.triNormalMotionCount = static_cast<uint32_t>(sl.triNormalMotion.size());
         hdr.triVertexExtraCount = static_cast<uint32_t>(sl.triVertexExtra.size());
+        hdr.temporalBinCount = sl.temporalBinCount;
+        std::memcpy(hdr.temporalRootNodes, sl.temporalRootNodes, sizeof(hdr.temporalRootNodes));
+        hdr.timeStart = sl.timeStart;
+        hdr.timeEnd = sl.timeEnd;
 
         out.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
         if (!WriteVector(out, sl.nodes) || !WriteVector(out, sl.triGeom) ||
             !WriteVector(out, sl.triShading) || !WriteVector(out, sl.triVertexExtra) ||
-            !WriteVector(out, sl.triMotion)) {
+            !WriteVector(out, sl.triMotion) || !WriteVector(out, sl.triNormalMotion)) {
             return false;
         }
     }
@@ -304,15 +389,21 @@ bool LoadBVHCache(const std::string& path, uint64_t expectedFingerprint, CWBVHBa
             !ReadVector(in, hdr.triCount, tl.triGeom) ||
             !ReadVector(in, hdr.triCount, tl.triShading) ||
             !ReadVector(in, hdr.triVertexExtraCount, tl.triVertexExtra) ||
+            !ReadVector(in, hdr.triMotionCount, tl.triMotion) ||
+            !ReadVector(in, hdr.triNormalMotionCount, tl.triNormalMotion) ||
             !ReadVector(in, hdr.blasSlotCount, tl.blasLocalBounds) ||
             !ReadVector(in, hdr.blasSlotCount, tl.blasNodeOffsets) ||
             !ReadVector(in, hdr.blasSlotCount, tl.blasTriOffsets) ||
-            !ReadVector(in, hdr.blasSlotCount, tl.blasSourceTriCounts) ||
-            !ReadVector(in, hdr.instanceMotionCount, tl.instanceMotion)) {
+            !ReadVector(in, hdr.blasSlotCount, tl.blasSourceTriCounts)) {
             return false;
         }
         tl.userBlasCount = hdr.userBlasCount;
         tl.hasStaticMesh = (hdr.hasStaticMesh != 0u);
+        tl.hasBlasTriMotion = (hdr.hasBlasTriMotion != 0u);
+        tl.temporalBinCount = std::max(1u, std::min(8u, hdr.temporalBinCount));
+        std::memcpy(tl.temporalRootNodes, hdr.temporalRootNodes, sizeof(tl.temporalRootNodes));
+        tl.timeStart = hdr.timeStart;
+        tl.timeEnd = hdr.timeEnd;
         tl.stats.nodeCount = hdr.statsNodeCount;
         tl.stats.triCount = hdr.statsTriCount;
         tl.stats.leafCount = hdr.statsLeafCount;
@@ -320,16 +411,23 @@ bool LoadBVHCache(const std::string& path, uint64_t expectedFingerprint, CWBVHBa
         tl.tlasMaxDepth = hdr.tlasMaxDepth;
         tl.blasMaxDepth = hdr.blasMaxDepth;
         tl.uniqueTriCount = hdr.uniqueTriCount;
-        tl.instanceCount = hdr.instanceCount;
+        tl.instanceCount =
+            (hdr.canonicalInstanceCount > 0u) ? hdr.canonicalInstanceCount : hdr.instanceCount;
         tl.worldBounds = wb;
     } else {
         if (!ReadVector(in, hdr.blasNodeCount, sl.nodes) ||
             !ReadVector(in, hdr.triCount, sl.triGeom) ||
             !ReadVector(in, hdr.triCount, sl.triShading) ||
             !ReadVector(in, hdr.triVertexExtraCount, sl.triVertexExtra) ||
-            !ReadVector(in, hdr.triMotionCount, sl.triMotion)) {
+            !ReadVector(in, hdr.triMotionCount, sl.triMotion) ||
+            !ReadVector(in, hdr.triNormalMotionCount, sl.triNormalMotion)) {
             return false;
         }
+        sl.origTriCount = (hdr.origTriCount > 0u) ? hdr.origTriCount : hdr.triCount;
+        sl.temporalBinCount = std::max(1u, std::min(8u, hdr.temporalBinCount));
+        std::memcpy(sl.temporalRootNodes, hdr.temporalRootNodes, sizeof(sl.temporalRootNodes));
+        sl.timeStart = hdr.timeStart;
+        sl.timeEnd = hdr.timeEnd;
         sl.stats.nodeCount = hdr.statsNodeCount;
         sl.stats.triCount = hdr.statsTriCount;
         sl.stats.leafCount = hdr.statsLeafCount;

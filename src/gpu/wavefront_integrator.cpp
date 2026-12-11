@@ -12,23 +12,34 @@ namespace pbrt {
 
 namespace {
 
-GpuCamera BuildGpuCamera(const CameraParams& cam, uint32_t width, uint32_t height) {
-    GpuCamera g{};
-    g.pos = cam.position;
-    Vec3f fwd = cam.lookAt - cam.position;
-    g.forward = (LengthSquared(fwd) > 1e-12f) ? Normalize(fwd) : Vec3f(0.0f, 0.0f, -1.0f);
-    Vec3f upRef = (LengthSquared(cam.up) > 1e-12f) ? Normalize(cam.up) : Vec3f(0.0f, 1.0f, 0.0f);
-    Vec3f r = Cross(g.forward, upRef);
+void ComputeCameraBasis(const Point3f& pos, const Point3f& lookAt, const Vec3f& upIn, Vec3f* outFwd,
+                        Vec3f* outRightUnflipped, Vec3f* outUp) {
+    Vec3f fwd = lookAt - pos;
+    *outFwd = (LengthSquared(fwd) > 1e-12f) ? Normalize(fwd) : Vec3f(0.0f, 0.0f, -1.0f);
+    Vec3f upRef = (LengthSquared(upIn) > 1e-12f) ? Normalize(upIn) : Vec3f(0.0f, 1.0f, 0.0f);
+    Vec3f r = Cross(*outFwd, upRef);
     if (LengthSquared(r) < 1e-8f) {
         Vec3f fallback =
-            (std::fabs(g.forward.y) > 0.9f) ? Vec3f(0.0f, 0.0f, -1.0f) : Vec3f(0.0f, 1.0f, 0.0f);
-        r = Cross(g.forward, fallback);
+            (std::fabs(outFwd->y) > 0.9f) ? Vec3f(0.0f, 0.0f, -1.0f) : Vec3f(0.0f, 1.0f, 0.0f);
+        r = Cross(*outFwd, fallback);
     }
-    g.right = Normalize(r);
-    g.up = Normalize(Cross(g.right, g.forward));
-    if (cam.flipX) {
-        g.right = -g.right;
-    }
+    *outRightUnflipped = Normalize(r);
+    *outUp = Normalize(Cross(*outRightUnflipped, *outFwd));
+}
+
+GpuCamera BuildGpuCamera(const CameraParams& cam, uint32_t width, uint32_t height) {
+    GpuCamera g{};
+    const bool hasKeyframes = (cam.motionKeyframes.size() >= 2u);
+    Point3f startPos = hasKeyframes ? cam.motionKeyframes.front().position : cam.position;
+    Point3f startLookAt = hasKeyframes ? cam.motionKeyframes.front().lookAt : cam.lookAt;
+    Vec3f startUpIn = hasKeyframes ? cam.motionKeyframes.front().up : cam.up;
+
+    g.pos = startPos;
+    Vec3f rightUnflipped(1.0f, 0.0f, 0.0f);
+    ComputeCameraBasis(startPos, startLookAt, startUpIn, &g.forward, &rightUnflipped, &g.up);
+    g.startQuat = CameraBasisToQuaternion(rightUnflipped, g.up, g.forward);
+    g.flipX = cam.flipX ? 1u : 0u;
+    g.right = cam.flipX ? -rightUnflipped : rightUnflipped;
 
     float aspect = static_cast<float>(width) / static_cast<float>(std::max(1u, height));
     if (cam.hasScreenWindow) {
@@ -56,28 +67,73 @@ GpuCamera BuildGpuCamera(const CameraParams& cam, uint32_t width, uint32_t heigh
     g.type = static_cast<uint32_t>(cam.type);
     g.shutterOpen = cam.shutterOpen;
     g.shutterClose = cam.shutterClose;
-    g.hasMotion = cam.hasEndPose ? 1u : 0u;
-    if (cam.hasEndPose) {
+    g.hasMotion = (cam.hasEndPose || hasKeyframes) ? 1u : 0u;
+    if (hasKeyframes) {
+        const CameraKeyframe& lastK = cam.motionKeyframes.back();
+        g.endPos = lastK.position;
+        Vec3f eFwd, eRightU, eUp;
+        ComputeCameraBasis(lastK.position, lastK.lookAt, lastK.up, &eFwd, &eRightU, &eUp);
+        g.endQuat = CameraBasisToQuaternion(eRightU, eUp, eFwd);
+    } else if (cam.hasEndPose) {
         g.endPos = cam.endPosition;
-        Vec3f eFwd = cam.endLookAt - cam.endPosition;
-        g.endForward = (LengthSquared(eFwd) > 1e-12f) ? Normalize(eFwd) : g.forward;
-        Vec3f eUpRef = (LengthSquared(cam.endUp) > 1e-12f) ? Normalize(cam.endUp) : g.up;
-        Vec3f eR = Cross(g.endForward, eUpRef);
-        g.endRight = (LengthSquared(eR) > 1e-8f) ? Normalize(eR) : g.right;
-        if (cam.flipX) g.endRight = -g.endRight;
-        g.endUp = Normalize(Cross(g.endRight, g.endForward));
+        Vec3f eFwd, eRightU, eUp;
+        ComputeCameraBasis(cam.endPosition, cam.endLookAt, cam.endUp, &eFwd, &eRightU, &eUp);
+        g.endQuat = CameraBasisToQuaternion(eRightU, eUp, eFwd);
     } else {
         g.endPos = g.pos;
-        g.endForward = g.forward;
-        g.endRight = g.right;
-        g.endUp = g.up;
+        g.endQuat = g.startQuat;
     }
     g.apertureBlades = cam.apertureBlades;
     g.apertureRotation = cam.apertureRotation;
     g.vignetteStrength = cam.vignetteStrength;
     g.lensPresetId = cam.lensPresetId;
     g.focalLengthMm = cam.focalLengthMm;
+    g.sensorWidthMm = std::fmax(1.0f, cam.sensorWidthMm);
+    float normHalfX = (cam.fovShorterAxis && aspect < 1.0f) ? 1.0f : aspect;
+    g.filmScaleMm = (0.5f * g.sensorWidthMm) / std::fmax(1e-4f, normHalfX);
+    g.shiftX = cam.shiftX;
+    g.shiftY = cam.shiftY;
+    g.tiltXRad = Radians(Clamp(cam.tiltXDeg, -85.0f, 85.0f));
+    g.tiltYRad = Radians(Clamp(cam.tiltYDeg, -85.0f, 85.0f));
+    g.radialK1 = cam.radialK1;
+    g.radialK2 = cam.radialK2;
+    g.catsEyeStrength = std::fmax(0.0f, cam.catsEyeStrength);
+    g.interocularDist = std::fmax(0.0f, cam.interocularDist);
+    g.fisheyeFovRad = Radians(Clamp(cam.fisheyeFovDeg, 1.0f, 360.0f));
     return g;
+}
+
+uint64_t HashHostTexture(const HostTexture& tex) {
+    if (!tex.Valid()) return 0ull;
+    uint64_t h = 14695981039346656037ull;
+    auto mixU64 = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    mixU64(tex.width);
+    mixU64(tex.height);
+    mixU64(tex.isSRGB ? 1ull : 0ull);
+    mixU64(tex.rgba8.size());
+    mixU64(tex.rgbaLinear.size());
+    mixU64(tex.rLinear.size());
+    auto mixBytes = [&](const uint8_t* ptr, size_t n) {
+        if (n == 0u || ptr == nullptr) return;
+        size_t step = std::max<size_t>(1u, n / 64u);
+        for (size_t i = 0u; i < n; i += step) {
+            mixU64(ptr[i]);
+        }
+        mixU64(ptr[n - 1u]);
+    };
+    if (!tex.rgba8.empty()) mixBytes(tex.rgba8.data(), tex.rgba8.size());
+    if (!tex.rgbaLinear.empty()) {
+        mixBytes(reinterpret_cast<const uint8_t*>(tex.rgbaLinear.data()),
+                 tex.rgbaLinear.size() * sizeof(float));
+    }
+    if (!tex.rLinear.empty()) {
+        mixBytes(reinterpret_cast<const uint8_t*>(tex.rLinear.data()),
+                 tex.rLinear.size() * sizeof(float));
+    }
+    return h;
 }
 
 RenderTile ClampTile(const RenderTile& tile, uint32_t maxW, uint32_t maxH) {
@@ -268,11 +324,231 @@ void WavefrontIntegrator::EnsureSpectralAllocated() {
     restirGb_[1].EnsureSpectral(restirGb_[1].capacity);
 }
 
+void WavefrontIntegrator::EnsureRayDiffAllocated(const SceneResource& scene) {
+    if (scene.TextureCount() == 0u) return;
+    rayQueues_[0].EnsureRayDiff();
+    rayQueues_[1].EnsureRayDiff();
+    matteQueue_.EnsureRayDiff();
+    glossyQueue_.EnsureRayDiff();
+    glassMirrorQueue_.EnsureRayDiff();
+    specialMatQueue_.EnsureRayDiff();
+    if (mediumRayQueue_.capacity > 0u) {
+        mediumRayQueue_.EnsureRayDiff();
+    }
+}
+
 void WavefrontIntegrator::EnsureBloomAllocated(uint32_t pixelCount) {
     if (pixelCount <= bloomAllocatedPixels_) return;
     bloomAllocatedPixels_ = pixelCount;
     bloomBufA_.Resize(static_cast<size_t>(pixelCount) * 3u);
     bloomBufB_.Resize(static_cast<size_t>(pixelCount) * 3u);
+}
+
+const GpuCameraResources* WavefrontIntegrator::EnsureCameraResources(const CameraParams& cam,
+                                                                     uint32_t width,
+                                                                     uint32_t height) {
+    const bool needLens = (cam.type == CameraType::kRealistic || cam.lensPresetId > 0u);
+    const bool needBokeh = (!cam.apertureMapPath.empty() || cam.apertureMap.Valid());
+    const bool needCamKeys = (cam.motionKeyframes.size() >= 2u);
+    if (!needLens && !needBokeh && !needCamKeys) {
+        return nullptr;
+    }
+
+    if (!hostCameraResources_) {
+        hostCameraResources_ = std::make_unique<GpuCameraResources>();
+    }
+    GpuCameraResources& hostRes = *hostCameraResources_;
+    bool dirty = false;
+    bool syncedStream = false;
+    auto syncBeforeRealloc = [&]() {
+        if (!syncedStream && stream_ != nullptr) {
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            syncedStream = true;
+        }
+    };
+
+    if (needLens) {
+        float aspect = static_cast<float>(width) / static_cast<float>(std::max(1u, height));
+        float sensorW = std::fmax(1.0f, cam.sensorWidthMm);
+        float normHalfX = (cam.fovShorterAxis && aspect < 1.0f) ? 1.0f : aspect;
+        float filmScaleMm = (0.5f * sensorW) / std::fmax(1e-4f, normHalfX);
+        float maxSX = cam.hasScreenWindow ? std::fmax(std::fabs(cam.screenWindow[0] + cam.shiftX),
+                                                      std::fabs(cam.screenWindow[1] + cam.shiftX))
+                                          : (normHalfX + std::fabs(cam.shiftX));
+        float maxSY = cam.hasScreenWindow
+                          ? std::fmax(std::fabs(cam.screenWindow[2] + cam.shiftY),
+                                      std::fabs(cam.screenWindow[3] + cam.shiftY))
+                          : (((cam.fovShorterAxis && aspect < 1.0f) ? (1.0f / aspect) : 1.0f) +
+                             std::fabs(cam.shiftY));
+        float halfDiagMm = std::hypot(maxSX * filmScaleMm, maxSY * filmScaleMm);
+
+        bool lensChanged = !camLensCached_ || (cachedLensFile_ != cam.lensFile) ||
+                           (cachedLensPresetId_ != cam.lensPresetId) ||
+                           (std::fabs(cachedLensFocalDist_ - cam.focalDistance) > 1e-4f) ||
+                           (std::fabs(cachedLensRadius_ - cam.lensRadius) > 1e-6f) ||
+                           (std::fabs(cachedSensorWidthMm_ - sensorW) > 1e-4f) ||
+                           (std::fabs(cachedHalfDiagMm_ - halfDiagMm) > 1e-3f);
+        if (lensChanged) {
+            std::vector<LensElement> rawElems;
+            int explicitStop = -1;
+            CompiledLensSystem compiled{};
+            if (LoadLensElementsAuto(cam.lensFile, cam.lensPresetId, &rawElems, &explicitStop) &&
+                CompileLensSystem(rawElems, cam.focalDistance, cam.lensRadius, sensorW, aspect,
+                                  &compiled, explicitStop, halfDiagMm)) {
+                syncBeforeRealloc();
+                dLensElements_.Upload(compiled.elements);
+                dExitPupils_.Upload(compiled.exitPupils);
+                hostRes.lensElements = dLensElements_.Data();
+                hostRes.exitPupils = dExitPupils_.Data();
+                hostRes.lensElementCount = static_cast<uint32_t>(compiled.elements.size());
+                hostRes.exitPupilZones = static_cast<uint32_t>(compiled.exitPupils.size());
+                hostRes.lensFilmZMm = compiled.filmZMm;
+                hostRes.lensTotalLenMm = compiled.totalLenMm;
+                hostRes.lensStopSemiDiamMm = compiled.effectiveStopSemiDiamMm;
+                hostRes.lensEffFocalMm =
+                    compiled.cardinal.valid ? compiled.cardinal.effFocalLengthMm : 50.0f;
+                hostRes.exitPupilDiagMm = compiled.halfDiagMm;
+                hostRes.exitPupilArea0 = compiled.exitPupilArea0;
+            } else {
+                hostRes.lensElements = nullptr;
+                hostRes.exitPupils = nullptr;
+                hostRes.lensElementCount = 0u;
+                hostRes.exitPupilZones = 0u;
+            }
+            camLensCached_ = true;
+            cachedLensFile_ = cam.lensFile;
+            cachedLensPresetId_ = cam.lensPresetId;
+            cachedLensFocalDist_ = cam.focalDistance;
+            cachedLensRadius_ = cam.lensRadius;
+            cachedSensorWidthMm_ = sensorW;
+            cachedHalfDiagMm_ = halfDiagMm;
+            dirty = true;
+        }
+    } else if (hostRes.lensElements != nullptr) {
+        hostRes.lensElements = nullptr;
+        hostRes.exitPupils = nullptr;
+        hostRes.lensElementCount = 0u;
+        hostRes.exitPupilZones = 0u;
+        camLensCached_ = false;
+        dirty = true;
+    }
+
+    if (needBokeh) {
+        uint64_t apHash = HashHostTexture(cam.apertureMap);
+        bool bokehChanged = !camBokehCached_ || (cachedAperturePath_ != cam.apertureMapPath) ||
+                            (cachedApertureHash_ != apHash);
+        if (bokehChanged) {
+            HostTexture loadedTex;
+            const HostTexture* texPtr = nullptr;
+            if (cam.apertureMap.Valid()) {
+                texPtr = &cam.apertureMap;
+            } else if (!cam.apertureMapPath.empty() &&
+                       LoadTextureFromFile(cam.apertureMapPath, false, &loadedTex)) {
+                texPtr = &loadedTex;
+            }
+            std::vector<AliasEntry> aliasEntries;
+            std::vector<float> maskFloats;
+            uint32_t bw = 0u;
+            uint32_t bh = 0u;
+            if (texPtr != nullptr &&
+                BuildBokehApertureData(*texPtr, &aliasEntries, &maskFloats, &bw, &bh)) {
+                syncBeforeRealloc();
+                dBokehAlias_.Upload(aliasEntries);
+                dBokehMask_.Upload(maskFloats);
+                hostRes.bokehAlias = dBokehAlias_.Data();
+                hostRes.bokehMask = dBokehMask_.Data();
+                hostRes.bokehW = bw;
+                hostRes.bokehH = bh;
+            } else {
+                hostRes.bokehAlias = nullptr;
+                hostRes.bokehMask = nullptr;
+                hostRes.bokehW = 0u;
+                hostRes.bokehH = 0u;
+            }
+            camBokehCached_ = true;
+            cachedAperturePath_ = cam.apertureMapPath;
+            cachedApertureHash_ = apHash;
+            dirty = true;
+        }
+    } else if (hostRes.bokehAlias != nullptr || hostRes.bokehMask != nullptr) {
+        hostRes.bokehAlias = nullptr;
+        hostRes.bokehMask = nullptr;
+        hostRes.bokehW = 0u;
+        hostRes.bokehH = 0u;
+        camBokehCached_ = false;
+        dirty = true;
+    }
+
+    if (needCamKeys) {
+        uint64_t kh = 14695981039346656037ull;
+        auto mixF = [&](float f) {
+            uint32_t bits = FloatToBits(f);
+            kh ^= bits;
+            kh *= 1099511628211ull;
+        };
+        for (const CameraKeyframe& ck : cam.motionKeyframes) {
+            mixF(ck.time);
+            mixF(ck.position.x);
+            mixF(ck.position.y);
+            mixF(ck.position.z);
+            mixF(ck.lookAt.x);
+            mixF(ck.lookAt.y);
+            mixF(ck.lookAt.z);
+            mixF(ck.up.x);
+            mixF(ck.up.y);
+            mixF(ck.up.z);
+        }
+        uint32_t kCount = static_cast<uint32_t>(cam.motionKeyframes.size());
+        if (kCount != cachedCamKeysCount_ || kh != cachedCamKeysHash_ ||
+            hostRes.camKeys == nullptr) {
+            std::vector<CameraKeyframe> sorted = cam.motionKeyframes;
+            std::stable_sort(
+                sorted.begin(), sorted.end(),
+                [](const CameraKeyframe& a, const CameraKeyframe& b) { return a.time < b.time; });
+            std::vector<GpuCameraKeyframe> gpuKeys(sorted.size());
+            Quaternion prevQ = Quaternion::Identity();
+            for (size_t i = 0; i < sorted.size(); ++i) {
+                Vec3f fwd, rightU, up;
+                ComputeCameraBasis(sorted[i].position, sorted[i].lookAt, sorted[i].up, &fwd,
+                                   &rightU, &up);
+                Quaternion q = CameraBasisToQuaternion(rightU, up, fwd);
+                if (i > 0u && Quaternion::Dot(prevQ, q) < 0.0f) {
+                    q = {-q.x, -q.y, -q.z, -q.w};
+                }
+                prevQ = q;
+                gpuKeys[i] = {sorted[i].position.x,
+                              sorted[i].position.y,
+                              sorted[i].position.z,
+                              sorted[i].time,
+                              q.x,
+                              q.y,
+                              q.z,
+                              q.w};
+            }
+            syncBeforeRealloc();
+            dCamKeys_.Upload(gpuKeys);
+            hostRes.camKeys = dCamKeys_.Data();
+            hostRes.camKeyCount = static_cast<uint32_t>(gpuKeys.size());
+            cachedCamKeysHash_ = kh;
+            cachedCamKeysCount_ = kCount;
+            dirty = true;
+        }
+    } else if (hostRes.camKeys != nullptr) {
+        hostRes.camKeys = nullptr;
+        hostRes.camKeyCount = 0u;
+        cachedCamKeysCount_ = 0u;
+        cachedCamKeysHash_ = 0ull;
+        dirty = true;
+    }
+
+    if (dirty || dCameraResources_.Size() == 0u) {
+        syncBeforeRealloc();
+        if (dCameraResources_.Size() < 1u) {
+            dCameraResources_.Resize(1u);
+        }
+        dCameraResources_.Upload(&hostRes, 1u);
+    }
+    return dCameraResources_.Data();
 }
 
 void WavefrontIntegrator::SetActiveResolution(uint32_t width, uint32_t height) {
@@ -385,6 +661,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     if (settings.enableSpectral) {
         EnsureSpectralAllocated();
     }
+    EnsureRayDiffAllocated(scene);
     if (scene.HasMediumStackUsers()) {
         EnsureMediumStackAllocated(scene.HasShadowMediumStack());
     }
@@ -414,13 +691,19 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     if (clampedStart == 0) {
         lastFrameCam_ = gpuCam;
         hasLastFrameCam_ = true;
-        if (adaptiveActive) {
+        const GpuCameraResources* camResPtr = EnsureCameraResources(cam, width, height);
+        const bool compactCameraRays =
+            adaptiveActive || (cam.type == CameraType::kRealistic) || (cam.lensPresetId > 0u) ||
+            (cam.type == CameraType::kFisheye) || (cam.catsEyeStrength > 0.0f) ||
+            (cam.radialK1 != 0.0f) || (cam.radialK2 != 0.0f);
+        if (compactCameraRays) {
             rayQueues_[0].count.ZeroAsync(stream_);
         }
         kernels::LaunchGenerateCameraRays(
             gpuCam, tile, sampleIdx, settings.pixelFilter, settings.filterRadius,
             settings.filterSigma, settings.filterB, settings.filterC, sceneView.volumeRes,
-            rayQueues_[0].GetView(), filmView, adaptiveActive, settings.enableSpectral, stream_);
+            camResPtr, rayQueues_[0].GetView(), filmView, adaptiveActive, compactCameraRays,
+            settings.enableSpectral, stream_);
     }
 
     uint32_t tileGrid = std::max(

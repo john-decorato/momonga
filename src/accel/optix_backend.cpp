@@ -30,8 +30,9 @@ static_assert(offsetof(TriGeom, v0) == 0 && offsetof(TriGeom, v1) == 16 &&
 static_assert(offsetof(GpuSpherePrim, center) == 0 && offsetof(GpuSpherePrim, radius) == 12 &&
                   sizeof(GpuSpherePrim) == 32,
               "GpuSpherePrim layout must match OptiX sphere build input");
-static_assert(sizeof(OptixMatrixMotionTransform) % OPTIX_TRANSFORM_BYTE_ALIGNMENT == 0,
-              "OptixMatrixMotionTransform size must preserve alignment in device arrays");
+static_assert(sizeof(OptixSRTData) == 64, "OptixSRTData must be 64 bytes");
+static_assert(OPTIX_TRANSFORM_BYTE_ALIGNMENT == 64,
+              "OPTIX_TRANSFORM_BYTE_ALIGNMENT expected to be 64 bytes");
 
 constexpr uint32_t kParamRingSize = 512u;
 
@@ -414,6 +415,8 @@ struct OptixBackend::Impl {
     uint32_t iasInstanceCount = 0u;
     DeviceBuffer<uint8_t> dFlatSbtOffsets;
     DeviceBuffer<TriGeom> dTriGeomEnd;
+    DeviceBuffer<Vec3f> dFlatVertKeys;
+    std::vector<DeviceBuffer<TriGeom>> blasEndGeomBuffers;
     OptixTraversableHandle flatTriGasHandle = 0ull;
     bool flatTriAllowUpdate = false;
     bool flatHasWrapperIas = false;
@@ -426,7 +429,7 @@ struct OptixBackend::Impl {
     Bounds3f extraPrimBounds;
 
     DeviceBuffer<OptixInstance> dOptixInsts;
-    DeviceBuffer<OptixMatrixMotionTransform> dMotionTransforms;
+    DeviceBuffer<uint8_t> dSrtMotionBuf;
     DeviceBuffer<uint8_t> iasBuffer;
     DeviceBuffer<uint8_t> tempBuffer;
 };
@@ -454,6 +457,7 @@ void OptixBackend::ClearSceneAccel() {
     traversable_ = 0ull;
     isTwoLevel_ = false;
     hasHwExtraPrims_ = false;
+    hasBlasTriMotion_ = false;
     instanceCount_ = 0u;
     uniqueTriCount_ = 0u;
     worldBounds_ = Bounds3f();
@@ -470,6 +474,8 @@ void OptixBackend::ClearSceneAccel() {
         impl_->iasInstanceCount = 0u;
         impl_->dFlatSbtOffsets.Free();
         impl_->dTriGeomEnd.Free();
+        impl_->dFlatVertKeys.Free();
+        impl_->blasEndGeomBuffers.clear();
         impl_->flatTriGasHandle = 0ull;
         impl_->flatTriAllowUpdate = false;
         impl_->flatHasWrapperIas = false;
@@ -480,7 +486,7 @@ void OptixBackend::ClearSceneAccel() {
         impl_->curveGasHandle = 0ull;
         impl_->extraPrimBounds = Bounds3f();
         impl_->dOptixInsts.Free();
-        impl_->dMotionTransforms.Free();
+        impl_->dSrtMotionBuf.Free();
         impl_->iasBuffer.Free();
     }
     dInstances_.Free();
@@ -488,7 +494,7 @@ void OptixBackend::ClearSceneAccel() {
     dTriShading_.Free();
     dTriVertexExtra_.Free();
     dTriMotion_.Free();
-    dInstanceMotion_.Free();
+    dTriNormalMotion_.Free();
 }
 
 void OptixBackend::Shutdown() {
@@ -563,15 +569,13 @@ bool OptixBackend::Initialize() {
     return true;
 }
 
-static bool BuildTriangleGAS(OptixDeviceContext ctx, cudaStream_t stream,
-                             DeviceBuffer<uint8_t>& scratchTemp, const TriGeom* dVertBase,
-                             const TriGeom* dVertEnd, uint32_t triCount, const uint8_t* dSbtOffsets,
-                             bool allowUpdate, DeviceBuffer<uint8_t>& outGasBuf,
-                             OptixTraversableHandle* outHandle) {
-    CUdeviceptr vertPtrs[2] = {
-        reinterpret_cast<CUdeviceptr>(dVertBase),
-        reinterpret_cast<CUdeviceptr>(dVertEnd),
-    };
+static bool BuildTriangleGASKeys(OptixDeviceContext ctx, cudaStream_t stream,
+                                 DeviceBuffer<uint8_t>& scratchTemp,
+                                 const std::vector<CUdeviceptr>& vertPtrs, uint32_t vertexStride,
+                                 uint32_t triCount, const uint8_t* dSbtOffsets, bool allowUpdate,
+                                 float timeStart, float timeEnd, DeviceBuffer<uint8_t>& outGasBuf,
+                                 OptixTraversableHandle* outHandle) {
+    if (vertPtrs.empty()) return false;
     const uint32_t triInputFlags[2] = {
         OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT,
         OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL,
@@ -579,10 +583,10 @@ static bool BuildTriangleGAS(OptixDeviceContext ctx, cudaStream_t stream,
 
     OptixBuildInput triInput{};
     triInput.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
-    triInput.triangleArray.vertexBuffers = vertPtrs;
+    triInput.triangleArray.vertexBuffers = vertPtrs.data();
     triInput.triangleArray.numVertices = triCount * 3u;
     triInput.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
-    triInput.triangleArray.vertexStrideInBytes = 16u;
+    triInput.triangleArray.vertexStrideInBytes = vertexStride;
     triInput.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_NONE;
     triInput.triangleArray.flags = triInputFlags;
     triInput.triangleArray.numSbtRecords = 2u;
@@ -590,7 +594,7 @@ static bool BuildTriangleGAS(OptixDeviceContext ctx, cudaStream_t stream,
     triInput.triangleArray.sbtIndexOffsetSizeInBytes = sizeof(uint8_t);
     triInput.triangleArray.sbtIndexOffsetStrideInBytes = sizeof(uint8_t);
 
-    const bool hasMotion = (dVertEnd != nullptr);
+    const bool hasMotion = (vertPtrs.size() >= 2u);
     const bool doCompact = !allowUpdate;
     OptixAccelBuildOptions accelOpts{};
     accelOpts.buildFlags =
@@ -598,10 +602,10 @@ static bool BuildTriangleGAS(OptixDeviceContext ctx, cudaStream_t stream,
         (allowUpdate ? OPTIX_BUILD_FLAG_ALLOW_UPDATE : OPTIX_BUILD_FLAG_ALLOW_COMPACTION);
     accelOpts.operation = OPTIX_BUILD_OPERATION_BUILD;
     if (hasMotion) {
-        accelOpts.motionOptions.numKeys = 2;
+        accelOpts.motionOptions.numKeys = static_cast<unsigned short>(vertPtrs.size());
         accelOpts.motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
-        accelOpts.motionOptions.timeBegin = 0.0f;
-        accelOpts.motionOptions.timeEnd = 1.0f;
+        accelOpts.motionOptions.timeBegin = timeStart;
+        accelOpts.motionOptions.timeEnd = timeEnd;
     }
 
     OptixAccelBufferSizes sizes{};
@@ -845,10 +849,37 @@ static void AppendExtraPrimOptixInstances(OptixTraversableHandle sphereGasHandle
     }
 }
 
+static GpuDecomposedTransform EvaluateAnimDecomposedAtTime(const AnimatedTransform& anim, float t) {
+    if (anim.keys.empty()) {
+        float id[12] = {1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        return DecomposeAffine3x4ToSRT(id, t);
+    }
+    if (anim.keys.size() == 1u || t <= anim.keys.front().time) {
+        return anim.keys.front();
+    }
+    if (t >= anim.keys.back().time) {
+        return anim.keys.back();
+    }
+    size_t lo = 0u;
+    size_t hi = anim.keys.size() - 1u;
+    while (lo + 1u < hi) {
+        size_t mid = lo + ((hi - lo) >> 1u);
+        if (anim.keys[mid].time <= t) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    float dt = std::max(1e-8f, anim.keys[lo + 1u].time - anim.keys[lo].time);
+    float u = Clamp((t - anim.keys[lo].time) / dt, 0.0f, 1.0f);
+    return InterpolateSRTDecomposed(anim.keys[lo], anim.keys[lo + 1u], u);
+}
+
 static bool BuildOrUpdateIAS(OptixDeviceContext ctx, cudaStream_t stream,
                              DeviceBuffer<uint8_t>& scratchTemp, DeviceBuffer<uint8_t>& iasBuffer,
                              const DeviceBuffer<OptixInstance>& dOptixInsts, uint32_t instCount,
-                             bool hasMotion, bool doUpdate, OptixTraversableHandle* ioHandle) {
+                             bool hasMotion, uint32_t motionNumKeys, float timeStart, float timeEnd,
+                             bool doUpdate, OptixTraversableHandle* ioHandle) {
     OptixBuildInput iasInput{};
     iasInput.type = OPTIX_BUILD_INPUT_TYPE_INSTANCES;
     iasInput.instanceArray.instances = reinterpret_cast<CUdeviceptr>(dOptixInsts.Data());
@@ -858,10 +889,11 @@ static bool BuildOrUpdateIAS(OptixDeviceContext ctx, cudaStream_t stream,
     iasOpts.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_UPDATE;
     iasOpts.operation = doUpdate ? OPTIX_BUILD_OPERATION_UPDATE : OPTIX_BUILD_OPERATION_BUILD;
     if (hasMotion) {
-        iasOpts.motionOptions.numKeys = 2;
+        iasOpts.motionOptions.numKeys = static_cast<unsigned short>(
+            std::max<uint32_t>(2u, std::min<uint32_t>(motionNumKeys, 16u)));
         iasOpts.motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
-        iasOpts.motionOptions.timeBegin = 0.0f;
-        iasOpts.motionOptions.timeEnd = 1.0f;
+        iasOpts.motionOptions.timeBegin = timeStart;
+        iasOpts.motionOptions.timeEnd = timeEnd;
     }
 
     OptixAccelBufferSizes iasSizes{};
@@ -889,6 +921,15 @@ bool OptixBackend::BuildFlat(const HostTriangleMesh& mesh,
                              const std::vector<TriGeomMotion>* triMotion,
                              const std::vector<GpuCurve>* curves,
                              const std::vector<GpuSpherePrim>* spheres, cudaStream_t stream) {
+    FlatMotionBuildDesc desc{};
+    desc.triMotion = triMotion;
+    return BuildFlatMotion(mesh, desc, curves, spheres, stream);
+}
+
+bool OptixBackend::BuildFlatMotion(const HostTriangleMesh& mesh,
+                                   const FlatMotionBuildDesc& motionDesc,
+                                   const std::vector<GpuCurve>* curves,
+                                   const std::vector<GpuSpherePrim>* spheres, cudaStream_t stream) {
     if (!Initialize()) return false;
     ClearSceneAccel();
 
@@ -899,15 +940,32 @@ bool OptixBackend::BuildFlat(const HostTriangleMesh& mesh,
 
     auto t0 = std::chrono::high_resolution_clock::now();
     const uint32_t triCount = static_cast<uint32_t>(mesh.geom.size());
-    const bool hasTriMotion =
-        hasTris && (triMotion != nullptr && triMotion->size() == mesh.geom.size());
+    const bool hasKeyVerts =
+        hasTris && (motionDesc.triKeyVerts != nullptr && motionDesc.triKeyVerts->size() >= 2u &&
+                    (*motionDesc.triKeyVerts)[0].size() == static_cast<size_t>(triCount) * 3u);
+    const bool hasTriMotion2 = hasTris && (motionDesc.triMotion != nullptr &&
+                                           motionDesc.triMotion->size() == mesh.geom.size());
+    const bool hasTriNormalMotion =
+        hasTris && (motionDesc.triNormalMotion != nullptr &&
+                    motionDesc.triNormalMotion->size() == mesh.geom.size());
+    const bool hasTriMotion = hasKeyVerts || hasTriMotion2;
+
+    float tStart = motionDesc.timeStart;
+    float tEnd = motionDesc.timeEnd;
+    if (tEnd <= tStart) {
+        tStart = 0.0f;
+        tEnd = 1.0f;
+    }
 
     Bounds3f wb;
     OptixTraversableHandle triHandle = 0ull;
+    uint32_t gasMotionKeys = 1u;
     if (hasTris) {
+        std::vector<TriGeom> geomWithOrig = mesh.geom;
         std::vector<uint8_t> sbtOffsets(triCount, 0u);
         for (uint32_t i = 0; i < triCount; ++i) {
-            const TriGeom& tg = mesh.geom[i];
+            geomWithOrig[i].origTriIdx = i;
+            const TriGeom& tg = geomWithOrig[i];
             wb.Expand(tg.v0);
             wb.Expand(tg.v1);
             wb.Expand(tg.v2);
@@ -916,7 +974,7 @@ bool OptixBackend::BuildFlat(const HostTriangleMesh& mesh,
             }
         }
 
-        dTriGeom_.Upload(mesh.geom);
+        dTriGeom_.Upload(geomWithOrig);
         dTriShading_.Upload(mesh.shading);
         if (mesh.vertexExtra.size() == mesh.geom.size() && !mesh.vertexExtra.empty()) {
             dTriVertexExtra_.Upload(mesh.vertexExtra);
@@ -924,13 +982,40 @@ bool OptixBackend::BuildFlat(const HostTriangleMesh& mesh,
             dTriVertexExtra_.Free();
         }
         impl_->dFlatSbtOffsets.Upload(sbtOffsets);
+        if (hasTriMotion2) {
+            dTriMotion_.Upload(*motionDesc.triMotion);
+        }
+        if (hasTriNormalMotion) {
+            dTriNormalMotion_.Upload(*motionDesc.triNormalMotion);
+        }
 
-        const TriGeom* endVertPtr = nullptr;
-        if (hasTriMotion) {
-            dTriMotion_.Upload(*triMotion);
-            std::vector<TriGeom> endGeom = mesh.geom;
+        std::vector<CUdeviceptr> vertPtrs;
+        uint32_t vertexStride = 16u;
+        if (hasKeyVerts) {
+            const auto& keys = *motionDesc.triKeyVerts;
+            const uint32_t numKeys = static_cast<uint32_t>(keys.size());
+            gasMotionKeys = numKeys;
+            const size_t vertsPerKey = static_cast<size_t>(triCount) * 3u;
+            std::vector<Vec3f> packedVerts(static_cast<size_t>(numKeys) * vertsPerKey);
+            for (uint32_t k = 0u; k < numKeys; ++k) {
+                for (size_t v = 0u; v < vertsPerKey; ++v) {
+                    const Vec3f& p = keys[k][v];
+                    packedVerts[static_cast<size_t>(k) * vertsPerKey + v] = p;
+                    wb.Expand(p);
+                }
+            }
+            impl_->dFlatVertKeys.Upload(packedVerts);
+            vertPtrs.resize(numKeys);
+            for (uint32_t k = 0u; k < numKeys; ++k) {
+                vertPtrs[k] = reinterpret_cast<CUdeviceptr>(impl_->dFlatVertKeys.Data() +
+                                                            static_cast<size_t>(k) * vertsPerKey);
+            }
+            vertexStride = sizeof(Vec3f);
+        } else if (hasTriMotion2) {
+            gasMotionKeys = 2u;
+            std::vector<TriGeom> endGeom = geomWithOrig;
             for (uint32_t i = 0; i < triCount; ++i) {
-                const TriGeomMotion& tm = (*triMotion)[i];
+                const TriGeomMotion& tm = (*motionDesc.triMotion)[i];
                 endGeom[i].v0 += tm.dv0;
                 endGeom[i].v1 += tm.dv1;
                 endGeom[i].v2 += tm.dv2;
@@ -939,14 +1024,17 @@ bool OptixBackend::BuildFlat(const HostTriangleMesh& mesh,
                 wb.Expand(endGeom[i].v2);
             }
             impl_->dTriGeomEnd.Upload(endGeom);
-            endVertPtr = impl_->dTriGeomEnd.Data();
+            vertPtrs.push_back(reinterpret_cast<CUdeviceptr>(dTriGeom_.Data()));
+            vertPtrs.push_back(reinterpret_cast<CUdeviceptr>(impl_->dTriGeomEnd.Data()));
+        } else {
+            vertPtrs.push_back(reinterpret_cast<CUdeviceptr>(dTriGeom_.Data()));
         }
 
         impl_->gasBuffers.resize(1);
         const bool allowUpdate = !hasTriMotion;
-        if (!BuildTriangleGAS(impl_->context, stream, impl_->tempBuffer, dTriGeom_.Data(),
-                              endVertPtr, triCount, impl_->dFlatSbtOffsets.Data(), allowUpdate,
-                              impl_->gasBuffers[0], &triHandle)) {
+        if (!BuildTriangleGASKeys(impl_->context, stream, impl_->tempBuffer, vertPtrs, vertexStride,
+                                  triCount, impl_->dFlatSbtOffsets.Data(), allowUpdate, tStart,
+                                  tEnd, impl_->gasBuffers[0], &triHandle)) {
             ClearSceneAccel();
             return false;
         }
@@ -991,8 +1079,8 @@ bool OptixBackend::BuildFlat(const HostTriangleMesh& mesh,
         impl_->iasInstanceCount = static_cast<uint32_t>(optixInsts.size());
         impl_->flatHasWrapperIas = true;
         if (!BuildOrUpdateIAS(impl_->context, stream, impl_->tempBuffer, impl_->iasBuffer,
-                              impl_->dOptixInsts, impl_->iasInstanceCount, hasTriMotion, false,
-                              &rootHandle)) {
+                              impl_->dOptixInsts, impl_->iasInstanceCount, hasTriMotion,
+                              gasMotionKeys, tStart, tEnd, false, &rootHandle)) {
             ClearSceneAccel();
             return false;
         }
@@ -1019,10 +1107,12 @@ bool OptixBackend::RefitFlat(const HostTriangleMesh& mesh, cudaStream_t stream) 
     }
 
     const uint32_t triCount = static_cast<uint32_t>(mesh.geom.size());
+    std::vector<TriGeom> geomWithOrig = mesh.geom;
     std::vector<uint8_t> sbtOffsets(triCount, 0u);
     Bounds3f wb;
     for (uint32_t i = 0; i < triCount; ++i) {
-        const TriGeom& tg = mesh.geom[i];
+        geomWithOrig[i].origTriIdx = i;
+        const TriGeom& tg = geomWithOrig[i];
         wb.Expand(tg.v0);
         wb.Expand(tg.v1);
         wb.Expand(tg.v2);
@@ -1031,11 +1121,13 @@ bool OptixBackend::RefitFlat(const HostTriangleMesh& mesh, cudaStream_t stream) 
         }
     }
 
-    dTriGeom_.Upload(mesh.geom);
+    dTriGeom_.Upload(geomWithOrig);
     dTriShading_.Upload(mesh.shading);
     if (mesh.vertexExtra.size() == mesh.geom.size() && !mesh.vertexExtra.empty()) {
         dTriVertexExtra_.Upload(mesh.vertexExtra);
     }
+    dTriMotion_.Free();
+    dTriNormalMotion_.Free();
     impl_->dFlatSbtOffsets.Upload(sbtOffsets);
 
     CUdeviceptr vertPtr = reinterpret_cast<CUdeviceptr>(dTriGeom_.Data());
@@ -1084,8 +1176,8 @@ bool OptixBackend::RefitFlat(const HostTriangleMesh& mesh, cudaStream_t stream) 
     if (impl_->flatHasWrapperIas) {
         OptixTraversableHandle iasHandle = static_cast<OptixTraversableHandle>(traversable_);
         if (!BuildOrUpdateIAS(impl_->context, stream, impl_->tempBuffer, impl_->iasBuffer,
-                              impl_->dOptixInsts, impl_->iasInstanceCount, false, true,
-                              &iasHandle)) {
+                              impl_->dOptixInsts, impl_->iasInstanceCount, false, 1u, 0.0f, 1.0f,
+                              true, &iasHandle)) {
             return false;
         }
         traversable_ = static_cast<uint64_t>(iasHandle);
@@ -1104,6 +1196,18 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
                                  const std::vector<Mat4f>* instanceEndTransforms,
                                  const std::vector<GpuCurve>* curves,
                                  const std::vector<GpuSpherePrim>* spheres, cudaStream_t stream) {
+    TwoLevelMotionBuildDesc desc{};
+    desc.instanceEndTransforms = instanceEndTransforms;
+    return BuildTwoLevelMotion(staticMesh, blasMeshes, instances, desc, curves, spheres, stream);
+}
+
+bool OptixBackend::BuildTwoLevelMotion(const HostTriangleMesh& staticMesh,
+                                       const std::vector<HostTriangleMesh>& blasMeshes,
+                                       const std::vector<HostInstanceDesc>& instances,
+                                       const TwoLevelMotionBuildDesc& motionDesc,
+                                       const std::vector<GpuCurve>* curves,
+                                       const std::vector<GpuSpherePrim>* spheres,
+                                       cudaStream_t stream) {
     if (!Initialize()) return false;
     ClearSceneAccel();
 
@@ -1115,24 +1219,49 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
     const bool hasCurves = (curves != nullptr && !curves->empty());
     if (totalBlasSlots == 0u && !hasSpheres && !hasCurves) return true;
 
+    float tStart = motionDesc.timeStart;
+    float tEnd = motionDesc.timeEnd;
+    if (tEnd <= tStart) {
+        tStart = 0.0f;
+        tEnd = 1.0f;
+    }
+
     std::vector<uint32_t> blasTriOffsets(totalBlasSlots, 0u);
     std::vector<uint32_t> blasTriCounts(totalBlasSlots, 0u);
     std::vector<Bounds3f> blasLocalBounds(totalBlasSlots);
+    std::vector<uint8_t> blasHasTriMotion(totalBlasSlots, 0u);
 
     std::vector<TriGeom> packedGeom;
     std::vector<TriShading> packedShading;
     std::vector<TriVertexExtra> packedVertexExtra;
+    std::vector<TriGeomMotion> packedTriMotion;
+    std::vector<TriNormalMotion> packedTriNormalMotion;
     std::vector<uint8_t> packedSbtOffsets;
 
     bool anyExtra = !staticMesh.vertexExtra.empty();
+    bool anyBlasTriMotion = false;
+    bool anyBlasNormalMotion = false;
     size_t totalUnique = hasStatic ? staticMesh.geom.size() : 0u;
-    for (const auto& bm : blasMeshes) {
+    for (uint32_t bi = 0u; bi < userBlasCount; ++bi) {
+        const auto& bm = blasMeshes[bi];
         totalUnique += bm.geom.size();
         if (!bm.vertexExtra.empty()) anyExtra = true;
+        if (motionDesc.blasTriMotion != nullptr && bi < motionDesc.blasTriMotion->size() &&
+            (*motionDesc.blasTriMotion)[bi].size() == bm.geom.size() && !bm.geom.empty()) {
+            anyBlasTriMotion = true;
+            blasHasTriMotion[bi] = 1u;
+        }
+        if (motionDesc.blasTriNormalMotion != nullptr &&
+            bi < motionDesc.blasTriNormalMotion->size() &&
+            (*motionDesc.blasTriNormalMotion)[bi].size() == bm.geom.size() && !bm.geom.empty()) {
+            anyBlasNormalMotion = true;
+        }
     }
     packedGeom.reserve(totalUnique);
     packedShading.reserve(totalUnique);
     if (anyExtra) packedVertexExtra.reserve(totalUnique);
+    if (anyBlasTriMotion) packedTriMotion.reserve(totalUnique);
+    if (anyBlasNormalMotion) packedTriNormalMotion.reserve(totalUnique);
     packedSbtOffsets.reserve(totalUnique);
 
     for (uint32_t bi = 0; bi < totalBlasSlots; ++bi) {
@@ -1142,14 +1271,22 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
         blasTriOffsets[bi] = static_cast<uint32_t>(packedGeom.size());
         blasTriCounts[bi] = static_cast<uint32_t>(mesh.geom.size());
         Bounds3f lb;
-        for (const TriGeom& tg : mesh.geom) {
+        for (uint32_t li = 0u; li < static_cast<uint32_t>(mesh.geom.size()); ++li) {
+            TriGeom tg = mesh.geom[li];
+            tg.origTriIdx = blasTriOffsets[bi] + li;
             lb.Expand(tg.v0);
             lb.Expand(tg.v1);
             lb.Expand(tg.v2);
+            if (blasHasTriMotion[bi] != 0u) {
+                const TriGeomMotion& tm = (*motionDesc.blasTriMotion)[bi][li];
+                lb.Expand(tg.v0 + tm.dv0);
+                lb.Expand(tg.v1 + tm.dv1);
+                lb.Expand(tg.v2 + tm.dv2);
+            }
             packedSbtOffsets.push_back(((tg.flags & kTriFlagAlphaMask) != 0u) ? 1u : 0u);
+            packedGeom.push_back(tg);
         }
         blasLocalBounds[bi] = lb;
-        packedGeom.insert(packedGeom.end(), mesh.geom.begin(), mesh.geom.end());
         packedShading.insert(packedShading.end(), mesh.shading.begin(), mesh.shading.end());
         if (anyExtra) {
             if (mesh.vertexExtra.size() == mesh.geom.size()) {
@@ -1161,6 +1298,25 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
                 def.vcol1 = 0xFFFFFFFFu;
                 def.vcol2 = 0xFFFFFFFFu;
                 packedVertexExtra.insert(packedVertexExtra.end(), mesh.geom.size(), def);
+            }
+        }
+        if (anyBlasTriMotion) {
+            if (blasHasTriMotion[bi] != 0u) {
+                const auto& bm = (*motionDesc.blasTriMotion)[bi];
+                packedTriMotion.insert(packedTriMotion.end(), bm.begin(), bm.end());
+            } else {
+                packedTriMotion.insert(packedTriMotion.end(), mesh.geom.size(), TriGeomMotion{});
+            }
+        }
+        if (anyBlasNormalMotion) {
+            if (bi < userBlasCount && motionDesc.blasTriNormalMotion != nullptr &&
+                bi < motionDesc.blasTriNormalMotion->size() &&
+                (*motionDesc.blasTriNormalMotion)[bi].size() == mesh.geom.size()) {
+                const auto& bnm = (*motionDesc.blasTriNormalMotion)[bi];
+                packedTriNormalMotion.insert(packedTriNormalMotion.end(), bnm.begin(), bnm.end());
+            } else {
+                packedTriNormalMotion.insert(packedTriNormalMotion.end(), mesh.geom.size(),
+                                             TriNormalMotion{});
             }
         }
     }
@@ -1176,16 +1332,38 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
         } else {
             dTriVertexExtra_.Free();
         }
+        if (!packedTriMotion.empty()) {
+            dTriMotion_.Upload(packedTriMotion);
+        }
+        if (!packedTriNormalMotion.empty()) {
+            dTriNormalMotion_.Upload(packedTriNormalMotion);
+        }
         DeviceBuffer<uint8_t> dSbtOffsets;
         dSbtOffsets.Upload(packedSbtOffsets);
 
         impl_->gasBuffers.resize(totalBlasSlots);
+        impl_->blasEndGeomBuffers.resize(totalBlasSlots);
         for (uint32_t bi = 0; bi < totalBlasSlots; ++bi) {
             if (blasTriCounts[bi] == 0u) continue;
             uint32_t off = blasTriOffsets[bi];
-            if (!BuildTriangleGAS(impl_->context, stream, impl_->tempBuffer, dTriGeom_.Data() + off,
-                                  nullptr, blasTriCounts[bi], dSbtOffsets.Data() + off, false,
-                                  impl_->gasBuffers[bi], &blasHandles[bi])) {
+            std::vector<CUdeviceptr> vertPtrs;
+            vertPtrs.push_back(reinterpret_cast<CUdeviceptr>(dTriGeom_.Data() + off));
+            if (blasHasTriMotion[bi] != 0u) {
+                std::vector<TriGeom> endGeom(blasTriCounts[bi]);
+                for (uint32_t li = 0u; li < blasTriCounts[bi]; ++li) {
+                    endGeom[li] = packedGeom[off + li];
+                    const TriGeomMotion& tm = packedTriMotion[off + li];
+                    endGeom[li].v0 += tm.dv0;
+                    endGeom[li].v1 += tm.dv1;
+                    endGeom[li].v2 += tm.dv2;
+                }
+                impl_->blasEndGeomBuffers[bi].Upload(endGeom);
+                vertPtrs.push_back(
+                    reinterpret_cast<CUdeviceptr>(impl_->blasEndGeomBuffers[bi].Data()));
+            }
+            if (!BuildTriangleGASKeys(impl_->context, stream, impl_->tempBuffer, vertPtrs, 16u,
+                                      blasTriCounts[bi], dSbtOffsets.Data() + off, false, tStart,
+                                      tEnd, impl_->gasBuffers[bi], &blasHandles[bi])) {
                 ClearSceneAccel();
                 return false;
             }
@@ -1205,27 +1383,29 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
     }
     impl_->extraPrimBounds = extraBounds;
     hasHwExtraPrims_ = (impl_->sphereGasHandle != 0ull || impl_->curveGasHandle != 0ull);
+    hasBlasTriMotion_ = anyBlasTriMotion || anyBlasNormalMotion;
 
     std::vector<HostInstanceDesc> allInstances = instances;
-    const bool hasInstMotion =
-        (instanceEndTransforms != nullptr && instanceEndTransforms->size() == instances.size() &&
-         !instances.empty());
-    std::vector<Mat4f> allEndTransforms;
-    if (hasInstMotion) {
-        allEndTransforms = *instanceEndTransforms;
-    }
+    const bool hasKeyInstMotion =
+        (motionDesc.instanceKeyTransforms != nullptr &&
+         motionDesc.instanceKeyTransforms->size() >= 2u && !instances.empty() &&
+         (*motionDesc.instanceKeyTransforms)[0].size() == instances.size());
+    const bool hasEndInstMotion =
+        (!hasKeyInstMotion && motionDesc.instanceEndTransforms != nullptr &&
+         motionDesc.instanceEndTransforms->size() == instances.size() && !instances.empty());
+    const bool hasInstMotion = hasKeyInstMotion || hasEndInstMotion;
+
     if (hasStatic) {
         allInstances.push_back(HostInstanceDesc{userBlasCount, Mat4f::Identity()});
-        if (hasInstMotion) allEndTransforms.push_back(Mat4f::Identity());
     }
 
     std::vector<GpuInstance> gpuInsts;
-    std::vector<GpuInstanceMotion> gpuInstMotion;
     std::vector<OptixInstance> optixInsts;
-    std::vector<OptixMatrixMotionTransform> motionTransforms;
+    std::vector<uint8_t> srtBuf;
+    std::vector<size_t> srtByteOffsets;
     std::vector<size_t> motionInstSlots;
+    uint32_t maxMotionKeys = hasBlasTriMotion_ ? 2u : 1u;
     gpuInsts.reserve(allInstances.size());
-    if (hasInstMotion) gpuInstMotion.reserve(allInstances.size());
     optixInsts.reserve(allInstances.size() + 2u);
 
     Bounds3f wb;
@@ -1245,15 +1425,10 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
         gi.blasNodeOffset = 0u;
         gi.blasTriOffset = blasTriOffsets[desc.blasIdx];
         gi.flags = (desc.objToWorld.Determinant3x3() < 0.0f) ? kInstFlagFlipWinding : kInstFlagNone;
-        gi.instanceId = instId;
+        gi.instanceId = static_cast<uint32_t>(ii);
         gpuInsts.push_back(gi);
 
         const Bounds3f& lb = blasLocalBounds[desc.blasIdx];
-        for (int mask = 0; mask < 8; ++mask) {
-            Point3f c((mask & 1) ? lb.pMax.x : lb.pMin.x, (mask & 2) ? lb.pMax.y : lb.pMin.y,
-                      (mask & 4) ? lb.pMax.z : lb.pMin.z);
-            wb.Expand(desc.objToWorld.TransformPoint(c));
-        }
 
         OptixInstance oi{};
         oi.instanceId = instId;
@@ -1261,47 +1436,95 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
         oi.visibilityMask = 255u;
         oi.flags = OPTIX_INSTANCE_FLAG_NONE;
 
-        if (hasInstMotion) {
-            const Mat4f& endM = allEndTransforms[ii];
-            GpuInstanceMotion gm{};
-            Mat4f endInv = endM.Inverse();
-            for (int i = 0; i < 12; ++i) {
-                gm.worldToObjEnd[i] = endInv.m[i];
-                gm.objToWorldEnd[i] = endM.m[i];
+        AnimatedTransform anim;
+        if (hasKeyInstMotion && ii < instances.size()) {
+            const auto& keyList = *motionDesc.instanceKeyTransforms;
+            std::vector<Mat4f> mats(keyList.size());
+            for (size_t k = 0; k < keyList.size(); ++k) {
+                mats[k] = (ii < keyList[k].size()) ? keyList[k][ii] : desc.objToWorld;
             }
-            gpuInstMotion.push_back(gm);
+            anim = AnimatedTransform::FromMatrices(mats, tStart, tEnd);
+        } else if (hasEndInstMotion && ii < instances.size()) {
+            std::vector<Mat4f> mats = {desc.objToWorld, (*motionDesc.instanceEndTransforms)[ii]};
+            anim = AnimatedTransform::FromMatrices(mats, tStart, tEnd);
+        }
+
+        if (hasInstMotion && anim.HasMotion()) {
+            wb.Expand(anim.MotionBounds(lb, tStart, tEnd));
+
+            // Subdivide along exact SLERP whenever any adjacent key rotates > 6 deg
+            // so OptiX NLERP matches CWBVH8 SLERP to < 1e-5 across full 180 deg arcs.
+            float maxAdjAngleRad = 0.0f;
+            for (size_t k = 0; k + 1u < anim.keys.size(); ++k) {
+                Quaternion q0{anim.keys[k].qx, anim.keys[k].qy, anim.keys[k].qz, anim.keys[k].qw};
+                Quaternion q1{anim.keys[k + 1u].qx, anim.keys[k + 1u].qy, anim.keys[k + 1u].qz,
+                              anim.keys[k + 1u].qw};
+                maxAdjAngleRad = std::max(maxAdjAngleRad, Quaternion::AngleBetween(q0, q1));
+            }
+            uint32_t subdiv = std::max<uint32_t>(
+                1u, static_cast<uint32_t>(std::ceil(maxAdjAngleRad / Radians(6.0f))));
+            subdiv = std::min<uint32_t>(subdiv, 32u);
+            uint32_t numSrtKeys =
+                static_cast<uint32_t>((anim.keys.size() - 1u) * static_cast<size_t>(subdiv) + 1u);
+            numSrtKeys = std::max<uint32_t>(2u, numSrtKeys);
+            maxMotionKeys = std::max(maxMotionKeys, numSrtKeys);
+
+            std::vector<OptixSRTData> srtKeys(numSrtKeys);
+            Quaternion prevQ = Quaternion::Identity();
+            for (uint32_t k = 0u; k < numSrtKeys; ++k) {
+                float u = static_cast<float>(k) / static_cast<float>(numSrtKeys - 1u);
+                float tk = tStart + u * (tEnd - tStart);
+                GpuDecomposedTransform d = EvaluateAnimDecomposedAtTime(anim, tk);
+                Quaternion curQ{d.qx, d.qy, d.qz, d.qw};
+                if (k > 0u && Quaternion::Dot(prevQ, curQ) < 0.0f) {
+                    curQ = {-curQ.x, -curQ.y, -curQ.z, -curQ.w};
+                }
+                prevQ = curQ;
+                OptixSRTData srt{};
+                srt.sx = d.sx;
+                srt.a = d.a;
+                srt.b = d.b;
+                srt.pvx = 0.0f;
+                srt.sy = d.sy;
+                srt.c = d.c;
+                srt.pvy = 0.0f;
+                srt.sz = d.sz;
+                srt.pvz = 0.0f;
+                srt.qx = curQ.x;
+                srt.qy = curQ.y;
+                srt.qz = curQ.z;
+                srt.qw = curQ.w;
+                srt.tx = d.tx;
+                srt.ty = d.ty;
+                srt.tz = d.tz;
+                srtKeys[k] = srt;
+            }
+
+            size_t recBytes = sizeof(OptixSRTMotionTransform) +
+                              static_cast<size_t>(numSrtKeys - 2u) * sizeof(OptixSRTData);
+            constexpr size_t kAlign = OPTIX_TRANSFORM_BYTE_ALIGNMENT;
+            size_t alignedBytes = (recBytes + kAlign - 1u) & ~(kAlign - 1u);
+            size_t byteOff = srtBuf.size();
+            srtBuf.resize(byteOff + alignedBytes, 0u);
+
+            auto* hdr = reinterpret_cast<OptixSRTMotionTransform*>(srtBuf.data() + byteOff);
+            hdr->child = blasHandles[desc.blasIdx];
+            hdr->motionOptions.numKeys = static_cast<unsigned short>(numSrtKeys);
+            hdr->motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
+            hdr->motionOptions.timeBegin = tStart;
+            hdr->motionOptions.timeEnd = tEnd;
+            std::memcpy(hdr->srtData, srtKeys.data(), numSrtKeys * sizeof(OptixSRTData));
+
+            SetIdentityOptixTransform(oi.transform);
+            oi.traversableHandle = 0ull;
+            motionInstSlots.push_back(optixInsts.size());
+            srtByteOffsets.push_back(byteOff);
+        } else {
             for (int mask = 0; mask < 8; ++mask) {
                 Point3f c((mask & 1) ? lb.pMax.x : lb.pMin.x, (mask & 2) ? lb.pMax.y : lb.pMin.y,
                           (mask & 4) ? lb.pMax.z : lb.pMin.z);
-                wb.Expand(endM.TransformPoint(c));
+                wb.Expand(desc.objToWorld.TransformPoint(c));
             }
-
-            bool instMoved = false;
-            for (int i = 0; i < 12; ++i) {
-                if (desc.objToWorld.m[i] != endM.m[i]) {
-                    instMoved = true;
-                    break;
-                }
-            }
-            if (instMoved) {
-                SetIdentityOptixTransform(oi.transform);
-                oi.traversableHandle = 0ull;
-
-                OptixMatrixMotionTransform mt{};
-                mt.child = blasHandles[desc.blasIdx];
-                mt.motionOptions.numKeys = 2;
-                mt.motionOptions.flags = OPTIX_MOTION_FLAG_NONE;
-                mt.motionOptions.timeBegin = 0.0f;
-                mt.motionOptions.timeEnd = 1.0f;
-                std::memcpy(mt.transform[0], desc.objToWorld.m.data(), 12u * sizeof(float));
-                std::memcpy(mt.transform[1], endM.m.data(), 12u * sizeof(float));
-                motionInstSlots.push_back(optixInsts.size());
-                motionTransforms.push_back(mt);
-            } else {
-                std::memcpy(oi.transform, desc.objToWorld.m.data(), 12u * sizeof(float));
-                oi.traversableHandle = blasHandles[desc.blasIdx];
-            }
-        } else {
             std::memcpy(oi.transform, desc.objToWorld.m.data(), 12u * sizeof(float));
             oi.traversableHandle = blasHandles[desc.blasIdx];
         }
@@ -1310,12 +1533,13 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
         effectiveTris += blasTriCounts[desc.blasIdx];
     }
 
-    if (!motionTransforms.empty()) {
-        impl_->dMotionTransforms.Upload(motionTransforms);
-        for (size_t k = 0; k < motionTransforms.size(); ++k) {
-            CUdeviceptr ptr = reinterpret_cast<CUdeviceptr>(impl_->dMotionTransforms.Data() + k);
+    if (!srtByteOffsets.empty()) {
+        impl_->dSrtMotionBuf.Upload(srtBuf);
+        const auto baseAddr = reinterpret_cast<uintptr_t>(impl_->dSrtMotionBuf.Data());
+        for (size_t k = 0; k < srtByteOffsets.size(); ++k) {
+            CUdeviceptr ptr = static_cast<CUdeviceptr>(baseAddr + srtByteOffsets[k]);
             if (!OPTIX_OK(optixConvertPointerToTraversableHandle(
-                    impl_->context, ptr, OPTIX_TRAVERSABLE_TYPE_MATRIX_MOTION_TRANSFORM,
+                    impl_->context, ptr, OPTIX_TRAVERSABLE_TYPE_SRT_MOTION_TRANSFORM,
                     &optixInsts[motionInstSlots[k]].traversableHandle))) {
                 ClearSceneAccel();
                 return false;
@@ -1334,9 +1558,6 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
     }
 
     dInstances_.Upload(gpuInsts);
-    if (!gpuInstMotion.empty()) {
-        dInstanceMotion_.Upload(gpuInstMotion);
-    }
     impl_->dOptixInsts.Upload(optixInsts);
 
     impl_->blasHandles = blasHandles;
@@ -1345,13 +1566,14 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
     impl_->blasTriCounts = blasTriCounts;
     impl_->hasStaticMesh = hasStatic;
     impl_->userBlasCount = userBlasCount;
-    impl_->hasMotionInstances = !motionTransforms.empty();
+    impl_->hasMotionInstances = !srtByteOffsets.empty();
     impl_->iasInstanceCount = static_cast<uint32_t>(optixInsts.size());
 
+    const bool iasHasMotion = impl_->hasMotionInstances || hasBlasTriMotion_;
     OptixTraversableHandle iasHandle = 0ull;
     if (!BuildOrUpdateIAS(impl_->context, stream, impl_->tempBuffer, impl_->iasBuffer,
-                          impl_->dOptixInsts, impl_->iasInstanceCount, impl_->hasMotionInstances,
-                          false, &iasHandle)) {
+                          impl_->dOptixInsts, impl_->iasInstanceCount, iasHasMotion, maxMotionKeys,
+                          tStart, tEnd, false, &iasHandle)) {
         ClearSceneAccel();
         return false;
     }
@@ -1371,7 +1593,8 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
 }
 
 bool OptixBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances, cudaStream_t stream) {
-    if (!IsReady() || !isTwoLevel_ || impl_ == nullptr || impl_->blasHandles.empty()) {
+    if (!IsReady() || !isTwoLevel_ || impl_ == nullptr || impl_->blasHandles.empty() ||
+        hasBlasTriMotion_) {
         return false;
     }
     std::vector<HostInstanceDesc> allInstances = instances;
@@ -1386,7 +1609,8 @@ bool OptixBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances, cud
 
     Bounds3f wb;
     uint64_t effectiveTris = 0ull;
-    for (const HostInstanceDesc& desc : allInstances) {
+    for (size_t ii = 0; ii < allInstances.size(); ++ii) {
+        const HostInstanceDesc& desc = allInstances[ii];
         if (desc.blasIdx >= totalSlots || impl_->blasTriCounts[desc.blasIdx] == 0u) continue;
         const uint32_t instId = static_cast<uint32_t>(gpuInsts.size());
         GpuInstance gi{};
@@ -1398,7 +1622,7 @@ bool OptixBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances, cud
         gi.blasNodeOffset = 0u;
         gi.blasTriOffset = impl_->blasTriOffsets[desc.blasIdx];
         gi.flags = (desc.objToWorld.Determinant3x3() < 0.0f) ? kInstFlagFlipWinding : kInstFlagNone;
-        gi.instanceId = instId;
+        gi.instanceId = static_cast<uint32_t>(ii);
         gpuInsts.push_back(gi);
 
         OptixInstance oi{};
@@ -1427,19 +1651,21 @@ bool OptixBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances, cud
     }
 
     const uint32_t newIasCount = static_cast<uint32_t>(optixInsts.size());
-    const bool canUpdateInPlace =
-        (newIasCount == impl_->iasInstanceCount) && !impl_->hasMotionInstances;
+    const bool canUpdateInPlace = (newIasCount == impl_->iasInstanceCount) &&
+                                  !impl_->hasMotionInstances && !hasBlasTriMotion_;
 
     dInstances_.Upload(gpuInsts);
-    dInstanceMotion_.Free();
-    impl_->dMotionTransforms.Free();
+    impl_->dSrtMotionBuf.Free();
     impl_->hasMotionInstances = false;
+    dTriMotion_.Free();
+    dTriNormalMotion_.Free();
     impl_->dOptixInsts.Upload(optixInsts);
 
     OptixTraversableHandle iasHandle =
         canUpdateInPlace ? static_cast<OptixTraversableHandle>(traversable_) : 0ull;
     if (!BuildOrUpdateIAS(impl_->context, stream, impl_->tempBuffer, impl_->iasBuffer,
-                          impl_->dOptixInsts, newIasCount, false, canUpdateInPlace, &iasHandle)) {
+                          impl_->dOptixInsts, newIasCount, false, 1u, 0.0f, 1.0f, canUpdateInPlace,
+                          &iasHandle)) {
         return false;
     }
 

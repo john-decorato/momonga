@@ -35,9 +35,6 @@ struct CliOptions {
     bool enableSpectral = false;
     float bloomStrength = 0.0f;
     float bloomThreshold = 1.0f;
-    int apertureBlades = 0;
-    float vignetteStrength = 0.0f;
-    uint32_t lensPresetId = 0u;
     float adaptiveThreshold = 0.0f;
     uint32_t adaptiveMinSpp = 8u;
     pbrt::SamplerType samplerType = pbrt::SamplerType::kZSobol;
@@ -48,25 +45,13 @@ struct CliOptions {
     pbrt::BuiltinSceneId scene = pbrt::BuiltinSceneId::kCornell;
     std::vector<std::string> sceneFiles;
     pbrt::SceneLightingCliOverrides lighting;
+    pbrt::CameraCliOverrides camera;
     uint32_t width = 1280;
     uint32_t height = 720;
     bool widthSpecified = false;
     bool heightSpecified = false;
     uint32_t maxTexRes = 0;
-    int cameraIdx = -1;
-    bool hasCamPos = false;
-    pbrt::Vec3f camPos{0.0f};
-    bool hasCamLookAt = false;
-    pbrt::Vec3f camLookAt{0.0f};
-    bool hasCamUp = false;
-    pbrt::Vec3f camUp{0.0f, 1.0f, 0.0f};
-    bool hasCamFov = false;
-    float camFov = 42.0f;
     float exposure = 0.0f;
-    float lensRadius = 0.0f;
-    float focalDistance = 1e6f;
-    bool hasLensRadius = false;
-    bool hasFocalDistance = false;
     uint32_t spp = 64;
     int maxDepth = 8;
     int volumeMaxDepth = 8;
@@ -82,7 +67,6 @@ struct CliOptions {
     pbrt::TonemapMode tonemap = pbrt::TonemapMode::kACES;
     bool exrMultilayer = false;
     float animTime = 0.0f;
-    float shutterTime = 0.0f;
     std::string outputPng = "render.png";
     std::string outputExr;
 };
@@ -140,19 +124,19 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--file") {
             opt.sceneFiles.push_back(nextStr("--file"));
         } else if (a == "--camera") {
-            opt.cameraIdx = std::stoi(nextStr("--camera"));
+            opt.camera.cameraIdx = std::stoi(nextStr("--camera"));
         } else if (a == "--cam-pos") {
-            opt.camPos = ParseVec3Arg(nextStr("--cam-pos"), "--cam-pos");
-            opt.hasCamPos = true;
+            opt.camera.camPos = ParseVec3Arg(nextStr("--cam-pos"), "--cam-pos");
+            opt.camera.hasCamPos = true;
         } else if (a == "--cam-lookat") {
-            opt.camLookAt = ParseVec3Arg(nextStr("--cam-lookat"), "--cam-lookat");
-            opt.hasCamLookAt = true;
+            opt.camera.camLookAt = ParseVec3Arg(nextStr("--cam-lookat"), "--cam-lookat");
+            opt.camera.hasCamLookAt = true;
         } else if (a == "--cam-up") {
-            opt.camUp = ParseVec3Arg(nextStr("--cam-up"), "--cam-up");
-            opt.hasCamUp = true;
+            opt.camera.camUp = ParseVec3Arg(nextStr("--cam-up"), "--cam-up");
+            opt.camera.hasCamUp = true;
         } else if (a == "--cam-fov") {
-            opt.camFov = std::stof(nextStr("--cam-fov"));
-            opt.hasCamFov = true;
+            opt.camera.camFov = std::stof(nextStr("--cam-fov"));
+            opt.camera.hasCamFov = true;
         } else if (a == "--env") {
             opt.lighting.envMapPath = nextStr("--env");
         } else if (a == "--env-intensity") {
@@ -230,11 +214,11 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--max-tex-res") {
             opt.maxTexRes = static_cast<uint32_t>(std::stoul(nextStr("--max-tex-res")));
         } else if (a == "--lens-radius") {
-            opt.lensRadius = std::stof(nextStr("--lens-radius"));
-            opt.hasLensRadius = true;
+            opt.camera.lensRadius = std::stof(nextStr("--lens-radius"));
+            opt.camera.hasLensRadius = true;
         } else if (a == "--focal-distance") {
-            opt.focalDistance = std::stof(nextStr("--focal-distance"));
-            opt.hasFocalDistance = true;
+            opt.camera.focalDistance = std::stof(nextStr("--focal-distance"));
+            opt.camera.hasFocalDistance = true;
         } else if (a == "--spp") {
             opt.spp = static_cast<uint32_t>(std::stoul(nextStr("--spp")));
         } else if (a == "--max-depth") {
@@ -279,11 +263,59 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--bloom-threshold") {
             opt.bloomThreshold = std::stof(nextStr("--bloom-threshold"));
         } else if (a == "--aperture-blades") {
-            opt.apertureBlades = std::stoi(nextStr("--aperture-blades"));
+            opt.camera.apertureBlades = std::stoi(nextStr("--aperture-blades"));
         } else if (a == "--vignette") {
-            opt.vignetteStrength = std::stof(nextStr("--vignette"));
-        } else if (a == "--lens-preset") {
-            opt.lensPresetId = pbrt::ParseLensPresetName(nextStr("--lens-preset"));
+            opt.camera.vignetteStrength = std::stof(nextStr("--vignette"));
+        } else if (a == "--lens-preset" || a == "--lens") {
+            opt.camera.lensPresetId = pbrt::ParseLensPresetName(nextStr(a.c_str()));
+        } else if (a == "--camera-type") {
+            std::string ct = nextStr("--camera-type");
+            opt.camera.hasCameraType = true;
+            if (ct == "orthographic" || ct == "ortho") {
+                opt.camera.cameraType = pbrt::CameraType::kOrthographic;
+            } else if (ct == "environment" || ct == "env") {
+                opt.camera.cameraType = pbrt::CameraType::kEnvironment;
+            } else if (ct == "realistic") {
+                opt.camera.cameraType = pbrt::CameraType::kRealistic;
+            } else if (ct == "fisheye") {
+                opt.camera.cameraType = pbrt::CameraType::kFisheye;
+            } else if (ct == "ods" || ct == "spherical" || ct == "spherical-stereo") {
+                opt.camera.cameraType = pbrt::CameraType::kSphericalStereo;
+            } else {
+                opt.camera.cameraType = pbrt::CameraType::kPerspective;
+            }
+        } else if (a == "--lens-file") {
+            opt.camera.lensFile = nextStr("--lens-file");
+        } else if (a == "--sensor-width") {
+            opt.camera.sensorWidthMm = std::stof(nextStr("--sensor-width"));
+            opt.camera.hasSensorWidthMm = true;
+        } else if (a == "--aperture-diameter") {
+            float diamMm = std::stof(nextStr("--aperture-diameter"));
+            opt.camera.lensRadius = 0.5f * std::max(0.0f, diamMm) * 0.001f;
+            opt.camera.hasLensRadius = true;
+        } else if (a == "--aperture-map") {
+            opt.camera.apertureMapPath = nextStr("--aperture-map");
+        } else if (a == "--shift") {
+            std::vector<float> v = ParseFloatListArg(nextStr("--shift"), 2, "--shift");
+            opt.camera.shiftX = v[0];
+            opt.camera.shiftY = v[1];
+        } else if (a == "--tilt") {
+            std::vector<float> v = ParseFloatListArg(nextStr("--tilt"), 2, "--tilt");
+            opt.camera.tiltXDeg = v[0];
+            opt.camera.tiltYDeg = v[1];
+        } else if (a == "--radial-distortion") {
+            std::vector<float> v =
+                ParseFloatListArg(nextStr("--radial-distortion"), 2, "--radial-distortion");
+            opt.camera.radialK1 = v[0];
+            opt.camera.radialK2 = v[1];
+        } else if (a == "--cats-eye") {
+            opt.camera.catsEyeStrength = std::stof(nextStr("--cats-eye"));
+        } else if (a == "--fisheye-fov") {
+            opt.camera.fisheyeFovDeg = std::stof(nextStr("--fisheye-fov"));
+            opt.camera.hasFisheyeFov = true;
+        } else if (a == "--ipd") {
+            opt.camera.interocularDist = std::stof(nextStr("--ipd"));
+            opt.camera.hasIpd = true;
         } else if (a == "--adaptive") {
             opt.adaptiveThreshold = std::stof(nextStr("--adaptive"));
         } else if (a == "--adaptive-min-spp") {
@@ -431,7 +463,16 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--anim-time") {
             opt.animTime = std::stof(nextStr("--anim-time"));
         } else if (a == "--shutter-time") {
-            opt.shutterTime = std::stof(nextStr("--shutter-time"));
+            opt.camera.shutterTime = std::stof(nextStr("--shutter-time"));
+        } else if (a == "--shutter-open") {
+            opt.camera.shutterOpen = std::stof(nextStr("--shutter-open"));
+            opt.camera.hasShutterOpen = true;
+        } else if (a == "--shutter-close") {
+            opt.camera.shutterClose = std::stof(nextStr("--shutter-close"));
+            opt.camera.hasShutterClose = true;
+        } else if (a == "--motion-steps") {
+            opt.camera.motionSteps =
+                static_cast<uint32_t>(std::max(2, std::stoi(nextStr("--motion-steps"))));
         } else if (a == "--output") {
             opt.outputPng = nextStr("--output");
         } else if (a == "--exr") {
@@ -467,27 +508,10 @@ int RunHeadless(const CliOptions& opt) {
     if (!pbrt::ApplyLightingOverrides(opt.lighting, &sceneData)) {
         return 1;
     }
-    if (!sceneData.animation.Empty() && opt.shutterTime > 0.0f) {
-        pbrt::EvaluateSceneAnimation(&sceneData, opt.animTime + opt.shutterTime);
-        std::vector<pbrt::TriGeom> endGeom = sceneData.mesh.geom;
-        std::vector<pbrt::Mat4f> endInst;
-        endInst.reserve(sceneData.instances.size());
-        for (const auto& inst : sceneData.instances)
-            endInst.push_back(inst.objToWorld);
-
-        pbrt::EvaluateSceneAnimation(&sceneData, opt.animTime);
-        if (!endGeom.empty() && endGeom.size() == sceneData.mesh.geom.size()) {
-            sceneData.triMotion.resize(sceneData.mesh.geom.size());
-            for (size_t ti = 0; ti < sceneData.mesh.geom.size(); ++ti) {
-                sceneData.triMotion[ti].dv0 = endGeom[ti].v0 - sceneData.mesh.geom[ti].v0;
-                sceneData.triMotion[ti].dv1 = endGeom[ti].v1 - sceneData.mesh.geom[ti].v1;
-                sceneData.triMotion[ti].dv2 = endGeom[ti].v2 - sceneData.mesh.geom[ti].v2;
-            }
-        }
-        sceneData.instanceEndTransforms = std::move(endInst);
-    } else if (!sceneData.animation.Empty() && opt.animTime > 0.0f) {
-        pbrt::EvaluateSceneAnimation(&sceneData, opt.animTime);
-    }
+    pbrt::CaptureSceneAnimationMotion(&sceneData, opt.animTime, opt.camera.shutterTime,
+                                      opt.camera.shutterOpen, opt.camera.shutterClose,
+                                      opt.camera.hasShutterOpen, opt.camera.hasShutterClose,
+                                      opt.camera.motionSteps);
 
     uint32_t renderWidth = opt.width;
     uint32_t renderHeight = opt.height;
@@ -498,47 +522,16 @@ int RunHeadless(const CliOptions& opt) {
     }
 
     pbrt::CameraParams cam = sceneData.defaultCamera;
-    if (opt.cameraIdx >= 0) {
-        if (static_cast<size_t>(opt.cameraIdx) < sceneData.cameras.size()) {
-            cam = sceneData.cameras[opt.cameraIdx].params;
+    if (opt.camera.cameraIdx >= 0) {
+        if (static_cast<size_t>(opt.camera.cameraIdx) < sceneData.cameras.size()) {
+            cam = sceneData.cameras[opt.camera.cameraIdx].params;
         } else {
             std::fprintf(stderr, "Camera index %d out of range (%zu cameras available)\n",
-                         opt.cameraIdx, sceneData.cameras.size());
+                         opt.camera.cameraIdx, sceneData.cameras.size());
             return 1;
         }
     }
-    if (opt.hasCamPos) {
-        cam.position = pbrt::Point3f(opt.camPos.x, opt.camPos.y, opt.camPos.z);
-    }
-    if (opt.hasCamLookAt) {
-        cam.lookAt = pbrt::Point3f(opt.camLookAt.x, opt.camLookAt.y, opt.camLookAt.z);
-    }
-    if (opt.hasCamUp) {
-        cam.up = opt.camUp;
-    }
-    if (opt.hasCamFov) {
-        cam.vfovDeg = opt.camFov;
-    }
-    if (opt.hasLensRadius) {
-        cam.lensRadius = opt.lensRadius;
-    }
-    if (opt.hasFocalDistance) {
-        cam.focalDistance = opt.focalDistance;
-    }
-    if (opt.shutterTime > 0.0f) {
-        cam.shutterOpen = 0.0f;
-        cam.shutterClose = opt.shutterTime;
-    }
-    if (opt.apertureBlades > 0) {
-        cam.apertureBlades = opt.apertureBlades;
-    }
-    if (opt.vignetteStrength > 0.0f) {
-        cam.vignetteStrength = opt.vignetteStrength;
-    }
-    if (opt.lensPresetId > 0u) {
-        cam.lensPresetId = opt.lensPresetId;
-        cam.type = pbrt::CameraType::kRealistic;
-    }
+    pbrt::ApplyCameraCliOverrides(opt.camera, &cam);
 
     std::string resolvedCachePath = opt.bvhCachePath;
     if (resolvedCachePath == "auto" && !opt.sceneFiles.empty()) {
@@ -704,32 +697,23 @@ int main(int argc, char** argv) try {
     lo.initialScene = opt.scene;
     lo.sceneFiles = opt.sceneFiles;
     lo.lighting = opt.lighting;
+    lo.camera = opt.camera;
     lo.width = opt.width;
     lo.height = opt.height;
     lo.maxTexRes = opt.maxTexRes;
-    lo.cameraIdx = opt.cameraIdx;
-    lo.hasCamPos = opt.hasCamPos;
-    lo.camPos = opt.camPos;
-    lo.hasCamLookAt = opt.hasCamLookAt;
-    lo.camLookAt = opt.camLookAt;
-    lo.hasCamUp = opt.hasCamUp;
-    lo.camUp = opt.camUp;
-    lo.hasCamFov = opt.hasCamFov;
-    lo.camFov = opt.camFov;
     lo.exposure = opt.exposure;
     lo.maxDepth = opt.maxDepth;
     lo.volumeMaxDepth = opt.volumeMaxDepth;
+    lo.sssMaxSteps = opt.sssMaxSteps;
     lo.enableEquiangular = opt.enableEquiangular;
     lo.enableDenoise = opt.hasDenoiseFlag ? opt.denoise : pbrt::OptixBackend::IsAvailable();
     lo.enableRestir = opt.hasRestirFlag ? opt.enableRestir : true;
+    lo.restirSpatialSamples = opt.restirSpatialSamples;
+    lo.restirSpatialPasses = opt.restirSpatialPasses;
     lo.adaptiveThreshold = opt.adaptiveThreshold;
     lo.adaptiveMinSpp = opt.adaptiveMinSpp;
     lo.samplerType = opt.samplerType;
     lo.denoiserPref = opt.denoiserPref;
-    lo.hasLensRadius = opt.hasLensRadius;
-    lo.lensRadius = opt.lensRadius;
-    lo.hasFocalDistance = opt.hasFocalDistance;
-    lo.focalDistance = opt.focalDistance;
     lo.sortRays = opt.sortRays;
     lo.backend = opt.backend;
     lo.bvhCachePath = (opt.bvhCachePath == "auto" && !opt.sceneFiles.empty())
@@ -743,16 +727,12 @@ int main(int argc, char** argv) try {
     lo.indirectClamp = opt.indirectClamp;
     lo.tonemap = opt.tonemap;
     lo.animTime = opt.animTime;
-    lo.shutterTime = opt.shutterTime;
     lo.enableRestirGI = opt.enableRestirGI;
     lo.enablePathGuiding = opt.enablePathGuiding;
     lo.enableSmsCaustics = opt.enableSmsCaustics;
     lo.enableSpectral = opt.enableSpectral;
     lo.bloomStrength = opt.bloomStrength;
     lo.bloomThreshold = opt.bloomThreshold;
-    lo.apertureBlades = opt.apertureBlades;
-    lo.vignetteStrength = opt.vignetteStrength;
-    lo.lensPresetId = opt.lensPresetId;
     return pbrt::RunInteractivePreview(lo);
 } catch (const std::exception& e) {
     std::fprintf(stderr, "Fatal error: %s\n", e.what());

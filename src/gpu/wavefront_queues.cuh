@@ -3,6 +3,7 @@
 #include "core/cuda_check.cuh"
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
+#include "core/ray_differential.cuh"
 #include "materials/medium_stack.cuh"
 
 #include <cstdint>
@@ -82,6 +83,7 @@ struct RayQueue {
     DeviceBuffer<float> rayTime;
     DeviceBuffer<float> heroLambda;
     DeviceBuffer<float> betaW;
+    DeviceBuffer<GpuRayDiff> rayDiff;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -110,6 +112,7 @@ struct RayQueue {
         rayTime.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
         if (betaW.Size() > 0u) betaW.Resize(cap);
+        if (rayDiff.Size() > 0u) rayDiff.Resize(cap);
         count.Resize(1);
     }
 
@@ -122,6 +125,10 @@ struct RayQueue {
     void EnsureSpectral() {
         if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
         if (capacity > 0u && betaW.Size() < capacity) betaW.Resize(capacity);
+    }
+
+    void EnsureRayDiff() {
+        if (capacity > 0u && rayDiff.Size() < capacity) rayDiff.Resize(capacity);
     }
 
     struct View {
@@ -145,6 +152,7 @@ struct RayQueue {
         float* rayTime;
         float* heroLambda;
         float* betaW;
+        GpuRayDiff* rayDiff;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -170,6 +178,7 @@ struct RayQueue {
                 rayTime.Data(),
                 heroLambda.Data(),
                 betaW.Data(),
+                rayDiff.Data(),
                 count.Data(),
                 capacity};
     }
@@ -358,6 +367,8 @@ struct MaterialEvalQueue {
     DeviceBuffer<float> heroLambda;
     DeviceBuffer<float> betaW;
     DeviceBuffer<uint32_t> objectId;
+    DeviceBuffer<GpuRayDiff> rayDiff;
+    DeviceBuffer<float4> uvGrad;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -392,6 +403,8 @@ struct MaterialEvalQueue {
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
         if (betaW.Size() > 0u) betaW.Resize(cap);
         if (objectId.Size() > 0u) objectId.Resize(cap);
+        if (rayDiff.Size() > 0u) rayDiff.Resize(cap);
+        if (uvGrad.Size() > 0u) uvGrad.Resize(cap);
         count.Resize(1);
     }
 
@@ -408,6 +421,11 @@ struct MaterialEvalQueue {
 
     void EnsureObjectId() {
         if (capacity > 0u && objectId.Size() < capacity) objectId.Resize(capacity);
+    }
+
+    void EnsureRayDiff() {
+        if (capacity > 0u && rayDiff.Size() < capacity) rayDiff.Resize(capacity);
+        if (capacity > 0u && uvGrad.Size() < capacity) uvGrad.Resize(capacity);
     }
 
     struct View {
@@ -437,6 +455,8 @@ struct MaterialEvalQueue {
         float* heroLambda;
         float* betaW;
         uint32_t* objectId;
+        GpuRayDiff* rayDiff;
+        float4* uvGrad;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -468,6 +488,8 @@ struct MaterialEvalQueue {
                 heroLambda.Data(),
                 betaW.Data(),
                 objectId.Data(),
+                rayDiff.Data(),
+                uvGrad.Data(),
                 count.Data(),
                 capacity};
     }
@@ -810,6 +832,7 @@ struct MediumRayQueue {
     DeviceBuffer<float> rayTime;
     DeviceBuffer<float> heroLambda;
     DeviceBuffer<float> betaW;
+    DeviceBuffer<GpuRayDiff> rayDiff;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -846,6 +869,7 @@ struct MediumRayQueue {
         rayTime.Resize(cap);
         if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
         if (betaW.Size() > 0u) betaW.Resize(cap);
+        if (rayDiff.Size() > 0u) rayDiff.Resize(cap);
         count.Resize(1);
     }
 
@@ -858,6 +882,10 @@ struct MediumRayQueue {
     void EnsureSpectral() {
         if (capacity > 0u && heroLambda.Size() < capacity) heroLambda.Resize(capacity);
         if (capacity > 0u && betaW.Size() < capacity) betaW.Resize(capacity);
+    }
+
+    void EnsureRayDiff() {
+        if (capacity > 0u && rayDiff.Size() < capacity) rayDiff.Resize(capacity);
     }
 
     struct View {
@@ -889,21 +917,43 @@ struct MediumRayQueue {
         float* rayTime;
         float* heroLambda;
         float* betaW;
+        GpuRayDiff* rayDiff;
         uint32_t* count;
         uint32_t capacity;
     };
 
     View GetView() {
-        return {ox.Data(),          oy.Data(),           oz.Data(),
-                dx.Data(),          dy.Data(),           dz.Data(),
-                betaR.Data(),       betaG.Data(),        betaB.Data(),
-                prevNOct.Data(),    prevPdf.Data(),      pixelIdx.Data(),
-                medStackIds.Data(), medStackMeta.Data(), rayDepthState.Data(),
-                coneWidth.Data(),   coneSpread.Data(),   hitT.Data(),
-                triIdx.Data(),      instIdx.Data(),      b1.Data(),
-                b2.Data(),          errX.Data(),         errY.Data(),
-                errZ.Data(),        rayTime.Data(),      heroLambda.Data(),
-                betaW.Data(),       count.Data(),        capacity};
+        return {ox.Data(),
+                oy.Data(),
+                oz.Data(),
+                dx.Data(),
+                dy.Data(),
+                dz.Data(),
+                betaR.Data(),
+                betaG.Data(),
+                betaB.Data(),
+                prevNOct.Data(),
+                prevPdf.Data(),
+                pixelIdx.Data(),
+                medStackIds.Data(),
+                medStackMeta.Data(),
+                rayDepthState.Data(),
+                coneWidth.Data(),
+                coneSpread.Data(),
+                hitT.Data(),
+                triIdx.Data(),
+                instIdx.Data(),
+                b1.Data(),
+                b2.Data(),
+                errX.Data(),
+                errY.Data(),
+                errZ.Data(),
+                rayTime.Data(),
+                heroLambda.Data(),
+                betaW.Data(),
+                rayDiff.Data(),
+                count.Data(),
+                capacity};
     }
 };
 

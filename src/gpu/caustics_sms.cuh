@@ -444,20 +444,26 @@ inline
         tg = scene.triGeom[rawPrimIdx];
         ts = scene.triShading[rawPrimIdx];
         specMatId = ts.matId;
-        if (scene.triMotion != nullptr && rayTime > 0.0f) {
-            const TriGeomMotion& tm = scene.triMotion[rawPrimIdx];
-            tg.v0 += tm.dv0 * rayTime;
-            tg.v1 += tm.dv1 * rayTime;
-            tg.v2 += tm.dv2 * rayTime;
+        if (scene.motionRes != nullptr &&
+            (scene.motionRes->GetTriMotionMode() != TriMotionMode::kNone ||
+             scene.motionRes->hasBlasTriMotion != 0u)) {
+            TriVerts mv = EvalMotionTriVerts(scene.triGeom, scene.triMotion, scene.motionRes,
+                                             rawPrimIdx, rayTime);
+            tg.v0 = mv.v0;
+            tg.v1 = mv.v1;
+            tg.v2 = mv.v2;
+            TriNormals mn = EvalMotionTriNormals(scene.triGeom, scene.triShading, scene.triMotion,
+                                                 scene.motionRes, rawPrimIdx, rayTime);
+            ts.n0 = mn.n0;
+            ts.n1 = mn.n1;
+            ts.n2 = mn.n2;
         }
         if (sp.instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
             const GpuInstance inst = scene.instances[sp.instIdx];
             float o2w[12];
             float w2o[12];
-            if (scene.instanceMotion != nullptr && rayTime > 0.0f) {
-                LerpMatrix3x4(inst.objToWorld, scene.instanceMotion[sp.instIdx].objToWorldEnd,
-                              rayTime, o2w);
-                InvertAffine3x4(o2w, w2o);
+            if (InstanceHasMotionKeys(scene.motionRes, inst.instanceId)) {
+                EvalInstanceMotionMats(scene.motionRes, inst.instanceId, rayTime, o2w, w2o);
             } else {
                 for (int k = 0; k < 12; ++k) {
                     o2w[k] = inst.objToWorld[k];
