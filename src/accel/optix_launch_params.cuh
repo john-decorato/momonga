@@ -9,6 +9,8 @@ namespace pbrt {
 
 inline constexpr uint32_t kOptixHitSphereInst = 0xFFFFFFFEu;
 inline constexpr uint32_t kOptixHitCurveInst = 0xFFFFFFFDu;
+inline constexpr uint32_t kOptixHitCurveCustomInst = 0xFFFFFFFAu;
+inline constexpr uint32_t kOptixHitAnalyticInst = 0xFFFFFFF9u;
 
 struct OptixLaunchParams {
     unsigned long long traversable = 0ull;

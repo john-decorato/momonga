@@ -376,7 +376,7 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
         }
     }
     if (outRays.rayDepthState != nullptr) {
-        outRays.rayDepthState[raySlot] = PackRayDepthState(0u, 0u);
+        outRays.rayDepthState[raySlot] = PackRayDepthState(0u, 0u, 0u, kVisCamera);
     }
     float hCam = fmaxf(1.0f, static_cast<float>(cam.height));
     float spanY = fabsf(cam.screenMaxY - cam.screenMinY);
@@ -782,7 +782,6 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
     }
     if (rayCount == 0u) return;
 
-    AlphaTestData alphaTest{scene.triShading, scene.materials, scene.textures, scene.textureCount};
     uint32_t globalTid = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
     uint32_t laneId = 0u;
@@ -801,10 +800,55 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
             uint32_t rIdx = (sortedRayIdx != nullptr) ? sortedRayIdx[i] : i;
             Ray ray(Point3f(rays.ox[rIdx], rays.oy[rIdx], rays.oz[rIdx]),
                     Vec3f(rays.dx[rIdx], rays.dy[rIdx], rays.dz[rIdx]), kInfinity);
-            Vec3f beta(rays.betaR[rIdx], rays.betaG[rIdx], rays.betaB[rIdx]);
-            float betaW = (rays.betaW != nullptr) ? rays.betaW[rIdx] : 0.0f;
             uint32_t packedPix = rays.pixelIdx[rIdx];
             uint32_t pix = UnpackRayPixel(packedPix);
+            float rayTime = (rays.rayTime != nullptr) ? rays.rayTime[rIdx] : 0.0f;
+            uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, depth * 0x9E3779B9u + 1u));
+
+            RayHit hit;
+            AlphaTestData alphaTest{scene.triShading, scene.materials, scene.textures,
+                                    scene.textureCount, scene.instExtRes};
+            if constexpr (kTwoLevel) {
+                uint32_t rayVisMask =
+                    (rays.rayDepthState != nullptr)
+                        ? static_cast<uint32_t>(GetRayVisMask(rays.rayDepthState[rIdx]))
+                        : static_cast<uint32_t>(kVisAll);
+                hit = IntersectTLASShared(scene.tlasNodes, scene.instances, scene.bvhNodes,
+                                          scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
+                                          gOverflowBase, gOverflowMaskTMin, globalTid, stride,
+                                          alphaTest, alphaHash, sStackTMin, scene.triMotion,
+                                          scene.motionRes, rayTime, gOverflowCount, 0u, rayVisMask);
+            } else {
+                hit = IntersectCWBVHShared(
+                    scene.bvhNodes, scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
+                    gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
+                    sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes);
+            }
+            if (!hit.hit) {
+                hit.t = kInfinity;
+                hit.triIdx = 0xFFFFFFFFu;
+                hit.instIdx = 0xFFFFFFFFu;
+            }
+            if (scene.extraPrimRes != nullptr) {
+                uint32_t extraVisMask =
+                    (rays.rayDepthState != nullptr)
+                        ? static_cast<uint32_t>(GetRayVisMask(rays.rayDepthState[rIdx]))
+                        : static_cast<uint32_t>(kVisAll);
+                ExtraPrimClosestResult ex = IntersectExtraPrimitivesClosestBVH(
+                    Ray(ray.o, ray.d, hit.t), rayTime, scene.extraPrimRes, extraVisMask);
+                if (ex.primRef != 0xFFFFFFFFu) {
+                    hit.hit = true;
+                    hit.t = ex.t;
+                    hit.triIdx = ex.primRef;
+                    hit.instIdx = kMediumHitExtraPrimInst;
+                    hit.u = -1.0f;
+                    hit.v = 0.0f;
+                    hit.pError = Vec3f(0.0f);
+                }
+            }
+
+            Vec3f beta(rays.betaR[rIdx], rays.betaG[rIdx], rays.betaB[rIdx]);
+            float betaW = (rays.betaW != nullptr) ? rays.betaW[rIdx] : 0.0f;
             uint32_t rayFlags = UnpackRayFlags(packedPix);
             float prevPdf = rays.prevPdf[rIdx];
             uint32_t prevNOct = rays.prevNOct[rIdx];
@@ -816,34 +860,11 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
             int32_t stackMedId = LoadTopMediumIdRef(medRef, scene.materials, scene.materialExt);
             float coneWidth = (rays.coneWidth != nullptr) ? rays.coneWidth[rIdx] : 0.0f;
             float coneSpread = (rays.coneSpread != nullptr) ? rays.coneSpread[rIdx] : 0.0f;
-            float rayTime = (rays.rayTime != nullptr) ? rays.rayTime[rIdx] : 0.0f;
             float heroLambda = (rays.heroLambda != nullptr) ? rays.heroLambda[rIdx] : 0.0f;
-            uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, depth * 0x9E3779B9u + 1u));
 
-            RayHit hit;
-            if constexpr (kTwoLevel) {
-                hit = IntersectTLASShared(scene.tlasNodes, scene.instances, scene.bvhNodes,
-                                          scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
-                                          gOverflowBase, gOverflowMaskTMin, globalTid, stride,
-                                          alphaTest, alphaHash, sStackTMin, scene.triMotion,
-                                          scene.motionRes, rayTime, gOverflowCount);
-            } else {
-                hit = IntersectCWBVHShared(
-                    scene.bvhNodes, scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
-                    gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
-                    sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes);
-            }
-            float hitT = hit.hit ? hit.t : kInfinity;
-            ExtraPrimHit eh{};
-            if (scene.curveCount > 0u || scene.spherePrimCount > 0u) {
-                Ray extRay(ray.o, ray.d, hitT);
-                eh = IntersectExtraPrimitives(extRay, scene.curves, scene.curveCount,
-                                              scene.spherePrims, scene.spherePrimCount);
-            }
-            float bestT = eh.hit ? eh.t : hitT;
             if (scene.hasAnalyticLights != 0u) {
                 AnalyticLightHit ah{};
-                if (IntersectAnalyticLightsBVH(scene, Ray(ray.o, ray.d, bestT), &ah)) {
+                if (IntersectAnalyticLightsBVH(scene, Ray(ray.o, ray.d, hit.t), &ah)) {
                     if (scene.mediumCount > 0u && mediumQ.ox != nullptr &&
                         RayOverlapsAnyMedium(scene, ray, ah.t, stackMedId)) {
                         PushMediumRayItem(mediumQ, ray, prevNOct, prevPdf, packedPix, medRef,
@@ -859,37 +880,13 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
                     continue;
                 }
             }
-            if (eh.hit) {
-                if (scene.mediumCount > 0u) {
-                    float4 b4 = MakeBeta4(beta, betaW);
-                    b4 = Mul4(b4, EvaluateMediaTransmittance4(scene, Ray(ray.o, ray.d, eh.t),
-                                                              alphaHash, heroLambda, rayTime));
-                    if (stackMedId >= 0 && static_cast<uint32_t>(stackMedId) < scene.mediumCount &&
-                        scene.media[stackMedId].isMeshBounded != 0u) {
-                        b4 = Mul4(b4, EvaluateSingleMediumTransmittance4(
-                                          scene, static_cast<uint32_t>(stackMedId),
-                                          Ray(ray.o, ray.d, eh.t), alphaHash ^ 0x517CC1B7u,
-                                          heroLambda, rayTime));
-                    }
-                    beta = BetaVec3(b4);
-                    betaW = b4.w;
-                }
-                if (MaxComponent4(MakeBeta4(beta, betaW)) > 1e-6f) {
-                    ProcessExtraPrimitiveHit(scene, ray, beta, pix, depthState, rayFlags, eh,
-                                             medRef, coneWidth, coneSpread, matteQ, glossyQ,
-                                             glassMirrorQ, specialMatQ, film, rayTime, heroLambda,
-                                             betaW, rays.rayDiff, rIdx);
-                }
-                continue;
-            }
             if (scene.mediumCount > 0u && mediumQ.ox != nullptr &&
-                RayOverlapsAnyMedium(scene, ray, hitT, stackMedId)) {
+                RayOverlapsAnyMedium(scene, ray, hit.t, stackMedId)) {
                 PushMediumRayItem(mediumQ, ray, prevNOct, prevPdf, packedPix, medRef, depthState,
-                                  coneWidth, coneSpread, beta, hitT,
-                                  hit.hit ? hit.triIdx : 0xFFFFFFFFu,
-                                  hit.hit ? hit.instIdx : 0xFFFFFFFFu, hit.u, hit.v, hit.pError,
-                                  rayTime, heroLambda, betaW, rays.rayDiff, rIdx);
-            } else if (!hit.hit) {
+                                  coneWidth, coneSpread, beta, hit.t, hit.triIdx, hit.instIdx,
+                                  hit.u, hit.v, hit.pError, rayTime, heroLambda, betaW,
+                                  rays.rayDiff, rIdx);
+            } else if (hit.triIdx == 0xFFFFFFFFu) {
                 PushMissItem(missQ, ray.d, beta, prevPdf, rayFlags, pix, surfDepth, heroLambda,
                              betaW, ray.o, prevNOct, volDepth);
             } else {
@@ -951,7 +948,8 @@ TraceSssRaysImpl(DeviceSceneView scene, SssRayQueue::View sssRays, uint32_t samp
     }
     if (rayCount == 0u) return;
 
-    AlphaTestData alphaTest{scene.triShading, scene.materials, scene.textures, scene.textureCount};
+    AlphaTestData alphaTest{scene.triShading, scene.materials, scene.textures, scene.textureCount,
+                            scene.instExtRes};
     uint32_t globalTid = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
     uint32_t laneId = 0u;
@@ -982,7 +980,7 @@ TraceSssRaysImpl(DeviceSceneView scene, SssRayQueue::View sssRays, uint32_t samp
                     scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, ray,
                     sStackBase, sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin, globalTid,
                     stride, alphaTest, alphaHash, sStackTMin, scene.triMotion, scene.motionRes,
-                    rayTime, gOverflowCount, targetObjId);
+                    rayTime, gOverflowCount, targetObjId, kVisSss);
             } else {
                 hit = IntersectCWBVHShared<true>(scene.bvhNodes, scene.triGeom, ray, sStackBase,
                                                  sStackMask, kBlockSize, gOverflowBase,
@@ -1005,19 +1003,11 @@ TraceSssRaysImpl(DeviceSceneView scene, SssRayQueue::View sssRays, uint32_t samp
             float heroLambda = (sssRays.heroLambda != nullptr) ? sssRays.heroLambda[i] : 0.0f;
             float betaW = (sssRays.betaW != nullptr) ? sssRays.betaW[i] : 0.0f;
 
-            if (scene.spherePrimCount > 0u) {
+            if (scene.extraPrimRes != nullptr) {
                 Ray spRay(ray.o, ray.d, hitT);
                 ExtraPrimHit bestSp{};
-                bestSp.t = hitT;
-                for (uint32_t s = 0u; s < scene.spherePrimCount; ++s) {
-                    if ((scene.spherePrims[s].matId + 1u) != targetObjId) continue;
-                    ExtraPrimHit cand{};
-                    if (IntersectSpherePrim(spRay, scene.spherePrims[s], s, &cand)) {
-                        bestSp = cand;
-                        spRay.tMax = cand.t;
-                    }
-                }
-                if (bestSp.hit) {
+                if (IntersectExtraPrimitivesSssBVH(spRay, rayTime, targetObjId, scene.extraPrimRes,
+                                                   &bestSp)) {
                     float hitConeWidth = coneWidth + bestSp.t * coneSpread;
                     PushSssWalkHit(sssWalkQ, bestSp.p, bestSp.t, bestSp.errDist, -ray.d, bestSp.ng,
                                    bestSp.ng, entryP, entryNOct, alb, mfp, bestSp.uv, hitConeWidth,
@@ -1396,7 +1386,6 @@ TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_
     }
     if (count == 0u) return;
 
-    AlphaTestData alphaTest{scene.triShading, scene.materials, scene.textures, scene.textureCount};
     uint32_t globalTid = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
     uint32_t laneId = 0u;
@@ -1417,22 +1406,23 @@ TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_
             float rayTime = (shadowQ.rayTime != nullptr) ? shadowQ.rayTime[i] : 0.0f;
             uint32_t alphaHash =
                 HashCombine(shadowQ.pixelIdx[i], HashCombine(sampleIdx, 0x9E3779B9u));
+            AlphaTestData alphaTest{scene.triShading, scene.materials, scene.textures,
+                                    scene.textureCount, scene.instExtRes};
             bool occ = false;
             if constexpr (kTwoLevel) {
                 occ = OccludedTLASShared(scene.tlasNodes, scene.instances, scene.bvhNodes,
                                          scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
                                          gOverflowBase, gOverflowMaskTMin, globalTid, stride,
                                          alphaTest, alphaHash, scene.triMotion, scene.motionRes,
-                                         rayTime, gOverflowCount);
+                                         rayTime, gOverflowCount, kVisShadow);
             } else {
                 occ = OccludedCWBVHShared(scene.bvhNodes, scene.triGeom, ray, sStackBase,
                                           sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin,
                                           globalTid, stride, alphaTest, alphaHash, scene.triMotion,
                                           rayTime, gOverflowCount, scene.motionRes);
             }
-            if (!occ && (scene.curveCount > 0u || scene.spherePrimCount > 0u)) {
-                occ = OccludedExtraPrimitives(ray, scene.curves, scene.curveCount,
-                                              scene.spherePrims, scene.spherePrimCount);
+            if (!occ && scene.extraPrimRes != nullptr) {
+                occ = OccludedExtraPrimitivesBVH(ray, rayTime, scene.extraPrimRes, kVisShadow);
             }
             if (!occ && scene.hasAnalyticLights != 0u) {
                 occ = OccludedAnalyticLightsBVH(scene, ray);
@@ -1501,13 +1491,20 @@ __global__ __launch_bounds__(128, 4) void TraceShadowRaysTLASKernel(
 }
 
 template <bool kTwoLevel>
-__device__ __noinline__ bool
-ComputeInterfaceTriCrossing(const DeviceSceneView& scene, uint32_t triIdx, uint32_t instIdx,
-                            float b1, float b2, Vec3f hitPError, Vec3f dir, float rayTime,
-                            Point3f* outNextO, uint32_t* outMatId, bool* outEntering) {
+__device__ __noinline__ float4 ComputeInterfaceTriCrossing(const DeviceSceneView& scene,
+                                                           uint32_t triIdx, uint32_t instIdx,
+                                                           float b1, float b2, Vec3f hitPError,
+                                                           Vec3f dir, float rayTime) {
     const TriShading ts = scene.triShading[triIdx];
-    if (static_cast<MaterialType>(scene.materials[ts.matId].type) != MaterialType::kInterface) {
-        return false;
+    uint32_t effMatId = ts.matId;
+    if constexpr (kTwoLevel) {
+        if (instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
+            effMatId = ResolveInstanceMatId(ts.matId, scene.instances[instIdx].instanceId,
+                                            scene.instExtRes);
+        }
+    }
+    if (static_cast<MaterialType>(scene.materials[effMatId].type) != MaterialType::kInterface) {
+        return make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(0xFFFFFFFFu));
     }
     TriGeom tg = scene.triGeom[triIdx];
     Normal3f ng = ts.geomNormal;
@@ -1549,10 +1546,50 @@ ComputeInterfaceTriCrossing(const DeviceSceneView& scene, uint32_t triIdx, uint3
         }
     }
     float errDist = Dot(Abs(ng), pErr);
-    *outNextO = OffsetRayOriginDist(p, errDist, ng, dir);
-    *outMatId = ts.matId;
-    *outEntering = (Dot(ng, -dir) > 0.0f);
-    return true;
+    Point3f nextO = OffsetRayOriginDist(p, errDist, ng, dir);
+    uint32_t packed = (effMatId & 0x7FFFFFFFu) | ((Dot(ng, -dir) > 0.0f) ? 0x80000000u : 0u);
+    return make_float4(nextO.x, nextO.y, nextO.z, __uint_as_float(packed));
+}
+
+__device__ __noinline__ float4 ComputeInterfaceExtraCrossing(const DeviceSceneView& scene,
+                                                             uint32_t primRef, Point3f orig,
+                                                             Vec3f dir, float hitT, float rayTime) {
+    const GpuExtraPrimResources* res = scene.extraPrimRes;
+    if (res == nullptr) return make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(0xFFFFFFFFu));
+    uint32_t kind = UnpackExtraPrimKind(primRef);
+    uint32_t idx = UnpackExtraPrimIdx(primRef);
+    float tLimit = (hitT < 1e20f) ? (hitT + fmaxf(1e-3f, 2e-3f * hitT)) : kInfinity;
+    Ray r(orig, dir, tLimit);
+    ExtraPrimHit eh{};
+    if (kind == kExtraKindSphere) {
+        if (res->spheres == nullptr || idx >= res->sphereCount) {
+            return make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(0xFFFFFFFFu));
+        }
+        const GpuSpherePrim& sp = res->spheres[idx];
+        if (static_cast<MaterialType>(scene.materials[sp.matId].type) != MaterialType::kInterface) {
+            return make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(0xFFFFFFFFu));
+        }
+        if (!IntersectSpherePrim(r, sp, idx, &eh)) {
+            return make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(0xFFFFFFFFu));
+        }
+    } else if (kind == kExtraKindAnalytic) {
+        if (res->analyticPrims == nullptr || idx >= res->analyticPrimCount) {
+            return make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(0xFFFFFFFFu));
+        }
+        const GpuAnalyticPrim& ap = res->analyticPrims[idx];
+        if (static_cast<MaterialType>(scene.materials[ap.matId].type) != MaterialType::kInterface) {
+            return make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(0xFFFFFFFFu));
+        }
+        if (!IntersectAnalyticPrimImpl<ExtraPrimEvalMode::kFull>(r, rayTime, ap, idx, res, &eh,
+                                                                 nullptr)) {
+            return make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(0xFFFFFFFFu));
+        }
+    } else {
+        return make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(0xFFFFFFFFu));
+    }
+    Point3f nextO = OffsetRayOriginDist(eh.p, eh.errDist, eh.ng, dir);
+    uint32_t packed = (eh.matId & 0x7FFFFFFFu) | ((Dot(eh.ng, -dir) > 0.0f) ? 0x80000000u : 0u);
+    return make_float4(nextO.x, nextO.y, nextO.z, __uint_as_float(packed));
 }
 
 template <bool kTwoLevel>
@@ -1568,7 +1605,6 @@ __device__ __forceinline__ void TraceShadowRaysInterfaceImpl(
     }
     if (count == 0u) return;
 
-    AlphaTestData alphaTest{scene.triShading, scene.materials, scene.textures, scene.textureCount};
     uint32_t globalTid = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t stride = gridDim.x * blockDim.x;
     uint32_t laneId = 0u;
@@ -1598,94 +1634,85 @@ __device__ __forceinline__ void TraceShadowRaysInterfaceImpl(
                                   ? make_float4(1.0f, 1.0f, 1.0f, 0.0f)
                                   : ((heroLambda < 0.0f) ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
                                                          : make_float4(1.0f, 1.0f, 1.0f, 1.0f));
-            bool occ = false;
-            bool finished = false;
+            bool occ = true;
 
             for (uint32_t crossing = 0u; crossing < kMaxInterfacePassThrough; ++crossing) {
                 Ray segRay(curO, dir, remT);
                 RayHit hit;
+                AlphaTestData alphaTest{scene.triShading, scene.materials, scene.textures,
+                                        scene.textureCount, scene.instExtRes};
                 if constexpr (kTwoLevel) {
                     hit = IntersectTLASShared(
                         scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, segRay,
                         sStackBase, sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin,
                         globalTid, stride, alphaTest, alphaHash, sStackTMin, scene.triMotion,
-                        scene.motionRes, rayTime, gOverflowCount);
+                        scene.motionRes, rayTime, gOverflowCount, 0u, kVisShadow);
                 } else {
                     hit = IntersectCWBVHShared(
                         scene.bvhNodes, scene.triGeom, segRay, sStackBase, sStackMask, kBlockSize,
                         gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
                         sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes);
                 }
-                float hitT = hit.hit ? hit.t : remT;
-                ExtraPrimHit eh{};
-                if (scene.curveCount > 0u || scene.spherePrimCount > 0u) {
-                    eh = IntersectExtraPrimitives(Ray(curO, dir, hitT), scene.curves,
-                                                  scene.curveCount, scene.spherePrims,
-                                                  scene.spherePrimCount);
+                if (!hit.hit) {
+                    hit.t = remT;
                 }
-                float bestT = eh.hit ? eh.t : hitT;
+                if (scene.extraPrimRes != nullptr) {
+                    ExtraPrimClosestResult ex = IntersectExtraPrimitivesClosestBVH(
+                        Ray(curO, dir, hit.t), rayTime, scene.extraPrimRes, kVisShadow);
+                    if (ex.primRef != 0xFFFFFFFFu) {
+                        hit.hit = true;
+                        hit.t = ex.t;
+                        hit.triIdx = ex.primRef;
+                        hit.instIdx = kMediumHitExtraPrimInst;
+                    }
+                }
                 if (scene.hasAnalyticLights != 0u &&
-                    OccludedAnalyticLightsBVH(scene, Ray(curO, dir, bestT))) {
-                    occ = true;
-                    finished = true;
+                    OccludedAnalyticLightsBVH(scene, Ray(curO, dir, hit.t))) {
                     break;
                 }
 
-                bool hasHit = eh.hit || hit.hit;
-                float segT = hasHit ? bestT : remT;
                 if (restirOccluded == nullptr) {
                     uint32_t segSeed = alphaHash ^ (crossing * 0x9E3779B9u);
                     totalTr4 =
                         Mul4(totalTr4,
-                             EvalShadowSegmentTransmittance4(scene, Ray(curO, dir, segT), curStack,
+                             EvalShadowSegmentTransmittance4(scene, Ray(curO, dir, hit.t), curStack,
                                                              segSeed, heroLambda, rayTime));
                     if (MaxComponent4(totalTr4) < 1e-5f) {
-                        occ = true;
-                        finished = true;
                         break;
                     }
                 }
-                if (!hasHit) {
-                    finished = true;
+                if (!hit.hit) {
+                    occ = false;
                     break;
                 }
 
-                Point3f nextO = curO;
-                uint32_t hitMatId = 0u;
-                bool entering = true;
-                float stepT = bestT;
-                if (eh.hit) {
-                    if (static_cast<MaterialType>(scene.materials[eh.matId].type) !=
-                        MaterialType::kInterface) {
-                        occ = true;
-                        finished = true;
-                        break;
-                    }
-                    hitMatId = eh.matId;
-                    entering = (Dot(eh.ng, -dir) > 0.0f);
-                    nextO = OffsetRayOriginDist(eh.p, eh.errDist, eh.ng, dir);
-                } else if (!ComputeInterfaceTriCrossing<kTwoLevel>(
-                               scene, hit.triIdx, hit.instIdx, hit.u, hit.v, hit.pError, dir,
-                               rayTime, &nextO, &hitMatId, &entering)) {
-                    occ = true;
-                    finished = true;
+                float4 crossRes = (hit.instIdx == kMediumHitExtraPrimInst)
+                                      ? ComputeInterfaceExtraCrossing(scene, hit.triIdx, curO, dir,
+                                                                      hit.t, rayTime)
+                                      : ComputeInterfaceTriCrossing<kTwoLevel>(
+                                            scene, hit.triIdx, hit.instIdx, hit.u, hit.v,
+                                            hit.pError, dir, rayTime);
+                uint32_t packedCross = __float_as_uint(crossRes.w);
+                if (packedCross == 0xFFFFFFFFu) {
                     break;
                 }
+                Point3f nextO(crossRes.x, crossRes.y, crossRes.z);
+                uint32_t hitMatId = packedCross & 0x7FFFFFFFu;
+                bool entering = (packedCross & 0x80000000u) != 0u;
 
                 curStack =
                     ResolveMediumInterfaceTransition(curStack, hitMatId, entering, scene.materials,
                                                      scene.materialExt, 0xFFFFFFFFu, scene.media);
                 if (remT < 1e20f) {
-                    float adv = fmaxf(stepT, Dot(nextO - curO, dir));
+                    float adv = fmaxf(hit.t, Dot(nextO - curO, dir));
                     remT -= adv;
                     if (remT <= 1e-5f) {
-                        finished = true;
+                        occ = false;
                         break;
                     }
                 }
                 curO = nextO;
             }
-            if (!finished) occ = true;
 
             if (restirOccluded != nullptr) {
                 restirOccluded[shadowQ.pixelIdx[i]] = occ ? 1u : 0u;
@@ -2892,12 +2919,12 @@ PBRT_D_NOINLINE void ShadeVolumeScatterBounceStep(
     float coneSpread = vq.coneSpread[i];
     float nextConeWidth = vq.coneWidth[i] + vq.scatterT[i] * coneSpread;
     MediumStackRef medRef{vq.medStackIds, vq.medStackMeta, vq.capacity, i};
-    uint32_t dstIdx =
-        PushNextRay(nextRays, Ray(pScatter, wi, kInfinity), BetaVec3(newBeta4),
-                    Normal3f(0.0f, 1.0f, 0.0f), phasePdf, pix, kPixelFlagMediumScatter, medRef,
-                    PackRayDepthState(UnpackSurfaceDepth(depthState),
-                                      UnpackPassThroughCount(depthState), volDepth + 1u),
-                    nextConeWidth, coneSpread, vq.rayTime[i], heroLambda, newBeta4.w);
+    uint32_t dstIdx = PushNextRay(
+        nextRays, Ray(pScatter, wi, kInfinity), BetaVec3(newBeta4), Normal3f(0.0f, 1.0f, 0.0f),
+        phasePdf, pix, kPixelFlagMediumScatter, medRef,
+        PackRayDepthState(UnpackSurfaceDepth(depthState), UnpackPassThroughCount(depthState),
+                          volDepth + 1u, kVisVolume),
+        nextConeWidth, coneSpread, vq.rayTime[i], heroLambda, newBeta4.w);
     if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
         StoreConeRayDiffDev(nextRays.rayDiff, dstIdx, pScatter, wi, nextConeWidth, coneSpread);
     }

@@ -421,6 +421,7 @@ enum class RenderCommandType : uint8_t {
     kSwitchBackend,
     kSwitchDenoiser,
     kSetAnimTime,
+    kApplySubdivDisplace,
     kSavePng,
     kSaveExr,
 };
@@ -435,6 +436,9 @@ struct RenderCommand {
     uint32_t maxTexRes = 0;
     bool useBvhCache = false;
     float animTime = 0.0f;
+    int animClipIdx = -1;
+    int skinningMode = -1;
+    SceneGeometryCliOverrides geometryOverrides;
 };
 
 struct SharedControlState {
@@ -566,6 +570,9 @@ struct SceneInfoSnapshot {
     bool usingOptix = false;
     bool hasAnimation = false;
     float animDuration = 0.0f;
+    std::vector<std::string> animClipNames;
+    int activeAnimClip = 0;
+    int skinningMode = 0;
     std::string backendName = "CWBVH8";
     float envIntensity = 1.0f;
     float envRotDeg = 0.0f;
@@ -644,7 +651,24 @@ void PublishSceneInfo(SceneInfoSnapshot& dst, const SceneData& sd, const SceneRe
     dst.loadedFromCache = res.LoadedFromCache();
     dst.usingOptix = res.UsingOptix();
     dst.hasAnimation = !sd.animation.Empty();
-    dst.animDuration = (!sd.animation.clips.empty()) ? sd.animation.clips[0].duration : 2.0f;
+    dst.animClipNames.clear();
+    dst.animClipNames.reserve(sd.animation.clips.size());
+    for (size_t i = 0; i < sd.animation.clips.size(); ++i) {
+        if (!sd.animation.clips[i].name.empty()) {
+            dst.animClipNames.push_back(sd.animation.clips[i].name);
+        } else {
+            dst.animClipNames.push_back("Clip " + std::to_string(i));
+        }
+    }
+    const uint32_t clampedClip =
+        (!sd.animation.clips.empty())
+            ? std::min(sd.animation.activeClipIdx,
+                       static_cast<uint32_t>(sd.animation.clips.size() - 1u))
+            : 0u;
+    dst.activeAnimClip = static_cast<int>(clampedClip);
+    dst.skinningMode = (sd.animation.skinningMode == SkinningMode::kDualQuaternion) ? 1 : 0;
+    dst.animDuration =
+        (!sd.animation.clips.empty()) ? sd.animation.clips[clampedClip].duration : 2.0f;
     dst.backendName = res.BackendName();
     dst.envIntensity = sd.envIntensity;
     dst.envRotDeg = sd.envRotationDeg;
@@ -665,20 +689,19 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
 
     BuiltinSceneId currentBuiltinId = opts.initialScene;
     SceneData sceneData;
+    SceneData baseSceneData;
+    bool hasBaseScene = false;
     if (!opts.sceneFiles.empty() && LoadScenesFromFiles(opts.sceneFiles, &sceneData)) {
         // Loaded external file(s)
     } else {
         sceneData = CreateBuiltinScene(currentBuiltinId);
     }
     (void)ApplyLightingOverrides(opts.lighting, &sceneData);
+    ApplySceneAnimationOverrides(&sceneData, opts.geometryOverrides);
     CaptureSceneAnimationMotion(&sceneData, opts.animTime, opts.camera.shutterTime,
                                 opts.camera.shutterOpen, opts.camera.shutterClose,
                                 opts.camera.hasShutterOpen, opts.camera.hasShutterClose,
                                 opts.camera.motionSteps);
-
-    RayTraceBackend activeBackend = opts.backend;
-    SceneResource sceneRes;
-    sceneRes.Build(sceneData, opts.maxTexRes, opts.bvhCachePath, activeBackend);
 
     int initCamIdx = 0;
     CameraParams initCam = sceneData.defaultCamera;
@@ -688,6 +711,18 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
         initCam = sceneData.cameras[opts.camera.cameraIdx].params;
     }
     ApplyCameraCliOverrides(opts.camera, &initCam);
+    sceneData.defaultCamera = initCam;
+    baseSceneData = sceneData;
+    hasBaseScene = true;
+    if (opts.geometryOverrides.subdivLevels > 0u || opts.geometryOverrides.adaptiveSubdiv ||
+        !opts.geometryOverrides.displacementMap.empty()) {
+        (void)ApplySceneGeometryOverrides(&sceneData, opts.geometryOverrides, opts.height);
+    }
+
+    RayTraceBackend activeBackend = opts.backend;
+    const bool useGpuLbvh = (opts.geometryOverrides.bvhBuilder == "lbvh");
+    SceneResource sceneRes;
+    sceneRes.Build(sceneData, opts.maxTexRes, opts.bvhCachePath, activeBackend, useGpuLbvh);
 
     {
         std::lock_guard<std::mutex> lock(ctrl.mtx);
@@ -799,7 +834,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 cmd.type == RenderCommandType::kLoadFile ||
                 cmd.type == RenderCommandType::kAppendFile ||
                 cmd.type == RenderCommandType::kLoadEnv ||
-                cmd.type == RenderCommandType::kSwitchBackend) {
+                cmd.type == RenderCommandType::kSwitchBackend ||
+                cmd.type == RenderCommandType::kApplySubdivDisplace) {
                 {
                     std::lock_guard<std::mutex> lock(telem.mtx);
                     telem.isBusyLoading = true;
@@ -812,7 +848,10 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     sceneData = CreateBuiltinScene(currentBuiltinId);
                     sceneData.envIntensity = snap.envIntensity;
                     sceneData.envRotationDeg = snap.envRotDeg;
-                    sceneRes.Build(sceneData, cmd.maxTexRes, std::string(), activeBackend);
+                    baseSceneData = sceneData;
+                    hasBaseScene = true;
+                    sceneRes.Build(sceneData, cmd.maxTexRes, std::string(), activeBackend,
+                                   useGpuLbvh);
                     {
                         std::lock_guard<std::mutex> lock(ctrl.mtx);
                         ctrl.camera = sceneData.defaultCamera;
@@ -845,9 +884,12 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                         }
                         sceneData.envIntensity = snap.envIntensity;
                         sceneData.envRotationDeg = snap.envRotDeg;
+                        baseSceneData = sceneData;
+                        hasBaseScene = true;
                         std::string cachePath =
                             cmd.useBvhCache ? (cmd.path + ".bvhcache") : std::string();
-                        sceneRes.Build(sceneData, cmd.maxTexRes, cachePath, activeBackend);
+                        sceneRes.Build(sceneData, cmd.maxTexRes, cachePath, activeBackend,
+                                       useGpuLbvh);
                         {
                             std::lock_guard<std::mutex> lock(ctrl.mtx);
                             ctrl.camera = sceneData.defaultCamera;
@@ -877,7 +919,10 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     if (AppendSceneFromFile(cmd.path, &sceneData)) {
                         sceneData.envIntensity = snap.envIntensity;
                         sceneData.envRotationDeg = snap.envRotDeg;
-                        sceneRes.Build(sceneData, cmd.maxTexRes, std::string(), activeBackend);
+                        baseSceneData = sceneData;
+                        hasBaseScene = true;
+                        sceneRes.Build(sceneData, cmd.maxTexRes, std::string(), activeBackend,
+                                       useGpuLbvh);
                         PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
                                          false);
                         hasFullResTiming = false;
@@ -918,7 +963,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     activeBackend = cmd.backend;
                     std::string cachePath =
                         (cmd.useBvhCache && !cmd.path.empty()) ? (cmd.path + ".bvhcache") : "";
-                    sceneRes.RebuildAccel(sceneData, cachePath, activeBackend);
+                    sceneRes.RebuildAccel(sceneData, cachePath, activeBackend, useGpuLbvh);
                     PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
                                      false);
                     hasFullResTiming = false;
@@ -934,6 +979,39 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     integrator.ClearRestirHistory();
                     integrator.ResetFilmAsync();
                     SetTelemetryMessage(telem, std::string("Backend: ") + sceneRes.BackendName());
+                } else if (cmd.type == RenderCommandType::kApplySubdivDisplace) {
+                    if (!hasBaseScene) {
+                        baseSceneData = sceneData;
+                        hasBaseScene = true;
+                    }
+                    SceneData workScene = baseSceneData;
+                    workScene.defaultCamera = snap.camera;
+                    workScene.envIntensity = snap.envIntensity;
+                    workScene.envRotationDeg = snap.envRotDeg;
+                    if (ApplySceneGeometryOverrides(&workScene, cmd.geometryOverrides, fullH)) {
+                        sceneData = std::move(workScene);
+                        sceneRes.Build(sceneData, cmd.maxTexRes, std::string(), activeBackend,
+                                       useGpuLbvh);
+                        PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
+                                         false);
+                        hasFullResTiming = false;
+                        emaFullResMs = 0.0f;
+                        hasBounceTiming = false;
+                        emaBounceMs = 0.0f;
+                        hasInterTiming = false;
+                        emaInterMs = 0.0f;
+                        resetProgressiveState();
+                        activeW = fullW;
+                        activeH = fullH;
+                        integrator.SetActiveResolution(fullW, fullH);
+                        integrator.ClearRestirHistory();
+                        integrator.ResetFilmAsync();
+                        SetTelemetryMessage(telem, "Applied subdiv/displace (" +
+                                                       std::to_string(sceneData.mesh.geom.size()) +
+                                                       " tris)");
+                    } else {
+                        SetTelemetryMessage(telem, "Subdiv/displace failed");
+                    }
                 }
 
                 {
@@ -955,10 +1033,28 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 SetTelemetryMessage(telem, "Denoiser: " + denoiser.BackendName());
             } else if (cmd.type == RenderCommandType::kSetAnimTime) {
                 CUDA_CHECK(cudaStreamSynchronize(renderStream));
-                EvaluateSceneAnimation(&sceneData, cmd.animTime);
-                if (!sceneData.instances.empty()) sceneRes.RefitInstances(sceneData);
-                if (!sceneData.animation.deformBindings.empty()) {
-                    sceneRes.RefitFlatMesh(sceneData);
+                if (cmd.animClipIdx >= 0 &&
+                    static_cast<size_t>(cmd.animClipIdx) < sceneData.animation.clips.size()) {
+                    sceneData.animation.activeClipIdx = static_cast<uint32_t>(cmd.animClipIdx);
+                }
+                if (cmd.skinningMode == 0) {
+                    sceneData.animation.skinningMode = SkinningMode::kLinearBlend;
+                } else if (cmd.skinningMode == 1) {
+                    sceneData.animation.skinningMode = SkinningMode::kDualQuaternion;
+                }
+                AnimEvalDirtyFlags dirty =
+                    sceneRes.SkinAndRefitMeshGPU(sceneData, cmd.animTime, renderStream);
+                if (dirty.cameraDirty) {
+                    {
+                        std::lock_guard<std::mutex> lock(ctrl.mtx);
+                        ctrl.camera = sceneData.defaultCamera;
+                        ++ctrl.camGen;
+                    }
+                    PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
+                                     true);
+                } else if (cmd.animClipIdx >= 0 || cmd.skinningMode >= 0) {
+                    PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
+                                     false);
                 }
                 resetProgressiveState();
                 integrator.ClearRestirHistory();
@@ -1882,7 +1978,25 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     bool cachedUsingOptix = false;
     bool cachedHasAnimation = false;
     float cachedAnimDuration = 2.0f;
+    std::vector<std::string> cachedAnimClipNames;
+    int uiAnimClipIdx = 0;
+    int uiSkinningMode = (opts.geometryOverrides.skinningMode == "dqs" ||
+                          opts.geometryOverrides.skinningMode == "dual-quat")
+                             ? 1
+                             : 0;
     float animTimeUi = opts.animTime;
+    int uiSubdivSchemeIdx = (opts.geometryOverrides.subdivScheme == "loop")
+                                ? 1
+                                : ((opts.geometryOverrides.subdivScheme == "none") ? 2 : 0);
+    int uiSubdivLevels = static_cast<int>(opts.geometryOverrides.subdivLevels);
+    bool uiAdaptiveSubdiv = opts.geometryOverrides.adaptiveSubdiv;
+    float uiAdaptiveTargetPx = opts.geometryOverrides.adaptiveTargetPx;
+    char uiDispMapBuf[260]{};
+    std::strncpy(uiDispMapBuf, opts.geometryOverrides.displacementMap.c_str(),
+                 sizeof(uiDispMapBuf) - 1u);
+    float uiDispScale = opts.geometryOverrides.displacementScale;
+    float uiDispMidlevel = opts.geometryOverrides.displacementMidlevel;
+    bool uiDispVector = opts.geometryOverrides.displacementVector;
     std::string cachedBackendName = "CWBVH8";
     std::vector<NamedCamera> cachedCameras;
     CameraParams cachedDefaultCam;
@@ -1916,6 +2030,9 @@ int RunInteractivePreview(const LaunchOptions& opts) {
                 cachedUsingOptix = sceneInfo.usingOptix;
                 cachedHasAnimation = sceneInfo.hasAnimation;
                 cachedAnimDuration = sceneInfo.animDuration;
+                cachedAnimClipNames = sceneInfo.animClipNames;
+                uiAnimClipIdx = sceneInfo.activeAnimClip;
+                uiSkinningMode = sceneInfo.skinningMode;
                 cachedBackendName = sceneInfo.backendName;
                 cachedCameras = sceneInfo.cameras;
                 cachedDefaultCam = sceneInfo.defaultCamera;
@@ -2167,11 +2284,38 @@ int RunInteractivePreview(const LaunchOptions& opts) {
                 pendingCmds.push_back(std::move(c));
             }
             if (cachedHasAnimation) {
+                if (cachedAnimClipNames.size() > 1u) {
+                    std::vector<const char*> clipCStrs;
+                    clipCStrs.reserve(cachedAnimClipNames.size());
+                    for (const std::string& nm : cachedAnimClipNames) {
+                        clipCStrs.push_back(nm.c_str());
+                    }
+                    if (ImGui::Combo("Anim Clip", &uiAnimClipIdx, clipCStrs.data(),
+                                     static_cast<int>(clipCStrs.size()))) {
+                        RenderCommand c;
+                        c.type = RenderCommandType::kSetAnimTime;
+                        c.animTime = animTimeUi;
+                        c.animClipIdx = uiAnimClipIdx;
+                        c.skinningMode = uiSkinningMode;
+                        pendingCmds.push_back(std::move(c));
+                    }
+                }
+                const char* skinModes[] = {"Linear Blend (LBS)", "Dual Quaternion (DQS)"};
+                if (ImGui::Combo("Skinning", &uiSkinningMode, skinModes, 2)) {
+                    RenderCommand c;
+                    c.type = RenderCommandType::kSetAnimTime;
+                    c.animTime = animTimeUi;
+                    c.animClipIdx = uiAnimClipIdx;
+                    c.skinningMode = uiSkinningMode;
+                    pendingCmds.push_back(std::move(c));
+                }
                 float maxT = std::max(0.1f, cachedAnimDuration);
                 if (ImGui::SliderFloat("Anim Time", &animTimeUi, 0.0f, maxT, "%.2f s")) {
                     RenderCommand c;
                     c.type = RenderCommandType::kSetAnimTime;
                     c.animTime = animTimeUi;
+                    c.animClipIdx = uiAnimClipIdx;
+                    c.skinningMode = uiSkinningMode;
                     pendingCmds.push_back(std::move(c));
                 }
             }
@@ -2343,6 +2487,39 @@ int RunInteractivePreview(const LaunchOptions& opts) {
             if (ImGui::SliderFloat("Indirect Clamp", &uiSettings.indirectClamp, 0.0f, 50.0f,
                                    "%.1f (0=off)")) {
                 resetChanged = true;
+            }
+
+            if (ImGui::CollapsingHeader("Subdivision & Displacement")) {
+                const char* schemeNames[] = {"Catmull-Clark", "Loop", "None"};
+                ImGui::Combo("Subdiv Scheme", &uiSubdivSchemeIdx, schemeNames, 3);
+                ImGui::SliderInt("Subdiv Levels", &uiSubdivLevels, 0, 4);
+                ImGui::Checkbox("Adaptive Screen-Space", &uiAdaptiveSubdiv);
+                if (uiAdaptiveSubdiv) {
+                    ImGui::SliderFloat("Target Edge (px)", &uiAdaptiveTargetPx, 1.0f, 32.0f,
+                                       "%.1f px");
+                }
+                ImGui::InputText("Disp Map", uiDispMapBuf, sizeof(uiDispMapBuf));
+                ImGui::SliderFloat("Disp Scale", &uiDispScale, -1.0f, 2.0f, "%.3f");
+                ImGui::SliderFloat("Disp Midlevel", &uiDispMidlevel, 0.0f, 1.0f, "%.3f");
+                ImGui::Checkbox("Vector Displacement", &uiDispVector);
+                if (ImGui::Button("Apply Subdiv / Displace")) {
+                    RenderCommand c;
+                    c.type = RenderCommandType::kApplySubdivDisplace;
+                    c.maxTexRes = currentMaxTexRes;
+                    c.geometryOverrides.subdivScheme =
+                        (uiSubdivSchemeIdx == 1)
+                            ? "loop"
+                            : ((uiSubdivSchemeIdx == 2) ? "none" : "catmullclark");
+                    c.geometryOverrides.subdivLevels =
+                        static_cast<uint32_t>(std::max(0, uiSubdivLevels));
+                    c.geometryOverrides.adaptiveSubdiv = uiAdaptiveSubdiv;
+                    c.geometryOverrides.adaptiveTargetPx = uiAdaptiveTargetPx;
+                    c.geometryOverrides.displacementMap = uiDispMapBuf;
+                    c.geometryOverrides.displacementScale = uiDispScale;
+                    c.geometryOverrides.displacementMidlevel = uiDispMidlevel;
+                    c.geometryOverrides.displacementVector = uiDispVector;
+                    pendingCmds.push_back(std::move(c));
+                }
             }
 
             if (ImGui::CollapsingHeader("Interactivity Tuning")) {

@@ -1,7 +1,10 @@
 #include "scene/scene.hpp"
 
 #include "accel/bvh_cache.hpp"
+#include "accel/extra_prim_bvh.hpp"
+#include "accel/gpu_skinning.cuh"
 #include "materials/p2_luts.cuh"
+#include "scene/scene_geometry.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -18,9 +21,61 @@ Mat4f MakeEulerLightToWorld(const Vec3f& eulerDeg) {
            Mat4f::Rotate(eulerDeg.x, Vec3f(1.0f, 0.0f, 0.0f));
 }
 
+GpuJointMatrix PackGpuJointMatrix(const Mat4f& m) {
+    GpuJointMatrix gm{};
+    for (int i = 0; i < 12; ++i) {
+        gm.m[i] = m.m[static_cast<size_t>(i)];
+    }
+    return gm;
+}
+
+GpuJointDualQuat PackGpuJointDualQuat(const Mat4f& jm) {
+    GpuDecomposedTransform d = DecomposeAffine3x4ToSRT(jm.m.data(), 0.0f);
+    float rx = d.qx;
+    float ry = d.qy;
+    float rz = d.qz;
+    float rw = d.qw;
+    float l2 = rx * rx + ry * ry + rz * rz + rw * rw;
+    if (l2 > 1e-12f) {
+        float inv = 1.0f / std::sqrt(l2);
+        rx *= inv;
+        ry *= inv;
+        rz *= inv;
+        rw *= inv;
+    } else {
+        rx = 0.0f;
+        ry = 0.0f;
+        rz = 0.0f;
+        rw = 1.0f;
+    }
+    GpuJointDualQuat dq{};
+    dq.qr[0] = rx;
+    dq.qr[1] = ry;
+    dq.qr[2] = rz;
+    dq.qr[3] = rw;
+    dq.qd[0] = 0.5f * (d.tx * rw + d.ty * rz - d.tz * ry);
+    dq.qd[1] = 0.5f * (-d.tx * rz + d.ty * rw + d.tz * rx);
+    dq.qd[2] = 0.5f * (d.tx * ry - d.ty * rx + d.tz * rw);
+    dq.qd[3] = 0.5f * (-d.tx * rx - d.ty * ry - d.tz * rz);
+    dq.scale[0] = d.sx;
+    dq.scale[1] = d.sy;
+    dq.scale[2] = d.sz;
+    dq.hasScale = (std::fabs(d.sx - 1.0f) > 1e-4f || std::fabs(d.sy - 1.0f) > 1e-4f ||
+                   std::fabs(d.sz - 1.0f) > 1e-4f)
+                      ? 1.0f
+                      : 0.0f;
+    return dq;
+}
+
 } // namespace
 
-void SceneResource::UploadMotionResources(const SceneData& scene) {
+SceneResource::SceneResource() = default;
+SceneResource::~SceneResource() = default;
+
+void SceneResource::UploadMotionResources(const SceneData& scene,
+                                          const std::vector<HostInstanceDesc>& flatInstances,
+                                          const std::vector<Mat4f>& flatEndTransforms,
+                                          const InstanceKeyframesByTime& flatKeyTransforms) {
     dMotionInstKeys_.Free();
     dMotionInstKeyRanges_.Free();
     dMotionTriKeyVerts_.Free();
@@ -46,27 +101,25 @@ void SceneResource::UploadMotionResources(const SceneData& scene) {
         r = 0u;
     }
 
-    const bool hasKeyInst = (!scene.instances.empty() && scene.instanceKeyTransforms.size() >= 2u &&
-                             scene.instanceKeyTransforms[0].size() == scene.instances.size());
-    const bool hasEndInst = (!hasKeyInst && !scene.instances.empty() &&
-                             scene.instanceEndTransforms.size() == scene.instances.size());
+    const bool hasKeyInst = (!flatInstances.empty() && flatKeyTransforms.size() >= 2u &&
+                             flatKeyTransforms[0].size() == flatInstances.size());
+    const bool hasEndInst =
+        (!hasKeyInst && !flatInstances.empty() && flatEndTransforms.size() == flatInstances.size());
     if (hasKeyInst || hasEndInst) {
-        const size_t canonicalCount = scene.instances.size() + (scene.mesh.geom.empty() ? 0u : 1u);
+        const size_t canonicalCount = flatInstances.size() + (scene.mesh.geom.empty() ? 0u : 1u);
         std::vector<GpuDecomposedTransform> flatKeys;
         std::vector<GpuMotionKeyRange> ranges(canonicalCount, GpuMotionKeyRange{0u, 0u});
-        for (size_t ii = 0; ii < scene.instances.size(); ++ii) {
+        for (size_t ii = 0; ii < flatInstances.size(); ++ii) {
             AnimatedTransform anim;
             if (hasKeyInst) {
-                std::vector<Mat4f> mats(scene.instanceKeyTransforms.size());
-                for (size_t k = 0; k < scene.instanceKeyTransforms.size(); ++k) {
-                    mats[k] = (ii < scene.instanceKeyTransforms[k].size())
-                                  ? scene.instanceKeyTransforms[k][ii]
-                                  : scene.instances[ii].objToWorld;
+                std::vector<Mat4f> mats(flatKeyTransforms.size());
+                for (size_t k = 0; k < flatKeyTransforms.size(); ++k) {
+                    mats[k] = (ii < flatKeyTransforms[k].size()) ? flatKeyTransforms[k][ii]
+                                                                 : flatInstances[ii].objToWorld;
                 }
                 anim = AnimatedTransform::FromMatrices(mats, tStart, tEnd);
             } else {
-                std::vector<Mat4f> mats = {scene.instances[ii].objToWorld,
-                                           scene.instanceEndTransforms[ii]};
+                std::vector<Mat4f> mats = {flatInstances[ii].objToWorld, flatEndTransforms[ii]};
                 anim = AnimatedTransform::FromMatrices(mats, tStart, tEnd);
             }
             if (anim.HasMotion()) {
@@ -87,9 +140,9 @@ void SceneResource::UploadMotionResources(const SceneData& scene) {
 
     const uint32_t origTriCount = static_cast<uint32_t>(scene.mesh.geom.size());
     const bool hasFlatKeyVerts =
-        (scene.instances.empty() && origTriCount > 0u && scene.triKeyVerts.size() >= 2u &&
+        (flatInstances.empty() && origTriCount > 0u && scene.triKeyVerts.size() >= 2u &&
          scene.triKeyVerts[0].size() == static_cast<size_t>(origTriCount) * 3u);
-    const bool hasFlatTriMotion2 = (scene.instances.empty() && origTriCount > 0u &&
+    const bool hasFlatTriMotion2 = (flatInstances.empty() && origTriCount > 0u &&
                                     (scene.triMotion.size() == scene.mesh.geom.size() ||
                                      scene.triNormalMotion.size() == scene.mesh.geom.size()));
 
@@ -138,23 +191,163 @@ void SceneResource::UploadMotionResources(const SceneData& scene) {
     dMotionResources_.Upload(&desc, 1u);
 }
 
+void SceneResource::UploadExtraPrimResources(const SceneData& scene, Bounds3f* outExtraBounds) {
+    curveCount_ = static_cast<uint32_t>(scene.curves.size());
+    if (curveCount_ > 0u) {
+        dCurves_.Upload(scene.curves);
+    } else {
+        dCurves_.Free();
+    }
+    if (!scene.curveExts.empty()) {
+        dCurveExts_.Upload(scene.curveExts);
+    } else {
+        dCurveExts_.Free();
+    }
+    if (!scene.curveMotion.empty()) {
+        dCurveMotion_.Upload(scene.curveMotion);
+    } else {
+        dCurveMotion_.Free();
+    }
+    spherePrimCount_ = static_cast<uint32_t>(scene.spherePrims.size());
+    if (spherePrimCount_ > 0u) {
+        dSpherePrims_.Upload(scene.spherePrims);
+    } else {
+        dSpherePrims_.Free();
+    }
+    analyticPrimCount_ = static_cast<uint32_t>(scene.analyticPrims.size());
+    if (analyticPrimCount_ > 0u) {
+        dAnalyticPrims_.Upload(scene.analyticPrims);
+    } else {
+        dAnalyticPrims_.Free();
+    }
+    if (!scene.extraPrimTransforms.empty()) {
+        dExtraPrimTransforms_.Upload(scene.extraPrimTransforms);
+    } else {
+        dExtraPrimTransforms_.Free();
+    }
+    if (!scene.extraPrimMotion.empty()) {
+        dExtraPrimMotion_.Upload(scene.extraPrimMotion);
+    } else {
+        dExtraPrimMotion_.Free();
+    }
+
+    const bool anyExtra = (curveCount_ > 0u || spherePrimCount_ > 0u || analyticPrimCount_ > 0u);
+    if (!anyExtra) {
+        dExtraPrimBvhNodes_.Free();
+        dExtraPrimBvhRefs_.Free();
+        dExtraPrimResources_.Free();
+        hasExtraPrimResources_ = false;
+        return;
+    }
+
+    std::vector<GpuExtraPrimBvhNode> bvhNodes;
+    std::vector<uint32_t> bvhRefs;
+    BuildExtraPrimBVH(scene, &bvhNodes, &bvhRefs, outExtraBounds);
+    if (!bvhNodes.empty() && !bvhRefs.empty()) {
+        dExtraPrimBvhNodes_.Upload(bvhNodes);
+        dExtraPrimBvhRefs_.Upload(bvhRefs);
+    } else {
+        dExtraPrimBvhNodes_.Free();
+        dExtraPrimBvhRefs_.Free();
+    }
+
+    float tStart = scene.motionTimeStart;
+    float tEnd = scene.motionTimeEnd;
+    if (tEnd <= tStart) {
+        tStart = 0.0f;
+        tEnd = 1.0f;
+    }
+
+    GpuExtraPrimResources desc{};
+    desc.bvhNodes = dExtraPrimBvhNodes_.Data();
+    desc.bvhPrimRefs = dExtraPrimBvhRefs_.Data();
+    desc.curves = dCurves_.Data();
+    desc.spheres = dSpherePrims_.Data();
+    desc.curveExts = dCurveExts_.Data();
+    desc.curveMotion = dCurveMotion_.Data();
+    desc.analyticPrims = dAnalyticPrims_.Data();
+    desc.transforms = dExtraPrimTransforms_.Data();
+    desc.motionTransforms = dExtraPrimMotion_.Data();
+    desc.bvhNodeCount = static_cast<uint32_t>(bvhNodes.size());
+    desc.curveCount = curveCount_;
+    desc.sphereCount = spherePrimCount_;
+    desc.curveExtCount = static_cast<uint32_t>(scene.curveExts.size());
+    desc.curveMotionCount = static_cast<uint32_t>(scene.curveMotion.size());
+    desc.analyticPrimCount = analyticPrimCount_;
+    desc.transformCount = static_cast<uint32_t>(scene.extraPrimTransforms.size());
+    desc.motionTransformCount = static_cast<uint32_t>(scene.extraPrimMotion.size());
+    desc.motionTimeStart = tStart;
+    desc.motionTimeEnd = tEnd;
+    dExtraPrimResources_.Upload(&desc, 1u);
+    hasExtraPrimResources_ = true;
+}
+
+void SceneResource::UploadInstanceExtResources(const std::vector<HostInstanceDesc>& flatInstances,
+                                               bool hasStaticMesh) {
+    bool anyMatOverride = false;
+    bool anyObjIdOverride = false;
+    for (const HostInstanceDesc& inst : flatInstances) {
+        if (inst.materialOverride != kNoMaterialOverride) anyMatOverride = true;
+        if (inst.objectIdOverride != 0xFFFFFFFFu) anyObjIdOverride = true;
+    }
+    if (!anyMatOverride && !anyObjIdOverride) {
+        dInstanceMatOverrides_.Free();
+        dInstanceObjectIdOverrides_.Free();
+        dInstanceExtRes_.Free();
+        hasInstanceExtRes_ = false;
+        return;
+    }
+    const size_t totalCanonical = flatInstances.size() + (hasStaticMesh ? 1u : 0u);
+    if (anyMatOverride) {
+        std::vector<uint32_t> matOv(totalCanonical, kNoMaterialOverride);
+        for (size_t i = 0u; i < flatInstances.size(); ++i) {
+            matOv[i] = flatInstances[i].materialOverride;
+        }
+        dInstanceMatOverrides_.Upload(matOv);
+    } else {
+        dInstanceMatOverrides_.Free();
+    }
+    if (anyObjIdOverride) {
+        std::vector<uint32_t> objOv(totalCanonical, 0xFFFFFFFFu);
+        for (size_t i = 0u; i < flatInstances.size(); ++i) {
+            objOv[i] = flatInstances[i].objectIdOverride;
+        }
+        dInstanceObjectIdOverrides_.Upload(objOv);
+    } else {
+        dInstanceObjectIdOverrides_.Free();
+    }
+    GpuInstanceExtResources desc{};
+    desc.matOverrides = anyMatOverride ? dInstanceMatOverrides_.Data() : nullptr;
+    desc.objectIdOverrides = anyObjIdOverride ? dInstanceObjectIdOverrides_.Data() : nullptr;
+    desc.count = static_cast<uint32_t>(totalCanonical);
+    dInstanceExtRes_.Upload(&desc, 1u);
+    hasInstanceExtRes_ = true;
+}
+
 void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhCachePath,
-                                 RayTraceBackend requestedBackend) {
+                                 RayTraceBackend requestedBackend, bool useGpuLbvh) {
+    if (skinningState_) {
+        skinningState_->Clear();
+    }
     loadedFromCache_ = false;
     usingOptix_ = false;
+    std::vector<HostInstanceDesc> flatInstances;
+    std::vector<Mat4f> flatEndTransforms;
+    InstanceKeyframesByTime flatKeyTransforms;
+    FlattenInstanceHierarchies(scene, &flatInstances, &flatEndTransforms, &flatKeyTransforms);
+
     const bool hasFlatKeyVerts =
-        (scene.instances.empty() && !scene.mesh.geom.empty() && scene.triKeyVerts.size() >= 2u &&
+        (flatInstances.empty() && !scene.mesh.geom.empty() && scene.triKeyVerts.size() >= 2u &&
          scene.triKeyVerts[0].size() == scene.mesh.geom.size() * 3u);
     const bool hasTriMotion =
         (!scene.triMotion.empty() && scene.triMotion.size() == scene.mesh.geom.size());
     const bool hasTriNormalMotion =
         (!scene.triNormalMotion.empty() && scene.triNormalMotion.size() == scene.mesh.geom.size());
-    const bool hasKeyInstMotion =
-        (!scene.instances.empty() && scene.instanceKeyTransforms.size() >= 2u &&
-         scene.instanceKeyTransforms[0].size() == scene.instances.size());
+    const bool hasKeyInstMotion = (!flatInstances.empty() && flatKeyTransforms.size() >= 2u &&
+                                   flatKeyTransforms[0].size() == flatInstances.size());
     const bool hasEndInstMotion =
-        (!scene.instanceEndTransforms.empty() &&
-         scene.instanceEndTransforms.size() == scene.instances.size() && !scene.instances.empty());
+        (!hasKeyInstMotion && !flatEndTransforms.empty() &&
+         flatEndTransforms.size() == flatInstances.size() && !flatInstances.empty());
     bool hasBlasMotion = false;
     for (size_t bi = 0; bi < scene.blasMeshes.size(); ++bi) {
         if (!scene.blasMeshes[bi].geom.empty()) {
@@ -180,18 +373,23 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     flatMotionDesc.timeEnd = scene.motionTimeEnd;
 
     TwoLevelMotionBuildDesc tlMotionDesc{};
-    tlMotionDesc.instanceEndTransforms = hasEndInstMotion ? &scene.instanceEndTransforms : nullptr;
-    tlMotionDesc.instanceKeyTransforms = hasKeyInstMotion ? &scene.instanceKeyTransforms : nullptr;
+    tlMotionDesc.instanceEndTransforms = hasEndInstMotion ? &flatEndTransforms : nullptr;
+    tlMotionDesc.instanceKeyTransforms = hasKeyInstMotion ? &flatKeyTransforms : nullptr;
     tlMotionDesc.blasTriMotion = scene.blasTriMotion.empty() ? nullptr : &scene.blasTriMotion;
     tlMotionDesc.blasTriNormalMotion =
         scene.blasTriNormalMotion.empty() ? nullptr : &scene.blasTriNormalMotion;
     tlMotionDesc.timeStart = scene.motionTimeStart;
     tlMotionDesc.timeEnd = scene.motionTimeEnd;
 
-    const bool hasExtraPrims = (!scene.curves.empty() || !scene.spherePrims.empty());
+    const bool hasExtraPrims =
+        (!scene.curves.empty() || !scene.spherePrims.empty() || !scene.analyticPrims.empty());
+    Bounds3f extraBounds;
+    UploadExtraPrimResources(scene, &extraBounds);
+    UploadInstanceExtResources(flatInstances, !scene.mesh.geom.empty());
+
     bool tryOptix = false;
 #if defined(PBRT_HAS_OPTIX)
-    if (!(scene.mesh.geom.empty() && scene.instances.empty() && !hasExtraPrims) &&
+    if (!(scene.mesh.geom.empty() && flatInstances.empty() && !hasExtraPrims) &&
         (requestedBackend == RayTraceBackend::kAuto ||
          requestedBackend == RayTraceBackend::kOptiX)) {
         tryOptix = OptixBackend::IsAvailable();
@@ -203,25 +401,35 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     const std::vector<GpuCurve>* curvesPtr = scene.curves.empty() ? nullptr : &scene.curves;
     const std::vector<GpuSpherePrim>* spheresPtr =
         scene.spherePrims.empty() ? nullptr : &scene.spherePrims;
+    OptixExtraPrimBuildDesc extraDesc{};
+    extraDesc.curves = curvesPtr;
+    extraDesc.curveExts = scene.curveExts.empty() ? nullptr : &scene.curveExts;
+    extraDesc.curveMotion = scene.curveMotion.empty() ? nullptr : &scene.curveMotion;
+    extraDesc.spheres = spheresPtr;
+    extraDesc.analyticPrims = scene.analyticPrims.empty() ? nullptr : &scene.analyticPrims;
+    extraDesc.transforms = scene.extraPrimTransforms.empty() ? nullptr : &scene.extraPrimTransforms;
+    extraDesc.motionTransforms = scene.extraPrimMotion.empty() ? nullptr : &scene.extraPrimMotion;
 
     std::vector<GpuAreaLight> expandedAreaLights;
-    ExpandSceneAreaLights(scene, &expandedAreaLights);
+    ExpandSceneAreaLights(scene, flatInstances, &expandedAreaLights);
     const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
 
     if (tryOptix) {
         accel_.Clear();
         bool ok = false;
-        if (!scene.instances.empty()) {
-            ok = optix_.BuildTwoLevelMotion(scene.mesh, scene.blasMeshes, scene.instances,
-                                            tlMotionDesc, curvesPtr, spheresPtr);
+        if (!flatInstances.empty()) {
+            ok = optix_.BuildTwoLevelMotion(scene.mesh, scene.blasMeshes, flatInstances,
+                                            tlMotionDesc, curvesPtr, spheresPtr, nullptr,
+                                            &extraDesc);
         } else {
-            ok = optix_.BuildFlatMotion(scene.mesh, flatMotionDesc, curvesPtr, spheresPtr);
+            ok = optix_.BuildFlatMotion(scene.mesh, flatMotionDesc, curvesPtr, spheresPtr, nullptr,
+                                        &extraDesc);
         }
         if (ok) {
             lightBvh_.BuildAndUpload(std::move(expandedAreaLights), scene.punctualLights, texPtr);
             usingOptix_ = true;
-            UploadMotionResources(scene);
-            UpdateInstanceLightOffsets(scene);
+            UploadMotionResources(scene, flatInstances, flatEndTransforms, flatKeyTransforms);
+            UpdateInstanceLightOffsets(scene, flatInstances);
             Bounds3f wb = optix_.WorldBounds();
             worldBounds_ = wb;
             worldBoundsMin_ = wb.pMin;
@@ -229,7 +437,7 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
             worldBoundsInvDiag_ = Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f,
                                         diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
                                         diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
-            BuildSpecularPrims(scene);
+            BuildSpecularPrims(scene, flatInstances);
             UpdateLightCategoryProbs();
             return;
         }
@@ -237,17 +445,23 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
 
     optix_.ClearSceneAccel();
     const uint64_t fp = ComputeSceneAccelFingerprint(
-        scene.mesh, scene.blasMeshes, scene.instances, expandedAreaLights,
-        hasTriMotion ? &scene.triMotion : nullptr,
-        hasEndInstMotion ? &scene.instanceEndTransforms : nullptr, &scene.punctualLights,
-        scene.motionTimeStart, scene.motionTimeEnd,
+        scene.mesh, scene.blasMeshes, flatInstances, expandedAreaLights,
+        hasTriMotion ? &scene.triMotion : nullptr, hasEndInstMotion ? &flatEndTransforms : nullptr,
+        &scene.punctualLights, scene.motionTimeStart, scene.motionTimeEnd,
         hasTriNormalMotion ? &scene.triNormalMotion : nullptr,
         hasFlatKeyVerts ? &scene.triKeyVerts : nullptr,
         scene.triKeyNormals.empty() ? nullptr : &scene.triKeyNormals,
-        hasKeyInstMotion ? &scene.instanceKeyTransforms : nullptr,
+        hasKeyInstMotion ? &flatKeyTransforms : nullptr,
         scene.blasTriMotion.empty() ? nullptr : &scene.blasTriMotion,
-        scene.blasTriNormalMotion.empty() ? nullptr : &scene.blasTriNormalMotion);
-    if (!bvhCachePath.empty()) {
+        scene.blasTriNormalMotion.empty() ? nullptr : &scene.blasTriNormalMotion,
+        scene.curves.empty() ? nullptr : &scene.curves,
+        scene.curveExts.empty() ? nullptr : &scene.curveExts,
+        scene.curveMotion.empty() ? nullptr : &scene.curveMotion,
+        scene.spherePrims.empty() ? nullptr : &scene.spherePrims,
+        scene.analyticPrims.empty() ? nullptr : &scene.analyticPrims,
+        scene.extraPrimTransforms.empty() ? nullptr : &scene.extraPrimTransforms,
+        scene.extraPrimMotion.empty() ? nullptr : &scene.extraPrimMotion);
+    if (!bvhCachePath.empty() && !useGpuLbvh) {
         auto t0 = std::chrono::high_resolution_clock::now();
         if (LoadBVHCache(bvhCachePath, fp, &accel_, &lightBvh_)) {
             auto t1 = std::chrono::high_resolution_clock::now();
@@ -258,30 +472,35 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     }
 
     if (!loadedFromCache_) {
-        if (!scene.instances.empty()) {
+        bool usedGpuLbvh = false;
+        if (!flatInstances.empty()) {
             if (hasInstMotion || hasBlasMotion) {
                 accel_.BuildAndUploadTwoLevelWithMotionDesc(scene.mesh, scene.blasMeshes,
-                                                            scene.instances, tlMotionDesc);
+                                                            flatInstances, tlMotionDesc);
             } else {
-                accel_.BuildAndUploadTwoLevel(scene.mesh, scene.blasMeshes, scene.instances);
+                accel_.BuildAndUploadTwoLevel(scene.mesh, scene.blasMeshes, flatInstances);
             }
         } else {
             if (hasFlatKeyVerts || hasTriMotion || hasTriNormalMotion) {
                 accel_.BuildAndUploadWithMotionDesc(scene.mesh, flatMotionDesc);
+            } else if (useGpuLbvh && !scene.mesh.geom.empty()) {
+                accel_.BuildFlatLBVHGPU(scene.mesh, nullptr);
+                usedGpuLbvh = true;
             } else {
                 accel_.BuildAndUpload(scene.mesh);
             }
         }
         lightBvh_.BuildAndUpload(std::move(expandedAreaLights), scene.punctualLights, texPtr);
-        if (!bvhCachePath.empty()) {
+        if (!bvhCachePath.empty() && !usedGpuLbvh) {
             if (SaveBVHCache(bvhCachePath, fp, accel_, lightBvh_)) {
                 std::printf("[BVHCache] Saved %s\n", bvhCachePath.c_str());
             }
         }
     }
 
-    UploadMotionResources(scene);
-    UpdateInstanceLightOffsets(scene);
+    UploadMotionResources(scene, flatInstances, flatEndTransforms, flatKeyTransforms);
+    UpdateInstanceLightOffsets(scene, flatInstances);
+    accel_.SetExtraPrimitiveBounds(extraBounds);
     Bounds3f wb = accel_.WorldBounds();
     worldBounds_ = wb;
     worldBoundsMin_ = wb.pMin;
@@ -289,27 +508,35 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     worldBoundsInvDiag_ =
         Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
               diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
-    BuildSpecularPrims(scene);
+    BuildSpecularPrims(scene, flatInstances);
     UpdateLightCategoryProbs();
 }
 
 void SceneResource::RefitInstances(const SceneData& scene) {
-    if (scene.instances.empty()) return;
+    std::vector<HostInstanceDesc> flatInstances;
+    FlattenInstanceHierarchies(scene, &flatInstances);
+    if (flatInstances.empty()) return;
     hasGeomMotionBlur_ = false;
     dMotionInstKeys_.Free();
     dMotionInstKeyRanges_.Free();
     dMotionTriKeyVerts_.Free();
     dMotionTriKeyNormals_.Free();
     dMotionResources_.Free();
+    UploadInstanceExtResources(flatInstances, !scene.mesh.geom.empty());
     Bounds3f wb;
     if (usingOptix_) {
-        if (!optix_.RefitTLAS(scene.instances)) {
+        if (!optix_.RefitTLAS(flatInstances)) {
             RebuildAccel(scene, "", RayTraceBackend::kOptiX);
             return;
         }
         wb = optix_.WorldBounds();
     } else {
-        accel_.RefitTLAS(scene.instances);
+        accel_.RefitTLAS(flatInstances);
+        Bounds3f extraBounds;
+        ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion,
+                                   scene.spherePrims, scene.analyticPrims,
+                                   scene.extraPrimTransforms, scene.extraPrimMotion, &extraBounds);
+        accel_.SetExtraPrimitiveBounds(extraBounds);
         wb = accel_.WorldBounds();
     }
     worldBounds_ = wb;
@@ -319,7 +546,7 @@ void SceneResource::RefitInstances(const SceneData& scene) {
         Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
               diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
     std::vector<GpuAreaLight> expandedArea;
-    ExpandSceneAreaLights(scene, &expandedArea);
+    ExpandSceneAreaLights(scene, flatInstances, &expandedArea);
     if (expandedArea.size() != lightBvh_.LightCount() ||
         scene.punctualLights.size() != lightBvh_.PunctualLightCount()) {
         const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
@@ -327,8 +554,8 @@ void SceneResource::RefitInstances(const SceneData& scene) {
     } else {
         lightBvh_.Refit(expandedArea, scene.punctualLights);
     }
-    UpdateInstanceLightOffsets(scene);
-    BuildSpecularPrims(scene);
+    UpdateInstanceLightOffsets(scene, flatInstances);
+    BuildSpecularPrims(scene, flatInstances);
     UpdateLightCategoryProbs();
 }
 
@@ -354,6 +581,11 @@ void SceneResource::RefitFlatMesh(const SceneData& scene) {
                   diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
     } else {
         accel_.RefitFlat(scene.mesh);
+        Bounds3f extraBounds;
+        ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion,
+                                   scene.spherePrims, scene.analyticPrims,
+                                   scene.extraPrimTransforms, scene.extraPrimMotion, &extraBounds);
+        accel_.SetExtraPrimitiveBounds(extraBounds);
         Bounds3f wb = accel_.WorldBounds();
         worldBounds_ = wb;
         worldBoundsMin_ = wb.pMin;
@@ -362,8 +594,9 @@ void SceneResource::RefitFlatMesh(const SceneData& scene) {
             Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
                   diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
     }
+    std::vector<HostInstanceDesc> emptyInsts;
     std::vector<GpuAreaLight> expandedArea;
-    ExpandSceneAreaLights(scene, &expandedArea);
+    ExpandSceneAreaLights(scene, emptyInsts, &expandedArea);
     if (expandedArea.size() != lightBvh_.LightCount() ||
         scene.punctualLights.size() != lightBvh_.PunctualLightCount()) {
         const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
@@ -371,15 +604,362 @@ void SceneResource::RefitFlatMesh(const SceneData& scene) {
     } else {
         lightBvh_.Refit(expandedArea, scene.punctualLights);
     }
-    BuildSpecularPrims(scene);
+    BuildSpecularPrims(scene, emptyInsts);
     UpdateLightCategoryProbs();
 }
 
+void SceneResource::RefitFlatMeshGPU(const SceneData& scene, cudaStream_t stream) {
+    if (scene.mesh.geom.empty() || usingOptix_) return;
+    hasGeomMotionBlur_ = false;
+    dMotionInstKeys_.Free();
+    dMotionInstKeyRanges_.Free();
+    dMotionTriKeyVerts_.Free();
+    dMotionTriKeyNormals_.Free();
+    dMotionResources_.Free();
+    accel_.RefitFlatGPU(scene.mesh, stream);
+    Bounds3f extraBounds;
+    ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion, scene.spherePrims,
+                               scene.analyticPrims, scene.extraPrimTransforms,
+                               scene.extraPrimMotion, &extraBounds);
+    accel_.SetExtraPrimitiveBounds(extraBounds);
+    Bounds3f wb = accel_.WorldBounds();
+    worldBounds_ = wb;
+    worldBoundsMin_ = wb.pMin;
+    Vec3f diag = wb.Diagonal();
+    worldBoundsInvDiag_ =
+        Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
+              diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+    std::vector<HostInstanceDesc> emptyInsts;
+    std::vector<GpuAreaLight> expandedArea;
+    ExpandSceneAreaLights(scene, emptyInsts, &expandedArea);
+    if (expandedArea.size() != lightBvh_.LightCount() ||
+        scene.punctualLights.size() != lightBvh_.PunctualLightCount()) {
+        const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
+        lightBvh_.BuildAndUpload(std::move(expandedArea), scene.punctualLights, texPtr);
+    } else {
+        lightBvh_.Refit(expandedArea, scene.punctualLights);
+    }
+    BuildSpecularPrims(scene, emptyInsts);
+    UpdateLightCategoryProbs();
+}
+
+void SceneResource::BuildFlatLBVHGPU(const SceneData& scene, cudaStream_t stream) {
+    if (scene.mesh.geom.empty()) return;
+    if (skinningState_) {
+        skinningState_->Clear();
+    }
+    optix_.ClearSceneAccel();
+    usingOptix_ = false;
+    loadedFromCache_ = false;
+    hasGeomMotionBlur_ = false;
+    dMotionInstKeys_.Free();
+    dMotionInstKeyRanges_.Free();
+    dMotionTriKeyVerts_.Free();
+    dMotionTriKeyNormals_.Free();
+    dMotionResources_.Free();
+    dInstanceMatOverrides_.Free();
+    dInstanceObjectIdOverrides_.Free();
+    dInstanceExtRes_.Free();
+    hasInstanceExtRes_ = false;
+
+    accel_.BuildFlatLBVHGPU(scene.mesh, stream);
+    Bounds3f extraBounds;
+    UploadExtraPrimResources(scene, &extraBounds);
+    accel_.SetExtraPrimitiveBounds(extraBounds);
+    Bounds3f wb = accel_.WorldBounds();
+    worldBounds_ = wb;
+    worldBoundsMin_ = wb.pMin;
+    Vec3f diag = wb.Diagonal();
+    worldBoundsInvDiag_ =
+        Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
+              diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+    std::vector<HostInstanceDesc> emptyInsts;
+    std::vector<GpuAreaLight> expandedArea;
+    ExpandSceneAreaLights(scene, emptyInsts, &expandedArea);
+    const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
+    lightBvh_.BuildAndUpload(std::move(expandedArea), scene.punctualLights, texPtr);
+    BuildSpecularPrims(scene, emptyInsts);
+    UpdateLightCategoryProbs();
+}
+
+void SceneResource::UpdateLights(const SceneData& scene) {
+    std::vector<HostInstanceDesc> flatInstances;
+    FlattenInstanceHierarchies(scene, &flatInstances);
+    std::vector<GpuAreaLight> expandedArea;
+    ExpandSceneAreaLights(scene, flatInstances, &expandedArea);
+    if (expandedArea.size() != lightBvh_.LightCount() ||
+        scene.punctualLights.size() != lightBvh_.PunctualLightCount()) {
+        const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
+        lightBvh_.BuildAndUpload(std::move(expandedArea), scene.punctualLights, texPtr);
+    } else {
+        lightBvh_.Refit(expandedArea, scene.punctualLights);
+    }
+    UpdateInstanceLightOffsets(scene, flatInstances);
+    UpdateLightCategoryProbs();
+}
+
+AnimEvalDirtyFlags SceneResource::SkinAndRefitMeshGPU(SceneData& scene, float timeSec,
+                                                      cudaStream_t stream) {
+    EvaluatedAnimFrame eval = EvaluateSceneAnimationNodesAndUniforms(&scene, timeSec);
+    if (eval.dirty.materialsDirty) {
+        UpdateMaterials(scene);
+    }
+    if (eval.dirty.instancesDirty && (!scene.instances.empty() || !scene.groupInstances.empty())) {
+        RefitInstances(scene);
+    }
+
+    const uint32_t totalTris = static_cast<uint32_t>(scene.mesh.geom.size());
+    const bool hasDeform = (!scene.animation.deformBindings.empty() && totalTris > 0u);
+    if (hasDeform) {
+        const bool canRunFlatGpu =
+            !IsTwoLevel() &&
+            (usingOptix_
+                 ? (optix_.IsReady() && optix_.UniqueTriCount() == totalTris)
+                 : (accel_.DeviceTriCount() == totalTris && accel_.TemporalBinCount() <= 1u));
+
+        bool anyDeformAreaLights = false;
+        if (canRunFlatGpu && !scene.areaLights.empty()) {
+            for (const DeformableMeshBinding& dm : scene.animation.deformBindings) {
+                const uint32_t endTri = std::min(dm.triStart + dm.triCount,
+                                                 static_cast<uint32_t>(scene.mesh.shading.size()));
+                for (uint32_t gTri = dm.triStart; gTri < endTri; ++gTri) {
+                    if (scene.mesh.shading[gTri].lightId >= 0) {
+                        anyDeformAreaLights = true;
+                        break;
+                    }
+                }
+                if (anyDeformAreaLights) break;
+            }
+        }
+
+        if (!canRunFlatGpu || anyDeformAreaLights) {
+            AnimEvalDirtyFlags cpuDirty = EvaluateSceneAnimation(&scene, timeSec);
+            eval.dirty.lightsDirty = eval.dirty.lightsDirty || cpuDirty.lightsDirty;
+            if (!IsTwoLevel()) {
+                RefitFlatMesh(scene);
+            } else {
+                RebuildAccel(scene, "",
+                             usingOptix_ ? RayTraceBackend::kOptiX : RayTraceBackend::kCWBVH8);
+            }
+            if (eval.dirty.lightsDirty) {
+                UpdateLights(scene);
+            }
+            return eval.dirty;
+        }
+
+        if (!skinningState_) {
+            skinningState_ = std::make_unique<GpuSkinningState>();
+        }
+        GpuSkinningState& st = *skinningState_;
+        const size_t numBindings = scene.animation.deformBindings.size();
+        if (!st.valid || st.forOptix != usingOptix_ || st.cachedTriCount != totalTris ||
+            st.bindings.size() != numBindings) {
+            st.Clear();
+            st.valid = true;
+            st.forOptix = usingOptix_;
+            st.cachedTriCount = totalTris;
+            if (!usingOptix_) {
+                st.dOrigToPerm.Resize(totalTris);
+                BuildOrigToPermGPU(accel_.DeviceTriGeom(), totalTris, st.dOrigToPerm.Data(),
+                                   stream);
+            }
+            st.bindings.resize(numBindings);
+            for (size_t bi = 0; bi < numBindings; ++bi) {
+                const DeformableMeshBinding& dm = scene.animation.deformBindings[bi];
+                GpuSkinningBindingCache& bc = st.bindings[bi];
+                bc.vertexCount = static_cast<uint32_t>(dm.restVerts.size());
+                bc.triCount = dm.triCount;
+                bc.triStart = dm.triStart;
+                bc.morphTargetCount = static_cast<uint32_t>(dm.morphTargets.size());
+                if (bc.vertexCount == 0u || bc.triCount == 0u) continue;
+
+                std::vector<GpuSkinVertex> hVerts(bc.vertexCount);
+                for (uint32_t vi = 0u; vi < bc.vertexCount; ++vi) {
+                    const DeformableVertex& rv = dm.restVerts[vi];
+                    GpuSkinVertex gv{};
+                    gv.basePos = rv.basePos;
+                    gv.j01 = static_cast<uint32_t>(rv.joints[0]) |
+                             (static_cast<uint32_t>(rv.joints[1]) << 16u);
+                    gv.baseNormal = rv.baseNormal;
+                    gv.j23 = static_cast<uint32_t>(rv.joints[2]) |
+                             (static_cast<uint32_t>(rv.joints[3]) << 16u);
+                    gv.baseTangent = rv.baseTangent;
+                    gv.j45 = static_cast<uint32_t>(rv.joints[4]) |
+                             (static_cast<uint32_t>(rv.joints[5]) << 16u);
+                    gv.j67 = static_cast<uint32_t>(rv.joints[6]) |
+                             (static_cast<uint32_t>(rv.joints[7]) << 16u);
+                    gv.w0 = rv.weights[0];
+                    gv.w1 = rv.weights[1];
+                    gv.w2 = rv.weights[2];
+                    gv.w3 = rv.weights[3];
+                    gv.w4 = rv.weights[4];
+                    gv.w5 = rv.weights[5];
+                    gv.w6 = rv.weights[6];
+                    gv.w7 = rv.weights[7];
+                    hVerts[vi] = gv;
+                }
+                bc.dRestVerts.Upload(hVerts);
+                bc.dTriVertIndices.Upload(dm.triVertIndices);
+                bc.dOutPos.Resize(bc.vertexCount);
+                bc.dOutNorm.Resize(bc.vertexCount);
+                bc.dOutTan.Resize(bc.vertexCount);
+
+                if (bc.morphTargetCount > 0u) {
+                    std::vector<GpuMorphDelta> hDeltas(static_cast<size_t>(bc.morphTargetCount) *
+                                                       bc.vertexCount);
+                    for (uint32_t mt = 0u; mt < bc.morphTargetCount; ++mt) {
+                        const MorphTargetData& mtd = dm.morphTargets[mt];
+                        const size_t base = static_cast<size_t>(mt) * bc.vertexCount;
+                        for (uint32_t vi = 0u; vi < bc.vertexCount; ++vi) {
+                            GpuMorphDelta md{};
+                            if (vi < mtd.posDeltas.size()) md.dp = mtd.posDeltas[vi];
+                            if (vi < mtd.normalDeltas.size()) md.dn = mtd.normalDeltas[vi];
+                            if (vi < mtd.tangentDeltas.size()) md.dt = mtd.tangentDeltas[vi];
+                            hDeltas[base + vi] = md;
+                        }
+                    }
+                    bc.dMorphDeltas.Upload(hDeltas);
+                }
+            }
+        }
+
+        hasGeomMotionBlur_ = false;
+        dMotionInstKeys_.Free();
+        dMotionInstKeyRanges_.Free();
+        dMotionTriKeyVerts_.Free();
+        dMotionTriKeyNormals_.Free();
+        dMotionResources_.Free();
+
+        TriGeom* dGeom = usingOptix_ ? optix_.DeviceTriGeomMut() : accel_.DeviceTriGeomMut();
+        TriShading* dShading =
+            usingOptix_ ? optix_.DeviceTriShadingMut() : accel_.DeviceTriShadingMut();
+        TriVertexExtra* dExtra =
+            usingOptix_ ? optix_.DeviceTriVertexExtraMut() : accel_.DeviceTriVertexExtraMut();
+        const uint32_t* dOrigToPerm = usingOptix_ ? nullptr : st.dOrigToPerm.Data();
+        const bool useDqs = (scene.animation.skinningMode == SkinningMode::kDualQuaternion);
+
+        for (size_t bi = 0; bi < numBindings; ++bi) {
+            GpuSkinningBindingCache& bc = st.bindings[bi];
+            if (bc.vertexCount == 0u || bc.triCount == 0u) continue;
+            const EvaluatedDeformBinding& eb = eval.deformBindings[bi];
+
+            uint32_t activeMorphs =
+                std::min(bc.morphTargetCount, static_cast<uint32_t>(eb.morphWeights.size()));
+            if (activeMorphs > 0u) {
+                bc.hMorphWeights.assign(eb.morphWeights.begin(),
+                                        eb.morphWeights.begin() +
+                                            static_cast<ptrdiff_t>(activeMorphs));
+                if (bc.dMorphWeights.Size() < activeMorphs) {
+                    bc.dMorphWeights.Resize(activeMorphs);
+                }
+                const size_t mwBytes = static_cast<size_t>(activeMorphs) * sizeof(float);
+                CUDA_CHECK(cudaMemcpyAsync(bc.dMorphWeights.Data(), bc.hMorphWeights.data(),
+                                           mwBytes, cudaMemcpyHostToDevice, stream));
+            }
+
+            const GpuJointMatrix nodeW = PackGpuJointMatrix(eb.nodeWorld);
+            const GpuJointMatrix nodeWInv = PackGpuJointMatrix(eb.nodeWorldInv);
+            const uint32_t jointCount = static_cast<uint32_t>(eb.jointMats.size());
+
+            if (useDqs) {
+                if (jointCount > 0u) {
+                    bc.hJointDqs.resize(jointCount);
+                    for (uint32_t j = 0u; j < jointCount; ++j) {
+                        bc.hJointDqs[j] = PackGpuJointDualQuat(eb.jointMats[j]);
+                    }
+                    if (bc.dJointDqs.Size() < jointCount) {
+                        bc.dJointDqs.Resize(jointCount);
+                    }
+                    const size_t dqBytes =
+                        static_cast<size_t>(jointCount) * sizeof(GpuJointDualQuat);
+                    CUDA_CHECK(cudaMemcpyAsync(bc.dJointDqs.Data(), bc.hJointDqs.data(), dqBytes,
+                                               cudaMemcpyHostToDevice, stream));
+                }
+                SkinVerticesDqsGPU(bc.dRestVerts.Data(), bc.vertexCount,
+                                   activeMorphs > 0u ? bc.dMorphDeltas.Data() : nullptr,
+                                   activeMorphs > 0u ? bc.dMorphWeights.Data() : nullptr,
+                                   activeMorphs, jointCount > 0u ? bc.dJointDqs.Data() : nullptr,
+                                   jointCount, nodeW, nodeWInv, bc.dOutPos.Data(),
+                                   bc.dOutNorm.Data(), bc.dOutTan.Data(), stream);
+            } else {
+                if (jointCount > 0u) {
+                    bc.hJointMats.resize(jointCount);
+                    for (uint32_t j = 0u; j < jointCount; ++j) {
+                        bc.hJointMats[j] = PackGpuJointMatrix(eb.jointMats[j]);
+                    }
+                    if (bc.dJointMats.Size() < jointCount) {
+                        bc.dJointMats.Resize(jointCount);
+                    }
+                    const size_t jmBytes = static_cast<size_t>(jointCount) * sizeof(GpuJointMatrix);
+                    CUDA_CHECK(cudaMemcpyAsync(bc.dJointMats.Data(), bc.hJointMats.data(), jmBytes,
+                                               cudaMemcpyHostToDevice, stream));
+                }
+                SkinVerticesLbsGPU(bc.dRestVerts.Data(), bc.vertexCount,
+                                   activeMorphs > 0u ? bc.dMorphDeltas.Data() : nullptr,
+                                   activeMorphs > 0u ? bc.dMorphWeights.Data() : nullptr,
+                                   activeMorphs, jointCount > 0u ? bc.dJointMats.Data() : nullptr,
+                                   jointCount, nodeW, nodeWInv, bc.dOutPos.Data(),
+                                   bc.dOutNorm.Data(), bc.dOutTan.Data(), stream);
+            }
+
+            ScatterSkinnedTrianglesGPU(bc.dOutPos.Data(), bc.dOutNorm.Data(), bc.dOutTan.Data(),
+                                       bc.vertexCount, bc.dTriVertIndices.Data(), bc.triStart,
+                                       bc.triCount, dOrigToPerm, totalTris, dGeom, dShading, dExtra,
+                                       stream);
+        }
+
+        Bounds3f wb;
+        if (usingOptix_) {
+            if (!optix_.RefitFlatDevice(dGeom, totalTris, stream)) {
+                EvaluateSceneAnimation(&scene, timeSec);
+                RebuildAccel(scene, "", RayTraceBackend::kOptiX);
+                if (eval.dirty.lightsDirty) {
+                    UpdateLights(scene);
+                }
+                return eval.dirty;
+            }
+            wb = ComputeTriGeomBoundsGPU(dGeom, totalTris, st.dBoundsScratchMin,
+                                         st.dBoundsScratchMax, st.dBoundsOut, stream);
+            Bounds3f extraBounds;
+            ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion,
+                                       scene.spherePrims, scene.analyticPrims,
+                                       scene.extraPrimTransforms, scene.extraPrimMotion,
+                                       &extraBounds);
+            if (extraBounds.pMin.x <= extraBounds.pMax.x) {
+                wb.Expand(extraBounds);
+            }
+            optix_.SetWorldBounds(wb);
+        } else {
+            accel_.RefitFlatDevice(stream);
+            Bounds3f extraBounds;
+            ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion,
+                                       scene.spherePrims, scene.analyticPrims,
+                                       scene.extraPrimTransforms, scene.extraPrimMotion,
+                                       &extraBounds);
+            accel_.SetExtraPrimitiveBounds(extraBounds);
+            wb = accel_.WorldBounds();
+        }
+        worldBounds_ = wb;
+        worldBoundsMin_ = wb.pMin;
+        Vec3f diag = wb.Diagonal();
+        worldBoundsInvDiag_ =
+            Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
+                  diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+        UpdateLightCategoryProbs();
+    }
+
+    if (eval.dirty.lightsDirty) {
+        UpdateLights(scene);
+    }
+    return eval.dirty;
+}
+
 void SceneResource::ExpandSceneAreaLights(const SceneData& scene,
+                                          const std::vector<HostInstanceDesc>& flatInstances,
                                           std::vector<GpuAreaLight>* outAreaLights) {
     *outAreaLights = scene.areaLights;
-    allInstLightOffsets_.assign(scene.instances.size() + 1u, 0u);
-    if (scene.instances.empty() || scene.blasMeshes.empty()) {
+    allInstLightOffsets_.assign(flatInstances.size() + 1u, 0u);
+    if (flatInstances.empty() || scene.blasMeshes.empty()) {
         return;
     }
 
@@ -403,13 +983,93 @@ void SceneResource::ExpandSceneAreaLights(const SceneData& scene,
         }
     }
 
-    for (size_t ii = 0; ii < scene.instances.size(); ++ii) {
-        const HostInstanceDesc& inst = scene.instances[ii];
-        if (inst.blasIdx >= blasLightTris.size() || blasLightTris[inst.blasIdx].empty()) {
+    auto resolveMaterialEmission = [&](uint32_t matId, Vec3f* outEm, int32_t* outEmTex,
+                                       bool* outDoubleSided) -> bool {
+        *outEm = Vec3f(0.0f);
+        *outEmTex = -1;
+        *outDoubleSided = false;
+        if (matId < scene.materials.size()) {
+            const GpuMaterial& mat = scene.materials[matId];
+            *outDoubleSided = (mat.flags & kMatFlagDoubleSided) != 0u;
+            *outEmTex = mat.emissiveTexId;
+        }
+        if (matId < scene.materialExt.size()) {
+            const GpuMaterialExt& ext = scene.materialExt[matId];
+            *outEm = ext.emissionColor * ext.emissionScale;
+        }
+        return (Luminance(*outEm) > 0.0f) || (*outEmTex >= 0);
+    };
+
+    auto pushInstTriLight = [&](const TriGeom& tg, const TriShading& ts, const Mat4f& xf,
+                                const Mat4f& inv, bool flipDet, uint32_t effMatId) {
+        Point3f wv0 = xf.TransformPoint(tg.v0);
+        Point3f wv1 = xf.TransformPoint(tg.v1);
+        Point3f wv2 = xf.TransformPoint(tg.v2);
+        Vec3f geomN;
+        float area2 = 0.0f;
+        const bool validGeom = ComputeTriangleGeomNormal(wv0, wv1, wv2, &geomN, &area2);
+        float area = validGeom ? (0.5f * area2) : 0.0f;
+        Normal3f wNorm =
+            validGeom ? geomN : Normalize(TransformNormalInvT3x4(inv.m.data(), ts.geomNormal));
+        if (flipDet && validGeom) {
+            wNorm = -wNorm;
+        }
+
+        Vec3f emission(0.0f);
+        int32_t emissiveTexId = -1;
+        bool doubleSided = false;
+        resolveMaterialEmission(effMatId, &emission, &emissiveTexId, &doubleSided);
+
+        GpuAreaLight light{};
+        light.v0 = wv0;
+        light.v1 = wv1;
+        light.v2 = wv2;
+        light.normal = wNorm;
+        light.area = area;
+        light.radiance = emission;
+        light.uv0 = ts.uv0;
+        light.uv1 = ts.uv1;
+        light.uv2 = ts.uv2;
+        light.emissiveTexId = emissiveTexId;
+        light.spdId = -1;
+        light.SetDoubleSided(doubleSided);
+        light.power = (doubleSided ? 2.0f : 1.0f) * kPi * area * Luminance(emission);
+        outAreaLights->push_back(light);
+    };
+
+    for (size_t ii = 0; ii < flatInstances.size(); ++ii) {
+        const HostInstanceDesc& inst = flatInstances[ii];
+        if (inst.blasIdx >= scene.blasMeshes.size()) {
+            continue;
+        }
+        const HostTriangleMesh& bm = scene.blasMeshes[inst.blasIdx];
+        const size_t nTris = std::min(bm.geom.size(), bm.shading.size());
+        if (nTris == 0u) continue;
+
+        if (inst.materialOverride != kNoMaterialOverride) {
+            Vec3f ovEm(0.0f);
+            int32_t ovTex = -1;
+            bool ovDs = false;
+            if (!resolveMaterialEmission(inst.materialOverride, &ovEm, &ovTex, &ovDs)) {
+                allInstLightOffsets_[ii] = kInstLightSuppressed;
+                continue;
+            }
+            allInstLightOffsets_[ii] =
+                static_cast<uint32_t>(outAreaLights->size()) | kInstLightAllTrisFlag;
+            const Mat4f& xf = inst.objToWorld;
+            const Mat4f inv = xf.Inverse();
+            const bool flipDet = (xf.Determinant3x3() < 0.0f);
+            for (size_t li = 0u; li < nTris; ++li) {
+                pushInstTriLight(bm.geom[li], bm.shading[li], xf, inv, flipDet,
+                                 inst.materialOverride);
+            }
+            continue;
+        }
+
+        if (blasLightTris[inst.blasIdx].empty()) {
             continue;
         }
         allInstLightOffsets_[ii] = static_cast<uint32_t>(outAreaLights->size());
-        const HostTriangleMesh& bm = scene.blasMeshes[inst.blasIdx];
         const Mat4f& xf = inst.objToWorld;
         const Mat4f inv = xf.Inverse();
         const bool flipDet = (xf.Determinant3x3() < 0.0f);
@@ -419,60 +1079,20 @@ void SceneResource::ExpandSceneAreaLights(const SceneData& scene,
                 outAreaLights->push_back(GpuAreaLight{});
                 continue;
             }
-            const TriGeom& tg = bm.geom[triIdx];
-            const TriShading& ts = bm.shading[triIdx];
-            Point3f wv0 = xf.TransformPoint(tg.v0);
-            Point3f wv1 = xf.TransformPoint(tg.v1);
-            Point3f wv2 = xf.TransformPoint(tg.v2);
-            Vec3f crossVec = Cross(wv1 - wv0, wv2 - wv0);
-            float area = 0.5f * Length(crossVec);
-            Normal3f wNorm = (area > 1e-10f)
-                                 ? (crossVec / (2.0f * area))
-                                 : Normalize(TransformNormalInvT3x4(inv.m.data(), ts.geomNormal));
-            if (flipDet && area > 1e-10f) {
-                wNorm = -wNorm;
-            }
-
-            Vec3f emission(0.0f);
-            int32_t emissiveTexId = -1;
-            bool doubleSided = false;
-            int32_t spdId = -1;
-            if (ts.matId < scene.materials.size()) {
-                const GpuMaterial& mat = scene.materials[ts.matId];
-                doubleSided = (mat.flags & kMatFlagDoubleSided) != 0u;
-                emissiveTexId = mat.emissiveTexId;
-            }
-            if (ts.matId < scene.materialExt.size()) {
-                const GpuMaterialExt& ext = scene.materialExt[ts.matId];
-                emission = ext.emissionColor * ext.emissionScale;
-            }
-
-            GpuAreaLight light{};
-            light.v0 = wv0;
-            light.v1 = wv1;
-            light.v2 = wv2;
-            light.normal = wNorm;
-            light.area = area;
-            light.radiance = emission;
-            light.uv0 = ts.uv0;
-            light.uv1 = ts.uv1;
-            light.uv2 = ts.uv2;
-            light.emissiveTexId = emissiveTexId;
-            light.spdId = spdId;
-            light.SetDoubleSided(doubleSided);
-            light.power = (doubleSided ? 2.0f : 1.0f) * kPi * area * Luminance(emission);
-            outAreaLights->push_back(light);
+            pushInstTriLight(bm.geom[triIdx], bm.shading[triIdx], xf, inv, flipDet,
+                             bm.shading[triIdx].matId);
         }
     }
 }
 
-void SceneResource::UpdateInstanceLightOffsets(const SceneData& scene) {
+void SceneResource::UpdateInstanceLightOffsets(const SceneData& scene,
+                                               const std::vector<HostInstanceDesc>& flatInstances) {
     std::vector<uint32_t> gpuOffsets;
     if (usingOptix_) {
-        if (!scene.instances.empty()) {
+        if (!flatInstances.empty()) {
             const uint32_t userBlasCount = static_cast<uint32_t>(scene.blasMeshes.size());
-            for (size_t ii = 0; ii < scene.instances.size(); ++ii) {
-                uint32_t bi = scene.instances[ii].blasIdx;
+            for (size_t ii = 0; ii < flatInstances.size(); ++ii) {
+                uint32_t bi = flatInstances[ii].blasIdx;
                 if (bi >= userBlasCount || scene.blasMeshes[bi].geom.empty()) continue;
                 uint32_t off = (ii < allInstLightOffsets_.size()) ? allInstLightOffsets_[ii] : 0u;
                 gpuOffsets.push_back(off);
@@ -607,7 +1227,8 @@ void SceneResource::UpdateLightCategoryProbs() {
     }
 }
 
-void SceneResource::BuildSpecularPrims(const SceneData& scene) {
+void SceneResource::BuildSpecularPrims(const SceneData& scene,
+                                       const std::vector<HostInstanceDesc>& flatInstances) {
     auto isSmoothSpec = [&](uint32_t mid) -> bool {
         if (mid >= scene.materials.size()) return false;
         const GpuMaterial& mat = scene.materials[mid];
@@ -629,7 +1250,7 @@ void SceneResource::BuildSpecularPrims(const SceneData& scene) {
         double cy = az * bx - ax * bz;
         double cz = ax * by - ay * bx;
         double area = 0.5 * std::sqrt(cx * cx + cy * cy + cz * cz);
-        if (area > 1e-10) {
+        if (area > 0.5 * kMinTriangleArea2) {
             prims.push_back(GpuSpecularPrim{primIdx, instIdx, 0.0f, 0.0f});
             areas.push_back(area);
         }
@@ -652,7 +1273,7 @@ void SceneResource::BuildSpecularPrims(const SceneData& scene) {
                 packedSize += static_cast<uint32_t>(mesh.geom.size());
             }
 
-            std::vector<HostInstanceDesc> allInstances = scene.instances;
+            std::vector<HostInstanceDesc> allInstances = flatInstances;
             if (hasStatic) {
                 allInstances.push_back(HostInstanceDesc{userBlasCount, Mat4f::Identity()});
             }
@@ -665,7 +1286,10 @@ void SceneResource::BuildSpecularPrims(const SceneData& scene) {
                     (desc.blasIdx < userBlasCount) ? scene.blasMeshes[desc.blasIdx] : scene.mesh;
                 uint32_t off = blasTriOffsets[desc.blasIdx];
                 for (uint32_t li = 0u; li < static_cast<uint32_t>(mesh.shading.size()); ++li) {
-                    if (!isSmoothSpec(mesh.shading[li].matId)) continue;
+                    uint32_t effMat = (desc.materialOverride != kNoMaterialOverride)
+                                          ? desc.materialOverride
+                                          : mesh.shading[li].matId;
+                    if (!isSmoothSpec(effMat)) continue;
                     const TriGeom& tg = mesh.geom[li];
                     Point3f v0 = desc.objToWorld.TransformPoint(tg.v0);
                     Point3f v1 = desc.objToWorld.TransformPoint(tg.v1);
@@ -694,13 +1318,18 @@ void SceneResource::BuildSpecularPrims(const SceneData& scene) {
                 }
                 if (seenInst[inst.instanceId] != 0u) continue;
                 seenInst[inst.instanceId] = 1u;
+                uint32_t ovMat = (inst.instanceId < flatInstances.size())
+                                     ? flatInstances[inst.instanceId].materialOverride
+                                     : kNoMaterialOverride;
                 uint32_t triStart = inst.blasTriOffset;
                 auto it = std::upper_bound(sortedStarts.begin(), sortedStarts.end(), triStart);
                 uint32_t triEnd =
                     (it != sortedStarts.end()) ? *it : static_cast<uint32_t>(tl.triShading.size());
                 triEnd = std::min(triEnd, static_cast<uint32_t>(tl.triShading.size()));
                 for (uint32_t t = triStart; t < triEnd; ++t) {
-                    if (!isSmoothSpec(tl.triShading[t].matId)) continue;
+                    uint32_t effMat =
+                        (ovMat != kNoMaterialOverride) ? ovMat : tl.triShading[t].matId;
+                    if (!isSmoothSpec(effMat)) continue;
                     const TriGeom& tg = tl.triGeom[t];
                     Point3f v0 = TransformPoint3x4(inst.objToWorld, tg.v0);
                     Point3f v1 = TransformPoint3x4(inst.objToWorld, tg.v1);
@@ -763,10 +1392,7 @@ void SceneResource::BuildSpecularPrims(const SceneData& scene) {
     }
 }
 
-void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
-                          const std::string& bvhCachePath, RayTraceBackend requestedBackend) {
-    RebuildAccel(scene, bvhCachePath, requestedBackend);
-
+void SceneResource::UpdateMaterials(const SceneData& scene) {
     std::vector<GpuMaterial> mats = scene.materials;
     if (!scene.materialExt.empty()) {
         std::vector<GpuMaterialExt> exts = scene.materialExt;
@@ -846,6 +1472,13 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
             }
         }
     }
+}
+
+void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
+                          const std::string& bvhCachePath, RayTraceBackend requestedBackend,
+                          bool useGpuLbvh) {
+    RebuildAccel(scene, bvhCachePath, requestedBackend, useGpuLbvh);
+    UpdateMaterials(scene);
     textures_.BuildAndUpload(scene.textures, maxTextureDim);
     infiniteLightRes_.clear();
     usePhysicalSky_ = false;
@@ -942,20 +1575,9 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
 
     UpdateLightCategoryProbs();
 
-    curveCount_ = static_cast<uint32_t>(scene.curves.size());
-    if (curveCount_ > 0u) {
-        dCurves_.Upload(scene.curves);
-    } else {
-        dCurves_.Free();
-    }
-    spherePrimCount_ = static_cast<uint32_t>(scene.spherePrims.size());
-    if (spherePrimCount_ > 0u) {
-        dSpherePrims_.Upload(scene.spherePrims);
-    } else {
-        dSpherePrims_.Free();
-    }
-
-    BuildSpecularPrims(scene);
+    std::vector<HostInstanceDesc> flatInstances;
+    FlattenInstanceHierarchies(scene, &flatInstances);
+    BuildSpecularPrims(scene, flatInstances);
 
     proceduralNodeCount_ = static_cast<uint32_t>(scene.proceduralNodes.size());
     if (proceduralNodeCount_ > 0u) {
@@ -1030,6 +1652,7 @@ DeviceSceneView SceneResource::View() const {
         v.bvhNodes = nullptr;
         v.tlasNodes = nullptr;
         v.instances = optix_.DeviceInstances();
+        v.instExtRes = hasInstanceExtRes_ ? dInstanceExtRes_.Data() : nullptr;
         v.instanceCount = optix_.InstanceCount();
         v.triGeom = optix_.DeviceTriGeom();
         v.triShading = optix_.DeviceTriShading();
@@ -1038,6 +1661,7 @@ DeviceSceneView SceneResource::View() const {
         v.bvhNodes = accel_.DeviceNodes();
         v.tlasNodes = accel_.DeviceTLASNodes();
         v.instances = accel_.DeviceInstances();
+        v.instExtRes = hasInstanceExtRes_ ? dInstanceExtRes_.Data() : nullptr;
         v.instanceCount = accel_.InstanceCount();
         v.triGeom = accel_.DeviceTriGeom();
         v.triShading = accel_.DeviceTriShading();
@@ -1086,6 +1710,7 @@ DeviceSceneView SceneResource::View() const {
     v.curveCount = curveCount_;
     v.spherePrims = dSpherePrims_.Data();
     v.spherePrimCount = spherePrimCount_;
+    v.extraPrimRes = hasExtraPrimResources_ ? dExtraPrimResources_.Data() : nullptr;
     v.triMotion = usingOptix_ ? optix_.DeviceTriMotion() : accel_.DeviceTriMotion();
     v.motionRes = hasGeomMotionBlur_ ? dMotionResources_.Data() : nullptr;
     v.hasGeomMotionBlur = hasGeomMotionBlur_ ? 1u : 0u;

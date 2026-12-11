@@ -44,9 +44,20 @@ PBRT_HD uint32_t UnpackRayFlags(uint32_t packed) {
     return packed & ~kPixelIdxMask;
 }
 PBRT_HD uint32_t PackRayDepthState(uint32_t surfaceDepth, uint32_t passThroughCount,
-                                   uint32_t volDepth = 0u) {
+                                   uint32_t volDepth = 0u, uint8_t rayVisMask = 0xFFu) {
     return (surfaceDepth & 0xFFu) | ((passThroughCount & 0xFFu) << 8u) |
-           ((volDepth & 0xFFu) << 16u);
+           ((volDepth & 0xFFu) << 16u) | (static_cast<uint32_t>(rayVisMask) << 24u);
+}
+PBRT_HD uint32_t MakeRayDepthState(uint32_t surfaceDepth, uint32_t passThroughCount,
+                                   uint32_t volDepth = 0u, uint8_t rayVisMask = 0xFFu) {
+    return PackRayDepthState(surfaceDepth, passThroughCount, volDepth, rayVisMask);
+}
+PBRT_HD uint8_t GetRayVisMask(uint32_t depthState) {
+    uint32_t m = (depthState >> 24u) & 0xFFu;
+    return (m == 0u) ? 0xFFu : static_cast<uint8_t>(m);
+}
+PBRT_HD uint32_t WithRayVisMask(uint32_t depthState, uint8_t rayVisMask) {
+    return (depthState & 0x00FFFFFFu) | (static_cast<uint32_t>(rayVisMask) << 24u);
 }
 PBRT_HD uint32_t UnpackSurfaceDepth(uint32_t depthState) {
     return depthState & 0xFFu;

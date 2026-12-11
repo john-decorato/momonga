@@ -6,6 +6,8 @@
 #include "materials/microfacet.cuh"
 #include "media/volume_grid.hpp"
 #include "scene/loaders/ply_loader.hpp"
+#include "scene/scene_geometry.hpp"
+#include "scene/subdiv_displace.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1278,6 +1280,48 @@ struct GraphicsState {
     std::string outsideMedium;
 };
 
+struct PbrtMatDisplacement {
+    std::string texRef;
+    std::string filePath;
+    float scale = 1.0f;
+    float midlevel = 0.5f;
+    bool valid = false;
+};
+
+PbrtMatDisplacement ExtractPbrtDisplacement(const ParamMap& params) {
+    PbrtMatDisplacement d{};
+    d.texRef = GetTextureRef(params, "displacement");
+    if (d.texRef.empty()) {
+        d.filePath = GetString(params, "displacement");
+    }
+    if (!d.texRef.empty() || !d.filePath.empty()) {
+        d.scale = GetFloat(params, "displacementscale", 1.0f);
+        d.midlevel = GetFloat(params, "displacementmidlevel", 0.5f);
+        d.valid = true;
+    }
+    return d;
+}
+
+bool ResolvePbrtDisplacementTexture(const PbrtMatDisplacement& d, const PbrtTexMap& texMap,
+                                    const std::filesystem::path& baseDir, HostTexture* outTex) {
+    if (!d.valid || outTex == nullptr) return false;
+    if (!d.texRef.empty()) {
+        auto it = texMap.find(d.texRef);
+        if (it != texMap.end() && it->second.hasImage && it->second.image.Valid()) {
+            *outTex = it->second.image;
+            return true;
+        }
+    }
+    const std::string& raw = !d.filePath.empty() ? d.filePath : d.texRef;
+    if (raw.empty()) return false;
+    std::filesystem::path p(raw);
+    if (p.is_relative() && !baseDir.empty()) {
+        std::filesystem::path resolved = baseDir / p;
+        if (LoadTextureFromFile(resolved.string(), false, outTex)) return true;
+    }
+    return LoadTextureFromFile(raw, false, outTex);
+}
+
 void EmitTriTarget(SceneData* out, std::vector<ObjectTri>* objCapture, const Point3f& v0,
                    const Point3f& v1, const Point3f& v2, const Normal3f& n0, const Normal3f& n1,
                    const Normal3f& n2, const Vec2f& uv0, const Vec2f& uv1, const Vec2f& uv2,
@@ -1310,6 +1354,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
     std::vector<Mat4f> xformStack;
 
     std::unordered_map<std::string, uint32_t> namedMaterials;
+    std::unordered_map<uint32_t, PbrtMatDisplacement> matDisplacements;
     std::unordered_map<std::string, uint32_t> namedMedia;
     std::map<std::tuple<uint32_t, int32_t, int32_t>, uint32_t> mediumMatCache;
     PbrtTexMap texMap;
@@ -2022,8 +2067,10 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             std::string name = (pos < tokens.size()) ? tokens[pos++].text : "";
             ParamMap params = ParseParams(tokens, pos);
             std::string type = GetString(params, "type", "matte");
-            namedMaterials[name] =
-                BuildPbrtMaterial(type, params, baseDir, texMap, namedMaterials, out);
+            uint32_t mid = BuildPbrtMaterial(type, params, baseDir, texMap, namedMaterials, out);
+            namedMaterials[name] = mid;
+            PbrtMatDisplacement md = ExtractPbrtDisplacement(params);
+            if (md.valid) matDisplacements[mid] = std::move(md);
         } else if (cmd == "NamedMaterial") {
             std::string name = (pos < tokens.size()) ? tokens[pos++].text : "";
             auto mit = namedMaterials.find(name);
@@ -2035,6 +2082,8 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             ParamMap params = ParseParams(tokens, pos);
             state.currentMatId =
                 BuildPbrtMaterial(type, params, baseDir, texMap, namedMaterials, out);
+            PbrtMatDisplacement md = ExtractPbrtDisplacement(params);
+            if (md.valid) matDisplacements[state.currentMatId] = std::move(md);
         } else if (cmd == "AreaLightSource") {
             if (pos < tokens.size() && tokens[pos].kind == Token::Kind::kString) ++pos;
             ParamMap params = ParseParams(tokens, pos);
@@ -2322,6 +2371,8 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             }
 
             size_t prevAreaCount = out->areaLights.size();
+            size_t prevTriCount = out->mesh.geom.size();
+            size_t prevObjTriCount = (objCapture != nullptr) ? objCapture->size() : 0u;
             if (stype == "plymesh") {
                 std::string fname = GetString(params, "filename");
                 if (!fname.empty()) {
@@ -2398,9 +2449,8 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                         const Point3f& v0 = xPos[i0];
                         const Point3f& v1 = xPos[i1];
                         const Point3f& v2 = xPos[i2];
-                        Vec3f gn = Cross(v1 - v0, v2 - v0);
-                        if (LengthSquared(gn) < 1e-16f) continue;
-                        Normal3f flatN = Normalize(gn);
+                        Normal3f flatN;
+                        if (!ComputeTriangleGeomNormal(v0, v1, v2, &flatN)) continue;
                         Normal3f n0 = xNorm.empty() ? flatN : xNorm[i0];
                         Normal3f n1 = xNorm.empty() ? flatN : xNorm[i1];
                         Normal3f n2 = xNorm.empty() ? flatN : xNorm[i2];
@@ -2408,96 +2458,419 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                                       uvs[i2], shapeMatId, state.areaLightEmission);
                     }
                 }
-            } else if (stype == "sphere") {
-                float radius = GetFloat(params, "radius", 1.0f);
-                constexpr int kSegU = 48;
-                constexpr int kSegV = 24;
-                Mat4f inv = state.ctm.Inverse();
-                for (int iv = 0; iv < kSegV; ++iv) {
-                    float v0 = static_cast<float>(iv) / static_cast<float>(kSegV);
-                    float v1 = static_cast<float>(iv + 1) / static_cast<float>(kSegV);
-                    for (int iu = 0; iu < kSegU; ++iu) {
-                        float u0 = static_cast<float>(iu) / static_cast<float>(kSegU);
-                        float u1 = static_cast<float>(iu + 1) / static_cast<float>(kSegU);
-                        auto pt = [&](float u, float v) {
-                            float phi = 2.0f * kPi * u;
-                            float theta = kPi * v;
-                            float st = sinf(theta);
-                            Vec3f d(st * cosf(phi), cosf(theta), st * sinf(phi));
-                            Normal3f n = state.ctm.TransformNormal(d, inv);
-                            if (state.reverseOrientation) n = -n;
-                            return std::pair<Point3f, Normal3f>{
-                                state.ctm.TransformPoint(d * radius), n};
-                        };
-                        auto [p00, n00] = pt(u0, v0);
-                        auto [p10, n10] = pt(u1, v0);
-                        auto [p11, n11] = pt(u1, v1);
-                        auto [p01, n01] = pt(u0, v1);
-                        auto emit = [&](const Point3f& a, const Point3f& b, const Point3f& c,
-                                        const Normal3f& na, const Normal3f& nb, const Normal3f& nc,
-                                        const Vec2f& ta, const Vec2f& tb, const Vec2f& tc) {
-                            Vec3f gn = Cross(b - a, c - a);
-                            if (LengthSquared(gn) < 1e-16f) return;
-                            if (Dot(gn, na + nb + nc) < 0.0f) {
-                                EmitTriTarget(out, objCapture, a, c, b, na, nc, nb, ta, tc, tb,
+            } else if (stype == "loopsubdiv") {
+                auto pit = params.find("P");
+                auto iit = params.find("indices");
+                if (pit != params.end() && iit != params.end()) {
+                    const auto& P = pit->second.floats;
+                    const auto& Idx = iit->second.ints;
+                    const size_t numVerts = P.size() / 3u;
+                    int levels = GetInt(params, "levels", GetInt(params, "nlevels", 3));
+                    levels = std::max(0, levels);
+
+                    HostPolyMesh poly;
+                    poly.positions.resize(numVerts);
+                    for (size_t v = 0u; v < numVerts; ++v) {
+                        poly.positions[v] = Point3f(P[v * 3u + 0u], P[v * 3u + 1u], P[v * 3u + 2u]);
+                    }
+
+                    const auto nit = params.find("N");
+                    const bool hasN =
+                        (nit != params.end() && nit->second.floats.size() >= numVerts * 3u);
+                    auto uvit = params.find("uv");
+                    if (uvit == params.end()) uvit = params.find("st");
+                    const bool hasUv =
+                        (uvit != params.end() && uvit->second.floats.size() >= numVerts * 2u);
+
+                    for (size_t t = 0u; t + 2u < Idx.size(); t += 3u) {
+                        int i0 = Idx[t + 0u];
+                        int i1 = Idx[t + 1u];
+                        int i2 = Idx[t + 2u];
+                        if (i0 < 0 || i1 < 0 || i2 < 0) continue;
+                        if (static_cast<size_t>(i0) >= numVerts ||
+                            static_cast<size_t>(i1) >= numVerts ||
+                            static_cast<size_t>(i2) >= numVerts) {
+                            continue;
+                        }
+                        if (flipWinding) std::swap(i1, i2);
+                        poly.faceVertexCounts.push_back(3u);
+                        poly.faceVertexIndices.push_back(static_cast<uint32_t>(i0));
+                        poly.faceVertexIndices.push_back(static_cast<uint32_t>(i1));
+                        poly.faceVertexIndices.push_back(static_cast<uint32_t>(i2));
+                        poly.faceMatIds.push_back(shapeMatId);
+                        if (hasN) {
+                            for (int vi : {i0, i1, i2}) {
+                                size_t vu = static_cast<size_t>(vi);
+                                poly.fvNormals.push_back(
+                                    Normalize(Normal3f(nit->second.floats[vu * 3u + 0u],
+                                                       nit->second.floats[vu * 3u + 1u],
+                                                       nit->second.floats[vu * 3u + 2u])));
+                            }
+                        }
+                        if (hasUv) {
+                            for (int vi : {i0, i1, i2}) {
+                                size_t vu = static_cast<size_t>(vi);
+                                poly.fvUvs.emplace_back(uvit->second.floats[vu * 2u + 0u],
+                                                        uvit->second.floats[vu * 2u + 1u]);
+                            }
+                        }
+                    }
+
+                    SubdivOptions sOpts;
+                    sOpts.scheme = SubdivScheme::kLoop;
+                    sOpts.levels = static_cast<uint32_t>(levels);
+                    sOpts.preserveHardEdges = hasN;
+                    HostPolyMesh subPoly = SubdivideLoopPolyMesh(poly, sOpts);
+                    HostTriangleMesh triMesh =
+                        TriangulatePolyMesh(subPoly, sOpts.preserveHardEdges);
+
+                    Mat4f inv = state.ctm.Inverse();
+                    for (size_t k = 0u; k < triMesh.geom.size(); ++k) {
+                        const TriGeom& tg = triMesh.geom[k];
+                        const TriShading& ts = triMesh.shading[k];
+                        Point3f v0 = state.ctm.TransformPoint(tg.v0);
+                        Point3f v1 = state.ctm.TransformPoint(tg.v1);
+                        Point3f v2 = state.ctm.TransformPoint(tg.v2);
+                        Normal3f n0 = state.ctm.TransformNormal(ts.n0, inv);
+                        Normal3f n1 = state.ctm.TransformNormal(ts.n1, inv);
+                        Normal3f n2 = state.ctm.TransformNormal(ts.n2, inv);
+                        if (state.reverseOrientation) {
+                            n0 = -n0;
+                            n1 = -n1;
+                            n2 = -n2;
+                        }
+                        EmitTriTarget(out, objCapture, v0, v1, v2, n0, n1, n2, ts.uv0, ts.uv1,
+                                      ts.uv2, shapeMatId, state.areaLightEmission);
+                    }
+                }
+            } else {
+                auto pushExtraTransform = [&](const Mat4f& o2w) -> uint32_t {
+                    uint32_t idx = static_cast<uint32_t>(out->extraPrimTransforms.size());
+                    GpuExtraPrimTransform xf{};
+                    Mat4f inv = o2w.Inverse();
+                    for (int k = 0; k < 12; ++k) {
+                        xf.objToWorld[k] = o2w.m[k];
+                        xf.worldToObj[k] = inv.m[k];
+                    }
+                    out->extraPrimTransforms.push_back(xf);
+                    return idx;
+                };
+                if (stype == "sphere") {
+                    float radius = GetFloat(params, "radius", 1.0f);
+                    float zmin = GetFloat(params, "zmin", -radius);
+                    float zmax = GetFloat(params, "zmax", radius);
+                    float phimaxDeg = GetFloat(params, "phimax", 360.0f);
+                    const bool isPartial = (zmin > -radius + 1e-5f || zmax < radius - 1e-5f ||
+                                            phimaxDeg < 360.0f - 1e-3f);
+                    if (isPartial && objCapture == nullptr &&
+                        Luminance(state.areaLightEmission) <= 0.0f) {
+                        GpuAnalyticPrim ap{};
+                        ap.type = static_cast<uint32_t>(AnalyticPrimType::kPartialSphere);
+                        ap.matId = shapeMatId;
+                        ap.flags = state.reverseOrientation ? kAnalyticFlagReverseOrientation : 0u;
+                        ap.objectId = 0u;
+                        ap.p0 = radius;
+                        ap.p1 = zmin;
+                        ap.p2 = zmax;
+                        ap.p3 = Radians(phimaxDeg);
+                        ap.transformIdx = pushExtraTransform(state.ctm);
+                        ap.motionIdx = 0xFFFFFFFFu;
+                        out->analyticPrims.push_back(ap);
+                    } else {
+                        constexpr int kSegU = 48;
+                        constexpr int kSegV = 24;
+                        Mat4f inv = state.ctm.Inverse();
+                        for (int iv = 0; iv < kSegV; ++iv) {
+                            float v0 = static_cast<float>(iv) / static_cast<float>(kSegV);
+                            float v1 = static_cast<float>(iv + 1) / static_cast<float>(kSegV);
+                            for (int iu = 0; iu < kSegU; ++iu) {
+                                float u0 = static_cast<float>(iu) / static_cast<float>(kSegU);
+                                float u1 = static_cast<float>(iu + 1) / static_cast<float>(kSegU);
+                                auto pt = [&](float u, float v) {
+                                    float phi = 2.0f * kPi * u;
+                                    float theta = kPi * v;
+                                    float st = sinf(theta);
+                                    Vec3f d(st * cosf(phi), cosf(theta), st * sinf(phi));
+                                    Normal3f n = state.ctm.TransformNormal(d, inv);
+                                    if (state.reverseOrientation) n = -n;
+                                    return std::pair<Point3f, Normal3f>{
+                                        state.ctm.TransformPoint(d * radius), n};
+                                };
+                                auto [p00, n00] = pt(u0, v0);
+                                auto [p10, n10] = pt(u1, v0);
+                                auto [p11, n11] = pt(u1, v1);
+                                auto [p01, n01] = pt(u0, v1);
+                                auto emit = [&](const Point3f& a, const Point3f& b,
+                                                const Point3f& c, const Normal3f& na,
+                                                const Normal3f& nb, const Normal3f& nc,
+                                                const Vec2f& ta, const Vec2f& tb, const Vec2f& tc) {
+                                    Normal3f gn;
+                                    if (!ComputeTriangleGeomNormal(a, b, c, &gn)) return;
+                                    if (Dot(gn, na + nb + nc) < 0.0f) {
+                                        EmitTriTarget(out, objCapture, a, c, b, na, nc, nb, ta, tc,
+                                                      tb, shapeMatId, state.areaLightEmission);
+                                    } else {
+                                        EmitTriTarget(out, objCapture, a, b, c, na, nb, nc, ta, tb,
+                                                      tc, shapeMatId, state.areaLightEmission);
+                                    }
+                                };
+                                if (iv > 0)
+                                    emit(p00, p11, p10, n00, n11, n10, {u0, v0}, {u1, v1},
+                                         {u1, v0});
+                                if (iv < kSegV - 1)
+                                    emit(p00, p01, p11, n00, n01, n11, {u0, v0}, {u0, v1},
+                                         {u1, v1});
+                            }
+                        }
+                    }
+                } else if (stype == "curve") {
+                    auto pit = params.find("P");
+                    float w0 = GetFloat(params, "width0", GetFloat(params, "width", 0.02f));
+                    float w1 = GetFloat(params, "width1", GetFloat(params, "width", 0.005f));
+                    std::string basisStr = ToLower(GetString(params, "basis", "bezier"));
+                    std::string typeStr = ToLower(GetString(params, "type", "cylinder"));
+                    CurveBasis basis = CurveBasis::kBezier;
+                    if (basisStr == "bspline") {
+                        basis = CurveBasis::kBSpline;
+                    } else if (basisStr == "catmullrom" || basisStr == "catmull-rom") {
+                        basis = CurveBasis::kCatmullRom;
+                    }
+                    CurveType ctype = CurveType::kCylinder;
+                    if (typeStr == "flat") {
+                        ctype = CurveType::kFlat;
+                    } else if (typeStr == "ribbon") {
+                        ctype = CurveType::kRibbon;
+                    }
+                    auto nit = params.find("N");
+                    const bool hasRibbonN = (ctype == CurveType::kRibbon && nit != params.end() &&
+                                             nit->second.floats.size() >= 6);
+                    Mat4f inv = state.ctm.Inverse();
+                    if (pit != params.end() && pit->second.floats.size() >= 12) {
+                        const auto& P = pit->second.floats;
+                        const size_t stride = (basis == CurveBasis::kBezier) ? 9u : 3u;
+                        const size_t nSegs = (P.size() - 12u) / stride + 1u;
+                        for (size_t seg = 0; seg < nSegs; ++seg) {
+                            size_t k = seg * stride;
+                            if (k + 11 >= P.size()) break;
+                            float u0 = static_cast<float>(seg) / static_cast<float>(nSegs);
+                            float u1 = static_cast<float>(seg + 1u) / static_cast<float>(nSegs);
+                            GpuCurve cv{};
+                            cv.p0 = state.ctm.TransformPoint(Point3f(P[k + 0], P[k + 1], P[k + 2]));
+                            cv.p1 = state.ctm.TransformPoint(Point3f(P[k + 3], P[k + 4], P[k + 5]));
+                            cv.p2 = state.ctm.TransformPoint(Point3f(P[k + 6], P[k + 7], P[k + 8]));
+                            cv.p3 =
+                                state.ctm.TransformPoint(Point3f(P[k + 9], P[k + 10], P[k + 11]));
+                            cv.w0 = Lerp(u0, w0, w1);
+                            cv.w1 = Lerp(u1, w0, w1);
+                            cv.matId = shapeMatId;
+                            cv.flags = PackCurveFlags(basis, ctype);
+                            if (hasRibbonN || !out->curveExts.empty()) {
+                                GpuCurveExt defExt{};
+                                defExt.n0 = Normal3f(0.0f, 1.0f, 0.0f);
+                                defExt.transformIdx = 0xFFFFFFFFu;
+                                defExt.n1 = Normal3f(0.0f, 1.0f, 0.0f);
+                                defExt.motionIdx = 0xFFFFFFFFu;
+                                if (out->curveExts.size() < out->curves.size()) {
+                                    out->curveExts.resize(out->curves.size(), defExt);
+                                }
+                                GpuCurveExt ext = defExt;
+                                if (hasRibbonN) {
+                                    const auto& N = nit->second.floats;
+                                    size_t nCount = N.size() / 3u;
+                                    size_t idx0 = std::min(seg, nCount - 1u);
+                                    size_t idx1 = std::min(seg + 1u, nCount - 1u);
+                                    ext.n0 = state.ctm.TransformNormal(
+                                        Normal3f(N[idx0 * 3 + 0], N[idx0 * 3 + 1], N[idx0 * 3 + 2]),
+                                        inv);
+                                    ext.n1 = state.ctm.TransformNormal(
+                                        Normal3f(N[idx1 * 3 + 0], N[idx1 * 3 + 1], N[idx1 * 3 + 2]),
+                                        inv);
+                                }
+                                out->curveExts.push_back(ext);
+                            }
+                            out->curves.push_back(cv);
+                        }
+                    }
+                } else if (stype == "cylinder") {
+                    float radius = GetFloat(params, "radius", 1.0f);
+                    float zmin = GetFloat(params, "zmin", -1.0f);
+                    float zmax = GetFloat(params, "zmax", 1.0f);
+                    float phimaxDeg = GetFloat(params, "phimax", 360.0f);
+                    GpuAnalyticPrim ap{};
+                    ap.type = static_cast<uint32_t>(AnalyticPrimType::kCylinder);
+                    ap.matId = shapeMatId;
+                    ap.flags = state.reverseOrientation ? kAnalyticFlagReverseOrientation : 0u;
+                    ap.objectId = 0u;
+                    ap.p0 = radius;
+                    ap.p1 = zmin;
+                    ap.p2 = zmax;
+                    ap.p3 = Radians(phimaxDeg);
+                    ap.transformIdx = pushExtraTransform(state.ctm);
+                    ap.motionIdx = 0xFFFFFFFFu;
+                    out->analyticPrims.push_back(ap);
+                } else if (stype == "cone") {
+                    float radius = GetFloat(params, "radius", 1.0f);
+                    float height = GetFloat(params, "height", 1.0f);
+                    float phimaxDeg = GetFloat(params, "phimax", 360.0f);
+                    GpuAnalyticPrim ap{};
+                    ap.type = static_cast<uint32_t>(AnalyticPrimType::kCone);
+                    ap.matId = shapeMatId;
+                    ap.flags = state.reverseOrientation ? kAnalyticFlagReverseOrientation : 0u;
+                    ap.objectId = 0u;
+                    ap.p0 = radius;
+                    ap.p1 = height;
+                    ap.p2 = Radians(phimaxDeg);
+                    ap.p3 = 0.0f;
+                    ap.transformIdx = pushExtraTransform(state.ctm);
+                    ap.motionIdx = 0xFFFFFFFFu;
+                    out->analyticPrims.push_back(ap);
+                } else if (stype == "paraboloid") {
+                    float radius = GetFloat(params, "radius", 1.0f);
+                    float zmin = GetFloat(params, "zmin", 0.0f);
+                    float zmax = GetFloat(params, "zmax", 1.0f);
+                    float phimaxDeg = GetFloat(params, "phimax", 360.0f);
+                    GpuAnalyticPrim ap{};
+                    ap.type = static_cast<uint32_t>(AnalyticPrimType::kParaboloid);
+                    ap.matId = shapeMatId;
+                    ap.flags = state.reverseOrientation ? kAnalyticFlagReverseOrientation : 0u;
+                    ap.objectId = 0u;
+                    ap.p0 = radius;
+                    ap.p1 = zmin;
+                    ap.p2 = zmax;
+                    ap.p3 = Radians(phimaxDeg);
+                    ap.transformIdx = pushExtraTransform(state.ctm);
+                    ap.motionIdx = 0xFFFFFFFFu;
+                    out->analyticPrims.push_back(ap);
+                } else if (stype == "disk") {
+                    float radius = GetFloat(params, "radius", 1.0f);
+                    float height = GetFloat(params, "height", 0.0f);
+                    float innerRadius = GetFloat(params, "innerradius", 0.0f);
+                    float phimaxDeg = GetFloat(params, "phimax", 360.0f);
+                    const bool isPartialDisk = (innerRadius > 1e-5f || phimaxDeg < 360.0f - 1e-3f);
+                    if (isPartialDisk && objCapture == nullptr &&
+                        Luminance(state.areaLightEmission) <= 0.0f) {
+                        GpuAnalyticPrim ap{};
+                        ap.type = static_cast<uint32_t>(AnalyticPrimType::kDisk);
+                        ap.matId = shapeMatId;
+                        ap.flags = state.reverseOrientation ? kAnalyticFlagReverseOrientation : 0u;
+                        ap.objectId = 0u;
+                        ap.p0 = height;
+                        ap.p1 = radius;
+                        ap.p2 = innerRadius;
+                        ap.p3 = Radians(phimaxDeg);
+                        ap.transformIdx = pushExtraTransform(state.ctm);
+                        ap.motionIdx = 0xFFFFFFFFu;
+                        out->analyticPrims.push_back(ap);
+                    } else {
+                        constexpr int kSeg = 32;
+                        Mat4f inv = state.ctm.Inverse();
+                        Point3f center = state.ctm.TransformPoint(Point3f(0.0f, 0.0f, height));
+                        Normal3f n = state.ctm.TransformNormal(
+                            Normal3f(0.0f, 0.0f, state.reverseOrientation ? -1.0f : 1.0f), inv);
+                        for (int i = 0; i < kSeg; ++i) {
+                            float a0 =
+                                2.0f * kPi * static_cast<float>(i) / static_cast<float>(kSeg);
+                            float a1 =
+                                2.0f * kPi * static_cast<float>(i + 1) / static_cast<float>(kSeg);
+                            Point3f p0 = state.ctm.TransformPoint(
+                                Point3f(radius * cosf(a0), radius * sinf(a0), height));
+                            Point3f p1 = state.ctm.TransformPoint(
+                                Point3f(radius * cosf(a1), radius * sinf(a1), height));
+                            if (flipWinding) {
+                                EmitTriTarget(out, objCapture, center, p1, p0, n, n, n,
+                                              {0.5f, 0.5f},
+                                              {0.5f + 0.5f * cosf(a1), 0.5f + 0.5f * sinf(a1)},
+                                              {0.5f + 0.5f * cosf(a0), 0.5f + 0.5f * sinf(a0)},
                                               shapeMatId, state.areaLightEmission);
                             } else {
-                                EmitTriTarget(out, objCapture, a, b, c, na, nb, nc, ta, tb, tc,
+                                EmitTriTarget(out, objCapture, center, p0, p1, n, n, n,
+                                              {0.5f, 0.5f},
+                                              {0.5f + 0.5f * cosf(a0), 0.5f + 0.5f * sinf(a0)},
+                                              {0.5f + 0.5f * cosf(a1), 0.5f + 0.5f * sinf(a1)},
                                               shapeMatId, state.areaLightEmission);
                             }
-                        };
-                        if (iv > 0)
-                            emit(p00, p11, p10, n00, n11, n10, {u0, v0}, {u1, v1}, {u1, v0});
-                        if (iv < kSegV - 1)
-                            emit(p00, p01, p11, n00, n01, n11, {u0, v0}, {u0, v1}, {u1, v1});
-                    }
-                }
-            } else if (stype == "curve") {
-                auto pit = params.find("P");
-                float w0 = GetFloat(params, "width0", GetFloat(params, "width", 0.02f));
-                float w1 = GetFloat(params, "width1", GetFloat(params, "width", 0.005f));
-                if (pit != params.end() && pit->second.floats.size() >= 12) {
-                    const auto& P = pit->second.floats;
-                    for (size_t k = 0; k + 11 < P.size(); k += 9) {
-                        GpuCurve cv{};
-                        cv.p0 = state.ctm.TransformPoint(Point3f(P[k + 0], P[k + 1], P[k + 2]));
-                        cv.p1 = state.ctm.TransformPoint(Point3f(P[k + 3], P[k + 4], P[k + 5]));
-                        cv.p2 = state.ctm.TransformPoint(Point3f(P[k + 6], P[k + 7], P[k + 8]));
-                        cv.p3 = state.ctm.TransformPoint(Point3f(P[k + 9], P[k + 10], P[k + 11]));
-                        cv.w0 = w0;
-                        cv.w1 = w1;
-                        cv.matId = shapeMatId;
-                        out->curves.push_back(cv);
-                    }
-                }
-            } else if (stype == "disk") {
-                float radius = GetFloat(params, "radius", 1.0f);
-                float height = GetFloat(params, "height", 0.0f);
-                constexpr int kSeg = 32;
-                Mat4f inv = state.ctm.Inverse();
-                Point3f center = state.ctm.TransformPoint(Point3f(0.0f, 0.0f, height));
-                Normal3f n = state.ctm.TransformNormal(
-                    Normal3f(0.0f, 0.0f, state.reverseOrientation ? -1.0f : 1.0f), inv);
-                for (int i = 0; i < kSeg; ++i) {
-                    float a0 = 2.0f * kPi * static_cast<float>(i) / static_cast<float>(kSeg);
-                    float a1 = 2.0f * kPi * static_cast<float>(i + 1) / static_cast<float>(kSeg);
-                    Point3f p0 = state.ctm.TransformPoint(
-                        Point3f(radius * cosf(a0), radius * sinf(a0), height));
-                    Point3f p1 = state.ctm.TransformPoint(
-                        Point3f(radius * cosf(a1), radius * sinf(a1), height));
-                    if (flipWinding) {
-                        EmitTriTarget(out, objCapture, center, p1, p0, n, n, n, {0.5f, 0.5f},
-                                      {0.5f + 0.5f * cosf(a1), 0.5f + 0.5f * sinf(a1)},
-                                      {0.5f + 0.5f * cosf(a0), 0.5f + 0.5f * sinf(a0)}, shapeMatId,
-                                      state.areaLightEmission);
-                    } else {
-                        EmitTriTarget(out, objCapture, center, p0, p1, n, n, n, {0.5f, 0.5f},
-                                      {0.5f + 0.5f * cosf(a0), 0.5f + 0.5f * sinf(a0)},
-                                      {0.5f + 0.5f * cosf(a1), 0.5f + 0.5f * sinf(a1)}, shapeMatId,
-                                      state.areaLightEmission);
+                        }
                     }
                 }
             }
+            PbrtMatDisplacement shapeDisp = ExtractPbrtDisplacement(params);
+            if (!shapeDisp.valid) {
+                auto mdit = matDisplacements.find(shapeMatId);
+                if (mdit != matDisplacements.end()) {
+                    shapeDisp = mdit->second;
+                    if (params.find("displacementscale") != params.end()) {
+                        shapeDisp.scale = GetFloat(params, "displacementscale", shapeDisp.scale);
+                    }
+                }
+            }
+            if (shapeDisp.valid) {
+                HostTexture dispTex;
+                if (ResolvePbrtDisplacementTexture(shapeDisp, texMap, baseDir, &dispTex)) {
+                    DisplacementOptions dOpts;
+                    dOpts.scale = shapeDisp.scale;
+                    dOpts.midlevel = shapeDisp.midlevel;
+                    dOpts.recomputeNormals = true;
+                    if (objCapture == nullptr && out->mesh.geom.size() > prevTriCount) {
+                        size_t sliceN = out->mesh.geom.size() - prevTriCount;
+                        HostTriangleMesh slice;
+                        slice.geom.assign(out->mesh.geom.begin() +
+                                              static_cast<std::ptrdiff_t>(prevTriCount),
+                                          out->mesh.geom.end());
+                        slice.shading.assign(out->mesh.shading.begin() +
+                                                 static_cast<std::ptrdiff_t>(prevTriCount),
+                                             out->mesh.shading.end());
+                        DisplaceMesh(&slice, dispTex, dOpts);
+                        for (size_t k = 0u; k < sliceN; ++k) {
+                            out->mesh.geom[prevTriCount + k] = slice.geom[k];
+                            out->mesh.shading[prevTriCount + k] = slice.shading[k];
+                            int32_t lid = slice.shading[k].lightId;
+                            if (lid >= 0 && static_cast<size_t>(lid) < out->areaLights.size()) {
+                                GpuAreaLight& al = out->areaLights[static_cast<size_t>(lid)];
+                                al.v0 = slice.geom[k].v0;
+                                al.v1 = slice.geom[k].v1;
+                                al.v2 = slice.geom[k].v2;
+                                Vec3f gn;
+                                float a2 = 0.0f;
+                                if (ComputeTriangleGeomNormal(al.v0, al.v1, al.v2, &gn, &a2)) {
+                                    al.normal = gn;
+                                    al.area = 0.5f * a2;
+                                    al.power = (al.IsDoubleSided() ? 2.0f : 1.0f) * kPi * al.area *
+                                               Luminance(al.radiance);
+                                }
+                            }
+                        }
+                    } else if (objCapture != nullptr && objCapture->size() > prevObjTriCount) {
+                        size_t sliceN = objCapture->size() - prevObjTriCount;
+                        HostTriangleMesh slice;
+                        slice.geom.resize(sliceN);
+                        slice.shading.resize(sliceN);
+                        for (size_t k = 0u; k < sliceN; ++k) {
+                            const ObjectTri& ot = (*objCapture)[prevObjTriCount + k];
+                            slice.geom[k].v0 = ot.v0;
+                            slice.geom[k].v1 = ot.v1;
+                            slice.geom[k].v2 = ot.v2;
+                            slice.shading[k].n0 = ot.n0;
+                            slice.shading[k].n1 = ot.n1;
+                            slice.shading[k].n2 = ot.n2;
+                            slice.shading[k].uv0 = ot.uv0;
+                            slice.shading[k].uv1 = ot.uv1;
+                            slice.shading[k].uv2 = ot.uv2;
+                            slice.shading[k].matId = ot.matId;
+                        }
+                        DisplaceMesh(&slice, dispTex, dOpts);
+                        for (size_t k = 0u; k < sliceN; ++k) {
+                            ObjectTri& ot = (*objCapture)[prevObjTriCount + k];
+                            ot.v0 = slice.geom[k].v0;
+                            ot.v1 = slice.geom[k].v1;
+                            ot.v2 = slice.geom[k].v2;
+                            ot.n0 = slice.shading[k].n0;
+                            ot.n1 = slice.shading[k].n1;
+                            ot.n2 = slice.shading[k].n2;
+                        }
+                    }
+                }
+            }
+
             if (state.areaLightSpdId >= 0 && objCapture == nullptr) {
                 for (size_t li = prevAreaCount; li < out->areaLights.size(); ++li) {
                     out->areaLights[li].spdId = state.areaLightSpdId;
@@ -2507,7 +2880,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
     }
 
     return !out->mesh.geom.empty() || !out->curves.empty() || !out->spherePrims.empty() ||
-           !out->media.empty();
+           !out->analyticPrims.empty() || !out->media.empty();
 }
 
 } // namespace pbrt

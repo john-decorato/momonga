@@ -799,6 +799,21 @@ void CopyRowMajor3x4(const Mat4f& m, float dst[12]) {
     }
 }
 
+uint32_t PackGpuInstanceFlags(const HostInstanceDesc& desc) {
+    uint32_t flags =
+        (desc.objToWorld.Determinant3x3() < 0.0f) ? kInstFlagFlipWinding : kInstFlagNone;
+    if (desc.materialOverride != kNoMaterialOverride) {
+        flags |= kInstFlagHasMatOverride;
+    }
+    if (desc.forceAlphaTest) {
+        flags |= kInstFlagForceAlphaTest;
+    }
+    if (desc.visibilityMask != kVisAll) {
+        flags |= PackInstanceVisMask(desc.visibilityMask);
+    }
+    return flags;
+}
+
 Bounds3f TransformBounds3D(const Mat4f& m, const Bounds3f& b) {
     Bounds3f out;
     for (int mask = 0; mask < 8; ++mask) {
@@ -889,7 +904,6 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
         }
     }
 
-    uint32_t sourceTriPrefix = 0u;
     for (uint32_t bi = 0; bi < totalBlasSlots; ++bi) {
         const HostTriangleMesh& mesh = (bi < userBlasCount) ? blasMeshes[bi] : staticMesh;
         if (mesh.geom.empty()) continue;
@@ -924,10 +938,7 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
             n.triBaseIdx += triOff;
             result.blasNodes.push_back(n);
         }
-        for (TriGeom tg : blas.triGeom) {
-            tg.origTriIdx += sourceTriPrefix;
-            result.triGeom.push_back(tg);
-        }
+        result.triGeom.insert(result.triGeom.end(), blas.triGeom.begin(), blas.triGeom.end());
         result.triShading.insert(result.triShading.end(), blas.triShading.begin(),
                                  blas.triShading.end());
         if (anyExtra) {
@@ -963,7 +974,6 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
                                               TriNormalMotion{});
             }
         }
-        sourceTriPrefix += static_cast<uint32_t>(mesh.geom.size());
     }
 
     std::vector<HostInstanceDesc> allInstances = instances;
@@ -1009,7 +1019,7 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
         CopyRowMajor3x4(desc.objToWorld, gi.objToWorld);
         gi.blasNodeOffset = blasNodeOffsets[desc.blasIdx];
         gi.blasTriOffset = blasTriOffsets[desc.blasIdx];
-        gi.flags = (desc.objToWorld.Determinant3x3() < 0.0f) ? kInstFlagFlipWinding : kInstFlagNone;
+        gi.flags = PackGpuInstanceFlags(desc);
         gi.instanceId = ii;
 
         AnimatedTransform at;
@@ -1332,7 +1342,7 @@ void CWBVHBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances) {
         CopyRowMajor3x4(desc.objToWorld, gi.objToWorld);
         gi.blasNodeOffset = twoLevelHostData_.blasNodeOffsets[desc.blasIdx];
         gi.blasTriOffset = twoLevelHostData_.blasTriOffsets[desc.blasIdx];
-        gi.flags = (desc.objToWorld.Determinant3x3() < 0.0f) ? kInstFlagFlipWinding : kInstFlagNone;
+        gi.flags = PackGpuInstanceFlags(desc);
         gi.instanceId = ii;
 
         Bounds3f ib =
@@ -1413,6 +1423,7 @@ void CWBVHBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances) {
 
 void CWBVHBackend::UploadPrebuilt(CWBVHData&& data) {
     isTwoLevel_ = false;
+    refitLinksValid_ = false;
     twoLevelHostData_ = TwoLevelCWBVHData{};
     dTlasNodes_.Free();
     dInstances_.Free();
@@ -1447,6 +1458,7 @@ void CWBVHBackend::UploadPrebuilt(CWBVHData&& data) {
 
 void CWBVHBackend::UploadPrebuiltTwoLevel(TwoLevelCWBVHData&& data) {
     isTwoLevel_ = true;
+    refitLinksValid_ = false;
     hostData_ = CWBVHData{};
 
     twoLevelHostData_ = std::move(data);

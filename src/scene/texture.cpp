@@ -6,9 +6,20 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
+#define TINYEXR_USE_MINIZ 1
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4702)
+#endif
+#include <tinyexr.h>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace pbrt {
@@ -234,6 +245,15 @@ bool HasDdsExtension(const std::string& path) {
     return ext == ".dds";
 }
 
+bool HasExrExtension(const std::string& path) {
+    if (path.size() < 4) return false;
+    std::string ext = path.substr(path.size() - 4);
+    for (char& ch : ext) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return ext == ".exr";
+}
+
 } // namespace
 
 Vec4f HostTexture::FetchLinearTexel(uint32_t x, uint32_t y) const {
@@ -263,6 +283,16 @@ Vec4f HostTexture::FetchLinearTexel(uint32_t x, uint32_t y) const {
         }
         return {r, g, b, a};
     }
+    if (HasCompressed()) {
+        const CompressedMipSlice& mip0 = bcMips[0];
+        uint32_t dxgi = CompressedTexFormatToDxgi(bcFormat);
+        Vec4f decoded{1.0f, 1.0f, 1.0f, 1.0f};
+        if (dxgi != 0u && mip0.byteOffset + mip0.byteSize <= bcData.size() &&
+            DecodeBCnTexel(dxgi, bcData.data() + mip0.byteOffset, mip0.width, mip0.height, x, y,
+                           &decoded)) {
+            return decoded;
+        }
+    }
     return {1.0f, 1.0f, 1.0f, 1.0f};
 }
 
@@ -280,6 +310,21 @@ void HostTexture::EnsureRgbaLinear() {
         }
         rLinear.clear();
         rLinear.shrink_to_fit();
+        return;
+    }
+    if (HasCompressed() && !HasRgba8()) {
+        size_t count = static_cast<size_t>(width) * height;
+        rgbaLinear.resize(count * 4);
+        for (uint32_t y = 0; y < height; ++y) {
+            for (uint32_t x = 0; x < width; ++x) {
+                Vec4f c = FetchLinearTexel(x, y);
+                size_t idx = (static_cast<size_t>(y) * width + x) * 4;
+                rgbaLinear[idx + 0] = c.x;
+                rgbaLinear[idx + 1] = c.y;
+                rgbaLinear[idx + 2] = c.z;
+                rgbaLinear[idx + 3] = c.w;
+            }
+        }
         return;
     }
     if (!HasRgba8()) return;
@@ -312,6 +357,31 @@ bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out)
         }
         std::fprintf(stderr, "[Texture] Failed to load DDS %s\n", path.c_str());
         return false;
+    }
+    if (HasExrExtension(path)) {
+        float* rgba = nullptr;
+        int w = 0;
+        int h = 0;
+        const char* err = nullptr;
+        int ret = LoadEXR(&rgba, &w, &h, path.c_str(), &err);
+        if (ret != TINYEXR_SUCCESS || rgba == nullptr || w <= 0 || h <= 0) {
+            std::fprintf(stderr, "[Texture] Failed to load EXR %s: %s\n", path.c_str(),
+                         err != nullptr ? err : "unknown");
+            if (err != nullptr) FreeEXRErrorMessage(err);
+            return false;
+        }
+        *out = HostTexture{};
+        out->width = static_cast<uint32_t>(w);
+        out->height = static_cast<uint32_t>(h);
+        out->isSRGB = false;
+        out->isHDR = true;
+        size_t count = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+        out->rgbaLinear.assign(rgba, rgba + count);
+        std::free(rgba);
+        for (float& v : out->rgbaLinear) {
+            if (!std::isfinite(v)) v = 0.0f;
+        }
+        return true;
     }
     int w = 0;
     int h = 0;

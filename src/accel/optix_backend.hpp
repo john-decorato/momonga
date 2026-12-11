@@ -18,8 +18,23 @@ struct FlatMotionBuildDesc;
 struct TwoLevelMotionBuildDesc;
 struct OptixLaunchParams;
 struct GpuCurve;
+struct GpuCurveExt;
+struct GpuCurveMotion;
 struct GpuSpherePrim;
+struct GpuAnalyticPrim;
+struct GpuExtraPrimTransform;
+struct GpuExtraPrimMotion;
 struct Mat4f;
+
+struct OptixExtraPrimBuildDesc {
+    const std::vector<GpuCurve>* curves = nullptr;
+    const std::vector<GpuCurveExt>* curveExts = nullptr;
+    const std::vector<GpuCurveMotion>* curveMotion = nullptr;
+    const std::vector<GpuSpherePrim>* spheres = nullptr;
+    const std::vector<GpuAnalyticPrim>* analyticPrims = nullptr;
+    const std::vector<GpuExtraPrimTransform>* transforms = nullptr;
+    const std::vector<GpuExtraPrimMotion>* motionTransforms = nullptr;
+};
 
 class OptixBackend {
 public:
@@ -44,7 +59,8 @@ public:
     bool BuildFlatMotion(const HostTriangleMesh& mesh, const FlatMotionBuildDesc& motionDesc,
                          const std::vector<GpuCurve>* curves = nullptr,
                          const std::vector<GpuSpherePrim>* spheres = nullptr,
-                         cudaStream_t stream = nullptr);
+                         cudaStream_t stream = nullptr,
+                         const OptixExtraPrimBuildDesc* extraDesc = nullptr);
     bool BuildTwoLevel(const HostTriangleMesh& staticMesh,
                        const std::vector<HostTriangleMesh>& blasMeshes,
                        const std::vector<HostInstanceDesc>& instances,
@@ -58,8 +74,10 @@ public:
                              const TwoLevelMotionBuildDesc& motionDesc,
                              const std::vector<GpuCurve>* curves = nullptr,
                              const std::vector<GpuSpherePrim>* spheres = nullptr,
-                             cudaStream_t stream = nullptr);
+                             cudaStream_t stream = nullptr,
+                             const OptixExtraPrimBuildDesc* extraDesc = nullptr);
     bool RefitFlat(const HostTriangleMesh& mesh, cudaStream_t stream = nullptr);
+    bool RefitFlatDevice(const TriGeom* dTriGeom, uint32_t triCount, cudaStream_t stream = nullptr);
     bool RefitTLAS(const std::vector<HostInstanceDesc>& instances, cudaStream_t stream = nullptr);
 
     void LaunchClosestHit(const OptixLaunchParams& params, uint32_t launchWidth,
@@ -77,11 +95,15 @@ public:
     uint32_t UniqueTriCount() const { return uniqueTriCount_; }
     uint64_t TraversableHandle() const { return traversable_; }
     Bounds3f WorldBounds() const { return worldBounds_; }
+    void SetWorldBounds(const Bounds3f& wb) { worldBounds_ = wb; }
     BVHStats Stats() const { return stats_; }
 
     const TriGeom* DeviceTriGeom() const { return dTriGeom_.Data(); }
+    TriGeom* DeviceTriGeomMut() { return dTriGeom_.Data(); }
     const TriShading* DeviceTriShading() const { return dTriShading_.Data(); }
+    TriShading* DeviceTriShadingMut() { return dTriShading_.Data(); }
     const TriVertexExtra* DeviceTriVertexExtra() const { return dTriVertexExtra_.Data(); }
+    TriVertexExtra* DeviceTriVertexExtraMut() { return dTriVertexExtra_.Data(); }
     const GpuInstance* DeviceInstances() const { return dInstances_.Data(); }
     const TriGeomMotion* DeviceTriMotion() const { return dTriMotion_.Data(); }
     const TriNormalMotion* DeviceTriNormalMotion() const { return dTriNormalMotion_.Data(); }

@@ -106,6 +106,7 @@ set_target_properties(oidn PROPERTIES
 set(PBRT_HOST_SOURCES
     src/accel/bvh_cache.cpp
     src/accel/embree_bvh_builder.cpp
+    src/accel/extra_prim_bvh.cpp
     src/camera/lens_system.cpp
     src/lights/light_bvh_builder.cpp
     src/lights/env_map.cpp
@@ -165,6 +166,8 @@ endif()
 # Core Engine Library (GPU Wavefront Kernels, OptiX, OIDN, Preview)
 # ---------------------------------------------------------------------------
 set(PBRT_CORE_SOURCES
+    src/accel/gpu_bvh.cu
+    src/accel/gpu_skinning.cu
     src/scene/scene.cpp
     src/denoise/oidn_denoiser.cpp
     src/display/preview_window.cpp

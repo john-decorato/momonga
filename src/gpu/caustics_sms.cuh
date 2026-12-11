@@ -460,6 +460,7 @@ inline
         }
         if (sp.instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
             const GpuInstance inst = scene.instances[sp.instIdx];
+            specMatId = ResolveInstanceMatId(ts.matId, inst.instanceId, scene.instExtRes);
             float o2w[12];
             float w2o[12];
             if (InstanceHasMotionKeys(scene.motionRes, inst.instanceId)) {

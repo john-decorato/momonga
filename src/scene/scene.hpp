@@ -25,6 +25,8 @@
 
 namespace pbrt {
 
+struct GpuSkinningState;
+
 enum class CameraType : uint8_t {
     kPerspective = 0,
     kOrthographic = 1,
@@ -85,11 +87,35 @@ struct NamedCamera {
     CameraParams params;
 };
 
+struct HostChildGroupRef {
+    uint32_t groupIdx = 0u;
+    Mat4f localToParent = Mat4f::Identity();
+    uint32_t materialOverride = kNoMaterialOverride;
+    uint8_t visibilityMask = kVisAll;
+    uint32_t objectIdOverride = 0xFFFFFFFFu;
+};
+
+struct HostInstanceGroup {
+    std::vector<HostInstanceDesc> leafInstances;
+    std::vector<HostChildGroupRef> childGroups;
+};
+
+struct HostGroupInstance {
+    uint32_t groupIdx = 0u;
+    Mat4f objToWorld = Mat4f::Identity();
+    uint32_t materialOverride = kNoMaterialOverride;
+    uint8_t visibilityMask = kVisAll;
+    uint32_t objectIdOverride = 0xFFFFFFFFu;
+    std::vector<Mat4f> keyTransforms;
+};
+
 struct SceneData {
     std::string name;
     HostTriangleMesh mesh;
     std::vector<HostTriangleMesh> blasMeshes;
     std::vector<HostInstanceDesc> instances;
+    std::vector<HostInstanceGroup> instanceGroups;
+    std::vector<HostGroupInstance> groupInstances;
     std::vector<GpuMaterial> materials;
     std::vector<GpuMaterialExt> materialExt;
     std::vector<GpuAreaLight> areaLights;
@@ -120,7 +146,12 @@ struct SceneData {
     std::vector<GpuMediumTransform> mediumTransforms;
     int32_t cameraMediumId = -1;
     std::vector<GpuCurve> curves;
+    std::vector<GpuCurveExt> curveExts;
+    std::vector<GpuCurveMotion> curveMotion;
     std::vector<GpuSpherePrim> spherePrims;
+    std::vector<GpuAnalyticPrim> analyticPrims;
+    std::vector<GpuExtraPrimTransform> extraPrimTransforms;
+    std::vector<GpuExtraPrimMotion> extraPrimMotion;
     float motionTimeStart = 0.0f;
     float motionTimeEnd = 1.0f;
     std::vector<TriGeomMotion> triMotion;
@@ -136,12 +167,27 @@ struct SceneData {
     std::vector<GpuSpectralCurve> spectralCurves;
     std::vector<float2> spdSamples;
     std::vector<GpuMaterialSpectral> materialSpectral;
+
+    void InvalidateMeshTopologyDerivedData(bool invalidateFlatMesh, bool invalidateBlasMeshes) {
+        if (invalidateFlatMesh) {
+            animation.deformBindings.clear();
+            triMotion.clear();
+            triNormalMotion.clear();
+            triKeyVerts.clear();
+            triKeyNormals.clear();
+        }
+        if (invalidateBlasMeshes) {
+            blasTriMotion.clear();
+            blasTriNormalMotion.clear();
+        }
+    }
 };
 
 struct DeviceSceneView {
     const CWBVHNode* bvhNodes = nullptr;
     const CWBVHNode* tlasNodes = nullptr;
     const GpuInstance* instances = nullptr;
+    const GpuInstanceExtResources* instExtRes = nullptr;
     uint32_t instanceCount = 0;
     const TriGeom* triGeom = nullptr;
     const TriShading* triShading = nullptr;
@@ -187,6 +233,7 @@ struct DeviceSceneView {
     uint32_t curveCount = 0u;
     const GpuSpherePrim* spherePrims = nullptr;
     uint32_t spherePrimCount = 0u;
+    const GpuExtraPrimResources* extraPrimRes = nullptr;
     const TriGeomMotion* triMotion = nullptr;
     const GpuMotionResources* motionRes = nullptr;
     uint32_t hasGeomMotionBlur = 0u;
@@ -207,13 +254,26 @@ struct DeviceSceneView {
 
 class SceneResource {
 public:
+    SceneResource();
+    ~SceneResource();
+    SceneResource(const SceneResource&) = delete;
+    SceneResource& operator=(const SceneResource&) = delete;
+
     void Build(const SceneData& scene, uint32_t maxTextureDim = 0,
                const std::string& bvhCachePath = "",
-               RayTraceBackend requestedBackend = RayTraceBackend::kCWBVH8);
+               RayTraceBackend requestedBackend = RayTraceBackend::kCWBVH8,
+               bool useGpuLbvh = false);
     void RebuildAccel(const SceneData& scene, const std::string& bvhCachePath,
-                      RayTraceBackend requestedBackend);
+                      RayTraceBackend requestedBackend, bool useGpuLbvh = false);
     void RefitInstances(const SceneData& scene);
     void RefitFlatMesh(const SceneData& scene);
+    void RefitFlatMeshGPU(const SceneData& scene, cudaStream_t stream = nullptr);
+    AnimEvalDirtyFlags SkinAndRefitMeshGPU(SceneData& scene, float timeSec,
+                                           cudaStream_t stream = nullptr);
+    void UpdateMaterials(const SceneData& scene);
+    void UpdateLights(const SceneData& scene);
+    void BuildFlatLBVHGPU(const SceneData& scene, cudaStream_t stream = nullptr);
+    CWBVHBackend& AccelMut() { return accel_; }
     void SetEnvMap(const HostEnvMap& env, float intensity, float rotDeg);
     void SetEnvIntensity(float intensity);
     void SetEnvRotationDeg(float rotDeg);
@@ -271,10 +331,13 @@ public:
     }
     uint32_t MediumCount() const { return mediumCount_; }
     const GpuVolumeSet& Volumes() const { return volumes_; }
-    bool HasExtraPrims() const { return curveCount_ > 0u || spherePrimCount_ > 0u; }
+    bool HasExtraPrims() const {
+        return curveCount_ > 0u || spherePrimCount_ > 0u || analyticPrimCount_ > 0u;
+    }
     bool HasGeomMotionBlur() const { return hasGeomMotionBlur_; }
     uint32_t SpecularPrimCount() const { return specularPrimCount_; }
     const CWBVHBackend& Accel() const { return accel_; }
+    Bounds3f WorldBounds() const { return worldBounds_; }
     const LightBVHResource& LightBVH() const { return lightBvh_; }
     const EnvMapResource& EnvMap() const { return envMap_; }
 
@@ -290,10 +353,19 @@ private:
     float probEnv_ = 0.0f;
     float probSunDisk_ = 0.0f;
     Bounds3f worldBounds_;
-    void ExpandSceneAreaLights(const SceneData& scene, std::vector<GpuAreaLight>* outAreaLights);
-    void UpdateInstanceLightOffsets(const SceneData& scene);
+    void ExpandSceneAreaLights(const SceneData& scene,
+                               const std::vector<HostInstanceDesc>& flatInstances,
+                               std::vector<GpuAreaLight>* outAreaLights);
+    void UpdateInstanceLightOffsets(const SceneData& scene,
+                                    const std::vector<HostInstanceDesc>& flatInstances);
+    void UploadInstanceExtResources(const std::vector<HostInstanceDesc>& flatInstances,
+                                    bool hasStaticMesh);
     void UpdateLightCategoryProbs();
     void UpdatePhysicalSkyOrientationAndScale();
+    DeviceBuffer<uint32_t> dInstanceMatOverrides_;
+    DeviceBuffer<uint32_t> dInstanceObjectIdOverrides_;
+    DeviceBuffer<GpuInstanceExtResources> dInstanceExtRes_;
+    bool hasInstanceExtRes_ = false;
     DeviceBuffer<GpuMaterial> dMaterials_;
     DeviceBuffer<GpuMaterialExt> dMaterialExt_;
     GpuTextureSet textures_;
@@ -334,17 +406,32 @@ private:
     GpuVolumeSet volumes_;
     uint32_t mediumCount_ = 0u;
     DeviceBuffer<GpuCurve> dCurves_;
+    DeviceBuffer<GpuCurveExt> dCurveExts_;
+    DeviceBuffer<GpuCurveMotion> dCurveMotion_;
     DeviceBuffer<GpuSpherePrim> dSpherePrims_;
+    DeviceBuffer<GpuAnalyticPrim> dAnalyticPrims_;
+    DeviceBuffer<GpuExtraPrimTransform> dExtraPrimTransforms_;
+    DeviceBuffer<GpuExtraPrimMotion> dExtraPrimMotion_;
+    DeviceBuffer<GpuExtraPrimBvhNode> dExtraPrimBvhNodes_;
+    DeviceBuffer<uint32_t> dExtraPrimBvhRefs_;
+    DeviceBuffer<GpuExtraPrimResources> dExtraPrimResources_;
     uint32_t curveCount_ = 0u;
     uint32_t spherePrimCount_ = 0u;
+    uint32_t analyticPrimCount_ = 0u;
+    bool hasExtraPrimResources_ = false;
+    void UploadExtraPrimResources(const SceneData& scene, Bounds3f* outExtraBounds = nullptr);
     bool hasGeomMotionBlur_ = false;
     DeviceBuffer<GpuDecomposedTransform> dMotionInstKeys_;
     DeviceBuffer<GpuMotionKeyRange> dMotionInstKeyRanges_;
     DeviceBuffer<Vec3f> dMotionTriKeyVerts_;
     DeviceBuffer<Normal3f> dMotionTriKeyNormals_;
     DeviceBuffer<GpuMotionResources> dMotionResources_;
-    void UploadMotionResources(const SceneData& scene);
-    void BuildSpecularPrims(const SceneData& scene);
+    void UploadMotionResources(const SceneData& scene,
+                               const std::vector<HostInstanceDesc>& flatInstances,
+                               const std::vector<Mat4f>& flatEndTransforms,
+                               const InstanceKeyframesByTime& flatKeyTransforms);
+    void BuildSpecularPrims(const SceneData& scene,
+                            const std::vector<HostInstanceDesc>& flatInstances);
     DeviceBuffer<GpuSpecularPrim> dSpecularPrims_;
     uint32_t specularPrimCount_ = 0u;
     DeviceBuffer<GpuProceduralNode> dProceduralNodes_;
@@ -358,7 +445,12 @@ private:
     DeviceBuffer<GpuMaterialSpectral> dMaterialSpectral_;
     uint32_t spectralCurveCount_ = 0u;
     uint32_t materialSpectralCount_ = 0u;
+    std::unique_ptr<GpuSkinningState> skinningState_;
 };
+
+void FlattenInstanceHierarchies(const SceneData& scene, std::vector<HostInstanceDesc>* outInstances,
+                                std::vector<Mat4f>* outEndTransforms = nullptr,
+                                std::vector<std::vector<Mat4f>>* outKeyTransforms = nullptr);
 
 // Compute bounding-box camera framing for scenes without an explicit camera
 CameraParams AutoFrameCamera(const SceneData& scene);
@@ -402,5 +494,7 @@ void AddBox(SceneData& scene, const Point3f& pMin, const Point3f& pMax, const Po
 
 void AddSphere(SceneData& scene, const Point3f& center, float radius, uint32_t matId, int segU = 48,
                int segV = 24, const Vec3f& emission = Vec3f(0.0f));
+
+void RefreshSceneAreaLights(SceneData* scene);
 
 } // namespace pbrt

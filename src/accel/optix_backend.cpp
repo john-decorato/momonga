@@ -1,6 +1,7 @@
 #include "accel/optix_backend.hpp"
 
 #include "accel/embree_bvh_builder.hpp"
+#include "accel/extra_prim_bvh.hpp"
 #include "accel/extra_primitives.cuh"
 #include "accel/optix_launch_params.cuh"
 #include "core/cuda_check.cuh"
@@ -36,6 +37,47 @@ static_assert(OPTIX_TRANSFORM_BYTE_ALIGNMENT == 64,
 
 constexpr uint32_t kParamRingSize = 512u;
 
+enum OptixPgIndex : uint8_t {
+    kPgRaygenClosest = 0u,
+    kPgRaygenShadow = 1u,
+    kPgRaygenSss = 2u,
+    kPgMissClosest = 3u,
+    kPgMissShadow = 4u,
+    kPgTriOpaqueClosest = 5u,
+    kPgTriOpaqueShadow = 6u,
+    kPgTriOpaqueSss = 7u,
+    kPgTriAlphaClosest = 8u,
+    kPgTriAlphaShadow = 9u,
+    kPgTriAlphaSss = 10u,
+    kPgSphereClosest = 11u,
+    kPgSphereShadow = 12u,
+    kPgSphereSss = 13u,
+    kPgCurveBuiltinClosest = 14u,
+    kPgCurveBuiltinShadow = 15u,
+    kPgCurveBuiltinSss = 16u,
+    kPgCurveCustomClosest = 17u,
+    kPgCurveCustomShadow = 18u,
+    kPgCurveCustomSss = 19u,
+    kPgAnalyticClosest = 20u,
+    kPgAnalyticShadow = 21u,
+    kPgAnalyticSss = 22u,
+    kOptixPgCount = 23u,
+};
+
+constexpr uint32_t kOptixMissCount = 2u;
+constexpr uint32_t kOptixRayTypeCount = 3u;
+
+enum OptixHitgroupSbtOffset : uint8_t {
+    kSbtTriOpaque = 0u,
+    kSbtTriAlpha = 3u,
+    kSbtTriAlphaForced = 6u,
+    kSbtSphere = 9u,
+    kSbtCurveBuiltin = 12u,
+    kSbtCurveCustom = 15u,
+    kSbtAnalytic = 18u,
+    kSbtHitgroupCount = 21u,
+};
+
 struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) EmptyRecord {
     char header[OPTIX_SBT_RECORD_HEADER_SIZE];
 };
@@ -63,7 +105,7 @@ struct SharedOptixPipeline {
     OptixModule module = nullptr;
     OptixModule curveIsModule = nullptr;
     OptixPipeline pipeline = nullptr;
-    OptixProgramGroup pgs[17]{};
+    OptixProgramGroup pgs[kOptixPgCount]{};
     void* dRaygenClosestSbt = nullptr;
     void* dRaygenShadowSbt = nullptr;
     void* dRaygenSssSbt = nullptr;
@@ -172,7 +214,7 @@ std::shared_ptr<SharedOptixPipeline> EnsureSharedOptixPipelineLocked(OptixDevice
     OptixPipelineCompileOptions pipeCompileOpts{};
     pipeCompileOpts.usesMotionBlur = 1;
     pipeCompileOpts.traversableGraphFlags = OPTIX_TRAVERSABLE_GRAPH_FLAG_ALLOW_ANY;
-    pipeCompileOpts.numPayloadValues = 6;
+    pipeCompileOpts.numPayloadValues = 7;
     pipeCompileOpts.numAttributeValues = 2;
     pipeCompileOpts.exceptionFlags = OPTIX_EXCEPTION_FLAG_NONE;
     pipeCompileOpts.pipelineLaunchParamsVariableName = "params";
@@ -217,91 +259,125 @@ std::shared_ptr<SharedOptixPipeline> EnsureSharedOptixPipelineLocked(OptixDevice
     OptixModule mod = next->module;
     OptixModule curveMod = next->curveIsModule;
 
-    OptixProgramGroupDesc descs[17]{};
-    descs[0].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    descs[0].raygen.module = mod;
-    descs[0].raygen.entryFunctionName = "__raygen__closest_hit";
+    OptixProgramGroupDesc descs[kOptixPgCount]{};
+    descs[kPgRaygenClosest].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    descs[kPgRaygenClosest].raygen.module = mod;
+    descs[kPgRaygenClosest].raygen.entryFunctionName = "__raygen__closest_hit";
 
-    descs[1].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    descs[1].raygen.module = mod;
-    descs[1].raygen.entryFunctionName = "__raygen__shadow";
+    descs[kPgRaygenShadow].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    descs[kPgRaygenShadow].raygen.module = mod;
+    descs[kPgRaygenShadow].raygen.entryFunctionName = "__raygen__shadow";
 
-    descs[2].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    descs[2].raygen.module = mod;
-    descs[2].raygen.entryFunctionName = "__raygen__sss";
+    descs[kPgRaygenSss].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    descs[kPgRaygenSss].raygen.module = mod;
+    descs[kPgRaygenSss].raygen.entryFunctionName = "__raygen__sss";
 
-    descs[3].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-    descs[3].miss.module = mod;
-    descs[3].miss.entryFunctionName = "__miss__closest";
+    descs[kPgMissClosest].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+    descs[kPgMissClosest].miss.module = mod;
+    descs[kPgMissClosest].miss.entryFunctionName = "__miss__closest";
 
-    descs[4].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-    descs[4].miss.module = mod;
-    descs[4].miss.entryFunctionName = "__miss__shadow";
+    descs[kPgMissShadow].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
+    descs[kPgMissShadow].miss.module = mod;
+    descs[kPgMissShadow].miss.entryFunctionName = "__miss__shadow";
 
-    descs[5].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[5].hitgroup.moduleCH = mod;
-    descs[5].hitgroup.entryFunctionNameCH = "__closesthit__closest";
+    descs[kPgTriOpaqueClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgTriOpaqueClosest].hitgroup.moduleCH = mod;
+    descs[kPgTriOpaqueClosest].hitgroup.entryFunctionNameCH = "__closesthit__closest";
 
-    descs[6].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgTriOpaqueShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
 
-    descs[7].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[7].hitgroup.moduleCH = mod;
-    descs[7].hitgroup.entryFunctionNameCH = "__closesthit__closest";
-    descs[7].hitgroup.moduleAH = mod;
-    descs[7].hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
+    descs[kPgTriOpaqueSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgTriOpaqueSss].hitgroup.moduleCH = mod;
+    descs[kPgTriOpaqueSss].hitgroup.entryFunctionNameCH = "__closesthit__closest";
+    descs[kPgTriOpaqueSss].hitgroup.moduleAH = mod;
+    descs[kPgTriOpaqueSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
 
-    descs[8].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[8].hitgroup.moduleCH = mod;
-    descs[8].hitgroup.entryFunctionNameCH = "__closesthit__closest";
-    descs[8].hitgroup.moduleAH = mod;
-    descs[8].hitgroup.entryFunctionNameAH = "__anyhit__alpha_closest";
+    descs[kPgTriAlphaClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgTriAlphaClosest].hitgroup.moduleCH = mod;
+    descs[kPgTriAlphaClosest].hitgroup.entryFunctionNameCH = "__closesthit__closest";
+    descs[kPgTriAlphaClosest].hitgroup.moduleAH = mod;
+    descs[kPgTriAlphaClosest].hitgroup.entryFunctionNameAH = "__anyhit__alpha_closest";
 
-    descs[9].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[9].hitgroup.moduleAH = mod;
-    descs[9].hitgroup.entryFunctionNameAH = "__anyhit__alpha_shadow";
+    descs[kPgTriAlphaShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgTriAlphaShadow].hitgroup.moduleAH = mod;
+    descs[kPgTriAlphaShadow].hitgroup.entryFunctionNameAH = "__anyhit__alpha_shadow";
 
-    descs[10].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[10].hitgroup.moduleCH = mod;
-    descs[10].hitgroup.entryFunctionNameCH = "__closesthit__closest";
-    descs[10].hitgroup.moduleAH = mod;
-    descs[10].hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
+    descs[kPgTriAlphaSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgTriAlphaSss].hitgroup.moduleCH = mod;
+    descs[kPgTriAlphaSss].hitgroup.entryFunctionNameCH = "__closesthit__closest";
+    descs[kPgTriAlphaSss].hitgroup.moduleAH = mod;
+    descs[kPgTriAlphaSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
 
-    descs[11].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[11].hitgroup.moduleCH = mod;
-    descs[11].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
-    descs[11].hitgroup.moduleIS = mod;
-    descs[11].hitgroup.entryFunctionNameIS = "__intersection__sphere";
+    descs[kPgSphereClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgSphereClosest].hitgroup.moduleCH = mod;
+    descs[kPgSphereClosest].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
+    descs[kPgSphereClosest].hitgroup.moduleIS = mod;
+    descs[kPgSphereClosest].hitgroup.entryFunctionNameIS = "__intersection__sphere";
 
-    descs[12].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[12].hitgroup.moduleIS = mod;
-    descs[12].hitgroup.entryFunctionNameIS = "__intersection__sphere";
+    descs[kPgSphereShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgSphereShadow].hitgroup.moduleIS = mod;
+    descs[kPgSphereShadow].hitgroup.entryFunctionNameIS = "__intersection__sphere";
 
-    descs[13].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[13].hitgroup.moduleCH = mod;
-    descs[13].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
-    descs[13].hitgroup.moduleAH = mod;
-    descs[13].hitgroup.entryFunctionNameAH = "__anyhit__sss_sphere";
-    descs[13].hitgroup.moduleIS = mod;
-    descs[13].hitgroup.entryFunctionNameIS = "__intersection__sphere";
+    descs[kPgSphereSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgSphereSss].hitgroup.moduleCH = mod;
+    descs[kPgSphereSss].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
+    descs[kPgSphereSss].hitgroup.moduleAH = mod;
+    descs[kPgSphereSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_sphere";
+    descs[kPgSphereSss].hitgroup.moduleIS = mod;
+    descs[kPgSphereSss].hitgroup.entryFunctionNameIS = "__intersection__sphere";
 
-    descs[14].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[14].hitgroup.moduleCH = mod;
-    descs[14].hitgroup.entryFunctionNameCH = "__closesthit__curve";
-    descs[14].hitgroup.moduleAH = mod;
-    descs[14].hitgroup.entryFunctionNameAH = "__anyhit__curve_closest";
-    descs[14].hitgroup.moduleIS = curveMod;
+    descs[kPgCurveBuiltinClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgCurveBuiltinClosest].hitgroup.moduleCH = mod;
+    descs[kPgCurveBuiltinClosest].hitgroup.entryFunctionNameCH = "__closesthit__curve";
+    descs[kPgCurveBuiltinClosest].hitgroup.moduleAH = mod;
+    descs[kPgCurveBuiltinClosest].hitgroup.entryFunctionNameAH = "__anyhit__curve_closest";
+    descs[kPgCurveBuiltinClosest].hitgroup.moduleIS = curveMod;
 
-    descs[15].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[15].hitgroup.moduleAH = mod;
-    descs[15].hitgroup.entryFunctionNameAH = "__anyhit__curve_shadow";
-    descs[15].hitgroup.moduleIS = curveMod;
+    descs[kPgCurveBuiltinShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgCurveBuiltinShadow].hitgroup.moduleAH = mod;
+    descs[kPgCurveBuiltinShadow].hitgroup.entryFunctionNameAH = "__anyhit__curve_shadow";
+    descs[kPgCurveBuiltinShadow].hitgroup.moduleIS = curveMod;
 
-    descs[16].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[16].hitgroup.moduleAH = mod;
-    descs[16].hitgroup.entryFunctionNameAH = "__anyhit__sss_ignore";
-    descs[16].hitgroup.moduleIS = curveMod;
+    descs[kPgCurveBuiltinSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgCurveBuiltinSss].hitgroup.moduleAH = mod;
+    descs[kPgCurveBuiltinSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_ignore";
+    descs[kPgCurveBuiltinSss].hitgroup.moduleIS = curveMod;
 
-    for (size_t i = 0; i < 17; ++i) {
+    descs[kPgCurveCustomClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgCurveCustomClosest].hitgroup.moduleCH = mod;
+    descs[kPgCurveCustomClosest].hitgroup.entryFunctionNameCH = "__closesthit__curve_custom";
+    descs[kPgCurveCustomClosest].hitgroup.moduleIS = mod;
+    descs[kPgCurveCustomClosest].hitgroup.entryFunctionNameIS = "__intersection__curve_custom";
+
+    descs[kPgCurveCustomShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgCurveCustomShadow].hitgroup.moduleIS = mod;
+    descs[kPgCurveCustomShadow].hitgroup.entryFunctionNameIS = "__intersection__curve_custom";
+
+    descs[kPgCurveCustomSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgCurveCustomSss].hitgroup.moduleAH = mod;
+    descs[kPgCurveCustomSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_ignore";
+    descs[kPgCurveCustomSss].hitgroup.moduleIS = mod;
+    descs[kPgCurveCustomSss].hitgroup.entryFunctionNameIS = "__intersection__curve_custom";
+
+    descs[kPgAnalyticClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgAnalyticClosest].hitgroup.moduleCH = mod;
+    descs[kPgAnalyticClosest].hitgroup.entryFunctionNameCH = "__closesthit__analytic";
+    descs[kPgAnalyticClosest].hitgroup.moduleIS = mod;
+    descs[kPgAnalyticClosest].hitgroup.entryFunctionNameIS = "__intersection__analytic";
+
+    descs[kPgAnalyticShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgAnalyticShadow].hitgroup.moduleIS = mod;
+    descs[kPgAnalyticShadow].hitgroup.entryFunctionNameIS = "__intersection__analytic";
+
+    descs[kPgAnalyticSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
+    descs[kPgAnalyticSss].hitgroup.moduleCH = mod;
+    descs[kPgAnalyticSss].hitgroup.entryFunctionNameCH = "__closesthit__analytic";
+    descs[kPgAnalyticSss].hitgroup.moduleAH = mod;
+    descs[kPgAnalyticSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_analytic";
+    descs[kPgAnalyticSss].hitgroup.moduleIS = mod;
+    descs[kPgAnalyticSss].hitgroup.entryFunctionNameIS = "__intersection__analytic";
+
+    for (size_t i = 0; i < kOptixPgCount; ++i) {
         if (!makePg(descs[i], &next->pgs[i])) {
             return nullptr;
         }
@@ -310,8 +386,8 @@ std::shared_ptr<SharedOptixPipeline> EnsureSharedOptixPipelineLocked(OptixDevice
     OptixPipelineLinkOptions linkOpts{};
     linkOpts.maxTraceDepth = 1;
     logSize = sizeof(logBuf);
-    if (!OPTIX_OK(optixPipelineCreate(ctx, &pipeCompileOpts, &linkOpts, next->pgs, 17u, logBuf,
-                                      &logSize, &next->pipeline))) {
+    if (!OPTIX_OK(optixPipelineCreate(ctx, &pipeCompileOpts, &linkOpts, next->pgs, kOptixPgCount,
+                                      logBuf, &logSize, &next->pipeline))) {
         if (logSize > 1) std::fprintf(stderr, "[OptiX] Pipeline log: %s\n", logBuf);
         return nullptr;
     }
@@ -341,30 +417,41 @@ std::shared_ptr<SharedOptixPipeline> EnsureSharedOptixPipelineLocked(OptixDevice
         return nullptr;
     }
 
-    EmptyRecord recs[17]{};
-    for (size_t i = 0; i < 17; ++i) {
+    EmptyRecord recs[kOptixPgCount]{};
+    for (size_t i = 0; i < kOptixPgCount; ++i) {
         if (!OPTIX_OK(optixSbtRecordPackHeader(next->pgs[i], &recs[i]))) {
             return nullptr;
         }
+    }
+
+    EmptyRecord hitgroupRecs[kSbtHitgroupCount]{};
+    for (size_t i = 0; i < kOptixRayTypeCount; ++i) {
+        hitgroupRecs[kSbtTriOpaque + i] = recs[kPgTriOpaqueClosest + i];
+        hitgroupRecs[kSbtTriAlpha + i] = recs[kPgTriAlphaClosest + i];
+        hitgroupRecs[kSbtTriAlphaForced + i] = recs[kPgTriAlphaClosest + i];
+        hitgroupRecs[kSbtSphere + i] = recs[kPgSphereClosest + i];
+        hitgroupRecs[kSbtCurveBuiltin + i] = recs[kPgCurveBuiltinClosest + i];
+        hitgroupRecs[kSbtCurveCustom + i] = recs[kPgCurveCustomClosest + i];
+        hitgroupRecs[kSbtAnalytic + i] = recs[kPgAnalyticClosest + i];
     }
 
     auto allocUpload = [](void** dst, const void* src, size_t bytes) {
         CUDA_CHECK(cudaMalloc(dst, bytes));
         CUDA_CHECK(cudaMemcpy(*dst, src, bytes, cudaMemcpyHostToDevice));
     };
-    allocUpload(&next->dRaygenClosestSbt, &recs[0], sizeof(EmptyRecord));
-    allocUpload(&next->dRaygenShadowSbt, &recs[1], sizeof(EmptyRecord));
-    allocUpload(&next->dRaygenSssSbt, &recs[2], sizeof(EmptyRecord));
-    allocUpload(&next->dMissSbt, &recs[3], 2u * sizeof(EmptyRecord));
-    allocUpload(&next->dHitgroupSbt, &recs[5], 12u * sizeof(EmptyRecord));
+    allocUpload(&next->dRaygenClosestSbt, &recs[kPgRaygenClosest], sizeof(EmptyRecord));
+    allocUpload(&next->dRaygenShadowSbt, &recs[kPgRaygenShadow], sizeof(EmptyRecord));
+    allocUpload(&next->dRaygenSssSbt, &recs[kPgRaygenSss], sizeof(EmptyRecord));
+    allocUpload(&next->dMissSbt, &recs[kPgMissClosest], kOptixMissCount * sizeof(EmptyRecord));
+    allocUpload(&next->dHitgroupSbt, hitgroupRecs, kSbtHitgroupCount * sizeof(EmptyRecord));
 
     next->sbtClosest.raygenRecord = reinterpret_cast<CUdeviceptr>(next->dRaygenClosestSbt);
     next->sbtClosest.missRecordBase = reinterpret_cast<CUdeviceptr>(next->dMissSbt);
     next->sbtClosest.missRecordStrideInBytes = sizeof(EmptyRecord);
-    next->sbtClosest.missRecordCount = 2u;
+    next->sbtClosest.missRecordCount = kOptixMissCount;
     next->sbtClosest.hitgroupRecordBase = reinterpret_cast<CUdeviceptr>(next->dHitgroupSbt);
     next->sbtClosest.hitgroupRecordStrideInBytes = sizeof(EmptyRecord);
-    next->sbtClosest.hitgroupRecordCount = 12u;
+    next->sbtClosest.hitgroupRecordCount = kSbtHitgroupCount;
 
     next->sbtShadow = next->sbtClosest;
     next->sbtShadow.raygenRecord = reinterpret_cast<CUdeviceptr>(next->dRaygenShadowSbt);
@@ -426,6 +513,9 @@ struct OptixBackend::Impl {
     OptixTraversableHandle sphereGasHandle = 0ull;
     DeviceBuffer<uint8_t> curveGasBuf;
     OptixTraversableHandle curveGasHandle = 0ull;
+    bool curveIsCustom = false;
+    DeviceBuffer<uint8_t> analyticGasBuf;
+    OptixTraversableHandle analyticGasHandle = 0ull;
     Bounds3f extraPrimBounds;
 
     DeviceBuffer<OptixInstance> dOptixInsts;
@@ -484,6 +574,9 @@ void OptixBackend::ClearSceneAccel() {
         impl_->sphereGasHandle = 0ull;
         impl_->curveGasBuf.Free();
         impl_->curveGasHandle = 0ull;
+        impl_->curveIsCustom = false;
+        impl_->analyticGasBuf.Free();
+        impl_->analyticGasHandle = 0ull;
         impl_->extraPrimBounds = Bounds3f();
         impl_->dOptixInsts.Free();
         impl_->dSrtMotionBuf.Free();
@@ -819,19 +912,90 @@ static bool BuildCurveGAS(OptixDeviceContext ctx, cudaStream_t stream,
     return BuildCompactedGASFromInput(ctx, stream, scratchTemp, curveInput, outGasBuf, outHandle);
 }
 
+static bool BuildCustomCurveGAS(OptixDeviceContext ctx, cudaStream_t stream,
+                                DeviceBuffer<uint8_t>& scratchTemp,
+                                const std::vector<GpuCurve>& curves,
+                                const std::vector<GpuCurveExt>& curveExts,
+                                const std::vector<GpuCurveMotion>& curveMotion,
+                                const std::vector<GpuExtraPrimTransform>& xforms,
+                                const std::vector<GpuExtraPrimMotion>& motions,
+                                DeviceBuffer<uint8_t>& outGasBuf, OptixTraversableHandle* outHandle,
+                                Bounds3f* outBounds) {
+    *outHandle = 0ull;
+    if (curves.empty()) return true;
+
+    std::vector<OptixAabb> aabbs(curves.size());
+    for (size_t i = 0; i < curves.size(); ++i) {
+        const GpuCurveExt* ext = (i < curveExts.size()) ? &curveExts[i] : nullptr;
+        const GpuCurveMotion* mot = (i < curveMotion.size()) ? &curveMotion[i] : nullptr;
+        Bounds3f b = ComputeCurveWorldBounds(curves[i], ext, mot, xforms, motions);
+        outBounds->Expand(b);
+        aabbs[i] = OptixAabb{b.pMin.x, b.pMin.y, b.pMin.z, b.pMax.x, b.pMax.y, b.pMax.z};
+    }
+
+    DeviceBuffer<OptixAabb> dAabbs;
+    dAabbs.Upload(aabbs);
+    CUdeviceptr aabbPtr = reinterpret_cast<CUdeviceptr>(dAabbs.Data());
+    const uint32_t flag = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+
+    OptixBuildInput input{};
+    input.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+    input.customPrimitiveArray.aabbBuffers = &aabbPtr;
+    input.customPrimitiveArray.numPrimitives = static_cast<unsigned int>(curves.size());
+    input.customPrimitiveArray.strideInBytes = sizeof(OptixAabb);
+    input.customPrimitiveArray.flags = &flag;
+    input.customPrimitiveArray.numSbtRecords = 1u;
+
+    return BuildCompactedGASFromInput(ctx, stream, scratchTemp, input, outGasBuf, outHandle);
+}
+
+static bool BuildAnalyticGAS(OptixDeviceContext ctx, cudaStream_t stream,
+                             DeviceBuffer<uint8_t>& scratchTemp,
+                             const std::vector<GpuAnalyticPrim>& analyticPrims,
+                             const std::vector<GpuExtraPrimTransform>& xforms,
+                             const std::vector<GpuExtraPrimMotion>& motions,
+                             DeviceBuffer<uint8_t>& outGasBuf, OptixTraversableHandle* outHandle,
+                             Bounds3f* outBounds) {
+    *outHandle = 0ull;
+    if (analyticPrims.empty()) return true;
+
+    std::vector<OptixAabb> aabbs(analyticPrims.size());
+    for (size_t i = 0; i < analyticPrims.size(); ++i) {
+        Bounds3f b = ComputeAnalyticPrimWorldBounds(analyticPrims[i], xforms, motions);
+        outBounds->Expand(b);
+        aabbs[i] = OptixAabb{b.pMin.x, b.pMin.y, b.pMin.z, b.pMax.x, b.pMax.y, b.pMax.z};
+    }
+
+    DeviceBuffer<OptixAabb> dAabbs;
+    dAabbs.Upload(aabbs);
+    CUdeviceptr aabbPtr = reinterpret_cast<CUdeviceptr>(dAabbs.Data());
+    const uint32_t flag = OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT;
+
+    OptixBuildInput input{};
+    input.type = OPTIX_BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES;
+    input.customPrimitiveArray.aabbBuffers = &aabbPtr;
+    input.customPrimitiveArray.numPrimitives = static_cast<unsigned int>(analyticPrims.size());
+    input.customPrimitiveArray.strideInBytes = sizeof(OptixAabb);
+    input.customPrimitiveArray.flags = &flag;
+    input.customPrimitiveArray.numSbtRecords = 1u;
+
+    return BuildCompactedGASFromInput(ctx, stream, scratchTemp, input, outGasBuf, outHandle);
+}
+
 static void SetIdentityOptixTransform(float dst[12]) {
     const Mat4f id = Mat4f::Identity();
     std::memcpy(dst, id.m.data(), 12u * sizeof(float));
 }
 
 static void AppendExtraPrimOptixInstances(OptixTraversableHandle sphereGasHandle,
-                                          OptixTraversableHandle curveGasHandle,
+                                          OptixTraversableHandle curveGasHandle, bool curveIsCustom,
+                                          OptixTraversableHandle analyticGasHandle,
                                           std::vector<OptixInstance>& optixInsts) {
     if (sphereGasHandle != 0ull) {
         OptixInstance si{};
         SetIdentityOptixTransform(si.transform);
         si.instanceId = 0u;
-        si.sbtOffset = 6u;
+        si.sbtOffset = kSbtSphere;
         si.visibilityMask = 255u;
         si.flags = OPTIX_INSTANCE_FLAG_NONE;
         si.traversableHandle = sphereGasHandle;
@@ -841,11 +1005,21 @@ static void AppendExtraPrimOptixInstances(OptixTraversableHandle sphereGasHandle
         OptixInstance ci{};
         SetIdentityOptixTransform(ci.transform);
         ci.instanceId = 0u;
-        ci.sbtOffset = 9u;
+        ci.sbtOffset = curveIsCustom ? kSbtCurveCustom : kSbtCurveBuiltin;
         ci.visibilityMask = 255u;
         ci.flags = OPTIX_INSTANCE_FLAG_NONE;
         ci.traversableHandle = curveGasHandle;
         optixInsts.push_back(ci);
+    }
+    if (analyticGasHandle != 0ull) {
+        OptixInstance ai{};
+        SetIdentityOptixTransform(ai.transform);
+        ai.instanceId = 0u;
+        ai.sbtOffset = kSbtAnalytic;
+        ai.visibilityMask = 255u;
+        ai.flags = OPTIX_INSTANCE_FLAG_NONE;
+        ai.traversableHandle = analyticGasHandle;
+        optixInsts.push_back(ai);
     }
 }
 
@@ -929,14 +1103,39 @@ bool OptixBackend::BuildFlat(const HostTriangleMesh& mesh,
 bool OptixBackend::BuildFlatMotion(const HostTriangleMesh& mesh,
                                    const FlatMotionBuildDesc& motionDesc,
                                    const std::vector<GpuCurve>* curves,
-                                   const std::vector<GpuSpherePrim>* spheres, cudaStream_t stream) {
+                                   const std::vector<GpuSpherePrim>* spheres, cudaStream_t stream,
+                                   const OptixExtraPrimBuildDesc* extraDesc) {
     if (!Initialize()) return false;
     ClearSceneAccel();
 
+    const std::vector<GpuCurve>* useCurves =
+        (extraDesc != nullptr && extraDesc->curves != nullptr) ? extraDesc->curves : curves;
+    const std::vector<GpuSpherePrim>* useSpheres =
+        (extraDesc != nullptr && extraDesc->spheres != nullptr) ? extraDesc->spheres : spheres;
+    const std::vector<GpuAnalyticPrim>* useAnalytics =
+        (extraDesc != nullptr) ? extraDesc->analyticPrims : nullptr;
+    static const std::vector<GpuCurveExt> kEmptyCurveExts;
+    static const std::vector<GpuCurveMotion> kEmptyCurveMotion;
+    static const std::vector<GpuExtraPrimTransform> kEmptyXforms;
+    static const std::vector<GpuExtraPrimMotion> kEmptyMotions;
+    const auto& curveExts = (extraDesc != nullptr && extraDesc->curveExts != nullptr)
+                                ? *extraDesc->curveExts
+                                : kEmptyCurveExts;
+    const auto& curveMotion = (extraDesc != nullptr && extraDesc->curveMotion != nullptr)
+                                  ? *extraDesc->curveMotion
+                                  : kEmptyCurveMotion;
+    const auto& extraXforms = (extraDesc != nullptr && extraDesc->transforms != nullptr)
+                                  ? *extraDesc->transforms
+                                  : kEmptyXforms;
+    const auto& extraMotions = (extraDesc != nullptr && extraDesc->motionTransforms != nullptr)
+                                   ? *extraDesc->motionTransforms
+                                   : kEmptyMotions;
+
     const bool hasTris = !mesh.geom.empty();
-    const bool hasSpheres = (spheres != nullptr && !spheres->empty());
-    const bool hasCurves = (curves != nullptr && !curves->empty());
-    if (!hasTris && !hasSpheres && !hasCurves) return true;
+    const bool hasSpheres = (useSpheres != nullptr && !useSpheres->empty());
+    const bool hasCurves = (useCurves != nullptr && !useCurves->empty());
+    const bool hasAnalytics = (useAnalytics != nullptr && !useAnalytics->empty());
+    if (!hasTris && !hasSpheres && !hasCurves && !hasAnalytics) return true;
 
     auto t0 = std::chrono::high_resolution_clock::now();
     const uint32_t triCount = static_cast<uint32_t>(mesh.geom.size());
@@ -1044,18 +1243,35 @@ bool OptixBackend::BuildFlatMotion(const HostTriangleMesh& mesh,
     }
 
     Bounds3f extraBounds;
-    if (hasSpheres && !BuildSphereGAS(impl_->context, stream, impl_->tempBuffer, *spheres,
+    if (hasSpheres && !BuildSphereGAS(impl_->context, stream, impl_->tempBuffer, *useSpheres,
                                       impl_->sphereGasBuf, &impl_->sphereGasHandle, &extraBounds)) {
         ClearSceneAccel();
         return false;
     }
-    if (hasCurves && !BuildCurveGAS(impl_->context, stream, impl_->tempBuffer, *curves,
-                                    impl_->curveGasBuf, &impl_->curveGasHandle, &extraBounds)) {
+    if (hasCurves) {
+        impl_->curveIsCustom =
+            CurvesRequireCustomOptixIntersector(*useCurves, curveExts, curveMotion);
+        bool curveOk =
+            impl_->curveIsCustom
+                ? BuildCustomCurveGAS(impl_->context, stream, impl_->tempBuffer, *useCurves,
+                                      curveExts, curveMotion, extraXforms, extraMotions,
+                                      impl_->curveGasBuf, &impl_->curveGasHandle, &extraBounds)
+                : BuildCurveGAS(impl_->context, stream, impl_->tempBuffer, *useCurves,
+                                impl_->curveGasBuf, &impl_->curveGasHandle, &extraBounds);
+        if (!curveOk) {
+            ClearSceneAccel();
+            return false;
+        }
+    }
+    if (hasAnalytics && !BuildAnalyticGAS(impl_->context, stream, impl_->tempBuffer, *useAnalytics,
+                                          extraXforms, extraMotions, impl_->analyticGasBuf,
+                                          &impl_->analyticGasHandle, &extraBounds)) {
         ClearSceneAccel();
         return false;
     }
     impl_->extraPrimBounds = extraBounds;
-    hasHwExtraPrims_ = (impl_->sphereGasHandle != 0ull || impl_->curveGasHandle != 0ull);
+    hasHwExtraPrims_ = (impl_->sphereGasHandle != 0ull || impl_->curveGasHandle != 0ull ||
+                        impl_->analyticGasHandle != 0ull);
     if (hasHwExtraPrims_) {
         wb.Expand(extraBounds);
     }
@@ -1067,13 +1283,14 @@ bool OptixBackend::BuildFlatMotion(const HostTriangleMesh& mesh,
             OptixInstance ti{};
             SetIdentityOptixTransform(ti.transform);
             ti.instanceId = 0u;
-            ti.sbtOffset = 0u;
+            ti.sbtOffset = kSbtTriOpaque;
             ti.visibilityMask = 255u;
             ti.flags = OPTIX_INSTANCE_FLAG_NONE;
             ti.traversableHandle = triHandle;
             optixInsts.push_back(ti);
         }
-        AppendExtraPrimOptixInstances(impl_->sphereGasHandle, impl_->curveGasHandle, optixInsts);
+        AppendExtraPrimOptixInstances(impl_->sphereGasHandle, impl_->curveGasHandle,
+                                      impl_->curveIsCustom, impl_->analyticGasHandle, optixInsts);
 
         impl_->dOptixInsts.Upload(optixInsts);
         impl_->iasInstanceCount = static_cast<uint32_t>(optixInsts.size());
@@ -1190,6 +1407,75 @@ bool OptixBackend::RefitFlat(const HostTriangleMesh& mesh, cudaStream_t stream) 
     return true;
 }
 
+bool OptixBackend::RefitFlatDevice(const TriGeom* dTriGeom, uint32_t triCount,
+                                   cudaStream_t stream) {
+    if (!IsReady() || isTwoLevel_ || impl_ == nullptr || impl_->flatTriGasHandle == 0ull ||
+        !impl_->flatTriAllowUpdate || dTriGeom == nullptr || triCount != uniqueTriCount_ ||
+        triCount == 0u) {
+        return false;
+    }
+
+    dTriMotion_.Free();
+    dTriNormalMotion_.Free();
+
+    CUdeviceptr vertPtr = reinterpret_cast<CUdeviceptr>(dTriGeom);
+    const uint32_t triInputFlags[2] = {
+        OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT,
+        OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL,
+    };
+
+    OptixBuildInput triInput{};
+    triInput.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
+    triInput.triangleArray.vertexBuffers = &vertPtr;
+    triInput.triangleArray.numVertices = triCount * 3u;
+    triInput.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
+    triInput.triangleArray.vertexStrideInBytes = 16u;
+    triInput.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_NONE;
+    triInput.triangleArray.flags = triInputFlags;
+    triInput.triangleArray.numSbtRecords = 2u;
+    triInput.triangleArray.sbtIndexOffsetBuffer =
+        reinterpret_cast<CUdeviceptr>(impl_->dFlatSbtOffsets.Data());
+    triInput.triangleArray.sbtIndexOffsetSizeInBytes = sizeof(uint8_t);
+    triInput.triangleArray.sbtIndexOffsetStrideInBytes = sizeof(uint8_t);
+
+    OptixAccelBuildOptions accelOpts{};
+    accelOpts.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_UPDATE;
+    accelOpts.operation = OPTIX_BUILD_OPERATION_UPDATE;
+
+    OptixAccelBufferSizes sizes{};
+    if (!OPTIX_OK(
+            optixAccelComputeMemoryUsage(impl_->context, &accelOpts, &triInput, 1u, &sizes))) {
+        return false;
+    }
+    if (impl_->tempBuffer.Size() < sizes.tempUpdateSizeInBytes) {
+        impl_->tempBuffer.Resize(sizes.tempUpdateSizeInBytes);
+    }
+
+    OptixTraversableHandle gasHandle = impl_->flatTriGasHandle;
+    if (!OPTIX_OK(optixAccelBuild(impl_->context, stream, &accelOpts, &triInput, 1u,
+                                  reinterpret_cast<CUdeviceptr>(impl_->tempBuffer.Data()),
+                                  impl_->tempBuffer.Size(),
+                                  reinterpret_cast<CUdeviceptr>(impl_->gasBuffers[0].Data()),
+                                  impl_->gasBuffers[0].Size(), &gasHandle, nullptr, 0u))) {
+        return false;
+    }
+    impl_->flatTriGasHandle = gasHandle;
+
+    if (impl_->flatHasWrapperIas) {
+        OptixTraversableHandle iasHandle = static_cast<OptixTraversableHandle>(traversable_);
+        if (!BuildOrUpdateIAS(impl_->context, stream, impl_->tempBuffer, impl_->iasBuffer,
+                              impl_->dOptixInsts, impl_->iasInstanceCount, false, 1u, 0.0f, 1.0f,
+                              true, &iasHandle)) {
+            return false;
+        }
+        traversable_ = static_cast<uint64_t>(iasHandle);
+    } else {
+        traversable_ = static_cast<uint64_t>(gasHandle);
+    }
+
+    return true;
+}
+
 bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
                                  const std::vector<HostTriangleMesh>& blasMeshes,
                                  const std::vector<HostInstanceDesc>& instances,
@@ -1201,23 +1487,45 @@ bool OptixBackend::BuildTwoLevel(const HostTriangleMesh& staticMesh,
     return BuildTwoLevelMotion(staticMesh, blasMeshes, instances, desc, curves, spheres, stream);
 }
 
-bool OptixBackend::BuildTwoLevelMotion(const HostTriangleMesh& staticMesh,
-                                       const std::vector<HostTriangleMesh>& blasMeshes,
-                                       const std::vector<HostInstanceDesc>& instances,
-                                       const TwoLevelMotionBuildDesc& motionDesc,
-                                       const std::vector<GpuCurve>* curves,
-                                       const std::vector<GpuSpherePrim>* spheres,
-                                       cudaStream_t stream) {
+bool OptixBackend::BuildTwoLevelMotion(
+    const HostTriangleMesh& staticMesh, const std::vector<HostTriangleMesh>& blasMeshes,
+    const std::vector<HostInstanceDesc>& instances, const TwoLevelMotionBuildDesc& motionDesc,
+    const std::vector<GpuCurve>* curves, const std::vector<GpuSpherePrim>* spheres,
+    cudaStream_t stream, const OptixExtraPrimBuildDesc* extraDesc) {
     if (!Initialize()) return false;
     ClearSceneAccel();
+
+    const std::vector<GpuCurve>* useCurves =
+        (extraDesc != nullptr && extraDesc->curves != nullptr) ? extraDesc->curves : curves;
+    const std::vector<GpuSpherePrim>* useSpheres =
+        (extraDesc != nullptr && extraDesc->spheres != nullptr) ? extraDesc->spheres : spheres;
+    const std::vector<GpuAnalyticPrim>* useAnalytics =
+        (extraDesc != nullptr) ? extraDesc->analyticPrims : nullptr;
+    static const std::vector<GpuCurveExt> kEmptyCurveExts;
+    static const std::vector<GpuCurveMotion> kEmptyCurveMotion;
+    static const std::vector<GpuExtraPrimTransform> kEmptyXforms;
+    static const std::vector<GpuExtraPrimMotion> kEmptyMotions;
+    const auto& curveExts = (extraDesc != nullptr && extraDesc->curveExts != nullptr)
+                                ? *extraDesc->curveExts
+                                : kEmptyCurveExts;
+    const auto& curveMotion = (extraDesc != nullptr && extraDesc->curveMotion != nullptr)
+                                  ? *extraDesc->curveMotion
+                                  : kEmptyCurveMotion;
+    const auto& extraXforms = (extraDesc != nullptr && extraDesc->transforms != nullptr)
+                                  ? *extraDesc->transforms
+                                  : kEmptyXforms;
+    const auto& extraMotions = (extraDesc != nullptr && extraDesc->motionTransforms != nullptr)
+                                   ? *extraDesc->motionTransforms
+                                   : kEmptyMotions;
 
     auto t0 = std::chrono::high_resolution_clock::now();
     const uint32_t userBlasCount = static_cast<uint32_t>(blasMeshes.size());
     const bool hasStatic = !staticMesh.geom.empty();
     const uint32_t totalBlasSlots = userBlasCount + (hasStatic ? 1u : 0u);
-    const bool hasSpheres = (spheres != nullptr && !spheres->empty());
-    const bool hasCurves = (curves != nullptr && !curves->empty());
-    if (totalBlasSlots == 0u && !hasSpheres && !hasCurves) return true;
+    const bool hasSpheres = (useSpheres != nullptr && !useSpheres->empty());
+    const bool hasCurves = (useCurves != nullptr && !useCurves->empty());
+    const bool hasAnalytics = (useAnalytics != nullptr && !useAnalytics->empty());
+    if (totalBlasSlots == 0u && !hasSpheres && !hasCurves && !hasAnalytics) return true;
 
     float tStart = motionDesc.timeStart;
     float tEnd = motionDesc.timeEnd;
@@ -1273,7 +1581,7 @@ bool OptixBackend::BuildTwoLevelMotion(const HostTriangleMesh& staticMesh,
         Bounds3f lb;
         for (uint32_t li = 0u; li < static_cast<uint32_t>(mesh.geom.size()); ++li) {
             TriGeom tg = mesh.geom[li];
-            tg.origTriIdx = blasTriOffsets[bi] + li;
+            tg.origTriIdx = li;
             lb.Expand(tg.v0);
             lb.Expand(tg.v1);
             lb.Expand(tg.v2);
@@ -1321,7 +1629,7 @@ bool OptixBackend::BuildTwoLevelMotion(const HostTriangleMesh& staticMesh,
         }
     }
 
-    if (packedGeom.empty() && !hasSpheres && !hasCurves) return true;
+    if (packedGeom.empty() && !hasSpheres && !hasCurves && !hasAnalytics) return true;
 
     std::vector<OptixTraversableHandle> blasHandles(totalBlasSlots, 0ull);
     if (!packedGeom.empty()) {
@@ -1371,18 +1679,35 @@ bool OptixBackend::BuildTwoLevelMotion(const HostTriangleMesh& staticMesh,
     }
 
     Bounds3f extraBounds;
-    if (hasSpheres && !BuildSphereGAS(impl_->context, stream, impl_->tempBuffer, *spheres,
+    if (hasSpheres && !BuildSphereGAS(impl_->context, stream, impl_->tempBuffer, *useSpheres,
                                       impl_->sphereGasBuf, &impl_->sphereGasHandle, &extraBounds)) {
         ClearSceneAccel();
         return false;
     }
-    if (hasCurves && !BuildCurveGAS(impl_->context, stream, impl_->tempBuffer, *curves,
-                                    impl_->curveGasBuf, &impl_->curveGasHandle, &extraBounds)) {
+    if (hasCurves) {
+        impl_->curveIsCustom =
+            CurvesRequireCustomOptixIntersector(*useCurves, curveExts, curveMotion);
+        bool curveOk =
+            impl_->curveIsCustom
+                ? BuildCustomCurveGAS(impl_->context, stream, impl_->tempBuffer, *useCurves,
+                                      curveExts, curveMotion, extraXforms, extraMotions,
+                                      impl_->curveGasBuf, &impl_->curveGasHandle, &extraBounds)
+                : BuildCurveGAS(impl_->context, stream, impl_->tempBuffer, *useCurves,
+                                impl_->curveGasBuf, &impl_->curveGasHandle, &extraBounds);
+        if (!curveOk) {
+            ClearSceneAccel();
+            return false;
+        }
+    }
+    if (hasAnalytics && !BuildAnalyticGAS(impl_->context, stream, impl_->tempBuffer, *useAnalytics,
+                                          extraXforms, extraMotions, impl_->analyticGasBuf,
+                                          &impl_->analyticGasHandle, &extraBounds)) {
         ClearSceneAccel();
         return false;
     }
     impl_->extraPrimBounds = extraBounds;
-    hasHwExtraPrims_ = (impl_->sphereGasHandle != 0ull || impl_->curveGasHandle != 0ull);
+    hasHwExtraPrims_ = (impl_->sphereGasHandle != 0ull || impl_->curveGasHandle != 0ull ||
+                        impl_->analyticGasHandle != 0ull);
     hasBlasTriMotion_ = anyBlasTriMotion || anyBlasNormalMotion;
 
     std::vector<HostInstanceDesc> allInstances = instances;
@@ -1424,7 +1749,12 @@ bool OptixBackend::BuildTwoLevelMotion(const HostTriangleMesh& staticMesh,
         }
         gi.blasNodeOffset = 0u;
         gi.blasTriOffset = blasTriOffsets[desc.blasIdx];
-        gi.flags = (desc.objToWorld.Determinant3x3() < 0.0f) ? kInstFlagFlipWinding : kInstFlagNone;
+        uint32_t instFlags =
+            (desc.objToWorld.Determinant3x3() < 0.0f) ? kInstFlagFlipWinding : kInstFlagNone;
+        if (desc.materialOverride != kNoMaterialOverride) instFlags |= kInstFlagHasMatOverride;
+        if (desc.forceAlphaTest) instFlags |= kInstFlagForceAlphaTest;
+        if (desc.visibilityMask != kVisAll) instFlags |= PackInstanceVisMask(desc.visibilityMask);
+        gi.flags = instFlags;
         gi.instanceId = static_cast<uint32_t>(ii);
         gpuInsts.push_back(gi);
 
@@ -1432,9 +1762,10 @@ bool OptixBackend::BuildTwoLevelMotion(const HostTriangleMesh& staticMesh,
 
         OptixInstance oi{};
         oi.instanceId = instId;
-        oi.sbtOffset = 0u;
-        oi.visibilityMask = 255u;
-        oi.flags = OPTIX_INSTANCE_FLAG_NONE;
+        oi.sbtOffset = desc.forceAlphaTest ? kSbtTriAlpha : kSbtTriOpaque;
+        oi.visibilityMask = desc.visibilityMask;
+        oi.flags =
+            desc.forceAlphaTest ? OPTIX_INSTANCE_FLAG_ENFORCE_ANYHIT : OPTIX_INSTANCE_FLAG_NONE;
 
         AnimatedTransform anim;
         if (hasKeyInstMotion && ii < instances.size()) {
@@ -1548,7 +1879,8 @@ bool OptixBackend::BuildTwoLevelMotion(const HostTriangleMesh& staticMesh,
     }
 
     if (hasHwExtraPrims_) {
-        AppendExtraPrimOptixInstances(impl_->sphereGasHandle, impl_->curveGasHandle, optixInsts);
+        AppendExtraPrimOptixInstances(impl_->sphereGasHandle, impl_->curveGasHandle,
+                                      impl_->curveIsCustom, impl_->analyticGasHandle, optixInsts);
         wb.Expand(extraBounds);
     }
 
@@ -1621,16 +1953,22 @@ bool OptixBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances, cud
         }
         gi.blasNodeOffset = 0u;
         gi.blasTriOffset = impl_->blasTriOffsets[desc.blasIdx];
-        gi.flags = (desc.objToWorld.Determinant3x3() < 0.0f) ? kInstFlagFlipWinding : kInstFlagNone;
+        uint32_t instFlags =
+            (desc.objToWorld.Determinant3x3() < 0.0f) ? kInstFlagFlipWinding : kInstFlagNone;
+        if (desc.materialOverride != kNoMaterialOverride) instFlags |= kInstFlagHasMatOverride;
+        if (desc.forceAlphaTest) instFlags |= kInstFlagForceAlphaTest;
+        if (desc.visibilityMask != kVisAll) instFlags |= PackInstanceVisMask(desc.visibilityMask);
+        gi.flags = instFlags;
         gi.instanceId = static_cast<uint32_t>(ii);
         gpuInsts.push_back(gi);
 
         OptixInstance oi{};
         std::memcpy(oi.transform, desc.objToWorld.m.data(), 12u * sizeof(float));
         oi.instanceId = instId;
-        oi.sbtOffset = 0u;
-        oi.visibilityMask = 255u;
-        oi.flags = OPTIX_INSTANCE_FLAG_NONE;
+        oi.sbtOffset = desc.forceAlphaTest ? kSbtTriAlpha : kSbtTriOpaque;
+        oi.visibilityMask = desc.visibilityMask;
+        oi.flags =
+            desc.forceAlphaTest ? OPTIX_INSTANCE_FLAG_ENFORCE_ANYHIT : OPTIX_INSTANCE_FLAG_NONE;
         oi.traversableHandle = impl_->blasHandles[desc.blasIdx];
         optixInsts.push_back(oi);
 
@@ -1643,7 +1981,8 @@ bool OptixBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances, cud
         effectiveTris += impl_->blasTriCounts[desc.blasIdx];
     }
     if (hasHwExtraPrims_) {
-        AppendExtraPrimOptixInstances(impl_->sphereGasHandle, impl_->curveGasHandle, optixInsts);
+        AppendExtraPrimOptixInstances(impl_->sphereGasHandle, impl_->curveGasHandle,
+                                      impl_->curveIsCustom, impl_->analyticGasHandle, optixInsts);
         wb.Expand(impl_->extraPrimBounds);
     }
     if (optixInsts.empty()) {

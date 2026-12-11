@@ -1,5 +1,7 @@
 #include "scene/loaders/obj_loader.hpp"
 
+#include "scene/scene_geometry.hpp"
+
 #define FASTFLOAT_CONSTEXPR_FEATURE_DETECT_H
 #define FASTFLOAT_CONSTEXPR14 constexpr
 #define FASTFLOAT_HAS_BIT_CAST 0
@@ -154,12 +156,11 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
             }
 
             if (!hasAllNormals) {
-                Vec3f gn = Cross(v[1] - v[0], v[2] - v[0]);
-                if (LengthSquared(gn) < 1e-16f) {
+                Normal3f flatN;
+                if (!ComputeTriangleGeomNormal(v[0], v[1], v[2], &flatN)) {
                     indexOffset += fv;
                     continue;
                 }
-                Normal3f flatN = Normalize(gn);
                 n[0] = flatN;
                 n[1] = flatN;
                 n[2] = flatN;

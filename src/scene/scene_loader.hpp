@@ -125,9 +125,26 @@ struct SceneLightingCliOverrides {
     float volumeBlackbodyIntensity = 0.0f;
 };
 
+struct SceneGeometryCliOverrides {
+    uint32_t subdivLevels = 0u;
+    std::string subdivScheme = "catmullclark";
+    bool adaptiveSubdiv = false;
+    float adaptiveTargetPx = 4.0f;
+    std::string displacementMap;
+    float displacementScale = 0.1f;
+    float displacementMidlevel = 0.5f;
+    bool displacementVector = false;
+    std::string animClip;
+    std::string skinningMode = "lbs";
+    std::string bvhBuilder = "embree";
+};
+
 void FinalizeLoadedScene(SceneData* outScene);
 void ApplyCameraCliOverrides(const CameraCliOverrides& opt, CameraParams* cam);
 bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sceneData);
+void ApplySceneAnimationOverrides(SceneData* scene, const SceneGeometryCliOverrides& ov);
+bool ApplySceneGeometryOverrides(SceneData* scene, const SceneGeometryCliOverrides& ov,
+                                 uint32_t viewportHeight = 720u);
 bool LoadSceneFromFile(const std::string& path, SceneData* outScene);
 bool AppendSceneFromFile(const std::string& path, SceneData* targetScene);
 bool LoadScenesFromFiles(const std::vector<std::string>& paths, SceneData* outScene);

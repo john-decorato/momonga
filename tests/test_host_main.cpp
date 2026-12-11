@@ -20,6 +20,13 @@ int main(int argc, char** argv) {
     runner.Run("TestP25LensParserFocusAndExitPupilHost", TestP25LensParserFocusAndExitPupilHost);
     runner.Run("TestP25SlerpMotionAndStbvhHost", TestP25SlerpMotionAndStbvhHost);
     runner.Run("TestP25RayDifferentialsHost", TestP25RayDifferentialsHost);
+    runner.Run("TestP31MergeAutoFrameAndMicroTriOracle", TestP31MergeAutoFrameAndMicroTriOracle);
+    runner.Run("TestP31ExtraPrimMathAndBvhOracle", TestP31ExtraPrimMathAndBvhOracle);
+    runner.Run("TestP31HierarchyAndInstanceMasksHostOracle",
+               TestP31HierarchyAndInstanceMasksHostOracle);
+    runner.Run("TestP31SubdivDisplaceAndLoadersOracle", TestP31SubdivDisplaceAndLoadersOracle);
+    runner.Run("TestP31AnimSkinningAndPointersHostOracle",
+               TestP31AnimSkinningAndPointersHostOracle);
 
     runner.Run("TestBsdfMatrixOracle", TestBsdfMatrixOracle);
     runner.Run("TestP22Slice1PolarizedThinFilmOracle", TestP22Slice1PolarizedThinFilmOracle);

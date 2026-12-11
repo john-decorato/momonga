@@ -16,8 +16,12 @@ struct HostTriangleMesh {
 };
 
 struct HostInstanceDesc {
-    uint32_t blasIdx = 0;
+    uint32_t blasIdx = 0u;
     Mat4f objToWorld = Mat4f::Identity();
+    uint32_t materialOverride = kNoMaterialOverride;
+    uint8_t visibilityMask = kVisAll;
+    uint32_t objectIdOverride = 0xFFFFFFFFu;
+    bool forceAlphaTest = false;
 };
 
 struct FlatMotionBuildDesc {
@@ -118,6 +122,12 @@ public:
                                               const std::vector<HostInstanceDesc>& instances,
                                               const TwoLevelMotionBuildDesc& motionDesc);
     void RefitFlat(const HostTriangleMesh& mesh);
+    void RefitFlatDevice(cudaStream_t stream = nullptr);
+    void RefitFlatGPU(const HostTriangleMesh& mesh, cudaStream_t stream = nullptr);
+    void BuildFlatLBVHDevice(const TriGeom* dSrcGeom, const TriShading* dSrcShading,
+                             const TriVertexExtra* dSrcExtra, uint32_t triCount,
+                             cudaStream_t stream = nullptr);
+    void BuildFlatLBVHGPU(const HostTriangleMesh& mesh, cudaStream_t stream = nullptr);
     void RefitTLAS(const std::vector<HostInstanceDesc>& instances);
     void UploadPrebuilt(CWBVHData&& data);
     void UploadPrebuiltTwoLevel(TwoLevelCWBVHData&& data);
@@ -133,12 +143,22 @@ public:
         dTriVertexExtra_.Free();
         dTriMotion_.Free();
         dTriNormalMotion_.Free();
+        dRefitParentNodes_.Free();
+        dRefitChildCounts_.Free();
+        dRefitArrival_.Free();
+        dRefitNodeBMin_.Free();
+        dRefitNodeBMax_.Free();
+        dRefitSlotBMin_.Free();
+        dRefitSlotBMax_.Free();
+        refitLinksValid_ = false;
         stats_ = BVHStats{};
         tlasMaxDepth_ = 0;
         blasMaxDepth_ = 0;
         uniqueTriCount_ = 0;
         instanceCount_ = 0;
         worldBounds_ = Bounds3f();
+        extraPrimBounds_ = Bounds3f();
+        hasExtraPrimBounds_ = false;
     }
 
     const char* Name() const {
@@ -146,8 +166,13 @@ public:
     }
     const CWBVHNode* DeviceNodes() const { return dNodes_.Data(); }
     const TriGeom* DeviceTriGeom() const { return dTriGeom_.Data(); }
+    TriGeom* DeviceTriGeomMut() { return dTriGeom_.Data(); }
     const TriShading* DeviceTriShading() const { return dTriShading_.Data(); }
+    TriShading* DeviceTriShadingMut() { return dTriShading_.Data(); }
     const TriVertexExtra* DeviceTriVertexExtra() const { return dTriVertexExtra_.Data(); }
+    TriVertexExtra* DeviceTriVertexExtraMut() { return dTriVertexExtra_.Data(); }
+    uint32_t DeviceNodeCount() const { return static_cast<uint32_t>(dNodes_.Size()); }
+    uint32_t DeviceTriCount() const { return static_cast<uint32_t>(dTriGeom_.Size()); }
     BVHStats Stats() const { return stats_; }
 
     bool IsTwoLevel() const { return isTwoLevel_; }
@@ -169,7 +194,19 @@ public:
     uint32_t MaxTraversalDepth() const {
         return isTwoLevel_ ? (tlasMaxDepth_ + blasMaxDepth_) : stats_.maxDepth;
     }
-    Bounds3f WorldBounds() const { return worldBounds_; }
+    void SetExtraPrimitiveBounds(const Bounds3f& extraBounds) {
+        extraPrimBounds_ = extraBounds;
+        hasExtraPrimBounds_ =
+            (extraBounds.pMin.x <= extraBounds.pMax.x && extraBounds.pMin.y <= extraBounds.pMax.y &&
+             extraBounds.pMin.z <= extraBounds.pMax.z);
+    }
+    Bounds3f WorldBounds() const {
+        Bounds3f wb = worldBounds_;
+        if (hasExtraPrimBounds_) {
+            wb.Expand(extraPrimBounds_);
+        }
+        return wb;
+    }
 
     const std::vector<TriGeom>& HostReorderedGeom() const {
         return isTwoLevel_ ? twoLevelHostData_.triGeom : hostData_.triGeom;
@@ -195,12 +232,22 @@ private:
     DeviceBuffer<TriVertexExtra> dTriVertexExtra_;
     DeviceBuffer<TriGeomMotion> dTriMotion_;
     DeviceBuffer<TriNormalMotion> dTriNormalMotion_;
+    DeviceBuffer<uint32_t> dRefitParentNodes_;
+    DeviceBuffer<uint32_t> dRefitChildCounts_;
+    DeviceBuffer<uint32_t> dRefitArrival_;
+    DeviceBuffer<float4> dRefitNodeBMin_;
+    DeviceBuffer<float4> dRefitNodeBMax_;
+    DeviceBuffer<float4> dRefitSlotBMin_;
+    DeviceBuffer<float4> dRefitSlotBMax_;
+    bool refitLinksValid_ = false;
     BVHStats stats_;
     uint32_t tlasMaxDepth_ = 0;
     uint32_t blasMaxDepth_ = 0;
     uint32_t uniqueTriCount_ = 0;
     uint32_t instanceCount_ = 0;
     Bounds3f worldBounds_;
+    Bounds3f extraPrimBounds_;
+    bool hasExtraPrimBounds_ = false;
 };
 
 } // namespace pbrt

@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -46,6 +47,7 @@ struct CliOptions {
     std::vector<std::string> sceneFiles;
     pbrt::SceneLightingCliOverrides lighting;
     pbrt::CameraCliOverrides camera;
+    pbrt::SceneGeometryCliOverrides geometryOverrides;
     uint32_t width = 1280;
     uint32_t height = 720;
     bool widthSpecified = false;
@@ -115,6 +117,51 @@ CliOptions ParseArgs(int argc, char** argv) {
             }
             return argv[++i];
         };
+        if (a == "--subdiv-levels") {
+            opt.geometryOverrides.subdivLevels =
+                static_cast<uint32_t>(std::max(0, std::stoi(nextStr("--subdiv-levels"))));
+            continue;
+        }
+        if (a == "--subdiv-scheme") {
+            opt.geometryOverrides.subdivScheme = nextStr("--subdiv-scheme");
+            continue;
+        }
+        if (a == "--adaptive-subdiv") {
+            if (i + 1 < argc &&
+                (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) {
+                opt.geometryOverrides.adaptiveSubdiv = (std::stoi(argv[++i]) != 0);
+            } else {
+                opt.geometryOverrides.adaptiveSubdiv = true;
+            }
+            continue;
+        }
+        if (a == "--adaptive-target-px") {
+            opt.geometryOverrides.adaptiveTargetPx =
+                std::max(0.25f, std::stof(nextStr("--adaptive-target-px")));
+            continue;
+        }
+        if (a == "--displacement-map") {
+            opt.geometryOverrides.displacementMap = nextStr("--displacement-map");
+            continue;
+        }
+        if (a == "--displacement-scale") {
+            opt.geometryOverrides.displacementScale = std::stof(nextStr("--displacement-scale"));
+            continue;
+        }
+        if (a == "--displacement-midlevel") {
+            opt.geometryOverrides.displacementMidlevel =
+                std::stof(nextStr("--displacement-midlevel"));
+            continue;
+        }
+        if (a == "--displacement-vector") {
+            if (i + 1 < argc &&
+                (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) {
+                opt.geometryOverrides.displacementVector = (std::stoi(argv[++i]) != 0);
+            } else {
+                opt.geometryOverrides.displacementVector = true;
+            }
+            continue;
+        }
         if (a == "--headless") {
             opt.headless = true;
         } else if (a == "--benchmark") {
@@ -334,6 +381,16 @@ CliOptions ParseArgs(int argc, char** argv) {
             opt.sortRays = (std::stoi(nextStr("--sort-rays")) != 0);
         } else if (a == "--backend") {
             opt.backend = pbrt::ParseBackendName(nextStr("--backend"));
+        } else if (a == "--bvh-builder") {
+            std::string bb = nextStr("--bvh-builder");
+            std::transform(bb.begin(), bb.end(), bb.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (bb != "embree" && bb != "lbvh") {
+                std::fprintf(stderr, "Invalid --bvh-builder '%s' (expected 'embree' or 'lbvh')\n",
+                             bb.c_str());
+                std::exit(EXIT_FAILURE);
+            }
+            opt.geometryOverrides.bvhBuilder = std::move(bb);
         } else if (a == "--bvh-cache") {
             opt.bvhCachePath = nextStr("--bvh-cache");
         } else if (a == "--physical-sky") {
@@ -462,6 +519,10 @@ CliOptions ParseArgs(int argc, char** argv) {
             opt.lighting.volumeBlackbodyIntensity = std::stof(nextStr("--volume-bb-intensity"));
         } else if (a == "--anim-time") {
             opt.animTime = std::stof(nextStr("--anim-time"));
+        } else if (a == "--anim-clip") {
+            opt.geometryOverrides.animClip = nextStr("--anim-clip");
+        } else if (a == "--skinning-mode") {
+            opt.geometryOverrides.skinningMode = nextStr("--skinning-mode");
         } else if (a == "--shutter-time") {
             opt.camera.shutterTime = std::stof(nextStr("--shutter-time"));
         } else if (a == "--shutter-open") {
@@ -508,6 +569,7 @@ int RunHeadless(const CliOptions& opt) {
     if (!pbrt::ApplyLightingOverrides(opt.lighting, &sceneData)) {
         return 1;
     }
+    pbrt::ApplySceneAnimationOverrides(&sceneData, opt.geometryOverrides);
     pbrt::CaptureSceneAnimationMotion(&sceneData, opt.animTime, opt.camera.shutterTime,
                                       opt.camera.shutterOpen, opt.camera.shutterClose,
                                       opt.camera.hasShutterOpen, opt.camera.hasShutterClose,
@@ -532,14 +594,19 @@ int RunHeadless(const CliOptions& opt) {
         }
     }
     pbrt::ApplyCameraCliOverrides(opt.camera, &cam);
+    sceneData.defaultCamera = cam;
+    if (!pbrt::ApplySceneGeometryOverrides(&sceneData, opt.geometryOverrides, renderHeight)) {
+        return 1;
+    }
 
     std::string resolvedCachePath = opt.bvhCachePath;
     if (resolvedCachePath == "auto" && !opt.sceneFiles.empty()) {
         resolvedCachePath = opt.sceneFiles.front() + ".bvhcache";
     }
 
+    const bool useGpuLbvh = (opt.geometryOverrides.bvhBuilder == "lbvh");
     pbrt::SceneResource sceneRes;
-    sceneRes.Build(sceneData, opt.maxTexRes, resolvedCachePath, opt.backend);
+    sceneRes.Build(sceneData, opt.maxTexRes, resolvedCachePath, opt.backend, useGpuLbvh);
     pbrt::BVHStats bStats = sceneRes.GetBVHStats();
 
     pbrt::WavefrontIntegrator integrator;
@@ -698,6 +765,7 @@ int main(int argc, char** argv) try {
     lo.sceneFiles = opt.sceneFiles;
     lo.lighting = opt.lighting;
     lo.camera = opt.camera;
+    lo.geometryOverrides = opt.geometryOverrides;
     lo.width = opt.width;
     lo.height = opt.height;
     lo.maxTexRes = opt.maxTexRes;

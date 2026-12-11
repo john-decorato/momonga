@@ -1,14 +1,180 @@
 #include "scene/scene.hpp"
 
+#include "scene/scene_geometry.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
 namespace pbrt {
 
+namespace {
+
+bool MaterialNeedsAlphaTest(const SceneData& scene, uint32_t matId) {
+    if (matId >= scene.materials.size()) return false;
+    return (scene.materials[matId].flags & (kMatFlagAlphaMask | kMatFlagAlphaBlend)) != 0u;
+}
+
+Mat4f SampleTransformKeys(const std::vector<Mat4f>& keys, size_t dstKey, size_t dstCount) {
+    if (keys.empty()) return Mat4f::Identity();
+    if (keys.size() == 1u || dstCount <= 1u) return keys.front();
+    if (keys.size() == dstCount) return keys[dstKey];
+    AnimatedTransform anim = AnimatedTransform::FromMatrices(keys, 0.0f, 1.0f);
+    float u = static_cast<float>(dstKey) / static_cast<float>(dstCount - 1u);
+    return anim.Evaluate(u);
+}
+
+} // namespace
+
+void FlattenInstanceHierarchies(const SceneData& scene, std::vector<HostInstanceDesc>* outInstances,
+                                std::vector<Mat4f>* outEndTransforms,
+                                std::vector<std::vector<Mat4f>>* outKeyTransforms) {
+    if (outInstances == nullptr) return;
+    outInstances->clear();
+    if (outEndTransforms != nullptr) outEndTransforms->clear();
+    if (outKeyTransforms != nullptr) outKeyTransforms->clear();
+
+    const bool hasDirectKeys =
+        (!scene.instances.empty() && scene.instanceKeyTransforms.size() >= 2u &&
+         scene.instanceKeyTransforms[0].size() == scene.instances.size());
+    const bool hasDirectEnd = (!hasDirectKeys && !scene.instances.empty() &&
+                               scene.instanceEndTransforms.size() == scene.instances.size());
+
+    size_t maxGroupKeys = 0u;
+    for (const HostGroupInstance& gi : scene.groupInstances) {
+        if (gi.keyTransforms.size() >= 2u) {
+            maxGroupKeys = std::max(maxGroupKeys, gi.keyTransforms.size());
+        }
+    }
+
+    const bool emitKeys = (hasDirectKeys || maxGroupKeys >= 2u);
+    const size_t numKeys =
+        emitKeys ? std::max(hasDirectKeys ? scene.instanceKeyTransforms.size() : 2u, maxGroupKeys)
+                 : 0u;
+    const bool emitEnd = (!emitKeys && hasDirectEnd);
+
+    if (outKeyTransforms != nullptr && emitKeys) {
+        outKeyTransforms->assign(numKeys, {});
+    }
+
+    outInstances->reserve(scene.instances.size());
+    for (size_t ii = 0u; ii < scene.instances.size(); ++ii) {
+        HostInstanceDesc desc = scene.instances[ii];
+        if (desc.materialOverride != kNoMaterialOverride) {
+            desc.forceAlphaTest =
+                desc.forceAlphaTest || MaterialNeedsAlphaTest(scene, desc.materialOverride);
+        }
+        outInstances->push_back(desc);
+
+        if (outKeyTransforms != nullptr && emitKeys) {
+            if (hasDirectKeys) {
+                std::vector<Mat4f> srcKeys(scene.instanceKeyTransforms.size());
+                for (size_t k = 0u; k < scene.instanceKeyTransforms.size(); ++k) {
+                    srcKeys[k] = (ii < scene.instanceKeyTransforms[k].size())
+                                     ? scene.instanceKeyTransforms[k][ii]
+                                     : desc.objToWorld;
+                }
+                for (size_t k = 0u; k < numKeys; ++k) {
+                    (*outKeyTransforms)[k].push_back(SampleTransformKeys(srcKeys, k, numKeys));
+                }
+            } else if (hasDirectEnd) {
+                std::vector<Mat4f> srcKeys = {desc.objToWorld, scene.instanceEndTransforms[ii]};
+                for (size_t k = 0u; k < numKeys; ++k) {
+                    (*outKeyTransforms)[k].push_back(SampleTransformKeys(srcKeys, k, numKeys));
+                }
+            } else {
+                for (size_t k = 0u; k < numKeys; ++k) {
+                    (*outKeyTransforms)[k].push_back(desc.objToWorld);
+                }
+            }
+        } else if (outEndTransforms != nullptr && emitEnd) {
+            outEndTransforms->push_back(scene.instanceEndTransforms[ii]);
+        }
+    }
+
+    if (scene.groupInstances.empty() || scene.instanceGroups.empty()) {
+        return;
+    }
+
+    constexpr uint32_t kMaxHierarchyDepth = 64u;
+    std::vector<uint8_t> visiting(scene.instanceGroups.size(), 0u);
+
+    auto expandGroup = [&](auto& self, uint32_t groupIdx, const Mat4f& groupToWorld,
+                           uint32_t parentMatOv, uint8_t parentVisMask, uint32_t parentObjIdOv,
+                           uint32_t depth, const std::vector<Mat4f>* rootKeys,
+                           const Mat4f& localToRoot) -> void {
+        if (groupIdx >= scene.instanceGroups.size() || depth >= kMaxHierarchyDepth ||
+            visiting[groupIdx] != 0u) {
+            return;
+        }
+        visiting[groupIdx] = 1u;
+        const HostInstanceGroup& grp = scene.instanceGroups[groupIdx];
+
+        for (const HostInstanceDesc& leaf : grp.leafInstances) {
+            HostInstanceDesc resolved{};
+            resolved.blasIdx = leaf.blasIdx;
+            resolved.objToWorld = groupToWorld * leaf.objToWorld;
+            resolved.materialOverride =
+                (parentMatOv != kNoMaterialOverride) ? parentMatOv : leaf.materialOverride;
+            resolved.visibilityMask = static_cast<uint8_t>(parentVisMask & leaf.visibilityMask);
+            resolved.objectIdOverride =
+                (parentObjIdOv != 0xFFFFFFFFu) ? parentObjIdOv : leaf.objectIdOverride;
+            if (resolved.materialOverride != kNoMaterialOverride) {
+                resolved.forceAlphaTest = MaterialNeedsAlphaTest(scene, resolved.materialOverride);
+            } else {
+                resolved.forceAlphaTest = leaf.forceAlphaTest;
+            }
+            outInstances->push_back(resolved);
+
+            if (outKeyTransforms != nullptr && emitKeys) {
+                Mat4f leafToRoot = localToRoot * leaf.objToWorld;
+                if (rootKeys != nullptr && rootKeys->size() >= 2u) {
+                    for (size_t k = 0u; k < numKeys; ++k) {
+                        Mat4f rootAtK = SampleTransformKeys(*rootKeys, k, numKeys);
+                        (*outKeyTransforms)[k].push_back(rootAtK * leafToRoot);
+                    }
+                } else {
+                    for (size_t k = 0u; k < numKeys; ++k) {
+                        (*outKeyTransforms)[k].push_back(resolved.objToWorld);
+                    }
+                }
+            } else if (outEndTransforms != nullptr && emitEnd) {
+                outEndTransforms->push_back(resolved.objToWorld);
+            }
+        }
+
+        for (const HostChildGroupRef& child : grp.childGroups) {
+            Mat4f childToWorld = groupToWorld * child.localToParent;
+            Mat4f childToRoot = localToRoot * child.localToParent;
+            uint32_t childMatOv =
+                (parentMatOv != kNoMaterialOverride) ? parentMatOv : child.materialOverride;
+            uint8_t childVisMask = static_cast<uint8_t>(parentVisMask & child.visibilityMask);
+            uint32_t childObjIdOv =
+                (parentObjIdOv != 0xFFFFFFFFu) ? parentObjIdOv : child.objectIdOverride;
+            self(self, child.groupIdx, childToWorld, childMatOv, childVisMask, childObjIdOv,
+                 depth + 1u, rootKeys, childToRoot);
+        }
+
+        visiting[groupIdx] = 0u;
+    };
+
+    for (const HostGroupInstance& gi : scene.groupInstances) {
+        const std::vector<Mat4f>* rootKeys =
+            (gi.keyTransforms.size() >= 2u) ? &gi.keyTransforms : nullptr;
+        const Mat4f rootWorld = (rootKeys != nullptr) ? gi.keyTransforms.front() : gi.objToWorld;
+        expandGroup(expandGroup, gi.groupIdx, rootWorld, gi.materialOverride, gi.visibilityMask,
+                    gi.objectIdOverride, 0u, rootKeys, Mat4f::Identity());
+    }
+}
+
 CameraParams AutoFrameCamera(const SceneData& scene) {
     CameraParams cam;
-    if (scene.mesh.geom.empty() && scene.instances.empty() && scene.media.empty()) return cam;
+    std::vector<HostInstanceDesc> flatInstances;
+    FlattenInstanceHierarchies(scene, &flatInstances);
+    if (scene.mesh.geom.empty() && flatInstances.empty() && scene.curves.empty() &&
+        scene.spherePrims.empty() && scene.analyticPrims.empty() && scene.media.empty()) {
+        return cam;
+    }
 
     Bounds3f bounds;
     for (const TriGeom& tg : scene.mesh.geom) {
@@ -16,7 +182,7 @@ CameraParams AutoFrameCamera(const SceneData& scene) {
         bounds.Expand(tg.v1);
         bounds.Expand(tg.v2);
     }
-    if (!scene.instances.empty() && !scene.blasMeshes.empty()) {
+    if (!flatInstances.empty() && !scene.blasMeshes.empty()) {
         std::vector<Bounds3f> blasBounds(scene.blasMeshes.size());
         for (size_t b = 0; b < scene.blasMeshes.size(); ++b) {
             for (const TriGeom& tg : scene.blasMeshes[b].geom) {
@@ -25,7 +191,7 @@ CameraParams AutoFrameCamera(const SceneData& scene) {
                 blasBounds[b].Expand(tg.v2);
             }
         }
-        for (const HostInstanceDesc& inst : scene.instances) {
+        for (const HostInstanceDesc& inst : flatInstances) {
             if (inst.blasIdx >= blasBounds.size() || scene.blasMeshes[inst.blasIdx].geom.empty()) {
                 continue;
             }
@@ -38,6 +204,9 @@ CameraParams AutoFrameCamera(const SceneData& scene) {
             }
         }
     }
+    ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion, scene.spherePrims,
+                               scene.analyticPrims, scene.extraPrimTransforms,
+                               scene.extraPrimMotion, &bounds);
     if (bounds.pMin.x > bounds.pMax.x) {
         for (const GpuMedium& med : scene.media) {
             Point3f bMin = med.bMin;
@@ -87,10 +256,9 @@ void AddTriangle(SceneData& scene, const Point3f& v0, const Point3f& v1, const P
                  const Normal3f& n0, const Normal3f& n1, const Normal3f& n2, const Vec2f& uv0,
                  const Vec2f& uv1, const Vec2f& uv2, uint32_t matId, const Vec3f& emission,
                  float emissionFluxScale) {
-    Vec3f crossN = Cross(v1 - v0, v2 - v0);
-    float area2 = Length(crossN);
-    if (area2 < 1e-10f) return;
-    Vec3f geomN = crossN / area2;
+    Vec3f geomN;
+    float area2 = 0.0f;
+    if (!ComputeTriangleGeomNormal(v0, v1, v2, &geomN, &area2)) return;
     float area = 0.5f * area2;
 
     const GpuMaterial* mat = (matId < scene.materials.size()) ? &scene.materials[matId] : nullptr;
@@ -147,7 +315,10 @@ void AddTriangle(SceneData& scene, const Point3f& v0, const Point3f& v1, const P
 
 void AddQuad(SceneData& scene, const Point3f& v0, const Point3f& v1, const Point3f& v2,
              const Point3f& v3, uint32_t matId, const Vec3f& emission) {
-    Vec3f n = Normalize(Cross(v1 - v0, v2 - v0));
+    Vec3f n(0.0f, 1.0f, 0.0f);
+    if (!ComputeTriangleGeomNormal(v0, v1, v2, &n)) {
+        ComputeTriangleGeomNormal(v0, v2, v3, &n);
+    }
     AddTriangle(scene, v0, v1, v2, n, n, n, {0.0f, 0.0f}, {1.0f, 0.0f}, {1.0f, 1.0f}, matId,
                 emission);
     AddTriangle(scene, v0, v2, v3, n, n, n, {0.0f, 0.0f}, {1.0f, 1.0f}, {0.0f, 1.0f}, matId,
@@ -220,8 +391,8 @@ void AddSphere(SceneData& scene, const Point3f& center, float radius, uint32_t m
             auto addOutward = [&](const Point3f& a, const Point3f& b, const Point3f& c,
                                   const Normal3f& na, const Normal3f& nb, const Normal3f& nc,
                                   const Vec2f& ta, const Vec2f& tb, const Vec2f& tc) {
-                Vec3f gn = Cross(b - a, c - a);
-                if (LengthSquared(gn) < 1e-16f) return;
+                Vec3f gn;
+                if (!ComputeTriangleGeomNormal(a, b, c, &gn)) return;
                 if (Dot(gn, na + nb + nc) < 0.0f) {
                     AddTriangle(scene, a, c, b, na, nc, nb, ta, tc, tb, matId, emission);
                 } else {
@@ -234,6 +405,103 @@ void AddSphere(SceneData& scene, const Point3f& center, float radius, uint32_t m
             }
             if (iv < segV - 1) {
                 addOutward(p00, p01, p11, n00, n01, n11, t00, t01, t11);
+            }
+        }
+    }
+}
+
+void RefreshSceneAreaLights(SceneData* scene) {
+    if (scene == nullptr) return;
+    std::vector<GpuAreaLight> oldLights = std::move(scene->areaLights);
+    scene->areaLights.clear();
+
+    auto resolveMatEmission = [&](uint32_t matId, Vec3f* outRad, int32_t* outEmTex,
+                                  bool* outDoubleSided) -> bool {
+        *outRad = Vec3f(0.0f);
+        *outEmTex = -1;
+        *outDoubleSided = false;
+        if (matId < scene->materials.size()) {
+            const GpuMaterial& mat = scene->materials[matId];
+            *outEmTex = mat.emissiveTexId;
+            *outDoubleSided = (mat.flags & kMatFlagDoubleSided) != 0u;
+        }
+        if (matId < scene->materialExt.size()) {
+            const GpuMaterialExt& ext = scene->materialExt[matId];
+            *outRad = ext.emissionColor * ext.emissionScale;
+        }
+        if (Luminance(*outRad) > 0.0f) return true;
+        if (*outEmTex >= 0) {
+            *outRad = Vec3f(1.0f);
+            return true;
+        }
+        return false;
+    };
+
+    const size_t nTris = std::min(scene->mesh.geom.size(), scene->mesh.shading.size());
+    for (size_t i = 0u; i < nTris; ++i) {
+        const TriGeom& tg = scene->mesh.geom[i];
+        TriShading& ts = scene->mesh.shading[i];
+
+        Vec3f rad(0.0f);
+        int32_t emTex = -1;
+        int32_t spdId = -1;
+        bool ds = false;
+        bool isEmissive = resolveMatEmission(ts.matId, &rad, &emTex, &ds);
+        if (!isEmissive && ts.lightId >= 0 && static_cast<size_t>(ts.lightId) < oldLights.size()) {
+            const GpuAreaLight& prev = oldLights[static_cast<size_t>(ts.lightId)];
+            rad = prev.radiance;
+            emTex = prev.emissiveTexId;
+            spdId = prev.spdId;
+            ds = ds || prev.IsDoubleSided();
+            isEmissive = (Luminance(rad) > 0.0f) || (emTex >= 0);
+        }
+
+        if (!isEmissive) {
+            ts.lightId = -1;
+            continue;
+        }
+
+        Vec3f geomN;
+        float area2 = 0.0f;
+        if (!ComputeTriangleGeomNormal(tg.v0, tg.v1, tg.v2, &geomN, &area2)) {
+            ts.lightId = -1;
+            continue;
+        }
+        float area = 0.5f * area2;
+
+        GpuAreaLight light{};
+        light.v0 = tg.v0;
+        light.v1 = tg.v1;
+        light.v2 = tg.v2;
+        light.normal = geomN;
+        light.area = area;
+        light.radiance = rad;
+        light.uv0 = ts.uv0;
+        light.uv1 = ts.uv1;
+        light.uv2 = ts.uv2;
+        light.emissiveTexId = emTex;
+        light.spdId = spdId;
+        light.SetDoubleSided(ds);
+        float lum = Luminance(rad);
+        if (lum <= 0.0f && emTex >= 0) lum = 1.0f;
+        light.power = (ds ? 2.0f : 1.0f) * kPi * area * lum;
+
+        ts.lightId = static_cast<int32_t>(scene->areaLights.size());
+        scene->areaLights.push_back(light);
+    }
+
+    for (HostTriangleMesh& bm : scene->blasMeshes) {
+        int32_t nextLocalId = 0;
+        const size_t nBmTris = std::min(bm.geom.size(), bm.shading.size());
+        for (size_t i = 0u; i < nBmTris; ++i) {
+            TriShading& ts = bm.shading[i];
+            Vec3f rad(0.0f);
+            int32_t emTex = -1;
+            bool ds = false;
+            if (resolveMatEmission(ts.matId, &rad, &emTex, &ds)) {
+                ts.lightId = nextLocalId++;
+            } else {
+                ts.lightId = -1;
             }
         }
     }

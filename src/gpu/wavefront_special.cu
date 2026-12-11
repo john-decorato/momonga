@@ -537,7 +537,9 @@ __global__ __launch_bounds__(128, 2) void SampleLayeredBounceKernel(
                                                     MaterialType::kTranslucent);
         uint32_t nextFlags =
             (bs.isDelta ? kPixelFlagSpecular : 0u) | (twoSidedBounce ? kPixelFlagTwoSided : 0u);
-        uint32_t nextDepthState = depthState + 1u;
+        uint8_t nextVisMask =
+            bs.isTransmission ? kVisTransmission : (bs.isDiffuse ? kVisDiffuse : kVisGlossy);
+        uint32_t nextDepthState = WithRayVisMask(depthState + 1u, nextVisMask);
         float outSpread = coneSpread + (bs.isDelta ? 0.0f : mat.roughness * 0.25f);
         uint32_t dstIdx = 0xFFFFFFFFu;
         if (bs.isTransmission && layeredTransGlass && botId != 0xFFFFFFFFu &&
@@ -935,10 +937,11 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                 if (!IsFinite4(newBeta4) || MaxComponent4(newBeta4) <= 0.0f) continue;
                 Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
                 float outSpread = coneSpread + (bs.isDelta ? 0.0f : mat.roughness * 0.25f);
-                uint32_t dstIdx = PushNextRay(
-                    nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(newBeta4), ns, bs.pdf,
-                    pix, bs.isDelta ? kPixelFlagSpecular : 0u, medRef, depthState + 1u, coneWidth,
-                    outSpread, rayTime, heroLambda, newBeta4.w);
+                uint32_t dstIdx =
+                    PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(newBeta4), ns,
+                                bs.pdf, pix, bs.isDelta ? kPixelFlagSpecular : 0u, medRef,
+                                WithRayVisMask(depthState + 1u, kVisGlossy), coneWidth, outSpread,
+                                rayTime, heroLambda, newBeta4.w);
                 if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
                     StoreBounceRayDiffDev(
                         nextRays.rayDiff, dstIdx, q.rayDiff, i, p, q.ngOct[i], q.woOct[i], wiWorld,
@@ -1078,7 +1081,9 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                             (mType == MaterialType::kTranslucent);
         uint32_t nextFlags =
             (bs.isDelta ? kPixelFlagSpecular : 0u) | (twoSidedSpec ? kPixelFlagTwoSided : 0u);
-        uint32_t nextDepthState = depthState + 1u;
+        uint8_t nextVisMask =
+            bs.isTransmission ? kVisTransmission : (bs.isDiffuse ? kVisDiffuse : kVisGlossy);
+        uint32_t nextDepthState = WithRayVisMask(depthState + 1u, nextVisMask);
         float outSpread = coneSpread + (bs.isDelta ? 0.0f : mat.roughness * 0.25f);
         if (bs.isTransmission && isTransDielectric && (mat.flags & kMatFlagThinWalled) == 0u) {
             MediumStack curSt = LoadMediumStack(q.medStackIds, q.medStackMeta, q.capacity, i);
@@ -1504,7 +1509,8 @@ __global__ __launch_bounds__(128, 2) void StepSubsurfaceKernel(
 
         if (doBounce) {
             Point3f nextOrig = OffsetRayOriginDist(p, errDist, ngSurf, exitWiWorld);
-            uint32_t nextDepthState = depthState + 1u;
+            uint32_t nextDepthState =
+                WithRayVisMask(depthState + 1u, exitIsDelta ? kVisGlossy : kVisDiffuse);
             float outSpread = sq.coneSpread[i] + (exitIsDelta ? 0.0f : 0.15f);
             uint32_t dstIdx = 0xFFFFFFFFu;
             if (popSssOnExit) {

@@ -10,6 +10,7 @@
 #include "scene/loaders/pbrt_loader.hpp"
 #include "scene/loaders/ply_loader.hpp"
 #include "scene/loaders/usd_loader.hpp"
+#include "scene/subdiv_displace.hpp"
 #include "scene/texture.hpp"
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <iterator>
+#include <unordered_map>
 
 namespace pbrt {
 
@@ -52,17 +54,31 @@ bool LoadRawSceneFromFile(const std::string& path, SceneData* outScene) {
         return false;
     }
 
-    if (!ok ||
-        (outScene->mesh.geom.empty() && outScene->instances.empty() && outScene->curves.empty() &&
-         outScene->spherePrims.empty() && outScene->media.empty())) {
+    if (!ok || (outScene->mesh.geom.empty() && outScene->instances.empty() &&
+                outScene->groupInstances.empty() && outScene->curves.empty() &&
+                outScene->spherePrims.empty() && outScene->analyticPrims.empty() &&
+                outScene->media.empty())) {
         std::fprintf(stderr, "[SceneLoader] Failed to load geometry from %s\n", path.c_str());
         return false;
     }
     return true;
 }
 
+bool MaterialIsEmissiveHost(const SceneData& scene, uint32_t matId) {
+    if (matId < scene.materialExt.size()) {
+        const GpuMaterialExt& ext = scene.materialExt[matId];
+        if (Luminance(ext.emissionColor * ext.emissionScale) > 0.0f) return true;
+    }
+    if (matId < scene.materials.size() && scene.materials[matId].emissiveTexId >= 0) {
+        return true;
+    }
+    return false;
+}
+
 bool HasInstancedAreaLights(const SceneData& scene) {
-    if (scene.instances.empty() || scene.blasMeshes.empty()) return false;
+    std::vector<HostInstanceDesc> flatInstances;
+    FlattenInstanceHierarchies(scene, &flatInstances);
+    if (flatInstances.empty() || scene.blasMeshes.empty()) return false;
     std::vector<uint8_t> blasHasEmissive(scene.blasMeshes.size(), 0u);
     for (size_t bi = 0u; bi < scene.blasMeshes.size(); ++bi) {
         for (const TriShading& ts : scene.blasMeshes[bi].shading) {
@@ -72,8 +88,18 @@ bool HasInstancedAreaLights(const SceneData& scene) {
             }
         }
     }
-    for (const HostInstanceDesc& inst : scene.instances) {
-        if (inst.blasIdx < blasHasEmissive.size() && blasHasEmissive[inst.blasIdx] != 0u) {
+    for (const HostInstanceDesc& inst : flatInstances) {
+        if (inst.blasIdx >= scene.blasMeshes.size() ||
+            scene.blasMeshes[inst.blasIdx].geom.empty()) {
+            continue;
+        }
+        if (inst.materialOverride != kNoMaterialOverride) {
+            if (MaterialIsEmissiveHost(scene, inst.materialOverride)) {
+                return true;
+            }
+            continue;
+        }
+        if (blasHasEmissive[inst.blasIdx] != 0u) {
             return true;
         }
     }
@@ -103,6 +129,68 @@ uint32_t ParsePhaseFunctionName(const std::string& name) {
         return static_cast<uint32_t>(PhaseFunctionType::kHgDraine);
     }
     return static_cast<uint32_t>(PhaseFunctionType::kHenyeyGreenstein);
+}
+
+void PromoteTriangleAreaLightEmissionsToMaterials(SceneData* scene) {
+    if (scene == nullptr || scene->areaLights.empty() || scene->mesh.shading.empty()) return;
+
+    std::vector<uint8_t> matHasNonEmissive(scene->materials.size(), 0u);
+    for (const TriShading& ts : scene->mesh.shading) {
+        if (ts.matId < scene->materials.size() && ts.lightId < 0) {
+            matHasNonEmissive[ts.matId] = 1u;
+        }
+    }
+    GpuMaterialExt defExt{};
+    InitDefaultMaterialExt(&defExt);
+    std::unordered_map<uint64_t, uint32_t> clonedEmissiveMat;
+
+    for (TriShading& ts : scene->mesh.shading) {
+        if (ts.lightId < 0 || static_cast<size_t>(ts.lightId) >= scene->areaLights.size()) {
+            continue;
+        }
+        if (MaterialIsEmissiveHost(*scene, ts.matId)) continue;
+        const GpuAreaLight& al = scene->areaLights[static_cast<size_t>(ts.lightId)];
+        if (Luminance(al.radiance) <= 0.0f) continue;
+
+        if (ts.matId < scene->materials.size() && matHasNonEmissive[ts.matId] == 0u) {
+            if (scene->materialExt.size() < scene->materials.size()) {
+                scene->materialExt.resize(scene->materials.size(), defExt);
+            }
+            scene->materialExt[ts.matId].emissionColor = al.radiance;
+            scene->materialExt[ts.matId].emissionScale = 1.0f;
+            scene->materials[ts.matId].flags |= kMatFlagHasExt;
+        } else if (ts.matId < scene->materials.size()) {
+            uint64_t key = (static_cast<uint64_t>(ts.matId) << 32u) ^
+                           static_cast<uint64_t>(std::llround(Luminance(al.radiance) * 1000.0));
+            auto cit = clonedEmissiveMat.find(key);
+            if (cit != clonedEmissiveMat.end()) {
+                ts.matId = cit->second;
+            } else {
+                if (scene->materialExt.size() < scene->materials.size()) {
+                    scene->materialExt.resize(scene->materials.size(), defExt);
+                }
+                uint32_t newMatId = static_cast<uint32_t>(scene->materials.size());
+                GpuMaterial m = scene->materials[ts.matId];
+                m.flags |= kMatFlagHasExt;
+                GpuMaterialExt ex = scene->materialExt[ts.matId];
+                ex.emissionColor = al.radiance;
+                ex.emissionScale = 1.0f;
+                scene->materials.push_back(m);
+                scene->materialExt.push_back(ex);
+                if (!scene->materialSpectral.empty()) {
+                    GpuMaterialSpectral ms = (ts.matId < scene->materialSpectral.size())
+                                                 ? scene->materialSpectral[ts.matId]
+                                                 : GpuMaterialSpectral{};
+                    if (scene->materialSpectral.size() < newMatId) {
+                        scene->materialSpectral.resize(newMatId, GpuMaterialSpectral{});
+                    }
+                    scene->materialSpectral.push_back(ms);
+                }
+                clonedEmissiveMat[key] = newMatId;
+                ts.matId = newMatId;
+            }
+        }
+    }
 }
 
 } // namespace
@@ -368,6 +456,114 @@ bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sce
     return true;
 }
 
+void ApplySceneAnimationOverrides(SceneData* scene, const SceneGeometryCliOverrides& ov) {
+    if (scene == nullptr) return;
+    std::string modeLow = ov.skinningMode;
+    std::transform(modeLow.begin(), modeLow.end(), modeLow.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (modeLow == "dqs" || modeLow == "dual-quat" || modeLow == "dual_quat" ||
+        modeLow == "dualquat" || modeLow == "dq") {
+        scene->animation.skinningMode = SkinningMode::kDualQuaternion;
+    } else {
+        scene->animation.skinningMode = SkinningMode::kLinearBlend;
+    }
+
+    if (!ov.animClip.empty() && !scene->animation.clips.empty()) {
+        bool matchedName = false;
+        for (size_t i = 0; i < scene->animation.clips.size(); ++i) {
+            if (scene->animation.clips[i].name == ov.animClip) {
+                scene->animation.activeClipIdx = static_cast<uint32_t>(i);
+                matchedName = true;
+                break;
+            }
+        }
+        if (!matchedName) {
+            char* endPtr = nullptr;
+            long parsed = std::strtol(ov.animClip.c_str(), &endPtr, 10);
+            if (endPtr != ov.animClip.c_str() && *endPtr == '\0' && parsed >= 0) {
+                uint32_t idx = static_cast<uint32_t>(parsed);
+                scene->animation.activeClipIdx =
+                    std::min(idx, static_cast<uint32_t>(scene->animation.clips.size() - 1u));
+            }
+        }
+    }
+}
+
+bool ApplySceneGeometryOverrides(SceneData* scene, const SceneGeometryCliOverrides& ov,
+                                 uint32_t viewportHeight) {
+    if (scene == nullptr) return false;
+
+    std::string lowScheme = ov.subdivScheme;
+    std::transform(lowScheme.begin(), lowScheme.end(), lowScheme.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    SubdivScheme scheme = SubdivScheme::kCatmullClark;
+    if (lowScheme == "loop") {
+        scheme = SubdivScheme::kLoop;
+    } else if (lowScheme == "none") {
+        scheme = SubdivScheme::kNone;
+    }
+
+    const bool doSubdiv =
+        (scheme != SubdivScheme::kNone) && (ov.subdivLevels > 0u || ov.adaptiveSubdiv);
+    const bool doDisp = !ov.displacementMap.empty();
+    if (!doSubdiv && !doDisp) return true;
+
+    HostTexture dispTex;
+    if (doDisp) {
+        if (!LoadTextureFromFile(ov.displacementMap, false, &dispTex) || !dispTex.Valid()) {
+            std::fprintf(stderr, "[SceneLoader] Failed to load displacement map '%s'\n",
+                         ov.displacementMap.c_str());
+            return false;
+        }
+    }
+
+    if (doSubdiv) {
+        PromoteTriangleAreaLightEmissionsToMaterials(scene);
+    }
+
+    SubdivOptions sOpts;
+    sOpts.scheme = scheme;
+    sOpts.levels = ov.subdivLevels;
+    sOpts.adaptive.enabled = ov.adaptiveSubdiv;
+    sOpts.adaptive.cameraPos = scene->defaultCamera.position;
+    sOpts.adaptive.fovYDeg = scene->defaultCamera.vfovDeg;
+    sOpts.adaptive.viewportHeight = std::max(1u, viewportHeight);
+    sOpts.adaptive.targetEdgePixels = std::max(0.25f, ov.adaptiveTargetPx);
+    sOpts.adaptive.maxLevels = (ov.subdivLevels > 0u) ? ov.subdivLevels : 4u;
+    sOpts.preserveHardEdges = true;
+
+    DisplacementOptions dOpts;
+    dOpts.scale = ov.displacementScale;
+    dOpts.midlevel = ov.displacementMidlevel;
+    dOpts.isVector = ov.displacementVector;
+    dOpts.vectorObjectSpace = false;
+    dOpts.recomputeNormals = true;
+
+    auto processMesh = [&](HostTriangleMesh* mesh) {
+        if (mesh == nullptr || mesh->geom.empty()) return;
+        if (doSubdiv) {
+            *mesh = SubdivideMesh(*mesh, sOpts);
+        }
+        if (doDisp) {
+            DisplaceMesh(mesh, dispTex, dOpts);
+        }
+    };
+
+    const bool subdividedMainMesh = doSubdiv && !scene->mesh.geom.empty();
+    processMesh(&scene->mesh);
+    bool subdividedAnyBlas = false;
+    for (HostTriangleMesh& bm : scene->blasMeshes) {
+        if (doSubdiv && !bm.geom.empty()) {
+            subdividedAnyBlas = true;
+        }
+        processMesh(&bm);
+    }
+    scene->InvalidateMeshTopologyDerivedData(subdividedMainMesh, subdividedAnyBlas);
+
+    RefreshSceneAreaLights(scene);
+    return true;
+}
+
 bool LoadSceneFromFile(const std::string& path, SceneData* outScene) {
     if (!LoadRawSceneFromFile(path, outScene)) return false;
     FinalizeLoadedScene(outScene);
@@ -383,7 +579,10 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     const uint32_t matOffset = static_cast<uint32_t>(targetScene->materials.size());
     const uint32_t triOffset = static_cast<uint32_t>(targetScene->mesh.geom.size());
     const int32_t lightOffset = static_cast<int32_t>(targetScene->areaLights.size());
+    const uint32_t punctualOffset = static_cast<uint32_t>(targetScene->punctualLights.size());
+    const uint32_t camOffset = static_cast<uint32_t>(targetScene->cameras.size());
     const uint32_t blasOffset = static_cast<uint32_t>(targetScene->blasMeshes.size());
+    const uint32_t groupOffset = static_cast<uint32_t>(targetScene->instanceGroups.size());
     const size_t instOffset = targetScene->instances.size();
     const int32_t volOffset = static_cast<int32_t>(targetScene->volumes.size());
     const int32_t medOffset = static_cast<int32_t>(targetScene->media.size());
@@ -391,11 +590,16 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     const int32_t procOffset = static_cast<int32_t>(targetScene->proceduralNodes.size());
     const int32_t spdOffset = static_cast<int32_t>(targetScene->spectralCurves.size());
     const uint32_t spdSampleOffset = static_cast<uint32_t>(targetScene->spdSamples.size());
+    const uint32_t curveOffset = static_cast<uint32_t>(targetScene->curves.size());
+    const uint32_t extraXformOffset =
+        static_cast<uint32_t>(targetScene->extraPrimTransforms.size());
+    const uint32_t extraMotionOffset = static_cast<uint32_t>(targetScene->extraPrimMotion.size());
 
     auto sceneHasMotion = [](const SceneData& s) {
         if (!s.triMotion.empty() || !s.triNormalMotion.empty() || !s.triKeyVerts.empty() ||
             !s.triKeyNormals.empty() || !s.instanceEndTransforms.empty() ||
-            !s.instanceKeyTransforms.empty()) {
+            !s.instanceKeyTransforms.empty() || !s.curveMotion.empty() ||
+            !s.extraPrimMotion.empty()) {
             return true;
         }
         for (const auto& bm : s.blasTriMotion) {
@@ -519,7 +723,38 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     targetScene->instances.reserve(targetScene->instances.size() + part.instances.size());
     for (HostInstanceDesc inst : part.instances) {
         inst.blasIdx += blasOffset;
+        if (inst.materialOverride != kNoMaterialOverride) {
+            inst.materialOverride += matOffset;
+        }
         targetScene->instances.push_back(inst);
+    }
+
+    targetScene->instanceGroups.reserve(targetScene->instanceGroups.size() +
+                                        part.instanceGroups.size());
+    for (HostInstanceGroup grp : part.instanceGroups) {
+        for (HostInstanceDesc& leaf : grp.leafInstances) {
+            leaf.blasIdx += blasOffset;
+            if (leaf.materialOverride != kNoMaterialOverride) {
+                leaf.materialOverride += matOffset;
+            }
+        }
+        for (HostChildGroupRef& child : grp.childGroups) {
+            child.groupIdx += groupOffset;
+            if (child.materialOverride != kNoMaterialOverride) {
+                child.materialOverride += matOffset;
+            }
+        }
+        targetScene->instanceGroups.push_back(std::move(grp));
+    }
+
+    targetScene->groupInstances.reserve(targetScene->groupInstances.size() +
+                                        part.groupInstances.size());
+    for (HostGroupInstance gi : part.groupInstances) {
+        gi.groupIdx += groupOffset;
+        if (gi.materialOverride != kNoMaterialOverride) {
+            gi.materialOverride += matOffset;
+        }
+        targetScene->groupInstances.push_back(std::move(gi));
     }
 
     for (const NamedCamera& cam : part.cameras) {
@@ -588,13 +823,53 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     if (targetScene->cameraMediumId < 0 && part.cameraMediumId >= 0) {
         targetScene->cameraMediumId = part.cameraMediumId + medOffset;
     }
+    for (const GpuExtraPrimTransform& xf : part.extraPrimTransforms) {
+        targetScene->extraPrimTransforms.push_back(xf);
+    }
+    for (const GpuExtraPrimMotion& mot : part.extraPrimMotion) {
+        targetScene->extraPrimMotion.push_back(mot);
+    }
     for (GpuCurve cv : part.curves) {
         cv.matId += matOffset;
         targetScene->curves.push_back(cv);
     }
+    if (!targetScene->curveExts.empty() || !part.curveExts.empty()) {
+        GpuCurveExt defExt{};
+        defExt.n0 = Normal3f(0.0f, 1.0f, 0.0f);
+        defExt.transformIdx = kInvalidExtraIndex;
+        defExt.n1 = Normal3f(0.0f, 1.0f, 0.0f);
+        defExt.motionIdx = kInvalidExtraIndex;
+        defExt.objectId = 0u;
+        if (targetScene->curveExts.size() < curveOffset) {
+            targetScene->curveExts.resize(curveOffset, defExt);
+        }
+        for (size_t i = 0; i < part.curves.size(); ++i) {
+            GpuCurveExt ext = (i < part.curveExts.size()) ? part.curveExts[i] : defExt;
+            if (ext.transformIdx != kInvalidExtraIndex) ext.transformIdx += extraXformOffset;
+            if (ext.motionIdx != kInvalidExtraIndex) ext.motionIdx += extraMotionOffset;
+            targetScene->curveExts.push_back(ext);
+        }
+    }
+    if (!targetScene->curveMotion.empty() || !part.curveMotion.empty()) {
+        if (targetScene->curveMotion.size() < curveOffset) {
+            targetScene->curveMotion.resize(curveOffset, GpuCurveMotion{});
+        }
+        if (part.curveMotion.size() == part.curves.size()) {
+            targetScene->curveMotion.insert(targetScene->curveMotion.end(),
+                                            part.curveMotion.begin(), part.curveMotion.end());
+        } else {
+            targetScene->curveMotion.resize(targetScene->curves.size(), GpuCurveMotion{});
+        }
+    }
     for (GpuSpherePrim sp : part.spherePrims) {
         sp.matId += matOffset;
         targetScene->spherePrims.push_back(sp);
+    }
+    for (GpuAnalyticPrim ap : part.analyticPrims) {
+        ap.matId += matOffset;
+        if (ap.transformIdx != kInvalidExtraIndex) ap.transformIdx += extraXformOffset;
+        if (ap.motionIdx != kInvalidExtraIndex) ap.motionIdx += extraMotionOffset;
+        targetScene->analyticPrims.push_back(ap);
     }
     for (GpuProceduralNode pn : part.proceduralNodes) {
         RemapTexId(&pn.inputA, procOffset);
@@ -730,11 +1005,20 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
                                    targetScene->triKeyVerts[0].size() == prevVerts);
             if (!tgtValid) {
                 targetScene->triKeyVerts.assign(numKeys, std::vector<Vec3f>(prevVerts));
+                const bool hasTgtDelta = (targetScene->triMotion.size() >= triOffset);
                 for (size_t k = 0; k < numKeys; ++k) {
+                    const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
                     for (size_t ti = 0; ti < triOffset; ++ti) {
-                        targetScene->triKeyVerts[k][ti * 3u + 0u] = targetScene->mesh.geom[ti].v0;
-                        targetScene->triKeyVerts[k][ti * 3u + 1u] = targetScene->mesh.geom[ti].v1;
-                        targetScene->triKeyVerts[k][ti * 3u + 2u] = targetScene->mesh.geom[ti].v2;
+                        const TriGeom& tg = targetScene->mesh.geom[ti];
+                        const Vec3f dv0 =
+                            hasTgtDelta ? (u * targetScene->triMotion[ti].dv0) : Vec3f(0.0f);
+                        const Vec3f dv1 =
+                            hasTgtDelta ? (u * targetScene->triMotion[ti].dv1) : Vec3f(0.0f);
+                        const Vec3f dv2 =
+                            hasTgtDelta ? (u * targetScene->triMotion[ti].dv2) : Vec3f(0.0f);
+                        targetScene->triKeyVerts[k][ti * 3u + 0u] = tg.v0 + dv0;
+                        targetScene->triKeyVerts[k][ti * 3u + 1u] = tg.v1 + dv1;
+                        targetScene->triKeyVerts[k][ti * 3u + 2u] = tg.v2 + dv2;
                     }
                 }
             } else if (targetScene->triKeyVerts.size() != numKeys) {
@@ -752,17 +1036,22 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
                     partSrc = &partResampled;
                 }
             }
+            const bool partHasDelta = (part.triMotion.size() == partTriCount);
             for (size_t k = 0; k < numKeys; ++k) {
                 auto& dst = targetScene->triKeyVerts[k];
                 if (partSrc != nullptr) {
                     dst.insert(dst.end(), (*partSrc)[k].begin(), (*partSrc)[k].end());
                 } else {
+                    const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
                     dst.reserve(newTriCount * 3u);
                     for (size_t ti = 0; ti < partTriCount; ++ti) {
                         const TriGeom& tg = targetScene->mesh.geom[triOffset + ti];
-                        dst.push_back(tg.v0);
-                        dst.push_back(tg.v1);
-                        dst.push_back(tg.v2);
+                        const Vec3f dv0 = partHasDelta ? (u * part.triMotion[ti].dv0) : Vec3f(0.0f);
+                        const Vec3f dv1 = partHasDelta ? (u * part.triMotion[ti].dv1) : Vec3f(0.0f);
+                        const Vec3f dv2 = partHasDelta ? (u * part.triMotion[ti].dv2) : Vec3f(0.0f);
+                        dst.push_back(tg.v0 + dv0);
+                        dst.push_back(tg.v1 + dv1);
+                        dst.push_back(tg.v2 + dv2);
                     }
                 }
             }
@@ -774,19 +1063,34 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
             numKeys = targetScene->triKeyVerts.size();
         }
         if (numKeys >= 2u) {
+            auto interpNormal = [](const Normal3f& n, const Normal3f& dn, float u) -> Normal3f {
+                Vec3f v = n + u * dn;
+                float l2 = LengthSquared(v);
+                return (l2 > 1e-12f) ? (v / std::sqrt(l2)) : n;
+            };
             const size_t prevVerts = static_cast<size_t>(triOffset) * 3u;
             const bool tgtValid = (targetScene->triKeyNormals.size() >= 2u &&
                                    targetScene->triKeyNormals[0].size() == prevVerts);
             if (!tgtValid) {
                 targetScene->triKeyNormals.assign(numKeys, std::vector<Normal3f>(prevVerts));
+                const bool hasTgtNormDelta = (targetScene->triNormalMotion.size() >= triOffset);
                 for (size_t k = 0; k < numKeys; ++k) {
+                    const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
                     for (size_t ti = 0; ti < triOffset; ++ti) {
-                        targetScene->triKeyNormals[k][ti * 3u + 0u] =
-                            targetScene->mesh.shading[ti].n0;
-                        targetScene->triKeyNormals[k][ti * 3u + 1u] =
-                            targetScene->mesh.shading[ti].n1;
-                        targetScene->triKeyNormals[k][ti * 3u + 2u] =
-                            targetScene->mesh.shading[ti].n2;
+                        const TriShading& ts = targetScene->mesh.shading[ti];
+                        if (hasTgtNormDelta) {
+                            const TriNormalMotion& tnm = targetScene->triNormalMotion[ti];
+                            targetScene->triKeyNormals[k][ti * 3u + 0u] =
+                                interpNormal(ts.n0, tnm.dn0, u);
+                            targetScene->triKeyNormals[k][ti * 3u + 1u] =
+                                interpNormal(ts.n1, tnm.dn1, u);
+                            targetScene->triKeyNormals[k][ti * 3u + 2u] =
+                                interpNormal(ts.n2, tnm.dn2, u);
+                        } else {
+                            targetScene->triKeyNormals[k][ti * 3u + 0u] = ts.n0;
+                            targetScene->triKeyNormals[k][ti * 3u + 1u] = ts.n1;
+                            targetScene->triKeyNormals[k][ti * 3u + 2u] = ts.n2;
+                        }
                     }
                 }
             } else if (targetScene->triKeyNormals.size() != numKeys) {
@@ -805,17 +1109,26 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
                     partSrc = &partResampled;
                 }
             }
+            const bool partHasNormDelta = (part.triNormalMotion.size() == partTriCount);
             for (size_t k = 0; k < numKeys; ++k) {
                 auto& dst = targetScene->triKeyNormals[k];
                 if (partSrc != nullptr) {
                     dst.insert(dst.end(), (*partSrc)[k].begin(), (*partSrc)[k].end());
                 } else {
+                    const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
                     dst.reserve(newTriCount * 3u);
                     for (size_t ti = 0; ti < partTriCount; ++ti) {
                         const TriShading& ts = targetScene->mesh.shading[triOffset + ti];
-                        dst.push_back(ts.n0);
-                        dst.push_back(ts.n1);
-                        dst.push_back(ts.n2);
+                        if (partHasNormDelta) {
+                            const TriNormalMotion& tnm = part.triNormalMotion[ti];
+                            dst.push_back(interpNormal(ts.n0, tnm.dn0, u));
+                            dst.push_back(interpNormal(ts.n1, tnm.dn1, u));
+                            dst.push_back(interpNormal(ts.n2, tnm.dn2, u));
+                        } else {
+                            dst.push_back(ts.n0);
+                            dst.push_back(ts.n1);
+                            dst.push_back(ts.n2);
+                        }
                     }
                 }
             }
@@ -830,10 +1143,23 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
             if (!tgtValid) {
                 targetScene->instanceKeyTransforms.assign(numKeys,
                                                           InstanceTransformsAtKey(instOffset));
-                for (size_t k = 0; k < numKeys; ++k) {
-                    for (size_t ii = 0; ii < instOffset; ++ii) {
-                        targetScene->instanceKeyTransforms[k][ii] =
-                            targetScene->instances[ii].objToWorld;
+                const bool hasTgtEnd = (targetScene->instanceEndTransforms.size() >= instOffset);
+                for (size_t ii = 0; ii < instOffset; ++ii) {
+                    if (hasTgtEnd) {
+                        AnimatedTransform at = AnimatedTransform::FromMatrices(
+                            {targetScene->instances[ii].objToWorld,
+                             targetScene->instanceEndTransforms[ii]},
+                            0.0f, 1.0f);
+                        for (size_t k = 0; k < numKeys; ++k) {
+                            const float u =
+                                static_cast<float>(k) / static_cast<float>(numKeys - 1u);
+                            targetScene->instanceKeyTransforms[k][ii] = at.Evaluate(u);
+                        }
+                    } else {
+                        for (size_t k = 0; k < numKeys; ++k) {
+                            targetScene->instanceKeyTransforms[k][ii] =
+                                targetScene->instances[ii].objToWorld;
+                        }
                     }
                 }
             } else if (targetScene->instanceKeyTransforms.size() != numKeys) {
@@ -852,21 +1178,41 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
                     partSrc = &partResampled;
                 }
             }
-            for (size_t k = 0; k < numKeys; ++k) {
-                auto& dst = targetScene->instanceKeyTransforms[k];
-                if (partSrc != nullptr) {
+            if (partSrc != nullptr) {
+                for (size_t k = 0; k < numKeys; ++k) {
+                    auto& dst = targetScene->instanceKeyTransforms[k];
                     dst.insert(dst.end(), (*partSrc)[k].begin(), (*partSrc)[k].end());
-                } else {
-                    dst.reserve(targetScene->instances.size());
-                    for (const HostInstanceDesc& inst : part.instances) {
-                        dst.push_back(inst.objToWorld);
+                }
+            } else {
+                const bool partHasEnd =
+                    (part.instanceEndTransforms.size() == part.instances.size());
+                for (size_t k = 0; k < numKeys; ++k) {
+                    targetScene->instanceKeyTransforms[k].reserve(targetScene->instances.size());
+                }
+                for (size_t ii = 0; ii < part.instances.size(); ++ii) {
+                    if (partHasEnd) {
+                        AnimatedTransform at = AnimatedTransform::FromMatrices(
+                            {part.instances[ii].objToWorld, part.instanceEndTransforms[ii]}, 0.0f,
+                            1.0f);
+                        for (size_t k = 0; k < numKeys; ++k) {
+                            const float u =
+                                static_cast<float>(k) / static_cast<float>(numKeys - 1u);
+                            targetScene->instanceKeyTransforms[k].push_back(at.Evaluate(u));
+                        }
+                    } else {
+                        for (size_t k = 0; k < numKeys; ++k) {
+                            targetScene->instanceKeyTransforms[k].push_back(
+                                part.instances[ii].objToWorld);
+                        }
                     }
                 }
             }
         }
     }
-    if (targetScene->animation.Empty() && !part.animation.Empty()) {
-        targetScene->animation = std::move(part.animation);
+    if (!part.animation.Empty()) {
+        AppendSceneAnimation(&targetScene->animation, part.animation,
+                             static_cast<uint32_t>(instOffset), triOffset, camOffset,
+                             punctualOffset, matOffset);
     }
 
     for (GpuSpectralCurve sc : part.spectralCurves) {

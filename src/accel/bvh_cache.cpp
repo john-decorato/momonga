@@ -11,7 +11,7 @@ namespace pbrt {
 namespace {
 
 constexpr std::array<char, 8> kCacheMagic = {'P', 'B', 'R', 'T', 'B', 'V', 'H', '6'};
-constexpr uint32_t kCacheVersion = 5u;
+constexpr uint32_t kCacheVersion = 6u;
 
 uint64_t Fnv1aBytes(uint64_t h, const void* data, size_t bytes) {
     const auto* p = static_cast<const uint8_t*>(data);
@@ -128,7 +128,12 @@ uint64_t ComputeSceneAccelFingerprint(
     const std::vector<std::vector<Normal3f>>* triKeyNormals,
     const InstanceKeyframesByTime* instanceKeyTransforms,
     const std::vector<std::vector<TriGeomMotion>>* blasTriMotion,
-    const std::vector<std::vector<TriNormalMotion>>* blasTriNormalMotion) {
+    const std::vector<std::vector<TriNormalMotion>>* blasTriNormalMotion,
+    const std::vector<GpuCurve>* curves, const std::vector<GpuCurveExt>* curveExts,
+    const std::vector<GpuCurveMotion>* curveMotion, const std::vector<GpuSpherePrim>* spherePrims,
+    const std::vector<GpuAnalyticPrim>* analyticPrims,
+    const std::vector<GpuExtraPrimTransform>* extraPrimTransforms,
+    const std::vector<GpuExtraPrimMotion>* extraPrimMotion) {
     uint64_t h = 14695981039346656037ull;
     h = HashMesh(h, staticMesh);
     uint64_t nb = blasMeshes.size();
@@ -141,6 +146,11 @@ uint64_t ComputeSceneAccelFingerprint(
     for (size_t i = 0; i < ni; ++i) {
         h = Fnv1aVal(h, instances[i].blasIdx);
         h = Fnv1aVal(h, instances[i].objToWorld.m);
+        h = Fnv1aVal(h, instances[i].materialOverride);
+        h = Fnv1aVal(h, instances[i].visibilityMask);
+        h = Fnv1aVal(h, instances[i].objectIdOverride);
+        uint8_t fa = instances[i].forceAlphaTest ? 1u : 0u;
+        h = Fnv1aVal(h, fa);
     }
     uint64_t nl = areaLights.size();
     h = Fnv1aVal(h, nl);
@@ -259,6 +269,20 @@ uint64_t ComputeSceneAccelFingerprint(
             }
         }
     }
+    auto hashExtraVec = [&](const auto* vec) {
+        uint64_t n = (vec != nullptr) ? static_cast<uint64_t>(vec->size()) : 0ull;
+        h = Fnv1aVal(h, n);
+        if (vec != nullptr && !vec->empty()) {
+            h = Fnv1aBytes(h, vec->data(), vec->size() * sizeof((*vec)[0]));
+        }
+    };
+    hashExtraVec(curves);
+    hashExtraVec(curveExts);
+    hashExtraVec(curveMotion);
+    hashExtraVec(spherePrims);
+    hashExtraVec(analyticPrims);
+    hashExtraVec(extraPrimTransforms);
+    hashExtraVec(extraPrimMotion);
     return h;
 }
 

@@ -261,6 +261,8 @@ PBRT_HD BSDFSample SampleMatteBSDF(const GpuMaterial& mat, const Vec3f& wo, cons
             if (uDiff >= pRefl) {
                 s.wiLocal.z = -s.wiLocal.z;
                 s.isTransmission = true;
+            } else {
+                s.isDiffuse = true;
             }
         }
         s.f = EvalMatteBSDF(mat, wo, s.wiLocal, &s.pdf, eta1);
@@ -270,6 +272,7 @@ PBRT_HD BSDFSample SampleMatteBSDF(const GpuMaterial& mat, const Vec3f& wo, cons
     s.wiLocal = SampleCosineHemisphere(u);
     s.f = EvalOrenNayar(mat.albedo, mat.roughness, wo, s.wiLocal);
     s.pdf = CosineHemispherePdf(s.wiLocal.z);
+    s.isDiffuse = true;
     s.valid = (s.pdf > 1e-6f);
     return s;
 }
@@ -552,10 +555,14 @@ PBRT_HD BSDFSample SampleGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, con
         useExtended = (ccProb > 0.0f || shProb > 0.0f || matExt != nullptr);
     }
     if (useExtended) {
+        float specProb = GlossySpecProb(mat);
         s.wiLocal = SamplePrincipledExtendedDir(
-            ccProb, mat.clearcoatRoughness, shProb, mat.sheenRoughness, GlossySpecProb(mat),
-            mat.roughness, mat.roughnessV, matExt, sheenLtcLut, wo, u, uChoice);
+            ccProb, mat.clearcoatRoughness, shProb, mat.sheenRoughness, specProb, mat.roughness,
+            mat.roughnessV, matExt, sheenLtcLut, wo, u, uChoice);
         if (s.wiLocal.z <= 0.0f) return s;
+        float uRem = (ccProb > 0.0f) ? ((uChoice - ccProb) / fmaxf(1e-6f, 1.0f - ccProb)) : uChoice;
+        float uBase = (shProb > 0.0f) ? ((uRem - shProb) / fmaxf(1e-6f, 1.0f - shProb)) : uRem;
+        s.isDiffuse = (uChoice >= ccProb) && (uRem >= shProb) && (uBase >= specProb);
     } else {
         float specProb = 0.0f;
         if (type == MaterialType::kMetal) {
@@ -574,6 +581,7 @@ PBRT_HD BSDFSample SampleGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, con
             if (s.wiLocal.z <= 0.0f) return s;
         } else {
             s.wiLocal = SampleCosineHemisphere(u);
+            s.isDiffuse = (type != MaterialType::kMetal);
         }
     }
 

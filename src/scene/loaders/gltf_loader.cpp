@@ -2,6 +2,7 @@
 
 #include "core/transform.hpp"
 #include "lights/ies_loader.hpp"
+#include "scene/scene_geometry.hpp"
 
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
@@ -208,6 +209,81 @@ bool TryExtractJsonFloat(const std::string& json, const char* key, float* outVal
     return true;
 }
 
+bool ParseKhrAnimationPointer(const std::string& ptr, AnimPropertyTarget* outTarget,
+                              uint32_t* outRawIdx) {
+    if (outTarget == nullptr || outRawIdx == nullptr || ptr.empty()) return false;
+    auto parseIdxAndSuffix = [&](const std::string& prefix, uint32_t* idxOut,
+                                 std::string* suffixOut) -> bool {
+        if (ptr.compare(0, prefix.size(), prefix) != 0) return false;
+        size_t start = prefix.size();
+        size_t slash = ptr.find('/', start);
+        if (slash == std::string::npos || slash == start) return false;
+        const char* numStart = ptr.c_str() + start;
+        char* endPtr = nullptr;
+        unsigned long parsed = std::strtoul(numStart, &endPtr, 10);
+        if (endPtr != ptr.c_str() + slash) return false;
+        *idxOut = static_cast<uint32_t>(parsed);
+        *suffixOut = ptr.substr(slash + 1u);
+        return true;
+    };
+
+    uint32_t rawIdx = 0u;
+    std::string suffix;
+    if (parseIdxAndSuffix("/lights/", &rawIdx, &suffix) ||
+        parseIdxAndSuffix("/extensions/KHR_lights_punctual/lights/", &rawIdx, &suffix)) {
+        if (suffix == "intensity") {
+            *outTarget = AnimPropertyTarget::kLightIntensity;
+        } else if (suffix == "color") {
+            *outTarget = AnimPropertyTarget::kLightColor;
+        } else if (suffix == "range") {
+            *outTarget = AnimPropertyTarget::kLightRange;
+        } else if (suffix == "spot/innerConeAngle") {
+            *outTarget = AnimPropertyTarget::kLightSpotInnerCone;
+        } else if (suffix == "spot/outerConeAngle") {
+            *outTarget = AnimPropertyTarget::kLightSpotOuterCone;
+        } else {
+            return false;
+        }
+        *outRawIdx = rawIdx;
+        return true;
+    }
+    if (parseIdxAndSuffix("/cameras/", &rawIdx, &suffix)) {
+        if (suffix == "perspective/yfov") {
+            *outTarget = AnimPropertyTarget::kCameraFovY;
+        } else if (suffix == "perspective/aspectRatio") {
+            *outTarget = AnimPropertyTarget::kCameraAspect;
+        } else if (suffix == "focalDistance") {
+            *outTarget = AnimPropertyTarget::kCameraFocalDistance;
+        } else if (suffix == "apertureRadius") {
+            *outTarget = AnimPropertyTarget::kCameraApertureRadius;
+        } else {
+            return false;
+        }
+        *outRawIdx = rawIdx;
+        return true;
+    }
+    if (parseIdxAndSuffix("/materials/", &rawIdx, &suffix)) {
+        if (suffix == "pbrMetallicRoughness/baseColorFactor") {
+            *outTarget = AnimPropertyTarget::kMaterialBaseColor;
+        } else if (suffix == "pbrMetallicRoughness/roughnessFactor") {
+            *outTarget = AnimPropertyTarget::kMaterialRoughness;
+        } else if (suffix == "pbrMetallicRoughness/metallicFactor") {
+            *outTarget = AnimPropertyTarget::kMaterialMetallic;
+        } else if (suffix == "emissiveFactor") {
+            *outTarget = AnimPropertyTarget::kMaterialEmissive;
+        } else if (suffix == "opacity") {
+            *outTarget = AnimPropertyTarget::kMaterialOpacity;
+        } else if (suffix == "extensions/KHR_materials_ior/ior") {
+            *outTarget = AnimPropertyTarget::kMaterialIor;
+        } else {
+            return false;
+        }
+        *outRawIdx = rawIdx;
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 bool LoadGltfScene(const std::string& path, SceneData* out) {
@@ -232,6 +308,7 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
     std::filesystem::path baseDir = std::filesystem::path(path).parent_path();
     TexCacheMap imgCache;
     std::unordered_map<const cgltf_material*, GltfMatMeta> matMetaMap;
+    std::vector<uint32_t> gltfMatIndexToSceneMatId(data->materials_count, 0u);
 
     uint32_t defaultMatId = static_cast<uint32_t>(out->materials.size());
     out->materials.push_back(MakePrincipledMaterial(Vec3f(0.8f, 0.8f, 0.8f), 0.0f, 0.5f));
@@ -444,10 +521,20 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
             out->materials[meta.matId].flags |= kMatFlagHasExt;
         }
         matMetaMap[&m] = meta;
+        gltfMatIndexToSceneMatId[i] = meta.matId;
     }
 
     // Populate static animation node & skin tables when glTF contains animations, skins, or morphs
     std::unordered_map<const cgltf_node*, int32_t> nodeToAnimIdx;
+    struct PendingPointerChannel {
+        size_t clipIdx = 0u;
+        AnimPropertyTarget target = AnimPropertyTarget::kNone;
+        uint32_t rawIdx = 0u;
+        uint32_t samplerIdx = 0u;
+    };
+    std::vector<PendingPointerChannel> pendingPointerChannels;
+    std::vector<uint8_t> animatedGltfLights(data->lights_count, 0u);
+
     bool hasAnimOrDeform = (data->animations_count > 0 || data->skins_count > 0);
     for (cgltf_size mi = 0; !hasAnimOrDeform && mi < data->meshes_count; ++mi) {
         for (cgltf_size pi = 0; pi < data->meshes[mi].primitives_count; ++pi) {
@@ -487,14 +574,25 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                 auto pit = nodeToAnimIdx.find(gn.parent);
                 if (pit != nodeToAnimIdx.end()) an.parentIdx = pit->second;
             }
-            if (gn.has_translation) {
-                an.baseT = Vec3f(gn.translation[0], gn.translation[1], gn.translation[2]);
-            }
-            if (gn.has_rotation) {
-                std::memcpy(an.baseR, gn.rotation, sizeof(an.baseR));
-            }
-            if (gn.has_scale) {
-                an.baseS = Vec3f(gn.scale[0], gn.scale[1], gn.scale[2]);
+            if (gn.has_matrix) {
+                Mat4f lm = Mat4f::FromColMajor(gn.matrix);
+                GpuDecomposedTransform d = DecomposeAffine3x4ToSRT(lm.m.data(), 0.0f);
+                an.baseT = Vec3f(d.tx, d.ty, d.tz);
+                an.baseR[0] = d.qx;
+                an.baseR[1] = d.qy;
+                an.baseR[2] = d.qz;
+                an.baseR[3] = d.qw;
+                an.baseS = Vec3f(d.sx, d.sy, d.sz);
+            } else {
+                if (gn.has_translation) {
+                    an.baseT = Vec3f(gn.translation[0], gn.translation[1], gn.translation[2]);
+                }
+                if (gn.has_rotation) {
+                    std::memcpy(an.baseR, gn.rotation, sizeof(an.baseR));
+                }
+                if (gn.has_scale) {
+                    an.baseS = Vec3f(gn.scale[0], gn.scale[1], gn.scale[2]);
+                }
             }
             if (gn.skin != nullptr) {
                 auto sit = skinToIdx.find(gn.skin);
@@ -511,6 +609,9 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
         for (cgltf_size ai = 0; ai < data->animations_count; ++ai) {
             const cgltf_animation& ga = data->animations[ai];
             AnimClip clip;
+            if (ga.name != nullptr && ga.name[0] != '\0') {
+                clip.name = ga.name;
+            }
             std::unordered_map<const cgltf_animation_sampler*, uint32_t> sampToIdx;
             clip.samplers.resize(ga.samplers_count);
             for (cgltf_size si = 0; si < ga.samplers_count; ++si) {
@@ -541,11 +642,41 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                     }
                 }
             }
+            const size_t pendingStart = pendingPointerChannels.size();
+            const size_t clipOutIdx = out->animation.clips.size();
             for (cgltf_size ci = 0; ci < ga.channels_count; ++ci) {
                 const cgltf_animation_channel& gc = ga.channels[ci];
-                auto nit = nodeToAnimIdx.find(gc.target_node);
                 auto sit = sampToIdx.find(gc.sampler);
-                if (nit == nodeToAnimIdx.end() || sit == sampToIdx.end()) continue;
+                if (sit == sampToIdx.end()) continue;
+
+                bool handledPointer = false;
+                for (cgltf_size ei = 0; ei < gc.extensions_count; ++ei) {
+                    const cgltf_extension& ext = gc.extensions[ei];
+                    if (ext.name == nullptr || ext.data == nullptr) continue;
+                    if (std::strcmp(ext.name, "KHR_animation_pointer") != 0) continue;
+                    std::string ptrStr;
+                    if (TryExtractJsonString(std::string(ext.data), "pointer", &ptrStr)) {
+                        AnimPropertyTarget tgt = AnimPropertyTarget::kNone;
+                        uint32_t rawIdx = 0u;
+                        if (ParseKhrAnimationPointer(ptrStr, &tgt, &rawIdx)) {
+                            pendingPointerChannels.push_back(
+                                PendingPointerChannel{clipOutIdx, tgt, rawIdx, sit->second});
+                            if ((tgt == AnimPropertyTarget::kLightIntensity ||
+                                 tgt == AnimPropertyTarget::kLightColor ||
+                                 tgt == AnimPropertyTarget::kLightRange ||
+                                 tgt == AnimPropertyTarget::kLightSpotInnerCone ||
+                                 tgt == AnimPropertyTarget::kLightSpotOuterCone) &&
+                                rawIdx < animatedGltfLights.size()) {
+                                animatedGltfLights[rawIdx] = 1u;
+                            }
+                            handledPointer = true;
+                        }
+                    }
+                }
+                if (handledPointer) continue;
+
+                auto nit = nodeToAnimIdx.find(gc.target_node);
+                if (nit == nodeToAnimIdx.end()) continue;
                 AnimChannel ch{};
                 ch.nodeIdx = nit->second;
                 ch.samplerIdx = sit->second;
@@ -562,7 +693,9 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                 }
                 clip.channels.push_back(ch);
             }
-            if (!clip.channels.empty()) out->animation.clips.push_back(std::move(clip));
+            if (!clip.channels.empty() || pendingPointerChannels.size() > pendingStart) {
+                out->animation.clips.push_back(std::move(clip));
+            }
         }
     }
 
@@ -588,14 +721,18 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
 
             const cgltf_accessor* posAcc = nullptr;
             const cgltf_accessor* normAcc = nullptr;
+            const cgltf_accessor* tanAcc = nullptr;
             const cgltf_accessor* uv0Acc = nullptr;
             const cgltf_accessor* uv1Acc = nullptr;
             const cgltf_accessor* jointsAcc = nullptr;
             const cgltf_accessor* weightsAcc = nullptr;
+            const cgltf_accessor* joints1Acc = nullptr;
+            const cgltf_accessor* weights1Acc = nullptr;
             for (cgltf_size ai = 0; ai < prim.attributes_count; ++ai) {
                 const cgltf_attribute& attr = prim.attributes[ai];
                 if (attr.type == cgltf_attribute_type_position) posAcc = attr.data;
                 if (attr.type == cgltf_attribute_type_normal) normAcc = attr.data;
+                if (attr.type == cgltf_attribute_type_tangent) tanAcc = attr.data;
                 if (attr.type == cgltf_attribute_type_texcoord && attr.index == 0) {
                     uv0Acc = attr.data;
                 }
@@ -608,6 +745,12 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                 if (attr.type == cgltf_attribute_type_weights && attr.index == 0) {
                     weightsAcc = attr.data;
                 }
+                if (attr.type == cgltf_attribute_type_joints && attr.index == 1) {
+                    joints1Acc = attr.data;
+                }
+                if (attr.type == cgltf_attribute_type_weights && attr.index == 1) {
+                    weights1Acc = attr.data;
+                }
             }
             if (posAcc == nullptr) continue;
             const cgltf_accessor* chosenUvAcc =
@@ -618,6 +761,8 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
             std::vector<Point3f> positions(vertCount);
             std::vector<Normal3f> rawNormals(vertCount);
             std::vector<Normal3f> normals(vertCount);
+            std::vector<Vec4f> rawTangents(vertCount, Vec4f(1.0f, 0.0f, 0.0f, 1.0f));
+            std::vector<Vec4f> tangents(vertCount, Vec4f(1.0f, 0.0f, 0.0f, 1.0f));
             std::vector<Vec2f> uvs(vertCount, Vec2f(0.0f));
 
             float rotCos = meta.hasUvTransform ? cosf(meta.uvTransform.rotation) : 1.0f;
@@ -637,6 +782,22 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                         normals[v] = worldMat.TransformNormal(nRaw, invMat);
                     }
                 }
+                if (tanAcc != nullptr) {
+                    float tv[4]{1.0f, 0.0f, 0.0f, 1.0f};
+                    cgltf_accessor_read_float(tanAcc, v, tv, 4);
+                    Vec3f tRaw(tv[0], tv[1], tv[2]);
+                    float tSign = (tv[3] < 0.0f) ? -1.0f : 1.0f;
+                    if (LengthSquared(tRaw) > 1e-12f) {
+                        Vec3f tUnit = Normalize(tRaw);
+                        rawTangents[v] = Vec4f(tUnit.x, tUnit.y, tUnit.z, tSign);
+                        Vec3f tWorld = worldMat.TransformVector(tUnit);
+                        if (LengthSquared(tWorld) > 1e-12f) {
+                            tWorld = Normalize(tWorld);
+                            tangents[v] =
+                                Vec4f(tWorld.x, tWorld.y, tWorld.z, flipWinding ? -tSign : tSign);
+                        }
+                    }
+                }
                 if (chosenUvAcc != nullptr) {
                     float t[2]{};
                     cgltf_accessor_read_float(chosenUvAcc, v, t, 2);
@@ -651,9 +812,10 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                 }
             }
 
-            bool recordDeform =
-                (dstMesh == nullptr && hasAnimOrDeform && animNodeIdx >= 0 &&
-                 (jointsAcc != nullptr || prim.targets_count > 0 || !out->animation.clips.empty()));
+            bool morphHasTangents = false;
+            bool recordDeform = (dstMesh == nullptr && hasAnimOrDeform && animNodeIdx >= 0 &&
+                                 (jointsAcc != nullptr || joints1Acc != nullptr ||
+                                  prim.targets_count > 0 || !out->animation.clips.empty()));
             DeformableMeshBinding dm;
             if (recordDeform) {
                 dm.nodeIdx = animNodeIdx;
@@ -664,6 +826,7 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                     dm.restVerts[v].baseNormal = (LengthSquared(rawNormals[v]) > 1e-12f)
                                                      ? rawNormals[v]
                                                      : Normal3f(0.0f, 1.0f, 0.0f);
+                    dm.restVerts[v].baseTangent = rawTangents[v];
                     if (jointsAcc != nullptr) {
                         cgltf_uint jv[4]{};
                         cgltf_accessor_read_uint(jointsAcc, v, jv, 4);
@@ -674,25 +837,62 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                     if (weightsAcc != nullptr) {
                         cgltf_accessor_read_float(weightsAcc, v, dm.restVerts[v].weights, 4);
                     }
+                    if (joints1Acc != nullptr) {
+                        cgltf_uint jv1[4]{};
+                        cgltf_accessor_read_uint(joints1Acc, v, jv1, 4);
+                        for (int k = 0; k < 4; ++k) {
+                            dm.restVerts[v].joints[4 + k] = static_cast<uint16_t>(jv1[k]);
+                        }
+                    }
+                    if (weights1Acc != nullptr) {
+                        cgltf_accessor_read_float(weights1Acc, v, &dm.restVerts[v].weights[4], 4);
+                    }
+                    float wSum = 0.0f;
+                    for (float& w : dm.restVerts[v].weights) {
+                        if (w < 0.0f) w = 0.0f;
+                        wSum += w;
+                    }
+                    if (wSum > 1e-6f) {
+                        float invW = 1.0f / wSum;
+                        for (float& w : dm.restVerts[v].weights) {
+                            w *= invW;
+                        }
+                    }
                 }
                 for (cgltf_size ti = 0; ti < prim.targets_count; ++ti) {
                     const cgltf_morph_target& tgt = prim.targets[ti];
                     MorphTargetData mt;
-                    mt.posDeltas.resize(vertCount, Vec3f(0.0f));
                     for (cgltf_size ai = 0; ai < tgt.attributes_count; ++ai) {
-                        if (tgt.attributes[ai].type == cgltf_attribute_type_position &&
-                            tgt.attributes[ai].data != nullptr) {
-                            cgltf_size cnt = std::min(vertCount, tgt.attributes[ai].data->count);
+                        if (tgt.attributes[ai].data == nullptr) continue;
+                        cgltf_size cnt = std::min(vertCount, tgt.attributes[ai].data->count);
+                        if (tgt.attributes[ai].type == cgltf_attribute_type_position) {
+                            mt.posDeltas.resize(vertCount, Vec3f(0.0f));
                             for (cgltf_size v = 0; v < cnt; ++v) {
                                 float dp[3]{};
                                 cgltf_accessor_read_float(tgt.attributes[ai].data, v, dp, 3);
                                 mt.posDeltas[v] = Vec3f(dp[0], dp[1], dp[2]);
                             }
+                        } else if (tgt.attributes[ai].type == cgltf_attribute_type_normal) {
+                            mt.normalDeltas.resize(vertCount, Vec3f(0.0f));
+                            for (cgltf_size v = 0; v < cnt; ++v) {
+                                float dn[3]{};
+                                cgltf_accessor_read_float(tgt.attributes[ai].data, v, dn, 3);
+                                mt.normalDeltas[v] = Vec3f(dn[0], dn[1], dn[2]);
+                            }
+                        } else if (tgt.attributes[ai].type == cgltf_attribute_type_tangent) {
+                            mt.tangentDeltas.resize(vertCount, Vec3f(0.0f));
+                            for (cgltf_size v = 0; v < cnt; ++v) {
+                                float dt[3]{};
+                                cgltf_accessor_read_float(tgt.attributes[ai].data, v, dt, 3);
+                                mt.tangentDeltas[v] = Vec3f(dt[0], dt[1], dt[2]);
+                            }
+                            morphHasTangents = true;
                         }
                     }
                     dm.morphTargets.push_back(std::move(mt));
                 }
             }
+            const bool writeTangents = (tanAcc != nullptr || morphHasTangents);
 
             const GpuMaterial* matPtr =
                 (meta.matId < out->materials.size()) ? &out->materials[meta.matId] : nullptr;
@@ -705,10 +905,8 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                 const Point3f& p0 = positions[i0];
                 const Point3f& p1 = positions[i1];
                 const Point3f& p2 = positions[i2];
-                Vec3f gn = Cross(p1 - p0, p2 - p0);
-                float area2 = Length(gn);
-                if (area2 < 1e-10f) return;
-                Normal3f flatN = gn / area2;
+                Normal3f flatN;
+                if (!ComputeTriangleGeomNormal(p0, p1, p2, &flatN)) return;
                 Normal3f n0 = (normAcc != nullptr && LengthSquared(normals[i0]) > 1e-12f)
                                   ? normals[i0]
                                   : flatN;
@@ -766,11 +964,45 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                     ts.uv1 = uvs[i1];
                     ts.uv2 = uvs[i2];
                     dstMesh->shading.push_back(ts);
+                    if (writeTangents || !dstMesh->vertexExtra.empty()) {
+                        TriVertexExtra defVe{};
+                        defVe.vcol0 = 0xFFFFFFFFu;
+                        defVe.vcol1 = 0xFFFFFFFFu;
+                        defVe.vcol2 = 0xFFFFFFFFu;
+                        if (dstMesh->vertexExtra.size() + 1u < dstMesh->geom.size()) {
+                            dstMesh->vertexExtra.resize(dstMesh->geom.size() - 1u, defVe);
+                        }
+                        TriVertexExtra ve = defVe;
+                        if (writeTangents) {
+                            ve.tangent0 = tangents[i0];
+                            ve.tangent1 = tangents[i1];
+                            ve.tangent2 = tangents[i2];
+                            ve.extraFlags |= kTriExtraTangents;
+                        }
+                        dstMesh->vertexExtra.push_back(ve);
+                    }
                     return;
                 }
 
                 AddTriangle(*out, p0, p1, p2, n0, n1, n2, uvs[i0], uvs[i1], uvs[i2], meta.matId,
                             triEmission, fluxScale);
+                if (writeTangents || !out->mesh.vertexExtra.empty()) {
+                    TriVertexExtra defVe{};
+                    defVe.vcol0 = 0xFFFFFFFFu;
+                    defVe.vcol1 = 0xFFFFFFFFu;
+                    defVe.vcol2 = 0xFFFFFFFFu;
+                    if (out->mesh.vertexExtra.size() + 1u < out->mesh.geom.size()) {
+                        out->mesh.vertexExtra.resize(out->mesh.geom.size() - 1u, defVe);
+                    }
+                    TriVertexExtra ve = defVe;
+                    if (writeTangents) {
+                        ve.tangent0 = tangents[i0];
+                        ve.tangent1 = tangents[i1];
+                        ve.tangent2 = tangents[i2];
+                        ve.extraFlags |= kTriExtraTangents;
+                    }
+                    out->mesh.vertexExtra.push_back(ve);
+                }
                 if (recordDeform) {
                     dm.triVertIndices.push_back(static_cast<uint32_t>(i0));
                     dm.triVertIndices.push_back(static_cast<uint32_t>(i1));
@@ -869,6 +1101,9 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
         }
     };
 
+    std::unordered_map<const cgltf_light*, uint32_t> gltfLightToPunctualIdx;
+    std::unordered_map<const cgltf_camera*, uint32_t> gltfCamToSceneCamIdx;
+
     auto visitNode = [&](auto& self, const cgltf_node* node) -> void {
         cgltf_float mat16[16]{};
         cgltf_node_transform_world(node, mat16);
@@ -920,8 +1155,12 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
         }
         if (node->light != nullptr) {
             const cgltf_light* l = node->light;
+            const cgltf_size rawLightIdx =
+                (data->lights != nullptr) ? static_cast<cgltf_size>(l - data->lights) : 0u;
+            const bool isAnimLight =
+                (rawLightIdx < animatedGltfLights.size() && animatedGltfLights[rawLightIdx] != 0u);
             Vec3f colorInt = Vec3f(l->color[0], l->color[1], l->color[2]) * l->intensity;
-            if (l->intensity > 0.0f && Luminance(colorInt) > 0.0f &&
+            if (((l->intensity > 0.0f && Luminance(colorInt) > 0.0f) || isAnimLight) &&
                 (l->type == cgltf_light_type_directional || l->type == cgltf_light_type_point ||
                  l->type == cgltf_light_type_spot)) {
                 GpuPunctualLight pl{};
@@ -996,7 +1235,19 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                         pl.goboRollRad = Radians(rollDeg);
                     }
                 }
+                const uint32_t plIdx = static_cast<uint32_t>(out->punctualLights.size());
                 out->punctualLights.push_back(pl);
+                gltfLightToPunctualIdx[l] = plIdx;
+                if (out->animation.lightBases.size() <= plIdx) {
+                    out->animation.lightBases.resize(static_cast<size_t>(plIdx) + 1u);
+                }
+                out->animation.lightBases[plIdx] =
+                    AnimLightBase{Vec3f(l->color[0], l->color[1], l->color[2]), l->intensity, true};
+                if (animNodeIdx >= 0 &&
+                    static_cast<size_t>(animNodeIdx) < out->animation.nodes.size()) {
+                    out->animation.nodes[static_cast<size_t>(animNodeIdx)]
+                        .punctualLightIndices.push_back(static_cast<int32_t>(plIdx));
+                }
             }
         }
         if (node->camera != nullptr && (node->camera->type == cgltf_camera_type_perspective ||
@@ -1030,7 +1281,14 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
             } else {
                 camName = "Camera " + std::to_string(out->cameras.size());
             }
+            const uint32_t camIdx = static_cast<uint32_t>(out->cameras.size());
             out->cameras.push_back(NamedCamera{camName, cp});
+            gltfCamToSceneCamIdx[node->camera] = camIdx;
+            if (animNodeIdx >= 0 &&
+                static_cast<size_t>(animNodeIdx) < out->animation.nodes.size()) {
+                out->animation.nodes[static_cast<size_t>(animNodeIdx)].cameraIndices.push_back(
+                    static_cast<int32_t>(camIdx));
+            }
             if (!out->hasCamera) {
                 out->defaultCamera = cp;
                 out->hasCamera = true;
@@ -1044,6 +1302,57 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
     if (scene != nullptr) {
         for (cgltf_size n = 0; n < scene->nodes_count; ++n) {
             visitNode(visitNode, scene->nodes[n]);
+        }
+    }
+
+    for (const PendingPointerChannel& ppc : pendingPointerChannels) {
+        if (ppc.clipIdx >= out->animation.clips.size()) continue;
+        uint32_t resolvedIdx = 0u;
+        bool valid = false;
+        switch (ppc.target) {
+        case AnimPropertyTarget::kLightIntensity:
+        case AnimPropertyTarget::kLightColor:
+        case AnimPropertyTarget::kLightRange:
+        case AnimPropertyTarget::kLightSpotInnerCone:
+        case AnimPropertyTarget::kLightSpotOuterCone:
+            if (data->lights != nullptr && ppc.rawIdx < data->lights_count) {
+                auto it = gltfLightToPunctualIdx.find(&data->lights[ppc.rawIdx]);
+                if (it != gltfLightToPunctualIdx.end()) {
+                    resolvedIdx = it->second;
+                    valid = true;
+                }
+            }
+            break;
+        case AnimPropertyTarget::kCameraFovY:
+        case AnimPropertyTarget::kCameraFocalDistance:
+        case AnimPropertyTarget::kCameraApertureRadius:
+        case AnimPropertyTarget::kCameraAspect:
+            if (data->cameras != nullptr && ppc.rawIdx < data->cameras_count) {
+                auto it = gltfCamToSceneCamIdx.find(&data->cameras[ppc.rawIdx]);
+                if (it != gltfCamToSceneCamIdx.end()) {
+                    resolvedIdx = it->second;
+                    valid = true;
+                }
+            }
+            break;
+        case AnimPropertyTarget::kMaterialBaseColor:
+        case AnimPropertyTarget::kMaterialRoughness:
+        case AnimPropertyTarget::kMaterialMetallic:
+        case AnimPropertyTarget::kMaterialEmissive:
+        case AnimPropertyTarget::kMaterialOpacity:
+        case AnimPropertyTarget::kMaterialIor:
+            if (ppc.rawIdx < gltfMatIndexToSceneMatId.size()) {
+                resolvedIdx = gltfMatIndexToSceneMatId[ppc.rawIdx];
+                valid = true;
+            }
+            break;
+        case AnimPropertyTarget::kNone:
+        default:
+            break;
+        }
+        if (valid) {
+            out->animation.clips[ppc.clipIdx].propertyChannels.push_back(
+                AnimPropertyChannel{ppc.target, resolvedIdx, ppc.samplerIdx});
         }
     }
 

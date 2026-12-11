@@ -1,5 +1,7 @@
 #include "scene/loaders/ply_loader.hpp"
 
+#include "scene/scene_geometry.hpp"
+
 #include <miniply.h>
 
 #include <cstdio>
@@ -99,9 +101,8 @@ bool LoadPlyMesh(const std::string& path, const Mat4f& xform, uint32_t matId, co
         const Point3f& v1 = xPos[i1];
         const Point3f& v2 = xPos[i2];
 
-        Vec3f gn = Cross(v1 - v0, v2 - v0);
-        if (LengthSquared(gn) < 1e-16f) continue;
-        Normal3f geomN = Normalize(gn);
+        Normal3f geomN;
+        if (!ComputeTriangleGeomNormal(v0, v1, v2, &geomN)) continue;
 
         Normal3f n0 = hasNormals ? (reverseNormals ? -xNorm[i0] : xNorm[i0]) : geomN;
         Normal3f n1 = hasNormals ? (reverseNormals ? -xNorm[i1] : xNorm[i1]) : geomN;

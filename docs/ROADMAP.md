@@ -3,7 +3,7 @@
 ## Session pickup
 
 - Read this file (`docs/ROADMAP.md`) for the current milestone order and acceptance targets, and read [`../decisions.tsv`](../decisions.tsv) for recorded choices and measurements.
-- Pick up at milestone **P3.1** (`Geometry, Instancing, Animation & Subdivision`), which is the next pending item after **P2.5**.
+- Pick up at milestone **P3.2** (`Texture Pipeline & Procedural Shader Graph`), which is the next pending item after **P3.1**.
 - Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
 
 ## Milestone status
@@ -24,8 +24,8 @@
 | P2.3 | Lighting, Light BVH, Environment Maps, Sky & IES | Done | `main` | Unified Light BVH + analytic visibility/MIS, IES A/B/C + gobo across loaders/CLI, O(1) alias env + portals + Hillaire sky + aerial perspective |
 | P2.4 | Participating Media, Sparse Volumes & Nested Dielectrics | Done | `main` | Sparse FP16 brick volumes (`.vdb`/`.nvdb`/multi-ch `.vol`), affine transforms & instancing, 8-slot 32-bit ref-counted `MediumStack` + `kInterface` colored shadows, Miller spectral tracking, capless HDDA+RR, Planck * $\sigma_a$, 5 phase functions, equiangular MIS, emissive-volume NEE, `volumeMaxDepth`, volume AOVs |
 | P2.5 | Camera, Multi-Element Lenses, Motion Blur & Ray Differentials | Done | `main` | Unified `.dat`/`.zmx`/preset lens compiler, thick-lens focus solver, 64-zone exit-pupil radiometry, clipped-ray compaction, fisheye/ODS/tilt-shift/radial/cat's-eye/bokeh, SE(3) SLERP + `OptixSRTMotionTransform`, >2 keyframes + `[shutterOpen, shutterClose]`, vertex normal deltas + motion `uvScale`, combined deform+instance motion, STBVH temporal splits, full `GpuRayDiff` + anisotropic `tex2DGrad` (`maxAnisotropy=8`) |
-| P3.1 | Geometry, Instancing, Animation & Subdivision | Next | Pending | Depends on P1.2 |
-| P3.2 | Texture Pipeline & Procedural Shader Graph | Pending | Pending | Depends on P2.1 |
+| P3.1 | Geometry, Instancing, Animation & Subdivision | Done | `main` | 12-bin SAH extra-prim BVH, recursive Bézier/B-spline/Catmull-Rom/ribbon curves, 6 analytic shapes + instancing/SLERP motion + volumetric scatter, nested instancing + per-instance overrides + 8-bit ray visibility masks, GPU CWBVH8 refit + pure-CUDA LBVH/PLOC builder, Catmull-Clark/Loop subdiv + creases + adaptive + HDR EXR/BC1-BC7/vector displace + PBRT/USD/MtlX/CLI/UI wiring, inverse-transpose + 8-bone/DQS + 6-kernel GPU compute skinning + multi-clip + `KHR_animation_pointer` + multi-file anim merge & micro-tri precision |
+| P3.2 | Texture Pipeline & Procedural Shader Graph | Next | Pending | Depends on P2.1 |
 | P3.3 | Scene Format Loaders Parity | Pending | Pending | Depends on P2.1, P3.1, P3.2 |
 | P4.1 | Advanced Light Transport & Production Passes | Pending | Pending | Depends on P1.1, P1.3, P1.4, P2.4 |
 | P4.2 | Post-Processing, Color Management & Image I/O | Pending | Pending | Depends on P1.1, P1.4 |
@@ -215,7 +215,7 @@
 
 *Make real-world production assets render accurately out of the box.*
 
-### [ ] P3.1 Geometry, Instancing, Animation & Subdivision
+### [x] P3.1 Geometry, Instancing, Animation & Subdivision
 1. **Accelerated Curves & Analytic Primitives** ([extra_primitives.cuh](../src/accel/extra_primitives.cuh)):
    - Build a BVH over curves and spheres (removing O(N) brute-force scans in both CWBVH8 and OptiX); implement recursive Bézier/B-spline/Catmull-Rom/ribbon curve intersection with cross-sectional `v` and error-bounded offsets; add partial spheres (`zMin`/`zMax`/`phiMax`), cylinders, cones, disks, paraboloids, point clouds, instancing, motion blur, and volumetric scattering in front of extra primitives.
 2. **Multi-Level Instancing & Per-Instance Overrides**: Support nested transform hierarchies, per-instance material overrides, ray visibility masks, and GPU BVH refitting/building (LBVH/PLOC).

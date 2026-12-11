@@ -3,6 +3,9 @@
 #include "core/transform.hpp"
 #include "lights/ies_loader.hpp"
 #include "media/volume_grid.hpp"
+#include "scene/loaders/mtlx_loader.hpp"
+#include "scene/scene_geometry.hpp"
+#include "scene/subdiv_displace.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -187,6 +190,21 @@ struct UsdScope {
     float fStop = 0.0f;
     std::string vdbFilePath;
     std::string vdbFieldName;
+    std::string subdivScheme;
+    int subdivLevels = -1;
+    std::vector<int> creaseIndices;
+    std::vector<int> creaseLengths;
+    std::vector<float> creaseSharpnesses;
+    std::vector<int> cornerIndices;
+    std::vector<float> cornerSharpnesses;
+    std::string interpolateBoundary;
+    std::string fvLinearInterpolation;
+    std::string displacementFile;
+    float displacementScale = 1.0f;
+    float displacementMidlevel = 0.0f;
+    bool displacementVector = false;
+    bool displacementVectorObjectSpace = false;
+    std::string mtlxFile;
 };
 
 void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::string& parentPath,
@@ -427,6 +445,50 @@ void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::
                     sc.vdbFilePath = ExtractUsdAssetPath(rhs);
                 } else if (line.find("fieldName") != std::string::npos) {
                     sc.vdbFieldName = ExtractQuoted(rhs);
+                } else if (line.find("subdivisionScheme") != std::string::npos) {
+                    sc.subdivScheme = ExtractQuoted(rhs);
+                } else if (line.find("creaseIndices") != std::string::npos) {
+                    sc.creaseIndices = ParseIntList(rhs);
+                } else if (line.find("creaseLengths") != std::string::npos) {
+                    sc.creaseLengths = ParseIntList(rhs);
+                } else if (line.find("creaseSharpnesses") != std::string::npos) {
+                    sc.creaseSharpnesses = ParseNumberList(rhs);
+                } else if (line.find("cornerIndices") != std::string::npos) {
+                    sc.cornerIndices = ParseIntList(rhs);
+                } else if (line.find("cornerSharpnesses") != std::string::npos) {
+                    sc.cornerSharpnesses = ParseNumberList(rhs);
+                } else if (line.find("interpolateBoundary") != std::string::npos) {
+                    sc.interpolateBoundary = ExtractQuoted(rhs);
+                } else if (line.find("faceVaryingLinearInterpolation") != std::string::npos) {
+                    sc.fvLinearInterpolation = ExtractQuoted(rhs);
+                } else if (line.find("subdivLevels") != std::string::npos) {
+                    auto v = ParseIntList(rhs);
+                    if (!v.empty()) sc.subdivLevels = v[0];
+                } else if (line.find("displacementScale") != std::string::npos) {
+                    auto v = ParseNumberList(rhs);
+                    if (!v.empty()) {
+                        sc.displacementScale = v[0];
+                        if (curMatOwner != nullptr) curMatOwner->displacementScale = v[0];
+                    }
+                } else if (line.find("displacementMidlevel") != std::string::npos) {
+                    auto v = ParseNumberList(rhs);
+                    if (!v.empty()) {
+                        sc.displacementMidlevel = v[0];
+                        if (curMatOwner != nullptr) curMatOwner->displacementMidlevel = v[0];
+                    }
+                } else if (line.find("inputs:displacement") != std::string::npos) {
+                    std::string ap = ExtractUsdAssetPath(rhs);
+                    if (!ap.empty()) {
+                        sc.displacementFile = ap;
+                        if (curMatOwner != nullptr) curMatOwner->displacementFile = ap;
+                    }
+                } else if (line.find("mtlx:sourceAsset") != std::string::npos ||
+                           line.find(".mtlx") != std::string::npos) {
+                    std::string ap = ExtractUsdAssetPath(rhs);
+                    if (!ap.empty()) {
+                        sc.mtlxFile = ap;
+                        if (curMatOwner != nullptr) curMatOwner->mtlxFile = ap;
+                    }
                 }
                 p = advancePos;
             }
@@ -456,77 +518,274 @@ bool LoadUsdFromString(const std::string& content, const std::string& baseDir,
     if (prims.empty()) return false;
 
     std::unordered_map<std::string, uint32_t> matPathToId;
+    struct UsdMatDispInfo {
+        std::string mapPath;
+        float scale = 1.0f;
+        float midlevel = 0.0f;
+        bool isVector = false;
+        bool vectorObjectSpace = false;
+        Vec3f emission{0.0f};
+    };
+    std::unordered_map<std::string, UsdMatDispInfo> matPathDisp;
     uint32_t defaultMatId = static_cast<uint32_t>(outScene->materials.size());
     outScene->materials.push_back(MakePrincipledMaterial(Vec3f(0.7f), 0.0f, 0.4f));
+
+    auto resolveUsdAsset = [&](const std::string& rel) -> std::string {
+        if (rel.empty()) return "";
+        std::filesystem::path p(rel);
+        if (p.is_relative() && !baseDir.empty()) {
+            std::filesystem::path combined = std::filesystem::path(baseDir) / p;
+            if (std::filesystem::exists(combined)) return combined.string();
+            return combined.string();
+        }
+        return p.string();
+    };
 
     for (const UsdScope& s : prims) {
         if (s.type == "Material") {
             GpuMaterial gm{};
-            if (s.opacity < 0.5f && s.metallic < 0.2f) {
-                gm = MakeGlassMaterial(s.diffuseColor, s.ior, s.roughness);
-            } else {
-                gm = MakePrincipledMaterial(s.diffuseColor, s.metallic, s.roughness, s.ior);
-                gm.clearcoat = s.clearcoat;
-                gm.clearcoatRoughness = s.clearcoatRoughness;
+            UsdMatDispInfo mdi{};
+            mdi.mapPath = s.displacementFile;
+            mdi.scale = s.displacementScale;
+            mdi.midlevel = s.displacementMidlevel;
+            mdi.isVector = s.displacementVector;
+            mdi.vectorObjectSpace = s.displacementVectorObjectSpace;
+            mdi.emission = s.emissiveColor;
+
+            bool loadedMtlx = false;
+            MaterialXResult mres;
+            if (!s.mtlxFile.empty()) {
+                std::string mp = resolveUsdAsset(s.mtlxFile);
+                if (LoadMaterialXFile(mp, &mres) || LoadMaterialXFile(s.mtlxFile, &mres)) {
+                    if (mres.displacement.valid && mdi.mapPath.empty()) {
+                        mdi.mapPath = mres.displacement.mapPath;
+                        mdi.scale = mres.displacement.scale;
+                        mdi.midlevel = mres.displacement.midlevel;
+                        mdi.isVector = mres.displacement.isVector;
+                        mdi.vectorObjectSpace = mres.displacement.vectorObjectSpace;
+                    }
+                    loadedMtlx = true;
+                }
             }
-            matPathToId[s.primPath] = static_cast<uint32_t>(outScene->materials.size());
-            outScene->materials.push_back(gm);
+            if (loadedMtlx) {
+                matPathToId[s.primPath] = AppendMaterialXResult(outScene, mres);
+            } else {
+                if (s.opacity < 0.5f && s.metallic < 0.2f) {
+                    gm = MakeGlassMaterial(s.diffuseColor, s.ior, s.roughness);
+                } else {
+                    gm = MakePrincipledMaterial(s.diffuseColor, s.metallic, s.roughness, s.ior);
+                    gm.clearcoat = s.clearcoat;
+                    gm.clearcoatRoughness = s.clearcoatRoughness;
+                }
+                uint32_t newMatId = static_cast<uint32_t>(outScene->materials.size());
+                matPathToId[s.primPath] = newMatId;
+                outScene->materials.push_back(gm);
+                if (!outScene->materialExt.empty() &&
+                    outScene->materialExt.size() < outScene->materials.size()) {
+                    GpuMaterialExt defExt{};
+                    InitDefaultMaterialExt(&defExt);
+                    outScene->materialExt.resize(outScene->materials.size(), defExt);
+                }
+            }
+            if (!mdi.mapPath.empty() || Luminance(mdi.emission) > 0.0f) {
+                matPathDisp[s.primPath] = mdi;
+            }
         }
     }
+
+    auto toLowerUsd = [](std::string str) {
+        std::transform(str.begin(), str.end(), str.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return str;
+    };
 
     for (const UsdScope& s : prims) {
         if (s.type == "Mesh" && !s.points.empty() && !s.faceIndices.empty()) {
             uint32_t matId = defaultMatId;
+            UsdMatDispInfo matDisp{};
             if (!s.matBinding.empty()) {
                 auto mit = matPathToId.find(s.matBinding);
                 if (mit != matPathToId.end()) matId = mit->second;
-            }
-            Mat4f invXform = s.worldXform.Inverse();
-            std::vector<Point3f> wPts(s.points.size());
-            for (size_t k = 0; k < s.points.size(); ++k) {
-                wPts[k] = s.worldXform.TransformPoint(s.points[k]);
+                auto dit = matPathDisp.find(s.matBinding);
+                if (dit != matPathDisp.end()) matDisp = dit->second;
             }
 
-            size_t idxCursor = 0;
             std::vector<int> fallbackCounts;
             const std::vector<int>* counts = &s.faceCounts;
             if (counts->empty()) {
                 fallbackCounts.assign(s.faceIndices.size() / 3u, 3);
                 counts = &fallbackCounts;
             }
+
+            HostPolyMesh poly;
+            poly.positions = s.points;
+            const bool hasVertNorm = (s.normals.size() == s.points.size());
+            const bool hasFvNorm = (!hasVertNorm && s.normals.size() == s.faceIndices.size());
+            const bool hasVertUv = (s.uvs.size() == s.points.size());
+            const bool hasFvUv = (!hasVertUv && s.uvs.size() == s.faceIndices.size());
+
+            size_t idxCursor = 0u;
             for (int fc : *counts) {
                 if (fc < 3 || idxCursor + static_cast<size_t>(fc) > s.faceIndices.size()) {
                     idxCursor += static_cast<size_t>(std::max(0, fc));
                     continue;
                 }
-                int i0 = s.faceIndices[idxCursor];
-                for (int t = 1; t + 1 < fc; ++t) {
-                    int i1 = s.faceIndices[idxCursor + static_cast<size_t>(t)];
-                    int i2 = s.faceIndices[idxCursor + static_cast<size_t>(t + 1)];
-                    if (i0 < 0 || i1 < 0 || i2 < 0 || static_cast<size_t>(i0) >= wPts.size() ||
-                        static_cast<size_t>(i1) >= wPts.size() ||
-                        static_cast<size_t>(i2) >= wPts.size()) {
-                        continue;
+                bool validFace = true;
+                for (int k = 0; k < fc; ++k) {
+                    int vi = s.faceIndices[idxCursor + static_cast<size_t>(k)];
+                    if (vi < 0 || static_cast<size_t>(vi) >= s.points.size()) {
+                        validFace = false;
+                        break;
                     }
-                    Vec3f gn = Cross(wPts[i1] - wPts[i0], wPts[i2] - wPts[i0]);
-                    if (LengthSquared(gn) < 1e-16f) continue;
-                    Normal3f flatN = Normalize(gn);
-                    Normal3f n0 = (s.normals.size() == s.points.size())
-                                      ? s.worldXform.TransformNormal(s.normals[i0], invXform)
-                                      : flatN;
-                    Normal3f n1 = (s.normals.size() == s.points.size())
-                                      ? s.worldXform.TransformNormal(s.normals[i1], invXform)
-                                      : flatN;
-                    Normal3f n2 = (s.normals.size() == s.points.size())
-                                      ? s.worldXform.TransformNormal(s.normals[i2], invXform)
-                                      : flatN;
-                    Vec2f uv0 = (s.uvs.size() == s.points.size()) ? s.uvs[i0] : Vec2f(0.0f);
-                    Vec2f uv1 = (s.uvs.size() == s.points.size()) ? s.uvs[i1] : Vec2f(0.0f);
-                    Vec2f uv2 = (s.uvs.size() == s.points.size()) ? s.uvs[i2] : Vec2f(0.0f);
-                    AddTriangle(*outScene, wPts[i0], wPts[i1], wPts[i2], n0, n1, n2, uv0, uv1, uv2,
-                                matId);
+                }
+                if (validFace) {
+                    poly.faceVertexCounts.push_back(static_cast<uint32_t>(fc));
+                    poly.faceMatIds.push_back(matId);
+                    for (int k = 0; k < fc; ++k) {
+                        size_t cIdx = idxCursor + static_cast<size_t>(k);
+                        uint32_t vi = static_cast<uint32_t>(s.faceIndices[cIdx]);
+                        poly.faceVertexIndices.push_back(vi);
+                        if (hasVertNorm) {
+                            poly.fvNormals.push_back(s.normals[vi]);
+                        } else if (hasFvNorm) {
+                            poly.fvNormals.push_back(s.normals[cIdx]);
+                        }
+                        if (hasVertUv) {
+                            poly.fvUvs.push_back(s.uvs[vi]);
+                        } else if (hasFvUv) {
+                            poly.fvUvs.push_back(s.uvs[cIdx]);
+                        }
+                    }
                 }
                 idxCursor += static_cast<size_t>(fc);
+            }
+
+            if (!s.creaseIndices.empty() && !s.creaseLengths.empty() &&
+                !s.creaseSharpnesses.empty()) {
+                size_t totalCreaseEdges = 0u;
+                for (int cl : s.creaseLengths) {
+                    if (cl >= 2) totalCreaseEdges += static_cast<size_t>(cl - 1);
+                }
+                const bool perEdgeSharp = (s.creaseSharpnesses.size() == totalCreaseEdges &&
+                                           s.creaseSharpnesses.size() != s.creaseLengths.size());
+                size_t ciCursor = 0u;
+                size_t edgeCursor = 0u;
+                for (size_t c = 0u; c < s.creaseLengths.size(); ++c) {
+                    int cl = s.creaseLengths[c];
+                    if (cl < 2 || ciCursor + static_cast<size_t>(cl) > s.creaseIndices.size()) {
+                        ciCursor += static_cast<size_t>(std::max(0, cl));
+                        continue;
+                    }
+                    for (int k = 0; k + 1 < cl; ++k) {
+                        int v0 = s.creaseIndices[ciCursor + static_cast<size_t>(k)];
+                        int v1 = s.creaseIndices[ciCursor + static_cast<size_t>(k + 1)];
+                        float sh =
+                            perEdgeSharp
+                                ? s.creaseSharpnesses[std::min(edgeCursor,
+                                                               s.creaseSharpnesses.size() - 1u)]
+                                : s.creaseSharpnesses[std::min(c, s.creaseSharpnesses.size() - 1u)];
+                        if (v0 >= 0 && v1 >= 0 && static_cast<size_t>(v0) < s.points.size() &&
+                            static_cast<size_t>(v1) < s.points.size() && sh > 0.0f) {
+                            poly.creases.push_back(
+                                {static_cast<uint32_t>(v0), static_cast<uint32_t>(v1), sh});
+                        }
+                        ++edgeCursor;
+                    }
+                    ciCursor += static_cast<size_t>(cl);
+                }
+            }
+            for (size_t ci = 0u; ci < std::min(s.cornerIndices.size(), s.cornerSharpnesses.size());
+                 ++ci) {
+                int vi = s.cornerIndices[ci];
+                if (vi >= 0 && static_cast<size_t>(vi) < s.points.size() &&
+                    s.cornerSharpnesses[ci] > 0.0f) {
+                    poly.corners.push_back({static_cast<uint32_t>(vi), s.cornerSharpnesses[ci]});
+                }
+            }
+
+            std::string schemeLow = toLowerUsd(s.subdivScheme);
+            SubdivScheme scheme = SubdivScheme::kNone;
+            if (schemeLow == "catmullclark") {
+                scheme = SubdivScheme::kCatmullClark;
+            } else if (schemeLow == "loop") {
+                scheme = SubdivScheme::kLoop;
+            }
+
+            SubdivOptions sOpts;
+            sOpts.scheme = scheme;
+            sOpts.levels = (s.subdivLevels >= 0) ? static_cast<uint32_t>(s.subdivLevels)
+                                                 : ((scheme != SubdivScheme::kNone) ? 2u : 0u);
+            std::string bndLow = toLowerUsd(s.interpolateBoundary);
+            if (bndLow == "none") {
+                sOpts.boundaryRule = SubdivBoundaryRule::kNone;
+            } else if (bndLow == "edgeonly") {
+                sOpts.boundaryRule = SubdivBoundaryRule::kEdgeOnly;
+            } else {
+                sOpts.boundaryRule = SubdivBoundaryRule::kEdgeAndCorner;
+            }
+            std::string fvLow = toLowerUsd(s.fvLinearInterpolation);
+            if (fvLow == "all") {
+                sOpts.fvRule = FaceVaryingRule::kAll;
+            } else if (fvLow == "cornersonly") {
+                sOpts.fvRule = FaceVaryingRule::kCornersOnly;
+            } else if (fvLow == "boundaries") {
+                sOpts.fvRule = FaceVaryingRule::kBoundaries;
+            } else if (fvLow == "none") {
+                sOpts.fvRule = FaceVaryingRule::kNone;
+            } else {
+                sOpts.fvRule = FaceVaryingRule::kCornersPlus1;
+            }
+            sOpts.preserveHardEdges = true;
+
+            if (scheme == SubdivScheme::kCatmullClark && sOpts.levels > 0u) {
+                poly = SubdivideCatmullClarkPolyMesh(poly, sOpts);
+            } else if (scheme == SubdivScheme::kLoop && sOpts.levels > 0u) {
+                poly = SubdivideLoopPolyMesh(poly, sOpts);
+            }
+
+            HostTriangleMesh triMesh = TriangulatePolyMesh(poly, sOpts.preserveHardEdges);
+
+            Mat4f invXform = s.worldXform.Inverse();
+            for (size_t k = 0u; k < triMesh.geom.size(); ++k) {
+                triMesh.geom[k].v0 = s.worldXform.TransformPoint(triMesh.geom[k].v0);
+                triMesh.geom[k].v1 = s.worldXform.TransformPoint(triMesh.geom[k].v1);
+                triMesh.geom[k].v2 = s.worldXform.TransformPoint(triMesh.geom[k].v2);
+                triMesh.shading[k].n0 =
+                    Normalize(s.worldXform.TransformNormal(triMesh.shading[k].n0, invXform));
+                triMesh.shading[k].n1 =
+                    Normalize(s.worldXform.TransformNormal(triMesh.shading[k].n1, invXform));
+                triMesh.shading[k].n2 =
+                    Normalize(s.worldXform.TransformNormal(triMesh.shading[k].n2, invXform));
+                ComputeTriangleGeomNormal(triMesh.geom[k].v0, triMesh.geom[k].v1,
+                                          triMesh.geom[k].v2, &triMesh.shading[k].geomNormal);
+            }
+
+            std::string dispFile =
+                !s.displacementFile.empty() ? s.displacementFile : matDisp.mapPath;
+            if (!dispFile.empty()) {
+                HostTexture dispTex;
+                std::string resolved = resolveUsdAsset(dispFile);
+                if (LoadTextureFromFile(resolved, false, &dispTex) ||
+                    LoadTextureFromFile(dispFile, false, &dispTex)) {
+                    DisplacementOptions dOpts;
+                    dOpts.scale = !s.displacementFile.empty() ? s.displacementScale : matDisp.scale;
+                    dOpts.midlevel =
+                        !s.displacementFile.empty() ? s.displacementMidlevel : matDisp.midlevel;
+                    dOpts.isVector =
+                        !s.displacementFile.empty() ? s.displacementVector : matDisp.isVector;
+                    dOpts.vectorObjectSpace = !s.displacementFile.empty()
+                                                  ? s.displacementVectorObjectSpace
+                                                  : matDisp.vectorObjectSpace;
+                    dOpts.recomputeNormals = true;
+                    DisplaceMesh(&triMesh, dispTex, dOpts);
+                }
+            }
+
+            for (size_t k = 0u; k < triMesh.geom.size(); ++k) {
+                const TriGeom& tg = triMesh.geom[k];
+                const TriShading& ts = triMesh.shading[k];
+                AddTriangle(*outScene, tg.v0, tg.v1, tg.v2, ts.n0, ts.n1, ts.n2, ts.uv0, ts.uv1,
+                            ts.uv2, matId, matDisp.emission);
             }
         } else if (s.type == "SphereLight" || s.type == "DiskLight") {
             auto resolveAsset = [&](const std::string& rel) -> std::string {

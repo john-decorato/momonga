@@ -574,7 +574,15 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
             outPrevPdf = -1.0f;
         }
     }
-    uint32_t nextDepthState = depthState + 1u;
+    uint8_t nextVisMask = kVisGlossy;
+    if constexpr (kCategoryMode == 0) {
+        nextVisMask = bs.isTransmission ? kVisTransmission : kVisDiffuse;
+    } else if constexpr (kCategoryMode == 1) {
+        nextVisMask = bs.isDiffuse ? kVisDiffuse : kVisGlossy;
+    } else {
+        nextVisMask = bs.isTransmission ? kVisTransmission : kVisGlossy;
+    }
+    uint32_t nextDepthState = WithRayVisMask(depthState + 1u, nextVisMask);
     uint32_t dstIdx = 0xFFFFFFFFu;
     float diffEta = 1.0f;
     uint32_t diffFlags = 0u;

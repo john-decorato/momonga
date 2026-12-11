@@ -43,13 +43,15 @@ struct AlphaTestData {
     const GpuMaterial* materials = nullptr;
     const cudaTextureObject_t* textures = nullptr;
     uint32_t textureCount = 0u;
+    const GpuInstanceExtResources* instExtRes = nullptr;
 };
 
 PBRT_D bool PassesAlphaMaskTest(uint32_t tIdx, float b1, float b2, const AlphaTestData& alphaTest,
-                                uint32_t alphaHash = 0u) {
+                                uint32_t alphaHash = 0u, uint32_t canonicalInstId = 0xFFFFFFFFu) {
     if (alphaTest.triShading == nullptr || alphaTest.materials == nullptr) return true;
     const TriShading& ts = alphaTest.triShading[tIdx];
-    const GpuMaterial& mat = alphaTest.materials[ts.matId];
+    uint32_t matId = ResolveInstanceMatId(ts.matId, canonicalInstId, alphaTest.instExtRes);
+    const GpuMaterial& mat = alphaTest.materials[matId];
     bool isMask = (mat.flags & kMatFlagAlphaMask) != 0u;
     bool isBlend = (mat.flags & kMatFlagAlphaBlend) != 0u;
     if (!isMask && !isBlend) return true;
@@ -641,7 +643,8 @@ PBRT_D RayHit IntersectTLASShared(
     uint16_t* __restrict__ sStackTMin = nullptr,
     const TriGeomMotion* __restrict__ triMotion = nullptr,
     const GpuMotionResources* __restrict__ motionRes = nullptr, float rayTime = 0.0f,
-    uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t filterObjId = 0u) {
+    uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t filterObjId = 0u,
+    uint32_t rayVisMask = kVisAll) {
     RayHit best;
     best.t = ray.tMax;
     if (tlasNodes == nullptr || instances == nullptr || blasNodes == nullptr) return best;
@@ -691,7 +694,7 @@ PBRT_D RayHit IntersectTLASShared(
         wray = MakeWatertightRay(activeRay.d);
         inBlas = true;
         blasBase = stackPtr;
-        curInstIdx = instIdx;
+        curInstIdx = instIdx | (((inst.flags & kInstFlagForceAlphaTest) != 0u) ? 0x80000000u : 0u);
         nodeIdx = inst.blasNodeOffset;
         haveNode = true;
     };
@@ -801,20 +804,23 @@ PBRT_D RayHit IntersectTLASShared(
                         v1 = mv.v1;
                         v2 = mv.v2;
                     }
-                    if ((triFlags & kTriFlagAlphaMask) == 0u) {
+                    if (((triFlags & kTriFlagAlphaMask) == 0u) &&
+                        ((curInstIdx & 0x80000000u) == 0u)) {
                         if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
                                                                    tIdx, &best)) {
-                            best.instIdx = curInstIdx;
+                            best.instIdx = curInstIdx & 0x7FFFFFFFu;
                             activeRay.tMax = best.t;
                             worldRay.tMax = best.t;
                         }
                     } else {
                         RayHit cand;
+                        uint32_t rawInstIdx = curInstIdx & 0x7FFFFFFFu;
                         if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
                                                                    tIdx, &cand) &&
-                            PassesAlphaMaskTest(tIdx, cand.u, cand.v, alphaTest, alphaHash)) {
+                            PassesAlphaMaskTest(tIdx, cand.u, cand.v, alphaTest, alphaHash,
+                                                instances[rawInstIdx].instanceId)) {
                             best = cand;
-                            best.instIdx = curInstIdx;
+                            best.instIdx = rawInstIdx;
                             activeRay.tMax = cand.t;
                             worldRay.tMax = cand.t;
                         }
@@ -839,15 +845,28 @@ PBRT_D RayHit IntersectTLASShared(
                     haveNode = false;
                 }
             } else {
-                if constexpr (kFilterObjId) {
+                if (leafBits != 0u) {
                     uint32_t filteredBits = 0u;
                     uint32_t tmpBits = leafBits;
                     while (tmpBits != 0u) {
                         uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(tmpBits)) - 1);
                         tmpBits &= ~(1u << b);
-                        if (instances[leafBase + b].instanceId + 1u == filterObjId) {
-                            filteredBits |= (1u << b);
+                        const GpuInstance& leafInst = instances[leafBase + b];
+                        if ((GetInstanceVisMask(leafInst.flags) & rayVisMask) == 0u) {
+                            continue;
                         }
+                        if constexpr (kFilterObjId) {
+                            uint32_t cid = leafInst.instanceId;
+                            uint32_t instObjId =
+                                (alphaTest.instExtRes != nullptr &&
+                                 alphaTest.instExtRes->objectIdOverrides != nullptr &&
+                                 cid < alphaTest.instExtRes->count &&
+                                 alphaTest.instExtRes->objectIdOverrides[cid] != 0xFFFFFFFFu)
+                                    ? alphaTest.instExtRes->objectIdOverrides[cid]
+                                    : (cid + 1u);
+                            if (instObjId != filterObjId) continue;
+                        }
+                        filteredBits |= (1u << b);
                     }
                     leafBits = filteredBits;
                 }
@@ -896,7 +915,7 @@ PBRT_D bool OccludedTLASShared(
     uint32_t globalThreadStride = 0u, AlphaTestData alphaTest = {}, uint32_t alphaHash = 0u,
     const TriGeomMotion* __restrict__ triMotion = nullptr,
     const GpuMotionResources* __restrict__ motionRes = nullptr, float rayTime = 0.0f,
-    uint32_t* __restrict__ gOverflowCount = nullptr) {
+    uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t rayVisMask = kVisAll) {
     if (tlasNodes == nullptr || instances == nullptr || blasNodes == nullptr) return false;
 
     auto safeInv = [](float v) { return 1.0f / (fabsf(v) > 1e-18f ? v : copysignf(1e-18f, v)); };
@@ -911,9 +930,9 @@ PBRT_D bool OccludedTLASShared(
     uint32_t activeOct = worldOct;
     WatertightRay wray{};
 
-    bool inBlas = false;
-    int blasBase = 0;
+    int blasBase = -1;
     int stackPtr = 0;
+    uint32_t curInstMeta = 0u;
     uint32_t pendingInstBits = 0u;
     uint32_t pendingInstBase = 0u;
     uint32_t nodeIdx = SelectTemporalRoot(motionRes, rayTime);
@@ -941,15 +960,16 @@ PBRT_D bool OccludedTLASShared(
         activeOct = (activeInvDir.x < 0.0f ? 1u : 0u) | (activeInvDir.y < 0.0f ? 2u : 0u) |
                     (activeInvDir.z < 0.0f ? 4u : 0u);
         wray = MakeWatertightRay(activeRay.d);
-        inBlas = true;
         blasBase = stackPtr;
+        curInstMeta = (inst.instanceId & 0x7FFFFFFFu) |
+                      (((inst.flags & kInstFlagForceAlphaTest) != 0u) ? 0x80000000u : 0u);
         nodeIdx = inst.blasNodeOffset;
         haveNode = true;
     };
 
-    while (haveNode || stackPtr > (inBlas ? blasBase : 0) || pendingInstBits != 0u) {
+    while (haveNode || stackPtr > ((blasBase >= 0) ? blasBase : 0) || pendingInstBits != 0u) {
         if (!haveNode) {
-            int base = inBlas ? blasBase : 0;
+            int base = (blasBase >= 0) ? blasBase : 0;
             if (stackPtr > base) {
                 if (!PopCWBVHStack(stackPtr, activeOct, activeRay.tMax, nodeIdx, sStackBase,
                                    sStackMask, nullptr, stackStride, gOverflowBase,
@@ -957,8 +977,8 @@ PBRT_D bool OccludedTLASShared(
                     continue;
                 }
                 haveNode = true;
-            } else if (inBlas) {
-                inBlas = false;
+            } else if (blasBase >= 0) {
+                blasBase = -1;
                 if (pendingInstBits != 0u) {
                     enterNextInstance();
                 } else {
@@ -975,7 +995,7 @@ PBRT_D bool OccludedTLASShared(
         }
 
         while (haveNode) {
-            const CWBVHNode* treeNodes = inBlas ? blasNodes : tlasNodes;
+            const CWBVHNode* treeNodes = (blasBase >= 0) ? blasNodes : tlasNodes;
 #if defined(__CUDA_ARCH__)
             const CWBVHNode node = LoadCWBVHNodeLdg(treeNodes, nodeIdx);
 #else
@@ -1014,7 +1034,7 @@ PBRT_D bool OccludedTLASShared(
             }
 
             uint32_t leafBase = node.triBaseIdx;
-            if (inBlas) {
+            if (blasBase >= 0) {
                 while (leafBits != 0u) {
                     uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(leafBits)) - 1);
                     leafBits &= ~(1u << bit);
@@ -1038,7 +1058,8 @@ PBRT_D bool OccludedTLASShared(
                         v1 = mv.v1;
                         v2 = mv.v2;
                     }
-                    if ((triFlags & kTriFlagAlphaMask) == 0u) {
+                    if (((triFlags & kTriFlagAlphaMask) == 0u) &&
+                        ((curInstMeta & 0x80000000u) == 0u)) {
                         if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
                                                                    tIdx, nullptr)) {
                             return true;
@@ -1047,7 +1068,8 @@ PBRT_D bool OccludedTLASShared(
                         RayHit cand;
                         if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
                                                                    tIdx, &cand) &&
-                            PassesAlphaMaskTest(tIdx, cand.u, cand.v, alphaTest, alphaHash)) {
+                            PassesAlphaMaskTest(tIdx, cand.u, cand.v, alphaTest, alphaHash,
+                                                curInstMeta & 0x7FFFFFFFu)) {
                             return true;
                         }
                     }
@@ -1072,6 +1094,19 @@ PBRT_D bool OccludedTLASShared(
                     haveNode = false;
                 }
             } else {
+                if (leafBits != 0u) {
+                    uint32_t filteredBits = 0u;
+                    uint32_t tmpBits = leafBits;
+                    while (tmpBits != 0u) {
+                        uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(tmpBits)) - 1);
+                        tmpBits &= ~(1u << b);
+                        if ((GetInstanceVisMask(instances[leafBase + b].flags) & rayVisMask) !=
+                            0u) {
+                            filteredBits |= (1u << b);
+                        }
+                    }
+                    leafBits = filteredBits;
+                }
                 if (leafBits != 0u) {
                     if (internalOrderMask != 0u) {
                         PushCWBVHStack(stackPtr, node.childBaseIdx,

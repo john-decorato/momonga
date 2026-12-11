@@ -1,6 +1,7 @@
 #pragma once
 
 #include "accel/embree_bvh_builder.hpp"
+#include "accel/extra_primitives.cuh"
 #include "lights/light_bvh_builder.hpp"
 
 #include <cstdint>
@@ -20,7 +21,14 @@ uint64_t ComputeSceneAccelFingerprint(
     const std::vector<std::vector<Normal3f>>* triKeyNormals = nullptr,
     const InstanceKeyframesByTime* instanceKeyTransforms = nullptr,
     const std::vector<std::vector<TriGeomMotion>>* blasTriMotion = nullptr,
-    const std::vector<std::vector<TriNormalMotion>>* blasTriNormalMotion = nullptr);
+    const std::vector<std::vector<TriNormalMotion>>* blasTriNormalMotion = nullptr,
+    const std::vector<GpuCurve>* curves = nullptr,
+    const std::vector<GpuCurveExt>* curveExts = nullptr,
+    const std::vector<GpuCurveMotion>* curveMotion = nullptr,
+    const std::vector<GpuSpherePrim>* spherePrims = nullptr,
+    const std::vector<GpuAnalyticPrim>* analyticPrims = nullptr,
+    const std::vector<GpuExtraPrimTransform>* extraPrimTransforms = nullptr,
+    const std::vector<GpuExtraPrimMotion>* extraPrimMotion = nullptr);
 
 bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBackend& accel,
                   const LightBVHResource& lightBvh);

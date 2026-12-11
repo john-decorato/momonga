@@ -211,6 +211,7 @@ struct BSDFSample {
     float pdf = 0.0f;
     bool isDelta = false;
     bool isTransmission = false;
+    bool isDiffuse = false;
     bool valid = false;
 };
 

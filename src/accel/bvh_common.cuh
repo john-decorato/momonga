@@ -85,10 +85,74 @@ struct alignas(16) TriVertexExtra {
 static_assert(sizeof(TriVertexExtra) == 96, "TriVertexExtra must be 96 bytes");
 static_assert(alignof(TriVertexExtra) == 16, "TriVertexExtra must be 16-byte aligned");
 
+enum RayVisibilityMask : uint8_t {
+    kVisCamera = 1u << 0u,
+    kVisDiffuse = 1u << 1u,
+    kVisGlossy = 1u << 2u,
+    kVisTransmission = 1u << 3u,
+    kVisShadow = 1u << 4u,
+    kVisVolume = 1u << 5u,
+    kVisSss = 1u << 6u,
+    kVisAll = 0xFFu,
+};
+
 enum InstanceFlags : uint32_t {
     kInstFlagNone = 0u,
-    kInstFlagFlipWinding = 1u << 0,
+    kInstFlagFlipWinding = 1u << 0u,
+    kInstFlagHasMatOverride = 1u << 1u,
+    kInstFlagForceAlphaTest = 1u << 2u,
+    kInstFlagHasVisMask = 1u << 3u,
 };
+
+inline constexpr uint32_t kInstVisMaskShift = 8u;
+inline constexpr uint32_t kNoMaterialOverride = 0xFFFFFFFFu;
+inline constexpr uint32_t kInstLightSuppressed = 0xFFFFFFFFu;
+inline constexpr uint32_t kInstLightAllTrisFlag = 0x80000000u;
+
+PBRT_HD uint8_t GetInstanceVisMask(uint32_t flags) {
+    return ((flags & kInstFlagHasVisMask) != 0u)
+               ? static_cast<uint8_t>((flags >> kInstVisMaskShift) & 0xFFu)
+               : static_cast<uint8_t>(kVisAll);
+}
+
+PBRT_HD uint32_t PackInstanceVisMask(uint8_t mask) {
+    return kInstFlagHasVisMask | (static_cast<uint32_t>(mask) << kInstVisMaskShift);
+}
+
+struct alignas(16) GpuInstanceExtResources {
+    const uint32_t* matOverrides;
+    const uint32_t* objectIdOverrides;
+    uint32_t count;
+    uint32_t pad0;
+    uint32_t pad1;
+    uint32_t pad2;
+};
+static_assert(sizeof(GpuInstanceExtResources) == 32, "GpuInstanceExtResources must be 32 bytes");
+static_assert(alignof(GpuInstanceExtResources) == 16,
+              "GpuInstanceExtResources must be 16-byte aligned");
+
+PBRT_HD uint32_t ResolveInstanceMatId(uint32_t baseMatId, uint32_t canonicalInstId,
+                                      const GpuInstanceExtResources* instExtRes) {
+    if (instExtRes != nullptr && instExtRes->matOverrides != nullptr &&
+        canonicalInstId < instExtRes->count) {
+        uint32_t ov = instExtRes->matOverrides[canonicalInstId];
+        if (ov != kNoMaterialOverride) return ov;
+    }
+    return baseMatId;
+}
+
+PBRT_HD uint32_t ResolveInstanceObjectId(const TriShading& ts, uint32_t canonicalInstId,
+                                         const GpuInstanceExtResources* instExtRes) {
+    if (canonicalInstId != 0xFFFFFFFFu) {
+        if (instExtRes != nullptr && instExtRes->objectIdOverrides != nullptr &&
+            canonicalInstId < instExtRes->count) {
+            uint32_t ov = instExtRes->objectIdOverrides[canonicalInstId];
+            if (ov != 0xFFFFFFFFu) return ov;
+        }
+        return canonicalInstId + 1u;
+    }
+    return (ts.objectId != 0u) ? ts.objectId : (ts.matId + 1u);
+}
 
 // Two-level TLAS instance record (112 bytes = 7 x float4)
 struct alignas(16) GpuInstance {
