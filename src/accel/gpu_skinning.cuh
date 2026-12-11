@@ -27,8 +27,8 @@ struct alignas(16) GpuSkinVertex {
     float w5;
     float w6;
     float w7;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
 };
 static_assert(sizeof(GpuSkinVertex) == 96, "GpuSkinVertex must be 96 bytes");
 static_assert(alignof(GpuSkinVertex) == 16, "GpuSkinVertex must be 16-byte aligned");
@@ -50,14 +50,36 @@ static_assert(alignof(GpuJointDualQuat) == 16, "GpuJointDualQuat must be 16-byte
 
 struct alignas(16) GpuMorphDelta {
     Vec3f dp;
-    float pad0;
+    float pad0 = 0.0f;
     Vec3f dn;
-    float pad1;
+    float pad1 = 0.0f;
     Vec3f dt;
-    float pad2;
+    float pad2 = 0.0f;
 };
 static_assert(sizeof(GpuMorphDelta) == 48, "GpuMorphDelta must be 48 bytes");
 static_assert(alignof(GpuMorphDelta) == 16, "GpuMorphDelta must be 16-byte aligned");
+
+inline GpuJointDualQuat PackGpuJointDualQuatFrom3x4(const float m3x4[12]) {
+    const GpuDecomposedTransform d = DecomposeAffine3x4ToSRT(m3x4, 0.0f);
+    const Quaternion q = Quaternion::Normalize(Quaternion{d.qx, d.qy, d.qz, d.qw});
+    GpuJointDualQuat dq{};
+    dq.qr[0] = q.x;
+    dq.qr[1] = q.y;
+    dq.qr[2] = q.z;
+    dq.qr[3] = q.w;
+    dq.qd[0] = 0.5f * (d.tx * q.w + d.ty * q.z - d.tz * q.y);
+    dq.qd[1] = 0.5f * (-d.tx * q.z + d.ty * q.w + d.tz * q.x);
+    dq.qd[2] = 0.5f * (d.tx * q.y - d.ty * q.x + d.tz * q.w);
+    dq.qd[3] = 0.5f * (-d.tx * q.x - d.ty * q.y - d.tz * q.z);
+    dq.scale[0] = d.sx;
+    dq.scale[1] = d.sy;
+    dq.scale[2] = d.sz;
+    dq.hasScale =
+        (fabsf(d.sx - 1.0f) > 1e-4f || fabsf(d.sy - 1.0f) > 1e-4f || fabsf(d.sz - 1.0f) > 1e-4f)
+            ? 1.0f
+            : 0.0f;
+    return dq;
+}
 
 struct GpuSkinningBindingCache {
     uint32_t vertexCount = 0u;

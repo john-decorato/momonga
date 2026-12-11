@@ -1,5 +1,6 @@
 #include "accel/extra_prim_bvh.hpp"
 
+#include "core/transform.hpp"
 #include "scene/scene.hpp"
 
 #include <algorithm>
@@ -10,17 +11,6 @@
 namespace pbrt {
 
 namespace {
-
-Bounds3f TransformBounds3x4(const float o2w[12], const Bounds3f& local) {
-    Bounds3f world;
-    for (int mask = 0; mask < 8; ++mask) {
-        Point3f corner((mask & 1) ? local.pMax.x : local.pMin.x,
-                       (mask & 2) ? local.pMax.y : local.pMin.y,
-                       (mask & 4) ? local.pMax.z : local.pMin.z);
-        world.Expand(TransformPoint3x4(o2w, corner));
-    }
-    return world;
-}
 
 Bounds3f TransformMotionBounds(const GpuExtraPrimMotion& mot, const Bounds3f& local) {
     Bounds3f world;

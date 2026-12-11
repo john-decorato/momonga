@@ -15,8 +15,8 @@
 
 namespace pbrt {
 
-inline constexpr uint32_t kMediumHitAnalyticInst = 0xFFFFFFFCu;
-inline constexpr uint32_t kMediumHitExtraPrimInst = 0xFFFFFFFBu;
+inline constexpr uint32_t kMediumHitAnalyticInst = kHitInstMediumAnalytic;
+inline constexpr uint32_t kMediumHitExtraPrimInst = kHitInstMediumExtraPrim;
 
 PBRT_D uint32_t WarpAtomicInc(uint32_t* counter) {
 #if defined(__CUDA_ARCH__)

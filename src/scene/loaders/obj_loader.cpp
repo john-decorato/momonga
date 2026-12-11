@@ -73,8 +73,7 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
     std::vector<Vec3f> matEmissions(objMats.size(), Vec3f(0.0f));
     std::vector<uint32_t> objToGpuMat(objMats.size(), 0u);
 
-    uint32_t defaultMatId = static_cast<uint32_t>(out->materials.size());
-    out->materials.push_back(MakeMatteMaterial(Vec3f(0.73f, 0.73f, 0.73f)));
+    uint32_t defaultMatId = out->AddMaterial(MakeMatteMaterial(Vec3f(0.73f, 0.73f, 0.73f)));
 
     for (size_t i = 0; i < objMats.size(); ++i) {
         const tinyobj::material_t& m = objMats[i];
@@ -107,8 +106,7 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
         }
         gm.albedoTexId = albedoTex;
 
-        objToGpuMat[i] = static_cast<uint32_t>(out->materials.size());
-        out->materials.push_back(gm);
+        objToGpuMat[i] = out->AddMaterial(gm);
         matEmissions[i] = ke;
     }
 

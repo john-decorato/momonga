@@ -246,58 +246,7 @@ Vec4f OrthonormalizeTangent(const Vec4f& rawT, const Normal3f& n) {
 } // namespace
 
 Vec4f SampleHostTextureBilinear(const HostTexture& tex, const Vec2f& uv) {
-    if (!tex.Valid()) return {0.5f, 0.5f, 0.5f, 1.0f};
-    const TextureWrap wrapU = tex.wrap;
-    const TextureWrap wrapV = (tex.wrapV == TextureWrap::kSameAsU) ? tex.wrap : tex.wrapV;
-    const int w = static_cast<int>(tex.width);
-    const int h = static_cast<int>(tex.height);
-
-    auto mapCoord = [](float c, TextureWrap mode) -> float {
-        if (mode == TextureWrap::kRepeat) {
-            return c - std::floor(c);
-        }
-        if (mode == TextureWrap::kClamp) {
-            return std::clamp(c, 0.0f, 1.0f);
-        }
-        return c;
-    };
-
-    float u = mapCoord(uv.x, wrapU);
-    float v = mapCoord(uv.y, wrapV);
-    float fx = u * static_cast<float>(w) - 0.5f;
-    float fy = v * static_cast<float>(h) - 0.5f;
-    int x0 = static_cast<int>(std::floor(fx));
-    int y0 = static_cast<int>(std::floor(fy));
-    float tx = fx - static_cast<float>(x0);
-    float ty = fy - static_cast<float>(y0);
-
-    auto fetchTap = [&](int ix, int iy) -> Vec4f {
-        if (wrapU == TextureWrap::kBlack) {
-            if (ix < 0 || ix >= w) return {0.0f, 0.0f, 0.0f, 0.0f};
-        } else if (wrapU == TextureWrap::kClamp) {
-            ix = std::clamp(ix, 0, w - 1);
-        } else {
-            ix = ((ix % w) + w) % w;
-        }
-        if (wrapV == TextureWrap::kBlack) {
-            if (iy < 0 || iy >= h) return {0.0f, 0.0f, 0.0f, 0.0f};
-        } else if (wrapV == TextureWrap::kClamp) {
-            iy = std::clamp(iy, 0, h - 1);
-        } else {
-            iy = ((iy % h) + h) % h;
-        }
-        return tex.FetchLinearTexel(static_cast<uint32_t>(ix), static_cast<uint32_t>(iy));
-    };
-
-    Vec4f c00 = fetchTap(x0, y0);
-    Vec4f c10 = fetchTap(x0 + 1, y0);
-    Vec4f c01 = fetchTap(x0, y0 + 1);
-    Vec4f c11 = fetchTap(x0 + 1, y0 + 1);
-
-    auto lerp4 = [](float t, const Vec4f& a, const Vec4f& b) -> Vec4f {
-        return {Lerp(t, a.x, b.x), Lerp(t, a.y, b.y), Lerp(t, a.z, b.z), Lerp(t, a.w, b.w)};
-    };
-    return lerp4(ty, lerp4(tx, c00, c10), lerp4(tx, c01, c11));
+    return tex.SampleBilinear(uv, {0.5f, 0.5f, 0.5f, 1.0f});
 }
 
 HostPolyMesh BuildPolyMeshFromTriangles(const HostTriangleMesh& in) {
@@ -1414,15 +1363,6 @@ HostTriangleMesh SubdivideMesh(const HostTriangleMesh& in, const SubdivOptions& 
     return TriangulatePolyMesh(sub, opts.preserveHardEdges);
 }
 
-HostTriangleMesh SubdivideLoopMesh(const HostTriangleMesh& in, uint32_t levels) {
-    if (levels == 0u || in.geom.empty()) return in;
-    SubdivOptions opts;
-    opts.scheme = SubdivScheme::kLoop;
-    opts.levels = levels;
-    opts.preserveHardEdges = true;
-    return SubdivideMesh(in, opts);
-}
-
 void DisplaceMesh(HostTriangleMesh* mesh, const HostTexture& map, const DisplacementOptions& opts) {
     if (mesh == nullptr || mesh->geom.empty() || !map.Valid()) return;
     const size_t nTris = std::min(mesh->geom.size(), mesh->shading.size());
@@ -1632,17 +1572,6 @@ void DisplaceMesh(HostTriangleMesh* mesh, const HostTexture& map, const Displace
             }
         }
     }
-}
-
-void DisplaceMeshHeight(HostTriangleMesh* mesh, const HostTexture& heightMap, float scale,
-                        float midlevel) {
-    DisplacementOptions opts;
-    opts.scale = scale;
-    opts.midlevel = midlevel;
-    opts.isVector = false;
-    opts.vectorObjectSpace = false;
-    opts.recomputeNormals = true;
-    DisplaceMesh(mesh, heightMap, opts);
 }
 
 } // namespace pbrt

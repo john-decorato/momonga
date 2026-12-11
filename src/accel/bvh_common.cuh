@@ -37,7 +37,7 @@ struct alignas(16) TriGeom {
     Vec3f v1;
     uint32_t flags; // TriGeomFlags
     Vec3f v2;
-    uint32_t pad2;
+    uint32_t pad2 = 0u;
 };
 static_assert(sizeof(TriGeom) == 48, "TriGeom must be 48 bytes");
 static_assert(alignof(TriGeom) == 16, "TriGeom must be 16-byte aligned");
@@ -51,11 +51,11 @@ struct alignas(16) TriShading {
     Normal3f n2;
     uint32_t objectId;
     Vec3f geomNormal;
-    uint32_t pad1;
+    uint32_t pad1 = 0u;
     Vec2f uv0;
     Vec2f uv1;
     Vec2f uv2;
-    Vec2f uvPad;
+    Vec2f uvPad = Vec2f(0.0f, 0.0f);
 };
 static_assert(sizeof(TriShading) == 96, "TriShading must be 96 bytes");
 static_assert(alignof(TriShading) == 16, "TriShading must be 16-byte aligned");
@@ -80,7 +80,7 @@ struct alignas(16) TriVertexExtra {
     uint32_t vcol1;
     uint32_t vcol2;
     uint32_t extraFlags; // TriExtraFlags
-    Vec2f extraPad;
+    Vec2f extraPad = Vec2f(0.0f, 0.0f);
 };
 static_assert(sizeof(TriVertexExtra) == 96, "TriVertexExtra must be 96 bytes");
 static_assert(alignof(TriVertexExtra) == 16, "TriVertexExtra must be 16-byte aligned");
@@ -105,9 +105,24 @@ enum InstanceFlags : uint32_t {
 };
 
 inline constexpr uint32_t kInstVisMaskShift = 8u;
-inline constexpr uint32_t kNoMaterialOverride = 0xFFFFFFFFu;
-inline constexpr uint32_t kInstLightSuppressed = 0xFFFFFFFFu;
+inline constexpr uint32_t kInvalidIndex = 0xFFFFFFFFu;
+inline constexpr uint32_t kNoMaterialOverride = kInvalidIndex;
+inline constexpr uint32_t kInstLightSuppressed = kInvalidIndex;
 inline constexpr uint32_t kInstLightAllTrisFlag = 0x80000000u;
+
+// Canonical registry of special sentinel instIdx values shared by OptiX and CWBVH8
+inline constexpr uint32_t kHitInstSphere = 0xFFFFFFFEu;
+inline constexpr uint32_t kHitInstCurve = 0xFFFFFFFDu;
+inline constexpr uint32_t kHitInstMediumAnalytic = 0xFFFFFFFCu;
+inline constexpr uint32_t kHitInstMediumExtraPrim = 0xFFFFFFFBu;
+inline constexpr uint32_t kHitInstCurveCustom = 0xFFFFFFFAu;
+inline constexpr uint32_t kHitInstAnalytic = 0xFFFFFFF9u;
+static_assert(kHitInstAnalytic < kHitInstCurveCustom &&
+                  kHitInstCurveCustom < kHitInstMediumExtraPrim &&
+                  kHitInstMediumExtraPrim < kHitInstMediumAnalytic &&
+                  kHitInstMediumAnalytic < kHitInstCurve && kHitInstCurve < kHitInstSphere &&
+                  kHitInstSphere < kInvalidIndex,
+              "Sentinel instIdx values must be strictly ordered and non-overlapping");
 
 PBRT_HD uint8_t GetInstanceVisMask(uint32_t flags) {
     return ((flags & kInstFlagHasVisMask) != 0u)
@@ -123,9 +138,9 @@ struct alignas(16) GpuInstanceExtResources {
     const uint32_t* matOverrides;
     const uint32_t* objectIdOverrides;
     uint32_t count;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
+    uint32_t pad2 = 0u;
 };
 static_assert(sizeof(GpuInstanceExtResources) == 32, "GpuInstanceExtResources must be 32 bytes");
 static_assert(alignof(GpuInstanceExtResources) == 16,
@@ -168,22 +183,22 @@ static_assert(alignof(GpuInstance) == 16, "GpuInstance must be 16-byte aligned")
 
 struct alignas(16) TriGeomMotion {
     Vec3f dv0;
-    uint32_t pad0;
+    uint32_t pad0 = 0u;
     Vec3f dv1;
-    uint32_t pad1;
+    uint32_t pad1 = 0u;
     Vec3f dv2;
-    uint32_t pad2;
+    uint32_t pad2 = 0u;
 };
 static_assert(sizeof(TriGeomMotion) == 48, "TriGeomMotion must be 48 bytes");
 static_assert(alignof(TriGeomMotion) == 16, "TriGeomMotion must be 16-byte aligned");
 
 struct alignas(16) TriNormalMotion {
     Vec3f dn0;
-    uint32_t pad0;
+    uint32_t pad0 = 0u;
     Vec3f dn1;
-    uint32_t pad1;
+    uint32_t pad1 = 0u;
     Vec3f dn2;
-    uint32_t pad2;
+    uint32_t pad2 = 0u;
 };
 static_assert(sizeof(TriNormalMotion) == 48, "TriNormalMotion must be 48 bytes");
 static_assert(alignof(TriNormalMotion) == 16, "TriNormalMotion must be 16-byte aligned");
@@ -215,9 +230,9 @@ struct alignas(16) GpuMotionResources {
     uint32_t temporalBinCount;
     uint32_t temporalRootNodes[8];
     uint32_t hasBlasTriMotion;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
+    uint32_t pad2 = 0u;
 
     PBRT_HD TriMotionMode GetTriMotionMode() const {
         if (triKeyCount > 2u && triKeyVerts != nullptr) return TriMotionMode::kMultiKeyTable;

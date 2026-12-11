@@ -182,6 +182,7 @@ struct OrbitCameraController {
         c.lensRadius = lensRadius;
         c.focalDistance = focalDistance;
         c.hasEndPose = false;
+        c.motionKeyframes.clear();
         return c;
     }
 };
@@ -441,9 +442,7 @@ struct RenderCommand {
     SceneGeometryCliOverrides geometryOverrides;
 };
 
-struct SharedControlState {
-    std::mutex mtx;
-    std::condition_variable cv;
+struct ControlStateData {
     bool shutdown = false;
 
     CameraParams camera;
@@ -469,60 +468,76 @@ struct SharedControlState {
     float targetSliceMs = 20.0f;
     int interactiveMaxDepth = 3;
     float minInteractiveScale = 0.25f;
+};
 
+struct SharedControlState : ControlStateData {
+    std::mutex mtx;
+    std::condition_variable cv;
     std::deque<RenderCommand> commands;
 };
 
-struct ControlSnapshot {
-    bool shutdown = false;
-    CameraParams camera;
-    uint64_t camGen = 0;
-    RenderSettings settings;
-    uint64_t renderResetGen = 0;
-    uint64_t displayGen = 0;
-    float envIntensity = 1.0f;
-    float envRotDeg = 0.0f;
-    uint64_t envGen = 0;
-    uint32_t width = 0;
-    uint32_t height = 0;
-    uint64_t resizeGen = 0;
-    bool interacting = false;
-    std::chrono::steady_clock::time_point lastInteractTime;
-    bool pauseRender = false;
-    bool enableDenoise = false;
-    bool dynamicInteractive = true;
-    float targetSliceMs = 20.0f;
-    int interactiveMaxDepth = 3;
-    float minInteractiveScale = 0.25f;
+struct ControlSnapshot : ControlStateData {
     bool hasCommands = false;
 };
 
 ControlSnapshot ReadControlSnapshot(SharedControlState& ctrl) {
     std::lock_guard<std::mutex> lock(ctrl.mtx);
     ControlSnapshot s;
-    s.shutdown = ctrl.shutdown;
-    s.camera = ctrl.camera;
-    s.camGen = ctrl.camGen;
-    s.settings = ctrl.settings;
-    s.renderResetGen = ctrl.renderResetGen;
-    s.displayGen = ctrl.displayGen;
-    s.envIntensity = ctrl.envIntensity;
-    s.envRotDeg = ctrl.envRotDeg;
-    s.envGen = ctrl.envGen;
-    s.width = ctrl.width;
-    s.height = ctrl.height;
-    s.resizeGen = ctrl.resizeGen;
-    s.interacting = ctrl.interacting;
-    s.lastInteractTime = ctrl.lastInteractTime;
-    s.pauseRender = ctrl.pauseRender;
-    s.enableDenoise = ctrl.enableDenoise;
-    s.dynamicInteractive = ctrl.dynamicInteractive;
-    s.targetSliceMs = ctrl.targetSliceMs;
-    s.interactiveMaxDepth = ctrl.interactiveMaxDepth;
-    s.minInteractiveScale = ctrl.minInteractiveScale;
+    static_cast<ControlStateData&>(s) = static_cast<const ControlStateData&>(ctrl);
     s.hasCommands = !ctrl.commands.empty();
     return s;
 }
+
+struct SubdivSourceGeometry {
+    HostTriangleMesh mesh;
+    std::vector<HostTriangleMesh> blasMeshes;
+    std::vector<GpuAreaLight> areaLights;
+    std::vector<GpuMaterial> materials;
+    std::vector<GpuMaterialExt> materialExt;
+    std::vector<GpuMaterialSpectral> materialSpectral;
+    std::vector<TriGeomMotion> triMotion;
+    std::vector<TriNormalMotion> triNormalMotion;
+    std::vector<std::vector<Vec3f>> triKeyVerts;
+    std::vector<std::vector<Normal3f>> triKeyNormals;
+    std::vector<std::vector<TriGeomMotion>> blasTriMotion;
+    std::vector<std::vector<TriNormalMotion>> blasTriNormalMotion;
+    std::vector<DeformableMeshBinding> deformBindings;
+    bool valid = false;
+
+    void Capture(const SceneData& src) {
+        mesh = src.mesh;
+        blasMeshes = src.blasMeshes;
+        areaLights = src.areaLights;
+        materials = src.materials;
+        materialExt = src.materialExt;
+        materialSpectral = src.materialSpectral;
+        triMotion = src.triMotion;
+        triNormalMotion = src.triNormalMotion;
+        triKeyVerts = src.triKeyVerts;
+        triKeyNormals = src.triKeyNormals;
+        blasTriMotion = src.blasTriMotion;
+        blasTriNormalMotion = src.blasTriNormalMotion;
+        deformBindings = src.animation.deformBindings;
+        valid = true;
+    }
+
+    void RestoreInto(SceneData* dst) const {
+        if (!valid || dst == nullptr) return;
+        dst->mesh = mesh;
+        dst->blasMeshes = blasMeshes;
+        dst->areaLights = areaLights;
+        dst->materials = materials;
+        dst->materialExt = materialExt;
+        dst->materialSpectral = materialSpectral;
+        dst->triMotion = triMotion;
+        dst->triNormalMotion = triNormalMotion;
+        dst->triKeyVerts = triKeyVerts;
+        dst->triKeyNormals = triKeyNormals;
+        dst->blasTriMotion = blasTriMotion;
+        dst->blasTriNormalMotion = blasTriNormalMotion;
+        dst->animation.deformBindings = deformBindings;
+    }
+};
 
 struct TelemetrySnapshot {
     std::mutex mtx;
@@ -688,41 +703,40 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
     CUDA_CHECK(cudaStreamCreateWithFlags(&renderStream, cudaStreamNonBlocking));
 
     BuiltinSceneId currentBuiltinId = opts.initialScene;
-    SceneData sceneData;
-    SceneData baseSceneData;
-    bool hasBaseScene = false;
-    if (!opts.sceneFiles.empty() && LoadScenesFromFiles(opts.sceneFiles, &sceneData)) {
-        // Loaded external file(s)
-    } else {
-        sceneData = CreateBuiltinScene(currentBuiltinId);
-    }
-    (void)ApplyLightingOverrides(opts.lighting, &sceneData);
-    ApplySceneAnimationOverrides(&sceneData, opts.geometryOverrides);
-    CaptureSceneAnimationMotion(&sceneData, opts.animTime, opts.camera.shutterTime,
-                                opts.camera.shutterOpen, opts.camera.shutterClose,
-                                opts.camera.hasShutterOpen, opts.camera.hasShutterClose,
-                                opts.camera.motionSteps);
+    SceneSessionLoadParams loadParams;
+    loadParams.builtinScene = currentBuiltinId;
+    loadParams.sceneFiles = opts.sceneFiles;
+    loadParams.lighting = opts.lighting;
+    loadParams.camera = opts.camera;
+    loadParams.geometry = opts.geometryOverrides;
+    loadParams.animTime = opts.animTime;
+    loadParams.width = opts.width;
+    loadParams.height = opts.height;
+    loadParams.widthSpecified = true;
+    loadParams.heightSpecified = true;
+    loadParams.bvhCachePath = opts.bvhCachePath;
+    loadParams.fallbackToBuiltinOnError = true;
 
-    int initCamIdx = 0;
-    CameraParams initCam = sceneData.defaultCamera;
-    if (opts.camera.cameraIdx >= 0 &&
-        static_cast<size_t>(opts.camera.cameraIdx) < sceneData.cameras.size()) {
-        initCamIdx = opts.camera.cameraIdx;
-        initCam = sceneData.cameras[opts.camera.cameraIdx].params;
+    PreparedSceneSession prepared;
+    SubdivSourceGeometry subdivSource;
+    const bool hasInitSubdivOrDisp = opts.geometryOverrides.subdivLevels > 0u ||
+                                     opts.geometryOverrides.adaptiveSubdiv ||
+                                     !opts.geometryOverrides.displacementMap.empty();
+    SceneData preSubdivTmp;
+    (void)LoadAndPrepareScene(loadParams, &prepared, hasInitSubdivOrDisp ? &preSubdivTmp : nullptr);
+    SceneData sceneData = std::move(prepared.scene);
+    if (hasInitSubdivOrDisp) {
+        subdivSource.Capture(preSubdivTmp);
+        preSubdivTmp = SceneData{};
     }
-    ApplyCameraCliOverrides(opts.camera, &initCam);
-    sceneData.defaultCamera = initCam;
-    baseSceneData = sceneData;
-    hasBaseScene = true;
-    if (opts.geometryOverrides.subdivLevels > 0u || opts.geometryOverrides.adaptiveSubdiv ||
-        !opts.geometryOverrides.displacementMap.empty()) {
-        (void)ApplySceneGeometryOverrides(&sceneData, opts.geometryOverrides, opts.height);
-    }
+    int initCamIdx = prepared.activeCameraIdx;
+    CameraParams initCam = prepared.camera;
 
     RayTraceBackend activeBackend = opts.backend;
-    const bool useGpuLbvh = (opts.geometryOverrides.bvhBuilder == "lbvh");
+    const bool useGpuLbvh = prepared.useGpuLbvh;
     SceneResource sceneRes;
-    sceneRes.Build(sceneData, opts.maxTexRes, opts.bvhCachePath, activeBackend, useGpuLbvh);
+    sceneRes.Build(sceneData, opts.maxTexRes, prepared.resolvedBvhCachePath, activeBackend,
+                   useGpuLbvh);
 
     {
         std::lock_guard<std::mutex> lock(ctrl.mtx);
@@ -795,11 +809,24 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
     uint64_t seenResizeGen = snap.resizeGen;
     bool prevEnableDenoise = snap.enableDenoise;
 
-    auto resetProgressiveState = [&]() {
+    auto resetEmaTimings = [&](bool resetInteractive) {
+        hasFullResTiming = false;
+        emaFullResMs = 0.0f;
+        hasBounceTiming = false;
+        emaBounceMs = 0.0f;
+        if (resetInteractive) {
+            hasInterTiming = false;
+            emaInterMs = 0.0f;
+        }
+    };
+
+    auto resetProgressiveState = [&](bool resetTemporal = true, bool clearInteractiveTiles = true) {
         completedSpp = 0u;
         hasDenoised = false;
-        hasTemporalDenoise = false;
-        denoiser.ResetTemporalHistory();
+        if (resetTemporal) {
+            hasTemporalDenoise = false;
+            denoiser.ResetTemporalHistory();
+        }
         lastDenoisedSpp = 0u;
         filmDirtyForResolve = false;
         hasPendingTilePublish = false;
@@ -809,9 +836,27 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
         tilePlan.clear();
         currentTileIdx = 0u;
         tileDepth = 0;
-        interactiveTiles.clear();
-        interactiveTileIdx = 0u;
-        inInteractiveMode = false;
+        if (clearInteractiveTiles) {
+            interactiveTiles.clear();
+            interactiveTileIdx = 0u;
+            inInteractiveMode = false;
+        }
+    };
+
+    auto resetAfterSceneChange = [&](bool clearViewport, bool resetTimings) {
+        if (resetTimings) {
+            resetEmaTimings(true);
+        }
+        resetProgressiveState(true, true);
+        activeW = fullW;
+        activeH = fullH;
+        integrator.SetActiveResolution(fullW, fullH);
+        integrator.ClearRestirHistoryAsync();
+        integrator.ResetFilmAsync();
+        if (clearViewport) {
+            resolvedRgba.ZeroAsync(renderStream);
+            displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
+        }
     };
 
     while (true) {
@@ -848,8 +893,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     sceneData = CreateBuiltinScene(currentBuiltinId);
                     sceneData.envIntensity = snap.envIntensity;
                     sceneData.envRotationDeg = snap.envRotDeg;
-                    baseSceneData = sceneData;
-                    hasBaseScene = true;
+                    subdivSource = SubdivSourceGeometry{};
                     sceneRes.Build(sceneData, cmd.maxTexRes, std::string(), activeBackend,
                                    useGpuLbvh);
                     {
@@ -859,20 +903,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     }
                     PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
                                      true);
-                    hasFullResTiming = false;
-                    emaFullResMs = 0.0f;
-                    hasBounceTiming = false;
-                    emaBounceMs = 0.0f;
-                    hasInterTiming = false;
-                    emaInterMs = 0.0f;
-                    resetProgressiveState();
-                    activeW = fullW;
-                    activeH = fullH;
-                    integrator.SetActiveResolution(fullW, fullH);
-                    integrator.ClearRestirHistory();
-                    integrator.ResetFilmAsync();
-                    resolvedRgba.ZeroAsync(renderStream);
-                    displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
+                    resetAfterSceneChange(true, true);
                 } else if (cmd.type == RenderCommandType::kLoadFile) {
                     SceneData loaded;
                     if (LoadSceneFromFile(cmd.path, &loaded)) {
@@ -884,8 +915,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                         }
                         sceneData.envIntensity = snap.envIntensity;
                         sceneData.envRotationDeg = snap.envRotDeg;
-                        baseSceneData = sceneData;
-                        hasBaseScene = true;
+                        subdivSource = SubdivSourceGeometry{};
                         std::string cachePath =
                             cmd.useBvhCache ? (cmd.path + ".bvhcache") : std::string();
                         sceneRes.Build(sceneData, cmd.maxTexRes, cachePath, activeBackend,
@@ -897,20 +927,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                         }
                         PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
                                          true);
-                        hasFullResTiming = false;
-                        emaFullResMs = 0.0f;
-                        hasBounceTiming = false;
-                        emaBounceMs = 0.0f;
-                        hasInterTiming = false;
-                        emaInterMs = 0.0f;
-                        resetProgressiveState();
-                        activeW = fullW;
-                        activeH = fullH;
-                        integrator.SetActiveResolution(fullW, fullH);
-                        integrator.ClearRestirHistory();
-                        integrator.ResetFilmAsync();
-                        resolvedRgba.ZeroAsync(renderStream);
-                        displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
+                        resetAfterSceneChange(true, true);
                         SetTelemetryMessage(telem, "Loaded " + sceneData.name);
                     } else {
                         SetTelemetryMessage(telem, "Failed to load scene");
@@ -919,24 +936,12 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     if (AppendSceneFromFile(cmd.path, &sceneData)) {
                         sceneData.envIntensity = snap.envIntensity;
                         sceneData.envRotationDeg = snap.envRotDeg;
-                        baseSceneData = sceneData;
-                        hasBaseScene = true;
+                        subdivSource = SubdivSourceGeometry{};
                         sceneRes.Build(sceneData, cmd.maxTexRes, std::string(), activeBackend,
                                        useGpuLbvh);
                         PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
                                          false);
-                        hasFullResTiming = false;
-                        emaFullResMs = 0.0f;
-                        hasBounceTiming = false;
-                        emaBounceMs = 0.0f;
-                        hasInterTiming = false;
-                        emaInterMs = 0.0f;
-                        resetProgressiveState();
-                        activeW = fullW;
-                        activeH = fullH;
-                        integrator.SetActiveResolution(fullW, fullH);
-                        integrator.ClearRestirHistory();
-                        integrator.ResetFilmAsync();
+                        resetAfterSceneChange(false, true);
                         SetTelemetryMessage(telem, "Appended " + cmd.path);
                     } else {
                         SetTelemetryMessage(telem, "Failed to append scene");
@@ -949,12 +954,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                         sceneRes.SetEnvMap(sceneData.envMap, snap.envIntensity, snap.envRotDeg);
                         PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
                                          false);
-                        resetProgressiveState();
-                        activeW = fullW;
-                        activeH = fullH;
-                        integrator.SetActiveResolution(fullW, fullH);
-                        integrator.ClearRestirHistory();
-                        integrator.ResetFilmAsync();
+                        resetAfterSceneChange(false, false);
                         SetTelemetryMessage(telem, "Loaded HDR env");
                     } else {
                         SetTelemetryMessage(telem, "Failed to load env map");
@@ -966,50 +966,29 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     sceneRes.RebuildAccel(sceneData, cachePath, activeBackend, useGpuLbvh);
                     PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
                                      false);
-                    hasFullResTiming = false;
-                    emaFullResMs = 0.0f;
-                    hasBounceTiming = false;
-                    emaBounceMs = 0.0f;
-                    hasInterTiming = false;
-                    emaInterMs = 0.0f;
-                    resetProgressiveState();
-                    activeW = fullW;
-                    activeH = fullH;
-                    integrator.SetActiveResolution(fullW, fullH);
-                    integrator.ClearRestirHistory();
-                    integrator.ResetFilmAsync();
+                    resetAfterSceneChange(false, true);
                     SetTelemetryMessage(telem, std::string("Backend: ") + sceneRes.BackendName());
                 } else if (cmd.type == RenderCommandType::kApplySubdivDisplace) {
-                    if (!hasBaseScene) {
-                        baseSceneData = sceneData;
-                        hasBaseScene = true;
+                    if (!subdivSource.valid) {
+                        subdivSource.Capture(sceneData);
                     }
-                    SceneData workScene = baseSceneData;
-                    workScene.defaultCamera = snap.camera;
-                    workScene.envIntensity = snap.envIntensity;
-                    workScene.envRotationDeg = snap.envRotDeg;
-                    if (ApplySceneGeometryOverrides(&workScene, cmd.geometryOverrides, fullH)) {
-                        sceneData = std::move(workScene);
+                    SubdivSourceGeometry prevActive;
+                    prevActive.Capture(sceneData);
+                    subdivSource.RestoreInto(&sceneData);
+                    sceneData.defaultCamera = snap.camera;
+                    sceneData.envIntensity = snap.envIntensity;
+                    sceneData.envRotationDeg = snap.envRotDeg;
+                    if (ApplySceneGeometryOverrides(&sceneData, cmd.geometryOverrides, fullH)) {
                         sceneRes.Build(sceneData, cmd.maxTexRes, std::string(), activeBackend,
                                        useGpuLbvh);
                         PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
                                          false);
-                        hasFullResTiming = false;
-                        emaFullResMs = 0.0f;
-                        hasBounceTiming = false;
-                        emaBounceMs = 0.0f;
-                        hasInterTiming = false;
-                        emaInterMs = 0.0f;
-                        resetProgressiveState();
-                        activeW = fullW;
-                        activeH = fullH;
-                        integrator.SetActiveResolution(fullW, fullH);
-                        integrator.ClearRestirHistory();
-                        integrator.ResetFilmAsync();
+                        resetAfterSceneChange(false, true);
                         SetTelemetryMessage(telem, "Applied subdiv/displace (" +
                                                        std::to_string(sceneData.mesh.geom.size()) +
                                                        " tris)");
                     } else {
+                        prevActive.RestoreInto(&sceneData);
                         SetTelemetryMessage(telem, "Subdiv/displace failed");
                     }
                 }
@@ -1056,8 +1035,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                     PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
                                      false);
                 }
-                resetProgressiveState();
-                integrator.ClearRestirHistory();
+                resetProgressiveState(true, true);
+                integrator.ClearRestirHistoryAsync();
                 integrator.ResetFilmAsync();
             } else if (cmd.type == RenderCommandType::kSavePng) {
                 CUDA_CHECK(cudaStreamSynchronize(renderStream));
@@ -1123,13 +1102,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 resolvedRgba.ZeroAsync(renderStream);
                 activeW = fullW;
                 activeH = fullH;
-                hasFullResTiming = false;
-                emaFullResMs = 0.0f;
-                hasBounceTiming = false;
-                emaBounceMs = 0.0f;
-                hasInterTiming = false;
-                emaInterMs = 0.0f;
-                resetProgressiveState();
+                resetEmaTimings(true);
+                resetProgressiveState(true, true);
                 seenCamGen = snap.camGen;
                 seenResetGen = snap.renderResetGen;
             }
@@ -1141,7 +1115,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 sceneRes.SetEnvIntensity(snap.envIntensity);
                 sceneRes.SetEnvRotationDeg(snap.envRotDeg);
             }
-            integrator.ClearRestirHistory();
+            integrator.ClearRestirHistoryAsync();
         }
 
         auto now = std::chrono::steady_clock::now();
@@ -1233,13 +1207,10 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                                       (activeH != ih);
             if (needNewInteractive) {
                 if (snap.renderResetGen != seenResetGen) {
-                    hasFullResTiming = false;
-                    emaFullResMs = 0.0f;
-                    hasBounceTiming = false;
-                    emaBounceMs = 0.0f;
+                    resetEmaTimings(false);
                     hasTemporalDenoise = false;
                     denoiser.ResetTemporalHistory();
-                    integrator.ClearRestirHistory();
+                    integrator.ClearRestirHistoryAsync();
                 }
                 inInteractiveMode = true;
                 seenCamGen = snap.camGen;
@@ -1248,17 +1219,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                 activeH = ih;
                 integrator.SetActiveResolution(activeW, activeH);
                 integrator.ResetFilmAsync();
-                completedSpp = 0u;
-                hasDenoised = false;
-                lastDenoisedSpp = 0u;
-                filmDirtyForResolve = false;
-                hasPendingTilePublish = false;
-                currentDepth = 0;
-                sampleGpuMsAccum = 0.0f;
-                sampleRaysAccum = 0ull;
-                tilePlan.clear();
-                currentTileIdx = 0u;
-                tileDepth = 0;
+                resetProgressiveState(false, false);
 
                 float targetInterMs = std::min(snap.targetSliceMs, 10.0f);
                 if (hasInterTiming && emaInterMs > targetInterMs * 1.5f) {
@@ -1369,13 +1330,10 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
                              (snap.renderResetGen != seenResetGen);
         if (needResetFull) {
             if (snap.renderResetGen != seenResetGen) {
-                hasFullResTiming = false;
-                emaFullResMs = 0.0f;
-                hasBounceTiming = false;
-                emaBounceMs = 0.0f;
+                resetEmaTimings(false);
                 hasTemporalDenoise = false;
                 denoiser.ResetTemporalHistory();
-                integrator.ClearRestirHistory();
+                integrator.ClearRestirHistoryAsync();
             }
             inInteractiveMode = false;
             seenCamGen = snap.camGen;
@@ -1384,19 +1342,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
             activeH = fullH;
             integrator.SetActiveResolution(fullW, fullH);
             integrator.ResetFilmAsync();
-            completedSpp = 0u;
-            hasDenoised = false;
-            lastDenoisedSpp = 0u;
-            filmDirtyForResolve = false;
-            hasPendingTilePublish = false;
-            currentDepth = 0;
-            sampleGpuMsAccum = 0.0f;
-            sampleRaysAccum = 0ull;
-            tilePlan.clear();
-            currentTileIdx = 0u;
-            tileDepth = 0;
-            interactiveTiles.clear();
-            interactiveTileIdx = 0u;
+            resetProgressiveState(false, true);
             {
                 std::lock_guard<std::mutex> lock(telem.mtx);
                 telem.convergedPixels = 0u;
@@ -1880,31 +1826,10 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     SharedControlState ctrl;
     ctrl.width = width;
     ctrl.height = height;
-    ctrl.settings.maxDepth = std::clamp(opts.maxDepth, 1, 64);
-    ctrl.settings.volumeMaxDepth = std::clamp(opts.volumeMaxDepth, 0, 64);
-    ctrl.settings.sssMaxSteps = std::max(0, opts.sssMaxSteps);
-    ctrl.settings.enableEquiangular = opts.enableEquiangular;
-    ctrl.settings.exposure = opts.exposure;
-    ctrl.settings.sortRays = opts.sortRays;
-    ctrl.settings.enableRestirDI = opts.enableRestir;
-    ctrl.settings.enableRestirGI = opts.enableRestirGI;
-    ctrl.settings.restirSpatialSamples = opts.restirSpatialSamples;
-    ctrl.settings.restirSpatialPasses = opts.restirSpatialPasses;
-    ctrl.settings.enablePathGuiding = opts.enablePathGuiding;
-    ctrl.settings.enableSmsCaustics = opts.enableSmsCaustics;
-    ctrl.settings.enableSpectral = opts.enableSpectral;
-    ctrl.settings.bloomStrength = opts.bloomStrength;
-    ctrl.settings.bloomThreshold = opts.bloomThreshold;
-    ctrl.settings.adaptiveThreshold = opts.adaptiveThreshold;
-    ctrl.settings.adaptiveMinSpp = opts.adaptiveMinSpp;
-    ctrl.settings.samplerType = opts.samplerType;
-    ctrl.settings.pixelFilter = opts.pixelFilter;
-    ctrl.settings.filterRadius = opts.filterRadius;
-    ctrl.settings.filterSigma = opts.filterSigma;
-    ctrl.settings.filterB = opts.filterB;
-    ctrl.settings.filterC = opts.filterC;
-    ctrl.settings.indirectClamp = opts.indirectClamp;
-    ctrl.settings.tonemap = opts.tonemap;
+    ctrl.settings = opts.render;
+    ctrl.settings.maxDepth = std::clamp(ctrl.settings.maxDepth, 1, 64);
+    ctrl.settings.volumeMaxDepth = std::clamp(ctrl.settings.volumeMaxDepth, 0, 64);
+    ctrl.settings.sssMaxSteps = std::max(0, ctrl.settings.sssMaxSteps);
     ctrl.enableDenoise = opts.enableDenoise;
     if (opts.enableDenoise) {
         ctrl.settings.aovMode = AOVViewMode::kDenoised;
@@ -1947,8 +1872,9 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     float envRotDeg = opts.lighting.envRotDeg;
     bool enableDenoise = opts.enableDenoise;
     int denoiserIdx = static_cast<int>(opts.denoiserPref);
-    bool adaptiveEnabled = (opts.adaptiveThreshold > 0.0f);
-    float adaptiveThresh = (opts.adaptiveThreshold > 0.0f) ? opts.adaptiveThreshold : 0.015f;
+    bool adaptiveEnabled = (opts.render.adaptiveThreshold > 0.0f);
+    float adaptiveThresh =
+        (opts.render.adaptiveThreshold > 0.0f) ? opts.render.adaptiveThreshold : 0.015f;
     bool pauseRender = false;
     bool dynamicInteractive = true;
     float targetSliceMs = 20.0f;
@@ -1980,14 +1906,15 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     float cachedAnimDuration = 2.0f;
     std::vector<std::string> cachedAnimClipNames;
     int uiAnimClipIdx = 0;
-    int uiSkinningMode = (opts.geometryOverrides.skinningMode == "dqs" ||
-                          opts.geometryOverrides.skinningMode == "dual-quat")
-                             ? 1
-                             : 0;
+    int uiSkinningMode =
+        (ParseSkinningMode(opts.geometryOverrides.skinningMode) == SkinningMode::kDualQuaternion)
+            ? 1
+            : 0;
     float animTimeUi = opts.animTime;
-    int uiSubdivSchemeIdx = (opts.geometryOverrides.subdivScheme == "loop")
+    const SubdivScheme initSubdivScheme = ParseSubdivScheme(opts.geometryOverrides.subdivScheme);
+    int uiSubdivSchemeIdx = (initSubdivScheme == SubdivScheme::kLoop)
                                 ? 1
-                                : ((opts.geometryOverrides.subdivScheme == "none") ? 2 : 0);
+                                : ((initSubdivScheme == SubdivScheme::kNone) ? 2 : 0);
     int uiSubdivLevels = static_cast<int>(opts.geometryOverrides.subdivLevels);
     bool uiAdaptiveSubdiv = opts.geometryOverrides.adaptiveSubdiv;
     float uiAdaptiveTargetPx = opts.geometryOverrides.adaptiveTargetPx;
@@ -2461,10 +2388,7 @@ int RunInteractivePreview(const LaunchOptions& opts) {
             int fltIdx = static_cast<int>(uiSettings.pixelFilter);
             if (ImGui::Combo("Pixel Filter", &fltIdx, filterNames, 4)) {
                 uiSettings.pixelFilter = static_cast<PixelFilterType>(fltIdx);
-                uiSettings.filterRadius =
-                    (uiSettings.pixelFilter == PixelFilterType::kBox)
-                        ? 0.5f
-                        : ((uiSettings.pixelFilter == PixelFilterType::kMitchell) ? 2.0f : 1.5f);
+                uiSettings.filterRadius = DefaultFilterRadius(uiSettings.pixelFilter);
                 resetChanged = true;
             }
             if (ImGui::SliderFloat("Filter Radius", &uiSettings.filterRadius, 0.25f, 3.0f,

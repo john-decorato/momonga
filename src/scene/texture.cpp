@@ -1,4 +1,5 @@
 #include "scene/texture.hpp"
+#include "core/io_utils.hpp"
 
 #include "core/cuda_check.cuh"
 #include "scene/dds_loader.hpp"
@@ -25,21 +26,6 @@
 namespace pbrt {
 
 namespace {
-
-float SRGBToLinear(float c) {
-    if (c <= 0.04045f) {
-        return c / 12.92f;
-    }
-    return powf((c + 0.055f) / 1.055f, 2.4f);
-}
-
-float LinearToSRGB(float c) {
-    c = Clamp(c, 0.0f, 1.0f);
-    if (c <= 0.0031308f) {
-        return 12.92f * c;
-    }
-    return 1.055f * powf(c, 1.0f / 2.4f) - 0.055f;
-}
 
 uint8_t FloatToByte(float v) {
     return static_cast<uint8_t>(std::clamp(std::lround(Clamp(v, 0.0f, 1.0f) * 255.0f), 0l, 255l));
@@ -237,21 +223,11 @@ BcUploadInfo GetBcUploadInfo(CompressedTexFormat fmt) {
 }
 
 bool HasDdsExtension(const std::string& path) {
-    if (path.size() < 4) return false;
-    std::string ext = path.substr(path.size() - 4);
-    for (char& ch : ext) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    return ext == ".dds";
+    return LowerExtension(path) == ".dds";
 }
 
 bool HasExrExtension(const std::string& path) {
-    if (path.size() < 4) return false;
-    std::string ext = path.substr(path.size() - 4);
-    for (char& ch : ext) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    return ext == ".exr";
+    return LowerExtension(path) == ".exr";
 }
 
 } // namespace
@@ -296,6 +272,69 @@ Vec4f HostTexture::FetchLinearTexel(uint32_t x, uint32_t y) const {
     return {1.0f, 1.0f, 1.0f, 1.0f};
 }
 
+Vec4f HostTexture::SampleBilinear(Vec2f uv, const Vec4f& fallback) const {
+    if (!Valid()) return fallback;
+    const TextureWrap wrapU = wrap;
+    const TextureWrap wrapEffV = (wrapV == TextureWrap::kSameAsU) ? wrap : wrapV;
+    const int w = static_cast<int>(width);
+    const int h = static_cast<int>(height);
+
+    auto mapCoord = [](float c, TextureWrap mode, bool* outBorder) -> float {
+        if (mode == TextureWrap::kRepeat) {
+            float frac = c - std::floor(c);
+            return (frac < 0.0f) ? (frac + 1.0f) : frac;
+        }
+        if (mode == TextureWrap::kClamp) {
+            return std::clamp(c, 0.0f, 1.0f);
+        }
+        if (c < 0.0f || c >= 1.0f) {
+            *outBorder = true;
+            return 0.0f;
+        }
+        return c;
+    };
+
+    bool border = false;
+    float u = mapCoord(uv.x, wrapU, &border);
+    float v = mapCoord(uv.y, wrapEffV, &border);
+    if (border) return {0.0f, 0.0f, 0.0f, 0.0f};
+
+    float fx = u * static_cast<float>(w) - 0.5f;
+    float fy = v * static_cast<float>(h) - 0.5f;
+    int x0 = static_cast<int>(std::floor(fx));
+    int y0 = static_cast<int>(std::floor(fy));
+    float tx = fx - static_cast<float>(x0);
+    float ty = fy - static_cast<float>(y0);
+
+    auto fetchTap = [&](int ix, int iy) -> Vec4f {
+        if (wrapU == TextureWrap::kBlack) {
+            if (ix < 0 || ix >= w) return {0.0f, 0.0f, 0.0f, 0.0f};
+        } else if (wrapU == TextureWrap::kClamp) {
+            ix = std::clamp(ix, 0, w - 1);
+        } else {
+            ix = ((ix % w) + w) % w;
+        }
+        if (wrapEffV == TextureWrap::kBlack) {
+            if (iy < 0 || iy >= h) return {0.0f, 0.0f, 0.0f, 0.0f};
+        } else if (wrapEffV == TextureWrap::kClamp) {
+            iy = std::clamp(iy, 0, h - 1);
+        } else {
+            iy = ((iy % h) + h) % h;
+        }
+        return FetchLinearTexel(static_cast<uint32_t>(ix), static_cast<uint32_t>(iy));
+    };
+
+    Vec4f c00 = fetchTap(x0, y0);
+    Vec4f c10 = fetchTap(x0 + 1, y0);
+    Vec4f c01 = fetchTap(x0, y0 + 1);
+    Vec4f c11 = fetchTap(x0 + 1, y0 + 1);
+
+    auto lerp4 = [](float t, const Vec4f& a, const Vec4f& b) -> Vec4f {
+        return {Lerp(t, a.x, b.x), Lerp(t, a.y, b.y), Lerp(t, a.z, b.z), Lerp(t, a.w, b.w)};
+    };
+    return lerp4(ty, lerp4(tx, c00, c10), lerp4(tx, c01, c11));
+}
+
 void HostTexture::EnsureRgbaLinear() {
     if (HasRgbaLinear()) return;
     if (HasRLinear()) {
@@ -325,6 +364,11 @@ void HostTexture::EnsureRgbaLinear() {
                 rgbaLinear[idx + 3] = c.w;
             }
         }
+        bcData.clear();
+        bcData.shrink_to_fit();
+        bcMips.clear();
+        bcMips.shrink_to_fit();
+        bcFormat = CompressedTexFormat::kNone;
         return;
     }
     if (!HasRgba8()) return;

@@ -276,21 +276,10 @@ void AddTriangle(SceneData& scene, const Point3f& v0, const Point3f& v1, const P
     int32_t lightId = -1;
     if (Luminance(emission) > 0.0f && emissionFluxScale > 0.0f) {
         lightId = static_cast<int32_t>(scene.areaLights.size());
-        GpuAreaLight light{};
-        light.v0 = v0;
-        light.v1 = v1;
-        light.v2 = v2;
-        light.normal = geomN;
-        light.area = area;
-        light.radiance = emission;
-        light.uv0 = uv0;
-        light.uv1 = uv1;
-        light.uv2 = uv2;
-        light.emissiveTexId = (mat != nullptr) ? mat->emissiveTexId : -1;
-        bool ds = (mat != nullptr && (mat->flags & kMatFlagDoubleSided) != 0u);
-        light.SetDoubleSided(ds);
-        light.power = (ds ? 2.0f : 1.0f) * kPi * area * Luminance(emission) * emissionFluxScale;
-        scene.areaLights.push_back(light);
+        const int32_t emTex = (mat != nullptr) ? mat->emissiveTexId : -1;
+        const bool ds = (mat != nullptr && (mat->flags & kMatFlagDoubleSided) != 0u);
+        scene.areaLights.push_back(MakeTriangleAreaLight(
+            v0, v1, v2, geomN, area, uv0, uv1, uv2, emission, emTex, ds, -1, emissionFluxScale));
     }
 
     TriShading ts{};
@@ -410,32 +399,59 @@ void AddSphere(SceneData& scene, const Point3f& center, float radius, uint32_t m
     }
 }
 
+bool ResolveMaterialEmission(const SceneData& scene, uint32_t matId, Vec3f* outRad,
+                             int32_t* outEmTex, bool* outDoubleSided) {
+    Vec3f rad(0.0f);
+    int32_t emTex = -1;
+    bool ds = false;
+    if (matId < scene.materials.size()) {
+        const GpuMaterial& mat = scene.materials[matId];
+        emTex = mat.emissiveTexId;
+        ds = (mat.flags & kMatFlagDoubleSided) != 0u;
+    }
+    if (matId < scene.materialExt.size()) {
+        const GpuMaterialExt& ext = scene.materialExt[matId];
+        rad = ext.emissionColor * ext.emissionScale;
+    }
+    bool emissive = (Luminance(rad) > 0.0f);
+    if (!emissive && emTex >= 0) {
+        rad = Vec3f(1.0f);
+        emissive = true;
+    }
+    if (outRad != nullptr) *outRad = rad;
+    if (outEmTex != nullptr) *outEmTex = emTex;
+    if (outDoubleSided != nullptr) *outDoubleSided = ds;
+    return emissive;
+}
+
+GpuAreaLight MakeTriangleAreaLight(const Point3f& v0, const Point3f& v1, const Point3f& v2,
+                                   const Normal3f& geomNormal, float area, const Vec2f& uv0,
+                                   const Vec2f& uv1, const Vec2f& uv2, const Vec3f& radiance,
+                                   int32_t emissiveTexId, bool doubleSided, int32_t spdId,
+                                   float emissionFluxScale) {
+    GpuAreaLight light{};
+    light.v0 = v0;
+    light.v1 = v1;
+    light.v2 = v2;
+    light.normal = geomNormal;
+    light.area = area;
+    light.radiance = radiance;
+    light.uv0 = uv0;
+    light.uv1 = uv1;
+    light.uv2 = uv2;
+    light.emissiveTexId = emissiveTexId;
+    light.spdId = spdId;
+    light.SetDoubleSided(doubleSided);
+    float lum = Luminance(radiance);
+    if (lum <= 0.0f && emissiveTexId >= 0) lum = 1.0f;
+    light.power = (doubleSided ? 2.0f : 1.0f) * kPi * area * lum * emissionFluxScale;
+    return light;
+}
+
 void RefreshSceneAreaLights(SceneData* scene) {
     if (scene == nullptr) return;
     std::vector<GpuAreaLight> oldLights = std::move(scene->areaLights);
     scene->areaLights.clear();
-
-    auto resolveMatEmission = [&](uint32_t matId, Vec3f* outRad, int32_t* outEmTex,
-                                  bool* outDoubleSided) -> bool {
-        *outRad = Vec3f(0.0f);
-        *outEmTex = -1;
-        *outDoubleSided = false;
-        if (matId < scene->materials.size()) {
-            const GpuMaterial& mat = scene->materials[matId];
-            *outEmTex = mat.emissiveTexId;
-            *outDoubleSided = (mat.flags & kMatFlagDoubleSided) != 0u;
-        }
-        if (matId < scene->materialExt.size()) {
-            const GpuMaterialExt& ext = scene->materialExt[matId];
-            *outRad = ext.emissionColor * ext.emissionScale;
-        }
-        if (Luminance(*outRad) > 0.0f) return true;
-        if (*outEmTex >= 0) {
-            *outRad = Vec3f(1.0f);
-            return true;
-        }
-        return false;
-    };
 
     const size_t nTris = std::min(scene->mesh.geom.size(), scene->mesh.shading.size());
     for (size_t i = 0u; i < nTris; ++i) {
@@ -446,7 +462,7 @@ void RefreshSceneAreaLights(SceneData* scene) {
         int32_t emTex = -1;
         int32_t spdId = -1;
         bool ds = false;
-        bool isEmissive = resolveMatEmission(ts.matId, &rad, &emTex, &ds);
+        bool isEmissive = ResolveMaterialEmission(*scene, ts.matId, &rad, &emTex, &ds);
         if (!isEmissive && ts.lightId >= 0 && static_cast<size_t>(ts.lightId) < oldLights.size()) {
             const GpuAreaLight& prev = oldLights[static_cast<size_t>(ts.lightId)];
             rad = prev.radiance;
@@ -469,25 +485,9 @@ void RefreshSceneAreaLights(SceneData* scene) {
         }
         float area = 0.5f * area2;
 
-        GpuAreaLight light{};
-        light.v0 = tg.v0;
-        light.v1 = tg.v1;
-        light.v2 = tg.v2;
-        light.normal = geomN;
-        light.area = area;
-        light.radiance = rad;
-        light.uv0 = ts.uv0;
-        light.uv1 = ts.uv1;
-        light.uv2 = ts.uv2;
-        light.emissiveTexId = emTex;
-        light.spdId = spdId;
-        light.SetDoubleSided(ds);
-        float lum = Luminance(rad);
-        if (lum <= 0.0f && emTex >= 0) lum = 1.0f;
-        light.power = (ds ? 2.0f : 1.0f) * kPi * area * lum;
-
         ts.lightId = static_cast<int32_t>(scene->areaLights.size());
-        scene->areaLights.push_back(light);
+        scene->areaLights.push_back(MakeTriangleAreaLight(tg.v0, tg.v1, tg.v2, geomN, area, ts.uv0,
+                                                          ts.uv1, ts.uv2, rad, emTex, ds, spdId));
     }
 
     for (HostTriangleMesh& bm : scene->blasMeshes) {
@@ -495,10 +495,7 @@ void RefreshSceneAreaLights(SceneData* scene) {
         const size_t nBmTris = std::min(bm.geom.size(), bm.shading.size());
         for (size_t i = 0u; i < nBmTris; ++i) {
             TriShading& ts = bm.shading[i];
-            Vec3f rad(0.0f);
-            int32_t emTex = -1;
-            bool ds = false;
-            if (resolveMatEmission(ts.matId, &rad, &emTex, &ds)) {
+            if (ResolveMaterialEmission(*scene, ts.matId, nullptr, nullptr, nullptr)) {
                 ts.lightId = nextLocalId++;
             } else {
                 ts.lightId = -1;

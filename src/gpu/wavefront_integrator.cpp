@@ -213,12 +213,7 @@ void WavefrontIntegrator::Resize(uint32_t width, uint32_t height) {
     specialMatQueue_.EnsureObjectId();
     shadowQueue_.Resize(pixelCount);
     film_.Resize(width, height);
-    hasPrevRestirFrame_ = false;
-    hasPrevGiFrame_ = false;
-    hasPrevFrameCam_ = false;
-    hasLastFrameCam_ = false;
-    restirGiSampleActive_ = false;
-    restirGbWrittenThisSample_ = false;
+    ClearRestirHistory();
     lastRestirW_ = 0u;
     lastRestirH_ = 0u;
 }
@@ -578,6 +573,8 @@ void WavefrontIntegrator::ResetFilmAsync() {
         hasPrevFrameCam_ = true;
     }
     film_.ResetAsync(stream_);
+    restirGiSampleActive_ = false;
+    restirGbWrittenThisSample_ = false;
     guidingGrid_.ResetAsync(stream_);
 }
 

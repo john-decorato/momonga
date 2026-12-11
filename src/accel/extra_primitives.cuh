@@ -88,10 +88,10 @@ struct alignas(16) GpuCurveExt {
     uint32_t transformIdx = kInvalidExtraIndex;
     Normal3f n1;
     uint32_t motionIdx = kInvalidExtraIndex;
-    uint32_t objectId;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
+    uint32_t objectId = 0u;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
+    uint32_t pad2 = 0u;
 };
 static_assert(sizeof(GpuCurveExt) == 48, "GpuCurveExt must be 48 bytes");
 static_assert(alignof(GpuCurveExt) == 16, "GpuCurveExt must be 16-byte aligned");
@@ -102,9 +102,9 @@ struct alignas(16) GpuCurveMotion {
     Point3f dp1;
     float dw1;
     Point3f dp2;
-    float pad0;
+    float pad0 = 0.0f;
     Point3f dp3;
-    float pad1;
+    float pad1 = 0.0f;
 };
 static_assert(sizeof(GpuCurveMotion) == 64, "GpuCurveMotion must be 64 bytes");
 static_assert(alignof(GpuCurveMotion) == 16, "GpuCurveMotion must be 16-byte aligned");
@@ -114,8 +114,8 @@ struct alignas(16) GpuSpherePrim {
     float radius;
     uint32_t matId;
     uint32_t flags;
-    uint32_t pad0;
-    uint32_t pad1;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
 };
 static_assert(sizeof(GpuSpherePrim) == 32, "GpuSpherePrim must be 32 bytes");
 static_assert(alignof(GpuSpherePrim) == 16, "GpuSpherePrim must be 16-byte aligned");
@@ -143,9 +143,9 @@ struct alignas(16) GpuAnalyticPrim {
     float q2;
     uint32_t transformIdx = kInvalidExtraIndex;
     uint32_t motionIdx = kInvalidExtraIndex;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
+    uint32_t pad2 = 0u;
 };
 static_assert(sizeof(GpuAnalyticPrim) == 64, "GpuAnalyticPrim must be 64 bytes");
 static_assert(alignof(GpuAnalyticPrim) == 16, "GpuAnalyticPrim must be 16-byte aligned");
@@ -223,10 +223,10 @@ struct alignas(16) GpuExtraPrimResources {
     uint32_t motionTransformCount;
     float motionTimeStart;
     float motionTimeEnd;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
-    uint32_t pad3;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
+    uint32_t pad2 = 0u;
+    uint32_t pad3 = 0u;
 };
 static_assert(sizeof(GpuExtraPrimResources) == 128, "GpuExtraPrimResources must be 128 bytes");
 static_assert(alignof(GpuExtraPrimResources) == 16,

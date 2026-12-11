@@ -7,10 +7,37 @@
 
 namespace pbrt {
 
-inline constexpr uint32_t kOptixHitSphereInst = 0xFFFFFFFEu;
-inline constexpr uint32_t kOptixHitCurveInst = 0xFFFFFFFDu;
-inline constexpr uint32_t kOptixHitCurveCustomInst = 0xFFFFFFFAu;
-inline constexpr uint32_t kOptixHitAnalyticInst = 0xFFFFFFF9u;
+inline constexpr uint32_t kOptixHitSphereInst = kHitInstSphere;
+inline constexpr uint32_t kOptixHitCurveInst = kHitInstCurve;
+inline constexpr uint32_t kOptixHitCurveCustomInst = kHitInstCurveCustom;
+inline constexpr uint32_t kOptixHitAnalyticInst = kHitInstAnalytic;
+
+enum OptixRayType : uint32_t {
+    kOptixRayClosest = 0u,
+    kOptixRayShadow = 1u,
+    kOptixRaySss = 2u,
+    kOptixRayTypeCount = 3u,
+};
+
+enum OptixMissIndex : uint32_t {
+    kOptixMissClosest = 0u,
+    kOptixMissShadow = 1u,
+    kOptixMissCount = 2u,
+};
+
+enum OptixHitgroupSbtOffset : uint8_t {
+    kSbtTriOpaque = 0u,
+    kSbtTriAlpha = 3u,
+    kSbtTriAlphaForced = 6u,
+    kSbtSphere = 9u,
+    kSbtCurveBuiltin = 12u,
+    kSbtCurveCustom = 15u,
+    kSbtAnalytic = 18u,
+    kSbtHitgroupCount = 21u,
+};
+static_assert(static_cast<uint32_t>(kSbtTriAlpha) + static_cast<uint32_t>(kOptixRayTypeCount) ==
+                  static_cast<uint32_t>(kSbtTriAlphaForced),
+              "Forced-alpha per-triangle sbtIndexOffset=1 must land on kSbtTriAlphaForced");
 
 struct OptixLaunchParams {
     unsigned long long traversable = 0ull;

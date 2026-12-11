@@ -65,8 +65,9 @@ extern "C" __global__ void __raygen__closest_hit() {
 
     optixTrace(static_cast<OptixTraversableHandle>(params.traversable),
                make_float3(ray.o.x, ray.o.y, ray.o.z), make_float3(ray.d.x, ray.d.y, ray.d.z), 0.0f,
-               kInfinity, rayTime, OptixVisibilityMask(rayVisMask), OPTIX_RAY_FLAG_NONE, 0u, 3u, 0u,
-               triIdx, instIdx, tBits, uBits, vBits, alphaHash, visMaskPayload);
+               kInfinity, rayTime, OptixVisibilityMask(rayVisMask), OPTIX_RAY_FLAG_NONE,
+               kOptixRayClosest, kOptixRayTypeCount, kOptixMissClosest, triIdx, instIdx, tBits,
+               uBits, vBits, alphaHash, visMaskPayload);
 
     float prevPdf = params.rays.prevPdf[rIdx];
     uint32_t prevNOct = params.rays.prevNOct[rIdx];
@@ -441,8 +442,9 @@ extern "C" __global__ void __raygen__shadow() {
         uint32_t visMaskPayload = static_cast<uint32_t>(kVisShadow);
         optixTrace(static_cast<OptixTraversableHandle>(params.traversable), orig, dir, 0.0f, tMax,
                    rayTime, OptixVisibilityMask(kVisShadow),
-                   OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 1u,
-                   3u, 1u, occluded, alphaHash, p2, p3, p4, p5, visMaskPayload);
+                   OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT,
+                   kOptixRayShadow, kOptixRayTypeCount, kOptixMissShadow, occluded, alphaHash, p2,
+                   p3, p4, p5, visMaskPayload);
         if (occluded == 0u) {
             Ray sRay(Point3f(orig.x, orig.y, orig.z), Vec3f(dir.x, dir.y, dir.z), tMax);
             if (params.hasHwExtraPrims == 0u && params.scene.extraPrimRes != nullptr &&
@@ -527,8 +529,9 @@ extern "C" __global__ void __raygen__shadow() {
         uint32_t visMaskPayload = static_cast<uint32_t>(kVisShadow);
         optixTrace(static_cast<OptixTraversableHandle>(params.traversable),
                    make_float3(curO.x, curO.y, curO.z), dir, 0.0f, remT, rayTime,
-                   OptixVisibilityMask(kVisShadow), OPTIX_RAY_FLAG_NONE, 0u, 3u, 0u, triIdx,
-                   instIdx, tBits, uBits, vBits, alphaHash, visMaskPayload);
+                   OptixVisibilityMask(kVisShadow), OPTIX_RAY_FLAG_NONE, kOptixRayClosest,
+                   kOptixRayTypeCount, kOptixMissClosest, triIdx, instIdx, tBits, uBits, vBits,
+                   alphaHash, visMaskPayload);
 
         bool optixHit = (triIdx != 0xFFFFFFFFu);
         float hitT = optixHit ? __uint_as_float(tBits) : remT;
@@ -857,8 +860,9 @@ extern "C" __global__ void __raygen__sss() {
 
     optixTrace(static_cast<OptixTraversableHandle>(params.traversable),
                make_float3(ray.o.x, ray.o.y, ray.o.z), make_float3(ray.d.x, ray.d.y, ray.d.z), 0.0f,
-               ray.tMax, rayTime, OptixVisibilityMask(kVisSss), OPTIX_RAY_FLAG_ENFORCE_ANYHIT, 2u,
-               3u, 0u, triIdx, instIdx, tBits, uBits, vBits, targetObjId, visMaskPayload);
+               ray.tMax, rayTime, OptixVisibilityMask(kVisSss), OPTIX_RAY_FLAG_ENFORCE_ANYHIT,
+               kOptixRaySss, kOptixRayTypeCount, kOptixMissClosest, triIdx, instIdx, tBits, uBits,
+               vBits, targetObjId, visMaskPayload);
 
     float hitT = (triIdx == 0xFFFFFFFFu) ? ray.tMax : __uint_as_float(tBits);
     float coneWidth = params.sssRays.coneWidth[idx];

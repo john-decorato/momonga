@@ -135,8 +135,8 @@ struct alignas(16) GpuMaterialExt {
     float sssDwivediWeight;   // 4B (Dwivedi MIS blend weight [0..1] when sssMode==0, default 0.5f)
     int32_t insideMediumId;   // 4B (-1 if unset; mesh-bounded interior medium)
     int32_t outsideMediumId;  // 4B (-1 if unset; exterior medium on back-face exit)
-    uint32_t padMedium0;      // 4B
-    uint32_t padMedium1;      // 4B
+    uint32_t padMedium0 = 0u; // 4B
+    uint32_t padMedium1 = 0u; // 4B
 };
 static_assert(sizeof(GpuMaterialExt) == 192, "GpuMaterialExt must be 192 bytes");
 static_assert(alignof(GpuMaterialExt) == 16, "GpuMaterialExt must be 16-byte aligned");

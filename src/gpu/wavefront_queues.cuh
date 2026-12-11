@@ -48,6 +48,12 @@ PBRT_HD uint32_t PackRayDepthState(uint32_t surfaceDepth, uint32_t passThroughCo
     return (surfaceDepth & 0xFFu) | ((passThroughCount & 0xFFu) << 8u) |
            ((volDepth & 0xFFu) << 16u) | (static_cast<uint32_t>(rayVisMask) << 24u);
 }
+PBRT_HD uint32_t IncrementSurfaceDepth(uint32_t depthState) {
+    return depthState + 1u;
+}
+PBRT_HD uint32_t IncrementPassThroughCount(uint32_t depthState) {
+    return depthState + 0x100u;
+}
 PBRT_HD uint32_t MakeRayDepthState(uint32_t surfaceDepth, uint32_t passThroughCount,
                                    uint32_t volDepth = 0u, uint8_t rayVisMask = 0xFFu) {
     return PackRayDepthState(surfaceDepth, passThroughCount, volDepth, rayVisMask);
@@ -366,7 +372,8 @@ struct MaterialEvalQueue {
     DeviceBuffer<uint32_t> vcolPacked;
     DeviceBuffer<float> betaR, betaG, betaB;
     DeviceBuffer<float> uvX, uvY;
-    DeviceBuffer<uint32_t> matIdFlags; // bits 0..28: matId, 29: fromNonSms, 30: bitanNeg, 31: tan
+    DeviceBuffer<uint32_t> matIdFlags; // bits 0..26: matId, 27: areaLight, 28: primaryAov, 29:
+                                       // nonSms, 30: bitanNeg, 31: tan
     DeviceBuffer<uint32_t> pixelIdx;
     DeviceBuffer<uint32_t> medStackIds;
     DeviceBuffer<uint64_t> medStackMeta;
@@ -1282,52 +1289,8 @@ struct FilmBuffer {
     }
 
     void Reset() {
-        accumR.Zero();
-        accumG.Zero();
-        accumB.Zero();
-        directR.Zero();
-        directG.Zero();
-        directB.Zero();
-        volumeR.Zero();
-        volumeG.Zero();
-        volumeB.Zero();
-        volumeScatterR.Zero();
-        volumeScatterG.Zero();
-        volumeScatterB.Zero();
-        albedoR.Zero();
-        albedoG.Zero();
-        albedoB.Zero();
-        normalX.Zero();
-        normalY.Zero();
-        normalZ.Zero();
-        posX.Zero();
-        posY.Zero();
-        posZ.Zero();
-        depthAccum.Zero();
-        roughAccum.Zero();
-        metalAccum.Zero();
-        objectId.Zero();
-        motionX.Zero();
-        motionY.Zero();
-        denoisedColor.Zero();
-        pixelSamples.Zero();
-        hitSamples.Zero();
-        filterWeightSum.Zero();
-        curFilterWeight.Zero();
-        prevAccumR.Zero();
-        prevAccumG.Zero();
-        prevAccumB.Zero();
-        rgbMeanR.Zero();
-        rgbMeanG.Zero();
-        rgbMeanB.Zero();
-        rgbM2R.Zero();
-        rgbM2G.Zero();
-        rgbM2B.Zero();
-        linearError.Zero();
-        pixelConverged.Zero();
-        dConvergedCount.Zero();
-        sampleCount = 0;
-        zSobolLog2Spp = 8u;
+        ResetAsync(nullptr);
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
     }
 
     void ResetAsync(cudaStream_t stream) {

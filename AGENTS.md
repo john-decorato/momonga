@@ -21,13 +21,14 @@ After any edit to `src/` or `tests/`, run `powershell -ExecutionPolicy Bypass -F
 | Zero warnings (`/W4 /WX`, NVCC) | `scripts/check_gpu_rules.py --check-warnings` |
 | Zero FP64 / bare float literals in `.cu`/`.cuh` | `scripts/check_gpu_rules.py` |
 | `CUDA_CHECK` on all CUDA API calls | `scripts/check_gpu_rules.py` |
-| `static_assert` size/alignment & zero unwired fields on all `alignas(16)` GPU structs | `scripts/check_gpu_rules.py` (auto-discovered) |
+| `static_assert` size/alignment, zero unwired fields, & zero-initialized `pad*` on all `alignas(16)` GPU structs | `scripts/check_gpu_rules.py` (auto-discovered) |
 | Zero `ptxas`/`cuobjdump` register spills across all production kernels | `scripts/check_gpu_rules.py --require-ptxas --ptxas-exe build/momonga.exe` |
 | `optix_programs.cu` transitive headers listed in `CMakeLists.txt` `DEPENDS` | `scripts/check_gpu_rules.py` |
-| OptiX/CWBVH8 extra-prim `IsExtraPrimVisible` parity & `numPayloadValues` headroom | `scripts/check_gpu_rules.py` |
+| OptiX/CWBVH8 `IsExtraPrimVisible`, `numPayloadValues`, named `optixTrace` SBT/ray constants, & `bvh_common.cuh` sentinels | `scripts/check_gpu_rules.py` + `optix_launch_params.cuh` + `bvh_common.cuh` |
 | Cross-CTA `__threadfence()` + atomics L1 bypass (`__ldcg`/`__stcg`) | `scripts/check_gpu_rules.py` |
-| Headless `CliOptions` <-> Interactive `LaunchOptions` parity | `scripts/check_gpu_rules.py` + `CameraCliOverrides` / `SceneLightingCliOverrides` / `SceneGeometryCliOverrides` |
-| `SceneData` / `SceneAnimationData` / `AnimNode` merge, `InvalidateMeshTopologyDerivedData`, & `AppendMaterialXResult` | `scripts/check_gpu_rules.py` |
+| Structural `CliOptions` -> `LaunchOptions` -> `RenderSettings` composition & shared `LoadAndPrepareScene` | Types + `scripts/check_gpu_rules.py` |
+| `SceneData` parallel material encapsulation (`AddMaterial`/`EnsureMaterialExt`/`CloneMaterial`), merge coverage, `InvalidateMeshTopologyDerivedData`, & `AppendMaterialXResult` | `scripts/check_gpu_rules.py` + `src/scene/scene.hpp` |
+| Single source of truth for `PBRT_HD_NOINLINE`, FP16/sRGB (`core/math.cuh`), & string/IO helpers (`core/io_utils.hpp`) | `scripts/check_gpu_rules.py` |
 | No unconditional `cudaStreamSynchronize` inside `EnqueueTileBounceRange` | `scripts/check_gpu_rules.py` |
 | No static per-pixel seeds in stochastic layered PRNG sinks; no unresolved AOV reads | `scripts/check_gpu_rules.py` |
 | No silent test skips, orphan/duplicate tests, smoke-only tests, or gate-skirting flags | `scripts/check_gpu_rules.py` + `scripts/audit_test_signal.py --fail-on-hazards` |

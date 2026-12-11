@@ -24,22 +24,16 @@ GPU_ALIGNAS16_STRUCT_RE = re.compile(
 )
 
 HEADLESS_ONLY_CLI_FIELDS = {
+    "launch",
     "headless",
     "benchmark",
     "hasDenoiseFlag",
     "hasRestirFlag",
-    "widthSpecified",
-    "heightSpecified",
     "filterRadiusSpecified",
     "spp",
     "exrMultilayer",
     "outputPng",
     "outputExr",
-}
-
-CLI_TO_LAUNCH_ALIASES = {
-    "scene": "initialScene",
-    "denoise": "enableDenoise",
 }
 
 SCENE_MERGE_SKIP_VECTORS: set[str] = set()
@@ -625,36 +619,52 @@ def check_unwired_gpu_struct_fields(root: Path) -> list[str]:
 
 
 def check_cli_interactive_parity(root: Path) -> list[str]:
-    """Fail if any shared CliOptions field in src/main.cpp is missing from LaunchOptions."""
+    """Enforce structural composition: CliOptions embeds LaunchOptions, LaunchOptions embeds RenderSettings."""
     main_cpp = root / "src" / "main.cpp"
     preview_hpp = root / "src" / "display" / "preview_window.hpp"
-    if not main_cpp.exists() or not preview_hpp.exists():
+    wf_hpp = root / "src" / "gpu" / "wavefront_integrator.hpp"
+    if not main_cpp.exists() or not preview_hpp.exists() or not wf_hpp.exists():
         return []
 
-    cli_fields = _extract_struct_field_names(
-        main_cpp.read_text(encoding="utf-8", errors="replace"), "CliOptions"
-    )
-    launch_fields = set(
-        _extract_struct_field_names(
-            preview_hpp.read_text(encoding="utf-8", errors="replace"), "LaunchOptions"
-        )
-    )
-    if not cli_fields or not launch_fields:
+    main_txt = main_cpp.read_text(encoding="utf-8", errors="replace")
+    preview_txt = preview_hpp.read_text(encoding="utf-8", errors="replace")
+    wf_txt = wf_hpp.read_text(encoding="utf-8", errors="replace")
+
+    cli_fields = _extract_struct_field_names(main_txt, "CliOptions")
+    launch_fields = _extract_struct_field_names(preview_txt, "LaunchOptions")
+    render_fields = set(_extract_struct_field_names(wf_txt, "RenderSettings"))
+    if not cli_fields or not launch_fields or not render_fields:
         return [
-            "src/main.cpp: could not parse CliOptions or LaunchOptions (src/display/preview_window.hpp) for parity check"
+            "src/main.cpp: could not parse CliOptions, LaunchOptions, or RenderSettings for parity check"
         ]
 
     errors: list[str] = []
+    if "launch" not in cli_fields:
+        errors.append(
+            "src/main.cpp: CliOptions must embed 'pbrt::LaunchOptions launch;' "
+            "instead of duplicating interactive options"
+        )
+    if "render" not in launch_fields:
+        errors.append(
+            "src/display/preview_window.hpp: LaunchOptions must embed 'RenderSettings render;' "
+            "instead of duplicating RenderSettings fields"
+        )
+
+    for fname in launch_fields:
+        if fname in render_fields:
+            errors.append(
+                f"src/display/preview_window.hpp: LaunchOptions::{fname} duplicates "
+                f"RenderSettings::{fname}; use LaunchOptions::render.{fname} instead"
+            )
+
     for fname in cli_fields:
         if fname in HEADLESS_ONLY_CLI_FIELDS:
             continue
-        expected = CLI_TO_LAUNCH_ALIASES.get(fname, fname)
-        if expected not in launch_fields:
-            errors.append(
-                f"src/main.cpp: CliOptions::{fname} is missing from LaunchOptions "
-                "(src/display/preview_window.hpp); forward it in LaunchOptions or unify via "
-                "CameraCliOverrides / SceneLightingCliOverrides"
-            )
+        errors.append(
+            f"src/main.cpp: CliOptions::{fname} is declared flatly on CliOptions; "
+            "place shared options on LaunchOptions (src/display/preview_window.hpp) or "
+            "RenderSettings (src/gpu/wavefront_integrator.hpp)"
+        )
     return errors
 
 
@@ -847,6 +857,29 @@ def check_optix_cwbvh_parity_guards(root: Path) -> list[str]:
                     f"must be > max payload slot {max_slot} used by optixGet/SetPayload_{max_slot} "
                     "in src/accel/optix_programs.cu"
                 )
+
+    # 3. Every optixTrace(...) in optix_programs.cu must use kOptixRay*/kOptixRayTypeCount/kOptixMiss* constants
+    raw_trace_re = re.compile(r"\boptixTrace\s*\([^;]*,\s*\d+u?\s*,\s*\d+u?\s*,\s*\d+u?\s*,", re.DOTALL)
+    for m in raw_trace_re.finditer(cu_code):
+        errors.append(
+            "src/accel/optix_programs.cu: optixTrace(...) uses raw numeric SBT offset/stride/miss literals; "
+            "use kOptixRay*, kOptixRayTypeCount, and kOptixMiss* from src/accel/optix_launch_params.cuh"
+        )
+
+    # 4. Special sentinel instIdx hex literals (0xFFFFFFF0u..0xFFFFFFFEu) belong only in bvh_common.cuh
+    sentinel_re = re.compile(r"\bconstexpr\s+uint32_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*0xFFFFFFF[0-9A-Ea-e]u?\s*;")
+    for p in sorted((root / "src").rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in CPP_EXTS:
+            continue
+        rel = p.relative_to(root).as_posix()
+        if rel == "src/accel/bvh_common.cuh":
+            continue
+        p_code = "\n".join(c for _, c, _ in strip_comments_and_strings(p.read_text(encoding="utf-8", errors="replace")))
+        for m in sentinel_re.finditer(p_code):
+            errors.append(
+                f"{rel}: sentinel constant '{m.group(1)}' duplicates a raw 0xFFFFFFF*u sentinel; "
+                "alias the canonical kHitInst* constant from src/accel/bvh_common.cuh"
+            )
 
     return errors
 
@@ -1052,6 +1085,125 @@ def check_scene_invalidation_and_anim_merge(root: Path) -> list[str]:
                     "to atomically append materials, extraMaterials, and materialExt"
                 )
 
+    return errors
+
+
+def check_material_sidecar_encapsulation(root: Path) -> list[str]:
+    """Forbid raw mutations of SceneData parallel material arrays outside SceneData methods and AppendSceneFromFile."""
+    src_dir = root / "src"
+    if not src_dir.exists():
+        return []
+    raw_mat_re = re.compile(
+        r"(?:\.|->)\s*(?:materials\s*\.\s*(?:push_back|emplace_back|insert)"
+        r"|materialExt\s*\.\s*(?:push_back|emplace_back|resize|insert)"
+        r"|materialSpectral\s*\.\s*(?:push_back|emplace_back|resize|insert))\s*\("
+    )
+    errors: list[str] = []
+    for p in sorted(src_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in CPP_EXTS:
+            continue
+        rel = p.relative_to(root).as_posix()
+        if rel == "src/scene/scene.hpp":
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        stripped = strip_comments_and_strings(txt)
+        skip_range: tuple[int, int] | None = None
+        if rel == "src/scene/scene_loader.cpp":
+            code_full = "\n".join(c for _, c, _ in stripped)
+            m_fn = re.search(r"\bbool\s+AppendSceneFromFile\s*\([^)]*\)\s*\{", code_full)
+            if m_fn:
+                _body, end_off = _extract_brace_body(code_full, m_fn.end())
+                if end_off > 0:
+                    line_starts = [0]
+                    for _, c, _ in stripped:
+                        line_starts.append(line_starts[-1] + len(c) + 1)
+                    skip_range = (
+                        bisect.bisect_right(line_starts, m_fn.start()),
+                        bisect.bisect_right(line_starts, end_off),
+                    )
+        for line_no, code, _raw in stripped:
+            if skip_range is not None and skip_range[0] <= line_no <= skip_range[1]:
+                continue
+            m = raw_mat_re.search(code)
+            if m:
+                errors.append(
+                    f"{rel}:{line_no}: direct parallel material vector mutation '{m.group(0).strip()}'; "
+                    "use SceneData::AddMaterial / EnsureMaterialExt / CloneMaterial (src/scene/scene.hpp) "
+                    "so materials, materialExt, and materialSpectral stay aligned"
+                )
+    return errors
+
+
+def check_gpu_struct_zero_padding(root: Path) -> list[str]:
+    """Enforce default member initializers on all pad*/*Pad fields of alignas(16) GPU structs."""
+    errors: list[str] = []
+    pad_re = re.compile(r"\b(pad[A-Za-z0-9_]*|[A-Za-z0-9_]+Pad)\s*(?:\[[^\]]*\])?\s*$")
+    for hp in discover_gpu_struct_headers(root):
+        txt = hp.read_text(encoding="utf-8", errors="replace")
+        code = "\n".join(c for _, c, _ in strip_comments_and_strings(txt))
+        rel = hp.relative_to(root).as_posix()
+        for m in re.finditer(
+            r"\bstruct\s+alignas\s*\(\s*16\s*\)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{", code
+        ):
+            sname = m.group(1)
+            body, _ = _extract_brace_body(code, m.end())
+            for stmt in _extract_top_level_statements(body):
+                if "(" in stmt or "static_assert" in stmt or "using " in stmt:
+                    continue
+                s = stmt.rstrip(";").strip()
+                if "=" in s or "{" in s:
+                    continue
+                m_pad = pad_re.search(s)
+                if m_pad:
+                    errors.append(
+                        f"{rel}: {sname}::{m_pad.group(1)} lacks a default zero initializer "
+                        "(add '= 0u' / '= 0.0f' / '{0.0f, 0.0f}' so raw-byte hashing/memcpy never reads garbage)"
+                    )
+    return errors
+
+
+def check_canonical_helpers(root: Path) -> list[str]:
+    """Forbid local redefinitions of canonical math/IO/noinline helpers outside their single source of truth."""
+    src_dir = root / "src"
+    if not src_dir.exists():
+        return []
+    errors: list[str] = []
+    noinline_macro_re = re.compile(
+        r"^\s*#\s*define\s+(PBRT_[A-Z0-9_]*NOINLINE|PBRT_DEVICE_COLD)\b"
+    )
+    local_color_fp16_re = re.compile(
+        r"\b(?:float|uint16_t)\s+(HalfToFloat|FloatToHalf|FloatToHalfBits|SRGBToLinear[A-Za-z0-9_]*|LinearToSRGB[A-Za-z0-9_]*)\s*\("
+    )
+    local_io_re = re.compile(
+        r"\bstd::string\s+(ToLowerStr|ToLowerAscii|ToUpperAscii|TrimStr|TrimWhitespace|TrimAscii|LowerExt)\s*\("
+    )
+    for p in sorted(src_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in CPP_EXTS:
+            continue
+        rel = p.relative_to(root).as_posix()
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for line_no, code, raw in strip_comments_and_strings(txt):
+            if rel != "src/core/cuda_check.cuh":
+                m_mac = noinline_macro_re.match(raw)
+                if m_mac:
+                    errors.append(
+                        f"{rel}:{line_no}: duplicate noinline macro '{m_mac.group(1)}'; "
+                        "use PBRT_HD_NOINLINE or PBRT_D_NOINLINE from src/core/cuda_check.cuh"
+                    )
+            if rel != "src/core/math.cuh":
+                m_cf = local_color_fp16_re.search(code)
+                if m_cf:
+                    errors.append(
+                        f"{rel}:{line_no}: duplicate FP16/sRGB helper '{m_cf.group(1)}'; "
+                        "use HalfToFloat/FloatToHalf/SRGBToLinear/LinearToSRGB from src/core/math.cuh"
+                    )
+            if rel != "src/core/io_utils.hpp":
+                m_io = local_io_re.search(code)
+                if m_io:
+                    errors.append(
+                        f"{rel}:{line_no}: duplicate string/path helper '{m_io.group(1)}'; "
+                        "use ToLowerAscii/ToUpperAscii/TrimAscii/LowerExtension from src/core/io_utils.hpp"
+                    )
     return errors
 
 
@@ -1626,6 +1778,9 @@ def main() -> int:
         all_errors.extend(check_cli_interactive_parity(args.root))
         all_errors.extend(check_scene_merge_coverage(args.root))
         all_errors.extend(check_scene_invalidation_and_anim_merge(args.root))
+        all_errors.extend(check_material_sidecar_encapsulation(args.root))
+        all_errors.extend(check_gpu_struct_zero_padding(args.root))
+        all_errors.extend(check_canonical_helpers(args.root))
         all_errors.extend(check_no_unconditional_tile_sync(args.root))
         all_errors.extend(check_optix_cwbvh_parity_guards(args.root))
         all_errors.extend(check_threadfence_l1_coherence(args.root))

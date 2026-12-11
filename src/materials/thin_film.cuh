@@ -8,12 +8,6 @@
 
 namespace pbrt {
 
-#if defined(__CUDA_ARCH__)
-#define PBRT_THINFILM_NOINLINE __device__ __noinline__
-#else
-#define PBRT_THINFILM_NOINLINE inline
-#endif
-
 // Conty Estevez & Kulla (2017) Charlie Microfiber Sheen NDF & Shadowing
 PBRT_HD float CharlieL(float x, float r) {
     float rClamp = Clamp(r, 0.01f, 1.0f);
@@ -36,8 +30,8 @@ PBRT_HD float CharlieG(float cosO, float cosI, float r) {
     return 1.0f / (1.0f + CharlieLambda(cosO, r) + CharlieLambda(cosI, r));
 }
 
-PBRT_THINFILM_NOINLINE Vec3f EvalCharlieSheen(const Vec3f& sheenColor, float sheenRough,
-                                              const Vec3f& wo, const Vec3f& wi) {
+PBRT_HD_NOINLINE Vec3f EvalCharlieSheen(const Vec3f& sheenColor, float sheenRough, const Vec3f& wo,
+                                        const Vec3f& wi) {
     if (wo.z <= 1e-4f || wi.z <= 1e-4f) return Vec3f(0.0f);
     Vec3f wh = wo + wi;
     float len2 = LengthSquared(wh);
@@ -52,7 +46,7 @@ PBRT_THINFILM_NOINLINE Vec3f EvalCharlieSheen(const Vec3f& sheenColor, float she
     return sheenColor * (ndf * G / (4.0f * wo.z * wi.z));
 }
 
-PBRT_THINFILM_NOINLINE float SheenDirectionalAlbedo(float cosTheta, float r) {
+PBRT_HD_NOINLINE float SheenDirectionalAlbedo(float cosTheta, float r) {
     // Smooth analytical fit for Charlie hemispherical directional albedo
     float c = 1.0f - Clamp(cosTheta, 0.0f, 1.0f);
     float c2 = c * c;
@@ -125,8 +119,8 @@ PBRT_HD Vec3f EvalThinFilmAiryRGBChannelImpl(float cosTheta1, float eta1, float 
     return ClampVec(0.5f * (Rs + Rp), 0.0f, 1.0f);
 }
 
-PBRT_THINFILM_NOINLINE Vec3f EvalThinFilmAiryRGBChannel(float cosTheta1, float eta1, float eta2,
-                                                        float eta3, float k3, float thicknessNm) {
+PBRT_HD_NOINLINE Vec3f EvalThinFilmAiryRGBChannel(float cosTheta1, float eta1, float eta2,
+                                                  float eta3, float k3, float thicknessNm) {
     return EvalThinFilmAiryRGBChannelImpl(cosTheta1, eta1, eta2, eta3, k3, thicknessNm);
 }
 
@@ -135,8 +129,8 @@ PBRT_HD Vec3f EvalThinFilmDielectricRGB(float cosTheta1, float eta1, float eta2,
     return EvalThinFilmAiryRGBChannel(cosTheta1, eta1, eta2, eta3, 0.0f, thicknessNm);
 }
 
-PBRT_THINFILM_NOINLINE Vec3f EvalThinFilmConductorRGB(float cosTheta1, float eta1, float eta2,
-                                                      Vec3f eta3, Vec3f k3, float thicknessNm) {
+PBRT_HD_NOINLINE Vec3f EvalThinFilmConductorRGB(float cosTheta1, float eta1, float eta2, Vec3f eta3,
+                                                Vec3f k3, float thicknessNm) {
     if (fabsf(eta3.x - eta3.y) < 1e-6f && fabsf(eta3.y - eta3.z) < 1e-6f &&
         fabsf(k3.x - k3.y) < 1e-6f && fabsf(k3.y - k3.z) < 1e-6f) {
         return EvalThinFilmAiryRGBChannelImpl(cosTheta1, eta1, eta2, eta3.x, k3.x, thicknessNm);
@@ -147,10 +141,9 @@ PBRT_THINFILM_NOINLINE Vec3f EvalThinFilmConductorRGB(float cosTheta1, float eta
     return Vec3f(r, g, b);
 }
 
-PBRT_THINFILM_NOINLINE Vec3f EvalIridescenceFresnel(float cosTheta, float filmIor,
-                                                    float thicknessNm, Vec3f baseF0,
-                                                    float baseIor = 1.5f, float eta1 = 1.0f,
-                                                    float metallic = 0.0f) {
+PBRT_HD_NOINLINE Vec3f EvalIridescenceFresnel(float cosTheta, float filmIor, float thicknessNm,
+                                              Vec3f baseF0, float baseIor = 1.5f, float eta1 = 1.0f,
+                                              float metallic = 0.0f) {
     float m = Clamp(metallic, 0.0f, 1.0f);
     Vec3f fDiel(0.0f);
     if (m < 1.0f - 1e-4f) {
@@ -221,9 +214,8 @@ PBRT_HD Vec3f EvalLtcSheen(const float* sheenLtcLut, const Vec3f& sheenColor, fl
     return sheenColor * (albedo * ratio);
 }
 
-PBRT_THINFILM_NOINLINE Vec3f SampleLtcSheen(const float* sheenLtcLut, float sheenRoughness,
-                                            const Vec3f& wo, const Vec2f& u,
-                                            float* pdfOut = nullptr) {
+PBRT_HD_NOINLINE Vec3f SampleLtcSheen(const float* sheenLtcLut, float sheenRoughness,
+                                      const Vec3f& wo, const Vec2f& u, float* pdfOut = nullptr) {
     if (pdfOut != nullptr) *pdfOut = 0.0f;
     if (wo.z <= 1e-5f) return Vec3f(0.0f, 0.0f, 1.0f);
     Vec3f p = (sheenLtcLut != nullptr)
@@ -243,7 +235,5 @@ PBRT_THINFILM_NOINLINE Vec3f SampleLtcSheen(const float* sheenLtcLut, float shee
     }
     return wi;
 }
-
-#undef PBRT_THINFILM_NOINLINE
 
 } // namespace pbrt

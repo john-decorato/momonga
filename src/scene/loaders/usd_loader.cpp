@@ -1,10 +1,12 @@
 #include "scene/loaders/usd_loader.hpp"
 
+#include "core/io_utils.hpp"
 #include "core/transform.hpp"
 #include "lights/ies_loader.hpp"
 #include "media/volume_grid.hpp"
 #include "scene/loaders/mtlx_loader.hpp"
 #include "scene/scene_geometry.hpp"
+#include "scene/scene_loader.hpp"
 #include "scene/subdiv_displace.hpp"
 
 #include <algorithm>
@@ -21,16 +23,6 @@
 namespace pbrt {
 
 namespace {
-
-std::string TrimStr(const std::string& s) {
-    size_t b = 0;
-    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])))
-        ++b;
-    size_t e = s.size();
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])))
-        --e;
-    return s.substr(b, e - b);
-}
 
 std::string StripUsdComments(const std::string& src) {
     std::string out;
@@ -122,7 +114,7 @@ std::string ExtractUsdAssetPath(const std::string& s) {
 }
 
 bool ParseUsdBool(const std::string& s) {
-    std::string t = TrimStr(s);
+    std::string t = TrimAscii(s);
     for (char& c : t) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
@@ -135,7 +127,7 @@ std::string ExtractAfterEquals(const std::string& stmt, const std::string& fullB
                                size_t stmtPos) {
     size_t eq = stmt.find('=');
     if (eq == std::string::npos) return "";
-    std::string rhs = TrimStr(stmt.substr(eq + 1));
+    std::string rhs = TrimAscii(stmt.substr(eq + 1));
     if (!rhs.empty() && rhs.front() == '[' && rhs.find(']') == std::string::npos) {
         size_t absStart = stmtPos + eq + 1;
         size_t closeBracket = fullBody.find(']', absStart);
@@ -210,10 +202,13 @@ struct UsdScope {
 void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::string& parentPath,
                    const Mat4f& parentXform, std::vector<UsdScope>* allPrims) {
     size_t i = start;
-    UsdScope* curMatOwner = nullptr;
+    size_t curMatOwnerIdx = std::string::npos;
     if (!allPrims->empty() && allPrims->back().primPath == parentPath) {
-        curMatOwner = &allPrims->back();
+        curMatOwnerIdx = allPrims->size() - 1u;
     }
+    auto curMatOwner = [&]() -> UsdScope* {
+        return (curMatOwnerIdx < allPrims->size()) ? &(*allPrims)[curMatOwnerIdx] : nullptr;
+    };
 
     while (i < end) {
         while (i < end && std::isspace(static_cast<unsigned char>(src[i])))
@@ -224,7 +219,7 @@ void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::
             (i + 3 >= end || std::isspace(static_cast<unsigned char>(src[i + 3])))) {
             size_t brace = src.find('{', i);
             if (brace == std::string::npos || brace >= end) break;
-            std::string header = TrimStr(src.substr(i, brace - i));
+            std::string header = TrimAscii(src.substr(i, brace - i));
 
             // Header format: def TypeName "PrimName"
             std::istringstream iss(header);
@@ -236,7 +231,7 @@ void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::
             // Find optional metadata (...) before '{'
             size_t metaStart = header.find('(');
             if (metaStart != std::string::npos && primName == "Prim") {
-                std::string beforeMeta = TrimStr(header.substr(0, metaStart));
+                std::string beforeMeta = TrimAscii(header.substr(0, metaStart));
                 primName = ExtractQuoted(beforeMeta);
             }
 
@@ -283,7 +278,7 @@ void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::
                 }
                 size_t lineEnd = src.find('\n', p);
                 if (lineEnd == std::string::npos || lineEnd > blockClose) lineEnd = blockClose;
-                std::string line = TrimStr(src.substr(p, lineEnd - p));
+                std::string line = TrimAscii(src.substr(p, lineEnd - p));
                 std::string rhs = ExtractAfterEquals(line, src, p);
                 size_t advancePos = lineEnd + 1;
                 if (line.find('=') != std::string::npos && rhs.find(']') != std::string::npos &&
@@ -344,46 +339,46 @@ void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::
                     sc.matBinding = ExtractAnglePath(rhs);
                 } else if (line.find("inputs:diffuseColor") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
-                    if (v.size() >= 3 && curMatOwner != nullptr) {
-                        curMatOwner->diffuseColor = Vec3f(v[0], v[1], v[2]);
-                        curMatOwner->hasMaterialProps = true;
+                    if (v.size() >= 3 && curMatOwner() != nullptr) {
+                        curMatOwner()->diffuseColor = Vec3f(v[0], v[1], v[2]);
+                        curMatOwner()->hasMaterialProps = true;
                     }
                 } else if (line.find("inputs:metallic") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
-                    if (!v.empty() && curMatOwner != nullptr) {
-                        curMatOwner->metallic = v[0];
-                        curMatOwner->hasMaterialProps = true;
+                    if (!v.empty() && curMatOwner() != nullptr) {
+                        curMatOwner()->metallic = v[0];
+                        curMatOwner()->hasMaterialProps = true;
                     }
                 } else if (line.find("inputs:roughness") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
-                    if (!v.empty() && curMatOwner != nullptr) {
-                        curMatOwner->roughness = v[0];
-                        curMatOwner->hasMaterialProps = true;
+                    if (!v.empty() && curMatOwner() != nullptr) {
+                        curMatOwner()->roughness = v[0];
+                        curMatOwner()->hasMaterialProps = true;
                     }
                 } else if (line.find("inputs:ior") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
-                    if (!v.empty() && curMatOwner != nullptr) {
-                        curMatOwner->ior = v[0];
-                        curMatOwner->hasMaterialProps = true;
+                    if (!v.empty() && curMatOwner() != nullptr) {
+                        curMatOwner()->ior = v[0];
+                        curMatOwner()->hasMaterialProps = true;
                     }
                 } else if (line.find("inputs:opacity") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
-                    if (!v.empty() && curMatOwner != nullptr) {
-                        curMatOwner->opacity = v[0];
-                        curMatOwner->hasMaterialProps = true;
+                    if (!v.empty() && curMatOwner() != nullptr) {
+                        curMatOwner()->opacity = v[0];
+                        curMatOwner()->hasMaterialProps = true;
                     }
                 } else if (line.find("inputs:clearcoatRoughness") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
-                    if (!v.empty() && curMatOwner != nullptr)
-                        curMatOwner->clearcoatRoughness = v[0];
+                    if (!v.empty() && curMatOwner() != nullptr)
+                        curMatOwner()->clearcoatRoughness = v[0];
                 } else if (line.find("inputs:clearcoat") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
-                    if (!v.empty() && curMatOwner != nullptr) curMatOwner->clearcoat = v[0];
+                    if (!v.empty() && curMatOwner() != nullptr) curMatOwner()->clearcoat = v[0];
                 } else if (line.find("inputs:emissiveColor") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
-                    if (v.size() >= 3 && curMatOwner != nullptr) {
-                        curMatOwner->emissiveColor = Vec3f(v[0], v[1], v[2]);
-                        curMatOwner->hasMaterialProps = true;
+                    if (v.size() >= 3 && curMatOwner() != nullptr) {
+                        curMatOwner()->emissiveColor = Vec3f(v[0], v[1], v[2]);
+                        curMatOwner()->hasMaterialProps = true;
                     }
                 } else if (line.find("inputs:intensity") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
@@ -468,37 +463,35 @@ void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::
                     auto v = ParseNumberList(rhs);
                     if (!v.empty()) {
                         sc.displacementScale = v[0];
-                        if (curMatOwner != nullptr) curMatOwner->displacementScale = v[0];
+                        if (curMatOwner() != nullptr) curMatOwner()->displacementScale = v[0];
                     }
                 } else if (line.find("displacementMidlevel") != std::string::npos) {
                     auto v = ParseNumberList(rhs);
                     if (!v.empty()) {
                         sc.displacementMidlevel = v[0];
-                        if (curMatOwner != nullptr) curMatOwner->displacementMidlevel = v[0];
+                        if (curMatOwner() != nullptr) curMatOwner()->displacementMidlevel = v[0];
                     }
                 } else if (line.find("inputs:displacement") != std::string::npos) {
                     std::string ap = ExtractUsdAssetPath(rhs);
                     if (!ap.empty()) {
                         sc.displacementFile = ap;
-                        if (curMatOwner != nullptr) curMatOwner->displacementFile = ap;
+                        if (curMatOwner() != nullptr) curMatOwner()->displacementFile = ap;
                     }
                 } else if (line.find("mtlx:sourceAsset") != std::string::npos ||
                            line.find(".mtlx") != std::string::npos) {
                     std::string ap = ExtractUsdAssetPath(rhs);
                     if (!ap.empty()) {
                         sc.mtlxFile = ap;
-                        if (curMatOwner != nullptr) curMatOwner->mtlxFile = ap;
+                        if (curMatOwner() != nullptr) curMatOwner()->mtlxFile = ap;
                     }
                 }
                 p = advancePos;
             }
 
             sc.worldXform = parentXform * sc.localXform;
-            size_t myIdx = allPrims->size();
             allPrims->push_back(sc);
             ParseUsdBlock(src, brace + 1, blockClose, sc.primPath, sc.worldXform, allPrims);
             i = blockClose + 1;
-            (void)myIdx;
         } else {
             size_t nl = src.find('\n', i);
             i = (nl == std::string::npos) ? end : (nl + 1);
@@ -527,16 +520,13 @@ bool LoadUsdFromString(const std::string& content, const std::string& baseDir,
         Vec3f emission{0.0f};
     };
     std::unordered_map<std::string, UsdMatDispInfo> matPathDisp;
-    uint32_t defaultMatId = static_cast<uint32_t>(outScene->materials.size());
-    outScene->materials.push_back(MakePrincipledMaterial(Vec3f(0.7f), 0.0f, 0.4f));
+    uint32_t defaultMatId = outScene->AddMaterial(MakePrincipledMaterial(Vec3f(0.7f), 0.0f, 0.4f));
 
     auto resolveUsdAsset = [&](const std::string& rel) -> std::string {
         if (rel.empty()) return "";
         std::filesystem::path p(rel);
         if (p.is_relative() && !baseDir.empty()) {
-            std::filesystem::path combined = std::filesystem::path(baseDir) / p;
-            if (std::filesystem::exists(combined)) return combined.string();
-            return combined.string();
+            return (std::filesystem::path(baseDir) / p).string();
         }
         return p.string();
     };
@@ -577,15 +567,7 @@ bool LoadUsdFromString(const std::string& content, const std::string& baseDir,
                     gm.clearcoat = s.clearcoat;
                     gm.clearcoatRoughness = s.clearcoatRoughness;
                 }
-                uint32_t newMatId = static_cast<uint32_t>(outScene->materials.size());
-                matPathToId[s.primPath] = newMatId;
-                outScene->materials.push_back(gm);
-                if (!outScene->materialExt.empty() &&
-                    outScene->materialExt.size() < outScene->materials.size()) {
-                    GpuMaterialExt defExt{};
-                    InitDefaultMaterialExt(&defExt);
-                    outScene->materialExt.resize(outScene->materials.size(), defExt);
-                }
+                matPathToId[s.primPath] = outScene->AddMaterial(gm);
             }
             if (!mdi.mapPath.empty() || Luminance(mdi.emission) > 0.0f) {
                 matPathDisp[s.primPath] = mdi;
@@ -824,42 +806,12 @@ bool LoadUsdFromString(const std::string& content, const std::string& baseDir,
             const std::string goboRel =
                 !s.goboFile.empty() ? s.goboFile : (s.hasConeAngle ? s.rectTexFile : "");
             if (!s.iesFile.empty()) {
-                std::string iesPath = resolveAsset(s.iesFile);
-                HostTexture iesTex;
-                IESProfileInfo info{};
-                if (LoadIESProfileFromFile(iesPath, &iesTex, nullptr, &info, 0.0f, baseDir)) {
-                    int32_t texId = static_cast<int32_t>(outScene->textures.size());
-                    outScene->textures.push_back(std::move(iesTex));
-                    pl.SetProfileTexId(texId);
-                    pl.flags |= kPunctualFlagScalarProfile;
-                    if (s.iesNormalize) {
-                        pl.colorIntensity =
-                            pl.colorIntensity * (1.0f / std::max(1e-6f, info.fluxScale));
-                    } else {
-                        pl.colorIntensity *= info.tiltMultiplier;
-                    }
-                }
+                (void)AttachIESProfileToLight(outScene, &pl, resolveAsset(s.iesFile), baseDir, 0.0f,
+                                              s.iesNormalize);
             } else if (!goboRel.empty()) {
-                std::string goboPath = resolveAsset(goboRel);
-                HostTexture goboTex;
-                if (LoadTextureFromFile(goboPath, true, &goboTex)) {
-                    goboTex.wrap = TextureWrap::kBlack;
-                    goboTex.wrapV = TextureWrap::kBlack;
-                    float texAspect = (goboTex.height > 0u) ? (static_cast<float>(goboTex.width) /
-                                                               static_cast<float>(goboTex.height))
-                                                            : 1.0f;
-                    int32_t texId = static_cast<int32_t>(outScene->textures.size());
-                    outScene->textures.push_back(std::move(goboTex));
-                    pl.SetProfileTexId(texId);
-                    pl.type = static_cast<uint32_t>(PunctualLightType::kSpot);
-                    pl.flags |= kPunctualFlagGobo;
-                    pl.goboAspect = s.hasGoboAspect ? std::max(1e-4f, s.goboAspect) : texAspect;
-                    pl.goboRollRad = Radians(s.goboRollDeg);
-                    if (!s.hasConeAngle) {
-                        pl.cosOuter = std::cos(Radians(45.0f));
-                        pl.cosInner = pl.cosOuter;
-                    }
-                }
+                (void)AttachGoboTextureToLight(outScene, &pl, resolveAsset(goboRel),
+                                               s.hasGoboAspect, s.goboAspect, s.goboRollDeg,
+                                               !s.hasConeAngle, 90.0f);
             }
             outScene->punctualLights.push_back(pl);
         } else if (s.type == "PortalLight") {
@@ -996,7 +948,7 @@ bool LoadUsdFromString(const std::string& content, const std::string& baseDir,
         }
     }
 
-    return !outScene->mesh.geom.empty() || !outScene->media.empty();
+    return outScene->HasRenderableContent();
 }
 
 bool LoadUsdScene(const std::string& path, SceneData* outScene) {

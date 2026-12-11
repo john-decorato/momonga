@@ -1,4 +1,5 @@
 #include "scene/loaders/mtlx_loader.hpp"
+#include "core/io_utils.hpp"
 
 #include "scene/scene.hpp"
 
@@ -16,12 +17,6 @@ namespace pbrt {
 
 namespace {
 
-std::string ToLowerStr(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
-}
-
 std::string ExtractXmlTagName(const std::string& tag) {
     size_t i = 0u;
     while (i < tag.size() && std::isspace(static_cast<unsigned char>(tag[i])))
@@ -30,7 +25,7 @@ std::string ExtractXmlTagName(const std::string& tag) {
     if (i < tag.size() && tag[i] == '/') ++i;
     while (i < tag.size() && !std::isspace(static_cast<unsigned char>(tag[i])) && tag[i] != '/')
         ++i;
-    return ToLowerStr(tag.substr(start, i - start));
+    return ToLowerAscii(tag.substr(start, i - start));
 }
 
 bool IsSelfClosingTag(const std::string& tag) {
@@ -212,12 +207,12 @@ bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat,
                 if (!curNodeGraph.empty()) graphOutFiles[curNodeGraph] = val;
             } else if (!curDispNode.empty()) {
                 ParsedDispNode& dn = dispNodes[curDispNode];
-                std::string lowName = ToLowerStr(name);
+                std::string lowName = ToLowerAscii(name);
                 if (lowName == "displacement" || lowName == "vector" || lowName == "height") {
                     if (!nodename.empty()) dn.mapRefNode = nodename;
                     if (!nodegraph.empty()) dn.mapRefGraph = nodegraph;
                     if (!output.empty()) dn.mapRefOutput = output;
-                    std::string typeAttr = ToLowerStr(ExtractXmlAttr(tag, "type"));
+                    std::string typeAttr = ToLowerAscii(ExtractXmlAttr(tag, "type"));
                     if (typeAttr == "vector3") dn.isVector = true;
                     if (!val.empty() && nodename.empty() && nodegraph.empty()) {
                         char* endPtr = nullptr;
@@ -233,7 +228,7 @@ bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat,
                 } else if (lowName == "midlevel" && !val.empty()) {
                     dn.midlevel = ParseFloatAttr(val, dn.midlevel);
                 } else if (lowName == "space" && !val.empty()) {
-                    dn.vectorObjectSpace = (ToLowerStr(val) == "object");
+                    dn.vectorObjectSpace = (ToLowerAscii(val) == "object");
                 }
             } else if (inSurfaceMat && name == "displacementshader" && !nodename.empty()) {
                 matDispShaderName = nodename;
@@ -332,7 +327,7 @@ bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat,
         } else if (inputs.count("subsurface_mode") > 0) {
             sssType = inputs["subsurface_mode"];
         }
-        sssType = ToLowerStr(sssType);
+        sssType = ToLowerAscii(sssType);
         if (sssType == "diffusion" || sssType == "burley") {
             matExt.sssMode = 2u;
         } else if (sssType == "standard" || sssType == "classical") {
@@ -453,20 +448,11 @@ uint32_t AppendMaterialXResult(SceneData* scene, const MaterialXResult& mres) {
             }
         }
     }
-    scene->materials.push_back(gm);
-    if (!extras.empty()) {
-        scene->materials.insert(scene->materials.end(), extras.begin(), extras.end());
+    const uint32_t id = scene->AddMaterial(gm, &mres.materialExt);
+    for (const GpuMaterial& em : extras) {
+        scene->AddMaterial(em);
     }
-    GpuMaterialExt defExt{};
-    InitDefaultMaterialExt(&defExt);
-    if (scene->materialExt.size() <= newMatId) {
-        scene->materialExt.resize(static_cast<size_t>(newMatId) + 1u, defExt);
-    }
-    scene->materialExt[newMatId] = mres.materialExt;
-    if (scene->materialExt.size() < scene->materials.size()) {
-        scene->materialExt.resize(scene->materials.size(), defExt);
-    }
-    return newMatId;
+    return id;
 }
 
 } // namespace pbrt

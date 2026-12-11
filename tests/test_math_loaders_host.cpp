@@ -5763,6 +5763,78 @@ def Mesh "Cube" {
     TEST_ASSERT(cliScene.triMotion.empty() && cliScene.animation.deformBindings.empty(),
                 "ApplySceneGeometryOverrides did not clear stale motion/deformBindings on subdiv");
 
+    // Verify SceneData parallel material sidecars, textured-emissive power, DDS EnsureRgbaLinear
+    // clearing, and multi-shader USD parsing (dangling curMatOwner regression guard)
+    {
+        SceneData sd;
+        GpuMaterial m0 = MakeMatteMaterial(Vec3f(0.4f));
+        GpuMaterial m1 = MakeMatteMaterial(Vec3f(0.0f));
+        m1.emissiveTexId = 0;
+        const uint32_t id0 = sd.AddMaterial(m0);
+        GpuMaterialSpectral sp1{};
+        sp1.albedoSpdId = 3;
+        const uint32_t id1 = sd.AddMaterial(m1, nullptr, &sp1);
+        GpuMaterialExt& ext1 = sd.EnsureMaterialExt(id1);
+        ext1.emissionColor = Vec3f(0.0f);
+        ext1.emissionScale = 1.0f;
+        const uint32_t id2 = sd.CloneMaterial(id1);
+        TEST_ASSERT(id0 == 0u && id1 == 1u && id2 == 2u && sd.materials.size() == 3u &&
+                        sd.materialExt.size() == 3u && sd.materialSpectral.size() == 3u &&
+                        sd.materialSpectral[id2].albedoSpdId == 3,
+                    "SceneData::AddMaterial/EnsureMaterialExt/CloneMaterial misaligned sidecars");
+
+        Vec3f emRad(0.0f);
+        int32_t emTex = -1;
+        bool ds = false;
+        TEST_ASSERT(ResolveMaterialEmission(sd, id1, &emRad, &emTex, &ds) && emTex == 0 &&
+                        Luminance(emRad) > 0.5f,
+                    "ResolveMaterialEmission failed on textured emissive material");
+        GpuAreaLight al = MakeTriangleAreaLight(
+            Point3f(0.0f, 0.0f, 0.0f), Point3f(1.0f, 0.0f, 0.0f), Point3f(0.0f, 1.0f, 0.0f),
+            Normal3f(0.0f, 0.0f, 1.0f), 0.5f, Vec2f(0.0f), Vec2f(1.0f, 0.0f), Vec2f(0.0f, 1.0f),
+            Vec3f(0.0f), 0, false);
+        TEST_ASSERT(al.power > 1.0f,
+                    "MakeTriangleAreaLight produced zero power for textured emissive triangle");
+
+        HostTexture compTex;
+        compTex.width = 4u;
+        compTex.height = 4u;
+        compTex.bcFormat = CompressedTexFormat::kBC1;
+        compTex.bcData.assign(8u, 0xFFu);
+        compTex.bcMips.push_back(CompressedMipSlice{4u, 4u, 0u, 8u});
+        TEST_ASSERT(compTex.HasCompressed(), "Expected valid compressed test texture");
+        compTex.EnsureRgbaLinear();
+        TEST_ASSERT(compTex.HasRgbaLinear() && !compTex.HasCompressed(),
+                    "HostTexture::EnsureRgbaLinear must clear compressed bcData/bcFormat");
+
+        std::string usdMultiShader = R"(#usda 1.0
+def Scope "Looks" {
+    def Material "MultiShaderMat" {
+        def Shader "Dummy0" { float inputs:roughness = 0.25 }
+        def Shader "Dummy1" { float inputs:metallic = 0.8 }
+        def Shader "Dummy2" { color3f inputs:diffuseColor = (0.1, 0.6, 0.9) }
+        def Shader "Dummy3" { float inputs:clearcoat = 0.5 }
+        def Shader "Dummy4" { float inputs:ior = 1.65 }
+        def Shader "Dummy5" { float inputs:displacementScale = 0.12 }
+    }
+}
+def Mesh "Tri" {
+    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    rel material:binding = </Looks/MultiShaderMat>
+}
+)";
+        SceneData usdSc;
+        TEST_ASSERT(LoadUsdFromString(usdMultiShader, "", &usdSc) && usdSc.materials.size() >= 2u,
+                    "LoadUsdFromString failed on multi-shader Material");
+        const GpuMaterial& um = usdSc.materials[1];
+        TEST_ASSERT(
+            std::fabs(um.albedo.z - 0.9f) < 1e-3f && std::fabs(um.metallic - 0.8f) < 1e-3f &&
+                std::fabs(um.clearcoat - 0.5f) < 1e-3f,
+            "LoadUsdFromString lost material properties across sibling Shader reallocations");
+    }
+
     std::printf("[PASS] TestP31SubdivDisplaceAndLoadersOracle "
                 "(ccRadius[smooth=%.3f semi=%.3f sharp=%.3f] seamGap=%.2e "
                 "adapt[near=%u far=%u tJunc=%u] cornellLights[%zu->%zu])\n",

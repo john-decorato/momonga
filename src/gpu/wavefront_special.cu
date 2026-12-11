@@ -324,6 +324,11 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredStackedNeeKernel(
         Vec3f wo = DecodeOctUnit(q.woOct[i]);
         Normal3f ng = DecodeOctUnit(q.ngOct[i]);
         Normal3f ns = DecodeOctUnit(q.nsOct[i]);
+        Vec2f uv(q.uvX[i], q.uvY[i]);
+        uint32_t dpduOct = ((matIdFlags & kMatFlagHasTangent) != 0u) ? q.dpduOct[i] : 0u;
+        float4 uvGrad = LoadMaterialUvGrad(q, i);
+        GpuMaterial topMat{};
+        ResolveLayeredTopTextures(scene, matId, matIdFlags, uv, uvGrad, ng, &topMat, &ns, &dpduOct);
         if (Dot(ng, wo) < 0.0f) ng = -ng;
         if (Dot(ns, wo) < 0.0f) ns = -ns;
 
@@ -356,7 +361,7 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredStackedNeeKernel(
         const GpuMaterial* innerPtr =
             ResolveLayeredInnerBottomPtr(botRef, scene.materials, &innerFallback);
         LayeredEvalCtx lctx{
-            &topRef,           &botRef,  nullptr, scene.dielectricELut,   scene.dielectricEAvgLut,
+            &topMat,           &botRef,  nullptr, scene.dielectricELut,   scene.dielectricEAvgLut,
             scene.sheenLtcLut, innerPtr, eta1,    kDefaultLayeredSamples, kDefaultLayeredMaxDepth};
         uint32_t layerSeed = HashCombine(seed, sampleIdx * 0x9E3779B9u + 0x7F4A7C15u);
         float4 lr = EvalLayeredLevel1(&lctx, woLocal, wiLocal, layerSeed);
@@ -421,36 +426,10 @@ __global__ __launch_bounds__(128, 2) void SampleLayeredBounceKernel(
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
 
-        const GpuMaterialExt* matExtPtr =
-            (scene.materialExt != nullptr && (mat.flags & kMatFlagHasExt) != 0u)
-                ? &scene.materialExt[matId]
-                : nullptr;
-        bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
+        const bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
         uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
-
         float4 uvGrad = LoadMaterialUvGrad(q, i);
-        if (scene.textureCount > 0u) {
-            if (mat.normalTexId >= 0 || mat.bumpTexId >= 0 ||
-                (matExtPtr != nullptr && matExtPtr->coatNormalTexId >= 0)) {
-                ApplySurfaceNormalAndBump(scene, mat, matExtPtr, matIdFlags, uv, uvGrad, ng,
-                                          dpduOct, &ns);
-            }
-            if (mat.roughMetalTexId >= 0 &&
-                static_cast<uint32_t>(mat.roughMetalTexId) < scene.textureCount) {
-                float4 rm = SampleTexGradDev(scene, mat.roughMetalTexId, uv.x, uv.y, uvGrad);
-                if ((mat.flags & kMatFlagAnisoRoughTex) != 0u) {
-                    mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
-                    mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.x);
-                } else {
-                    mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
-                    mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.y);
-                }
-            }
-            if (matExtPtr != nullptr) {
-                ApplyMaterialExtTextures(scene, matExtPtr, uv, uvGrad, ns, &mat,
-                                         hasTangent ? &dpduOct : nullptr, nullptr);
-            }
-        }
+        ResolveLayeredTopTextures(scene, matId, matIdFlags, uv, uvGrad, ng, &mat, &ns, &dpduOct);
 
         uint32_t botId = 0xFFFFFFFFu;
         GpuMaterial botMat{};
@@ -707,6 +686,9 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                 } else if ((mat.flags & kMatFlagClearcoatTex) != 0u) {
                     float ccTex = SampleTexGradDev(scene, mat.extraTexId, uv.x, uv.y, uvGrad).x;
                     mat.clearcoat = Clamp(mat.clearcoat * ccTex, 0.0f, 1.0f);
+                } else if ((mat.flags & kMatFlagSheenTex) != 0u) {
+                    float4 shTex = SampleTexGradDev(scene, mat.extraTexId, uv.x, uv.y, uvGrad);
+                    mat.sheenColor *= Vec3f(shTex.x, shTex.y, shTex.z);
                 }
             }
             if (matExtPtr != nullptr) {

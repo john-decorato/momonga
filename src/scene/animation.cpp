@@ -1,5 +1,6 @@
 #include "scene/animation.hpp"
 
+#include "accel/gpu_skinning.cuh"
 #include "scene/scene.hpp"
 #include "scene/scene_geometry.hpp"
 
@@ -328,41 +329,6 @@ Vec4f OrthogonalizeTangent(const Vec3f& tIn, const Normal3f& nUnit, float wSign)
         tProj = Normalize(Cross(fallback, Vec3f(nUnit.x, nUnit.y, nUnit.z)));
     }
     return Vec4f(tProj.x, tProj.y, tProj.z, (wSign < 0.0f) ? -1.0f : 1.0f);
-}
-
-struct CpuJointDualQuat {
-    float qr[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    float qd[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    Vec3f scale{1.0f, 1.0f, 1.0f};
-    bool hasScale = false;
-};
-
-CpuJointDualQuat BuildJointDualQuat(const Mat4f& jm) {
-    GpuDecomposedTransform d = DecomposeAffine3x4ToSRT(jm.m.data(), 0.0f);
-    CpuJointDualQuat dq{};
-    dq.qr[0] = d.qx;
-    dq.qr[1] = d.qy;
-    dq.qr[2] = d.qz;
-    dq.qr[3] = d.qw;
-    NormalizeQuat(dq.qr);
-
-    const float tx = d.tx;
-    const float ty = d.ty;
-    const float tz = d.tz;
-    const float rx = dq.qr[0];
-    const float ry = dq.qr[1];
-    const float rz = dq.qr[2];
-    const float rw = dq.qr[3];
-
-    dq.qd[0] = 0.5f * (tx * rw + ty * rz - tz * ry);
-    dq.qd[1] = 0.5f * (-tx * rz + ty * rw + tz * rx);
-    dq.qd[2] = 0.5f * (tx * ry - ty * rx + tz * rw);
-    dq.qd[3] = 0.5f * (-tx * rx - ty * ry - tz * rz);
-
-    dq.scale = Vec3f(d.sx, d.sy, d.sz);
-    dq.hasScale = (std::fabs(d.sx - 1.0f) > 1e-4f || std::fabs(d.sy - 1.0f) > 1e-4f ||
-                   std::fabs(d.sz - 1.0f) > 1e-4f);
-    return dq;
 }
 
 } // namespace
@@ -888,18 +854,12 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
                 break;
             case AnimPropertyTarget::kMaterialEmissive:
                 if (idx < scene->materials.size()) {
-                    GpuMaterialExt defExt{};
-                    InitDefaultMaterialExt(&defExt);
-                    if (scene->materialExt.size() < scene->materials.size()) {
-                        scene->materialExt.resize(scene->materials.size(), defExt);
-                    }
-                    const float prevLum = Luminance(scene->materialExt[idx].emissionColor *
-                                                    scene->materialExt[idx].emissionScale);
+                    GpuMaterialExt& ext = scene->EnsureMaterialExt(idx);
+                    const float prevLum = Luminance(ext.emissionColor * ext.emissionScale);
                     Vec3f em(std::max(0.0f, val[0]), std::max(0.0f, val[1]),
                              std::max(0.0f, val[2]));
-                    scene->materialExt[idx].emissionColor = em;
-                    scene->materials[idx].flags |= kMatFlagHasExt;
-                    const Vec3f scaledEm = em * scene->materialExt[idx].emissionScale;
+                    ext.emissionColor = em;
+                    const Vec3f scaledEm = em * ext.emissionScale;
                     const float emLum = Luminance(scaledEm);
                     bool needAreaLightRefresh = false;
                     for (size_t ti = 0; ti < scene->mesh.shading.size(); ++ti) {
@@ -1010,11 +970,11 @@ AnimEvalDirtyFlags EvaluateSceneAnimation(SceneData* scene, float timeSec) {
         const std::vector<Mat4f>& jointMats = eval.jointMats;
         const std::vector<float>& mWeights = eval.morphWeights;
 
-        std::vector<CpuJointDualQuat> jointDqs;
+        std::vector<GpuJointDualQuat> jointDqs;
         if (useDqs && !jointMats.empty()) {
             jointDqs.resize(jointMats.size());
             for (size_t j = 0; j < jointMats.size(); ++j) {
-                jointDqs[j] = BuildJointDualQuat(jointMats[j]);
+                jointDqs[j] = PackGpuJointDualQuatFrom3x4(jointMats[j].m.data());
             }
         }
 
@@ -1066,7 +1026,7 @@ AnimEvalDirtyFlags EvaluateSceneAnimation(SceneData* scene, float timeSec) {
                         for (int k = 0; k < 8; ++k) {
                             const float w = rv.weights[k];
                             if (w <= 0.0f || rv.joints[k] >= jointDqs.size()) continue;
-                            const CpuJointDualQuat& jdq = jointDqs[rv.joints[k]];
+                            const GpuJointDualQuat& jdq = jointDqs[rv.joints[k]];
                             const float dot = qRef[0] * jdq.qr[0] + qRef[1] * jdq.qr[1] +
                                               qRef[2] * jdq.qr[2] + qRef[3] * jdq.qr[3];
                             const float sgn = (dot < 0.0f) ? -1.0f : 1.0f;
@@ -1075,8 +1035,8 @@ AnimEvalDirtyFlags EvaluateSceneAnimation(SceneData* scene, float timeSec) {
                                 bR[c] += sw * jdq.qr[c];
                                 bD[c] += sw * jdq.qd[c];
                             }
-                            bS += jdq.scale * w;
-                            if (jdq.hasScale) anyScale = true;
+                            bS += Vec3f(jdq.scale[0], jdq.scale[1], jdq.scale[2]) * w;
+                            if (jdq.hasScale > 0.5f) anyScale = true;
                             wSum += w;
                         }
                         if (wSum > 1e-6f) {

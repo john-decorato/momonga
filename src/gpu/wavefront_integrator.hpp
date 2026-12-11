@@ -42,6 +42,19 @@ enum class AOVViewMode : int {
     kVolumeScatter = 15,
 };
 
+constexpr float DefaultFilterRadius(PixelFilterType type) {
+    switch (type) {
+    case PixelFilterType::kBox:
+        return 0.5f;
+    case PixelFilterType::kMitchell:
+        return 2.0f;
+    case PixelFilterType::kGaussian:
+    case PixelFilterType::kBlackmanHarris:
+    default:
+        return 1.5f;
+    }
+}
+
 struct RenderSettings {
     int maxDepth = 8;
     int volumeMaxDepth = 8;
@@ -103,15 +116,19 @@ public:
     void Resize(uint32_t width, uint32_t height);
     void ResetFilm();
     void ResetFilmAsync();
-    void ClearRestirHistory() {
+    void ClearRestirHistoryAsync() {
         hasPrevRestirFrame_ = false;
         hasPrevGiFrame_ = false;
         hasPrevFrameCam_ = false;
         hasLastFrameCam_ = false;
         restirGiSampleActive_ = false;
         restirGbWrittenThisSample_ = false;
-        film_.linearMotion.Zero();
-        guidingGrid_.Reset();
+        film_.linearMotion.ZeroAsync(stream_);
+        guidingGrid_.ResetAsync(stream_);
+    }
+    void ClearRestirHistory() {
+        ClearRestirHistoryAsync();
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
     void SyncMotionCamera() {
         if (hasLastFrameCam_) {

@@ -1,4 +1,5 @@
 #include "lights/ies_loader.hpp"
+#include "core/io_utils.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -12,23 +13,6 @@
 namespace pbrt {
 
 namespace {
-
-std::string TrimWhitespace(const std::string& s) {
-    size_t b = 0;
-    while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])) != 0)
-        ++b;
-    size_t e = s.size();
-    while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])) != 0)
-        --e;
-    return s.substr(b, e - b);
-}
-
-std::string ToUpperAscii(std::string s) {
-    for (char& ch : s) {
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    }
-    return s;
-}
 
 bool ParseTiltStream(std::istream& in, float tiltDeg, float* outMultiplier) {
     float lampToLuminaireGeom = 0.0f;
@@ -190,12 +174,12 @@ bool LoadIESProfileFromMemoryImpl(const std::string& text, HostTexture* outTex,
     bool foundTilt = false;
     std::string tiltVal;
     while (std::getline(iss, line)) {
-        std::string trimmed = TrimWhitespace(line);
+        std::string trimmed = TrimAscii(line);
         if (trimmed.empty()) continue;
         std::string upper = ToUpperAscii(trimmed);
         if (upper.rfind("TILT=", 0) == 0) {
             foundTilt = true;
-            tiltVal = TrimWhitespace(trimmed.substr(5));
+            tiltVal = TrimAscii(trimmed.substr(5));
             break;
         }
     }

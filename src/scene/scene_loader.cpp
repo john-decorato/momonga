@@ -1,4 +1,5 @@
 #include "scene/scene_loader.hpp"
+#include "core/io_utils.hpp"
 
 #include "camera/lens_presets.hpp"
 #include "core/transform.hpp"
@@ -45,19 +46,15 @@ bool LoadRawSceneFromFile(const std::string& path, SceneData* outScene) {
     } else if (ext == ".usda") {
         ok = LoadUsdScene(path, outScene);
     } else if (ext == ".ply") {
-        uint32_t matId = static_cast<uint32_t>(outScene->materials.size());
-        outScene->materials.push_back(
-            MakePrincipledMaterial(Vec3f(0.75f, 0.72f, 0.68f), 0.1f, 0.35f));
+        uint32_t matId =
+            outScene->AddMaterial(MakePrincipledMaterial(Vec3f(0.75f, 0.72f, 0.68f), 0.1f, 0.35f));
         ok = LoadPlyMesh(path, Mat4f::Identity(), matId, Vec3f(0.0f), outScene);
     } else {
         std::fprintf(stderr, "[SceneLoader] Unsupported file extension: %s\n", ext.c_str());
         return false;
     }
 
-    if (!ok || (outScene->mesh.geom.empty() && outScene->instances.empty() &&
-                outScene->groupInstances.empty() && outScene->curves.empty() &&
-                outScene->spherePrims.empty() && outScene->analyticPrims.empty() &&
-                outScene->media.empty())) {
+    if (!ok || !outScene->HasRenderableContent()) {
         std::fprintf(stderr, "[SceneLoader] Failed to load geometry from %s\n", path.c_str());
         return false;
     }
@@ -65,14 +62,7 @@ bool LoadRawSceneFromFile(const std::string& path, SceneData* outScene) {
 }
 
 bool MaterialIsEmissiveHost(const SceneData& scene, uint32_t matId) {
-    if (matId < scene.materialExt.size()) {
-        const GpuMaterialExt& ext = scene.materialExt[matId];
-        if (Luminance(ext.emissionColor * ext.emissionScale) > 0.0f) return true;
-    }
-    if (matId < scene.materials.size() && scene.materials[matId].emissiveTexId >= 0) {
-        return true;
-    }
-    return false;
+    return ResolveMaterialEmission(scene, matId, nullptr, nullptr, nullptr);
 }
 
 bool HasInstancedAreaLights(const SceneData& scene) {
@@ -140,8 +130,6 @@ void PromoteTriangleAreaLightEmissionsToMaterials(SceneData* scene) {
             matHasNonEmissive[ts.matId] = 1u;
         }
     }
-    GpuMaterialExt defExt{};
-    InitDefaultMaterialExt(&defExt);
     std::unordered_map<uint64_t, uint32_t> clonedEmissiveMat;
 
     for (TriShading& ts : scene->mesh.shading) {
@@ -153,12 +141,9 @@ void PromoteTriangleAreaLightEmissionsToMaterials(SceneData* scene) {
         if (Luminance(al.radiance) <= 0.0f) continue;
 
         if (ts.matId < scene->materials.size() && matHasNonEmissive[ts.matId] == 0u) {
-            if (scene->materialExt.size() < scene->materials.size()) {
-                scene->materialExt.resize(scene->materials.size(), defExt);
-            }
-            scene->materialExt[ts.matId].emissionColor = al.radiance;
-            scene->materialExt[ts.matId].emissionScale = 1.0f;
-            scene->materials[ts.matId].flags |= kMatFlagHasExt;
+            GpuMaterialExt& ext = scene->EnsureMaterialExt(ts.matId);
+            ext.emissionColor = al.radiance;
+            ext.emissionScale = 1.0f;
         } else if (ts.matId < scene->materials.size()) {
             uint64_t key = (static_cast<uint64_t>(ts.matId) << 32u) ^
                            static_cast<uint64_t>(std::llround(Luminance(al.radiance) * 1000.0));
@@ -166,26 +151,10 @@ void PromoteTriangleAreaLightEmissionsToMaterials(SceneData* scene) {
             if (cit != clonedEmissiveMat.end()) {
                 ts.matId = cit->second;
             } else {
-                if (scene->materialExt.size() < scene->materials.size()) {
-                    scene->materialExt.resize(scene->materials.size(), defExt);
-                }
-                uint32_t newMatId = static_cast<uint32_t>(scene->materials.size());
-                GpuMaterial m = scene->materials[ts.matId];
-                m.flags |= kMatFlagHasExt;
-                GpuMaterialExt ex = scene->materialExt[ts.matId];
+                const uint32_t newMatId = scene->CloneMaterial(ts.matId);
+                GpuMaterialExt& ex = scene->EnsureMaterialExt(newMatId);
                 ex.emissionColor = al.radiance;
                 ex.emissionScale = 1.0f;
-                scene->materials.push_back(m);
-                scene->materialExt.push_back(ex);
-                if (!scene->materialSpectral.empty()) {
-                    GpuMaterialSpectral ms = (ts.matId < scene->materialSpectral.size())
-                                                 ? scene->materialSpectral[ts.matId]
-                                                 : GpuMaterialSpectral{};
-                    if (scene->materialSpectral.size() < newMatId) {
-                        scene->materialSpectral.resize(newMatId, GpuMaterialSpectral{});
-                    }
-                    scene->materialSpectral.push_back(ms);
-                }
                 clonedEmissiveMat[key] = newMatId;
                 ts.matId = newMatId;
             }
@@ -194,6 +163,55 @@ void PromoteTriangleAreaLightEmissionsToMaterials(SceneData* scene) {
 }
 
 } // namespace
+
+bool AttachIESProfileToLight(SceneData* scene, GpuPunctualLight* pl, const std::string& iesPath,
+                             const std::string& baseDir, float tiltDeg, bool normalizeFlux) {
+    if (scene == nullptr || pl == nullptr || iesPath.empty()) return false;
+    HostTexture iesTex;
+    IESProfileInfo info{};
+    if (!LoadIESProfileFromFile(iesPath, &iesTex, nullptr, &info, tiltDeg, baseDir)) {
+        return false;
+    }
+    const int32_t texId = static_cast<int32_t>(scene->textures.size());
+    scene->textures.push_back(std::move(iesTex));
+    pl->SetProfileTexId(texId);
+    pl->flags |= kPunctualFlagScalarProfile;
+    if (normalizeFlux) {
+        pl->colorIntensity = pl->colorIntensity * (1.0f / std::max(1e-6f, info.fluxScale));
+    } else {
+        pl->colorIntensity *= info.tiltMultiplier;
+    }
+    return true;
+}
+
+bool AttachGoboTextureToLight(SceneData* scene, GpuPunctualLight* pl, const std::string& goboPath,
+                              bool hasCustomAspect, float customAspect, float rollDeg,
+                              bool ensureSpotCone, float defaultFovDeg) {
+    if (scene == nullptr || pl == nullptr || goboPath.empty()) return false;
+    HostTexture goboTex;
+    if (!LoadTextureFromFile(goboPath, true, &goboTex)) {
+        return false;
+    }
+    goboTex.wrap = TextureWrap::kBlack;
+    goboTex.wrapV = TextureWrap::kBlack;
+    const float texAspect =
+        (goboTex.height > 0u)
+            ? (static_cast<float>(goboTex.width) / static_cast<float>(goboTex.height))
+            : 1.0f;
+    const int32_t texId = static_cast<int32_t>(scene->textures.size());
+    scene->textures.push_back(std::move(goboTex));
+    pl->SetProfileTexId(texId);
+    pl->type = static_cast<uint32_t>(PunctualLightType::kSpot);
+    pl->flags |= kPunctualFlagGobo;
+    pl->goboAspect = hasCustomAspect ? std::max(1e-4f, customAspect) : texAspect;
+    pl->goboRollRad = Radians(rollDeg);
+    if (ensureSpotCone) {
+        const float fovDeg = std::clamp(defaultFovDeg, 0.1f, 179.0f);
+        pl->cosOuter = std::cos(Radians(0.5f * fovDeg));
+        pl->cosInner = pl->cosOuter;
+    }
+    return true;
+}
 
 void FinalizeLoadedScene(SceneData* outScene) {
     if (outScene == nullptr) return;
@@ -345,14 +363,6 @@ bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sce
         }
     }
     if (!opt.iesFile.empty()) {
-        HostTexture iesTex;
-        IESProfileInfo info{};
-        if (!LoadIESProfileFromFile(opt.iesFile, &iesTex, nullptr, &info, opt.iesTiltDeg)) {
-            std::fprintf(stderr, "Failed to load IES profile '%s'\n", opt.iesFile.c_str());
-            return false;
-        }
-        int32_t texId = static_cast<int32_t>(sceneData->textures.size());
-        sceneData->textures.push_back(std::move(iesTex));
         GpuPunctualLight pl{};
         pl.type = static_cast<uint32_t>(PunctualLightType::kPoint);
         pl.position = Point3f(opt.iesPos.x, opt.iesPos.y, opt.iesPos.z);
@@ -360,40 +370,26 @@ bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sce
             (LengthSquared(opt.iesDir) > 1e-12f) ? Normalize(opt.iesDir) : Vec3f(0.0f, -1.0f, 0.0f);
         Frame f = Frame::FromZ(pl.direction);
         pl.edgeU = f.x;
-        pl.colorIntensity = opt.iesColor * (opt.iesIntensity * info.tiltMultiplier);
-        pl.SetProfileTexId(texId);
-        pl.flags |= kPunctualFlagScalarProfile;
+        pl.colorIntensity = opt.iesColor * opt.iesIntensity;
+        if (!AttachIESProfileToLight(sceneData, &pl, opt.iesFile, "", opt.iesTiltDeg, false)) {
+            std::fprintf(stderr, "Failed to load IES profile '%s'\n", opt.iesFile.c_str());
+            return false;
+        }
         sceneData->punctualLights.push_back(pl);
     }
     if (!opt.goboFile.empty()) {
-        HostTexture goboTex;
-        if (!LoadTextureFromFile(opt.goboFile, true, &goboTex)) {
-            std::fprintf(stderr, "Failed to load gobo texture '%s'\n", opt.goboFile.c_str());
-            return false;
-        }
-        goboTex.wrap = TextureWrap::kBlack;
-        goboTex.wrapV = TextureWrap::kBlack;
-        float texAspect =
-            (goboTex.height > 0u)
-                ? (static_cast<float>(goboTex.width) / static_cast<float>(goboTex.height))
-                : 1.0f;
-        int32_t texId = static_cast<int32_t>(sceneData->textures.size());
-        sceneData->textures.push_back(std::move(goboTex));
         GpuPunctualLight pl{};
-        pl.type = static_cast<uint32_t>(PunctualLightType::kSpot);
-        pl.flags |= kPunctualFlagGobo;
         pl.position = Point3f(opt.goboPos.x, opt.goboPos.y, opt.goboPos.z);
         pl.direction = (LengthSquared(opt.goboDir) > 1e-12f) ? Normalize(opt.goboDir)
                                                              : Vec3f(0.0f, -1.0f, 0.0f);
         Frame f = Frame::FromZ(pl.direction);
         pl.edgeU = f.x;
-        float fovDeg = std::clamp(opt.goboFovDeg, 0.1f, 179.0f);
-        pl.cosOuter = std::cos(Radians(0.5f * fovDeg));
-        pl.cosInner = pl.cosOuter;
-        pl.goboAspect = opt.hasGoboAspect ? std::max(1e-4f, opt.goboAspect) : texAspect;
-        pl.goboRollRad = Radians(opt.goboRollDeg);
         pl.colorIntensity = opt.goboColor * opt.goboIntensity;
-        pl.SetProfileTexId(texId);
+        if (!AttachGoboTextureToLight(sceneData, &pl, opt.goboFile, opt.hasGoboAspect,
+                                      opt.goboAspect, opt.goboRollDeg, true, opt.goboFovDeg)) {
+            std::fprintf(stderr, "Failed to load gobo texture '%s'\n", opt.goboFile.c_str());
+            return false;
+        }
         sceneData->punctualLights.push_back(pl);
     }
     if (opt.fogDensity > 0.0f) {
@@ -435,10 +431,7 @@ bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sce
                               std::fabs(opt.volumeScale.y - 1.0f) > 1e-6f ||
                               std::fabs(opt.volumeScale.z - 1.0f) > 1e-6f;
         if (hasXform) {
-            Mat4f xfMat = Mat4f::Translate(opt.volumePos) *
-                          Mat4f::Rotate(opt.volumeRotDeg.z, Vec3f(0.0f, 0.0f, 1.0f)) *
-                          Mat4f::Rotate(opt.volumeRotDeg.y, Vec3f(0.0f, 1.0f, 0.0f)) *
-                          Mat4f::Rotate(opt.volumeRotDeg.x, Vec3f(1.0f, 0.0f, 0.0f)) *
+            Mat4f xfMat = Mat4f::Translate(opt.volumePos) * Mat4f::FromEulerZYX(opt.volumeRotDeg) *
                           Mat4f::Scale(opt.volumeScale);
             float m3x4[12];
             for (int r = 0; r < 3; ++r) {
@@ -456,17 +449,29 @@ bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sce
     return true;
 }
 
-void ApplySceneAnimationOverrides(SceneData* scene, const SceneGeometryCliOverrides& ov) {
-    if (scene == nullptr) return;
-    std::string modeLow = ov.skinningMode;
-    std::transform(modeLow.begin(), modeLow.end(), modeLow.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+SkinningMode ParseSkinningMode(const std::string& name) {
+    const std::string modeLow = ToLowerAscii(name);
     if (modeLow == "dqs" || modeLow == "dual-quat" || modeLow == "dual_quat" ||
         modeLow == "dualquat" || modeLow == "dq") {
-        scene->animation.skinningMode = SkinningMode::kDualQuaternion;
-    } else {
-        scene->animation.skinningMode = SkinningMode::kLinearBlend;
+        return SkinningMode::kDualQuaternion;
     }
+    return SkinningMode::kLinearBlend;
+}
+
+SubdivScheme ParseSubdivScheme(const std::string& name) {
+    const std::string lowScheme = ToLowerAscii(name);
+    if (lowScheme == "loop") {
+        return SubdivScheme::kLoop;
+    }
+    if (lowScheme == "none") {
+        return SubdivScheme::kNone;
+    }
+    return SubdivScheme::kCatmullClark;
+}
+
+void ApplySceneAnimationOverrides(SceneData* scene, const SceneGeometryCliOverrides& ov) {
+    if (scene == nullptr) return;
+    scene->animation.skinningMode = ParseSkinningMode(ov.skinningMode);
 
     if (!ov.animClip.empty() && !scene->animation.clips.empty()) {
         bool matchedName = false;
@@ -493,15 +498,7 @@ bool ApplySceneGeometryOverrides(SceneData* scene, const SceneGeometryCliOverrid
                                  uint32_t viewportHeight) {
     if (scene == nullptr) return false;
 
-    std::string lowScheme = ov.subdivScheme;
-    std::transform(lowScheme.begin(), lowScheme.end(), lowScheme.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    SubdivScheme scheme = SubdivScheme::kCatmullClark;
-    if (lowScheme == "loop") {
-        scheme = SubdivScheme::kLoop;
-    } else if (lowScheme == "none") {
-        scheme = SubdivScheme::kNone;
-    }
+    const SubdivScheme scheme = ParseSubdivScheme(ov.subdivScheme);
 
     const bool doSubdiv =
         (scheme != SubdivScheme::kNone) && (ov.subdivLevels > 0u || ov.adaptiveSubdiv);
@@ -1253,6 +1250,76 @@ bool LoadScenesFromFiles(const std::vector<std::string>& paths, SceneData* outSc
         }
     }
     FinalizeLoadedScene(outScene);
+    return true;
+}
+
+bool LoadAndPrepareScene(const SceneSessionLoadParams& params, PreparedSceneSession* out,
+                         SceneData* outPreSubdivSnapshot) {
+    if (out == nullptr) return false;
+    *out = PreparedSceneSession{};
+
+    if (!params.sceneFiles.empty()) {
+        if (!LoadScenesFromFiles(params.sceneFiles, &out->scene)) {
+            if (!params.fallbackToBuiltinOnError) {
+                return false;
+            }
+            out->scene = CreateBuiltinScene(params.builtinScene);
+        }
+    } else {
+        out->scene = CreateBuiltinScene(params.builtinScene);
+    }
+
+    if (!ApplyLightingOverrides(params.lighting, &out->scene)) {
+        if (!params.fallbackToBuiltinOnError) {
+            return false;
+        }
+    }
+    ApplySceneAnimationOverrides(&out->scene, params.geometry);
+    CaptureSceneAnimationMotion(&out->scene, params.animTime, params.camera.shutterTime,
+                                params.camera.shutterOpen, params.camera.shutterClose,
+                                params.camera.hasShutterOpen, params.camera.hasShutterClose,
+                                params.camera.motionSteps);
+
+    out->renderWidth = params.width;
+    out->renderHeight = params.height;
+    if (!params.widthSpecified && !params.heightSpecified && out->scene.hasFilmResolution &&
+        out->scene.filmWidth > 0u && out->scene.filmHeight > 0u) {
+        out->renderWidth = out->scene.filmWidth;
+        out->renderHeight = out->scene.filmHeight;
+    }
+
+    out->activeCameraIdx = 0;
+    out->camera = out->scene.defaultCamera;
+    if (params.camera.cameraIdx >= 0) {
+        if (static_cast<size_t>(params.camera.cameraIdx) < out->scene.cameras.size()) {
+            out->activeCameraIdx = params.camera.cameraIdx;
+            out->camera = out->scene.cameras[static_cast<size_t>(params.camera.cameraIdx)].params;
+        } else {
+            std::fprintf(stderr, "Camera index %d out of range (%zu cameras available)\n",
+                         params.camera.cameraIdx, out->scene.cameras.size());
+            if (!params.fallbackToBuiltinOnError) {
+                return false;
+            }
+        }
+    }
+    ApplyCameraCliOverrides(params.camera, &out->camera);
+    out->scene.defaultCamera = out->camera;
+
+    if (outPreSubdivSnapshot != nullptr) {
+        *outPreSubdivSnapshot = out->scene;
+    }
+
+    if (!ApplySceneGeometryOverrides(&out->scene, params.geometry, out->renderHeight)) {
+        if (!params.fallbackToBuiltinOnError) {
+            return false;
+        }
+    }
+
+    out->resolvedBvhCachePath = params.bvhCachePath;
+    if (out->resolvedBvhCachePath == "auto" && !params.sceneFiles.empty()) {
+        out->resolvedBvhCachePath = params.sceneFiles.front() + ".bvhcache";
+    }
+    out->useGpuLbvh = (params.geometry.bvhBuilder == "lbvh");
     return true;
 }
 

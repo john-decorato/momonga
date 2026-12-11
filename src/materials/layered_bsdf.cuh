@@ -7,14 +7,6 @@
 
 namespace pbrt {
 
-#if defined(__CUDACC__)
-#define PBRT_LAYERED_NOINLINE __host__ __device__ __noinline__ inline
-#elif defined(_MSC_VER)
-#define PBRT_LAYERED_NOINLINE __declspec(noinline) inline
-#else
-#define PBRT_LAYERED_NOINLINE inline
-#endif
-
 constexpr int kDefaultLayeredSamples = 1;
 constexpr int kDefaultLayeredMaxDepth = 8;
 
@@ -113,10 +105,10 @@ PBRT_HD Vec3f EvalLayeredTopFresnelRGB(float cosTheta, float etaI, float etaT,
     return ClampVec(Lerp(Clamp(topMat.iridescence, 0.0f, 1.0f), Vec3f(fDiel), fIrid), 0.0f, 1.0f);
 }
 
-PBRT_LAYERED_NOINLINE float4 EvalLayeredTopInterfacePacked(const GpuMaterial* topMat, float eta1,
-                                                           float eta2, Vec3f wo, Vec3f wi,
-                                                           const float* dielectricELut,
-                                                           const float* dielectricEAvgLut) {
+PBRT_HD_NOINLINE float4 EvalLayeredTopInterfacePacked(const GpuMaterial* topMat, float eta1,
+                                                      float eta2, Vec3f wo, Vec3f wi,
+                                                      const float* dielectricELut,
+                                                      const float* dielectricEAvgLut) {
     if (IsLayeredTopSmooth(*topMat, eta1, eta2)) {
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
@@ -140,11 +132,10 @@ PBRT_HD Vec3f EvalLayeredTopInterface(const GpuMaterial& topMat, float eta1, flo
     return Vec3f(r.x, r.y, r.z);
 }
 
-PBRT_LAYERED_NOINLINE BSDFSample SampleLayeredTopInterface(const GpuMaterial* topMat, float eta1,
-                                                           float eta2, Vec3f wo, Vec2f u,
-                                                           float uChoice,
-                                                           const float* dielectricELut,
-                                                           const float* dielectricEAvgLut) {
+PBRT_HD_NOINLINE BSDFSample SampleLayeredTopInterface(const GpuMaterial* topMat, float eta1,
+                                                      float eta2, Vec3f wo, Vec2f u, float uChoice,
+                                                      const float* dielectricELut,
+                                                      const float* dielectricEAvgLut) {
     BSDFSample s;
     if (fabsf(wo.z) < 1e-6f) return s;
     bool entering = (wo.z > 0.0f);
@@ -188,8 +179,8 @@ PBRT_HD bool IsLeafBottomPureDelta(const GpuMaterial& botMat) {
     return false;
 }
 
-PBRT_LAYERED_NOINLINE float4 EvalLeafBottomBSDFPacked(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
-                                                      float eta2) {
+PBRT_HD_NOINLINE float4 EvalLeafBottomBSDFPacked(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
+                                                 float eta2) {
     const GpuMaterial& botMat = *ctx->botMat;
     auto bType = static_cast<MaterialType>(botMat.type);
     if (bType == MaterialType::kMirror || bType == MaterialType::kInterface) {
@@ -230,8 +221,8 @@ PBRT_LAYERED_NOINLINE float4 EvalLeafBottomBSDFPacked(const LayeredEvalCtx* ctx,
     return make_float4(f.x, f.y, f.z, pdf);
 }
 
-PBRT_LAYERED_NOINLINE BSDFSample SampleLeafBottomBSDFCtx(const LayeredEvalCtx* ctx, Vec3f wo,
-                                                         Vec2f u, float uChoice, float eta2) {
+PBRT_HD_NOINLINE BSDFSample SampleLeafBottomBSDFCtx(const LayeredEvalCtx* ctx, Vec3f wo, Vec2f u,
+                                                    float uChoice, float eta2) {
     const GpuMaterial& botMat = *ctx->botMat;
     auto bType = static_cast<MaterialType>(botMat.type);
     if (bType == MaterialType::kMirror) {
@@ -323,11 +314,11 @@ PBRT_HD const GpuMaterial* ResolveLayeredInnerBottomPtr(const GpuMaterial& botMa
 }
 
 // Forward declarations for non-recursive level-0 (leaf bottom) layered core
-PBRT_LAYERED_NOINLINE float PdfLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi);
-PBRT_LAYERED_NOINLINE float4 EvalLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
-                                               uint32_t seed);
-PBRT_LAYERED_NOINLINE BSDFSample SampleLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec2f u,
-                                                     float uChoice, uint32_t seed);
+PBRT_HD_NOINLINE float PdfLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi);
+PBRT_HD_NOINLINE float4 EvalLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
+                                          uint32_t seed);
+PBRT_HD_NOINLINE BSDFSample SampleLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec2f u,
+                                                float uChoice, uint32_t seed);
 
 template <int kNestLevel> PBRT_HD bool IsLayeredBottomTransmissiveCtx(const LayeredEvalCtx* ctx) {
     const GpuMaterial& botMat = *ctx->botMat;
@@ -356,8 +347,8 @@ PBRT_HD bool IsLayeredBottomPureDeltaCtx(const LayeredEvalCtx* ctx, float eta2) 
 }
 
 // Compact, unbiased level-0 random-walk evaluator for the inner layer of a stacked 2-layer BSDF
-PBRT_LAYERED_NOINLINE float4 EvalLayeredInnerLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
-                                                    uint32_t seed) {
+PBRT_HD_NOINLINE float4 EvalLayeredInnerLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
+                                               uint32_t seed) {
     if (fabsf(wo.z) <= 1e-6f || fabsf(wi.z) <= 1e-6f) {
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
@@ -470,8 +461,8 @@ PBRT_LAYERED_NOINLINE float4 EvalLayeredInnerLevel0(const LayeredEvalCtx* ctx, V
     return make_float4(fTot.x, fTot.y, fTot.z, pdf);
 }
 
-PBRT_LAYERED_NOINLINE float4 EvalLayeredBottomLevel1Packed(const LayeredEvalCtx* ctx, Vec3f wo,
-                                                           Vec3f wi, uint32_t seed, float eta2) {
+PBRT_HD_NOINLINE float4 EvalLayeredBottomLevel1Packed(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
+                                                      uint32_t seed, float eta2) {
     if (static_cast<MaterialType>(ctx->botMat->type) == MaterialType::kLayered &&
         ctx->innerBotMat != nullptr) {
         LayeredEvalCtx innerCtx = *ctx;
@@ -486,9 +477,8 @@ PBRT_LAYERED_NOINLINE float4 EvalLayeredBottomLevel1Packed(const LayeredEvalCtx*
     return EvalLeafBottomBSDFPacked(ctx, wo, wi, eta2);
 }
 
-PBRT_LAYERED_NOINLINE BSDFSample SampleLayeredBottomLevel1(const LayeredEvalCtx* ctx, Vec3f wo,
-                                                           Vec2f u, float uChoice, uint32_t seed,
-                                                           float eta2) {
+PBRT_HD_NOINLINE BSDFSample SampleLayeredBottomLevel1(const LayeredEvalCtx* ctx, Vec3f wo, Vec2f u,
+                                                      float uChoice, uint32_t seed, float eta2) {
     if (static_cast<MaterialType>(ctx->botMat->type) == MaterialType::kLayered &&
         ctx->innerBotMat != nullptr) {
         LayeredEvalCtx innerCtx = *ctx;
@@ -502,8 +492,8 @@ PBRT_LAYERED_NOINLINE BSDFSample SampleLayeredBottomLevel1(const LayeredEvalCtx*
     return SampleLeafBottomBSDFCtx(ctx, wo, u, uChoice, eta2);
 }
 
-PBRT_LAYERED_NOINLINE float PdfLayeredBottomLevel1(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
-                                                   float eta2) {
+PBRT_HD_NOINLINE float PdfLayeredBottomLevel1(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
+                                              float eta2) {
     if (static_cast<MaterialType>(ctx->botMat->type) == MaterialType::kLayered &&
         ctx->innerBotMat != nullptr) {
         LayeredEvalCtx innerCtx = *ctx;
@@ -1008,32 +998,32 @@ PBRT_HD BSDFSample SampleLayeredCoreImpl(const LayeredEvalCtx* ctx, const Vec3f&
 }
 
 // Non-recursive __noinline__ level-0 (leaf bottom) entrypoints
-PBRT_LAYERED_NOINLINE float PdfLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi) {
+PBRT_HD_NOINLINE float PdfLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi) {
     return PdfLayeredCoreImpl<0>(ctx, wo, wi);
 }
 
-PBRT_LAYERED_NOINLINE float4 EvalLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
-                                               uint32_t seed) {
+PBRT_HD_NOINLINE float4 EvalLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
+                                          uint32_t seed) {
     return EvalLayeredCoreImpl<0>(ctx, wo, wi, seed);
 }
 
-PBRT_LAYERED_NOINLINE BSDFSample SampleLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec2f u,
-                                                     float uChoice, uint32_t seed) {
+PBRT_HD_NOINLINE BSDFSample SampleLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec2f u,
+                                                float uChoice, uint32_t seed) {
     return SampleLayeredCoreImpl<0>(ctx, wo, u, uChoice, seed);
 }
 
 // Non-recursive __noinline__ level-1 (supports 1-level stacked kLayered bottom) entrypoints
-PBRT_LAYERED_NOINLINE float PdfLayeredLevel1(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi) {
+PBRT_HD_NOINLINE float PdfLayeredLevel1(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi) {
     return PdfLayeredCoreImpl<1>(ctx, wo, wi);
 }
 
-PBRT_LAYERED_NOINLINE float4 EvalLayeredLevel1(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
-                                               uint32_t seed) {
+PBRT_HD_NOINLINE float4 EvalLayeredLevel1(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
+                                          uint32_t seed) {
     return EvalLayeredCoreImpl<1>(ctx, wo, wi, seed);
 }
 
-PBRT_LAYERED_NOINLINE BSDFSample SampleLayeredLevel1(const LayeredEvalCtx* ctx, Vec3f wo, Vec2f u,
-                                                     float uChoice, uint32_t seed) {
+PBRT_HD_NOINLINE BSDFSample SampleLayeredLevel1(const LayeredEvalCtx* ctx, Vec3f wo, Vec2f u,
+                                                float uChoice, uint32_t seed) {
     return SampleLayeredCoreImpl<1>(ctx, wo, u, uChoice, seed);
 }
 
@@ -1148,7 +1138,5 @@ PBRT_HD BSDFSample SampleLayeredBSDF(const GpuMaterial& topMat, const GpuMateria
                                        dielectricELut, dielectricEAvgLut, sheenLtcLut, allMaterials,
                                        maxDepth);
 }
-
-#undef PBRT_LAYERED_NOINLINE
 
 } // namespace pbrt

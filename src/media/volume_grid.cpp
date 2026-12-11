@@ -1,4 +1,5 @@
 #include "media/volume_grid.hpp"
+#include "core/io_utils.hpp"
 
 #include "core/cuda_check.cuh"
 #include "lights/light_bvh_builder.hpp"
@@ -67,16 +68,6 @@ float Fbm3D(float x, float y, float z, uint32_t seed, int octaves = 4) {
         amp *= 0.5f;
     }
     return sum;
-}
-
-std::string LowerExt(const std::string& path) {
-    size_t dot = path.find_last_of('.');
-    if (dot == std::string::npos) return "";
-    std::string ext = path.substr(dot);
-    for (char& ch : ext) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    return ext;
 }
 
 void MultiplyAffine3x4(const float a[12], const float b[12], float out[12]) {
@@ -541,7 +532,7 @@ bool LoadVolFile(const std::string& path, HostVolumeGrid* outGrid) {
 
 bool LoadVolumeFile(const std::string& path, HostVolumeGrid* outGrid) {
     if (outGrid == nullptr) return false;
-    std::string ext = LowerExt(path);
+    std::string ext = LowerExtension(path);
     if (ext == ".vol") {
         return LoadVolFile(path, outGrid);
     }

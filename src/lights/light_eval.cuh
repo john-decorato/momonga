@@ -740,13 +740,7 @@ PBRT_HD float IESDirectionPdf(const GpuPunctualLight& light, const AliasEntry* a
     return pdf2D / (2.0f * kPi * kPi * fmaxf(sinTheta, 1e-6f));
 }
 
-#if defined(__CUDA_ARCH__)
-#define PBRT_DEVICE_COLD __device__ __noinline__
-#else
-#define PBRT_DEVICE_COLD inline
-#endif
-
-PBRT_DEVICE_COLD Vec3f EvalPhotometricProfile(const GpuPunctualLight& light,
+PBRT_HD_NOINLINE Vec3f EvalPhotometricProfile(const GpuPunctualLight& light,
                                               const Vec3f& dirFromLight,
                                               const cudaTextureObject_t* textures,
                                               uint32_t textureCount) {
@@ -774,7 +768,7 @@ PBRT_DEVICE_COLD Vec3f EvalPhotometricProfile(const GpuPunctualLight& light,
 #endif
 }
 
-PBRT_DEVICE_COLD Vec3f EvalQuadProfileTex(const GpuPunctualLight& light, const Point3f& lp,
+PBRT_HD_NOINLINE Vec3f EvalQuadProfileTex(const GpuPunctualLight& light, const Point3f& lp,
                                           const cudaTextureObject_t* textures,
                                           uint32_t textureCount) {
 #if defined(__CUDA_ARCH__)
@@ -807,7 +801,7 @@ PBRT_DEVICE_COLD Vec3f EvalQuadProfileTex(const GpuPunctualLight& light, const P
 #endif
 }
 
-PBRT_DEVICE_COLD PunctualSampleResult SampleAnalyticAreaLightDist(
+PBRT_HD_NOINLINE PunctualSampleResult SampleAnalyticAreaLightDist(
     const GpuPunctualLight& light, const Point3f& p, float errDist, const Normal3f& ng,
     const Vec2f& uShape, const cudaTextureObject_t* textures = nullptr,
     uint32_t textureCount = 0u) {
@@ -1017,8 +1011,6 @@ PBRT_DEVICE_COLD PunctualSampleResult SampleAnalyticAreaLightDist(
     }
     return res;
 }
-
-#undef PBRT_DEVICE_COLD
 
 PBRT_HD uint32_t SampleDirectionalIndex(const float* directionalCdf, uint32_t count, float u) {
     if (directionalCdf == nullptr || count <= 1u) return 0u;

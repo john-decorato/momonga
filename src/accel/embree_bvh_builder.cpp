@@ -509,12 +509,6 @@ void CollapseAndPackCWBVH8(BinNode* binRoot, const BuildContext& ctx,
     }
 }
 
-float BoundsSurfaceArea(const Bounds3f& b) {
-    Vec3f d = b.Diagonal();
-    if (d.x < 0.0f || d.y < 0.0f || d.z < 0.0f) return 0.0f;
-    return 2.0f * (d.x * d.y + d.y * d.z + d.z * d.x);
-}
-
 CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& mesh,
                                     const FlatMotionBuildDesc& motionDesc = {}) {
     auto t0 = std::chrono::high_resolution_clock::now();
@@ -608,7 +602,7 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
         double unionMovArea = 0.0;
         for (uint32_t i = 0; i < triCount; ++i) {
             Bounds3f ub = evalTriBounds(i, tStart, tEnd);
-            double sa = static_cast<double>(BoundsSurfaceArea(ub));
+            double sa = static_cast<double>(ub.SurfaceArea());
             unionAllArea += sa;
             bool moved = false;
             if (hasKeyVerts) {
@@ -640,7 +634,7 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
                 float tB = tStart + (static_cast<float>(b + 1u) / static_cast<float>(B)) * tSpan;
                 for (uint32_t i = 0; i < triCount; ++i) {
                     if (triMoves[i] == 0u) continue;
-                    double sa = static_cast<double>(BoundsSurfaceArea(evalTriBounds(i, tA, tB)));
+                    double sa = static_cast<double>(evalTriBounds(i, tA, tB).SurfaceArea());
                     sumMov += sa;
                 }
             }
@@ -812,16 +806,6 @@ uint32_t PackGpuInstanceFlags(const HostInstanceDesc& desc) {
         flags |= PackInstanceVisMask(desc.visibilityMask);
     }
     return flags;
-}
-
-Bounds3f TransformBounds3D(const Mat4f& m, const Bounds3f& b) {
-    Bounds3f out;
-    for (int mask = 0; mask < 8; ++mask) {
-        Point3f c((mask & 1) ? b.pMax.x : b.pMin.x, (mask & 2) ? b.pMax.y : b.pMin.y,
-                  (mask & 4) ? b.pMax.z : b.pMin.z);
-        out.Expand(m.TransformPoint(c));
-    }
-    return out;
 }
 
 RTCDevice SharedEmbreeDevice() {
@@ -1054,7 +1038,7 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
         for (uint32_t i = 0; i < instCount; ++i) {
             Bounds3f ub =
                 unorderedAnim[i].MotionBounds(blasLocalBounds[unorderedBlasIdx[i]], tStart, tEnd);
-            double sa = static_cast<double>(BoundsSurfaceArea(ub));
+            double sa = static_cast<double>(ub.SurfaceArea());
             unionAllArea += sa;
             if (unorderedAnim[i].HasMotion()) {
                 instMoves[i] = 1u;
@@ -1070,7 +1054,7 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
                     if (instMoves[i] == 0u) continue;
                     Bounds3f bb =
                         unorderedAnim[i].MotionBounds(blasLocalBounds[unorderedBlasIdx[i]], tA, tB);
-                    sumMov += static_cast<double>(BoundsSurfaceArea(bb));
+                    sumMov += static_cast<double>(bb.SurfaceArea());
                 }
             }
             double staticArea = unionAllArea - unionMovArea;
@@ -1346,7 +1330,7 @@ void CWBVHBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances) {
         gi.instanceId = ii;
 
         Bounds3f ib =
-            TransformBounds3D(desc.objToWorld, twoLevelHostData_.blasLocalBounds[desc.blasIdx]);
+            TransformBounds(desc.objToWorld, twoLevelHostData_.blasLocalBounds[desc.blasIdx]);
         wb.Expand(ib);
         instBounds.push_back(ib);
         unorderedInsts.push_back(gi);

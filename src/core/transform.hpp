@@ -72,49 +72,31 @@ struct Mat4f {
         return r;
     }
 
-    static Mat4f FromTRS(const Vec3f& t, const float q[4], const Vec3f& s) {
-        float x = q[0];
-        float y = q[1];
-        float z = q[2];
-        float w = q[3];
-        float len2 = x * x + y * y + z * z + w * w;
-        if (len2 > 1e-12f) {
-            float invLen = 1.0f / sqrtf(len2);
-            x *= invLen;
-            y *= invLen;
-            z *= invLen;
-            w *= invLen;
-        } else {
-            x = 0.0f;
-            y = 0.0f;
-            z = 0.0f;
-            w = 1.0f;
-        }
+    static Mat4f FromEulerZYX(const Vec3f& eulerDeg) {
+        return Rotate(eulerDeg.z, Vec3f(0.0f, 0.0f, 1.0f)) *
+               Rotate(eulerDeg.y, Vec3f(0.0f, 1.0f, 0.0f)) *
+               Rotate(eulerDeg.x, Vec3f(1.0f, 0.0f, 0.0f));
+    }
 
-        float xx = x * x;
-        float yy = y * y;
-        float zz = z * z;
-        float xy = x * y;
-        float xz = x * z;
-        float yz = y * z;
-        float xw = x * w;
-        float yw = y * w;
-        float zw = z * w;
+    static Mat4f FromTRS(const Vec3f& t, const float q[4], const Vec3f& s) {
+        Quaternion qn = Quaternion::Normalize(Quaternion{q[0], q[1], q[2], q[3]});
+        float rot[9];
+        qn.ToMat3x3(rot);
 
         Mat4f r;
-        r(0, 0) = (1.0f - 2.0f * (yy + zz)) * s.x;
-        r(0, 1) = 2.0f * (xy - zw) * s.y;
-        r(0, 2) = 2.0f * (xz + yw) * s.z;
+        r(0, 0) = rot[0] * s.x;
+        r(0, 1) = rot[1] * s.y;
+        r(0, 2) = rot[2] * s.z;
         r(0, 3) = t.x;
 
-        r(1, 0) = 2.0f * (xy + zw) * s.x;
-        r(1, 1) = (1.0f - 2.0f * (xx + zz)) * s.y;
-        r(1, 2) = 2.0f * (yz - xw) * s.z;
+        r(1, 0) = rot[3] * s.x;
+        r(1, 1) = rot[4] * s.y;
+        r(1, 2) = rot[5] * s.z;
         r(1, 3) = t.y;
 
-        r(2, 0) = 2.0f * (xz - yw) * s.x;
-        r(2, 1) = 2.0f * (yz + xw) * s.y;
-        r(2, 2) = (1.0f - 2.0f * (xx + yy)) * s.z;
+        r(2, 0) = rot[6] * s.x;
+        r(2, 1) = rot[7] * s.y;
+        r(2, 2) = rot[8] * s.z;
         r(2, 3) = t.z;
         return r;
     }
@@ -222,6 +204,29 @@ struct Mat4f {
 using InstanceTransformsAtKey = std::vector<Mat4f>;
 using InstanceKeyframesByTime = std::vector<InstanceTransformsAtKey>;
 
+inline Bounds3f TransformBounds(const Mat4f& m, const Bounds3f& b) {
+    Bounds3f out;
+    for (int mask = 0; mask < 8; ++mask) {
+        Point3f c((mask & 1) ? b.pMax.x : b.pMin.x, (mask & 2) ? b.pMax.y : b.pMin.y,
+                  (mask & 4) ? b.pMax.z : b.pMin.z);
+        out.Expand(m.TransformPoint(c));
+    }
+    return out;
+}
+
+inline Bounds3f TransformBounds3x4(const float o2w[12], const Bounds3f& local) {
+    Bounds3f world;
+    for (int mask = 0; mask < 8; ++mask) {
+        Point3f c((mask & 1) ? local.pMax.x : local.pMin.x,
+                  (mask & 2) ? local.pMax.y : local.pMin.y,
+                  (mask & 4) ? local.pMax.z : local.pMin.z);
+        world.Expand(Point3f(o2w[0] * c.x + o2w[1] * c.y + o2w[2] * c.z + o2w[3],
+                             o2w[4] * c.x + o2w[5] * c.y + o2w[6] * c.z + o2w[7],
+                             o2w[8] * c.x + o2w[9] * c.y + o2w[10] * c.z + o2w[11]));
+    }
+    return world;
+}
+
 struct AnimatedTransform {
     std::vector<GpuDecomposedTransform> keys;
 
@@ -283,15 +288,7 @@ struct AnimatedTransform {
         if (keys.empty()) return localBounds;
         if (t1 < t0) std::swap(t0, t1);
 
-        auto expandAtTime = [&](float t) {
-            Mat4f m = Evaluate(t);
-            for (int mask = 0; mask < 8; ++mask) {
-                Point3f c((mask & 1) ? localBounds.pMax.x : localBounds.pMin.x,
-                          (mask & 2) ? localBounds.pMax.y : localBounds.pMin.y,
-                          (mask & 4) ? localBounds.pMax.z : localBounds.pMin.z);
-                out.Expand(m.TransformPoint(c));
-            }
-        };
+        auto expandAtTime = [&](float t) { out.Expand(TransformBounds(Evaluate(t), localBounds)); };
 
         if (keys.size() == 1u || t1 - t0 <= 1e-8f) {
             expandAtTime(t0);

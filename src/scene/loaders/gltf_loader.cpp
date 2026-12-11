@@ -3,6 +3,7 @@
 #include "core/transform.hpp"
 #include "lights/ies_loader.hpp"
 #include "scene/scene_geometry.hpp"
+#include "scene/scene_loader.hpp"
 
 #define CGLTF_IMPLEMENTATION
 #include <cgltf.h>
@@ -132,21 +133,7 @@ int32_t LoadGltfTexture(const std::filesystem::path& baseDir, const cgltf_data* 
 }
 
 float SampleWrappedTexLum(const HostTexture& tex, const Vec2f& uv) {
-    if (!tex.Valid()) return 1.0f;
-    float u = uv.x;
-    float v = uv.y;
-    if (tex.wrap == TextureWrap::kClamp) {
-        u = Clamp(u, 0.0f, 0.999999f);
-        v = Clamp(v, 0.0f, 0.999999f);
-    } else {
-        u = u - std::floor(u);
-        v = v - std::floor(v);
-    }
-    uint32_t ix =
-        std::min(tex.width - 1u, static_cast<uint32_t>(u * static_cast<float>(tex.width)));
-    uint32_t iy =
-        std::min(tex.height - 1u, static_cast<uint32_t>(v * static_cast<float>(tex.height)));
-    Vec4f c = tex.FetchLinearTexel(ix, iy);
+    Vec4f c = tex.SampleBilinear(uv);
     return Luminance(Vec3f(c.x, c.y, c.z));
 }
 
@@ -310,8 +297,8 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
     std::unordered_map<const cgltf_material*, GltfMatMeta> matMetaMap;
     std::vector<uint32_t> gltfMatIndexToSceneMatId(data->materials_count, 0u);
 
-    uint32_t defaultMatId = static_cast<uint32_t>(out->materials.size());
-    out->materials.push_back(MakePrincipledMaterial(Vec3f(0.8f, 0.8f, 0.8f), 0.0f, 0.5f));
+    uint32_t defaultMatId =
+        out->AddMaterial(MakePrincipledMaterial(Vec3f(0.8f, 0.8f, 0.8f), 0.0f, 0.5f));
 
     for (cgltf_size i = 0; i < data->materials_count; ++i) {
         const cgltf_material& m = data->materials[i];
@@ -509,16 +496,11 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
             }
         }
 
-        out->materials.push_back(gm);
+        meta.matId = out->AddMaterial(gm);
         if (Luminance(emit) > 0.0f) {
-            GpuMaterialExt defExt{};
-            InitDefaultMaterialExt(&defExt);
-            if (out->materialExt.size() < out->materials.size()) {
-                out->materialExt.resize(out->materials.size(), defExt);
-            }
-            out->materialExt[meta.matId].emissionColor = emit;
-            out->materialExt[meta.matId].emissionScale = 1.0f;
-            out->materials[meta.matId].flags |= kMatFlagHasExt;
+            GpuMaterialExt& ext = out->EnsureMaterialExt(meta.matId);
+            ext.emissionColor = emit;
+            ext.emissionScale = 1.0f;
         }
         matMetaMap[&m] = meta;
         gltfMatIndexToSceneMatId[i] = meta.matId;
@@ -1197,34 +1179,16 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                         std::filesystem::path p(iesPathRel);
                         std::string fullPath =
                             p.is_relative() ? (baseDir / p).string() : p.string();
-                        HostTexture iesTex;
-                        IESProfileInfo info{};
-                        if (LoadIESProfileFromFile(fullPath, &iesTex, nullptr, &info, 0.0f,
-                                                   baseDir.string())) {
-                            int32_t texId = static_cast<int32_t>(out->textures.size());
-                            out->textures.push_back(std::move(iesTex));
-                            pl.SetProfileTexId(texId);
-                            pl.flags |= kPunctualFlagScalarProfile;
-                            pl.colorIntensity *= info.tiltMultiplier;
-                        }
+                        (void)AttachIESProfileToLight(out, &pl, fullPath, baseDir.string());
                     } else if (TryExtractJsonString(extrasJson, "gobo", &goboPathRel) ||
                                TryExtractJsonString(extrasJson, "goboTexture", &goboPathRel)) {
                         std::filesystem::path p(goboPathRel);
                         std::string fullPath =
                             p.is_relative() ? (baseDir / p).string() : p.string();
-                        HostTexture goboTex;
-                        if (LoadTextureFromFile(fullPath, true, &goboTex)) {
-                            goboTex.wrap = TextureWrap::kBlack;
-                            goboTex.wrapV = TextureWrap::kBlack;
-                            if (goboTex.height > 0u) {
-                                pl.goboAspect = static_cast<float>(goboTex.width) /
-                                                static_cast<float>(goboTex.height);
-                            }
-                            int32_t texId = static_cast<int32_t>(out->textures.size());
-                            out->textures.push_back(std::move(goboTex));
-                            pl.SetProfileTexId(texId);
-                            pl.flags |= kPunctualFlagGobo;
-                        }
+                        const bool isSpot =
+                            (pl.type == static_cast<uint32_t>(PunctualLightType::kSpot));
+                        (void)AttachGoboTextureToLight(out, &pl, fullPath, false, 1.0f, 0.0f,
+                                                       !isSpot, 90.0f);
                     }
                     float aspectVal = 0.0f;
                     if (TryExtractJsonFloat(extrasJson, "goboAspect", &aspectVal)) {
@@ -1357,7 +1321,7 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
     }
 
     cgltf_free(data);
-    return !out->mesh.geom.empty() || !out->instances.empty();
+    return out->HasRenderableContent();
 }
 
 } // namespace pbrt

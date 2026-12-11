@@ -97,13 +97,9 @@ HostTriangleMesh SubdivideMeshAdaptive(const HostPolyMesh& in, const SubdivOptio
 HostTriangleMesh SubdivideMeshAdaptive(const HostTriangleMesh& in, const SubdivOptions& opts);
 
 HostTriangleMesh SubdivideMesh(const HostTriangleMesh& in, const SubdivOptions& opts);
-HostTriangleMesh SubdivideLoopMesh(const HostTriangleMesh& in, uint32_t levels = 1u);
 
 Vec4f SampleHostTextureBilinear(const HostTexture& tex, const Vec2f& uv);
 
 void DisplaceMesh(HostTriangleMesh* mesh, const HostTexture& map, const DisplacementOptions& opts);
-
-void DisplaceMeshHeight(HostTriangleMesh* mesh, const HostTexture& heightMap, float scale,
-                        float midlevel = 0.5f);
 
 } // namespace pbrt

@@ -10,7 +10,7 @@ struct alignas(16) AliasEntry {
     float threshold;
     uint32_t alias;
     float pmf;
-    uint32_t pad;
+    uint32_t pad = 0u;
 };
 static_assert(sizeof(AliasEntry) == 16, "AliasEntry must be 16 bytes");
 static_assert(alignof(AliasEntry) == 16, "AliasEntry must be 16-byte aligned");

@@ -70,6 +70,7 @@ struct HostTexture {
     }
     bool Valid() const { return HasRLinear() || HasRgbaLinear() || HasRgba8() || HasCompressed(); }
     Vec4f FetchLinearTexel(uint32_t x, uint32_t y) const;
+    Vec4f SampleBilinear(Vec2f uv, const Vec4f& fallback = {1.0f, 1.0f, 1.0f, 1.0f}) const;
     void EnsureRgbaLinear();
 };
 

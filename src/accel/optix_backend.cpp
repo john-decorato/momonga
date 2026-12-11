@@ -64,20 +64,6 @@ enum OptixPgIndex : uint8_t {
     kOptixPgCount = 23u,
 };
 
-constexpr uint32_t kOptixMissCount = 2u;
-constexpr uint32_t kOptixRayTypeCount = 3u;
-
-enum OptixHitgroupSbtOffset : uint8_t {
-    kSbtTriOpaque = 0u,
-    kSbtTriAlpha = 3u,
-    kSbtTriAlphaForced = 6u,
-    kSbtSphere = 9u,
-    kSbtCurveBuiltin = 12u,
-    kSbtCurveCustom = 15u,
-    kSbtAnalytic = 18u,
-    kSbtHitgroupCount = 21u,
-};
-
 struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) EmptyRecord {
     char header[OPTIX_SBT_RECORD_HEADER_SIZE];
 };
@@ -1343,66 +1329,14 @@ bool OptixBackend::RefitFlat(const HostTriangleMesh& mesh, cudaStream_t stream) 
     if (mesh.vertexExtra.size() == mesh.geom.size() && !mesh.vertexExtra.empty()) {
         dTriVertexExtra_.Upload(mesh.vertexExtra);
     }
-    dTriMotion_.Free();
-    dTriNormalMotion_.Free();
     impl_->dFlatSbtOffsets.Upload(sbtOffsets);
 
-    CUdeviceptr vertPtr = reinterpret_cast<CUdeviceptr>(dTriGeom_.Data());
-    const uint32_t triInputFlags[2] = {
-        OPTIX_GEOMETRY_FLAG_DISABLE_ANYHIT,
-        OPTIX_GEOMETRY_FLAG_REQUIRE_SINGLE_ANYHIT_CALL,
-    };
-
-    OptixBuildInput triInput{};
-    triInput.type = OPTIX_BUILD_INPUT_TYPE_TRIANGLES;
-    triInput.triangleArray.vertexBuffers = &vertPtr;
-    triInput.triangleArray.numVertices = triCount * 3u;
-    triInput.triangleArray.vertexFormat = OPTIX_VERTEX_FORMAT_FLOAT3;
-    triInput.triangleArray.vertexStrideInBytes = 16u;
-    triInput.triangleArray.indexFormat = OPTIX_INDICES_FORMAT_NONE;
-    triInput.triangleArray.flags = triInputFlags;
-    triInput.triangleArray.numSbtRecords = 2u;
-    triInput.triangleArray.sbtIndexOffsetBuffer =
-        reinterpret_cast<CUdeviceptr>(impl_->dFlatSbtOffsets.Data());
-    triInput.triangleArray.sbtIndexOffsetSizeInBytes = sizeof(uint8_t);
-    triInput.triangleArray.sbtIndexOffsetStrideInBytes = sizeof(uint8_t);
-
-    OptixAccelBuildOptions accelOpts{};
-    accelOpts.buildFlags = OPTIX_BUILD_FLAG_PREFER_FAST_TRACE | OPTIX_BUILD_FLAG_ALLOW_UPDATE;
-    accelOpts.operation = OPTIX_BUILD_OPERATION_UPDATE;
-
-    OptixAccelBufferSizes sizes{};
-    if (!OPTIX_OK(
-            optixAccelComputeMemoryUsage(impl_->context, &accelOpts, &triInput, 1u, &sizes))) {
+    if (!RefitFlatDevice(dTriGeom_.Data(), triCount, stream)) {
         return false;
     }
-    if (impl_->tempBuffer.Size() < sizes.tempUpdateSizeInBytes) {
-        impl_->tempBuffer.Resize(sizes.tempUpdateSizeInBytes);
-    }
-
-    OptixTraversableHandle gasHandle = impl_->flatTriGasHandle;
-    if (!OPTIX_OK(optixAccelBuild(impl_->context, stream, &accelOpts, &triInput, 1u,
-                                  reinterpret_cast<CUdeviceptr>(impl_->tempBuffer.Data()),
-                                  impl_->tempBuffer.Size(),
-                                  reinterpret_cast<CUdeviceptr>(impl_->gasBuffers[0].Data()),
-                                  impl_->gasBuffers[0].Size(), &gasHandle, nullptr, 0u))) {
-        return false;
-    }
-    impl_->flatTriGasHandle = gasHandle;
-
     if (impl_->flatHasWrapperIas) {
-        OptixTraversableHandle iasHandle = static_cast<OptixTraversableHandle>(traversable_);
-        if (!BuildOrUpdateIAS(impl_->context, stream, impl_->tempBuffer, impl_->iasBuffer,
-                              impl_->dOptixInsts, impl_->iasInstanceCount, false, 1u, 0.0f, 1.0f,
-                              true, &iasHandle)) {
-            return false;
-        }
-        traversable_ = static_cast<uint64_t>(iasHandle);
         wb.Expand(impl_->extraPrimBounds);
-    } else {
-        traversable_ = static_cast<uint64_t>(gasHandle);
     }
-
     worldBounds_ = wb;
     return true;
 }
@@ -1851,11 +1785,7 @@ bool OptixBackend::BuildTwoLevelMotion(
             motionInstSlots.push_back(optixInsts.size());
             srtByteOffsets.push_back(byteOff);
         } else {
-            for (int mask = 0; mask < 8; ++mask) {
-                Point3f c((mask & 1) ? lb.pMax.x : lb.pMin.x, (mask & 2) ? lb.pMax.y : lb.pMin.y,
-                          (mask & 4) ? lb.pMax.z : lb.pMin.z);
-                wb.Expand(desc.objToWorld.TransformPoint(c));
-            }
+            wb.Expand(TransformBounds(desc.objToWorld, lb));
             std::memcpy(oi.transform, desc.objToWorld.m.data(), 12u * sizeof(float));
             oi.traversableHandle = blasHandles[desc.blasIdx];
         }
@@ -1972,12 +1902,7 @@ bool OptixBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances, cud
         oi.traversableHandle = impl_->blasHandles[desc.blasIdx];
         optixInsts.push_back(oi);
 
-        const Bounds3f& lb = impl_->blasLocalBounds[desc.blasIdx];
-        for (int mask = 0; mask < 8; ++mask) {
-            Point3f c((mask & 1) ? lb.pMax.x : lb.pMin.x, (mask & 2) ? lb.pMax.y : lb.pMin.y,
-                      (mask & 4) ? lb.pMax.z : lb.pMin.z);
-            wb.Expand(desc.objToWorld.TransformPoint(c));
-        }
+        wb.Expand(TransformBounds(desc.objToWorld, impl_->blasLocalBounds[desc.blasIdx]));
         effectiveTris += impl_->blasTriCounts[desc.blasIdx];
     }
     if (hasHwExtraPrims_) {

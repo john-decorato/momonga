@@ -1,4 +1,5 @@
 #include "camera/lens_system.hpp"
+#include "core/io_utils.hpp"
 #include "lights/light_bvh_builder.hpp"
 
 #include <algorithm>
@@ -11,25 +12,6 @@
 namespace pbrt {
 
 namespace {
-
-std::string ToLowerAscii(std::string s) {
-    for (char& c : s) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    return s;
-}
-
-std::string TrimAscii(const std::string& s) {
-    size_t start = 0u;
-    while (start < s.size() && std::isspace(static_cast<unsigned char>(s[start])) != 0) {
-        ++start;
-    }
-    size_t end = s.size();
-    while (end > start && std::isspace(static_cast<unsigned char>(s[end - 1u])) != 0) {
-        --end;
-    }
-    return s.substr(start, end - start);
-}
 
 bool TryParseFloat(const std::string& tok, float* out) {
     if (tok.empty()) return false;

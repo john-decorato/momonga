@@ -1494,7 +1494,8 @@ template <bool kTwoLevel>
 __device__ __noinline__ float4 ComputeInterfaceTriCrossing(const DeviceSceneView& scene,
                                                            uint32_t triIdx, uint32_t instIdx,
                                                            float b1, float b2, Vec3f hitPError,
-                                                           Vec3f dir, float rayTime) {
+                                                           Point3f curO, Vec3f dir, float hitT,
+                                                           float rayTime) {
     const TriShading ts = scene.triShading[triIdx];
     uint32_t effMatId = ts.matId;
     if constexpr (kTwoLevel) {
@@ -1532,7 +1533,8 @@ __device__ __noinline__ float4 ComputeInterfaceTriCrossing(const DeviceSceneView
             const GpuInstance inst = scene.instances[instIdx];
             float o2w[12];
             float w2o[12];
-            if (InstanceHasMotionKeys(scene.motionRes, inst.instanceId)) {
+            const bool instHasMotion = InstanceHasMotionKeys(scene.motionRes, inst.instanceId);
+            if (instHasMotion) {
                 EvalInstanceMotionMats(scene.motionRes, inst.instanceId, rayTime, o2w, w2o);
             } else {
                 for (int k = 0; k < 12; ++k) {
@@ -1542,6 +1544,10 @@ __device__ __noinline__ float4 ComputeInterfaceTriCrossing(const DeviceSceneView
             }
             pErr = TransformPointError3x4(o2w, p, pErr);
             p = TransformPoint3x4(o2w, p);
+            if (instHasMotion) {
+                Point3f pRay = curO + hitT * dir;
+                pErr += Abs(p - pRay) + Gamma(7) * Abs(pRay);
+            }
             ng = TransformNormalInvT3x4(w2o, ng);
         }
     }
@@ -1691,7 +1697,7 @@ __device__ __forceinline__ void TraceShadowRaysInterfaceImpl(
                                                                       hit.t, rayTime)
                                       : ComputeInterfaceTriCrossing<kTwoLevel>(
                                             scene, hit.triIdx, hit.instIdx, hit.u, hit.v,
-                                            hit.pError, dir, rayTime);
+                                            hit.pError, curO, dir, hit.t, rayTime);
                 uint32_t packedCross = __float_as_uint(crossRes.w);
                 if (packedCross == 0xFFFFFFFFu) {
                     break;

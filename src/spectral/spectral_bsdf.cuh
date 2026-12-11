@@ -14,14 +14,6 @@
 
 namespace pbrt {
 
-#if defined(__CUDACC__)
-#define PBRT_SPEC_BSDF_NOINLINE __host__ __device__ __noinline__ inline
-#elif defined(_MSC_VER)
-#define PBRT_SPEC_BSDF_NOINLINE __declspec(noinline) inline
-#else
-#define PBRT_SPEC_BSDF_NOINLINE inline
-#endif
-
 PBRT_HD float EvalEonDiffuseScalar(float kd, float roughness, const Vec3f& wo, const Vec3f& wi) {
     float r = Clamp(roughness, 0.0f, 1.0f);
     if (r <= 0.0f) return kd * kInvPi;
@@ -82,11 +74,11 @@ PBRT_HD uint32_t UnpackSpectralEtaTMatId(uint64_t packed) {
     return static_cast<uint32_t>(packed >> 32ull);
 }
 
-PBRT_SPEC_BSDF_NOINLINE float4 EvalThinFilmMetalSpectral4(const DeviceSceneView& scene,
-                                                          uint32_t topMedMatId, float cosTheta1,
-                                                          float filmIor, float thicknessNm,
-                                                          float4 eta3, float4 k3, float4 lam4,
-                                                          bool secondaryTerminated) {
+PBRT_HD_NOINLINE float4 EvalThinFilmMetalSpectral4(const DeviceSceneView& scene,
+                                                   uint32_t topMedMatId, float cosTheta1,
+                                                   float filmIor, float thicknessNm, float4 eta3,
+                                                   float4 k3, float4 lam4,
+                                                   bool secondaryTerminated) {
     float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     auto evalLane = [&](float lam, float e3, float kk) -> float {
         float eta1 = ResolveIncidentEtaSpectralFromTopMatId(
@@ -103,9 +95,11 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalThinFilmMetalSpectral4(const DeviceSceneView&
     return out;
 }
 
-PBRT_SPEC_BSDF_NOINLINE float4 EvalThinFilmDielectricSpectral4(
-    const DeviceSceneView& scene, uint32_t topMedMatId, float cosTheta1, float filmIor,
-    float thicknessNm, float eta3, float4 lam4, bool secondaryTerminated) {
+PBRT_HD_NOINLINE float4 EvalThinFilmDielectricSpectral4(const DeviceSceneView& scene,
+                                                        uint32_t topMedMatId, float cosTheta1,
+                                                        float filmIor, float thicknessNm,
+                                                        float eta3, float4 lam4,
+                                                        bool secondaryTerminated) {
     float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     auto evalLane = [&](float lam) -> float {
         float eta1 = ResolveIncidentEtaSpectralFromTopMatId(
@@ -122,10 +116,12 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalThinFilmDielectricSpectral4(
     return out;
 }
 
-PBRT_SPEC_BSDF_NOINLINE float4
-EvalThinFilmPrincipledSpectral4(const DeviceSceneView& scene, uint32_t topMedMatId, float cosTheta1,
-                                float filmIor, float thicknessNm, float baseIor, float metallic,
-                                float4 baseAlb4, float4 lam4, bool secondaryTerminated) {
+PBRT_HD_NOINLINE float4 EvalThinFilmPrincipledSpectral4(const DeviceSceneView& scene,
+                                                        uint32_t topMedMatId, float cosTheta1,
+                                                        float filmIor, float thicknessNm,
+                                                        float baseIor, float metallic,
+                                                        float4 baseAlb4, float4 lam4,
+                                                        bool secondaryTerminated) {
     float4 out = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     float m = Clamp(metallic, 0.0f, 1.0f);
     auto evalLane = [&](float lam, float albVal) -> float {
@@ -156,8 +152,8 @@ EvalThinFilmPrincipledSpectral4(const DeviceSceneView& scene, uint32_t topMedMat
     return out;
 }
 
-PBRT_SPEC_BSDF_NOINLINE float ResolveIncidentEtaSpectralDev(const DeviceSceneView& scene,
-                                                            uint32_t topMedMatId, float lambda) {
+PBRT_HD_NOINLINE float ResolveIncidentEtaSpectralDev(const DeviceSceneView& scene,
+                                                     uint32_t topMedMatId, float lambda) {
     return ResolveIncidentEtaSpectralFromTopMatId(
         topMedMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
         scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount, lambda);
@@ -289,7 +285,7 @@ PBRT_HD float4 EvalMatteBsdfSpectral4(const DeviceSceneView& scene, const GpuMat
                            : EvalEonDiffuseScalar(alb4.w, mat.roughness, woLocal, wiLocal));
 }
 
-PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalGlossyBsdfSpectral4Impl(
+PBRT_HD_NOINLINE SpectralBsdfEval EvalGlossyBsdfSpectral4Impl(
     const DeviceSceneView& scene, const GpuMaterial& mat, uint32_t matId, Vec3f woLocal,
     Vec3f wiLocal, float encodedHeroLambda, const GpuMaterialExt* matExtOverride,
     uint32_t topMedMatId, float diffSplitScale) {
@@ -626,7 +622,7 @@ PBRT_HD float4 EvalGlossyBsdfSpectral4(const DeviceSceneView& scene, const GpuMa
     return r.f4;
 }
 
-PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalGlassMirrorBsdfSpectral4Impl(
+PBRT_HD_NOINLINE SpectralBsdfEval EvalGlassMirrorBsdfSpectral4Impl(
     const DeviceSceneView& scene, const GpuMaterial& mat, uint32_t matId, Vec3f woLocal,
     Vec3f wiLocal, float encodedHeroLambda, float etaI0, float etaT0, uint64_t packedMedIds,
     bool entering) {
@@ -780,9 +776,11 @@ PBRT_HD float4 EvalGlassMirrorBsdfSpectral4(const DeviceSceneView& scene, const 
     return r.f4;
 }
 
-PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalHairBsdfSpectral4Impl(
-    const float* rgb2specLut, const GpuMaterial& mat, const GpuMaterialExt* matExt, Vec3f woLocal,
-    Vec3f wiLocal, float hairH, float encodedHeroLambda) {
+PBRT_HD_NOINLINE SpectralBsdfEval EvalHairBsdfSpectral4Impl(const float* rgb2specLut,
+                                                            const GpuMaterial& mat,
+                                                            const GpuMaterialExt* matExt,
+                                                            Vec3f woLocal, Vec3f wiLocal,
+                                                            float hairH, float encodedHeroLambda) {
     SpectralBsdfEval res{make_float4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f};
     SampledWavelengths sw{};
     ReconstructHeroWavelengths(encodedHeroLambda, &sw);
@@ -863,8 +861,8 @@ struct LayeredSpecCall {
     int maxDepth = kDefaultLayeredMaxDepth;
 };
 
-PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalLayeredBsdfSpectral4Impl(const LayeredSpecCall* call,
-                                                                      Vec3f woLocal, Vec3f wiLocal);
+PBRT_HD_NOINLINE SpectralBsdfEval EvalLayeredBsdfSpectral4Impl(const LayeredSpecCall* call,
+                                                               Vec3f woLocal, Vec3f wiLocal);
 
 template <bool kIncludeLayered = true>
 PBRT_HD float4 EvalSpecialBsdfSpectral4(const DeviceSceneView& scene, const GpuMaterial& mat,
@@ -927,15 +925,14 @@ PBRT_HD float4 EvalSpecialBsdfSpectral4(const DeviceSceneView& scene, const GpuM
     return EvalMatteBsdfSpectral4(scene, mat, matId, woLocal, wiLocal, sw, outPdf, topMedMatId);
 }
 
-PBRT_SPEC_BSDF_NOINLINE float4 EvalPrincipledSssTransSpectral4(const GpuMaterial& mat,
-                                                               const Vec3f& woLocal,
-                                                               const Vec3f& wiLocal, float4 alb4,
-                                                               float4 spec4,
-                                                               bool secondaryTerminated) {
+PBRT_HD_NOINLINE float4 EvalPrincipledSssTransSpectral4(const GpuMaterial& mat,
+                                                        const Vec3f& woLocal, const Vec3f& wiLocal,
+                                                        float4 alb4, float4 spec4, float eta1Eff,
+                                                        bool secondaryTerminated) {
     float cosO = woLocal.z;
     float absCosI = -wiLocal.z;
     float rMean = 0.5f * (mat.roughness + mat.roughnessV);
-    float f0Base = (mat.eta - 1.0f) / fmaxf(1e-4f, mat.eta + 1.0f);
+    float f0Base = (mat.eta - eta1Eff) / fmaxf(1e-4f, mat.eta + eta1Eff);
     f0Base *= f0Base;
     float specFac = Clamp(mat.specularFactor, 0.0f, 1.0f);
     Vec3f s012(spec4.x, spec4.y, spec4.z);
@@ -961,7 +958,7 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalPrincipledSssTransSpectral4(const GpuMaterial
                        EvalEonDiffuseScalar(alb4.z, mat.roughness, woLocal, wiMir) * kDT012.z, fT3);
 }
 
-PBRT_SPEC_BSDF_NOINLINE float4 EvalPrincipledUberBsdfSpectral4(
+PBRT_HD_NOINLINE float4 EvalPrincipledUberBsdfSpectral4(
     const DeviceSceneView& scene, const GpuMaterial& mat, const GpuMaterialExt& ext, uint32_t matId,
     const Vec3f& woLocal, const Vec3f& wiLocal, const SampledWavelengths& sw, float etaI0,
     float etaT0, float* outPdf, uint64_t packedMedIds = kAirSpectralMediumIds,
@@ -1024,7 +1021,11 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalPrincipledUberBsdfSpectral4(
         pdfTotal += glassWeight * gPdf;
     }
     if (sssTransProb > 1e-5f) {
-        float4 fDiffT = EvalPrincipledSssTransSpectral4(mat, woLocal, wiLocal, alb4, spec4,
+        float eta1Eff = (etaI0 > 0.0f)
+                            ? etaI0
+                            : ResolveIncidentEtaSpectralDev(
+                                  scene, UnpackSpectralEtaIMatId(packedMedIds), sw.lambda[0]);
+        float4 fDiffT = EvalPrincipledSssTransSpectral4(mat, woLocal, wiLocal, alb4, spec4, eta1Eff,
                                                         sw.secondaryTerminated);
         fTotal = Add4(fTotal, Scale4(fDiffT, sssTransProb));
         pdfTotal += sssTransProb * CosineHemispherePdf(-wiLocal.z);
@@ -1143,10 +1144,12 @@ PBRT_HD float4 EvalMaterialBsdfSpectral4(const DeviceSceneView& scene, const Gpu
     }
 }
 
-PBRT_SPEC_BSDF_NOINLINE DeltaWeightResult
-EvalDeltaGlassWeight4Impl(const DeviceSceneView& scene, const GpuMaterial& mat, uint32_t matId,
-                          Vec3f woLocal, bool isTransmission, uint64_t packedMedIds, bool entering,
-                          bool isDispersive, float etaI0, float etaT0, float encodedHeroLambda) {
+PBRT_HD_NOINLINE DeltaWeightResult EvalDeltaGlassWeight4Impl(const DeviceSceneView& scene,
+                                                             const GpuMaterial& mat, uint32_t matId,
+                                                             Vec3f woLocal, bool isTransmission,
+                                                             uint64_t packedMedIds, bool entering,
+                                                             bool isDispersive, float etaI0,
+                                                             float etaT0, float encodedHeroLambda) {
     DeltaWeightResult res{make_float4(0.0f, 0.0f, 0.0f, 0.0f), false};
     SampledWavelengths sw{};
     ReconstructHeroWavelengths(encodedHeroLambda, &sw);
@@ -1278,10 +1281,10 @@ EvalDeltaGlassWeight4Impl(const DeviceSceneView& scene, const GpuMaterial& mat, 
     return res;
 }
 
-PBRT_SPEC_BSDF_NOINLINE float4 EvalDeltaMetalWeight4Impl(const DeviceSceneView& scene,
-                                                         const GpuMaterial& mat, uint32_t matId,
-                                                         float cosOIn, uint64_t packedMedIds,
-                                                         float encodedHeroLambda) {
+PBRT_HD_NOINLINE float4 EvalDeltaMetalWeight4Impl(const DeviceSceneView& scene,
+                                                  const GpuMaterial& mat, uint32_t matId,
+                                                  float cosOIn, uint64_t packedMedIds,
+                                                  float encodedHeroLambda) {
     SampledWavelengths sw{};
     ReconstructHeroWavelengths(encodedHeroLambda, &sw);
     GpuMaterialSpectral ms = LookupMaterialSpectral(scene, matId);
@@ -1385,8 +1388,8 @@ struct LayeredSpecCtx {
     float encodedHeroLambda = 0.0f;
 };
 
-PBRT_SPEC_BSDF_NOINLINE float4 EvalLayeredTopInterfaceSpectral4(const LayeredSpecCtx* sctx,
-                                                                Vec3f wo, Vec3f wi) {
+PBRT_HD_NOINLINE float4 EvalLayeredTopInterfaceSpectral4(const LayeredSpecCtx* sctx, Vec3f wo,
+                                                         Vec3f wi) {
     const DeviceSceneView& scene = *sctx->scene;
     const GpuMaterial& topMat = *sctx->topMat;
     const SampledWavelengths& sw = *sctx->sw;
@@ -1426,9 +1429,8 @@ PBRT_SPEC_BSDF_NOINLINE float4 EvalLayeredTopInterfaceSpectral4(const LayeredSpe
     return make_float4(g0, evalLane(F4.y), evalLane(F4.z), evalLane(F4.w));
 }
 
-PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalLayeredBottomSpectral4(const LayeredSpecCtx* sctx,
-                                                                    Vec3f wo, Vec3f wi,
-                                                                    float etaIn) {
+PBRT_HD_NOINLINE SpectralBsdfEval EvalLayeredBottomSpectral4(const LayeredSpecCtx* sctx, Vec3f wo,
+                                                             Vec3f wi, float etaIn) {
     SpectralBsdfEval out{make_float4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f};
     const DeviceSceneView& scene = *sctx->scene;
     const GpuMaterial& botMat = *sctx->botMat;
@@ -1517,9 +1519,8 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalLayeredBottomSpectral4(const Layere
     return out;
 }
 
-PBRT_SPEC_BSDF_NOINLINE SpectralLayeredSample SampleLayeredTopSpectral4(const LayeredSpecCtx* sctx,
-                                                                        Vec3f wo, Vec2f u,
-                                                                        float uChoice) {
+PBRT_HD_NOINLINE SpectralLayeredSample SampleLayeredTopSpectral4(const LayeredSpecCtx* sctx,
+                                                                 Vec3f wo, Vec2f u, float uChoice) {
     const DeviceSceneView& scene = *sctx->scene;
     const GpuMaterial& topMat = *sctx->topMat;
     const SampledWavelengths& sw = *sctx->sw;
@@ -1565,8 +1566,9 @@ PBRT_SPEC_BSDF_NOINLINE SpectralLayeredSample SampleLayeredTopSpectral4(const La
     return out;
 }
 
-PBRT_SPEC_BSDF_NOINLINE SpectralLayeredSample SampleLayeredBottomSpectral4(
-    const LayeredSpecCtx* sctx, Vec3f wo, Vec2f u, float uChoice, float etaIn) {
+PBRT_HD_NOINLINE SpectralLayeredSample SampleLayeredBottomSpectral4(const LayeredSpecCtx* sctx,
+                                                                    Vec3f wo, Vec2f u,
+                                                                    float uChoice, float etaIn) {
     const DeviceSceneView& scene = *sctx->scene;
     const GpuMaterial& botMat = *sctx->botMat;
     const SampledWavelengths& sw = *sctx->sw;
@@ -1631,8 +1633,8 @@ PBRT_SPEC_BSDF_NOINLINE SpectralLayeredSample SampleLayeredBottomSpectral4(
     return out;
 }
 
-PBRT_SPEC_BSDF_NOINLINE float PdfLayeredSpecHelper(const LayeredSpecCtx* sctx, Vec3f woLocal,
-                                                   Vec3f wiLocal) {
+PBRT_HD_NOINLINE float PdfLayeredSpecHelper(const LayeredSpecCtx* sctx, Vec3f woLocal,
+                                            Vec3f wiLocal) {
     LayeredEvalCtx pdfCtx{sctx->topMat,
                           sctx->botMat,
                           sctx->botExt,
@@ -1646,9 +1648,8 @@ PBRT_SPEC_BSDF_NOINLINE float PdfLayeredSpecHelper(const LayeredSpecCtx* sctx, V
     return PdfLayeredLevel0(&pdfCtx, woLocal, wiLocal);
 }
 
-PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalLayeredBsdfSpectral4Impl(const LayeredSpecCall* call,
-                                                                      Vec3f woLocal,
-                                                                      Vec3f wiLocal) {
+PBRT_HD_NOINLINE SpectralBsdfEval EvalLayeredBsdfSpectral4Impl(const LayeredSpecCall* call,
+                                                               Vec3f woLocal, Vec3f wiLocal) {
     SpectralBsdfEval res{make_float4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f};
     if (fabsf(woLocal.z) <= 1e-6f || fabsf(wiLocal.z) <= 1e-6f || call->botMatOverride == nullptr) {
         return res;
@@ -1934,8 +1935,9 @@ PBRT_SPEC_BSDF_NOINLINE SpectralBsdfEval EvalLayeredBsdfSpectral4Impl(const Laye
     return res;
 }
 
-PBRT_SPEC_BSDF_NOINLINE SpectralLayeredSample
-SampleLayeredBsdfSpectral4Impl(const LayeredSpecCall* call, Vec3f woLocal, Vec2f u, float uChoice) {
+PBRT_HD_NOINLINE SpectralLayeredSample SampleLayeredBsdfSpectral4Impl(const LayeredSpecCall* call,
+                                                                      Vec3f woLocal, Vec2f u,
+                                                                      float uChoice) {
     SpectralLayeredSample out{};
     out.w4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (fabsf(woLocal.z) <= 1e-6f || call->botMatOverride == nullptr) return out;
@@ -2244,7 +2246,5 @@ PBRT_HD float4 EvalSampledBsdfWeight4(const DeviceSceneView& scene, const GpuMat
         return secTerm ? TerminateSecondary4(w4) : w4;
     }
 }
-
-#undef PBRT_SPEC_BSDF_NOINLINE
 
 } // namespace pbrt

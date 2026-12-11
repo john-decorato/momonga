@@ -194,67 +194,11 @@ PBRT_HD Point3f MediumLocalToWorldPoint(const GpuMediumTransform& xf, const Poin
 }
 
 PBRT_HD float VolumeHalfToFloat(uint16_t h) {
-#if defined(__CUDA_ARCH__)
-    return __half2float(__ushort_as_half(h));
-#else
-    uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16u;
-    uint32_t exp = (static_cast<uint32_t>(h) >> 10u) & 0x1Fu;
-    uint32_t mant = static_cast<uint32_t>(h) & 0x03FFu;
-    uint32_t fBits = 0u;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            fBits = sign;
-        } else {
-            exp = 127u - 14u;
-            while ((mant & 0x0400u) == 0u) {
-                mant <<= 1u;
-                --exp;
-            }
-            mant &= 0x03FFu;
-            fBits = sign | (exp << 23u) | (mant << 13u);
-        }
-    } else if (exp == 31u) {
-        fBits = sign | 0x7F800000u | (mant << 13u);
-    } else {
-        fBits = sign | ((exp + (127u - 15u)) << 23u) | (mant << 13u);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &fBits, sizeof(float));
-    return out;
-#endif
+    return HalfToFloat(h);
 }
 
 PBRT_HD uint16_t VolumeFloatToHalf(float f) {
-#if defined(__CUDA_ARCH__)
-    return __half_as_ushort(__float2half_rn(f));
-#else
-    uint32_t bits = 0u;
-    std::memcpy(&bits, &f, sizeof(float));
-    uint32_t sign = (bits >> 16u) & 0x8000u;
-    int32_t exp = static_cast<int32_t>((bits >> 23u) & 0xFFu) - 127 + 15;
-    uint32_t mant = bits & 0x007FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return static_cast<uint16_t>(sign);
-        mant |= 0x00800000u;
-        uint32_t shift = static_cast<uint32_t>(14 - exp);
-        uint32_t roundBit = 1u << (shift - 1u);
-        uint32_t hMant = (mant + roundBit + ((mant >> shift) & 1u) - 1u) >> shift;
-        return static_cast<uint16_t>(sign | hMant);
-    }
-    if (exp >= 31) {
-        if (exp == 128 + 15 && mant != 0u) {
-            return static_cast<uint16_t>(sign | 0x7E00u | (mant >> 13u));
-        }
-        return static_cast<uint16_t>(sign | 0x7BFFu);
-    }
-    uint32_t round = mant + 0x00000FFFu + ((mant >> 13u) & 1u);
-    if ((round & 0x00800000u) != 0u) {
-        round = 0u;
-        ++exp;
-        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7BFFu);
-    }
-    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10u) | (round >> 13u));
-#endif
+    return FloatToHalf(f);
 }
 
 PBRT_HD float SampleSparseBrickTrilinear(const uint16_t* brickPool, int32_t brickIdx, uint32_t lx,

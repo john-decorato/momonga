@@ -36,7 +36,6 @@ struct HillaireSkyData {
 };
 
 void GenerateHillaireSkyData(const PhysicalSkyParams& params, HillaireSkyData* outData);
-HostEnvMap GenerateNishitaSkyEnvMap(const PhysicalSkyParams& params);
 Vec3f PhysicalSkySunDirection(const PhysicalSkyParams& params);
 
 } // namespace pbrt

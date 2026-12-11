@@ -1,4 +1,5 @@
 #include "lights/env_map.hpp"
+#include "core/io_utils.hpp"
 
 #include "core/cuda_check.cuh"
 #include "lights/light_bvh_builder.hpp"
@@ -28,50 +29,6 @@
 namespace pbrt {
 
 namespace {
-
-std::string LowerExt(const std::string& path) {
-    size_t dot = path.find_last_of('.');
-    if (dot == std::string::npos) return "";
-    std::string ext = path.substr(dot);
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return ext;
-}
-
-uint16_t FloatToHalfBits(float val) {
-    if (!std::isfinite(val) || val <= 0.0f) return 0u;
-    if (val >= 65504.0f) return 0x7BFFu;
-    uint32_t bits = 0u;
-    std::memcpy(&bits, &val, sizeof(float));
-    uint32_t exp = (bits >> 23u) & 0xFFu;
-    uint32_t mant = bits & 0x7FFFFFu;
-    if (exp < 103u) {
-        return 0u;
-    }
-    if (exp < 113u) {
-        uint32_t sig = 0x800000u | mant;
-        uint32_t shift = 113u - exp + 13u;
-        uint32_t halfMant = sig >> shift;
-        uint32_t rem = sig & ((1u << shift) - 1u);
-        uint32_t halfway = 1u << (shift - 1u);
-        if (rem > halfway || (rem == halfway && (halfMant & 1u) != 0u)) {
-            ++halfMant;
-        }
-        return static_cast<uint16_t>(halfMant);
-    }
-    uint32_t halfExp = exp - 112u;
-    uint32_t halfMant = mant >> 13u;
-    uint32_t rem = mant & 0x1FFFu;
-    if (rem > 0x1000u || (rem == 0x1000u && (halfMant & 1u) != 0u)) {
-        ++halfMant;
-        if (halfMant >= 0x400u) {
-            halfMant = 0u;
-            ++halfExp;
-        }
-    }
-    if (halfExp >= 31u) return 0x7BFFu;
-    return static_cast<uint16_t>((halfExp << 10u) | halfMant);
-}
 
 Mat4f OrthonormalizeUpper3x3(const Mat4f& src) {
     Vec3f c0(src(0, 0), src(1, 0), src(2, 0));
@@ -115,7 +72,7 @@ Mat4f OrthonormalizeUpper3x3(const Mat4f& src) {
 
 bool LoadEnvMapFromFile(const std::string& path, HostEnvMap* out) {
     if (out == nullptr) return false;
-    std::string ext = LowerExt(path);
+    std::string ext = LowerExtension(path);
 
     if (ext == ".exr") {
         float* rgba = nullptr;
@@ -370,7 +327,8 @@ void EnvMapResource::BuildAndUpload(const HostEnvMap& env, float intensity, floa
     if (usingHalf4_) {
         std::vector<uint16_t> halfRgba(static_cast<size_t>(texelCount) * 4u);
         for (size_t i = 0u; i < halfRgba.size(); ++i) {
-            halfRgba[i] = FloatToHalfBits(env.rgbaFloat[i]);
+            float v = env.rgbaFloat[i];
+            halfRgba[i] = FloatToHalf(std::isfinite(v) ? Clamp(v, 0.0f, 65504.0f) : 0.0f);
         }
         cudaChannelFormatDesc channelDesc = cudaCreateChannelDescHalf4();
         CUDA_CHECK(cudaMallocArray(&cuArray_, &channelDesc, width_, height_));

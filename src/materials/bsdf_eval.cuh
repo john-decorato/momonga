@@ -11,14 +11,6 @@
 
 namespace pbrt {
 
-#if defined(__CUDACC__)
-#define PBRT_BSDF_NOINLINE __host__ __device__ __noinline__ inline
-#elif defined(_MSC_VER)
-#define PBRT_BSDF_NOINLINE __declspec(noinline) inline
-#else
-#define PBRT_BSDF_NOINLINE inline
-#endif
-
 enum class TransportMode : uint8_t {
     kRadiance = 0,
     kImportance = 1,
@@ -281,12 +273,12 @@ PBRT_HD BSDFSample SampleMatteBSDF(const GpuMaterial& mat, const Vec3f& wo, cons
 // Category 1: Glossy (Metal / Plastic / Substrate / Principled)
 // ---------------------------------------------------------------------------
 
-PBRT_BSDF_NOINLINE float4 ApplyPrincipledSheenAndCoat(float coatAlbLum, Vec3f sheenColor,
-                                                      float sheenRoughness, float clearcoat,
-                                                      float clearcoatRoughness,
-                                                      const GpuMaterialExt* matExt,
-                                                      const float* sheenLtcLut, Vec3f baseBrdfIn,
-                                                      float basePdfIn, Vec3f wo, Vec3f wi) {
+PBRT_HD_NOINLINE float4 ApplyPrincipledSheenAndCoat(float coatAlbLum, Vec3f sheenColor,
+                                                    float sheenRoughness, float clearcoat,
+                                                    float clearcoatRoughness,
+                                                    const GpuMaterialExt* matExt,
+                                                    const float* sheenLtcLut, Vec3f baseBrdfIn,
+                                                    float basePdfIn, Vec3f wo, Vec3f wi) {
     Vec3f wh = Normalize(wo + wi);
     float woDotWh = fmaxf(1e-6f, Dot(wo, wh));
     Vec3f baseBrdf = baseBrdfIn;
@@ -347,9 +339,9 @@ PBRT_BSDF_NOINLINE float4 ApplyPrincipledSheenAndCoat(float coatAlbLum, Vec3f sh
     return make_float4(baseBrdf.x, baseBrdf.y, baseBrdf.z, basePdf);
 }
 
-PBRT_BSDF_NOINLINE float4 EvalGlossyBSDFImpl(const GpuMaterial& mat, Vec3f wo, Vec3f wi,
-                                             const GpuMaterialExt* matExt, const float* sheenLtcLut,
-                                             float diffSplitScale, float eta1) {
+PBRT_HD_NOINLINE float4 EvalGlossyBSDFImpl(const GpuMaterial& mat, Vec3f wo, Vec3f wi,
+                                           const GpuMaterialExt* matExt, const float* sheenLtcLut,
+                                           float diffSplitScale, float eta1) {
     if (!SameHemisphere(wo, wi) || wo.z <= 0.0f || wi.z <= 0.0f) {
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
@@ -495,11 +487,11 @@ PBRT_HD Vec3f EvalGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3
     return Vec3f(r.x, r.y, r.z);
 }
 
-PBRT_BSDF_NOINLINE Vec3f SamplePrincipledExtendedDir(float ccProb, float ccRough, float shProb,
-                                                     float shRough, float specProb, float roughU,
-                                                     float roughV, const GpuMaterialExt* matExt,
-                                                     const float* sheenLtcLut, Vec3f wo, Vec2f u,
-                                                     float uChoice) {
+PBRT_HD_NOINLINE Vec3f SamplePrincipledExtendedDir(float ccProb, float ccRough, float shProb,
+                                                   float shRough, float specProb, float roughU,
+                                                   float roughV, const GpuMaterialExt* matExt,
+                                                   const float* sheenLtcLut, Vec3f wo, Vec2f u,
+                                                   float uChoice) {
     if (ccProb > 0.0f && uChoice < ccProb) {
         float aCC = RoughnessToAlpha(ccRough);
         float coatAniso = (matExt != nullptr) ? Clamp(matExt->coatAnisotropy, -0.95f, 0.95f) : 0.0f;
@@ -780,10 +772,10 @@ PBRT_HD float GlassThinFilmSampleProb(const Vec3f& Fv) {
     return p;
 }
 
-PBRT_BSDF_NOINLINE float4 EvalGlassMirrorThinFilmBSDF(const GpuMaterial& mat, Vec3f wo, Vec3f wi,
-                                                      float etaIOverride, float etaTOverride,
-                                                      const float* dielectricELut,
-                                                      const float* dielectricEAvgLut) {
+PBRT_HD_NOINLINE float4 EvalGlassMirrorThinFilmBSDF(const GpuMaterial& mat, Vec3f wo, Vec3f wi,
+                                                    float etaIOverride, float etaTOverride,
+                                                    const float* dielectricELut,
+                                                    const float* dielectricEAvgLut) {
     if (mat.roughness < 0.005f && mat.roughnessV < 0.005f) {
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
@@ -914,10 +906,10 @@ PBRT_BSDF_NOINLINE float4 EvalGlassMirrorThinFilmBSDF(const GpuMaterial& mat, Ve
                        Lerp(msProb, ssPdf, msBranchProb * CosineHemispherePdf(fabsf(cosI))));
 }
 
-PBRT_BSDF_NOINLINE float4 EvalGlassMirrorBSDFImpl(const GpuMaterial& mat, Vec3f wo, Vec3f wi,
-                                                  float etaIOverride, float etaTOverride,
-                                                  const float* dielectricELut,
-                                                  const float* dielectricEAvgLut) {
+PBRT_HD_NOINLINE float4 EvalGlassMirrorBSDFImpl(const GpuMaterial& mat, Vec3f wo, Vec3f wi,
+                                                float etaIOverride, float etaTOverride,
+                                                const float* dielectricELut,
+                                                const float* dielectricEAvgLut) {
     auto type = static_cast<MaterialType>(mat.type);
     if (type == MaterialType::kMirror) {
         return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1096,7 +1088,7 @@ PBRT_HD BSDFSample SampleInterfaceBSDF(const Vec3f& wo) {
     return s;
 }
 
-PBRT_BSDF_NOINLINE Vec3f EvalPrincipledUberBSDF(
+PBRT_HD_NOINLINE Vec3f EvalPrincipledUberBSDF(
     const GpuMaterial& mat, const GpuMaterialExt& ext, const Vec3f& wo, const Vec3f& wi,
     float* pdfOut = nullptr, float etaIOverride = -1.0f, float etaTOverride = -1.0f,
     const float* dielectricELut = nullptr, const float* dielectricEAvgLut = nullptr,
@@ -1177,7 +1169,7 @@ PBRT_BSDF_NOINLINE Vec3f EvalPrincipledUberBSDF(
     return fTotal;
 }
 
-PBRT_BSDF_NOINLINE BSDFSample SamplePrincipledUberBSDF(
+PBRT_HD_NOINLINE BSDFSample SamplePrincipledUberBSDF(
     const GpuMaterial& mat, const GpuMaterialExt& ext, const Vec3f& wo, const Vec2f& u,
     float uChoice, float etaIOverride = -1.0f, float etaTOverride = -1.0f,
     const float* dielectricELut = nullptr, const float* dielectricEAvgLut = nullptr,
@@ -1306,7 +1298,5 @@ PBRT_HD BSDFSample SampleBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec
     return SampleGlassMirrorBSDF(mat, wo, u, uChoice, -1.0f, -1.0f, dielectricELut,
                                  dielectricEAvgLut);
 }
-
-#undef PBRT_BSDF_NOINLINE
 
 } // namespace pbrt

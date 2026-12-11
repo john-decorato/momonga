@@ -16,22 +16,16 @@ SceneData BuildCornellScene() {
     s.defaultCamera.lookAt = Point3f(0.0f, 1.0f, 0.0f);
     s.defaultCamera.up = Vec3f(0.0f, 1.0f, 0.0f);
     s.defaultCamera.vfovDeg = 40.0f;
+    s.hasCamera = true;
 
-    uint32_t mWhite = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.73f, 0.73f, 0.73f)));
-    uint32_t mRed = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.65f, 0.05f, 0.05f)));
-    uint32_t mGreen = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.12f, 0.45f, 0.15f)));
-    uint32_t mLight = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.0f)));
-    uint32_t mGlass = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeGlassMaterial(Vec3f(0.96f, 0.99f, 0.99f), 1.5f, 0.0f));
-    uint32_t mGold = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(
+    uint32_t mWhite = s.AddMaterial(MakeMatteMaterial(Vec3f(0.73f, 0.73f, 0.73f)));
+    uint32_t mRed = s.AddMaterial(MakeMatteMaterial(Vec3f(0.65f, 0.05f, 0.05f)));
+    uint32_t mGreen = s.AddMaterial(MakeMatteMaterial(Vec3f(0.12f, 0.45f, 0.15f)));
+    uint32_t mLight = s.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
+    uint32_t mGlass = s.AddMaterial(MakeGlassMaterial(Vec3f(0.96f, 0.99f, 0.99f), 1.5f, 0.0f));
+    uint32_t mGold = s.AddMaterial(
         MakeMetalMaterial(Vec3f(0.18f, 0.42f, 1.37f), Vec3f(3.42f, 2.35f, 1.77f), 0.12f));
-    uint32_t mMirror = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMirrorMaterial(Vec3f(0.95f, 0.95f, 0.95f)));
+    uint32_t mMirror = s.AddMaterial(MakeMirrorMaterial(Vec3f(0.95f, 0.95f, 0.95f)));
 
     // Cornell Box: [-1, 1] x [0, 2] x [-1, 1]
     // Floor (+Y)
@@ -79,30 +73,24 @@ SceneData BuildMaterialsScene() {
     s.defaultCamera.lookAt = Point3f(0.0f, 0.85f, 0.0f);
     s.defaultCamera.up = Vec3f(0.0f, 1.0f, 0.0f);
     s.defaultCamera.vfovDeg = 38.0f;
+    s.hasCamera = true;
 
-    uint32_t mFloorA = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.28f, 0.30f, 0.33f), 0.35f));
-    uint32_t mFloorB = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.58f, 0.58f, 0.58f), 0.25f));
-    uint32_t mLight = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.0f)));
+    uint32_t mFloorA = s.AddMaterial(MakeMatteMaterial(Vec3f(0.28f, 0.30f, 0.33f), 0.35f));
+    uint32_t mFloorB = s.AddMaterial(MakeMatteMaterial(Vec3f(0.58f, 0.58f, 0.58f), 0.25f));
+    uint32_t mLight = s.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
 
     // 6 showcase materials
-    uint32_t mOren = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.75f, 0.24f, 0.18f), 0.65f));
-    uint32_t mPlastic = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(
+    uint32_t mOren = s.AddMaterial(MakeMatteMaterial(Vec3f(0.75f, 0.24f, 0.18f), 0.65f));
+    uint32_t mPlastic = s.AddMaterial(
         MakePlasticMaterial(Vec3f(0.14f, 0.38f, 0.78f), Vec3f(0.6f, 0.6f, 0.6f), 0.16f, 1.5f));
-    uint32_t mCopper = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(
+    uint32_t mCopper = s.AddMaterial(
         MakeMetalMaterial(Vec3f(0.27f, 0.68f, 1.22f), Vec3f(3.60f, 2.63f, 2.29f), 0.10f));
-    uint32_t mRoughAl = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(
+    uint32_t mRoughAl = s.AddMaterial(
         MakeMetalMaterial(Vec3f(1.35f, 0.96f, 0.52f), Vec3f(7.47f, 6.40f, 5.30f), 0.28f));
-    uint32_t mSmoothGlass = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeGlassMaterial(Vec3f(0.92f, 0.99f, 0.96f), 1.52f, 0.0f));
-    uint32_t mRoughGlass = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeGlassMaterial(Vec3f(0.95f, 0.85f, 0.72f), 1.52f, 0.16f));
+    uint32_t mSmoothGlass =
+        s.AddMaterial(MakeGlassMaterial(Vec3f(0.92f, 0.99f, 0.96f), 1.52f, 0.0f));
+    uint32_t mRoughGlass =
+        s.AddMaterial(MakeGlassMaterial(Vec3f(0.95f, 0.85f, 0.72f), 1.52f, 0.16f));
 
     // Checkered ground plane (12 x 12 tiles)
     for (int iz = -6; iz < 6; ++iz) {
@@ -142,17 +130,14 @@ SceneData BuildManyLightsScene() {
     s.defaultCamera.lookAt = Point3f(0.0f, 0.9f, 0.0f);
     s.defaultCamera.up = Vec3f(0.0f, 1.0f, 0.0f);
     s.defaultCamera.vfovDeg = 44.0f;
+    s.hasCamera = true;
 
-    uint32_t mFloor = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.45f, 0.45f, 0.47f), 0.35f));
-    uint32_t mWall = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.62f, 0.60f, 0.58f), 0.25f));
-    uint32_t mPrincipled = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakePrincipledMaterial(Vec3f(0.72f, 0.78f, 0.85f), 0.75f, 0.18f));
-    uint32_t mGlass = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeGlassMaterial(Vec3f(0.95f, 0.98f, 1.0f), 1.5f, 0.0f));
-    uint32_t mLight = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.0f)));
+    uint32_t mFloor = s.AddMaterial(MakeMatteMaterial(Vec3f(0.45f, 0.45f, 0.47f), 0.35f));
+    uint32_t mWall = s.AddMaterial(MakeMatteMaterial(Vec3f(0.62f, 0.60f, 0.58f), 0.25f));
+    uint32_t mPrincipled =
+        s.AddMaterial(MakePrincipledMaterial(Vec3f(0.72f, 0.78f, 0.85f), 0.75f, 0.18f));
+    uint32_t mGlass = s.AddMaterial(MakeGlassMaterial(Vec3f(0.95f, 0.98f, 1.0f), 1.5f, 0.0f));
+    uint32_t mLight = s.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
 
     // Gallery floor & back wall
     AddQuad(s, {-8.0f, 0.0f, 8.0f}, {8.0f, 0.0f, 8.0f}, {8.0f, 0.0f, -8.0f}, {-8.0f, 0.0f, -8.0f},
@@ -205,11 +190,10 @@ SceneData BuildVolumesScene() {
     s.defaultCamera.lookAt = Point3f(0.0f, 1.0f, 0.0f);
     s.defaultCamera.up = Vec3f(0.0f, 1.0f, 0.0f);
     s.defaultCamera.vfovDeg = 42.0f;
+    s.hasCamera = true;
 
-    uint32_t mFloor = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.45f, 0.44f, 0.42f)));
-    uint32_t mWall = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.28f, 0.30f, 0.34f)));
+    uint32_t mFloor = s.AddMaterial(MakeMatteMaterial(Vec3f(0.45f, 0.44f, 0.42f)));
+    uint32_t mWall = s.AddMaterial(MakeMatteMaterial(Vec3f(0.28f, 0.30f, 0.34f)));
 
     AddQuad(s, {-4.5f, 0.0f, 4.5f}, {4.5f, 0.0f, 4.5f}, {4.5f, 0.0f, -4.5f}, {-4.5f, 0.0f, -4.5f},
             mFloor);
@@ -289,45 +273,38 @@ SceneData BuildShowcaseScene() {
     uint32_t marbleIdx = static_cast<uint32_t>(s.proceduralNodes.size());
     s.proceduralNodes.push_back(marbleNode);
 
-    uint32_t mFloor = static_cast<uint32_t>(s.materials.size());
     GpuMaterial matFloor = MakePrincipledMaterial(Vec3f(1.0f), 0.0f, 0.25f);
     matFloor.flags |= kMatFlagProcedural;
     matFloor.proceduralNodeIdx = static_cast<int32_t>(marbleIdx);
-    s.materials.push_back(matFloor);
+    uint32_t mFloor = s.AddMaterial(matFloor);
 
     // 1: Dispersive crystal glass sphere (Center)
-    uint32_t mDispGlass = static_cast<uint32_t>(s.materials.size());
     GpuMaterial matDisp = MakeGlassMaterial(Vec3f(0.96f, 0.99f, 1.0f), 1.62f, 0.0f);
     matDisp.dispersionAbbe = 26.0f;
-    s.materials.push_back(matDisp);
+    uint32_t mDispGlass = s.AddMaterial(matDisp);
 
     // 2: Iridescent clearcoat metal sphere (Left)
-    uint32_t mIridescent = static_cast<uint32_t>(s.materials.size());
     GpuMaterial matIrid = MakePrincipledMaterial(Vec3f(0.24f, 0.48f, 0.88f), 0.92f, 0.14f);
     matIrid.clearcoat = 0.9f;
     matIrid.clearcoatRoughness = 0.05f;
     matIrid.iridescence = 0.85f;
     matIrid.iridescenceIor = 1.45f;
     matIrid.iridescenceThicknessNm = 420.0f;
-    s.materials.push_back(matIrid);
+    uint32_t mIridescent = s.AddMaterial(matIrid);
 
     // 3: Random-walk SSS jade sphere (Right)
-    uint32_t mJadeSss = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(
+    uint32_t mJadeSss = s.AddMaterial(
         MakeSubsurfaceMaterial(Vec3f(0.22f, 0.76f, 0.48f), Vec3f(0.06f, 0.14f, 0.09f), 1.45f));
 
     // 4: Sheen velvet plinth + curves hair material
-    uint32_t mVelvet = static_cast<uint32_t>(s.materials.size());
     GpuMaterial matVelvet = MakeMatteMaterial(Vec3f(0.45f, 0.08f, 0.14f), 0.2f);
     matVelvet.sheenColor = Vec3f(0.95f, 0.55f, 0.65f);
     matVelvet.sheenRoughness = 0.35f;
-    s.materials.push_back(matVelvet);
+    uint32_t mVelvet = s.AddMaterial(matVelvet);
 
-    uint32_t mHair = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeHairMaterial(0.35f, 0.6f, 0.25f, 0.25f));
+    uint32_t mHair = s.AddMaterial(MakeHairMaterial(0.35f, 0.6f, 0.25f, 0.25f));
 
-    uint32_t mLight = static_cast<uint32_t>(s.materials.size());
-    s.materials.push_back(MakeMatteMaterial(Vec3f(0.0f)));
+    uint32_t mLight = s.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
 
     // Ground plane
     AddQuad(s, Point3f(-6.0f, 0.0f, 6.0f), Point3f(6.0f, 0.0f, 6.0f), Point3f(6.0f, 0.0f, -6.0f),

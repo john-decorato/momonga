@@ -172,11 +172,6 @@ PBRT_D Vec3f PBRNeutralTonemap(Vec3f col) {
     return ClampVec(col, 0.0f, 1.0f);
 }
 
-PBRT_D float LinearToSRGB(float c) {
-    c = Clamp(c, 0.0f, 1.0f);
-    return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * powf(c, 1.0f / 2.4f) - 0.055f);
-}
-
 PBRT_D Vec3f ViridisColormap(float t) {
     t = Clamp(t, 0.0f, 1.0f);
     if (t < 0.25f) {

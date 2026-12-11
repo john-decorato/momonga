@@ -15,12 +15,6 @@ namespace pbrt {
 
 namespace {
 
-Mat4f MakeEulerLightToWorld(const Vec3f& eulerDeg) {
-    return Mat4f::Rotate(eulerDeg.z, Vec3f(0.0f, 0.0f, 1.0f)) *
-           Mat4f::Rotate(eulerDeg.y, Vec3f(0.0f, 1.0f, 0.0f)) *
-           Mat4f::Rotate(eulerDeg.x, Vec3f(1.0f, 0.0f, 0.0f));
-}
-
 GpuJointMatrix PackGpuJointMatrix(const Mat4f& m) {
     GpuJointMatrix gm{};
     for (int i = 0; i < 12; ++i) {
@@ -29,48 +23,41 @@ GpuJointMatrix PackGpuJointMatrix(const Mat4f& m) {
     return gm;
 }
 
-GpuJointDualQuat PackGpuJointDualQuat(const Mat4f& jm) {
-    GpuDecomposedTransform d = DecomposeAffine3x4ToSRT(jm.m.data(), 0.0f);
-    float rx = d.qx;
-    float ry = d.qy;
-    float rz = d.qz;
-    float rw = d.qw;
-    float l2 = rx * rx + ry * ry + rz * rz + rw * rw;
-    if (l2 > 1e-12f) {
-        float inv = 1.0f / std::sqrt(l2);
-        rx *= inv;
-        ry *= inv;
-        rz *= inv;
-        rw *= inv;
-    } else {
-        rx = 0.0f;
-        ry = 0.0f;
-        rz = 0.0f;
-        rw = 1.0f;
-    }
-    GpuJointDualQuat dq{};
-    dq.qr[0] = rx;
-    dq.qr[1] = ry;
-    dq.qr[2] = rz;
-    dq.qr[3] = rw;
-    dq.qd[0] = 0.5f * (d.tx * rw + d.ty * rz - d.tz * ry);
-    dq.qd[1] = 0.5f * (-d.tx * rz + d.ty * rw + d.tz * rx);
-    dq.qd[2] = 0.5f * (d.tx * ry - d.ty * rx + d.tz * rw);
-    dq.qd[3] = 0.5f * (-d.tx * rx - d.ty * ry - d.tz * rz);
-    dq.scale[0] = d.sx;
-    dq.scale[1] = d.sy;
-    dq.scale[2] = d.sz;
-    dq.hasScale = (std::fabs(d.sx - 1.0f) > 1e-4f || std::fabs(d.sy - 1.0f) > 1e-4f ||
-                   std::fabs(d.sz - 1.0f) > 1e-4f)
-                      ? 1.0f
-                      : 0.0f;
-    return dq;
-}
-
 } // namespace
 
 SceneResource::SceneResource() = default;
 SceneResource::~SceneResource() = default;
+
+void SceneResource::SetWorldBounds(const Bounds3f& bounds) {
+    worldBounds_ = bounds;
+    worldBoundsMin_ = bounds.pMin;
+    Vec3f diag = bounds.Diagonal();
+    worldBoundsInvDiag_ =
+        Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
+              diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+}
+
+void SceneResource::ClearMotionResources() {
+    hasGeomMotionBlur_ = false;
+    dMotionInstKeys_.Free();
+    dMotionInstKeyRanges_.Free();
+    dMotionTriKeyVerts_.Free();
+    dMotionTriKeyNormals_.Free();
+    dMotionResources_.Free();
+}
+
+void SceneResource::SyncLightBvh(const SceneData& scene,
+                                 const std::vector<HostInstanceDesc>& flatInstances) {
+    std::vector<GpuAreaLight> expandedArea;
+    ExpandSceneAreaLights(scene, flatInstances, &expandedArea);
+    if (expandedArea.size() != lightBvh_.LightCount() ||
+        scene.punctualLights.size() != lightBvh_.PunctualLightCount()) {
+        const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
+        lightBvh_.BuildAndUpload(std::move(expandedArea), scene.punctualLights, texPtr);
+    } else {
+        lightBvh_.Refit(expandedArea, scene.punctualLights);
+    }
+}
 
 void SceneResource::UploadMotionResources(const SceneData& scene,
                                           const std::vector<HostInstanceDesc>& flatInstances,
@@ -325,7 +312,8 @@ void SceneResource::UploadInstanceExtResources(const std::vector<HostInstanceDes
 }
 
 void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhCachePath,
-                                 RayTraceBackend requestedBackend, bool useGpuLbvh) {
+                                 RayTraceBackend requestedBackend, bool useGpuLbvh,
+                                 bool finalizeDerived) {
     if (skinningState_) {
         skinningState_->Clear();
     }
@@ -430,15 +418,11 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
             usingOptix_ = true;
             UploadMotionResources(scene, flatInstances, flatEndTransforms, flatKeyTransforms);
             UpdateInstanceLightOffsets(scene, flatInstances);
-            Bounds3f wb = optix_.WorldBounds();
-            worldBounds_ = wb;
-            worldBoundsMin_ = wb.pMin;
-            Vec3f diag = wb.Diagonal();
-            worldBoundsInvDiag_ = Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f,
-                                        diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
-                                        diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
-            BuildSpecularPrims(scene, flatInstances);
-            UpdateLightCategoryProbs();
+            SetWorldBounds(optix_.WorldBounds());
+            if (finalizeDerived) {
+                BuildSpecularPrims(scene, flatInstances);
+                UpdateLightCategoryProbs();
+            }
             return;
         }
     }
@@ -501,27 +485,18 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     UploadMotionResources(scene, flatInstances, flatEndTransforms, flatKeyTransforms);
     UpdateInstanceLightOffsets(scene, flatInstances);
     accel_.SetExtraPrimitiveBounds(extraBounds);
-    Bounds3f wb = accel_.WorldBounds();
-    worldBounds_ = wb;
-    worldBoundsMin_ = wb.pMin;
-    Vec3f diag = wb.Diagonal();
-    worldBoundsInvDiag_ =
-        Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
-              diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
-    BuildSpecularPrims(scene, flatInstances);
-    UpdateLightCategoryProbs();
+    SetWorldBounds(accel_.WorldBounds());
+    if (finalizeDerived) {
+        BuildSpecularPrims(scene, flatInstances);
+        UpdateLightCategoryProbs();
+    }
 }
 
 void SceneResource::RefitInstances(const SceneData& scene) {
     std::vector<HostInstanceDesc> flatInstances;
     FlattenInstanceHierarchies(scene, &flatInstances);
     if (flatInstances.empty()) return;
-    hasGeomMotionBlur_ = false;
-    dMotionInstKeys_.Free();
-    dMotionInstKeyRanges_.Free();
-    dMotionTriKeyVerts_.Free();
-    dMotionTriKeyNormals_.Free();
-    dMotionResources_.Free();
+    ClearMotionResources();
     UploadInstanceExtResources(flatInstances, !scene.mesh.geom.empty());
     Bounds3f wb;
     if (usingOptix_) {
@@ -539,21 +514,8 @@ void SceneResource::RefitInstances(const SceneData& scene) {
         accel_.SetExtraPrimitiveBounds(extraBounds);
         wb = accel_.WorldBounds();
     }
-    worldBounds_ = wb;
-    worldBoundsMin_ = wb.pMin;
-    Vec3f diag = wb.Diagonal();
-    worldBoundsInvDiag_ =
-        Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
-              diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
-    std::vector<GpuAreaLight> expandedArea;
-    ExpandSceneAreaLights(scene, flatInstances, &expandedArea);
-    if (expandedArea.size() != lightBvh_.LightCount() ||
-        scene.punctualLights.size() != lightBvh_.PunctualLightCount()) {
-        const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
-        lightBvh_.BuildAndUpload(std::move(expandedArea), scene.punctualLights, texPtr);
-    } else {
-        lightBvh_.Refit(expandedArea, scene.punctualLights);
-    }
+    SetWorldBounds(wb);
+    SyncLightBvh(scene, flatInstances);
     UpdateInstanceLightOffsets(scene, flatInstances);
     BuildSpecularPrims(scene, flatInstances);
     UpdateLightCategoryProbs();
@@ -561,24 +523,13 @@ void SceneResource::RefitInstances(const SceneData& scene) {
 
 void SceneResource::RefitFlatMesh(const SceneData& scene) {
     if (scene.mesh.geom.empty()) return;
-    hasGeomMotionBlur_ = false;
-    dMotionInstKeys_.Free();
-    dMotionInstKeyRanges_.Free();
-    dMotionTriKeyVerts_.Free();
-    dMotionTriKeyNormals_.Free();
-    dMotionResources_.Free();
+    ClearMotionResources();
     if (usingOptix_) {
         if (!optix_.RefitFlat(scene.mesh)) {
             RebuildAccel(scene, "", RayTraceBackend::kOptiX);
             return;
         }
-        Bounds3f wb = optix_.WorldBounds();
-        worldBounds_ = wb;
-        worldBoundsMin_ = wb.pMin;
-        Vec3f diag = wb.Diagonal();
-        worldBoundsInvDiag_ =
-            Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
-                  diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+        SetWorldBounds(optix_.WorldBounds());
     } else {
         accel_.RefitFlat(scene.mesh);
         Bounds3f extraBounds;
@@ -586,59 +537,26 @@ void SceneResource::RefitFlatMesh(const SceneData& scene) {
                                    scene.spherePrims, scene.analyticPrims,
                                    scene.extraPrimTransforms, scene.extraPrimMotion, &extraBounds);
         accel_.SetExtraPrimitiveBounds(extraBounds);
-        Bounds3f wb = accel_.WorldBounds();
-        worldBounds_ = wb;
-        worldBoundsMin_ = wb.pMin;
-        Vec3f diag = wb.Diagonal();
-        worldBoundsInvDiag_ =
-            Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
-                  diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+        SetWorldBounds(accel_.WorldBounds());
     }
     std::vector<HostInstanceDesc> emptyInsts;
-    std::vector<GpuAreaLight> expandedArea;
-    ExpandSceneAreaLights(scene, emptyInsts, &expandedArea);
-    if (expandedArea.size() != lightBvh_.LightCount() ||
-        scene.punctualLights.size() != lightBvh_.PunctualLightCount()) {
-        const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
-        lightBvh_.BuildAndUpload(std::move(expandedArea), scene.punctualLights, texPtr);
-    } else {
-        lightBvh_.Refit(expandedArea, scene.punctualLights);
-    }
+    SyncLightBvh(scene, emptyInsts);
     BuildSpecularPrims(scene, emptyInsts);
     UpdateLightCategoryProbs();
 }
 
 void SceneResource::RefitFlatMeshGPU(const SceneData& scene, cudaStream_t stream) {
     if (scene.mesh.geom.empty() || usingOptix_) return;
-    hasGeomMotionBlur_ = false;
-    dMotionInstKeys_.Free();
-    dMotionInstKeyRanges_.Free();
-    dMotionTriKeyVerts_.Free();
-    dMotionTriKeyNormals_.Free();
-    dMotionResources_.Free();
+    ClearMotionResources();
     accel_.RefitFlatGPU(scene.mesh, stream);
     Bounds3f extraBounds;
     ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion, scene.spherePrims,
                                scene.analyticPrims, scene.extraPrimTransforms,
                                scene.extraPrimMotion, &extraBounds);
     accel_.SetExtraPrimitiveBounds(extraBounds);
-    Bounds3f wb = accel_.WorldBounds();
-    worldBounds_ = wb;
-    worldBoundsMin_ = wb.pMin;
-    Vec3f diag = wb.Diagonal();
-    worldBoundsInvDiag_ =
-        Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
-              diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+    SetWorldBounds(accel_.WorldBounds());
     std::vector<HostInstanceDesc> emptyInsts;
-    std::vector<GpuAreaLight> expandedArea;
-    ExpandSceneAreaLights(scene, emptyInsts, &expandedArea);
-    if (expandedArea.size() != lightBvh_.LightCount() ||
-        scene.punctualLights.size() != lightBvh_.PunctualLightCount()) {
-        const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
-        lightBvh_.BuildAndUpload(std::move(expandedArea), scene.punctualLights, texPtr);
-    } else {
-        lightBvh_.Refit(expandedArea, scene.punctualLights);
-    }
+    SyncLightBvh(scene, emptyInsts);
     BuildSpecularPrims(scene, emptyInsts);
     UpdateLightCategoryProbs();
 }
@@ -651,12 +569,7 @@ void SceneResource::BuildFlatLBVHGPU(const SceneData& scene, cudaStream_t stream
     optix_.ClearSceneAccel();
     usingOptix_ = false;
     loadedFromCache_ = false;
-    hasGeomMotionBlur_ = false;
-    dMotionInstKeys_.Free();
-    dMotionInstKeyRanges_.Free();
-    dMotionTriKeyVerts_.Free();
-    dMotionTriKeyNormals_.Free();
-    dMotionResources_.Free();
+    ClearMotionResources();
     dInstanceMatOverrides_.Free();
     dInstanceObjectIdOverrides_.Free();
     dInstanceExtRes_.Free();
@@ -666,13 +579,7 @@ void SceneResource::BuildFlatLBVHGPU(const SceneData& scene, cudaStream_t stream
     Bounds3f extraBounds;
     UploadExtraPrimResources(scene, &extraBounds);
     accel_.SetExtraPrimitiveBounds(extraBounds);
-    Bounds3f wb = accel_.WorldBounds();
-    worldBounds_ = wb;
-    worldBoundsMin_ = wb.pMin;
-    Vec3f diag = wb.Diagonal();
-    worldBoundsInvDiag_ =
-        Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
-              diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+    SetWorldBounds(accel_.WorldBounds());
     std::vector<HostInstanceDesc> emptyInsts;
     std::vector<GpuAreaLight> expandedArea;
     ExpandSceneAreaLights(scene, emptyInsts, &expandedArea);
@@ -685,15 +592,7 @@ void SceneResource::BuildFlatLBVHGPU(const SceneData& scene, cudaStream_t stream
 void SceneResource::UpdateLights(const SceneData& scene) {
     std::vector<HostInstanceDesc> flatInstances;
     FlattenInstanceHierarchies(scene, &flatInstances);
-    std::vector<GpuAreaLight> expandedArea;
-    ExpandSceneAreaLights(scene, flatInstances, &expandedArea);
-    if (expandedArea.size() != lightBvh_.LightCount() ||
-        scene.punctualLights.size() != lightBvh_.PunctualLightCount()) {
-        const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
-        lightBvh_.BuildAndUpload(std::move(expandedArea), scene.punctualLights, texPtr);
-    } else {
-        lightBvh_.Refit(expandedArea, scene.punctualLights);
-    }
+    SyncLightBvh(scene, flatInstances);
     UpdateInstanceLightOffsets(scene, flatInstances);
     UpdateLightCategoryProbs();
 }
@@ -823,12 +722,7 @@ AnimEvalDirtyFlags SceneResource::SkinAndRefitMeshGPU(SceneData& scene, float ti
             }
         }
 
-        hasGeomMotionBlur_ = false;
-        dMotionInstKeys_.Free();
-        dMotionInstKeyRanges_.Free();
-        dMotionTriKeyVerts_.Free();
-        dMotionTriKeyNormals_.Free();
-        dMotionResources_.Free();
+        ClearMotionResources();
 
         TriGeom* dGeom = usingOptix_ ? optix_.DeviceTriGeomMut() : accel_.DeviceTriGeomMut();
         TriShading* dShading =
@@ -865,7 +759,7 @@ AnimEvalDirtyFlags SceneResource::SkinAndRefitMeshGPU(SceneData& scene, float ti
                 if (jointCount > 0u) {
                     bc.hJointDqs.resize(jointCount);
                     for (uint32_t j = 0u; j < jointCount; ++j) {
-                        bc.hJointDqs[j] = PackGpuJointDualQuat(eb.jointMats[j]);
+                        bc.hJointDqs[j] = PackGpuJointDualQuatFrom3x4(eb.jointMats[j].m.data());
                     }
                     if (bc.dJointDqs.Size() < jointCount) {
                         bc.dJointDqs.Resize(jointCount);
@@ -939,12 +833,7 @@ AnimEvalDirtyFlags SceneResource::SkinAndRefitMeshGPU(SceneData& scene, float ti
             accel_.SetExtraPrimitiveBounds(extraBounds);
             wb = accel_.WorldBounds();
         }
-        worldBounds_ = wb;
-        worldBoundsMin_ = wb.pMin;
-        Vec3f diag = wb.Diagonal();
-        worldBoundsInvDiag_ =
-            Vec3f(diag.x > 1e-6f ? (1.0f / diag.x) : 0.0f, diag.y > 1e-6f ? (1.0f / diag.y) : 0.0f,
-                  diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
+        SetWorldBounds(wb);
         UpdateLightCategoryProbs();
     }
 
@@ -983,23 +872,6 @@ void SceneResource::ExpandSceneAreaLights(const SceneData& scene,
         }
     }
 
-    auto resolveMaterialEmission = [&](uint32_t matId, Vec3f* outEm, int32_t* outEmTex,
-                                       bool* outDoubleSided) -> bool {
-        *outEm = Vec3f(0.0f);
-        *outEmTex = -1;
-        *outDoubleSided = false;
-        if (matId < scene.materials.size()) {
-            const GpuMaterial& mat = scene.materials[matId];
-            *outDoubleSided = (mat.flags & kMatFlagDoubleSided) != 0u;
-            *outEmTex = mat.emissiveTexId;
-        }
-        if (matId < scene.materialExt.size()) {
-            const GpuMaterialExt& ext = scene.materialExt[matId];
-            *outEm = ext.emissionColor * ext.emissionScale;
-        }
-        return (Luminance(*outEm) > 0.0f) || (*outEmTex >= 0);
-    };
-
     auto pushInstTriLight = [&](const TriGeom& tg, const TriShading& ts, const Mat4f& xf,
                                 const Mat4f& inv, bool flipDet, uint32_t effMatId) {
         Point3f wv0 = xf.TransformPoint(tg.v0);
@@ -1018,23 +890,10 @@ void SceneResource::ExpandSceneAreaLights(const SceneData& scene,
         Vec3f emission(0.0f);
         int32_t emissiveTexId = -1;
         bool doubleSided = false;
-        resolveMaterialEmission(effMatId, &emission, &emissiveTexId, &doubleSided);
-
-        GpuAreaLight light{};
-        light.v0 = wv0;
-        light.v1 = wv1;
-        light.v2 = wv2;
-        light.normal = wNorm;
-        light.area = area;
-        light.radiance = emission;
-        light.uv0 = ts.uv0;
-        light.uv1 = ts.uv1;
-        light.uv2 = ts.uv2;
-        light.emissiveTexId = emissiveTexId;
-        light.spdId = -1;
-        light.SetDoubleSided(doubleSided);
-        light.power = (doubleSided ? 2.0f : 1.0f) * kPi * area * Luminance(emission);
-        outAreaLights->push_back(light);
+        ResolveMaterialEmission(scene, effMatId, &emission, &emissiveTexId, &doubleSided);
+        outAreaLights->push_back(MakeTriangleAreaLight(wv0, wv1, wv2, wNorm, area, ts.uv0, ts.uv1,
+                                                       ts.uv2, emission, emissiveTexId,
+                                                       doubleSided));
     };
 
     for (size_t ii = 0; ii < flatInstances.size(); ++ii) {
@@ -1047,10 +906,7 @@ void SceneResource::ExpandSceneAreaLights(const SceneData& scene,
         if (nTris == 0u) continue;
 
         if (inst.materialOverride != kNoMaterialOverride) {
-            Vec3f ovEm(0.0f);
-            int32_t ovTex = -1;
-            bool ovDs = false;
-            if (!resolveMaterialEmission(inst.materialOverride, &ovEm, &ovTex, &ovDs)) {
+            if (!ResolveMaterialEmission(scene, inst.materialOverride, nullptr, nullptr, nullptr)) {
                 allInstLightOffsets_[ii] = kInstLightSuppressed;
                 continue;
             }
@@ -1477,7 +1333,7 @@ void SceneResource::UpdateMaterials(const SceneData& scene) {
 void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
                           const std::string& bvhCachePath, RayTraceBackend requestedBackend,
                           bool useGpuLbvh) {
-    RebuildAccel(scene, bvhCachePath, requestedBackend, useGpuLbvh);
+    RebuildAccel(scene, bvhCachePath, requestedBackend, useGpuLbvh, false);
     UpdateMaterials(scene);
     textures_.BuildAndUpload(scene.textures, maxTextureDim);
     infiniteLightRes_.clear();
@@ -1491,8 +1347,8 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
 
     const Mat4f primaryL2W =
         scene.hasEnvLightToWorld
-            ? (scene.envLightToWorld * MakeEulerLightToWorld(scene.envRotEulerDeg))
-            : MakeEulerLightToWorld(scene.envRotEulerDeg);
+            ? (scene.envLightToWorld * Mat4f::FromEulerZYX(scene.envRotEulerDeg))
+            : Mat4f::FromEulerZYX(scene.envRotEulerDeg);
     if (scene.envMap.width > 0 && scene.envMap.height > 0) {
         envMap_.BuildAndUpload(scene.envMap, scene.envIntensity, scene.envRotationDeg,
                                scene.envTint, &primaryL2W);
@@ -1521,7 +1377,7 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
     for (const HostInfiniteLight& il : scene.infiniteLights) {
         if (il.envMap.width == 0u || il.envMap.height == 0u) continue;
         auto res = std::make_unique<EnvMapResource>();
-        Mat4f l2w = il.hasMatrix ? il.lightToWorld : MakeEulerLightToWorld(il.rotEulerDeg);
+        Mat4f l2w = il.hasMatrix ? il.lightToWorld : Mat4f::FromEulerZYX(il.rotEulerDeg);
         res->BuildAndUpload(il.envMap, il.intensity, il.rotDeg, il.tint, &l2w);
         if (res->Valid()) {
             infiniteLightRes_.push_back(std::move(res));
@@ -1699,8 +1555,6 @@ DeviceSceneView SceneResource::View() const {
     v.aerialPerspective = (hasAerialPerspective_ && aerialPerspective_.enabled != 0u)
                               ? dAerialPerspective_.Data()
                               : nullptr;
-    v.enableSky = enableSky_;
-    v.skyIntensity = skyIntensity_;
     v.worldBoundsMin = worldBoundsMin_;
     v.worldBoundsInvDiag = worldBoundsInvDiag_;
     v.media = dMedia_.Data();

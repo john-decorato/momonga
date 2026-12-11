@@ -22,8 +22,8 @@ struct alignas(16) GpuLensElement {
     float semiDiameterMm;
     float abbeVd;
     uint32_t flags;
-    float pad0;
-    float pad1;
+    float pad0 = 0.0f;
+    float pad1 = 0.0f;
 
     PBRT_HD bool IsFlat() const {
         return (flags & kLensElemFlagFlat) != 0u || fabsf(curvatureRadiusMm) < 1e-4f;

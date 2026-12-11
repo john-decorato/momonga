@@ -168,6 +168,68 @@ struct SceneData {
     std::vector<float2> spdSamples;
     std::vector<GpuMaterialSpectral> materialSpectral;
 
+    uint32_t AddMaterial(const GpuMaterial& mat, const GpuMaterialExt* ext = nullptr,
+                         const GpuMaterialSpectral* spectral = nullptr) {
+        const uint32_t id = static_cast<uint32_t>(materials.size());
+        materials.push_back(mat);
+        if (ext != nullptr || !materialExt.empty()) {
+            GpuMaterialExt defExt{};
+            InitDefaultMaterialExt(&defExt);
+            if (materialExt.size() < id) {
+                materialExt.resize(id, defExt);
+            }
+            materialExt.push_back(ext != nullptr ? *ext : defExt);
+        }
+        if (spectral != nullptr || !materialSpectral.empty()) {
+            if (materialSpectral.size() < id) {
+                materialSpectral.resize(id, GpuMaterialSpectral{});
+            }
+            materialSpectral.push_back(spectral != nullptr ? *spectral : GpuMaterialSpectral{});
+        }
+        return id;
+    }
+
+    GpuMaterialExt& EnsureMaterialExt(uint32_t matId) {
+        GpuMaterialExt defExt{};
+        InitDefaultMaterialExt(&defExt);
+        const size_t targetSize = std::max(materials.size(), static_cast<size_t>(matId) + 1u);
+        if (materialExt.size() < targetSize) {
+            materialExt.resize(targetSize, defExt);
+        }
+        if (matId < materials.size()) {
+            materials[matId].flags |= kMatFlagHasExt;
+        }
+        return materialExt[matId];
+    }
+
+    uint32_t CloneMaterial(uint32_t srcId) {
+        const GpuMaterial mat = (srcId < materials.size()) ? materials[srcId] : GpuMaterial{};
+        const GpuMaterialExt* extPtr = (srcId < materialExt.size()) ? &materialExt[srcId] : nullptr;
+        const GpuMaterialSpectral* specPtr =
+            (srcId < materialSpectral.size()) ? &materialSpectral[srcId] : nullptr;
+        return AddMaterial(mat, extPtr, specPtr);
+    }
+
+    uint32_t AddCurve(const GpuCurve& curve, const GpuCurveExt* ext = nullptr) {
+        const uint32_t id = static_cast<uint32_t>(curves.size());
+        curves.push_back(curve);
+        if (ext != nullptr || !curveExts.empty()) {
+            GpuCurveExt defExt{};
+            defExt.n0 = Normal3f(0.0f, 1.0f, 0.0f);
+            defExt.n1 = Normal3f(0.0f, 1.0f, 0.0f);
+            if (curveExts.size() < id) {
+                curveExts.resize(id, defExt);
+            }
+            curveExts.push_back(ext != nullptr ? *ext : defExt);
+        }
+        return id;
+    }
+
+    bool HasRenderableContent() const {
+        return !mesh.geom.empty() || !instances.empty() || !groupInstances.empty() ||
+               !curves.empty() || !spherePrims.empty() || !analyticPrims.empty() || !media.empty();
+    }
+
     void InvalidateMeshTopologyDerivedData(bool invalidateFlatMesh, bool invalidateBlasMeshes) {
         if (invalidateFlatMesh) {
             animation.deformBindings.clear();
@@ -222,8 +284,6 @@ struct DeviceSceneView {
     uint32_t portalCount = 0u;
     const GpuSunDisk* sunDisk = nullptr;
     const GpuAerialPerspective* aerialPerspective = nullptr;
-    bool enableSky = false;
-    float skyIntensity = 1.0f;
     Point3f worldBoundsMin{0.0f, 0.0f, 0.0f};
     Vec3f worldBoundsInvDiag{1.0f, 1.0f, 1.0f};
     const GpuMedium* media = nullptr;
@@ -264,7 +324,8 @@ public:
                RayTraceBackend requestedBackend = RayTraceBackend::kCWBVH8,
                bool useGpuLbvh = false);
     void RebuildAccel(const SceneData& scene, const std::string& bvhCachePath,
-                      RayTraceBackend requestedBackend, bool useGpuLbvh = false);
+                      RayTraceBackend requestedBackend, bool useGpuLbvh = false,
+                      bool finalizeDerived = true);
     void RefitInstances(const SceneData& scene);
     void RefitFlatMesh(const SceneData& scene);
     void RefitFlatMeshGPU(const SceneData& scene, cudaStream_t stream = nullptr);
@@ -353,6 +414,9 @@ private:
     float probEnv_ = 0.0f;
     float probSunDisk_ = 0.0f;
     Bounds3f worldBounds_;
+    void SetWorldBounds(const Bounds3f& bounds);
+    void ClearMotionResources();
+    void SyncLightBvh(const SceneData& scene, const std::vector<HostInstanceDesc>& flatInstances);
     void ExpandSceneAreaLights(const SceneData& scene,
                                const std::vector<HostInstanceDesc>& flatInstances,
                                std::vector<GpuAreaLight>* outAreaLights);
@@ -494,6 +558,15 @@ void AddBox(SceneData& scene, const Point3f& pMin, const Point3f& pMax, const Po
 
 void AddSphere(SceneData& scene, const Point3f& center, float radius, uint32_t matId, int segU = 48,
                int segV = 24, const Vec3f& emission = Vec3f(0.0f));
+
+bool ResolveMaterialEmission(const SceneData& scene, uint32_t matId, Vec3f* outRad,
+                             int32_t* outEmTex = nullptr, bool* outDoubleSided = nullptr);
+
+GpuAreaLight MakeTriangleAreaLight(const Point3f& v0, const Point3f& v1, const Point3f& v2,
+                                   const Normal3f& geomNormal, float area, const Vec2f& uv0,
+                                   const Vec2f& uv1, const Vec2f& uv2, const Vec3f& radiance,
+                                   int32_t emissiveTexId, bool doubleSided, int32_t spdId = -1,
+                                   float emissionFluxScale = 1.0f);
 
 void RefreshSceneAreaLights(SceneData* scene);
 

@@ -354,10 +354,4 @@ void GenerateHillaireSkyData(const PhysicalSkyParams& params, HillaireSkyData* o
     }
 }
 
-HostEnvMap GenerateNishitaSkyEnvMap(const PhysicalSkyParams& params) {
-    HillaireSkyData data;
-    GenerateHillaireSkyData(params, &data);
-    return std::move(data.skyEnv);
-}
-
 } // namespace pbrt

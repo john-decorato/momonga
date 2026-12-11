@@ -1,6 +1,8 @@
 #pragma once
 
+#include "scene/builtin_scenes.hpp"
 #include "scene/scene.hpp"
+#include "scene/subdiv_displace.hpp"
 
 #include <cstdint>
 #include <string>
@@ -138,6 +140,44 @@ struct SceneGeometryCliOverrides {
     std::string skinningMode = "lbs";
     std::string bvhBuilder = "embree";
 };
+
+struct SceneSessionLoadParams {
+    BuiltinSceneId builtinScene = BuiltinSceneId::kCornell;
+    std::vector<std::string> sceneFiles;
+    SceneLightingCliOverrides lighting;
+    CameraCliOverrides camera;
+    SceneGeometryCliOverrides geometry;
+    float animTime = 0.0f;
+    uint32_t width = 1280u;
+    uint32_t height = 720u;
+    bool widthSpecified = false;
+    bool heightSpecified = false;
+    std::string bvhCachePath;
+    bool fallbackToBuiltinOnError = false;
+};
+
+struct PreparedSceneSession {
+    SceneData scene;
+    CameraParams camera;
+    int activeCameraIdx = 0;
+    uint32_t renderWidth = 1280u;
+    uint32_t renderHeight = 720u;
+    std::string resolvedBvhCachePath;
+    bool useGpuLbvh = false;
+};
+
+SubdivScheme ParseSubdivScheme(const std::string& name);
+SkinningMode ParseSkinningMode(const std::string& name);
+bool LoadAndPrepareScene(const SceneSessionLoadParams& params, PreparedSceneSession* out,
+                         SceneData* outPreSubdivSnapshot = nullptr);
+
+bool AttachIESProfileToLight(SceneData* scene, GpuPunctualLight* pl, const std::string& iesPath,
+                             const std::string& baseDir = "", float tiltDeg = 0.0f,
+                             bool normalizeFlux = false);
+bool AttachGoboTextureToLight(SceneData* scene, GpuPunctualLight* pl, const std::string& goboPath,
+                              bool hasCustomAspect = false, float customAspect = 1.0f,
+                              float rollDeg = 0.0f, bool ensureSpotCone = true,
+                              float defaultFovDeg = 45.0f);
 
 void FinalizeLoadedScene(SceneData* outScene);
 void ApplyCameraCliOverrides(const CameraCliOverrides& opt, CameraParams* cam);

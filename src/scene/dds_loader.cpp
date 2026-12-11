@@ -1,4 +1,5 @@
 #include "scene/dds_loader.hpp"
+#include "core/io_utils.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -38,33 +39,6 @@ float ReadF32(const uint8_t* p) {
     float v = 0.0f;
     std::memcpy(&v, p, sizeof(v));
     return v;
-}
-
-float HalfToFloat(uint16_t h) {
-    uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
-    uint32_t exp = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x03FFu;
-    uint32_t bits = 0;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            bits = sign;
-        } else {
-            exp = 1u;
-            while ((mant & 0x0400u) == 0u) {
-                mant <<= 1;
-                --exp;
-            }
-            mant &= 0x03FFu;
-            bits = sign | ((exp + 112u) << 23) | (mant << 13);
-        }
-    } else if (exp == 31u) {
-        bits = sign | 0x7F800000u | (mant << 13);
-    } else {
-        bits = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float out = 0.0f;
-    std::memcpy(&out, &bits, sizeof(out));
-    return out;
 }
 
 enum class DxgiFormat : uint8_t {
@@ -370,24 +344,14 @@ bool LoadDdsFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB, HostTe
 }
 
 bool LoadDdsFromFile(const std::string& path, bool isSRGB, HostTexture* out) {
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in) return false;
-    std::streamsize sz = in.tellg();
-    if (sz < 128) return false;
-    in.seekg(0, std::ios::beg);
-    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
-    if (!in.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+    std::vector<uint8_t> bytes;
+    if (!ReadBinaryFile(path, &bytes) || bytes.size() < 128u) {
         return false;
     }
     return LoadDdsFromMemory(bytes.data(), bytes.size(), isSRGB, out);
 }
 
 namespace {
-
-float SRGBToLinearDds(float c) {
-    if (c <= 0.04045f) return c / 12.92f;
-    return std::pow((c + 0.055f) / 1.055f, 2.4f);
-}
 
 void UnpackRgb565(uint16_t c, float outRgb[3]) {
     uint32_t r = (static_cast<uint32_t>(c) >> 11u) & 31u;
@@ -435,9 +399,9 @@ Vec4f DecodeBc1Block(const uint8_t* blk, uint32_t pIdx, bool forceOpaque4Color, 
         }
     }
     if (isSRGB) {
-        res.x = SRGBToLinearDds(res.x);
-        res.y = SRGBToLinearDds(res.y);
-        res.z = SRGBToLinearDds(res.z);
+        res.x = SRGBToLinear(res.x);
+        res.y = SRGBToLinear(res.y);
+        res.z = SRGBToLinear(res.z);
     }
     return res;
 }
@@ -1109,9 +1073,9 @@ Vec4f DecodeBc7Block(const uint8_t* blk, uint32_t pIdx, bool isSRGB) {
     Vec4f res{static_cast<float>(r) / 255.0f, static_cast<float>(g) / 255.0f,
               static_cast<float>(b) / 255.0f, static_cast<float>(a) / 255.0f};
     if (isSRGB) {
-        res.x = SRGBToLinearDds(res.x);
-        res.y = SRGBToLinearDds(res.y);
-        res.z = SRGBToLinearDds(res.z);
+        res.x = SRGBToLinear(res.x);
+        res.y = SRGBToLinear(res.y);
+        res.z = SRGBToLinear(res.z);
     }
     return res;
 }

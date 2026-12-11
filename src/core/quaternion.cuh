@@ -156,8 +156,8 @@ struct alignas(16) GpuDecomposedTransform {
     float sy;
     float c;
     float sz;
-    float pad0;
-    float pad1;
+    float pad0 = 0.0f;
+    float pad1 = 0.0f;
 };
 static_assert(sizeof(GpuDecomposedTransform) == 64, "GpuDecomposedTransform must be 64 bytes");
 static_assert(alignof(GpuDecomposedTransform) == 16,

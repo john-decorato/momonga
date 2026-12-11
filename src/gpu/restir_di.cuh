@@ -68,9 +68,9 @@ struct alignas(16) GpuCamera {
     float catsEyeStrength;
     float interocularDist;
     float fisheyeFovRad;
-    float pad0;
-    float pad1;
-    float pad2;
+    float pad0 = 0.0f;
+    float pad1 = 0.0f;
+    float pad2 = 0.0f;
 };
 static_assert(sizeof(GpuCamera) == 224, "GpuCamera must be 224 bytes");
 static_assert(alignof(GpuCamera) == 16, "GpuCamera must be 16-byte aligned");
@@ -404,24 +404,6 @@ PBRT_HD bool ReprojectRestirPixel(const GpuCamera& curCam, const GpuCamera& prev
     }
     *outPrevPix = static_cast<uint32_t>(py) * width + static_cast<uint32_t>(px);
     return true;
-}
-
-PBRT_HD void ApplySpectralGBufferMaterial(GpuMaterial* mat, float evalLambda, float cosThetaI) {
-    if (!(evalLambda > 0.0f)) return;
-    if (mat->dispersionAbbe > 0.0f) {
-        mat->eta = CauchyIOR(mat->eta, mat->dispersionAbbe, evalLambda);
-    }
-    mat->albedo = Vec3f(EvalRgbSpectrum(mat->albedo, evalLambda));
-    mat->specular = Vec3f(EvalRgbSpectrum(mat->specular, evalLambda));
-    mat->k = Vec3f(EvalRgbSpectrum(mat->k, evalLambda));
-    mat->sheenColor = Vec3f(EvalRgbSpectrum(mat->sheenColor, evalLambda));
-    mat->attenuationSigma = Vec3f(EvalRgbSpectrum(mat->attenuationSigma, evalLambda));
-    if (mat->iridescence > 0.0f) {
-        float tf = EvalThinFilmSpectral(cosThetaI, 1.0f, mat->iridescenceIor, mat->eta,
-                                        mat->iridescenceThicknessNm, evalLambda);
-        mat->specular *= Lerp(mat->iridescence, 1.0f, tf);
-        mat->iridescence = 0.0f;
-    }
 }
 
 PBRT_D void LoadGBufferMaterial(const DeviceSceneView& scene, const PrimaryGBuffer::View& gb,

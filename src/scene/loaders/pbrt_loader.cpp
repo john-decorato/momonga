@@ -1,12 +1,14 @@
 #include "scene/loaders/pbrt_loader.hpp"
 
 #include "camera/lens_presets.hpp"
+#include "core/io_utils.hpp"
 #include "core/transform.hpp"
 #include "lights/ies_loader.hpp"
 #include "materials/microfacet.cuh"
 #include "media/volume_grid.hpp"
 #include "scene/loaders/ply_loader.hpp"
 #include "scene/scene_geometry.hpp"
+#include "scene/scene_loader.hpp"
 #include "scene/subdiv_displace.hpp"
 
 #include <algorithm>
@@ -35,20 +37,15 @@ struct Token {
 };
 
 std::string ToLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
+    return ToLowerAscii(std::move(s));
 }
 
 bool TokenizeFile(const std::filesystem::path& filePath, std::vector<Token>& outTokens) {
-    std::ifstream ifs(filePath);
-    if (!ifs) {
+    std::string src;
+    if (!ReadTextFile(filePath.string(), &src)) {
         std::fprintf(stderr, "[PBRT] Failed to open %s\n", filePath.string().c_str());
         return false;
     }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    std::string src = ss.str();
 
     size_t i = 0;
     const size_t n = src.size();
@@ -485,12 +482,6 @@ std::string GetTextureRef(const ParamMap& p, const std::string& k) {
 // ---------------------------------------------------------------------------
 // Camera & Transform Helpers
 // ---------------------------------------------------------------------------
-float Determinant3x3(const Mat4f& m) {
-    return m(0, 0) * (m(1, 1) * m(2, 2) - m(1, 2) * m(2, 1)) -
-           m(0, 1) * (m(1, 0) * m(2, 2) - m(1, 2) * m(2, 0)) +
-           m(0, 2) * (m(1, 0) * m(2, 1) - m(1, 1) * m(2, 0));
-}
-
 Mat4f MakeLookAtWorldToCam(const Point3f& eye, const Point3f& look, const Vec3f& upIn) {
     Vec3f fwd = Normalize(look - eye);
     if (LengthSquared(fwd) < 1e-12f) fwd = Vec3f(0.0f, 0.0f, -1.0f);
@@ -546,75 +537,15 @@ struct PbrtTexture {
 
 using PbrtTexMap = std::unordered_map<std::string, PbrtTexture>;
 
-Vec4f SampleHostTexture(const HostTexture& tex, float u, float v) {
-    if (!tex.Valid()) {
-        return {1.0f, 1.0f, 1.0f, 1.0f};
-    }
-    auto applyWrap = [&](float coord, bool* outBorder) -> float {
-        if (tex.wrap == TextureWrap::kClamp) {
-            return Clamp(coord, 0.0f, 0.999999f);
-        }
-        if (tex.wrap == TextureWrap::kBlack) {
-            if (coord < 0.0f || coord >= 1.0f) {
-                *outBorder = true;
-                return 0.0f;
-            }
-            return coord;
-        }
-        float frac = coord - std::floor(coord);
-        return (frac < 0.0f) ? (frac + 1.0f) : frac;
-    };
-
-    bool border = false;
-    float uu = applyWrap(u, &border);
-    float vv = applyWrap(v, &border);
-    if (border) return {0.0f, 0.0f, 0.0f, 0.0f};
-
-    float fx = uu * static_cast<float>(tex.width) - 0.5f;
-    float fy = vv * static_cast<float>(tex.height) - 0.5f;
-    int x0 = static_cast<int>(std::floor(fx));
-    int y0 = static_cast<int>(std::floor(fy));
-    float tx = fx - static_cast<float>(x0);
-    float ty = fy - static_cast<float>(y0);
-
-    auto fetch = [&](int ix, int iy) -> Vec4f {
-        if (tex.wrap == TextureWrap::kBlack) {
-            if (ix < 0 || ix >= static_cast<int>(tex.width) || iy < 0 ||
-                iy >= static_cast<int>(tex.height)) {
-                return {0.0f, 0.0f, 0.0f, 0.0f};
-            }
-        } else if (tex.wrap == TextureWrap::kClamp) {
-            ix = std::clamp(ix, 0, static_cast<int>(tex.width) - 1);
-            iy = std::clamp(iy, 0, static_cast<int>(tex.height) - 1);
-        } else {
-            int w = static_cast<int>(tex.width);
-            int h = static_cast<int>(tex.height);
-            ix = ((ix % w) + w) % w;
-            iy = ((iy % h) + h) % h;
-        }
-        return tex.FetchLinearTexel(static_cast<uint32_t>(ix), static_cast<uint32_t>(iy));
-    };
-
-    Vec4f c00 = fetch(x0, y0);
-    Vec4f c10 = fetch(x0 + 1, y0);
-    Vec4f c01 = fetch(x0, y0 + 1);
-    Vec4f c11 = fetch(x0 + 1, y0 + 1);
-
-    auto lerp4 = [](float t, const Vec4f& a, const Vec4f& b) -> Vec4f {
-        return {Lerp(t, a.x, b.x), Lerp(t, a.y, b.y), Lerp(t, a.z, b.z), Lerp(t, a.w, b.w)};
-    };
-    return lerp4(ty, lerp4(tx, c00, c10), lerp4(tx, c01, c11));
-}
-
 Vec3f EvalPbrtTexColor(const PbrtTexture& t, float u, float v) {
     if (!t.hasImage) return t.constColor;
-    Vec4f c = SampleHostTexture(t.image, u, v);
+    Vec4f c = t.image.SampleBilinear(Vec2f(u, v));
     return {c.x, c.y, c.z};
 }
 
 float EvalPbrtTexFloat(const PbrtTexture& t, float u, float v) {
     if (!t.hasImage) return t.constFloat;
-    Vec4f c = SampleHostTexture(t.image, u, v);
+    Vec4f c = t.image.SampleBilinear(Vec2f(u, v));
     return t.isFloat ? c.x : Luminance({c.x, c.y, c.z});
 }
 
@@ -923,20 +854,7 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
 
         auto pushChildMaterial = [&](const GpuMaterial& childMat,
                                      const GpuMaterialSpectral& childSpec) -> uint32_t {
-            uint32_t childId = static_cast<uint32_t>(out->materials.size());
-            out->materials.push_back(childMat);
-            if (out->materialSpectral.size() < out->materials.size()) {
-                out->materialSpectral.resize(out->materials.size());
-            }
-            out->materialSpectral[childId] = childSpec;
-            if (!out->materialExt.empty()) {
-                GpuMaterialExt defExt{};
-                InitDefaultMaterialExt(&defExt);
-                if (out->materialExt.size() < out->materials.size()) {
-                    out->materialExt.resize(out->materials.size(), defExt);
-                }
-            }
-            return childId;
+            return out->AddMaterial(childMat, nullptr, &childSpec);
         };
 
         GpuMaterial botMat{};
@@ -1242,21 +1160,7 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
     gm.roughMetalTexId = roughTex;
     gm.bumpTexId = bumpTex;
 
-    uint32_t id = static_cast<uint32_t>(out->materials.size());
-    out->materials.push_back(gm);
-    if (out->materialSpectral.size() < out->materials.size()) {
-        out->materialSpectral.resize(out->materials.size());
-    }
-    out->materialSpectral[id] = matSpec;
-    if (hasMatExt || !out->materialExt.empty()) {
-        GpuMaterialExt defExt{};
-        InitDefaultMaterialExt(&defExt);
-        if (out->materialExt.size() < out->materials.size()) {
-            out->materialExt.resize(out->materials.size(), defExt);
-        }
-        out->materialExt[id] = matExt;
-    }
-    return id;
+    return out->AddMaterial(gm, hasMatExt ? &matExt : nullptr, &matSpec);
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,8 +1249,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
         return false;
     }
 
-    uint32_t defaultMatId = static_cast<uint32_t>(out->materials.size());
-    out->materials.push_back(MakeMatteMaterial(Vec3f(0.5f)));
+    uint32_t defaultMatId = out->AddMaterial(MakeMatteMaterial(Vec3f(0.5f)));
 
     GraphicsState state;
     state.currentMatId = defaultMatId;
@@ -1829,7 +1732,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 if (oit != objects.end()) {
                     Mat4f inv = state.ctm.Inverse();
                     bool flipWinding =
-                        (Determinant3x3(state.ctm) < 0.0f) ^ state.reverseOrientation;
+                        (state.ctm.Determinant3x3() < 0.0f) ^ state.reverseOrientation;
                     for (const ObjectTri& ot : oit->second) {
                         Point3f v0 = state.ctm.TransformPoint(ot.v0);
                         Point3f v1 = state.ctm.TransformPoint(ot.v1);
@@ -1908,7 +1811,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                                                static_cast<float>(img.width)) *
                                                   us +
                                               ud;
-                                    Vec4f c = SampleHostTexture(img, u, v);
+                                    Vec4f c = img.SampleBilinear(Vec2f(u, v));
                                     size_t idx = (static_cast<size_t>(y) * img.width + x) * 4;
                                     remapped.rgbaLinear[idx + 0] = c.x;
                                     remapped.rgbaLinear[idx + 1] = c.y;
@@ -2247,23 +2150,18 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 if (!mapName.empty()) {
                     std::filesystem::path resolved = baseDir / mapName;
                     std::string ext = ToLower(resolved.extension().string());
-                    HostTexture tex;
                     if (ext == ".ies") {
-                        IESProfileInfo info{};
-                        if (LoadIESProfileFromFile(resolved.string(), &tex, nullptr, &info, 0.0f,
-                                                   baseDir.string())) {
+                        (void)AttachIESProfileToLight(out, &pl, resolved.string(),
+                                                      baseDir.string());
+                    } else {
+                        HostTexture tex;
+                        if (LoadTextureFromFile(resolved.string(), false, &tex)) {
+                            tex.wrap = TextureWrap::kRepeat;
+                            tex.wrapV = TextureWrap::kClamp;
                             int32_t texId = static_cast<int32_t>(out->textures.size());
                             out->textures.push_back(std::move(tex));
                             pl.SetProfileTexId(texId);
-                            pl.flags |= kPunctualFlagScalarProfile;
-                            pl.colorIntensity *= info.tiltMultiplier;
                         }
-                    } else if (LoadTextureFromFile(resolved.string(), false, &tex)) {
-                        tex.wrap = TextureWrap::kRepeat;
-                        tex.wrapV = TextureWrap::kClamp;
-                        int32_t texId = static_cast<int32_t>(out->textures.size());
-                        out->textures.push_back(std::move(tex));
-                        pl.SetProfileTexId(texId);
                     }
                 }
                 out->punctualLights.push_back(pl);
@@ -2285,35 +2183,28 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 pl.edgeU = (LengthSquared(eu) > 1e-12f) ? Normalize(eu) : Vec3f(1.0f, 0.0f, 0.0f);
                 pl.cosOuter = std::cos(Radians(0.5f * fovDeg));
                 pl.cosInner = pl.cosOuter;
-                pl.goboRollRad = Radians(GetFloat(params, "roll", 0.0f));
+                const float rollDeg = GetFloat(params, "roll", 0.0f);
+                pl.goboRollRad = Radians(rollDeg);
                 pl.colorIntensity = I * scale;
                 float avgScale = (scale.x + scale.y + scale.z) * (1.0f / 3.0f);
                 pl.spdId = TryRegisterParamSpd(params, "I", baseDir, out, avgScale);
                 if (pl.spdId < 0) {
                     pl.spdId = TryRegisterParamSpd(params, "L", baseDir, out, avgScale);
                 }
-                float texAspect = 1.0f;
+                const bool hasCustomAspect = (params.find("aspect") != params.end());
+                const float customAspect = GetFloat(params, "aspect", 1.0f);
+                pl.goboAspect = std::max(1e-4f, customAspect);
                 if (!mapName.empty()) {
-                    HostTexture tex;
-                    if (LoadTextureFromFile((baseDir / mapName).string(), true, &tex)) {
-                        tex.wrap = TextureWrap::kBlack;
-                        tex.wrapV = TextureWrap::kBlack;
-                        if (tex.height > 0u) {
-                            texAspect =
-                                static_cast<float>(tex.width) / static_cast<float>(tex.height);
-                        }
-                        int32_t texId = static_cast<int32_t>(out->textures.size());
-                        out->textures.push_back(std::move(tex));
-                        pl.SetProfileTexId(texId);
-                    }
+                    (void)AttachGoboTextureToLight(out, &pl, (baseDir / mapName).string(),
+                                                   hasCustomAspect, customAspect, rollDeg, false,
+                                                   fovDeg);
                 }
-                pl.goboAspect = std::max(1e-4f, GetFloat(params, "aspect", texAspect));
                 out->punctualLights.push_back(pl);
             }
         } else if (cmd == "Shape") {
             std::string stype = ToLower((pos < tokens.size()) ? tokens[pos++].text : "");
             ParamMap params = ParseParams(tokens, pos);
-            bool flipWinding = (Determinant3x3(state.ctm) < 0.0f) ^ state.reverseOrientation;
+            bool flipWinding = (state.ctm.Determinant3x3() < 0.0f) ^ state.reverseOrientation;
 
             uint32_t shapeMatId = state.currentMatId;
             if (!state.insideMedium.empty() || !state.outsideMedium.empty()) {
@@ -2339,30 +2230,13 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                     if (cit != mediumMatCache.end()) {
                         shapeMatId = cit->second;
                     } else if (shapeMatId < out->materials.size()) {
-                        GpuMaterial clonedMat = out->materials[shapeMatId];
-                        clonedMat.flags |= kMatFlagHasExt;
-                        GpuMaterialExt defExt{};
-                        InitDefaultMaterialExt(&defExt);
-                        GpuMaterialExt clonedExt = (shapeMatId < out->materialExt.size())
-                                                       ? out->materialExt[shapeMatId]
-                                                       : defExt;
+                        const uint32_t newMatId = out->CloneMaterial(shapeMatId);
+                        GpuMaterialExt& clonedExt = out->EnsureMaterialExt(newMatId);
                         clonedExt.insideMediumId = inId;
                         clonedExt.outsideMediumId = outId;
-                        if (out->materialExt.size() < out->materials.size()) {
-                            out->materialExt.resize(out->materials.size(), defExt);
-                        }
-                        uint32_t newMatId = static_cast<uint32_t>(out->materials.size());
-                        out->materials.push_back(clonedMat);
-                        out->materialExt.push_back(clonedExt);
-                        if (!out->materialSpectral.empty()) {
-                            GpuMaterialSpectral clonedSpec =
-                                (shapeMatId < out->materialSpectral.size())
-                                    ? out->materialSpectral[shapeMatId]
-                                    : GpuMaterialSpectral{};
-                            if (out->materialSpectral.size() < newMatId) {
-                                out->materialSpectral.resize(newMatId, GpuMaterialSpectral{});
-                            }
-                            out->materialSpectral.push_back(clonedSpec);
+                        auto dispIt = matDisplacements.find(shapeMatId);
+                        if (dispIt != matDisplacements.end()) {
+                            matDisplacements[newMatId] = dispIt->second;
                         }
                         mediumMatCache[key] = newMatId;
                         shapeMatId = newMatId;
@@ -2664,31 +2538,24 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                             cv.w1 = Lerp(u1, w0, w1);
                             cv.matId = shapeMatId;
                             cv.flags = PackCurveFlags(basis, ctype);
-                            if (hasRibbonN || !out->curveExts.empty()) {
-                                GpuCurveExt defExt{};
-                                defExt.n0 = Normal3f(0.0f, 1.0f, 0.0f);
-                                defExt.transformIdx = 0xFFFFFFFFu;
-                                defExt.n1 = Normal3f(0.0f, 1.0f, 0.0f);
-                                defExt.motionIdx = 0xFFFFFFFFu;
-                                if (out->curveExts.size() < out->curves.size()) {
-                                    out->curveExts.resize(out->curves.size(), defExt);
-                                }
-                                GpuCurveExt ext = defExt;
-                                if (hasRibbonN) {
-                                    const auto& N = nit->second.floats;
-                                    size_t nCount = N.size() / 3u;
-                                    size_t idx0 = std::min(seg, nCount - 1u);
-                                    size_t idx1 = std::min(seg + 1u, nCount - 1u);
-                                    ext.n0 = state.ctm.TransformNormal(
-                                        Normal3f(N[idx0 * 3 + 0], N[idx0 * 3 + 1], N[idx0 * 3 + 2]),
-                                        inv);
-                                    ext.n1 = state.ctm.TransformNormal(
-                                        Normal3f(N[idx1 * 3 + 0], N[idx1 * 3 + 1], N[idx1 * 3 + 2]),
-                                        inv);
-                                }
-                                out->curveExts.push_back(ext);
+                            if (hasRibbonN) {
+                                GpuCurveExt ext{};
+                                ext.n0 = Normal3f(0.0f, 1.0f, 0.0f);
+                                ext.n1 = Normal3f(0.0f, 1.0f, 0.0f);
+                                const auto& N = nit->second.floats;
+                                size_t nCount = N.size() / 3u;
+                                size_t idx0 = std::min(seg, nCount - 1u);
+                                size_t idx1 = std::min(seg + 1u, nCount - 1u);
+                                ext.n0 = state.ctm.TransformNormal(
+                                    Normal3f(N[idx0 * 3 + 0], N[idx0 * 3 + 1], N[idx0 * 3 + 2]),
+                                    inv);
+                                ext.n1 = state.ctm.TransformNormal(
+                                    Normal3f(N[idx1 * 3 + 0], N[idx1 * 3 + 1], N[idx1 * 3 + 2]),
+                                    inv);
+                                out->AddCurve(cv, &ext);
+                            } else {
+                                out->AddCurve(cv);
                             }
-                            out->curves.push_back(cv);
                         }
                     }
                 } else if (stype == "cylinder") {
@@ -2879,8 +2746,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
         }
     }
 
-    return !out->mesh.geom.empty() || !out->curves.empty() || !out->spherePrims.empty() ||
-           !out->analyticPrims.empty() || !out->media.empty();
+    return out->HasRenderableContent();
 }
 
 } // namespace pbrt
