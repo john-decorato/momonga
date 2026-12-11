@@ -7,7 +7,6 @@
 #include "core/cuda_check.cuh"
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
-#include "denoise/oidn_denoiser.hpp"
 #include "display/image_io.hpp"
 #include "gpu/caustics_sms.cuh"
 #include "gpu/path_guiding.cuh"
@@ -98,7 +97,7 @@ bool TestP13RestirDiHardeningParity() {
     // Clean matte + rough-glossy Cornell box without glass/mirror caustic spheres so direct
     // hard-shadow convergence is isolated from 16 spp caustic fireflies.
     SceneData hardSc;
-    hardSc.defaultCamera = CreateBuiltinScene(BuiltinSceneId::kCornell).defaultCamera;
+    hardSc.ActiveCamera() = CreateBuiltinScene(BuiltinSceneId::kCornell).ActiveCamera();
     uint32_t mWhite = static_cast<uint32_t>(hardSc.materials.size());
     hardSc.materials.push_back(MakeMatteMaterial(Vec3f(0.72f, 0.72f, 0.70f)));
     uint32_t mRed = static_cast<uint32_t>(hardSc.materials.size());
@@ -136,7 +135,7 @@ bool TestP13RestirDiHardeningParity() {
     float ptHardLum = 0.0f;
     std::vector<float> ptHardDir;
     std::vector<float> ptHardImg =
-        renderToLinear(hardRes, hardSc.defaultCamera, ptSet, 64u, &ptHardLum, &ptHardDir);
+        renderToLinear(hardRes, hardSc.ActiveCamera(), ptSet, 64u, &ptHardLum, &ptHardDir);
 
     RenderSettings diSet = ptSet;
     diSet.enableRestirDI = true;
@@ -145,7 +144,7 @@ bool TestP13RestirDiHardeningParity() {
     float diHardLum = 0.0f;
     std::vector<float> diHardDir;
     std::vector<float> diHardImg =
-        renderToLinear(hardRes, hardSc.defaultCamera, diSet, 64u, &diHardLum, &diHardDir);
+        renderToLinear(hardRes, hardSc.ActiveCamera(), diSet, 64u, &diHardLum, &diHardDir);
     float hardRmse = computeRmse(ptHardImg, diHardImg);
     float directRmse = computeRmse(ptHardDir, diHardDir);
     TEST_ASSERT(!ptHardImg.empty() && !diHardImg.empty(), "Hard-shadow DI render non-finite");
@@ -176,7 +175,7 @@ bool TestP13RestirDiHardeningParity() {
     SceneResource interRes;
     interRes.Build(interSc, 0u, "", RayTraceBackend::kAuto);
 
-    CameraParams vigCam = interSc.defaultCamera;
+    CameraParams vigCam = interSc.ActiveCamera();
     vigCam.vignetteStrength = 0.8f;
     vigCam.shutterOpen = 0.0f;
     vigCam.shutterClose = 1.0f;
@@ -258,7 +257,7 @@ bool TestP13RestirDiHardeningParity() {
     adSet.enableRestirDI = true;
     adSet.adaptiveThreshold = 0.05f;
     adSet.adaptiveMinSpp = 4u;
-    adInteg.RenderSamples(hardRes, hardSc.defaultCamera, adSet, 16u);
+    adInteg.RenderSamples(hardRes, hardSc.ActiveCamera(), adSet, 16u);
     adInteg.ResolveAOVs();
     std::vector<float> adImg = adInteg.Film().linearColor.DownloadVector();
     float adLumSum = 0.0f;
@@ -273,10 +272,10 @@ bool TestP13RestirDiHardeningParity() {
     // Dynamic motion vector temporal reprojection (camera translation across consecutive frames)
     adInteg.ResetFilm();
     adSet.adaptiveThreshold = 0.0f;
-    adInteg.RenderSamples(hardRes, hardSc.defaultCamera, adSet, 4u);
+    adInteg.RenderSamples(hardRes, hardSc.ActiveCamera(), adSet, 4u);
     adInteg.ResolveAOVs();
     adInteg.ResetFilm();
-    CameraParams movedCam = hardSc.defaultCamera;
+    CameraParams movedCam = hardSc.ActiveCamera();
     movedCam.position.x += 0.2f;
     movedCam.lookAt.x += 0.2f;
     adInteg.RenderSamples(hardRes, movedCam, adSet, 4u);
@@ -380,7 +379,7 @@ bool TestP13RestirGiOverhaulAndTiersE2E() {
     ptSet.enableRestirGI = false;
     WavefrontIntegrator ptInteg;
     ptInteg.Initialize(kW, kH);
-    ptInteg.RenderSamples(res, sc.defaultCamera, ptSet, kGiSpp);
+    ptInteg.RenderSamples(res, sc.ActiveCamera(), ptSet, kGiSpp);
     ptInteg.ResolveAOVs();
     std::vector<float> ptImg = ptInteg.Film().linearColor.DownloadVector();
 
@@ -390,7 +389,7 @@ bool TestP13RestirGiOverhaulAndTiersE2E() {
     giSet.restirSpatialPasses = 2u;
     WavefrontIntegrator giInteg;
     giInteg.Initialize(kW, kH);
-    giInteg.RenderSamples(res, sc.defaultCamera, giSet, kGiSpp);
+    giInteg.RenderSamples(res, sc.ActiveCamera(), giSet, kGiSpp);
     giInteg.ResolveAOVs();
     std::vector<float> giImg = giInteg.Film().linearColor.DownloadVector();
     std::vector<float> giDir = giInteg.Film().linearDirect.DownloadVector();
@@ -416,7 +415,7 @@ bool TestP13RestirGiOverhaulAndTiersE2E() {
         diGiSet.enableRestirDI = true;
         WavefrontIntegrator diGiInteg;
         diGiInteg.Initialize(kW, kH);
-        diGiInteg.RenderSamples(res, sc.defaultCamera, diGiSet, 32u);
+        diGiInteg.RenderSamples(res, sc.ActiveCamera(), diGiSet, 32u);
         diGiInteg.ResolveAOVs();
         std::vector<float> diGiImg = diGiInteg.Film().linearColor.DownloadVector();
         float diGiLum = 0.0f, diGiRmse = 0.0f;
@@ -430,8 +429,8 @@ bool TestP13RestirGiOverhaulAndTiersE2E() {
     slicedInteg.Initialize(kW, kH);
     const RenderTile fullTile{0u, 0u, kW, kH};
     for (uint32_t s = 0u; s < kGiSpp; ++s) {
-        slicedInteg.RenderTileBounceRange(res, sc.defaultCamera, giSet, fullTile, s, 0, 2);
-        slicedInteg.RenderTileBounceRange(res, sc.defaultCamera, giSet, fullTile, s, 2, 5);
+        slicedInteg.RenderTileBounceRange(res, sc.ActiveCamera(), giSet, fullTile, s, 0, 2);
+        slicedInteg.RenderTileBounceRange(res, sc.ActiveCamera(), giSet, fullTile, s, 2, 5);
         slicedInteg.SetCompletedSampleCount(s + 1u);
     }
     slicedInteg.ResolveAOVs();
@@ -449,7 +448,7 @@ bool TestP13RestirGiOverhaulAndTiersE2E() {
         {0u, 0u, 32u, 32u}, {32u, 0u, 32u, 32u}, {0u, 32u, 32u, 32u}, {32u, 32u, 32u, 32u}};
     for (uint32_t s = 0u; s < kGiSpp; ++s) {
         for (const RenderTile& tl : tiles) {
-            tiledInteg.RenderTileBounceRange(res, sc.defaultCamera, giSet, tl, s, 0, 5);
+            tiledInteg.RenderTileBounceRange(res, sc.ActiveCamera(), giSet, tl, s, 0, 5);
         }
         tiledInteg.SetCompletedSampleCount(s + 1u);
     }
@@ -485,7 +484,7 @@ bool TestP13RestirGiOverhaulAndTiersE2E() {
     SceneResource spRes;
     spRes.Build(spSc, 0u, "", RayTraceBackend::kAuto);
 
-    CameraParams mbCam = spSc.defaultCamera;
+    CameraParams mbCam = spSc.ActiveCamera();
     mbCam.shutterOpen = 0.0f;
     mbCam.shutterClose = 1.0f;
 
@@ -583,9 +582,9 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
     float lumCornellRgb = 0.0f;
     float lumCornellHwss = 0.0f;
     std::vector<float> hwssAlbedo;
-    std::vector<float> cornellRgb =
-        renderScene(cornell, cornell.defaultCamera, kCW, kCH, rgbSet, 32u, nullptr, &lumCornellRgb);
-    std::vector<float> cornellHwss = renderScene(cornell, cornell.defaultCamera, kCW, kCH, hwssSet,
+    std::vector<float> cornellRgb = renderScene(cornell, cornell.ActiveCamera(), kCW, kCH, rgbSet,
+                                                32u, nullptr, &lumCornellRgb);
+    std::vector<float> cornellHwss = renderScene(cornell, cornell.ActiveCamera(), kCW, kCH, hwssSet,
                                                  32u, &hwssAlbedo, &lumCornellHwss);
     TEST_ASSERT(!cornellRgb.empty() && !cornellHwss.empty(),
                 "Cornell spectral render had non-finite pixels");
@@ -659,7 +658,7 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
     }
     float lumDisp = 0.0f;
     std::vector<float> dispImg =
-        renderScene(dispScene, dispScene.defaultCamera, 64u, 64u, hwssSet, 32u, nullptr, &lumDisp);
+        renderScene(dispScene, dispScene.ActiveCamera(), 64u, 64u, hwssSet, 32u, nullptr, &lumDisp);
     TEST_ASSERT(!dispImg.empty() && lumDisp > 0.1f, "Dispersive Au/blackbody HWSS render failed");
     float meanRDisp = 0.0f;
     float meanBDisp = 0.0f;
@@ -672,10 +671,10 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
 
     // 3. Dispersive vs Achromatic RealisticCamera
     SceneData lensScene = CreateBuiltinScene(BuiltinSceneId::kCornell);
-    lensScene.defaultCamera.type = CameraType::kRealistic;
-    lensScene.defaultCamera.lensPresetId = 1u;
-    lensScene.defaultCamera.apertureBlades = 6;
-    lensScene.defaultCamera.vignetteStrength = 0.2f;
+    lensScene.ActiveCamera().type = CameraType::kRealistic;
+    lensScene.ActiveCamera().lensPresetId = 1u;
+    lensScene.ActiveCamera().apertureBlades = 6;
+    lensScene.ActiveCamera().vignetteStrength = 0.2f;
     SceneResource lensRes;
     lensRes.Build(lensScene, 0u, "", RayTraceBackend::kAuto);
     RenderSettings lensAchSet = rgbSet;
@@ -689,9 +688,9 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
     float lumLensAch = 0.0f, lumLensDisp = 0.0f;
     constexpr uint32_t kLW = 32u;
     constexpr uint32_t kLH = 32u;
-    std::vector<float> lensAch = renderResource(lensRes, lensScene.defaultCamera, kLW, kLH,
+    std::vector<float> lensAch = renderResource(lensRes, lensScene.ActiveCamera(), kLW, kLH,
                                                 lensAchSet, 128u, nullptr, &lumLensAch);
-    std::vector<float> lensDisp = renderResource(lensRes, lensScene.defaultCamera, kLW, kLH,
+    std::vector<float> lensDisp = renderResource(lensRes, lensScene.ActiveCamera(), kLW, kLH,
                                                  lensDispSet, 128u, nullptr, &lumLensDisp);
     float lensDiff = computeRmse(lensAch, lensDisp);
     float lensLumRel = fabsf(lumLensDisp - lumLensAch) / fmaxf(1e-4f, lumLensAch);
@@ -721,8 +720,8 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
     medRes.Build(medScene, 0u, "", RayTraceBackend::kAuto);
     float lumMedRgb = 0.0f, lumMedHwss = 0.0f;
     std::vector<float> medRgb =
-        renderResource(medRes, medScene.defaultCamera, 64u, 64u, rgbSet, 24u, nullptr, &lumMedRgb);
-    std::vector<float> medHwss = renderResource(medRes, medScene.defaultCamera, 64u, 64u, hwssSet,
+        renderResource(medRes, medScene.ActiveCamera(), 64u, 64u, rgbSet, 24u, nullptr, &lumMedRgb);
+    std::vector<float> medHwss = renderResource(medRes, medScene.ActiveCamera(), 64u, 64u, hwssSet,
                                                 24u, nullptr, &lumMedHwss);
     float medLumRelDiff = fabsf(lumMedHwss - lumMedRgb) / fmaxf(1e-4f, lumMedRgb);
     float medRmse = computeRmse(medRgb, medHwss);
@@ -1142,7 +1141,7 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         whiteEnv.width = 8u;
         whiteEnv.height = 4u;
         whiteEnv.rgbaFloat.assign(8u * 4u * 4u, 1.0f);
-        whiteSc.envMap = std::move(whiteEnv);
+        whiteSc.SetPrimaryEnvMap(std::move(whiteEnv));
         SceneResource whiteRes;
         whiteRes.Build(whiteSc, 0u, "", RayTraceBackend::kCWBVH8);
 
@@ -1157,7 +1156,7 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
                                   ? 2.0f
                                   : ((fTypes[fi] == PixelFilterType::kBox) ? 0.5f : 1.5f);
             std::vector<float> img =
-                renderLinear(whiteRes, whiteSc.defaultCamera, 32u, 32u, fs, 16u);
+                renderLinear(whiteRes, whiteSc.ActiveCamera(), 32u, 32u, fs, 16u);
             float maxBias = 0.0f;
             for (float v : img)
                 maxBias = fmaxf(maxBias, fabsf(v - 1.0f));
@@ -1231,15 +1230,15 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         RenderSettings refSet;
         refSet.maxDepth = 5;
         refSet.samplerType = SamplerType::kZSobol;
-        std::vector<float> imgRef = renderLinear(res, sd.defaultCamera, kAW, kAH, refSet, kASpp);
+        std::vector<float> imgRef = renderLinear(res, sd.ActiveCamera(), kAW, kAH, refSet, kASpp);
 
         RenderSettings smpSet = refSet;
         smpSet.samplerType = SamplerType::kIndependent;
-        std::vector<float> imgIndep = renderLinear(res, sd.defaultCamera, kAW, kAH, smpSet, 4u);
+        std::vector<float> imgIndep = renderLinear(res, sd.ActiveCamera(), kAW, kAH, smpSet, 4u);
         smpSet.samplerType = SamplerType::kOwenSobol;
-        std::vector<float> imgSobol = renderLinear(res, sd.defaultCamera, kAW, kAH, smpSet, 4u);
+        std::vector<float> imgSobol = renderLinear(res, sd.ActiveCamera(), kAW, kAH, smpSet, 4u);
         smpSet.samplerType = SamplerType::kZSobol;
-        std::vector<float> imgZSobol = renderLinear(res, sd.defaultCamera, kAW, kAH, smpSet, 4u);
+        std::vector<float> imgZSobol = renderLinear(res, sd.ActiveCamera(), kAW, kAH, smpSet, 4u);
 
         rmseIndepBox = computeBox2x2Rmse(imgRef, imgIndep, kAW, kAH);
         rmseSobolBox = computeBox2x2Rmse(imgRef, imgSobol, kAW, kAH);
@@ -1253,7 +1252,7 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         adRefSet.enableRestirDI = true;
         SampleStats refSt{};
         std::vector<float> adRef =
-            renderLinear(res, sd.defaultCamera, kAW, kAH, adRefSet, kASpp, nullptr, &refSt);
+            renderLinear(res, sd.ActiveCamera(), kAW, kAH, adRefSet, kASpp, nullptr, &refSt);
 
         RenderSettings adSet = adRefSet;
         adSet.adaptiveThreshold = 0.05f;
@@ -1261,7 +1260,7 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         adSet.targetSpp = kASpp;
         WavefrontIntegrator adInteg;
         adInteg.Initialize(kAW, kAH);
-        SampleStats adaptSt = adInteg.RenderSamples(res, sd.defaultCamera, adSet, kASpp);
+        SampleStats adaptSt = adInteg.RenderSamples(res, sd.ActiveCamera(), adSet, kASpp);
         adInteg.ResolveAOVs();
         std::vector<float> adCol = adInteg.Film().linearColor.DownloadVector();
         adaptRmse = computeRmse(adRef, adCol);
@@ -1289,7 +1288,7 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         flatEnv.width = 8u;
         flatEnv.height = 4u;
         flatEnv.rgbaFloat.assign(8u * 4u * 4u, 0.8f);
-        flatSc.envMap = std::move(flatEnv);
+        flatSc.SetPrimaryEnvMap(std::move(flatEnv));
         SceneResource flatRes;
         flatRes.Build(flatSc, 0u, "", RayTraceBackend::kCWBVH8);
 
@@ -1301,7 +1300,7 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         earlySet.adaptiveMinSpp = 4u;
         earlySet.targetSpp = 64u;
         SampleStats earlySt =
-            earlyInteg.RenderSamples(flatRes, flatSc.defaultCamera, earlySet, 64u);
+            earlyInteg.RenderSamples(flatRes, flatSc.ActiveCamera(), earlySet, 64u);
         earlyExitSpp = earlySt.completedSamples;
         TEST_ASSERT(earlySt.allConverged && earlySt.completedSamples < 64u,
                     "Adaptive early-exit failed to terminate before 64 SPP budget");
@@ -1328,11 +1327,11 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
                     RenderTile tl{tx, ty, 32u, 32u};
                     baseTileRays +=
                         tBaseInteg
-                            .RenderTileBounceRange(res, sd.defaultCamera, tileBase, tl, s, 0, 4)
+                            .RenderTileBounceRange(res, sd.ActiveCamera(), tileBase, tl, s, 0, 4)
                             .raysTraced;
                     adaptTileRays +=
                         tAdaptInteg
-                            .RenderTileBounceRange(res, sd.defaultCamera, tileAdapt, tl, s, 0, 4)
+                            .RenderTileBounceRange(res, sd.ActiveCamera(), tileAdapt, tl, s, 0, 4)
                             .raysTraced;
                 }
             }
@@ -1360,8 +1359,8 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         darkSc.materials.push_back(MakeMatteMaterial(Vec3f(0.0f, 0.0f, 0.0f)));
         AddQuad(darkSc, Point3f(-2.0f, -2.0f, 0.0f), Point3f(2.0f, -2.0f, 0.0f),
                 Point3f(2.0f, 2.0f, 0.0f), Point3f(-2.0f, 2.0f, 0.0f), mBlack);
-        darkSc.defaultCamera.position = Point3f(0.0f, 0.0f, 3.0f);
-        darkSc.defaultCamera.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        darkSc.ActiveCamera().position = Point3f(0.0f, 0.0f, 3.0f);
+        darkSc.ActiveCamera().lookAt = Point3f(0.0f, 0.0f, 0.0f);
         SceneResource darkRes;
         darkRes.Build(darkSc, 0u, "", RayTraceBackend::kCWBVH8);
         WavefrontIntegrator darkInteg;
@@ -1370,7 +1369,7 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         darkSet.maxDepth = 2;
         darkSet.adaptiveThreshold = 0.02f;
         darkSet.adaptiveMinSpp = 4u;
-        SampleStats darkSt = darkInteg.RenderSamples(darkRes, darkSc.defaultCamera, darkSet, 4u);
+        SampleStats darkSt = darkInteg.RenderSamples(darkRes, darkSc.ActiveCamera(), darkSet, 4u);
         TEST_ASSERT(darkSt.convergedPixels == 0u,
                     "Dark hit pixels falsely converged at minSpp=4 before 16-sample floor");
     }
@@ -1434,12 +1433,14 @@ bool TestGpuBsdfSpectralMatrixOracle() {
             }
         }
         AddSphere(sc, Point3f(0.0f, 0.0f, 0.0f), 1.0f, sphereMatId, 16u, 24u);
-        sc.envMap.width = 4u;
-        sc.envMap.height = 2u;
-        sc.envMap.rgbaFloat.assign(4u * 2u * 4u, 1.0f);
-        sc.defaultCamera.position = Point3f(0.0f, 0.0f, 2.4f);
-        sc.defaultCamera.lookAt = Point3f(0.0f, 0.0f, 0.0f);
-        sc.defaultCamera.vfovDeg = 42.0f;
+        HostEnvMap sphereEnv;
+        sphereEnv.width = 4u;
+        sphereEnv.height = 2u;
+        sphereEnv.rgbaFloat.assign(4u * 2u * 4u, 1.0f);
+        sc.SetPrimaryEnvMap(std::move(sphereEnv));
+        sc.ActiveCamera().position = Point3f(0.0f, 0.0f, 2.4f);
+        sc.ActiveCamera().lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        sc.ActiveCamera().vfovDeg = 42.0f;
         return sc;
     };
 
@@ -1561,8 +1562,8 @@ bool TestGpuBsdfSpectralMatrixOracle() {
         SceneData sc = makeSphereScene(c.mats, c.exts, c.sphereMatId);
         SceneResource res;
         res.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
-        Vec3f rgbMean = renderMeanAndCheck(res, sc.defaultCamera, false);
-        Vec3f specMean = renderMeanAndCheck(res, sc.defaultCamera, true);
+        Vec3f rgbMean = renderMeanAndCheck(res, sc.ActiveCamera(), false);
+        Vec3f specMean = renderMeanAndCheck(res, sc.ActiveCamera(), true);
         if (rgbMean.x < 0.0f || specMean.x < 0.0f) {
             std::fprintf(stderr, "FAIL: TestGpuBsdfSpectralMatrixOracle '%s' non-finite pixel\n",
                          c.name);
@@ -1589,18 +1590,20 @@ bool TestGpuBsdfSpectralMatrixOracle() {
                 Point3f(2.0f, 2.0f, 0.0f), Point3f(-2.0f, 2.0f, 0.0f), 0u);
         AddQuad(ifSc, Point3f(-2.0f, -2.0f, 1.0f), Point3f(2.0f, -2.0f, 1.0f),
                 Point3f(2.0f, 2.0f, 1.0f), Point3f(-2.0f, 2.0f, 1.0f), 1u);
-        ifSc.envMap.width = 4u;
-        ifSc.envMap.height = 2u;
-        ifSc.envMap.rgbaFloat.assign(4u * 2u * 4u, 1.0f);
-        ifSc.defaultCamera.position = Point3f(0.0f, 0.0f, 3.0f);
-        ifSc.defaultCamera.lookAt = Point3f(0.0f, 0.0f, 0.0f);
-        ifSc.defaultCamera.vfovDeg = 40.0f;
+        HostEnvMap ifEnv;
+        ifEnv.width = 4u;
+        ifEnv.height = 2u;
+        ifEnv.rgbaFloat.assign(4u * 2u * 4u, 1.0f);
+        ifSc.SetPrimaryEnvMap(std::move(ifEnv));
+        ifSc.ActiveCamera().position = Point3f(0.0f, 0.0f, 3.0f);
+        ifSc.ActiveCamera().lookAt = Point3f(0.0f, 0.0f, 0.0f);
+        ifSc.ActiveCamera().vfovDeg = 40.0f;
         SceneResource ifRes;
         ifRes.Build(ifSc, 0u, "", RayTraceBackend::kCWBVH8);
         Vec3f albRgb(0.0f);
         Vec3f albSpec(0.0f);
-        Vec3f rgbMean = renderMeanAndCheck(ifRes, ifSc.defaultCamera, false, &albRgb);
-        Vec3f specMean = renderMeanAndCheck(ifRes, ifSc.defaultCamera, true, &albSpec);
+        Vec3f rgbMean = renderMeanAndCheck(ifRes, ifSc.ActiveCamera(), false, &albRgb);
+        Vec3f specMean = renderMeanAndCheck(ifRes, ifSc.ActiveCamera(), true, &albSpec);
         TEST_ASSERT(rgbMean.x >= 0.0f && specMean.x >= 0.0f,
                     "kInterface GPU matrix render produced non-finite pixel");
         TEST_ASSERT(MaxComponent(Abs(rgbMean - specMean)) < 0.05f,
@@ -1617,9 +1620,11 @@ bool TestGpuBsdfSpectralMatrixOracle() {
 
 bool TestP22Slice4SssGpuOracle() {
     auto makeWhiteEnv = [](SceneData* sc) {
-        sc->envMap.width = 4u;
-        sc->envMap.height = 2u;
-        sc->envMap.rgbaFloat.assign(4u * 2u * 4u, 1.0f);
+        HostEnvMap env;
+        env.width = 4u;
+        env.height = 2u;
+        env.rgbaFloat.assign(4u * 2u * 4u, 1.0f);
+        sc->SetPrimaryEnvMap(std::move(env));
     };
 
     auto renderCenterRgb = [](const SceneData& sc, const CameraParams& cam,
@@ -1923,9 +1928,11 @@ bool TestP22LayeredMultiSppConvergenceOracle() {
                1u);
         AddQuad(sc, Point3f(-2.0f, -2.0f, 3.8f), Point3f(-2.0f, 2.0f, 3.8f),
                 Point3f(2.0f, 2.0f, 3.8f), Point3f(2.0f, -2.0f, 3.8f), 2u, Vec3f(2.2f, 2.2f, 2.2f));
-        sc.envMap.width = 4u;
-        sc.envMap.height = 2u;
-        sc.envMap.rgbaFloat.assign(4u * 2u * 4u, 0.45f);
+        HostEnvMap sssEnv;
+        sssEnv.width = 4u;
+        sssEnv.height = 2u;
+        sssEnv.rgbaFloat.assign(4u * 2u * 4u, 0.45f);
+        sc.SetPrimaryEnvMap(std::move(sssEnv));
         return sc;
     };
 
@@ -2869,10 +2876,11 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
         AddQuad(sc, Point3f(-kHWin, 3.0f, kHWin), Point3f(kHWin, 3.0f, kHWin),
                 Point3f(kHWin, 3.0f, 2.0f), Point3f(-kHWin, 3.0f, 2.0f), wallMat);
 
-        sc.envMap.width = 32u;
-        sc.envMap.height = 16u;
-        sc.envMap.rgbaFloat.assign(static_cast<size_t>(32u) * 16u * 4u, 15.0f);
-        sc.envIntensity = 1.0f;
+        HostEnvMap portalEnv;
+        portalEnv.width = 32u;
+        portalEnv.height = 16u;
+        portalEnv.rgbaFloat.assign(static_cast<size_t>(32u) * 16u * 4u, 15.0f);
+        sc.SetPrimaryEnvMap(std::move(portalEnv), "", 1.0f, 0.0f);
 
         CameraParams cam;
         cam.position = Point3f(0.0f, 1.4f, 1.5f);
@@ -2974,9 +2982,11 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
         SceneData scMulti;
         scMulti.materials.push_back(MakeMatteMaterial(Vec3f(0.75f, 0.75f, 0.75f)));
         AddSphere(scMulti, Point3f(0.0f, 0.0f, 0.0f), 0.9f, 0u);
-        scMulti.envMap = zenithEnv;
-        scMulti.envTint = Vec3f(3.0f, 0.1f, 0.1f); // Red lobe rotated from +Y toward -X
-        scMulti.envRotEulerDeg = Vec3f(0.0f, 0.0f, 90.0f);
+        HostInfiniteLight ilRed;
+        ilRed.envMap = zenithEnv;
+        ilRed.tint = Vec3f(3.0f, 0.1f, 0.1f);
+        ilRed.rotEulerDeg = Vec3f(0.0f, 0.0f, 90.0f);
+        scMulti.infiniteLights.push_back(ilRed);
         HostInfiniteLight ilBlue;
         ilBlue.envMap = zenithEnv;
         ilBlue.tint = Vec3f(0.1f, 0.1f, 3.0f); // Blue lobe rotated from +Y toward +X
@@ -3070,6 +3080,38 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
                         computeReinhardRmse(imgCw, imgOx) < 0.04f &&
                         computeReinhardRmse(imgCw, imgSp) < 0.05f,
                     "Hillaire physical sky or analytic sun disk MIS parity failed");
+
+        SceneData scSkyBoost = scSky;
+        SceneLightingCliOverrides skyOv;
+        skyOv.physicalSky = true;
+        skyOv.envIntensity = 2.5f;
+        TEST_ASSERT(ApplyLightingOverrides(skyOv, &scSkyBoost),
+                    "ApplyLightingOverrides failed on physical sky scene");
+        SceneResource resBoost;
+        resBoost.Build(scSkyBoost, 0u, "", RayTraceBackend::kCWBVH8);
+        float lumBoost = 0.0f;
+        (void)renderToLinear(resBoost, cam, set, kW, kH, 8u, &lumBoost);
+        TEST_ASSERT(fabsf((lumBoost / fmaxf(1e-4f, lumCw)) - 2.5f) < 0.15f,
+                    "Physical sky CLI envIntensity override did not scale rendered radiance");
+
+        HostEnvMap greenEnv;
+        greenEnv.width = 8u;
+        greenEnv.height = 4u;
+        greenEnv.rgbaFloat.resize(8u * 4u * 4u);
+        for (size_t pi = 0u; pi < 32u; ++pi) {
+            greenEnv.rgbaFloat[pi * 4u + 0u] = 0.05f;
+            greenEnv.rgbaFloat[pi * 4u + 1u] = 4.0f;
+            greenEnv.rgbaFloat[pi * 4u + 2u] = 0.05f;
+            greenEnv.rgbaFloat[pi * 4u + 3u] = 1.0f;
+        }
+        resBoost.SetEnvMap(greenEnv, 1.0f, 0.0f);
+        float lumGreen = 0.0f;
+        std::vector<float> imgGreen = renderToLinear(resBoost, cam, set, kW, kH, 8u, &lumGreen);
+        Vec3f greenCorner(0.0f);
+        roiMeanAndVariance(imgGreen, kW, 2u, 2u, 12u, 12u, &greenCorner, nullptr);
+        TEST_ASSERT(greenCorner.y > 3.5f && greenCorner.y > 20.0f * greenCorner.x &&
+                        greenCorner.y > 20.0f * greenCorner.z,
+                    "SetEnvMap did not replace physical sky with HDRI on GPU");
 
         // Aerial perspective over 3 km distance
         SceneData scApOff;

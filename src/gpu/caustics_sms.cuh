@@ -70,17 +70,16 @@ struct SmsCausticResult {
     float pad1 = 0.0f;
 };
 
-// Generalized specular half-vector H = etaI * wi + etaO * wo (oriented along +nSpec)
-PBRT_HD bool EvalManifoldHalfVector(const Point3f& xDiff, const Point3f& xLight, bool isDirectional,
-                                    const Vec3f& lightDir, const Point3f& xSpec,
-                                    const Normal3f& nSpec, float etaGlass, bool isMirror,
-                                    Vec3f* outHUnit, float* outHNorm, float* outEtaI,
-                                    float* outEtaO) {
+PBRT_HD Vec3f ComputeManifoldHalfVecRaw(const Point3f& xDiff, const Point3f& xLight,
+                                        bool isDirectional, const Vec3f& lightDir,
+                                        const Point3f& xSpec, const Normal3f& nSpec, float etaGlass,
+                                        bool isMirror, float* outEtaI = nullptr,
+                                        float* outEtaO = nullptr) {
     Vec3f wo = Normalize(xDiff - xSpec);
     Vec3f wi = isDirectional ? lightDir : Normalize(xLight - xSpec);
-    Vec3f h;
     float etaI = 1.0f;
     float etaO = 1.0f;
+    Vec3f h;
     if (isMirror) {
         h = wi + wo;
     } else {
@@ -88,15 +87,25 @@ PBRT_HD bool EvalManifoldHalfVector(const Point3f& xDiff, const Point3f& xLight,
         etaI = (Dot(nSpec, wi) > 0.0f) ? 1.0f : gEta;
         etaO = (Dot(nSpec, wo) > 0.0f) ? 1.0f : gEta;
         h = etaI * wi + etaO * wo;
-        if (Dot(nSpec, h) < 0.0f) h = -h;
     }
+    if (outEtaI != nullptr) *outEtaI = etaI;
+    if (outEtaO != nullptr) *outEtaO = etaO;
+    return h;
+}
+
+PBRT_HD bool EvalManifoldHalfVector(const Point3f& xDiff, const Point3f& xLight, bool isDirectional,
+                                    const Vec3f& lightDir, const Point3f& xSpec,
+                                    const Normal3f& nSpec, float etaGlass, bool isMirror,
+                                    Vec3f* outHUnit, float* outHNorm, float* outEtaI,
+                                    float* outEtaO) {
+    Vec3f h = ComputeManifoldHalfVecRaw(xDiff, xLight, isDirectional, lightDir, xSpec, nSpec,
+                                        etaGlass, isMirror, outEtaI, outEtaO);
+    if (!isMirror && Dot(nSpec, h) < 0.0f) h = -h;
     float len2 = LengthSquared(h);
     if (len2 < 1e-12f) return false;
     float len = sqrtf(len2);
     *outHUnit = h / len;
     if (outHNorm != nullptr) *outHNorm = len;
-    if (outEtaI != nullptr) *outEtaI = etaI;
-    if (outEtaO != nullptr) *outEtaO = etaO;
     return true;
 }
 
@@ -105,17 +114,8 @@ PBRT_HD Vec3f EvalManifoldRawResidual(const Point3f& xDiff, const Point3f& xLigh
                                       bool isDirectional, const Vec3f& lightDir,
                                       const Point3f& xSpec, const Normal3f& nSpec, float etaGlass,
                                       bool isMirror) {
-    Vec3f wo = Normalize(xDiff - xSpec);
-    Vec3f wi = isDirectional ? lightDir : Normalize(xLight - xSpec);
-    Vec3f h;
-    if (isMirror) {
-        h = wi + wo;
-    } else {
-        float gEta = fmaxf(1.01f, etaGlass);
-        float etaI = (Dot(nSpec, wi) > 0.0f) ? 1.0f : gEta;
-        float etaO = (Dot(nSpec, wo) > 0.0f) ? 1.0f : gEta;
-        h = etaI * wi + etaO * wo;
-    }
+    Vec3f h = ComputeManifoldHalfVecRaw(xDiff, xLight, isDirectional, lightDir, xSpec, nSpec,
+                                        etaGlass, isMirror);
     return h - Dot(nSpec, h) * nSpec;
 }
 
@@ -390,7 +390,7 @@ inline
     return false;
 }
 
-template <int kCategoryMode>
+template <BsdfCategoryMode kCategoryMode>
 #if defined(__CUDA_ARCH__)
 __device__ __noinline__
 #else
@@ -444,19 +444,16 @@ inline
         tg = scene.triGeom[rawPrimIdx];
         ts = scene.triShading[rawPrimIdx];
         specMatId = ts.matId;
-        if (scene.motionRes != nullptr &&
-            (scene.motionRes->GetTriMotionMode() != TriMotionMode::kNone ||
-             scene.motionRes->hasBlasTriMotion != 0u)) {
-            TriVerts mv = EvalMotionTriVerts(scene.triGeom, scene.triMotion, scene.motionRes,
-                                             rawPrimIdx, rayTime);
-            tg.v0 = mv.v0;
-            tg.v1 = mv.v1;
-            tg.v2 = mv.v2;
-            TriNormals mn = EvalMotionTriNormals(scene.triGeom, scene.triShading, scene.triMotion,
-                                                 scene.motionRes, rawPrimIdx, rayTime);
-            ts.n0 = mn.n0;
-            ts.n1 = mn.n1;
-            ts.n2 = mn.n2;
+        if (TriMotionHasVertexDeform(scene.motionRes)) {
+            MotionTriGeomNormals mgn =
+                EvalMotionTriGeomNormals(scene.triGeom, scene.triShading, scene.triMotion,
+                                         scene.motionRes, rawPrimIdx, rayTime);
+            tg.v0 = mgn.verts.v0;
+            tg.v1 = mgn.verts.v1;
+            tg.v2 = mgn.verts.v2;
+            ts.n0 = mgn.normals.n0;
+            ts.n1 = mgn.normals.n1;
+            ts.n2 = mgn.normals.n2;
         }
         if (sp.instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
             const GpuInstance inst = scene.instances[sp.instIdx];
@@ -666,21 +663,10 @@ inline
                 lightTexScale *= prof;
             }
         } else {
-            if (!isDirectional && pl.range > 0.0f) {
-                float r = dLight / pl.range;
-                float r2 = r * r;
-                float w = Clamp(1.0f - r2 * r2, 0.0f, 1.0f);
-                lightRad *= w * w;
-                lightTexScale *= w * w;
-            }
-            if (chosenPunctType == PunctualLightType::kSpot &&
-                (pl.flags & kPunctualFlagGobo) == 0u) {
-                float cosAngle = Dot(pl.direction, -wiLight);
-                float angleScale = 1.0f / fmaxf(0.001f, pl.cosInner - pl.cosOuter);
-                float spot = Clamp((cosAngle - pl.cosOuter) * angleScale, 0.0f, 1.0f);
-                lightRad *= spot * spot;
-                lightTexScale *= spot * spot;
-            }
+            float falloff = (isDirectional ? 1.0f : EvalPunctualRangeFalloff(dLight, pl.range)) *
+                            EvalSpotConeFalloff(pl, -wiLight);
+            lightRad *= falloff;
+            lightTexScale *= falloff;
             if (chosenPunctType == PunctualLightType::kPoint ||
                 chosenPunctType == PunctualLightType::kSpot) {
                 Vec3f prof =
@@ -775,8 +761,9 @@ inline
     }
 
     float dummyPdf = 0.0f;
-    Vec3f fVal = (kCategoryMode == 0) ? EvalMatteBSDF(matDiff, woLocal, wiLocal, &dummyPdf)
-                                      : EvalGlossyBSDF(matDiff, woLocal, wiLocal, &dummyPdf);
+    Vec3f fVal = (kCategoryMode == BsdfCategoryMode::kMatte)
+                     ? EvalMatteBSDF(matDiff, woLocal, wiLocal, &dummyPdf)
+                     : EvalGlossyBSDF(matDiff, woLocal, wiLocal, &dummyPdf);
     Vec3f contrib = fVal * specColor * lightRad * scalarScale;
     if (!IsFinite(contrib) || Luminance(contrib) <= 1e-6f) return false;
 

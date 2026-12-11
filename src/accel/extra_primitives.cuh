@@ -365,63 +365,159 @@ enum class ExtraPrimEvalMode : uint32_t {
     kAnyHit = 2u,
 };
 
-PBRT_HD bool IntersectSpherePrimTOnly(const Ray& ray, const GpuSpherePrim& sp, float* outT,
-                                      uint32_t visMask = 0xFFu) {
-    if (!IsExtraPrimVisible(sp.flags, visMask)) return false;
-    float r = fmaxf(1e-6f, sp.radius);
-    Vec3f oc = ray.o - sp.center;
-    float proj = Dot(oc, ray.d);
-    Vec3f perp = oc - proj * ray.d;
+PBRT_HD void FillExtraPrimHit(ExtraPrimHit* outHit, float t, uint32_t matId, const Point3f& p,
+                              const Vec3f& pErr, const Normal3f& ng, const Vec3f& dpdu,
+                              const Vec2f& uv, uint32_t primRef, uint32_t objectId) {
+    outHit->hit = true;
+    outHit->t = t;
+    outHit->matId = matId;
+    outHit->p = p;
+    outHit->pError = pErr;
+    outHit->errDist = Dot(Abs(ng), pErr);
+    outHit->ng = ng;
+    outHit->dpdu = dpdu;
+    outHit->uv = uv;
+    outHit->primRef = primRef;
+    outHit->objectId = objectId;
+}
+
+PBRT_HD bool IntersectSphereT(const Point3f& orig, const Vec3f& dir, float tMin, float tMax,
+                              const Point3f& center, float radius, float* outT,
+                              uint32_t* outHitKind = nullptr) {
+    float r = fmaxf(1e-6f, radius);
+    Vec3f oc = orig - center;
+    float proj = Dot(oc, dir);
+    Vec3f perp = oc - proj * dir;
     float disc = r * r - LengthSquared(perp);
     if (disc < 0.0f) return false;
 
     float h = sqrtf(disc);
     float t0 = -proj - h;
     float t1 = -proj + h;
-    float t = (t0 > 0.0f) ? t0 : ((t1 > 0.0f) ? t1 : -1.0f);
-    if (t <= 0.0f || t >= ray.tMax) return false;
-    if (outT != nullptr) *outT = t;
+    if (t0 > tMin && t0 < tMax) {
+        if (outT != nullptr) *outT = t0;
+        if (outHitKind != nullptr) *outHitKind = 0u;
+        return true;
+    }
+    if (t1 > tMin && t1 < tMax) {
+        if (outT != nullptr) *outT = t1;
+        if (outHitKind != nullptr) *outHitKind = 1u;
+        return true;
+    }
+    return false;
+}
+
+PBRT_HD ExtraPrimHit BuildSphereExtraPrimHit(const Ray& ray, float hitT, const Point3f& center,
+                                             float radius, uint32_t matId, uint32_t primRef,
+                                             uint32_t objectId, bool reverseN = false) {
+    float r = fmaxf(1e-6f, radius);
+    Point3f pRaw = ray.o + hitT * ray.d;
+    Normal3f n = Normalize(pRaw - center);
+    Point3f pRefined = center + n * r;
+    if (reverseN) n = -n;
+    float phi = atan2f(n.z, n.x);
+    if (phi < 0.0f) phi += 2.0f * kPi;
+    float theta = acosf(Clamp(n.y, -1.0f, 1.0f));
+    Vec3f dpdu(-n.z, 0.0f, n.x);
+    if (LengthSquared(dpdu) < 1e-8f) dpdu = Vec3f(1.0f, 0.0f, 0.0f);
+
+    Vec3f pErr = Gamma(5) * Max(Abs(pRefined), Vec3f(r));
+    ExtraPrimHit eh{};
+    FillExtraPrimHit(&eh, hitT, matId, pRefined, pErr, n, Normalize(dpdu),
+                     Vec2f(phi * (0.5f * kInvPi), theta * kInvPi), primRef, objectId);
+    return eh;
+}
+
+PBRT_HD Vec3f SafeCurveTangent(const Vec3f& tang) {
+    return (LengthSquared(tang) > 1e-10f) ? Normalize(tang) : Vec3f(0.0f, 1.0f, 0.0f);
+}
+
+PBRT_HD float ComputeCurveCylinderV(const Vec3f& dpdu, const Vec3f& wo, const Normal3f& n) {
+    Vec3f side = Cross(dpdu, wo);
+    float h = (LengthSquared(side) > 1e-10f) ? Clamp(Dot(n, Normalize(side)), -1.0f, 1.0f) : 0.0f;
+    return 0.5f + 0.5f * h;
+}
+
+PBRT_HD ExtraPrimHit BuildCurveBezierExtraPrimHit(const Ray& ray, float hitT, const GpuCurve& c,
+                                                  uint32_t curveIdx, float curveU,
+                                                  bool includeSurfResidual = true) {
+    float u = Clamp(curveU, 0.0f, 1.0f);
+    Point3f pHit = ray.o + hitT * ray.d;
+    Point3f pCenter = EvalCubicBezierPos(c, u);
+    Vec3f dpdu = SafeCurveTangent(EvalCubicBezierDeriv(c, u));
+    Vec3f diff = pHit - pCenter;
+    Normal3f n = (LengthSquared(diff) > 1e-12f) ? Normalize(diff) : Normalize(-ray.d);
+    float rMid = 0.5f * Lerp(u, c.w0, c.w1);
+    float curveScale = fmaxf(MaxComponent(Abs(pHit)), fmaxf(rMid, 1e-4f));
+    Vec3f pErr = Gamma(7) * Max(Abs(pHit), Vec3f(curveScale));
+    if (includeSurfResidual) {
+        pErr += Vec3f(fabsf(Length(diff) - rMid));
+    }
+    ExtraPrimHit eh{};
+    FillExtraPrimHit(&eh, hitT, c.matId, pHit, pErr, n, dpdu,
+                     Vec2f(u, ComputeCurveCylinderV(dpdu, -ray.d, n)),
+                     PackExtraPrimRef(kExtraKindCurve, curveIdx), c.matId + 1u);
+    return eh;
+}
+
+template <ExtraPrimEvalMode kMode>
+PBRT_HD bool CheckAnalyticAzimuth(float x, float y, float phiMax, float* outPhi) {
+    if constexpr (kMode == ExtraPrimEvalMode::kFull) {
+        float pPhi = atan2f(y, x);
+        if (pPhi < 0.0f) pPhi += 2.0f * kPi;
+        if (pPhi > phiMax) return false;
+        *outPhi = pPhi;
+    } else {
+        (void)outPhi;
+        if (phiMax < 2.0f * kPi - 1e-4f) {
+            float pPhi = atan2f(y, x);
+            if (pPhi < 0.0f) pPhi += 2.0f * kPi;
+            if (pPhi > phiMax) return false;
+        }
+    }
     return true;
+}
+
+PBRT_HD Vec3f AnalyticAzimuthTangent(float x, float y) {
+    Vec3f dpdu(-y, x, 0.0f);
+    return (LengthSquared(dpdu) > 1e-12f) ? Normalize(dpdu) : Vec3f(1.0f, 0.0f, 0.0f);
+}
+
+PBRT_HD bool TransformRayToExtraPrimObj(uint32_t transformIdx, uint32_t motionIdx,
+                                        const GpuExtraPrimResources* res, float rayTime,
+                                        const Ray& ray, Ray* outWorkRay, float* outDLen,
+                                        bool* outHasXform) {
+    *outWorkRay = ray;
+    *outDLen = 1.0f;
+    float w2o[12];
+    bool hasXform = ResolveExtraPrimWorldToObj(transformIdx, motionIdx, res, rayTime, w2o);
+    *outHasXform = hasXform;
+    if (hasXform) {
+        Point3f oObj = TransformPoint3x4(w2o, ray.o);
+        Vec3f dObjRaw = TransformVector3x4(w2o, ray.d);
+        float dLen = Length(dObjRaw);
+        if (dLen <= 1e-12f) return false;
+        Vec3f dObj = dObjRaw / dLen;
+        float tMaxObj = (ray.tMax < 1e20f) ? (ray.tMax * dLen) : kInfinity;
+        *outWorkRay = Ray(oObj, dObj, tMaxObj);
+        *outDLen = dLen;
+    }
+    return true;
+}
+
+PBRT_HD bool IntersectSpherePrimTOnly(const Ray& ray, const GpuSpherePrim& sp, float* outT,
+                                      uint32_t visMask = 0xFFu) {
+    if (!IsExtraPrimVisible(sp.flags, visMask)) return false;
+    return IntersectSphereT(ray.o, ray.d, 0.0f, ray.tMax, sp.center, sp.radius, outT);
 }
 
 PBRT_HD bool IntersectSpherePrim(const Ray& ray, const GpuSpherePrim& sp, uint32_t spIdx,
                                  ExtraPrimHit* outHit, uint32_t visMask = 0xFFu) {
-    if (!IsExtraPrimVisible(sp.flags, visMask)) return false;
-    float r = fmaxf(1e-6f, sp.radius);
-    Vec3f oc = ray.o - sp.center;
-    float proj = Dot(oc, ray.d);
-    Vec3f perp = oc - proj * ray.d;
-    float disc = r * r - LengthSquared(perp);
-    if (disc < 0.0f) return false;
-
-    float h = sqrtf(disc);
-    float t0 = -proj - h;
-    float t1 = -proj + h;
-    float t = (t0 > 0.0f) ? t0 : ((t1 > 0.0f) ? t1 : -1.0f);
-    if (t <= 0.0f || t >= ray.tMax) return false;
-
+    float t = 0.0f;
+    if (!IntersectSpherePrimTOnly(ray, sp, &t, visMask)) return false;
     if (outHit != nullptr) {
-        Point3f pRaw = ray.o + t * ray.d;
-        Vec3f n = Normalize(pRaw - sp.center);
-        Point3f pRefined = sp.center + n * r;
-        float phi = atan2f(n.z, n.x);
-        if (phi < 0.0f) phi += 2.0f * kPi;
-        float theta = acosf(Clamp(n.y, -1.0f, 1.0f));
-        Vec3f dpdu(-n.z, 0.0f, n.x);
-        if (LengthSquared(dpdu) < 1e-8f) dpdu = Vec3f(1.0f, 0.0f, 0.0f);
-
-        Vec3f pErr = Gamma(5) * Max(Abs(pRefined), Vec3f(r));
-        outHit->hit = true;
-        outHit->t = t;
-        outHit->matId = sp.matId;
-        outHit->errDist = Dot(Abs(n), pErr);
-        outHit->p = pRefined;
-        outHit->pError = pErr;
-        outHit->ng = n;
-        outHit->dpdu = Normalize(dpdu);
-        outHit->uv = Vec2f(phi * (0.5f * kInvPi), theta * kInvPi);
-        outHit->primRef = PackExtraPrimRef(kExtraKindSphere, spIdx);
-        outHit->objectId = sp.matId + 1u;
+        *outHit = BuildSphereExtraPrimHit(ray, t, sp.center, sp.radius, sp.matId,
+                                          PackExtraPrimRef(kExtraKindSphere, spIdx), sp.matId + 1u);
     }
     return true;
 }
@@ -607,9 +703,8 @@ PBRT_HD bool IntersectCurveRecursiveObj(const Ray& ray, const Point3f cp[4], flo
         float residual = 0.0f;
 
         if (type == CurveType::kRibbon) {
-            Vec3f tangObj = EvalCubicBezierDerivPoints(cp[0], cp[1], cp[2], cp[3], uHit);
             dpduObj =
-                (LengthSquared(tangObj) > 1e-10f) ? Normalize(tangObj) : Vec3f(0.0f, 1.0f, 0.0f);
+                SafeCurveTangent(EvalCubicBezierDerivPoints(cp[0], cp[1], cp[2], cp[3], uHit));
             Vec3f nLerp = Lerp(uHit, n0, n1);
             Normal3f nRib = (LengthSquared(nLerp) > 1e-10f) ? Normalize(nLerp) : Normalize(-ray.d);
             nRib = nRib - Dot(nRib, dpduObj) * dpduObj;
@@ -636,9 +731,8 @@ PBRT_HD bool IntersectCurveRecursiveObj(const Ray& ray, const Point3f cp[4], flo
             tHit = pc.z;
             if (tHit <= 0.0f || tHit >= bestT) continue;
             if constexpr (kMode == ExtraPrimEvalMode::kFull) {
-                Vec3f tangObj = EvalCubicBezierDerivPoints(cp[0], cp[1], cp[2], cp[3], uHit);
-                dpduObj = (LengthSquared(tangObj) > 1e-10f) ? Normalize(tangObj)
-                                                            : Vec3f(0.0f, 1.0f, 0.0f);
+                dpduObj =
+                    SafeCurveTangent(EvalCubicBezierDerivPoints(cp[0], cp[1], cp[2], cp[3], uHit));
                 float sideEdge = pc.x * dpcdw.y - pc.y * dpcdw.x;
                 float d = sqrtf(d2);
                 vHit = Clamp((sideEdge < 0.0f) ? (0.5f - d / hitWidth) : (0.5f + d / hitWidth),
@@ -667,9 +761,8 @@ PBRT_HD bool IntersectCurveRecursiveObj(const Ray& ray, const Point3f cp[4], flo
             if (tHit <= 0.0f || tHit >= bestT) continue;
 
             if constexpr (kMode == ExtraPrimEvalMode::kFull) {
-                Vec3f tangObj = EvalCubicBezierDerivPoints(cp[0], cp[1], cp[2], cp[3], uHit);
-                dpduObj = (LengthSquared(tangObj) > 1e-10f) ? Normalize(tangObj)
-                                                            : Vec3f(0.0f, 1.0f, 0.0f);
+                dpduObj =
+                    SafeCurveTangent(EvalCubicBezierDerivPoints(cp[0], cp[1], cp[2], cp[3], uHit));
                 Point3f pHitObj = ray.o + tHit * ray.d;
                 Point3f pCenterObj = EvalCubicBezierPoints(cp[0], cp[1], cp[2], cp[3], uHit);
                 Vec3f diff = pHitObj - pCenterObj;
@@ -679,12 +772,7 @@ PBRT_HD bool IntersectCurveRecursiveObj(const Ray& ray, const Point3f cp[4], flo
                 if (Dot(ngHit, -ray.d) < 0.0f) {
                     ngHit = -ngHit;
                 }
-                Vec3f side = Cross(dpduObj, -ray.d);
-                float h = 0.0f;
-                if (LengthSquared(side) > 1e-10f) {
-                    h = Clamp(Dot(ngHit, Normalize(side)), -1.0f, 1.0f);
-                }
-                vHit = 0.5f + 0.5f * h;
+                vHit = ComputeCurveCylinderV(dpduObj, -ray.d, ngHit);
                 residual = fabsf(Length(diffPerp) - r) + 1e-3f * r;
             }
         }
@@ -714,17 +802,9 @@ PBRT_HD bool IntersectCurveRecursiveObj(const Ray& ray, const Point3f cp[4], flo
             float rMid = 0.5f * Lerp(bestU, w0, w1);
             float curveScale = fmaxf(MaxComponent(Abs(pHit)), fmaxf(rMid, 1e-4f));
             Vec3f pErr = Gamma(5) * Max(Abs(pHit), Vec3f(curveScale)) + Vec3f(bestResidual);
-            outHit->hit = true;
-            outHit->t = bestT;
-            outHit->matId = matId;
-            outHit->errDist = Dot(Abs(bestNg), pErr);
-            outHit->p = pHit;
-            outHit->pError = pErr;
-            outHit->ng = bestNg;
-            outHit->dpdu = bestDpdu;
-            outHit->uv = Vec2f(bestU, bestV);
-            outHit->primRef = PackExtraPrimRef(kExtraKindCurve, curveIdx);
-            outHit->objectId = (objectId != 0u) ? objectId : (matId + 1u);
+            FillExtraPrimHit(outHit, bestT, matId, pHit, pErr, bestNg, bestDpdu,
+                             Vec2f(bestU, bestV), PackExtraPrimRef(kExtraKindCurve, curveIdx),
+                             (objectId != 0u) ? objectId : (matId + 1u));
         }
     } else {
         (void)matId;
@@ -746,12 +826,9 @@ PBRT_HD_NOINLINE bool IntersectCurveRecursiveObjFull(const Ray& ray, const Point
 }
 
 template <ExtraPrimEvalMode kMode>
-PBRT_HD_NOINLINE bool IntersectCurvePrimImpl(const Ray& ray, float rayTime, const GpuCurve& c,
-                                             uint32_t curveIdx, const GpuExtraPrimResources* res,
-                                             ExtraPrimHit* outHit, float* outT,
-                                             uint32_t visMask = 0xFFu) {
-    if (!IsExtraPrimVisible(c.flags, visMask)) return false;
-
+PBRT_HD bool IntersectCurvePrimCore(const Ray& ray, float rayTime, const GpuCurve& c,
+                                    uint32_t curveIdx, const GpuExtraPrimResources* res,
+                                    ExtraPrimHit* outHit, float* outT) {
     Point3f p0 = c.p0;
     Point3f p1 = c.p1;
     Point3f p2 = c.p2;
@@ -793,18 +870,9 @@ PBRT_HD_NOINLINE bool IntersectCurvePrimImpl(const Ray& ray, float rayTime, cons
     Ray workRay = ray;
     float dLen = 1.0f;
     bool hasXform = false;
-    {
-        float w2o[12];
-        hasXform = ResolveExtraPrimWorldToObj(transformIdx, motionIdx, res, rayTime, w2o);
-        if (hasXform) {
-            Point3f oObj = TransformPoint3x4(w2o, ray.o);
-            Vec3f dObjRaw = TransformVector3x4(w2o, ray.d);
-            dLen = Length(dObjRaw);
-            if (dLen <= 1e-12f) return false;
-            Vec3f dObj = dObjRaw / dLen;
-            float tMaxObj = (ray.tMax < 1e20f) ? (ray.tMax * dLen) : kInfinity;
-            workRay = Ray(oObj, dObj, tMaxObj);
-        }
+    if (!TransformRayToExtraPrimObj(transformIdx, motionIdx, res, rayTime, ray, &workRay, &dLen,
+                                    &hasXform)) {
+        return false;
     }
 
     float tObj = workRay.tMax;
@@ -838,70 +906,23 @@ PBRT_HD_NOINLINE bool IntersectCurvePrimImpl(const Ray& ray, float rayTime, cons
     }
 }
 
+template <ExtraPrimEvalMode kMode>
+PBRT_HD_NOINLINE bool IntersectCurvePrimImpl(const Ray& ray, float rayTime, const GpuCurve& c,
+                                             uint32_t curveIdx, const GpuExtraPrimResources* res,
+                                             ExtraPrimHit* outHit, float* outT,
+                                             uint32_t visMask = 0xFFu) {
+    if (!IsExtraPrimVisible(c.flags, visMask)) return false;
+    return IntersectCurvePrimCore<kMode>(ray, rayTime, c, curveIdx, res, outHit, outT);
+}
+
 PBRT_HD_NOINLINE float IntersectCurvePrimClosestT(const Ray& ray, float rayTime, const GpuCurve& c,
                                                   uint32_t curveIdx,
                                                   const GpuExtraPrimResources* res) {
-    Point3f p0 = c.p0;
-    Point3f p1 = c.p1;
-    Point3f p2 = c.p2;
-    Point3f p3 = c.p3;
-    float w0 = c.w0;
-    float w1 = c.w1;
-
-    if ((c.flags & kCurveFlagHasMotion) != 0u && res != nullptr && res->curveMotion != nullptr &&
-        curveIdx < res->curveMotionCount) {
-        float span = res->motionTimeEnd - res->motionTimeStart;
-        float uTime = (span > 1e-8f) ? Clamp((rayTime - res->motionTimeStart) / span, 0.0f, 1.0f)
-                                     : Clamp(rayTime, 0.0f, 1.0f);
-        const GpuCurveMotion& dm = res->curveMotion[curveIdx];
-        p0 += uTime * dm.dp0;
-        p1 += uTime * dm.dp1;
-        p2 += uTime * dm.dp2;
-        p3 += uTime * dm.dp3;
-        w0 += uTime * dm.dw0;
-        w1 += uTime * dm.dw1;
-    }
-
-    Point3f bezCp[4];
-    CurveToCubicBezier(p0, p1, p2, p3, GetCurveBasis(c.flags), bezCp);
-
-    Normal3f n0(0.0f, 1.0f, 0.0f);
-    Normal3f n1(0.0f, 1.0f, 0.0f);
-    uint32_t transformIdx = kInvalidExtraIndex;
-    uint32_t motionIdx = kInvalidExtraIndex;
-    if (res != nullptr && res->curveExts != nullptr && curveIdx < res->curveExtCount) {
-        const GpuCurveExt& ext = res->curveExts[curveIdx];
-        n0 = ext.n0;
-        n1 = ext.n1;
-        transformIdx = ext.transformIdx;
-        motionIdx = ext.motionIdx;
-    }
-
-    Ray workRay = ray;
-    float dLen = 1.0f;
-    bool hasXform = false;
-    {
-        float w2o[12];
-        hasXform = ResolveExtraPrimWorldToObj(transformIdx, motionIdx, res, rayTime, w2o);
-        if (hasXform) {
-            Point3f oObj = TransformPoint3x4(w2o, ray.o);
-            Vec3f dObjRaw = TransformVector3x4(w2o, ray.d);
-            dLen = Length(dObjRaw);
-            if (dLen <= 1e-12f) return -1.0f;
-            Vec3f dObj = dObjRaw / dLen;
-            float tMaxObj = (ray.tMax < 1e20f) ? (ray.tMax * dLen) : kInfinity;
-            workRay = Ray(oObj, dObj, tMaxObj);
-        }
-    }
-
-    float tObj = workRay.tMax;
-    if (!IntersectCurveRecursiveObj<ExtraPrimEvalMode::kClosestT>(
-            workRay, bezCp, w0, w1, GetCurveType(c.flags), n0, n1, c.matId, curveIdx, 0u, nullptr,
-            &tObj)) {
-        return -1.0f;
-    }
-    float tWorld = hasXform ? (tObj / dLen) : tObj;
-    return (tWorld > 0.0f && tWorld < ray.tMax) ? tWorld : -1.0f;
+    float tWorld = -1.0f;
+    return IntersectCurvePrimCore<ExtraPrimEvalMode::kClosestT>(ray, rayTime, c, curveIdx, res,
+                                                                nullptr, &tWorld)
+               ? tWorld
+               : -1.0f;
 }
 
 PBRT_HD bool IntersectCurvePrim(const Ray& ray, float rayTime, const GpuCurve& c, uint32_t curveIdx,
@@ -951,16 +972,7 @@ PBRT_HD bool IntersectAnalyticPrimObj(const Ray& ray, const GpuAnalyticPrim& ap,
             Point3f pRef = (prLen > 1e-12f) ? (pr * (r / prLen)) : Point3f(0.0f, 0.0f, r);
             if (pRef.x == 0.0f && pRef.y == 0.0f) pRef.x = 1e-5f * r;
             if ((zMin > -r && pRef.z < zMin) || (zMax < r && pRef.z > zMax)) continue;
-            if constexpr (kMode == ExtraPrimEvalMode::kFull) {
-                float pPhi = atan2f(pRef.y, pRef.x);
-                if (pPhi < 0.0f) pPhi += 2.0f * kPi;
-                if (pPhi > phiMax) continue;
-                phi = pPhi;
-            } else if (phiMax < 2.0f * kPi - 1e-4f) {
-                float pPhi = atan2f(pRef.y, pRef.x);
-                if (pPhi < 0.0f) pPhi += 2.0f * kPi;
-                if (pPhi > phiMax) continue;
-            }
+            if (!CheckAnalyticAzimuth<kMode>(pRef.x, pRef.y, phiMax, &phi)) continue;
             tHit = tc;
             pHit = pRef;
             break;
@@ -976,22 +988,12 @@ PBRT_HD bool IntersectAnalyticPrimObj(const Ray& ray, const GpuAnalyticPrim& ap,
                 float v = (thetaMax > thetaMin + 1e-6f)
                               ? ((theta - thetaMin) / (thetaMax - thetaMin))
                               : 0.5f;
-                Vec3f dpdu(-pHit.y, pHit.x, 0.0f);
-                dpdu = (LengthSquared(dpdu) > 1e-12f) ? Normalize(dpdu) : Vec3f(1.0f, 0.0f, 0.0f);
                 Normal3f ng = Normalize(pHit);
                 if (reverseN) ng = -ng;
                 Vec3f pErr = Gamma(5) * Max(Abs(pHit), Vec3f(r));
-                outHit->hit = true;
-                outHit->t = tHit;
-                outHit->matId = ap.matId;
-                outHit->p = pHit;
-                outHit->pError = pErr;
-                outHit->errDist = Dot(Abs(ng), pErr);
-                outHit->ng = ng;
-                outHit->dpdu = dpdu;
-                outHit->uv = Vec2f(u, v);
-                outHit->primRef = PackExtraPrimRef(kExtraKindAnalytic, primIdx);
-                outHit->objectId = resolvedObjId;
+                FillExtraPrimHit(outHit, tHit, ap.matId, pHit, pErr, ng,
+                                 AnalyticAzimuthTangent(pHit.x, pHit.y), Vec2f(u, v),
+                                 PackExtraPrimRef(kExtraKindAnalytic, primIdx), resolvedObjId);
             }
         }
         return true;
@@ -1027,16 +1029,7 @@ PBRT_HD bool IntersectAnalyticPrimObj(const Ray& ray, const GpuAnalyticPrim& ap,
                 pr.y *= r / hitRad;
             }
             if (pr.z < zMin || pr.z > zMax) continue;
-            if constexpr (kMode == ExtraPrimEvalMode::kFull) {
-                float pPhi = atan2f(pr.y, pr.x);
-                if (pPhi < 0.0f) pPhi += 2.0f * kPi;
-                if (pPhi > phiMax) continue;
-                phi = pPhi;
-            } else if (phiMax < 2.0f * kPi - 1e-4f) {
-                float pPhi = atan2f(pr.y, pr.x);
-                if (pPhi < 0.0f) pPhi += 2.0f * kPi;
-                if (pPhi > phiMax) continue;
-            }
+            if (!CheckAnalyticAzimuth<kMode>(pr.x, pr.y, phiMax, &phi)) continue;
             tHit = tc;
             pHit = pr;
             break;
@@ -1047,22 +1040,12 @@ PBRT_HD bool IntersectAnalyticPrimObj(const Ray& ray, const GpuAnalyticPrim& ap,
             if (outHit != nullptr) {
                 float u = phi / phiMax;
                 float v = (zMax > zMin + 1e-6f) ? ((pHit.z - zMin) / (zMax - zMin)) : 0.5f;
-                Vec3f dpdu(-pHit.y, pHit.x, 0.0f);
-                dpdu = (LengthSquared(dpdu) > 1e-12f) ? Normalize(dpdu) : Vec3f(1.0f, 0.0f, 0.0f);
                 Normal3f ng = Normalize(Vec3f(pHit.x, pHit.y, 0.0f));
                 if (reverseN) ng = -ng;
                 Vec3f pErr = Gamma(5) * Max(Abs(pHit), Vec3f(r));
-                outHit->hit = true;
-                outHit->t = tHit;
-                outHit->matId = ap.matId;
-                outHit->p = pHit;
-                outHit->pError = pErr;
-                outHit->errDist = Dot(Abs(ng), pErr);
-                outHit->ng = ng;
-                outHit->dpdu = dpdu;
-                outHit->uv = Vec2f(u, v);
-                outHit->primRef = PackExtraPrimRef(kExtraKindAnalytic, primIdx);
-                outHit->objectId = resolvedObjId;
+                FillExtraPrimHit(outHit, tHit, ap.matId, pHit, pErr, ng,
+                                 AnalyticAzimuthTangent(pHit.x, pHit.y), Vec2f(u, v),
+                                 PackExtraPrimRef(kExtraKindAnalytic, primIdx), resolvedObjId);
             }
         }
         return true;
@@ -1093,16 +1076,7 @@ PBRT_HD bool IntersectAnalyticPrimObj(const Ray& ray, const GpuAnalyticPrim& ap,
             Point3f pr = ray.o + tc * ray.d;
             if (pr.z < 0.0f || pr.z > h) continue;
             if (pr.x == 0.0f && pr.y == 0.0f) pr.x = 1e-5f * r;
-            if constexpr (kMode == ExtraPrimEvalMode::kFull) {
-                float pPhi = atan2f(pr.y, pr.x);
-                if (pPhi < 0.0f) pPhi += 2.0f * kPi;
-                if (pPhi > phiMax) continue;
-                phi = pPhi;
-            } else if (phiMax < 2.0f * kPi - 1e-4f) {
-                float pPhi = atan2f(pr.y, pr.x);
-                if (pPhi < 0.0f) pPhi += 2.0f * kPi;
-                if (pPhi > phiMax) continue;
-            }
+            if (!CheckAnalyticAzimuth<kMode>(pr.x, pr.y, phiMax, &phi)) continue;
             tHit = tc;
             pHit = pr;
             break;
@@ -1113,25 +1087,15 @@ PBRT_HD bool IntersectAnalyticPrimObj(const Ray& ray, const GpuAnalyticPrim& ap,
             if (outHit != nullptr) {
                 float u = phi / phiMax;
                 float v = Clamp(pHit.z / h, 0.0f, 1.0f);
-                Vec3f dpdu(-pHit.y, pHit.x, 0.0f);
-                dpdu = (LengthSquared(dpdu) > 1e-12f) ? Normalize(dpdu) : Vec3f(1.0f, 0.0f, 0.0f);
                 float radLen = sqrtf(pHit.x * pHit.x + pHit.y * pHit.y);
                 Normal3f ng = (radLen > 1e-8f)
                                   ? Normalize(Vec3f(pHit.x * h, pHit.y * h, radLen * r))
                                   : Normal3f(0.0f, 0.0f, 1.0f);
                 if (reverseN) ng = -ng;
                 Vec3f pErr = Gamma(5) * Max(Abs(pHit), Vec3f(fmaxf(r, h)));
-                outHit->hit = true;
-                outHit->t = tHit;
-                outHit->matId = ap.matId;
-                outHit->p = pHit;
-                outHit->pError = pErr;
-                outHit->errDist = Dot(Abs(ng), pErr);
-                outHit->ng = ng;
-                outHit->dpdu = dpdu;
-                outHit->uv = Vec2f(u, v);
-                outHit->primRef = PackExtraPrimRef(kExtraKindAnalytic, primIdx);
-                outHit->objectId = resolvedObjId;
+                FillExtraPrimHit(outHit, tHit, ap.matId, pHit, pErr, ng,
+                                 AnalyticAzimuthTangent(pHit.x, pHit.y), Vec2f(u, v),
+                                 PackExtraPrimRef(kExtraKindAnalytic, primIdx), resolvedObjId);
             }
         }
         return true;
@@ -1152,15 +1116,7 @@ PBRT_HD bool IntersectAnalyticPrimObj(const Ray& ray, const GpuAnalyticPrim& ap,
         float dist2 = pHit.x * pHit.x + pHit.y * pHit.y;
         if (dist2 > r * r || dist2 < rIn * rIn) return false;
         float phi = 0.0f;
-        if constexpr (kMode == ExtraPrimEvalMode::kFull) {
-            phi = atan2f(pHit.y, pHit.x);
-            if (phi < 0.0f) phi += 2.0f * kPi;
-            if (phi > phiMax) return false;
-        } else if (phiMax < 2.0f * kPi - 1e-4f) {
-            phi = atan2f(pHit.y, pHit.x);
-            if (phi < 0.0f) phi += 2.0f * kPi;
-            if (phi > phiMax) return false;
-        }
+        if (!CheckAnalyticAzimuth<kMode>(pHit.x, pHit.y, phiMax, &phi)) return false;
 
         if (outT != nullptr) *outT = tHit;
         if constexpr (kMode == ExtraPrimEvalMode::kFull) {
@@ -1168,21 +1124,11 @@ PBRT_HD bool IntersectAnalyticPrimObj(const Ray& ray, const GpuAnalyticPrim& ap,
                 float u = phi / phiMax;
                 float v =
                     (r > rIn + 1e-6f) ? Clamp((r - sqrtf(dist2)) / (r - rIn), 0.0f, 1.0f) : 0.0f;
-                Vec3f dpdu = (dist2 > 1e-12f) ? Normalize(Vec3f(-pHit.y, pHit.x, 0.0f))
-                                              : Vec3f(1.0f, 0.0f, 0.0f);
                 Normal3f ng = reverseN ? Normal3f(0.0f, 0.0f, -1.0f) : Normal3f(0.0f, 0.0f, 1.0f);
                 Vec3f pErr = Gamma(5) * Max(Abs(pHit), Vec3f(r));
-                outHit->hit = true;
-                outHit->t = tHit;
-                outHit->matId = ap.matId;
-                outHit->p = pHit;
-                outHit->pError = pErr;
-                outHit->errDist = Dot(Abs(ng), pErr);
-                outHit->ng = ng;
-                outHit->dpdu = dpdu;
-                outHit->uv = Vec2f(u, v);
-                outHit->primRef = PackExtraPrimRef(kExtraKindAnalytic, primIdx);
-                outHit->objectId = resolvedObjId;
+                FillExtraPrimHit(outHit, tHit, ap.matId, pHit, pErr, ng,
+                                 AnalyticAzimuthTangent(pHit.x, pHit.y), Vec2f(u, v),
+                                 PackExtraPrimRef(kExtraKindAnalytic, primIdx), resolvedObjId);
             }
         }
         return true;
@@ -1213,16 +1159,7 @@ PBRT_HD bool IntersectAnalyticPrimObj(const Ray& ray, const GpuAnalyticPrim& ap,
             Point3f pr = ray.o + tc * ray.d;
             if (pr.z < zMin || pr.z > zMax) continue;
             if (pr.x == 0.0f && pr.y == 0.0f) pr.x = 1e-5f * r;
-            if constexpr (kMode == ExtraPrimEvalMode::kFull) {
-                float pPhi = atan2f(pr.y, pr.x);
-                if (pPhi < 0.0f) pPhi += 2.0f * kPi;
-                if (pPhi > phiMax) continue;
-                phi = pPhi;
-            } else if (phiMax < 2.0f * kPi - 1e-4f) {
-                float pPhi = atan2f(pr.y, pr.x);
-                if (pPhi < 0.0f) pPhi += 2.0f * kPi;
-                if (pPhi > phiMax) continue;
-            }
+            if (!CheckAnalyticAzimuth<kMode>(pr.x, pr.y, phiMax, &phi)) continue;
             tHit = tc;
             pHit = pr;
             break;
@@ -1233,23 +1170,12 @@ PBRT_HD bool IntersectAnalyticPrimObj(const Ray& ray, const GpuAnalyticPrim& ap,
             if (outHit != nullptr) {
                 float u = phi / phiMax;
                 float v = Clamp((pHit.z - zMin) / (zMax - zMin), 0.0f, 1.0f);
-                float xy2 = pHit.x * pHit.x + pHit.y * pHit.y;
-                Vec3f dpdu = (xy2 > 1e-12f) ? Normalize(Vec3f(-pHit.y, pHit.x, 0.0f))
-                                            : Vec3f(1.0f, 0.0f, 0.0f);
                 Normal3f ng = Normalize(Vec3f(2.0f * k * pHit.x, 2.0f * k * pHit.y, -1.0f));
                 if (reverseN) ng = -ng;
                 Vec3f pErr = Gamma(5) * Max(Abs(pHit), Vec3f(fmaxf(r, zMax)));
-                outHit->hit = true;
-                outHit->t = tHit;
-                outHit->matId = ap.matId;
-                outHit->p = pHit;
-                outHit->pError = pErr;
-                outHit->errDist = Dot(Abs(ng), pErr);
-                outHit->ng = ng;
-                outHit->dpdu = dpdu;
-                outHit->uv = Vec2f(u, v);
-                outHit->primRef = PackExtraPrimRef(kExtraKindAnalytic, primIdx);
-                outHit->objectId = resolvedObjId;
+                FillExtraPrimHit(outHit, tHit, ap.matId, pHit, pErr, ng,
+                                 AnalyticAzimuthTangent(pHit.x, pHit.y), Vec2f(u, v),
+                                 PackExtraPrimRef(kExtraKindAnalytic, primIdx), resolvedObjId);
             }
         }
         return true;
@@ -1275,57 +1201,23 @@ PBRT_HD bool IntersectAnalyticPrimObj(const Ray& ray, const GpuAnalyticPrim& ap,
                 if (outHit != nullptr) {
                     Frame f = Frame::FromZ(n);
                     Vec3f pErr = Gamma(5) * Max(Abs(pHit), Vec3f(r));
-                    outHit->hit = true;
-                    outHit->t = tHit;
-                    outHit->matId = ap.matId;
-                    outHit->p = pHit;
-                    outHit->pError = pErr;
-                    outHit->errDist = Dot(Abs(n), pErr);
-                    outHit->ng = n;
-                    outHit->dpdu = f.x;
-                    outHit->uv =
-                        Vec2f(0.5f + 0.5f * Dot(rel, f.x) / r, 0.5f + 0.5f * Dot(rel, f.y) / r);
-                    outHit->primRef = PackExtraPrimRef(kExtraKindAnalytic, primIdx);
-                    outHit->objectId = resolvedObjId;
+                    FillExtraPrimHit(
+                        outHit, tHit, ap.matId, pHit, pErr, n, f.x,
+                        Vec2f(0.5f + 0.5f * Dot(rel, f.x) / r, 0.5f + 0.5f * Dot(rel, f.y) / r),
+                        PackExtraPrimRef(kExtraKindAnalytic, primIdx), resolvedObjId);
                 }
             }
             return true;
         }
 
-        Vec3f oc = ray.o - center;
-        float proj = Dot(oc, ray.d);
-        Vec3f perp = oc - proj * ray.d;
-        float disc = r * r - LengthSquared(perp);
-        if (disc < 0.0f) return false;
-        float h = sqrtf(disc);
-        float t0 = -proj - h;
-        float t1 = -proj + h;
-        float tHit = (t0 > 0.0f) ? t0 : ((t1 > 0.0f) ? t1 : -1.0f);
-        if (tHit <= 0.0f || tHit >= ray.tMax) return false;
+        float tHit = 0.0f;
+        if (!IntersectSphereT(ray.o, ray.d, 0.0f, ray.tMax, center, r, &tHit)) return false;
         if (outT != nullptr) *outT = tHit;
         if constexpr (kMode == ExtraPrimEvalMode::kFull) {
             if (outHit != nullptr) {
-                Point3f pRaw = ray.o + tHit * ray.d;
-                Normal3f n = Normalize(pRaw - center);
-                Point3f pRef = center + n * r;
-                if (reverseN) n = -n;
-                float phi = atan2f(n.z, n.x);
-                if (phi < 0.0f) phi += 2.0f * kPi;
-                float theta = acosf(Clamp(n.y, -1.0f, 1.0f));
-                Vec3f dpdu(-n.z, 0.0f, n.x);
-                if (LengthSquared(dpdu) < 1e-8f) dpdu = Vec3f(1.0f, 0.0f, 0.0f);
-                Vec3f pErr = Gamma(5) * Max(Abs(pRef), Vec3f(r));
-                outHit->hit = true;
-                outHit->t = tHit;
-                outHit->matId = ap.matId;
-                outHit->p = pRef;
-                outHit->pError = pErr;
-                outHit->errDist = Dot(Abs(n), pErr);
-                outHit->ng = n;
-                outHit->dpdu = Normalize(dpdu);
-                outHit->uv = Vec2f(phi * (0.5f * kInvPi), theta * kInvPi);
-                outHit->primRef = PackExtraPrimRef(kExtraKindAnalytic, primIdx);
-                outHit->objectId = resolvedObjId;
+                *outHit = BuildSphereExtraPrimHit(ray, tHit, center, r, ap.matId,
+                                                  PackExtraPrimRef(kExtraKindAnalytic, primIdx),
+                                                  resolvedObjId, reverseN);
             }
         }
         return true;
@@ -1344,27 +1236,15 @@ PBRT_HD_NOINLINE bool IntersectAnalyticPrimObjFull(const Ray& ray, const GpuAnal
 }
 
 template <ExtraPrimEvalMode kMode>
-PBRT_HD_NOINLINE bool
-IntersectAnalyticPrimImpl(const Ray& ray, float rayTime, const GpuAnalyticPrim& ap,
-                          uint32_t primIdx, const GpuExtraPrimResources* res, ExtraPrimHit* outHit,
-                          float* outT, uint32_t visMask = 0xFFu) {
-    if (!IsExtraPrimVisible(ap.flags, visMask)) return false;
-
+PBRT_HD bool IntersectAnalyticPrimCore(const Ray& ray, float rayTime, const GpuAnalyticPrim& ap,
+                                       uint32_t primIdx, const GpuExtraPrimResources* res,
+                                       ExtraPrimHit* outHit, float* outT) {
     Ray workRay = ray;
     float dLen = 1.0f;
     bool hasXform = false;
-    {
-        float w2o[12];
-        hasXform = ResolveExtraPrimWorldToObj(ap.transformIdx, ap.motionIdx, res, rayTime, w2o);
-        if (hasXform) {
-            Point3f oObj = TransformPoint3x4(w2o, ray.o);
-            Vec3f dObjRaw = TransformVector3x4(w2o, ray.d);
-            dLen = Length(dObjRaw);
-            if (dLen <= 1e-12f) return false;
-            Vec3f dObj = dObjRaw / dLen;
-            float tMaxObj = (ray.tMax < 1e20f) ? (ray.tMax * dLen) : kInfinity;
-            workRay = Ray(oObj, dObj, tMaxObj);
-        }
+    if (!TransformRayToExtraPrimObj(ap.transformIdx, ap.motionIdx, res, rayTime, ray, &workRay,
+                                    &dLen, &hasXform)) {
+        return false;
     }
 
     float tObj = workRay.tMax;
@@ -1397,32 +1277,23 @@ IntersectAnalyticPrimImpl(const Ray& ray, float rayTime, const GpuAnalyticPrim& 
     }
 }
 
+template <ExtraPrimEvalMode kMode>
+PBRT_HD_NOINLINE bool
+IntersectAnalyticPrimImpl(const Ray& ray, float rayTime, const GpuAnalyticPrim& ap,
+                          uint32_t primIdx, const GpuExtraPrimResources* res, ExtraPrimHit* outHit,
+                          float* outT, uint32_t visMask = 0xFFu) {
+    if (!IsExtraPrimVisible(ap.flags, visMask)) return false;
+    return IntersectAnalyticPrimCore<kMode>(ray, rayTime, ap, primIdx, res, outHit, outT);
+}
+
 PBRT_HD_NOINLINE float IntersectAnalyticPrimClosestT(const Ray& ray, float rayTime,
                                                      const GpuAnalyticPrim& ap,
                                                      const GpuExtraPrimResources* res) {
-    Ray workRay = ray;
-    float dLen = 1.0f;
-    bool hasXform = false;
-    {
-        float w2o[12];
-        hasXform = ResolveExtraPrimWorldToObj(ap.transformIdx, ap.motionIdx, res, rayTime, w2o);
-        if (hasXform) {
-            Point3f oObj = TransformPoint3x4(w2o, ray.o);
-            Vec3f dObjRaw = TransformVector3x4(w2o, ray.d);
-            dLen = Length(dObjRaw);
-            if (dLen <= 1e-12f) return -1.0f;
-            Vec3f dObj = dObjRaw / dLen;
-            float tMaxObj = (ray.tMax < 1e20f) ? (ray.tMax * dLen) : kInfinity;
-            workRay = Ray(oObj, dObj, tMaxObj);
-        }
-    }
-
-    float tObj = workRay.tMax;
-    if (!IntersectAnalyticPrimObj<ExtraPrimEvalMode::kClosestT>(workRay, ap, 0u, nullptr, &tObj)) {
-        return -1.0f;
-    }
-    float tWorld = hasXform ? (tObj / dLen) : tObj;
-    return (tWorld > 0.0f && tWorld < ray.tMax) ? tWorld : -1.0f;
+    float tWorld = -1.0f;
+    return IntersectAnalyticPrimCore<ExtraPrimEvalMode::kClosestT>(ray, rayTime, ap, 0u, res,
+                                                                   nullptr, &tWorld)
+               ? tWorld
+               : -1.0f;
 }
 
 PBRT_HD bool IntersectAnalyticPrim(const Ray& ray, float rayTime, const GpuAnalyticPrim& ap,
@@ -1874,31 +1745,8 @@ PBRT_HD_NOINLINE bool ResolveExtraPrimHitByRef(const GpuExtraPrimResources* res,
     if (fallbackU >= 0.0f && UnpackExtraPrimKind(primRef) == kExtraKindCurve) {
         uint32_t idx = UnpackExtraPrimIdx(primRef);
         if (res->curves != nullptr && idx < res->curveCount) {
-            const GpuCurve c = res->curves[idx];
-            float u = Clamp(fallbackU, 0.0f, 1.0f);
-            Point3f pHit = ray.o + hitT * ray.d;
-            Point3f pCenter = EvalCubicBezierPos(c, u);
-            Vec3f tang = EvalCubicBezierDeriv(c, u);
-            Vec3f dpdu = (LengthSquared(tang) > 1e-10f) ? Normalize(tang) : Vec3f(0.0f, 1.0f, 0.0f);
-            Vec3f diff = pHit - pCenter;
-            Normal3f n = (LengthSquared(diff) > 1e-12f) ? Normalize(diff) : Normalize(-ray.d);
-            float rMid = 0.5f * Lerp(u, c.w0, c.w1);
-            float curveScale = fmaxf(MaxComponent(Abs(pHit)), fmaxf(rMid, 1e-4f));
-            Vec3f side = Cross(dpdu, -ray.d);
-            float h =
-                (LengthSquared(side) > 1e-10f) ? Clamp(Dot(n, Normalize(side)), -1.0f, 1.0f) : 0.0f;
-            Vec3f pErr = Gamma(7) * Max(Abs(pHit), Vec3f(curveScale));
-            outHit->hit = true;
-            outHit->t = hitT;
-            outHit->matId = c.matId;
-            outHit->p = pHit;
-            outHit->pError = pErr;
-            outHit->errDist = Dot(Abs(n), pErr);
-            outHit->ng = n;
-            outHit->dpdu = dpdu;
-            outHit->uv = Vec2f(u, 0.5f + 0.5f * h);
-            outHit->primRef = primRef;
-            outHit->objectId = c.matId + 1u;
+            *outHit =
+                BuildCurveBezierExtraPrimHit(ray, hitT, res->curves[idx], idx, fallbackU, false);
             return true;
         }
     }

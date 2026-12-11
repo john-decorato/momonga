@@ -1,5 +1,7 @@
 #include "display/image_io.hpp"
 
+#include "gpu/wavefront_queues.cuh"
+
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
 
@@ -49,6 +51,13 @@ struct ExrChannelEntry {
     uint32_t stride = 1u;
     uint32_t comp = 0u;
 };
+
+bool DownloadFilmFloatBuf(const DeviceBuffer<float>& src, size_t count, std::vector<float>* dst) {
+    if (src.Size() < count) return false;
+    dst->resize(count);
+    src.Download(dst->data(), count);
+    return true;
+}
 
 } // namespace
 
@@ -164,6 +173,81 @@ bool SaveMultiLayerEXR(const std::string& path, uint32_t width, uint32_t height,
     }
 
     return os.good();
+}
+
+bool ExportFilmExr(const std::string& path, const FilmBuffer& film, uint32_t width, uint32_t height,
+                   bool useDenoised, bool multilayer, cudaStream_t stream) {
+    if (width == 0u || height == 0u) return false;
+    if (stream != nullptr) {
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    const size_t pixels = static_cast<size_t>(width) * height;
+    const size_t rgbCount = pixels * 3u;
+    const auto& srcBuf = useDenoised ? film.denoisedColor : film.linearColor;
+    std::vector<float> hExr;
+    if (!DownloadFilmFloatBuf(srcBuf, rgbCount, &hExr)) {
+        return false;
+    }
+    if (!multilayer) {
+        return SaveEXR(path, width, height, hExr.data());
+    }
+
+    std::vector<float> hAlb;
+    std::vector<float> hNrm;
+    std::vector<float> hPos;
+    std::vector<float> hDep;
+    std::vector<float> hDir;
+    std::vector<float> hInd;
+    std::vector<float> hVol;
+    std::vector<float> hVolScat;
+    std::vector<float> hRgh;
+    std::vector<float> hMet;
+    std::vector<float> hOid;
+    std::vector<float> hMot;
+    std::vector<float> hErr;
+    if (!DownloadFilmFloatBuf(film.linearAlbedo, rgbCount, &hAlb) ||
+        !DownloadFilmFloatBuf(film.linearNormal, rgbCount, &hNrm) ||
+        !DownloadFilmFloatBuf(film.linearPos, rgbCount, &hPos) ||
+        !DownloadFilmFloatBuf(film.linearDepth, pixels, &hDep) ||
+        !DownloadFilmFloatBuf(film.linearDirect, rgbCount, &hDir) ||
+        !DownloadFilmFloatBuf(film.linearIndirect, rgbCount, &hInd) ||
+        !DownloadFilmFloatBuf(film.linearVolume, rgbCount, &hVol) ||
+        !DownloadFilmFloatBuf(film.linearVolumeScatter, rgbCount, &hVolScat) ||
+        !DownloadFilmFloatBuf(film.linearRoughness, pixels, &hRgh) ||
+        !DownloadFilmFloatBuf(film.linearMetallic, pixels, &hMet) ||
+        !DownloadFilmFloatBuf(film.linearObjectId, pixels, &hOid) ||
+        !DownloadFilmFloatBuf(film.linearMotion, pixels * 2u, &hMot) ||
+        !DownloadFilmFloatBuf(film.linearError, pixels, &hErr) ||
+        film.pixelSamples.Size() < pixels) {
+        return false;
+    }
+
+    std::vector<uint32_t> hSmpU32(pixels);
+    film.pixelSamples.Download(hSmpU32.data(), pixels);
+    std::vector<float> hSmp(pixels);
+    for (size_t si = 0; si < pixels; ++si) {
+        hSmp[si] = static_cast<float>(hSmpU32[si]);
+    }
+
+    const std::vector<ExrLayer> layers = {
+        {"", hExr.data(), 3u},
+        {"albedo", hAlb.data(), 3u},
+        {"normal", hNrm.data(), 3u},
+        {"position", hPos.data(), 3u},
+        {"depth", hDep.data(), 1u},
+        {"direct", hDir.data(), 3u},
+        {"indirect", hInd.data(), 3u},
+        {"volume", hVol.data(), 3u},
+        {"volumeScatter", hVolScat.data(), 3u},
+        {"roughness", hRgh.data(), 1u},
+        {"metallic", hMet.data(), 1u},
+        {"objectId", hOid.data(), 1u},
+        {"motion", hMot.data(), 2u},
+        {"samples", hSmp.data(), 1u},
+        {"error", hErr.data(), 1u},
+    };
+    return SaveMultiLayerEXR(path, width, height, layers);
 }
 
 } // namespace pbrt

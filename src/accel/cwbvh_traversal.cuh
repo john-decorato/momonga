@@ -9,6 +9,7 @@
 #endif
 
 #include <cstring>
+#include <type_traits>
 
 namespace pbrt {
 
@@ -70,12 +71,7 @@ PBRT_D bool PassesAlphaMaskTest(uint32_t tIdx, float b1, float b2, const AlphaTe
     if (isBlend) {
         if (alpha >= 0.999f) return true;
         if (alpha <= 1e-4f) return false;
-        uint32_t h = alphaHash ^ (tIdx * 0x9E3779B9u + 0x85EBCA6Bu);
-        h ^= (h >> 16);
-        h *= 0x7FEB352Du;
-        h ^= (h >> 15);
-        h *= 0x846CA68Bu;
-        h ^= (h >> 16);
+        uint32_t h = HashCombine(alphaHash, tIdx);
         float threshold = static_cast<float>(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
         return threshold < alpha;
     }
@@ -352,6 +348,444 @@ PBRT_D bool PopCWBVHStack(int& stackPtr, uint32_t oct, float rayTMax, uint32_t& 
     return true;
 }
 
+PBRT_D Vec3f SafeInvRayDir(const Vec3f& d) {
+    auto safeInv = [](float v) { return 1.0f / (fabsf(v) > 1e-18f ? v : copysignf(1e-18f, v)); };
+    return Vec3f(safeInv(d.x), safeInv(d.y), safeInv(d.z));
+}
+
+PBRT_D uint32_t ComputeRayOctant(const Vec3f& invDir) {
+    return (invDir.x < 0.0f ? 1u : 0u) | (invDir.y < 0.0f ? 2u : 0u) | (invDir.z < 0.0f ? 4u : 0u);
+}
+
+template <bool kAnyHit> struct CWBVHSlotResult {
+    uint32_t internalOrderMask = 0u;
+    uint32_t leafBits = 0u;
+};
+
+template <> struct CWBVHSlotResult<false> {
+    uint32_t internalOrderMask = 0u;
+    uint32_t leafBits = 0u;
+    uint32_t bestOrderBit = 0xFFFFFFFFu;
+    float bestChildTMin = kInfinity;
+    float secondChildTMin = kInfinity;
+};
+
+template <bool kTwoLevel> struct CWBVHTlasState {};
+
+template <> struct CWBVHTlasState<true> {
+    Ray worldRay;
+    Vec3f worldInvDir;
+    uint32_t worldOct = 0u;
+    int blasBase = -1;
+    uint32_t curInstMeta = 0u;
+    uint32_t pendingInstBits = 0u;
+    uint32_t pendingInstBase = 0u;
+
+    PBRT_D bool InBlas() const { return blasBase >= 0; }
+};
+
+struct CWBVHEmptyHit {};
+
+template <bool kAnyHit>
+PBRT_D CWBVHSlotResult<kAnyHit> IntersectCWBVHNodeSlots(const CWBVHNode& node, const Ray& ray,
+                                                        const Vec3f& invDir, uint32_t oct) {
+    bool negX = (oct & 1u) != 0u;
+    bool negY = (oct & 2u) != 0u;
+    bool negZ = (oct & 4u) != 0u;
+
+    Vec3f scale(DecodeCWBVHScale(node.e[0]), DecodeCWBVHScale(node.e[1]),
+                DecodeCWBVHScale(node.e[2]));
+    Vec3f adjOrig((node.pMin[0] - ray.o.x) * invDir.x, (node.pMin[1] - ray.o.y) * invDir.y,
+                  (node.pMin[2] - ray.o.z) * invDir.z);
+    Vec3f adjScale = scale * invDir;
+
+    CWBVHSlotResult<kAnyHit> res;
+#pragma unroll
+    for (int slot = 0; slot < 8; ++slot) {
+        uint8_t m = node.meta[slot];
+        if (m == 0) continue;
+
+        float slotTMin =
+            IntersectCWBVHSlotTMin(node, slot, adjOrig, adjScale, negX, negY, negZ, ray.tMax);
+        if (slotTMin == kInfinity) continue;
+
+        if ((node.imask >> slot) & 1u) {
+            uint32_t orderBit = static_cast<uint32_t>(slot) ^ oct;
+            res.internalOrderMask |= (1u << orderBit);
+            if constexpr (!kAnyHit) {
+                if (slotTMin < res.bestChildTMin) {
+                    res.secondChildTMin = res.bestChildTMin;
+                    res.bestChildTMin = slotTMin;
+                    res.bestOrderBit = orderBit;
+                } else if (slotTMin < res.secondChildTMin) {
+                    res.secondChildTMin = slotTMin;
+                }
+            }
+        } else {
+            uint32_t unary = static_cast<uint32_t>(m >> 5);
+            uint32_t off = static_cast<uint32_t>(m & 0x1Fu);
+            res.leafBits |= (unary << off);
+        }
+    }
+    return res;
+}
+
+template <bool kAnyHit>
+PBRT_D bool DescendCWBVHInternalNode(
+    CWBVHSlotResult<kAnyHit>& sr, uint32_t childBase, uint8_t imask, uint32_t oct, float rayTMax,
+    int& stackPtr, uint32_t& nodeIdx, uint32_t* __restrict__ sStackBase,
+    uint16_t* __restrict__ sStackMask, uint16_t* __restrict__ sStackTMin, uint32_t stackStride,
+    uint32_t* __restrict__ gOverflowBase, uint32_t* __restrict__ gOverflowMaskTMin,
+    uint32_t globalThreadIdx, uint32_t globalThreadStride, uint32_t* __restrict__ gOverflowCount) {
+    if constexpr (kAnyHit) {
+        (void)rayTMax;
+        (void)sStackTMin;
+        if (sr.internalOrderMask == 0u) return false;
+        uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(sr.internalOrderMask)) - 1);
+        sr.internalOrderMask &= ~(1u << b);
+        if (sr.internalOrderMask != 0u) {
+            PushCWBVHStack(stackPtr, childBase,
+                           (static_cast<uint32_t>(imask) << 8) | sr.internalOrderMask, 0.0f,
+                           sStackBase, sStackMask, nullptr, stackStride, gOverflowBase,
+                           gOverflowMaskTMin, globalThreadIdx, globalThreadStride, gOverflowCount);
+        }
+        uint32_t slot = b ^ oct;
+        uint32_t rank = static_cast<uint32_t>(__popc(imask & ((1u << slot) - 1u)));
+        nodeIdx = childBase + rank;
+        return true;
+    } else {
+        float tLimit = rayTMax * (1.0f + 4.0f * Gamma(3));
+        if (sr.internalOrderMask == 0u || sr.bestChildTMin > tLimit) return false;
+        sr.internalOrderMask &= ~(1u << sr.bestOrderBit);
+        if (sr.internalOrderMask != 0u && sr.secondChildTMin <= tLimit) {
+            PushCWBVHStack(
+                stackPtr, childBase, (static_cast<uint32_t>(imask) << 8) | sr.internalOrderMask,
+                sr.secondChildTMin, sStackBase, sStackMask, sStackTMin, stackStride, gOverflowBase,
+                gOverflowMaskTMin, globalThreadIdx, globalThreadStride, gOverflowCount);
+        }
+        uint32_t slot = sr.bestOrderBit ^ oct;
+        uint32_t rank = static_cast<uint32_t>(__popc(imask & ((1u << slot) - 1u)));
+        nodeIdx = childBase + rank;
+        return true;
+    }
+}
+
+template <bool kTwoLevel>
+PBRT_D void LoadTriVertsWithMotion(const TriGeom* __restrict__ triGeom,
+                                   const TriGeomMotion* __restrict__ triMotion,
+                                   const GpuMotionResources* __restrict__ motionRes, uint32_t tIdx,
+                                   float rayTime, Vec3f& v0, Vec3f& v1, Vec3f& v2,
+                                   uint32_t& triFlags) {
+#if defined(__CUDA_ARCH__)
+    LoadTriGeomLdg(triGeom, tIdx, v0, v1, v2, triFlags);
+#else
+    v0 = triGeom[tIdx].v0;
+    v1 = triGeom[tIdx].v1;
+    v2 = triGeom[tIdx].v2;
+    triFlags = triGeom[tIdx].flags;
+#endif
+    bool hasMotion = false;
+    if constexpr (kTwoLevel) {
+        hasMotion = (motionRes != nullptr && motionRes->hasBlasTriMotion != 0u);
+    } else {
+        hasMotion = (motionRes != nullptr && motionRes->GetTriMotionMode() != TriMotionMode::kNone);
+    }
+    if (hasMotion) {
+        TriVerts mv = EvalMotionTriVerts(triGeom, triMotion, motionRes, tIdx, rayTime);
+        v0 = mv.v0;
+        v1 = mv.v1;
+        v2 = mv.v2;
+    }
+}
+
+template <bool kTwoLevel, bool kAnyHit, bool kFilterObjId = false>
+PBRT_D std::conditional_t<kAnyHit, bool, RayHit> TraverseCWBVHCore(
+    const CWBVHNode* __restrict__ tlasNodes, const GpuInstance* __restrict__ instances,
+    const CWBVHNode* __restrict__ blasNodes, const TriGeom* __restrict__ triGeom, Ray ray,
+    uint32_t* __restrict__ sStackBase, uint16_t* __restrict__ sStackMask, uint32_t stackStride,
+    uint32_t* __restrict__ gOverflowBase, uint32_t* __restrict__ gOverflowMaskTMin,
+    uint32_t globalThreadIdx, uint32_t globalThreadStride, AlphaTestData alphaTest,
+    uint32_t alphaHash, uint16_t* __restrict__ sStackTMin,
+    const TriGeomMotion* __restrict__ triMotion, const GpuMotionResources* __restrict__ motionRes,
+    float rayTime, uint32_t* __restrict__ gOverflowCount, uint32_t filterObjId,
+    uint32_t rayVisMask) {
+    std::conditional_t<kAnyHit, CWBVHEmptyHit, RayHit> best{};
+    if constexpr (!kAnyHit) {
+        best.t = ray.tMax;
+    }
+
+    if constexpr (kTwoLevel) {
+        if (tlasNodes == nullptr || instances == nullptr || blasNodes == nullptr) {
+            if constexpr (kAnyHit) {
+                return false;
+            } else {
+                return best;
+            }
+        }
+    } else {
+        (void)tlasNodes;
+        (void)instances;
+        (void)rayVisMask;
+        if (blasNodes == nullptr) {
+            if constexpr (kAnyHit) {
+                return false;
+            } else {
+                return best;
+            }
+        }
+    }
+
+    Ray activeRay = ray;
+    Vec3f activeInvDir = SafeInvRayDir(activeRay.d);
+    uint32_t activeOct = ComputeRayOctant(activeInvDir);
+    WatertightRay wray{};
+    CWBVHTlasState<kTwoLevel> tlas{};
+    if constexpr (kTwoLevel) {
+        tlas.worldRay = activeRay;
+        tlas.worldInvDir = activeInvDir;
+        tlas.worldOct = activeOct;
+    } else {
+        wray = MakeWatertightRay(activeRay.d);
+    }
+
+    int stackPtr = 0;
+    uint32_t nodeIdx = SelectTemporalRoot(motionRes, rayTime);
+    bool haveNode = true;
+
+    auto enterNextInstance = [&]() {
+        if constexpr (kTwoLevel) {
+            uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(tlas.pendingInstBits)) - 1);
+            tlas.pendingInstBits &= ~(1u << bit);
+            uint32_t instIdx = tlas.pendingInstBase + bit;
+#if defined(__CUDA_ARCH__)
+            const GpuInstance inst = LoadGpuInstanceLdg(instances, instIdx);
+#else
+            const GpuInstance inst = instances[instIdx];
+#endif
+            if (InstanceHasMotionKeys(motionRes, inst.instanceId)) {
+                TransformedRayPair tr = TransformRayToMotionInstanceObj(
+                    motionRes, inst.instanceId, rayTime, tlas.worldRay.o, tlas.worldRay.d);
+                activeRay = Ray(tr.o, tr.d, tlas.worldRay.tMax);
+            } else {
+                activeRay =
+                    Ray(TransformPoint3x4(inst.worldToObj, tlas.worldRay.o),
+                        TransformVector3x4(inst.worldToObj, tlas.worldRay.d), tlas.worldRay.tMax);
+            }
+            activeInvDir = SafeInvRayDir(activeRay.d);
+            activeOct = ComputeRayOctant(activeInvDir);
+            wray = MakeWatertightRay(activeRay.d);
+            tlas.blasBase = stackPtr;
+            uint32_t forceAlphaBit =
+                ((inst.flags & kInstFlagForceAlphaTest) != 0u) ? 0x80000000u : 0u;
+            if constexpr (kAnyHit) {
+                tlas.curInstMeta = (inst.instanceId & 0x7FFFFFFFu) | forceAlphaBit;
+            } else {
+                tlas.curInstMeta = instIdx | forceAlphaBit;
+            }
+            nodeIdx = inst.blasNodeOffset;
+            haveNode = true;
+        }
+    };
+
+    auto hasRemainingWork = [&]() -> bool {
+        if constexpr (kTwoLevel) {
+            return haveNode || stackPtr > (tlas.InBlas() ? tlas.blasBase : 0) ||
+                   tlas.pendingInstBits != 0u;
+        } else {
+            return haveNode || stackPtr > 0;
+        }
+    };
+
+    while (hasRemainingWork()) {
+        if (!haveNode) {
+            if constexpr (kTwoLevel) {
+                int base = tlas.InBlas() ? tlas.blasBase : 0;
+                if (stackPtr > base) {
+                    if (!PopCWBVHStack(stackPtr, activeOct, activeRay.tMax, nodeIdx, sStackBase,
+                                       sStackMask, kAnyHit ? nullptr : sStackTMin, stackStride,
+                                       gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
+                                       globalThreadStride)) {
+                        continue;
+                    }
+                    haveNode = true;
+                } else if (tlas.InBlas()) {
+                    tlas.blasBase = -1;
+                    if (tlas.pendingInstBits != 0u) {
+                        enterNextInstance();
+                    } else {
+                        activeRay = tlas.worldRay;
+                        activeInvDir = tlas.worldInvDir;
+                        activeOct = tlas.worldOct;
+                        continue;
+                    }
+                } else if (tlas.pendingInstBits != 0u) {
+                    enterNextInstance();
+                } else {
+                    break;
+                }
+            } else {
+                if (!PopCWBVHStack(stackPtr, activeOct, activeRay.tMax, nodeIdx, sStackBase,
+                                   sStackMask, kAnyHit ? nullptr : sStackTMin, stackStride,
+                                   gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
+                                   globalThreadStride)) {
+                    continue;
+                }
+                haveNode = true;
+            }
+        }
+
+        while (haveNode) {
+            const CWBVHNode* treeNodes = blasNodes;
+            if constexpr (kTwoLevel) {
+                treeNodes = tlas.InBlas() ? blasNodes : tlasNodes;
+            }
+#if defined(__CUDA_ARCH__)
+            const CWBVHNode node = LoadCWBVHNodeLdg(treeNodes, nodeIdx);
+#else
+            const CWBVHNode node = treeNodes[nodeIdx];
+#endif
+            CWBVHSlotResult<kAnyHit> sr =
+                IntersectCWBVHNodeSlots<kAnyHit>(node, activeRay, activeInvDir, activeOct);
+            uint32_t leafBase = node.triBaseIdx;
+            uint32_t childBase = node.childBaseIdx;
+            uint8_t imask = node.imask;
+
+            bool isTlasLevel = false;
+            if constexpr (kTwoLevel) {
+                isTlasLevel = !tlas.InBlas();
+            }
+
+            if (!isTlasLevel) {
+                while (sr.leafBits != 0u) {
+                    uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(sr.leafBits)) - 1);
+                    sr.leafBits &= ~(1u << bit);
+                    uint32_t tIdx = leafBase + bit;
+                    if constexpr (!kTwoLevel && !kAnyHit && kFilterObjId) {
+                        const TriShading& ts = alphaTest.triShading[tIdx];
+                        uint32_t hitObjId = (ts.objectId != 0u) ? ts.objectId : (ts.matId + 1u);
+                        if (hitObjId != filterObjId) continue;
+                    }
+                    Vec3f v0;
+                    Vec3f v1;
+                    Vec3f v2;
+                    uint32_t triFlags = kTriFlagNone;
+                    LoadTriVertsWithMotion<kTwoLevel>(triGeom, triMotion, motionRes, tIdx, rayTime,
+                                                      v0, v1, v2, triFlags);
+                    bool forceAlpha = false;
+                    if constexpr (kTwoLevel) {
+                        forceAlpha = (tlas.curInstMeta & 0x80000000u) != 0u;
+                    }
+                    if (((triFlags & kTriFlagAlphaMask) == 0u) && !forceAlpha) {
+                        if constexpr (kAnyHit) {
+                            if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
+                                                                       tIdx, nullptr)) {
+                                return true;
+                            }
+                        } else {
+                            if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
+                                                                       tIdx, &best)) {
+                                if constexpr (kTwoLevel) {
+                                    best.instIdx = tlas.curInstMeta & 0x7FFFFFFFu;
+                                    tlas.worldRay.tMax = best.t;
+                                }
+                                activeRay.tMax = best.t;
+                            }
+                        }
+                    } else {
+                        RayHit cand;
+                        uint32_t canonicalInstId = 0xFFFFFFFFu;
+                        if constexpr (kTwoLevel) {
+                            uint32_t rawMeta = tlas.curInstMeta & 0x7FFFFFFFu;
+                            canonicalInstId = kAnyHit ? rawMeta : instances[rawMeta].instanceId;
+                        }
+                        if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
+                                                                   tIdx, &cand) &&
+                            PassesAlphaMaskTest(tIdx, cand.u, cand.v, alphaTest, alphaHash,
+                                                canonicalInstId)) {
+                            if constexpr (kAnyHit) {
+                                return true;
+                            } else {
+                                best = cand;
+                                if constexpr (kTwoLevel) {
+                                    best.instIdx = tlas.curInstMeta & 0x7FFFFFFFu;
+                                    tlas.worldRay.tMax = cand.t;
+                                }
+                                activeRay.tMax = cand.t;
+                            }
+                        }
+                    }
+                }
+
+                haveNode = DescendCWBVHInternalNode<kAnyHit>(
+                    sr, childBase, imask, activeOct, activeRay.tMax, stackPtr, nodeIdx, sStackBase,
+                    sStackMask, sStackTMin, stackStride, gOverflowBase, gOverflowMaskTMin,
+                    globalThreadIdx, globalThreadStride, gOverflowCount);
+            } else {
+                if constexpr (kTwoLevel) {
+                    if (sr.leafBits != 0u) {
+                        uint32_t filteredBits = 0u;
+                        uint32_t tmpBits = sr.leafBits;
+                        while (tmpBits != 0u) {
+                            uint32_t b =
+                                static_cast<uint32_t>(__ffs(static_cast<int>(tmpBits)) - 1);
+                            tmpBits &= ~(1u << b);
+                            const GpuInstance& leafInst = instances[leafBase + b];
+                            if ((GetInstanceVisMask(leafInst.flags) & rayVisMask) == 0u) {
+                                continue;
+                            }
+                            if constexpr (!kAnyHit && kFilterObjId) {
+                                uint32_t cid = leafInst.instanceId;
+                                uint32_t instObjId =
+                                    (alphaTest.instExtRes != nullptr &&
+                                     alphaTest.instExtRes->objectIdOverrides != nullptr &&
+                                     cid < alphaTest.instExtRes->count &&
+                                     alphaTest.instExtRes->objectIdOverrides[cid] != 0xFFFFFFFFu)
+                                        ? alphaTest.instExtRes->objectIdOverrides[cid]
+                                        : (cid + 1u);
+                                if (instObjId != filterObjId) continue;
+                            }
+                            filteredBits |= (1u << b);
+                        }
+                        sr.leafBits = filteredBits;
+                    }
+                    if (sr.leafBits != 0u) {
+                        if (sr.internalOrderMask != 0u) {
+                            float pushTMin = 0.0f;
+                            if constexpr (!kAnyHit) {
+                                pushTMin = sr.bestChildTMin;
+                            }
+                            PushCWBVHStack(
+                                stackPtr, childBase,
+                                (static_cast<uint32_t>(imask) << 8) | sr.internalOrderMask,
+                                pushTMin, sStackBase, sStackMask, kAnyHit ? nullptr : sStackTMin,
+                                stackStride, gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
+                                globalThreadStride, gOverflowCount);
+                        }
+                        tlas.pendingInstBits = sr.leafBits;
+                        tlas.pendingInstBase = leafBase;
+                        enterNextInstance();
+                    } else {
+                        haveNode = DescendCWBVHInternalNode<kAnyHit>(
+                            sr, childBase, imask, tlas.worldOct, tlas.worldRay.tMax, stackPtr,
+                            nodeIdx, sStackBase, sStackMask, sStackTMin, stackStride, gOverflowBase,
+                            gOverflowMaskTMin, globalThreadIdx, globalThreadStride, gOverflowCount);
+                    }
+                }
+            }
+        }
+    }
+
+    if constexpr (kAnyHit) {
+        (void)filterObjId;
+        return false;
+    } else {
+        if constexpr (!kFilterObjId) {
+            (void)filterObjId;
+        }
+        return best;
+    }
+}
+
 template <bool kFilterObjId = false>
 PBRT_D RayHit IntersectCWBVHShared(
     const CWBVHNode* __restrict__ nodes, const TriGeom* __restrict__ triGeom, Ray ray,
@@ -363,144 +797,10 @@ PBRT_D RayHit IntersectCWBVHShared(
     const TriGeomMotion* __restrict__ triMotion = nullptr, float rayTime = 0.0f,
     uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t filterObjId = 0u,
     const GpuMotionResources* __restrict__ motionRes = nullptr) {
-    RayHit best;
-    best.t = ray.tMax;
-    if (nodes == nullptr) return best;
-
-    auto safeInv = [](float v) { return 1.0f / (fabsf(v) > 1e-18f ? v : copysignf(1e-18f, v)); };
-    Vec3f invDir(safeInv(ray.d.x), safeInv(ray.d.y), safeInv(ray.d.z));
-    bool negX = (invDir.x < 0.0f);
-    bool negY = (invDir.y < 0.0f);
-    bool negZ = (invDir.z < 0.0f);
-    uint32_t oct = (negX ? 1u : 0u) | (negY ? 2u : 0u) | (negZ ? 4u : 0u);
-    WatertightRay wray = MakeWatertightRay(ray.d);
-
-    int stackPtr = 0;
-    uint32_t nodeIdx = SelectTemporalRoot(motionRes, rayTime);
-    bool haveNode = true;
-
-    while (haveNode || stackPtr > 0) {
-        if (!haveNode) {
-            if (!PopCWBVHStack(stackPtr, oct, ray.tMax, nodeIdx, sStackBase, sStackMask, sStackTMin,
-                               stackStride, gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
-                               globalThreadStride)) {
-                continue;
-            }
-            haveNode = true;
-        }
-
-        while (haveNode) {
-#if defined(__CUDA_ARCH__)
-            const CWBVHNode node = LoadCWBVHNodeLdg(nodes, nodeIdx);
-#else
-            const CWBVHNode node = nodes[nodeIdx];
-#endif
-            Vec3f scale(DecodeCWBVHScale(node.e[0]), DecodeCWBVHScale(node.e[1]),
-                        DecodeCWBVHScale(node.e[2]));
-            Vec3f adjOrig((node.pMin[0] - ray.o.x) * invDir.x, (node.pMin[1] - ray.o.y) * invDir.y,
-                          (node.pMin[2] - ray.o.z) * invDir.z);
-            Vec3f adjScale = scale * invDir;
-
-            uint32_t internalOrderMask = 0u;
-            uint32_t bestOrderBit = 0xFFFFFFFFu;
-            float bestChildTMin = kInfinity;
-            float secondChildTMin = kInfinity;
-            uint32_t triBits = 0u;
-
-#pragma unroll
-            for (int slot = 0; slot < 8; ++slot) {
-                uint8_t m = node.meta[slot];
-                if (m == 0) continue;
-
-                float slotTMin = IntersectCWBVHSlotTMin(node, slot, adjOrig, adjScale, negX, negY,
-                                                        negZ, ray.tMax);
-                if (slotTMin == kInfinity) continue;
-
-                if ((node.imask >> slot) & 1u) {
-                    uint32_t orderBit = static_cast<uint32_t>(slot) ^ oct;
-                    internalOrderMask |= (1u << orderBit);
-                    if (slotTMin < bestChildTMin) {
-                        secondChildTMin = bestChildTMin;
-                        bestChildTMin = slotTMin;
-                        bestOrderBit = orderBit;
-                    } else if (slotTMin < secondChildTMin) {
-                        secondChildTMin = slotTMin;
-                    }
-                } else {
-                    uint32_t unary = static_cast<uint32_t>(m >> 5);
-                    uint32_t off = static_cast<uint32_t>(m & 0x1Fu);
-                    triBits |= (unary << off);
-                }
-            }
-
-            uint32_t triBase = node.triBaseIdx;
-            uint32_t childBase = node.childBaseIdx;
-            uint8_t imask = node.imask;
-
-            while (triBits != 0u) {
-                uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(triBits)) - 1);
-                triBits &= ~(1u << bit);
-                uint32_t tIdx = triBase + bit;
-                if constexpr (kFilterObjId) {
-                    const TriShading& ts = alphaTest.triShading[tIdx];
-                    uint32_t hitObjId = (ts.objectId != 0u) ? ts.objectId : (ts.matId + 1u);
-                    if (hitObjId != filterObjId) continue;
-                }
-                Vec3f v0;
-                Vec3f v1;
-                Vec3f v2;
-                uint32_t triFlags = kTriFlagNone;
-#if defined(__CUDA_ARCH__)
-                LoadTriGeomLdg(triGeom, tIdx, v0, v1, v2, triFlags);
-#else
-                v0 = triGeom[tIdx].v0;
-                v1 = triGeom[tIdx].v1;
-                v2 = triGeom[tIdx].v2;
-                triFlags = triGeom[tIdx].flags;
-#endif
-                if (motionRes != nullptr && motionRes->GetTriMotionMode() != TriMotionMode::kNone) {
-                    TriVerts mv = EvalMotionTriVerts(triGeom, triMotion, motionRes, tIdx, rayTime);
-                    v0 = mv.v0;
-                    v1 = mv.v1;
-                    v2 = mv.v2;
-                }
-                if ((triFlags & kTriFlagAlphaMask) == 0u) {
-                    if (IntersectTriangleWatertightPrecomputed(ray, wray, v0, v1, v2, tIdx,
-                                                               &best)) {
-                        ray.tMax = best.t;
-                    }
-                } else {
-                    RayHit cand;
-                    if (IntersectTriangleWatertightPrecomputed(ray, wray, v0, v1, v2, tIdx,
-                                                               &cand) &&
-                        PassesAlphaMaskTest(tIdx, cand.u, cand.v, alphaTest, alphaHash)) {
-                        best = cand;
-                        ray.tMax = cand.t;
-                    }
-                }
-            }
-
-            float tLimit = ray.tMax * (1.0f + 4.0f * Gamma(3));
-            if (internalOrderMask != 0u && bestChildTMin <= tLimit) {
-                internalOrderMask &= ~(1u << bestOrderBit);
-                if (internalOrderMask != 0u && secondChildTMin <= tLimit) {
-                    PushCWBVHStack(stackPtr, childBase,
-                                   (static_cast<uint32_t>(imask) << 8) | internalOrderMask,
-                                   secondChildTMin, sStackBase, sStackMask, sStackTMin, stackStride,
-                                   gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
-                                   globalThreadStride, gOverflowCount);
-                }
-                uint32_t slot = bestOrderBit ^ oct;
-                uint32_t rank = static_cast<uint32_t>(__popc(imask & ((1u << slot) - 1u)));
-                nodeIdx = childBase + rank;
-                haveNode = true;
-            } else {
-                haveNode = false;
-            }
-        }
-    }
-
-    return best;
+    return TraverseCWBVHCore<false, false, kFilterObjId>(
+        nullptr, nullptr, nodes, triGeom, ray, sStackBase, sStackMask, stackStride, gOverflowBase,
+        gOverflowMaskTMin, globalThreadIdx, globalThreadStride, alphaTest, alphaHash, sStackTMin,
+        triMotion, motionRes, rayTime, gOverflowCount, filterObjId, kVisAll);
 }
 
 PBRT_D bool
@@ -513,125 +813,12 @@ OccludedCWBVHShared(const CWBVHNode* __restrict__ nodes, const TriGeom* __restri
                     const TriGeomMotion* __restrict__ triMotion = nullptr, float rayTime = 0.0f,
                     uint32_t* __restrict__ gOverflowCount = nullptr,
                     const GpuMotionResources* __restrict__ motionRes = nullptr) {
-    if (nodes == nullptr) return false;
-
-    auto safeInv = [](float v) { return 1.0f / (fabsf(v) > 1e-18f ? v : copysignf(1e-18f, v)); };
-    Vec3f invDir(safeInv(ray.d.x), safeInv(ray.d.y), safeInv(ray.d.z));
-    bool negX = (invDir.x < 0.0f);
-    bool negY = (invDir.y < 0.0f);
-    bool negZ = (invDir.z < 0.0f);
-    uint32_t oct = (negX ? 1u : 0u) | (negY ? 2u : 0u) | (negZ ? 4u : 0u);
-    WatertightRay wray = MakeWatertightRay(ray.d);
-
-    int stackPtr = 0;
-    uint32_t nodeIdx = SelectTemporalRoot(motionRes, rayTime);
-    bool haveNode = true;
-
-    while (haveNode || stackPtr > 0) {
-        if (!haveNode) {
-            if (!PopCWBVHStack(stackPtr, oct, ray.tMax, nodeIdx, sStackBase, sStackMask, nullptr,
-                               stackStride, gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
-                               globalThreadStride)) {
-                continue;
-            }
-            haveNode = true;
-        }
-
-        while (haveNode) {
-#if defined(__CUDA_ARCH__)
-            const CWBVHNode node = LoadCWBVHNodeLdg(nodes, nodeIdx);
-#else
-            const CWBVHNode node = nodes[nodeIdx];
-#endif
-            Vec3f scale(DecodeCWBVHScale(node.e[0]), DecodeCWBVHScale(node.e[1]),
-                        DecodeCWBVHScale(node.e[2]));
-            Vec3f adjOrig((node.pMin[0] - ray.o.x) * invDir.x, (node.pMin[1] - ray.o.y) * invDir.y,
-                          (node.pMin[2] - ray.o.z) * invDir.z);
-            Vec3f adjScale = scale * invDir;
-
-            uint32_t internalOrderMask = 0u;
-            uint32_t triBits = 0u;
-
-#pragma unroll
-            for (int slot = 0; slot < 8; ++slot) {
-                uint8_t m = node.meta[slot];
-                if (m == 0) continue;
-
-                float slotTMin = IntersectCWBVHSlotTMin(node, slot, adjOrig, adjScale, negX, negY,
-                                                        negZ, ray.tMax);
-                if (slotTMin == kInfinity) continue;
-
-                if ((node.imask >> slot) & 1u) {
-                    internalOrderMask |= (1u << (static_cast<uint32_t>(slot) ^ oct));
-                } else {
-                    uint32_t unary = static_cast<uint32_t>(m >> 5);
-                    uint32_t off = static_cast<uint32_t>(m & 0x1Fu);
-                    triBits |= (unary << off);
-                }
-            }
-
-            uint32_t triBase = node.triBaseIdx;
-            while (triBits != 0u) {
-                uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(triBits)) - 1);
-                triBits &= ~(1u << bit);
-                uint32_t tIdx = triBase + bit;
-                Vec3f v0;
-                Vec3f v1;
-                Vec3f v2;
-                uint32_t triFlags = kTriFlagNone;
-#if defined(__CUDA_ARCH__)
-                LoadTriGeomLdg(triGeom, tIdx, v0, v1, v2, triFlags);
-#else
-                v0 = triGeom[tIdx].v0;
-                v1 = triGeom[tIdx].v1;
-                v2 = triGeom[tIdx].v2;
-                triFlags = triGeom[tIdx].flags;
-#endif
-                if (motionRes != nullptr && motionRes->GetTriMotionMode() != TriMotionMode::kNone) {
-                    TriVerts mv = EvalMotionTriVerts(triGeom, triMotion, motionRes, tIdx, rayTime);
-                    v0 = mv.v0;
-                    v1 = mv.v1;
-                    v2 = mv.v2;
-                }
-                if ((triFlags & kTriFlagAlphaMask) == 0u) {
-                    if (IntersectTriangleWatertightPrecomputed(ray, wray, v0, v1, v2, tIdx,
-                                                               nullptr)) {
-                        return true;
-                    }
-                } else {
-                    RayHit cand;
-                    if (IntersectTriangleWatertightPrecomputed(ray, wray, v0, v1, v2, tIdx,
-                                                               &cand) &&
-                        PassesAlphaMaskTest(tIdx, cand.u, cand.v, alphaTest, alphaHash)) {
-                        return true;
-                    }
-                }
-            }
-
-            if (internalOrderMask != 0u) {
-                uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(internalOrderMask)) - 1);
-                internalOrderMask &= ~(1u << b);
-                if (internalOrderMask != 0u) {
-                    PushCWBVHStack(stackPtr, node.childBaseIdx,
-                                   (static_cast<uint32_t>(node.imask) << 8) | internalOrderMask,
-                                   0.0f, sStackBase, sStackMask, nullptr, stackStride,
-                                   gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
-                                   globalThreadStride, gOverflowCount);
-                }
-                uint32_t slot = b ^ oct;
-                uint32_t rank = static_cast<uint32_t>(__popc(node.imask & ((1u << slot) - 1u)));
-                nodeIdx = node.childBaseIdx + rank;
-                haveNode = true;
-            } else {
-                haveNode = false;
-            }
-        }
-    }
-
-    return false;
+    return TraverseCWBVHCore<false, true, false>(
+        nullptr, nullptr, nodes, triGeom, ray, sStackBase, sStackMask, stackStride, gOverflowBase,
+        gOverflowMaskTMin, globalThreadIdx, globalThreadStride, alphaTest, alphaHash, nullptr,
+        triMotion, motionRes, rayTime, gOverflowCount, 0u, kVisAll);
 }
 
-// Unified single-loop two-level TLAS + BLAS traversal (zero __noinline__ call ABI spills)
 template <bool kFilterObjId = false>
 PBRT_D RayHit IntersectTLASShared(
     const CWBVHNode* __restrict__ tlasNodes, const GpuInstance* __restrict__ instances,
@@ -645,265 +832,10 @@ PBRT_D RayHit IntersectTLASShared(
     const GpuMotionResources* __restrict__ motionRes = nullptr, float rayTime = 0.0f,
     uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t filterObjId = 0u,
     uint32_t rayVisMask = kVisAll) {
-    RayHit best;
-    best.t = ray.tMax;
-    if (tlasNodes == nullptr || instances == nullptr || blasNodes == nullptr) return best;
-
-    auto safeInv = [](float v) { return 1.0f / (fabsf(v) > 1e-18f ? v : copysignf(1e-18f, v)); };
-
-    Ray worldRay = ray;
-    Vec3f worldInvDir(safeInv(worldRay.d.x), safeInv(worldRay.d.y), safeInv(worldRay.d.z));
-    uint32_t worldOct = (worldInvDir.x < 0.0f ? 1u : 0u) | (worldInvDir.y < 0.0f ? 2u : 0u) |
-                        (worldInvDir.z < 0.0f ? 4u : 0u);
-
-    Ray activeRay = worldRay;
-    Vec3f activeInvDir = worldInvDir;
-    uint32_t activeOct = worldOct;
-    WatertightRay wray{};
-
-    bool inBlas = false;
-    int blasBase = 0;
-    int stackPtr = 0;
-    uint32_t curInstIdx = 0xFFFFFFFFu;
-    uint32_t pendingInstBits = 0u;
-    uint32_t pendingInstBase = 0u;
-    uint32_t nodeIdx = SelectTemporalRoot(motionRes, rayTime);
-    bool haveNode = true;
-
-    auto enterNextInstance = [&]() {
-        uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(pendingInstBits)) - 1);
-        pendingInstBits &= ~(1u << bit);
-        uint32_t instIdx = pendingInstBase + bit;
-#if defined(__CUDA_ARCH__)
-        const GpuInstance inst = LoadGpuInstanceLdg(instances, instIdx);
-#else
-        const GpuInstance inst = instances[instIdx];
-#endif
-        if (InstanceHasMotionKeys(motionRes, inst.instanceId)) {
-            TransformedRayPair tr = TransformRayToMotionInstanceObj(
-                motionRes, inst.instanceId, rayTime, worldRay.o, worldRay.d);
-            activeRay = Ray(tr.o, tr.d, worldRay.tMax);
-        } else {
-            activeRay = Ray(TransformPoint3x4(inst.worldToObj, worldRay.o),
-                            TransformVector3x4(inst.worldToObj, worldRay.d), worldRay.tMax);
-        }
-        activeInvDir =
-            Vec3f(safeInv(activeRay.d.x), safeInv(activeRay.d.y), safeInv(activeRay.d.z));
-        activeOct = (activeInvDir.x < 0.0f ? 1u : 0u) | (activeInvDir.y < 0.0f ? 2u : 0u) |
-                    (activeInvDir.z < 0.0f ? 4u : 0u);
-        wray = MakeWatertightRay(activeRay.d);
-        inBlas = true;
-        blasBase = stackPtr;
-        curInstIdx = instIdx | (((inst.flags & kInstFlagForceAlphaTest) != 0u) ? 0x80000000u : 0u);
-        nodeIdx = inst.blasNodeOffset;
-        haveNode = true;
-    };
-
-    while (haveNode || stackPtr > (inBlas ? blasBase : 0) || pendingInstBits != 0u) {
-        if (!haveNode) {
-            int base = inBlas ? blasBase : 0;
-            if (stackPtr > base) {
-                if (!PopCWBVHStack(stackPtr, activeOct, activeRay.tMax, nodeIdx, sStackBase,
-                                   sStackMask, sStackTMin, stackStride, gOverflowBase,
-                                   gOverflowMaskTMin, globalThreadIdx, globalThreadStride)) {
-                    continue;
-                }
-                haveNode = true;
-            } else if (inBlas) {
-                inBlas = false;
-                if (pendingInstBits != 0u) {
-                    enterNextInstance();
-                } else {
-                    activeRay = worldRay;
-                    activeInvDir = worldInvDir;
-                    activeOct = worldOct;
-                    continue;
-                }
-            } else if (pendingInstBits != 0u) {
-                enterNextInstance();
-            } else {
-                break;
-            }
-        }
-
-        while (haveNode) {
-            const CWBVHNode* treeNodes = inBlas ? blasNodes : tlasNodes;
-#if defined(__CUDA_ARCH__)
-            const CWBVHNode node = LoadCWBVHNodeLdg(treeNodes, nodeIdx);
-#else
-            const CWBVHNode node = treeNodes[nodeIdx];
-#endif
-            bool negX = (activeOct & 1u) != 0u;
-            bool negY = (activeOct & 2u) != 0u;
-            bool negZ = (activeOct & 4u) != 0u;
-
-            Vec3f scale(DecodeCWBVHScale(node.e[0]), DecodeCWBVHScale(node.e[1]),
-                        DecodeCWBVHScale(node.e[2]));
-            Vec3f adjOrig((node.pMin[0] - activeRay.o.x) * activeInvDir.x,
-                          (node.pMin[1] - activeRay.o.y) * activeInvDir.y,
-                          (node.pMin[2] - activeRay.o.z) * activeInvDir.z);
-            Vec3f adjScale = scale * activeInvDir;
-
-            uint32_t internalOrderMask = 0u;
-            uint32_t bestOrderBit = 0xFFFFFFFFu;
-            float bestChildTMin = kInfinity;
-            float secondChildTMin = kInfinity;
-            uint32_t leafBits = 0u;
-
-#pragma unroll
-            for (int slot = 0; slot < 8; ++slot) {
-                uint8_t m = node.meta[slot];
-                if (m == 0) continue;
-
-                float slotTMin = IntersectCWBVHSlotTMin(node, slot, adjOrig, adjScale, negX, negY,
-                                                        negZ, activeRay.tMax);
-                if (slotTMin == kInfinity) continue;
-
-                if ((node.imask >> slot) & 1u) {
-                    uint32_t orderBit = static_cast<uint32_t>(slot) ^ activeOct;
-                    internalOrderMask |= (1u << orderBit);
-                    if (slotTMin < bestChildTMin) {
-                        secondChildTMin = bestChildTMin;
-                        bestChildTMin = slotTMin;
-                        bestOrderBit = orderBit;
-                    } else if (slotTMin < secondChildTMin) {
-                        secondChildTMin = slotTMin;
-                    }
-                } else {
-                    uint32_t unary = static_cast<uint32_t>(m >> 5);
-                    uint32_t off = static_cast<uint32_t>(m & 0x1Fu);
-                    leafBits |= (unary << off);
-                }
-            }
-
-            uint32_t leafBase = node.triBaseIdx;
-            uint32_t childBase = node.childBaseIdx;
-            uint8_t imask = node.imask;
-
-            if (inBlas) {
-                while (leafBits != 0u) {
-                    uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(leafBits)) - 1);
-                    leafBits &= ~(1u << bit);
-                    uint32_t tIdx = leafBase + bit;
-                    Vec3f v0;
-                    Vec3f v1;
-                    Vec3f v2;
-                    uint32_t triFlags = kTriFlagNone;
-#if defined(__CUDA_ARCH__)
-                    LoadTriGeomLdg(triGeom, tIdx, v0, v1, v2, triFlags);
-#else
-                    v0 = triGeom[tIdx].v0;
-                    v1 = triGeom[tIdx].v1;
-                    v2 = triGeom[tIdx].v2;
-                    triFlags = triGeom[tIdx].flags;
-#endif
-                    if (motionRes != nullptr && motionRes->hasBlasTriMotion != 0u) {
-                        TriVerts mv =
-                            EvalMotionTriVerts(triGeom, triMotion, motionRes, tIdx, rayTime);
-                        v0 = mv.v0;
-                        v1 = mv.v1;
-                        v2 = mv.v2;
-                    }
-                    if (((triFlags & kTriFlagAlphaMask) == 0u) &&
-                        ((curInstIdx & 0x80000000u) == 0u)) {
-                        if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
-                                                                   tIdx, &best)) {
-                            best.instIdx = curInstIdx & 0x7FFFFFFFu;
-                            activeRay.tMax = best.t;
-                            worldRay.tMax = best.t;
-                        }
-                    } else {
-                        RayHit cand;
-                        uint32_t rawInstIdx = curInstIdx & 0x7FFFFFFFu;
-                        if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
-                                                                   tIdx, &cand) &&
-                            PassesAlphaMaskTest(tIdx, cand.u, cand.v, alphaTest, alphaHash,
-                                                instances[rawInstIdx].instanceId)) {
-                            best = cand;
-                            best.instIdx = rawInstIdx;
-                            activeRay.tMax = cand.t;
-                            worldRay.tMax = cand.t;
-                        }
-                    }
-                }
-
-                float tLimit = activeRay.tMax * (1.0f + 4.0f * Gamma(3));
-                if (internalOrderMask != 0u && bestChildTMin <= tLimit) {
-                    internalOrderMask &= ~(1u << bestOrderBit);
-                    if (internalOrderMask != 0u && secondChildTMin <= tLimit) {
-                        PushCWBVHStack(stackPtr, childBase,
-                                       (static_cast<uint32_t>(imask) << 8) | internalOrderMask,
-                                       secondChildTMin, sStackBase, sStackMask, sStackTMin,
-                                       stackStride, gOverflowBase, gOverflowMaskTMin,
-                                       globalThreadIdx, globalThreadStride, gOverflowCount);
-                    }
-                    uint32_t slot = bestOrderBit ^ activeOct;
-                    uint32_t rank = static_cast<uint32_t>(__popc(imask & ((1u << slot) - 1u)));
-                    nodeIdx = childBase + rank;
-                    haveNode = true;
-                } else {
-                    haveNode = false;
-                }
-            } else {
-                if (leafBits != 0u) {
-                    uint32_t filteredBits = 0u;
-                    uint32_t tmpBits = leafBits;
-                    while (tmpBits != 0u) {
-                        uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(tmpBits)) - 1);
-                        tmpBits &= ~(1u << b);
-                        const GpuInstance& leafInst = instances[leafBase + b];
-                        if ((GetInstanceVisMask(leafInst.flags) & rayVisMask) == 0u) {
-                            continue;
-                        }
-                        if constexpr (kFilterObjId) {
-                            uint32_t cid = leafInst.instanceId;
-                            uint32_t instObjId =
-                                (alphaTest.instExtRes != nullptr &&
-                                 alphaTest.instExtRes->objectIdOverrides != nullptr &&
-                                 cid < alphaTest.instExtRes->count &&
-                                 alphaTest.instExtRes->objectIdOverrides[cid] != 0xFFFFFFFFu)
-                                    ? alphaTest.instExtRes->objectIdOverrides[cid]
-                                    : (cid + 1u);
-                            if (instObjId != filterObjId) continue;
-                        }
-                        filteredBits |= (1u << b);
-                    }
-                    leafBits = filteredBits;
-                }
-                if (leafBits != 0u) {
-                    if (internalOrderMask != 0u) {
-                        PushCWBVHStack(stackPtr, childBase,
-                                       (static_cast<uint32_t>(imask) << 8) | internalOrderMask,
-                                       bestChildTMin, sStackBase, sStackMask, sStackTMin,
-                                       stackStride, gOverflowBase, gOverflowMaskTMin,
-                                       globalThreadIdx, globalThreadStride, gOverflowCount);
-                    }
-                    pendingInstBits = leafBits;
-                    pendingInstBase = leafBase;
-                    enterNextInstance();
-                } else if (internalOrderMask != 0u &&
-                           bestChildTMin <= worldRay.tMax * (1.0f + 4.0f * Gamma(3))) {
-                    internalOrderMask &= ~(1u << bestOrderBit);
-                    if (internalOrderMask != 0u &&
-                        secondChildTMin <= worldRay.tMax * (1.0f + 4.0f * Gamma(3))) {
-                        PushCWBVHStack(stackPtr, childBase,
-                                       (static_cast<uint32_t>(imask) << 8) | internalOrderMask,
-                                       secondChildTMin, sStackBase, sStackMask, sStackTMin,
-                                       stackStride, gOverflowBase, gOverflowMaskTMin,
-                                       globalThreadIdx, globalThreadStride, gOverflowCount);
-                    }
-                    uint32_t slot = bestOrderBit ^ worldOct;
-                    uint32_t rank = static_cast<uint32_t>(__popc(imask & ((1u << slot) - 1u)));
-                    nodeIdx = childBase + rank;
-                    haveNode = true;
-                } else {
-                    haveNode = false;
-                }
-            }
-        }
-    }
-
-    return best;
+    return TraverseCWBVHCore<true, false, kFilterObjId>(
+        tlasNodes, instances, blasNodes, triGeom, ray, sStackBase, sStackMask, stackStride,
+        gOverflowBase, gOverflowMaskTMin, globalThreadIdx, globalThreadStride, alphaTest, alphaHash,
+        sStackTMin, triMotion, motionRes, rayTime, gOverflowCount, filterObjId, rayVisMask);
 }
 
 PBRT_D bool OccludedTLASShared(
@@ -916,231 +848,10 @@ PBRT_D bool OccludedTLASShared(
     const TriGeomMotion* __restrict__ triMotion = nullptr,
     const GpuMotionResources* __restrict__ motionRes = nullptr, float rayTime = 0.0f,
     uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t rayVisMask = kVisAll) {
-    if (tlasNodes == nullptr || instances == nullptr || blasNodes == nullptr) return false;
-
-    auto safeInv = [](float v) { return 1.0f / (fabsf(v) > 1e-18f ? v : copysignf(1e-18f, v)); };
-
-    Ray worldRay = ray;
-    Vec3f worldInvDir(safeInv(worldRay.d.x), safeInv(worldRay.d.y), safeInv(worldRay.d.z));
-    uint32_t worldOct = (worldInvDir.x < 0.0f ? 1u : 0u) | (worldInvDir.y < 0.0f ? 2u : 0u) |
-                        (worldInvDir.z < 0.0f ? 4u : 0u);
-
-    Ray activeRay = worldRay;
-    Vec3f activeInvDir = worldInvDir;
-    uint32_t activeOct = worldOct;
-    WatertightRay wray{};
-
-    int blasBase = -1;
-    int stackPtr = 0;
-    uint32_t curInstMeta = 0u;
-    uint32_t pendingInstBits = 0u;
-    uint32_t pendingInstBase = 0u;
-    uint32_t nodeIdx = SelectTemporalRoot(motionRes, rayTime);
-    bool haveNode = true;
-
-    auto enterNextInstance = [&]() {
-        uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(pendingInstBits)) - 1);
-        pendingInstBits &= ~(1u << bit);
-        uint32_t instIdx = pendingInstBase + bit;
-#if defined(__CUDA_ARCH__)
-        const GpuInstance inst = LoadGpuInstanceLdg(instances, instIdx);
-#else
-        const GpuInstance inst = instances[instIdx];
-#endif
-        if (InstanceHasMotionKeys(motionRes, inst.instanceId)) {
-            TransformedRayPair tr = TransformRayToMotionInstanceObj(
-                motionRes, inst.instanceId, rayTime, worldRay.o, worldRay.d);
-            activeRay = Ray(tr.o, tr.d, worldRay.tMax);
-        } else {
-            activeRay = Ray(TransformPoint3x4(inst.worldToObj, worldRay.o),
-                            TransformVector3x4(inst.worldToObj, worldRay.d), worldRay.tMax);
-        }
-        activeInvDir =
-            Vec3f(safeInv(activeRay.d.x), safeInv(activeRay.d.y), safeInv(activeRay.d.z));
-        activeOct = (activeInvDir.x < 0.0f ? 1u : 0u) | (activeInvDir.y < 0.0f ? 2u : 0u) |
-                    (activeInvDir.z < 0.0f ? 4u : 0u);
-        wray = MakeWatertightRay(activeRay.d);
-        blasBase = stackPtr;
-        curInstMeta = (inst.instanceId & 0x7FFFFFFFu) |
-                      (((inst.flags & kInstFlagForceAlphaTest) != 0u) ? 0x80000000u : 0u);
-        nodeIdx = inst.blasNodeOffset;
-        haveNode = true;
-    };
-
-    while (haveNode || stackPtr > ((blasBase >= 0) ? blasBase : 0) || pendingInstBits != 0u) {
-        if (!haveNode) {
-            int base = (blasBase >= 0) ? blasBase : 0;
-            if (stackPtr > base) {
-                if (!PopCWBVHStack(stackPtr, activeOct, activeRay.tMax, nodeIdx, sStackBase,
-                                   sStackMask, nullptr, stackStride, gOverflowBase,
-                                   gOverflowMaskTMin, globalThreadIdx, globalThreadStride)) {
-                    continue;
-                }
-                haveNode = true;
-            } else if (blasBase >= 0) {
-                blasBase = -1;
-                if (pendingInstBits != 0u) {
-                    enterNextInstance();
-                } else {
-                    activeRay = worldRay;
-                    activeInvDir = worldInvDir;
-                    activeOct = worldOct;
-                    continue;
-                }
-            } else if (pendingInstBits != 0u) {
-                enterNextInstance();
-            } else {
-                break;
-            }
-        }
-
-        while (haveNode) {
-            const CWBVHNode* treeNodes = (blasBase >= 0) ? blasNodes : tlasNodes;
-#if defined(__CUDA_ARCH__)
-            const CWBVHNode node = LoadCWBVHNodeLdg(treeNodes, nodeIdx);
-#else
-            const CWBVHNode node = treeNodes[nodeIdx];
-#endif
-            bool negX = (activeOct & 1u) != 0u;
-            bool negY = (activeOct & 2u) != 0u;
-            bool negZ = (activeOct & 4u) != 0u;
-
-            Vec3f scale(DecodeCWBVHScale(node.e[0]), DecodeCWBVHScale(node.e[1]),
-                        DecodeCWBVHScale(node.e[2]));
-            Vec3f adjOrig((node.pMin[0] - activeRay.o.x) * activeInvDir.x,
-                          (node.pMin[1] - activeRay.o.y) * activeInvDir.y,
-                          (node.pMin[2] - activeRay.o.z) * activeInvDir.z);
-            Vec3f adjScale = scale * activeInvDir;
-
-            uint32_t internalOrderMask = 0u;
-            uint32_t leafBits = 0u;
-
-#pragma unroll
-            for (int slot = 0; slot < 8; ++slot) {
-                uint8_t m = node.meta[slot];
-                if (m == 0) continue;
-
-                float slotTMin = IntersectCWBVHSlotTMin(node, slot, adjOrig, adjScale, negX, negY,
-                                                        negZ, activeRay.tMax);
-                if (slotTMin == kInfinity) continue;
-
-                if ((node.imask >> slot) & 1u) {
-                    internalOrderMask |= (1u << (static_cast<uint32_t>(slot) ^ activeOct));
-                } else {
-                    uint32_t unary = static_cast<uint32_t>(m >> 5);
-                    uint32_t off = static_cast<uint32_t>(m & 0x1Fu);
-                    leafBits |= (unary << off);
-                }
-            }
-
-            uint32_t leafBase = node.triBaseIdx;
-            if (blasBase >= 0) {
-                while (leafBits != 0u) {
-                    uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(leafBits)) - 1);
-                    leafBits &= ~(1u << bit);
-                    uint32_t tIdx = leafBase + bit;
-                    Vec3f v0;
-                    Vec3f v1;
-                    Vec3f v2;
-                    uint32_t triFlags = kTriFlagNone;
-#if defined(__CUDA_ARCH__)
-                    LoadTriGeomLdg(triGeom, tIdx, v0, v1, v2, triFlags);
-#else
-                    v0 = triGeom[tIdx].v0;
-                    v1 = triGeom[tIdx].v1;
-                    v2 = triGeom[tIdx].v2;
-                    triFlags = triGeom[tIdx].flags;
-#endif
-                    if (motionRes != nullptr && motionRes->hasBlasTriMotion != 0u) {
-                        TriVerts mv =
-                            EvalMotionTriVerts(triGeom, triMotion, motionRes, tIdx, rayTime);
-                        v0 = mv.v0;
-                        v1 = mv.v1;
-                        v2 = mv.v2;
-                    }
-                    if (((triFlags & kTriFlagAlphaMask) == 0u) &&
-                        ((curInstMeta & 0x80000000u) == 0u)) {
-                        if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
-                                                                   tIdx, nullptr)) {
-                            return true;
-                        }
-                    } else {
-                        RayHit cand;
-                        if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
-                                                                   tIdx, &cand) &&
-                            PassesAlphaMaskTest(tIdx, cand.u, cand.v, alphaTest, alphaHash,
-                                                curInstMeta & 0x7FFFFFFFu)) {
-                            return true;
-                        }
-                    }
-                }
-
-                if (internalOrderMask != 0u) {
-                    uint32_t b =
-                        static_cast<uint32_t>(__ffs(static_cast<int>(internalOrderMask)) - 1);
-                    internalOrderMask &= ~(1u << b);
-                    if (internalOrderMask != 0u) {
-                        PushCWBVHStack(stackPtr, node.childBaseIdx,
-                                       (static_cast<uint32_t>(node.imask) << 8) | internalOrderMask,
-                                       0.0f, sStackBase, sStackMask, nullptr, stackStride,
-                                       gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
-                                       globalThreadStride, gOverflowCount);
-                    }
-                    uint32_t slot = b ^ activeOct;
-                    uint32_t rank = static_cast<uint32_t>(__popc(node.imask & ((1u << slot) - 1u)));
-                    nodeIdx = node.childBaseIdx + rank;
-                    haveNode = true;
-                } else {
-                    haveNode = false;
-                }
-            } else {
-                if (leafBits != 0u) {
-                    uint32_t filteredBits = 0u;
-                    uint32_t tmpBits = leafBits;
-                    while (tmpBits != 0u) {
-                        uint32_t b = static_cast<uint32_t>(__ffs(static_cast<int>(tmpBits)) - 1);
-                        tmpBits &= ~(1u << b);
-                        if ((GetInstanceVisMask(instances[leafBase + b].flags) & rayVisMask) !=
-                            0u) {
-                            filteredBits |= (1u << b);
-                        }
-                    }
-                    leafBits = filteredBits;
-                }
-                if (leafBits != 0u) {
-                    if (internalOrderMask != 0u) {
-                        PushCWBVHStack(stackPtr, node.childBaseIdx,
-                                       (static_cast<uint32_t>(node.imask) << 8) | internalOrderMask,
-                                       0.0f, sStackBase, sStackMask, nullptr, stackStride,
-                                       gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
-                                       globalThreadStride, gOverflowCount);
-                    }
-                    pendingInstBits = leafBits;
-                    pendingInstBase = leafBase;
-                    enterNextInstance();
-                } else if (internalOrderMask != 0u) {
-                    uint32_t b =
-                        static_cast<uint32_t>(__ffs(static_cast<int>(internalOrderMask)) - 1);
-                    internalOrderMask &= ~(1u << b);
-                    if (internalOrderMask != 0u) {
-                        PushCWBVHStack(stackPtr, node.childBaseIdx,
-                                       (static_cast<uint32_t>(node.imask) << 8) | internalOrderMask,
-                                       0.0f, sStackBase, sStackMask, nullptr, stackStride,
-                                       gOverflowBase, gOverflowMaskTMin, globalThreadIdx,
-                                       globalThreadStride, gOverflowCount);
-                    }
-                    uint32_t slot = b ^ worldOct;
-                    uint32_t rank = static_cast<uint32_t>(__popc(node.imask & ((1u << slot) - 1u)));
-                    nodeIdx = node.childBaseIdx + rank;
-                    haveNode = true;
-                } else {
-                    haveNode = false;
-                }
-            }
-        }
-    }
-
-    return false;
+    return TraverseCWBVHCore<true, true, false>(
+        tlasNodes, instances, blasNodes, triGeom, ray, sStackBase, sStackMask, stackStride,
+        gOverflowBase, gOverflowMaskTMin, globalThreadIdx, globalThreadStride, alphaTest, alphaHash,
+        nullptr, triMotion, motionRes, rayTime, gOverflowCount, 0u, rayVisMask);
 }
 
 #endif // defined(__CUDACC__)

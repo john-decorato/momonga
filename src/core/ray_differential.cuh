@@ -66,30 +66,42 @@ PBRT_HD bool ComputeTriangleSurfacePartials(const Point3f& v0, const Point3f& v1
     return true;
 }
 
+PBRT_HD bool IntersectRayDiffPlane(const Point3f& p, const Normal3f& n, const GpuRayDiff& diff,
+                                   float minDenom, Point3f* pxOut, Point3f* pyOut) {
+    Point3f rxO(diff.rxO.x, diff.rxO.y, diff.rxO.z);
+    Vec3f rxD(diff.rxD.x, diff.rxD.y, diff.rxD.z);
+    Point3f ryO(diff.ryO.x, diff.ryO.y, diff.ryO.z);
+    Vec3f ryD(diff.ryD.x, diff.ryD.y, diff.ryD.z);
+
+    float denomX = Dot(n, rxD);
+    float denomY = Dot(n, ryD);
+    if (fabsf(denomX) < minDenom || fabsf(denomY) < minDenom) {
+        return false;
+    }
+    float tx = Dot(n, p - rxO) / denomX;
+    float ty = Dot(n, p - ryO) / denomY;
+    if (!isfinite(tx) || !isfinite(ty) || tx < -1e-5f || ty < -1e-5f) {
+        return false;
+    }
+    *pxOut = rxO + tx * rxD;
+    *pyOut = ryO + ty * ryD;
+    return true;
+}
+
 PBRT_HD float4 ComputeSurfaceUvGrad(const Point3f& p, const Normal3f& ng, const Vec3f& dpdu,
                                     const Vec3f& dpdv, const GpuRayDiff& diff,
                                     float fallbackFootprint) {
     if (!diff.IsValid()) {
         return MakeIsoUvGrad(fallbackFootprint);
     }
-    Point3f rxO(diff.rxO.x, diff.rxO.y, diff.rxO.z);
-    Vec3f rxD(diff.rxD.x, diff.rxD.y, diff.rxD.z);
-    Point3f ryO(diff.ryO.x, diff.ryO.y, diff.ryO.z);
-    Vec3f ryD(diff.ryD.x, diff.ryD.y, diff.ryD.z);
-
-    float denomX = Dot(ng, rxD);
-    float denomY = Dot(ng, ryD);
-    if (fabsf(denomX) < 1e-7f || fabsf(denomY) < 1e-7f) {
-        return MakeIsoUvGrad(fallbackFootprint);
-    }
-    float tx = Dot(ng, p - rxO) / denomX;
-    float ty = Dot(ng, p - ryO) / denomY;
-    if (!isfinite(tx) || !isfinite(ty) || tx < -1e-5f || ty < -1e-5f) {
+    Point3f px;
+    Point3f py;
+    if (!IntersectRayDiffPlane(p, ng, diff, 1e-7f, &px, &py)) {
         return MakeIsoUvGrad(fallbackFootprint);
     }
 
-    Vec3f dpdx = (rxO + tx * rxD) - p;
-    Vec3f dpdy = (ryO + ty * ryD) - p;
+    Vec3f dpdx = px - p;
+    Vec3f dpdy = py - p;
 
     int dim0 = 0;
     int dim1 = 1;
@@ -158,24 +170,14 @@ PBRT_HD GpuRayDiff TransferSpecularRayDiff(const Point3f& p, const Normal3f& ng,
     }
 
     Normal3f n = FaceForward(ng, wo);
-    Point3f rxOIn(inDiff.rxO.x, inDiff.rxO.y, inDiff.rxO.z);
+    Point3f px;
+    Point3f py;
+    if (!IntersectRayDiffPlane(p, n, inDiff, 1e-6f, &px, &py)) {
+        return MakeConeRayDiff(p, wi, coneWidth, coneSpread);
+    }
+
     Vec3f rxDIn(inDiff.rxD.x, inDiff.rxD.y, inDiff.rxD.z);
-    Point3f ryOIn(inDiff.ryO.x, inDiff.ryO.y, inDiff.ryO.z);
     Vec3f ryDIn(inDiff.ryD.x, inDiff.ryD.y, inDiff.ryD.z);
-
-    float denomX = Dot(n, rxDIn);
-    float denomY = Dot(n, ryDIn);
-    if (fabsf(denomX) < 1e-6f || fabsf(denomY) < 1e-6f) {
-        return MakeConeRayDiff(p, wi, coneWidth, coneSpread);
-    }
-    float tx = Dot(n, p - rxOIn) / denomX;
-    float ty = Dot(n, p - ryOIn) / denomY;
-    if (!isfinite(tx) || !isfinite(ty) || tx < -1e-5f || ty < -1e-5f) {
-        return MakeConeRayDiff(p, wi, coneWidth, coneSpread);
-    }
-
-    Point3f px = rxOIn + tx * rxDIn;
-    Point3f py = ryOIn + ty * ryDIn;
     Vec3f inc = -wo;
     Vec3f dIx = rxDIn - inc;
     Vec3f dIy = ryDIn - inc;

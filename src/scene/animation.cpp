@@ -13,58 +13,8 @@ namespace pbrt {
 
 namespace {
 
-void NormalizeQuat(float q[4]) {
-    float l2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-    if (l2 > 1e-12f) {
-        float inv = 1.0f / std::sqrt(l2);
-        q[0] *= inv;
-        q[1] *= inv;
-        q[2] *= inv;
-        q[3] *= inv;
-    } else {
-        q[0] = 0.0f;
-        q[1] = 0.0f;
-        q[2] = 0.0f;
-        q[3] = 1.0f;
-    }
-}
-
-void MulQuat(const float a[4], const float b[4], float out[4]) {
-    float x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
-    float y = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
-    float z = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3];
-    float w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
-    out[0] = x;
-    out[1] = y;
-    out[2] = z;
-    out[3] = w;
-}
-
-void SlerpQuat(const float a[4], const float bIn[4], float t, float out[4]) {
-    float b[4] = {bIn[0], bIn[1], bIn[2], bIn[3]};
-    float dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
-    if (dot < 0.0f) {
-        dot = -dot;
-        b[0] = -b[0];
-        b[1] = -b[1];
-        b[2] = -b[2];
-        b[3] = -b[3];
-    }
-    if (dot > 0.9995f) {
-        for (int i = 0; i < 4; ++i)
-            out[i] = Lerp(t, a[i], b[i]);
-        NormalizeQuat(out);
-        return;
-    }
-    float theta0 = std::acos(Clamp(dot, -1.0f, 1.0f));
-    float theta = theta0 * t;
-    float sinTheta = std::sin(theta);
-    float sinTheta0 = std::sin(theta0);
-    float s0 = std::cos(theta) - dot * sinTheta / sinTheta0;
-    float s1 = sinTheta / sinTheta0;
-    for (int i = 0; i < 4; ++i)
-        out[i] = s0 * a[i] + s1 * b[i];
-    NormalizeQuat(out);
+Quaternion LoadQuat(const float* q) {
+    return Quaternion::Normalize(Quaternion{q[0], q[1], q[2], q[3]});
 }
 
 float WrapAnimTime(float timeSec, float duration, AnimWrapMode mode) {
@@ -156,22 +106,20 @@ void SampleAnimSampler(const AnimSampler& s, float timeSec, float* outVals, uint
     }
 }
 
-void SampleAnimRotation(const AnimSampler& sp, float tSample, float outR[4]) {
+void SampleAnimRotation(const AnimSampler& sp, float tSample, Quaternion* outR) {
     if (sp.times.empty() || sp.values.size() < 4u) return;
     if (sp.times.size() >= 2u && sp.interp == AnimInterpType::kLinear && sp.components >= 4u) {
         auto it = std::upper_bound(sp.times.begin(), sp.times.end(), tSample);
         const size_t i1 = static_cast<size_t>(std::distance(sp.times.begin(), it));
         if (i1 == 0u) {
-            std::memcpy(outR, &sp.values[0], 16u);
-            NormalizeQuat(outR);
+            *outR = LoadQuat(&sp.values[0]);
             return;
         }
         if (i1 >= sp.times.size()) {
             const size_t lastKey = sp.times.size() - 1u;
             const size_t off = lastKey * static_cast<size_t>(sp.components);
             if (off + 3u < sp.values.size()) {
-                std::memcpy(outR, &sp.values[off], 16u);
-                NormalizeQuat(outR);
+                *outR = LoadQuat(&sp.values[off]);
             }
             return;
         }
@@ -181,22 +129,22 @@ void SampleAnimRotation(const AnimSampler& sp, float tSample, float outR[4]) {
         if (off1 + 3u < sp.values.size()) {
             const float dt = std::max(1e-6f, sp.times[i1] - sp.times[i0]);
             const float u = Clamp((tSample - sp.times[i0]) / dt, 0.0f, 1.0f);
-            SlerpQuat(&sp.values[off0], &sp.values[off1], u, outR);
+            *outR = Quaternion::Slerp(LoadQuat(&sp.values[off0]), LoadQuat(&sp.values[off1]), u);
             return;
         }
         if (off0 + 3u < sp.values.size()) {
-            std::memcpy(outR, &sp.values[off0], 16u);
-            NormalizeQuat(outR);
+            *outR = LoadQuat(&sp.values[off0]);
         }
         return;
     }
-    SampleAnimSampler(sp, tSample, outR, 4u);
-    NormalizeQuat(outR);
+    float raw[4] = {outR->x, outR->y, outR->z, outR->w};
+    SampleAnimSampler(sp, tSample, raw, 4u);
+    *outR = LoadQuat(raw);
 }
 
 struct NodePose {
+    Quaternion r = Quaternion::Identity();
     Vec3f t{0.0f, 0.0f, 0.0f};
-    float r[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     Vec3f s{1.0f, 1.0f, 1.0f};
     std::vector<float> weights;
 };
@@ -222,7 +170,7 @@ void SampleClipIntoPoses(const AnimClip& clip, float tSample, std::vector<NodePo
             np.s = Vec3f(v[0], v[1], v[2]);
             if (touchedMask != nullptr) (*touchedMask)[static_cast<size_t>(ch.nodeIdx)] |= 4u;
         } else if (ch.path == AnimPathType::kRotation) {
-            SampleAnimRotation(sp, tSample, np.r);
+            SampleAnimRotation(sp, tSample, &np.r);
             if (touchedMask != nullptr) (*touchedMask)[static_cast<size_t>(ch.nodeIdx)] |= 2u;
         } else if (ch.path == AnimPathType::kWeights && !np.weights.empty()) {
             SampleAnimSampler(sp, tSample, np.weights.data(),
@@ -479,8 +427,7 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
     std::vector<NodePose> restPoses(nodeCount);
     for (size_t i = 0; i < nodeCount; ++i) {
         restPoses[i].t = anim.nodes[i].baseT;
-        std::memcpy(restPoses[i].r, anim.nodes[i].baseR, sizeof(restPoses[i].r));
-        NormalizeQuat(restPoses[i].r);
+        restPoses[i].r = LoadQuat(anim.nodes[i].baseR);
         restPoses[i].s = anim.nodes[i].baseS;
         restPoses[i].weights = anim.nodes[i].baseMorphWeights;
     }
@@ -512,7 +459,7 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
             for (size_t ni = 0; ni < nodeCount; ++ni) {
                 Vec3f tAcc(0.0f);
                 Vec3f sAcc(0.0f);
-                float rAcc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                Quaternion rAcc{0.0f, 0.0f, 0.0f, 0.0f};
                 std::vector<float> wAcc(restPoses[ni].weights.size(), 0.0f);
 
                 if (baseLayers.size() == 2u) {
@@ -520,33 +467,33 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
                     const float w1 = baseLayers[1].weight * invW;
                     tAcc = layerPoses[0][ni].t * w0 + layerPoses[1][ni].t * w1;
                     sAcc = layerPoses[0][ni].s * w0 + layerPoses[1][ni].s * w1;
-                    SlerpQuat(layerPoses[0][ni].r, layerPoses[1][ni].r, w1, rAcc);
+                    rAcc = Quaternion::Slerp(layerPoses[0][ni].r, layerPoses[1][ni].r, w1);
                     for (size_t mi = 0; mi < wAcc.size(); ++mi) {
                         wAcc[mi] =
                             layerPoses[0][ni].weights[mi] * w0 + layerPoses[1][ni].weights[mi] * w1;
                     }
                 } else {
-                    const float* qRef = layerPoses[0][ni].r;
+                    const Quaternion& qRef = layerPoses[0][ni].r;
                     for (size_t li = 0; li < baseLayers.size(); ++li) {
                         const float wn = baseLayers[li].weight * invW;
                         const NodePose& lp = layerPoses[li][ni];
                         tAcc += lp.t * wn;
                         sAcc += lp.s * wn;
-                        float dot = qRef[0] * lp.r[0] + qRef[1] * lp.r[1] + qRef[2] * lp.r[2] +
-                                    qRef[3] * lp.r[3];
-                        float sgn = (dot < 0.0f) ? -1.0f : 1.0f;
-                        for (int k = 0; k < 4; ++k) {
-                            rAcc[k] += (wn * sgn) * lp.r[k];
-                        }
+                        float sgn = (Quaternion::Dot(qRef, lp.r) < 0.0f) ? -1.0f : 1.0f;
+                        float ws = wn * sgn;
+                        rAcc.x += ws * lp.r.x;
+                        rAcc.y += ws * lp.r.y;
+                        rAcc.z += ws * lp.r.z;
+                        rAcc.w += ws * lp.r.w;
                         for (size_t mi = 0; mi < wAcc.size(); ++mi) {
                             wAcc[mi] += lp.weights[mi] * wn;
                         }
                     }
-                    NormalizeQuat(rAcc);
+                    rAcc = Quaternion::Normalize(rAcc);
                 }
                 poses[ni].t = tAcc;
                 poses[ni].s = sAcc;
-                std::memcpy(poses[ni].r, rAcc, sizeof(rAcc));
+                poses[ni].r = rAcc;
                 poses[ni].weights = std::move(wAcc);
             }
         }
@@ -567,18 +514,11 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
                     poses[ni].s += (aPoses[ni].s - restPoses[ni].s) * al.weight;
                 }
                 if ((touched[ni] & 2u) != 0u) {
-                    float restConj[4] = {-restPoses[ni].r[0], -restPoses[ni].r[1],
-                                         -restPoses[ni].r[2], restPoses[ni].r[3]};
-                    float qDelta[4];
-                    MulQuat(aPoses[ni].r, restConj, qDelta);
-                    NormalizeQuat(qDelta);
-                    float qIdent[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-                    float qScaled[4];
-                    SlerpQuat(qIdent, qDelta, Clamp(al.weight, 0.0f, 1.0f), qScaled);
-                    float qOut[4];
-                    MulQuat(qScaled, poses[ni].r, qOut);
-                    NormalizeQuat(qOut);
-                    std::memcpy(poses[ni].r, qOut, sizeof(qOut));
+                    Quaternion qDelta = Quaternion::Normalize(
+                        Quaternion::Mul(aPoses[ni].r, restPoses[ni].r.Conjugate()));
+                    Quaternion qScaled = Quaternion::Slerp(Quaternion::Identity(), qDelta,
+                                                           Clamp(al.weight, 0.0f, 1.0f));
+                    poses[ni].r = Quaternion::Normalize(Quaternion::Mul(qScaled, poses[ni].r));
                 }
                 if ((touched[ni] & 8u) != 0u) {
                     for (size_t mi = 0; mi < poses[ni].weights.size(); ++mi) {
@@ -638,11 +578,6 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
                 cp.position = pos;
                 cp.lookAt = pos + fwd;
                 cp.up = up;
-                if (camIdx == 0) {
-                    scene->defaultCamera.position = pos;
-                    scene->defaultCamera.lookAt = pos + fwd;
-                    scene->defaultCamera.up = up;
-                }
                 frame.dirty.cameraDirty = true;
             }
         }
@@ -734,12 +669,9 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
         auto applyCameraEdit = [&](uint32_t ci, auto fn) {
             if (ci < scene->cameras.size()) {
                 fn(&scene->cameras[ci].params);
-                if (ci == 0u) {
-                    fn(&scene->defaultCamera);
-                }
                 frame.dirty.cameraDirty = true;
             } else if (ci == 0u && scene->cameras.empty()) {
-                fn(&scene->defaultCamera);
+                fn(&scene->ActiveCamera());
                 frame.dirty.cameraDirty = true;
             }
         };
@@ -1179,29 +1111,33 @@ AnimEvalDirtyFlags EvaluateSceneAnimation(SceneData* scene, float timeSec) {
 }
 
 void CaptureSceneAnimationMotion(SceneData* scene, float animTime, float shutterTime,
-                                 float shutterOpen, float shutterClose, bool hasShutterOpen,
-                                 bool hasShutterClose, uint32_t motionSteps) {
+                                 std::optional<float> shutterOpen,
+                                 std::optional<float> shutterClose, uint32_t motionSteps) {
     if (scene == nullptr || scene->animation.Empty()) return;
 
-    float effShutterOpen = hasShutterOpen ? shutterOpen : 0.0f;
+    float effShutterOpen = shutterOpen.value_or(0.0f);
     float effShutterClose =
-        hasShutterClose ? shutterClose : (shutterTime > 0.0f ? shutterTime : effShutterOpen);
+        shutterClose.value_or(shutterTime > 0.0f ? shutterTime : effShutterOpen);
     if (effShutterClose > effShutterOpen) {
         scene->motionTimeStart = effShutterOpen;
         scene->motionTimeEnd = effShutterClose;
         const uint32_t steps = std::max(2u, motionSteps);
+        const size_t nTris = scene->mesh.geom.size();
+        const size_t nInst = scene->instances.size();
         if (steps > 2u) {
             scene->triMotion.clear();
             scene->triNormalMotion.clear();
-            scene->instanceEndTransforms.clear();
-            const size_t nTris = scene->mesh.geom.size();
-            const size_t nInst = scene->instances.size();
             if (nTris > 0u) {
                 scene->triKeyVerts.assign(steps, std::vector<Vec3f>(nTris * 3u));
                 scene->triKeyNormals.assign(steps, std::vector<Normal3f>(nTris * 3u));
+            } else {
+                scene->triKeyVerts.clear();
+                scene->triKeyNormals.clear();
             }
             if (nInst > 0u) {
                 scene->instanceKeyTransforms.assign(steps, InstanceTransformsAtKey(nInst));
+            } else {
+                scene->instanceKeyTransforms.clear();
             }
             for (uint32_t k = 0u; k < steps; ++k) {
                 float u = static_cast<float>(k) / static_cast<float>(steps - 1u);
@@ -1229,11 +1165,10 @@ void CaptureSceneAnimationMotion(SceneData* scene, float animTime, float shutter
         } else {
             scene->triKeyVerts.clear();
             scene->triKeyNormals.clear();
-            scene->instanceKeyTransforms.clear();
             EvaluateSceneAnimation(scene, animTime + effShutterClose);
             std::vector<TriGeom> endGeom = scene->mesh.geom;
             std::vector<TriShading> endShading = scene->mesh.shading;
-            std::vector<Mat4f> endInst;
+            InstanceTransformsAtKey endInst;
             endInst.reserve(scene->instances.size());
             for (const auto& inst : scene->instances) {
                 endInst.push_back(inst.objToWorld);
@@ -1257,7 +1192,18 @@ void CaptureSceneAnimationMotion(SceneData* scene, float animTime, float shutter
                     }
                 }
             }
-            scene->instanceEndTransforms = std::move(endInst);
+            if (!endInst.empty() && endInst.size() == scene->instances.size()) {
+                InstanceTransformsAtKey startInst;
+                startInst.reserve(scene->instances.size());
+                for (const auto& inst : scene->instances) {
+                    startInst.push_back(inst.objToWorld);
+                }
+                scene->instanceKeyTransforms.clear();
+                scene->instanceKeyTransforms.push_back(std::move(startInst));
+                scene->instanceKeyTransforms.push_back(std::move(endInst));
+            } else {
+                scene->instanceKeyTransforms.clear();
+            }
         }
     } else if (animTime != 0.0f || scene->animation.activeClipIdx > 0u ||
                !scene->animation.blendLayers.empty()) {

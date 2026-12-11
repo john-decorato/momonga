@@ -1,9 +1,6 @@
 #include "denoise/oidn_denoiser.hpp"
 
 #include "core/cuda_check.cuh"
-#if defined(PBRT_HAS_OPTIX)
-#include "denoise/optix_denoiser.hpp"
-#endif
 
 #include <OpenImageDenoise/oidn.hpp>
 #include <cuda_runtime.h>
@@ -14,9 +11,6 @@
 namespace pbrt {
 
 struct OidnDenoiser::Impl {
-#if defined(PBRT_HAS_OPTIX)
-    OptixDenoiserWrapper optixDenoiser;
-#endif
     oidn::DeviceRef device;
     oidn::FilterRef filter;
     oidn::BufferRef colorBuf;
@@ -29,82 +23,41 @@ struct OidnDenoiser::Impl {
     float* lastOutPtr = nullptr;
     uint32_t lastCudaW = 0u;
     uint32_t lastCudaH = 0u;
+    bool lastCpuHasAlbedo = false;
+    bool lastCpuHasNormal = false;
     bool filterCommitted = false;
 };
 
-OidnDenoiser::OidnDenoiser(DenoiserBackendPref pref) : impl_(new Impl()), pref_(pref) {
-    EnsureInitialized();
-}
-
 OidnDenoiser::~OidnDenoiser() {
-    delete impl_;
-    impl_ = nullptr;
+    Shutdown();
 }
 
-void OidnDenoiser::SetPreference(DenoiserBackendPref pref) {
-    if (pref_ == pref && initialized_) return;
-    pref_ = pref;
+void OidnDenoiser::Shutdown() {
     if (impl_ != nullptr) {
-#if defined(PBRT_HAS_OPTIX)
-        impl_->optixDenoiser.Shutdown();
-#endif
         impl_->filter.release();
         impl_->colorBuf.release();
         impl_->albedoBuf.release();
         impl_->normalBuf.release();
         impl_->outBuf.release();
         impl_->device.release();
-        impl_->lastColorPtr = nullptr;
-        impl_->lastAlbedoPtr = nullptr;
-        impl_->lastNormalPtr = nullptr;
-        impl_->lastOutPtr = nullptr;
-        impl_->lastCudaW = 0u;
-        impl_->lastCudaH = 0u;
-        impl_->filterCommitted = false;
+        delete impl_;
+        impl_ = nullptr;
     }
     initialized_ = false;
     usingCuda_ = false;
-    usingOptix_ = false;
-    backendName_ = "None";
-    cachedWidth_ = 0;
-    cachedHeight_ = 0;
-    EnsureInitialized();
+    backendName_.clear();
+    cachedWidth_ = 0u;
+    cachedHeight_ = 0u;
+    hostColor_.clear();
+    hostAlbedo_.clear();
+    hostNormal_.clear();
+    hostOut_.clear();
 }
 
-void OidnDenoiser::ResetTemporalHistory() {
-#if defined(PBRT_HAS_OPTIX)
-    if (impl_ != nullptr) {
-        impl_->optixDenoiser.ResetTemporalHistory();
-    }
-#endif
-}
+bool OidnDenoiser::Initialize() {
+    if (initialized_) return true;
 
-void OidnDenoiser::EnsureInitialized() {
-    if (initialized_) return;
-
-#if defined(PBRT_HAS_OPTIX)
-    if (pref_ != DenoiserBackendPref::kOIDN) {
-        if (impl_->optixDenoiser.Initialize()) {
-            usingOptix_ = true;
-            usingCuda_ = true;
-            backendName_ = "OptiX AI (GPU)";
-            initialized_ = true;
-            return;
-        }
-        if (pref_ == DenoiserBackendPref::kOptiX) {
-            std::fprintf(stderr, "[Denoiser] OptiX AI GPU denoiser requested but unavailable.\n");
-            backendName_ = "OptiX AI (unavailable)";
-            return;
-        }
-    }
-#else
-    if (pref_ == DenoiserBackendPref::kOptiX) {
-        std::fprintf(stderr, "[Denoiser] OptiX support not compiled into this binary.\n");
-        backendName_ = "OptiX AI (unavailable)";
-        return;
-    }
-#endif
-
+    impl_ = new Impl();
     if (oidn::isCUDADeviceSupported(0)) {
         impl_->device = oidn::newDevice(oidn::DeviceType::CUDA);
         if (impl_->device) {
@@ -123,26 +76,32 @@ void OidnDenoiser::EnsureInitialized() {
 
     if (!usingCuda_) {
         impl_->device = oidn::newDevice(oidn::DeviceType::CPU);
-        if (impl_->device) {
-            impl_->device.commit();
-            const char* err = nullptr;
-            if (impl_->device.getError(err) == oidn::Error::None) {
-                backendName_ = "OIDN CPU";
-            } else {
-                std::fprintf(stderr, "[OIDN] CPU device error: %s\n", err ? err : "unknown");
-                return;
-            }
+        if (!impl_->device) {
+            std::fprintf(stderr, "[OIDN] Failed to create CPU device.\n");
+            Shutdown();
+            return false;
+        }
+        impl_->device.commit();
+        const char* err = nullptr;
+        if (impl_->device.getError(err) == oidn::Error::None) {
+            backendName_ = "OIDN CPU";
+        } else {
+            std::fprintf(stderr, "[OIDN] CPU device error: %s\n", err ? err : "unknown");
+            Shutdown();
+            return false;
         }
     }
 
     impl_->filter = impl_->device.newFilter("RT");
     if (!impl_->filter) {
         std::fprintf(stderr, "[OIDN] Failed to create RT filter.\n");
-        return;
+        Shutdown();
+        return false;
     }
     impl_->filter.set("hdr", true);
     impl_->filter.set("cleanAux", false);
     initialized_ = true;
+    return true;
 }
 
 void OidnDenoiser::EnsureBuffers(uint32_t width, uint32_t height) {
@@ -153,13 +112,13 @@ void OidnDenoiser::EnsureBuffers(uint32_t width, uint32_t height) {
         impl_->filterCommitted = false;
     }
 
-    size_t floatCount = static_cast<size_t>(width) * height * 3;
+    const size_t floatCount = static_cast<size_t>(width) * height * 3u;
     if (!usingCuda_) {
         hostColor_.resize(floatCount);
         hostAlbedo_.resize(floatCount);
         hostNormal_.resize(floatCount);
         hostOut_.resize(floatCount);
-        size_t byteSize = floatCount * sizeof(float);
+        const size_t byteSize = floatCount * sizeof(float);
         impl_->colorBuf = impl_->device.newBuffer(byteSize);
         impl_->albedoBuf = impl_->device.newBuffer(byteSize);
         impl_->normalBuf = impl_->device.newBuffer(byteSize);
@@ -168,37 +127,20 @@ void OidnDenoiser::EnsureBuffers(uint32_t width, uint32_t height) {
 }
 
 bool OidnDenoiser::Denoise(uint32_t width, uint32_t height, float* dColor, float* dAlbedo,
-                           float* dNormal, float* dOutDenoised, cudaStream_t stream, float* dMotion,
-                           bool resetTemporal, float blendFactor, bool async) {
-    if (!initialized_ || width == 0 || height == 0) return false;
-
-#if defined(PBRT_HAS_OPTIX)
-    if (usingOptix_) {
-        bool ok =
-            impl_->optixDenoiser.Denoise(width, height, dColor, dAlbedo, dNormal, dOutDenoised,
-                                         stream, dMotion, resetTemporal, blendFactor, async);
-        lastDenoiseMs_ = impl_->optixDenoiser.LastDenoiseMs();
-        return ok;
+                           float* dNormal, float* dOutDenoised, cudaStream_t stream) {
+    if (!initialized_ || width == 0u || height == 0u || dColor == nullptr ||
+        dOutDenoised == nullptr) {
+        return false;
     }
-#else
-    (void)dMotion;
-    (void)resetTemporal;
-    (void)blendFactor;
-    (void)async;
-#endif
-    (void)dMotion;
-    (void)resetTemporal;
-    (void)blendFactor;
-    (void)async;
 
     EnsureBuffers(width, height);
     if (stream != nullptr) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
-    auto t0 = std::chrono::high_resolution_clock::now();
-    size_t floatCount = static_cast<size_t>(width) * height * 3;
-    size_t byteSize = floatCount * sizeof(float);
+    const auto t0 = std::chrono::high_resolution_clock::now();
+    const size_t floatCount = static_cast<size_t>(width) * height * 3u;
+    const size_t byteSize = floatCount * sizeof(float);
 
     if (usingCuda_) {
         const bool needRebind =
@@ -207,13 +149,24 @@ bool OidnDenoiser::Denoise(uint32_t width, uint32_t height, float* dColor, float
             impl_->lastNormalPtr != dNormal || impl_->lastOutPtr != dOutDenoised;
         if (needRebind) {
             impl_->colorBuf = impl_->device.newBuffer(dColor, byteSize);
-            impl_->albedoBuf = impl_->device.newBuffer(dAlbedo, byteSize);
-            impl_->normalBuf = impl_->device.newBuffer(dNormal, byteSize);
             impl_->outBuf = impl_->device.newBuffer(dOutDenoised, byteSize);
-
             impl_->filter.setImage("color", impl_->colorBuf, oidn::Format::Float3, width, height);
-            impl_->filter.setImage("albedo", impl_->albedoBuf, oidn::Format::Float3, width, height);
-            impl_->filter.setImage("normal", impl_->normalBuf, oidn::Format::Float3, width, height);
+            if (dAlbedo != nullptr) {
+                impl_->albedoBuf = impl_->device.newBuffer(dAlbedo, byteSize);
+                impl_->filter.setImage("albedo", impl_->albedoBuf, oidn::Format::Float3, width,
+                                       height);
+            } else {
+                impl_->filter.unsetImage("albedo");
+                impl_->albedoBuf.release();
+            }
+            if (dNormal != nullptr) {
+                impl_->normalBuf = impl_->device.newBuffer(dNormal, byteSize);
+                impl_->filter.setImage("normal", impl_->normalBuf, oidn::Format::Float3, width,
+                                       height);
+            } else {
+                impl_->filter.unsetImage("normal");
+                impl_->normalBuf.release();
+            }
             impl_->filter.setImage("output", impl_->outBuf, oidn::Format::Float3, width, height);
             impl_->filter.commit();
             impl_->lastColorPtr = dColor;
@@ -227,20 +180,38 @@ bool OidnDenoiser::Denoise(uint32_t width, uint32_t height, float* dColor, float
         impl_->filter.execute();
         impl_->device.sync();
     } else {
+        const bool hasAlbedo = (dAlbedo != nullptr);
+        const bool hasNormal = (dNormal != nullptr);
         CUDA_CHECK(cudaMemcpy(hostColor_.data(), dColor, byteSize, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(hostAlbedo_.data(), dAlbedo, byteSize, cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(hostNormal_.data(), dNormal, byteSize, cudaMemcpyDeviceToHost));
-
         impl_->colorBuf.write(0, byteSize, hostColor_.data());
-        impl_->albedoBuf.write(0, byteSize, hostAlbedo_.data());
-        impl_->normalBuf.write(0, byteSize, hostNormal_.data());
+        if (hasAlbedo) {
+            CUDA_CHECK(cudaMemcpy(hostAlbedo_.data(), dAlbedo, byteSize, cudaMemcpyDeviceToHost));
+            impl_->albedoBuf.write(0, byteSize, hostAlbedo_.data());
+        }
+        if (hasNormal) {
+            CUDA_CHECK(cudaMemcpy(hostNormal_.data(), dNormal, byteSize, cudaMemcpyDeviceToHost));
+            impl_->normalBuf.write(0, byteSize, hostNormal_.data());
+        }
 
-        if (!impl_->filterCommitted) {
+        if (!impl_->filterCommitted || impl_->lastCpuHasAlbedo != hasAlbedo ||
+            impl_->lastCpuHasNormal != hasNormal) {
             impl_->filter.setImage("color", impl_->colorBuf, oidn::Format::Float3, width, height);
-            impl_->filter.setImage("albedo", impl_->albedoBuf, oidn::Format::Float3, width, height);
-            impl_->filter.setImage("normal", impl_->normalBuf, oidn::Format::Float3, width, height);
+            if (hasAlbedo) {
+                impl_->filter.setImage("albedo", impl_->albedoBuf, oidn::Format::Float3, width,
+                                       height);
+            } else {
+                impl_->filter.unsetImage("albedo");
+            }
+            if (hasNormal) {
+                impl_->filter.setImage("normal", impl_->normalBuf, oidn::Format::Float3, width,
+                                       height);
+            } else {
+                impl_->filter.unsetImage("normal");
+            }
             impl_->filter.setImage("output", impl_->outBuf, oidn::Format::Float3, width, height);
             impl_->filter.commit();
+            impl_->lastCpuHasAlbedo = hasAlbedo;
+            impl_->lastCpuHasNormal = hasNormal;
             impl_->filterCommitted = true;
         }
         impl_->filter.execute();
@@ -255,7 +226,7 @@ bool OidnDenoiser::Denoise(uint32_t width, uint32_t height, float* dColor, float
         return false;
     }
 
-    auto t1 = std::chrono::high_resolution_clock::now();
+    const auto t1 = std::chrono::high_resolution_clock::now();
     lastDenoiseMs_ = std::chrono::duration<float, std::milli>(t1 - t0).count();
     return true;
 }

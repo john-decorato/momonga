@@ -12,33 +12,16 @@ namespace pbrt {
 
 namespace {
 
-Bounds3f TransformMotionBounds(const GpuExtraPrimMotion& mot, const Bounds3f& local) {
-    Bounds3f world;
-    constexpr int kSteps = 17;
-    float o2w[12];
-    for (int s = 0; s < kSteps; ++s) {
-        float u = static_cast<float>(s) / static_cast<float>(kSteps - 1);
-        InterpolateSRT(mot.startSrt, mot.endSrt, u, o2w);
-        world.Expand(TransformBounds3x4(o2w, local));
-    }
-    constexpr float kChordSagPaddingFraction = 0.01f;
-    Vec3f diag = world.Diagonal();
-    float pad = kChordSagPaddingFraction * Length(diag);
-    if (pad > 0.0f) {
-        world.pMin -= Vec3f(pad);
-        world.pMax += Vec3f(pad);
-    }
-    return world;
-}
-
 Bounds3f ApplyExtraTransformBounds(const Bounds3f& local, uint32_t transformIdx, uint32_t motionIdx,
                                    const std::vector<GpuExtraPrimTransform>& xforms,
                                    const std::vector<GpuExtraPrimMotion>& motions) {
     if (motionIdx != kInvalidExtraIndex && motionIdx < motions.size()) {
-        return TransformMotionBounds(motions[motionIdx], local);
+        const GpuExtraPrimMotion& mot = motions[motionIdx];
+        const GpuDecomposedTransform keys[2] = {mot.startSrt, mot.endSrt};
+        return MotionBoundsForKeys(keys, 2u, local, mot.startSrt.time, mot.endSrt.time);
     }
     if (transformIdx != kInvalidExtraIndex && transformIdx < xforms.size()) {
-        return TransformBounds3x4(xforms[transformIdx].objToWorld, local);
+        return TransformBounds(Affine3x4::FromRowMajor(xforms[transformIdx].objToWorld), local);
     }
     return local;
 }

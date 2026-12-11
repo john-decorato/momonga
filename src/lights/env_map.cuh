@@ -62,20 +62,6 @@ PBRT_HD GpuPortalLight MakePortalLight(const Point3f& v0, const Point3f& v1, con
     return portal;
 }
 
-struct DeviceEnvMapView {
-    cudaTextureObject_t texObj = 0;
-    const AliasEntry* aliasTable = nullptr;
-    uint32_t sampleW = 0u;
-    uint32_t sampleH = 0u;
-    Vec3f tint{1.0f, 1.0f, 1.0f};
-    float worldToLight[12]{
-        1.0f, 0.0f, 0.0f, 0.0f, //
-        0.0f, 1.0f, 0.0f, 0.0f, //
-        0.0f, 0.0f, 1.0f, 0.0f, //
-    };
-    bool valid = false;
-};
-
 struct EnvMapSample {
     Vec3f wi{0.0f};
     Vec3f radiance{0.0f};
@@ -156,40 +142,6 @@ PBRT_HD EnvMapSample SampleEnvAliasDir(const AliasEntry* aliasTable, uint32_t sa
     float pdf2D = pmf * static_cast<float>(n);
     res.pdf = pdf2D / (2.0f * kPi * kPi * sinTheta);
     res.valid = (res.pdf > 1e-8f);
-    return res;
-}
-
-PBRT_HD float EnvMapPdf(const DeviceEnvMapView& env, const Vec3f& dir) {
-    if (!env.valid) return 0.0f;
-    return EnvAliasPdf(env.aliasTable, env.sampleW, env.sampleH, env.worldToLight, dir);
-}
-
-PBRT_HD EnvMapSample SampleEnvMapDir(const DeviceEnvMapView& env, const Vec2f& u2) {
-    if (!env.valid) return EnvMapSample{};
-    return SampleEnvAliasDir(env.aliasTable, env.sampleW, env.sampleH, env.worldToLight, u2);
-}
-
-PBRT_D Vec3f EvalEnvMap(const DeviceEnvMapView& env, const Vec3f& dir) {
-    if (!env.valid) return Vec3f(0.0f);
-#if defined(__CUDA_ARCH__)
-    Vec2f uv = DirToEnvUV(env.worldToLight, dir);
-    float4 c = tex2D<float4>(env.texObj, uv.x, uv.y);
-    return Vec3f(c.x, c.y, c.z) * env.tint;
-#else
-    (void)dir;
-    return Vec3f(0.0f);
-#endif
-}
-
-PBRT_D EnvMapSample SampleEnvMap(const DeviceEnvMapView& env, const Vec2f& u2) {
-    EnvMapSample res = SampleEnvMapDir(env, u2);
-#if defined(__CUDA_ARCH__)
-    if (res.valid) {
-        Vec2f uv = DirToEnvUV(env.worldToLight, res.wi);
-        float4 c = tex2D<float4>(env.texObj, uv.x, uv.y);
-        res.radiance = Vec3f(c.x, c.y, c.z) * env.tint;
-    }
-#endif
     return res;
 }
 

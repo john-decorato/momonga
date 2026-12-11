@@ -1,5 +1,7 @@
 #pragma once
 
+#include "accel/optix_backend.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -14,10 +16,11 @@ public:
     OptixDenoiserWrapper(const OptixDenoiserWrapper&) = delete;
     OptixDenoiserWrapper& operator=(const OptixDenoiserWrapper&) = delete;
 
-    bool Initialize();
+    bool Initialize(SharedOptixContext sharedContext = {});
     void Shutdown();
 
     bool IsReady() const { return initialized_; }
+    SharedOptixContext SharedContext() const;
     float LastDenoiseMs() const { return lastDenoiseMs_; }
     void ResetTemporalHistory();
 

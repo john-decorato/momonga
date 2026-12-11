@@ -49,7 +49,6 @@ public:
         return valid_ ? (kPi * sceneRadius * sceneRadius * unscaledFluxIntegral_ * intensity_)
                       : 0.0f;
     }
-    DeviceEnvMapView View() const;
     GpuInfiniteLight ToGpuInfiniteLight(float selectionPmf, float sceneRadius = 1.0f,
                                         uint32_t flags = kInfLightTexEnv) const;
 
@@ -61,7 +60,7 @@ public:
     size_t VramBytes() const { return vramBytes_; }
     bool UsingHalf4() const { return usingHalf4_; }
     Vec3f EffectiveTint() const { return baseTint_ * intensity_; }
-    const float* WorldToLight() const { return worldToLight_; }
+    const float* WorldToLight() const { return worldToLight_.Data(); }
 
 private:
     void UpdateWorldToLight();
@@ -78,11 +77,7 @@ private:
     float rotDeg_ = 0.0f;
     Vec3f baseTint_{1.0f, 1.0f, 1.0f};
     Mat4f baseLightToWorld_ = Mat4f::Identity();
-    float worldToLight_[12]{
-        1.0f, 0.0f, 0.0f, 0.0f, //
-        0.0f, 1.0f, 0.0f, 0.0f, //
-        0.0f, 0.0f, 1.0f, 0.0f, //
-    };
+    Affine3x4 worldToLight_ = Affine3x4::Identity();
     float unscaledFluxIntegral_ = 0.0f;
     size_t vramBytes_ = 0u;
     bool usingHalf4_ = false;

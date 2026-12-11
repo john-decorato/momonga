@@ -13,6 +13,15 @@ enum class MaterialCategory : uint8_t {
     kSpecial = 3,
 };
 
+enum class BsdfCategoryMode : int {
+    kDynamic = -1,
+    kMatte = 0,
+    kGlossy = 1,
+    kGlassMirror = 2,
+    kSpecial = 3,
+    kMatteOrGlossy = 4,
+};
+
 enum class MaterialType : uint8_t {
     kMatte = 0,
     kMirror = 1,
@@ -203,6 +212,38 @@ PBRT_HD bool MaterialExtHasNonDefault(const GpuMaterialExt& ext) {
            ext.hairMedullaRadius != 0.5f || ext.hairDualScatter != 0.0f || ext.sssMode != 0u ||
            ext.sssMfpTexId >= 0 || ext.sssScale != 1.0f || ext.sssDwivediWeight != 0.5f ||
            ext.insideMediumId >= 0 || ext.outsideMediumId >= 0;
+}
+
+PBRT_HD const GpuMaterialExt* LookupMaterialExtPtr(const GpuMaterialExt* materialExt,
+                                                   uint32_t matFlags, uint32_t matId) {
+    return (materialExt != nullptr && (matFlags & kMatFlagHasExt) != 0u) ? &materialExt[matId]
+                                                                         : nullptr;
+}
+
+PBRT_HD int32_t ResolveCoatTexId(const GpuMaterial& mat, const GpuMaterialExt* ext) {
+    if (ext != nullptr && ext->coatTexId >= 0) return ext->coatTexId;
+    return ((mat.flags & kMatFlagClearcoatTex) != 0u) ? mat.extraTexId : -1;
+}
+
+PBRT_HD int32_t ResolveSheenColorTexId(const GpuMaterial& mat, const GpuMaterialExt* ext) {
+    if (ext != nullptr && ext->sheenColorTexId >= 0) return ext->sheenColorTexId;
+    return ((mat.flags & kMatFlagSheenTex) != 0u) ? mat.extraTexId : -1;
+}
+
+PBRT_HD int32_t ResolveTransmissionTexId(const GpuMaterial& mat, const GpuMaterialExt* ext) {
+    if (ext != nullptr && ext->transmissionTexId >= 0) return ext->transmissionTexId;
+    return ((mat.flags & kMatFlagTransmissionTex) != 0u) ? mat.extraTexId : -1;
+}
+
+PBRT_HD int32_t ResolveIridescenceTexId(const GpuMaterial& mat, const GpuMaterialExt* ext) {
+    if (ext != nullptr && ext->iridescenceTexId >= 0) return ext->iridescenceTexId;
+    return ((mat.flags & kMatFlagIridescenceTex) != 0u) ? mat.extraTexId : -1;
+}
+
+PBRT_HD bool MaterialHasAnySurfaceTexture(const GpuMaterial& mat) {
+    return (mat.albedoTexId >= 0) || (mat.normalTexId >= 0) || (mat.bumpTexId >= 0) ||
+           (mat.roughMetalTexId >= 0) || (mat.specularTexId >= 0) || (mat.extraTexId >= 0) ||
+           (mat.emissiveTexId >= 0) || ((mat.flags & kMatFlagHasExt) != 0u);
 }
 
 struct BSDFSample {

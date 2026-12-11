@@ -235,6 +235,171 @@ float ComputeEdgeScreenPixels(const Point3f& p0, const Point3f& p1,
     return edgeLen * static_cast<float>(std::max(1u, params.viewportHeight)) / denom;
 }
 
+size_t BuildFaceOffsets(const HostPolyMesh& m, std::vector<size_t>& faceOff) {
+    const size_t nF = m.faceVertexCounts.size();
+    faceOff.assign(nF, 0u);
+    size_t totalCorners = 0u;
+    for (size_t f = 0u; f < nF; ++f) {
+        faceOff[f] = totalCorners;
+        totalCorners += m.faceVertexCounts[f];
+    }
+    return totalCorners;
+}
+
+std::vector<float> BuildCornerSharpness(const HostPolyMesh& m, size_t nV) {
+    std::vector<float> cornerSharpness(nV, 0.0f);
+    for (const SubdivCornerVertex& cv : m.corners) {
+        if (cv.vertexIdx < nV && cv.sharpness > 0.0f) {
+            cornerSharpness[cv.vertexIdx] = std::max(cornerSharpness[cv.vertexIdx], cv.sharpness);
+        }
+    }
+    return cornerSharpness;
+}
+
+Point3f BlendEdgePosition(const Point3f& pa, const Point3f& pb, const Point3f& eSmooth,
+                          bool hasSmooth, float sharpness) {
+    const Point3f eSharp = 0.5f * (pa + pb);
+    if (!hasSmooth || sharpness >= 1.0f) return eSharp;
+    if (sharpness <= 0.0f) return eSmooth;
+    return Lerp(sharpness, eSmooth, eSharp);
+}
+
+Point3f ApplyVertexBoundaryCreaseCornerRules(const std::vector<Point3f>& positions, uint32_t vi,
+                                             const Point3f& vSmooth, const Point3f& vBndNone,
+                                             size_t nEdges, const std::vector<uint32_t>& bndNbrs,
+                                             const std::vector<uint32_t>& sharpNbrs, float sharpSum,
+                                             float cSharp, SubdivBoundaryRule boundaryRule) {
+    const Point3f pv = positions[vi];
+    Point3f vOut = pv;
+    if (!bndNbrs.empty()) {
+        if (boundaryRule == SubdivBoundaryRule::kNone) {
+            vOut = vBndNone;
+        } else {
+            bool sharpBndCorner = false;
+            if (boundaryRule == SubdivBoundaryRule::kEdgeAndCorner && bndNbrs.size() == 2u) {
+                Vec3f d0 = SafeNormalize(positions[bndNbrs[0]] - pv, Vec3f(1.0f, 0.0f, 0.0f));
+                Vec3f d1 = SafeNormalize(positions[bndNbrs[1]] - pv, Vec3f(-1.0f, 0.0f, 0.0f));
+                sharpBndCorner = (Dot(d0, d1) > -0.5f);
+            }
+            const bool isCornerTopo =
+                (boundaryRule == SubdivBoundaryRule::kEdgeAndCorner) &&
+                (nEdges <= 2u || bndNbrs.size() != 2u || !sharpNbrs.empty() || sharpBndCorner);
+            if (!isCornerTopo && bndNbrs.size() == 2u) {
+                vOut = 0.75f * pv + 0.125f * (positions[bndNbrs[0]] + positions[bndNbrs[1]]);
+            } else {
+                vOut = pv;
+            }
+        }
+    } else {
+        if (sharpNbrs.size() <= 1u) {
+            vOut = vSmooth;
+        } else if (sharpNbrs.size() == 2u) {
+            Point3f vCrease =
+                0.75f * pv + 0.125f * (positions[sharpNbrs[0]] + positions[sharpNbrs[1]]);
+            float avgS = 0.5f * sharpSum;
+            vOut = (avgS >= 1.0f) ? vCrease : Lerp(avgS, vSmooth, vCrease);
+        } else {
+            float avgS = sharpSum / static_cast<float>(sharpNbrs.size());
+            vOut = (avgS >= 1.0f) ? pv : Lerp(avgS, vSmooth, pv);
+        }
+    }
+
+    if (cSharp >= 1.0f) {
+        vOut = pv;
+    } else if (cSharp > 0.0f) {
+        vOut = Lerp(cSharp, vOut, pv);
+    }
+    return vOut;
+}
+
+CornerAttr ComputeFaceCenterAttr(const HostPolyMesh& m, const StreamFlags& sf, size_t off,
+                                 uint32_t fc) {
+    CornerAttr fAttr{};
+    if (fc == 0u) return fAttr;
+    const float invFc = 1.0f / static_cast<float>(fc);
+    if (sf.hasUv) {
+        Vec2f s(0.0f);
+        for (uint32_t k = 0u; k < fc; ++k)
+            s = s + m.fvUvs[off + k];
+        fAttr.uv = s * invFc;
+    }
+    if (sf.hasUv1) {
+        Vec2f s(0.0f);
+        for (uint32_t k = 0u; k < fc; ++k)
+            s = s + m.fvUv1s[off + k];
+        fAttr.uv1 = s * invFc;
+    }
+    if (sf.hasNormal) {
+        Vec3f s(0.0f);
+        for (uint32_t k = 0u; k < fc; ++k)
+            s += m.fvNormals[off + k];
+        fAttr.normal = SafeNormalize(s, m.fvNormals[off]);
+    }
+    if (sf.hasTangent) {
+        fAttr.tangent = AverageTangents(m.fvTangents, off, fc);
+    }
+    if (sf.hasVcol) {
+        fAttr.vcol = AverageVcolN(m.fvVcolPacked, off, fc);
+    }
+    return fAttr;
+}
+
+template <typename EdgeMapT>
+void ComputeSmoothedContinuousUvs(const HostPolyMesh& cur, const std::vector<size_t>& faceOff,
+                                  const std::vector<std::vector<uint32_t>>& vertNbrs,
+                                  const EdgeMapT& edgeMap, const std::vector<uint8_t>* eligibleVert,
+                                  std::vector<Vec2f>& smoothedContinuousUv,
+                                  std::vector<uint8_t>& isContinuousInteriorUv) {
+    const size_t nV = cur.positions.size();
+    const size_t nF = cur.faceVertexCounts.size();
+    isContinuousInteriorUv.assign(nV, 1u);
+    if (eligibleVert != nullptr && eligibleVert->size() == nV) {
+        for (size_t vi = 0u; vi < nV; ++vi) {
+            if ((*eligibleVert)[vi] == 0u) isContinuousInteriorUv[vi] = 0u;
+        }
+    }
+    std::vector<Vec2f> firstUv(nV, Vec2f(0.0f));
+    std::vector<uint8_t> seenUv(nV, 0u);
+    for (size_t f = 0u; f < nF; ++f) {
+        uint32_t fc = cur.faceVertexCounts[f];
+        if (fc < 3u || faceOff[f] + fc > cur.faceVertexIndices.size()) continue;
+        for (uint32_t k = 0u; k < fc; ++k) {
+            uint32_t vi = cur.faceVertexIndices[faceOff[f] + k];
+            Vec2f uv = cur.fvUvs[faceOff[f] + k];
+            if (seenUv[vi] == 0u) {
+                firstUv[vi] = uv;
+                seenUv[vi] = 1u;
+            } else if (std::fabs(uv.x - firstUv[vi].x) > 1e-5f ||
+                       std::fabs(uv.y - firstUv[vi].y) > 1e-5f) {
+                isContinuousInteriorUv[vi] = 0u;
+            }
+        }
+    }
+    for (const auto& kv : edgeMap) {
+        if (kv.second.faces.size() != 2u) {
+            isContinuousInteriorUv[kv.first.a] = 0u;
+            isContinuousInteriorUv[kv.first.b] = 0u;
+        }
+    }
+    smoothedContinuousUv = firstUv;
+    for (size_t vi = 0u; vi < nV; ++vi) {
+        if (isContinuousInteriorUv[vi] == 0u || vertNbrs[vi].size() < 3u) continue;
+        Vec2f sumNb(0.0f);
+        bool allCont = true;
+        for (uint32_t nb : vertNbrs[vi]) {
+            if (seenUv[nb] == 0u) {
+                allCont = false;
+                break;
+            }
+            sumNb = sumNb + firstUv[nb];
+        }
+        if (allCont) {
+            float fn = static_cast<float>(vertNbrs[vi].size());
+            smoothedContinuousUv[vi] = 0.75f * firstUv[vi] + (0.25f / fn) * sumNb;
+        }
+    }
+}
+
 Vec4f OrthonormalizeTangent(const Vec4f& rawT, const Normal3f& n) {
     Vec3f t(rawT.x, rawT.y, rawT.z);
     t = t - Dot(t, n) * n;
@@ -362,12 +527,8 @@ HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivO
         const size_t nF = cur.faceVertexCounts.size();
         const StreamFlags sf = DetectStreamFlags(cur);
 
-        std::vector<size_t> faceOff(nF, 0u);
-        size_t totalCorners = 0u;
-        for (size_t f = 0u; f < nF; ++f) {
-            faceOff[f] = totalCorners;
-            totalCorners += cur.faceVertexCounts[f];
-        }
+        std::vector<size_t> faceOff;
+        const size_t totalCorners = BuildFaceOffsets(cur, faceOff);
 
         struct CcEdge {
             std::vector<uint32_t> faces;
@@ -403,13 +564,7 @@ HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivO
             }
         }
 
-        std::vector<float> cornerSharpness(nV, 0.0f);
-        for (const SubdivCornerVertex& cv : cur.corners) {
-            if (cv.vertexIdx < nV && cv.sharpness > 0.0f) {
-                cornerSharpness[cv.vertexIdx] =
-                    std::max(cornerSharpness[cv.vertexIdx], cv.sharpness);
-            }
-        }
+        const std::vector<float> cornerSharpness = BuildCornerSharpness(cur, nV);
 
         HostPolyMesh next;
         next.positions.resize(nV + nF);
@@ -428,23 +583,14 @@ HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivO
         for (auto& kv : edgeMap) {
             const EdgeKey& ek = kv.first;
             CcEdge& ed = kv.second;
-            Point3f pa = cur.positions[ek.a];
-            Point3f pb = cur.positions[ek.b];
-            Point3f eSharp = 0.5f * (pa + pb);
-            Point3f ePos = eSharp;
-
-            if (ed.faces.size() == 2u) {
-                Point3f f0 = next.positions[nV + ed.faces[0]];
-                Point3f f1 = next.positions[nV + ed.faces[1]];
-                Point3f eSmooth = 0.25f * (pa + pb + f0 + f1);
-                if (ed.sharpness <= 0.0f) {
-                    ePos = eSmooth;
-                } else if (ed.sharpness >= 1.0f) {
-                    ePos = eSharp;
-                } else {
-                    ePos = Lerp(ed.sharpness, eSmooth, eSharp);
-                }
-            }
+            const Point3f pa = cur.positions[ek.a];
+            const Point3f pb = cur.positions[ek.b];
+            const bool hasSmooth = (ed.faces.size() == 2u);
+            const Point3f eSmooth = hasSmooth
+                                        ? 0.25f * (pa + pb + next.positions[nV + ed.faces[0]] +
+                                                   next.positions[nV + ed.faces[1]])
+                                        : Point3f(0.0f);
+            const Point3f ePos = BlendEdgePosition(pa, pb, eSmooth, hasSmooth, ed.sharpness);
 
             ed.edgePtIdx = static_cast<uint32_t>(next.positions.size());
             next.positions.push_back(ePos);
@@ -488,6 +634,13 @@ HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivO
             }
 
             Point3f vSmooth = pv;
+            Vec3f nbAvg(0.0f);
+            for (uint32_t nb : nbrs) {
+                nbAvg += cur.positions[nb];
+            }
+            nbAvg = nbAvg / static_cast<float>(nEdges);
+            const Point3f vBndNone = 0.5f * pv + 0.5f * nbAvg;
+
             if (nIncFaces >= 2u && nEdges >= 2u) {
                 Vec3f fAvg(0.0f);
                 for (uint32_t fi : vertFaces[vi]) {
@@ -495,12 +648,7 @@ HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivO
                 }
                 fAvg = fAvg / static_cast<float>(nIncFaces);
 
-                Vec3f rAvg(0.0f);
-                for (uint32_t nb : nbrs) {
-                    rAvg += 0.5f * (pv + cur.positions[nb]);
-                }
-                rAvg = rAvg / static_cast<float>(nEdges);
-
+                const Vec3f rAvg = 0.5f * (pv + nbAvg);
                 float fn = static_cast<float>(nEdges);
                 if (nEdges >= 3u) {
                     vSmooth = (fAvg + 2.0f * rAvg + (fn - 3.0f) * pv) / fn;
@@ -509,101 +657,16 @@ HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivO
                 }
             }
 
-            Point3f vOut = pv;
-            if (!bndNbrs.empty()) {
-                if (opts.boundaryRule == SubdivBoundaryRule::kNone) {
-                    Vec3f nbAvg(0.0f);
-                    for (uint32_t nb : nbrs)
-                        nbAvg += cur.positions[nb];
-                    nbAvg = nbAvg / static_cast<float>(nEdges);
-                    vOut = 0.5f * pv + 0.5f * nbAvg;
-                } else {
-                    bool sharpBndCorner = false;
-                    if (opts.boundaryRule == SubdivBoundaryRule::kEdgeAndCorner &&
-                        bndNbrs.size() == 2u) {
-                        Vec3f d0 =
-                            SafeNormalize(cur.positions[bndNbrs[0]] - pv, Vec3f(1.0f, 0.0f, 0.0f));
-                        Vec3f d1 =
-                            SafeNormalize(cur.positions[bndNbrs[1]] - pv, Vec3f(-1.0f, 0.0f, 0.0f));
-                        sharpBndCorner = (Dot(d0, d1) > -0.5f);
-                    }
-                    const bool isCornerTopo =
-                        (opts.boundaryRule == SubdivBoundaryRule::kEdgeAndCorner) &&
-                        (nEdges <= 2u || bndNbrs.size() != 2u || !sharpNbrs.empty() ||
-                         sharpBndCorner);
-                    if (!isCornerTopo && bndNbrs.size() == 2u) {
-                        vOut = 0.75f * pv +
-                               0.125f * (cur.positions[bndNbrs[0]] + cur.positions[bndNbrs[1]]);
-                    } else {
-                        vOut = pv;
-                    }
-                }
-            } else {
-                if (sharpNbrs.size() <= 1u) {
-                    vOut = vSmooth;
-                } else if (sharpNbrs.size() == 2u) {
-                    Point3f vCrease = 0.75f * pv + 0.125f * (cur.positions[sharpNbrs[0]] +
-                                                             cur.positions[sharpNbrs[1]]);
-                    float avgS = 0.5f * sharpSum;
-                    vOut = (avgS >= 1.0f) ? vCrease : Lerp(avgS, vSmooth, vCrease);
-                } else {
-                    float avgS = sharpSum / static_cast<float>(sharpNbrs.size());
-                    vOut = (avgS >= 1.0f) ? pv : Lerp(avgS, vSmooth, pv);
-                }
-            }
-
-            if (cSharp >= 1.0f) {
-                vOut = pv;
-            } else if (cSharp > 0.0f) {
-                vOut = Lerp(cSharp, vOut, pv);
-            }
-            next.positions[vi] = vOut;
+            next.positions[vi] = ApplyVertexBoundaryCreaseCornerRules(
+                cur.positions, static_cast<uint32_t>(vi), vSmooth, vBndNone, nEdges, bndNbrs,
+                sharpNbrs, sharpSum, cSharp, opts.boundaryRule);
         }
 
         std::vector<Vec2f> smoothedContinuousUv;
         std::vector<uint8_t> isContinuousInteriorUv;
         if (sf.hasUv && opts.fvRule == FaceVaryingRule::kNone) {
-            isContinuousInteriorUv.assign(nV, 1u);
-            std::vector<Vec2f> firstUv(nV, Vec2f(0.0f));
-            std::vector<uint8_t> seenUv(nV, 0u);
-            for (size_t f = 0u; f < nF; ++f) {
-                uint32_t fc = cur.faceVertexCounts[f];
-                if (fc < 3u || faceOff[f] + fc > cur.faceVertexIndices.size()) continue;
-                for (uint32_t k = 0u; k < fc; ++k) {
-                    uint32_t vi = cur.faceVertexIndices[faceOff[f] + k];
-                    Vec2f uv = cur.fvUvs[faceOff[f] + k];
-                    if (seenUv[vi] == 0u) {
-                        firstUv[vi] = uv;
-                        seenUv[vi] = 1u;
-                    } else if (std::fabs(uv.x - firstUv[vi].x) > 1e-5f ||
-                               std::fabs(uv.y - firstUv[vi].y) > 1e-5f) {
-                        isContinuousInteriorUv[vi] = 0u;
-                    }
-                }
-            }
-            for (const auto& kv : edgeMap) {
-                if (kv.second.faces.size() != 2u) {
-                    isContinuousInteriorUv[kv.first.a] = 0u;
-                    isContinuousInteriorUv[kv.first.b] = 0u;
-                }
-            }
-            smoothedContinuousUv = firstUv;
-            for (size_t vi = 0u; vi < nV; ++vi) {
-                if (isContinuousInteriorUv[vi] == 0u || vertNbrs[vi].size() < 3u) continue;
-                Vec2f sumNb(0.0f);
-                bool allCont = true;
-                for (uint32_t nb : vertNbrs[vi]) {
-                    if (seenUv[nb] == 0u) {
-                        allCont = false;
-                        break;
-                    }
-                    sumNb = sumNb + firstUv[nb];
-                }
-                if (allCont) {
-                    float fn = static_cast<float>(vertNbrs[vi].size());
-                    smoothedContinuousUv[vi] = 0.75f * firstUv[vi] + (0.25f / fn) * sumNb;
-                }
-            }
+            ComputeSmoothedContinuousUvs(cur, faceOff, vertNbrs, edgeMap, nullptr,
+                                         smoothedContinuousUv, isContinuousInteriorUv);
         }
 
         next.faceVertexCounts.reserve(totalCorners);
@@ -619,32 +682,7 @@ HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivO
             if (fc < 3u || faceOff[f] + fc > cur.faceVertexIndices.size()) continue;
             const size_t off = faceOff[f];
             const uint32_t fPt = static_cast<uint32_t>(nV + f);
-
-            CornerAttr fAttr{};
-            if (sf.hasUv) {
-                Vec2f s(0.0f);
-                for (uint32_t k = 0u; k < fc; ++k)
-                    s = s + cur.fvUvs[off + k];
-                fAttr.uv = s * (1.0f / static_cast<float>(fc));
-            }
-            if (sf.hasUv1) {
-                Vec2f s(0.0f);
-                for (uint32_t k = 0u; k < fc; ++k)
-                    s = s + cur.fvUv1s[off + k];
-                fAttr.uv1 = s * (1.0f / static_cast<float>(fc));
-            }
-            if (sf.hasNormal) {
-                Vec3f s(0.0f);
-                for (uint32_t k = 0u; k < fc; ++k)
-                    s += cur.fvNormals[off + k];
-                fAttr.normal = SafeNormalize(s, cur.fvNormals[off]);
-            }
-            if (sf.hasTangent) {
-                fAttr.tangent = AverageTangents(cur.fvTangents, off, fc);
-            }
-            if (sf.hasVcol) {
-                fAttr.vcol = AverageVcolN(cur.fvVcolPacked, off, fc);
-            }
+            const CornerAttr fAttr = ComputeFaceCenterAttr(cur, sf, off, fc);
 
             for (uint32_t k = 0u; k < fc; ++k) {
                 uint32_t kPrev = (k + fc - 1u) % fc;
@@ -732,13 +770,7 @@ HostPolyMesh SubdivideLoopPolyMesh(const HostPolyMesh& in, const SubdivOptions& 
             }
         }
 
-        std::vector<float> cornerSharpness(nV, 0.0f);
-        for (const SubdivCornerVertex& cv : cur.corners) {
-            if (cv.vertexIdx < nV && cv.sharpness > 0.0f) {
-                cornerSharpness[cv.vertexIdx] =
-                    std::max(cornerSharpness[cv.vertexIdx], cv.sharpness);
-            }
-        }
+        const std::vector<float> cornerSharpness = BuildCornerSharpness(cur, nV);
 
         HostPolyMesh next;
         next.positions.resize(nV);
@@ -779,69 +811,23 @@ HostPolyMesh SubdivideLoopPolyMesh(const HostPolyMesh& in, const SubdivOptions& 
                 sumP += cur.positions[nb];
             Point3f vSmooth = (1.0f - static_cast<float>(k) * beta) * pv + beta * sumP;
 
-            Point3f vOut = pv;
-            if (!bndNbrs.empty()) {
-                if (opts.boundaryRule == SubdivBoundaryRule::kNone) {
-                    vOut = vSmooth;
-                } else {
-                    bool sharpBndCorner = false;
-                    if (opts.boundaryRule == SubdivBoundaryRule::kEdgeAndCorner &&
-                        bndNbrs.size() == 2u) {
-                        Vec3f d0 =
-                            SafeNormalize(cur.positions[bndNbrs[0]] - pv, Vec3f(1.0f, 0.0f, 0.0f));
-                        Vec3f d1 =
-                            SafeNormalize(cur.positions[bndNbrs[1]] - pv, Vec3f(-1.0f, 0.0f, 0.0f));
-                        sharpBndCorner = (Dot(d0, d1) > -0.5f);
-                    }
-                    const bool isCornerTopo =
-                        (opts.boundaryRule == SubdivBoundaryRule::kEdgeAndCorner) &&
-                        (k <= 2u || bndNbrs.size() != 2u || !sharpNbrs.empty() || sharpBndCorner);
-                    if (!isCornerTopo && bndNbrs.size() == 2u) {
-                        vOut = 0.75f * pv +
-                               0.125f * (cur.positions[bndNbrs[0]] + cur.positions[bndNbrs[1]]);
-                    } else {
-                        vOut = pv;
-                    }
-                }
-            } else {
-                if (sharpNbrs.size() <= 1u) {
-                    vOut = vSmooth;
-                } else if (sharpNbrs.size() == 2u) {
-                    Point3f vCrease = 0.75f * pv + 0.125f * (cur.positions[sharpNbrs[0]] +
-                                                             cur.positions[sharpNbrs[1]]);
-                    float avgS = 0.5f * sharpSum;
-                    vOut = (avgS >= 1.0f) ? vCrease : Lerp(avgS, vSmooth, vCrease);
-                } else {
-                    float avgS = sharpSum / static_cast<float>(sharpNbrs.size());
-                    vOut = (avgS >= 1.0f) ? pv : Lerp(avgS, vSmooth, pv);
-                }
-            }
-
-            if (cSharp >= 1.0f) {
-                vOut = pv;
-            } else if (cSharp > 0.0f) {
-                vOut = Lerp(cSharp, vOut, pv);
-            }
-            next.positions[vi] = vOut;
+            next.positions[vi] = ApplyVertexBoundaryCreaseCornerRules(
+                cur.positions, static_cast<uint32_t>(vi), vSmooth, vSmooth, k, bndNbrs, sharpNbrs,
+                sharpSum, cSharp, opts.boundaryRule);
         }
 
         next.positions.reserve(nV + edgeMap.size());
         for (auto& kv : edgeMap) {
             const EdgeKey& ek = kv.first;
             LoopEdge& le = kv.second;
-            Point3f eSharp = 0.5f * (cur.positions[ek.a] + cur.positions[ek.b]);
-            Point3f ePos = eSharp;
-            if (le.count == 2u) {
-                Point3f eSmooth = 0.375f * (cur.positions[ek.a] + cur.positions[ek.b]) +
-                                  0.125f * (cur.positions[le.vOpp[0]] + cur.positions[le.vOpp[1]]);
-                if (le.sharpness <= 0.0f) {
-                    ePos = eSmooth;
-                } else if (le.sharpness >= 1.0f) {
-                    ePos = eSharp;
-                } else {
-                    ePos = Lerp(le.sharpness, eSmooth, eSharp);
-                }
-            }
+            const Point3f pa = cur.positions[ek.a];
+            const Point3f pb = cur.positions[ek.b];
+            const bool hasSmooth = (le.count == 2u);
+            const Point3f eSmooth =
+                hasSmooth ? (0.375f * (pa + pb) +
+                             0.125f * (cur.positions[le.vOpp[0]] + cur.positions[le.vOpp[1]]))
+                          : Point3f(0.0f);
+            const Point3f ePos = BlendEdgePosition(pa, pb, eSmooth, hasSmooth, le.sharpness);
             le.midVert = static_cast<uint32_t>(next.positions.size());
             next.positions.push_back(ePos);
 
@@ -1128,8 +1114,304 @@ HostTriangleMesh TriangulatePolyMesh(const HostPolyMesh& poly, bool preserveHard
     return out;
 }
 
-HostTriangleMesh SubdivideMeshAdaptive(const HostPolyMesh& in, const SubdivOptions& opts) {
-    if (in.positions.empty() || in.faceVertexCounts.empty()) return HostTriangleMesh{};
+namespace {
+
+HostTriangleMesh SubdivideCatmullClarkAdaptive(const HostPolyMesh& in, const SubdivOptions& opts) {
+    HostPolyMesh cur = in;
+    const uint32_t maxLevels = opts.adaptive.maxLevels;
+    const float targetPx = std::max(0.25f, opts.adaptive.targetEdgePixels);
+
+    for (uint32_t pass = 0u; pass < maxLevels; ++pass) {
+        const size_t nV = cur.positions.size();
+        const size_t nF = cur.faceVertexCounts.size();
+        const StreamFlags sf = DetectStreamFlags(cur);
+
+        std::vector<size_t> faceOff;
+        const size_t totalCorners = BuildFaceOffsets(cur, faceOff);
+
+        struct CcAdaptEdge {
+            std::vector<uint32_t> faces;
+            float sharpness = 0.0f;
+            bool split = false;
+            uint32_t edgePtIdx = 0xFFFFFFFFu;
+        };
+        std::unordered_map<EdgeKey, CcAdaptEdge, EdgeKeyHash> edgeMap;
+        edgeMap.reserve(totalCorners);
+        std::vector<std::vector<uint32_t>> vertFaces(nV);
+        std::vector<std::vector<uint32_t>> vertNbrs(nV);
+
+        for (size_t f = 0u; f < nF; ++f) {
+            uint32_t fc = cur.faceVertexCounts[f];
+            if (fc < 3u || faceOff[f] + fc > cur.faceVertexIndices.size()) continue;
+            for (uint32_t k = 0u; k < fc; ++k) {
+                uint32_t va = cur.faceVertexIndices[faceOff[f] + k];
+                uint32_t vb = cur.faceVertexIndices[faceOff[f] + ((k + 1u) % fc)];
+                if (va >= nV || vb >= nV) continue;
+                vertFaces[va].push_back(static_cast<uint32_t>(f));
+                vertNbrs[va].push_back(vb);
+                vertNbrs[vb].push_back(va);
+                edgeMap[MakeEdgeKey(va, vb)].faces.push_back(static_cast<uint32_t>(f));
+            }
+        }
+
+        for (const SubdivCreaseEdge& ce : cur.creases) {
+            if (ce.v0 >= nV || ce.v1 >= nV || ce.v0 == ce.v1 || ce.sharpness <= 0.0f) continue;
+            auto it = edgeMap.find(MakeEdgeKey(ce.v0, ce.v1));
+            if (it != edgeMap.end()) {
+                it->second.sharpness = std::max(it->second.sharpness, ce.sharpness);
+            }
+        }
+
+        size_t splitCount = 0u;
+        for (auto& kv : edgeMap) {
+            float px = ComputeEdgeScreenPixels(cur.positions[kv.first.a], cur.positions[kv.first.b],
+                                               opts.adaptive);
+            if (px > targetPx) {
+                kv.second.split = true;
+                ++splitCount;
+            }
+        }
+        if (splitCount == 0u) break;
+
+        std::vector<Point3f> faceCenters(nF, Point3f(0.0f));
+        std::vector<uint8_t> faceHasSplit(nF, 0u);
+        size_t splitFaceCount = 0u;
+        for (size_t f = 0u; f < nF; ++f) {
+            uint32_t fc = cur.faceVertexCounts[f];
+            if (fc < 3u || faceOff[f] + fc > cur.faceVertexIndices.size()) continue;
+            Vec3f sum(0.0f);
+            bool anyEdgeSplit = false;
+            for (uint32_t k = 0u; k < fc; ++k) {
+                uint32_t va = cur.faceVertexIndices[faceOff[f] + k];
+                uint32_t vb = cur.faceVertexIndices[faceOff[f] + ((k + 1u) % fc)];
+                sum += cur.positions[va];
+                if (edgeMap[MakeEdgeKey(va, vb)].split) {
+                    anyEdgeSplit = true;
+                }
+            }
+            faceCenters[f] = sum / static_cast<float>(fc);
+            if (anyEdgeSplit) {
+                faceHasSplit[f] = 1u;
+                ++splitFaceCount;
+            }
+        }
+
+        const std::vector<float> cornerSharpness = BuildCornerSharpness(cur, nV);
+
+        HostPolyMesh next;
+        next.positions = cur.positions;
+        next.positions.reserve(nV + splitFaceCount + splitCount);
+
+        std::vector<uint8_t> vertAllSplit(nV, 0u);
+        for (size_t vi = 0u; vi < nV; ++vi) {
+            std::vector<uint32_t>& nbrs = vertNbrs[vi];
+            std::sort(nbrs.begin(), nbrs.end());
+            nbrs.erase(std::unique(nbrs.begin(), nbrs.end()), nbrs.end());
+
+            const size_t nEdges = nbrs.size();
+            const size_t nIncFaces = vertFaces[vi].size();
+            const float cSharp = cornerSharpness[vi];
+            if (nEdges == 0u || nIncFaces == 0u) {
+                if (cSharp > 0.0f) next.corners.push_back({static_cast<uint32_t>(vi), cSharp});
+                continue;
+            }
+
+            bool allSplit = true;
+            std::vector<uint32_t> bndNbrs;
+            std::vector<uint32_t> sharpNbrs;
+            float sharpSum = 0.0f;
+            for (uint32_t nb : nbrs) {
+                const CcAdaptEdge& ed = edgeMap[MakeEdgeKey(static_cast<uint32_t>(vi), nb)];
+                if (!ed.split) allSplit = false;
+                if (ed.faces.size() == 1u) {
+                    bndNbrs.push_back(nb);
+                } else if (ed.sharpness > 0.0f) {
+                    sharpNbrs.push_back(nb);
+                    sharpSum += ed.sharpness;
+                }
+            }
+
+            if (cSharp > 0.0f) {
+                if (allSplit) {
+                    if (cSharp > 1.0f) {
+                        next.corners.push_back({static_cast<uint32_t>(vi), cSharp - 1.0f});
+                    }
+                } else {
+                    next.corners.push_back({static_cast<uint32_t>(vi), cSharp});
+                }
+            }
+
+            if (!allSplit) continue;
+            vertAllSplit[vi] = 1u;
+
+            const Point3f pv = cur.positions[vi];
+            Vec3f nbAvg(0.0f);
+            for (uint32_t nb : nbrs)
+                nbAvg += cur.positions[nb];
+            nbAvg = nbAvg / static_cast<float>(nEdges);
+            const Point3f vBndNone = 0.5f * pv + 0.5f * nbAvg;
+
+            Point3f vSmooth = pv;
+            if (nIncFaces >= 2u && nEdges >= 2u) {
+                Vec3f fAvg(0.0f);
+                for (uint32_t fi : vertFaces[vi]) {
+                    fAvg += faceCenters[fi];
+                }
+                fAvg = fAvg / static_cast<float>(nIncFaces);
+                const Vec3f rAvg = 0.5f * (pv + nbAvg);
+                float fn = static_cast<float>(nEdges);
+                if (nEdges >= 3u) {
+                    vSmooth = (fAvg + 2.0f * rAvg + (fn - 3.0f) * pv) / fn;
+                } else {
+                    vSmooth = 0.5f * (pv + rAvg);
+                }
+            }
+
+            next.positions[vi] = ApplyVertexBoundaryCreaseCornerRules(
+                cur.positions, static_cast<uint32_t>(vi), vSmooth, vBndNone, nEdges, bndNbrs,
+                sharpNbrs, sharpSum, cSharp, opts.boundaryRule);
+        }
+
+        std::vector<uint32_t> facePtIdx(nF, 0xFFFFFFFFu);
+        for (size_t f = 0u; f < nF; ++f) {
+            if (faceHasSplit[f] != 0u) {
+                facePtIdx[f] = static_cast<uint32_t>(next.positions.size());
+                next.positions.push_back(faceCenters[f]);
+            }
+        }
+
+        for (auto& kv : edgeMap) {
+            const EdgeKey& ek = kv.first;
+            CcAdaptEdge& ed = kv.second;
+            if (!ed.split) {
+                if (ed.sharpness > 0.0f) {
+                    next.creases.push_back({ek.a, ek.b, ed.sharpness});
+                }
+                continue;
+            }
+            const Point3f pa = cur.positions[ek.a];
+            const Point3f pb = cur.positions[ek.b];
+            const bool hasSmooth = (ed.faces.size() == 2u);
+            const Point3f eSmooth =
+                hasSmooth ? 0.25f * (pa + pb + faceCenters[ed.faces[0]] + faceCenters[ed.faces[1]])
+                          : Point3f(0.0f);
+            const Point3f ePos = BlendEdgePosition(pa, pb, eSmooth, hasSmooth, ed.sharpness);
+            ed.edgePtIdx = static_cast<uint32_t>(next.positions.size());
+            next.positions.push_back(ePos);
+
+            if (ed.sharpness > 1.0f) {
+                float cs = ed.sharpness - 1.0f;
+                next.creases.push_back({ek.a, ed.edgePtIdx, cs});
+                next.creases.push_back({ed.edgePtIdx, ek.b, cs});
+            }
+        }
+
+        std::vector<Vec2f> smoothedContinuousUv;
+        std::vector<uint8_t> isContinuousInteriorUv;
+        if (sf.hasUv && opts.fvRule == FaceVaryingRule::kNone) {
+            ComputeSmoothedContinuousUvs(cur, faceOff, vertNbrs, edgeMap, &vertAllSplit,
+                                         smoothedContinuousUv, isContinuousInteriorUv);
+        }
+
+        auto emitTri = [&](uint32_t i0, uint32_t i1, uint32_t i2, const CornerAttr& a0,
+                           const CornerAttr& a1, const CornerAttr& a2, size_t srcFace) {
+            next.faceVertexCounts.push_back(3u);
+            next.faceVertexIndices.push_back(i0);
+            next.faceVertexIndices.push_back(i1);
+            next.faceVertexIndices.push_back(i2);
+            PushCornerAttr(&next, sf, a0);
+            PushCornerAttr(&next, sf, a1);
+            PushCornerAttr(&next, sf, a2);
+            PushFaceMeta(&next, cur, sf, srcFace);
+        };
+        auto emitQuad = [&](uint32_t i0, uint32_t i1, uint32_t i2, uint32_t i3,
+                            const CornerAttr& a0, const CornerAttr& a1, const CornerAttr& a2,
+                            const CornerAttr& a3, size_t srcFace) {
+            next.faceVertexCounts.push_back(4u);
+            next.faceVertexIndices.push_back(i0);
+            next.faceVertexIndices.push_back(i1);
+            next.faceVertexIndices.push_back(i2);
+            next.faceVertexIndices.push_back(i3);
+            PushCornerAttr(&next, sf, a0);
+            PushCornerAttr(&next, sf, a1);
+            PushCornerAttr(&next, sf, a2);
+            PushCornerAttr(&next, sf, a3);
+            PushFaceMeta(&next, cur, sf, srcFace);
+        };
+
+        std::vector<uint32_t> fVerts;
+        std::vector<uint32_t> fEdgePts;
+        std::vector<CornerAttr> fCornerAttrs;
+        std::vector<CornerAttr> fEdgeAttrs;
+        for (size_t f = 0u; f < nF; ++f) {
+            uint32_t fc = cur.faceVertexCounts[f];
+            if (fc < 3u || faceOff[f] + fc > cur.faceVertexIndices.size()) continue;
+            const size_t off = faceOff[f];
+            if (faceHasSplit[f] == 0u) {
+                next.faceVertexCounts.push_back(fc);
+                for (uint32_t k = 0u; k < fc; ++k) {
+                    next.faceVertexIndices.push_back(cur.faceVertexIndices[off + k]);
+                    PushCornerAttr(&next, sf, ReadCornerAttr(cur, sf, off + k));
+                }
+                PushFaceMeta(&next, cur, sf, f);
+                continue;
+            }
+
+            fVerts.resize(fc);
+            fEdgePts.resize(fc);
+            fCornerAttrs.resize(fc);
+            fEdgeAttrs.resize(fc);
+            for (uint32_t k = 0u; k < fc; ++k) {
+                uint32_t vi = cur.faceVertexIndices[off + k];
+                fVerts[k] = vi;
+                CornerAttr ca = ReadCornerAttr(cur, sf, off + k);
+                if (!isContinuousInteriorUv.empty() && isContinuousInteriorUv[vi] != 0u) {
+                    ca.uv = smoothedContinuousUv[vi];
+                }
+                fCornerAttrs[k] = ca;
+            }
+            for (uint32_t k = 0u; k < fc; ++k) {
+                uint32_t kNext = (k + 1u) % fc;
+                fEdgePts[k] = edgeMap[MakeEdgeKey(fVerts[k], fVerts[kNext])].edgePtIdx;
+                fEdgeAttrs[k] = LerpCornerAttr(fCornerAttrs[k], fCornerAttrs[kNext]);
+            }
+
+            const uint32_t fPt = facePtIdx[f];
+            const CornerAttr fAttr = ComputeFaceCenterAttr(cur, sf, off, fc);
+            for (uint32_t k = 0u; k < fc; ++k) {
+                uint32_t kPrev = (k + fc - 1u) % fc;
+                uint32_t kNext = (k + 1u) % fc;
+                const bool prevSplit = (fEdgePts[kPrev] != 0xFFFFFFFFu);
+                const bool curSplit = (fEdgePts[k] != 0xFFFFFFFFu);
+                const bool nextSplit = (fEdgePts[kNext] != 0xFFFFFFFFu);
+
+                if (prevSplit && curSplit) {
+                    emitQuad(fVerts[k], fEdgePts[k], fPt, fEdgePts[kPrev], fCornerAttrs[k],
+                             fEdgeAttrs[k], fAttr, fEdgeAttrs[kPrev], f);
+                }
+                if (!curSplit) {
+                    emitTri(fVerts[k], fVerts[kNext], fPt, fCornerAttrs[k], fCornerAttrs[kNext],
+                            fAttr, f);
+                } else {
+                    if (!prevSplit) {
+                        emitTri(fVerts[k], fEdgePts[k], fPt, fCornerAttrs[k], fEdgeAttrs[k], fAttr,
+                                f);
+                    }
+                    if (!nextSplit) {
+                        emitTri(fEdgePts[k], fVerts[kNext], fPt, fEdgeAttrs[k], fCornerAttrs[kNext],
+                                fAttr, f);
+                    }
+                }
+            }
+        }
+
+        cur = std::move(next);
+    }
+
+    return TriangulatePolyMesh(cur, opts.preserveHardEdges);
+}
+
+HostTriangleMesh SubdivideLoopAdaptive(const HostPolyMesh& in, const SubdivOptions& opts) {
     HostPolyMesh cur = ConvertPolyMeshToTriangles(in);
     const uint32_t maxLevels = opts.adaptive.maxLevels;
     const float targetPx = std::max(0.25f, opts.adaptive.targetEdgePixels);
@@ -1187,13 +1469,7 @@ HostTriangleMesh SubdivideMeshAdaptive(const HostPolyMesh& in, const SubdivOptio
         }
         if (splitCount == 0u) break;
 
-        std::vector<float> cornerSharpness(nV, 0.0f);
-        for (const SubdivCornerVertex& cv : cur.corners) {
-            if (cv.vertexIdx < nV && cv.sharpness > 0.0f) {
-                cornerSharpness[cv.vertexIdx] =
-                    std::max(cornerSharpness[cv.vertexIdx], cv.sharpness);
-            }
-        }
+        const std::vector<float> cornerSharpness = BuildCornerSharpness(cur, nV);
 
         HostPolyMesh next;
         next.positions = cur.positions;
@@ -1204,23 +1480,29 @@ HostTriangleMesh SubdivideMeshAdaptive(const HostPolyMesh& in, const SubdivOptio
             nbrs.erase(std::unique(nbrs.begin(), nbrs.end()), nbrs.end());
 
             const float cSharp = cornerSharpness[vi];
-            bool anySplit = false;
-            bool allSplit = !nbrs.empty();
-            bool isInteriorSmooth = (nbrs.size() >= 3u);
+            const size_t k = nbrs.size();
+            if (k < 2u) {
+                if (cSharp > 0.0f) next.corners.push_back({static_cast<uint32_t>(vi), cSharp});
+                continue;
+            }
+
+            bool allSplit = true;
+            std::vector<uint32_t> bndNbrs;
+            std::vector<uint32_t> sharpNbrs;
+            float sharpSum = 0.0f;
             for (uint32_t nb : nbrs) {
                 const AdaptEdge& ae = edgeMap[MakeEdgeKey(static_cast<uint32_t>(vi), nb)];
-                if (ae.split) {
-                    anySplit = true;
-                } else {
-                    allSplit = false;
-                }
-                if (ae.count != 2u || ae.sharpness > 0.0f) {
-                    isInteriorSmooth = false;
+                if (!ae.split) allSplit = false;
+                if (ae.count == 1u) {
+                    bndNbrs.push_back(nb);
+                } else if (ae.sharpness > 0.0f) {
+                    sharpNbrs.push_back(nb);
+                    sharpSum += ae.sharpness;
                 }
             }
 
             if (cSharp > 0.0f) {
-                if (anySplit) {
+                if (allSplit) {
                     if (cSharp > 1.0f) {
                         next.corners.push_back({static_cast<uint32_t>(vi), cSharp - 1.0f});
                     }
@@ -1229,21 +1511,16 @@ HostTriangleMesh SubdivideMeshAdaptive(const HostPolyMesh& in, const SubdivOptio
                 }
             }
 
-            if (allSplit && isInteriorSmooth) {
+            if (allSplit) {
                 const Point3f pv = cur.positions[vi];
-                size_t k = nbrs.size();
                 float beta = (k == 3u) ? (3.0f / 16.0f) : (3.0f / (8.0f * static_cast<float>(k)));
                 Vec3f sumP(0.0f);
                 for (uint32_t nb : nbrs)
                     sumP += cur.positions[nb];
                 Point3f vSmooth = (1.0f - static_cast<float>(k) * beta) * pv + beta * sumP;
-                if (cSharp >= 1.0f) {
-                    next.positions[vi] = pv;
-                } else if (cSharp > 0.0f) {
-                    next.positions[vi] = Lerp(cSharp, vSmooth, pv);
-                } else {
-                    next.positions[vi] = vSmooth;
-                }
+                next.positions[vi] = ApplyVertexBoundaryCreaseCornerRules(
+                    cur.positions, static_cast<uint32_t>(vi), vSmooth, vSmooth, k, bndNbrs,
+                    sharpNbrs, sharpSum, cSharp, opts.boundaryRule);
             }
         }
 
@@ -1257,13 +1534,14 @@ HostTriangleMesh SubdivideMeshAdaptive(const HostPolyMesh& in, const SubdivOptio
                 }
                 continue;
             }
-            Point3f eSharp = 0.5f * (cur.positions[ek.a] + cur.positions[ek.b]);
-            Point3f ePos = eSharp;
-            if (ae.count == 2u && ae.sharpness < 1.0f) {
-                Point3f eSmooth = 0.375f * (cur.positions[ek.a] + cur.positions[ek.b]) +
-                                  0.125f * (cur.positions[ae.vOpp[0]] + cur.positions[ae.vOpp[1]]);
-                ePos = (ae.sharpness <= 0.0f) ? eSmooth : Lerp(ae.sharpness, eSmooth, eSharp);
-            }
+            const Point3f pa = cur.positions[ek.a];
+            const Point3f pb = cur.positions[ek.b];
+            const bool hasSmooth = (ae.count == 2u);
+            const Point3f eSmooth =
+                hasSmooth ? (0.375f * (pa + pb) +
+                             0.125f * (cur.positions[ae.vOpp[0]] + cur.positions[ae.vOpp[1]]))
+                          : Point3f(0.0f);
+            const Point3f ePos = BlendEdgePosition(pa, pb, eSmooth, hasSmooth, ae.sharpness);
             ae.midVert = static_cast<uint32_t>(next.positions.size());
             next.positions.push_back(ePos);
             if (ae.sharpness > 1.0f) {
@@ -1342,6 +1620,19 @@ HostTriangleMesh SubdivideMeshAdaptive(const HostPolyMesh& in, const SubdivOptio
     }
 
     return TriangulatePolyMesh(cur, opts.preserveHardEdges);
+}
+
+} // namespace
+
+HostTriangleMesh SubdivideMeshAdaptive(const HostPolyMesh& in, const SubdivOptions& opts) {
+    if (in.positions.empty() || in.faceVertexCounts.empty()) return HostTriangleMesh{};
+    if (opts.scheme == SubdivScheme::kNone || opts.adaptive.maxLevels == 0u) {
+        return TriangulatePolyMesh(in, opts.preserveHardEdges);
+    }
+    if (opts.scheme == SubdivScheme::kCatmullClark) {
+        return SubdivideCatmullClarkAdaptive(in, opts);
+    }
+    return SubdivideLoopAdaptive(in, opts);
 }
 
 HostTriangleMesh SubdivideMeshAdaptive(const HostTriangleMesh& in, const SubdivOptions& opts) {

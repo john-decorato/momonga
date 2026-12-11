@@ -1,6 +1,7 @@
 #include "scene/loaders/mtlx_loader.hpp"
 #include "core/io_utils.hpp"
 
+#include "scene/loaders/loader_utils.hpp"
 #include "scene/scene.hpp"
 
 #include <algorithm>
@@ -396,28 +397,6 @@ bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat,
     return true;
 }
 
-bool LoadMaterialXFile(const std::string& path, GpuMaterial* outMat,
-                       std::vector<GpuMaterial>* outMaterials, GpuMaterialExt* outExt,
-                       MaterialXDisplacement* outDisp) {
-    std::ifstream in(path);
-    if (!in.is_open()) return false;
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    if (!LoadMaterialXString(ss.str(), outMat, outMaterials, outExt, outDisp)) {
-        return false;
-    }
-    if (outDisp != nullptr && outDisp->valid && !outDisp->mapPath.empty()) {
-        std::filesystem::path mp(outDisp->mapPath);
-        if (mp.is_relative()) {
-            std::filesystem::path resolved = std::filesystem::path(path).parent_path() / mp;
-            if (std::filesystem::exists(resolved)) {
-                outDisp->mapPath = resolved.string();
-            }
-        }
-    }
-    return true;
-}
-
 bool LoadMaterialXString(const std::string& xmlContent, MaterialXResult* outResult) {
     if (outResult == nullptr) return false;
     *outResult = MaterialXResult{};
@@ -428,8 +407,19 @@ bool LoadMaterialXString(const std::string& xmlContent, MaterialXResult* outResu
 bool LoadMaterialXFile(const std::string& path, MaterialXResult* outResult) {
     if (outResult == nullptr) return false;
     *outResult = MaterialXResult{};
-    return LoadMaterialXFile(path, &outResult->material, &outResult->extraMaterials,
-                             &outResult->materialExt, &outResult->displacement);
+    std::string xmlText;
+    if (!ReadTextFile(path, &xmlText)) return false;
+    if (!LoadMaterialXString(xmlText, outResult)) {
+        return false;
+    }
+    if (outResult->displacement.valid && !outResult->displacement.mapPath.empty()) {
+        std::string resolved = ResolveRelativeAssetPath(outResult->displacement.mapPath,
+                                                        std::filesystem::path(path).parent_path());
+        if (std::filesystem::exists(resolved)) {
+            outResult->displacement.mapPath = std::move(resolved);
+        }
+    }
+    return true;
 }
 
 uint32_t AppendMaterialXResult(SceneData* scene, const MaterialXResult& mres) {

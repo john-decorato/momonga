@@ -2,6 +2,7 @@
 
 #include "core/transform.hpp"
 #include "lights/ies_loader.hpp"
+#include "scene/loaders/loader_utils.hpp"
 #include "scene/scene_geometry.hpp"
 #include "scene/scene_loader.hpp"
 
@@ -20,26 +21,6 @@
 namespace pbrt {
 
 namespace {
-
-struct TexCacheKey {
-    const cgltf_image* image = nullptr;
-    uint8_t wrap = 0;
-    bool isSRGB = false;
-
-    bool operator==(const TexCacheKey& rhs) const {
-        return image == rhs.image && wrap == rhs.wrap && isSRGB == rhs.isSRGB;
-    }
-};
-
-struct TexCacheKeyHash {
-    size_t operator()(const TexCacheKey& k) const {
-        size_t h1 = std::hash<const void*>{}(k.image);
-        size_t h2 = static_cast<size_t>(k.wrap) | (static_cast<size_t>(k.isSRGB ? 1u : 0u) << 8u);
-        return h1 ^ (h2 * 0x9E3779B97F4A7C15ull);
-    }
-};
-
-using TexCacheMap = std::unordered_map<TexCacheKey, int32_t, TexCacheKeyHash>;
 
 struct GltfMatMeta {
     uint32_t matId = 0;
@@ -70,33 +51,33 @@ const cgltf_image* ResolveDdsExtensionImage(const cgltf_data* data, const cgltf_
     return nullptr;
 }
 
-bool LoadImageResource(const std::filesystem::path& baseDir, const cgltf_image* img, bool isSRGB,
-                       HostTexture* out) {
-    if (img == nullptr || out == nullptr) return false;
+int32_t LoadImageCached(const std::filesystem::path& baseDir, const cgltf_image* img, bool isSRGB,
+                        TextureWrap wrap, SceneTextureCache& cache, SceneData* out) {
+    if (img == nullptr || out == nullptr) return -1;
     if (img->buffer_view != nullptr && img->buffer_view->buffer != nullptr &&
         img->buffer_view->buffer->data != nullptr) {
         const auto* bytes =
             static_cast<const uint8_t*>(img->buffer_view->buffer->data) + img->buffer_view->offset;
-        return LoadTextureFromMemory(bytes, img->buffer_view->size, isSRGB, out);
+        return cache.LoadFromMemory(bytes, img->buffer_view->size, isSRGB, &out->textures, wrap);
     }
     if (img->uri != nullptr) {
         std::string decodedUri(img->uri);
         cgltf_decode_uri(decodedUri.data());
         decodedUri.resize(std::strlen(decodedUri.c_str()));
         std::filesystem::path decodedPath = baseDir / decodedUri;
-        if (LoadTextureFromFile(decodedPath.string(), isSRGB, out)) {
-            return true;
-        }
+        int32_t id = cache.LoadFromFile(decodedPath.string(), isSRGB, &out->textures, wrap);
+        if (id >= 0) return id;
         if (decodedUri != img->uri) {
             std::filesystem::path rawPath = baseDir / img->uri;
-            return LoadTextureFromFile(rawPath.string(), isSRGB, out);
+            return cache.LoadFromFile(rawPath.string(), isSRGB, &out->textures, wrap);
         }
     }
-    return false;
+    return -1;
 }
 
 int32_t LoadGltfTexture(const std::filesystem::path& baseDir, const cgltf_data* data,
-                        const cgltf_texture* tex, bool isSRGB, TexCacheMap& cache, SceneData* out) {
+                        const cgltf_texture* tex, bool isSRGB, SceneTextureCache& cache,
+                        SceneData* out) {
     if (tex == nullptr) return -1;
     const cgltf_image* ddsImg = ResolveDdsExtensionImage(data, tex);
     const cgltf_image* fallbackImg = tex->image;
@@ -107,29 +88,11 @@ int32_t LoadGltfTexture(const std::filesystem::path& baseDir, const cgltf_data* 
         wrap = TextureWrap::kClamp;
     }
 
-    auto tryLoadOrCache = [&](const cgltf_image* img) -> int32_t {
-        if (img == nullptr) return -1;
-        TexCacheKey key{img, static_cast<uint8_t>(wrap), isSRGB};
-        auto it = cache.find(key);
-        if (it != cache.end()) return it->second;
-
-        HostTexture hostTex;
-        if (!LoadImageResource(baseDir, img, isSRGB, &hostTex)) {
-            cache[key] = -1;
-            return -1;
-        }
-        hostTex.wrap = wrap;
-        int32_t id = static_cast<int32_t>(out->textures.size());
-        out->textures.push_back(std::move(hostTex));
-        cache[key] = id;
-        return id;
-    };
-
     if (ddsImg != nullptr) {
-        int32_t ddsId = tryLoadOrCache(ddsImg);
+        int32_t ddsId = LoadImageCached(baseDir, ddsImg, isSRGB, wrap, cache, out);
         if (ddsId >= 0) return ddsId;
     }
-    return tryLoadOrCache(fallbackImg);
+    return LoadImageCached(baseDir, fallbackImg, isSRGB, wrap, cache, out);
 }
 
 float SampleWrappedTexLum(const HostTexture& tex, const Vec2f& uv) {
@@ -293,7 +256,7 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
     }
 
     std::filesystem::path baseDir = std::filesystem::path(path).parent_path();
-    TexCacheMap imgCache;
+    SceneTextureCache imgCache;
     std::unordered_map<const cgltf_material*, GltfMatMeta> matMetaMap;
     std::vector<uint32_t> gltfMatIndexToSceneMatId(data->materials_count, 0u);
 
@@ -923,68 +886,22 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                 }
 
                 if (dstMesh != nullptr) {
-                    TriGeom tg{};
-                    tg.v0 = p0;
-                    tg.origTriIdx = static_cast<uint32_t>(dstMesh->geom.size());
-                    tg.v1 = p1;
-                    tg.flags = (matPtr != nullptr &&
-                                (matPtr->flags & (kMatFlagAlphaMask | kMatFlagAlphaBlend)) != 0u)
-                                   ? kTriFlagAlphaMask
-                                   : kTriFlagNone;
-                    tg.v2 = p2;
-                    dstMesh->geom.push_back(tg);
-
-                    TriShading ts{};
-                    ts.n0 = Normalize(n0);
-                    ts.n1 = Normalize(n1);
-                    ts.n2 = Normalize(n2);
-                    ts.matId = meta.matId;
-                    ts.lightId =
+                    const bool alphaTested =
+                        (matPtr != nullptr &&
+                         (matPtr->flags & (kMatFlagAlphaMask | kMatFlagAlphaBlend)) != 0u);
+                    const int32_t lightId =
                         (hasEmit && Luminance(triEmission) > 0.0f) ? nextBlasLightId++ : -1;
-                    ts.geomNormal = flatN;
-                    ts.uv0 = uvs[i0];
-                    ts.uv1 = uvs[i1];
-                    ts.uv2 = uvs[i2];
-                    dstMesh->shading.push_back(ts);
-                    if (writeTangents || !dstMesh->vertexExtra.empty()) {
-                        TriVertexExtra defVe{};
-                        defVe.vcol0 = 0xFFFFFFFFu;
-                        defVe.vcol1 = 0xFFFFFFFFu;
-                        defVe.vcol2 = 0xFFFFFFFFu;
-                        if (dstMesh->vertexExtra.size() + 1u < dstMesh->geom.size()) {
-                            dstMesh->vertexExtra.resize(dstMesh->geom.size() - 1u, defVe);
-                        }
-                        TriVertexExtra ve = defVe;
-                        if (writeTangents) {
-                            ve.tangent0 = tangents[i0];
-                            ve.tangent1 = tangents[i1];
-                            ve.tangent2 = tangents[i2];
-                            ve.extraFlags |= kTriExtraTangents;
-                        }
-                        dstMesh->vertexExtra.push_back(ve);
-                    }
+                    AppendMeshTriangle(dstMesh, p0, p1, p2, n0, n1, n2, uvs[i0], uvs[i1], uvs[i2],
+                                       meta.matId, lightId, alphaTested, flatN);
+                    AppendTriangleTangents(dstMesh, writeTangents, tangents[i0], tangents[i1],
+                                           tangents[i2]);
                     return;
                 }
 
                 AddTriangle(*out, p0, p1, p2, n0, n1, n2, uvs[i0], uvs[i1], uvs[i2], meta.matId,
                             triEmission, fluxScale);
-                if (writeTangents || !out->mesh.vertexExtra.empty()) {
-                    TriVertexExtra defVe{};
-                    defVe.vcol0 = 0xFFFFFFFFu;
-                    defVe.vcol1 = 0xFFFFFFFFu;
-                    defVe.vcol2 = 0xFFFFFFFFu;
-                    if (out->mesh.vertexExtra.size() + 1u < out->mesh.geom.size()) {
-                        out->mesh.vertexExtra.resize(out->mesh.geom.size() - 1u, defVe);
-                    }
-                    TriVertexExtra ve = defVe;
-                    if (writeTangents) {
-                        ve.tangent0 = tangents[i0];
-                        ve.tangent1 = tangents[i1];
-                        ve.tangent2 = tangents[i2];
-                        ve.extraFlags |= kTriExtraTangents;
-                    }
-                    out->mesh.vertexExtra.push_back(ve);
-                }
+                AppendTriangleTangents(&out->mesh, writeTangents, tangents[i0], tangents[i1],
+                                       tangents[i2]);
                 if (recordDeform) {
                     dm.triVertIndices.push_back(static_cast<uint32_t>(i0));
                     dm.triVertIndices.push_back(static_cast<uint32_t>(i1));
@@ -1176,18 +1093,14 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                     std::string goboPathRel;
                     if (TryExtractJsonString(extrasJson, "ies", &iesPathRel) ||
                         TryExtractJsonString(extrasJson, "iesProfile", &iesPathRel)) {
-                        std::filesystem::path p(iesPathRel);
-                        std::string fullPath =
-                            p.is_relative() ? (baseDir / p).string() : p.string();
+                        std::string fullPath = ResolveRelativeAssetPath(iesPathRel, baseDir);
                         (void)AttachIESProfileToLight(out, &pl, fullPath, baseDir.string());
                     } else if (TryExtractJsonString(extrasJson, "gobo", &goboPathRel) ||
                                TryExtractJsonString(extrasJson, "goboTexture", &goboPathRel)) {
-                        std::filesystem::path p(goboPathRel);
-                        std::string fullPath =
-                            p.is_relative() ? (baseDir / p).string() : p.string();
+                        std::string fullPath = ResolveRelativeAssetPath(goboPathRel, baseDir);
                         const bool isSpot =
                             (pl.type == static_cast<uint32_t>(PunctualLightType::kSpot));
-                        (void)AttachGoboTextureToLight(out, &pl, fullPath, false, 1.0f, 0.0f,
+                        (void)AttachGoboTextureToLight(out, &pl, fullPath, std::nullopt, 0.0f,
                                                        !isSpot, 90.0f);
                     }
                     float aspectVal = 0.0f;
@@ -1252,10 +1165,6 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
                 static_cast<size_t>(animNodeIdx) < out->animation.nodes.size()) {
                 out->animation.nodes[static_cast<size_t>(animNodeIdx)].cameraIndices.push_back(
                     static_cast<int32_t>(camIdx));
-            }
-            if (!out->hasCamera) {
-                out->defaultCamera = cp;
-                out->hasCamera = true;
             }
         }
         for (cgltf_size c = 0; c < node->children_count; ++c) {

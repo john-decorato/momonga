@@ -4,6 +4,7 @@
 #include "accel/extra_primitives.cuh"
 #include "accel/intersect_backend.hpp"
 #include "accel/optix_backend.hpp"
+#include "camera/gpu_camera.cuh"
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
 #include "lights/env_map.hpp"
@@ -27,15 +28,6 @@ namespace pbrt {
 
 struct GpuSkinningState;
 
-enum class CameraType : uint8_t {
-    kPerspective = 0,
-    kOrthographic = 1,
-    kEnvironment = 2,
-    kRealistic = 3,
-    kFisheye = 4,
-    kSphericalStereo = 5,
-};
-
 struct CameraKeyframe {
     float time = 0.0f;
     Point3f position{0.0f, 1.0f, 3.6f};
@@ -57,10 +49,6 @@ struct CameraParams {
     bool flipX = false;
     float shutterOpen = 0.0f;
     float shutterClose = 0.0f;
-    bool hasEndPose = false;
-    Point3f endPosition{0.0f, 1.0f, 3.6f};
-    Point3f endLookAt{0.0f, 1.0f, 0.0f};
-    Vec3f endUp{0.0f, 1.0f, 0.0f};
     std::vector<CameraKeyframe> motionKeyframes;
     int apertureBlades = 0;
     float apertureRotation = 0.0f;
@@ -121,19 +109,10 @@ struct SceneData {
     std::vector<GpuAreaLight> areaLights;
     std::vector<GpuPunctualLight> punctualLights;
     std::vector<HostTexture> textures;
-    HostEnvMap envMap;
-    std::string envMapPath;
-    float envIntensity = 1.0f;
-    float envRotationDeg = 0.0f;
-    Vec3f envTint{1.0f, 1.0f, 1.0f};
-    Vec3f envRotEulerDeg{0.0f, 0.0f, 0.0f};
-    Mat4f envLightToWorld = Mat4f::Identity();
-    bool hasEnvLightToWorld = false;
     std::vector<HostInfiniteLight> infiniteLights;
     std::vector<GpuPortalLight> portals;
-    CameraParams defaultCamera;
     std::vector<NamedCamera> cameras;
-    bool hasCamera = false;
+    uint32_t activeCameraIndex = 0u;
     uint32_t filmWidth = 0;
     uint32_t filmHeight = 0;
     bool hasFilmResolution = false;
@@ -158,7 +137,6 @@ struct SceneData {
     std::vector<TriNormalMotion> triNormalMotion;
     std::vector<std::vector<Vec3f>> triKeyVerts;
     std::vector<std::vector<Normal3f>> triKeyNormals;
-    std::vector<Mat4f> instanceEndTransforms;
     InstanceKeyframesByTime instanceKeyTransforms;
     std::vector<std::vector<TriGeomMotion>> blasTriMotion;
     std::vector<std::vector<TriNormalMotion>> blasTriNormalMotion;
@@ -223,6 +201,115 @@ struct SceneData {
             curveExts.push_back(ext != nullptr ? *ext : defExt);
         }
         return id;
+    }
+
+    bool HasCamera() const { return !cameras.empty(); }
+
+    uint32_t ActiveCameraIndex() const {
+        return (!cameras.empty() && activeCameraIndex < cameras.size()) ? activeCameraIndex : 0u;
+    }
+
+    CameraParams& ActiveCamera() {
+        if (cameras.empty()) {
+            cameras.emplace_back(NamedCamera{"Default", CameraParams{}});
+            activeCameraIndex = 0u;
+        } else if (activeCameraIndex >= cameras.size()) {
+            activeCameraIndex = 0u;
+        }
+        return cameras[activeCameraIndex].params;
+    }
+
+    const CameraParams& ActiveCamera() const {
+        if (!cameras.empty()) {
+            return cameras[ActiveCameraIndex()].params;
+        }
+        static const CameraParams kDefaultCamera{};
+        return kDefaultCamera;
+    }
+
+    CameraParams& DefaultCamera() { return ActiveCamera(); }
+
+    const CameraParams& DefaultCamera() const { return ActiveCamera(); }
+
+    bool HasEnvMap() const {
+        for (const HostInfiniteLight& il : infiniteLights) {
+            if (il.envMap.width > 0u && il.envMap.height > 0u && !il.envMap.rgbaFloat.empty()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const HostInfiniteLight* PrimaryEnvLight() const {
+        return infiniteLights.empty() ? nullptr : &infiniteLights.front();
+    }
+
+    HostInfiniteLight* PrimaryEnvLight() {
+        return infiniteLights.empty() ? nullptr : &infiniteLights.front();
+    }
+
+    HostInfiniteLight& SetPrimaryEnvMap(HostEnvMap env, const std::string& path = "",
+                                        float intensity = 1.0f, float rotDeg = 0.0f) {
+        HostInfiniteLight il;
+        il.envMap = std::move(env);
+        il.envMapPath = path;
+        il.intensity = intensity;
+        il.rotDeg = rotDeg;
+        if (usePhysicalSky || infiniteLights.empty()) {
+            usePhysicalSky = false;
+            return *infiniteLights.insert(infiniteLights.begin(), std::move(il));
+        }
+        infiniteLights.front() = std::move(il);
+        return infiniteLights.front();
+    }
+
+    float PrimaryEnvIntensity() const {
+        if (usePhysicalSky) return physicalSky.envIntensity;
+        if (!infiniteLights.empty()) return infiniteLights.front().intensity;
+        return 1.0f;
+    }
+
+    float PrimaryEnvRotationDeg() const {
+        if (usePhysicalSky) return physicalSky.envRotDeg;
+        if (!infiniteLights.empty()) return infiniteLights.front().rotDeg;
+        return 0.0f;
+    }
+
+    std::string PrimaryEnvMapPath() const {
+        if (usePhysicalSky || infiniteLights.empty()) return {};
+        return infiniteLights.front().envMapPath;
+    }
+
+    void SetPrimaryEnvIntensity(float intensity) {
+        if (usePhysicalSky) {
+            physicalSky.envIntensity = intensity;
+        } else if (!infiniteLights.empty()) {
+            infiniteLights.front().intensity = intensity;
+        }
+    }
+
+    void SetPrimaryEnvRotationDeg(float rotDeg) {
+        if (usePhysicalSky) {
+            physicalSky.envRotDeg = rotDeg;
+        } else if (!infiniteLights.empty()) {
+            infiniteLights.front().rotDeg = rotDeg;
+        }
+    }
+
+    void SetPrimaryEnvTint(const Vec3f& tint) {
+        if (usePhysicalSky) {
+            physicalSky.envTint = tint;
+        } else if (!infiniteLights.empty()) {
+            infiniteLights.front().tint = tint;
+        }
+    }
+
+    void SetPrimaryEnvRotEulerDeg(const Vec3f& eulerDeg) {
+        if (usePhysicalSky) {
+            physicalSky.envRotEulerDeg = eulerDeg;
+        } else if (!infiniteLights.empty()) {
+            infiniteLights.front().rotEulerDeg = eulerDeg;
+        }
     }
 
     bool HasRenderableContent() const {
@@ -359,7 +446,7 @@ public:
     bool HasAnalyticLights() const { return lightBvh_.HasAnalyticLights(); }
     uint32_t TextureCount() const { return textures_.Count(); }
     size_t TextureVramBytes() const { return textures_.TotalVramBytes(); }
-    bool HasEnvMap() const { return envMap_.Valid() || !infiniteLightRes_.empty(); }
+    bool HasEnvMap() const { return !infiniteLightRes_.empty(); }
     uint32_t InfiniteLightCount() const {
         return static_cast<uint32_t>(hostInfiniteLights_.size());
     }
@@ -400,9 +487,10 @@ public:
     const CWBVHBackend& Accel() const { return accel_; }
     Bounds3f WorldBounds() const { return worldBounds_; }
     const LightBVHResource& LightBVH() const { return lightBvh_; }
-    const EnvMapResource& EnvMap() const { return envMap_; }
 
 private:
+    GpuSunDisk sunDisk_{};
+    GpuAerialPerspective aerialPerspective_{};
     CWBVHBackend accel_;
     OptixBackend optix_;
     bool usingOptix_ = false;
@@ -433,7 +521,6 @@ private:
     DeviceBuffer<GpuMaterial> dMaterials_;
     DeviceBuffer<GpuMaterialExt> dMaterialExt_;
     GpuTextureSet textures_;
-    EnvMapResource envMap_;
     std::vector<std::unique_ptr<EnvMapResource>> infiniteLightRes_;
     std::vector<GpuInfiniteLight> hostInfiniteLights_;
     DeviceBuffer<GpuInfiniteLight> dInfiniteLights_;
@@ -442,10 +529,8 @@ private:
     DeviceBuffer<float4> dTransLut_;
     DeviceBuffer<float4> dMultiScatterLut_;
     DeviceBuffer<GpuSunDisk> dSunDisk_;
-    GpuSunDisk sunDisk_{};
     bool hasSunDisk_ = false;
     DeviceBuffer<GpuAerialPerspective> dAerialPerspective_;
-    GpuAerialPerspective aerialPerspective_{};
     bool hasAerialPerspective_ = false;
     bool usePhysicalSky_ = false;
     Vec3f basePhysicalSunDir_{0.0f, 1.0f, 0.0f};
@@ -492,7 +577,6 @@ private:
     DeviceBuffer<GpuMotionResources> dMotionResources_;
     void UploadMotionResources(const SceneData& scene,
                                const std::vector<HostInstanceDesc>& flatInstances,
-                               const std::vector<Mat4f>& flatEndTransforms,
                                const InstanceKeyframesByTime& flatKeyTransforms);
     void BuildSpecularPrims(const SceneData& scene,
                             const std::vector<HostInstanceDesc>& flatInstances);
@@ -513,8 +597,7 @@ private:
 };
 
 void FlattenInstanceHierarchies(const SceneData& scene, std::vector<HostInstanceDesc>* outInstances,
-                                std::vector<Mat4f>* outEndTransforms = nullptr,
-                                std::vector<std::vector<Mat4f>>* outKeyTransforms = nullptr);
+                                InstanceKeyframesByTime* outKeyTransforms = nullptr);
 
 // Compute bounding-box camera framing for scenes without an explicit camera
 CameraParams AutoFrameCamera(const SceneData& scene);

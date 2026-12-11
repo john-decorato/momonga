@@ -1,7 +1,6 @@
 #include "camera/lens_presets.hpp"
 #include "core/cuda_check.cuh"
-#include "core/device_buffer.cuh"
-#include "denoise/oidn_denoiser.hpp"
+#include "denoise/denoiser.hpp"
 #include "display/image_io.hpp"
 #include "display/preview_window.hpp"
 #include "gpu/wavefront_integrator.hpp"
@@ -86,7 +85,7 @@ CliOptions ParseArgs(int argc, char** argv) {
             continue;
         }
         if (a == "--subdiv-scheme") {
-            lo.geometryOverrides.subdivScheme = nextStr("--subdiv-scheme");
+            lo.geometryOverrides.subdivScheme = pbrt::ParseSubdivScheme(nextStr("--subdiv-scheme"));
             continue;
         }
         if (a == "--adaptive-subdiv") {
@@ -137,30 +136,22 @@ CliOptions ParseArgs(int argc, char** argv) {
             lo.camera.cameraIdx = std::stoi(nextStr("--camera"));
         } else if (a == "--cam-pos") {
             lo.camera.camPos = ParseVec3Arg(nextStr("--cam-pos"), "--cam-pos");
-            lo.camera.hasCamPos = true;
         } else if (a == "--cam-lookat") {
             lo.camera.camLookAt = ParseVec3Arg(nextStr("--cam-lookat"), "--cam-lookat");
-            lo.camera.hasCamLookAt = true;
         } else if (a == "--cam-up") {
             lo.camera.camUp = ParseVec3Arg(nextStr("--cam-up"), "--cam-up");
-            lo.camera.hasCamUp = true;
         } else if (a == "--cam-fov") {
             lo.camera.camFov = std::stof(nextStr("--cam-fov"));
-            lo.camera.hasCamFov = true;
         } else if (a == "--env") {
             lo.lighting.envMapPath = nextStr("--env");
         } else if (a == "--env-intensity") {
             lo.lighting.envIntensity = std::stof(nextStr("--env-intensity"));
-            lo.lighting.hasEnvIntensity = true;
         } else if (a == "--env-rot") {
             lo.lighting.envRotDeg = std::stof(nextStr("--env-rot"));
-            lo.lighting.hasEnvRot = true;
         } else if (a == "--env-tint") {
             lo.lighting.envTint = ParseVec3Arg(nextStr("--env-tint"), "--env-tint");
-            lo.lighting.hasEnvTint = true;
         } else if (a == "--env-rot3d") {
             lo.lighting.envRotEulerDeg = ParseVec3Arg(nextStr("--env-rot3d"), "--env-rot3d");
-            lo.lighting.hasEnvRot3D = true;
         } else if (a == "--portal") {
             std::vector<float> f = ParseFloatListArg(nextStr("--portal"), 12, "--portal");
             pbrt::GpuPortalLight portal = pbrt::MakePortalLight(
@@ -173,19 +164,12 @@ CliOptions ParseArgs(int argc, char** argv) {
             rs.exposure = std::stof(nextStr("--exposure"));
         } else if (a == "--sky-intensity") {
             lo.lighting.skyIntensity = std::stof(nextStr("--sky-intensity"));
-            lo.lighting.hasSkyIntensity = true;
         } else if (a == "--sun-dir") {
             lo.lighting.sunDir = ParseVec3Arg(nextStr("--sun-dir"), "--sun-dir");
-            lo.lighting.hasSun = true;
-            lo.lighting.hasSunDir = true;
         } else if (a == "--sun-intensity") {
             lo.lighting.sunIntensity = std::stof(nextStr("--sun-intensity"));
-            lo.lighting.hasSun = true;
-            lo.lighting.hasSunIntensity = true;
         } else if (a == "--sun-color") {
             lo.lighting.sunColor = ParseVec3Arg(nextStr("--sun-color"), "--sun-color");
-            lo.lighting.hasSun = true;
-            lo.lighting.hasSunColor = true;
         } else if (a == "--ies") {
             lo.lighting.iesFile = nextStr("--ies");
         } else if (a == "--ies-pos") {
@@ -208,7 +192,6 @@ CliOptions ParseArgs(int argc, char** argv) {
             lo.lighting.goboFovDeg = std::stof(nextStr("--gobo-fov"));
         } else if (a == "--gobo-aspect") {
             lo.lighting.goboAspect = std::stof(nextStr("--gobo-aspect"));
-            lo.lighting.hasGoboAspect = true;
         } else if (a == "--gobo-roll") {
             lo.lighting.goboRollDeg = std::stof(nextStr("--gobo-roll"));
         } else if (a == "--gobo-intensity") {
@@ -217,18 +200,14 @@ CliOptions ParseArgs(int argc, char** argv) {
             lo.lighting.goboColor = ParseVec3Arg(nextStr("--gobo-color"), "--gobo-color");
         } else if (a == "--width") {
             lo.width = static_cast<uint32_t>(std::stoul(nextStr("--width")));
-            lo.widthSpecified = true;
         } else if (a == "--height") {
             lo.height = static_cast<uint32_t>(std::stoul(nextStr("--height")));
-            lo.heightSpecified = true;
         } else if (a == "--max-tex-res") {
             lo.maxTexRes = static_cast<uint32_t>(std::stoul(nextStr("--max-tex-res")));
         } else if (a == "--lens-radius") {
             lo.camera.lensRadius = std::stof(nextStr("--lens-radius"));
-            lo.camera.hasLensRadius = true;
         } else if (a == "--focal-distance") {
             lo.camera.focalDistance = std::stof(nextStr("--focal-distance"));
-            lo.camera.hasFocalDistance = true;
         } else if (a == "--spp") {
             opt.spp = static_cast<uint32_t>(std::stoul(nextStr("--spp")));
         } else if (a == "--max-depth") {
@@ -243,14 +222,9 @@ CliOptions ParseArgs(int argc, char** argv) {
             lo.enableDenoise = (std::stoi(nextStr("--denoise")) != 0);
             opt.hasDenoiseFlag = true;
         } else if (a == "--denoiser") {
-            std::string dn = nextStr("--denoiser");
-            if (dn == "optix") {
-                lo.denoiserPref = pbrt::DenoiserBackendPref::kOptiX;
-            } else if (dn == "oidn") {
-                lo.denoiserPref = pbrt::DenoiserBackendPref::kOIDN;
-            } else {
-                lo.denoiserPref = pbrt::DenoiserBackendPref::kAuto;
-            }
+            lo.denoiserPref =
+                pbrt::ParseEnumDescriptor(pbrt::kDenoiserBackendPrefDescriptors,
+                                          nextStr("--denoiser"), pbrt::DenoiserBackendPref::kAuto);
         } else if (a == "--restir") {
             rs.enableRestirDI = (std::stoi(nextStr("--restir")) != 0);
             opt.hasRestirFlag = true;
@@ -279,30 +253,16 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--lens-preset" || a == "--lens") {
             lo.camera.lensPresetId = pbrt::ParseLensPresetName(nextStr(a.c_str()));
         } else if (a == "--camera-type") {
-            std::string ct = nextStr("--camera-type");
-            lo.camera.hasCameraType = true;
-            if (ct == "orthographic" || ct == "ortho") {
-                lo.camera.cameraType = pbrt::CameraType::kOrthographic;
-            } else if (ct == "environment" || ct == "env") {
-                lo.camera.cameraType = pbrt::CameraType::kEnvironment;
-            } else if (ct == "realistic") {
-                lo.camera.cameraType = pbrt::CameraType::kRealistic;
-            } else if (ct == "fisheye") {
-                lo.camera.cameraType = pbrt::CameraType::kFisheye;
-            } else if (ct == "ods" || ct == "spherical" || ct == "spherical-stereo") {
-                lo.camera.cameraType = pbrt::CameraType::kSphericalStereo;
-            } else {
-                lo.camera.cameraType = pbrt::CameraType::kPerspective;
-            }
+            lo.camera.cameraType =
+                pbrt::ParseEnumDescriptor(pbrt::kCameraTypeDescriptors, nextStr("--camera-type"),
+                                          pbrt::CameraType::kPerspective);
         } else if (a == "--lens-file") {
             lo.camera.lensFile = nextStr("--lens-file");
         } else if (a == "--sensor-width") {
             lo.camera.sensorWidthMm = std::stof(nextStr("--sensor-width"));
-            lo.camera.hasSensorWidthMm = true;
         } else if (a == "--aperture-diameter") {
             float diamMm = std::stof(nextStr("--aperture-diameter"));
             lo.camera.lensRadius = 0.5f * std::max(0.0f, diamMm) * 0.001f;
-            lo.camera.hasLensRadius = true;
         } else if (a == "--aperture-map") {
             lo.camera.apertureMapPath = nextStr("--aperture-map");
         } else if (a == "--shift") {
@@ -322,32 +282,22 @@ CliOptions ParseArgs(int argc, char** argv) {
             lo.camera.catsEyeStrength = std::stof(nextStr("--cats-eye"));
         } else if (a == "--fisheye-fov") {
             lo.camera.fisheyeFovDeg = std::stof(nextStr("--fisheye-fov"));
-            lo.camera.hasFisheyeFov = true;
         } else if (a == "--ipd") {
             lo.camera.interocularDist = std::stof(nextStr("--ipd"));
-            lo.camera.hasIpd = true;
         } else if (a == "--adaptive") {
             rs.adaptiveThreshold = std::stof(nextStr("--adaptive"));
         } else if (a == "--adaptive-min-spp") {
             rs.adaptiveMinSpp =
                 static_cast<uint32_t>(std::max(2, std::stoi(nextStr("--adaptive-min-spp"))));
         } else if (a == "--sampler") {
-            std::string smp = nextStr("--sampler");
-            if (smp == "sobol" || smp == "owen-sobol") {
-                rs.samplerType = pbrt::SamplerType::kOwenSobol;
-            } else if (smp == "independent" || smp == "indep") {
-                rs.samplerType = pbrt::SamplerType::kIndependent;
-            } else {
-                rs.samplerType = pbrt::SamplerType::kZSobol;
-            }
+            rs.samplerType = pbrt::ParseEnumDescriptor(
+                pbrt::kSamplerTypeDescriptors, nextStr("--sampler"), pbrt::SamplerType::kZSobol);
         } else if (a == "--sort-rays") {
             rs.sortRays = (std::stoi(nextStr("--sort-rays")) != 0);
         } else if (a == "--backend") {
             lo.backend = pbrt::ParseBackendName(nextStr("--backend"));
         } else if (a == "--bvh-builder") {
-            std::string bb = nextStr("--bvh-builder");
-            std::transform(bb.begin(), bb.end(), bb.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            std::string bb = pbrt::ToLowerAscii(nextStr("--bvh-builder"));
             if (bb != "embree" && bb != "lbvh") {
                 std::fprintf(stderr, "Invalid --bvh-builder '%s' (expected 'embree' or 'lbvh')\n",
                              bb.c_str());
@@ -360,60 +310,42 @@ CliOptions ParseArgs(int argc, char** argv) {
             lo.lighting.physicalSky = true;
         } else if (a == "--sun-elevation") {
             lo.lighting.sunElevationDeg = std::stof(nextStr("--sun-elevation"));
-            lo.lighting.hasSunElevation = true;
             lo.lighting.physicalSky = true;
         } else if (a == "--sun-azimuth") {
             lo.lighting.sunAzimuthDeg = std::stof(nextStr("--sun-azimuth"));
-            lo.lighting.hasSunAzimuth = true;
             lo.lighting.physicalSky = true;
         } else if (a == "--sky-turbidity") {
             lo.lighting.skyTurbidity = std::stof(nextStr("--sky-turbidity"));
-            lo.lighting.hasSkyTurbidity = true;
             lo.lighting.physicalSky = true;
         } else if (a == "--sky-ground-albedo") {
             lo.lighting.skyGroundAlbedo =
                 ParseVec3Arg(nextStr("--sky-ground-albedo"), "--sky-ground-albedo");
-            lo.lighting.hasSkyGroundAlbedo = true;
             lo.lighting.physicalSky = true;
         } else if (a == "--sky-ozone") {
             lo.lighting.skyOzone = std::stof(nextStr("--sky-ozone"));
-            lo.lighting.hasSkyOzone = true;
             lo.lighting.physicalSky = true;
         } else if (a == "--sky-aerosol") {
             lo.lighting.skyAerosol = std::stof(nextStr("--sky-aerosol"));
-            lo.lighting.hasSkyAerosol = true;
             lo.lighting.physicalSky = true;
         } else if (a == "--sky-altitude") {
             lo.lighting.skyAltitude = std::stof(nextStr("--sky-altitude"));
-            lo.lighting.hasSkyAltitude = true;
             lo.lighting.physicalSky = true;
         } else if (a == "--sky-sun-radius") {
             lo.lighting.skySunRadius = std::stof(nextStr("--sky-sun-radius"));
-            lo.lighting.hasSkySunRadius = true;
             lo.lighting.physicalSky = true;
         } else if (a == "--sky-sun-intensity") {
             lo.lighting.skySunIntensity = std::stof(nextStr("--sky-sun-intensity"));
-            lo.lighting.hasSkySunIntensity = true;
             lo.lighting.physicalSky = true;
         } else if (a == "--sky-aerial-perspective") {
             lo.lighting.skyAerial = (std::stoi(nextStr("--sky-aerial-perspective")) != 0);
-            lo.lighting.hasSkyAerial = true;
             lo.lighting.physicalSky = true;
         } else if (a == "--sky-aerial-scale") {
             lo.lighting.skyAerialScale = std::stof(nextStr("--sky-aerial-scale"));
-            lo.lighting.hasSkyAerialScale = true;
             lo.lighting.physicalSky = true;
         } else if (a == "--filter") {
-            std::string flt = nextStr("--filter");
-            if (flt == "box") {
-                rs.pixelFilter = pbrt::PixelFilterType::kBox;
-            } else if (flt == "mitchell") {
-                rs.pixelFilter = pbrt::PixelFilterType::kMitchell;
-            } else if (flt == "bh" || flt == "blackman-harris") {
-                rs.pixelFilter = pbrt::PixelFilterType::kBlackmanHarris;
-            } else {
-                rs.pixelFilter = pbrt::PixelFilterType::kGaussian;
-            }
+            rs.pixelFilter =
+                pbrt::ParseEnumDescriptor(pbrt::kPixelFilterTypeDescriptors, nextStr("--filter"),
+                                          pbrt::PixelFilterType::kGaussian);
             if (!opt.filterRadiusSpecified) {
                 rs.filterRadius = pbrt::DefaultFilterRadius(rs.pixelFilter);
             }
@@ -429,18 +361,8 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--clamp-indirect") {
             rs.indirectClamp = std::stof(nextStr("--clamp-indirect"));
         } else if (a == "--tonemap") {
-            std::string tm = nextStr("--tonemap");
-            if (tm == "reinhard") {
-                rs.tonemap = pbrt::TonemapMode::kReinhard;
-            } else if (tm == "linear") {
-                rs.tonemap = pbrt::TonemapMode::kLinearClamp;
-            } else if (tm == "agx") {
-                rs.tonemap = pbrt::TonemapMode::kAgX;
-            } else if (tm == "pbr-neutral" || tm == "neutral") {
-                rs.tonemap = pbrt::TonemapMode::kPBRNeutral;
-            } else {
-                rs.tonemap = pbrt::TonemapMode::kACES;
-            }
+            rs.tonemap = pbrt::ParseEnumDescriptor(pbrt::kTonemapModeDescriptors,
+                                                   nextStr("--tonemap"), pbrt::TonemapMode::kACES);
         } else if (a == "--exr-multilayer") {
             opt.exrMultilayer = true;
         } else if (a == "--fog-density") {
@@ -484,15 +406,13 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--anim-clip") {
             lo.geometryOverrides.animClip = nextStr("--anim-clip");
         } else if (a == "--skinning-mode") {
-            lo.geometryOverrides.skinningMode = nextStr("--skinning-mode");
+            lo.geometryOverrides.skinningMode = pbrt::ParseSkinningMode(nextStr("--skinning-mode"));
         } else if (a == "--shutter-time") {
             lo.camera.shutterTime = std::stof(nextStr("--shutter-time"));
         } else if (a == "--shutter-open") {
             lo.camera.shutterOpen = std::stof(nextStr("--shutter-open"));
-            lo.camera.hasShutterOpen = true;
         } else if (a == "--shutter-close") {
             lo.camera.shutterClose = std::stof(nextStr("--shutter-close"));
-            lo.camera.hasShutterClose = true;
         } else if (a == "--motion-steps") {
             lo.camera.motionSteps =
                 static_cast<uint32_t>(std::max(2, std::stoi(nextStr("--motion-steps"))));
@@ -529,8 +449,6 @@ int RunHeadless(const CliOptions& opt) {
     loadParams.animTime = lo.animTime;
     loadParams.width = lo.width;
     loadParams.height = lo.height;
-    loadParams.widthSpecified = lo.widthSpecified;
-    loadParams.heightSpecified = lo.heightSpecified;
     loadParams.bvhCachePath = lo.bvhCachePath;
     loadParams.fallbackToBuiltinOnError = false;
 
@@ -540,7 +458,7 @@ int RunHeadless(const CliOptions& opt) {
     }
 
     pbrt::SceneData& sceneData = prepared.scene;
-    pbrt::CameraParams& cam = prepared.camera;
+    const pbrt::CameraParams& cam = sceneData.ActiveCamera();
     const uint32_t renderWidth = prepared.renderWidth;
     const uint32_t renderHeight = prepared.renderHeight;
 
@@ -566,7 +484,7 @@ int RunHeadless(const CliOptions& opt) {
     float denoiseMs = 0.0f;
     std::string denoiseBackend = "disabled";
     if (lo.enableDenoise) {
-        pbrt::OidnDenoiser denoiser(lo.denoiserPref);
+        pbrt::Denoiser denoiser(lo.denoiserPref, sceneRes.Optix().SharedContext());
         denoiseBackend = denoiser.BackendName();
         if (!denoiser.IsReady()) {
             std::fprintf(stderr, "[Denoiser] Failed to initialize requested denoiser (%s).\n",
@@ -580,61 +498,15 @@ int RunHeadless(const CliOptions& opt) {
         denoiseMs = denoiser.LastDenoiseMs();
     }
 
-    pbrt::DeviceBuffer<uchar4> dRgba(static_cast<size_t>(renderWidth) * renderHeight);
-    integrator.TonemapToRGBA8(dRgba.Data(), settings, hasDenoised);
-
-    std::vector<uchar4> hRgba = dRgba.DownloadVector();
-    if (!pbrt::SavePNG(opt.outputPng, renderWidth, renderHeight,
-                       reinterpret_cast<const uint8_t*>(hRgba.data()))) {
+    if (!pbrt::ExportFilmPng(opt.outputPng, integrator, renderWidth, renderHeight, settings,
+                             hasDenoised)) {
         return 1;
     }
 
-    if (!opt.outputExr.empty()) {
-        const auto& srcBuf =
-            hasDenoised ? integrator.Film().denoisedColor : integrator.Film().linearColor;
-        std::vector<float> hExr = srcBuf.DownloadVector();
-        if (opt.exrMultilayer) {
-            std::vector<float> hAlb = integrator.Film().linearAlbedo.DownloadVector();
-            std::vector<float> hNrm = integrator.Film().linearNormal.DownloadVector();
-            std::vector<float> hPos = integrator.Film().linearPos.DownloadVector();
-            std::vector<float> hDep = integrator.Film().linearDepth.DownloadVector();
-            std::vector<float> hDir = integrator.Film().linearDirect.DownloadVector();
-            std::vector<float> hInd = integrator.Film().linearIndirect.DownloadVector();
-            std::vector<float> hVol = integrator.Film().linearVolume.DownloadVector();
-            std::vector<float> hVolScat = integrator.Film().linearVolumeScatter.DownloadVector();
-            std::vector<float> hRgh = integrator.Film().linearRoughness.DownloadVector();
-            std::vector<float> hMet = integrator.Film().linearMetallic.DownloadVector();
-            std::vector<float> hOid = integrator.Film().linearObjectId.DownloadVector();
-            std::vector<float> hMot = integrator.Film().linearMotion.DownloadVector();
-            std::vector<uint32_t> hSmpU32 = integrator.Film().pixelSamples.DownloadVector();
-            std::vector<float> hSmp(hSmpU32.size());
-            for (size_t si = 0; si < hSmpU32.size(); ++si) {
-                hSmp[si] = static_cast<float>(hSmpU32[si]);
-            }
-            std::vector<float> hErr = integrator.Film().linearError.DownloadVector();
-            std::vector<pbrt::ExrLayer> layers = {
-                {"", hExr.data(), 3u},
-                {"albedo", hAlb.data(), 3u},
-                {"normal", hNrm.data(), 3u},
-                {"position", hPos.data(), 3u},
-                {"depth", hDep.data(), 1u},
-                {"direct", hDir.data(), 3u},
-                {"indirect", hInd.data(), 3u},
-                {"volume", hVol.data(), 3u},
-                {"volumeScatter", hVolScat.data(), 3u},
-                {"roughness", hRgh.data(), 1u},
-                {"metallic", hMet.data(), 1u},
-                {"objectId", hOid.data(), 1u},
-                {"motion", hMot.data(), 2u},
-                {"samples", hSmp.data(), 1u},
-                {"error", hErr.data(), 1u},
-            };
-            if (!pbrt::SaveMultiLayerEXR(opt.outputExr, renderWidth, renderHeight, layers)) {
-                return 1;
-            }
-        } else if (!pbrt::SaveEXR(opt.outputExr, renderWidth, renderHeight, hExr.data())) {
-            return 1;
-        }
+    if (!opt.outputExr.empty() &&
+        !pbrt::ExportFilmExr(opt.outputExr, integrator.Film(), renderWidth, renderHeight,
+                             hasDenoised, opt.exrMultilayer, integrator.Stream())) {
+        return 1;
     }
 
     double mraysPerSec =

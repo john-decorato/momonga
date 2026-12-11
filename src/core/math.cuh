@@ -505,4 +505,17 @@ PBRT_HD uint16_t FloatToHalf(float f) {
 #endif
 }
 
+PBRT_HD uint32_t HashU32(uint32_t x) {
+    x ^= x >> 16u;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15u;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+PBRT_HD uint32_t HashCombine(uint32_t a, uint32_t b) {
+    return HashU32(a ^ (b * 0x9E3779B9u + 0x85EBCA6Bu));
+}
+
 } // namespace pbrt

@@ -40,19 +40,6 @@ PBRT_HD uint32_t CeilLog2U32(uint32_t v) {
     return r;
 }
 
-PBRT_HD uint32_t HashU32(uint32_t x) {
-    x ^= x >> 16;
-    x *= 0x7feb352du;
-    x ^= x >> 15;
-    x *= 0x846ca68bu;
-    x ^= x >> 16;
-    return x;
-}
-
-PBRT_HD uint32_t HashCombine(uint32_t a, uint32_t b) {
-    return HashU32(a ^ (b * 0x9e3779b9u + 0x85ebca6bu));
-}
-
 PBRT_HD uint32_t ReverseBits32(uint32_t n) {
 #if defined(__CUDA_ARCH__)
     return __brev(n);

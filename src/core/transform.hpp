@@ -78,8 +78,8 @@ struct Mat4f {
                Rotate(eulerDeg.x, Vec3f(1.0f, 0.0f, 0.0f));
     }
 
-    static Mat4f FromTRS(const Vec3f& t, const float q[4], const Vec3f& s) {
-        Quaternion qn = Quaternion::Normalize(Quaternion{q[0], q[1], q[2], q[3]});
+    static Mat4f FromTRS(const Vec3f& t, const Quaternion& q, const Vec3f& s) {
+        Quaternion qn = Quaternion::Normalize(q);
         float rot[9];
         qn.ToMat3x3(rot);
 
@@ -99,6 +99,10 @@ struct Mat4f {
         r(2, 2) = rot[8] * s.z;
         r(2, 3) = t.z;
         return r;
+    }
+
+    static Mat4f FromTRS(const Vec3f& t, const float q[4], const Vec3f& s) {
+        return FromTRS(t, Quaternion{q[0], q[1], q[2], q[3]}, s);
     }
 
     float Determinant3x3() const {
@@ -204,6 +208,75 @@ struct Mat4f {
 using InstanceTransformsAtKey = std::vector<Mat4f>;
 using InstanceKeyframesByTime = std::vector<InstanceTransformsAtKey>;
 
+// Row-major 3x4 affine transformation matrix (implicit bottom row [0, 0, 0, 1]).
+struct Affine3x4 {
+    std::array<float, 12> m{
+        1.0f, 0.0f, 0.0f, 0.0f, //
+        0.0f, 1.0f, 0.0f, 0.0f, //
+        0.0f, 0.0f, 1.0f, 0.0f,
+    };
+
+    float& operator()(int r, int c) {
+        return m[static_cast<size_t>(r) * 4u + static_cast<size_t>(c)];
+    }
+    float operator()(int r, int c) const {
+        return m[static_cast<size_t>(r) * 4u + static_cast<size_t>(c)];
+    }
+
+    float* Data() { return m.data(); }
+    const float* Data() const { return m.data(); }
+
+    static Affine3x4 Identity() { return Affine3x4{}; }
+
+    static Affine3x4 FromRowMajor(const float src[12]) {
+        Affine3x4 out;
+        for (size_t i = 0; i < 12u; ++i) {
+            out.m[i] = src[i];
+        }
+        return out;
+    }
+
+    static Affine3x4 FromMat4f(const Mat4f& src) {
+        Affine3x4 out;
+        for (size_t i = 0; i < 12u; ++i) {
+            out.m[i] = src.m[i];
+        }
+        return out;
+    }
+
+    Mat4f ToMat4f() const {
+        Mat4f out = Mat4f::Identity();
+        for (size_t i = 0; i < 12u; ++i) {
+            out.m[i] = m[i];
+        }
+        return out;
+    }
+
+    void CopyTo(float dst[12]) const {
+        for (size_t i = 0; i < 12u; ++i) {
+            dst[i] = m[i];
+        }
+    }
+
+    Point3f TransformPoint(const Point3f& p) const {
+        return {
+            m[0] * p.x + m[1] * p.y + m[2] * p.z + m[3],
+            m[4] * p.x + m[5] * p.y + m[6] * p.z + m[7],
+            m[8] * p.x + m[9] * p.y + m[10] * p.z + m[11],
+        };
+    }
+
+    Vec3f TransformVector(const Vec3f& v) const {
+        return {
+            m[0] * v.x + m[1] * v.y + m[2] * v.z,
+            m[4] * v.x + m[5] * v.y + m[6] * v.z,
+            m[8] * v.x + m[9] * v.y + m[10] * v.z,
+        };
+    }
+};
+static_assert(sizeof(Affine3x4) == 48, "Affine3x4 must be 48 bytes (12 floats)");
+static_assert(alignof(Affine3x4) == alignof(float), "Affine3x4 must have float alignment");
+
 inline Bounds3f TransformBounds(const Mat4f& m, const Bounds3f& b) {
     Bounds3f out;
     for (int mask = 0; mask < 8; ++mask) {
@@ -214,17 +287,77 @@ inline Bounds3f TransformBounds(const Mat4f& m, const Bounds3f& b) {
     return out;
 }
 
-inline Bounds3f TransformBounds3x4(const float o2w[12], const Bounds3f& local) {
+inline Bounds3f TransformBounds(const Affine3x4& o2w, const Bounds3f& local) {
     Bounds3f world;
     for (int mask = 0; mask < 8; ++mask) {
         Point3f c((mask & 1) ? local.pMax.x : local.pMin.x,
                   (mask & 2) ? local.pMax.y : local.pMin.y,
                   (mask & 4) ? local.pMax.z : local.pMin.z);
-        world.Expand(Point3f(o2w[0] * c.x + o2w[1] * c.y + o2w[2] * c.z + o2w[3],
-                             o2w[4] * c.x + o2w[5] * c.y + o2w[6] * c.z + o2w[7],
-                             o2w[8] * c.x + o2w[9] * c.y + o2w[10] * c.z + o2w[11]));
+        world.Expand(o2w.TransformPoint(c));
     }
     return world;
+}
+
+inline Bounds3f MotionBoundsForKeys(const GpuDecomposedTransform* keys, size_t count,
+                                    const Bounds3f& localBounds, float t0, float t1) {
+    Bounds3f out;
+    if (keys == nullptr || count == 0u) return localBounds;
+    if (t1 < t0) std::swap(t0, t1);
+
+    auto expandAtTime = [&](float t) {
+        Affine3x4 m3x4;
+        EvaluateTransformKeysAtTime(keys, static_cast<uint32_t>(count), t, m3x4.Data());
+        out.Expand(TransformBounds(m3x4, localBounds));
+    };
+
+    if (count == 1u || t1 - t0 <= 1e-8f) {
+        expandAtTime(t0);
+        return out;
+    }
+
+    float totalRotRad = 0.0f;
+    for (size_t i = 0; i + 1u < count; ++i) {
+        Quaternion q0{keys[i].qx, keys[i].qy, keys[i].qz, keys[i].qw};
+        Quaternion q1{keys[i + 1u].qx, keys[i + 1u].qy, keys[i + 1u].qz, keys[i + 1u].qw};
+        totalRotRad += Quaternion::AngleBetween(q0, q1);
+    }
+    int steps = std::max(16, static_cast<int>(std::ceil(totalRotRad / 0.08f)));
+    steps = std::min(steps, 256);
+
+    for (int s = 0; s <= steps; ++s) {
+        float u = static_cast<float>(s) / static_cast<float>(steps);
+        expandAtTime(t0 + u * (t1 - t0));
+    }
+    for (size_t i = 0; i < count; ++i) {
+        if (keys[i].time > t0 && keys[i].time < t1) {
+            expandAtTime(keys[i].time);
+        }
+    }
+
+    if (totalRotRad > 1e-4f) {
+        float maxStepAngle = totalRotRad / static_cast<float>(steps);
+        float sagittaFactor = 1.0f - cosf(0.5f * std::min(maxStepAngle, kPi));
+        float maxCornerR = 0.0f;
+        for (int mask = 0; mask < 8; ++mask) {
+            Point3f c((mask & 1) ? localBounds.pMax.x : localBounds.pMin.x,
+                      (mask & 2) ? localBounds.pMax.y : localBounds.pMin.y,
+                      (mask & 4) ? localBounds.pMax.z : localBounds.pMin.z);
+            maxCornerR = std::max(maxCornerR, Length(Vec3f(c.x, c.y, c.z)));
+        }
+        float maxScale = 1.0f;
+        for (size_t i = 0; i < count; ++i) {
+            const GpuDecomposedTransform& k = keys[i];
+            float sc = std::max(std::max(fabsf(k.sx), fabsf(k.sy)), fabsf(k.sz)) + fabsf(k.a) +
+                       fabsf(k.b) + fabsf(k.c);
+            maxScale = std::max(maxScale, sc);
+        }
+        float pad = maxCornerR * maxScale * sagittaFactor * 1.5f;
+        if (pad > 0.0f) {
+            out.pMin -= Vec3f(pad);
+            out.pMax += Vec3f(pad);
+        }
+    }
+    return out;
 }
 
 struct AnimatedTransform {
@@ -273,70 +406,20 @@ struct AnimatedTransform {
         return false;
     }
 
+    GpuDecomposedTransform EvaluateDecomposed(float t) const {
+        return EvaluateTransformKeysDecomposedAtTime(keys.data(),
+                                                     static_cast<uint32_t>(keys.size()), t);
+    }
+
     Mat4f Evaluate(float t) const {
-        float m3x4[12];
-        EvaluateTransformKeysAtTime(keys.data(), static_cast<uint32_t>(keys.size()), t, m3x4);
-        Mat4f out = Mat4f::Identity();
-        for (int i = 0; i < 12; ++i) {
-            out.m[static_cast<size_t>(i)] = m3x4[i];
-        }
-        return out;
+        Affine3x4 m3x4;
+        EvaluateTransformKeysAtTime(keys.data(), static_cast<uint32_t>(keys.size()), t,
+                                    m3x4.Data());
+        return m3x4.ToMat4f();
     }
 
     Bounds3f MotionBounds(const Bounds3f& localBounds, float t0, float t1) const {
-        Bounds3f out;
-        if (keys.empty()) return localBounds;
-        if (t1 < t0) std::swap(t0, t1);
-
-        auto expandAtTime = [&](float t) { out.Expand(TransformBounds(Evaluate(t), localBounds)); };
-
-        if (keys.size() == 1u || t1 - t0 <= 1e-8f) {
-            expandAtTime(t0);
-            return out;
-        }
-
-        float totalRotRad = 0.0f;
-        for (size_t i = 0; i + 1u < keys.size(); ++i) {
-            Quaternion q0{keys[i].qx, keys[i].qy, keys[i].qz, keys[i].qw};
-            Quaternion q1{keys[i + 1u].qx, keys[i + 1u].qy, keys[i + 1u].qz, keys[i + 1u].qw};
-            totalRotRad += Quaternion::AngleBetween(q0, q1);
-        }
-        int steps = std::max(16, static_cast<int>(std::ceil(totalRotRad / 0.08f)));
-        steps = std::min(steps, 256);
-
-        for (int s = 0; s <= steps; ++s) {
-            float u = static_cast<float>(s) / static_cast<float>(steps);
-            expandAtTime(t0 + u * (t1 - t0));
-        }
-        for (const GpuDecomposedTransform& k : keys) {
-            if (k.time > t0 && k.time < t1) {
-                expandAtTime(k.time);
-            }
-        }
-
-        if (totalRotRad > 1e-4f) {
-            float maxStepAngle = totalRotRad / static_cast<float>(steps);
-            float sagittaFactor = 1.0f - cosf(0.5f * std::min(maxStepAngle, kPi));
-            float maxCornerR = 0.0f;
-            for (int mask = 0; mask < 8; ++mask) {
-                Point3f c((mask & 1) ? localBounds.pMax.x : localBounds.pMin.x,
-                          (mask & 2) ? localBounds.pMax.y : localBounds.pMin.y,
-                          (mask & 4) ? localBounds.pMax.z : localBounds.pMin.z);
-                maxCornerR = std::max(maxCornerR, Length(Vec3f(c.x, c.y, c.z)));
-            }
-            float maxScale = 1.0f;
-            for (const GpuDecomposedTransform& k : keys) {
-                float sc = std::max(std::max(fabsf(k.sx), fabsf(k.sy)), fabsf(k.sz)) + fabsf(k.a) +
-                           fabsf(k.b) + fabsf(k.c);
-                maxScale = std::max(maxScale, sc);
-            }
-            float pad = maxCornerR * maxScale * sagittaFactor * 1.5f;
-            if (pad > 0.0f) {
-                out.pMin -= Vec3f(pad);
-                out.pMax += Vec3f(pad);
-            }
-        }
-        return out;
+        return MotionBoundsForKeys(keys.data(), keys.size(), localBounds, t0, t1);
     }
 };
 

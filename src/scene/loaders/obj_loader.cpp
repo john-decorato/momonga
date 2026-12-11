@@ -17,34 +17,9 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
-#include <unordered_map>
 #include <vector>
 
 namespace pbrt {
-
-namespace {
-
-int32_t LoadCachedTexture(const std::filesystem::path& baseDir, const std::string& texName,
-                          bool isSRGB, std::unordered_map<std::string, int32_t>& cache,
-                          SceneData* out) {
-    if (texName.empty()) return -1;
-    std::filesystem::path fullPath = baseDir / texName;
-    std::string key = fullPath.lexically_normal().string() + (isSRGB ? "#srgb" : "#lin");
-    auto it = cache.find(key);
-    if (it != cache.end()) return it->second;
-
-    HostTexture tex;
-    if (!LoadTextureFromFile(fullPath.string(), isSRGB, &tex)) {
-        cache[key] = -1;
-        return -1;
-    }
-    int32_t id = static_cast<int32_t>(out->textures.size());
-    out->textures.push_back(std::move(tex));
-    cache[key] = id;
-    return id;
-}
-
-} // namespace
 
 bool LoadObjScene(const std::string& path, SceneData* out) {
     if (out == nullptr) return false;
@@ -69,7 +44,7 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
     const std::vector<tinyobj::shape_t>& shapes = reader.GetShapes();
     const std::vector<tinyobj::material_t>& objMats = reader.GetMaterials();
 
-    std::unordered_map<std::string, int32_t> texCache;
+    SceneTextureCache texCache;
     std::vector<Vec3f> matEmissions(objMats.size(), Vec3f(0.0f));
     std::vector<uint32_t> objToGpuMat(objMats.size(), 0u);
 
@@ -82,7 +57,10 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
         Vec3f ke(m.emission[0], m.emission[1], m.emission[2]);
         Vec3f tf(m.transmittance[0], m.transmittance[1], m.transmittance[2]);
 
-        int32_t albedoTex = LoadCachedTexture(baseDir, m.diffuse_texname, true, texCache, out);
+        int32_t albedoTex = m.diffuse_texname.empty()
+                                ? -1
+                                : texCache.LoadFromFile((baseDir / m.diffuse_texname).string(),
+                                                        true, &out->textures);
         if (albedoTex >= 0 && Luminance(kd) < 1e-4f) {
             kd = Vec3f(1.0f);
         }

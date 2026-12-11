@@ -1,43 +1,68 @@
 #pragma once
 
+#include "core/enum_descriptors.hpp"
 #include "scene/builtin_scenes.hpp"
 #include "scene/scene.hpp"
 #include "scene/subdiv_displace.hpp"
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace pbrt {
 
+inline constexpr std::array<EnumDescriptor<SubdivScheme, 3>, 3> kSubdivSchemeDescriptors = {{
+    {SubdivScheme::kCatmullClark,
+     "catmullclark",
+     "Catmull-Clark",
+     {"catmull-clark", "catmull_clark", "cc"}},
+    {SubdivScheme::kLoop, "loop", "Loop", {}},
+    {SubdivScheme::kNone, "none", "None", {}},
+}};
+
+inline constexpr std::array<EnumDescriptor<SkinningMode, 4>, 2> kSkinningModeDescriptors = {{
+    {SkinningMode::kLinearBlend,
+     "lbs",
+     "Linear Blend (LBS)",
+     {"linear-blend", "linear_blend", "linear"}},
+    {SkinningMode::kDualQuaternion,
+     "dqs",
+     "Dual Quaternion (DQS)",
+     {"dual-quat", "dual_quat", "dualquat", "dq"}},
+}};
+
+inline constexpr std::array<EnumDescriptor<CameraType, 3>, 6> kCameraTypeDescriptors = {{
+    {CameraType::kPerspective, "perspective", "Perspective", {"persp"}},
+    {CameraType::kOrthographic, "orthographic", "Orthographic", {"ortho"}},
+    {CameraType::kEnvironment, "environment", "Environment", {"env"}},
+    {CameraType::kRealistic, "realistic", "Realistic", {}},
+    {CameraType::kFisheye, "fisheye", "Fisheye", {}},
+    {CameraType::kSphericalStereo,
+     "spherical-stereo",
+     "Spherical Stereo (ODS)",
+     {"ods", "spherical", "sphericalstereo"}},
+}};
+
 struct CameraCliOverrides {
-    int cameraIdx = -1;
-    bool hasCamPos = false;
-    Vec3f camPos{0.0f};
-    bool hasCamLookAt = false;
-    Vec3f camLookAt{0.0f};
-    bool hasCamUp = false;
-    Vec3f camUp{0.0f, 1.0f, 0.0f};
-    bool hasCamFov = false;
-    float camFov = 42.0f;
-    bool hasLensRadius = false;
-    float lensRadius = 0.0f;
-    bool hasFocalDistance = false;
-    float focalDistance = 1e6f;
+    std::optional<int> cameraIdx;
+    std::optional<Vec3f> camPos;
+    std::optional<Vec3f> camLookAt;
+    std::optional<Vec3f> camUp;
+    std::optional<float> camFov;
+    std::optional<float> lensRadius;
+    std::optional<float> focalDistance;
     float shutterTime = 0.0f;
-    float shutterOpen = 0.0f;
-    float shutterClose = 0.0f;
-    bool hasShutterOpen = false;
-    bool hasShutterClose = false;
+    std::optional<float> shutterOpen;
+    std::optional<float> shutterClose;
     uint32_t motionSteps = 2u;
     int apertureBlades = 0;
     float vignetteStrength = 0.0f;
     uint32_t lensPresetId = 0u;
-    bool hasCameraType = false;
-    CameraType cameraType = CameraType::kPerspective;
+    std::optional<CameraType> cameraType;
     std::string lensFile;
-    bool hasSensorWidthMm = false;
-    float sensorWidthMm = 36.0f;
+    std::optional<float> sensorWidthMm;
     std::string apertureMapPath;
     float shiftX = 0.0f;
     float shiftY = 0.0f;
@@ -46,32 +71,21 @@ struct CameraCliOverrides {
     float radialK1 = 0.0f;
     float radialK2 = 0.0f;
     float catsEyeStrength = 0.0f;
-    bool hasFisheyeFov = false;
-    float fisheyeFovDeg = 180.0f;
-    bool hasIpd = false;
-    float interocularDist = 0.065f;
+    std::optional<float> fisheyeFovDeg;
+    std::optional<float> interocularDist;
 };
 
 struct SceneLightingCliOverrides {
     std::string envMapPath;
-    float envIntensity = 1.0f;
-    bool hasEnvIntensity = false;
-    float envRotDeg = 0.0f;
-    bool hasEnvRot = false;
-    bool hasEnvTint = false;
-    Vec3f envTint{1.0f, 1.0f, 1.0f};
-    bool hasEnvRot3D = false;
-    Vec3f envRotEulerDeg{0.0f, 0.0f, 0.0f};
+    std::optional<float> envIntensity;
+    std::optional<float> envRotDeg;
+    std::optional<Vec3f> envTint;
+    std::optional<Vec3f> envRotEulerDeg;
     std::vector<GpuPortalLight> portals;
-    bool hasSkyIntensity = false;
-    float skyIntensity = 1.0f;
-    bool hasSun = false;
-    bool hasSunDir = false;
-    bool hasSunColor = false;
-    bool hasSunIntensity = false;
-    Vec3f sunDir{0.25f, 0.95f, 0.20f};
-    Vec3f sunColor{1.0f, 0.94f, 0.84f};
-    float sunIntensity = 12.0f;
+    std::optional<float> skyIntensity;
+    std::optional<Vec3f> sunDir;
+    std::optional<Vec3f> sunColor;
+    std::optional<float> sunIntensity;
     std::string iesFile;
     Vec3f iesPos{0.0f, 1.8f, 0.0f};
     Vec3f iesDir{0.0f, -1.0f, 0.0f};
@@ -82,34 +96,22 @@ struct SceneLightingCliOverrides {
     Vec3f goboPos{0.0f, 1.8f, 0.0f};
     Vec3f goboDir{0.0f, -1.0f, 0.0f};
     float goboFovDeg = 45.0f;
-    float goboAspect = 1.0f;
-    bool hasGoboAspect = false;
+    std::optional<float> goboAspect;
     float goboRollDeg = 0.0f;
     float goboIntensity = 10.0f;
     Vec3f goboColor{1.0f, 1.0f, 1.0f};
     bool physicalSky = false;
-    bool hasSunElevation = false;
-    float sunElevationDeg = 25.0f;
-    bool hasSunAzimuth = false;
-    float sunAzimuthDeg = 45.0f;
-    bool hasSkyTurbidity = false;
-    float skyTurbidity = 2.0f;
-    bool hasSkyGroundAlbedo = false;
-    Vec3f skyGroundAlbedo{0.3f, 0.3f, 0.3f};
-    bool hasSkyOzone = false;
-    float skyOzone = 1.0f;
-    bool hasSkyAerosol = false;
-    float skyAerosol = 1.0f;
-    bool hasSkyAltitude = false;
-    float skyAltitude = 0.0f;
-    bool hasSkySunRadius = false;
-    float skySunRadius = 0.265f;
-    bool hasSkySunIntensity = false;
-    float skySunIntensity = 1.0f;
-    bool hasSkyAerial = false;
-    bool skyAerial = false;
-    bool hasSkyAerialScale = false;
-    float skyAerialScale = 1.0f;
+    std::optional<float> sunElevationDeg;
+    std::optional<float> sunAzimuthDeg;
+    std::optional<float> skyTurbidity;
+    std::optional<Vec3f> skyGroundAlbedo;
+    std::optional<float> skyOzone;
+    std::optional<float> skyAerosol;
+    std::optional<float> skyAltitude;
+    std::optional<float> skySunRadius;
+    std::optional<float> skySunIntensity;
+    std::optional<bool> skyAerial;
+    std::optional<float> skyAerialScale;
     float fogDensity = 0.0f;
     float fogG = 0.3f;
     std::string fogPhase = "hg";
@@ -125,11 +127,15 @@ struct SceneLightingCliOverrides {
     Vec3f volumeRotDeg{0.0f, 0.0f, 0.0f};
     float volumeTempScale = 2800.0f;
     float volumeBlackbodyIntensity = 0.0f;
+
+    bool HasSunOverride() const {
+        return sunDir.has_value() || sunColor.has_value() || sunIntensity.has_value();
+    }
 };
 
 struct SceneGeometryCliOverrides {
     uint32_t subdivLevels = 0u;
-    std::string subdivScheme = "catmullclark";
+    SubdivScheme subdivScheme = SubdivScheme::kCatmullClark;
     bool adaptiveSubdiv = false;
     float adaptiveTargetPx = 4.0f;
     std::string displacementMap;
@@ -137,7 +143,7 @@ struct SceneGeometryCliOverrides {
     float displacementMidlevel = 0.5f;
     bool displacementVector = false;
     std::string animClip;
-    std::string skinningMode = "lbs";
+    SkinningMode skinningMode = SkinningMode::kLinearBlend;
     std::string bvhBuilder = "embree";
 };
 
@@ -148,18 +154,14 @@ struct SceneSessionLoadParams {
     CameraCliOverrides camera;
     SceneGeometryCliOverrides geometry;
     float animTime = 0.0f;
-    uint32_t width = 1280u;
-    uint32_t height = 720u;
-    bool widthSpecified = false;
-    bool heightSpecified = false;
+    std::optional<uint32_t> width;
+    std::optional<uint32_t> height;
     std::string bvhCachePath;
     bool fallbackToBuiltinOnError = false;
 };
 
 struct PreparedSceneSession {
     SceneData scene;
-    CameraParams camera;
-    int activeCameraIdx = 0;
     uint32_t renderWidth = 1280u;
     uint32_t renderHeight = 720u;
     std::string resolvedBvhCachePath;
@@ -175,7 +177,7 @@ bool AttachIESProfileToLight(SceneData* scene, GpuPunctualLight* pl, const std::
                              const std::string& baseDir = "", float tiltDeg = 0.0f,
                              bool normalizeFlux = false);
 bool AttachGoboTextureToLight(SceneData* scene, GpuPunctualLight* pl, const std::string& goboPath,
-                              bool hasCustomAspect = false, float customAspect = 1.0f,
+                              std::optional<float> customAspect = std::nullopt,
                               float rollDeg = 0.0f, bool ensureSpotCone = true,
                               float defaultFovDeg = 45.0f);
 

@@ -14,13 +14,19 @@ namespace pbrt {
 
 inline constexpr uint32_t kRestirGiMaxM = 20u;
 
+enum class GiReservoirState : uint8_t {
+    kInvalid = 0u,
+    kEmpty = 1u,
+    kHasSample = 2u,
+};
+
 struct GiReservoirBuffer {
     DeviceBuffer<float4> xsPad;    // xyz = xs, w = sample heroLambda (0 if RGB)
     DeviceBuffer<float4> loW;      // xyz = Lo(xs -> xv), w = reservoir weight W
     DeviceBuffer<float> targetPdf; // cached pHat at owner vertex (for RIS/GRIS MIS)
     DeviceBuffer<uint32_t> nsOct;  // face-forwarded surface normal at xs
     DeviceBuffer<uint32_t> M;
-    DeviceBuffer<uint8_t> valid; // 0 = non-GI pixel, 1 = valid empty GI sample, 2 = valid xs
+    DeviceBuffer<GiReservoirState> valid;
     uint32_t capacity = 0u;
 
     void Resize(uint32_t cap) {
@@ -59,7 +65,7 @@ struct GiReservoirBuffer {
         float* targetPdf;
         uint32_t* nsOct;
         uint32_t* M;
-        uint8_t* valid;
+        GiReservoirState* valid;
         uint32_t capacity;
     };
 
@@ -101,7 +107,7 @@ struct GiSnapshotBuffer {
 
     struct CaptureView {
         float4* bounceBetaPdf;
-        uint8_t* giValid;
+        GiReservoirState* giValid;
         uint32_t capacity;
     };
 

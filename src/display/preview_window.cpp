@@ -2,7 +2,7 @@
 
 #include "core/cuda_check.cuh"
 #include "core/device_buffer.cuh"
-#include "denoise/oidn_denoiser.hpp"
+#include "denoise/denoiser.hpp"
 #include "display/image_io.hpp"
 #include "gpu/wavefront_integrator.hpp"
 #include "lights/env_map.hpp"
@@ -181,7 +181,6 @@ struct OrbitCameraController {
         c.vfovDeg = vfovDeg;
         c.lensRadius = lensRadius;
         c.focalDistance = focalDistance;
-        c.hasEndPose = false;
         c.motionKeyframes.clear();
         return c;
     }
@@ -539,59 +538,51 @@ struct SubdivSourceGeometry {
     }
 };
 
-struct TelemetrySnapshot {
+struct SharedTelemetry {
     std::mutex mtx;
-    uint32_t completedSpp = 0;
-    uint32_t activeWidth = 0;
-    uint32_t activeHeight = 0;
-    uint32_t activeTileIdx = 0;
-    uint32_t activeTileCount = 1;
-    int activeBounce = 0;
-    int maxBounce = 0;
-    std::string modeLabel = "Loading";
-    float lastSliceMs = 0.0f;
-    float estFullResMs = 0.0f;
-    float mraysPerSec = 0.0f;
-    std::string denoiseBackend = "None";
-    float denoiseMs = 0.0f;
-    bool hasDenoised = false;
-    bool isBusyLoading = true;
-    uint32_t convergedPixels = 0u;
-    uint32_t totalPixels = 0u;
-    bool allConverged = false;
-    std::string exportMsg;
-    uint64_t exportMsgGen = 0;
+    TelemetryData data;
+
+    TelemetryData Snapshot() {
+        std::lock_guard<std::mutex> lock(mtx);
+        return data;
+    }
+
+    void SetExportMessage(const std::string& msg) {
+        std::lock_guard<std::mutex> lock(mtx);
+        data.exportMsg = msg;
+        ++data.exportMsgGen;
+    }
+
+    void SetModeLabel(const char* label) {
+        std::lock_guard<std::mutex> lock(mtx);
+        data.modeLabel = label;
+    }
+
+    void SetLoading(bool loading, const char* label = nullptr) {
+        std::lock_guard<std::mutex> lock(mtx);
+        data.isBusyLoading = loading;
+        if (label != nullptr) {
+            data.modeLabel = label;
+        }
+    }
+
+    template <typename Fn> void Update(Fn&& fn) {
+        std::lock_guard<std::mutex> lock(mtx);
+        fn(data);
+    }
 };
 
-struct SceneInfoSnapshot {
+struct SharedSceneInfo {
     std::mutex mtx;
-    uint64_t sceneRevision = 0;
-    bool resetCameraOnRevision = true;
-    std::string sceneName;
-    BVHStats bvhStats{};
-    bool isTwoLevel = false;
-    uint32_t instanceCount = 0;
-    uint32_t uniqueTriCount = 0;
-    uint32_t lightCount = 0;
-    uint32_t punctualLightCount = 0;
-    uint32_t textureCount = 0;
-    size_t textureVramBytes = 0;
-    bool hasEnvMap = false;
-    bool enableSky = false;
-    std::vector<NamedCamera> cameras;
-    CameraParams defaultCamera;
-    int preferredCamIdx = 0;
-    bool loadedFromCache = false;
-    bool usingOptix = false;
-    bool hasAnimation = false;
-    float animDuration = 0.0f;
-    std::vector<std::string> animClipNames;
-    int activeAnimClip = 0;
-    int skinningMode = 0;
-    std::string backendName = "CWBVH8";
-    float envIntensity = 1.0f;
-    float envRotDeg = 0.0f;
-    std::string envMapPath;
+    SceneInfo data;
+
+    bool PollIfChanged(uint64_t* seenRevision, SceneInfo* out) {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (data.sceneRevision == *seenRevision) return false;
+        *seenRevision = data.sceneRevision;
+        *out = data;
+        return true;
+    }
 };
 
 std::string SanitizeOutputStem(const std::string& raw, BuiltinSceneId fallbackScene) {
@@ -611,42 +602,10 @@ std::string SanitizeOutputStem(const std::string& raw, BuiltinSceneId fallbackSc
     return out;
 }
 
-std::vector<RenderTile> BuildCenterOutTiles(uint32_t width, uint32_t height, uint32_t tileW,
-                                            uint32_t tileH) {
-    std::vector<RenderTile> tiles;
-    if (width == 0u || height == 0u || tileW == 0u || tileH == 0u) return tiles;
-
-    for (uint32_t y = 0u; y < height; y += tileH) {
-        uint32_t h = std::min(tileH, height - y);
-        for (uint32_t x = 0u; x < width; x += tileW) {
-            uint32_t w = std::min(tileW, width - x);
-            tiles.push_back(RenderTile{x, y, w, h});
-        }
-    }
-
-    float cxImg = static_cast<float>(width) * 0.5f;
-    float cyImg = static_cast<float>(height) * 0.5f;
-    std::sort(tiles.begin(), tiles.end(), [cxImg, cyImg](const RenderTile& a, const RenderTile& b) {
-        float ax = static_cast<float>(a.x) + static_cast<float>(a.w) * 0.5f - cxImg;
-        float ay = static_cast<float>(a.y) + static_cast<float>(a.h) * 0.5f - cyImg;
-        float bx = static_cast<float>(b.x) + static_cast<float>(b.w) * 0.5f - cxImg;
-        float by = static_cast<float>(b.y) + static_cast<float>(b.h) * 0.5f - cyImg;
-        return (ax * ax + ay * ay) < (bx * bx + by * by);
-    });
-    return tiles;
-}
-
-uint32_t AlignEvenClamp(uint32_t v, uint32_t minVal, uint32_t maxVal) {
-    uint32_t clamped = std::clamp(v, minVal, maxVal);
-    if (clamped > 2u && (clamped & 1u) != 0u && clamped - 1u >= minVal) {
-        clamped -= 1u;
-    }
-    return clamped;
-}
-
-void PublishSceneInfo(SceneInfoSnapshot& dst, const SceneData& sd, const SceneResource& res,
-                      const CameraParams& defaultCam, int preferredCamIdx, bool resetCamera) {
-    std::lock_guard<std::mutex> lock(dst.mtx);
+void PublishSceneInfo(SharedSceneInfo& shared, const SceneData& sd, const SceneResource& res,
+                      int preferredCamIdx, bool resetCamera) {
+    std::lock_guard<std::mutex> lock(shared.mtx);
+    SceneInfo& dst = shared.data;
     ++dst.sceneRevision;
     dst.resetCameraOnRevision = resetCamera;
     dst.sceneName = sd.name;
@@ -661,8 +620,13 @@ void PublishSceneInfo(SceneInfoSnapshot& dst, const SceneData& sd, const SceneRe
     dst.hasEnvMap = res.HasEnvMap();
     dst.enableSky = sd.enableSky;
     dst.cameras = sd.cameras;
-    dst.defaultCamera = defaultCam;
-    dst.preferredCamIdx = preferredCamIdx;
+    if (dst.cameras.empty()) {
+        dst.cameras.emplace_back(NamedCamera{"Default", sd.ActiveCamera()});
+    }
+    dst.preferredCamIdx =
+        (preferredCamIdx >= 0 && static_cast<size_t>(preferredCamIdx) < dst.cameras.size())
+            ? preferredCamIdx
+            : static_cast<int>(sd.ActiveCameraIndex());
     dst.loadedFromCache = res.LoadedFromCache();
     dst.usingOptix = res.UsingOptix();
     dst.hasAnimation = !sd.animation.Empty();
@@ -681,23 +645,596 @@ void PublishSceneInfo(SceneInfoSnapshot& dst, const SceneData& sd, const SceneRe
                        static_cast<uint32_t>(sd.animation.clips.size() - 1u))
             : 0u;
     dst.activeAnimClip = static_cast<int>(clampedClip);
-    dst.skinningMode = (sd.animation.skinningMode == SkinningMode::kDualQuaternion) ? 1 : 0;
+    dst.skinningMode = EnumDescriptorIndex(kSkinningModeDescriptors, sd.animation.skinningMode);
     dst.animDuration =
         (!sd.animation.clips.empty()) ? sd.animation.clips[clampedClip].duration : 2.0f;
     dst.backendName = res.BackendName();
-    dst.envIntensity = sd.envIntensity;
-    dst.envRotDeg = sd.envRotationDeg;
-    dst.envMapPath = sd.envMapPath;
+    dst.envIntensity = sd.PrimaryEnvIntensity();
+    dst.envRotDeg = sd.PrimaryEnvRotationDeg();
+    dst.envMapPath = sd.PrimaryEnvMapPath();
 }
 
-void SetTelemetryMessage(TelemetrySnapshot& telem, const std::string& msg) {
-    std::lock_guard<std::mutex> lock(telem.mtx);
-    telem.exportMsg = msg;
-    ++telem.exportMsgGen;
+struct RenderWorkerContext {
+    SharedControlState& ctrl;
+    SharedTelemetry& telem;
+    SharedSceneInfo& sceneInfo;
+    DisplayExchange& displayExchange;
+    cudaStream_t renderStream = nullptr;
+    SceneData& sceneData;
+    SceneResource& sceneRes;
+    SubdivSourceGeometry& subdivSource;
+    WavefrontIntegrator& integrator;
+    Denoiser& denoiser;
+    DeviceBuffer<uchar4>& resolvedRgba;
+    ProgressiveRenderSession& session;
+    BuiltinSceneId& currentBuiltinId;
+    RayTraceBackend& activeBackend;
+    bool useGpuLbvh = false;
+    uint64_t& seenCamGen;
+    uint64_t& seenResetGen;
+    uint64_t& seenDisplayGen;
+    uint64_t& seenResizeGen;
+    bool& prevEnableDenoise;
+
+    void ResetAfterSceneChange(bool clearViewport, bool resetTimings) {
+        session.ResetForSceneChange(resetTimings);
+        denoiser.ResetTemporalHistory();
+        integrator.SetActiveResolution(session.fullWidth, session.fullHeight);
+        integrator.ClearRestirHistoryAsync();
+        integrator.ResetFilmAsync();
+        if (clearViewport) {
+            resolvedRgba.ZeroAsync(renderStream);
+            displayExchange.PublishFrame(resolvedRgba, session.fullWidth, session.fullHeight,
+                                         renderStream);
+        }
+    }
+
+    void PublishStepTelemetry(uint32_t tileIdx, uint32_t tileCount, int activeBounce, int maxBounce,
+                              std::string modeLabel, float sliceMs, bool updateEstFull,
+                              bool updateMrays, float mraysPerSec, bool denoised,
+                              bool updateConvergence) {
+        telem.Update([&](TelemetryData& d) {
+            d.completedSpp = session.completedSpp;
+            d.activeWidth = session.activeWidth;
+            d.activeHeight = session.activeHeight;
+            d.activeTileIdx = tileIdx;
+            d.activeTileCount = tileCount;
+            d.activeBounce = activeBounce;
+            d.maxBounce = maxBounce;
+            d.modeLabel = std::move(modeLabel);
+            d.lastSliceMs = sliceMs;
+            if (updateEstFull) {
+                d.estFullResMs = session.emaFullResMs;
+            }
+            if (updateMrays) {
+                d.mraysPerSec = mraysPerSec;
+            }
+            d.hasDenoised = denoised;
+            if (updateConvergence) {
+                d.convergedPixels = session.convergedPixels;
+                d.totalPixels = session.totalPixels;
+                d.allConverged = session.allConverged;
+            }
+        });
+    }
+};
+
+void HandleRenderCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
+                         const ControlSnapshot& snap) {
+    if (cmd.type == RenderCommandType::kLoadBuiltin || cmd.type == RenderCommandType::kLoadFile ||
+        cmd.type == RenderCommandType::kAppendFile || cmd.type == RenderCommandType::kLoadEnv ||
+        cmd.type == RenderCommandType::kSwitchBackend ||
+        cmd.type == RenderCommandType::kApplySubdivDisplace) {
+        ctx.telem.SetLoading(true, "Loading...");
+        CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
+
+        if (cmd.type == RenderCommandType::kLoadBuiltin) {
+            ctx.currentBuiltinId = cmd.builtinId;
+            ctx.sceneData = CreateBuiltinScene(ctx.currentBuiltinId);
+            ctx.sceneData.SetPrimaryEnvIntensity(snap.envIntensity);
+            ctx.sceneData.SetPrimaryEnvRotationDeg(snap.envRotDeg);
+            ctx.subdivSource = SubdivSourceGeometry{};
+            ctx.sceneRes.Build(ctx.sceneData, cmd.maxTexRes, std::string(), ctx.activeBackend,
+                               ctx.useGpuLbvh);
+            {
+                std::lock_guard<std::mutex> lock(ctx.ctrl.mtx);
+                ctx.ctrl.camera = ctx.sceneData.ActiveCamera();
+                ctx.seenCamGen = ++ctx.ctrl.camGen;
+            }
+            PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
+                             static_cast<int>(ctx.sceneData.ActiveCameraIndex()), true);
+            ctx.ResetAfterSceneChange(true, true);
+        } else if (cmd.type == RenderCommandType::kLoadFile) {
+            SceneData loaded;
+            if (LoadSceneFromFile(cmd.path, &loaded)) {
+                ctx.sceneData = std::move(loaded);
+                if (!ctx.sceneData.HasEnvMap() && !cmd.envPath.empty()) {
+                    HostEnvMap em;
+                    if (LoadEnvMapFromFile(cmd.envPath, &em)) {
+                        ctx.sceneData.SetPrimaryEnvMap(std::move(em), cmd.envPath);
+                    }
+                }
+                ctx.sceneData.SetPrimaryEnvIntensity(snap.envIntensity);
+                ctx.sceneData.SetPrimaryEnvRotationDeg(snap.envRotDeg);
+                ctx.subdivSource = SubdivSourceGeometry{};
+                std::string cachePath = cmd.useBvhCache ? (cmd.path + ".bvhcache") : std::string();
+                ctx.sceneRes.Build(ctx.sceneData, cmd.maxTexRes, cachePath, ctx.activeBackend,
+                                   ctx.useGpuLbvh);
+                {
+                    std::lock_guard<std::mutex> lock(ctx.ctrl.mtx);
+                    ctx.ctrl.camera = ctx.sceneData.ActiveCamera();
+                    ctx.seenCamGen = ++ctx.ctrl.camGen;
+                }
+                PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
+                                 static_cast<int>(ctx.sceneData.ActiveCameraIndex()), true);
+                ctx.ResetAfterSceneChange(true, true);
+                ctx.telem.SetExportMessage("Loaded " + ctx.sceneData.name);
+            } else {
+                ctx.telem.SetExportMessage("Failed to load scene");
+            }
+        } else if (cmd.type == RenderCommandType::kAppendFile) {
+            if (AppendSceneFromFile(cmd.path, &ctx.sceneData)) {
+                ctx.sceneData.SetPrimaryEnvIntensity(snap.envIntensity);
+                ctx.sceneData.SetPrimaryEnvRotationDeg(snap.envRotDeg);
+                ctx.subdivSource = SubdivSourceGeometry{};
+                ctx.sceneRes.Build(ctx.sceneData, cmd.maxTexRes, std::string(), ctx.activeBackend,
+                                   ctx.useGpuLbvh);
+                PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
+                                 static_cast<int>(ctx.sceneData.ActiveCameraIndex()), false);
+                ctx.ResetAfterSceneChange(false, true);
+                ctx.telem.SetExportMessage("Appended " + cmd.path);
+            } else {
+                ctx.telem.SetExportMessage("Failed to append scene");
+            }
+        } else if (cmd.type == RenderCommandType::kLoadEnv) {
+            HostEnvMap em;
+            if (LoadEnvMapFromFile(cmd.path, &em)) {
+                HostInfiniteLight& primary = ctx.sceneData.SetPrimaryEnvMap(
+                    std::move(em), cmd.path, snap.envIntensity, snap.envRotDeg);
+                ctx.sceneRes.SetEnvMap(primary.envMap, snap.envIntensity, snap.envRotDeg);
+                PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
+                                 static_cast<int>(ctx.sceneData.ActiveCameraIndex()), false);
+                ctx.ResetAfterSceneChange(false, false);
+                ctx.telem.SetExportMessage("Loaded HDR env");
+            } else {
+                ctx.telem.SetExportMessage("Failed to load env map");
+            }
+        } else if (cmd.type == RenderCommandType::kSwitchBackend) {
+            ctx.activeBackend = cmd.backend;
+            std::string cachePath =
+                (cmd.useBvhCache && !cmd.path.empty()) ? (cmd.path + ".bvhcache") : "";
+            ctx.sceneRes.RebuildAccel(ctx.sceneData, cachePath, ctx.activeBackend, ctx.useGpuLbvh);
+            PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
+                             static_cast<int>(ctx.sceneData.ActiveCameraIndex()), false);
+            ctx.ResetAfterSceneChange(false, true);
+            ctx.telem.SetExportMessage(std::string("Backend: ") + ctx.sceneRes.BackendName());
+        } else if (cmd.type == RenderCommandType::kApplySubdivDisplace) {
+            if (!ctx.subdivSource.valid) {
+                ctx.subdivSource.Capture(ctx.sceneData);
+            }
+            SubdivSourceGeometry prevActive;
+            prevActive.Capture(ctx.sceneData);
+            ctx.subdivSource.RestoreInto(&ctx.sceneData);
+            ctx.sceneData.ActiveCamera() = snap.camera;
+            ctx.sceneData.SetPrimaryEnvIntensity(snap.envIntensity);
+            ctx.sceneData.SetPrimaryEnvRotationDeg(snap.envRotDeg);
+            if (ApplySceneGeometryOverrides(&ctx.sceneData, cmd.geometryOverrides,
+                                            ctx.session.fullHeight)) {
+                ctx.sceneRes.Build(ctx.sceneData, cmd.maxTexRes, std::string(), ctx.activeBackend,
+                                   ctx.useGpuLbvh);
+                PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
+                                 static_cast<int>(ctx.sceneData.ActiveCameraIndex()), false);
+                ctx.ResetAfterSceneChange(false, true);
+                ctx.telem.SetExportMessage("Applied subdiv/displace (" +
+                                           std::to_string(ctx.sceneData.mesh.geom.size()) +
+                                           " tris)");
+            } else {
+                prevActive.RestoreInto(&ctx.sceneData);
+                ctx.telem.SetExportMessage("Subdiv/displace failed");
+            }
+        }
+
+        ctx.telem.SetLoading(false);
+    } else if (cmd.type == RenderCommandType::kSwitchDenoiser) {
+        CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
+        ctx.denoiser.SetPreference(cmd.denoiserPref);
+        ctx.session.ResetDenoiserState();
+        ctx.denoiser.ResetTemporalHistory();
+        ctx.telem.Update([&](TelemetryData& d) {
+            d.denoiseBackend = ctx.denoiser.BackendName();
+            d.hasDenoised = false;
+        });
+        ctx.telem.SetExportMessage("Denoiser: " + ctx.denoiser.BackendName());
+    } else if (cmd.type == RenderCommandType::kSetAnimTime) {
+        CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
+        if (cmd.animClipIdx >= 0 &&
+            static_cast<size_t>(cmd.animClipIdx) < ctx.sceneData.animation.clips.size()) {
+            ctx.sceneData.animation.activeClipIdx = static_cast<uint32_t>(cmd.animClipIdx);
+        }
+        if (cmd.skinningMode >= 0 &&
+            static_cast<size_t>(cmd.skinningMode) < kSkinningModeDescriptors.size()) {
+            ctx.sceneData.animation.skinningMode =
+                kSkinningModeDescriptors[static_cast<size_t>(cmd.skinningMode)].value;
+        }
+        AnimEvalDirtyFlags dirty =
+            ctx.sceneRes.SkinAndRefitMeshGPU(ctx.sceneData, cmd.animTime, ctx.renderStream);
+        if (dirty.cameraDirty) {
+            {
+                std::lock_guard<std::mutex> lock(ctx.ctrl.mtx);
+                ctx.ctrl.camera = ctx.sceneData.ActiveCamera();
+                ++ctx.ctrl.camGen;
+            }
+            PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
+                             static_cast<int>(ctx.sceneData.ActiveCameraIndex()), true);
+        } else if (cmd.animClipIdx >= 0 || cmd.skinningMode >= 0) {
+            PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
+                             static_cast<int>(ctx.sceneData.ActiveCameraIndex()), false);
+        }
+        ctx.session.ResetProgress(true, true);
+        ctx.denoiser.ResetTemporalHistory();
+        ctx.integrator.ClearRestirHistoryAsync();
+        ctx.integrator.ResetFilmAsync();
+    } else if (cmd.type == RenderCommandType::kSavePng) {
+        CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
+        if (ctx.session.filmDirtyForResolve && ctx.session.AtSampleBoundary()) {
+            ctx.integrator.ResolveAOVsAsync();
+            ctx.session.filmDirtyForResolve = false;
+        }
+        if (ctx.session.activeWidth > 0u && ctx.session.activeHeight > 0u) {
+            std::string fname =
+                SanitizeOutputStem(ctx.sceneData.name, ctx.currentBuiltinId) + "_preview.png";
+            if (ExportFilmPng(fname, ctx.integrator, ctx.session.activeWidth,
+                              ctx.session.activeHeight, snap.settings, ctx.session.hasDenoised)) {
+                ctx.telem.SetExportMessage("Saved " + fname);
+            } else {
+                ctx.telem.SetExportMessage("Failed to save " + fname);
+            }
+        }
+    } else if (cmd.type == RenderCommandType::kSaveExr) {
+        CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
+        if (ctx.session.filmDirtyForResolve && ctx.session.AtSampleBoundary()) {
+            ctx.integrator.ResolveAOVsAsync();
+            ctx.session.filmDirtyForResolve = false;
+        }
+        if (ctx.session.activeWidth > 0u && ctx.session.activeHeight > 0u) {
+            const bool useDenoised =
+                (snap.settings.aovMode == AOVViewMode::kDenoised && ctx.session.hasDenoised);
+            std::string fname =
+                SanitizeOutputStem(ctx.sceneData.name, ctx.currentBuiltinId) + "_preview.exr";
+            if (ExportFilmExr(fname, ctx.integrator.Film(), ctx.session.activeWidth,
+                              ctx.session.activeHeight, useDenoised, false, ctx.renderStream)) {
+                ctx.telem.SetExportMessage("Saved " + fname);
+            } else {
+                ctx.telem.SetExportMessage("Failed to save " + fname);
+            }
+        }
+    }
 }
 
-void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, TelemetrySnapshot& telem,
-                      SceneInfoSnapshot& sceneInfo, DisplayExchange& displayExchange) {
+void StepInteractivePass(RenderWorkerContext& ctx, const ControlSnapshot& snap,
+                         bool displayChanged) {
+    ProgressiveRenderSession& sess = ctx.session;
+    uint32_t iw = 0u;
+    uint32_t ih = 0u;
+    sess.ComputeInteractiveResolution(snap.minInteractiveScale, &iw, &ih);
+
+    RenderSettings interSettings = snap.settings;
+    interSettings.maxDepth = std::min(snap.settings.maxDepth, snap.interactiveMaxDepth);
+    interSettings.volumeMaxDepth = std::min(snap.settings.volumeMaxDepth, snap.interactiveMaxDepth);
+    if (interSettings.aovMode == AOVViewMode::kDenoised) {
+        interSettings.aovMode = AOVViewMode::kBeauty;
+    }
+
+    const bool needNewInteractive = !sess.inInteractiveMode || (snap.camGen != ctx.seenCamGen) ||
+                                    (snap.renderResetGen != ctx.seenResetGen) ||
+                                    (sess.activeWidth != iw) || (sess.activeHeight != ih);
+    if (needNewInteractive) {
+        if (snap.renderResetGen != ctx.seenResetGen) {
+            sess.ResetTimings(false);
+            sess.hasTemporalDenoise = false;
+            ctx.denoiser.ResetTemporalHistory();
+            ctx.integrator.ClearRestirHistoryAsync();
+        }
+        ctx.seenCamGen = snap.camGen;
+        ctx.seenResetGen = snap.renderResetGen;
+        sess.BeginInteractivePass(iw, ih, snap.targetSliceMs);
+        ctx.integrator.SetActiveResolution(sess.activeWidth, sess.activeHeight);
+        ctx.integrator.ResetFilmAsync();
+    } else if (displayChanged) {
+        ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth, sess.fullHeight,
+                                           interSettings, false, false);
+        ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
+                                         ctx.renderStream);
+    }
+
+    if (sess.interactiveTileIdx < sess.interactiveTiles.size()) {
+        RenderTile tile = sess.interactiveTiles[sess.interactiveTileIdx];
+        SampleStats st = ctx.integrator.RenderTileSamples(ctx.sceneRes, snap.camera, interSettings,
+                                                          tile, sess.completedSpp, 1u);
+        const bool finishedPass = sess.RecordInteractiveTileSample(
+            tile, st.gpuTimeMs, snap.targetSliceMs, snap.minInteractiveScale);
+        if (finishedPass) {
+            ctx.integrator.SetCompletedSampleCount(sess.completedSpp);
+        }
+
+        ctx.integrator.ResolveAOVsAsync();
+        bool interDenoised = false;
+        if (snap.enableDenoise && ctx.denoiser.UsingOptiX() && sess.interactiveTiles.size() == 1u) {
+            if (ctx.denoiser.Denoise(sess.activeWidth, sess.activeHeight,
+                                     ctx.integrator.Film().linearColor.Data(),
+                                     ctx.integrator.Film().linearAlbedo.Data(),
+                                     ctx.integrator.Film().linearNormal.Data(),
+                                     ctx.integrator.Film().denoisedColor.Data(), ctx.renderStream,
+                                     ctx.integrator.Film().linearMotion.Data(),
+                                     !sess.hasTemporalDenoise, 0.0f, true)) {
+                interDenoised = true;
+                sess.hasTemporalDenoise = true;
+                ctx.integrator.SyncMotionCamera();
+            }
+        }
+        RenderSettings dispInterSettings = interSettings;
+        if (interDenoised && snap.settings.aovMode == AOVViewMode::kDenoised) {
+            dispInterSettings.aovMode = AOVViewMode::kDenoised;
+        }
+        ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth, sess.fullHeight,
+                                           dispInterSettings, interDenoised, false);
+        ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
+                                         ctx.renderStream);
+
+        ctx.telem.Update([&](TelemetryData& d) {
+            d.completedSpp = sess.completedSpp;
+            d.activeWidth = sess.activeWidth;
+            d.activeHeight = sess.activeHeight;
+            d.activeTileIdx = sess.interactiveTileIdx;
+            d.activeTileCount = static_cast<uint32_t>(sess.interactiveTiles.size());
+            d.activeBounce = 0;
+            d.maxBounce = 0;
+            d.modeLabel = "Interactive";
+            d.lastSliceMs = st.gpuTimeMs;
+            d.mraysPerSec = st.mraysPerSec;
+            d.hasDenoised = interDenoised;
+            if (interDenoised) {
+                d.denoiseMs = ctx.denoiser.LastDenoiseMs();
+            }
+        });
+    } else if (!sess.TryStartInteractiveRefinement()) {
+        std::unique_lock<std::mutex> lock(ctx.ctrl.mtx);
+        ctx.ctrl.cv.wait_for(lock, std::chrono::milliseconds(5), [&]() {
+            return ctx.ctrl.shutdown || ctx.ctrl.camGen != ctx.seenCamGen ||
+                   ctx.ctrl.renderResetGen != ctx.seenResetGen || !ctx.ctrl.commands.empty();
+        });
+    }
+}
+
+void StepFullResProgressive(RenderWorkerContext& ctx, const ControlSnapshot& snap,
+                            ProgressiveRenderSession::Clock::time_point now, bool displayChanged) {
+    ProgressiveRenderSession& sess = ctx.session;
+    const bool needResetFull = sess.inInteractiveMode || (snap.camGen != ctx.seenCamGen) ||
+                               (snap.renderResetGen != ctx.seenResetGen);
+    if (needResetFull) {
+        if (snap.renderResetGen != ctx.seenResetGen) {
+            sess.ResetTimings(false);
+            sess.hasTemporalDenoise = false;
+            ctx.denoiser.ResetTemporalHistory();
+            ctx.integrator.ClearRestirHistoryAsync();
+        }
+        ctx.seenCamGen = snap.camGen;
+        ctx.seenResetGen = snap.renderResetGen;
+        sess.BeginFullResPass();
+        ctx.integrator.SetActiveResolution(sess.fullWidth, sess.fullHeight);
+        ctx.integrator.ResetFilmAsync();
+        ctx.telem.Update([&](TelemetryData& d) {
+            d.convergedPixels = 0u;
+            d.totalPixels = sess.totalPixels;
+            d.allConverged = false;
+        });
+    } else if (displayChanged) {
+        if (sess.filmDirtyForResolve && sess.AtSampleBoundary()) {
+            ctx.integrator.ResolveAOVsAsync();
+            sess.filmDirtyForResolve = false;
+        }
+        const bool preserveEmpty = (sess.completedSpp == 0u && sess.activeWidth == sess.fullWidth &&
+                                    sess.activeHeight == sess.fullHeight);
+        ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth, sess.fullHeight,
+                                           snap.settings, sess.hasDenoised, preserveEmpty);
+        ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
+                                         ctx.renderStream);
+        sess.MarkPublished(ProgressiveRenderSession::Clock::now());
+    }
+
+    if (snap.settings.adaptiveThreshold > 0.0f && sess.AtSampleBoundary() && sess.allConverged) {
+        if (sess.filmDirtyForResolve) {
+            ctx.integrator.ResolveAOVsAsync();
+            ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth,
+                                               sess.fullHeight, snap.settings, sess.hasDenoised,
+                                               false);
+            ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
+                                             ctx.renderStream);
+            sess.MarkPublished(ProgressiveRenderSession::Clock::now());
+        }
+        ctx.telem.SetModeLabel("Converged (Idle)");
+        std::unique_lock<std::mutex> lock(ctx.ctrl.mtx);
+        ctx.ctrl.cv.wait_for(lock, std::chrono::milliseconds(16), [&]() {
+            return ctx.ctrl.shutdown || ctx.ctrl.camGen != ctx.seenCamGen ||
+                   ctx.ctrl.renderResetGen != ctx.seenResetGen ||
+                   ctx.ctrl.displayGen != ctx.seenDisplayGen ||
+                   ctx.ctrl.resizeGen != ctx.seenResizeGen || !ctx.ctrl.commands.empty();
+        });
+        return;
+    }
+
+    const bool denoiseToggledOn = snap.enableDenoise && !ctx.prevEnableDenoise;
+    ctx.prevEnableDenoise = snap.enableDenoise;
+    if (sess.ShouldDenoiseNow(snap.enableDenoise, ctx.denoiser.IsReady(), ctx.denoiser.UsingOptiX(),
+                              denoiseToggledOn, now, snap.lastInteractTime)) {
+        ctx.telem.SetModeLabel("Denoising");
+        if (sess.filmDirtyForResolve) {
+            ctx.integrator.ResolveAOVsAsync();
+            sess.filmDirtyForResolve = false;
+        }
+        if (!ctx.denoiser.UsingOptiX()) {
+            CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
+        }
+        const bool ok = ctx.denoiser.Denoise(
+            sess.fullWidth, sess.fullHeight, ctx.integrator.Film().linearColor.Data(),
+            ctx.integrator.Film().linearAlbedo.Data(), ctx.integrator.Film().linearNormal.Data(),
+            ctx.integrator.Film().denoisedColor.Data(), ctx.renderStream,
+            ctx.integrator.Film().linearMotion.Data(), !sess.hasTemporalDenoise);
+        ControlSnapshot postSnap = ReadControlSnapshot(ctx.ctrl);
+        const bool stillValid = !postSnap.shutdown && postSnap.camGen == ctx.seenCamGen &&
+                                postSnap.renderResetGen == ctx.seenResetGen &&
+                                postSnap.resizeGen == ctx.seenResizeGen;
+        if (stillValid && ok) {
+            sess.RecordDenoiseSuccess(ProgressiveRenderSession::Clock::now());
+            ctx.integrator.SyncMotionCamera();
+            ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth,
+                                               sess.fullHeight, postSnap.settings, true, false);
+            ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
+                                             ctx.renderStream);
+            ctx.telem.Update([&](TelemetryData& d) {
+                d.denoiseMs = ctx.denoiser.LastDenoiseMs();
+                d.hasDenoised = true;
+            });
+        }
+        return;
+    }
+
+    const RenderTile fullTile{0u, 0u, sess.fullWidth, sess.fullHeight};
+
+    if (sess.ShouldRunColdStart()) {
+        SampleStats st = ctx.integrator.RenderTileBounceRange(
+            ctx.sceneRes, snap.camera, snap.settings, fullTile, sess.completedSpp, 0, 1);
+        const bool sampleCompleted = sess.RecordColdStartBounce(st, snap.settings.maxDepth);
+        if (sampleCompleted) {
+            ctx.integrator.SetCompletedSampleCount(sess.completedSpp);
+            ctx.integrator.ResolveAOVsAsync();
+            ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth,
+                                               sess.fullHeight, snap.settings, sess.hasDenoised,
+                                               false);
+            ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
+                                             ctx.renderStream);
+            sess.MarkPublished(ProgressiveRenderSession::Clock::now());
+            ctx.PublishStepTelemetry(1u, 1u, 0, 0, "Full Frame", st.gpuTimeMs, true, true,
+                                     st.mraysPerSec, sess.hasDenoised, false);
+        } else {
+            ctx.PublishStepTelemetry(1u, 1u, sess.currentDepth, snap.settings.maxDepth,
+                                     "Bounce-Sliced", st.gpuTimeMs, true, true, st.mraysPerSec,
+                                     sess.hasDenoised, false);
+        }
+        return;
+    }
+
+    if (sess.ShouldUseTier1FullFrame(snap.targetSliceMs)) {
+        const uint32_t batch = sess.ChooseFullFrameBatch(snap.targetSliceMs);
+        SampleStats st = ctx.integrator.RenderTileSamples(ctx.sceneRes, snap.camera, snap.settings,
+                                                          fullTile, sess.completedSpp, batch);
+        const uint32_t effBatch = sess.RecordFullFrameBatch(st, snap.settings.maxDepth);
+        ctx.integrator.SetCompletedSampleCount(sess.completedSpp);
+
+        const auto publishNowTime = ProgressiveRenderSession::Clock::now();
+        if (sess.ShouldPublishFullFrame(publishNowTime, st.allConverged)) {
+            ctx.integrator.ResolveAOVsAsync();
+            ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth,
+                                               sess.fullHeight, snap.settings, sess.hasDenoised,
+                                               false);
+            ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
+                                             ctx.renderStream);
+            sess.MarkPublished(publishNowTime);
+        } else {
+            sess.filmDirtyForResolve = true;
+        }
+
+        std::string label =
+            (effBatch > 1u) ? ("Batched x" + std::to_string(effBatch)) : std::string("Full Frame");
+        ctx.PublishStepTelemetry(1u, 1u, 0, 0, std::move(label), st.gpuTimeMs, true, true,
+                                 st.mraysPerSec, sess.hasDenoised, true);
+        return;
+    }
+
+    if (sess.ShouldUseTier2BounceSlice(snap.targetSliceMs)) {
+        const int prevDepth = sess.currentDepth;
+        const int bouncesPerSlice =
+            sess.ChooseBouncesPerSlice(snap.targetSliceMs, snap.settings.maxDepth);
+        const int endDepth = std::min(prevDepth + bouncesPerSlice, snap.settings.maxDepth);
+
+        SampleStats st =
+            ctx.integrator.RenderTileBounceRange(ctx.sceneRes, snap.camera, snap.settings, fullTile,
+                                                 sess.completedSpp, prevDepth, endDepth);
+        float finishedSampleMs = 0.0f;
+        float sampleMrays = 0.0f;
+        const bool sampleCompleted = sess.RecordBounceSlice(
+            st, prevDepth, endDepth, snap.settings.maxDepth, &finishedSampleMs, &sampleMrays);
+        if (sampleCompleted) {
+            ctx.integrator.SetCompletedSampleCount(sess.completedSpp);
+            const auto publishNowTime = ProgressiveRenderSession::Clock::now();
+            if (sess.ShouldPublishFullFrame(publishNowTime)) {
+                ctx.integrator.ResolveAOVsAsync();
+                ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth,
+                                                   sess.fullHeight, snap.settings, sess.hasDenoised,
+                                                   false);
+                ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
+                                                 ctx.renderStream);
+                sess.MarkPublished(publishNowTime);
+            } else {
+                sess.filmDirtyForResolve = true;
+            }
+            ctx.PublishStepTelemetry(1u, 1u, 0, 0, "Full-Res (Sliced)", finishedSampleMs, true,
+                                     true, sampleMrays, sess.hasDenoised, true);
+        } else {
+            ctx.PublishStepTelemetry(1u, 1u, sess.currentDepth, snap.settings.maxDepth,
+                                     "Bounce-Sliced", st.gpuTimeMs, true, sess.completedSpp == 0u,
+                                     st.mraysPerSec, sess.hasDenoised, false);
+        }
+        return;
+    }
+
+    sess.EnsureCoarseTilePlan(snap.targetSliceMs);
+    if (!sess.tilePlan.empty() && sess.currentTileIdx < sess.tilePlan.size()) {
+        const RenderTile tile = sess.tilePlan[sess.currentTileIdx];
+        const int bouncesPerTile =
+            sess.ChooseTileBounces(tile, snap.targetSliceMs, snap.settings.maxDepth);
+        const int prevDepth = sess.tileDepth;
+        const int endDepth = std::min(prevDepth + bouncesPerTile, snap.settings.maxDepth);
+
+        SampleStats st = ctx.integrator.RenderTileBounceRange(
+            ctx.sceneRes, snap.camera, snap.settings, tile, sess.completedSpp, prevDepth, endDepth);
+        const CoarseTileStepResult step =
+            sess.RecordCoarseTileSlice(st, endDepth, snap.settings.maxDepth);
+
+        if (step.tileFinished) {
+            ctx.integrator.ResolveAOVsTileAsync(tile);
+            ctx.integrator.TonemapTileToRGBA8Async(ctx.resolvedRgba.Data(), tile, snap.settings,
+                                                   sess.hasDenoised);
+
+            const auto publishNowTime = ProgressiveRenderSession::Clock::now();
+            if (sess.completedSpp == 0u || step.sampleFinished ||
+                (publishNowTime - sess.lastPublishTime) >=
+                    ProgressiveRenderSession::kPublishInterval) {
+                ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
+                                                 ctx.renderStream);
+                sess.lastPublishTime = publishNowTime;
+                sess.hasPendingTilePublish = false;
+            } else {
+                sess.hasPendingTilePublish = true;
+            }
+
+            if (step.sampleFinished) {
+                ctx.integrator.SetCompletedSampleCount(sess.completedSpp);
+                ctx.PublishStepTelemetry(step.reportedTileIdx, step.reportedTileCount, 0, 0,
+                                         "Coarse Tiled", step.finishedSampleMs, true, true,
+                                         step.sampleMrays, sess.hasDenoised, true);
+                return;
+            }
+        }
+
+        ctx.PublishStepTelemetry(step.reportedTileIdx, step.reportedTileCount, sess.tileDepth,
+                                 snap.settings.maxDepth, "Coarse Tiled", st.gpuTimeMs, true,
+                                 sess.completedSpp == 0u, st.mraysPerSec, sess.hasDenoised, false);
+    }
+}
+
+void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, SharedTelemetry& telem,
+                      SharedSceneInfo& sceneInfo, DisplayExchange& displayExchange) {
     CUDA_CHECK(cudaSetDevice(0));
     cudaStream_t renderStream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&renderStream, cudaStreamNonBlocking));
@@ -710,10 +1247,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
     loadParams.camera = opts.camera;
     loadParams.geometry = opts.geometryOverrides;
     loadParams.animTime = opts.animTime;
-    loadParams.width = opts.width;
-    loadParams.height = opts.height;
-    loadParams.widthSpecified = true;
-    loadParams.heightSpecified = true;
+    loadParams.width = opts.width.value_or(1280u);
+    loadParams.height = opts.height.value_or(720u);
     loadParams.bvhCachePath = opts.bvhCachePath;
     loadParams.fallbackToBuiltinOnError = true;
 
@@ -729,8 +1264,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
         subdivSource.Capture(preSubdivTmp);
         preSubdivTmp = SceneData{};
     }
-    int initCamIdx = prepared.activeCameraIdx;
-    CameraParams initCam = prepared.camera;
+    const int initCamIdx = static_cast<int>(sceneData.ActiveCameraIndex());
+    const CameraParams initCam = sceneData.ActiveCamera();
 
     RayTraceBackend activeBackend = opts.backend;
     const bool useGpuLbvh = prepared.useGpuLbvh;
@@ -741,66 +1276,29 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
     {
         std::lock_guard<std::mutex> lock(ctrl.mtx);
         ctrl.camera = initCam;
-        ctrl.envIntensity = sceneData.envIntensity;
-        ctrl.envRotDeg = sceneData.envRotationDeg;
+        ctrl.envIntensity = sceneData.PrimaryEnvIntensity();
+        ctrl.envRotDeg = sceneData.PrimaryEnvRotationDeg();
         ++ctrl.camGen;
     }
-    PublishSceneInfo(sceneInfo, sceneData, sceneRes, initCam, initCamIdx, true);
+    PublishSceneInfo(sceneInfo, sceneData, sceneRes, initCamIdx, true);
 
     ControlSnapshot snap = ReadControlSnapshot(ctrl);
-    uint32_t fullW = snap.width;
-    uint32_t fullH = snap.height;
+    ProgressiveRenderSession session;
+    session.ConfigureFullResolution(snap.width, snap.height);
 
     WavefrontIntegrator integrator;
-    integrator.Initialize(fullW, fullH);
+    integrator.Initialize(session.fullWidth, session.fullHeight);
     integrator.SetStream(renderStream);
 
-    OidnDenoiser denoiser(opts.denoiserPref);
-    {
-        std::lock_guard<std::mutex> lock(telem.mtx);
-        telem.denoiseBackend = denoiser.BackendName();
-        telem.isBusyLoading = false;
-        telem.modeLabel = "Starting";
-    }
+    Denoiser denoiser(opts.denoiserPref);
+    telem.Update([&](TelemetryData& d) {
+        d.denoiseBackend = denoiser.BackendName();
+        d.isBusyLoading = false;
+        d.modeLabel = "Starting";
+    });
 
-    DeviceBuffer<uchar4> resolvedRgba(static_cast<size_t>(fullW) * fullH);
+    DeviceBuffer<uchar4> resolvedRgba(static_cast<size_t>(session.fullWidth) * session.fullHeight);
     resolvedRgba.ZeroAsync(renderStream);
-
-    constexpr float kScaleLadder[] = {1.0f, 0.75f, 0.5f, 0.375f, 0.25f, 0.1875f, 0.125f};
-    constexpr int kNumScales = static_cast<int>(sizeof(kScaleLadder) / sizeof(kScaleLadder[0]));
-    constexpr auto kSettleDelay = std::chrono::milliseconds(150);
-    constexpr auto kDenoiseSettleDelay = std::chrono::milliseconds(250);
-
-    int scaleIdx = 2;
-    int fastInteractiveStreak = 0;
-    float emaFullResMs = 0.0f;
-    bool hasFullResTiming = false;
-    float emaBounceMs = 0.0f;
-    bool hasBounceTiming = false;
-    float emaInterMs = 0.0f;
-    bool hasInterTiming = false;
-
-    bool inInteractiveMode = false;
-    uint32_t activeW = fullW;
-    uint32_t activeH = fullH;
-    uint32_t completedSpp = 0;
-    bool hasDenoised = false;
-    bool hasTemporalDenoise = false;
-    uint32_t lastDenoisedSpp = 0;
-    auto lastDenoiseTime = std::chrono::steady_clock::now();
-    auto lastPublishTime = std::chrono::steady_clock::now() - std::chrono::seconds(1);
-    bool filmDirtyForResolve = false;
-    bool hasPendingTilePublish = false;
-
-    int currentDepth = 0;
-    float sampleGpuMsAccum = 0.0f;
-    uint64_t sampleRaysAccum = 0ull;
-
-    std::vector<RenderTile> tilePlan;
-    uint32_t currentTileIdx = 0;
-    int tileDepth = 0;
-    std::vector<RenderTile> interactiveTiles;
-    uint32_t interactiveTileIdx = 0;
 
     uint64_t seenCamGen = 0;
     uint64_t seenResetGen = 0;
@@ -809,58 +1307,14 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
     uint64_t seenResizeGen = snap.resizeGen;
     bool prevEnableDenoise = snap.enableDenoise;
 
-    auto resetEmaTimings = [&](bool resetInteractive) {
-        hasFullResTiming = false;
-        emaFullResMs = 0.0f;
-        hasBounceTiming = false;
-        emaBounceMs = 0.0f;
-        if (resetInteractive) {
-            hasInterTiming = false;
-            emaInterMs = 0.0f;
-        }
-    };
-
-    auto resetProgressiveState = [&](bool resetTemporal = true, bool clearInteractiveTiles = true) {
-        completedSpp = 0u;
-        hasDenoised = false;
-        if (resetTemporal) {
-            hasTemporalDenoise = false;
-            denoiser.ResetTemporalHistory();
-        }
-        lastDenoisedSpp = 0u;
-        filmDirtyForResolve = false;
-        hasPendingTilePublish = false;
-        currentDepth = 0;
-        sampleGpuMsAccum = 0.0f;
-        sampleRaysAccum = 0ull;
-        tilePlan.clear();
-        currentTileIdx = 0u;
-        tileDepth = 0;
-        if (clearInteractiveTiles) {
-            interactiveTiles.clear();
-            interactiveTileIdx = 0u;
-            inInteractiveMode = false;
-        }
-    };
-
-    auto resetAfterSceneChange = [&](bool clearViewport, bool resetTimings) {
-        if (resetTimings) {
-            resetEmaTimings(true);
-        }
-        resetProgressiveState(true, true);
-        activeW = fullW;
-        activeH = fullH;
-        integrator.SetActiveResolution(fullW, fullH);
-        integrator.ClearRestirHistoryAsync();
-        integrator.ResetFilmAsync();
-        if (clearViewport) {
-            resolvedRgba.ZeroAsync(renderStream);
-            displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-        }
+    RenderWorkerContext ctx{
+        ctrl,         telem,        sceneInfo,        displayExchange, renderStream,
+        sceneData,    sceneRes,     subdivSource,     integrator,      denoiser,
+        resolvedRgba, session,      currentBuiltinId, activeBackend,   useGpuLbvh,
+        seenCamGen,   seenResetGen, seenDisplayGen,   seenResizeGen,   prevEnableDenoise,
     };
 
     while (true) {
-        // 1. Drain any pending commands (load scene, save image, etc.)
         RenderCommand cmd;
         bool gotCmd = false;
         {
@@ -875,218 +1329,10 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
 
         if (gotCmd) {
             snap = ReadControlSnapshot(ctrl);
-            if (cmd.type == RenderCommandType::kLoadBuiltin ||
-                cmd.type == RenderCommandType::kLoadFile ||
-                cmd.type == RenderCommandType::kAppendFile ||
-                cmd.type == RenderCommandType::kLoadEnv ||
-                cmd.type == RenderCommandType::kSwitchBackend ||
-                cmd.type == RenderCommandType::kApplySubdivDisplace) {
-                {
-                    std::lock_guard<std::mutex> lock(telem.mtx);
-                    telem.isBusyLoading = true;
-                    telem.modeLabel = "Loading...";
-                }
-                CUDA_CHECK(cudaStreamSynchronize(renderStream));
-
-                if (cmd.type == RenderCommandType::kLoadBuiltin) {
-                    currentBuiltinId = cmd.builtinId;
-                    sceneData = CreateBuiltinScene(currentBuiltinId);
-                    sceneData.envIntensity = snap.envIntensity;
-                    sceneData.envRotationDeg = snap.envRotDeg;
-                    subdivSource = SubdivSourceGeometry{};
-                    sceneRes.Build(sceneData, cmd.maxTexRes, std::string(), activeBackend,
-                                   useGpuLbvh);
-                    {
-                        std::lock_guard<std::mutex> lock(ctrl.mtx);
-                        ctrl.camera = sceneData.defaultCamera;
-                        seenCamGen = ++ctrl.camGen;
-                    }
-                    PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
-                                     true);
-                    resetAfterSceneChange(true, true);
-                } else if (cmd.type == RenderCommandType::kLoadFile) {
-                    SceneData loaded;
-                    if (LoadSceneFromFile(cmd.path, &loaded)) {
-                        sceneData = std::move(loaded);
-                        if (sceneData.envMap.rgbaFloat.empty() && !cmd.envPath.empty()) {
-                            if (LoadEnvMapFromFile(cmd.envPath, &sceneData.envMap)) {
-                                sceneData.envMapPath = cmd.envPath;
-                            }
-                        }
-                        sceneData.envIntensity = snap.envIntensity;
-                        sceneData.envRotationDeg = snap.envRotDeg;
-                        subdivSource = SubdivSourceGeometry{};
-                        std::string cachePath =
-                            cmd.useBvhCache ? (cmd.path + ".bvhcache") : std::string();
-                        sceneRes.Build(sceneData, cmd.maxTexRes, cachePath, activeBackend,
-                                       useGpuLbvh);
-                        {
-                            std::lock_guard<std::mutex> lock(ctrl.mtx);
-                            ctrl.camera = sceneData.defaultCamera;
-                            seenCamGen = ++ctrl.camGen;
-                        }
-                        PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
-                                         true);
-                        resetAfterSceneChange(true, true);
-                        SetTelemetryMessage(telem, "Loaded " + sceneData.name);
-                    } else {
-                        SetTelemetryMessage(telem, "Failed to load scene");
-                    }
-                } else if (cmd.type == RenderCommandType::kAppendFile) {
-                    if (AppendSceneFromFile(cmd.path, &sceneData)) {
-                        sceneData.envIntensity = snap.envIntensity;
-                        sceneData.envRotationDeg = snap.envRotDeg;
-                        subdivSource = SubdivSourceGeometry{};
-                        sceneRes.Build(sceneData, cmd.maxTexRes, std::string(), activeBackend,
-                                       useGpuLbvh);
-                        PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
-                                         false);
-                        resetAfterSceneChange(false, true);
-                        SetTelemetryMessage(telem, "Appended " + cmd.path);
-                    } else {
-                        SetTelemetryMessage(telem, "Failed to append scene");
-                    }
-                } else if (cmd.type == RenderCommandType::kLoadEnv) {
-                    HostEnvMap em;
-                    if (LoadEnvMapFromFile(cmd.path, &em)) {
-                        sceneData.envMap = std::move(em);
-                        sceneData.envMapPath = cmd.path;
-                        sceneRes.SetEnvMap(sceneData.envMap, snap.envIntensity, snap.envRotDeg);
-                        PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
-                                         false);
-                        resetAfterSceneChange(false, false);
-                        SetTelemetryMessage(telem, "Loaded HDR env");
-                    } else {
-                        SetTelemetryMessage(telem, "Failed to load env map");
-                    }
-                } else if (cmd.type == RenderCommandType::kSwitchBackend) {
-                    activeBackend = cmd.backend;
-                    std::string cachePath =
-                        (cmd.useBvhCache && !cmd.path.empty()) ? (cmd.path + ".bvhcache") : "";
-                    sceneRes.RebuildAccel(sceneData, cachePath, activeBackend, useGpuLbvh);
-                    PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
-                                     false);
-                    resetAfterSceneChange(false, true);
-                    SetTelemetryMessage(telem, std::string("Backend: ") + sceneRes.BackendName());
-                } else if (cmd.type == RenderCommandType::kApplySubdivDisplace) {
-                    if (!subdivSource.valid) {
-                        subdivSource.Capture(sceneData);
-                    }
-                    SubdivSourceGeometry prevActive;
-                    prevActive.Capture(sceneData);
-                    subdivSource.RestoreInto(&sceneData);
-                    sceneData.defaultCamera = snap.camera;
-                    sceneData.envIntensity = snap.envIntensity;
-                    sceneData.envRotationDeg = snap.envRotDeg;
-                    if (ApplySceneGeometryOverrides(&sceneData, cmd.geometryOverrides, fullH)) {
-                        sceneRes.Build(sceneData, cmd.maxTexRes, std::string(), activeBackend,
-                                       useGpuLbvh);
-                        PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
-                                         false);
-                        resetAfterSceneChange(false, true);
-                        SetTelemetryMessage(telem, "Applied subdiv/displace (" +
-                                                       std::to_string(sceneData.mesh.geom.size()) +
-                                                       " tris)");
-                    } else {
-                        prevActive.RestoreInto(&sceneData);
-                        SetTelemetryMessage(telem, "Subdiv/displace failed");
-                    }
-                }
-
-                {
-                    std::lock_guard<std::mutex> lock(telem.mtx);
-                    telem.isBusyLoading = false;
-                }
-            } else if (cmd.type == RenderCommandType::kSwitchDenoiser) {
-                CUDA_CHECK(cudaStreamSynchronize(renderStream));
-                denoiser.SetPreference(cmd.denoiserPref);
-                hasDenoised = false;
-                hasTemporalDenoise = false;
-                denoiser.ResetTemporalHistory();
-                lastDenoisedSpp = 0u;
-                {
-                    std::lock_guard<std::mutex> lock(telem.mtx);
-                    telem.denoiseBackend = denoiser.BackendName();
-                    telem.hasDenoised = false;
-                }
-                SetTelemetryMessage(telem, "Denoiser: " + denoiser.BackendName());
-            } else if (cmd.type == RenderCommandType::kSetAnimTime) {
-                CUDA_CHECK(cudaStreamSynchronize(renderStream));
-                if (cmd.animClipIdx >= 0 &&
-                    static_cast<size_t>(cmd.animClipIdx) < sceneData.animation.clips.size()) {
-                    sceneData.animation.activeClipIdx = static_cast<uint32_t>(cmd.animClipIdx);
-                }
-                if (cmd.skinningMode == 0) {
-                    sceneData.animation.skinningMode = SkinningMode::kLinearBlend;
-                } else if (cmd.skinningMode == 1) {
-                    sceneData.animation.skinningMode = SkinningMode::kDualQuaternion;
-                }
-                AnimEvalDirtyFlags dirty =
-                    sceneRes.SkinAndRefitMeshGPU(sceneData, cmd.animTime, renderStream);
-                if (dirty.cameraDirty) {
-                    {
-                        std::lock_guard<std::mutex> lock(ctrl.mtx);
-                        ctrl.camera = sceneData.defaultCamera;
-                        ++ctrl.camGen;
-                    }
-                    PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
-                                     true);
-                } else if (cmd.animClipIdx >= 0 || cmd.skinningMode >= 0) {
-                    PublishSceneInfo(sceneInfo, sceneData, sceneRes, sceneData.defaultCamera, 0,
-                                     false);
-                }
-                resetProgressiveState(true, true);
-                integrator.ClearRestirHistoryAsync();
-                integrator.ResetFilmAsync();
-            } else if (cmd.type == RenderCommandType::kSavePng) {
-                CUDA_CHECK(cudaStreamSynchronize(renderStream));
-                if (filmDirtyForResolve && currentDepth == 0 && tilePlan.empty()) {
-                    integrator.ResolveAOVsAsync();
-                    filmDirtyForResolve = false;
-                }
-                if (activeW > 0u && activeH > 0u) {
-                    std::vector<uchar4> hostPx(static_cast<size_t>(activeW) * activeH);
-                    DeviceBuffer<uchar4> tmpOut(static_cast<size_t>(activeW) * activeH);
-                    integrator.TonemapToRGBA8Async(tmpOut.Data(), activeW, activeH, snap.settings,
-                                                   hasDenoised, false);
-                    CUDA_CHECK(cudaStreamSynchronize(renderStream));
-                    tmpOut.Download(hostPx.data(), hostPx.size());
-                    std::string fname =
-                        SanitizeOutputStem(sceneData.name, currentBuiltinId) + "_preview.png";
-                    if (SavePNG(fname, activeW, activeH,
-                                reinterpret_cast<const uint8_t*>(hostPx.data()))) {
-                        SetTelemetryMessage(telem, "Saved " + fname);
-                    } else {
-                        SetTelemetryMessage(telem, "Failed to save " + fname);
-                    }
-                }
-            } else if (cmd.type == RenderCommandType::kSaveExr) {
-                CUDA_CHECK(cudaStreamSynchronize(renderStream));
-                if (filmDirtyForResolve && currentDepth == 0 && tilePlan.empty()) {
-                    integrator.ResolveAOVsAsync();
-                    filmDirtyForResolve = false;
-                }
-                if (activeW > 0u && activeH > 0u) {
-                    size_t floatCount = static_cast<size_t>(activeW) * activeH * 3u;
-                    std::vector<float> hostExr(floatCount);
-                    const auto& buf =
-                        (snap.settings.aovMode == AOVViewMode::kDenoised && hasDenoised)
-                            ? integrator.Film().denoisedColor
-                            : integrator.Film().linearColor;
-                    buf.Download(hostExr.data(), floatCount);
-                    std::string fname =
-                        SanitizeOutputStem(sceneData.name, currentBuiltinId) + "_preview.exr";
-                    if (SaveEXR(fname, activeW, activeH, hostExr.data())) {
-                        SetTelemetryMessage(telem, "Saved " + fname);
-                    } else {
-                        SetTelemetryMessage(telem, "Failed to save " + fname);
-                    }
-                }
-            }
+            HandleRenderCommand(ctx, cmd, snap);
             continue;
         }
 
-        // 2. Read current control snapshot
         snap = ReadControlSnapshot(ctrl);
         if (snap.shutdown) break;
 
@@ -1095,15 +1341,13 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
             if (snap.width > 0u && snap.height > 0u) {
                 CUDA_CHECK(cudaStreamSynchronize(renderStream));
                 displayExchange.WaitForReaderIdle();
-                fullW = snap.width;
-                fullH = snap.height;
-                integrator.Resize(fullW, fullH);
-                resolvedRgba.Resize(static_cast<size_t>(fullW) * fullH);
+                session.ConfigureFullResolution(snap.width, snap.height);
+                integrator.Resize(session.fullWidth, session.fullHeight);
+                resolvedRgba.Resize(static_cast<size_t>(session.fullWidth) * session.fullHeight);
                 resolvedRgba.ZeroAsync(renderStream);
-                activeW = fullW;
-                activeH = fullH;
-                resetEmaTimings(true);
-                resetProgressiveState(true, true);
+                session.ResetTimings(true);
+                session.ResetProgress(true, true);
+                denoiser.ResetTemporalHistory();
                 seenCamGen = snap.camGen;
                 seenResetGen = snap.renderResetGen;
             }
@@ -1111,6 +1355,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
 
         if (snap.envGen != seenEnvGen) {
             seenEnvGen = snap.envGen;
+            sceneData.SetPrimaryEnvIntensity(snap.envIntensity);
+            sceneData.SetPrimaryEnvRotationDeg(snap.envRotDeg);
             if (sceneRes.HasEnvMap()) {
                 sceneRes.SetEnvIntensity(snap.envIntensity);
                 sceneRes.SetEnvRotationDeg(snap.envRotDeg);
@@ -1118,51 +1364,53 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
             integrator.ClearRestirHistoryAsync();
         }
 
-        auto now = std::chrono::steady_clock::now();
-        bool inSettleWindow = snap.dynamicInteractive &&
-                              (snap.interacting || ((now - snap.lastInteractTime) < kSettleDelay));
+        const auto now = ProgressiveRenderSession::Clock::now();
+        const bool inSettleWindow = snap.dynamicInteractive &&
+                                    (snap.interacting || ((now - snap.lastInteractTime) <
+                                                          ProgressiveRenderSession::kSettleDelay));
 
-        bool displayChanged = (snap.displayGen != seenDisplayGen);
+        const bool displayChanged = (snap.displayGen != seenDisplayGen);
         if (displayChanged) {
             seenDisplayGen = snap.displayGen;
             if (!snap.enableDenoise) {
-                hasDenoised = false;
+                session.hasDenoised = false;
             }
         }
 
-        // 3. Handle Pause state cleanly (flush pending resolved display & wait on CV)
         if (snap.pauseRender) {
-            if (filmDirtyForResolve && currentDepth == 0 && tilePlan.empty()) {
+            if (session.filmDirtyForResolve && session.AtSampleBoundary()) {
                 integrator.ResolveAOVsAsync();
-                integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH, snap.settings,
-                                               hasDenoised, false);
-                displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-                lastPublishTime = std::chrono::steady_clock::now();
-                filmDirtyForResolve = false;
-                hasPendingTilePublish = false;
-            } else if (hasPendingTilePublish) {
-                displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-                lastPublishTime = std::chrono::steady_clock::now();
-                hasPendingTilePublish = false;
+                integrator.TonemapToRGBA8Async(resolvedRgba.Data(), session.fullWidth,
+                                               session.fullHeight, snap.settings,
+                                               session.hasDenoised, false);
+                displayExchange.PublishFrame(resolvedRgba, session.fullWidth, session.fullHeight,
+                                             renderStream);
+                session.MarkPublished(ProgressiveRenderSession::Clock::now());
+            } else if (session.hasPendingTilePublish) {
+                displayExchange.PublishFrame(resolvedRgba, session.fullWidth, session.fullHeight,
+                                             renderStream);
+                session.lastPublishTime = ProgressiveRenderSession::Clock::now();
+                session.hasPendingTilePublish = false;
             } else if (displayChanged) {
                 RenderSettings dispSettings = snap.settings;
-                if (inInteractiveMode) {
+                if (session.inInteractiveMode) {
                     dispSettings.maxDepth =
                         std::min(snap.settings.maxDepth, snap.interactiveMaxDepth);
                     dispSettings.volumeMaxDepth =
                         std::min(snap.settings.volumeMaxDepth, snap.interactiveMaxDepth);
                 }
-                bool preserveEmpty = (!inInteractiveMode && completedSpp == 0u &&
-                                      activeW == fullW && activeH == fullH);
-                integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH, dispSettings,
-                                               hasDenoised, preserveEmpty);
-                displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-                lastPublishTime = std::chrono::steady_clock::now();
+                const bool preserveEmpty =
+                    (!session.inInteractiveMode && session.completedSpp == 0u &&
+                     session.activeWidth == session.fullWidth &&
+                     session.activeHeight == session.fullHeight);
+                integrator.TonemapToRGBA8Async(resolvedRgba.Data(), session.fullWidth,
+                                               session.fullHeight, dispSettings,
+                                               session.hasDenoised, preserveEmpty);
+                displayExchange.PublishFrame(resolvedRgba, session.fullWidth, session.fullHeight,
+                                             renderStream);
+                session.lastPublishTime = ProgressiveRenderSession::Clock::now();
             }
-            {
-                std::lock_guard<std::mutex> lock(telem.mtx);
-                telem.modeLabel = "Paused";
-            }
+            telem.SetModeLabel("Paused");
             std::unique_lock<std::mutex> lock(ctrl.mtx);
             ctrl.cv.wait_for(lock, std::chrono::milliseconds(50), [&]() {
                 return ctrl.shutdown || !ctrl.pauseRender || !ctrl.commands.empty() ||
@@ -1171,619 +1419,608 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Telem
             continue;
         }
 
-        if (fullW == 0u || fullH == 0u) {
+        if (session.fullWidth == 0u || session.fullHeight == 0u) {
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
             continue;
         }
 
-        // 4. Interactive Mode (sub-resolution + capped bounces + optional tiling)
         if (inSettleWindow) {
-            int maxScaleIdx = kNumScales - 1;
-            for (int i = 0; i < kNumScales; ++i) {
-                if (kScaleLadder[i] + 1e-4f >= snap.minInteractiveScale) {
-                    maxScaleIdx = i;
-                }
-            }
-            scaleIdx = std::clamp(scaleIdx, 0, maxScaleIdx);
-            float scale = kScaleLadder[scaleIdx];
-
-            uint32_t minW = std::min(fullW, 160u);
-            uint32_t minH = std::min(fullH, 90u);
-            uint32_t iw = AlignEvenClamp(static_cast<uint32_t>(static_cast<float>(fullW) * scale),
-                                         minW, fullW);
-            uint32_t ih = AlignEvenClamp(static_cast<uint32_t>(static_cast<float>(fullH) * scale),
-                                         minH, fullH);
-
-            RenderSettings interSettings = snap.settings;
-            interSettings.maxDepth = std::min(snap.settings.maxDepth, snap.interactiveMaxDepth);
-            interSettings.volumeMaxDepth =
-                std::min(snap.settings.volumeMaxDepth, snap.interactiveMaxDepth);
-            if (interSettings.aovMode == AOVViewMode::kDenoised) {
-                interSettings.aovMode = AOVViewMode::kBeauty;
-            }
-
-            bool needNewInteractive = !inInteractiveMode || (snap.camGen != seenCamGen) ||
-                                      (snap.renderResetGen != seenResetGen) || (activeW != iw) ||
-                                      (activeH != ih);
-            if (needNewInteractive) {
-                if (snap.renderResetGen != seenResetGen) {
-                    resetEmaTimings(false);
-                    hasTemporalDenoise = false;
-                    denoiser.ResetTemporalHistory();
-                    integrator.ClearRestirHistoryAsync();
-                }
-                inInteractiveMode = true;
-                seenCamGen = snap.camGen;
-                seenResetGen = snap.renderResetGen;
-                activeW = iw;
-                activeH = ih;
-                integrator.SetActiveResolution(activeW, activeH);
-                integrator.ResetFilmAsync();
-                resetProgressiveState(false, false);
-
-                float targetInterMs = std::min(snap.targetSliceMs, 10.0f);
-                if (hasInterTiming && emaInterMs > targetInterMs * 1.5f) {
-                    uint32_t tCount = std::clamp(static_cast<uint32_t>(std::ceil(
-                                                     emaInterMs / std::max(1.0f, targetInterMs))),
-                                                 2u, 16u);
-                    float aspect = static_cast<float>(activeW) / static_cast<float>(activeH);
-                    uint32_t ty =
-                        std::max(1u, static_cast<uint32_t>(std::round(std::sqrt(tCount / aspect))));
-                    uint32_t tx = std::max(1u, (tCount + ty - 1u) / ty);
-                    uint32_t tw = std::max(32u, ((activeW + tx - 1u) / tx + 15u) & ~15u);
-                    uint32_t th = std::max(32u, ((activeH + ty - 1u) / ty + 15u) & ~15u);
-                    interactiveTiles = BuildCenterOutTiles(activeW, activeH, tw, th);
-                } else {
-                    interactiveTiles = {RenderTile{0u, 0u, activeW, activeH}};
-                }
-                interactiveTileIdx = 0u;
-            } else if (displayChanged) {
-                integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH, interSettings,
-                                               false, false);
-                displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-            }
-
-            if (interactiveTileIdx < interactiveTiles.size()) {
-                RenderTile tile = interactiveTiles[interactiveTileIdx];
-                SampleStats st = integrator.RenderTileSamples(sceneRes, snap.camera, interSettings,
-                                                              tile, completedSpp, 1u);
-                float frac = static_cast<float>(tile.w * tile.h) /
-                             static_cast<float>(std::max(1u, activeW * activeH));
-                float fullInterMs = (frac > 1e-6f) ? (st.gpuTimeMs / frac) : st.gpuTimeMs;
-                emaInterMs =
-                    hasInterTiming ? (0.6f * emaInterMs + 0.4f * fullInterMs) : fullInterMs;
-                hasInterTiming = true;
-
-                float targetInterMs = std::min(snap.targetSliceMs, 10.0f);
-                if (fullInterMs > targetInterMs * 1.35f && scaleIdx < maxScaleIdx) {
-                    ++scaleIdx;
-                    fastInteractiveStreak = 0;
-                } else if (fullInterMs < targetInterMs * 0.55f && scaleIdx > 0) {
-                    if (++fastInteractiveStreak >= 3) {
-                        --scaleIdx;
-                        fastInteractiveStreak = 0;
-                    }
-                } else {
-                    fastInteractiveStreak = 0;
-                }
-
-                integrator.ResolveAOVsAsync();
-                bool interDenoised = false;
-                if (snap.enableDenoise && denoiser.UsingOptiX() && interactiveTiles.size() == 1u) {
-                    if (denoiser.Denoise(activeW, activeH, integrator.Film().linearColor.Data(),
-                                         integrator.Film().linearAlbedo.Data(),
-                                         integrator.Film().linearNormal.Data(),
-                                         integrator.Film().denoisedColor.Data(), renderStream,
-                                         integrator.Film().linearMotion.Data(), !hasTemporalDenoise,
-                                         0.0f, true)) {
-                        interDenoised = true;
-                        hasTemporalDenoise = true;
-                        integrator.SyncMotionCamera();
-                    }
-                }
-                RenderSettings dispInterSettings = interSettings;
-                if (interDenoised && snap.settings.aovMode == AOVViewMode::kDenoised) {
-                    dispInterSettings.aovMode = AOVViewMode::kDenoised;
-                }
-                integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH, dispInterSettings,
-                                               interDenoised, false);
-                displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-
-                ++interactiveTileIdx;
-                if (interactiveTileIdx >= interactiveTiles.size()) {
-                    ++completedSpp;
-                    integrator.SetCompletedSampleCount(completedSpp);
-                }
-
-                {
-                    std::lock_guard<std::mutex> lock(telem.mtx);
-                    telem.completedSpp = completedSpp;
-                    telem.activeWidth = activeW;
-                    telem.activeHeight = activeH;
-                    telem.activeTileIdx = interactiveTileIdx;
-                    telem.activeTileCount = static_cast<uint32_t>(interactiveTiles.size());
-                    telem.activeBounce = 0;
-                    telem.maxBounce = 0;
-                    telem.modeLabel = "Interactive";
-                    telem.lastSliceMs = st.gpuTimeMs;
-                    telem.mraysPerSec = st.mraysPerSec;
-                    telem.hasDenoised = interDenoised;
-                    if (interDenoised) {
-                        telem.denoiseMs = denoiser.LastDenoiseMs();
-                    }
-                }
-            } else if (completedSpp < 4u && interactiveTiles.size() == 1u) {
-                // Smoothly refine slightly during brief pauses inside the 150ms settle window
-                interactiveTileIdx = 0u;
-            } else {
-                std::unique_lock<std::mutex> lock(ctrl.mtx);
-                ctrl.cv.wait_for(lock, std::chrono::milliseconds(5), [&]() {
-                    return ctrl.shutdown || ctrl.camGen != seenCamGen ||
-                           ctrl.renderResetGen != seenResetGen || !ctrl.commands.empty();
-                });
-            }
+            StepInteractivePass(ctx, snap, displayChanged);
             continue;
         }
 
-        // 5. Full-Resolution Progressive Refinement (Batched, Bounce-Sliced, or Coarse Tiled)
-        bool needResetFull = inInteractiveMode || (snap.camGen != seenCamGen) ||
-                             (snap.renderResetGen != seenResetGen);
-        if (needResetFull) {
-            if (snap.renderResetGen != seenResetGen) {
-                resetEmaTimings(false);
-                hasTemporalDenoise = false;
-                denoiser.ResetTemporalHistory();
-                integrator.ClearRestirHistoryAsync();
-            }
-            inInteractiveMode = false;
-            seenCamGen = snap.camGen;
-            seenResetGen = snap.renderResetGen;
-            activeW = fullW;
-            activeH = fullH;
-            integrator.SetActiveResolution(fullW, fullH);
-            integrator.ResetFilmAsync();
-            resetProgressiveState(false, true);
-            {
-                std::lock_guard<std::mutex> lock(telem.mtx);
-                telem.convergedPixels = 0u;
-                telem.totalPixels = fullW * fullH;
-                telem.allConverged = false;
-            }
-        } else if (displayChanged) {
-            if (filmDirtyForResolve && currentDepth == 0 && tilePlan.empty()) {
-                integrator.ResolveAOVsAsync();
-                filmDirtyForResolve = false;
-            }
-            bool preserveEmpty = (completedSpp == 0u && activeW == fullW && activeH == fullH);
-            integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH, snap.settings,
-                                           hasDenoised, preserveEmpty);
-            displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-            lastPublishTime = std::chrono::steady_clock::now();
-            hasPendingTilePublish = false;
-        }
-
-        if (snap.settings.adaptiveThreshold > 0.0f && currentDepth == 0 && tilePlan.empty()) {
-            bool repConv = false;
-            {
-                std::lock_guard<std::mutex> lock(telem.mtx);
-                repConv = telem.allConverged;
-            }
-            if (repConv) {
-                if (filmDirtyForResolve) {
-                    integrator.ResolveAOVsAsync();
-                    integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH, snap.settings,
-                                                   hasDenoised, false);
-                    displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-                    lastPublishTime = std::chrono::steady_clock::now();
-                    filmDirtyForResolve = false;
-                }
-                {
-                    std::lock_guard<std::mutex> lock(telem.mtx);
-                    telem.modeLabel = "Converged (Idle)";
-                }
-                std::unique_lock<std::mutex> lock(ctrl.mtx);
-                ctrl.cv.wait_for(lock, std::chrono::milliseconds(16), [&]() {
-                    return ctrl.shutdown || ctrl.camGen != seenCamGen ||
-                           ctrl.renderResetGen != seenResetGen ||
-                           ctrl.displayGen != seenDisplayGen || ctrl.resizeGen != seenResizeGen ||
-                           !ctrl.commands.empty();
-                });
-                continue;
-            }
-        }
-
-        // Non-blocking AI denoising on settled full-res complete sample boundaries
-        bool denoiseToggledOn = snap.enableDenoise && !prevEnableDenoise;
-        prevEnableDenoise = snap.enableDenoise;
-        auto activeDenoiseDelay =
-            denoiser.UsingOptiX() ? std::chrono::milliseconds(0) : kDenoiseSettleDelay;
-        if (snap.enableDenoise && denoiser.IsReady() && currentDepth == 0 && tilePlan.empty() &&
-            completedSpp >= 1u && ((now - snap.lastInteractTime) >= activeDenoiseDelay)) {
-            bool atMilestone =
-                denoiser.UsingOptiX()
-                    ? ((completedSpp == 1u) || (completedSpp == 2u) || (completedSpp == 4u) ||
-                       (completedSpp == 8u) || (completedSpp == 16u) ||
-                       (completedSpp - lastDenoisedSpp >= 4u &&
-                        (now - lastDenoiseTime) >= std::chrono::milliseconds(200)))
-                    : ((completedSpp == 1u) || (completedSpp == 4u) || (completedSpp == 8u) ||
-                       (completedSpp == 16u) ||
-                       (completedSpp - lastDenoisedSpp >= 16u &&
-                        (now - lastDenoiseTime) >= std::chrono::milliseconds(1000)));
-            bool shouldDenoise =
-                !hasDenoised || denoiseToggledOn || (completedSpp > lastDenoisedSpp && atMilestone);
-            if (shouldDenoise) {
-                {
-                    std::lock_guard<std::mutex> lock(telem.mtx);
-                    telem.modeLabel = "Denoising";
-                }
-                if (filmDirtyForResolve) {
-                    integrator.ResolveAOVsAsync();
-                    filmDirtyForResolve = false;
-                }
-                if (!denoiser.UsingOptiX()) {
-                    CUDA_CHECK(cudaStreamSynchronize(renderStream));
-                }
-                bool ok = denoiser.Denoise(
-                    fullW, fullH, integrator.Film().linearColor.Data(),
-                    integrator.Film().linearAlbedo.Data(), integrator.Film().linearNormal.Data(),
-                    integrator.Film().denoisedColor.Data(), renderStream,
-                    integrator.Film().linearMotion.Data(), !hasTemporalDenoise);
-                ControlSnapshot postSnap = ReadControlSnapshot(ctrl);
-                bool stillValid = !postSnap.shutdown && postSnap.camGen == seenCamGen &&
-                                  postSnap.renderResetGen == seenResetGen &&
-                                  postSnap.resizeGen == seenResizeGen;
-                if (stillValid && ok) {
-                    hasDenoised = true;
-                    hasTemporalDenoise = true;
-                    integrator.SyncMotionCamera();
-                    lastDenoisedSpp = completedSpp;
-                    lastDenoiseTime = std::chrono::steady_clock::now();
-                    integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH,
-                                                   postSnap.settings, true, false);
-                    displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-                    lastPublishTime = std::chrono::steady_clock::now();
-                    hasPendingTilePublish = false;
-                    {
-                        std::lock_guard<std::mutex> lock(telem.mtx);
-                        telem.denoiseMs = denoiser.LastDenoiseMs();
-                        telem.hasDenoised = true;
-                    }
-                }
-                continue;
-            }
-        }
-
-        const RenderTile fullTile{0u, 0u, fullW, fullH};
-
-        // Cold-start Sample 0: measure bounce 0 at full 100% wavefront width
-        if (!hasFullResTiming && currentDepth == 0 && tilePlan.empty()) {
-            SampleStats st = integrator.RenderTileBounceRange(sceneRes, snap.camera, snap.settings,
-                                                              fullTile, completedSpp, 0, 1);
-            emaBounceMs = st.gpuTimeMs;
-            hasBounceTiming = true;
-            sampleGpuMsAccum = st.gpuTimeMs;
-            sampleRaysAccum = st.raysTraced;
-            currentDepth = 1;
-
-            if (currentDepth >= snap.settings.maxDepth) {
-                ++completedSpp;
-                integrator.SetCompletedSampleCount(completedSpp);
-                emaFullResMs = sampleGpuMsAccum;
-                hasFullResTiming = true;
-                emaBounceMs =
-                    emaFullResMs / static_cast<float>(std::max(1, snap.settings.maxDepth));
-
-                integrator.ResolveAOVsAsync();
-                integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH, snap.settings,
-                                               hasDenoised, false);
-                displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-                lastPublishTime = std::chrono::steady_clock::now();
-                filmDirtyForResolve = false;
-
-                currentDepth = 0;
-                sampleGpuMsAccum = 0.0f;
-                sampleRaysAccum = 0ull;
-
-                std::lock_guard<std::mutex> lock(telem.mtx);
-                telem.completedSpp = completedSpp;
-                telem.activeWidth = fullW;
-                telem.activeHeight = fullH;
-                telem.activeTileIdx = 1u;
-                telem.activeTileCount = 1u;
-                telem.activeBounce = 0;
-                telem.maxBounce = 0;
-                telem.modeLabel = "Full Frame";
-                telem.lastSliceMs = st.gpuTimeMs;
-                telem.estFullResMs = emaFullResMs;
-                telem.mraysPerSec = st.mraysPerSec;
-                telem.hasDenoised = hasDenoised;
-            } else {
-                emaFullResMs = st.gpuTimeMs * static_cast<float>(snap.settings.maxDepth);
-                std::lock_guard<std::mutex> lock(telem.mtx);
-                telem.completedSpp = completedSpp;
-                telem.activeWidth = fullW;
-                telem.activeHeight = fullH;
-                telem.activeTileIdx = 1u;
-                telem.activeTileCount = 1u;
-                telem.activeBounce = currentDepth;
-                telem.maxBounce = snap.settings.maxDepth;
-                telem.modeLabel = "Bounce-Sliced";
-                telem.lastSliceMs = st.gpuTimeMs;
-                telem.estFullResMs = emaFullResMs;
-                telem.mraysPerSec = st.mraysPerSec;
-                telem.hasDenoised = hasDenoised;
-            }
-            continue;
-        }
-
-        // Tier 1: Full-frame dynamic batching (fast/medium scenes)
-        if (hasFullResTiming && currentDepth == 0 && tilePlan.empty() &&
-            emaFullResMs <= snap.targetSliceMs) {
-            uint32_t batch =
-                (completedSpp == 0u)
-                    ? 1u
-                    : std::clamp(static_cast<uint32_t>(std::round(snap.targetSliceMs /
-                                                                  std::max(0.25f, emaFullResMs))),
-                                 1u, 16u);
-            SampleStats st = integrator.RenderTileSamples(sceneRes, snap.camera, snap.settings,
-                                                          fullTile, completedSpp, batch);
-            completedSpp += st.completedSamples;
-            integrator.SetCompletedSampleCount(completedSpp);
-
-            uint32_t effBatch = std::max(1u, st.completedSamples);
-            float perSampleMs = st.gpuTimeMs / static_cast<float>(effBatch);
-            emaFullResMs = 0.7f * emaFullResMs + 0.3f * perSampleMs;
-            emaBounceMs = emaFullResMs / static_cast<float>(std::max(1, snap.settings.maxDepth));
-
-            auto publishNowTime = std::chrono::steady_clock::now();
-            if (completedSpp <= 2u || st.allConverged ||
-                (publishNowTime - lastPublishTime) >= std::chrono::milliseconds(33)) {
-                integrator.ResolveAOVsAsync();
-                integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH, snap.settings,
-                                               hasDenoised, false);
-                displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-                lastPublishTime = publishNowTime;
-                filmDirtyForResolve = false;
-            } else {
-                filmDirtyForResolve = true;
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(telem.mtx);
-                telem.completedSpp = completedSpp;
-                telem.activeWidth = fullW;
-                telem.activeHeight = fullH;
-                telem.activeTileIdx = 1u;
-                telem.activeTileCount = 1u;
-                telem.activeBounce = 0;
-                telem.maxBounce = 0;
-                telem.modeLabel = (effBatch > 1u) ? ("Batched x" + std::to_string(effBatch))
-                                                  : std::string("Full Frame");
-                telem.lastSliceMs = st.gpuTimeMs;
-                telem.estFullResMs = emaFullResMs;
-                telem.mraysPerSec = st.mraysPerSec;
-                telem.hasDenoised = hasDenoised;
-                telem.convergedPixels = st.convergedPixels;
-                telem.totalPixels = st.totalPixels;
-                telem.allConverged = st.allConverged;
-            }
-            continue;
-        }
-
-        // Tier 2: Full-frame bounce-step slicing (heavy scenes, 100% wavefront width)
-        if (tilePlan.empty() && (currentDepth > 0 || emaBounceMs <= snap.targetSliceMs * 1.5f ||
-                                 fullW * fullH <= 262144u)) {
-            int prevDepth = currentDepth;
-            int bouncesPerSlice = std::clamp(
-                static_cast<int>(std::floor(snap.targetSliceMs / std::max(0.5f, emaBounceMs))), 1,
-                snap.settings.maxDepth);
-            int endDepth = std::min(prevDepth + bouncesPerSlice, snap.settings.maxDepth);
-
-            SampleStats st = integrator.RenderTileBounceRange(
-                sceneRes, snap.camera, snap.settings, fullTile, completedSpp, prevDepth, endDepth);
-            sampleGpuMsAccum += st.gpuTimeMs;
-            sampleRaysAccum += st.raysTraced;
-            currentDepth = endDepth;
-
-            float slicePerBounce =
-                st.gpuTimeMs / static_cast<float>(std::max(1, endDepth - prevDepth));
-            emaBounceMs =
-                hasBounceTiming ? (0.7f * emaBounceMs + 0.3f * slicePerBounce) : slicePerBounce;
-            hasBounceTiming = true;
-
-            if (currentDepth >= snap.settings.maxDepth) {
-                ++completedSpp;
-                integrator.SetCompletedSampleCount(completedSpp);
-
-                float sampleMrays =
-                    (sampleGpuMsAccum > 0.0f)
-                        ? (static_cast<float>(sampleRaysAccum) / (sampleGpuMsAccum * 1000.0f))
-                        : st.mraysPerSec;
-                emaFullResMs = hasFullResTiming ? (0.7f * emaFullResMs + 0.3f * sampleGpuMsAccum)
-                                                : sampleGpuMsAccum;
-                hasFullResTiming = true;
-                emaBounceMs =
-                    emaFullResMs / static_cast<float>(std::max(1, snap.settings.maxDepth));
-
-                auto publishNowTime = std::chrono::steady_clock::now();
-                if (completedSpp <= 2u ||
-                    (publishNowTime - lastPublishTime) >= std::chrono::milliseconds(33)) {
-                    integrator.ResolveAOVsAsync();
-                    integrator.TonemapToRGBA8Async(resolvedRgba.Data(), fullW, fullH, snap.settings,
-                                                   hasDenoised, false);
-                    displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-                    lastPublishTime = publishNowTime;
-                    filmDirtyForResolve = false;
-                } else {
-                    filmDirtyForResolve = true;
-                }
-
-                float finishedSampleMs = sampleGpuMsAccum;
-                currentDepth = 0;
-                sampleGpuMsAccum = 0.0f;
-                sampleRaysAccum = 0ull;
-
-                std::lock_guard<std::mutex> lock(telem.mtx);
-                telem.completedSpp = completedSpp;
-                telem.activeWidth = fullW;
-                telem.activeHeight = fullH;
-                telem.activeTileIdx = 1u;
-                telem.activeTileCount = 1u;
-                telem.activeBounce = 0;
-                telem.maxBounce = 0;
-                telem.modeLabel = "Full-Res (Sliced)";
-                telem.lastSliceMs = finishedSampleMs;
-                telem.estFullResMs = emaFullResMs;
-                telem.mraysPerSec = sampleMrays;
-                telem.hasDenoised = hasDenoised;
-                telem.convergedPixels = st.convergedPixels;
-                telem.totalPixels = st.totalPixels;
-                telem.allConverged = st.allConverged;
-            } else {
-                std::lock_guard<std::mutex> lock(telem.mtx);
-                telem.completedSpp = completedSpp;
-                telem.activeWidth = fullW;
-                telem.activeHeight = fullH;
-                telem.activeTileIdx = 1u;
-                telem.activeTileCount = 1u;
-                telem.activeBounce = currentDepth;
-                telem.maxBounce = snap.settings.maxDepth;
-                telem.modeLabel = "Bounce-Sliced";
-                telem.lastSliceMs = st.gpuTimeMs;
-                telem.estFullResMs = emaFullResMs;
-                if (completedSpp == 0u) {
-                    telem.mraysPerSec = st.mraysPerSec;
-                }
-                telem.hasDenoised = hasDenoised;
-            }
-            continue;
-        }
-
-        // Tier 3: Coarse spatial tiling + bounce slicing (only when a single bounce exceeds budget)
-        if (tilePlan.empty()) {
-            constexpr uint32_t kMinTilePixels = 262144u;
-            uint32_t maxTilesByFloor = std::max(2u, (fullW * fullH) / kMinTilePixels);
-            uint32_t desiredTiles = std::clamp(
-                static_cast<uint32_t>(std::ceil(emaBounceMs / std::max(1.0f, snap.targetSliceMs))),
-                2u, maxTilesByFloor);
-            float aspect = static_cast<float>(fullW) / static_cast<float>(std::max(1u, fullH));
-            uint32_t tilesY =
-                std::max(1u, static_cast<uint32_t>(std::round(std::sqrt(
-                                 static_cast<float>(desiredTiles) / std::max(0.1f, aspect)))));
-            uint32_t tilesX = std::max(1u, (desiredTiles + tilesY - 1u) / tilesY);
-            uint32_t tw = std::max(64u, ((fullW + tilesX - 1u) / tilesX + 15u) & ~15u);
-            uint32_t th = std::max(64u, ((fullH + tilesY - 1u) / tilesY + 15u) & ~15u);
-            tilePlan = BuildCenterOutTiles(fullW, fullH, tw, th);
-            currentTileIdx = 0u;
-            tileDepth = 0;
-            sampleGpuMsAccum = 0.0f;
-            sampleRaysAccum = 0ull;
-        }
-
-        if (!tilePlan.empty() && currentTileIdx < tilePlan.size()) {
-            RenderTile tile = tilePlan[currentTileIdx];
-            float tileFrac = static_cast<float>(tile.w * tile.h) /
-                             static_cast<float>(std::max(1u, fullW * fullH));
-            float estTileBounceMs = std::max(0.5f, emaBounceMs * tileFrac);
-            int bouncesPerTile =
-                std::clamp(static_cast<int>(std::floor(snap.targetSliceMs / estTileBounceMs)), 1,
-                           snap.settings.maxDepth);
-            int prevDepth = tileDepth;
-            int endDepth = std::min(prevDepth + bouncesPerTile, snap.settings.maxDepth);
-
-            SampleStats st = integrator.RenderTileBounceRange(
-                sceneRes, snap.camera, snap.settings, tile, completedSpp, prevDepth, endDepth);
-            sampleGpuMsAccum += st.gpuTimeMs;
-            sampleRaysAccum += st.raysTraced;
-            tileDepth = endDepth;
-
-            uint32_t reportedTileIdx = currentTileIdx + 1u;
-            uint32_t reportedTileCount = static_cast<uint32_t>(tilePlan.size());
-
-            if (tileDepth >= snap.settings.maxDepth) {
-                integrator.ResolveAOVsTileAsync(tile);
-                integrator.TonemapTileToRGBA8Async(resolvedRgba.Data(), tile, snap.settings,
-                                                   hasDenoised);
-                ++currentTileIdx;
-                tileDepth = 0;
-
-                auto publishNowTime = std::chrono::steady_clock::now();
-                if (completedSpp == 0u || currentTileIdx >= tilePlan.size() ||
-                    (publishNowTime - lastPublishTime) >= std::chrono::milliseconds(33)) {
-                    displayExchange.PublishFrame(resolvedRgba, fullW, fullH, renderStream);
-                    lastPublishTime = publishNowTime;
-                    hasPendingTilePublish = false;
-                } else {
-                    hasPendingTilePublish = true;
-                }
-
-                if (currentTileIdx >= tilePlan.size()) {
-                    ++completedSpp;
-                    integrator.SetCompletedSampleCount(completedSpp);
-
-                    float sampleMrays =
-                        (sampleGpuMsAccum > 0.0f)
-                            ? (static_cast<float>(sampleRaysAccum) / (sampleGpuMsAccum * 1000.0f))
-                            : st.mraysPerSec;
-                    emaFullResMs = 0.7f * emaFullResMs + 0.3f * sampleGpuMsAccum;
-                    emaBounceMs =
-                        emaFullResMs / static_cast<float>(std::max(1, snap.settings.maxDepth));
-
-                    float finishedSampleMs = sampleGpuMsAccum;
-                    currentTileIdx = 0u;
-                    tilePlan.clear();
-                    sampleGpuMsAccum = 0.0f;
-                    sampleRaysAccum = 0ull;
-
-                    std::lock_guard<std::mutex> lock(telem.mtx);
-                    telem.completedSpp = completedSpp;
-                    telem.activeWidth = fullW;
-                    telem.activeHeight = fullH;
-                    telem.activeTileIdx = reportedTileIdx;
-                    telem.activeTileCount = reportedTileCount;
-                    telem.activeBounce = 0;
-                    telem.maxBounce = 0;
-                    telem.modeLabel = "Coarse Tiled";
-                    telem.lastSliceMs = finishedSampleMs;
-                    telem.estFullResMs = emaFullResMs;
-                    telem.mraysPerSec = sampleMrays;
-                    telem.hasDenoised = hasDenoised;
-                    telem.convergedPixels = st.convergedPixels;
-                    telem.totalPixels = st.totalPixels;
-                    telem.allConverged = st.allConverged;
-                    continue;
-                }
-            }
-
-            {
-                std::lock_guard<std::mutex> lock(telem.mtx);
-                telem.completedSpp = completedSpp;
-                telem.activeWidth = fullW;
-                telem.activeHeight = fullH;
-                telem.activeTileIdx = reportedTileIdx;
-                telem.activeTileCount = reportedTileCount;
-                telem.activeBounce = tileDepth;
-                telem.maxBounce = snap.settings.maxDepth;
-                telem.modeLabel = "Coarse Tiled";
-                telem.lastSliceMs = st.gpuTimeMs;
-                telem.estFullResMs = emaFullResMs;
-                if (completedSpp == 0u) {
-                    telem.mraysPerSec = st.mraysPerSec;
-                }
-                telem.hasDenoised = hasDenoised;
-            }
-        }
+        StepFullResProgressive(ctx, snap, now, displayChanged);
     }
 
     CUDA_CHECK(cudaStreamSynchronize(renderStream));
     CUDA_CHECK(cudaStreamDestroy(renderStream));
 }
 
+struct PreviewUiState {
+    static constexpr uint32_t kMaxTexResChoices[5] = {0u, 4096u, 2048u, 1024u, 512u};
+
+    bool vsyncEnabled = true;
+    int activeCamIdx = 0;
+    BuiltinSceneId currentSceneId = BuiltinSceneId::kCornell;
+    int maxTexResIdx = 0;
+    uint32_t currentMaxTexRes = 0;
+    bool useBvhCache = false;
+
+    char scenePathBuf[512]{};
+    char envPathBuf[512]{};
+
+    float envIntensity = 1.0f;
+    float envRotDeg = 0.0f;
+    bool enableDenoise = false;
+    int denoiserIdx = 0;
+    bool adaptiveEnabled = false;
+    float adaptiveThresh = 0.015f;
+    bool pauseRender = false;
+    bool dynamicInteractive = true;
+    float targetSliceMs = 20.0f;
+    int interactiveMaxDepth = 3;
+    float minInteractiveScale = 0.25f;
+    RenderSettings settings;
+
+    int animClipIdx = 0;
+    int skinningMode = 0;
+    float animTime = 0.0f;
+
+    int subdivSchemeIdx = 0;
+    int subdivLevels = 0;
+    bool adaptiveSubdiv = false;
+    float adaptiveTargetPx = 4.0f;
+    char dispMapBuf[260]{};
+    float dispScale = 0.0f;
+    float dispMidlevel = 0.5f;
+    bool dispVector = false;
+
+    double lastMouseX = 0.0;
+    double lastMouseY = 0.0;
+    bool mouseInit = false;
+
+    void InitializeFrom(const LaunchOptions& opts, const RenderSettings& initialSettings) {
+        currentSceneId = opts.initialScene;
+        currentMaxTexRes = opts.maxTexRes;
+        maxTexResIdx = 0;
+        for (int i = 0; i < 5; ++i) {
+            if (opts.maxTexRes == kMaxTexResChoices[i]) {
+                maxTexResIdx = i;
+                break;
+            }
+        }
+        useBvhCache = !opts.bvhCachePath.empty();
+        if (!opts.sceneFiles.empty()) {
+            std::snprintf(scenePathBuf, sizeof(scenePathBuf), "%s",
+                          opts.sceneFiles.front().c_str());
+        }
+        std::snprintf(envPathBuf, sizeof(envPathBuf), "%s", opts.lighting.envMapPath.c_str());
+
+        envIntensity = opts.lighting.envIntensity.value_or(1.0f);
+        envRotDeg = opts.lighting.envRotDeg.value_or(0.0f);
+        enableDenoise = opts.enableDenoise;
+        denoiserIdx = EnumDescriptorIndex(kDenoiserBackendPrefDescriptors, opts.denoiserPref);
+        adaptiveEnabled = (opts.render.adaptiveThreshold > 0.0f);
+        adaptiveThresh =
+            (opts.render.adaptiveThreshold > 0.0f) ? opts.render.adaptiveThreshold : 0.015f;
+        settings = initialSettings;
+
+        skinningMode =
+            EnumDescriptorIndex(kSkinningModeDescriptors, opts.geometryOverrides.skinningMode);
+        animTime = opts.animTime;
+        subdivSchemeIdx =
+            EnumDescriptorIndex(kSubdivSchemeDescriptors, opts.geometryOverrides.subdivScheme);
+        subdivLevels = static_cast<int>(opts.geometryOverrides.subdivLevels);
+        adaptiveSubdiv = opts.geometryOverrides.adaptiveSubdiv;
+        adaptiveTargetPx = opts.geometryOverrides.adaptiveTargetPx;
+        std::snprintf(dispMapBuf, sizeof(dispMapBuf), "%s",
+                      opts.geometryOverrides.displacementMap.c_str());
+        dispScale = opts.geometryOverrides.displacementScale;
+        dispMidlevel = opts.geometryOverrides.displacementMidlevel;
+        dispVector = opts.geometryOverrides.displacementVector;
+    }
+};
+
+struct UiFrameMutations {
+    bool camChanged = false;
+    bool resetChanged = false;
+    bool displayChanged = false;
+    bool envChanged = false;
+    bool sliderInteracting = false;
+    std::vector<RenderCommand> pendingCmds;
+};
+
+void HandleViewportInput(GLFWwindow* window, const ImGuiIO& io, OrbitCameraController& camCtrl,
+                         PreviewUiState& ui, float dt, bool* camChanged, bool* isInteractingNow) {
+    double mx = 0.0;
+    double my = 0.0;
+    glfwGetCursorPos(window, &mx, &my);
+    if (!ui.mouseInit) {
+        ui.lastMouseX = mx;
+        ui.lastMouseY = my;
+        ui.mouseInit = true;
+    }
+    const double dx = mx - ui.lastMouseX;
+    const double dy = my - ui.lastMouseY;
+    ui.lastMouseX = mx;
+    ui.lastMouseY = my;
+
+    if (!io.WantCaptureMouse) {
+        if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS) {
+            *isInteractingNow = true;
+            if (dx != 0.0 || dy != 0.0) {
+                camCtrl.yaw -= static_cast<float>(dx) * 0.005f;
+                camCtrl.pitch =
+                    Clamp(camCtrl.pitch + static_cast<float>(dy) * 0.005f, -1.45f, 1.45f);
+                *camChanged = true;
+            }
+        }
+        if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) {
+            *isInteractingNow = true;
+            if (dx != 0.0 || dy != 0.0) {
+                CameraParams cur = camCtrl.Current();
+                Vec3f fwd = Normalize(cur.lookAt - cur.position);
+                Vec3f right = Normalize(Cross(fwd, cur.up));
+                Vec3f up = Cross(right, fwd);
+                float scale = camCtrl.distance * 0.0015f;
+                camCtrl.target +=
+                    (-right * static_cast<float>(dx) + up * static_cast<float>(dy)) * scale;
+                *camChanged = true;
+            }
+        }
+        if (io.MouseWheel != 0.0f) {
+            camCtrl.distance = std::max(0.2f, camCtrl.distance * powf(0.9f, io.MouseWheel));
+            *camChanged = true;
+            *isInteractingNow = true;
+        }
+    }
+
+    if (!io.WantCaptureKeyboard) {
+        float speedMult = 1.0f;
+        if (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
+            glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS) {
+            speedMult = 3.0f;
+        } else if (glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS ||
+                   glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS) {
+            speedMult = 0.25f;
+        }
+        const float speed = 1.6f * camCtrl.distance * speedMult * dt;
+        const CameraParams cur = camCtrl.Current();
+        const Vec3f fwd = Normalize(cur.lookAt - cur.position);
+        const Vec3f right = Normalize(Cross(fwd, cur.up));
+        const Vec3f up = Cross(right, fwd);
+        if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) {
+            camCtrl.target += fwd * speed;
+            *camChanged = true;
+            *isInteractingNow = true;
+        }
+        if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) {
+            camCtrl.target -= fwd * speed;
+            *camChanged = true;
+            *isInteractingNow = true;
+        }
+        if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) {
+            camCtrl.target -= right * speed;
+            *camChanged = true;
+            *isInteractingNow = true;
+        }
+        if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) {
+            camCtrl.target += right * speed;
+            *camChanged = true;
+            *isInteractingNow = true;
+        }
+        if (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS) {
+            camCtrl.target += up * speed;
+            *camChanged = true;
+            *isInteractingNow = true;
+        }
+        if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS) {
+            camCtrl.target -= up * speed;
+            *camChanged = true;
+            *isInteractingNow = true;
+        }
+    }
+
+    if (*camChanged) {
+        camCtrl.modified = true;
+    }
+}
+
+void DrawTelemetryHudSection(const cudaDeviceProp& devProp, const ImGuiIO& io, uint32_t width,
+                             uint32_t height, const TelemetryData& rep, const SceneInfo& scene,
+                             bool adaptiveEnabled) {
+    ImGui::Text("GPU: %s", devProp.name);
+    ImGui::Text("UI: %.1f FPS | Viewport: %u x %u", io.Framerate, width, height);
+    ImGui::Text("Renderer: %s (%u x %u)", rep.modeLabel.c_str(), rep.activeWidth, rep.activeHeight);
+    if (rep.activeTileCount > 1u) {
+        ImGui::Text("SPP: %u (Tile %u/%u) | Slice: %.2f ms (Est: %.1f ms)", rep.completedSpp,
+                    rep.activeTileIdx, rep.activeTileCount, rep.lastSliceMs, rep.estFullResMs);
+    } else if (rep.maxBounce > 0) {
+        ImGui::Text("SPP: %u (Bounce %d/%d) | Slice: %.2f ms (Est: %.1f ms)", rep.completedSpp,
+                    rep.activeBounce, rep.maxBounce, rep.lastSliceMs, rep.estFullResMs);
+    } else {
+        ImGui::Text("SPP: %u | Sample: %.2f ms", rep.completedSpp, rep.lastSliceMs);
+    }
+    ImGui::Text("Throughput: %.2f Mrays/s", rep.mraysPerSec);
+    if (adaptiveEnabled && rep.totalPixels > 0u) {
+        float pct =
+            100.0f * static_cast<float>(rep.convergedPixels) / static_cast<float>(rep.totalPixels);
+        ImGui::Text("Adaptive: %.1f%% converged (%u/%u)%s", pct, rep.convergedPixels,
+                    rep.totalPixels, rep.allConverged ? " [Done]" : "");
+    }
+
+    if (scene.sceneRevision > 0u) {
+        ImGui::Text("%s: %u nodes, %u tris (%.1f ms%s)", scene.backendName.c_str(),
+                    scene.bvhStats.nodeCount, scene.bvhStats.triCount, scene.bvhStats.buildTimeMs,
+                    scene.loadedFromCache ? ", cached" : "");
+        if (scene.isTwoLevel) {
+            ImGui::Text("TLAS: %u instances (%u unique -> %u eff)", scene.instanceCount,
+                        scene.uniqueTriCount, scene.bvhStats.triCount);
+        }
+        const double texMb = static_cast<double>(scene.textureVramBytes) / (1024.0 * 1024.0);
+        ImGui::Text("Lights: %u (+%u punctual) | Tex: %u (%.1f MB)", scene.lightCount,
+                    scene.punctualLightCount, scene.textureCount, texMb);
+        const char* envMode = scene.hasEnvMap ? "HDR" : (scene.enableSky ? "Sky" : "None");
+        ImGui::Text("Env: %s | Denoiser: %s (%.1f ms)", envMode, rep.denoiseBackend.c_str(),
+                    rep.denoiseMs);
+    } else {
+        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Building initial scene...");
+    }
+}
+
+void DrawSceneControlsSection(const TelemetryData& rep, const SceneInfo& scene,
+                              OrbitCameraController& camCtrl, PreviewUiState& ui,
+                              UiFrameMutations& mut) {
+    ImGui::BeginDisabled(rep.isBusyLoading);
+#if defined(PBRT_HAS_OPTIX)
+    const char* backendLabels[] = {"OptiX (RT Cores)", "CWBVH8 (CUDA)"};
+    int backendIdx = scene.usingOptix ? 0 : 1;
+    if (ImGui::Combo("Ray Backend", &backendIdx, backendLabels, 2)) {
+        RenderCommand c;
+        c.type = RenderCommandType::kSwitchBackend;
+        c.backend = (backendIdx == 0) ? RayTraceBackend::kOptiX : RayTraceBackend::kCWBVH8;
+        c.path = ui.scenePathBuf;
+        c.useBvhCache = ui.useBvhCache;
+        mut.pendingCmds.push_back(std::move(c));
+    }
+#endif
+    constexpr auto kSceneNames = EnumUiLabels(kBuiltinSceneDescriptors);
+    int scIdx = EnumDescriptorIndex(kBuiltinSceneDescriptors, ui.currentSceneId);
+    if (ImGui::Combo("Builtin Scene", &scIdx, kSceneNames.data(),
+                     static_cast<int>(kSceneNames.size()))) {
+        ui.currentSceneId = kBuiltinSceneDescriptors[static_cast<size_t>(scIdx)].value;
+        RenderCommand c;
+        c.type = RenderCommandType::kLoadBuiltin;
+        c.builtinId = ui.currentSceneId;
+        c.maxTexRes = ui.currentMaxTexRes;
+        mut.pendingCmds.push_back(std::move(c));
+    }
+    if (scene.hasAnimation) {
+        auto pushAnimCmd = [&]() {
+            RenderCommand c;
+            c.type = RenderCommandType::kSetAnimTime;
+            c.animTime = ui.animTime;
+            c.animClipIdx = ui.animClipIdx;
+            c.skinningMode = ui.skinningMode;
+            mut.pendingCmds.push_back(std::move(c));
+        };
+        if (scene.animClipNames.size() > 1u) {
+            std::vector<const char*> clipCStrs;
+            clipCStrs.reserve(scene.animClipNames.size());
+            for (const std::string& nm : scene.animClipNames) {
+                clipCStrs.push_back(nm.c_str());
+            }
+            if (ImGui::Combo("Anim Clip", &ui.animClipIdx, clipCStrs.data(),
+                             static_cast<int>(clipCStrs.size()))) {
+                pushAnimCmd();
+            }
+        }
+        constexpr auto kSkinModes = EnumUiLabels(kSkinningModeDescriptors);
+        if (ImGui::Combo("Skinning", &ui.skinningMode, kSkinModes.data(),
+                         static_cast<int>(kSkinModes.size()))) {
+            pushAnimCmd();
+        }
+        float maxT = std::max(0.1f, scene.animDuration);
+        if (ImGui::SliderFloat("Anim Time", &ui.animTime, 0.0f, maxT, "%.2f s")) {
+            pushAnimCmd();
+        }
+    }
+    ImGui::InputText("Scene File", ui.scenePathBuf, sizeof(ui.scenePathBuf));
+    if (ImGui::Button("Load")) {
+        RenderCommand c;
+        c.type = RenderCommandType::kLoadFile;
+        c.path = ui.scenePathBuf;
+        c.envPath = ui.envPathBuf;
+        c.maxTexRes = ui.currentMaxTexRes;
+        c.useBvhCache = ui.useBvhCache;
+        mut.pendingCmds.push_back(std::move(c));
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Append")) {
+        RenderCommand c;
+        c.type = RenderCommandType::kAppendFile;
+        c.path = ui.scenePathBuf;
+        c.maxTexRes = ui.currentMaxTexRes;
+        mut.pendingCmds.push_back(std::move(c));
+    }
+    const char* kMaxTexResLabels[] = {"Native", "4096", "2048", "1024", "512"};
+    if (ImGui::Combo("Max Tex Res", &ui.maxTexResIdx, kMaxTexResLabels, 5)) {
+        ui.currentMaxTexRes = PreviewUiState::kMaxTexResChoices[ui.maxTexResIdx];
+    }
+    ImGui::Checkbox("Auto BVH Cache", &ui.useBvhCache);
+    if (!scene.cameras.empty()) {
+        std::vector<const char*> camLabels;
+        camLabels.reserve(scene.cameras.size());
+        for (const auto& c : scene.cameras) {
+            camLabels.push_back(c.name.c_str());
+        }
+        if (ImGui::Combo("Scene Camera", &ui.activeCamIdx, camLabels.data(),
+                         static_cast<int>(camLabels.size()))) {
+            camCtrl.Reset(scene.cameras[ui.activeCamIdx].params);
+            mut.camChanged = true;
+        }
+    }
+    ImGui::InputText("Env Map", ui.envPathBuf, sizeof(ui.envPathBuf));
+    ImGui::SameLine();
+    if (ImGui::Button("Set Env")) {
+        RenderCommand c;
+        c.type = RenderCommandType::kLoadEnv;
+        c.path = ui.envPathBuf;
+        mut.pendingCmds.push_back(std::move(c));
+    }
+    ImGui::EndDisabled();
+
+    if (scene.hasEnvMap) {
+        if (ImGui::SliderFloat("Env Intensity", &ui.envIntensity, 0.0f, 5000.0f, "%.2f",
+                               ImGuiSliderFlags_Logarithmic)) {
+            mut.envChanged = true;
+            mut.resetChanged = true;
+        }
+        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+
+        if (ImGui::SliderFloat("Env Rotation", &ui.envRotDeg, -180.0f, 180.0f, "%.1f deg")) {
+            mut.envChanged = true;
+            mut.resetChanged = true;
+        }
+        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+    }
+}
+
+void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo& scene,
+                                      OrbitCameraController& camCtrl, PreviewUiState& ui,
+                                      UiFrameMutations& mut) {
+    if (ImGui::SliderInt("Max Bounces", &ui.settings.maxDepth, 1, 64)) {
+        mut.resetChanged = true;
+    }
+    if (ImGui::SliderInt("Volume Max Depth", &ui.settings.volumeMaxDepth, 0, 64)) {
+        mut.resetChanged = true;
+    }
+    if (ImGui::SliderInt("RR Start Depth", &ui.settings.rrStartDepth, 1, 32)) {
+        mut.resetChanged = true;
+    }
+    if (ImGui::Checkbox("Equiangular Sampling", &ui.settings.enableEquiangular)) {
+        mut.resetChanged = true;
+    }
+
+    if (ImGui::Checkbox("AI Denoise", &ui.enableDenoise)) {
+        mut.displayChanged = true;
+        if (ui.enableDenoise && ui.settings.aovMode == AOVViewMode::kBeauty) {
+            ui.settings.aovMode = AOVViewMode::kDenoised;
+        } else if (!ui.enableDenoise && ui.settings.aovMode == AOVViewMode::kDenoised) {
+            ui.settings.aovMode = AOVViewMode::kBeauty;
+        }
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("Pause", &ui.pauseRender);
+    ImGui::SameLine();
+    if (ImGui::Checkbox("VSync (UI)", &ui.vsyncEnabled)) {
+        glfwSwapInterval(ui.vsyncEnabled ? 1 : 0);
+    }
+    constexpr auto kDenoiserNames = EnumUiLabels(kDenoiserBackendPrefDescriptors);
+    if (ImGui::Combo("Denoiser", &ui.denoiserIdx, kDenoiserNames.data(),
+                     static_cast<int>(kDenoiserNames.size()))) {
+        RenderCommand c;
+        c.type = RenderCommandType::kSwitchDenoiser;
+        c.denoiserPref = kDenoiserBackendPrefDescriptors[static_cast<size_t>(ui.denoiserIdx)].value;
+        mut.pendingCmds.push_back(std::move(c));
+    }
+    if (ImGui::Checkbox("ReSTIR DI", &ui.settings.enableRestirDI)) {
+        mut.resetChanged = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("ReSTIR GI", &ui.settings.enableRestirGI)) {
+        mut.resetChanged = true;
+    }
+    if (ImGui::Checkbox("Path Guiding", &ui.settings.enablePathGuiding)) {
+        mut.resetChanged = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("SMS Caustics", &ui.settings.enableSmsCaustics)) {
+        mut.resetChanged = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("Hero Spectral", &ui.settings.enableSpectral)) {
+        mut.resetChanged = true;
+    }
+    if (ImGui::SliderFloat("HDR Bloom", &ui.settings.bloomStrength, 0.0f, 1.0f, "%.2f")) {
+        mut.displayChanged = true;
+    }
+    if (ImGui::Checkbox("Adaptive Sampling", &ui.adaptiveEnabled)) {
+        ui.settings.adaptiveThreshold = ui.adaptiveEnabled ? ui.adaptiveThresh : 0.0f;
+        mut.resetChanged = true;
+    }
+    if (ui.adaptiveEnabled) {
+        if (ImGui::SliderFloat("Adaptive Noise", &ui.adaptiveThresh, 0.005f, 0.05f, "%.3f")) {
+            ui.settings.adaptiveThreshold = ui.adaptiveThresh;
+            mut.resetChanged = true;
+        }
+        int minSppVal = static_cast<int>(ui.settings.adaptiveMinSpp);
+        if (ImGui::SliderInt("Adaptive Min SPP", &minSppVal, 2, 64)) {
+            ui.settings.adaptiveMinSpp = static_cast<uint32_t>(minSppVal);
+            mut.resetChanged = true;
+        }
+    }
+    constexpr auto kSamplerNames = EnumUiLabels(kSamplerTypeDescriptors);
+    int smpIdx = EnumDescriptorIndex(kSamplerTypeDescriptors, ui.settings.samplerType);
+    if (ImGui::Combo("Sampler", &smpIdx, kSamplerNames.data(),
+                     static_cast<int>(kSamplerNames.size()))) {
+        ui.settings.samplerType = kSamplerTypeDescriptors[static_cast<size_t>(smpIdx)].value;
+        mut.resetChanged = true;
+    }
+    if (ImGui::Checkbox("Sort Bounce Rays", &ui.settings.sortRays)) {
+        mut.resetChanged = true;
+    }
+    constexpr auto kFilterNames = EnumUiLabels(kPixelFilterTypeDescriptors);
+    int fltIdx = EnumDescriptorIndex(kPixelFilterTypeDescriptors, ui.settings.pixelFilter);
+    if (ImGui::Combo("Pixel Filter", &fltIdx, kFilterNames.data(),
+                     static_cast<int>(kFilterNames.size()))) {
+        ui.settings.pixelFilter = kPixelFilterTypeDescriptors[static_cast<size_t>(fltIdx)].value;
+        ui.settings.filterRadius = DefaultFilterRadius(ui.settings.pixelFilter);
+        mut.resetChanged = true;
+    }
+    if (ImGui::SliderFloat("Filter Radius", &ui.settings.filterRadius, 0.25f, 3.0f, "%.2f px")) {
+        mut.resetChanged = true;
+    }
+    if (ui.settings.pixelFilter == PixelFilterType::kGaussian) {
+        if (ImGui::SliderFloat("Gaussian Sigma", &ui.settings.filterSigma, 0.15f, 1.5f, "%.2f")) {
+            mut.resetChanged = true;
+        }
+    } else if (ui.settings.pixelFilter == PixelFilterType::kMitchell) {
+        if (ImGui::SliderFloat("Mitchell B", &ui.settings.filterB, 0.0f, 1.0f, "%.2f")) {
+            mut.resetChanged = true;
+        }
+        if (ImGui::SliderFloat("Mitchell C", &ui.settings.filterC, 0.0f, 1.0f, "%.2f")) {
+            mut.resetChanged = true;
+        }
+    }
+    if (ImGui::SliderFloat("Indirect Clamp", &ui.settings.indirectClamp, 0.0f, 50.0f,
+                           "%.1f (0=off)")) {
+        mut.resetChanged = true;
+    }
+
+    if (ImGui::CollapsingHeader("Subdivision & Displacement")) {
+        constexpr auto kSchemeNames = EnumUiLabels(kSubdivSchemeDescriptors);
+        ImGui::Combo("Subdiv Scheme", &ui.subdivSchemeIdx, kSchemeNames.data(),
+                     static_cast<int>(kSchemeNames.size()));
+        ImGui::SliderInt("Subdiv Levels", &ui.subdivLevels, 0, 4);
+        ImGui::Checkbox("Adaptive Screen-Space", &ui.adaptiveSubdiv);
+        if (ui.adaptiveSubdiv) {
+            ImGui::SliderFloat("Target Edge (px)", &ui.adaptiveTargetPx, 1.0f, 32.0f, "%.1f px");
+        }
+        ImGui::InputText("Disp Map", ui.dispMapBuf, sizeof(ui.dispMapBuf));
+        ImGui::SliderFloat("Disp Scale", &ui.dispScale, -1.0f, 2.0f, "%.3f");
+        ImGui::SliderFloat("Disp Midlevel", &ui.dispMidlevel, 0.0f, 1.0f, "%.3f");
+        ImGui::Checkbox("Vector Displacement", &ui.dispVector);
+        if (ImGui::Button("Apply Subdiv / Displace")) {
+            RenderCommand c;
+            c.type = RenderCommandType::kApplySubdivDisplace;
+            c.maxTexRes = ui.currentMaxTexRes;
+            c.geometryOverrides.subdivScheme =
+                kSubdivSchemeDescriptors[static_cast<size_t>(ui.subdivSchemeIdx)].value;
+            c.geometryOverrides.subdivLevels = static_cast<uint32_t>(std::max(0, ui.subdivLevels));
+            c.geometryOverrides.adaptiveSubdiv = ui.adaptiveSubdiv;
+            c.geometryOverrides.adaptiveTargetPx = ui.adaptiveTargetPx;
+            c.geometryOverrides.displacementMap = ui.dispMapBuf;
+            c.geometryOverrides.displacementScale = ui.dispScale;
+            c.geometryOverrides.displacementMidlevel = ui.dispMidlevel;
+            c.geometryOverrides.displacementVector = ui.dispVector;
+            mut.pendingCmds.push_back(std::move(c));
+        }
+    }
+
+    if (ImGui::CollapsingHeader("Interactivity Tuning")) {
+        ImGui::Checkbox("Dynamic Interactivity", &ui.dynamicInteractive);
+        ImGui::SliderFloat("GPU Slice Budget", &ui.targetSliceMs, 4.0f, 60.0f, "%.1f ms");
+        ImGui::SliderInt("Interactive Bounces", &ui.interactiveMaxDepth, 1, 8);
+        ImGui::SliderFloat("Min Interactive Scale", &ui.minInteractiveScale, 0.125f, 1.0f, "%.3f");
+    }
+
+    const char* aovNames[] = {"Beauty",       "Denoised",       "Albedo AOV", "Normal AOV",
+                              "Depth Z",      "World Pos",      "Roughness",  "Metallic",
+                              "Object ID",    "Direct",         "Indirect",   "Motion Vec",
+                              "Sample Count", "Adaptive Error", "Volume",     "Volume Scatter"};
+    int aovIdx = static_cast<int>(ui.settings.aovMode);
+    if (ImGui::Combo("View AOV", &aovIdx, aovNames, 16)) {
+        ui.settings.aovMode = static_cast<AOVViewMode>(aovIdx);
+        mut.displayChanged = true;
+    }
+
+    constexpr auto kTonemapNames = EnumUiLabels(kTonemapModeDescriptors);
+    int tmIdx = EnumDescriptorIndex(kTonemapModeDescriptors, ui.settings.tonemap);
+    if (ImGui::Combo("Tonemap", &tmIdx, kTonemapNames.data(),
+                     static_cast<int>(kTonemapNames.size()))) {
+        ui.settings.tonemap = kTonemapModeDescriptors[static_cast<size_t>(tmIdx)].value;
+        mut.displayChanged = true;
+    }
+    if (ImGui::SliderFloat("Exposure", &ui.settings.exposure, -14.0f, 8.0f, "%.2f EV")) {
+        mut.displayChanged = true;
+    }
+    if (ImGui::SliderFloat("Camera FOV", &camCtrl.vfovDeg, 10.0f, 120.0f, "%.1f deg")) {
+        camCtrl.modified = true;
+        mut.camChanged = true;
+    }
+    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+
+    if (ImGui::SliderFloat("Lens Radius", &camCtrl.lensRadius, 0.0f, 0.3f, "%.3f")) {
+        camCtrl.modified = true;
+        mut.camChanged = true;
+    }
+    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+
+    if (ImGui::SliderFloat("Focal Distance", &camCtrl.focalDistance, 0.1f, 200.0f, "%.2f",
+                           ImGuiSliderFlags_Logarithmic)) {
+        camCtrl.modified = true;
+        mut.camChanged = true;
+    }
+    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+
+    if (ImGui::Button("Reset Camera")) {
+        const CameraParams& resetCam =
+            (ui.activeCamIdx >= 0 && static_cast<size_t>(ui.activeCamIdx) < scene.cameras.size())
+                ? scene.cameras[ui.activeCamIdx].params
+                : scene.ActiveCamera();
+        camCtrl.Reset(resetCam);
+        mut.camChanged = true;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Save PNG")) {
+        RenderCommand c;
+        c.type = RenderCommandType::kSavePng;
+        mut.pendingCmds.push_back(std::move(c));
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Save EXR")) {
+        RenderCommand c;
+        c.type = RenderCommandType::kSaveExr;
+        mut.pendingCmds.push_back(std::move(c));
+    }
+    if (!rep.exportMsg.empty()) {
+        ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%s", rep.exportMsg.c_str());
+    }
+    ImGui::Separator();
+    ImGui::TextWrapped("Controls: Left-drag Orbit | Right-drag Pan | Scroll Zoom | WASD+QE Fly "
+                       "(Shift=Fast, Ctrl=Slow)");
+}
+
+void DrawControlPanels(const cudaDeviceProp& devProp, const ImGuiIO& io, uint32_t width,
+                       uint32_t height, const TelemetryData& rep, const SceneInfo& scene,
+                       OrbitCameraController& camCtrl, PreviewUiState& ui, UiFrameMutations& mut) {
+    ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(375.0f, 590.0f), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin("Momonga Telemetry & Controls")) {
+        DrawTelemetryHudSection(devProp, io, width, height, rep, scene, ui.adaptiveEnabled);
+        ImGui::Separator();
+        DrawSceneControlsSection(rep, scene, camCtrl, ui, mut);
+        DrawIntegratorAndDisplayControls(rep, scene, camCtrl, ui, mut);
+    }
+    ImGui::End();
+}
+
 } // namespace
 
 int RunInteractivePreview(const LaunchOptions& opts) {
-    uint32_t width = opts.width;
-    uint32_t height = opts.height;
+    uint32_t width = opts.width.value_or(1280u);
+    uint32_t height = opts.height.value_or(720u);
     if (!glfwInit()) {
         std::fprintf(stderr, "Failed to initialize GLFW\n");
         return 1;
@@ -1801,7 +2038,6 @@ int RunInteractivePreview(const LaunchOptions& opts) {
         return 1;
     }
     glfwMakeContextCurrent(window);
-    bool vsyncEnabled = true;
     glfwSwapInterval(1);
 
     IMGUI_CHECKVERSION();
@@ -1834,145 +2070,43 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     if (opts.enableDenoise) {
         ctrl.settings.aovMode = AOVViewMode::kDenoised;
     }
-    ctrl.envIntensity = opts.lighting.envIntensity;
-    ctrl.envRotDeg = opts.lighting.envRotDeg;
-    ctrl.lastInteractTime = std::chrono::steady_clock::now() - std::chrono::seconds(2);
+    ctrl.envIntensity = opts.lighting.envIntensity.value_or(1.0f);
+    ctrl.envRotDeg = opts.lighting.envRotDeg.value_or(0.0f);
+    ctrl.lastInteractTime = ProgressiveRenderSession::Clock::now() - std::chrono::seconds(2);
 
-    TelemetrySnapshot telem;
-    SceneInfoSnapshot sceneInfo;
+    SharedTelemetry telem;
+    SharedSceneInfo sceneInfo;
 
     std::thread renderThread(RenderWorkerMain, std::cref(opts), std::ref(ctrl), std::ref(telem),
                              std::ref(sceneInfo), std::ref(displayExchange));
 
     OrbitCameraController camCtrl;
-    int activeCamIdx = 0;
+    PreviewUiState ui;
+    ui.InitializeFrom(opts, ctrl.settings);
+    SceneInfo cachedScene;
     uint64_t seenSceneRevision = 0;
-
-    BuiltinSceneId currentSceneId = opts.initialScene;
-    constexpr uint32_t kMaxTexResChoices[] = {0u, 4096u, 2048u, 1024u, 512u};
-    const char* kMaxTexResLabels[] = {"Native", "4096", "2048", "1024", "512"};
-    int maxTexResIdx = 0;
-    for (int i = 0; i < 5; ++i) {
-        if (opts.maxTexRes == kMaxTexResChoices[i]) {
-            maxTexResIdx = i;
-            break;
-        }
-    }
-    uint32_t currentMaxTexRes = opts.maxTexRes;
-    bool useBvhCache = !opts.bvhCachePath.empty();
-
-    char scenePathBuf[512]{};
-    if (!opts.sceneFiles.empty()) {
-        std::snprintf(scenePathBuf, sizeof(scenePathBuf), "%s", opts.sceneFiles.front().c_str());
-    }
-    char envPathBuf[512]{};
-    std::snprintf(envPathBuf, sizeof(envPathBuf), "%s", opts.lighting.envMapPath.c_str());
-
-    float envIntensity = opts.lighting.envIntensity;
-    float envRotDeg = opts.lighting.envRotDeg;
-    bool enableDenoise = opts.enableDenoise;
-    int denoiserIdx = static_cast<int>(opts.denoiserPref);
-    bool adaptiveEnabled = (opts.render.adaptiveThreshold > 0.0f);
-    float adaptiveThresh =
-        (opts.render.adaptiveThreshold > 0.0f) ? opts.render.adaptiveThreshold : 0.015f;
-    bool pauseRender = false;
-    bool dynamicInteractive = true;
-    float targetSliceMs = 20.0f;
-    int interactiveMaxDepth = 3;
-    float minInteractiveScale = 0.25f;
-    RenderSettings uiSettings = ctrl.settings;
-
-    double lastMouseX = 0.0;
-    double lastMouseY = 0.0;
-    bool mouseInit = false;
-    auto prevFrameTime = std::chrono::steady_clock::now();
-
-    // Cached scene metadata for UI rendering without blocking
-    uint64_t cachedSceneRev = 0;
-    std::string cachedSceneName = "Loading...";
-    BVHStats cachedBvhStats{};
-    bool cachedIsTwoLevel = false;
-    uint32_t cachedInstanceCount = 0;
-    uint32_t cachedUniqueTriCount = 0;
-    uint32_t cachedLightCount = 0;
-    uint32_t cachedPunctualCount = 0;
-    uint32_t cachedTexCount = 0;
-    size_t cachedTexVramBytes = 0;
-    bool cachedHasEnvMap = false;
-    bool cachedEnableSky = false;
-    bool cachedFromCache = false;
-    bool cachedUsingOptix = false;
-    bool cachedHasAnimation = false;
-    float cachedAnimDuration = 2.0f;
-    std::vector<std::string> cachedAnimClipNames;
-    int uiAnimClipIdx = 0;
-    int uiSkinningMode =
-        (ParseSkinningMode(opts.geometryOverrides.skinningMode) == SkinningMode::kDualQuaternion)
-            ? 1
-            : 0;
-    float animTimeUi = opts.animTime;
-    const SubdivScheme initSubdivScheme = ParseSubdivScheme(opts.geometryOverrides.subdivScheme);
-    int uiSubdivSchemeIdx = (initSubdivScheme == SubdivScheme::kLoop)
-                                ? 1
-                                : ((initSubdivScheme == SubdivScheme::kNone) ? 2 : 0);
-    int uiSubdivLevels = static_cast<int>(opts.geometryOverrides.subdivLevels);
-    bool uiAdaptiveSubdiv = opts.geometryOverrides.adaptiveSubdiv;
-    float uiAdaptiveTargetPx = opts.geometryOverrides.adaptiveTargetPx;
-    char uiDispMapBuf[260]{};
-    std::strncpy(uiDispMapBuf, opts.geometryOverrides.displacementMap.c_str(),
-                 sizeof(uiDispMapBuf) - 1u);
-    float uiDispScale = opts.geometryOverrides.displacementScale;
-    float uiDispMidlevel = opts.geometryOverrides.displacementMidlevel;
-    bool uiDispVector = opts.geometryOverrides.displacementVector;
-    std::string cachedBackendName = "CWBVH8";
-    std::vector<NamedCamera> cachedCameras;
-    CameraParams cachedDefaultCam;
+    auto prevFrameTime = ProgressiveRenderSession::Clock::now();
 
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
 
-        auto now = std::chrono::steady_clock::now();
-        float dt =
+        const auto now = ProgressiveRenderSession::Clock::now();
+        const float dt =
             std::clamp(std::chrono::duration<float>(now - prevFrameTime).count(), 0.0f, 0.1f);
         prevFrameTime = now;
 
-        // Sync scene info snapshot if a load/build finished on the render thread
-        {
-            std::lock_guard<std::mutex> lock(sceneInfo.mtx);
-            if (sceneInfo.sceneRevision != seenSceneRevision) {
-                seenSceneRevision = sceneInfo.sceneRevision;
-                cachedSceneRev = sceneInfo.sceneRevision;
-                cachedSceneName = sceneInfo.sceneName;
-                cachedBvhStats = sceneInfo.bvhStats;
-                cachedIsTwoLevel = sceneInfo.isTwoLevel;
-                cachedInstanceCount = sceneInfo.instanceCount;
-                cachedUniqueTriCount = sceneInfo.uniqueTriCount;
-                cachedLightCount = sceneInfo.lightCount;
-                cachedPunctualCount = sceneInfo.punctualLightCount;
-                cachedTexCount = sceneInfo.textureCount;
-                cachedTexVramBytes = sceneInfo.textureVramBytes;
-                cachedHasEnvMap = sceneInfo.hasEnvMap;
-                cachedEnableSky = sceneInfo.enableSky;
-                cachedFromCache = sceneInfo.loadedFromCache;
-                cachedUsingOptix = sceneInfo.usingOptix;
-                cachedHasAnimation = sceneInfo.hasAnimation;
-                cachedAnimDuration = sceneInfo.animDuration;
-                cachedAnimClipNames = sceneInfo.animClipNames;
-                uiAnimClipIdx = sceneInfo.activeAnimClip;
-                uiSkinningMode = sceneInfo.skinningMode;
-                cachedBackendName = sceneInfo.backendName;
-                cachedCameras = sceneInfo.cameras;
-                cachedDefaultCam = sceneInfo.defaultCamera;
-                envIntensity = sceneInfo.envIntensity;
-                envRotDeg = sceneInfo.envRotDeg;
-                if (!sceneInfo.envMapPath.empty()) {
-                    std::snprintf(envPathBuf, sizeof(envPathBuf), "%s",
-                                  sceneInfo.envMapPath.c_str());
-                }
-                if (sceneInfo.resetCameraOnRevision) {
-                    activeCamIdx = sceneInfo.preferredCamIdx;
-                    camCtrl.Reset(sceneInfo.defaultCamera);
-                }
+        if (sceneInfo.PollIfChanged(&seenSceneRevision, &cachedScene)) {
+            ui.animClipIdx = cachedScene.activeAnimClip;
+            ui.skinningMode = cachedScene.skinningMode;
+            ui.envIntensity = cachedScene.envIntensity;
+            ui.envRotDeg = cachedScene.envRotDeg;
+            if (!cachedScene.envMapPath.empty()) {
+                std::snprintf(ui.envPathBuf, sizeof(ui.envPathBuf), "%s",
+                              cachedScene.envMapPath.c_str());
+            }
+            if (cachedScene.resetCameraOnRevision) {
+                ui.activeCamIdx = cachedScene.preferredCamIdx;
+                camCtrl.Reset(cachedScene.ActiveCamera());
             }
         }
 
@@ -1989,101 +2123,9 @@ int RunInteractivePreview(const LaunchOptions& opts) {
         }
 
         ImGuiIO& io = ImGui::GetIO();
-        bool camChanged = false;
+        UiFrameMutations mut;
         bool isInteractingNow = false;
-
-        double mx = 0.0;
-        double my = 0.0;
-        glfwGetCursorPos(window, &mx, &my);
-        if (!mouseInit) {
-            lastMouseX = mx;
-            lastMouseY = my;
-            mouseInit = true;
-        }
-        double dx = mx - lastMouseX;
-        double dy = my - lastMouseY;
-        lastMouseX = mx;
-        lastMouseY = my;
-
-        if (!io.WantCaptureMouse) {
-            if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_LEFT) == GLFW_PRESS) {
-                isInteractingNow = true;
-                if (dx != 0.0 || dy != 0.0) {
-                    camCtrl.yaw -= static_cast<float>(dx) * 0.005f;
-                    camCtrl.pitch =
-                        Clamp(camCtrl.pitch + static_cast<float>(dy) * 0.005f, -1.45f, 1.45f);
-                    camChanged = true;
-                }
-            }
-            if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_RIGHT) == GLFW_PRESS) {
-                isInteractingNow = true;
-                if (dx != 0.0 || dy != 0.0) {
-                    CameraParams cur = camCtrl.Current();
-                    Vec3f fwd = Normalize(cur.lookAt - cur.position);
-                    Vec3f right = Normalize(Cross(fwd, cur.up));
-                    Vec3f up = Cross(right, fwd);
-                    float scale = camCtrl.distance * 0.0015f;
-                    camCtrl.target +=
-                        (-right * static_cast<float>(dx) + up * static_cast<float>(dy)) * scale;
-                    camChanged = true;
-                }
-            }
-            if (io.MouseWheel != 0.0f) {
-                camCtrl.distance = std::max(0.2f, camCtrl.distance * powf(0.9f, io.MouseWheel));
-                camChanged = true;
-                isInteractingNow = true;
-            }
-        }
-
-        if (!io.WantCaptureKeyboard) {
-            float speedMult = 1.0f;
-            if (glfwGetKey(window, GLFW_KEY_LEFT_SHIFT) == GLFW_PRESS ||
-                glfwGetKey(window, GLFW_KEY_RIGHT_SHIFT) == GLFW_PRESS) {
-                speedMult = 3.0f;
-            } else if (glfwGetKey(window, GLFW_KEY_LEFT_CONTROL) == GLFW_PRESS ||
-                       glfwGetKey(window, GLFW_KEY_RIGHT_CONTROL) == GLFW_PRESS) {
-                speedMult = 0.25f;
-            }
-            float speed = 1.6f * camCtrl.distance * speedMult * dt;
-            CameraParams cur = camCtrl.Current();
-            Vec3f fwd = Normalize(cur.lookAt - cur.position);
-            Vec3f right = Normalize(Cross(fwd, cur.up));
-            Vec3f up = Cross(right, fwd);
-            if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) {
-                camCtrl.target += fwd * speed;
-                camChanged = true;
-                isInteractingNow = true;
-            }
-            if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) {
-                camCtrl.target -= fwd * speed;
-                camChanged = true;
-                isInteractingNow = true;
-            }
-            if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) {
-                camCtrl.target -= right * speed;
-                camChanged = true;
-                isInteractingNow = true;
-            }
-            if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) {
-                camCtrl.target += right * speed;
-                camChanged = true;
-                isInteractingNow = true;
-            }
-            if (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS) {
-                camCtrl.target += up * speed;
-                camChanged = true;
-                isInteractingNow = true;
-            }
-            if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS) {
-                camCtrl.target -= up * speed;
-                camChanged = true;
-                isInteractingNow = true;
-            }
-        }
-
-        if (camChanged) {
-            camCtrl.modified = true;
-        }
+        HandleViewportInput(window, io, camCtrl, ui, dt, &mut.camChanged, &isInteractingNow);
 
         // Non-blocking upload of latest completed GPU frame (never stalls on renderStream)
         displayExchange.TryConsumeToViewport(viewport, width, height, displayStream);
@@ -2093,473 +2135,49 @@ int RunInteractivePreview(const LaunchOptions& opts) {
         glClear(GL_COLOR_BUFFER_BIT);
         viewport.Draw();
 
-        // Snapshot telemetry for UI
-        uint32_t repSpp = 0;
-        uint32_t repActiveW = 0;
-        uint32_t repActiveH = 0;
-        uint32_t repTileIdx = 0;
-        uint32_t repTileCount = 1;
-        int repBounce = 0;
-        int repMaxBounce = 0;
-        std::string repMode;
-        float repSliceMs = 0.0f;
-        float repEstFullMs = 0.0f;
-        float repMrays = 0.0f;
-        std::string repDenoiseBackend;
-        float repDenoiseMs = 0.0f;
-        bool repBusyLoading = false;
-        uint32_t repConvPixels = 0u;
-        uint32_t repTotalPixels = 0u;
-        bool repAllConverged = false;
-        std::string repExportMsg;
-        {
-            std::lock_guard<std::mutex> lock(telem.mtx);
-            repSpp = telem.completedSpp;
-            repActiveW = telem.activeWidth;
-            repActiveH = telem.activeHeight;
-            repTileIdx = telem.activeTileIdx;
-            repTileCount = telem.activeTileCount;
-            repBounce = telem.activeBounce;
-            repMaxBounce = telem.maxBounce;
-            repMode = telem.modeLabel;
-            repSliceMs = telem.lastSliceMs;
-            repEstFullMs = telem.estFullResMs;
-            repMrays = telem.mraysPerSec;
-            repDenoiseBackend = telem.denoiseBackend;
-            repDenoiseMs = telem.denoiseMs;
-            repBusyLoading = telem.isBusyLoading;
-            repConvPixels = telem.convergedPixels;
-            repTotalPixels = telem.totalPixels;
-            repAllConverged = telem.allConverged;
-            repExportMsg = telem.exportMsg;
-        }
+        const TelemetryData rep = telem.Snapshot();
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
 
-        bool resetChanged = false;
-        bool displayChanged = false;
-        bool envChanged = false;
-        bool sliderInteracting = false;
-        std::vector<RenderCommand> pendingCmds;
+        DrawControlPanels(devProp, io, width, height, rep, cachedScene, camCtrl, ui, mut);
 
-        ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_FirstUseEver);
-        ImGui::SetNextWindowSize(ImVec2(375.0f, 590.0f), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("Momonga Telemetry & Controls")) {
-            ImGui::Text("GPU: %s", devProp.name);
-            ImGui::Text("UI: %.1f FPS | Viewport: %u x %u", io.Framerate, width, height);
-            ImGui::Text("Renderer: %s (%u x %u)", repMode.c_str(), repActiveW, repActiveH);
-            if (repTileCount > 1u) {
-                ImGui::Text("SPP: %u (Tile %u/%u) | Slice: %.2f ms (Est: %.1f ms)", repSpp,
-                            repTileIdx, repTileCount, repSliceMs, repEstFullMs);
-            } else if (repMaxBounce > 0) {
-                ImGui::Text("SPP: %u (Bounce %d/%d) | Slice: %.2f ms (Est: %.1f ms)", repSpp,
-                            repBounce, repMaxBounce, repSliceMs, repEstFullMs);
-            } else {
-                ImGui::Text("SPP: %u | Sample: %.2f ms", repSpp, repSliceMs);
-            }
-            ImGui::Text("Throughput: %.2f Mrays/s", repMrays);
-            if (adaptiveEnabled && repTotalPixels > 0u) {
-                float pct =
-                    100.0f * static_cast<float>(repConvPixels) / static_cast<float>(repTotalPixels);
-                ImGui::Text("Adaptive: %.1f%% converged (%u/%u)%s", pct, repConvPixels,
-                            repTotalPixels, repAllConverged ? " [Done]" : "");
-            }
-
-            if (cachedSceneRev > 0u) {
-                ImGui::Text("%s: %u nodes, %u tris (%.1f ms%s)", cachedBackendName.c_str(),
-                            cachedBvhStats.nodeCount, cachedBvhStats.triCount,
-                            cachedBvhStats.buildTimeMs, cachedFromCache ? ", cached" : "");
-                if (cachedIsTwoLevel) {
-                    ImGui::Text("TLAS: %u instances (%u unique -> %u eff)", cachedInstanceCount,
-                                cachedUniqueTriCount, cachedBvhStats.triCount);
-                }
-                double texMb = static_cast<double>(cachedTexVramBytes) / (1024.0 * 1024.0);
-                ImGui::Text("Lights: %u (+%u punctual) | Tex: %u (%.1f MB)", cachedLightCount,
-                            cachedPunctualCount, cachedTexCount, texMb);
-                const char* envMode = cachedHasEnvMap ? "HDR" : (cachedEnableSky ? "Sky" : "None");
-                ImGui::Text("Env: %s | Denoiser: %s (%.1f ms)", envMode, repDenoiseBackend.c_str(),
-                            repDenoiseMs);
-            } else {
-                ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "Building initial scene...");
-            }
-            ImGui::Separator();
-
-            ImGui::BeginDisabled(repBusyLoading);
-#if defined(PBRT_HAS_OPTIX)
-            const char* backendLabels[] = {"OptiX (RT Cores)", "CWBVH8 (CUDA)"};
-            int backendIdx = cachedUsingOptix ? 0 : 1;
-            if (ImGui::Combo("Ray Backend", &backendIdx, backendLabels, 2)) {
-                RenderCommand c;
-                c.type = RenderCommandType::kSwitchBackend;
-                c.backend = (backendIdx == 0) ? RayTraceBackend::kOptiX : RayTraceBackend::kCWBVH8;
-                c.path = scenePathBuf;
-                c.useBvhCache = useBvhCache;
-                pendingCmds.push_back(std::move(c));
-            }
-#endif
-            const char* sceneNames[] = {"Cornell Box", "Material Showcase", "Many Lights (64)",
-                                        "Volumes & Fire", "Full Feature Showcase"};
-            int scIdx = static_cast<int>(currentSceneId);
-            if (ImGui::Combo("Builtin Scene", &scIdx, sceneNames, 5)) {
-                currentSceneId = static_cast<BuiltinSceneId>(scIdx);
-                RenderCommand c;
-                c.type = RenderCommandType::kLoadBuiltin;
-                c.builtinId = currentSceneId;
-                c.maxTexRes = currentMaxTexRes;
-                pendingCmds.push_back(std::move(c));
-            }
-            if (cachedHasAnimation) {
-                if (cachedAnimClipNames.size() > 1u) {
-                    std::vector<const char*> clipCStrs;
-                    clipCStrs.reserve(cachedAnimClipNames.size());
-                    for (const std::string& nm : cachedAnimClipNames) {
-                        clipCStrs.push_back(nm.c_str());
-                    }
-                    if (ImGui::Combo("Anim Clip", &uiAnimClipIdx, clipCStrs.data(),
-                                     static_cast<int>(clipCStrs.size()))) {
-                        RenderCommand c;
-                        c.type = RenderCommandType::kSetAnimTime;
-                        c.animTime = animTimeUi;
-                        c.animClipIdx = uiAnimClipIdx;
-                        c.skinningMode = uiSkinningMode;
-                        pendingCmds.push_back(std::move(c));
-                    }
-                }
-                const char* skinModes[] = {"Linear Blend (LBS)", "Dual Quaternion (DQS)"};
-                if (ImGui::Combo("Skinning", &uiSkinningMode, skinModes, 2)) {
-                    RenderCommand c;
-                    c.type = RenderCommandType::kSetAnimTime;
-                    c.animTime = animTimeUi;
-                    c.animClipIdx = uiAnimClipIdx;
-                    c.skinningMode = uiSkinningMode;
-                    pendingCmds.push_back(std::move(c));
-                }
-                float maxT = std::max(0.1f, cachedAnimDuration);
-                if (ImGui::SliderFloat("Anim Time", &animTimeUi, 0.0f, maxT, "%.2f s")) {
-                    RenderCommand c;
-                    c.type = RenderCommandType::kSetAnimTime;
-                    c.animTime = animTimeUi;
-                    c.animClipIdx = uiAnimClipIdx;
-                    c.skinningMode = uiSkinningMode;
-                    pendingCmds.push_back(std::move(c));
-                }
-            }
-            ImGui::InputText("Scene File", scenePathBuf, sizeof(scenePathBuf));
-            if (ImGui::Button("Load")) {
-                RenderCommand c;
-                c.type = RenderCommandType::kLoadFile;
-                c.path = scenePathBuf;
-                c.envPath = envPathBuf;
-                c.maxTexRes = currentMaxTexRes;
-                c.useBvhCache = useBvhCache;
-                pendingCmds.push_back(std::move(c));
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Append")) {
-                RenderCommand c;
-                c.type = RenderCommandType::kAppendFile;
-                c.path = scenePathBuf;
-                c.maxTexRes = currentMaxTexRes;
-                pendingCmds.push_back(std::move(c));
-            }
-            if (ImGui::Combo("Max Tex Res", &maxTexResIdx, kMaxTexResLabels, 5)) {
-                currentMaxTexRes = kMaxTexResChoices[maxTexResIdx];
-            }
-            ImGui::Checkbox("Auto BVH Cache", &useBvhCache);
-            if (!cachedCameras.empty()) {
-                std::vector<const char*> camLabels;
-                camLabels.reserve(cachedCameras.size());
-                for (const auto& c : cachedCameras) {
-                    camLabels.push_back(c.name.c_str());
-                }
-                if (ImGui::Combo("Scene Camera", &activeCamIdx, camLabels.data(),
-                                 static_cast<int>(camLabels.size()))) {
-                    camCtrl.Reset(cachedCameras[activeCamIdx].params);
-                    camChanged = true;
-                }
-            }
-            ImGui::InputText("Env Map", envPathBuf, sizeof(envPathBuf));
-            ImGui::SameLine();
-            if (ImGui::Button("Set Env")) {
-                RenderCommand c;
-                c.type = RenderCommandType::kLoadEnv;
-                c.path = envPathBuf;
-                pendingCmds.push_back(std::move(c));
-            }
-            ImGui::EndDisabled();
-
-            if (cachedHasEnvMap) {
-                if (ImGui::SliderFloat("Env Intensity", &envIntensity, 0.0f, 5000.0f, "%.2f",
-                                       ImGuiSliderFlags_Logarithmic)) {
-                    envChanged = true;
-                    resetChanged = true;
-                }
-                if (ImGui::IsItemActive()) sliderInteracting = true;
-
-                if (ImGui::SliderFloat("Env Rotation", &envRotDeg, -180.0f, 180.0f, "%.1f deg")) {
-                    envChanged = true;
-                    resetChanged = true;
-                }
-                if (ImGui::IsItemActive()) sliderInteracting = true;
-            }
-
-            if (ImGui::SliderInt("Max Bounces", &uiSettings.maxDepth, 1, 64)) {
-                resetChanged = true;
-            }
-            if (ImGui::SliderInt("Volume Max Depth", &uiSettings.volumeMaxDepth, 0, 64)) {
-                resetChanged = true;
-            }
-            if (ImGui::SliderInt("RR Start Depth", &uiSettings.rrStartDepth, 1, 32)) {
-                resetChanged = true;
-            }
-            if (ImGui::Checkbox("Equiangular Sampling", &uiSettings.enableEquiangular)) {
-                resetChanged = true;
-            }
-
-            if (ImGui::Checkbox("AI Denoise", &enableDenoise)) {
-                displayChanged = true;
-                if (enableDenoise && uiSettings.aovMode == AOVViewMode::kBeauty) {
-                    uiSettings.aovMode = AOVViewMode::kDenoised;
-                } else if (!enableDenoise && uiSettings.aovMode == AOVViewMode::kDenoised) {
-                    uiSettings.aovMode = AOVViewMode::kBeauty;
-                }
-            }
-            ImGui::SameLine();
-            ImGui::Checkbox("Pause", &pauseRender);
-            ImGui::SameLine();
-            if (ImGui::Checkbox("VSync (UI)", &vsyncEnabled)) {
-                glfwSwapInterval(vsyncEnabled ? 1 : 0);
-            }
-            const char* denoiserNames[] = {"Auto (OptiX AI)", "OptiX AI (GPU)", "OIDN"};
-            if (ImGui::Combo("Denoiser", &denoiserIdx, denoiserNames, 3)) {
-                RenderCommand c;
-                c.type = RenderCommandType::kSwitchDenoiser;
-                c.denoiserPref = static_cast<DenoiserBackendPref>(denoiserIdx);
-                pendingCmds.push_back(std::move(c));
-            }
-            if (ImGui::Checkbox("ReSTIR DI", &uiSettings.enableRestirDI)) {
-                resetChanged = true;
-            }
-            ImGui::SameLine();
-            if (ImGui::Checkbox("ReSTIR GI", &uiSettings.enableRestirGI)) {
-                resetChanged = true;
-            }
-            if (ImGui::Checkbox("Path Guiding", &uiSettings.enablePathGuiding)) {
-                resetChanged = true;
-            }
-            ImGui::SameLine();
-            if (ImGui::Checkbox("SMS Caustics", &uiSettings.enableSmsCaustics)) {
-                resetChanged = true;
-            }
-            ImGui::SameLine();
-            if (ImGui::Checkbox("Hero Spectral", &uiSettings.enableSpectral)) {
-                resetChanged = true;
-            }
-            if (ImGui::SliderFloat("HDR Bloom", &uiSettings.bloomStrength, 0.0f, 1.0f, "%.2f")) {
-                displayChanged = true;
-            }
-            if (ImGui::Checkbox("Adaptive Sampling", &adaptiveEnabled)) {
-                uiSettings.adaptiveThreshold = adaptiveEnabled ? adaptiveThresh : 0.0f;
-                resetChanged = true;
-            }
-            if (adaptiveEnabled) {
-                if (ImGui::SliderFloat("Adaptive Noise", &adaptiveThresh, 0.005f, 0.05f, "%.3f")) {
-                    uiSettings.adaptiveThreshold = adaptiveThresh;
-                    resetChanged = true;
-                }
-                int minSppVal = static_cast<int>(uiSettings.adaptiveMinSpp);
-                if (ImGui::SliderInt("Adaptive Min SPP", &minSppVal, 2, 64)) {
-                    uiSettings.adaptiveMinSpp = static_cast<uint32_t>(minSppVal);
-                    resetChanged = true;
-                }
-            }
-            const char* samplerNames[] = {"ZSobol (Blue Noise)", "Owen Sobol", "Independent"};
-            int smpIdx = static_cast<int>(uiSettings.samplerType);
-            if (ImGui::Combo("Sampler", &smpIdx, samplerNames, 3)) {
-                uiSettings.samplerType = static_cast<SamplerType>(smpIdx);
-                resetChanged = true;
-            }
-            if (ImGui::Checkbox("Sort Bounce Rays", &uiSettings.sortRays)) {
-                resetChanged = true;
-            }
-            const char* filterNames[] = {"Box", "Gaussian", "Mitchell", "Blackman-Harris"};
-            int fltIdx = static_cast<int>(uiSettings.pixelFilter);
-            if (ImGui::Combo("Pixel Filter", &fltIdx, filterNames, 4)) {
-                uiSettings.pixelFilter = static_cast<PixelFilterType>(fltIdx);
-                uiSettings.filterRadius = DefaultFilterRadius(uiSettings.pixelFilter);
-                resetChanged = true;
-            }
-            if (ImGui::SliderFloat("Filter Radius", &uiSettings.filterRadius, 0.25f, 3.0f,
-                                   "%.2f px")) {
-                resetChanged = true;
-            }
-            if (uiSettings.pixelFilter == PixelFilterType::kGaussian) {
-                if (ImGui::SliderFloat("Gaussian Sigma", &uiSettings.filterSigma, 0.15f, 1.5f,
-                                       "%.2f")) {
-                    resetChanged = true;
-                }
-            } else if (uiSettings.pixelFilter == PixelFilterType::kMitchell) {
-                if (ImGui::SliderFloat("Mitchell B", &uiSettings.filterB, 0.0f, 1.0f, "%.2f")) {
-                    resetChanged = true;
-                }
-                if (ImGui::SliderFloat("Mitchell C", &uiSettings.filterC, 0.0f, 1.0f, "%.2f")) {
-                    resetChanged = true;
-                }
-            }
-            if (ImGui::SliderFloat("Indirect Clamp", &uiSettings.indirectClamp, 0.0f, 50.0f,
-                                   "%.1f (0=off)")) {
-                resetChanged = true;
-            }
-
-            if (ImGui::CollapsingHeader("Subdivision & Displacement")) {
-                const char* schemeNames[] = {"Catmull-Clark", "Loop", "None"};
-                ImGui::Combo("Subdiv Scheme", &uiSubdivSchemeIdx, schemeNames, 3);
-                ImGui::SliderInt("Subdiv Levels", &uiSubdivLevels, 0, 4);
-                ImGui::Checkbox("Adaptive Screen-Space", &uiAdaptiveSubdiv);
-                if (uiAdaptiveSubdiv) {
-                    ImGui::SliderFloat("Target Edge (px)", &uiAdaptiveTargetPx, 1.0f, 32.0f,
-                                       "%.1f px");
-                }
-                ImGui::InputText("Disp Map", uiDispMapBuf, sizeof(uiDispMapBuf));
-                ImGui::SliderFloat("Disp Scale", &uiDispScale, -1.0f, 2.0f, "%.3f");
-                ImGui::SliderFloat("Disp Midlevel", &uiDispMidlevel, 0.0f, 1.0f, "%.3f");
-                ImGui::Checkbox("Vector Displacement", &uiDispVector);
-                if (ImGui::Button("Apply Subdiv / Displace")) {
-                    RenderCommand c;
-                    c.type = RenderCommandType::kApplySubdivDisplace;
-                    c.maxTexRes = currentMaxTexRes;
-                    c.geometryOverrides.subdivScheme =
-                        (uiSubdivSchemeIdx == 1)
-                            ? "loop"
-                            : ((uiSubdivSchemeIdx == 2) ? "none" : "catmullclark");
-                    c.geometryOverrides.subdivLevels =
-                        static_cast<uint32_t>(std::max(0, uiSubdivLevels));
-                    c.geometryOverrides.adaptiveSubdiv = uiAdaptiveSubdiv;
-                    c.geometryOverrides.adaptiveTargetPx = uiAdaptiveTargetPx;
-                    c.geometryOverrides.displacementMap = uiDispMapBuf;
-                    c.geometryOverrides.displacementScale = uiDispScale;
-                    c.geometryOverrides.displacementMidlevel = uiDispMidlevel;
-                    c.geometryOverrides.displacementVector = uiDispVector;
-                    pendingCmds.push_back(std::move(c));
-                }
-            }
-
-            if (ImGui::CollapsingHeader("Interactivity Tuning")) {
-                ImGui::Checkbox("Dynamic Interactivity", &dynamicInteractive);
-                ImGui::SliderFloat("GPU Slice Budget", &targetSliceMs, 4.0f, 60.0f, "%.1f ms");
-                ImGui::SliderInt("Interactive Bounces", &interactiveMaxDepth, 1, 8);
-                ImGui::SliderFloat("Min Interactive Scale", &minInteractiveScale, 0.125f, 1.0f,
-                                   "%.3f");
-            }
-
-            const char* aovNames[] = {
-                "Beauty",       "Denoised",       "Albedo AOV", "Normal AOV",
-                "Depth Z",      "World Pos",      "Roughness",  "Metallic",
-                "Object ID",    "Direct",         "Indirect",   "Motion Vec",
-                "Sample Count", "Adaptive Error", "Volume",     "Volume Scatter"};
-            int aovIdx = static_cast<int>(uiSettings.aovMode);
-            if (ImGui::Combo("View AOV", &aovIdx, aovNames, 16)) {
-                uiSettings.aovMode = static_cast<AOVViewMode>(aovIdx);
-                displayChanged = true;
-            }
-
-            const char* tmNames[] = {"ACES Filmic", "Reinhard", "Linear Clamp", "AgX",
-                                     "PBR Neutral"};
-            int tmIdx = static_cast<int>(uiSettings.tonemap);
-            if (ImGui::Combo("Tonemap", &tmIdx, tmNames, 5)) {
-                uiSettings.tonemap = static_cast<TonemapMode>(tmIdx);
-                displayChanged = true;
-            }
-            if (ImGui::SliderFloat("Exposure", &uiSettings.exposure, -14.0f, 8.0f, "%.2f EV")) {
-                displayChanged = true;
-            }
-            if (ImGui::SliderFloat("Camera FOV", &camCtrl.vfovDeg, 10.0f, 120.0f, "%.1f deg")) {
-                camCtrl.modified = true;
-                camChanged = true;
-            }
-            if (ImGui::IsItemActive()) sliderInteracting = true;
-
-            if (ImGui::SliderFloat("Lens Radius", &camCtrl.lensRadius, 0.0f, 0.3f, "%.3f")) {
-                camCtrl.modified = true;
-                camChanged = true;
-            }
-            if (ImGui::IsItemActive()) sliderInteracting = true;
-
-            if (ImGui::SliderFloat("Focal Distance", &camCtrl.focalDistance, 0.1f, 200.0f, "%.2f",
-                                   ImGuiSliderFlags_Logarithmic)) {
-                camCtrl.modified = true;
-                camChanged = true;
-            }
-            if (ImGui::IsItemActive()) sliderInteracting = true;
-
-            if (ImGui::Button("Reset Camera")) {
-                const CameraParams& resetCam =
-                    (activeCamIdx >= 0 && static_cast<size_t>(activeCamIdx) < cachedCameras.size())
-                        ? cachedCameras[activeCamIdx].params
-                        : cachedDefaultCam;
-                camCtrl.Reset(resetCam);
-                camChanged = true;
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Save PNG")) {
-                RenderCommand c;
-                c.type = RenderCommandType::kSavePng;
-                pendingCmds.push_back(std::move(c));
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Save EXR")) {
-                RenderCommand c;
-                c.type = RenderCommandType::kSaveExr;
-                pendingCmds.push_back(std::move(c));
-            }
-            if (!repExportMsg.empty()) {
-                ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%s", repExportMsg.c_str());
-            }
-            ImGui::Separator();
-            ImGui::TextWrapped(
-                "Controls: Left-drag Orbit | Right-drag Pan | Scroll Zoom | WASD+QE Fly "
-                "(Shift=Fast, Ctrl=Slow)");
-        }
-        ImGui::End();
-
-        // Publish updated controls to render thread
         {
-            bool interactingAny = isInteractingNow || sliderInteracting;
+            const bool interactingAny = isInteractingNow || mut.sliderInteracting;
             std::lock_guard<std::mutex> lock(ctrl.mtx);
             if (resized) {
                 ctrl.width = width;
                 ctrl.height = height;
                 ++ctrl.resizeGen;
             }
-            if (camChanged) {
+            if (mut.camChanged) {
                 ctrl.camera = camCtrl.Current();
                 ++ctrl.camGen;
             }
-            if (resetChanged) {
+            if (mut.resetChanged) {
                 ++ctrl.renderResetGen;
             }
-            if (displayChanged) {
+            if (mut.displayChanged) {
                 ++ctrl.displayGen;
             }
-            if (envChanged) {
-                ctrl.envIntensity = envIntensity;
-                ctrl.envRotDeg = envRotDeg;
+            if (mut.envChanged) {
+                ctrl.envIntensity = ui.envIntensity;
+                ctrl.envRotDeg = ui.envRotDeg;
                 ++ctrl.envGen;
             }
-            ctrl.settings = uiSettings;
-            ctrl.enableDenoise = enableDenoise;
-            ctrl.pauseRender = pauseRender;
-            ctrl.dynamicInteractive = dynamicInteractive;
-            ctrl.targetSliceMs = targetSliceMs;
-            ctrl.interactiveMaxDepth = interactiveMaxDepth;
-            ctrl.minInteractiveScale = minInteractiveScale;
+            ctrl.settings = ui.settings;
+            ctrl.enableDenoise = ui.enableDenoise;
+            ctrl.pauseRender = ui.pauseRender;
+            ctrl.dynamicInteractive = ui.dynamicInteractive;
+            ctrl.targetSliceMs = ui.targetSliceMs;
+            ctrl.interactiveMaxDepth = ui.interactiveMaxDepth;
+            ctrl.minInteractiveScale = ui.minInteractiveScale;
             ctrl.interacting = interactingAny;
-            if (interactingAny || camChanged || sliderInteracting) {
+            if (interactingAny || mut.camChanged || mut.sliderInteracting) {
                 ctrl.lastInteractTime = now;
             }
-            for (auto& c : pendingCmds) {
+            for (auto& c : mut.pendingCmds) {
                 ctrl.commands.push_back(std::move(c));
             }
         }

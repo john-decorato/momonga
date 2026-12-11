@@ -155,58 +155,68 @@ PBRT_HD Vec3f SampleMultiScatterLut(const GpuAerialPerspective& ap, float altitu
     return SampleMultiScatterLutPtr(&ap, altitudeMeters, cosSunZenith);
 }
 
-PBRT_HD_NOINLINE Vec3f EvalAerialPerspectiveTransPtr(const GpuAerialPerspective* __restrict__ apPtr,
-                                                     Point3f rayO, Vec3f rayD, float hitDist) {
-    if (apPtr == nullptr || apPtr->enabled == 0u || hitDist <= 1e-4f || hitDist >= 1e20f) {
-        return Vec3f(1.0f);
-    }
-    float metersPerUnit = apPtr->metersPerUnit;
-    float dMaxM = hitDist * metersPerUnit;
-    if (dMaxM <= 1e-4f) return Vec3f(1.0f);
-
-    float px0 = rayO.x * metersPerUnit;
-    float py0 =
-        kSkyEarthRadiusMeters + fmaxf(0.0f, apPtr->observerAltMeters + rayO.y * metersPerUnit);
-    float pz0 = rayO.z * metersPerUnit;
-
-    float r0sq = px0 * px0 + py0 * py0 + pz0 * pz0;
-    float bAtm = px0 * rayD.x + py0 * rayD.y + pz0 * rayD.z;
-    float cAtm = r0sq - kSkyAtmoRadiusMeters * kSkyAtmoRadiusMeters;
-    float discAtm = bAtm * bAtm - cAtm;
-    if (discAtm <= 0.0f) return Vec3f(1.0f);
-    float sAtm = sqrtf(discAtm);
-    float tExit = -bAtm + sAtm;
-    if (tExit <= 0.0f) return Vec3f(1.0f);
-    float tStart = fmaxf(0.0f, -bAtm - sAtm);
-    float tEnd = fminf(dMaxM, tExit);
-    if (tEnd <= tStart + 1e-4f) return Vec3f(1.0f);
-
-    constexpr int kSteps = 8;
-    float dt = (tEnd - tStart) / static_cast<float>(kSteps);
-    Vec3f od(0.0f);
-    Vec3f betaR = apPtr->betaR;
-    Vec3f betaMExt = apPtr->betaMExt * apPtr->mieScale;
-    Vec3f betaOzone = apPtr->betaOzone * apPtr->ozoneScale;
-    for (int i = 0; i < kSteps; ++i) {
-        float t = tStart + (static_cast<float>(i) + 0.5f) * dt;
-        float px = px0 + rayD.x * t;
-        float py = py0 + rayD.y * t;
-        float pz = pz0 + rayD.z * t;
-        float r = sqrtf(px * px + py * py + pz * pz);
-        float h = fmaxf(0.0f, r - kSkyEarthRadiusMeters);
-        float dR = expf(-h / kSkyHrMeters);
-        float dM = expf(-h / kSkyHmMeters);
-        float dO = fmaxf(0.0f, 1.0f - fabsf(h - 25000.0f) / 15000.0f);
-        od += (betaR * dR + betaMExt * dM + betaOzone * dO) * dt;
-    }
-    return ClampVec(Vec3f(expf(-od.x), expf(-od.y), expf(-od.z)), 0.0f, 1.0f);
+PBRT_HD float SkyRayleighPhase(float mu) {
+    return (3.0f / (16.0f * kPi)) * (1.0f + mu * mu);
 }
 
-PBRT_HD_NOINLINE void EvalAerialPerspectivePtr(const GpuAerialPerspective* __restrict__ apPtr,
-                                               Point3f rayO, Vec3f rayD, float hitDist,
-                                               Vec3f* outTrans, Vec3f* outInscatter) {
+PBRT_HD float SkyMiePhase(float mu, float g) {
+    float g2 = g * g;
+    float denomM = fmaxf(1e-4f, 1.0f + g2 - 2.0f * g * mu);
+    return (3.0f / (8.0f * kPi)) * ((1.0f - g2) * (1.0f + mu * mu)) /
+           ((2.0f + g2) * denomM * sqrtf(denomM));
+}
+
+PBRT_HD void EvalSkyAltitudeDensities(float altitudeMeters, float* outRayleigh, float* outMie,
+                                      float* outOzone) {
+    float h = fmaxf(0.0f, altitudeMeters);
+    *outRayleigh = expf(-h / kSkyHrMeters);
+    *outMie = expf(-h / kSkyHmMeters);
+    *outOzone = fmaxf(0.0f, 1.0f - fabsf(h - 25000.0f) / 15000.0f);
+}
+
+PBRT_HD Vec3f EvalSkyExtinctionAtAlt(float altitudeMeters, const GpuAerialPerspective& ap) {
+    float dR = 0.0f;
+    float dM = 0.0f;
+    float dO = 0.0f;
+    EvalSkyAltitudeDensities(altitudeMeters, &dR, &dM, &dO);
+    return ap.betaR * dR + ap.betaMExt * (dM * ap.mieScale) + ap.betaOzone * (dO * ap.ozoneScale);
+}
+
+PBRT_HD Vec3f EvalSkyScatteringAtAlt(float altitudeMeters, const GpuAerialPerspective& ap,
+                                     Vec3f* outSigmaSR, Vec3f* outSigmaSM) {
+    float dR = 0.0f;
+    float dM = 0.0f;
+    float dO = 0.0f;
+    EvalSkyAltitudeDensities(altitudeMeters, &dR, &dM, &dO);
+    *outSigmaSR = ap.betaR * dR;
+    *outSigmaSM = ap.betaM * (dM * ap.mieScale);
+    return *outSigmaSR + *outSigmaSM;
+}
+
+PBRT_HD bool IsSkySunOccludedByEarth(float bSun, float r) {
+    float cEarth = r * r - kSkyEarthRadiusMeters * kSkyEarthRadiusMeters;
+    return bSun < 0.0f && (bSun * bSun - cEarth) > 0.0f;
+}
+
+PBRT_HD Vec3f SkyStepTransmittance(const Vec3f& sigmaT, float dt) {
+    return {expf(-sigmaT.x * dt), expf(-sigmaT.y * dt), expf(-sigmaT.z * dt)};
+}
+
+PBRT_HD Vec3f IntegrateSkyStep(const Vec3f& sVal, const Vec3f& sigmaT, const Vec3f& stepTrans,
+                               float dt) {
+    return {(sigmaT.x > 1e-8f) ? (sVal.x * (1.0f - stepTrans.x) / sigmaT.x) : (sVal.x * dt),
+            (sigmaT.y > 1e-8f) ? (sVal.y * (1.0f - stepTrans.y) / sigmaT.y) : (sVal.y * dt),
+            (sigmaT.z > 1e-8f) ? (sVal.z * (1.0f - stepTrans.z) / sigmaT.z) : (sVal.z * dt)};
+}
+
+template <bool kComputeInscatter>
+PBRT_HD void EvalAerialPerspectiveImpl(const GpuAerialPerspective* __restrict__ apPtr, Point3f rayO,
+                                       Vec3f rayD, float hitDist, Vec3f* outTrans,
+                                       Vec3f* outInscatter) {
     *outTrans = Vec3f(1.0f);
-    *outInscatter = Vec3f(0.0f);
+    if constexpr (kComputeInscatter) {
+        *outInscatter = Vec3f(0.0f);
+    }
     if (apPtr == nullptr || apPtr->enabled == 0u || hitDist <= 1e-4f || hitDist >= 1e20f) {
         return;
     }
@@ -233,60 +243,83 @@ PBRT_HD_NOINLINE void EvalAerialPerspectivePtr(const GpuAerialPerspective* __res
 
     constexpr int kSteps = 8;
     float dt = (tEnd - tStart) / static_cast<float>(kSteps);
-    Vec3f sunDir = apPtr->sunDir;
-    float mu = Clamp(Dot(rayD, sunDir), -1.0f, 1.0f);
-    float phaseR = (3.0f / (16.0f * kPi)) * (1.0f + mu * mu);
-    float g = apPtr->mieG;
-    float g2 = g * g;
-    float denomM = fmaxf(1e-4f, 1.0f + g2 - 2.0f * g * mu);
-    float phaseM = (3.0f / (8.0f * kPi)) * ((1.0f - g2) * (1.0f + mu * mu)) /
-                   ((2.0f + g2) * denomM * sqrtf(denomM));
-
     float mieScale = apPtr->mieScale;
     float ozoneScale = apPtr->ozoneScale;
     Vec3f betaR = apPtr->betaR;
-    Vec3f betaM = apPtr->betaM;
-    Vec3f betaMExt = apPtr->betaMExt;
-    Vec3f betaOzone = apPtr->betaOzone;
-    Vec3f sunColor = apPtr->sunColor;
+    Vec3f betaMExt = apPtr->betaMExt * mieScale;
+    Vec3f betaOzone = apPtr->betaOzone * ozoneScale;
 
-    Vec3f trans(1.0f);
-    Vec3f inscatter(0.0f);
-    for (int i = 0; i < kSteps; ++i) {
-        float t = tStart + (static_cast<float>(i) + 0.5f) * dt;
-        float px = px0 + rayD.x * t;
-        float py = py0 + rayD.y * t;
-        float pz = pz0 + rayD.z * t;
-        float r = sqrtf(px * px + py * py + pz * pz);
-        float h = fmaxf(0.0f, r - kSkyEarthRadiusMeters);
-        float dR = expf(-h / kSkyHrMeters);
-        float dM = expf(-h / kSkyHmMeters) * mieScale;
-        float dO = fmaxf(0.0f, 1.0f - fabsf(h - 25000.0f) / 15000.0f) * ozoneScale;
+    if constexpr (!kComputeInscatter) {
+        Vec3f od(0.0f);
+        for (int i = 0; i < kSteps; ++i) {
+            float t = tStart + (static_cast<float>(i) + 0.5f) * dt;
+            float px = px0 + rayD.x * t;
+            float py = py0 + rayD.y * t;
+            float pz = pz0 + rayD.z * t;
+            float r = sqrtf(px * px + py * py + pz * pz);
+            float h = fmaxf(0.0f, r - kSkyEarthRadiusMeters);
+            float dR = 0.0f;
+            float dM = 0.0f;
+            float dO = 0.0f;
+            EvalSkyAltitudeDensities(h, &dR, &dM, &dO);
+            od += (betaR * dR + betaMExt * dM + betaOzone * dO) * dt;
+        }
+        *outTrans = ClampVec(Vec3f(expf(-od.x), expf(-od.y), expf(-od.z)), 0.0f, 1.0f);
+    } else {
+        Vec3f sunDir = apPtr->sunDir;
+        float mu = Clamp(Dot(rayD, sunDir), -1.0f, 1.0f);
+        float phaseR = SkyRayleighPhase(mu);
+        float phaseM = SkyMiePhase(mu, apPtr->mieG);
+        Vec3f betaM = apPtr->betaM * mieScale;
+        Vec3f sunColor = apPtr->sunColor;
 
-        Vec3f sigmaSR = betaR * dR;
-        Vec3f sigmaSM = betaM * dM;
-        Vec3f sigmaT = sigmaSR + betaMExt * dM + betaOzone * dO;
+        Vec3f trans(1.0f);
+        Vec3f inscatter(0.0f);
+        for (int i = 0; i < kSteps; ++i) {
+            float t = tStart + (static_cast<float>(i) + 0.5f) * dt;
+            float px = px0 + rayD.x * t;
+            float py = py0 + rayD.y * t;
+            float pz = pz0 + rayD.z * t;
+            float r = sqrtf(px * px + py * py + pz * pz);
+            float h = fmaxf(0.0f, r - kSkyEarthRadiusMeters);
+            float dR = 0.0f;
+            float dM = 0.0f;
+            float dO = 0.0f;
+            EvalSkyAltitudeDensities(h, &dR, &dM, &dO);
 
-        float bSun = px * sunDir.x + py * sunDir.y + pz * sunDir.z;
-        float cosSunZ = bSun / fmaxf(r, 1.0f);
-        float cEarth = r * r - kSkyEarthRadiusMeters * kSkyEarthRadiusMeters;
-        bool earthOccluded = (bSun < 0.0f && (bSun * bSun - cEarth) > 0.0f);
-        Vec3f tSun = earthOccluded ? Vec3f(0.0f) : SampleTransmittanceLutPtr(apPtr, h, cosSunZ);
-        Vec3f psiMs = SampleMultiScatterLutPtr(apPtr, h, cosSunZ);
-        Vec3f sVal =
-            sunColor * ((sigmaSR * phaseR + sigmaSM * phaseM) * tSun + (sigmaSR + sigmaSM) * psiMs);
+            Vec3f sigmaSR = betaR * dR;
+            Vec3f sigmaSM = betaM * dM;
+            Vec3f sigmaT = sigmaSR + betaMExt * dM + betaOzone * dO;
 
-        Vec3f tauStep = sigmaT * dt;
-        Vec3f stepTrans(expf(-tauStep.x), expf(-tauStep.y), expf(-tauStep.z));
-        Vec3f sInt((sigmaT.x > 1e-8f) ? (sVal.x * (1.0f - stepTrans.x) / sigmaT.x) : (sVal.x * dt),
-                   (sigmaT.y > 1e-8f) ? (sVal.y * (1.0f - stepTrans.y) / sigmaT.y) : (sVal.y * dt),
-                   (sigmaT.z > 1e-8f) ? (sVal.z * (1.0f - stepTrans.z) / sigmaT.z) : (sVal.z * dt));
-        inscatter += trans * sInt;
-        trans *= stepTrans;
+            float bSun = px * sunDir.x + py * sunDir.y + pz * sunDir.z;
+            float cosSunZ = bSun / fmaxf(r, 1.0f);
+            bool earthOccluded = IsSkySunOccludedByEarth(bSun, r);
+            Vec3f tSun = earthOccluded ? Vec3f(0.0f) : SampleTransmittanceLutPtr(apPtr, h, cosSunZ);
+            Vec3f psiMs = SampleMultiScatterLutPtr(apPtr, h, cosSunZ);
+            Vec3f sVal = sunColor * ((sigmaSR * phaseR + sigmaSM * phaseM) * tSun +
+                                     (sigmaSR + sigmaSM) * psiMs);
+
+            Vec3f stepTrans = SkyStepTransmittance(sigmaT, dt);
+            Vec3f sInt = IntegrateSkyStep(sVal, sigmaT, stepTrans, dt);
+            inscatter += trans * sInt;
+            trans *= stepTrans;
+        }
+        *outTrans = ClampVec(trans, 0.0f, 1.0f);
+        *outInscatter = Max(Vec3f(0.0f), inscatter * apPtr->skyIntensity);
     }
+}
 
-    *outTrans = ClampVec(trans, 0.0f, 1.0f);
-    *outInscatter = Max(Vec3f(0.0f), inscatter * apPtr->skyIntensity);
+PBRT_HD_NOINLINE Vec3f EvalAerialPerspectiveTransPtr(const GpuAerialPerspective* __restrict__ apPtr,
+                                                     Point3f rayO, Vec3f rayD, float hitDist) {
+    Vec3f trans(1.0f);
+    EvalAerialPerspectiveImpl<false>(apPtr, rayO, rayD, hitDist, &trans, nullptr);
+    return trans;
+}
+
+PBRT_HD_NOINLINE void EvalAerialPerspectivePtr(const GpuAerialPerspective* __restrict__ apPtr,
+                                               Point3f rayO, Vec3f rayD, float hitDist,
+                                               Vec3f* outTrans, Vec3f* outInscatter) {
+    EvalAerialPerspectiveImpl<true>(apPtr, rayO, rayD, hitDist, outTrans, outInscatter);
 }
 
 PBRT_HD void EvalAerialPerspective(const GpuAerialPerspective& ap, const Point3f& rayO,

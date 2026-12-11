@@ -63,21 +63,6 @@ inline bool ComputeTriangleGeomNormal(const Point3f& v0, const Point3f& v1, cons
 }
 
 inline void ExpandExtraPrimitiveBounds(const std::vector<GpuCurve>& curves,
-                                       const std::vector<GpuSpherePrim>& spherePrims,
-                                       Bounds3f* outBounds) {
-    if (outBounds == nullptr) return;
-    static const std::vector<GpuExtraPrimTransform> kEmptyXforms;
-    static const std::vector<GpuExtraPrimMotion> kEmptyMotions;
-    for (const GpuCurve& c : curves) {
-        outBounds->Expand(
-            ComputeCurveWorldBounds(c, nullptr, nullptr, kEmptyXforms, kEmptyMotions));
-    }
-    for (const GpuSpherePrim& sp : spherePrims) {
-        outBounds->Expand(ComputeSpherePrimWorldBounds(sp));
-    }
-}
-
-inline void ExpandExtraPrimitiveBounds(const std::vector<GpuCurve>& curves,
                                        const std::vector<GpuCurveExt>& curveExts,
                                        const std::vector<GpuCurveMotion>& curveMotion,
                                        const std::vector<GpuSpherePrim>& spherePrims,

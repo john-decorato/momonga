@@ -1,3 +1,4 @@
+#include "camera/gpu_camera.cuh"
 #include "gpu/postprocess.cuh"
 #include "gpu/wavefront_common.cuh"
 

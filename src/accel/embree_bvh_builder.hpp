@@ -1,6 +1,7 @@
 #pragma once
 
 #include "accel/bvh_common.cuh"
+#include "accel/device_geometry_store.hpp"
 #include "accel/intersect_backend.hpp"
 #include "core/device_buffer.cuh"
 #include "core/transform.hpp"
@@ -9,38 +10,10 @@
 
 namespace pbrt {
 
-struct HostTriangleMesh {
-    std::vector<TriGeom> geom;
-    std::vector<TriShading> shading;
-    std::vector<TriVertexExtra> vertexExtra;
-};
-
-struct HostInstanceDesc {
-    uint32_t blasIdx = 0u;
-    Mat4f objToWorld = Mat4f::Identity();
-    uint32_t materialOverride = kNoMaterialOverride;
-    uint8_t visibilityMask = kVisAll;
-    uint32_t objectIdOverride = 0xFFFFFFFFu;
-    bool forceAlphaTest = false;
-};
-
-struct FlatMotionBuildDesc {
-    const std::vector<TriGeomMotion>* triMotion = nullptr;
-    const std::vector<TriNormalMotion>* triNormalMotion = nullptr;
-    const std::vector<std::vector<Vec3f>>* triKeyVerts = nullptr;
-    float timeStart = 0.0f;
-    float timeEnd = 1.0f;
-    bool allowTemporalSplits = true;
-};
-
-struct TwoLevelMotionBuildDesc {
-    const std::vector<Mat4f>* instanceEndTransforms = nullptr;
-    const InstanceKeyframesByTime* instanceKeyTransforms = nullptr;
-    const std::vector<std::vector<TriGeomMotion>>* blasTriMotion = nullptr;
-    const std::vector<std::vector<TriNormalMotion>>* blasTriNormalMotion = nullptr;
-    float timeStart = 0.0f;
-    float timeEnd = 1.0f;
-    bool allowTemporalSplits = true;
+enum class HostMirrorState : uint8_t {
+    kSynced = 0,
+    kStale = 1,
+    kDeviceOnly = 2,
 };
 
 struct CWBVHData {
@@ -88,61 +61,36 @@ struct TwoLevelCWBVHData {
 };
 
 // Build a binary SAH BVH using Intel Embree 4 and collapse it to 8-wide quantized CWBVH8.
-CWBVHData BuildCWBVH8FromEmbree(const HostTriangleMesh& mesh,
-                                const std::vector<TriGeomMotion>* triMotion = nullptr);
 CWBVHData BuildCWBVH8FromEmbreeMotion(const HostTriangleMesh& mesh,
-                                      const FlatMotionBuildDesc& motionDesc);
+                                      const FlatMotionBuildDesc& motionDesc = {});
 
 // Build per-mesh BLAS CWBVH8 trees + top-level instance TLAS CWBVH8 tree.
-TwoLevelCWBVHData
-BuildTwoLevelCWBVH8FromEmbree(const HostTriangleMesh& staticMesh,
-                              const std::vector<HostTriangleMesh>& blasMeshes,
-                              const std::vector<HostInstanceDesc>& instances,
-                              const std::vector<Mat4f>* instanceEndTransforms = nullptr);
 TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
     const HostTriangleMesh& staticMesh, const std::vector<HostTriangleMesh>& blasMeshes,
-    const std::vector<HostInstanceDesc>& instances, const TwoLevelMotionBuildDesc& motionDesc);
+    const std::vector<HostInstanceDesc>& instances, const TwoLevelMotionBuildDesc& motionDesc = {});
 
 class CWBVHBackend final {
 public:
-    void BuildAndUpload(const HostTriangleMesh& mesh);
-    void BuildAndUploadWithMotion(const HostTriangleMesh& mesh,
-                                  const std::vector<TriGeomMotion>& triMotion);
-    void BuildAndUploadWithMotionDesc(const HostTriangleMesh& mesh,
-                                      const FlatMotionBuildDesc& motionDesc);
-    void BuildAndUploadTwoLevel(const HostTriangleMesh& staticMesh,
-                                const std::vector<HostTriangleMesh>& blasMeshes,
-                                const std::vector<HostInstanceDesc>& instances);
-    void BuildAndUploadTwoLevelWithMotion(const HostTriangleMesh& staticMesh,
-                                          const std::vector<HostTriangleMesh>& blasMeshes,
-                                          const std::vector<HostInstanceDesc>& instances,
-                                          const std::vector<Mat4f>& endTransforms);
-    void BuildAndUploadTwoLevelWithMotionDesc(const HostTriangleMesh& staticMesh,
-                                              const std::vector<HostTriangleMesh>& blasMeshes,
-                                              const std::vector<HostInstanceDesc>& instances,
-                                              const TwoLevelMotionBuildDesc& motionDesc);
-    void RefitFlat(const HostTriangleMesh& mesh);
-    void RefitFlatDevice(cudaStream_t stream = nullptr);
-    void RefitFlatGPU(const HostTriangleMesh& mesh, cudaStream_t stream = nullptr);
-    void BuildFlatLBVHDevice(const TriGeom* dSrcGeom, const TriShading* dSrcShading,
+    bool Build(const AccelBuildDesc& desc);
+    bool RefitFlat(const HostTriangleMesh& mesh);
+    bool RefitFlatDevice(cudaStream_t stream = nullptr);
+    bool RefitFlatGPU(const HostTriangleMesh& mesh, cudaStream_t stream = nullptr);
+    bool BuildFlatLBVHDevice(const TriGeom* dSrcGeom, const TriShading* dSrcShading,
                              const TriVertexExtra* dSrcExtra, uint32_t triCount,
                              cudaStream_t stream = nullptr);
-    void BuildFlatLBVHGPU(const HostTriangleMesh& mesh, cudaStream_t stream = nullptr);
-    void RefitTLAS(const std::vector<HostInstanceDesc>& instances);
+    bool BuildFlatLBVHGPU(const HostTriangleMesh& mesh, cudaStream_t stream = nullptr);
+    bool RefitTLAS(const std::vector<HostInstanceDesc>& instances);
+    bool SyncHostMirrorsFromDevice(cudaStream_t stream = nullptr);
     void UploadPrebuilt(CWBVHData&& data);
     void UploadPrebuiltTwoLevel(TwoLevelCWBVHData&& data);
     void Clear() {
         isTwoLevel_ = false;
+        hostMirrorState_ = HostMirrorState::kSynced;
         hostData_ = CWBVHData{};
         twoLevelHostData_ = TwoLevelCWBVHData{};
         dTlasNodes_.Free();
-        dInstances_.Free();
         dNodes_.Free();
-        dTriGeom_.Free();
-        dTriShading_.Free();
-        dTriVertexExtra_.Free();
-        dTriMotion_.Free();
-        dTriNormalMotion_.Free();
+        geomStore_.Clear();
         dRefitParentNodes_.Free();
         dRefitChildCounts_.Free();
         dRefitArrival_.Free();
@@ -152,6 +100,10 @@ public:
         dRefitSlotBMax_.Free();
         refitLinksValid_ = false;
         stats_ = BVHStats{};
+        temporalBinCount_ = 1u;
+        for (uint32_t& r : temporalRootNodes_) {
+            r = 0u;
+        }
         tlasMaxDepth_ = 0;
         blasMaxDepth_ = 0;
         uniqueTriCount_ = 0;
@@ -164,28 +116,38 @@ public:
     const char* Name() const {
         return isTwoLevel_ ? "Embree-SAH 2-Level TLAS+CWBVH8 (CUDA)" : "Embree-SAH + CWBVH8 (CUDA)";
     }
+    HostMirrorState MirrorState() const { return hostMirrorState_; }
+    bool HasValidHostMirror() const { return hostMirrorState_ == HostMirrorState::kSynced; }
+    const DeviceGeometryStore& Geometry() const { return geomStore_; }
     const CWBVHNode* DeviceNodes() const { return dNodes_.Data(); }
-    const TriGeom* DeviceTriGeom() const { return dTriGeom_.Data(); }
-    TriGeom* DeviceTriGeomMut() { return dTriGeom_.Data(); }
-    const TriShading* DeviceTriShading() const { return dTriShading_.Data(); }
-    TriShading* DeviceTriShadingMut() { return dTriShading_.Data(); }
-    const TriVertexExtra* DeviceTriVertexExtra() const { return dTriVertexExtra_.Data(); }
-    TriVertexExtra* DeviceTriVertexExtraMut() { return dTriVertexExtra_.Data(); }
+    const TriGeom* DeviceTriGeom() const { return geomStore_.TriGeomData(); }
+    TriGeom* DeviceTriGeomMut() {
+        MarkHostMirrorStale();
+        return geomStore_.TriGeomMut();
+    }
+    const TriShading* DeviceTriShading() const { return geomStore_.TriShadingData(); }
+    TriShading* DeviceTriShadingMut() {
+        MarkHostMirrorStale();
+        return geomStore_.TriShadingMut();
+    }
+    const TriVertexExtra* DeviceTriVertexExtra() const { return geomStore_.TriVertexExtraData(); }
+    TriVertexExtra* DeviceTriVertexExtraMut() {
+        MarkHostMirrorStale();
+        return geomStore_.TriVertexExtraMut();
+    }
     uint32_t DeviceNodeCount() const { return static_cast<uint32_t>(dNodes_.Size()); }
-    uint32_t DeviceTriCount() const { return static_cast<uint32_t>(dTriGeom_.Size()); }
+    uint32_t DeviceTriCount() const { return geomStore_.TriCount(); }
     BVHStats Stats() const { return stats_; }
 
     bool IsTwoLevel() const { return isTwoLevel_; }
     const CWBVHNode* DeviceTLASNodes() const { return dTlasNodes_.Data(); }
-    const GpuInstance* DeviceInstances() const { return dInstances_.Data(); }
-    const TriGeomMotion* DeviceTriMotion() const { return dTriMotion_.Data(); }
-    const TriNormalMotion* DeviceTriNormalMotion() const { return dTriNormalMotion_.Data(); }
-    uint32_t TemporalBinCount() const {
-        return isTwoLevel_ ? twoLevelHostData_.temporalBinCount : hostData_.temporalBinCount;
+    const GpuInstance* DeviceInstances() const { return geomStore_.InstancesData(); }
+    const TriGeomMotion* DeviceTriMotion() const { return geomStore_.TriMotionData(); }
+    const TriNormalMotion* DeviceTriNormalMotion() const {
+        return geomStore_.TriNormalMotionData();
     }
-    const uint32_t* TemporalRootNodes() const {
-        return isTwoLevel_ ? twoLevelHostData_.temporalRootNodes : hostData_.temporalRootNodes;
-    }
+    uint32_t TemporalBinCount() const { return temporalBinCount_; }
+    const uint32_t* TemporalRootNodes() const { return temporalRootNodes_; }
     bool HasBlasTriMotion() const { return isTwoLevel_ && twoLevelHostData_.hasBlasTriMotion; }
     uint32_t InstanceCount() const { return instanceCount_; }
     uint32_t UniqueTriCount() const { return uniqueTriCount_; }
@@ -208,30 +170,53 @@ public:
         return wb;
     }
 
+    const CWBVHData* TryHostData() const {
+        return (!isTwoLevel_ && HasValidHostMirror()) ? &hostData_ : nullptr;
+    }
+    const TwoLevelCWBVHData* TryTwoLevelHostData() const {
+        return (isTwoLevel_ && HasValidHostMirror()) ? &twoLevelHostData_ : nullptr;
+    }
     const std::vector<TriGeom>& HostReorderedGeom() const {
+        static const std::vector<TriGeom> kEmpty;
+        if (!HasValidHostMirror()) return kEmpty;
         return isTwoLevel_ ? twoLevelHostData_.triGeom : hostData_.triGeom;
     }
     const std::vector<TriShading>& HostReorderedShading() const {
+        static const std::vector<TriShading> kEmpty;
+        if (!HasValidHostMirror()) return kEmpty;
         return isTwoLevel_ ? twoLevelHostData_.triShading : hostData_.triShading;
     }
     const std::vector<CWBVHNode>& HostNodes() const {
+        static const std::vector<CWBVHNode> kEmpty;
+        if (!HasValidHostMirror()) return kEmpty;
         return isTwoLevel_ ? twoLevelHostData_.blasNodes : hostData_.nodes;
     }
-    const CWBVHData& HostData() const { return hostData_; }
-    const TwoLevelCWBVHData& TwoLevelHostData() const { return twoLevelHostData_; }
+    const CWBVHData& HostData() const {
+        static const CWBVHData kEmpty{};
+        if (isTwoLevel_ || !HasValidHostMirror()) return kEmpty;
+        return hostData_;
+    }
+    const TwoLevelCWBVHData& TwoLevelHostData() const {
+        static const TwoLevelCWBVHData kEmpty{};
+        if (!isTwoLevel_ || !HasValidHostMirror()) return kEmpty;
+        return twoLevelHostData_;
+    }
 
 private:
+    bool BuildEmbree(const AccelBuildDesc& desc);
+    void MarkHostMirrorStale() {
+        if (hostMirrorState_ == HostMirrorState::kSynced) {
+            hostMirrorState_ = HostMirrorState::kStale;
+        }
+    }
+
     bool isTwoLevel_ = false;
+    HostMirrorState hostMirrorState_ = HostMirrorState::kSynced;
     CWBVHData hostData_;
     TwoLevelCWBVHData twoLevelHostData_;
     DeviceBuffer<CWBVHNode> dTlasNodes_;
-    DeviceBuffer<GpuInstance> dInstances_;
     DeviceBuffer<CWBVHNode> dNodes_;
-    DeviceBuffer<TriGeom> dTriGeom_;
-    DeviceBuffer<TriShading> dTriShading_;
-    DeviceBuffer<TriVertexExtra> dTriVertexExtra_;
-    DeviceBuffer<TriGeomMotion> dTriMotion_;
-    DeviceBuffer<TriNormalMotion> dTriNormalMotion_;
+    DeviceGeometryStore geomStore_;
     DeviceBuffer<uint32_t> dRefitParentNodes_;
     DeviceBuffer<uint32_t> dRefitChildCounts_;
     DeviceBuffer<uint32_t> dRefitArrival_;
@@ -241,6 +226,8 @@ private:
     DeviceBuffer<float4> dRefitSlotBMax_;
     bool refitLinksValid_ = false;
     BVHStats stats_;
+    uint32_t temporalBinCount_ = 1u;
+    uint32_t temporalRootNodes_[8] = {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
     uint32_t tlasMaxDepth_ = 0;
     uint32_t blasMaxDepth_ = 0;
     uint32_t uniqueTriCount_ = 0;

@@ -105,6 +105,7 @@ set_target_properties(oidn PROPERTIES
 # ---------------------------------------------------------------------------
 set(PBRT_HOST_SOURCES
     src/accel/bvh_cache.cpp
+    src/accel/device_geometry_store.cpp
     src/accel/embree_bvh_builder.cpp
     src/accel/extra_prim_bvh.cpp
     src/camera/lens_system.cpp
@@ -169,6 +170,7 @@ set(PBRT_CORE_SOURCES
     src/accel/gpu_bvh.cu
     src/accel/gpu_skinning.cu
     src/scene/scene.cpp
+    src/denoise/denoiser.cpp
     src/denoise/oidn_denoiser.cpp
     src/display/preview_window.cpp
     src/gpu/wavefront_integrator.cpp
@@ -206,11 +208,13 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
             "${OPTIX_PROGRAM_SRC}"
             "${CMAKE_SOURCE_DIR}/src/accel/bvh_common.cuh"
             "${CMAKE_SOURCE_DIR}/src/accel/cwbvh_traversal.cuh"
+            "${CMAKE_SOURCE_DIR}/src/accel/device_geometry_store.hpp"
             "${CMAKE_SOURCE_DIR}/src/accel/embree_bvh_builder.hpp"
             "${CMAKE_SOURCE_DIR}/src/accel/extra_primitives.cuh"
             "${CMAKE_SOURCE_DIR}/src/accel/intersect_backend.hpp"
             "${CMAKE_SOURCE_DIR}/src/accel/optix_backend.hpp"
             "${CMAKE_SOURCE_DIR}/src/accel/optix_launch_params.cuh"
+            "${CMAKE_SOURCE_DIR}/src/camera/gpu_camera.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/cuda_check.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/device_buffer.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/math.cuh"

@@ -1,6 +1,7 @@
 #include "accel/gpu_bvh.cuh"
 
 #include "accel/embree_bvh_builder.hpp"
+#include "accel/gpu_reduce.cuh"
 #include "core/cuda_check.cuh"
 #include "core/device_buffer.cuh"
 
@@ -15,7 +16,7 @@ namespace kernels {
 
 namespace {
 
-constexpr uint32_t kGpuBvhBlockSize = 256u;
+constexpr uint32_t kGpuBvhBlockSize = kBoundsReduceBlockSize;
 constexpr uint32_t kCollapseBlockSize = 128u;
 constexpr int kPlocSearchRadius = 8;
 
@@ -72,26 +73,6 @@ PBRT_D float AabbSurfaceAreaDev(const float4& bMin, const float4& bMax) {
     float dy = fmaxf(0.0f, bMax.y - bMin.y);
     float dz = fmaxf(0.0f, bMax.z - bMin.z);
     return 2.0f * (dx * dy + dy * dz + dz * dx);
-}
-
-PBRT_D float4 UnionMin4(const float4& a, const float4& b) {
-    return make_float4(fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z), 0.0f);
-}
-
-PBRT_D float4 UnionMax4(const float4& a, const float4& b) {
-    return make_float4(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z), 0.0f);
-}
-
-PBRT_D float4 TriMin4(const TriGeom& tg) {
-    return make_float4(fminf(tg.v0.x, fminf(tg.v1.x, tg.v2.x)),
-                       fminf(tg.v0.y, fminf(tg.v1.y, tg.v2.y)),
-                       fminf(tg.v0.z, fminf(tg.v1.z, tg.v2.z)), 0.0f);
-}
-
-PBRT_D float4 TriMax4(const TriGeom& tg) {
-    return make_float4(fmaxf(tg.v0.x, fmaxf(tg.v1.x, tg.v2.x)),
-                       fmaxf(tg.v0.y, fmaxf(tg.v1.y, tg.v2.y)),
-                       fmaxf(tg.v0.z, fmaxf(tg.v1.z, tg.v2.z)), 0.0f);
 }
 
 } // namespace
@@ -157,8 +138,8 @@ __global__ __launch_bounds__(256, 4) void ComputeCWBVHLeafBoundsKernel(
             uint32_t bit = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
             mask &= ~(1u << bit);
             const TriGeom tg = triGeom[triBase + bit];
-            bMin = UnionMin4(bMin, TriMin4(tg));
-            bMax = UnionMax4(bMax, TriMax4(tg));
+            bMin = Min4Dev(bMin, TriMin4Dev(tg));
+            bMax = Max4Dev(bMax, TriMax4Dev(tg));
         }
         slotBMin[static_cast<size_t>(ni) * 8u + static_cast<size_t>(s)] = bMin;
         slotBMax[static_cast<size_t>(ni) * 8u + static_cast<size_t>(s)] = bMax;
@@ -198,8 +179,8 @@ __global__ __launch_bounds__(256, 2) void RefitCWBVHBottomUpKernel(
                 sMin = slotBMin[slotIdx];
                 sMax = slotBMax[slotIdx];
             }
-            pMin = UnionMin4(pMin, sMin);
-            pMax = UnionMax4(pMax, sMax);
+            pMin = Min4Dev(pMin, sMin);
+            pMax = Max4Dev(pMax, sMax);
         }
 
         node.pMin[0] = pMin.x;
@@ -265,24 +246,11 @@ __global__ __launch_bounds__(256, 4) void ComputeCentroidBoundsBlockKernel(
         float cy = (tg.v0.y + tg.v1.y + tg.v2.y) * (1.0f / 3.0f);
         float cz = (tg.v0.z + tg.v1.z + tg.v2.z) * (1.0f / 3.0f);
         float4 c = make_float4(cx, cy, cz, 0.0f);
-        bMin = UnionMin4(bMin, c);
-        bMax = UnionMax4(bMax, c);
+        bMin = Min4Dev(bMin, c);
+        bMax = Max4Dev(bMax, c);
     }
-    sMin[tid] = bMin;
-    sMax[tid] = bMax;
-    __syncthreads();
-
-    for (uint32_t off = kGpuBvhBlockSize >> 1u; off > 0u; off >>= 1u) {
-        if (tid < off) {
-            sMin[tid] = UnionMin4(sMin[tid], sMin[tid + off]);
-            sMax[tid] = UnionMax4(sMax[tid], sMax[tid + off]);
-        }
-        __syncthreads();
-    }
-    if (tid == 0u) {
-        blockMin[blockIdx.x] = sMin[0];
-        blockMax[blockIdx.x] = sMax[0];
-    }
+    BlockReduceMinMaxFloat4<kGpuBvhBlockSize>(bMin, bMax, sMin, sMax, &blockMin[blockIdx.x],
+                                              &blockMax[blockIdx.x]);
 }
 
 __global__ __launch_bounds__(256,
@@ -297,24 +265,10 @@ __global__ __launch_bounds__(256,
     float4 bMin = make_float4(kInfinity, kInfinity, kInfinity, 0.0f);
     float4 bMax = make_float4(-kInfinity, -kInfinity, -kInfinity, 0.0f);
     for (uint32_t idx = tid; idx < count; idx += blockDim.x) {
-        bMin = UnionMin4(bMin, blockMin[idx]);
-        bMax = UnionMax4(bMax, blockMax[idx]);
+        bMin = Min4Dev(bMin, blockMin[idx]);
+        bMax = Max4Dev(bMax, blockMax[idx]);
     }
-    sMin[tid] = bMin;
-    sMax[tid] = bMax;
-    __syncthreads();
-
-    for (uint32_t off = kGpuBvhBlockSize >> 1u; off > 0u; off >>= 1u) {
-        if (tid < off) {
-            sMin[tid] = UnionMin4(sMin[tid], sMin[tid + off]);
-            sMax[tid] = UnionMax4(sMax[tid], sMax[tid + off]);
-        }
-        __syncthreads();
-    }
-    if (tid == 0u) {
-        outMinMax[0] = sMin[0];
-        outMinMax[1] = sMax[0];
-    }
+    BlockReduceMinMaxFloat4<kGpuBvhBlockSize>(bMin, bMax, sMin, sMax, &outMinMax[0], &outMinMax[1]);
 }
 
 __global__ __launch_bounds__(256, 4) void ComputeMortonCodesKernel(
@@ -473,8 +427,8 @@ __global__ __launch_bounds__(256, 4) void PlocInitClustersKernel(
     binLeft[i] = origTri;
     binRight[i] = 0xFFFFFFFFu;
     binSubtreeTris[i] = 1u;
-    binBMin[i] = TriMin4(tg);
-    binBMax[i] = TriMax4(tg);
+    binBMin[i] = TriMin4Dev(tg);
+    binBMax[i] = TriMax4Dev(tg);
     activeClusters[i] = i;
 }
 
@@ -504,8 +458,8 @@ __global__ __launch_bounds__(256, 4) void PlocFindNearestNeighborKernel(
         if (jSigned == iSigned) continue;
         uint32_t j = static_cast<uint32_t>(jSigned);
         uint32_t nodeJ = activeClusters[j];
-        float4 uMin = UnionMin4(minI, binBMin[nodeJ]);
-        float4 uMax = UnionMax4(maxI, binBMax[nodeJ]);
+        float4 uMin = Min4Dev(minI, binBMin[nodeJ]);
+        float4 uMax = Max4Dev(maxI, binBMax[nodeJ]);
         float sa = AabbSurfaceAreaDev(uMin, uMax);
         if (!isfinite(sa)) sa = 3.4e38f;
         uint32_t pLo = (i < j) ? i : j;
@@ -537,8 +491,8 @@ __global__ __launch_bounds__(256, 4) void PlocMergeNeighborsKernel(
             binLeft[newNode] = leftNode;
             binRight[newNode] = rightNode;
             binSubtreeTris[newNode] = binSubtreeTris[leftNode] + binSubtreeTris[rightNode];
-            binBMin[newNode] = UnionMin4(binBMin[leftNode], binBMin[rightNode]);
-            binBMax[newNode] = UnionMax4(binBMax[leftNode], binBMax[rightNode]);
+            binBMin[newNode] = Min4Dev(binBMin[leftNode], binBMin[rightNode]);
+            binBMax[newNode] = Max4Dev(binBMax[leftNode], binBMax[rightNode]);
             activeClusters[i] = newNode;
             validFlags[i] = 1u;
         } else {
@@ -625,8 +579,8 @@ __global__ __launch_bounds__(128, 4) void CollapseCWBVH8LevelKernel(
     float4 nodeMax = make_float4(-kInfinity, -kInfinity, -kInfinity, 0.0f);
     for (int c = 0; c < chCount; ++c) {
         uint32_t cn = chBin[c];
-        nodeMin = UnionMin4(nodeMin, binBMin[cn]);
-        nodeMax = UnionMax4(nodeMax, binBMax[cn]);
+        nodeMin = Min4Dev(nodeMin, binBMin[cn]);
+        nodeMax = Max4Dev(nodeMax, binBMax[cn]);
     }
 
     float3 parentCenter =
@@ -768,14 +722,10 @@ __global__ __launch_bounds__(128, 4) void CollapseCWBVH8LevelKernel(
 
 namespace {
 
-uint32_t DivUp(uint32_t n, uint32_t d) {
-    return (n + d - 1u) / d;
-}
-
 void GpuExclusiveScan(uint32_t* dData, uint32_t count, cudaStream_t stream) {
     if (count == 0u) return;
     constexpr uint32_t kBlock = 256u;
-    uint32_t numBlocks = DivUp(count, kBlock);
+    uint32_t numBlocks = DivUpU32(count, kBlock);
     if (numBlocks == 1u) {
         kernels::ScanBlockKernel<<<1u, kBlock, 0, stream>>>(dData, count, nullptr);
         CUDA_CHECK_LAST();
@@ -791,12 +741,22 @@ void GpuExclusiveScan(uint32_t* dData, uint32_t count, cudaStream_t stream) {
 
 } // namespace
 
+void ReduceAabbBoundsFinalGPU(const float4* dBlockMin, const float4* dBlockMax, uint32_t blockCount,
+                              float4* dOutMinMax, cudaStream_t stream) {
+    if (dBlockMin == nullptr || dBlockMax == nullptr || dOutMinMax == nullptr || blockCount == 0u) {
+        return;
+    }
+    kernels::ReduceBoundsFinalKernel<<<1u, kernels::kBoundsReduceBlockSize, 0, stream>>>(
+        dBlockMin, dBlockMax, blockCount, dOutMinMax);
+    CUDA_CHECK_LAST();
+}
+
 void BuildCWBVHParentLinksGPU(const CWBVHNode* dNodes, uint32_t nodeCount, uint32_t* dParentNodes,
                               uint32_t* dInternalChildCounts, cudaStream_t stream) {
     if (dNodes == nullptr || nodeCount == 0u) return;
     CUDA_CHECK(cudaMemsetAsync(dParentNodes, 0xFF,
                                static_cast<size_t>(nodeCount) * sizeof(uint32_t), stream));
-    uint32_t grid = DivUp(nodeCount, 256u);
+    uint32_t grid = DivUpU32(nodeCount, 256u);
     kernels::BuildCWBVHParentLinksKernel<<<grid, 256u, 0, stream>>>(dNodes, nodeCount, dParentNodes,
                                                                     dInternalChildCounts);
     CUDA_CHECK_LAST();
@@ -808,7 +768,7 @@ void ScatterReorderedTrianglesGPU(const TriGeom* dSrcGeom, const TriShading* dSr
                                   TriVertexExtra* dDstExtra, uint32_t dstTriCount,
                                   cudaStream_t stream) {
     if (dSrcGeom == nullptr || dDstGeom == nullptr || dstTriCount == 0u) return;
-    uint32_t grid = DivUp(dstTriCount, 256u);
+    uint32_t grid = DivUpU32(dstTriCount, 256u);
     kernels::ScatterReorderedTrianglesKernel<<<grid, 256u, 0, stream>>>(
         dSrcGeom, dSrcShading, dSrcExtra, srcTriCount, dDstGeom, dDstShading, dDstExtra,
         dstTriCount);
@@ -821,7 +781,7 @@ void RefitCWBVHFlatDeviceGPU(CWBVHNode* dNodes, uint32_t nodeCount, const TriGeo
                              float4* dSlotBMin, float4* dSlotBMax, Bounds3f* outWorldBounds,
                              cudaStream_t stream) {
     if (dNodes == nullptr || dTriGeom == nullptr || nodeCount == 0u) return;
-    uint32_t grid = DivUp(nodeCount, 256u);
+    uint32_t grid = DivUpU32(nodeCount, 256u);
     kernels::ComputeCWBVHLeafBoundsKernel<<<grid, 256u, 0, stream>>>(
         dNodes, nodeCount, dTriGeom, dArrivalCounters, dSlotBMin, dSlotBMax);
     CUDA_CHECK_LAST();
@@ -851,23 +811,22 @@ GpuCWBVHBuildResult BuildCWBVH8LBVHDeviceGPU(const TriGeom* dSrcGeom, const TriS
         return res;
     }
 
-    constexpr uint32_t kBlock = 256u;
-    uint32_t reduceBlocks = std::min<uint32_t>(DivUp(triCount, kBlock), 256u);
+    constexpr uint32_t kBlock = kernels::kBoundsReduceBlockSize;
+    uint32_t reduceBlocks = std::min<uint32_t>(DivUpU32(triCount, kBlock), 256u);
     DeviceBuffer<float4> dBlockMin(reduceBlocks);
     DeviceBuffer<float4> dBlockMax(reduceBlocks);
     DeviceBuffer<float4> dSceneMinMax(2u);
     kernels::ComputeCentroidBoundsBlockKernel<<<reduceBlocks, kBlock, 0, stream>>>(
         dSrcGeom, triCount, dBlockMin.Data(), dBlockMax.Data());
     CUDA_CHECK_LAST();
-    kernels::ReduceBoundsFinalKernel<<<1u, kBlock, 0, stream>>>(dBlockMin.Data(), dBlockMax.Data(),
-                                                                reduceBlocks, dSceneMinMax.Data());
-    CUDA_CHECK_LAST();
+    ReduceAabbBoundsFinalGPU(dBlockMin.Data(), dBlockMax.Data(), reduceBlocks, dSceneMinMax.Data(),
+                             stream);
 
     DeviceBuffer<uint32_t> dKeysA(triCount);
     DeviceBuffer<uint32_t> dKeysB(triCount);
     DeviceBuffer<uint32_t> dValsA(triCount);
     DeviceBuffer<uint32_t> dValsB(triCount);
-    uint32_t triBlocks = DivUp(triCount, kBlock);
+    uint32_t triBlocks = DivUpU32(triCount, kBlock);
     kernels::ComputeMortonCodesKernel<<<triBlocks, kBlock, 0, stream>>>(
         dSrcGeom, triCount, dSceneMinMax.Data(), dKeysA.Data(), dValsA.Data());
     CUDA_CHECK_LAST();
@@ -919,7 +878,7 @@ GpuCWBVHBuildResult BuildCWBVH8LBVHDeviceGPU(const TriGeom* dSrcGeom, const TriS
                                    cudaMemcpyHostToDevice, stream));
 
         while (activeCount > 1u) {
-            uint32_t aBlocks = DivUp(activeCount, kBlock);
+            uint32_t aBlocks = DivUpU32(activeCount, kBlock);
             kernels::PlocFindNearestNeighborKernel<<<aBlocks, kBlock, 0, stream>>>(
                 dActiveCur, activeCount, dBinBMin.Data(), dBinBMax.Data(), dNn.Data());
             CUDA_CHECK_LAST();
@@ -982,7 +941,7 @@ GpuCWBVHBuildResult BuildCWBVH8LBVHDeviceGPU(const TriGeom* dSrcGeom, const TriS
 
     while (frontCount > 0u) {
         CUDA_CHECK(cudaMemsetAsync(dNextFrontierCount.Data(), 0, sizeof(uint32_t), stream));
-        uint32_t fBlocks = DivUp(frontCount, 128u);
+        uint32_t fBlocks = DivUpU32(frontCount, 128u);
         kernels::CollapseCWBVH8LevelKernel<<<fBlocks, 128u, 0, stream>>>(
             curFront, frontCount, triCount, dBinLeft.Data(), dBinRight.Data(),
             dBinSubtreeTris.Data(), dBinBMin.Data(), dBinBMax.Data(), dSrcGeom, dSrcShading,
@@ -1017,9 +976,24 @@ GpuCWBVHBuildResult BuildCWBVH8LBVHDeviceGPU(const TriGeom* dSrcGeom, const TriS
     return res;
 }
 
-void CWBVHBackend::RefitFlatDevice(cudaStream_t stream) {
+bool CWBVHBackend::Build(const AccelBuildDesc& desc) {
+    if (!desc.IsTwoLevel() && desc.useGpuLbvh && desc.staticMesh != nullptr &&
+        !desc.staticMesh->geom.empty()) {
+        const bool hasFlatMotion =
+            (desc.flatMotion.triMotion != nullptr && !desc.flatMotion.triMotion->empty()) ||
+            (desc.flatMotion.triNormalMotion != nullptr &&
+             !desc.flatMotion.triNormalMotion->empty()) ||
+            (desc.flatMotion.triKeyVerts != nullptr && desc.flatMotion.triKeyVerts->size() >= 2u);
+        if (!hasFlatMotion) {
+            return BuildFlatLBVHGPU(*desc.staticMesh, desc.stream);
+        }
+    }
+    return BuildEmbree(desc);
+}
+
+bool CWBVHBackend::RefitFlatDevice(cudaStream_t stream) {
     const uint32_t nodeCount = static_cast<uint32_t>(dNodes_.Size());
-    if (isTwoLevel_ || nodeCount == 0u || dTriGeom_.Size() == 0u) return;
+    if (isTwoLevel_ || nodeCount == 0u || geomStore_.TriCount() == 0u) return false;
 
     if (!refitLinksValid_ || dRefitParentNodes_.Size() < nodeCount) {
         dRefitParentNodes_.Resize(nodeCount);
@@ -1035,24 +1009,27 @@ void CWBVHBackend::RefitFlatDevice(cudaStream_t stream) {
     }
 
     Bounds3f wb;
-    RefitCWBVHFlatDeviceGPU(dNodes_.Data(), nodeCount, dTriGeom_.Data(), dRefitParentNodes_.Data(),
-                            dRefitChildCounts_.Data(), dRefitArrival_.Data(),
-                            dRefitNodeBMin_.Data(), dRefitNodeBMax_.Data(), dRefitSlotBMin_.Data(),
-                            dRefitSlotBMax_.Data(), &wb, stream);
+    RefitCWBVHFlatDeviceGPU(dNodes_.Data(), nodeCount, geomStore_.TriGeomData(),
+                            dRefitParentNodes_.Data(), dRefitChildCounts_.Data(),
+                            dRefitArrival_.Data(), dRefitNodeBMin_.Data(), dRefitNodeBMax_.Data(),
+                            dRefitSlotBMin_.Data(), dRefitSlotBMax_.Data(), &wb, stream);
     worldBounds_ = wb;
-    hostData_.worldBounds = wb;
-    hostData_.temporalBinCount = 1u;
-    for (uint32_t& r : hostData_.temporalRootNodes) {
+    temporalBinCount_ = 1u;
+    for (uint32_t& r : temporalRootNodes_) {
         r = 0u;
     }
-    dTriMotion_.Free();
-    dTriNormalMotion_.Free();
+    hostData_.triMotion.clear();
+    hostData_.triNormalMotion.clear();
+    geomStore_.ClearMotion();
+    MarkHostMirrorStale();
+    return true;
 }
 
-void CWBVHBackend::RefitFlatGPU(const HostTriangleMesh& mesh, cudaStream_t stream) {
+bool CWBVHBackend::RefitFlatGPU(const HostTriangleMesh& mesh, cudaStream_t stream) {
     const uint32_t nodeCount = static_cast<uint32_t>(dNodes_.Size());
-    const uint32_t dstTriCount = static_cast<uint32_t>(dTriGeom_.Size());
-    if (isTwoLevel_ || nodeCount == 0u || dstTriCount == 0u || mesh.geom.empty()) return;
+    const uint32_t dstTriCount = geomStore_.TriCount();
+    if (isTwoLevel_ || nodeCount == 0u || dstTriCount == 0u || mesh.geom.empty()) return false;
+    if (uniqueTriCount_ > 0u && mesh.geom.size() != uniqueTriCount_) return false;
 
     DeviceBuffer<TriGeom> dSrcGeom;
     DeviceBuffer<TriShading> dSrcShading;
@@ -1061,41 +1038,36 @@ void CWBVHBackend::RefitFlatGPU(const HostTriangleMesh& mesh, cudaStream_t strea
     if (mesh.shading.size() == mesh.geom.size()) {
         dSrcShading.Upload(mesh.shading);
     }
-    const bool hasExtra =
-        (dTriVertexExtra_.Size() == dstTriCount && mesh.vertexExtra.size() == mesh.geom.size());
+    const bool hasExtra = (geomStore_.VertexExtraCount() == dstTriCount &&
+                           mesh.vertexExtra.size() == mesh.geom.size());
     if (hasExtra) {
         dSrcExtra.Upload(mesh.vertexExtra);
     }
 
     ScatterReorderedTrianglesGPU(
         dSrcGeom.Data(), dSrcShading.Data(), hasExtra ? dSrcExtra.Data() : nullptr,
-        static_cast<uint32_t>(mesh.geom.size()), dTriGeom_.Data(), dTriShading_.Data(),
-        hasExtra ? dTriVertexExtra_.Data() : nullptr, dstTriCount, stream);
+        static_cast<uint32_t>(mesh.geom.size()), geomStore_.TriGeomMut(),
+        geomStore_.TriShadingMut(), hasExtra ? geomStore_.TriVertexExtraMut() : nullptr,
+        dstTriCount, stream);
 
-    RefitFlatDevice(stream);
+    return RefitFlatDevice(stream);
 }
 
-void CWBVHBackend::BuildFlatLBVHDevice(const TriGeom* dSrcGeom, const TriShading* dSrcShading,
+bool CWBVHBackend::BuildFlatLBVHDevice(const TriGeom* dSrcGeom, const TriShading* dSrcShading,
                                        const TriVertexExtra* dSrcExtra, uint32_t triCount,
                                        cudaStream_t stream) {
     Clear();
-    if (dSrcGeom == nullptr || triCount == 0u) return;
+    if (dSrcGeom == nullptr || triCount == 0u) return false;
 
     auto t0 = std::chrono::high_resolution_clock::now();
     const uint32_t maxNodes = std::max<uint32_t>(1u, triCount);
     DeviceBuffer<CWBVHNode> dScratchNodes(maxNodes);
-    dTriGeom_.Resize(triCount);
-    if (dSrcShading != nullptr) {
-        dTriShading_.Resize(triCount);
-    }
-    if (dSrcExtra != nullptr) {
-        dTriVertexExtra_.Resize(triCount);
-    }
+    geomStore_.ResizeForDeviceBuild(triCount, dSrcShading != nullptr, dSrcExtra != nullptr);
 
     GpuCWBVHBuildResult res = BuildCWBVH8LBVHDeviceGPU(
-        dSrcGeom, dSrcShading, dSrcExtra, triCount, dScratchNodes.Data(), dTriGeom_.Data(),
-        dSrcShading != nullptr ? dTriShading_.Data() : nullptr,
-        dSrcExtra != nullptr ? dTriVertexExtra_.Data() : nullptr, stream);
+        dSrcGeom, dSrcShading, dSrcExtra, triCount, dScratchNodes.Data(), geomStore_.TriGeomMut(),
+        dSrcShading != nullptr ? geomStore_.TriShadingMut() : nullptr,
+        dSrcExtra != nullptr ? geomStore_.TriVertexExtraMut() : nullptr, stream);
     dNodes_.Resize(res.nodeCount);
     if (res.nodeCount > 0u) {
         const size_t nodeBytes = static_cast<size_t>(res.nodeCount) * sizeof(CWBVHNode);
@@ -1106,30 +1078,29 @@ void CWBVHBackend::BuildFlatLBVHDevice(const TriGeom* dSrcGeom, const TriShading
     auto t1 = std::chrono::high_resolution_clock::now();
 
     isTwoLevel_ = false;
+    hostMirrorState_ = HostMirrorState::kDeviceOnly;
     refitLinksValid_ = false;
     stats_.nodeCount = res.nodeCount;
     stats_.triCount = res.triCount;
     stats_.leafCount = res.leafCount;
     stats_.maxDepth = res.maxDepth;
     stats_.buildTimeMs = std::chrono::duration<float, std::milli>(t1 - t0).count();
+    temporalBinCount_ = 1u;
+    for (uint32_t& r : temporalRootNodes_) {
+        r = 0u;
+    }
     tlasMaxDepth_ = 0u;
     blasMaxDepth_ = res.maxDepth;
     uniqueTriCount_ = triCount;
     instanceCount_ = 0u;
     worldBounds_ = res.worldBounds;
-    hostData_.origTriCount = triCount;
-    hostData_.temporalBinCount = 1u;
-    for (uint32_t& r : hostData_.temporalRootNodes) {
-        r = 0u;
-    }
-    hostData_.worldBounds = res.worldBounds;
-    hostData_.stats = stats_;
+    return res.nodeCount > 0u && res.triCount == triCount;
 }
 
-void CWBVHBackend::BuildFlatLBVHGPU(const HostTriangleMesh& mesh, cudaStream_t stream) {
+bool CWBVHBackend::BuildFlatLBVHGPU(const HostTriangleMesh& mesh, cudaStream_t stream) {
     if (mesh.geom.empty()) {
         Clear();
-        return;
+        return false;
     }
     DeviceBuffer<TriGeom> dSrcGeom;
     DeviceBuffer<TriShading> dSrcShading;
@@ -1144,9 +1115,9 @@ void CWBVHBackend::BuildFlatLBVHGPU(const HostTriangleMesh& mesh, cudaStream_t s
     if (hasExtra) {
         dSrcExtra.Upload(mesh.vertexExtra);
     }
-    BuildFlatLBVHDevice(dSrcGeom.Data(), hasShading ? dSrcShading.Data() : nullptr,
-                        hasExtra ? dSrcExtra.Data() : nullptr,
-                        static_cast<uint32_t>(mesh.geom.size()), stream);
+    return BuildFlatLBVHDevice(dSrcGeom.Data(), hasShading ? dSrcShading.Data() : nullptr,
+                               hasExtra ? dSrcExtra.Data() : nullptr,
+                               static_cast<uint32_t>(mesh.geom.size()), stream);
 }
 
 } // namespace pbrt

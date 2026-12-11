@@ -2,6 +2,7 @@
 
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
+#include "core/transform.hpp"
 #include "media/medium.cuh"
 
 #include <cstdint>
@@ -21,11 +22,7 @@ struct HostVolumeGrid {
     std::vector<float> albedo;      // Optional 3 * nx * ny * nz RGB spatially varying albedo
     std::vector<float> velocity;    // Optional 3 * nx * ny * nz XYZ velocity field
     std::vector<float> gGrid;       // Optional nx * ny * nz spatially varying phase g
-    float worldFromVolume[12] = {
-        1.0f, 0.0f, 0.0f, 0.0f, //
-        0.0f, 1.0f, 0.0f, 0.0f, //
-        0.0f, 0.0f, 1.0f, 0.0f,
-    };
+    Affine3x4 worldFromVolume = Affine3x4::Identity();
     bool useFp16 = true;
     bool sparse = true;
 
@@ -42,7 +39,7 @@ struct HostSparseVolumeData {
     uint32_t totalBricks = 0u;
 };
 
-GpuMediumTransform MakeGpuMediumTransformFrom3x4(const float localToWorld[12]);
+GpuMediumTransform MakeGpuMediumTransformFrom3x4(const Affine3x4& localToWorld);
 
 HostVolumeGrid MakeProceduralCloudVolume(uint32_t nx, uint32_t ny, uint32_t nz, const Point3f& bMin,
                                          const Point3f& bMax, uint32_t seed = 1337u);

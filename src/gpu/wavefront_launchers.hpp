@@ -1,5 +1,6 @@
 #pragma once
 
+#include "camera/gpu_camera.cuh"
 #include "gpu/wavefront_integrator.hpp"
 
 #include <cstdint>
@@ -17,12 +18,7 @@ void ConfigureTraceKernels();
 uint32_t CWBVHSharedStackDepth();
 uint32_t CWBVHOverflowDepth();
 
-void LaunchResetBounceQueues(uint32_t* missCount, uint32_t* hitLightCount, uint32_t* matteCount,
-                             uint32_t* glossyCount, uint32_t* glassMirrorCount,
-                             uint32_t* specialMatCount, uint32_t* sssRay0Count,
-                             uint32_t* mediumRayCount, uint32_t* volScatterCount,
-                             uint32_t* shadowCount, uint32_t* nextRayCount, uint32_t* rayCursors,
-                             cudaStream_t stream);
+void LaunchResetBounceQueues(const BounceQueueCounters& counters, cudaStream_t stream);
 
 void LaunchResetSssStep(uint32_t* sssWalkCount, uint32_t* nextSssRayCount, uint32_t* sssRayCursor,
                         cudaStream_t stream);
@@ -99,7 +95,7 @@ void LaunchEvalMatteRestir(uint32_t grid, DeviceSceneView scene, MaterialEvalQue
                            uint32_t depth, uint32_t sampleIdx, int maxDepth, int rrStartDepth,
                            float indirectClamp, RayQueue::View nextRays,
                            ShadowRayQueue::View shadowQ, FilmBuffer::View film,
-                           PrimaryGBuffer::View restirGb, uint32_t restirFlags,
+                           PrimaryGBuffer::View restirGb, RestirBounceFlags restirFlags,
                            GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
                            GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics,
                            cudaStream_t stream);
@@ -115,7 +111,7 @@ void LaunchEvalGlossyRestir(uint32_t grid, DeviceSceneView scene, MaterialEvalQu
                             uint32_t depth, uint32_t sampleIdx, int maxDepth, int rrStartDepth,
                             float indirectClamp, RayQueue::View nextRays,
                             ShadowRayQueue::View shadowQ, FilmBuffer::View film,
-                            PrimaryGBuffer::View restirGb, uint32_t restirFlags,
+                            PrimaryGBuffer::View restirGb, RestirBounceFlags restirFlags,
                             GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
                             GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics,
                             cudaStream_t stream);
@@ -126,7 +122,7 @@ void LaunchEvalGlassMirror(uint32_t grid, DeviceSceneView scene, MaterialEvalQue
                            ShadowRayQueue::View shadowQ, FilmBuffer::View film,
                            bool enableSmsCaustics, cudaStream_t stream);
 
-void LaunchEvalSmsCaustics(int categoryMode, uint32_t grid, DeviceSceneView scene,
+void LaunchEvalSmsCaustics(BsdfCategoryMode categoryMode, uint32_t grid, DeviceSceneView scene,
                            MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
                            float indirectClamp, ShadowRayQueue::View shadowQ,
                            SmsCausticBuffer::View smsBuf, cudaStream_t stream);

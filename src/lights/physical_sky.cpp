@@ -31,22 +31,6 @@ bool IntersectPlanetHit(float r0, const Vec3f& dir, float* tHit) {
     return true;
 }
 
-Vec3f ComputeExtinctionAtAlt(float h, const GpuAerialPerspective& ap) {
-    float dR = std::exp(-h / kSkyHrMeters);
-    float dM = std::exp(-h / kSkyHmMeters) * ap.mieScale;
-    float dO = std::max(0.0f, 1.0f - std::abs(h - 25000.0f) / 15000.0f) * ap.ozoneScale;
-    return ap.betaR * dR + ap.betaMExt * dM + ap.betaOzone * dO;
-}
-
-Vec3f ComputeScatteringAtAlt(float h, const GpuAerialPerspective& ap, Vec3f* outSigmaSR,
-                             Vec3f* outSigmaSM) {
-    float dR = std::exp(-h / kSkyHrMeters);
-    float dM = std::exp(-h / kSkyHmMeters) * ap.mieScale;
-    *outSigmaSR = ap.betaR * dR;
-    *outSigmaSM = ap.betaM * dM;
-    return *outSigmaSR + *outSigmaSM;
-}
-
 std::vector<float4> BuildTransmittanceLut(const GpuAerialPerspective& ap) {
     const uint32_t w = ap.transW;
     const uint32_t h = ap.transH;
@@ -77,7 +61,7 @@ std::vector<float4> BuildTransmittanceLut(const GpuAerialPerspective& ap) {
                 float t = (static_cast<float>(s) + 0.5f) * dt;
                 Vec3f p(dir.x * t, r + dir.y * t, 0.0f);
                 float alt = std::max(0.0f, Length(p) - kSkyEarthRadiusMeters);
-                od += ComputeExtinctionAtAlt(alt, ap) * dt;
+                od += EvalSkyExtinctionAtAlt(alt, ap) * dt;
             }
             lut[static_cast<size_t>(iy) * w + ix] =
                 make_float4(std::exp(-od.x), std::exp(-od.y), std::exp(-od.z), 1.0f);
@@ -137,24 +121,17 @@ std::vector<float4> BuildMultiScatterLut(const GpuAerialPerspective& ap,
 
                     Vec3f sigmaSR(0.0f);
                     Vec3f sigmaSM(0.0f);
-                    Vec3f sigmaS = ComputeScatteringAtAlt(hSample, ap, &sigmaSR, &sigmaSM);
-                    Vec3f sigmaT = ComputeExtinctionAtAlt(hSample, ap);
+                    Vec3f sigmaS = EvalSkyScatteringAtAlt(hSample, ap, &sigmaSR, &sigmaSM);
+                    Vec3f sigmaT = EvalSkyExtinctionAtAlt(hSample, ap);
 
                     float bSun = Dot(p, sunDir);
-                    float cEarth = r * r - kSkyEarthRadiusMeters * kSkyEarthRadiusMeters;
-                    bool sunOccluded = (bSun < 0.0f && (bSun * bSun - cEarth) > 0.0f);
+                    bool sunOccluded = IsSkySunOccludedByEarth(bSun, r);
                     Vec3f tSun =
                         sunOccluded ? Vec3f(0.0f)
                                     : SampleTransmittanceLut(ap, hSample, bSun / std::max(r, 1.0f));
 
-                    Vec3f stepTrans(std::exp(-sigmaT.x * dt), std::exp(-sigmaT.y * dt),
-                                    std::exp(-sigmaT.z * dt));
-                    Vec3f fStep((sigmaT.x > 1e-8f) ? (sigmaS.x * (1.0f - stepTrans.x) / sigmaT.x)
-                                                   : (sigmaS.x * dt),
-                                (sigmaT.y > 1e-8f) ? (sigmaS.y * (1.0f - stepTrans.y) / sigmaT.y)
-                                                   : (sigmaS.y * dt),
-                                (sigmaT.z > 1e-8f) ? (sigmaS.z * (1.0f - stepTrans.z) / sigmaT.z)
-                                                   : (sigmaS.z * dt));
+                    Vec3f stepTrans = SkyStepTransmittance(sigmaT, dt);
+                    Vec3f fStep = IntegrateSkyStep(sigmaS, sigmaT, stepTrans, dt);
 
                     lRay += throughput * fStep * tSun * kInv4Pi;
                     fRay += throughput * fStep;
@@ -261,7 +238,6 @@ void GenerateHillaireSkyData(const PhysicalSkyParams& params, HillaireSkyData* o
     outData->skyEnv.height = h;
     outData->skyEnv.rgbaFloat.assign(static_cast<size_t>(w) * h * 4u, 0.0f);
 
-    const float g2 = mieG * mieG;
     const Vec3f psiGround = SampleMultiScatterLut(ap, 0.0f, sunDir.y);
     const Vec3f skyGroundAmbient =
         sunColor * (psiGround * kPi + Vec3f(0.10f, 0.12f, 0.15f) * std::max(0.05f, sunDir.y));
@@ -289,10 +265,8 @@ void GenerateHillaireSkyData(const PhysicalSkyParams& params, HillaireSkyData* o
                 float dt = tMax / static_cast<float>(kSteps);
 
                 float mu = Clamp(Dot(dir, sunDir), -1.0f, 1.0f);
-                float phaseR = (3.0f / (16.0f * kPi)) * (1.0f + mu * mu);
-                float denomM = std::max(1e-4f, 1.0f + g2 - 2.0f * mieG * mu);
-                float phaseM = (3.0f / (8.0f * kPi)) * ((1.0f - g2) * (1.0f + mu * mu)) /
-                               ((2.0f + g2) * denomM * std::sqrt(denomM));
+                float phaseR = SkyRayleighPhase(mu);
+                float phaseM = SkyMiePhase(mu, mieG);
 
                 Vec3f trans(1.0f);
                 Vec3f inscatter(0.0f);
@@ -304,12 +278,11 @@ void GenerateHillaireSkyData(const PhysicalSkyParams& params, HillaireSkyData* o
 
                     Vec3f sigmaSR(0.0f);
                     Vec3f sigmaSM(0.0f);
-                    Vec3f sigmaS = ComputeScatteringAtAlt(hSample, ap, &sigmaSR, &sigmaSM);
-                    Vec3f sigmaT = ComputeExtinctionAtAlt(hSample, ap);
+                    Vec3f sigmaS = EvalSkyScatteringAtAlt(hSample, ap, &sigmaSR, &sigmaSM);
+                    Vec3f sigmaT = EvalSkyExtinctionAtAlt(hSample, ap);
 
                     float bSun = Dot(p, sunDir);
-                    float cEarth = r * r - kSkyEarthRadiusMeters * kSkyEarthRadiusMeters;
-                    bool sunOccluded = (bSun < 0.0f && (bSun * bSun - cEarth) > 0.0f);
+                    bool sunOccluded = IsSkySunOccludedByEarth(bSun, r);
                     float cosSunZ = bSun / std::max(r, 1.0f);
                     Vec3f tSun =
                         sunOccluded ? Vec3f(0.0f) : SampleTransmittanceLut(ap, hSample, cosSunZ);
@@ -317,14 +290,8 @@ void GenerateHillaireSkyData(const PhysicalSkyParams& params, HillaireSkyData* o
                     Vec3f sVal =
                         sunColor * ((sigmaSR * phaseR + sigmaSM * phaseM) * tSun + sigmaS * psiMs);
 
-                    Vec3f stepTrans(std::exp(-sigmaT.x * dt), std::exp(-sigmaT.y * dt),
-                                    std::exp(-sigmaT.z * dt));
-                    Vec3f sInt((sigmaT.x > 1e-8f) ? (sVal.x * (1.0f - stepTrans.x) / sigmaT.x)
-                                                  : (sVal.x * dt),
-                               (sigmaT.y > 1e-8f) ? (sVal.y * (1.0f - stepTrans.y) / sigmaT.y)
-                                                  : (sVal.y * dt),
-                               (sigmaT.z > 1e-8f) ? (sVal.z * (1.0f - stepTrans.z) / sigmaT.z)
-                                                  : (sVal.z * dt));
+                    Vec3f stepTrans = SkyStepTransmittance(sigmaT, dt);
+                    Vec3f sInt = IntegrateSkyStep(sVal, sigmaT, stepTrans, dt);
                     inscatter += trans * sInt;
                     trans *= stepTrans;
                 }

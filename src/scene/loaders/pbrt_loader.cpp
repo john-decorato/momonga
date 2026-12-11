@@ -6,6 +6,7 @@
 #include "lights/ies_loader.hpp"
 #include "materials/microfacet.cuh"
 #include "media/volume_grid.hpp"
+#include "scene/loaders/loader_utils.hpp"
 #include "scene/loaders/ply_loader.hpp"
 #include "scene/scene_geometry.hpp"
 #include "scene/scene_loader.hpp"
@@ -135,24 +136,13 @@ constexpr std::array<float, kCieSamples> kD65 = {
 
 Vec3f BlackbodyToLinearRGB(float tempK, float scale) {
     if (tempK <= 1.0f) return Vec3f(0.0f);
-    constexpr double kH = 6.62606957e-34;
-    constexpr double kC = 299792458.0;
-    constexpr double kB = 1.3806488e-23;
-    const double c1 = 2.0 * kH * kC * kC;
-    const double c2 = (kH * kC) / kB;
-    const double lambdaMax = 2.8977721e-3 / static_cast<double>(tempK);
-    const double peakRadiance =
-        c1 / (std::pow(lambdaMax, 5.0) * (std::exp(c2 / (lambdaMax * tempK)) - 1.0));
-
     double x = 0.0;
     double y = 0.0;
     double z = 0.0;
     double sumY = 0.0;
     for (size_t i = 0; i < kCieSamples; ++i) {
-        double lambdaM =
-            static_cast<double>(kCieLambdaMin + static_cast<float>(i) * kCieLambdaStep) * 1e-9;
-        double rad = c1 / (std::pow(lambdaM, 5.0) * (std::exp(c2 / (lambdaM * tempK)) - 1.0));
-        double normRad = (peakRadiance > 0.0) ? (rad / peakRadiance) : 0.0;
+        const float lambdaNm = kCieLambdaMin + static_cast<float>(i) * kCieLambdaStep;
+        const double normRad = static_cast<double>(EvalBlackbodyNormalized(tempK, lambdaNm));
         x += normRad * static_cast<double>(kCieX[i]);
         y += normRad * static_cast<double>(kCieY[i]);
         z += normRad * static_cast<double>(kCieZ[i]);
@@ -479,6 +469,14 @@ std::string GetTextureRef(const ParamMap& p, const std::string& k) {
     return "";
 }
 
+Point3f GetPoint3(const ParamMap& p, const std::string& k, const Point3f& defPt) {
+    auto it = p.find(k);
+    if (it != p.end() && it->second.floats.size() >= 3u) {
+        return Point3f(it->second.floats[0], it->second.floats[1], it->second.floats[2]);
+    }
+    return defPt;
+}
+
 // ---------------------------------------------------------------------------
 // Camera & Transform Helpers
 // ---------------------------------------------------------------------------
@@ -537,15 +535,25 @@ struct PbrtTexture {
 
 using PbrtTexMap = std::unordered_map<std::string, PbrtTexture>;
 
-Vec3f EvalPbrtTexColor(const PbrtTexture& t, float u, float v) {
-    if (!t.hasImage) return t.constColor;
-    Vec4f c = t.image.SampleBilinear(Vec2f(u, v));
+const HostTexture* GetPbrtTexImage(const PbrtTexture& t, const SceneData& scene) {
+    if (!t.hasImage) return nullptr;
+    if (t.uploadedId >= 0 && static_cast<size_t>(t.uploadedId) < scene.textures.size()) {
+        return &scene.textures[static_cast<size_t>(t.uploadedId)];
+    }
+    return t.image.Valid() ? &t.image : nullptr;
+}
+
+Vec3f EvalPbrtTexColor(const PbrtTexture& t, const SceneData& scene, float u, float v) {
+    const HostTexture* img = GetPbrtTexImage(t, scene);
+    if (img == nullptr) return t.constColor;
+    Vec4f c = img->SampleBilinear(Vec2f(u, v));
     return {c.x, c.y, c.z};
 }
 
-float EvalPbrtTexFloat(const PbrtTexture& t, float u, float v) {
-    if (!t.hasImage) return t.constFloat;
-    Vec4f c = t.image.SampleBilinear(Vec2f(u, v));
+float EvalPbrtTexFloat(const PbrtTexture& t, const SceneData& scene, float u, float v) {
+    const HostTexture* img = GetPbrtTexImage(t, scene);
+    if (img == nullptr) return t.constFloat;
+    Vec4f c = img->SampleBilinear(Vec2f(u, v));
     return t.isFloat ? c.x : Luminance({c.x, c.y, c.z});
 }
 
@@ -598,14 +606,15 @@ PbrtTexture ResolveTexOrFloat(const ParamMap& params, const std::string& key,
 
 int32_t BakeRoughnessTexture(const PbrtTexture& uTex, const PbrtTexture& vTex, bool remap,
                              SceneData* out) {
-    uint32_t w =
-        std::max(uTex.hasImage ? uTex.image.width : 1u, vTex.hasImage ? vTex.image.width : 1u);
-    uint32_t h =
-        std::max(uTex.hasImage ? uTex.image.height : 1u, vTex.hasImage ? vTex.image.height : 1u);
+    const HostTexture* uImg = GetPbrtTexImage(uTex, *out);
+    const HostTexture* vImg = GetPbrtTexImage(vTex, *out);
+    uint32_t w = std::max(uImg != nullptr ? uImg->width : 1u, vImg != nullptr ? vImg->width : 1u);
+    uint32_t h = std::max(uImg != nullptr ? uImg->height : 1u, vImg != nullptr ? vImg->height : 1u);
     HostTexture baked;
     baked.width = w;
     baked.height = h;
-    baked.wrap = uTex.hasImage ? uTex.image.wrap : vTex.image.wrap;
+    baked.wrap =
+        (uImg != nullptr) ? uImg->wrap : (vImg != nullptr ? vImg->wrap : TextureWrap::kRepeat);
     baked.rgbaLinear.resize(static_cast<size_t>(w) * h * 4);
 
     auto toLinRough = [&](float r) -> float {
@@ -617,8 +626,8 @@ int32_t BakeRoughnessTexture(const PbrtTexture& uTex, const PbrtTexture& vTex, b
         float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(h);
         for (uint32_t x = 0; x < w; ++x) {
             float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(w);
-            float ru = toLinRough(EvalPbrtTexFloat(uTex, u, v));
-            float rv = toLinRough(EvalPbrtTexFloat(vTex, u, v));
+            float ru = toLinRough(EvalPbrtTexFloat(uTex, *out, u, v));
+            float rv = toLinRough(EvalPbrtTexFloat(vTex, *out, u, v));
             size_t idx = (static_cast<size_t>(y) * w + x) * 4;
             baked.rgbaLinear[idx + 0] = rv;
             baked.rgbaLinear[idx + 1] = ru;
@@ -661,23 +670,31 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         return GetSpectrum(params, key, baseDir, def);
     };
 
-    auto resolveRoughPair = [&](float defU, float defV, bool remap, bool allowZero, float* outU,
-                                float* outV, int32_t* roughTexOut) {
-        std::string uRef = GetTextureRef(params, "uroughness");
-        std::string vRef = GetTextureRef(params, "vroughness");
-        std::string rRef = GetTextureRef(params, "roughness");
+    auto resolvePrefixedRoughPair = [&](const std::string& prefix, bool fallbackUnprefixed,
+                                        float defU, float defV, bool remap, bool allowZero,
+                                        float* outU, float* outV, int32_t* roughTexOut) {
+        std::string kU = prefix + "uroughness";
+        std::string kV = prefix + "vroughness";
+        std::string kR = prefix + "roughness";
+        if (!prefix.empty() && fallbackUnprefixed && params.find(kU) == params.end() &&
+            params.find(kV) == params.end() && params.find(kR) == params.end()) {
+            kU = "uroughness";
+            kV = "vroughness";
+            kR = "roughness";
+        }
+        std::string uRef = GetTextureRef(params, kU);
+        std::string vRef = GetTextureRef(params, kV);
+        std::string rRef = GetTextureRef(params, kR);
         if (uRef.empty()) uRef = rRef;
         if (vRef.empty()) vRef = rRef;
 
         bool uHasImg = !uRef.empty() && texMap.count(uRef) > 0 && texMap.at(uRef).hasImage;
         bool vHasImg = !vRef.empty() && texMap.count(vRef) > 0 && texMap.at(vRef).hasImage;
 
-        float uDef = GetFloat(params, "roughness", defU);
-        float vDef = GetFloat(params, "roughness", defV);
-        PbrtTexture uTex =
-            ResolveTexOrFloat(params, "uroughness", texMap, GetFloat(params, "uroughness", uDef));
-        PbrtTexture vTex =
-            ResolveTexOrFloat(params, "vroughness", texMap, GetFloat(params, "vroughness", vDef));
+        float uDef = GetFloat(params, kR, defU);
+        float vDef = GetFloat(params, kR, defV);
+        PbrtTexture uTex = ResolveTexOrFloat(params, kU, texMap, GetFloat(params, kU, uDef));
+        PbrtTexture vTex = ResolveTexOrFloat(params, kV, texMap, GetFloat(params, kV, vDef));
         if (uRef == rRef && !rRef.empty()) {
             auto it = texMap.find(rRef);
             if (it != texMap.end()) uTex = it->second;
@@ -697,6 +714,11 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
             *outU = ConvertPbrtRoughness(uTex.constFloat, remap, allowZero);
             *outV = ConvertPbrtRoughness(vTex.constFloat, remap, allowZero);
         }
+    };
+
+    auto resolveRoughPair = [&](float defU, float defV, bool remap, bool allowZero, float* outU,
+                                float* outV, int32_t* roughTexOut) {
+        resolvePrefixedRoughPair("", false, defU, defV, remap, allowZero, outU, outV, roughTexOut);
     };
 
     int32_t albedoTex = -1;
@@ -806,52 +828,6 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         }
         if (roughTex >= 0) gm.flags |= kMatFlagAnisoRoughTex;
     } else if (lower == "coateddiffuse" || lower == "coatedconductor") {
-        auto resolvePrefixedRoughPair = [&](const std::string& prefix, bool fallbackUnprefixed,
-                                            float defU, float defV, bool remap, bool allowZero,
-                                            float* outU, float* outV, int32_t* roughTexOut) {
-            std::string kU = prefix + "uroughness";
-            std::string kV = prefix + "vroughness";
-            std::string kR = prefix + "roughness";
-            bool hasPref = (params.find(kU) != params.end()) || (params.find(kV) != params.end()) ||
-                           (params.find(kR) != params.end());
-            if (!hasPref && fallbackUnprefixed) {
-                resolveRoughPair(defU, defV, remap, allowZero, outU, outV, roughTexOut);
-                return;
-            }
-            std::string uRef = GetTextureRef(params, kU);
-            std::string vRef = GetTextureRef(params, kV);
-            std::string rRef = GetTextureRef(params, kR);
-            if (uRef.empty()) uRef = rRef;
-            if (vRef.empty()) vRef = rRef;
-
-            bool uHasImg = !uRef.empty() && texMap.count(uRef) > 0 && texMap.at(uRef).hasImage;
-            bool vHasImg = !vRef.empty() && texMap.count(vRef) > 0 && texMap.at(vRef).hasImage;
-
-            float uDef = GetFloat(params, kR, defU);
-            float vDef = GetFloat(params, kR, defV);
-            PbrtTexture uTex = ResolveTexOrFloat(params, kU, texMap, GetFloat(params, kU, uDef));
-            PbrtTexture vTex = ResolveTexOrFloat(params, kV, texMap, GetFloat(params, kV, vDef));
-            if (uRef == rRef && !rRef.empty()) {
-                auto it = texMap.find(rRef);
-                if (it != texMap.end()) uTex = it->second;
-            }
-            if (vRef == rRef && !rRef.empty()) {
-                auto it = texMap.find(rRef);
-                if (it != texMap.end()) vTex = it->second;
-            }
-
-            if (uHasImg || vHasImg) {
-                *outU = 1.0f;
-                *outV = 1.0f;
-                if (roughTexOut != nullptr) {
-                    *roughTexOut = BakeRoughnessTexture(uTex, vTex, remap, out);
-                }
-            } else {
-                *outU = ConvertPbrtRoughness(uTex.constFloat, remap, allowZero);
-                *outV = ConvertPbrtRoughness(vTex.constFloat, remap, allowZero);
-            }
-        };
-
         auto pushChildMaterial = [&](const GpuMaterial& childMat,
                                      const GpuMaterialSpectral& childSpec) -> uint32_t {
             return out->AddMaterial(childMat, nullptr, &childSpec);
@@ -1074,9 +1050,9 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
     } else if (lower == "mix") {
         std::string n1 = GetString(params, "namedmaterial1");
         std::string n2 = GetString(params, "namedmaterial2");
-        float t =
-            Clamp(EvalPbrtTexFloat(ResolveTexOrFloat(params, "amount", texMap, 0.5f), 0.5f, 0.5f),
-                  0.0f, 1.0f);
+        float t = Clamp(
+            EvalPbrtTexFloat(ResolveTexOrFloat(params, "amount", texMap, 0.5f), *out, 0.5f, 0.5f),
+            0.0f, 1.0f);
         auto it1 = namedMaterials.find(n1);
         auto it2 = namedMaterials.find(n2);
         if (it1 != namedMaterials.end() && it2 != namedMaterials.end()) {
@@ -1186,44 +1162,39 @@ struct GraphicsState {
 
 struct PbrtMatDisplacement {
     std::string texRef;
-    std::string filePath;
-    float scale = 1.0f;
-    float midlevel = 0.5f;
-    bool valid = false;
+    MaterialDisplacementDesc desc{};
 };
 
 PbrtMatDisplacement ExtractPbrtDisplacement(const ParamMap& params) {
     PbrtMatDisplacement d{};
     d.texRef = GetTextureRef(params, "displacement");
     if (d.texRef.empty()) {
-        d.filePath = GetString(params, "displacement");
+        d.desc.mapPath = GetString(params, "displacement");
     }
-    if (!d.texRef.empty() || !d.filePath.empty()) {
-        d.scale = GetFloat(params, "displacementscale", 1.0f);
-        d.midlevel = GetFloat(params, "displacementmidlevel", 0.5f);
-        d.valid = true;
+    if (!d.texRef.empty() || !d.desc.mapPath.empty()) {
+        d.desc.scale = GetFloat(params, "displacementscale", 1.0f);
+        d.desc.midlevel = GetFloat(params, "displacementmidlevel", 0.5f);
+        d.desc.valid = true;
     }
     return d;
 }
 
 bool ResolvePbrtDisplacementTexture(const PbrtMatDisplacement& d, const PbrtTexMap& texMap,
-                                    const std::filesystem::path& baseDir, HostTexture* outTex) {
-    if (!d.valid || outTex == nullptr) return false;
+                                    const SceneData& scene, const std::filesystem::path& baseDir,
+                                    HostTexture* outTex) {
+    if (!d.desc.valid || outTex == nullptr) return false;
     if (!d.texRef.empty()) {
         auto it = texMap.find(d.texRef);
-        if (it != texMap.end() && it->second.hasImage && it->second.image.Valid()) {
-            *outTex = it->second.image;
-            return true;
+        if (it != texMap.end()) {
+            const HostTexture* img = GetPbrtTexImage(it->second, scene);
+            if (img != nullptr) {
+                *outTex = *img;
+                return true;
+            }
         }
     }
-    const std::string& raw = !d.filePath.empty() ? d.filePath : d.texRef;
-    if (raw.empty()) return false;
-    std::filesystem::path p(raw);
-    if (p.is_relative() && !baseDir.empty()) {
-        std::filesystem::path resolved = baseDir / p;
-        if (LoadTextureFromFile(resolved.string(), false, outTex)) return true;
-    }
-    return LoadTextureFromFile(raw, false, outTex);
+    const std::string& raw = !d.desc.mapPath.empty() ? d.desc.mapPath : d.texRef;
+    return LoadTextureRelativeOrRaw(raw, baseDir, false, outTex);
 }
 
 void EmitTriTarget(SceneData* out, std::vector<ObjectTri>* objCapture, const Point3f& v0,
@@ -1261,6 +1232,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
     std::unordered_map<std::string, uint32_t> namedMedia;
     std::map<std::tuple<uint32_t, int32_t, int32_t>, uint32_t> mediumMatCache;
     PbrtTexMap texMap;
+    SceneTextureCache texCache;
     std::unordered_map<std::string, std::vector<ObjectTri>> objects;
 
     std::string activeObjectName;
@@ -1297,17 +1269,20 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
     };
 
     auto syncPreWorldCamera = [&]() {
-        ExtractCameraFromWorldToCam(state.ctm, &out->defaultCamera);
+        CameraParams& cam = out->ActiveCamera();
+        ExtractCameraFromWorldToCam(state.ctm, &cam);
         if (preWorldSplitMotion) {
-            CameraParams endCam = out->defaultCamera;
+            CameraParams endCam = cam;
             ExtractCameraFromWorldToCam(preWorldEndCtm, &endCam);
-            out->defaultCamera.hasEndPose = true;
-            out->defaultCamera.endPosition = endCam.position;
-            out->defaultCamera.endLookAt = endCam.lookAt;
-            out->defaultCamera.endUp = endCam.up;
-            if (out->defaultCamera.shutterClose <= out->defaultCamera.shutterOpen) {
-                out->defaultCamera.shutterClose = out->defaultCamera.shutterOpen + 1.0f;
+            if (cam.shutterClose <= cam.shutterOpen) {
+                cam.shutterClose = cam.shutterOpen + 1.0f;
             }
+            cam.motionKeyframes = {
+                CameraKeyframe{cam.shutterOpen, cam.position, cam.lookAt, cam.up},
+                CameraKeyframe{cam.shutterClose, endCam.position, endCam.lookAt, endCam.up},
+            };
+        } else {
+            cam.motionKeyframes.clear();
         }
     };
 
@@ -1353,7 +1328,6 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             applyTransform(lookMat, false);
             if (!inWorld) {
                 syncPreWorldCamera();
-                out->hasCamera = true;
             }
         } else if (cmd == "Camera") {
             std::string camTypeStr = "perspective";
@@ -1361,39 +1335,40 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 camTypeStr = ToLower(tokens[pos++].text);
             }
             ParamMap params = ParseParams(tokens, pos);
+            CameraParams& cam = out->ActiveCamera();
             if (camTypeStr == "orthographic") {
-                out->defaultCamera.type = CameraType::kOrthographic;
+                cam.type = CameraType::kOrthographic;
             } else if (camTypeStr == "environment") {
-                out->defaultCamera.type = CameraType::kEnvironment;
+                cam.type = CameraType::kEnvironment;
             } else if (camTypeStr == "fisheye") {
-                out->defaultCamera.type = CameraType::kFisheye;
-                out->defaultCamera.fisheyeFovDeg = GetFloat(params, "fov", 180.0f);
+                cam.type = CameraType::kFisheye;
+                cam.fisheyeFovDeg = GetFloat(params, "fov", 180.0f);
             } else if (camTypeStr == "spherical" || camTypeStr == "ods" ||
                        camTypeStr == "sphericalstereo") {
-                out->defaultCamera.type = CameraType::kSphericalStereo;
-                out->defaultCamera.interocularDist =
+                cam.type = CameraType::kSphericalStereo;
+                cam.interocularDist =
                     GetFloat(params, "interoculardistance", GetFloat(params, "ipd", 0.065f));
             } else if (camTypeStr == "realistic") {
-                out->defaultCamera.type = CameraType::kRealistic;
+                cam.type = CameraType::kRealistic;
                 std::string lensFile = GetString(params, "lensfile");
                 uint32_t lid = ParseLensPresetName(lensFile);
                 if (!lensFile.empty() && lid == 0u) {
                     std::filesystem::path resolved = baseDir / lensFile;
                     std::error_code ec;
-                    out->defaultCamera.lensFile =
+                    cam.lensFile =
                         std::filesystem::exists(resolved, ec) ? resolved.string() : lensFile;
-                    out->defaultCamera.lensPresetId = 0u;
+                    cam.lensPresetId = 0u;
                 } else {
-                    out->defaultCamera.lensFile = lensFile;
-                    out->defaultCamera.lensPresetId = (lid > 0u) ? lid : 1u;
+                    cam.lensFile = lensFile;
+                    cam.lensPresetId = (lid > 0u) ? lid : 1u;
                 }
                 float apDiamMm = GetFloat(params, "aperturediameter", 0.0f);
                 if (apDiamMm > 0.0f) {
-                    out->defaultCamera.lensRadius = 0.5f * apDiamMm * 0.001f;
+                    cam.lensRadius = 0.5f * apDiamMm * 0.001f;
                 }
                 float sensorW = GetFloat(params, "sensorwidth", 0.0f);
                 if (sensorW > 0.0f) {
-                    out->defaultCamera.sensorWidthMm = sensorW;
+                    cam.sensorWidthMm = sensorW;
                 } else {
                     float diagMm =
                         GetFloat(params, "sensordiagonal", GetFloat(params, "filmdiagonal", 0.0f));
@@ -1403,55 +1378,47 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                                 ? (static_cast<float>(out->filmWidth) /
                                    static_cast<float>(out->filmHeight))
                                 : 1.5f;
-                        out->defaultCamera.sensorWidthMm =
-                            diagMm / std::sqrt(1.0f + 1.0f / (aspect * aspect));
+                        cam.sensorWidthMm = diagMm / std::sqrt(1.0f + 1.0f / (aspect * aspect));
                     }
                 }
             } else {
-                out->defaultCamera.type = CameraType::kPerspective;
+                cam.type = CameraType::kPerspective;
             }
-            out->defaultCamera.vfovDeg = GetFloat(params, "fov", 90.0f);
-            out->defaultCamera.lensRadius =
-                GetFloat(params, "lensradius", out->defaultCamera.lensRadius);
-            out->defaultCamera.focalDistance =
+            cam.vfovDeg = GetFloat(params, "fov", 90.0f);
+            cam.lensRadius = GetFloat(params, "lensradius", cam.lensRadius);
+            cam.focalDistance =
                 GetFloat(params, "focusdistance", GetFloat(params, "focaldistance", 1e6f));
-            out->defaultCamera.shiftX = GetFloat(params, "shiftx", out->defaultCamera.shiftX);
-            out->defaultCamera.shiftY = GetFloat(params, "shifty", out->defaultCamera.shiftY);
-            out->defaultCamera.tiltXDeg = GetFloat(params, "tiltx", out->defaultCamera.tiltXDeg);
-            out->defaultCamera.tiltYDeg = GetFloat(params, "tilty", out->defaultCamera.tiltYDeg);
-            out->defaultCamera.radialK1 = GetFloat(params, "k1", out->defaultCamera.radialK1);
-            out->defaultCamera.radialK2 = GetFloat(params, "k2", out->defaultCamera.radialK2);
-            out->defaultCamera.catsEyeStrength =
-                GetFloat(params, "catseye", out->defaultCamera.catsEyeStrength);
+            cam.shiftX = GetFloat(params, "shiftx", cam.shiftX);
+            cam.shiftY = GetFloat(params, "shifty", cam.shiftY);
+            cam.tiltXDeg = GetFloat(params, "tiltx", cam.tiltXDeg);
+            cam.tiltYDeg = GetFloat(params, "tilty", cam.tiltYDeg);
+            cam.radialK1 = GetFloat(params, "k1", cam.radialK1);
+            cam.radialK2 = GetFloat(params, "k2", cam.radialK2);
+            cam.catsEyeStrength = GetFloat(params, "catseye", cam.catsEyeStrength);
             std::string apMap = GetString(params, "aperturemap");
             if (!apMap.empty()) {
                 std::filesystem::path resolved = baseDir / apMap;
                 std::error_code ec;
-                out->defaultCamera.apertureMapPath =
+                cam.apertureMapPath =
                     std::filesystem::exists(resolved, ec) ? resolved.string() : apMap;
             }
-            out->defaultCamera.apertureBlades = static_cast<int>(GetFloat(
-                params, "apertureblades", static_cast<float>(out->defaultCamera.apertureBlades)));
-            out->defaultCamera.apertureRotation =
-                GetFloat(params, "aperturerotation", out->defaultCamera.apertureRotation);
-            out->defaultCamera.vignetteStrength =
-                GetFloat(params, "vignette", out->defaultCamera.vignetteStrength);
-            out->defaultCamera.shutterOpen =
-                GetFloat(params, "shutteropen", out->defaultCamera.shutterOpen);
-            out->defaultCamera.shutterClose =
-                GetFloat(params, "shutterclose", out->defaultCamera.shutterClose);
-            out->defaultCamera.fovShorterAxis = true;
+            cam.apertureBlades = static_cast<int>(
+                GetFloat(params, "apertureblades", static_cast<float>(cam.apertureBlades)));
+            cam.apertureRotation = GetFloat(params, "aperturerotation", cam.apertureRotation);
+            cam.vignetteStrength = GetFloat(params, "vignette", cam.vignetteStrength);
+            cam.shutterOpen = GetFloat(params, "shutteropen", cam.shutterOpen);
+            cam.shutterClose = GetFloat(params, "shutterclose", cam.shutterClose);
+            cam.fovShorterAxis = true;
             auto swIt = params.find("screenwindow");
             if (swIt != params.end() && swIt->second.floats.size() >= 4) {
                 for (int k = 0; k < 4; ++k) {
-                    out->defaultCamera.screenWindow[k] = swIt->second.floats[k];
+                    cam.screenWindow[k] = swIt->second.floats[k];
                 }
-                out->defaultCamera.hasScreenWindow = true;
+                cam.hasScreenWindow = true;
             }
             if (preWorldTransformDirty) {
                 syncPreWorldCamera();
             }
-            out->hasCamera = true;
         } else if (cmd == "ActiveTransform") {
             std::string mode = ToLower((pos < tokens.size()) ? tokens[pos++].text : "all");
             if (mode == "starttime") {
@@ -1500,38 +1467,15 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 (mtype == "heterogeneous" || mtype == "nanovdb" || mtype == "cloud" ||
                  mtype == "uniformgrid" || !filename.empty() || hasInlineDensity);
 
-            auto attachCtmIfNonIdentity = [&](GpuMedium* mPtr) {
-                bool nonId = false;
-                for (int r = 0; r < 3; ++r) {
-                    for (int c = 0; c < 4; ++c) {
-                        float expected = (r == c) ? 1.0f : 0.0f;
-                        if (std::fabs(state.ctm(r, c) - expected) > 1e-6f) nonId = true;
-                    }
-                }
-                if (nonId) {
-                    float m3x4[12];
-                    for (int r = 0; r < 3; ++r) {
-                        for (int c = 0; c < 4; ++c) {
-                            m3x4[r * 4 + c] = state.ctm(r, c);
-                        }
-                    }
-                    mPtr->transformIdx = static_cast<int32_t>(out->mediumTransforms.size());
-                    out->mediumTransforms.push_back(MakeGpuMediumTransformFrom3x4(m3x4));
-                }
-            };
-
-            GpuMedium med{};
+            const uint32_t priority =
+                static_cast<uint32_t>(std::max(0, GetInt(params, "priority", 10)));
+            uint32_t medIdx = 0u;
+            bool registeredHetero = false;
             if (isHetero) {
                 HostVolumeGrid vol;
                 bool loaded = false;
                 if (!filename.empty()) {
-                    std::filesystem::path fPath(filename);
-                    std::string resolved =
-                        fPath.is_relative() ? (baseDir / fPath).string() : fPath.string();
-                    loaded = LoadVolumeFile(resolved, &vol);
-                    if (!loaded && fPath.is_relative()) {
-                        loaded = LoadVolumeFile(filename, &vol);
-                    }
+                    loaded = LoadVolumeGridRelativeOrRaw(filename, baseDir, &vol);
                 } else if (hasInlineDensity) {
                     int nx = std::max(1, GetInt(params, "nx", 1));
                     int ny = std::max(1, GetInt(params, "ny", 1));
@@ -1573,14 +1517,11 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                         }
                     }
                     const bool hasTemperature = !vol.temperature.empty();
-                    med.type = static_cast<uint32_t>(MediumType::kHeterogeneousGrid);
+                    GpuMedium med{};
                     med.sigmaA = sa;
                     med.sigmaS = ss;
                     med.g = g;
                     med.densityScale = scale;
-                    med.bMin = vol.bMin;
-                    med.bMax = vol.bMax;
-                    med.isBounded = 1u;
                     med.blackbodyTempScale = std::max(1.0f, tempScale);
                     if (hasTemperature && leScale > 0.0f) {
                         med.blackbodyIntensity = leScale;
@@ -1593,24 +1534,22 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                         med.emission = le;
                     }
                     med.sigmaASpdId = TryRegisterParamSpd(params, "sigma_a", baseDir, out, 1.0f);
-                    med.volumeIdx = static_cast<int32_t>(out->volumes.size());
-                    attachCtmIfNonIdentity(&med);
-                    out->volumes.push_back(std::move(vol));
-                } else {
-                    med = MakeBoundedHomogeneousMedium(p0, p1, sa * scale, ss * scale, g, le);
-                    med.sigmaASpdId = TryRegisterParamSpd(params, "sigma_a", baseDir, out, scale);
-                    attachCtmIfNonIdentity(&med);
+                    med.priority = priority;
+                    medIdx = RegisterHeterogeneousVolumeMedium(out, std::move(vol), med, state.ctm);
+                    registeredHetero = true;
                 }
-            } else {
-                med = MakeBoundedHomogeneousMedium(p0, p1, sa * scale, ss * scale, g, le);
+            }
+            if (!registeredHetero) {
+                GpuMedium med = MakeBoundedHomogeneousMedium(p0, p1, sa * scale, ss * scale, g, le);
                 med.sigmaASpdId = TryRegisterParamSpd(params, "sigma_a", baseDir, out, scale);
-                attachCtmIfNonIdentity(&med);
+                med.priority = priority;
+                AttachMediumTransformIfNonIdentity(out, &med, state.ctm);
+                medIdx = static_cast<uint32_t>(out->media.size());
+                out->media.push_back(med);
             }
-            med.priority = static_cast<uint32_t>(std::max(0, GetInt(params, "priority", 10)));
             if (!medName.empty()) {
-                namedMedia[medName] = static_cast<uint32_t>(out->media.size());
+                namedMedia[medName] = medIdx;
             }
-            out->media.push_back(med);
         } else if (cmd == "MediumInterface") {
             std::string insideName;
             std::string outsideName;
@@ -1652,7 +1591,6 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
         } else if (cmd == "WorldBegin") {
             if (preWorldTransformDirty) {
                 syncPreWorldCamera();
-                out->hasCamera = true;
             }
             activeTransformMode = ActiveTransformMode::kAll;
             preWorldEndDirty = false;
@@ -1767,63 +1705,75 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 std::string fname = GetString(params, "filename");
                 if (!fname.empty()) {
                     bool gamma = GetBool(params, "gamma", !pt.isFloat);
-                    HostTexture img;
-                    if (LoadTextureFromFile((baseDir / fname).string(), gamma, &img)) {
-                        std::string wrapStr = ToLower(GetString(params, "wrap", "repeat"));
-                        if (wrapStr == "clamp") {
-                            img.wrap = TextureWrap::kClamp;
-                        } else if (wrapStr == "black") {
-                            img.wrap = TextureWrap::kBlack;
-                        } else {
-                            img.wrap = TextureWrap::kRepeat;
+                    std::string wrapStr = ToLower(GetString(params, "wrap", "repeat"));
+                    TextureWrap wrap = TextureWrap::kRepeat;
+                    if (wrapStr == "clamp") {
+                        wrap = TextureWrap::kClamp;
+                    } else if (wrapStr == "black") {
+                        wrap = TextureWrap::kBlack;
+                    }
+
+                    float scale = GetFloat(params, "scale", 1.0f);
+                    float us = GetFloat(params, "uscale", 1.0f);
+                    float vs = GetFloat(params, "vscale", 1.0f);
+                    float ud = GetFloat(params, "udelta", 0.0f);
+                    float vd = GetFloat(params, "vdelta", 0.0f);
+                    bool needsTransform = (scale != 1.0f || std::fabs(us - 1.0f) > 1e-5f ||
+                                           std::fabs(vs - 1.0f) > 1e-5f || std::fabs(ud) > 1e-5f ||
+                                           std::fabs(vd) > 1e-5f);
+
+                    if (!needsTransform) {
+                        int32_t texId = texCache.LoadFromFile((baseDir / fname).string(), gamma,
+                                                              &out->textures, wrap);
+                        if (texId >= 0) {
+                            pt.hasImage = true;
+                            pt.uploadedId = texId;
                         }
-
-                        float scale = GetFloat(params, "scale", 1.0f);
-                        float us = GetFloat(params, "uscale", 1.0f);
-                        float vs = GetFloat(params, "vscale", 1.0f);
-                        float ud = GetFloat(params, "udelta", 0.0f);
-                        float vd = GetFloat(params, "vdelta", 0.0f);
-
-                        if (scale != 1.0f) {
-                            img.EnsureRgbaLinear();
-                            for (size_t k = 0; k + 3 < img.rgbaLinear.size(); k += 4) {
-                                img.rgbaLinear[k + 0] *= scale;
-                                img.rgbaLinear[k + 1] *= scale;
-                                img.rgbaLinear[k + 2] *= scale;
-                            }
-                        }
-
-                        if (std::fabs(us - 1.0f) > 1e-5f || std::fabs(vs - 1.0f) > 1e-5f ||
-                            std::fabs(ud) > 1e-5f || std::fabs(vd) > 1e-5f) {
-                            HostTexture remapped;
-                            remapped.width = img.width;
-                            remapped.height = img.height;
-                            remapped.wrap = img.wrap;
-                            remapped.rgbaLinear.resize(static_cast<size_t>(img.width) * img.height *
-                                                       4);
-                            for (uint32_t y = 0; y < img.height; ++y) {
-                                float v = ((static_cast<float>(y) + 0.5f) /
-                                           static_cast<float>(img.height)) *
-                                              vs +
-                                          vd;
-                                for (uint32_t x = 0; x < img.width; ++x) {
-                                    float u = ((static_cast<float>(x) + 0.5f) /
-                                               static_cast<float>(img.width)) *
-                                                  us +
-                                              ud;
-                                    Vec4f c = img.SampleBilinear(Vec2f(u, v));
-                                    size_t idx = (static_cast<size_t>(y) * img.width + x) * 4;
-                                    remapped.rgbaLinear[idx + 0] = c.x;
-                                    remapped.rgbaLinear[idx + 1] = c.y;
-                                    remapped.rgbaLinear[idx + 2] = c.z;
-                                    remapped.rgbaLinear[idx + 3] = c.w;
+                    } else {
+                        HostTexture img;
+                        if (LoadTextureFromFile((baseDir / fname).string(), gamma, &img)) {
+                            img.wrap = wrap;
+                            if (scale != 1.0f) {
+                                img.EnsureRgbaLinear();
+                                for (size_t k = 0; k + 3 < img.rgbaLinear.size(); k += 4) {
+                                    img.rgbaLinear[k + 0] *= scale;
+                                    img.rgbaLinear[k + 1] *= scale;
+                                    img.rgbaLinear[k + 2] *= scale;
                                 }
                             }
-                            img = std::move(remapped);
-                        }
 
-                        pt.hasImage = true;
-                        pt.image = std::move(img);
+                            if (std::fabs(us - 1.0f) > 1e-5f || std::fabs(vs - 1.0f) > 1e-5f ||
+                                std::fabs(ud) > 1e-5f || std::fabs(vd) > 1e-5f) {
+                                HostTexture remapped;
+                                remapped.width = img.width;
+                                remapped.height = img.height;
+                                remapped.wrap = img.wrap;
+                                remapped.rgbaLinear.resize(static_cast<size_t>(img.width) *
+                                                           img.height * 4);
+                                for (uint32_t y = 0; y < img.height; ++y) {
+                                    float v = ((static_cast<float>(y) + 0.5f) /
+                                               static_cast<float>(img.height)) *
+                                                  vs +
+                                              vd;
+                                    for (uint32_t x = 0; x < img.width; ++x) {
+                                        float u = ((static_cast<float>(x) + 0.5f) /
+                                                   static_cast<float>(img.width)) *
+                                                      us +
+                                                  ud;
+                                        Vec4f c = img.SampleBilinear(Vec2f(u, v));
+                                        size_t idx = (static_cast<size_t>(y) * img.width + x) * 4;
+                                        remapped.rgbaLinear[idx + 0] = c.x;
+                                        remapped.rgbaLinear[idx + 1] = c.y;
+                                        remapped.rgbaLinear[idx + 2] = c.z;
+                                        remapped.rgbaLinear[idx + 3] = c.w;
+                                    }
+                                }
+                                img = std::move(remapped);
+                            }
+
+                            pt.hasImage = true;
+                            pt.image = std::move(img);
+                        }
                     }
                 }
             } else if (texType == "checkerboard") {
@@ -1843,8 +1793,8 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                     for (uint32_t x = 0; x < 256; ++x) {
                         float u = (static_cast<float>(x) + 0.5f) / 256.0f;
                         int cx = static_cast<int>(std::floor(u * us + ud));
-                        Vec3f col = ((cx + cy) & 1) ? EvalPbrtTexColor(t2, u, v)
-                                                    : EvalPbrtTexColor(t1, u, v);
+                        Vec3f col = ((cx + cy) & 1) ? EvalPbrtTexColor(t2, *out, u, v)
+                                                    : EvalPbrtTexColor(t1, *out, u, v);
                         size_t idx = (static_cast<size_t>(y) * 256 + x) * 4;
                         img.rgbaLinear[idx + 0] = col.x;
                         img.rgbaLinear[idx + 1] = col.y;
@@ -1886,24 +1836,27 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             } else if (texType == "scale") {
                 PbrtTexture t1 = ResolveTexOrColor(params, "tex1", texMap, baseDir, Vec3f(1.0f));
                 PbrtTexture t2 = ResolveTexOrColor(params, "tex2", texMap, baseDir, Vec3f(1.0f));
-                if (!t1.hasImage && !t2.hasImage) {
+                const HostTexture* img1 = GetPbrtTexImage(t1, *out);
+                const HostTexture* img2 = GetPbrtTexImage(t2, *out);
+                if (img1 == nullptr && img2 == nullptr) {
                     pt.constColor = t1.constColor * t2.constColor;
                     pt.constFloat = t1.constFloat * t2.constFloat;
                 } else {
-                    uint32_t w = std::max(t1.hasImage ? t1.image.width : 1u,
-                                          t2.hasImage ? t2.image.width : 1u);
-                    uint32_t h = std::max(t1.hasImage ? t1.image.height : 1u,
-                                          t2.hasImage ? t2.image.height : 1u);
+                    uint32_t w = std::max(img1 != nullptr ? img1->width : 1u,
+                                          img2 != nullptr ? img2->width : 1u);
+                    uint32_t h = std::max(img1 != nullptr ? img1->height : 1u,
+                                          img2 != nullptr ? img2->height : 1u);
                     HostTexture img;
                     img.width = w;
                     img.height = h;
-                    img.wrap = t1.hasImage ? t1.image.wrap : t2.image.wrap;
+                    img.wrap = (img1 != nullptr) ? img1->wrap : img2->wrap;
                     img.rgbaLinear.resize(static_cast<size_t>(w) * h * 4);
                     for (uint32_t y = 0; y < h; ++y) {
                         float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(h);
                         for (uint32_t x = 0; x < w; ++x) {
                             float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(w);
-                            Vec3f c = EvalPbrtTexColor(t1, u, v) * EvalPbrtTexColor(t2, u, v);
+                            Vec3f c =
+                                EvalPbrtTexColor(t1, *out, u, v) * EvalPbrtTexColor(t2, *out, u, v);
                             size_t idx = (static_cast<size_t>(y) * w + x) * 4;
                             img.rgbaLinear[idx + 0] = c.x;
                             img.rgbaLinear[idx + 1] = c.y;
@@ -1918,30 +1871,33 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 PbrtTexture t1 = ResolveTexOrColor(params, "tex1", texMap, baseDir, Vec3f(0.0f));
                 PbrtTexture t2 = ResolveTexOrColor(params, "tex2", texMap, baseDir, Vec3f(1.0f));
                 PbrtTexture amt = ResolveTexOrFloat(params, "amount", texMap, 0.5f);
-                if (!t1.hasImage && !t2.hasImage && !amt.hasImage) {
+                const HostTexture* img1 = GetPbrtTexImage(t1, *out);
+                const HostTexture* img2 = GetPbrtTexImage(t2, *out);
+                const HostTexture* imgAmt = GetPbrtTexImage(amt, *out);
+                if (img1 == nullptr && img2 == nullptr && imgAmt == nullptr) {
                     float a = Clamp(amt.constFloat, 0.0f, 1.0f);
                     pt.constColor = Lerp(a, t1.constColor, t2.constColor);
                     pt.constFloat = Lerp(a, t1.constFloat, t2.constFloat);
                 } else {
-                    uint32_t w = std::max({t1.hasImage ? t1.image.width : 1u,
-                                           t2.hasImage ? t2.image.width : 1u,
-                                           amt.hasImage ? amt.image.width : 1u});
-                    uint32_t h = std::max({t1.hasImage ? t1.image.height : 1u,
-                                           t2.hasImage ? t2.image.height : 1u,
-                                           amt.hasImage ? amt.image.height : 1u});
+                    uint32_t w = std::max({img1 != nullptr ? img1->width : 1u,
+                                           img2 != nullptr ? img2->width : 1u,
+                                           imgAmt != nullptr ? imgAmt->width : 1u});
+                    uint32_t h = std::max({img1 != nullptr ? img1->height : 1u,
+                                           img2 != nullptr ? img2->height : 1u,
+                                           imgAmt != nullptr ? imgAmt->height : 1u});
                     HostTexture img;
                     img.width = w;
                     img.height = h;
-                    img.wrap = t1.hasImage ? t1.image.wrap
-                                           : (t2.hasImage ? t2.image.wrap : amt.image.wrap);
+                    img.wrap = (img1 != nullptr) ? img1->wrap
+                                                 : (img2 != nullptr ? img2->wrap : imgAmt->wrap);
                     img.rgbaLinear.resize(static_cast<size_t>(w) * h * 4);
                     for (uint32_t y = 0; y < h; ++y) {
                         float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(h);
                         for (uint32_t x = 0; x < w; ++x) {
                             float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(w);
-                            float a = Clamp(EvalPbrtTexFloat(amt, u, v), 0.0f, 1.0f);
-                            Vec3f c =
-                                Lerp(a, EvalPbrtTexColor(t1, u, v), EvalPbrtTexColor(t2, u, v));
+                            float a = Clamp(EvalPbrtTexFloat(amt, *out, u, v), 0.0f, 1.0f);
+                            Vec3f c = Lerp(a, EvalPbrtTexColor(t1, *out, u, v),
+                                           EvalPbrtTexColor(t2, *out, u, v));
                             size_t idx = (static_cast<size_t>(y) * w + x) * 4;
                             img.rgbaLinear[idx + 0] = c.x;
                             img.rgbaLinear[idx + 1] = c.y;
@@ -1973,7 +1929,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             uint32_t mid = BuildPbrtMaterial(type, params, baseDir, texMap, namedMaterials, out);
             namedMaterials[name] = mid;
             PbrtMatDisplacement md = ExtractPbrtDisplacement(params);
-            if (md.valid) matDisplacements[mid] = std::move(md);
+            if (md.desc.valid) matDisplacements[mid] = std::move(md);
         } else if (cmd == "NamedMaterial") {
             std::string name = (pos < tokens.size()) ? tokens[pos++].text : "";
             auto mit = namedMaterials.find(name);
@@ -1986,7 +1942,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             state.currentMatId =
                 BuildPbrtMaterial(type, params, baseDir, texMap, namedMaterials, out);
             PbrtMatDisplacement md = ExtractPbrtDisplacement(params);
-            if (md.valid) matDisplacements[state.currentMatId] = std::move(md);
+            if (md.desc.valid) matDisplacements[state.currentMatId] = std::move(md);
         } else if (cmd == "AreaLightSource") {
             if (pos < tokens.size() && tokens[pos].kind == Token::Kind::kString) ++pos;
             ParamMap params = ParseParams(tokens, pos);
@@ -2032,38 +1988,23 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 }
 
                 if (haveEnv) {
-                    if (out->envMap.rgbaFloat.empty() && !out->usePhysicalSky) {
-                        out->envMap = std::move(loadedEnv);
-                        out->envMapPath = envPath;
-                        out->envIntensity = 1.0f;
-                        out->envTint = tint;
-                        out->envLightToWorld = state.ctm;
-                        out->hasEnvLightToWorld = true;
-                    } else {
-                        HostInfiniteLight il;
-                        il.envMap = std::move(loadedEnv);
-                        il.envMapPath = envPath;
-                        il.intensity = 1.0f;
-                        il.tint = tint;
-                        il.lightToWorld = state.ctm;
-                        il.hasMatrix = true;
-                        out->infiniteLights.push_back(std::move(il));
-                    }
+                    HostInfiniteLight il;
+                    il.envMap = std::move(loadedEnv);
+                    il.envMapPath = envPath;
+                    il.intensity = 1.0f;
+                    il.tint = tint;
+                    il.lightToWorld = state.ctm;
+                    il.hasMatrix = true;
+                    out->infiniteLights.push_back(std::move(il));
                 } else {
                     out->enableSky = true;
                     out->skyIntensity = std::max(0.01f, Luminance(tint));
                 }
             } else if (ltype == "distant") {
-                auto getPt = [&](const std::string& key, const Point3f& defPt) -> Point3f {
-                    auto it = params.find(key);
-                    if (it != params.end() && it->second.floats.size() >= 3u) {
-                        return Point3f(it->second.floats[0], it->second.floats[1],
-                                       it->second.floats[2]);
-                    }
-                    return defPt;
-                };
-                Point3f wFrom = state.ctm.TransformPoint(getPt("from", Point3f(0.0f, 0.0f, 0.0f)));
-                Point3f wTo = state.ctm.TransformPoint(getPt("to", Point3f(0.0f, 0.0f, 1.0f)));
+                Point3f wFrom =
+                    state.ctm.TransformPoint(GetPoint3(params, "from", Point3f(0.0f, 0.0f, 0.0f)));
+                Point3f wTo =
+                    state.ctm.TransformPoint(GetPoint3(params, "to", Point3f(0.0f, 0.0f, 1.0f)));
                 Vec3f dir = wTo - wFrom;
                 float lenSq = LengthSquared(dir);
                 dir = (lenSq > 1e-12f) ? (dir / std::sqrt(lenSq)) : Vec3f(0.0f, -1.0f, 0.0f);
@@ -2077,11 +2018,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 pl.spdId = TryRegisterParamSpd(params, "L", baseDir, out, avgScale);
                 out->punctualLights.push_back(pl);
             } else if (ltype == "point") {
-                auto itF = params.find("from");
-                Point3f pLocal = (itF != params.end() && itF->second.floats.size() >= 3u)
-                                     ? Point3f(itF->second.floats[0], itF->second.floats[1],
-                                               itF->second.floats[2])
-                                     : Point3f(0.0f);
+                Point3f pLocal = GetPoint3(params, "from", Point3f(0.0f));
                 Vec3f I = GetSpectrum(params, "I", baseDir,
                                       GetSpectrum(params, "L", baseDir, Vec3f(1.0f)));
                 Vec3f scale = GetSpectrum(params, "scale", baseDir, Vec3f(1.0f));
@@ -2096,16 +2033,10 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 }
                 out->punctualLights.push_back(pl);
             } else if (ltype == "spot") {
-                auto getPt = [&](const std::string& key, const Point3f& defPt) -> Point3f {
-                    auto it = params.find(key);
-                    if (it != params.end() && it->second.floats.size() >= 3u) {
-                        return Point3f(it->second.floats[0], it->second.floats[1],
-                                       it->second.floats[2]);
-                    }
-                    return defPt;
-                };
-                Point3f wFrom = state.ctm.TransformPoint(getPt("from", Point3f(0.0f, 0.0f, 0.0f)));
-                Point3f wTo = state.ctm.TransformPoint(getPt("to", Point3f(0.0f, 0.0f, 1.0f)));
+                Point3f wFrom =
+                    state.ctm.TransformPoint(GetPoint3(params, "from", Point3f(0.0f, 0.0f, 0.0f)));
+                Point3f wTo =
+                    state.ctm.TransformPoint(GetPoint3(params, "to", Point3f(0.0f, 0.0f, 1.0f)));
                 Vec3f dir = wTo - wFrom;
                 float lenSq = LengthSquared(dir);
                 dir = (lenSq > 1e-12f) ? (dir / std::sqrt(lenSq)) : Vec3f(0.0f, 0.0f, 1.0f);
@@ -2154,12 +2085,10 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                         (void)AttachIESProfileToLight(out, &pl, resolved.string(),
                                                       baseDir.string());
                     } else {
-                        HostTexture tex;
-                        if (LoadTextureFromFile(resolved.string(), false, &tex)) {
-                            tex.wrap = TextureWrap::kRepeat;
-                            tex.wrapV = TextureWrap::kClamp;
-                            int32_t texId = static_cast<int32_t>(out->textures.size());
-                            out->textures.push_back(std::move(tex));
+                        int32_t texId =
+                            texCache.LoadFromFile(resolved.string(), false, &out->textures,
+                                                  TextureWrap::kRepeat, TextureWrap::kClamp);
+                        if (texId >= 0) {
                             pl.SetProfileTexId(texId);
                         }
                     }
@@ -2195,9 +2124,10 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 const float customAspect = GetFloat(params, "aspect", 1.0f);
                 pl.goboAspect = std::max(1e-4f, customAspect);
                 if (!mapName.empty()) {
+                    const std::optional<float> optAspect =
+                        hasCustomAspect ? std::optional<float>(customAspect) : std::nullopt;
                     (void)AttachGoboTextureToLight(out, &pl, (baseDir / mapName).string(),
-                                                   hasCustomAspect, customAspect, rollDeg, false,
-                                                   fovDeg);
+                                                   optAspect, rollDeg, false, fovDeg);
                 }
                 out->punctualLights.push_back(pl);
             }
@@ -2397,24 +2327,12 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                     HostPolyMesh subPoly = SubdivideLoopPolyMesh(poly, sOpts);
                     HostTriangleMesh triMesh =
                         TriangulatePolyMesh(subPoly, sOpts.preserveHardEdges);
-
-                    Mat4f inv = state.ctm.Inverse();
+                    TransformTriangleMeshInPlace(&triMesh, state.ctm, state.reverseOrientation);
                     for (size_t k = 0u; k < triMesh.geom.size(); ++k) {
                         const TriGeom& tg = triMesh.geom[k];
                         const TriShading& ts = triMesh.shading[k];
-                        Point3f v0 = state.ctm.TransformPoint(tg.v0);
-                        Point3f v1 = state.ctm.TransformPoint(tg.v1);
-                        Point3f v2 = state.ctm.TransformPoint(tg.v2);
-                        Normal3f n0 = state.ctm.TransformNormal(ts.n0, inv);
-                        Normal3f n1 = state.ctm.TransformNormal(ts.n1, inv);
-                        Normal3f n2 = state.ctm.TransformNormal(ts.n2, inv);
-                        if (state.reverseOrientation) {
-                            n0 = -n0;
-                            n1 = -n1;
-                            n2 = -n2;
-                        }
-                        EmitTriTarget(out, objCapture, v0, v1, v2, n0, n1, n2, ts.uv0, ts.uv1,
-                                      ts.uv2, shapeMatId, state.areaLightEmission);
+                        EmitTriTarget(out, objCapture, tg.v0, tg.v1, tg.v2, ts.n0, ts.n1, ts.n2,
+                                      ts.uv0, ts.uv1, ts.uv2, shapeMatId, state.areaLightEmission);
                     }
                 }
             } else {
@@ -2661,51 +2579,22 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 }
             }
             PbrtMatDisplacement shapeDisp = ExtractPbrtDisplacement(params);
-            if (!shapeDisp.valid) {
+            if (!shapeDisp.desc.valid) {
                 auto mdit = matDisplacements.find(shapeMatId);
                 if (mdit != matDisplacements.end()) {
                     shapeDisp = mdit->second;
                     if (params.find("displacementscale") != params.end()) {
-                        shapeDisp.scale = GetFloat(params, "displacementscale", shapeDisp.scale);
+                        shapeDisp.desc.scale =
+                            GetFloat(params, "displacementscale", shapeDisp.desc.scale);
                     }
                 }
             }
-            if (shapeDisp.valid) {
+            if (shapeDisp.desc.valid) {
                 HostTexture dispTex;
-                if (ResolvePbrtDisplacementTexture(shapeDisp, texMap, baseDir, &dispTex)) {
-                    DisplacementOptions dOpts;
-                    dOpts.scale = shapeDisp.scale;
-                    dOpts.midlevel = shapeDisp.midlevel;
-                    dOpts.recomputeNormals = true;
+                if (ResolvePbrtDisplacementTexture(shapeDisp, texMap, *out, baseDir, &dispTex)) {
+                    DisplacementOptions dOpts = ToDisplacementOptions(shapeDisp.desc, true);
                     if (objCapture == nullptr && out->mesh.geom.size() > prevTriCount) {
-                        size_t sliceN = out->mesh.geom.size() - prevTriCount;
-                        HostTriangleMesh slice;
-                        slice.geom.assign(out->mesh.geom.begin() +
-                                              static_cast<std::ptrdiff_t>(prevTriCount),
-                                          out->mesh.geom.end());
-                        slice.shading.assign(out->mesh.shading.begin() +
-                                                 static_cast<std::ptrdiff_t>(prevTriCount),
-                                             out->mesh.shading.end());
-                        DisplaceMesh(&slice, dispTex, dOpts);
-                        for (size_t k = 0u; k < sliceN; ++k) {
-                            out->mesh.geom[prevTriCount + k] = slice.geom[k];
-                            out->mesh.shading[prevTriCount + k] = slice.shading[k];
-                            int32_t lid = slice.shading[k].lightId;
-                            if (lid >= 0 && static_cast<size_t>(lid) < out->areaLights.size()) {
-                                GpuAreaLight& al = out->areaLights[static_cast<size_t>(lid)];
-                                al.v0 = slice.geom[k].v0;
-                                al.v1 = slice.geom[k].v1;
-                                al.v2 = slice.geom[k].v2;
-                                Vec3f gn;
-                                float a2 = 0.0f;
-                                if (ComputeTriangleGeomNormal(al.v0, al.v1, al.v2, &gn, &a2)) {
-                                    al.normal = gn;
-                                    al.area = 0.5f * a2;
-                                    al.power = (al.IsDoubleSided() ? 2.0f : 1.0f) * kPi * al.area *
-                                               Luminance(al.radiance);
-                                }
-                            }
-                        }
+                        DisplaceSceneMeshSlice(out, prevTriCount, dispTex, dOpts);
                     } else if (objCapture != nullptr && objCapture->size() > prevObjTriCount) {
                         size_t sliceN = objCapture->size() - prevObjTriCount;
                         HostTriangleMesh slice;

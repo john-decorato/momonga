@@ -43,12 +43,7 @@ static_assert(alignof(GpuProceduralNode) == 16, "GpuProceduralNode must be 16-by
 PBRT_HD uint32_t HashGrid3(int ix, int iy, int iz) {
     uint32_t h = static_cast<uint32_t>(ix) * 73856093u ^ static_cast<uint32_t>(iy) * 19349663u ^
                  static_cast<uint32_t>(iz) * 83492791u;
-    h ^= h >> 16u;
-    h *= 0x7feb352du;
-    h ^= h >> 15u;
-    h *= 0x846ca68bu;
-    h ^= h >> 16u;
-    return h;
+    return HashU32(h);
 }
 
 PBRT_HD float GradDot3(uint32_t hash, float x, float y, float z) {

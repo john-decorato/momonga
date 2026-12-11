@@ -118,58 +118,72 @@ template <typename T> bool ReadVector(std::ifstream& in, uint32_t count, std::ve
 
 } // namespace
 
-uint64_t ComputeSceneAccelFingerprint(
-    const HostTriangleMesh& staticMesh, const std::vector<HostTriangleMesh>& blasMeshes,
-    const std::vector<HostInstanceDesc>& instances, const std::vector<GpuAreaLight>& areaLights,
-    const std::vector<TriGeomMotion>* triMotion, const std::vector<Mat4f>* instanceEndTransforms,
-    const std::vector<GpuPunctualLight>* punctualLights, float motionTimeStart, float motionTimeEnd,
-    const std::vector<TriNormalMotion>* triNormalMotion,
-    const std::vector<std::vector<Vec3f>>* triKeyVerts,
-    const std::vector<std::vector<Normal3f>>* triKeyNormals,
-    const InstanceKeyframesByTime* instanceKeyTransforms,
-    const std::vector<std::vector<TriGeomMotion>>* blasTriMotion,
-    const std::vector<std::vector<TriNormalMotion>>* blasTriNormalMotion,
-    const std::vector<GpuCurve>* curves, const std::vector<GpuCurveExt>* curveExts,
-    const std::vector<GpuCurveMotion>* curveMotion, const std::vector<GpuSpherePrim>* spherePrims,
-    const std::vector<GpuAnalyticPrim>* analyticPrims,
-    const std::vector<GpuExtraPrimTransform>* extraPrimTransforms,
-    const std::vector<GpuExtraPrimMotion>* extraPrimMotion) {
+uint64_t ComputeSceneAccelFingerprint(const SceneAccelBuildInputs& inputs) {
+    const AccelBuildDesc& accel = inputs.accel;
+    const std::vector<GpuAreaLight>* areaLights = inputs.areaLights;
+    const std::vector<GpuPunctualLight>* punctualLights = inputs.punctualLights;
+    const std::vector<TriGeomMotion>* triMotion = accel.flatMotion.triMotion;
+    const std::vector<TriNormalMotion>* triNormalMotion = accel.flatMotion.triNormalMotion;
+    const std::vector<std::vector<Vec3f>>* triKeyVerts = accel.flatMotion.triKeyVerts;
+    const std::vector<std::vector<Normal3f>>* triKeyNormals = inputs.triKeyNormals;
+    const float motionTimeStart =
+        accel.IsTwoLevel() ? accel.twoLevelMotion.timeStart : accel.flatMotion.timeStart;
+    const float motionTimeEnd =
+        accel.IsTwoLevel() ? accel.twoLevelMotion.timeEnd : accel.flatMotion.timeEnd;
+    const InstanceKeyframesByTime* instanceKeyTransforms =
+        accel.twoLevelMotion.instanceKeyTransforms;
+    const std::vector<std::vector<TriGeomMotion>>* blasTriMotion =
+        accel.twoLevelMotion.blasTriMotion;
+    const std::vector<std::vector<TriNormalMotion>>* blasTriNormalMotion =
+        accel.twoLevelMotion.blasTriNormalMotion;
+
     uint64_t h = 14695981039346656037ull;
-    h = HashMesh(h, staticMesh);
-    uint64_t nb = blasMeshes.size();
+    if (accel.staticMesh != nullptr) {
+        h = HashMesh(h, *accel.staticMesh);
+    } else {
+        h = Fnv1aVal(h, uint64_t{0ull});
+    }
+    const uint64_t nb = (accel.blasMeshes != nullptr) ? accel.blasMeshes->size() : 0ull;
     h = Fnv1aVal(h, nb);
-    for (const HostTriangleMesh& m : blasMeshes) {
-        h = HashMesh(h, m);
+    if (accel.blasMeshes != nullptr) {
+        for (const HostTriangleMesh& m : *accel.blasMeshes) {
+            h = HashMesh(h, m);
+        }
     }
-    uint64_t ni = instances.size();
+    const uint64_t ni = (accel.instances != nullptr) ? accel.instances->size() : 0ull;
     h = Fnv1aVal(h, ni);
-    for (size_t i = 0; i < ni; ++i) {
-        h = Fnv1aVal(h, instances[i].blasIdx);
-        h = Fnv1aVal(h, instances[i].objToWorld.m);
-        h = Fnv1aVal(h, instances[i].materialOverride);
-        h = Fnv1aVal(h, instances[i].visibilityMask);
-        h = Fnv1aVal(h, instances[i].objectIdOverride);
-        uint8_t fa = instances[i].forceAlphaTest ? 1u : 0u;
-        h = Fnv1aVal(h, fa);
+    if (accel.instances != nullptr) {
+        for (size_t i = 0; i < ni; ++i) {
+            const HostInstanceDesc& inst = (*accel.instances)[i];
+            h = Fnv1aVal(h, inst.blasIdx);
+            h = Fnv1aVal(h, inst.objToWorld.m);
+            h = Fnv1aVal(h, inst.materialOverride);
+            h = Fnv1aVal(h, inst.visibilityMask);
+            h = Fnv1aVal(h, inst.objectIdOverride);
+            uint8_t fa = inst.forceAlphaTest ? 1u : 0u;
+            h = Fnv1aVal(h, fa);
+        }
     }
-    uint64_t nl = areaLights.size();
+    const uint64_t nl = (areaLights != nullptr) ? areaLights->size() : 0ull;
     h = Fnv1aVal(h, nl);
-    for (size_t i = 0; i < nl; ++i) {
-        const GpuAreaLight& l = areaLights[i];
-        h = Fnv1aVal(h, l.v0);
-        h = Fnv1aVal(h, l.v1);
-        h = Fnv1aVal(h, l.v2);
-        h = Fnv1aVal(h, l.normal);
-        h = Fnv1aVal(h, l.area);
-        h = Fnv1aVal(h, l.radiance);
-        h = Fnv1aVal(h, l.uv0);
-        h = Fnv1aVal(h, l.uv1);
-        h = Fnv1aVal(h, l.uv2);
-        h = Fnv1aVal(h, l.emissiveTexId);
-        h = Fnv1aVal(h, l.spdId);
-        h = Fnv1aVal(h, l.power);
-        uint32_t ds = l.IsDoubleSided() ? 1u : 0u;
-        h = Fnv1aVal(h, ds);
+    if (areaLights != nullptr) {
+        for (size_t i = 0; i < nl; ++i) {
+            const GpuAreaLight& l = (*areaLights)[i];
+            h = Fnv1aVal(h, l.v0);
+            h = Fnv1aVal(h, l.v1);
+            h = Fnv1aVal(h, l.v2);
+            h = Fnv1aVal(h, l.normal);
+            h = Fnv1aVal(h, l.area);
+            h = Fnv1aVal(h, l.radiance);
+            h = Fnv1aVal(h, l.uv0);
+            h = Fnv1aVal(h, l.uv1);
+            h = Fnv1aVal(h, l.uv2);
+            h = Fnv1aVal(h, l.emissiveTexId);
+            h = Fnv1aVal(h, l.spdId);
+            h = Fnv1aVal(h, l.power);
+            uint32_t ds = l.IsDoubleSided() ? 1u : 0u;
+            h = Fnv1aVal(h, ds);
+        }
     }
     const uint64_t np = (punctualLights != nullptr) ? punctualLights->size() : 0ull;
     h = Fnv1aVal(h, np);
@@ -199,13 +213,6 @@ uint64_t ComputeSceneAccelFingerprint(
             h = Fnv1aVal(h, tm.dv0);
             h = Fnv1aVal(h, tm.dv1);
             h = Fnv1aVal(h, tm.dv2);
-        }
-    }
-    const uint64_t nim = (instanceEndTransforms != nullptr) ? instanceEndTransforms->size() : 0ull;
-    h = Fnv1aVal(h, nim);
-    if (instanceEndTransforms != nullptr) {
-        for (const Mat4f& m : *instanceEndTransforms) {
-            h = Fnv1aVal(h, m.m);
         }
     }
     h = Fnv1aVal(h, motionTimeStart);
@@ -276,19 +283,23 @@ uint64_t ComputeSceneAccelFingerprint(
             h = Fnv1aBytes(h, vec->data(), vec->size() * sizeof((*vec)[0]));
         }
     };
-    hashExtraVec(curves);
-    hashExtraVec(curveExts);
-    hashExtraVec(curveMotion);
-    hashExtraVec(spherePrims);
-    hashExtraVec(analyticPrims);
-    hashExtraVec(extraPrimTransforms);
-    hashExtraVec(extraPrimMotion);
+    hashExtraVec(accel.extraPrims.curves);
+    hashExtraVec(accel.extraPrims.curveExts);
+    hashExtraVec(accel.extraPrims.curveMotion);
+    hashExtraVec(accel.extraPrims.spheres);
+    hashExtraVec(accel.extraPrims.analyticPrims);
+    hashExtraVec(accel.extraPrims.transforms);
+    hashExtraVec(accel.extraPrims.motionTransforms);
     return h;
 }
 
 bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBackend& accel,
                   const LightBVHResource& lightBvh) {
-    if (path.empty()) return false;
+    if (path.empty() || !accel.HasValidHostMirror()) return false;
+    const TwoLevelCWBVHData* tlPtr = accel.IsTwoLevel() ? accel.TryTwoLevelHostData() : nullptr;
+    const CWBVHData* slPtr = accel.IsTwoLevel() ? nullptr : accel.TryHostData();
+    if (accel.IsTwoLevel() ? (tlPtr == nullptr) : (slPtr == nullptr)) return false;
+
     std::error_code ec;
     std::filesystem::path p(path);
     if (p.has_parent_path()) {
@@ -330,7 +341,7 @@ bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBack
     hdr.worldBoundsMax[2] = wb.pMax.z;
 
     if (accel.IsTwoLevel()) {
-        const TwoLevelCWBVHData& tl = accel.TwoLevelHostData();
+        const TwoLevelCWBVHData& tl = *tlPtr;
         hdr.tlasNodeCount = static_cast<uint32_t>(tl.tlasNodes.size());
         hdr.instanceCount = static_cast<uint32_t>(tl.instances.size());
         hdr.canonicalInstanceCount = tl.instanceCount;
@@ -358,7 +369,7 @@ bool SaveBVHCache(const std::string& path, uint64_t fingerprint, const CWBVHBack
             return false;
         }
     } else {
-        const CWBVHData& sl = accel.HostData();
+        const CWBVHData& sl = *slPtr;
         hdr.tlasNodeCount = 0u;
         hdr.instanceCount = 0u;
         hdr.blasNodeCount = static_cast<uint32_t>(sl.nodes.size());

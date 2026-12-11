@@ -30,22 +30,22 @@ Any item tagged `GPU` must keep `0B` spills across all production kernels in `sc
 
 | ID | Priority | Scope | Rebuild cost | Status | Commit | Summary |
 |---|---|---|---|---|---|---|
-| R1 | High | GPU | Full (~4 min) | Pending | - | Unify OptiX and CWBVH8 shadow, interface, and SSS post-trace helpers |
-| R2 | High | GPU | Full (~4 min) | Pending | - | Templatize RGB and Spectral BSDF and layered random-walk cores |
-| R3 | High | Host and scene | Full (~4 min) | Pending | - | Unify 2-key and N-key motion blur on `SceneData` and `CameraParams` |
-| R4 | High | Host and GPU | Full (~4 min) | Pending | - | Fold `SceneData::envMap*` into `infiniteLights` and drop `DeviceEnvMapView` |
-| R5 | High | Accel | Full (~4 min) | Pending | - | Fix `CWBVHBackend` stale host-mirror hazard and extract `DeviceGeometryStore` |
-| R6 | High | Host | Fast (~15 s) | Pending | - | Unify EXR, HDR, and PFM host decoding and share `SceneTextureCache` |
-| R7 | High | GPU | Full (~4 min) | Pending | - | Deduplicate CWBVH8 4-way traversal and extra-primitive intersection and shading |
-| R8 | Medium | Host | Fast (~15 s) | Pending | - | Extract `ProgressiveRenderSession`, value structs, and shared PNG and EXR export |
-| R9 | Medium | Host and denoise | Fast (~15 s) | Pending | - | Replace `OidnDenoiser` wrapper nesting with `Denoiser` facade and ref-counted OptiX context |
-| R10 | Medium | GPU | Full (~4 min) | Pending | - | Deduplicate shading, dielectric interface, camera projection, and NEE helpers |
-| R11 | Medium | GPU | Full (~4 min) | Pending | - | Deduplicate ratio-tracking transmittance and make queue sidecars composable |
-| R12 | Medium | Host | Full (~4 min) | Pending | - | Unify `defaultCamera` and `cameras[0]`, `std::optional<T>` overrides, and enum tables |
-| R13 | Medium | Accel and geometry | Full (~4 min) | Pending | - | Consolidate BVH builder, OptiX GAS, GPU reduction, and `subdiv_displace.cpp` internals |
-| R14 | Medium | Host | Fast (~15 s) | Pending | - | Consolidate loader geometry, displacement, and medium helpers plus host and device physics math |
-| R15 | Low | Core and headers | Full (~4 min) | Pending | - | Move `GpuCamera` out of `restir_di.cuh` and add `Affine3x4` and parameter PODs |
-| R16 | Low | Sweep | Full (~4 min) | Pending | - | Clear remaining small math, queue, integrator, and loader duplicates |
+| R1 | High | GPU | Full (~4 min) | Done | R1-R16 | Unify OptiX and CWBVH8 shadow, interface, and SSS post-trace helpers |
+| R2 | High | GPU | Full (~4 min) | Done | R1-R16 | Templatize RGB and Spectral BSDF and layered random-walk cores |
+| R3 | High | Host and scene | Full (~4 min) | Done | R1-R16 | Unify 2-key and N-key motion blur on `SceneData` and `CameraParams` |
+| R4 | High | Host and GPU | Full (~4 min) | Done | R1-R16 | Fold `SceneData::envMap*` into `infiniteLights` and drop `DeviceEnvMapView` |
+| R5 | High | Accel | Full (~4 min) | Done | R1-R16 | Fix `CWBVHBackend` stale host-mirror hazard and extract `DeviceGeometryStore` |
+| R6 | High | Host | Fast (~15 s) | Done | R1-R16 | Unify EXR, HDR, and PFM host decoding and share `SceneTextureCache` |
+| R7 | High | GPU | Full (~4 min) | Done | R1-R16 | Deduplicate CWBVH8 4-way traversal and extra-primitive intersection and shading |
+| R8 | Medium | Host | Fast (~15 s) | Done | R1-R16 | Extract `ProgressiveRenderSession`, value structs, and shared PNG and EXR export |
+| R9 | Medium | Host and denoise | Fast (~15 s) | Done | R1-R16 | Replace `OidnDenoiser` wrapper nesting with `Denoiser` facade and ref-counted OptiX context |
+| R10 | Medium | GPU | Full (~4 min) | Done | R1-R16 | Deduplicate shading, dielectric interface, camera projection, and NEE helpers |
+| R11 | Medium | GPU | Full (~4 min) | Done | R1-R16 | Deduplicate ratio-tracking transmittance and make queue sidecars composable |
+| R12 | Medium | Host | Full (~4 min) | Done | R1-R16 | Unify `defaultCamera` and `cameras[0]`, `std::optional<T>` overrides, and enum tables |
+| R13 | Medium | Accel and geometry | Full (~4 min) | Done | R1-R16 | Consolidate BVH builder, OptiX GAS, GPU reduction, and `subdiv_displace.cpp` internals |
+| R14 | Medium | Host | Fast (~15 s) | Done | R1-R16 | Consolidate loader geometry, displacement, and medium helpers plus host and device physics math |
+| R15 | Low | Core and headers | Full (~4 min) | Done | R1-R16 | Move `GpuCamera` out of `restir_di.cuh` and add `Affine3x4` and parameter PODs |
+| R16 | Low | Sweep | Full (~4 min) | Done | R1-R16 | Clear remaining small math, queue, integrator, and loader duplicates |
 
 Recommended execution order to limit rebuild cost:
 
@@ -56,7 +56,7 @@ Recommended execution order to limit rebuild cost:
 
 ## High priority
 
-### [ ] R1. Unify OptiX and CWBVH8 shadow, interface-crossing, and SSS post-trace logic
+### [x] R1. Unify OptiX and CWBVH8 shadow, interface-crossing, and SSS post-trace logic
 
 - **Files.** `src/accel/optix_programs.cu`, `src/gpu/wavefront_trace.cu`, `src/gpu/wavefront_hit_shade.cuh`.
 - **Problem.** Shadow visibility accumulation, dielectric interface-crossing continuation, and SSS triangle hit resolution are duplicated between OptiX programs and CWBVH8 trace kernels. That split causes parity drift bugs.
@@ -68,7 +68,7 @@ Recommended execution order to limit rebuild cost:
   - Update `CMakeLists.txt` `optix_programs.cu` `DEPENDS` if new transitive headers are included.
 - **Verify.** Run `scripts/verify.ps1`, confirming OptiX and CWBVH8 parity (`RMSE=0.00000`, `SSIM=1.00000`) and 0B spills.
 
-### [ ] R2. Deduplicate RGB and Spectral BSDF and triple-duplicated layered random walk via templates
+### [x] R2. Deduplicate RGB and Spectral BSDF and triple-duplicated layered random walk via templates
 
 - **Files.** `src/materials/bsdf_eval.cuh`, `src/materials/layered_bsdf.cuh`, `src/spectral/spectral_bsdf.cuh`.
 - **Problem.** Principled, conductor, dielectric, sheen, and Guo stochastic layered random-walk logic is duplicated across RGB and Spectral4 paths, along with three copies of the layered walk.
@@ -79,7 +79,7 @@ Recommended execution order to limit rebuild cost:
   - Never merge RGB and Spectral4 entrypoints into one function. `EvalLayeredNeeKernel<1>` (250 of 255), `SampleLayeredBounceKernel<1>` (250 of 255), and `EvalLayeredStackedNeeKernel` (249 of 255) sit near the 255-register ceiling.
 - **Verify.** Run `test_host.exe` BSDF physics oracles, `test_core.exe` spectral and layered parity tests, and `scripts/verify.ps1` with 0B spills.
 
-### [ ] R3. Unify dual motion-blur representations (2-key and N-key) on `SceneData` and `CameraParams`
+### [x] R3. Unify dual motion-blur representations (2-key and N-key) on `SceneData` and `CameraParams`
 
 - **Files.** `src/scene/scene.hpp`, `src/scene/scene_loader.cpp`, `src/scene/scene_geometry.cpp`, `src/scene/animation.cpp`, `src/scene/scene.cpp`.
 - **Problem.** Host scene and camera structs carry parallel 2-key (`endTransform` and `hasEndPose`) and N-key (`motionKeyframes`) representations. Merge, flattening, and upload paths branch on both.
@@ -89,7 +89,7 @@ Recommended execution order to limit rebuild cost:
   - Hoist `AnimatedTransform` construction outside the inner `k` loop in `FlattenInstanceHierarchies`.
 - **Verify.** Run `test_host.exe` and `test_core.exe` motion-blur tests on both CWBVH8 and OptiX, plus `scripts/verify.ps1`.
 
-### [ ] R4. Unify primary `SceneData::envMap*` (8 loose fields) into `infiniteLights`
+### [x] R4. Unify primary `SceneData::envMap*` (8 loose fields) into `infiniteLights`
 
 - **Files.** `src/scene/scene.hpp`, `src/lights/env_map.hpp`, `src/lights/env_map.cuh`, `src/scene/scene_loader.cpp`, `src/scene/loaders/pbrt_loader.cpp`, `src/scene/loaders/usd_loader.cpp`, `src/scene/scene.cpp`.
 - **Problem.** Primary environment maps live in 8 loose fields on `SceneData` alongside `SceneData::infiniteLights`. Loaders, orientation transforms, emission scaling, and device uploads duplicate both paths.
@@ -98,7 +98,7 @@ Recommended execution order to limit rebuild cost:
   - Migrate all host loaders, preview env switching, and GPU miss and light sampling callers, then delete legacy `DeviceEnvMapView` and the 8 loose fields in one wave.
 - **Verify.** Run `scripts/verify.ps1`, confirming env-map, portal, and physical-sky tests pass on both backends with 0B spills on `HandleMissRaysKernel` (80 of 80).
 
-### [ ] R5. Fix `CWBVHBackend` stale host-mirror hazard and extract shared `DeviceGeometryStore`
+### [x] R5. Fix `CWBVHBackend` stale host-mirror hazard and extract shared `DeviceGeometryStore`
 
 - **Files.** `src/accel/embree_bvh_builder.hpp`, `src/accel/embree_bvh_builder.cpp`, `src/accel/gpu_bvh.cu`, `src/accel/optix_backend.hpp`, `src/accel/optix_backend.cpp`, `src/scene/scene.cpp`.
 - **Problem.** `BuildFlatLBVHGPU` mutates device CWBVH8 buffers without updating host mirrors, leaving stale host arrays if any host path reads them. Geometry upload and two-level mesh packing are also duplicated across CWBVH8 and OptiX backends.
@@ -108,7 +108,7 @@ Recommended execution order to limit rebuild cost:
   - Standardize `bool` return status on all refit methods across both backends.
 - **Verify.** Run `scripts/verify.ps1`, including the 10-check `compute-sanitizer` LBVH and subdivision memcheck and racecheck suite.
 
-### [ ] R6. Unify EXR, Radiance HDR, and PFM host image decoding and add `SceneTextureCache`
+### [x] R6. Unify EXR, Radiance HDR, and PFM host image decoding and add `SceneTextureCache`
 
 - **Files.** `src/scene/texture.hpp`, `src/scene/texture.cpp`, `src/lights/env_map.cpp`, `src/scene/loaders/obj_loader.cpp`, `src/scene/loaders/gltf_loader.cpp`, `src/scene/loaders/pbrt_loader.cpp`.
 - **Problem.** Image decoding (`STB_IMAGE_IMPLEMENTATION`, `TINYEXR_IMPLEMENTATION`, Radiance `.hdr`, `.pfm`) is split across `texture.cpp` and `env_map.cpp`. Each loader also keeps its own texture deduplication map with inconsistent keys.
@@ -117,7 +117,7 @@ Recommended execution order to limit rebuild cost:
   - Introduce `SceneTextureCache` keyed on `(canonicalPathOrHash, isSRGB, wrapU, wrapV)` and migrate `obj_loader.cpp`, `gltf_loader.cpp`, and `pbrt_loader.cpp` to use it.
 - **Verify.** Run a fast host build and `test_host.exe`, followed by `scripts/verify.ps1`.
 
-### [ ] R7. Deduplicate CWBVH8 4-way traversal and extra-primitive intersection and shading
+### [x] R7. Deduplicate CWBVH8 4-way traversal and extra-primitive intersection and shading
 
 - **Files.** `src/accel/cwbvh_traversal.cuh`, `src/accel/extra_primitives.cuh`, `src/accel/optix_programs.cu`.
 - **Problem.** `cwbvh_traversal.cuh` repeats traversal loops across flat, TLAS, closest-hit, and any-hit variants. `extra_primitives.cuh` repeats sphere, curve, and azimuth intersection and shading math that also appears in `optix_programs.cu`.
@@ -130,7 +130,7 @@ Recommended execution order to limit rebuild cost:
 
 ## Medium priority
 
-### [ ] R8. Finish `preview_window.cpp` decomposition and share PNG and EXR film export
+### [x] R8. Finish `preview_window.cpp` decomposition and share PNG and EXR film export
 
 - **Files.** `src/display/preview_window.hpp`, `src/display/preview_window.cpp`, `src/main.cpp`, new `src/display/image_io.hpp`.
 - **Problem.** `preview_window.cpp` couples render-loop orchestration, ImGui panels, scene metadata, telemetry, and file export. PNG and multi-layer EXR export logic is duplicated between `main.cpp` and `preview_window.cpp`.
@@ -139,7 +139,7 @@ Recommended execution order to limit rebuild cost:
   - Extract shared PNG and multi-layer EXR film export into `src/display/image_io.hpp` and call it from both `main.cpp` and `preview_window.cpp`.
 - **Verify.** Run a fast host build and `test_host.exe`, followed by `scripts/verify.ps1`.
 
-### [ ] R9. Replace `OidnDenoiser` wrapping `OptixDenoiserWrapper` with `Denoiser` facade and ref-counted OptiX context
+### [x] R9. Replace `OidnDenoiser` wrapping `OptixDenoiserWrapper` with `Denoiser` facade and ref-counted OptiX context
 
 - **Files.** `src/denoise/oidn_denoiser.hpp`, `src/denoise/oidn_denoiser.cpp`, `src/denoise/optix_denoiser.hpp`, `src/denoise/optix_denoiser.cpp`, `src/accel/optix_backend.hpp`, `src/accel/optix_backend.cpp`.
 - **Problem.** `OidnDenoiser` owns and dispatches to `OptixDenoiserWrapper` internally, inverting backend ownership. OptiX device context sharing relies on raw non-owning pointers across backend and denoiser lifetimes.
@@ -148,7 +148,7 @@ Recommended execution order to limit rebuild cost:
   - Share `OptixDeviceContext` via a ref-counted handle (`std::shared_ptr` with custom deleter) owned jointly by `OptixBackend` and `OptixDenoiserWrapper`.
 - **Verify.** Run `scripts/verify.ps1`, including OIDN and OptiX denoiser tests and sanitizer checks.
 
-### [ ] R10. Deduplicate GPU shading, dielectric interface, camera projection, and light or volume NEE helpers
+### [x] R10. Deduplicate GPU shading, dielectric interface, camera projection, and light or volume NEE helpers
 
 - **Files.** `src/gpu/wavefront_shade.cu`, `src/gpu/wavefront_special.cu`, `src/gpu/wavefront_trace.cu`, `src/gpu/wavefront_common.cuh`, `src/gpu/caustics_sms.cuh`, `src/lights/light_eval.cuh`, `src/materials/material.cuh`.
 - **Problem.** Shading kernels repeat dielectric interface transitions, camera projection math, and light and volume NEE evaluation. Texture slot ownership is split between `GpuMaterial::extraTexId` and `GpuMaterialExt`.
@@ -159,7 +159,7 @@ Recommended execution order to limit rebuild cost:
   - Watch zero-headroom kernels `EvalGlassMirrorKernel` (168 of 168), `EvalGlossyRestirKernel` (168 of 168), and `EvalGlossyKernel` (167 of 168).
 - **Verify.** Run `scripts/verify.ps1` with 0B spills and all GPU integrator tests green.
 
-### [ ] R11. Deduplicate triple-duplicated ratio-tracking transmittance and make queue sidecars composable
+### [x] R11. Deduplicate triple-duplicated ratio-tracking transmittance and make queue sidecars composable
 
 - **Files.** `src/media/medium.cuh`, `src/spectral/spectral_eval.cuh`, `src/gpu/wavefront_queues.cuh`, `src/gpu/wavefront_integrator.cpp`.
 - **Problem.** Ratio-tracking transmittance loops are duplicated three times across RGB and spectral media evaluators. Optional wavefront queue sidecar buffers (spectral, ray differentials, medium stacks) duplicate resize and reset boilerplate.
@@ -170,7 +170,7 @@ Recommended execution order to limit rebuild cost:
   - Watch `SampleMediumFlat` (248 of 255), `SampleMediumTLAS` (246 of 255), and `ShadeVolumeScatterKernel` (126 of 128).
 - **Verify.** Run `scripts/verify.ps1` with volume, spectral, and sanitizer tests green and 0B spills.
 
-### [ ] R12. Unify `SceneData::defaultCamera` and `cameras[0]`, `std::optional<T>` overrides, and enum descriptor tables
+### [x] R12. Unify `SceneData::defaultCamera` and `cameras[0]`, `std::optional<T>` overrides, and enum descriptor tables
 
 - **Files.** `src/scene/scene.hpp`, `src/scene/animation.cpp`, `src/scene/scene_loader.hpp`, `src/scene/builtin_scenes.cpp`, `src/main.cpp`, `src/display/preview_window.cpp`.
 - **Problem.** Default camera data lives in both `defaultCamera` and `cameras[0]`. CLI and loader overrides use `bool hasX` plus value pairs. Enum-to-string and ImGui label switches are duplicated across CLI, preview UI, and built-in scene descriptors.
@@ -180,7 +180,7 @@ Recommended execution order to limit rebuild cost:
   - Centralize enum descriptor tables (CLI name, UI label, enum value) for shared enums (`SubdivScheme`, `SkinningMode`, denoiser, sampler, and filter modes).
 - **Verify.** Run `scripts/verify.ps1`.
 
-### [ ] R13. Consolidate BVH builder, OptiX GAS, GPU reduction, and `subdiv_displace.cpp` internals
+### [x] R13. Consolidate BVH builder, OptiX GAS, GPU reduction, and `subdiv_displace.cpp` internals
 
 - **Files.** `src/accel/embree_bvh_builder.cpp`, `src/accel/gpu_bvh.cu`, `src/accel/gpu_skinning.cu`, `src/accel/optix_backend.cpp`, `src/scene/subdiv_displace.cpp`.
 - **Problem.** Adaptive subdivision silently ignores `kCatmullClark`. OptiX SBT buffers and launch-param ring events use manual cleanup. GPU reduction, GAS build, and BVH build boilerplate is repeated.
@@ -190,7 +190,7 @@ Recommended execution order to limit rebuild cost:
   - Consolidate repeated GAS build and GPU reduction patterns across `optix_backend.cpp`, `gpu_bvh.cu`, and `gpu_skinning.cu`.
 - **Verify.** Run `scripts/verify.ps1`.
 
-### [ ] R14. Consolidate loader geometry, displacement, and medium helpers plus host and device physics math
+### [x] R14. Consolidate loader geometry, displacement, and medium helpers plus host and device physics math
 
 - **Files.** `src/scene/loaders/gltf_loader.cpp`, `src/scene/loaders/pbrt_loader.cpp`, `src/scene/loaders/usd_loader.cpp`, `src/scene/loaders/mtlx_loader.hpp`, `src/camera/lens_system.cpp`, `src/lights/physical_sky.cpp`, `src/media/volume_grid.cpp`, `src/media/vdb_reader.cpp`, `src/scene/dds_loader.cpp`, `src/scene/texture.cpp`.
 - **Problem.** Scene loaders duplicate triangle, normal, UV, and tangent append helpers, displacement bindings, and medium parsing. Host modules duplicate physics and math formulas already defined in device headers.
@@ -201,7 +201,7 @@ Recommended execution order to limit rebuild cost:
 
 ## Low priority
 
-### [ ] R15. Header layering and focused value types
+### [x] R15. Header layering and focused value types
 
 - **Files.** `src/gpu/restir_di.cuh`, new `src/camera/gpu_camera.cuh`, `src/core/transform.hpp`, `src/gpu/wavefront_queues.cuh`, `src/gpu/wavefront_launchers.hpp`, `src/accel/bvh_cache.cpp`.
 - **Problem.** `GpuCamera` is defined inside `restir_di.cuh` instead of a camera header. Raw `float[12]` arrays stand in for 3x4 affine transforms. `LaunchResetBounceQueues` and `ComputeSceneAccelFingerprint` take long positional argument lists.
@@ -211,7 +211,7 @@ Recommended execution order to limit rebuild cost:
   - Pass a `BounceQueueCounters` POD to `LaunchResetBounceQueues` and a `SceneAccelBuildInputs` struct to `ComputeSceneAccelFingerprint`.
 - **Verify.** Run `scripts/verify.ps1` (`check_gpu_rules.py` checks `optix_programs.cu` `DEPENDS` and struct layouts).
 
-### [ ] R16. Remaining small math, queue, integrator, and loader duplicates
+### [x] R16. Remaining small math, queue, integrator, and loader duplicates
 
 - **Files.** `src/gpu/wavefront_integrator.cpp`, `src/gpu/wavefront_queues.cuh`, `src/gpu/wavefront_common.cuh`, `src/gpu/wavefront_hit_shade.cuh`, `src/materials/sss.cuh`, `src/scene/animation.cpp`, `src/scene/loaders/mtlx_loader.hpp`, `src/scene/texture.cpp`, `src/accel/extra_primitives.cuh`.
 - **Target change.** Split into two sub-units if the diff grows large:

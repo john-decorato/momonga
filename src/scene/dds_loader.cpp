@@ -406,24 +406,26 @@ Vec4f DecodeBc1Block(const uint8_t* blk, uint32_t pIdx, bool forceOpaque4Color, 
     return res;
 }
 
-float DecodeBc4UnormBlock(const uint8_t* blk, uint32_t pIdx) {
-    uint32_t a0 = blk[0];
-    uint32_t a1 = blk[1];
+float DecodeBc4Channel(const uint8_t* blk, uint32_t pIdx, float e0, float e1, float invScale,
+                       float code6Val) {
     uint64_t idxBits = 0ull;
     for (uint32_t b = 0u; b < 6u; ++b) {
         idxBits |= static_cast<uint64_t>(blk[2u + b]) << (b * 8u);
     }
     uint32_t code = static_cast<uint32_t>((idxBits >> (pIdx * 3u)) & 7ull);
-    if (code == 0u) return static_cast<float>(a0) / 255.0f;
-    if (code == 1u) return static_cast<float>(a1) / 255.0f;
-    if (a0 > a1) {
-        float t = static_cast<float>(code - 1u) / 7.0f;
-        return ((1.0f - t) * static_cast<float>(a0) + t * static_cast<float>(a1)) / 255.0f;
+    if (code == 0u) return e0 * invScale;
+    if (code == 1u) return e1 * invScale;
+    if (e0 > e1) {
+        return Lerp(static_cast<float>(code - 1u) / 7.0f, e0, e1) * invScale;
     }
-    if (code == 6u) return 0.0f;
+    if (code == 6u) return code6Val;
     if (code == 7u) return 1.0f;
-    float t = static_cast<float>(code - 1u) / 5.0f;
-    return ((1.0f - t) * static_cast<float>(a0) + t * static_cast<float>(a1)) / 255.0f;
+    return Lerp(static_cast<float>(code - 1u) / 5.0f, e0, e1) * invScale;
+}
+
+float DecodeBc4UnormBlock(const uint8_t* blk, uint32_t pIdx) {
+    return DecodeBc4Channel(blk, pIdx, static_cast<float>(blk[0]), static_cast<float>(blk[1]),
+                            1.0f / 255.0f, 0.0f);
 }
 
 float DecodeBc4SnormBlock(const uint8_t* blk, uint32_t pIdx) {
@@ -433,21 +435,8 @@ float DecodeBc4SnormBlock(const uint8_t* blk, uint32_t pIdx) {
         (blk[1] >= 128u) ? (static_cast<int32_t>(blk[1]) - 256) : static_cast<int32_t>(blk[1]);
     if (s0 == -128) s0 = -127;
     if (s1 == -128) s1 = -127;
-    uint64_t idxBits = 0ull;
-    for (uint32_t b = 0u; b < 6u; ++b) {
-        idxBits |= static_cast<uint64_t>(blk[2u + b]) << (b * 8u);
-    }
-    uint32_t code = static_cast<uint32_t>((idxBits >> (pIdx * 3u)) & 7ull);
-    if (code == 0u) return static_cast<float>(s0) / 127.0f;
-    if (code == 1u) return static_cast<float>(s1) / 127.0f;
-    if (s0 > s1) {
-        float t = static_cast<float>(code - 1u) / 7.0f;
-        return ((1.0f - t) * static_cast<float>(s0) + t * static_cast<float>(s1)) / 127.0f;
-    }
-    if (code == 6u) return -1.0f;
-    if (code == 7u) return 1.0f;
-    float t = static_cast<float>(code - 1u) / 5.0f;
-    return ((1.0f - t) * static_cast<float>(s0) + t * static_cast<float>(s1)) / 127.0f;
+    return DecodeBc4Channel(blk, pIdx, static_cast<float>(s0), static_cast<float>(s1),
+                            1.0f / 127.0f, -1.0f);
 }
 
 struct BcBitReader {
@@ -917,14 +906,10 @@ Vec4f DecodeBc6hUf16Block(const uint8_t* blk, uint32_t pIdx) {
         if (i == pIdx) colorIdx = v;
     }
 
-    static constexpr uint32_t kW3[8] = {0u, 9u, 18u, 27u, 37u, 46u, 55u, 64u};
-    static constexpr uint32_t kW4[16] = {0u,  4u,  9u,  13u, 17u, 21u, 26u, 30u,
-                                         34u, 38u, 43u, 47u, 51u, 55u, 60u, 64u};
-    const uint32_t w = twoRegion ? kW3[colorIdx & 7u] : kW4[colorIdx & 15u];
     const uint32_t e0 = subset * 2u;
     const uint32_t e1 = e0 + 1u;
     auto finishUf16 = [&](uint32_t a, uint32_t bVal) -> float {
-        uint32_t interp = ((64u - w) * a + w * bVal + 32u) >> 6u;
+        uint32_t interp = Bc7Interp(a, bVal, colorIdx, idxBits);
         uint16_t h = static_cast<uint16_t>((interp * 31u) >> 6u);
         return HalfToFloat(h);
     };

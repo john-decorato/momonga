@@ -19,11 +19,12 @@
 namespace pbrt {
 namespace kernels {
 
+template <typename MedArg = MediumStackRef>
 PBRT_D uint32_t PushNextRay(RayQueue::View q, const Ray& ray, const Vec3f& beta,
                             const Normal3f& prevN, float prevPdf, uint32_t pix, uint32_t flags,
-                            const MediumStackRef& medRef, uint32_t depthState,
-                            float coneWidth = 0.0f, float coneSpread = 0.0f, float rayTime = 0.0f,
-                            float heroLambda = 0.0f, float betaW = 0.0f) {
+                            const MedArg& medArg, uint32_t depthState, float coneWidth = 0.0f,
+                            float coneSpread = 0.0f, float rayTime = 0.0f, float heroLambda = 0.0f,
+                            float betaW = 0.0f) {
     uint32_t idx = WarpAtomicInc(q.count);
     if (idx >= q.capacity) return 0xFFFFFFFFu;
     q.ox[idx] = ray.o.x;
@@ -38,37 +39,7 @@ PBRT_D uint32_t PushNextRay(RayQueue::View q, const Ray& ray, const Vec3f& beta,
     q.prevNOct[idx] = EncodeOctUnit(prevN);
     q.prevPdf[idx] = prevPdf;
     q.pixelIdx[idx] = PackRayPixelFlags(pix, flags);
-    CopyMediumStackRef(q.medStackIds, q.medStackMeta, q.capacity, idx, medRef);
-    if (q.rayDepthState != nullptr) q.rayDepthState[idx] = depthState;
-    if (q.coneWidth != nullptr) q.coneWidth[idx] = coneWidth;
-    if (q.coneSpread != nullptr) q.coneSpread[idx] = coneSpread;
-    if (q.rayTime != nullptr) q.rayTime[idx] = rayTime;
-    if (q.heroLambda != nullptr) q.heroLambda[idx] = heroLambda;
-    if (q.betaW != nullptr) q.betaW[idx] = betaW;
-    return idx;
-}
-
-PBRT_D uint32_t PushNextRayStack(RayQueue::View q, const Ray& ray, const Vec3f& beta,
-                                 const Normal3f& prevN, float prevPdf, uint32_t pix, uint32_t flags,
-                                 const MediumStack& medStack, uint32_t depthState,
-                                 float coneWidth = 0.0f, float coneSpread = 0.0f,
-                                 float rayTime = 0.0f, float heroLambda = 0.0f,
-                                 float betaW = 0.0f) {
-    uint32_t idx = WarpAtomicInc(q.count);
-    if (idx >= q.capacity) return 0xFFFFFFFFu;
-    q.ox[idx] = ray.o.x;
-    q.oy[idx] = ray.o.y;
-    q.oz[idx] = ray.o.z;
-    q.dx[idx] = ray.d.x;
-    q.dy[idx] = ray.d.y;
-    q.dz[idx] = ray.d.z;
-    q.betaR[idx] = beta.x;
-    q.betaG[idx] = beta.y;
-    q.betaB[idx] = beta.z;
-    q.prevNOct[idx] = EncodeOctUnit(prevN);
-    q.prevPdf[idx] = prevPdf;
-    q.pixelIdx[idx] = PackRayPixelFlags(pix, flags);
-    StoreMediumStack(q.medStackIds, q.medStackMeta, q.capacity, idx, medStack);
+    WriteQueueMediumStack(q.medStackIds, q.medStackMeta, q.capacity, idx, medArg);
     if (q.rayDepthState != nullptr) q.rayDepthState[idx] = depthState;
     if (q.coneWidth != nullptr) q.coneWidth[idx] = coneWidth;
     if (q.coneSpread != nullptr) q.coneSpread[idx] = coneSpread;
@@ -118,10 +89,10 @@ PBRT_D_NOINLINE void StoreConeRayDiffDev(GpuRayDiff* __restrict__ outRayDiffs, u
     outRayDiffs[dstIdx] = MakeConeRayDiff(p, wi, coneWidth, coneSpread);
 }
 
+template <typename MedArg = MediumStackRef>
 PBRT_D uint32_t PushShadowRaySlot(ShadowRayQueue::View q, const Ray& ray, const Vec3f& ld,
                                   uint32_t pix, float rayTime = 0.0f, float heroLambda = 0.0f,
-                                  float ldW = 0.0f,
-                                  const MediumStackRef& medRef = MediumStackRef{}) {
+                                  float ldW = 0.0f, const MedArg& medArg = MediumStackRef{}) {
     uint32_t idx = WarpAtomicInc(q.count);
     if (idx >= q.capacity) return 0xFFFFFFFFu;
     q.ox[idx] = ray.o.x;
@@ -138,36 +109,15 @@ PBRT_D uint32_t PushShadowRaySlot(ShadowRayQueue::View q, const Ray& ray, const 
     if (q.heroLambda != nullptr) q.heroLambda[idx] = heroLambda;
     if (q.ldW != nullptr) q.ldW[idx] = ldW;
     q.pixelIdx[idx] = pix;
-    CopyMediumStackRef(q.medStackIds, q.medStackMeta, q.capacity, idx, medRef);
+    WriteQueueMediumStack(q.medStackIds, q.medStackMeta, q.capacity, idx, medArg);
     return idx;
 }
 
+template <typename MedArg = MediumStackRef>
 PBRT_D void PushShadowRay(ShadowRayQueue::View q, const Ray& ray, const Vec3f& ld, uint32_t pix,
                           float rayTime = 0.0f, float heroLambda = 0.0f, float ldW = 0.0f,
-                          const MediumStackRef& medRef = MediumStackRef{}) {
-    PushShadowRaySlot(q, ray, ld, pix, rayTime, heroLambda, ldW, medRef);
-}
-
-PBRT_D void PushShadowRayStack(ShadowRayQueue::View q, const Ray& ray, const Vec3f& ld,
-                               uint32_t pix, const MediumStack& medStack, float rayTime = 0.0f,
-                               float heroLambda = 0.0f, float ldW = 0.0f) {
-    uint32_t idx = WarpAtomicInc(q.count);
-    if (idx >= q.capacity) return;
-    q.ox[idx] = ray.o.x;
-    q.oy[idx] = ray.o.y;
-    q.oz[idx] = ray.o.z;
-    q.dx[idx] = ray.d.x;
-    q.dy[idx] = ray.d.y;
-    q.dz[idx] = ray.d.z;
-    q.tMax[idx] = ray.tMax;
-    q.ldR[idx] = ld.x;
-    q.ldG[idx] = ld.y;
-    q.ldB[idx] = ld.z;
-    if (q.rayTime != nullptr) q.rayTime[idx] = rayTime;
-    if (q.heroLambda != nullptr) q.heroLambda[idx] = heroLambda;
-    if (q.ldW != nullptr) q.ldW[idx] = ldW;
-    q.pixelIdx[idx] = pix;
-    StoreMediumStack(q.medStackIds, q.medStackMeta, q.capacity, idx, medStack);
+                          const MedArg& medArg = MediumStackRef{}) {
+    PushShadowRaySlot(q, ray, ld, pix, rayTime, heroLambda, ldW, medArg);
 }
 
 inline constexpr int32_t kNeeSpdDirectSpectral = -2;
@@ -307,27 +257,52 @@ PBRT_D_NOINLINE void SampleEmissiveVolumeNEE(const DeviceSceneView& scene, const
     outRes->valid = true;
 }
 
-PBRT_D_NOINLINE void SampleUnifiedLightNEEOut(const DeviceSceneView& scene, const Point3f& p,
-                                              float errDist, const Normal3f& ng,
-                                              const Normal3f& nRef, bool hasNormal,
-                                              float uLightPick, const Vec2f& uLightPos,
-                                              bool spectralMode, float rayTime, float heroLambda,
-                                              UnifiedNeeSample* outRes) {
+PBRT_D void PackLightBvhNeeSample(const DeviceSceneView& scene, const LightSampleResult& ls,
+                                  bool spectralMode, UnifiedNeeSample* outRes) {
+    float lightPdf = ls.areaPdf * scene.probLightBvh;
+    if (!ls.valid || lightPdf <= 1e-9f) return;
+    Vec3f rad = ls.radiance;
+    bool hasTex = false;
+    Vec3f texCol(1.0f);
+    if (ls.isPunctual) {
+        if (ls.texScale.x != 1.0f || ls.texScale.y != 1.0f || ls.texScale.z != 1.0f) {
+            texCol = ls.texScale;
+            hasTex = true;
+        }
+    } else if (ls.emissiveTexId >= 0 &&
+               static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
+        float4 emTex = tex2D<float4>(scene.textures[ls.emissiveTexId], ls.uv.x, ls.uv.y);
+        texCol = Vec3f(emTex.x, emTex.y, emTex.z);
+        hasTex = true;
+        rad *= texCol;
+    }
+    if (Luminance(rad) > 0.0f || ls.spdId >= 0) {
+        bool useSpd = (spectralMode && ls.spdId >= 0 && scene.spectralCurves != nullptr &&
+                       static_cast<uint32_t>(ls.spdId) < scene.spectralCurveCount);
+        outRes->wi = ls.wi;
+        outRes->radiance = (useSpd && hasTex) ? texCol : rad;
+        outRes->hasTexScale = (useSpd && hasTex);
+        outRes->shadowOrig = ls.shadowOrig;
+        outRes->tMax = ls.tMax;
+        outRes->pdf = lightPdf;
+        outRes->spdId = ls.spdId;
+        outRes->isDelta = ls.isDelta;
+        outRes->valid = true;
+    }
+}
+
+PBRT_D void SampleNonBvhLightNEECore(const DeviceSceneView& scene, const Point3f& p, float errDist,
+                                     const Normal3f& ng, const Normal3f& nRef, bool hasNormal,
+                                     float uLightPick, const Vec2f& uLightPos, bool spectralMode,
+                                     float rayTime, float heroLambda, UnifiedNeeSample* outRes) {
     UnifiedNeeSample res{};
     bool hasEnv =
         (scene.infiniteLightCount > 0u && scene.infiniteLights != nullptr && scene.probEnv > 0.0f);
     bool hasSun =
         (scene.sunDisk != nullptr && scene.sunDisk->enabled != 0u && scene.probSunDisk > 0.0f);
-    bool hasBvh =
-        (scene.lightNodeCount > 0u && scene.lightNodes != nullptr && scene.probLightBvh > 0.0f);
     bool hasDir = (scene.directionalCount > 0u && scene.directionalIndices != nullptr &&
                    scene.directionalCdf != nullptr && scene.directionalPmf != nullptr &&
                    scene.probDirectional > 0.0f);
-    if (!hasEnv && !hasSun && !hasBvh && !hasDir &&
-        (scene.volumeRes == nullptr || scene.volumeRes->emissiveCellCount == 0u)) {
-        *outRes = res;
-        return;
-    }
 
     if (hasEnv && uLightPick < scene.probEnv) {
         float uEnvPick = Clamp(uLightPick / fmaxf(scene.probEnv, 1e-6f), 0.0f, 0.999999f);
@@ -383,49 +358,6 @@ PBRT_D_NOINLINE void SampleUnifiedLightNEEOut(const DeviceSceneView& scene, cons
         return;
     }
 
-    if (hasBvh && uLightPick < (scene.probEnv + scene.probSunDisk + scene.probLightBvh)) {
-        float uBvh = Clamp((uLightPick - scene.probEnv - scene.probSunDisk) /
-                               fmaxf(scene.probLightBvh, 1e-6f),
-                           0.0f, 0.999999f);
-        LightSampleResult ls = SampleLightBVH(
-            scene.lightNodes, scene.lights, scene.punctualLights, scene.lightAliasEntries,
-            scene.lightAliasDescs, scene.textures, scene.textureCount, scene.lightNodeCount, p,
-            errDist, ng, nRef, hasNormal, uBvh, uLightPos);
-        float lightPdf = ls.areaPdf * scene.probLightBvh;
-        if (ls.valid && lightPdf > 1e-9f) {
-            Vec3f rad = ls.radiance;
-            bool hasTex = false;
-            Vec3f texCol(1.0f);
-            if (ls.isPunctual) {
-                if (ls.texScale.x != 1.0f || ls.texScale.y != 1.0f || ls.texScale.z != 1.0f) {
-                    texCol = ls.texScale;
-                    hasTex = true;
-                }
-            } else if (ls.emissiveTexId >= 0 &&
-                       static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
-                float4 emTex = tex2D<float4>(scene.textures[ls.emissiveTexId], ls.uv.x, ls.uv.y);
-                texCol = Vec3f(emTex.x, emTex.y, emTex.z);
-                hasTex = true;
-                rad *= texCol;
-            }
-            if (Luminance(rad) > 0.0f || ls.spdId >= 0) {
-                bool useSpd = (spectralMode && ls.spdId >= 0 && scene.spectralCurves != nullptr &&
-                               static_cast<uint32_t>(ls.spdId) < scene.spectralCurveCount);
-                res.wi = ls.wi;
-                res.radiance = (useSpd && hasTex) ? texCol : rad;
-                res.hasTexScale = (useSpd && hasTex);
-                res.shadowOrig = ls.shadowOrig;
-                res.tMax = ls.tMax;
-                res.pdf = lightPdf;
-                res.spdId = ls.spdId;
-                res.isDelta = ls.isDelta;
-                res.valid = true;
-            }
-        }
-        *outRes = res;
-        return;
-    }
-
     float baseDir = scene.probEnv + scene.probSunDisk + scene.probLightBvh;
     float probVol = ComputeEmissiveVolProb(scene);
     bool hasVol = (probVol > 1e-6f);
@@ -463,6 +395,31 @@ PBRT_D_NOINLINE void SampleUnifiedLightNEEOut(const DeviceSceneView& scene, cons
     *outRes = res;
 }
 
+PBRT_D_NOINLINE void SampleUnifiedLightNEEOut(const DeviceSceneView& scene, const Point3f& p,
+                                              float errDist, const Normal3f& ng,
+                                              const Normal3f& nRef, bool hasNormal,
+                                              float uLightPick, const Vec2f& uLightPos,
+                                              bool spectralMode, float rayTime, float heroLambda,
+                                              UnifiedNeeSample* outRes) {
+    bool hasBvh =
+        (scene.lightNodeCount > 0u && scene.lightNodes != nullptr && scene.probLightBvh > 0.0f);
+    float bvhStart = scene.probEnv + scene.probSunDisk;
+    if (hasBvh && uLightPick >= bvhStart && uLightPick < (bvhStart + scene.probLightBvh)) {
+        UnifiedNeeSample res{};
+        float uBvh =
+            Clamp((uLightPick - bvhStart) / fmaxf(scene.probLightBvh, 1e-6f), 0.0f, 0.999999f);
+        LightSampleResult ls = SampleLightBVH(
+            scene.lightNodes, scene.lights, scene.punctualLights, scene.lightAliasEntries,
+            scene.lightAliasDescs, scene.textures, scene.textureCount, scene.lightNodeCount, p,
+            errDist, ng, nRef, hasNormal, uBvh, uLightPos);
+        PackLightBvhNeeSample(scene, ls, spectralMode, &res);
+        *outRes = res;
+        return;
+    }
+    SampleNonBvhLightNEECore(scene, p, errDist, ng, nRef, hasNormal, uLightPick, uLightPos,
+                             spectralMode, rayTime, heroLambda, outRes);
+}
+
 PBRT_D UnifiedNeeSample SampleUnifiedLightNEE(const DeviceSceneView& scene, const Point3f& p,
                                               float errDist, const Normal3f& ng,
                                               const Normal3f& nRef, bool hasNormal,
@@ -491,6 +448,80 @@ PBRT_D float4 ClampRadiance4(float4 c, float maxComp) {
         return Scale4(c, maxComp / m);
     }
     return c;
+}
+
+PBRT_D void PushNeeShadowSpectral4(const DeviceSceneView& scene,
+                                   const ShadowRayQueue::View& shadowQ, const UnifiedNeeSample& nee,
+                                   float4 beta4, float4 f4, float bsdfPdf, float geomFactor,
+                                   uint32_t surfDepth, float indirectClamp, uint32_t pix,
+                                   float rayTime, float heroLambda, const MediumStackRef& medRef) {
+    if ((!nee.isDelta && bsdfPdf <= 1e-6f) || MaxComponent4(f4) <= 0.0f) return;
+    float misW = nee.isDelta ? 1.0f : PowerHeuristic(1, nee.pdf, 1, bsdfPdf);
+    float4 rad4 = ResolveNeeRadiance4(scene, nee.radiance, nee.radianceW, nee.spdId,
+                                      nee.hasTexScale, heroLambda);
+    float4 ld4 = Scale4(Mul4(Mul4(beta4, f4), rad4), geomFactor * misW / nee.pdf);
+    if (surfDepth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
+    if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
+        uint32_t shadowPix = (surfDepth == 0u) ? (pix | kShadowFlagDirect) : pix;
+        PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), BetaVec3(ld4), shadowPix,
+                      rayTime, heroLambda, ld4.w, medRef);
+    }
+}
+
+PBRT_D void PushNeeShadowRgb(const ShadowRayQueue::View& shadowQ, const UnifiedNeeSample& nee,
+                             const Vec3f& beta, const Vec3f& f, float bsdfPdf, float geomFactor,
+                             uint32_t surfDepth, float indirectClamp, uint32_t pix, float rayTime,
+                             float heroLambda, const MediumStackRef& medRef) {
+    if ((!nee.isDelta && bsdfPdf <= 1e-6f) || Luminance(f) <= 0.0f) return;
+    float misW = nee.isDelta ? 1.0f : PowerHeuristic(1, nee.pdf, 1, bsdfPdf);
+    Vec3f ld = beta * f * nee.radiance * (geomFactor * misW / nee.pdf);
+    if (surfDepth > 0u) ld = ClampRadiance(ld, indirectClamp);
+    if (IsFinite(ld) && Luminance(ld) > 0.0f) {
+        uint32_t shadowPix = (surfDepth == 0u) ? (pix | kShadowFlagDirect) : pix;
+        PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), ld, shadowPix, rayTime,
+                      heroLambda, 0.0f, medRef);
+    }
+}
+
+PBRT_D void PushScalarNeeShadow(const DeviceSceneView& scene, const ShadowRayQueue::View& shadowQ,
+                                const Ray& shadowRay, const Vec3f& rad, float radW, int32_t spdId,
+                                bool hasTexScale, float4 beta4, float scalarW, bool applyClamp,
+                                float indirectClamp, uint32_t shadowPix, float rayTime,
+                                float heroLambda, const MediumStackRef& medRef) {
+    if (heroLambda != 0.0f) {
+        float4 rad4 = ResolveNeeRadiance4(scene, rad, radW, spdId, hasTexScale, heroLambda);
+        float4 ld4 = Scale4(Mul4(beta4, rad4), scalarW);
+        if (applyClamp) ld4 = ClampRadiance4(ld4, indirectClamp);
+        if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
+            PushShadowRay(shadowQ, shadowRay, BetaVec3(ld4), shadowPix, rayTime, heroLambda, ld4.w,
+                          medRef);
+        }
+    } else {
+        Vec3f ld = BetaVec3(beta4) * rad * scalarW;
+        if (applyClamp) ld = ClampRadiance(ld, indirectClamp);
+        if (IsFinite(ld) && Luminance(ld) > 0.0f) {
+            PushShadowRay(shadowQ, shadowRay, ld, shadowPix, rayTime, heroLambda, 0.0f, medRef);
+        }
+    }
+}
+
+PBRT_D bool EvalScalarNeeShadowLd4(const DeviceSceneView& scene, const Vec3f& rad, float radW,
+                                   int32_t spdId, bool hasTexScale, float4 beta4, float scalarW,
+                                   bool applyClamp, float indirectClamp, float heroLambda,
+                                   float4* outLd4) {
+    if (heroLambda != 0.0f) {
+        float4 rad4 = ResolveNeeRadiance4(scene, rad, radW, spdId, hasTexScale, heroLambda);
+        float4 ld4 = Scale4(Mul4(beta4, rad4), scalarW);
+        if (applyClamp) ld4 = ClampRadiance4(ld4, indirectClamp);
+        if (!IsFinite4(ld4) || MeanActive4(ld4, heroLambda) <= 0.0f) return false;
+        *outLd4 = ld4;
+        return true;
+    }
+    Vec3f ld = BetaVec3(beta4) * rad * scalarW;
+    if (applyClamp) ld = ClampRadiance(ld, indirectClamp);
+    if (!IsFinite(ld) || Luminance(ld) <= 0.0f) return false;
+    *outLd4 = make_float4(ld.x, ld.y, ld.z, 0.0f);
+    return true;
 }
 
 __device__ inline float ShadowTerminatorTerm(const Normal3f& ng, const Normal3f& ns,
@@ -583,25 +614,66 @@ PBRT_D_NOINLINE void ApplySurfaceNormalAndBump(const DeviceSceneView& scene, con
     *nsOut = ns;
 }
 
+PBRT_D void ApplyRoughMetalTexture(const DeviceSceneView& scene, const Vec2f& uv, float4 uvGrad,
+                                   GpuMaterial* mat, bool isMatteCategory = false,
+                                   bool applyMetallic = true) {
+    if (mat->roughMetalTexId < 0 ||
+        static_cast<uint32_t>(mat->roughMetalTexId) >= scene.textureCount) {
+        return;
+    }
+    float4 rm = SampleTexGradDev(scene, mat->roughMetalTexId, uv.x, uv.y, uvGrad);
+    if (isMatteCategory) {
+        mat->roughness = Clamp(mat->roughness * rm.y, 0.0f, 1.0f);
+        mat->roughnessV = mat->roughness;
+    } else if ((mat->flags & kMatFlagAnisoRoughTex) != 0u) {
+        mat->roughness = fmaxf(0.02f, mat->roughness * rm.y);
+        mat->roughnessV = fmaxf(0.02f, mat->roughnessV * rm.x);
+    } else {
+        mat->roughness = fmaxf(0.02f, mat->roughness * rm.y);
+        mat->roughnessV = fmaxf(0.02f, mat->roughnessV * rm.y);
+        if (applyMetallic) {
+            mat->metallic = Clamp(mat->metallic * rm.z, 0.0f, 1.0f);
+        }
+    }
+}
+
 PBRT_D_NOINLINE void ApplyMaterialExtTextures(const DeviceSceneView& scene,
                                               const GpuMaterialExt* matExt, const Vec2f& uv,
                                               float4 uvGrad, const Normal3f& ns,
                                               GpuMaterial* matOut, uint32_t* dpduOctOut,
                                               GpuMaterialExt* extOut = nullptr) {
-    if (matExt == nullptr || scene.textureCount == 0u) return;
-    if (matExt->coatTexId >= 0 && static_cast<uint32_t>(matExt->coatTexId) < scene.textureCount) {
-        float4 t = SampleTexGradDev(scene, matExt->coatTexId, uv.x, uv.y, uvGrad);
+    if (scene.textureCount == 0u) return;
+    int32_t coatTexId = ResolveCoatTexId(*matOut, matExt);
+    if (coatTexId >= 0 && static_cast<uint32_t>(coatTexId) < scene.textureCount) {
+        float4 t = SampleTexGradDev(scene, coatTexId, uv.x, uv.y, uvGrad);
         matOut->clearcoat = Clamp(matOut->clearcoat * t.x, 0.0f, 1.0f);
     }
+    int32_t sheenColorTexId = ResolveSheenColorTexId(*matOut, matExt);
+    if (sheenColorTexId >= 0 && static_cast<uint32_t>(sheenColorTexId) < scene.textureCount) {
+        float4 t = SampleTexGradDev(scene, sheenColorTexId, uv.x, uv.y, uvGrad);
+        matOut->sheenColor *= Vec3f(t.x, t.y, t.z);
+    }
+    int32_t iridescenceTexId = ResolveIridescenceTexId(*matOut, matExt);
+    if (iridescenceTexId >= 0 && static_cast<uint32_t>(iridescenceTexId) < scene.textureCount) {
+        float4 t = SampleTexGradDev(scene, iridescenceTexId, uv.x, uv.y, uvGrad);
+        matOut->iridescence = Clamp(matOut->iridescence * t.x, 0.0f, 1.0f);
+    }
+    int32_t transmissionTexId = ResolveTransmissionTexId(*matOut, matExt);
+    if (transmissionTexId >= 0 && static_cast<uint32_t>(transmissionTexId) < scene.textureCount) {
+        float trTex = SampleTexGradDev(scene, transmissionTexId, uv.x, uv.y, uvGrad).x;
+        if (static_cast<MaterialType>(matOut->type) == MaterialType::kPrincipled) {
+            if (extOut != nullptr) {
+                extOut->transmissionWeight = Clamp(extOut->transmissionWeight * trTex, 0.0f, 1.0f);
+            }
+        } else {
+            matOut->albedo *= trTex;
+        }
+    }
+    if (matExt == nullptr) return;
     if (matExt->coatRoughTexId >= 0 &&
         static_cast<uint32_t>(matExt->coatRoughTexId) < scene.textureCount) {
         float4 t = SampleTexGradDev(scene, matExt->coatRoughTexId, uv.x, uv.y, uvGrad);
         matOut->clearcoatRoughness = Clamp(matOut->clearcoatRoughness * t.y, 0.01f, 1.0f);
-    }
-    if (matExt->sheenColorTexId >= 0 &&
-        static_cast<uint32_t>(matExt->sheenColorTexId) < scene.textureCount) {
-        float4 t = SampleTexGradDev(scene, matExt->sheenColorTexId, uv.x, uv.y, uvGrad);
-        matOut->sheenColor *= Vec3f(t.x, t.y, t.z);
     }
     if (matExt->sheenRoughTexId >= 0 &&
         static_cast<uint32_t>(matExt->sheenRoughTexId) < scene.textureCount) {
@@ -614,11 +686,6 @@ PBRT_D_NOINLINE void ApplyMaterialExtTextures(const DeviceSceneView& scene,
         float thickScale = fmaxf(0.0f, t.y);
         matOut->layerThickness *= thickScale;
         matOut->attenuationSigma *= thickScale;
-    }
-    if (matExt->iridescenceTexId >= 0 &&
-        static_cast<uint32_t>(matExt->iridescenceTexId) < scene.textureCount) {
-        float4 t = SampleTexGradDev(scene, matExt->iridescenceTexId, uv.x, uv.y, uvGrad);
-        matOut->iridescence = Clamp(matOut->iridescence * t.x, 0.0f, 1.0f);
     }
     if (matExt->iridescenceThickTexId >= 0 &&
         static_cast<uint32_t>(matExt->iridescenceThickTexId) < scene.textureCount) {
@@ -653,16 +720,26 @@ PBRT_D_NOINLINE void ApplyMaterialExtTextures(const DeviceSceneView& scene,
         float s = sinf(matExt->anisotropyRotation);
         *dpduOctOut = EncodeOctUnit(Normalize(c * tf.x + s * tf.y));
     }
-    if (extOut != nullptr && matExt->transmissionTexId >= 0 &&
-        static_cast<uint32_t>(matExt->transmissionTexId) < scene.textureCount) {
-        float4 t = SampleTexGradDev(scene, matExt->transmissionTexId, uv.x, uv.y, uvGrad);
-        extOut->transmissionWeight = Clamp(extOut->transmissionWeight * t.x, 0.0f, 1.0f);
-    }
     if (matExt->sssMfpTexId >= 0 &&
         static_cast<uint32_t>(matExt->sssMfpTexId) < scene.textureCount) {
         float4 t = SampleTexGradDev(scene, matExt->sssMfpTexId, uv.x, uv.y, uvGrad);
         matOut->sssMeanFreePath *= Vec3f(fmaxf(1e-3f, t.x), fmaxf(1e-3f, t.y), fmaxf(1e-3f, t.z));
     }
+}
+
+PBRT_D void AccumulatePrimaryMaterialAov(FilmBuffer::View& film, uint32_t pix,
+                                         const Vec3f& rawAlbedo, const Normal3f& ns,
+                                         const Vec3f& wo, float roughness, float metallic) {
+    Vec3f alb = ClampVec(rawAlbedo, 0.0f, 1.0f);
+    Normal3f nVis = FaceForward(ns, wo);
+    film.albedoR[pix] += alb.x;
+    film.albedoG[pix] += alb.y;
+    film.albedoB[pix] += alb.z;
+    film.normalX[pix] += nVis.x;
+    film.normalY[pix] += nVis.y;
+    film.normalZ[pix] += nVis.z;
+    if (film.roughAccum != nullptr) film.roughAccum[pix] += roughness;
+    if (film.metalAccum != nullptr) film.metalAccum[pix] += metallic;
 }
 
 __device__ inline void ApplyVertexColorModulation(const MaterialEvalQueue::View& q, uint32_t i,
@@ -707,23 +784,9 @@ PBRT_D_NOINLINE void EmitMaterialSurfaceRadianceImpl(const DeviceSceneView& scen
     } else {
         c = beta * emitCol;
     }
-    if (!IsFinite(c)) return;
-#if defined(__CUDA_ARCH__)
     float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
-    Vec3f wc = c * fw;
-    if (wc.x != 0.0f) atomicAdd(&film.accumR[pix], wc.x);
-    if (wc.y != 0.0f) atomicAdd(&film.accumG[pix], wc.y);
-    if (wc.z != 0.0f) atomicAdd(&film.accumB[pix], wc.z);
-    if (depth == 0u) {
-        if (wc.x != 0.0f && film.directR != nullptr) atomicAdd(&film.directR[pix], wc.x);
-        if (wc.y != 0.0f && film.directG != nullptr) atomicAdd(&film.directG[pix], wc.y);
-        if (wc.z != 0.0f && film.directB != nullptr) atomicAdd(&film.directB[pix], wc.z);
-    }
-#else
-    (void)film;
-    (void)pix;
-    (void)depth;
-#endif
+    AddFilmRadiancePtrs(fw, film.accumR, film.accumG, film.accumB, film.directR, film.directG,
+                        film.directB, pix, c, depth == 0u);
 }
 
 __device__ inline void EmitMaterialSurfaceRadiance(const DeviceSceneView& scene,
@@ -741,6 +804,115 @@ __device__ inline void EmitMaterialSurfaceRadiance(const DeviceSceneView& scene,
 __device__ inline float ResolveIncidentEtaFast(uint32_t topDielectricMatId,
                                                const GpuMaterial* materials) {
     return ResolveIncidentEtaFromTopMatId(topDielectricMatId, materials);
+}
+
+PBRT_D void PushPassThroughInterfaceRay(
+    const RayQueue::View& nextRays, const MaterialEvalQueue::View& q, uint32_t i, const Point3f& p,
+    float errDist, const Normal3f& ng, const Normal3f& ns, const Vec3f& wo, const Vec3f& beta,
+    float betaW, float heroLambda, uint32_t pix, uint32_t matIdFlags, uint32_t depthState,
+    uint32_t passThrough, uint32_t surfDepth, int maxDepth, const MediumStack& nextStack) {
+    if (passThrough >= kMaxInterfacePassThrough || static_cast<int>(surfDepth) >= maxDepth) {
+        return;
+    }
+    Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, -wo);
+    uint32_t ifaceFlags = kPixelFlagSpecular |
+                          (((matIdFlags & kMatFlagPrimaryAov) != 0u) ? kPixelFlagPrimaryAov : 0u);
+    float coneW = (q.coneWidth != nullptr) ? q.coneWidth[i] : 0.0f;
+    float coneS = (q.coneSpread != nullptr) ? q.coneSpread[i] : 0.0f;
+    float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
+    uint32_t dstIdx = PushNextRay(nextRays, Ray(nextOrig, -wo, kInfinity), beta, ns, 1.0f, pix,
+                                  ifaceFlags, nextStack, IncrementPassThroughCount(depthState),
+                                  coneW, coneS, rayTime, heroLambda, betaW);
+    if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
+        CopyRayDiffSlotDev(nextRays.rayDiff, dstIdx, q.rayDiff, i);
+    }
+}
+
+PBRT_D bool ResolveShadingDielectricInterface(
+    const DeviceSceneView& scene, const MaterialEvalQueue::View& q, uint32_t i,
+    const RayQueue::View& nextRays, const GpuMaterial& mat, uint32_t matId, uint32_t matIdFlags,
+    uint32_t pix, const Point3f& p, float errDist, const Normal3f& ng, Normal3f* nsInOut,
+    const Vec3f& wo, const Vec3f& beta, float betaW, float heroLambda, uint32_t depthState,
+    uint32_t passThrough, uint32_t surfDepth, int maxDepth, uint32_t topMedMatId,
+    bool* enteringGlassOut, bool* isDispersiveOut, float* etaIOverOut, float* etaTOverOut,
+    uint64_t* packedMedIdsOut) {
+    if (Dot(ng, *nsInOut) < 0.0f) *nsInOut = -*nsInOut;
+    bool entering = (Dot(ng, wo) > 0.0f);
+    *enteringGlassOut = entering;
+    if ((mat.flags & kMatFlagThinWalled) == 0u) {
+        MediumStack curSt = LoadMediumStack(q.medStackIds, q.medStackMeta, q.capacity, i);
+        DielectricInterfaceInfo di =
+            (heroLambda != 0.0f)
+                ? ResolveDielectricInterfaceSpectral(
+                      curSt, matId, entering, scene.materials, scene.spectralCurves,
+                      scene.spectralCurveCount, scene.spdSamples, scene.materialSpectral,
+                      scene.materialSpectralCount, fabsf(heroLambda), isDispersiveOut, scene.media)
+                : ResolveDielectricInterface(curSt, matId, entering, scene.materials, scene.media);
+        if (di.isFalseInterface) {
+            PushPassThroughInterfaceRay(nextRays, q, i, p, errDist, ng, *nsInOut, wo, beta, betaW,
+                                        heroLambda, pix, matIdFlags, depthState, passThrough,
+                                        surfDepth, maxDepth, di.transmittedStack);
+            return false;
+        }
+        *etaIOverOut = di.etaI;
+        *etaTOverOut = di.etaT;
+        *packedMedIdsOut = PackSpectralMediumIds(di.etaIMatId, di.etaTMatId);
+    } else if (heroLambda != 0.0f) {
+        *isDispersiveOut =
+            IsMaterialDispersive(mat, scene.materialSpectral, scene.materialSpectralCount, matId);
+        float eLam = EvalDielectricEtaAtLambda(
+            mat, scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
+            scene.materialSpectral, scene.materialSpectralCount, matId, fabsf(heroLambda));
+        *etaIOverOut = ResolveIncidentEtaSpectralFromTopMatId(
+            topMedMatId, scene.materials, scene.spectralCurves, scene.spectralCurveCount,
+            scene.spdSamples, scene.materialSpectral, scene.materialSpectralCount,
+            fabsf(heroLambda));
+        *etaTOverOut = eLam;
+        *packedMedIdsOut = PackSpectralMediumIds(topMedMatId, matId);
+    } else if (topMedMatId != kAirMediumEntry) {
+        *etaIOverOut = ResolveIncidentEtaFast(topMedMatId, scene.materials);
+        *etaTOverOut = mat.eta;
+        *packedMedIdsOut = PackSpectralMediumIds(topMedMatId, matId);
+    }
+    return true;
+}
+
+PBRT_D uint32_t PushDielectricBounceRay(
+    const DeviceSceneView& scene, const MaterialEvalQueue::View& q, uint32_t i,
+    const RayQueue::View& nextRays, const MediumStackRef& medRef, const Ray& nextRay,
+    const Vec3f& outBeta, float outBetaW, const Normal3f& ns, float outPrevPdf, uint32_t pix,
+    uint32_t nextFlags, uint32_t nextDepthState, float coneWidth, float outSpread, float rayTime,
+    float heroLambda, bool isTransDielectric, bool isTransmission, bool isDelta,
+    uint32_t transMatId, uint32_t transMatFlags, float transMatEta, bool enteringGlass,
+    float etaIOver, float etaTOver, float* diffEtaOut, uint32_t* diffFlagsOut) {
+    float diffEta = 1.0f;
+    uint32_t diffFlags = isDelta ? kRayDiffFlagDelta : 0u;
+    uint32_t dstIdx = 0xFFFFFFFFu;
+    if (isTransDielectric && isTransmission && transMatId != 0xFFFFFFFFu &&
+        (transMatFlags & kMatFlagThinWalled) == 0u) {
+        MediumStack curSt = LoadMediumStack(q.medStackIds, q.medStackMeta, q.capacity, i);
+        MediumStack outStack =
+            TransitionDielectricMediumStack(curSt, transMatId, enteringGlass, scene.materials,
+                                            scene.materialExt, 0xFFFFFFFFu, scene.media);
+        if (isDelta) {
+            float eI = (etaIOver > 0.0f) ? etaIOver : (enteringGlass ? 1.0f : transMatEta);
+            float eT = (etaTOver > 0.0f) ? etaTOver : (enteringGlass ? transMatEta : 1.0f);
+            diffEta = eI / fmaxf(1e-4f, eT);
+            diffFlags = kRayDiffFlagDelta | kRayDiffFlagTransmission;
+        }
+        dstIdx = PushNextRay(nextRays, nextRay, outBeta, ns, outPrevPdf, pix, nextFlags, outStack,
+                             nextDepthState, coneWidth, outSpread, rayTime, heroLambda, outBetaW);
+    } else {
+        if (isTransDielectric && isDelta && isTransmission &&
+            (transMatFlags & kMatFlagThinWalled) != 0u) {
+            diffFlags = kRayDiffFlagPassThrough;
+        }
+        dstIdx = PushNextRay(nextRays, nextRay, outBeta, ns, outPrevPdf, pix, nextFlags, medRef,
+                             nextDepthState, coneWidth, outSpread, rayTime, heroLambda, outBetaW);
+    }
+    if (diffEtaOut != nullptr) *diffEtaOut = diffEta;
+    if (diffFlagsOut != nullptr) *diffFlagsOut = diffFlags;
+    return dstIdx;
 }
 
 } // namespace kernels

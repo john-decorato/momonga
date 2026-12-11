@@ -24,12 +24,8 @@ struct LayeredEvalCtx {
 };
 
 PBRT_HD uint32_t MixLayeredSeed(uint32_t x) {
-    x ^= x >> 16u;
-    x *= 0x7FEB352Du;
-    x ^= x >> 15u;
-    x *= 0x846CA68Bu;
-    x ^= x >> 16u;
-    return (x != 0u) ? x : 0x9E3779B9u;
+    uint32_t h = HashU32(x);
+    return (h != 0u) ? h : 0x9E3779B9u;
 }
 
 struct LayeredRng {
@@ -346,120 +342,405 @@ PBRT_HD bool IsLayeredBottomPureDeltaCtx(const LayeredEvalCtx* ctx, float eta2) 
     return IsLeafBottomPureDelta(botMat);
 }
 
-// Compact, unbiased level-0 random-walk evaluator for the inner layer of a stacked 2-layer BSDF
-PBRT_HD_NOINLINE float4 EvalLayeredInnerLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
-                                               uint32_t seed) {
+template <typename ColorT> struct LayeredSampleResult {
+    BSDFSample bs;
+    ColorT weight;
+};
+
+enum class LayeredWalkMode : uint8_t {
+    kFullBidirectional = 0,
+    kCompactInnerSingleSample = 1,
+};
+
+template <typename Ops, LayeredWalkMode kMode = LayeredWalkMode::kFullBidirectional>
+PBRT_HD typename Ops::Color
+EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float etaI, float eta2,
+                    int nSamples, int maxDepth, const Vec3f& wo, const Vec3f& wi, uint32_t seed,
+                    const Ops& ops, float* pdfOut) {
+    constexpr bool kCompactInner = (kMode == LayeredWalkMode::kCompactInnerSingleSample);
+    using ColorT = typename Ops::Color;
+    using CT = BsdfColorTraits<ColorT>;
+    *pdfOut = 0.0f;
     if (fabsf(wo.z) <= 1e-6f || fabsf(wi.z) <= 1e-6f) {
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return CT::Zero();
     }
-    const GpuMaterial& topMat = *ctx->topMat;
-    const GpuMaterial& botMat = *ctx->botMat;
-    float etaI = fmaxf(1.0f, ctx->eta1);
-    float eta2 = fmaxf(1.0f, topMat.eta);
     if (LayeredShouldCollapse(topMat, etaI)) {
-        return EvalLeafBottomBSDFPacked(ctx, wo, wi, etaI);
-    }
-    float pdf = CosineHemispherePdf(fabsf(wi.z));
-    if (wo.z <= 0.0f || wi.z <= 0.0f) {
-        return make_float4(0.0f, 0.0f, 0.0f, pdf);
-    }
-    bool topMatched = (fabsf(eta2 - etaI) <= 1e-4f);
-    bool topIrid = (topMat.iridescence > 1e-4f);
-    bool topSmooth = IsLayeredTopSmooth(topMat, etaI, eta2);
-    if (topSmooth && IsLeafBottomPureDelta(botMat)) {
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return ops.EvalBot(wo, wi, seed, etaI, pdfOut);
     }
 
-    Vec3f fTot(0.0f);
-    if (!topSmooth) {
-        float4 rT = EvalLayeredTopInterfacePacked(&topMat, etaI, eta2, wo, wi, ctx->dielectricELut,
-                                                  ctx->dielectricEAvgLut);
-        fTot += Vec3f(rT.x, rT.y, rT.z);
-    }
-
-    LayeredRng rng(seed ^ 0x517CC1B7u);
-    Vec3f w(0.0f);
-    Vec3f beta(1.0f);
-    if (topSmooth) {
-        if (topMatched && !topIrid) {
-            w = -wo;
-        } else {
-            if (!Refract(wo, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &w) || w.z >= -1e-6f) {
-                return make_float4(fTot.x, fTot.y, fTot.z, pdf);
-            }
-            beta = (Vec3f(1.0f) - EvalLayeredTopFresnelRGB(wo.z, etaI, eta2, topMat)) *
-                   ((etaI * etaI) / (eta2 * eta2));
+    float pdf = 0.0f;
+    if constexpr (kCompactInner) {
+        pdf = CosineHemispherePdf(fabsf(wi.z));
+        if (wo.z <= 0.0f || wi.z <= 0.0f) {
+            *pdfOut = pdf;
+            return CT::Zero();
         }
     } else {
-        BSDFSample st =
-            SampleLayeredTopInterface(&topMat, etaI, eta2, wo, rng.Next2D(), rng.NextFloat(),
-                                      ctx->dielectricELut, ctx->dielectricEAvgLut);
-        if (!st.valid || !st.isTransmission || st.wiLocal.z >= -1e-6f) {
-            return make_float4(fTot.x, fTot.y, fTot.z, pdf);
-        }
-        w = st.wiLocal;
-        beta = st.f * (fabsf(w.z) / fmaxf(1e-7f, st.pdf));
+        pdf = ops.PdfLayered(wo, wi);
     }
 
-    int maxD = (ctx->maxDepth > 0) ? ctx->maxDepth : 1;
-    for (int bounce = 0; bounce < maxD; ++bounce) {
-        beta *= LayeredTransmittance(topMat.attenuationSigma, topMat.layerThickness, fabsf(w.z));
-        if (MaxComponent(beta) <= 1e-7f) break;
+    const bool enterTop = kCompactInner ? true : (wo.z > 0.0f);
+    const bool exitTop = kCompactInner ? true : (wi.z > 0.0f);
+    if constexpr (!kCompactInner) {
+        if ((!enterTop || !exitTop) && !ops.IsBotTransmissive()) {
+            *pdfOut = 0.0f;
+            return CT::Zero();
+        }
+    }
 
-        if (topSmooth) {
-            Vec3f wDown;
-            bool ok = (topMatched && !topIrid)
-                          ? (wDown = -wi, true)
-                          : (Refract(wi, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &wDown) &&
-                             wDown.z < -1e-6f);
-            if (ok) {
-                Vec3f wExit = -wDown;
-                float4 rB = EvalLeafBottomBSDFPacked(ctx, -w, wExit, eta2);
-                Vec3f trOut = LayeredTransmittance(topMat.attenuationSigma, topMat.layerThickness,
-                                                   fabsf(wExit.z));
-                Vec3f tF = (topMatched && !topIrid)
-                               ? Vec3f(1.0f)
-                               : (Vec3f(1.0f) - EvalLayeredTopFresnelRGB(wi.z, etaI, eta2, topMat));
-                fTot += beta * Vec3f(rB.x, rB.y, rB.z) * trOut * tF;
+    const bool topMatchedIor = (fabsf(eta2 - etaI) <= 1e-4f);
+    const bool topHasIrid = (topMat.iridescence > 1e-4f);
+    const bool topSmooth = IsLayeredTopSmooth(topMat, etaI, eta2);
+    const bool botDelta = ops.IsBotPureDelta(eta2);
+    if (topSmooth && botDelta) {
+        *pdfOut = 0.0f;
+        return CT::Zero();
+    }
+
+    const int nSamplesEff = kCompactInner ? 1 : ((nSamples > 0) ? nSamples : 1);
+    const int maxDepthEff = (maxDepth > 0) ? maxDepth : 1;
+    const auto bType = static_cast<MaterialType>(botMat.type);
+    const bool botSmoothGlass =
+        (!kCompactInner) && (bType == MaterialType::kGlass) &&
+        ((botMat.roughness < 0.005f && botMat.roughnessV < 0.005f) ||
+         (fabsf(fmaxf(1.0f, botMat.eta) - eta2) <= 1e-4f && botMat.iridescence <= 1e-4f));
+
+    bool hasSmoothExit = false;
+    Vec3f wSmoothExit(0.0f);
+    ColorT smoothExitTrans = CT::Zero();
+    if constexpr (!kCompactInner) {
+        if (exitTop && topSmooth) {
+            if (topMatchedIor && !topHasIrid) {
+                wSmoothExit = wi;
+                smoothExitTrans = ops.Ones();
+                hasSmoothExit = true;
+            } else {
+                Vec3f wDown;
+                if (Refract(wi, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &wDown) &&
+                    wDown.z < -1e-6f) {
+                    wSmoothExit = -wDown;
+                    smoothExitTrans = ops.OneMinus(ops.TopFresnel(wi.z, etaI, eta2));
+                    hasSmoothExit = true;
+                }
+            }
+        } else if (!exitTop && botSmoothGlass) {
+            float bEta = fmaxf(1.0f, botMat.eta);
+            ColorT bAlb = ops.BotGlassAlbedo();
+            if (fabsf(bEta - eta2) <= 1e-4f && botMat.iridescence <= 1e-4f) {
+                wSmoothExit = wi;
+                smoothExitTrans = bAlb;
+                hasSmoothExit = true;
+            } else {
+                Vec3f wUp;
+                if (Refract(wi, Normal3f(0.0f, 0.0f, -1.0f), bEta / eta2, &wUp) && wUp.z > 1e-6f) {
+                    wSmoothExit = -wUp;
+                    ColorT fB = ops.BotGlassFresnel(fabsf(wi.z), bEta, eta2);
+                    smoothExitTrans = CT::Mul(bAlb, ops.OneMinus(fB));
+                    hasSmoothExit = true;
+                }
             }
         }
+    }
 
-        BSDFSample sb = SampleLeafBottomBSDFCtx(ctx, -w, rng.Next2D(), rng.NextFloat(), eta2);
-        if (!sb.valid || sb.isTransmission || sb.wiLocal.z <= 1e-6f) break;
-        w = sb.wiLocal;
-        beta *= sb.f * (fabsf(w.z) / fmaxf(1e-7f, sb.pdf));
-        beta *= LayeredTransmittance(topMat.attenuationSigma, topMat.layerThickness, fabsf(w.z));
-        if (MaxComponent(beta) <= 1e-7f) break;
+    ColorT fWalk = CT::Zero();
+    for (int sIdx = 0; sIdx < nSamplesEff; ++sIdx) {
+        LayeredRng rng(seed ^ (static_cast<uint32_t>(sIdx) * 0x9E3779B9u + 0x517CC1B7u));
+        Vec3f w(0.0f);
+        ColorT beta = ops.Ones();
+        bool atTop = false;
 
-        if (!topSmooth) {
-            float4 rT = EvalLayeredTopInterfacePacked(&topMat, etaI, eta2, -w, wi,
-                                                      ctx->dielectricELut, ctx->dielectricEAvgLut);
-            fTot += beta * Vec3f(rT.x, rT.y, rT.z);
+        if (enterTop) {
+            if (topSmooth) {
+                if (topMatchedIor && !topHasIrid) {
+                    w = -wo;
+                } else {
+                    if (!Refract(wo, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &w) ||
+                        w.z >= -1e-6f) {
+                        continue;
+                    }
+                    ColorT fO = ops.TopFresnel(wo.z, etaI, eta2);
+                    beta = CT::Scale(ops.OneMinus(fO), (etaI * etaI) / (eta2 * eta2));
+                }
+            } else {
+                LayeredSampleResult<ColorT> st = ops.SampleTop(wo, rng.Next2D(), rng.NextFloat());
+                if (!st.bs.valid || !st.bs.isTransmission || st.bs.wiLocal.z >= -1e-6f) continue;
+                w = st.bs.wiLocal;
+                beta = st.weight;
+            }
+            atTop = false;
+        } else if constexpr (!kCompactInner) {
+            if (botSmoothGlass) {
+                float bEta = fmaxf(1.0f, botMat.eta);
+                ColorT bAlb = ops.BotGlassAlbedo();
+                if (fabsf(bEta - eta2) <= 1e-4f && botMat.iridescence <= 1e-4f) {
+                    w = -wo;
+                    beta = bAlb;
+                } else {
+                    if (!Refract(wo, Normal3f(0.0f, 0.0f, -1.0f), bEta / eta2, &w) ||
+                        w.z <= 1e-6f) {
+                        continue;
+                    }
+                    ColorT fB = ops.BotGlassFresnel(fabsf(wo.z), bEta, eta2);
+                    beta =
+                        CT::Scale(CT::Mul(bAlb, ops.OneMinus(fB)), (bEta * bEta) / (eta2 * eta2));
+                }
+            } else {
+                LayeredSampleResult<ColorT> sb =
+                    ops.SampleBot(wo, rng.Next2D(), rng.NextFloat(), rng.NextU32(), eta2);
+                if (!sb.bs.valid || !sb.bs.isTransmission || sb.bs.wiLocal.z <= 1e-6f) continue;
+                w = sb.bs.wiLocal;
+                beta = sb.weight;
+            }
+            atTop = true;
         }
 
-        if (topSmooth) {
-            if (topMatched && !topIrid) break;
-            Vec3f fInt = EvalLayeredTopFresnelRGB(fabsf(w.z), eta2, etaI, topMat);
-            if (MaxComponent(fInt) <= 1e-7f) break;
-            w = Vec3f(w.x, w.y, -w.z);
-            beta *= fInt;
-        } else {
-            BSDFSample st =
-                SampleLayeredTopInterface(&topMat, etaI, eta2, -w, rng.Next2D(), rng.NextFloat(),
-                                          ctx->dielectricELut, ctx->dielectricEAvgLut);
-            if (!st.valid || st.isTransmission || st.wiLocal.z >= -1e-6f) break;
-            w = st.wiLocal;
-            beta *= st.f * (fabsf(w.z) / fmaxf(1e-7f, st.pdf));
-        }
+        if (CT::MaxComp(beta) <= 1e-7f) continue;
 
-        if (bounce >= 3) {
-            float q = Clamp(MaxComponent(beta), 0.1f, 0.95f);
-            if (rng.NextFloat() >= q) break;
-            beta = beta * (1.0f / q);
+        for (int bounce = 0; bounce < maxDepthEff; ++bounce) {
+            beta = CT::Mul(beta, ops.Transmittance(fabsf(w.z)));
+            if (CT::MaxComp(beta) <= 1e-7f) break;
+
+            float prevBotPdf = 0.0f;
+            bool prevBotDelta = false;
+            if (kCompactInner || !atTop) {
+                Vec3f wBotO = -w;
+                if constexpr (kCompactInner) {
+                    if (topSmooth) {
+                        Vec3f wDown;
+                        bool ok =
+                            (topMatchedIor && !topHasIrid)
+                                ? (wDown = -wi, true)
+                                : (Refract(wi, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &wDown) &&
+                                   wDown.z < -1e-6f);
+                        if (ok) {
+                            Vec3f wExit = -wDown;
+                            float dummyPdf = 0.0f;
+                            ColorT fB = ops.EvalBot(wBotO, wExit, 0u, eta2, &dummyPdf);
+                            ColorT trOut = ops.Transmittance(fabsf(wExit.z));
+                            ColorT tF = (topMatchedIor && !topHasIrid)
+                                            ? ops.Ones()
+                                            : ops.OneMinus(ops.TopFresnel(wi.z, etaI, eta2));
+                            fWalk = CT::Add(fWalk, CT::Mul(CT::Mul(CT::Mul(beta, fB), trOut), tF));
+                        }
+                    }
+                } else if (exitTop && hasSmoothExit) {
+                    float dummyPdf = 0.0f;
+                    ColorT fB = ops.EvalBot(wBotO, wSmoothExit, rng.NextU32(), eta2, &dummyPdf);
+                    ColorT trOut = ops.Transmittance(fabsf(wSmoothExit.z));
+                    fWalk =
+                        CT::Add(fWalk, CT::Mul(CT::Mul(CT::Mul(beta, fB), trOut), smoothExitTrans));
+                } else if (exitTop && !topSmooth && !botDelta) {
+                    LayeredSampleResult<ColorT> stExit =
+                        ops.SampleTop(wi, rng.Next2D(), rng.NextFloat());
+                    if (stExit.bs.valid && stExit.bs.isTransmission &&
+                        stExit.bs.wiLocal.z < -1e-6f && stExit.bs.pdf > 1e-7f) {
+                        Vec3f wUpExit = -stExit.bs.wiLocal;
+                        float botPdf = 0.0f;
+                        ColorT fB = ops.EvalBot(wBotO, wUpExit, rng.NextU32(), eta2, &botPdf);
+                        if (CT::MaxComp(fB) > 0.0f) {
+                            ColorT trOut = ops.Transmittance(fabsf(wUpExit.z));
+                            float misA = PowerHeuristic(1, stExit.bs.pdf, 1, botPdf);
+                            ColorT exitW =
+                                CT::Scale(stExit.weight, ((eta2 * eta2) / (etaI * etaI)) * misA);
+                            fWalk =
+                                CT::Add(fWalk, CT::Mul(CT::Mul(CT::Mul(beta, fB), trOut), exitW));
+                        }
+                    }
+                } else if (!exitTop && !hasSmoothExit) {
+                    float dummyPdf = 0.0f;
+                    ColorT fB = ops.EvalBot(wBotO, wi, rng.NextU32(), eta2, &dummyPdf);
+                    if (bType == MaterialType::kTranslucent) {
+                        fB = CT::Scale(fB, (eta2 * eta2) / (etaI * etaI));
+                    }
+                    fWalk = CT::Add(fWalk, CT::Mul(beta, fB));
+                }
+
+                LayeredSampleResult<ColorT> sb =
+                    ops.SampleBot(wBotO, rng.Next2D(), rng.NextFloat(), rng.NextU32(), eta2);
+                if (!sb.bs.valid || sb.bs.isTransmission || sb.bs.wiLocal.z <= 1e-6f) break;
+                w = sb.bs.wiLocal;
+                prevBotPdf = sb.bs.pdf;
+                prevBotDelta = sb.bs.isDelta;
+                beta = CT::Mul(beta, sb.weight);
+                if (CT::MaxComp(beta) <= 1e-7f) break;
+                beta = CT::Mul(beta, ops.Transmittance(fabsf(w.z)));
+                if (CT::MaxComp(beta) <= 1e-7f) break;
+                if constexpr (!kCompactInner) atTop = true;
+            }
+
+            Vec3f wTopO = -w;
+            if (exitTop && !topSmooth) {
+                float dummyPdf = 0.0f;
+                ColorT fT = ops.EvalTop(wTopO, wi, &dummyPdf);
+                if constexpr (kCompactInner) {
+                    fWalk = CT::Add(fWalk, CT::Mul(beta, fT));
+                } else if (CT::MaxComp(fT) > 0.0f) {
+                    float misB = 1.0f;
+                    if (prevBotPdf > 0.0f && !prevBotDelta && !botDelta) {
+                        float pTopFromWi = ops.PdfTop(wi, wTopO);
+                        misB = PowerHeuristic(1, prevBotPdf, 1, pTopFromWi);
+                    }
+                    fWalk = CT::Add(fWalk, CT::Scale(CT::Mul(beta, fT), misB));
+                }
+            } else if constexpr (!kCompactInner) {
+                if (!exitTop && hasSmoothExit && !topSmooth) {
+                    float dummyPdf = 0.0f;
+                    ColorT fT = ops.EvalTop(wTopO, wSmoothExit, &dummyPdf);
+                    ColorT trOut = ops.Transmittance(fabsf(wSmoothExit.z));
+                    fWalk =
+                        CT::Add(fWalk, CT::Mul(CT::Mul(CT::Mul(beta, fT), trOut), smoothExitTrans));
+                }
+            }
+
+            if (topSmooth) {
+                if (topMatchedIor && !topHasIrid) break;
+                ColorT fInt = ops.TopFresnel(fabsf(wTopO.z), eta2, etaI);
+                if (CT::MaxComp(fInt) <= 1e-7f) break;
+                w = Vec3f(-wTopO.x, -wTopO.y, wTopO.z);
+                beta = CT::Mul(beta, fInt);
+            } else {
+                LayeredSampleResult<ColorT> st =
+                    ops.SampleTop(wTopO, rng.Next2D(), rng.NextFloat());
+                if (!st.bs.valid || st.bs.isTransmission || st.bs.wiLocal.z >= -1e-6f) break;
+                w = st.bs.wiLocal;
+                beta = CT::Mul(beta, st.weight);
+            }
+
+            if (CT::MaxComp(beta) <= 1e-7f) break;
+
+            if (bounce >= 3) {
+                float q = Clamp(CT::MaxComp(beta), 0.1f, 0.95f);
+                if (rng.NextFloat() >= q) break;
+                beta = CT::Scale(beta, 1.0f / q);
+            }
+            if constexpr (!kCompactInner) atTop = false;
         }
     }
-    return make_float4(fTot.x, fTot.y, fTot.z, pdf);
+
+    ColorT fTotal =
+        kCompactInner ? fWalk : CT::Scale(fWalk, 1.0f / static_cast<float>(nSamplesEff));
+    if (enterTop && exitTop && !topSmooth) {
+        float dummyPdf = 0.0f;
+        fTotal = CT::Add(fTotal, ops.EvalTop(wo, wi, &dummyPdf));
+    } else if constexpr (!kCompactInner) {
+        if (!enterTop && !exitTop && !botDelta) {
+            float dummyPdf = 0.0f;
+            fTotal = CT::Add(fTotal, ops.EvalBot(wo, wi, seed, eta2, &dummyPdf));
+        }
+    }
+    if constexpr (!kCompactInner) {
+        if (enterTop && !exitTop && hasSmoothExit && !topSmooth) {
+            float dummyPdf = 0.0f;
+            ColorT fT = ops.EvalTop(wo, wSmoothExit, &dummyPdf);
+            ColorT trOut = ops.Transmittance(fabsf(wSmoothExit.z));
+            fTotal = CT::Add(fTotal, CT::Mul(CT::Mul(fT, trOut), smoothExitTrans));
+        } else if (!enterTop && exitTop && hasSmoothExit && !botSmoothGlass) {
+            float dummyPdf = 0.0f;
+            ColorT fB = ops.EvalBot(wo, wSmoothExit, seed, eta2, &dummyPdf);
+            ColorT trOut = ops.Transmittance(fabsf(wSmoothExit.z));
+            fTotal = CT::Add(fTotal, CT::Mul(CT::Mul(fB, trOut), smoothExitTrans));
+        }
+    }
+    *pdfOut = pdf;
+    return ops.Finalize(fTotal);
 }
+
+template <typename Ops>
+PBRT_HD typename Ops::SampleOut
+SampleLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float etaI, float eta2,
+                      int maxDepth, const Vec3f& wo, const Vec2f& u, float uChoice, uint32_t seed,
+                      const Ops& ops) {
+    using ColorT = typename Ops::Color;
+    using CT = BsdfColorTraits<ColorT>;
+    if (fabsf(wo.z) <= 1e-6f) return ops.EmptySample();
+
+    if (LayeredShouldCollapse(topMat, etaI)) {
+        return ops.SampleBotCollapsed(wo, u, uChoice, seed, etaI);
+    }
+
+    bool enterTop = (wo.z > 0.0f);
+    if (!enterTop && !ops.IsBotTransmissive()) {
+        return ops.EmptySample();
+    }
+
+    int maxDepthEff = (maxDepth > 0) ? maxDepth : 1;
+    auto bType = static_cast<MaterialType>(botMat.type);
+    LayeredRng rng(seed ^ 0xA511E9B3u);
+
+    ColorT beta = ops.Ones();
+    Vec3f w(0.0f);
+    bool allDelta = true;
+    bool atTop = false;
+
+    if (enterTop) {
+        LayeredSampleResult<ColorT> st = ops.SampleTop(wo, u, uChoice);
+        if (!st.bs.valid) return ops.EmptySample();
+        allDelta = allDelta && st.bs.isDelta;
+        beta = CT::Mul(beta, st.weight);
+        if (!st.bs.isTransmission) {
+            return ops.FinalizeSampleExit(wo, st.bs.wiLocal, beta, allDelta);
+        }
+        w = st.bs.wiLocal;
+        atTop = false;
+    } else {
+        LayeredSampleResult<ColorT> sb = ops.SampleBot(wo, u, uChoice, rng.NextU32(), eta2);
+        if (!sb.bs.valid) return ops.EmptySample();
+        allDelta = allDelta && sb.bs.isDelta;
+        beta = CT::Mul(beta, sb.weight);
+        if (!sb.bs.isTransmission) {
+            return ops.FinalizeSampleExit(wo, sb.bs.wiLocal, beta, allDelta);
+        }
+        w = sb.bs.wiLocal;
+        atTop = true;
+    }
+
+    for (int bounce = 0; bounce < maxDepthEff; ++bounce) {
+        beta = CT::Mul(beta, ops.Transmittance(fabsf(w.z)));
+        if (CT::MaxComp(beta) <= 1e-7f) return ops.EmptySample();
+
+        if (!atTop) {
+            LayeredSampleResult<ColorT> sb =
+                ops.SampleBot(-w, rng.Next2D(), rng.NextFloat(), rng.NextU32(), eta2);
+            if (!sb.bs.valid) return ops.EmptySample();
+            allDelta = allDelta && sb.bs.isDelta;
+            beta = CT::Mul(beta, sb.weight);
+            if (sb.bs.isTransmission) {
+                if (bType == MaterialType::kTranslucent) {
+                    beta = CT::Scale(beta, (eta2 * eta2) / (etaI * etaI));
+                }
+                return ops.FinalizeSampleExit(wo, sb.bs.wiLocal, beta, allDelta);
+            }
+            w = sb.bs.wiLocal;
+            beta = CT::Mul(beta, ops.Transmittance(fabsf(w.z)));
+            if (CT::MaxComp(beta) <= 1e-7f) return ops.EmptySample();
+            atTop = true;
+        }
+
+        LayeredSampleResult<ColorT> st = ops.SampleTop(-w, rng.Next2D(), rng.NextFloat());
+        if (!st.bs.valid) return ops.EmptySample();
+        allDelta = allDelta && st.bs.isDelta;
+        beta = CT::Mul(beta, st.weight);
+        if (st.bs.isTransmission) {
+            return ops.FinalizeSampleExit(wo, st.bs.wiLocal, beta, allDelta);
+        }
+        w = st.bs.wiLocal;
+        if (CT::MaxComp(beta) <= 1e-7f) return ops.EmptySample();
+
+        if (bounce >= 3) {
+            float q = Clamp(CT::MaxComp(beta), 0.1f, 0.95f);
+            if (rng.NextFloat() >= q) return ops.EmptySample();
+            beta = CT::Scale(beta, 1.0f / q);
+        }
+        atTop = false;
+    }
+
+    return ops.EmptySample();
+}
+
+template <int kNestLevel> struct RgbLayeredOps;
+
+PBRT_HD_NOINLINE float4 EvalLayeredInnerLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
+                                               uint32_t seed);
 
 PBRT_HD_NOINLINE float4 EvalLayeredBottomLevel1Packed(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
                                                       uint32_t seed, float eta2) {
@@ -608,299 +889,84 @@ PBRT_HD float PdfLayeredCoreImpl(const LayeredEvalCtx* ctx, const Vec3f& wo, con
     return fmaxf(1e-5f, Lerp(0.25f, botPdf, cosPdf));
 }
 
-template <int kNestLevel>
-PBRT_HD float4 EvalLayeredCoreImpl(const LayeredEvalCtx* ctx, const Vec3f& wo, const Vec3f& wi,
-                                   uint32_t seed) {
-    if (fabsf(wo.z) <= 1e-6f || fabsf(wi.z) <= 1e-6f) {
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+template <int kNestLevel> struct RgbLayeredOps {
+    using Color = Vec3f;
+    using SampleOut = BSDFSample;
+    const LayeredEvalCtx* ctx;
+    float etaI;
+    float eta2;
+
+    PBRT_HD Vec3f Ones() const { return Vec3f(1.0f); }
+    PBRT_HD Vec3f OneMinus(const Vec3f& v) const { return Vec3f(1.0f) - v; }
+    PBRT_HD Vec3f Finalize(const Vec3f& v) const { return v; }
+    PBRT_HD Vec3f Transmittance(float absCosTheta) const {
+        return LayeredTransmittance(ctx->topMat->attenuationSigma, ctx->topMat->layerThickness,
+                                    absCosTheta);
     }
-    const GpuMaterial& topMat = *ctx->topMat;
-    const GpuMaterial& botMat = *ctx->botMat;
-    float etaI = fmaxf(1.0f, ctx->eta1);
-    float eta2 = fmaxf(1.0f, topMat.eta);
-
-    if (LayeredShouldCollapse(topMat, etaI)) {
-        return EvalLayeredBottomDispatch<kNestLevel>(ctx, wo, wi, seed, etaI);
+    PBRT_HD Vec3f TopFresnel(float cosTheta, float etaA, float etaB) const {
+        return EvalLayeredTopFresnelRGB(cosTheta, etaA, etaB, *ctx->topMat);
     }
-
-    float pdf = PdfLayeredCoreImpl<kNestLevel>(ctx, wo, wi);
-
-    bool enterTop = (wo.z > 0.0f);
-    bool exitTop = (wi.z > 0.0f);
-    bool botTrans = IsLayeredBottomTransmissiveCtx<kNestLevel>(ctx);
-    if ((!enterTop || !exitTop) && !botTrans) {
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    PBRT_HD Vec3f BotGlassFresnel(float cosTheta, float bEta, float e2) const {
+        const GpuMaterial& botMat = *ctx->botMat;
+        return EvalGlassThinFilmFresnel(cosTheta, bEta, e2, false, botMat.iridescence,
+                                        botMat.iridescenceIor, botMat.iridescenceThicknessNm);
     }
-
-    bool topMatchedIor = (fabsf(eta2 - etaI) <= 1e-4f);
-    bool topHasIrid = (topMat.iridescence > 1e-4f);
-    bool topSmooth = IsLayeredTopSmooth(topMat, etaI, eta2);
-    bool botDelta = IsLayeredBottomPureDeltaCtx<kNestLevel>(ctx, eta2);
-    if (topSmooth && botDelta) {
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    PBRT_HD Vec3f BotGlassAlbedo() const { return ctx->botMat->albedo; }
+    PBRT_HD bool IsBotTransmissive() const {
+        return IsLayeredBottomTransmissiveCtx<kNestLevel>(ctx);
     }
-
-    int nSamplesEff = (ctx->nSamples > 0) ? ctx->nSamples : 1;
-    int maxDepthEff = (ctx->maxDepth > 0) ? ctx->maxDepth : 1;
-    auto bType = static_cast<MaterialType>(botMat.type);
-    bool botSmoothGlass =
-        (bType == MaterialType::kGlass) &&
-        ((botMat.roughness < 0.005f && botMat.roughnessV < 0.005f) ||
-         (fabsf(fmaxf(1.0f, botMat.eta) - eta2) <= 1e-4f && botMat.iridescence <= 1e-4f));
-
-    // 1. Single merged smooth-exit direction (either top exit or bottom exit, never both)
-    bool hasSmoothExit = false;
-    Vec3f wSmoothExit(0.0f);
-    Vec3f smoothExitTrans(0.0f);
-    if (exitTop && topSmooth) {
-        if (topMatchedIor && !topHasIrid) {
-            wSmoothExit = wi;
-            smoothExitTrans = Vec3f(1.0f);
-            hasSmoothExit = true;
-        } else {
-            Vec3f wDown;
-            if (Refract(wi, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &wDown) && wDown.z < -1e-6f) {
-                wSmoothExit = -wDown;
-                smoothExitTrans = Vec3f(1.0f) - EvalLayeredTopFresnelRGB(wi.z, etaI, eta2, topMat);
-                hasSmoothExit = true;
-            }
-        }
-    } else if (!exitTop && botSmoothGlass) {
-        float bEta = fmaxf(1.0f, botMat.eta);
-        if (fabsf(bEta - eta2) <= 1e-4f && botMat.iridescence <= 1e-4f) {
-            wSmoothExit = wi;
-            smoothExitTrans = botMat.albedo;
-            hasSmoothExit = true;
-        } else {
-            Vec3f wUp;
-            if (Refract(wi, Normal3f(0.0f, 0.0f, -1.0f), bEta / eta2, &wUp) && wUp.z > 1e-6f) {
-                wSmoothExit = -wUp;
-                Vec3f fB =
-                    EvalGlassThinFilmFresnel(fabsf(wi.z), bEta, eta2, false, botMat.iridescence,
-                                             botMat.iridescenceIor, botMat.iridescenceThicknessNm);
-                smoothExitTrans = botMat.albedo * (Vec3f(1.0f) - fB);
-                hasSmoothExit = true;
-            }
-        }
+    PBRT_HD bool IsBotPureDelta(float e2) const {
+        return IsLayeredBottomPureDeltaCtx<kNestLevel>(ctx, e2);
     }
-
-    // 2. Stochastic random-walk with PBRT v4 bidirectional MIS
-    Vec3f fWalk(0.0f);
-    for (int sIdx = 0; sIdx < nSamplesEff; ++sIdx) {
-        LayeredRng rng(seed ^ (static_cast<uint32_t>(sIdx) * 0x9E3779B9u + 0x517CC1B7u));
-        Vec3f w(0.0f);
-        Vec3f beta(1.0f);
-        bool atTop = false;
-
-        if (enterTop) {
-            if (topSmooth) {
-                if (topMatchedIor && !topHasIrid) {
-                    w = -wo;
-                } else {
-                    if (!Refract(wo, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &w) ||
-                        w.z >= -1e-6f) {
-                        continue;
-                    }
-                    Vec3f fO = EvalLayeredTopFresnelRGB(wo.z, etaI, eta2, topMat);
-                    beta = (Vec3f(1.0f) - fO) * ((etaI * etaI) / (eta2 * eta2));
-                }
-            } else {
-                BSDFSample st = SampleLayeredTopInterface(&topMat, etaI, eta2, wo, rng.Next2D(),
-                                                          rng.NextFloat(), ctx->dielectricELut,
-                                                          ctx->dielectricEAvgLut);
-                if (!st.valid || !st.isTransmission || st.wiLocal.z >= -1e-6f) continue;
-                w = st.wiLocal;
-                beta = st.f * (fabsf(w.z) / fmaxf(1e-7f, st.pdf));
-            }
-            atTop = false;
-        } else {
-            if (botSmoothGlass) {
-                float bEta = fmaxf(1.0f, botMat.eta);
-                if (fabsf(bEta - eta2) <= 1e-4f && botMat.iridescence <= 1e-4f) {
-                    w = -wo;
-                    beta = botMat.albedo;
-                } else {
-                    if (!Refract(wo, Normal3f(0.0f, 0.0f, -1.0f), bEta / eta2, &w) ||
-                        w.z <= 1e-6f) {
-                        continue;
-                    }
-                    Vec3f fB = EvalGlassThinFilmFresnel(fabsf(wo.z), bEta, eta2, false,
-                                                        botMat.iridescence, botMat.iridescenceIor,
-                                                        botMat.iridescenceThicknessNm);
-                    beta = botMat.albedo * (Vec3f(1.0f) - fB) * ((bEta * bEta) / (eta2 * eta2));
-                }
-            } else {
-                BSDFSample sb = SampleLayeredBottomDispatch<kNestLevel>(
-                    ctx, wo, rng.Next2D(), rng.NextFloat(), rng.NextU32(), eta2);
-                if (!sb.valid || !sb.isTransmission || sb.wiLocal.z <= 1e-6f) continue;
-                w = sb.wiLocal;
-                beta = sb.f * (fabsf(w.z) / fmaxf(1e-7f, sb.pdf));
-            }
-            atTop = true;
-        }
-
-        if (MaxComponent(beta) <= 1e-7f) continue;
-
-        for (int bounce = 0; bounce < maxDepthEff; ++bounce) {
-            beta *=
-                LayeredTransmittance(topMat.attenuationSigma, topMat.layerThickness, fabsf(w.z));
-            if (MaxComponent(beta) <= 1e-7f) break;
-
-            float prevBotPdf = 0.0f;
-            bool prevBotDelta = false;
-            if (!atTop) {
-                Vec3f wBotO = -w;
-                if (exitTop && hasSmoothExit) {
-                    float4 rB = EvalLayeredBottomDispatch<kNestLevel>(ctx, wBotO, wSmoothExit,
-                                                                      rng.NextU32(), eta2);
-                    Vec3f trOut = LayeredTransmittance(topMat.attenuationSigma,
-                                                       topMat.layerThickness, fabsf(wSmoothExit.z));
-                    fWalk += beta * Vec3f(rB.x, rB.y, rB.z) * trOut * smoothExitTrans;
-                } else if (exitTop && !topSmooth && !botDelta) {
-                    BSDFSample stExit = SampleLayeredTopInterface(
-                        &topMat, etaI, eta2, wi, rng.Next2D(), rng.NextFloat(), ctx->dielectricELut,
-                        ctx->dielectricEAvgLut);
-                    if (stExit.valid && stExit.isTransmission && stExit.wiLocal.z < -1e-6f &&
-                        stExit.pdf > 1e-7f) {
-                        Vec3f wUpExit = -stExit.wiLocal;
-                        float4 rB = EvalLayeredBottomDispatch<kNestLevel>(ctx, wBotO, wUpExit,
-                                                                          rng.NextU32(), eta2);
-                        Vec3f fB(rB.x, rB.y, rB.z);
-                        if (MaxComponent(fB) > 0.0f) {
-                            Vec3f trOut = LayeredTransmittance(
-                                topMat.attenuationSigma, topMat.layerThickness, fabsf(wUpExit.z));
-                            float misA = PowerHeuristic(1, stExit.pdf, 1, rB.w);
-                            Vec3f exitWeight = stExit.f * (((eta2 * eta2) / (etaI * etaI)) *
-                                                           fabsf(wUpExit.z) / stExit.pdf);
-                            fWalk += beta * fB * trOut * exitWeight * misA;
-                        }
-                    }
-                } else if (!exitTop && !hasSmoothExit) {
-                    float4 rB =
-                        EvalLayeredBottomDispatch<kNestLevel>(ctx, wBotO, wi, rng.NextU32(), eta2);
-                    Vec3f fB(rB.x, rB.y, rB.z);
-                    if (bType == MaterialType::kTranslucent) {
-                        fB = fB * ((eta2 * eta2) / (etaI * etaI));
-                    }
-                    fWalk += beta * fB;
-                }
-
-                BSDFSample sb = SampleLayeredBottomDispatch<kNestLevel>(
-                    ctx, wBotO, rng.Next2D(), rng.NextFloat(), rng.NextU32(), eta2);
-                if (!sb.valid || sb.isTransmission || sb.wiLocal.z <= 1e-6f) break;
-                w = sb.wiLocal;
-                prevBotPdf = sb.pdf;
-                prevBotDelta = sb.isDelta;
-                beta *= sb.f * (fabsf(w.z) / fmaxf(1e-7f, sb.pdf));
-                if (MaxComponent(beta) <= 1e-7f) break;
-                beta *= LayeredTransmittance(topMat.attenuationSigma, topMat.layerThickness,
-                                             fabsf(w.z));
-                if (MaxComponent(beta) <= 1e-7f) break;
-                atTop = true;
-            }
-
-            Vec3f wTopO = -w;
-            if (exitTop && !topSmooth) {
-                float4 rT = EvalLayeredTopInterfacePacked(
-                    &topMat, etaI, eta2, wTopO, wi, ctx->dielectricELut, ctx->dielectricEAvgLut);
-                Vec3f fT(rT.x, rT.y, rT.z);
-                if (MaxComponent(fT) > 0.0f) {
-                    float misB = 1.0f;
-                    if (prevBotPdf > 0.0f && !prevBotDelta && !botDelta) {
-                        float pTopFromWi = EvalLayeredTopInterfacePacked(&topMat, etaI, eta2, wi,
-                                                                         wTopO, ctx->dielectricELut,
-                                                                         ctx->dielectricEAvgLut)
-                                               .w;
-                        misB = PowerHeuristic(1, prevBotPdf, 1, pTopFromWi);
-                    }
-                    fWalk += beta * fT * misB;
-                }
-            } else if (!exitTop && hasSmoothExit && !topSmooth) {
-                float4 rT =
-                    EvalLayeredTopInterfacePacked(&topMat, etaI, eta2, wTopO, wSmoothExit,
-                                                  ctx->dielectricELut, ctx->dielectricEAvgLut);
-                Vec3f trOut = LayeredTransmittance(topMat.attenuationSigma, topMat.layerThickness,
-                                                   fabsf(wSmoothExit.z));
-                fWalk += beta * Vec3f(rT.x, rT.y, rT.z) * trOut * smoothExitTrans;
-            }
-
-            if (topSmooth) {
-                if (topMatchedIor && !topHasIrid) break;
-                Vec3f fInt = EvalLayeredTopFresnelRGB(fabsf(wTopO.z), eta2, etaI, topMat);
-                if (MaxComponent(fInt) <= 1e-7f) break;
-                w = Vec3f(-wTopO.x, -wTopO.y, wTopO.z);
-                beta *= fInt;
-            } else {
-                BSDFSample st = SampleLayeredTopInterface(&topMat, etaI, eta2, wTopO, rng.Next2D(),
-                                                          rng.NextFloat(), ctx->dielectricELut,
-                                                          ctx->dielectricEAvgLut);
-                if (!st.valid || st.isTransmission || st.wiLocal.z >= -1e-6f) break;
-                w = st.wiLocal;
-                beta *= st.f * (fabsf(w.z) / fmaxf(1e-7f, st.pdf));
-            }
-
-            if (MaxComponent(beta) <= 1e-7f) break;
-
-            if (bounce >= 3) {
-                float q = Clamp(MaxComponent(beta), 0.1f, 0.95f);
-                if (rng.NextFloat() >= q) break;
-                beta = beta * (1.0f / q);
-            }
-            atTop = false;
-        }
+    PBRT_HD float PdfLayered(const Vec3f& wo, const Vec3f& wi) const {
+        return PdfLayeredCoreImpl<kNestLevel>(ctx, wo, wi);
     }
-
-    // 3. Direct single-interface reflection / smooth-exit transmission
-    Vec3f fTotal = fWalk * (1.0f / static_cast<float>(nSamplesEff));
-    if (enterTop && exitTop && !topSmooth) {
-        float4 rT = EvalLayeredTopInterfacePacked(&topMat, etaI, eta2, wo, wi, ctx->dielectricELut,
-                                                  ctx->dielectricEAvgLut);
-        fTotal += Vec3f(rT.x, rT.y, rT.z);
-    } else if (!enterTop && !exitTop && !botDelta) {
-        float4 rB = EvalLayeredBottomDispatch<kNestLevel>(ctx, wo, wi, seed, eta2);
-        fTotal += Vec3f(rB.x, rB.y, rB.z);
+    PBRT_HD Vec3f EvalTop(const Vec3f& wo, const Vec3f& wi, float* pdfOut) const {
+        float4 r = EvalLayeredTopInterfacePacked(ctx->topMat, etaI, eta2, wo, wi,
+                                                 ctx->dielectricELut, ctx->dielectricEAvgLut);
+        *pdfOut = r.w;
+        return Vec3f(r.x, r.y, r.z);
     }
-    if (enterTop && !exitTop && hasSmoothExit && !topSmooth) {
-        float4 rT = EvalLayeredTopInterfacePacked(&topMat, etaI, eta2, wo, wSmoothExit,
-                                                  ctx->dielectricELut, ctx->dielectricEAvgLut);
-        Vec3f trOut = LayeredTransmittance(topMat.attenuationSigma, topMat.layerThickness,
-                                           fabsf(wSmoothExit.z));
-        fTotal += Vec3f(rT.x, rT.y, rT.z) * trOut * smoothExitTrans;
-    } else if (!enterTop && exitTop && hasSmoothExit && !botSmoothGlass) {
-        float4 rB = EvalLayeredBottomDispatch<kNestLevel>(ctx, wo, wSmoothExit, seed, eta2);
-        Vec3f trOut = LayeredTransmittance(topMat.attenuationSigma, topMat.layerThickness,
-                                           fabsf(wSmoothExit.z));
-        fTotal += Vec3f(rB.x, rB.y, rB.z) * trOut * smoothExitTrans;
+    PBRT_HD float PdfTop(const Vec3f& wo, const Vec3f& wi) const {
+        return EvalLayeredTopInterfacePacked(ctx->topMat, etaI, eta2, wo, wi, ctx->dielectricELut,
+                                             ctx->dielectricEAvgLut)
+            .w;
     }
-    return make_float4(fTotal.x, fTotal.y, fTotal.z, pdf);
-}
-
-template <int kNestLevel>
-PBRT_HD BSDFSample SampleLayeredCoreImpl(const LayeredEvalCtx* ctx, const Vec3f& wo, const Vec2f& u,
-                                         float uChoice, uint32_t seed) {
-    BSDFSample s;
-    if (fabsf(wo.z) <= 1e-6f) return s;
-    const GpuMaterial& topMat = *ctx->topMat;
-    const GpuMaterial& botMat = *ctx->botMat;
-    float etaI = fmaxf(1.0f, ctx->eta1);
-    float eta2 = fmaxf(1.0f, topMat.eta);
-
-    if (LayeredShouldCollapse(topMat, etaI)) {
-        return SampleLayeredBottomDispatch<kNestLevel>(ctx, wo, u, uChoice, seed, etaI);
+    PBRT_HD LayeredSampleResult<Vec3f> SampleTop(const Vec3f& wo, const Vec2f& u,
+                                                 float uChoice) const {
+        LayeredSampleResult<Vec3f> out{};
+        out.bs = SampleLayeredTopInterface(ctx->topMat, etaI, eta2, wo, u, uChoice,
+                                           ctx->dielectricELut, ctx->dielectricEAvgLut);
+        out.weight = out.bs.valid
+                         ? (out.bs.f * (fabsf(out.bs.wiLocal.z) / fmaxf(1e-7f, out.bs.pdf)))
+                         : Vec3f(0.0f);
+        return out;
     }
-
-    bool enterTop = (wo.z > 0.0f);
-    if (!enterTop && !IsLayeredBottomTransmissiveCtx<kNestLevel>(ctx)) {
-        return s;
+    PBRT_HD Vec3f EvalBot(const Vec3f& wo, const Vec3f& wi, uint32_t seed, float etaIn,
+                          float* pdfOut) const {
+        float4 r = EvalLayeredBottomDispatch<kNestLevel>(ctx, wo, wi, seed, etaIn);
+        *pdfOut = r.w;
+        return Vec3f(r.x, r.y, r.z);
     }
-
-    int maxDepthEff = (ctx->maxDepth > 0) ? ctx->maxDepth : 1;
-    auto bType = static_cast<MaterialType>(botMat.type);
-    LayeredRng rng(seed ^ 0xA511E9B3u);
-
-    auto finalizeExit = [&](const Vec3f& wiExit, const Vec3f& betaExit, bool allDelta) {
+    PBRT_HD LayeredSampleResult<Vec3f> SampleBot(const Vec3f& wo, const Vec2f& u, float uChoice,
+                                                 uint32_t seed, float etaIn) const {
+        LayeredSampleResult<Vec3f> out{};
+        out.bs = SampleLayeredBottomDispatch<kNestLevel>(ctx, wo, u, uChoice, seed, etaIn);
+        out.weight = out.bs.valid
+                         ? (out.bs.f * (fabsf(out.bs.wiLocal.z) / fmaxf(1e-7f, out.bs.pdf)))
+                         : Vec3f(0.0f);
+        return out;
+    }
+    PBRT_HD BSDFSample SampleBotCollapsed(const Vec3f& wo, const Vec2f& u, float uChoice,
+                                          uint32_t seed, float etaIn) const {
+        return SampleLayeredBottomDispatch<kNestLevel>(ctx, wo, u, uChoice, seed, etaIn);
+    }
+    PBRT_HD BSDFSample EmptySample() const { return BSDFSample{}; }
+    PBRT_HD BSDFSample FinalizeSampleExit(const Vec3f& wo, const Vec3f& wiExit,
+                                          const Vec3f& betaExit, bool allDelta) const {
+        BSDFSample s;
         if (fabsf(wiExit.z) <= 1e-6f || !IsFinite(betaExit) || MaxComponent(betaExit) <= 0.0f) {
-            return;
+            return s;
         }
         s.wiLocal = wiExit;
         s.isTransmission = !SameHemisphere(wo, wiExit);
@@ -916,85 +982,42 @@ PBRT_HD BSDFSample SampleLayeredCoreImpl(const LayeredEvalCtx* ctx, const Vec3f&
                 s.valid = IsFinite(s.f);
             }
         }
-    };
-
-    Vec3f beta(1.0f);
-    Vec3f w(0.0f);
-    bool allDelta = true;
-    bool atTop = false;
-
-    if (enterTop) {
-        BSDFSample st = SampleLayeredTopInterface(&topMat, etaI, eta2, wo, u, uChoice,
-                                                  ctx->dielectricELut, ctx->dielectricEAvgLut);
-        if (!st.valid) return s;
-        allDelta = allDelta && st.isDelta;
-        beta *= st.f * (fabsf(st.wiLocal.z) / fmaxf(1e-7f, st.pdf));
-        if (!st.isTransmission) {
-            finalizeExit(st.wiLocal, beta, allDelta);
-            return s;
-        }
-        w = st.wiLocal;
-        atTop = false;
-    } else {
-        BSDFSample sb =
-            SampleLayeredBottomDispatch<kNestLevel>(ctx, wo, u, uChoice, rng.NextU32(), eta2);
-        if (!sb.valid) return s;
-        allDelta = allDelta && sb.isDelta;
-        beta *= sb.f * (fabsf(sb.wiLocal.z) / fmaxf(1e-7f, sb.pdf));
-        if (!sb.isTransmission) {
-            finalizeExit(sb.wiLocal, beta, allDelta);
-            return s;
-        }
-        w = sb.wiLocal;
-        atTop = true;
+        return s;
     }
+};
 
-    for (int bounce = 0; bounce < maxDepthEff; ++bounce) {
-        beta *= LayeredTransmittance(topMat.attenuationSigma, topMat.layerThickness, fabsf(w.z));
-        if (MaxComponent(beta) <= 1e-7f) return s;
+PBRT_HD_NOINLINE float4 EvalLayeredInnerLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
+                                               uint32_t seed) {
+    float etaI = fmaxf(1.0f, ctx->eta1);
+    float eta2 = fmaxf(1.0f, ctx->topMat->eta);
+    RgbLayeredOps<0> ops{ctx, etaI, eta2};
+    float pdf = 0.0f;
+    Vec3f f = EvalLayeredWalkCore<RgbLayeredOps<0>, LayeredWalkMode::kCompactInnerSingleSample>(
+        *ctx->topMat, *ctx->botMat, etaI, eta2, 1, ctx->maxDepth, wo, wi, seed, ops, &pdf);
+    return make_float4(f.x, f.y, f.z, pdf);
+}
 
-        if (!atTop) {
-            BSDFSample sb = SampleLayeredBottomDispatch<kNestLevel>(
-                ctx, -w, rng.Next2D(), rng.NextFloat(), rng.NextU32(), eta2);
-            if (!sb.valid) return s;
-            allDelta = allDelta && sb.isDelta;
-            beta *= sb.f * (fabsf(sb.wiLocal.z) / fmaxf(1e-7f, sb.pdf));
-            if (sb.isTransmission) {
-                if (bType == MaterialType::kTranslucent) {
-                    beta *= (eta2 * eta2) / (etaI * etaI);
-                }
-                finalizeExit(sb.wiLocal, beta, allDelta);
-                return s;
-            }
-            w = sb.wiLocal;
-            beta *=
-                LayeredTransmittance(topMat.attenuationSigma, topMat.layerThickness, fabsf(w.z));
-            if (MaxComponent(beta) <= 1e-7f) return s;
-            atTop = true;
-        }
+template <int kNestLevel>
+PBRT_HD float4 EvalLayeredCoreImpl(const LayeredEvalCtx* ctx, const Vec3f& wo, const Vec3f& wi,
+                                   uint32_t seed) {
+    float etaI = fmaxf(1.0f, ctx->eta1);
+    float eta2 = fmaxf(1.0f, ctx->topMat->eta);
+    RgbLayeredOps<kNestLevel> ops{ctx, etaI, eta2};
+    float pdf = 0.0f;
+    Vec3f f = EvalLayeredWalkCore<RgbLayeredOps<kNestLevel>, LayeredWalkMode::kFullBidirectional>(
+        *ctx->topMat, *ctx->botMat, etaI, eta2, ctx->nSamples, ctx->maxDepth, wo, wi, seed, ops,
+        &pdf);
+    return make_float4(f.x, f.y, f.z, pdf);
+}
 
-        BSDFSample st =
-            SampleLayeredTopInterface(&topMat, etaI, eta2, -w, rng.Next2D(), rng.NextFloat(),
-                                      ctx->dielectricELut, ctx->dielectricEAvgLut);
-        if (!st.valid) return s;
-        allDelta = allDelta && st.isDelta;
-        beta *= st.f * (fabsf(st.wiLocal.z) / fmaxf(1e-7f, st.pdf));
-        if (st.isTransmission) {
-            finalizeExit(st.wiLocal, beta, allDelta);
-            return s;
-        }
-        w = st.wiLocal;
-        if (MaxComponent(beta) <= 1e-7f) return s;
-
-        if (bounce >= 3) {
-            float q = Clamp(MaxComponent(beta), 0.1f, 0.95f);
-            if (rng.NextFloat() >= q) return s;
-            beta = beta * (1.0f / q);
-        }
-        atTop = false;
-    }
-
-    return s;
+template <int kNestLevel>
+PBRT_HD BSDFSample SampleLayeredCoreImpl(const LayeredEvalCtx* ctx, const Vec3f& wo, const Vec2f& u,
+                                         float uChoice, uint32_t seed) {
+    float etaI = fmaxf(1.0f, ctx->eta1);
+    float eta2 = fmaxf(1.0f, ctx->topMat->eta);
+    RgbLayeredOps<kNestLevel> ops{ctx, etaI, eta2};
+    return SampleLayeredWalkCore(*ctx->topMat, *ctx->botMat, etaI, eta2, ctx->maxDepth, wo, u,
+                                 uChoice, seed, ops);
 }
 
 // Non-recursive __noinline__ level-0 (leaf bottom) entrypoints

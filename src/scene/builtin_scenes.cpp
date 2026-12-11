@@ -1,7 +1,5 @@
 #include "scene/builtin_scenes.hpp"
 
-#include <algorithm>
-#include <cctype>
 #include <cmath>
 
 namespace pbrt {
@@ -12,11 +10,11 @@ SceneData BuildCornellScene() {
     SceneData s;
     s.name = "cornell";
     s.enableSky = false;
-    s.defaultCamera.position = Point3f(0.0f, 1.0f, 3.45f);
-    s.defaultCamera.lookAt = Point3f(0.0f, 1.0f, 0.0f);
-    s.defaultCamera.up = Vec3f(0.0f, 1.0f, 0.0f);
-    s.defaultCamera.vfovDeg = 40.0f;
-    s.hasCamera = true;
+    CameraParams& cam = s.ActiveCamera();
+    cam.position = Point3f(0.0f, 1.0f, 3.45f);
+    cam.lookAt = Point3f(0.0f, 1.0f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 40.0f;
 
     uint32_t mWhite = s.AddMaterial(MakeMatteMaterial(Vec3f(0.73f, 0.73f, 0.73f)));
     uint32_t mRed = s.AddMaterial(MakeMatteMaterial(Vec3f(0.65f, 0.05f, 0.05f)));
@@ -69,11 +67,11 @@ SceneData BuildMaterialsScene() {
     s.name = "materials";
     s.enableSky = true;
     s.skyIntensity = 0.85f;
-    s.defaultCamera.position = Point3f(0.0f, 2.3f, 6.2f);
-    s.defaultCamera.lookAt = Point3f(0.0f, 0.85f, 0.0f);
-    s.defaultCamera.up = Vec3f(0.0f, 1.0f, 0.0f);
-    s.defaultCamera.vfovDeg = 38.0f;
-    s.hasCamera = true;
+    CameraParams& cam = s.ActiveCamera();
+    cam.position = Point3f(0.0f, 2.3f, 6.2f);
+    cam.lookAt = Point3f(0.0f, 0.85f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 38.0f;
 
     uint32_t mFloorA = s.AddMaterial(MakeMatteMaterial(Vec3f(0.28f, 0.30f, 0.33f), 0.35f));
     uint32_t mFloorB = s.AddMaterial(MakeMatteMaterial(Vec3f(0.58f, 0.58f, 0.58f), 0.25f));
@@ -126,11 +124,11 @@ SceneData BuildManyLightsScene() {
     SceneData s;
     s.name = "many_lights";
     s.enableSky = false;
-    s.defaultCamera.position = Point3f(0.0f, 4.5f, 10.5f);
-    s.defaultCamera.lookAt = Point3f(0.0f, 0.9f, 0.0f);
-    s.defaultCamera.up = Vec3f(0.0f, 1.0f, 0.0f);
-    s.defaultCamera.vfovDeg = 44.0f;
-    s.hasCamera = true;
+    CameraParams& cam = s.ActiveCamera();
+    cam.position = Point3f(0.0f, 4.5f, 10.5f);
+    cam.lookAt = Point3f(0.0f, 0.9f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 44.0f;
 
     uint32_t mFloor = s.AddMaterial(MakeMatteMaterial(Vec3f(0.45f, 0.45f, 0.47f), 0.35f));
     uint32_t mWall = s.AddMaterial(MakeMatteMaterial(Vec3f(0.62f, 0.60f, 0.58f), 0.25f));
@@ -186,11 +184,11 @@ SceneData BuildVolumesScene() {
     s.usePhysicalSky = true;
     s.physicalSky.sunElevationDeg = 22.0f;
     s.physicalSky.sunAzimuthDeg = 40.0f;
-    s.defaultCamera.position = Point3f(0.0f, 1.55f, 4.8f);
-    s.defaultCamera.lookAt = Point3f(0.0f, 1.0f, 0.0f);
-    s.defaultCamera.up = Vec3f(0.0f, 1.0f, 0.0f);
-    s.defaultCamera.vfovDeg = 42.0f;
-    s.hasCamera = true;
+    CameraParams& cam = s.ActiveCamera();
+    cam.position = Point3f(0.0f, 1.55f, 4.8f);
+    cam.lookAt = Point3f(0.0f, 1.0f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 42.0f;
 
     uint32_t mFloor = s.AddMaterial(MakeMatteMaterial(Vec3f(0.45f, 0.44f, 0.42f)));
     uint32_t mWall = s.AddMaterial(MakeMatteMaterial(Vec3f(0.28f, 0.30f, 0.34f)));
@@ -249,11 +247,11 @@ SceneData BuildVolumesScene() {
 SceneData BuildShowcaseScene() {
     SceneData s;
     s.name = "showcase";
-    s.defaultCamera.position = Point3f(0.0f, 1.35f, 4.4f);
-    s.defaultCamera.lookAt = Point3f(0.0f, 0.72f, 0.0f);
-    s.defaultCamera.up = Vec3f(0.0f, 1.0f, 0.0f);
-    s.defaultCamera.vfovDeg = 42.0f;
-    s.hasCamera = true;
+    CameraParams& cam = s.ActiveCamera();
+    cam.position = Point3f(0.0f, 1.35f, 4.4f);
+    cam.lookAt = Point3f(0.0f, 0.72f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 42.0f;
 
     s.enableSky = true;
     s.usePhysicalSky = true;
@@ -369,30 +367,11 @@ SceneData CreateBuiltinScene(BuiltinSceneId id) {
 }
 
 BuiltinSceneId ParseSceneName(const std::string& name) {
-    std::string lower = name;
-    std::transform(lower.begin(), lower.end(), lower.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (lower == "materials" || lower == "material") return BuiltinSceneId::kMaterials;
-    if (lower == "many_lights" || lower == "manylights") return BuiltinSceneId::kManyLights;
-    if (lower == "volumes" || lower == "volume") return BuiltinSceneId::kVolumes;
-    if (lower == "showcase") return BuiltinSceneId::kShowcase;
-    return BuiltinSceneId::kCornell;
+    return ParseEnumDescriptor(kBuiltinSceneDescriptors, name, BuiltinSceneId::kCornell);
 }
 
 const char* SceneIdToName(BuiltinSceneId id) {
-    switch (id) {
-    case BuiltinSceneId::kCornell:
-        return "cornell";
-    case BuiltinSceneId::kMaterials:
-        return "materials";
-    case BuiltinSceneId::kManyLights:
-        return "many_lights";
-    case BuiltinSceneId::kVolumes:
-        return "volumes";
-    case BuiltinSceneId::kShowcase:
-        return "showcase";
-    }
-    return "cornell";
+    return EnumCliName(kBuiltinSceneDescriptors, id);
 }
 
 } // namespace pbrt

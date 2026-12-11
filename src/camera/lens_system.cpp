@@ -1,4 +1,5 @@
 #include "camera/lens_system.hpp"
+#include "camera/realistic_camera.cuh"
 #include "core/io_utils.hpp"
 #include "lights/light_bvh_builder.hpp"
 
@@ -22,50 +23,6 @@ bool TryParseFloat(const std::string& tok, float* out) {
     return true;
 }
 
-bool IntersectInterfaceHost(const Point3f& ro, const Vec3f& rd, float zVertex,
-                            const GpuLensElement& elem, float* tHit, Normal3f* nOut) {
-    if (elem.IsFlat()) {
-        if (std::fabs(rd.z) < 1e-7f) return false;
-        float t = (zVertex - ro.z) / rd.z;
-        if (t <= 1e-5f) return false;
-        *tHit = t;
-        *nOut = Normal3f(0.0f, 0.0f, (rd.z > 0.0f) ? -1.0f : 1.0f);
-        return true;
-    }
-    float radius = elem.curvatureRadiusMm;
-    Point3f center(0.0f, 0.0f, zVertex - radius);
-    Vec3f oc = ro - center;
-    float b = Dot(oc, rd);
-    float c = Dot(oc, oc) - radius * radius;
-    float disc = b * b - c;
-    if (disc < 0.0f) return false;
-    float sqrtD = std::sqrt(disc);
-    bool useFar = (radius * rd.z > 0.0f);
-    float t = useFar ? (-b + sqrtD) : (-b - sqrtD);
-    if (t <= 1e-5f) return false;
-
-    Point3f ph = ro + t * rd;
-    Normal3f n = Normalize((ph - center) * (1.0f / radius));
-    if (Dot(n, rd) > 0.0f) n = -n;
-    *tHit = t;
-    *nOut = n;
-    return true;
-}
-
-bool RefractHost(const Vec3f& rd, const Normal3f& n, float curIor, float nextIor, Vec3f* outRd) {
-    if (std::fabs(curIor - nextIor) <= 1e-4f) {
-        *outRd = rd;
-        return true;
-    }
-    float eta = curIor / std::fmax(1e-4f, nextIor);
-    float cosI = Clamp(Dot(-rd, n), 0.0f, 1.0f);
-    float sin2T = eta * eta * std::fmax(0.0f, 1.0f - cosI * cosI);
-    if (sin2T >= 1.0f) return false;
-    float cosT = std::sqrt(1.0f - sin2T);
-    *outRd = Normalize(eta * rd + (eta * cosI - cosT) * Vec3f(n.x, n.y, n.z));
-    return true;
-}
-
 bool TraceFrontToRear(const std::vector<GpuLensElement>& elements, Point3f ro, Vec3f rd,
                       float stopSemiDiamMm, bool enforceApertures, Point3f* outO, Vec3f* outD) {
     if (elements.empty()) return false;
@@ -75,7 +32,7 @@ bool TraceFrontToRear(const std::vector<GpuLensElement>& elements, Point3f ro, V
         const GpuLensElement& e = elements[i];
         float tHit = 0.0f;
         Normal3f n(0.0f, 0.0f, 1.0f);
-        if (!IntersectInterfaceHost(ro, rd, zVertex, e, &tHit, &n)) {
+        if (!IntersectLensInterface(ro, rd, zVertex, e.curvatureRadiusMm, &tHit, &n, e.IsFlat())) {
             return false;
         }
         Point3f pHit = ro + tHit * rd;
@@ -89,7 +46,7 @@ bool TraceFrontToRear(const std::vector<GpuLensElement>& elements, Point3f ro, V
         }
         float nextIor = (e.ior > 0.0f) ? e.ior : 1.0f;
         Vec3f refrRd = rd;
-        if (!RefractHost(rd, n, curIor, nextIor, &refrRd)) {
+        if (!RefractLensRay(rd, n, curIor, nextIor, &refrRd)) {
             return false;
         }
         ro = pHit;
@@ -114,7 +71,7 @@ bool TraceRearToFront(const std::vector<GpuLensElement>& elements, float filmZMm
         const GpuLensElement& e = elements[static_cast<size_t>(idx)];
         float tHit = 0.0f;
         Normal3f n(0.0f, 0.0f, -1.0f);
-        if (!IntersectInterfaceHost(ro, rd, zVertex, e, &tHit, &n)) {
+        if (!IntersectLensInterface(ro, rd, zVertex, e.curvatureRadiusMm, &tHit, &n, e.IsFlat())) {
             return false;
         }
         Point3f pHit = ro + tHit * rd;
@@ -132,7 +89,7 @@ bool TraceRearToFront(const std::vector<GpuLensElement>& elements, float filmZMm
             nextIor = (prevIor > 0.0f) ? prevIor : 1.0f;
         }
         Vec3f refrRd = rd;
-        if (!RefractHost(rd, n, curIor, nextIor, &refrRd)) {
+        if (!RefractLensRay(rd, n, curIor, nextIor, &refrRd)) {
             return false;
         }
         ro = pHit;
@@ -234,11 +191,9 @@ bool ParsePbrtLensString(const std::string& text, std::vector<LensElement>* out,
 
 bool ParsePbrtLensFile(const std::string& path, std::vector<LensElement>* out,
                        bool estimateAbbeIfMissing) {
-    std::ifstream ifs(path);
-    if (!ifs.is_open()) return false;
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    return ParsePbrtLensString(oss.str(), out, estimateAbbeIfMissing);
+    std::string text;
+    if (!ReadTextFile(path, &text)) return false;
+    return ParsePbrtLensString(text, out, estimateAbbeIfMissing);
 }
 
 bool ParseZemaxLensString(const std::string& text, std::vector<LensElement>* out,
@@ -277,10 +232,7 @@ bool ParseZemaxLensString(const std::string& text, std::vector<LensElement>* out
         std::istringstream ls(trimmed);
         std::string key;
         ls >> key;
-        std::string keyUp = key;
-        for (char& c : keyUp) {
-            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-        }
+        std::string keyUp = ToUpperAscii(key);
 
         if (keyUp == "UNIT") {
             std::string unitTok;
@@ -396,11 +348,9 @@ bool ParseZemaxLensString(const std::string& text, std::vector<LensElement>* out
 }
 
 bool ParseZemaxLensFile(const std::string& path, std::vector<LensElement>* out, int* outStopIndex) {
-    std::ifstream ifs(path);
-    if (!ifs.is_open()) return false;
-    std::ostringstream oss;
-    oss << ifs.rdbuf();
-    return ParseZemaxLensString(oss.str(), out, outStopIndex);
+    std::string text;
+    if (!ReadTextFile(path, &text)) return false;
+    return ParseZemaxLensString(text, out, outStopIndex);
 }
 
 bool LoadLensElementsAuto(const std::string& lensFileOrPreset, uint32_t fallbackPresetId,
@@ -758,7 +708,7 @@ bool BuildBokehApertureData(const HostTexture& tex, std::vector<AliasEntry>* out
     for (uint32_t y = 0u; y < h; ++y) {
         for (uint32_t x = 0u; x < w; ++x) {
             Vec4f c = tex.FetchLinearTexel(x, y);
-            float lum = std::fmax(0.0f, 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z);
+            float lum = std::fmax(0.0f, Luminance(Vec3f(c.x, c.y, c.z)));
             weights[static_cast<size_t>(y) * w + x] = lum;
             maxLum = std::fmax(maxLum, lum);
             sumLum += static_cast<double>(lum);

@@ -27,6 +27,7 @@ int main(int argc, char** argv) {
     runner.Run("TestP31SubdivDisplaceAndLoadersOracle", TestP31SubdivDisplaceAndLoadersOracle);
     runner.Run("TestP31AnimSkinningAndPointersHostOracle",
                TestP31AnimSkinningAndPointersHostOracle);
+    runner.Run("TestImageDecodeAndSceneTextureCacheHost", TestImageDecodeAndSceneTextureCacheHost);
 
     runner.Run("TestBsdfMatrixOracle", TestBsdfMatrixOracle);
     runner.Run("TestP22Slice1PolarizedThinFilmOracle", TestP22Slice1PolarizedThinFilmOracle);

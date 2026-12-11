@@ -25,6 +25,10 @@ struct PhysicalSkyParams {
     Vec3f sunTint{1.0f, 1.0f, 1.0f};
     bool enableAerialPerspective = false;
     float aerialPerspectiveScale = 1.0f;
+    float envIntensity = 1.0f;
+    float envRotDeg = 0.0f;
+    Vec3f envTint{1.0f, 1.0f, 1.0f};
+    Vec3f envRotEulerDeg{0.0f, 0.0f, 0.0f};
 };
 
 struct HillaireSkyData {

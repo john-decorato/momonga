@@ -5,6 +5,7 @@
 #include "core/transform.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -175,7 +176,7 @@ void AppendSceneAnimation(SceneAnimationData* dst, const SceneAnimationData& src
 EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, float timeSec);
 AnimEvalDirtyFlags EvaluateSceneAnimation(SceneData* scene, float timeSec);
 void CaptureSceneAnimationMotion(SceneData* scene, float animTime, float shutterTime,
-                                 float shutterOpen, float shutterClose, bool hasShutterOpen,
-                                 bool hasShutterClose, uint32_t motionSteps);
+                                 std::optional<float> shutterOpen,
+                                 std::optional<float> shutterClose, uint32_t motionSteps);
 
 } // namespace pbrt

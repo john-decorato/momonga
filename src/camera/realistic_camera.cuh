@@ -72,6 +72,21 @@ PBRT_HD bool IntersectLensInterface(const Point3f& ro, const Vec3f& rd, float zV
     return true;
 }
 
+PBRT_HD bool RefractLensRay(const Vec3f& rd, const Normal3f& n, float curIor, float nextIor,
+                            Vec3f* outRd) {
+    if (fabsf(curIor - nextIor) <= 1e-4f) {
+        *outRd = rd;
+        return true;
+    }
+    float eta = curIor / fmaxf(1e-4f, nextIor);
+    float cosI = Clamp(Dot(-rd, n), 0.0f, 1.0f);
+    float sin2T = eta * eta * fmaxf(0.0f, 1.0f - cosI * cosI);
+    if (sin2T >= 1.0f) return false;
+    float cosT = sqrtf(1.0f - sin2T);
+    *outRd = Normalize(eta * rd + (eta * cosI - cosT) * Vec3f(n.x, n.y, n.z));
+    return true;
+}
+
 #if defined(__CUDA_ARCH__)
 __device__ __noinline__
 #else
@@ -202,13 +217,8 @@ inline
         if (lamNm > 0.0f && (elem.abbeVd > 0.0f || nextAbbe > 0.0f)) {
             dispersed = true;
         }
-        if (fabsf(curIor - nextIor) > 1e-4f) {
-            float eta = curIor / fmaxf(1e-4f, nextIor);
-            float cosI = Clamp(Dot(-rd, n), 0.0f, 1.0f);
-            float sin2T = eta * eta * fmaxf(0.0f, 1.0f - cosI * cosI);
-            if (sin2T >= 1.0f) return out;
-            float cosT = sqrtf(1.0f - sin2T);
-            rd = Normalize(eta * rd + (eta * cosI - cosT) * Vec3f(n.x, n.y, n.z));
+        if (!RefractLensRay(rd, n, curIor, nextIor, &rd)) {
+            return out;
         }
         curIor = nextIor;
         zVertex += prevThick;

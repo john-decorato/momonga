@@ -75,7 +75,7 @@ __global__ __launch_bounds__(128, 6) void PrepareRestirGBufferKernel(
         if (pix < curGb.capacity) curGb.valid[pix] = 0u;
     }
     if (clearGiCur && pix < giCur.capacity) {
-        giCur.valid[pix] = 0u;
+        giCur.valid[pix] = GiReservoirState::kInvalid;
         giCur.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         giCur.targetPdf[pix] = 0.0f;
         giCur.M[pix] = 0u;
@@ -882,7 +882,7 @@ __global__ __launch_bounds__(128, 4) void CaptureRestirGiSecondaryKernel(DeviceS
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         uint32_t pix = q.pixelIdx[i];
-        if (pix >= gi.capacity || gi.valid[pix] != 1u) continue;
+        if (pix >= gi.capacity || gi.valid[pix] != GiReservoirState::kEmpty) continue;
         if (skipSmoothSpecular) {
             GpuMaterial mat = scene.materials[q.matIdFlags[i] & kMatIdMask];
             auto type = static_cast<MaterialType>(mat.type);
@@ -898,7 +898,7 @@ __global__ __launch_bounds__(128, 4) void CaptureRestirGiSecondaryKernel(DeviceS
         Normal3f ns = FaceForward(DecodeOctUnit(q.nsOct[i]), DecodeOctUnit(q.woOct[i]));
         gi.xsPad[pix] = make_float4(q.px[i], q.py[i], q.pz[i], sampleLambda);
         gi.nsOct[pix] = EncodeOctUnit(ns);
-        gi.valid[pix] = 2u;
+        gi.valid[pix] = GiReservoirState::kHasSample;
         if (hasMedia) {
             q.betaR[i] = 1.0f;
             q.betaG[i] = (sampleLambda < 0.0f) ? 0.0f : 1.0f;
@@ -921,7 +921,7 @@ __global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
     uint8_t gbV = (pix < gb.capacity) ? gb.valid[pix] : 0u;
     if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u) {
         if ((gbV & kGbFlagGiValid) == 0u) {
-            gi.valid[pix] = 0u;
+            gi.valid[pix] = GiReservoirState::kInvalid;
             gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             gi.targetPdf[pix] = 0.0f;
             gi.M[pix] = 0u;
@@ -935,7 +935,7 @@ __global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
     Vec3f rawDiff = (fabsf(fw) > 1e-4f) ? Max(Vec3f(0.0f), signedDiff / fw) : Vec3f(0.0f);
     float4 bbPdf = snap.bounceBetaPdf[pix];
 
-    if (gi.valid[pix] == 2u) {
+    if (gi.valid[pix] == GiReservoirState::kHasSample) {
         film.accumR[pix] = snap.snapR[pix];
         film.accumG[pix] = snap.snapG[pix];
         film.accumB[pix] = snap.snapB[pix];
@@ -960,17 +960,17 @@ __global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
             gi.loW[pix] = make_float4(rawDiff.x, rawDiff.y, rawDiff.z, 1.0f / effPdf);
             gi.targetPdf[pix] = pHat;
             gi.M[pix] = 1u;
-            gi.valid[pix] = 2u;
+            gi.valid[pix] = GiReservoirState::kHasSample;
         } else {
             gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             gi.targetPdf[pix] = 0.0f;
             gi.M[pix] = 1u;
-            gi.valid[pix] = 1u;
+            gi.valid[pix] = GiReservoirState::kEmpty;
         }
         return;
     }
 
-    if (gi.valid[pix] == 1u) {
+    if (gi.valid[pix] == GiReservoirState::kEmpty) {
         Vec3f bounceBeta(bbPdf.x, bbPdf.y, bbPdf.z);
         film.accumR[pix] = snap.snapR[pix] + signedDiff.x * bounceBeta.x;
         film.accumG[pix] = snap.snapG[pix] + signedDiff.y * bounceBeta.y;
@@ -986,11 +986,11 @@ __global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
         gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         gi.targetPdf[pix] = 0.0f;
         gi.M[pix] = 1u;
-        gi.valid[pix] = 1u;
+        gi.valid[pix] = GiReservoirState::kEmpty;
         return;
     }
 
-    gi.valid[pix] = 0u;
+    gi.valid[pix] = GiReservoirState::kInvalid;
     gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     gi.targetPdf[pix] = 0.0f;
     gi.M[pix] = 0u;
@@ -1010,7 +1010,8 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
     uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
 
     uint8_t gbV = gb.valid[pix];
-    if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u || curRes.valid[pix] == 0u) {
+    if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u ||
+        curRes.valid[pix] == GiReservoirState::kInvalid) {
         neighborPix[lIdx] = 0xFFFFFFFFu;
         visMaskOut[lIdx] = 0u;
         return;
@@ -1028,7 +1029,8 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
         ReprojectRestirPixel(curCam, prevCam, xv, pix, width, height, linearMotion, objMotionX,
                              objMotionY, hitSamples, &prevPix, &usedDynMotion);
     if (prevValid) {
-        if ((prevGb.valid[prevPix] & kGbFlagGiValid) == 0u || prevRes.valid[prevPix] == 0u) {
+        if ((prevGb.valid[prevPix] & kGbFlagGiValid) == 0u ||
+            prevRes.valid[prevPix] == GiReservoirState::kInvalid) {
             prevValid = false;
         } else {
             Normal3f prevNg = DecodeOctUnit(prevGb.octFrames[prevPix].x);
@@ -1072,7 +1074,8 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
     float4 prevPe = prevGb.posErr[prevPix];
     Point3f xvPrev(prevPe.x, prevPe.y, prevPe.z);
 
-    if (curRes.valid[pix] == 2u && curRes.loW[pix].w > 0.0f && curRes.targetPdf[pix] > 0.0f) {
+    if (curRes.valid[pix] == GiReservoirState::kHasSample && curRes.loW[pix].w > 0.0f &&
+        curRes.targetPdf[pix] > 0.0f) {
         float4 xpC = curRes.xsPad[pix];
         Point3f xsC(xpC.x, xpC.y, xpC.z);
         Normal3f nsC = DecodeOctUnit(curRes.nsOct[pix]);
@@ -1090,7 +1093,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
         }
     }
 
-    if (prevRes.valid[prevPix] == 2u && prevRes.loW[prevPix].w > 0.0f &&
+    if (prevRes.valid[prevPix] == GiReservoirState::kHasSample && prevRes.loW[prevPix].w > 0.0f &&
         prevRes.targetPdf[prevPix] > 0.0f) {
         float4 xpP = prevRes.xsPad[prevPix];
         Point3f xsP(xpP.x, xpP.y, xpP.z);
@@ -1130,8 +1133,8 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
     uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
 
     uint8_t gbV = gb.valid[pix];
-    if ((gbV & kGbFlagGiValid) == 0u || curRes.valid[pix] == 0u) {
-        outRes.valid[pix] = 0u;
+    if ((gbV & kGbFlagGiValid) == 0u || curRes.valid[pix] == GiReservoirState::kInvalid) {
+        outRes.valid[pix] = GiReservoirState::kInvalid;
         outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         outRes.targetPdf[pix] = 0.0f;
         outRes.M[pix] = 0u;
@@ -1153,10 +1156,13 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
     float fMc = static_cast<float>(mC);
     float fMp = static_cast<float>(mP);
 
-    float curTarget = (curRes.valid[pix] == 2u) ? curRes.targetPdf[pix] : 0.0f;
-    float curW = (curRes.valid[pix] == 2u) ? curRes.loW[pix].w : 0.0f;
-    float prevTarget = (prevRes.valid[qPix] == 2u) ? prevRes.targetPdf[qPix] : 0.0f;
-    float prevW = (prevRes.valid[qPix] == 2u) ? prevRes.loW[qPix].w : 0.0f;
+    float curTarget =
+        (curRes.valid[pix] == GiReservoirState::kHasSample) ? curRes.targetPdf[pix] : 0.0f;
+    float curW = (curRes.valid[pix] == GiReservoirState::kHasSample) ? curRes.loW[pix].w : 0.0f;
+    float prevTarget =
+        (prevRes.valid[qPix] == GiReservoirState::kHasSample) ? prevRes.targetPdf[qPix] : 0.0f;
+    float prevW =
+        (prevRes.valid[qPix] == GiReservoirState::kHasSample) ? prevRes.loW[qPix].w : 0.0f;
 
     float4 pe = gb.posErr[pix];
     Point3f xv(pe.x, pe.y, pe.z);
@@ -1218,7 +1224,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
     uint32_t mOut = (mC + mP < kRestirGiMaxM) ? (mC + mP) : kRestirGiMaxM;
 
     if (wSum <= 0.0f || winTarget <= 0.0f || !isfinite(wSum)) {
-        outRes.valid[pix] = 1u;
+        outRes.valid[pix] = GiReservoirState::kEmpty;
         outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         outRes.targetPdf[pix] = 0.0f;
         outRes.M[pix] = mOut;
@@ -1238,7 +1244,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
     }
     outRes.targetPdf[pix] = winTarget;
     outRes.M[pix] = mOut;
-    outRes.valid[pix] = 2u;
+    outRes.valid[pix] = GiReservoirState::kHasSample;
 }
 
 __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
@@ -1253,7 +1259,8 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
     uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
 
     uint8_t gbV = gb.valid[pix];
-    if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u || inRes.valid[pix] == 0u) {
+    if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u ||
+        inRes.valid[pix] == GiReservoirState::kInvalid) {
         visMaskOut[lIdx] = 0u;
         return;
     }
@@ -1273,8 +1280,8 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
     uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
     uint32_t qmcIdx = sampleIdx * 4u + passIdx;
 
-    bool hasCenterSample =
-        (inRes.valid[pix] == 2u && inRes.loW[pix].w > 0.0f && inRes.targetPdf[pix] > 0.0f);
+    bool hasCenterSample = (inRes.valid[pix] == GiReservoirState::kHasSample &&
+                            inRes.loW[pix].w > 0.0f && inRes.targetPdf[pix] > 0.0f);
     float4 xpC = inRes.xsPad[pix];
     Point3f xsC(xpC.x, xpC.y, xpC.z);
     Normal3f nsC = DecodeOctUnit(inRes.nsOct[pix]);
@@ -1304,7 +1311,7 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
         uint32_t qPix =
             inTile ? (static_cast<uint32_t>(ny) * width + static_cast<uint32_t>(nx)) : pix;
         bool accept = inTile && (qPix != pix) && ((gb.valid[qPix] & kGbFlagGiValid) != 0u) &&
-                      (inRes.valid[qPix] >= 1u);
+                      (inRes.valid[qPix] != GiReservoirState::kInvalid);
         Point3f xvQ(0.0f);
         if (accept) {
             float4 nPe = gb.posErr[qPix];
@@ -1339,8 +1346,8 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
                 }
             }
         }
-        if (inRes.valid[qPix] == 2u && inRes.loW[qPix].w > 0.0f && inRes.targetPdf[qPix] > 0.0f &&
-            inRes.M[qPix] > 0u) {
+        if (inRes.valid[qPix] == GiReservoirState::kHasSample && inRes.loW[qPix].w > 0.0f &&
+            inRes.targetPdf[qPix] > 0.0f && inRes.M[qPix] > 0u) {
             float4 xpQ = inRes.xsPad[qPix];
             Point3f xsQ(xpQ.x, xpQ.y, xpQ.z);
             Normal3f nsQ = DecodeOctUnit(inRes.nsOct[qPix]);
@@ -1379,8 +1386,8 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialCombineKernel(
     uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
 
     uint8_t gbV = gb.valid[pix];
-    if ((gbV & kGbFlagGiValid) == 0u || inRes.valid[pix] == 0u) {
-        outRes.valid[pix] = 0u;
+    if ((gbV & kGbFlagGiValid) == 0u || inRes.valid[pix] == GiReservoirState::kInvalid) {
+        outRes.valid[pix] = GiReservoirState::kInvalid;
         outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         outRes.targetPdf[pix] = 0.0f;
         outRes.M[pix] = 0u;
@@ -1406,8 +1413,8 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialCombineKernel(
     float fMc = static_cast<float>((mC > 0u) ? mC : 1u);
     float fMcPerK = fMc / fKAcc;
 
-    bool hasCenter =
-        (inRes.valid[pix] == 2u && inRes.loW[pix].w > 0.0f && inRes.targetPdf[pix] > 0.0f);
+    bool hasCenter = (inRes.valid[pix] == GiReservoirState::kHasSample && inRes.loW[pix].w > 0.0f &&
+                      inRes.targetPdf[pix] > 0.0f);
     float curTarget = hasCenter ? inRes.targetPdf[pix] : 0.0f;
     float curW = hasCenter ? inRes.loW[pix].w : 0.0f;
 
@@ -1459,8 +1466,8 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialCombineKernel(
         uint32_t qPix = neighborPix[nSlot];
         if (qPix == 0xFFFFFFFFu) continue;
         if ((neighVisMask & (1u << k)) == 0u || occluded[nSlot * 2u + 1u] != 0u) continue;
-        if (inRes.valid[qPix] != 2u || inRes.loW[qPix].w <= 0.0f || inRes.targetPdf[qPix] <= 0.0f ||
-            inRes.M[qPix] == 0u) {
+        if (inRes.valid[qPix] != GiReservoirState::kHasSample || inRes.loW[qPix].w <= 0.0f ||
+            inRes.targetPdf[qPix] <= 0.0f || inRes.M[qPix] == 0u) {
             continue;
         }
         float4 nPe = gb.posErr[qPix];
@@ -1495,7 +1502,7 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialCombineKernel(
 
     uint32_t mOut = (mSum < kRestirGiMaxM) ? mSum : kRestirGiMaxM;
     if (wSum <= 0.0f || winTarget <= 0.0f || !isfinite(wSum) || (winIsCenter && !hasCenter)) {
-        outRes.valid[pix] = 1u;
+        outRes.valid[pix] = GiReservoirState::kEmpty;
         outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         outRes.targetPdf[pix] = 0.0f;
         outRes.M[pix] = mOut;
@@ -1508,7 +1515,7 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialCombineKernel(
     outRes.nsOct[pix] = inRes.nsOct[winSrcPix];
     outRes.targetPdf[pix] = winTarget;
     outRes.M[pix] = mOut;
-    outRes.valid[pix] = 2u;
+    outRes.valid[pix] = GiReservoirState::kHasSample;
 }
 
 __global__ __launch_bounds__(128, 4) void RestirGiApplyKernel(
@@ -1522,7 +1529,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiApplyKernel(
     uint8_t gbV = gb.valid[pix];
     if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u) return;
     float4 lw = res.loW[pix];
-    if (res.valid[pix] < 2u || lw.w <= 0.0f) return;
+    if (res.valid[pix] != GiReservoirState::kHasSample || lw.w <= 0.0f) return;
 
     float4 xp = res.xsPad[pix];
     Point3f xs(xp.x, xp.y, xp.z);

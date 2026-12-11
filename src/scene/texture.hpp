@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace pbrt {
@@ -74,10 +75,47 @@ struct HostTexture {
     void EnsureRgbaLinear();
 };
 
+bool LoadFloatImageFromFile(const std::string& path, uint32_t* outWidth, uint32_t* outHeight,
+                            std::vector<float>* outRgba, bool clampNegative = false);
 bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out);
 bool LoadTextureFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB, HostTexture* out);
 HostTexture MakeCheckerTexture(uint32_t width, uint32_t height, const Vec3f& colorA,
                                const Vec3f& colorB, float repeatU, float repeatV);
+
+struct SceneTextureKey {
+    std::string canonicalId;
+    bool isSRGB = false;
+    TextureWrap wrapU = TextureWrap::kRepeat;
+    TextureWrap wrapV = TextureWrap::kRepeat;
+
+    bool operator==(const SceneTextureKey& rhs) const {
+        return canonicalId == rhs.canonicalId && isSRGB == rhs.isSRGB && wrapU == rhs.wrapU &&
+               wrapV == rhs.wrapV;
+    }
+};
+
+struct SceneTextureKeyHash {
+    size_t operator()(const SceneTextureKey& k) const;
+};
+
+class SceneTextureCache {
+public:
+    int32_t LoadFromFile(const std::string& path, bool isSRGB,
+                         std::vector<HostTexture>* outTextures,
+                         TextureWrap wrapU = TextureWrap::kRepeat,
+                         TextureWrap wrapV = TextureWrap::kSameAsU);
+
+    int32_t LoadFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB,
+                           std::vector<HostTexture>* outTextures,
+                           TextureWrap wrapU = TextureWrap::kRepeat,
+                           TextureWrap wrapV = TextureWrap::kSameAsU);
+
+    void Clear() { cache_.clear(); }
+    size_t Size() const { return cache_.size(); }
+
+private:
+    std::unordered_map<SceneTextureKey, int32_t, SceneTextureKeyHash> cache_;
+};
 
 class GpuTextureSet {
 public:

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "camera/gpu_camera.cuh"
 #include "camera/lens_system.hpp"
 #include "gpu/caustics_sms.cuh"
 #include "gpu/path_guiding.cuh"
@@ -104,6 +105,42 @@ struct RenderTile {
     uint32_t h = 0;
 };
 
+struct CameraHistoryState {
+    GpuCamera prevRestirCam{};
+    GpuCamera prevGiCam{};
+    GpuCamera prevFrameCam{};
+    GpuCamera lastFrameCam{};
+    bool hasPrevRestir = false;
+    bool hasPrevGi = false;
+    bool hasPrevFrame = false;
+    bool hasLastFrame = false;
+
+    void RecordCurrentFrame(const GpuCamera& cam) {
+        lastFrameCam = cam;
+        hasLastFrame = true;
+    }
+
+    void AdvanceMotionFrame() {
+        if (hasLastFrame) {
+            prevFrameCam = lastFrameCam;
+            hasPrevFrame = true;
+        }
+    }
+
+    void InvalidateTemporal() {
+        hasPrevRestir = false;
+        hasPrevGi = false;
+    }
+
+    void ClearAll() {
+        InvalidateTemporal();
+        hasPrevFrame = false;
+        hasLastFrame = false;
+    }
+
+    bool HasMotionPair() const { return hasPrevFrame && hasLastFrame; }
+};
+
 class WavefrontIntegrator {
 public:
     WavefrontIntegrator() = default;
@@ -117,10 +154,7 @@ public:
     void ResetFilm();
     void ResetFilmAsync();
     void ClearRestirHistoryAsync() {
-        hasPrevRestirFrame_ = false;
-        hasPrevGiFrame_ = false;
-        hasPrevFrameCam_ = false;
-        hasLastFrameCam_ = false;
+        camHistory_.ClearAll();
         restirGiSampleActive_ = false;
         restirGbWrittenThisSample_ = false;
         film_.linearMotion.ZeroAsync(stream_);
@@ -130,12 +164,7 @@ public:
         ClearRestirHistoryAsync();
         CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
-    void SyncMotionCamera() {
-        if (hasLastFrameCam_) {
-            prevFrameCam_ = lastFrameCam_;
-            hasPrevFrameCam_ = true;
-        }
-    }
+    void SyncMotionCamera() { camHistory_.AdvanceMotionFrame(); }
 
     void SetStream(cudaStream_t stream) { stream_ = stream; }
     cudaStream_t Stream() const { return stream_; }
@@ -168,6 +197,10 @@ public:
     uint32_t SampleCount() const { return film_.sampleCount; }
 
 private:
+    SampleStats RenderTileWork(const SceneResource& scene, const CameraParams& cam,
+                               const RenderSettings& settings, const RenderTile& tile,
+                               uint32_t startSampleIdx, uint32_t numSamples, int startDepth,
+                               int endDepth, bool allowAdaptiveEarlyOut);
     void EnqueueTileBounceRange(const SceneResource& scene, const CameraParams& cam,
                                 const RenderSettings& settings, const RenderTile& tile,
                                 uint32_t sampleIdx, int startDepth, int endDepth);
@@ -205,12 +238,7 @@ private:
     DeviceBuffer<uint8_t> dRestirOccluded_;
     DeviceBuffer<uint32_t> dRestirNeighborPix_;
     DeviceBuffer<uint32_t> dRestirVisMask_;
-    GpuCamera prevRestirCam_{};
-    GpuCamera prevFrameCam_{};
-    GpuCamera lastFrameCam_{};
-    bool hasPrevRestirFrame_ = false;
-    bool hasPrevFrameCam_ = false;
-    bool hasLastFrameCam_ = false;
+    CameraHistoryState camHistory_{};
     uint32_t curRestirGb_ = 0u;
     uint32_t prevRestirRes_ = 3u;
     uint32_t lastRestirW_ = 0u;
@@ -226,11 +254,9 @@ private:
     GiReservoirBuffer giCurCapture_;
     GiSnapshotBuffer giSnap_;
     uint32_t restirGiAllocatedPixels_ = 0u;
-    bool hasPrevGiFrame_ = false;
     bool restirGiSampleActive_ = false;
     bool restirGbWrittenThisSample_ = false;
     RenderTile restirGiActiveTile_{};
-    GpuCamera prevGiCam_{};
     GuidingGridBuffer guidingGrid_;
     GuidingPathBuffer guidingPathBuf_;
     SmsCausticBuffer smsBuf_;
@@ -247,8 +273,8 @@ private:
     DeviceBuffer<float> bloomBufB_;
     uint32_t bloomAllocatedPixels_ = 0u;
 
-    const GpuCameraResources* EnsureCameraResources(const CameraParams& cam, uint32_t width,
-                                                    uint32_t height);
+    const GpuCameraResources* EnsureCameraResources(const CameraParams& cam,
+                                                    const GpuCamera& gpuCam);
     DeviceBuffer<GpuLensElement> dLensElements_;
     DeviceBuffer<GpuExitPupilBound> dExitPupils_;
     DeviceBuffer<AliasEntry> dBokehAlias_;

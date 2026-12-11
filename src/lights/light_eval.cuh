@@ -151,6 +151,47 @@ struct AnalyticLightHit {
     bool hit = false;
 };
 
+PBRT_HD bool ComputeQuadLocalUV(const Point3f& origin, const Vec3f& edgeU, const Vec3f& edgeV,
+                                const Point3f& hitP, Vec2f* outUv) {
+    Vec3f q = hitP - origin;
+    float euu = Dot(edgeU, edgeU);
+    float euv = Dot(edgeU, edgeV);
+    float evv = Dot(edgeV, edgeV);
+    float det = euu * evv - euv * euv;
+    if (det <= 1e-16f) return false;
+    float invDet = 1.0f / det;
+    float du = Dot(q, edgeU);
+    float dv = Dot(q, edgeV);
+    *outUv = Vec2f((du * evv - dv * euv) * invDet, (dv * euu - du * euv) * invDet);
+    return true;
+}
+
+PBRT_HD Frame BuildPunctualLightFrame(const GpuPunctualLight& light) {
+    Vec3f fwd = (LengthSquared(light.direction) > 1e-8f) ? Normalize(light.direction)
+                                                         : Vec3f(0.0f, -1.0f, 0.0f);
+    return (LengthSquared(light.edgeU) > 1e-6f) ? Frame::FromZAndTangent(fwd, light.edgeU)
+                                                : Frame::FromZ(fwd);
+}
+
+PBRT_HD float EvalPunctualRangeFalloff(float dist, float range) {
+    if (range <= 0.0f) return 1.0f;
+    float r = dist / range;
+    float r2 = r * r;
+    float w = Clamp(1.0f - r2 * r2, 0.0f, 1.0f);
+    return w * w;
+}
+
+PBRT_HD float EvalSpotConeFalloff(const GpuPunctualLight& light, const Vec3f& dirFromLight) {
+    if (static_cast<PunctualLightType>(light.type) != PunctualLightType::kSpot ||
+        (light.flags & kPunctualFlagGobo) != 0u) {
+        return 1.0f;
+    }
+    float cosAngle = Dot(light.direction, dirFromLight);
+    float angleScale = 1.0f / fmaxf(0.001f, light.cosInner - light.cosOuter);
+    float spot = Clamp((cosAngle - light.cosOuter) * angleScale, 0.0f, 1.0f);
+    return spot * spot;
+}
+
 PBRT_HD bool IntersectAnalyticLight(const Ray& ray, const GpuPunctualLight& pl,
                                     AnalyticLightHit* outHit) {
     auto type = static_cast<PunctualLightType>(pl.type);
@@ -212,22 +253,13 @@ PBRT_HD bool IntersectAnalyticLight(const Ray& ray, const GpuPunctualLight& pl,
         float t = Dot(pl.position - ray.o, n) / denom;
         if (t <= 1e-4f || t >= ray.tMax) return false;
         Point3f pHit = ray.o + t * ray.d;
-        Vec3f q = pHit - pl.position;
-        float euu = Dot(pl.edgeU, pl.edgeU);
-        float euv = Dot(pl.edgeU, pl.edgeV);
-        float evv = Dot(pl.edgeV, pl.edgeV);
-        float det = euu * evv - euv * euv;
-        if (det <= 1e-16f) return false;
-        float du = Dot(q, pl.edgeU);
-        float dv = Dot(q, pl.edgeV);
-        float invDet = 1.0f / det;
-        float u = (du * evv - dv * euv) * invDet;
-        float v = (dv * euu - du * euv) * invDet;
-        if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return false;
+        Vec2f quadUv(0.0f, 0.0f);
+        if (!ComputeQuadLocalUV(pl.position, pl.edgeU, pl.edgeV, pHit, &quadUv)) return false;
+        if (quadUv.x < 0.0f || quadUv.x > 1.0f || quadUv.y < 0.0f || quadUv.y > 1.0f) return false;
         if (outHit != nullptr) {
             outHit->t = t;
             outHit->normal = n;
-            outHit->uv = Vec2f(u, v);
+            outHit->uv = quadUv;
             outHit->hit = true;
         }
         return true;
@@ -670,10 +702,7 @@ PBRT_HD float AnalyticLightSolidAnglePdf(const GpuPunctualLight& light, const Po
 
 PBRT_HD bool EvalPhotometricUV(const GpuPunctualLight& light, const Vec3f& dirFromLight,
                                Vec2f* outUv) {
-    Vec3f fwd = (LengthSquared(light.direction) > 1e-8f) ? Normalize(light.direction)
-                                                         : Vec3f(0.0f, -1.0f, 0.0f);
-    Frame f = (LengthSquared(light.edgeU) > 1e-6f) ? Frame::FromZAndTangent(fwd, light.edgeU)
-                                                   : Frame::FromZ(fwd);
+    Frame f = BuildPunctualLightFrame(light);
     Vec3f local = f.ToLocal(dirFromLight);
     if ((light.flags & kPunctualFlagGobo) != 0u) {
         if (local.z <= 1e-5f) return false;
@@ -700,10 +729,7 @@ PBRT_HD bool EvalPhotometricUV(const GpuPunctualLight& light, const Vec3f& dirFr
 PBRT_HD Vec3f SampleIESDirection(const GpuPunctualLight& light, const AliasEntry* aliasEntries,
                                  const AliasTable2DDesc* aliasDescs, const Vec2f& u2,
                                  float* outPdf) {
-    Vec3f fwd = (LengthSquared(light.direction) > 1e-8f) ? Normalize(light.direction)
-                                                         : Vec3f(0.0f, -1.0f, 0.0f);
-    Frame f = (LengthSquared(light.edgeU) > 1e-6f) ? Frame::FromZAndTangent(fwd, light.edgeU)
-                                                   : Frame::FromZ(fwd);
+    Frame f = BuildPunctualLightFrame(light);
     if (light.profileDistId < 0 || aliasEntries == nullptr || aliasDescs == nullptr) {
         if (outPdf != nullptr) *outPdf = kInv4Pi;
         return Normalize(f.ToWorld(SampleUniformSphere(u2)));
@@ -726,10 +752,7 @@ PBRT_HD float IESDirectionPdf(const GpuPunctualLight& light, const AliasEntry* a
     if (light.profileDistId < 0 || aliasEntries == nullptr || aliasDescs == nullptr) {
         return kInv4Pi;
     }
-    Vec3f fwd = (LengthSquared(light.direction) > 1e-8f) ? Normalize(light.direction)
-                                                         : Vec3f(0.0f, -1.0f, 0.0f);
-    Frame f = (LengthSquared(light.edgeU) > 1e-6f) ? Frame::FromZAndTangent(fwd, light.edgeU)
-                                                   : Frame::FromZ(fwd);
+    Frame f = BuildPunctualLightFrame(light);
     Vec3f local = f.ToLocal(Normalize(dirFromLight));
     float theta = acosf(Clamp(local.z, -1.0f, 1.0f));
     float phi = atan2f(local.y, local.x);
@@ -776,17 +799,12 @@ PBRT_HD_NOINLINE Vec3f EvalQuadProfileTex(const GpuPunctualLight& light, const P
     if (texId < 0 || textures == nullptr || static_cast<uint32_t>(texId) >= textureCount) {
         return Vec3f(1.0f);
     }
-    Vec3f q = lp - light.position;
-    float euu = Dot(light.edgeU, light.edgeU);
-    float euv = Dot(light.edgeU, light.edgeV);
-    float evv = Dot(light.edgeV, light.edgeV);
-    float det = euu * evv - euv * euv;
-    if (det <= 1e-16f) return Vec3f(1.0f);
-    float invDet = 1.0f / det;
-    float du = Dot(q, light.edgeU);
-    float dv = Dot(q, light.edgeV);
-    float u = Clamp((du * evv - dv * euv) * invDet, 0.0f, 1.0f);
-    float v = Clamp((dv * euu - du * euv) * invDet, 0.0f, 1.0f);
+    Vec2f quadUv(0.0f, 0.0f);
+    if (!ComputeQuadLocalUV(light.position, light.edgeU, light.edgeV, lp, &quadUv)) {
+        return Vec3f(1.0f);
+    }
+    float u = Clamp(quadUv.x, 0.0f, 1.0f);
+    float v = Clamp(quadUv.y, 0.0f, 1.0f);
     if ((light.flags & kPunctualFlagScalarProfile) != 0u) {
         return Vec3f(tex2D<float>(textures[texId], u, v));
     }
@@ -1060,19 +1078,8 @@ PBRT_HD PunctualSampleResult SamplePunctualLightDist(const GpuPunctualLight& lig
     if (segLen <= 1e-4f) return res;
 
     Vec3f wi = seg / segLen;
-    float att = 1.0f / (segLen * segLen);
-    if (light.range > 0.0f) {
-        float r = segLen / light.range;
-        float r2 = r * r;
-        float w = Clamp(1.0f - r2 * r2, 0.0f, 1.0f);
-        att *= w * w;
-    }
-    if (type == PunctualLightType::kSpot && (light.flags & kPunctualFlagGobo) == 0u) {
-        float cosAngle = Dot(light.direction, -wi);
-        float angleScale = 1.0f / fmaxf(0.001f, light.cosInner - light.cosOuter);
-        float spot = Clamp((cosAngle - light.cosOuter) * angleScale, 0.0f, 1.0f);
-        att *= spot * spot;
-    }
+    float att = (1.0f / (segLen * segLen)) * EvalPunctualRangeFalloff(segLen, light.range) *
+                EvalSpotConeFalloff(light, -wi);
 
     Vec3f profile = EvalPhotometricProfile(light, -wi, textures, textureCount);
     res.wi = wi;
@@ -1254,18 +1261,10 @@ PBRT_HD bool RayHitsPortal(const GpuPortalLight& portal, const Point3f& p, const
     float t = Dot(portal.p0 - p, portal.normal) / denom;
     if (t <= 1e-4f) return false;
     Point3f hitP = p + t * wi;
-    Vec3f q = hitP - portal.p0;
-    float euu = Dot(portal.edgeU, portal.edgeU);
-    float euv = Dot(portal.edgeU, portal.edgeV);
-    float evv = Dot(portal.edgeV, portal.edgeV);
-    float det = euu * evv - euv * euv;
-    if (det <= 1e-16f) return false;
-    float invDet = 1.0f / det;
-    float du = Dot(q, portal.edgeU);
-    float dv = Dot(q, portal.edgeV);
-    float u = (du * evv - dv * euv) * invDet;
-    float v = (dv * euu - du * euv) * invDet;
-    return (u >= -1e-5f && u <= 1.00001f && v >= -1e-5f && v <= 1.00001f);
+    Vec2f quadUv(0.0f, 0.0f);
+    if (!ComputeQuadLocalUV(portal.p0, portal.edgeU, portal.edgeV, hitP, &quadUv)) return false;
+    return (quadUv.x >= -1e-5f && quadUv.x <= 1.00001f && quadUv.y >= -1e-5f &&
+            quadUv.y <= 1.00001f);
 }
 
 PBRT_HD float PortalSolidAnglePdfList(const GpuPortalLight* __restrict__ portals,

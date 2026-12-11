@@ -29,6 +29,15 @@ struct alignas(16) Quaternion {
 
     PBRT_HD Quaternion Normalized() const { return Normalize(*this); }
 
+    PBRT_HD Quaternion Conjugate() const { return {-x, -y, -z, w}; }
+
+    PBRT_HD static Quaternion Mul(const Quaternion& a, const Quaternion& b) {
+        return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+                a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z};
+    }
+
     PBRT_HD static Quaternion FromAxisAngle(const Vec3f& axis, float rad) {
         float len2 = LengthSquared(axis);
         Vec3f a = (len2 > 1e-12f) ? (axis / sqrtf(len2)) : Vec3f(0.0f, 0.0f, 1.0f);
@@ -267,21 +276,22 @@ PBRT_HD void InterpolateSRT(const GpuDecomposedTransform& d0, const GpuDecompose
     ComposeSRTToAffine3x4(interp, out);
 }
 
-PBRT_HD void EvaluateTransformKeysAtTime(const GpuDecomposedTransform* keys, uint32_t count,
-                                         float rayTime, float out[12]) {
+PBRT_HD GpuDecomposedTransform EvaluateTransformKeysDecomposedAtTime(
+    const GpuDecomposedTransform* keys, uint32_t count, float rayTime) {
     if (keys == nullptr || count == 0u) {
-        for (int i = 0; i < 12; ++i) {
-            out[i] = (i == 0 || i == 5 || i == 10) ? 1.0f : 0.0f;
-        }
-        return;
+        GpuDecomposedTransform id{};
+        id.time = rayTime;
+        id.qw = 1.0f;
+        id.sx = 1.0f;
+        id.sy = 1.0f;
+        id.sz = 1.0f;
+        return id;
     }
     if (count == 1u || rayTime <= keys[0].time) {
-        ComposeSRTToAffine3x4(keys[0], out);
-        return;
+        return keys[0];
     }
     if (rayTime >= keys[count - 1u].time) {
-        ComposeSRTToAffine3x4(keys[count - 1u], out);
-        return;
+        return keys[count - 1u];
     }
     uint32_t lo = 0u;
     uint32_t hi = count - 1u;
@@ -295,7 +305,18 @@ PBRT_HD void EvaluateTransformKeysAtTime(const GpuDecomposedTransform* keys, uin
     }
     float dt = fmaxf(1e-8f, keys[lo + 1u].time - keys[lo].time);
     float u = Clamp((rayTime - keys[lo].time) / dt, 0.0f, 1.0f);
-    InterpolateSRT(keys[lo], keys[lo + 1u], u, out);
+    return InterpolateSRTDecomposed(keys[lo], keys[lo + 1u], u);
+}
+
+PBRT_HD void EvaluateTransformKeysAtTime(const GpuDecomposedTransform* keys, uint32_t count,
+                                         float rayTime, float out[12]) {
+    if (keys == nullptr || count == 0u) {
+        for (int i = 0; i < 12; ++i) {
+            out[i] = (i == 0 || i == 5 || i == 10) ? 1.0f : 0.0f;
+        }
+        return;
+    }
+    ComposeSRTToAffine3x4(EvaluateTransformKeysDecomposedAtTime(keys, count, rayTime), out);
 }
 
 } // namespace pbrt

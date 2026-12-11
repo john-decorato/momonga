@@ -1,5 +1,6 @@
 #include "media/volume_grid.hpp"
 
+#include "core/io_utils.hpp"
 #include "core/transform.hpp"
 
 #include <miniz.h>
@@ -329,9 +330,7 @@ std::string CleanChannelName(const std::string& raw) {
     std::string s = raw;
     size_t sep = s.find('\x1e');
     if (sep != std::string::npos) s = s.substr(0, sep);
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return s;
+    return ToLowerAscii(std::move(s));
 }
 
 VolumeChannelKind ClassifyChannelName(const std::string& rawName, bool isVec3) {
@@ -569,7 +568,7 @@ bool PackExtractedGridsToHostVolume(std::vector<ExtractedGrid>& grids, HostVolum
     } else {
         outGrid->bMin = idxMin;
         outGrid->bMax = idxMax;
-        std::memcpy(outGrid->worldFromVolume, xf, sizeof(float) * 12u);
+        outGrid->worldFromVolume = Affine3x4::FromRowMajor(xf);
     }
     return true;
 }
@@ -588,16 +587,7 @@ void ComputeGridIndexToWorld(const HostVolumeGrid& grid, float outM[12]) {
         std::memcpy(outM, localIdxToBox, sizeof(float) * 12u);
         return;
     }
-    const float* w = grid.worldFromVolume;
-    for (int r = 0; r < 3; ++r) {
-        const int ro = r * 4;
-        for (int c = 0; c < 3; ++c) {
-            outM[ro + c] = w[ro + 0] * localIdxToBox[0 + c] + w[ro + 1] * localIdxToBox[4 + c] +
-                           w[ro + 2] * localIdxToBox[8 + c];
-        }
-        outM[ro + 3] = w[ro + 0] * localIdxToBox[3] + w[ro + 1] * localIdxToBox[7] +
-                       w[ro + 2] * localIdxToBox[11] + w[ro + 3];
-    }
+    MultiplyAffine3x4(grid.worldFromVolume.Data(), localIdxToBox, outM);
 }
 
 // ---------------------------------------------------------------------------
@@ -644,7 +634,7 @@ void DecodeVdbElement(const uint8_t* p, VdbElemType t, float out[3]) {
     } else if (t == VdbElemType::kHalf) {
         uint16_t h = 0u;
         std::memcpy(&h, p, 2);
-        out[0] = VolumeHalfToFloat(h);
+        out[0] = HalfToFloat(h);
     } else if (t == VdbElemType::kDouble) {
         double d = 0.0;
         std::memcpy(&d, p, 8);
@@ -654,9 +644,9 @@ void DecodeVdbElement(const uint8_t* p, VdbElemType t, float out[3]) {
     } else if (t == VdbElemType::kVec3Half) {
         uint16_t h[3]{};
         std::memcpy(h, p, 6);
-        out[0] = VolumeHalfToFloat(h[0]);
-        out[1] = VolumeHalfToFloat(h[1]);
-        out[2] = VolumeHalfToFloat(h[2]);
+        out[0] = HalfToFloat(h[0]);
+        out[1] = HalfToFloat(h[1]);
+        out[2] = HalfToFloat(h[2]);
     } else if (t == VdbElemType::kVec3d) {
         double d[3]{};
         std::memcpy(d, p, 24);
@@ -670,7 +660,7 @@ void EncodeVdbElement(const float in[3], VdbElemType t, uint8_t* p) {
     if (t == VdbElemType::kFloat) {
         std::memcpy(p, &in[0], 4);
     } else if (t == VdbElemType::kHalf) {
-        uint16_t h = VolumeFloatToHalf(in[0]);
+        uint16_t h = FloatToHalf(in[0]);
         std::memcpy(p, &h, 2);
     } else if (t == VdbElemType::kDouble) {
         double d = static_cast<double>(in[0]);
@@ -678,8 +668,7 @@ void EncodeVdbElement(const float in[3], VdbElemType t, uint8_t* p) {
     } else if (t == VdbElemType::kVec3f) {
         std::memcpy(p, in, 12);
     } else if (t == VdbElemType::kVec3Half) {
-        uint16_t h[3] = {VolumeFloatToHalf(in[0]), VolumeFloatToHalf(in[1]),
-                         VolumeFloatToHalf(in[2])};
+        uint16_t h[3] = {FloatToHalf(in[0]), FloatToHalf(in[1]), FloatToHalf(in[2])};
         std::memcpy(p, h, 6);
     } else if (t == VdbElemType::kVec3d) {
         double d[3] = {static_cast<double>(in[0]), static_cast<double>(in[1]),
@@ -737,28 +726,9 @@ bool ReadVdbTransform(ByteReader& r, float outIndexToWorld[12]) {
         }
         return true;
     }
-    if (mapType == "ScaleTranslateMap") {
+    if (mapType == "ScaleTranslateMap" || mapType == "UniformScaleTranslateMap") {
         double s[3]{};
         double t[3]{};
-        if (!r.ReadBytes(s, sizeof(s)) || !r.ReadBytes(t, sizeof(t))) return false;
-        // OpenVDB ScaleTranslateMap also stores mScaleValuesInverse (3 doubles) + mVoxelSize (3) +
-        // mScaleValuesSquared (3)? No: in OpenVDB ScaleTranslateMap::read reads mTranslation(3),
-        // mScaleValues(3) — wait: let's check ScaleTranslateMap::read order:
-        // OpenVDB ScaleMap::read reads mScaleValues[3] first, then TranslationMap::read reads
-        // mTranslation[3]!
-        outIndexToWorld[0] = static_cast<float>(s[0]);
-        outIndexToWorld[5] = static_cast<float>(s[1]);
-        outIndexToWorld[10] = static_cast<float>(s[2]);
-        outIndexToWorld[3] = static_cast<float>(t[0]);
-        outIndexToWorld[7] = static_cast<float>(t[1]);
-        outIndexToWorld[11] = static_cast<float>(t[2]);
-        return true;
-    }
-    if (mapType == "UniformScaleTranslateMap") {
-        double s[3]{};
-        double t[3]{};
-        // In OpenVDB, UniformScaleTranslateMap inherits ScaleTranslateMap and serializes 3 scale
-        // doubles followed by 3 translation doubles!
         if (!r.ReadBytes(s, sizeof(s)) || !r.ReadBytes(t, sizeof(t))) return false;
         outIndexToWorld[0] = static_cast<float>(s[0]);
         outIndexToWorld[5] = static_cast<float>(s[1]);
@@ -936,13 +906,8 @@ bool WriteVdbDataBlob(ByteWriter& w, const uint8_t* raw, size_t rawLen, uint32_t
 
 bool LoadVdbFileImpl(const std::string& path, HostVolumeGrid* outGrid) {
     if (outGrid == nullptr) return false;
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in.is_open()) return false;
-    std::streamsize sz = in.tellg();
-    if (sz < 64) return false;
-    in.seekg(0, std::ios::beg);
-    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
-    if (!in.read(reinterpret_cast<char*>(bytes.data()), sz)) return false;
+    std::vector<uint8_t> bytes;
+    if (!ReadBinaryFile(path, &bytes) || bytes.size() < 64u) return false;
 
     ByteReader r{bytes.data(), bytes.size(), 0u};
     uint64_t magic = 0ULL;
@@ -1597,7 +1562,7 @@ bool ParseSingleNanoVdbGrid(const uint8_t* buf, size_t bufSize, ExtractedGrid* o
             for (size_t k = 0u; k < 512u; ++k) {
                 uint16_t h = 0u;
                 std::memcpy(&h, vp + k * 2u, 2u);
-                lb.values[k] = VolumeHalfToFloat(h);
+                lb.values[k] = HalfToFloat(h);
             }
         } else if (gridType == kNanoGridTypeFp16) {
             float fpMin = 0.0f;
@@ -1652,7 +1617,7 @@ bool ParseSingleNanoVdbGrid(const uint8_t* buf, size_t bufSize, ExtractedGrid* o
                     } else if (gridType == kNanoGridTypeHalf) {
                         uint16_t h = 0u;
                         std::memcpy(&h, tablePtr + ti * entrySize, 2u);
-                        tb.v[0] = VolumeHalfToFloat(h);
+                        tb.v[0] = HalfToFloat(h);
                     } else {
                         std::memcpy(&tb.v[0], tablePtr + ti * entrySize, 4u);
                     }
@@ -1667,13 +1632,8 @@ bool ParseSingleNanoVdbGrid(const uint8_t* buf, size_t bufSize, ExtractedGrid* o
 
 bool LoadNanoVdbFileImpl(const std::string& path, HostVolumeGrid* outGrid) {
     if (outGrid == nullptr) return false;
-    std::ifstream in(path, std::ios::binary | std::ios::ate);
-    if (!in.is_open()) return false;
-    std::streamsize sz = in.tellg();
-    if (sz < 44) return false;
-    in.seekg(0, std::ios::beg);
-    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
-    if (!in.read(reinterpret_cast<char*>(bytes.data()), sz)) return false;
+    std::vector<uint8_t> bytes;
+    if (!ReadBinaryFile(path, &bytes) || bytes.size() < 44u) return false;
 
     uint64_t magic = 0ULL;
     std::memcpy(&magic, bytes.data(), 8u);

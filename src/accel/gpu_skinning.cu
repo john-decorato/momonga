@@ -1,5 +1,6 @@
 #include "accel/gpu_skinning.cuh"
 
+#include "accel/gpu_reduce.cuh"
 #include "core/cuda_check.cuh"
 #include "core/quaternion.cuh"
 
@@ -11,7 +12,7 @@ namespace kernels {
 
 namespace {
 
-constexpr uint32_t kSkinBoundsBlockSize = 256u;
+constexpr uint32_t kSkinBoundsBlockSize = kBoundsReduceBlockSize;
 
 PBRT_D Normal3f TransformNormalCofactorDev(float m0, float m1, float m2, float m4, float m5,
                                            float m6, float m8, float m9, float m10,
@@ -105,12 +106,39 @@ PBRT_D void AccumJointDqsDev(uint32_t jIdx, float w, const GpuJointDualQuat* __r
     wSum += w;
 }
 
-PBRT_D float4 Min4Dev(const float4& a, const float4& b) {
-    return make_float4(fminf(a.x, b.x), fminf(a.y, b.y), fminf(a.z, b.z), 0.0f);
+PBRT_D void EvalMorphTargetsDev(const GpuSkinVertex& rv, uint32_t vi, uint32_t vertexCount,
+                                const GpuMorphDelta* __restrict__ dMorphDeltas,
+                                const float* __restrict__ dMorphWeights, uint32_t morphTargetCount,
+                                Point3f& outPos, Normal3f& outNorm, Vec3f& outTan,
+                                float& outTanSign) {
+    outPos = rv.basePos;
+    Vec3f nVec(rv.baseNormal.x, rv.baseNormal.y, rv.baseNormal.z);
+    outTan = Vec3f(rv.baseTangent.x, rv.baseTangent.y, rv.baseTangent.z);
+    outTanSign = (rv.baseTangent.w < 0.0f) ? -1.0f : 1.0f;
+
+    if (morphTargetCount > 0u && dMorphDeltas != nullptr && dMorphWeights != nullptr) {
+        for (uint32_t mt = 0u; mt < morphTargetCount; ++mt) {
+            float mw = dMorphWeights[mt];
+            if (fabsf(mw) > 1e-6f) {
+                const GpuMorphDelta md =
+                    dMorphDeltas[static_cast<size_t>(mt) * static_cast<size_t>(vertexCount) + vi];
+                outPos += md.dp * mw;
+                nVec += md.dn * mw;
+                outTan += md.dt * mw;
+            }
+        }
+    }
+    float nl2 = LengthSquared(nVec);
+    outNorm = (nl2 > 1e-12f) ? (nVec / sqrtf(nl2)) : rv.baseNormal;
 }
 
-PBRT_D float4 Max4Dev(const float4& a, const float4& b) {
-    return make_float4(fmaxf(a.x, b.x), fmaxf(a.y, b.y), fmaxf(a.z, b.z), 0.0f);
+PBRT_D void EvalNodeWorldFallbackDev(const GpuJointMatrix& nodeWorld,
+                                     const GpuJointMatrix& nodeWorldInv, const Point3f& p,
+                                     const Normal3f& n, const Vec3f& tVec, float tSign,
+                                     Point3f& pOut, Normal3f& nOut, Vec4f& tOut) {
+    pOut = TransformPoint3x4(nodeWorld.m, p);
+    nOut = TransformNormalInvT3x4(nodeWorldInv.m, n);
+    tOut = OrthogonalizeTangentDev(TransformVector3x4(nodeWorld.m, tVec), nOut, tSign);
 }
 
 } // namespace
@@ -137,30 +165,18 @@ __global__ __launch_bounds__(128, 4) void SkinVerticesLbsGpuKernel(
     if (vi >= vertexCount) return;
 
     const GpuSkinVertex rv = dRestVerts[vi];
-    Point3f p = rv.basePos;
-    Vec3f nVec(rv.baseNormal.x, rv.baseNormal.y, rv.baseNormal.z);
-    Vec3f tVec(rv.baseTangent.x, rv.baseTangent.y, rv.baseTangent.z);
-    float tSign = (rv.baseTangent.w < 0.0f) ? -1.0f : 1.0f;
-
-    if (morphTargetCount > 0u && dMorphDeltas != nullptr && dMorphWeights != nullptr) {
-        for (uint32_t mt = 0u; mt < morphTargetCount; ++mt) {
-            float mw = dMorphWeights[mt];
-            if (fabsf(mw) > 1e-6f) {
-                const GpuMorphDelta md =
-                    dMorphDeltas[static_cast<size_t>(mt) * static_cast<size_t>(vertexCount) + vi];
-                p += md.dp * mw;
-                nVec += md.dn * mw;
-                tVec += md.dt * mw;
-            }
-        }
-    }
-    float nl2 = LengthSquared(nVec);
-    Normal3f n = (nl2 > 1e-12f) ? (nVec / sqrtf(nl2)) : rv.baseNormal;
+    Point3f p;
+    Normal3f n;
+    Vec3f tVec;
+    float tSign = 1.0f;
+    EvalMorphTargetsDev(rv, vi, vertexCount, dMorphDeltas, dMorphWeights, morphTargetCount, p, n,
+                        tVec, tSign);
 
     Point3f pOut;
     Normal3f nOut;
     Vec4f tOut;
 
+    bool skinned = false;
     if (jointCount > 0u && dJointMats != nullptr) {
         float m0 = 0.0f;
         float m1 = 0.0f;
@@ -215,15 +231,11 @@ __global__ __launch_bounds__(128, 4) void SkinVerticesLbsGpuKernel(
                            m4 * tVec.x + m5 * tVec.y + m6 * tVec.z,
                            m8 * tVec.x + m9 * tVec.y + m10 * tVec.z);
             tOut = OrthogonalizeTangentDev(tSkinned, nOut, tSign);
-        } else {
-            pOut = TransformPoint3x4(nodeWorld.m, p);
-            nOut = TransformNormalInvT3x4(nodeWorldInv.m, n);
-            tOut = OrthogonalizeTangentDev(TransformVector3x4(nodeWorld.m, tVec), nOut, tSign);
+            skinned = true;
         }
-    } else {
-        pOut = TransformPoint3x4(nodeWorld.m, p);
-        nOut = TransformNormalInvT3x4(nodeWorldInv.m, n);
-        tOut = OrthogonalizeTangentDev(TransformVector3x4(nodeWorld.m, tVec), nOut, tSign);
+    }
+    if (!skinned) {
+        EvalNodeWorldFallbackDev(nodeWorld, nodeWorldInv, p, n, tVec, tSign, pOut, nOut, tOut);
     }
 
     dOutPos[vi] = pOut;
@@ -241,25 +253,12 @@ __global__ __launch_bounds__(128, 4) void SkinVerticesDqsGpuKernel(
     if (vi >= vertexCount) return;
 
     const GpuSkinVertex rv = dRestVerts[vi];
-    Point3f p = rv.basePos;
-    Vec3f nVec(rv.baseNormal.x, rv.baseNormal.y, rv.baseNormal.z);
-    Vec3f tVec(rv.baseTangent.x, rv.baseTangent.y, rv.baseTangent.z);
-    float tSign = (rv.baseTangent.w < 0.0f) ? -1.0f : 1.0f;
-
-    if (morphTargetCount > 0u && dMorphDeltas != nullptr && dMorphWeights != nullptr) {
-        for (uint32_t mt = 0u; mt < morphTargetCount; ++mt) {
-            float mw = dMorphWeights[mt];
-            if (fabsf(mw) > 1e-6f) {
-                const GpuMorphDelta md =
-                    dMorphDeltas[static_cast<size_t>(mt) * static_cast<size_t>(vertexCount) + vi];
-                p += md.dp * mw;
-                nVec += md.dn * mw;
-                tVec += md.dt * mw;
-            }
-        }
-    }
-    float nl2 = LengthSquared(nVec);
-    Normal3f n = (nl2 > 1e-12f) ? (nVec / sqrtf(nl2)) : rv.baseNormal;
+    Point3f p;
+    Normal3f n;
+    Vec3f tVec;
+    float tSign = 1.0f;
+    EvalMorphTargetsDev(rv, vi, vertexCount, dMorphDeltas, dMorphWeights, morphTargetCount, p, n,
+                        tVec, tSign);
 
     Point3f pOut;
     Normal3f nOut;
@@ -370,9 +369,7 @@ __global__ __launch_bounds__(128, 4) void SkinVerticesDqsGpuKernel(
     }
 
     if (!skinned) {
-        pOut = TransformPoint3x4(nodeWorld.m, p);
-        nOut = TransformNormalInvT3x4(nodeWorldInv.m, n);
-        tOut = OrthogonalizeTangentDev(TransformVector3x4(nodeWorld.m, tVec), nOut, tSign);
+        EvalNodeWorldFallbackDev(nodeWorld, nodeWorldInv, p, n, tVec, tSign, pOut, nOut, tOut);
     }
 
     dOutPos[vi] = pOut;
@@ -447,76 +444,19 @@ __global__ __launch_bounds__(256, 4) void ComputeTriGeomBoundsBlockGpuKernel(
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t idx = i; idx < triCount; idx += stride) {
         const TriGeom tg = dTriGeom[idx];
-        float4 tMin = make_float4(fminf(tg.v0.x, fminf(tg.v1.x, tg.v2.x)),
-                                  fminf(tg.v0.y, fminf(tg.v1.y, tg.v2.y)),
-                                  fminf(tg.v0.z, fminf(tg.v1.z, tg.v2.z)), 0.0f);
-        float4 tMax = make_float4(fmaxf(tg.v0.x, fmaxf(tg.v1.x, tg.v2.x)),
-                                  fmaxf(tg.v0.y, fmaxf(tg.v1.y, tg.v2.y)),
-                                  fmaxf(tg.v0.z, fmaxf(tg.v1.z, tg.v2.z)), 0.0f);
-        bMin = Min4Dev(bMin, tMin);
-        bMax = Max4Dev(bMax, tMax);
+        bMin = Min4Dev(bMin, TriMin4Dev(tg));
+        bMax = Max4Dev(bMax, TriMax4Dev(tg));
     }
-    sMin[tid] = bMin;
-    sMax[tid] = bMax;
-    __syncthreads();
-
-    for (uint32_t off = kSkinBoundsBlockSize >> 1u; off > 0u; off >>= 1u) {
-        if (tid < off) {
-            sMin[tid] = Min4Dev(sMin[tid], sMin[tid + off]);
-            sMax[tid] = Max4Dev(sMax[tid], sMax[tid + off]);
-        }
-        __syncthreads();
-    }
-    if (tid == 0u) {
-        blockMin[blockIdx.x] = sMin[0];
-        blockMax[blockIdx.x] = sMax[0];
-    }
-}
-
-__global__ __launch_bounds__(256, 1) void ReduceTriGeomBoundsFinalGpuKernel(
-    const float4* __restrict__ blockMin, const float4* __restrict__ blockMax, uint32_t count,
-    float4* __restrict__ outMinMax) {
-    __shared__ float4 sMin[kSkinBoundsBlockSize];
-    __shared__ float4 sMax[kSkinBoundsBlockSize];
-
-    uint32_t tid = threadIdx.x;
-    float4 bMin = make_float4(kInfinity, kInfinity, kInfinity, 0.0f);
-    float4 bMax = make_float4(-kInfinity, -kInfinity, -kInfinity, 0.0f);
-    for (uint32_t idx = tid; idx < count; idx += blockDim.x) {
-        bMin = Min4Dev(bMin, blockMin[idx]);
-        bMax = Max4Dev(bMax, blockMax[idx]);
-    }
-    sMin[tid] = bMin;
-    sMax[tid] = bMax;
-    __syncthreads();
-
-    for (uint32_t off = kSkinBoundsBlockSize >> 1u; off > 0u; off >>= 1u) {
-        if (tid < off) {
-            sMin[tid] = Min4Dev(sMin[tid], sMin[tid + off]);
-            sMax[tid] = Max4Dev(sMax[tid], sMax[tid + off]);
-        }
-        __syncthreads();
-    }
-    if (tid == 0u) {
-        outMinMax[0] = sMin[0];
-        outMinMax[1] = sMax[0];
-    }
+    BlockReduceMinMaxFloat4<kSkinBoundsBlockSize>(bMin, bMax, sMin, sMax, &blockMin[blockIdx.x],
+                                                  &blockMax[blockIdx.x]);
 }
 
 } // namespace kernels
 
-namespace {
-
-uint32_t SkinDivUp(uint32_t n, uint32_t d) {
-    return (n + d - 1u) / d;
-}
-
-} // namespace
-
 void BuildOrigToPermGPU(const TriGeom* dTriGeom, uint32_t triCount, uint32_t* dOrigToPerm,
                         cudaStream_t stream) {
     if (dTriGeom == nullptr || dOrigToPerm == nullptr || triCount == 0u) return;
-    uint32_t grid = SkinDivUp(triCount, 256u);
+    uint32_t grid = DivUpU32(triCount, 256u);
     kernels::BuildOrigToPermGpuKernel<<<grid, 256u, 0, stream>>>(dTriGeom, triCount, dOrigToPerm);
     CUDA_CHECK_LAST();
 }
@@ -531,7 +471,7 @@ void SkinVerticesLbsGPU(const GpuSkinVertex* dRestVerts, uint32_t vertexCount,
         vertexCount == 0u) {
         return;
     }
-    uint32_t grid = SkinDivUp(vertexCount, 128u);
+    uint32_t grid = DivUpU32(vertexCount, 128u);
     kernels::SkinVerticesLbsGpuKernel<<<grid, 128u, 0, stream>>>(
         dRestVerts, vertexCount, dMorphDeltas, dMorphWeights, morphTargetCount, dJointMats,
         jointCount, nodeWorld, nodeWorldInv, dOutPos, dOutNorm, dOutTan);
@@ -548,7 +488,7 @@ void SkinVerticesDqsGPU(const GpuSkinVertex* dRestVerts, uint32_t vertexCount,
         vertexCount == 0u) {
         return;
     }
-    uint32_t grid = SkinDivUp(vertexCount, 128u);
+    uint32_t grid = DivUpU32(vertexCount, 128u);
     kernels::SkinVerticesDqsGpuKernel<<<grid, 128u, 0, stream>>>(
         dRestVerts, vertexCount, dMorphDeltas, dMorphWeights, morphTargetCount, dJointDqs,
         jointCount, nodeWorld, nodeWorldInv, dOutPos, dOutNorm, dOutTan);
@@ -565,7 +505,7 @@ void ScatterSkinnedTrianglesGPU(const Point3f* dOutPos, const Normal3f* dOutNorm
         dTriGeom == nullptr || triCount == 0u || vertexCount == 0u) {
         return;
     }
-    uint32_t grid = SkinDivUp(triCount, 256u);
+    uint32_t grid = DivUpU32(triCount, 256u);
     kernels::ScatterSkinnedTrianglesGpuKernel<<<grid, 256u, 0, stream>>>(
         dOutPos, dOutNorm, dOutTan, vertexCount, dTriVertIndices, triStart, triCount, dOrigToPerm,
         totalMeshTris, dTriGeom, dTriShading, dTriVertexExtra);
@@ -577,8 +517,8 @@ Bounds3f ComputeTriGeomBoundsGPU(const TriGeom* dTriGeom, uint32_t triCount,
                                  DeviceBuffer<float4>& dOutMinMax, cudaStream_t stream) {
     Bounds3f wb;
     if (dTriGeom == nullptr || triCount == 0u) return wb;
-    constexpr uint32_t kBlock = 256u;
-    uint32_t blocks = std::min<uint32_t>(SkinDivUp(triCount, kBlock), 256u);
+    constexpr uint32_t kBlock = kernels::kBoundsReduceBlockSize;
+    uint32_t blocks = std::min<uint32_t>(DivUpU32(triCount, kBlock), 256u);
     if (dBlockMin.Size() < blocks) dBlockMin.Resize(blocks);
     if (dBlockMax.Size() < blocks) dBlockMax.Resize(blocks);
     if (dOutMinMax.Size() < 2u) dOutMinMax.Resize(2u);
@@ -586,9 +526,7 @@ Bounds3f ComputeTriGeomBoundsGPU(const TriGeom* dTriGeom, uint32_t triCount,
     kernels::ComputeTriGeomBoundsBlockGpuKernel<<<blocks, kBlock, 0, stream>>>(
         dTriGeom, triCount, dBlockMin.Data(), dBlockMax.Data());
     CUDA_CHECK_LAST();
-    kernels::ReduceTriGeomBoundsFinalGpuKernel<<<1u, kBlock, 0, stream>>>(
-        dBlockMin.Data(), dBlockMax.Data(), blocks, dOutMinMax.Data());
-    CUDA_CHECK_LAST();
+    ReduceAabbBoundsFinalGPU(dBlockMin.Data(), dBlockMax.Data(), blocks, dOutMinMax.Data(), stream);
 
     float4 hostOut[2]{};
     CUDA_CHECK(cudaMemcpyAsync(hostOut, dOutMinMax.Data(), sizeof(hostOut), cudaMemcpyDeviceToHost,

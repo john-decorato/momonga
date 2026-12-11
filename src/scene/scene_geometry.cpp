@@ -15,30 +15,40 @@ bool MaterialNeedsAlphaTest(const SceneData& scene, uint32_t matId) {
     return (scene.materials[matId].flags & (kMatFlagAlphaMask | kMatFlagAlphaBlend)) != 0u;
 }
 
-Mat4f SampleTransformKeys(const std::vector<Mat4f>& keys, size_t dstKey, size_t dstCount) {
-    if (keys.empty()) return Mat4f::Identity();
-    if (keys.size() == 1u || dstCount <= 1u) return keys.front();
-    if (keys.size() == dstCount) return keys[dstKey];
+std::vector<Mat4f> ResampleTransformKeys(const std::vector<Mat4f>& keys, size_t dstCount) {
+    std::vector<Mat4f> out;
+    if (dstCount == 0u) return out;
+    if (keys.empty()) {
+        out.assign(dstCount, Mat4f::Identity());
+        return out;
+    }
+    if (keys.size() == 1u || dstCount == 1u) {
+        out.assign(dstCount, keys.front());
+        return out;
+    }
+    if (keys.size() == dstCount) {
+        return keys;
+    }
+    out.resize(dstCount);
     AnimatedTransform anim = AnimatedTransform::FromMatrices(keys, 0.0f, 1.0f);
-    float u = static_cast<float>(dstKey) / static_cast<float>(dstCount - 1u);
-    return anim.Evaluate(u);
+    for (size_t k = 0u; k < dstCount; ++k) {
+        const float u = static_cast<float>(k) / static_cast<float>(dstCount - 1u);
+        out[k] = anim.Evaluate(u);
+    }
+    return out;
 }
 
 } // namespace
 
 void FlattenInstanceHierarchies(const SceneData& scene, std::vector<HostInstanceDesc>* outInstances,
-                                std::vector<Mat4f>* outEndTransforms,
-                                std::vector<std::vector<Mat4f>>* outKeyTransforms) {
+                                InstanceKeyframesByTime* outKeyTransforms) {
     if (outInstances == nullptr) return;
     outInstances->clear();
-    if (outEndTransforms != nullptr) outEndTransforms->clear();
     if (outKeyTransforms != nullptr) outKeyTransforms->clear();
 
     const bool hasDirectKeys =
         (!scene.instances.empty() && scene.instanceKeyTransforms.size() >= 2u &&
          scene.instanceKeyTransforms[0].size() == scene.instances.size());
-    const bool hasDirectEnd = (!hasDirectKeys && !scene.instances.empty() &&
-                               scene.instanceEndTransforms.size() == scene.instances.size());
 
     size_t maxGroupKeys = 0u;
     for (const HostGroupInstance& gi : scene.groupInstances) {
@@ -47,17 +57,19 @@ void FlattenInstanceHierarchies(const SceneData& scene, std::vector<HostInstance
         }
     }
 
-    const bool emitKeys = (hasDirectKeys || maxGroupKeys >= 2u);
     const size_t numKeys =
-        emitKeys ? std::max(hasDirectKeys ? scene.instanceKeyTransforms.size() : 2u, maxGroupKeys)
-                 : 0u;
-    const bool emitEnd = (!emitKeys && hasDirectEnd);
+        std::max(hasDirectKeys ? scene.instanceKeyTransforms.size() : 0u, maxGroupKeys);
+    const bool emitKeys = (outKeyTransforms != nullptr && numKeys >= 2u);
 
-    if (outKeyTransforms != nullptr && emitKeys) {
+    if (emitKeys) {
         outKeyTransforms->assign(numKeys, {});
     }
 
     outInstances->reserve(scene.instances.size());
+    std::vector<Mat4f> srcKeys;
+    if (emitKeys && hasDirectKeys && scene.instanceKeyTransforms.size() != numKeys) {
+        srcKeys.resize(scene.instanceKeyTransforms.size());
+    }
     for (size_t ii = 0u; ii < scene.instances.size(); ++ii) {
         HostInstanceDesc desc = scene.instances[ii];
         if (desc.materialOverride != kNoMaterialOverride) {
@@ -66,29 +78,32 @@ void FlattenInstanceHierarchies(const SceneData& scene, std::vector<HostInstance
         }
         outInstances->push_back(desc);
 
-        if (outKeyTransforms != nullptr && emitKeys) {
+        if (emitKeys) {
             if (hasDirectKeys) {
-                std::vector<Mat4f> srcKeys(scene.instanceKeyTransforms.size());
-                for (size_t k = 0u; k < scene.instanceKeyTransforms.size(); ++k) {
-                    srcKeys[k] = (ii < scene.instanceKeyTransforms[k].size())
-                                     ? scene.instanceKeyTransforms[k][ii]
-                                     : desc.objToWorld;
-                }
-                for (size_t k = 0u; k < numKeys; ++k) {
-                    (*outKeyTransforms)[k].push_back(SampleTransformKeys(srcKeys, k, numKeys));
-                }
-            } else if (hasDirectEnd) {
-                std::vector<Mat4f> srcKeys = {desc.objToWorld, scene.instanceEndTransforms[ii]};
-                for (size_t k = 0u; k < numKeys; ++k) {
-                    (*outKeyTransforms)[k].push_back(SampleTransformKeys(srcKeys, k, numKeys));
+                if (scene.instanceKeyTransforms.size() == numKeys) {
+                    for (size_t k = 0u; k < numKeys; ++k) {
+                        const Mat4f m = (ii < scene.instanceKeyTransforms[k].size())
+                                            ? scene.instanceKeyTransforms[k][ii]
+                                            : desc.objToWorld;
+                        (*outKeyTransforms)[k].push_back(m);
+                    }
+                } else {
+                    for (size_t k = 0u; k < scene.instanceKeyTransforms.size(); ++k) {
+                        srcKeys[k] = (ii < scene.instanceKeyTransforms[k].size())
+                                         ? scene.instanceKeyTransforms[k][ii]
+                                         : desc.objToWorld;
+                    }
+                    AnimatedTransform anim = AnimatedTransform::FromMatrices(srcKeys, 0.0f, 1.0f);
+                    for (size_t k = 0u; k < numKeys; ++k) {
+                        const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
+                        (*outKeyTransforms)[k].push_back(anim.Evaluate(u));
+                    }
                 }
             } else {
                 for (size_t k = 0u; k < numKeys; ++k) {
                     (*outKeyTransforms)[k].push_back(desc.objToWorld);
                 }
             }
-        } else if (outEndTransforms != nullptr && emitEnd) {
-            outEndTransforms->push_back(scene.instanceEndTransforms[ii]);
         }
     }
 
@@ -101,7 +116,7 @@ void FlattenInstanceHierarchies(const SceneData& scene, std::vector<HostInstance
 
     auto expandGroup = [&](auto& self, uint32_t groupIdx, const Mat4f& groupToWorld,
                            uint32_t parentMatOv, uint8_t parentVisMask, uint32_t parentObjIdOv,
-                           uint32_t depth, const std::vector<Mat4f>* rootKeys,
+                           uint32_t depth, const std::vector<Mat4f>* rootKeysAtNumKeys,
                            const Mat4f& localToRoot) -> void {
         if (groupIdx >= scene.instanceGroups.size() || depth >= kMaxHierarchyDepth ||
             visiting[groupIdx] != 0u) {
@@ -126,20 +141,17 @@ void FlattenInstanceHierarchies(const SceneData& scene, std::vector<HostInstance
             }
             outInstances->push_back(resolved);
 
-            if (outKeyTransforms != nullptr && emitKeys) {
-                Mat4f leafToRoot = localToRoot * leaf.objToWorld;
-                if (rootKeys != nullptr && rootKeys->size() >= 2u) {
+            if (emitKeys) {
+                if (rootKeysAtNumKeys != nullptr) {
+                    const Mat4f leafToRoot = localToRoot * leaf.objToWorld;
                     for (size_t k = 0u; k < numKeys; ++k) {
-                        Mat4f rootAtK = SampleTransformKeys(*rootKeys, k, numKeys);
-                        (*outKeyTransforms)[k].push_back(rootAtK * leafToRoot);
+                        (*outKeyTransforms)[k].push_back((*rootKeysAtNumKeys)[k] * leafToRoot);
                     }
                 } else {
                     for (size_t k = 0u; k < numKeys; ++k) {
                         (*outKeyTransforms)[k].push_back(resolved.objToWorld);
                     }
                 }
-            } else if (outEndTransforms != nullptr && emitEnd) {
-                outEndTransforms->push_back(resolved.objToWorld);
             }
         }
 
@@ -152,18 +164,27 @@ void FlattenInstanceHierarchies(const SceneData& scene, std::vector<HostInstance
             uint32_t childObjIdOv =
                 (parentObjIdOv != 0xFFFFFFFFu) ? parentObjIdOv : child.objectIdOverride;
             self(self, child.groupIdx, childToWorld, childMatOv, childVisMask, childObjIdOv,
-                 depth + 1u, rootKeys, childToRoot);
+                 depth + 1u, rootKeysAtNumKeys, childToRoot);
         }
 
         visiting[groupIdx] = 0u;
     };
 
     for (const HostGroupInstance& gi : scene.groupInstances) {
-        const std::vector<Mat4f>* rootKeys =
-            (gi.keyTransforms.size() >= 2u) ? &gi.keyTransforms : nullptr;
-        const Mat4f rootWorld = (rootKeys != nullptr) ? gi.keyTransforms.front() : gi.objToWorld;
+        const bool hasGroupKeys = (gi.keyTransforms.size() >= 2u);
+        const Mat4f rootWorld = hasGroupKeys ? gi.keyTransforms.front() : gi.objToWorld;
+        std::vector<Mat4f> resampledRootKeys;
+        const std::vector<Mat4f>* rootKeysAtNumKeys = nullptr;
+        if (emitKeys && hasGroupKeys) {
+            if (gi.keyTransforms.size() == numKeys) {
+                rootKeysAtNumKeys = &gi.keyTransforms;
+            } else {
+                resampledRootKeys = ResampleTransformKeys(gi.keyTransforms, numKeys);
+                rootKeysAtNumKeys = &resampledRootKeys;
+            }
+        }
         expandGroup(expandGroup, gi.groupIdx, rootWorld, gi.materialOverride, gi.visibilityMask,
-                    gi.objectIdOverride, 0u, rootKeys, Mat4f::Identity());
+                    gi.objectIdOverride, 0u, rootKeysAtNumKeys, Mat4f::Identity());
     }
 }
 
@@ -225,7 +246,7 @@ CameraParams AutoFrameCamera(const SceneData& scene) {
                 Point3f corner((mask & 1) ? bMax.x : bMin.x, (mask & 2) ? bMax.y : bMin.y,
                                (mask & 4) ? bMax.z : bMin.z);
                 if (vol != nullptr && vol->HasNonIdentityTransform()) {
-                    corner = TransformPoint3x4(vol->worldFromVolume, corner);
+                    corner = vol->worldFromVolume.TransformPoint(corner);
                 }
                 if (med.transformIdx >= 0 &&
                     static_cast<size_t>(med.transformIdx) < scene.mediumTransforms.size()) {

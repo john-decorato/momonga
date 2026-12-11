@@ -250,6 +250,32 @@ struct alignas(16) GpuMotionResources {
 static_assert(sizeof(GpuMotionResources) == 112, "GpuMotionResources must be 112 bytes");
 static_assert(alignof(GpuMotionResources) == 16, "GpuMotionResources must be 16-byte aligned");
 
+PBRT_HD void MultiplyAffine3x4(const float a[12], const float b[12], float out[12]) {
+    for (int r = 0; r < 3; ++r) {
+        const int rOff = r * 4;
+        for (int c = 0; c < 3; ++c) {
+            out[rOff + c] =
+                a[rOff + 0] * b[0 + c] + a[rOff + 1] * b[4 + c] + a[rOff + 2] * b[8 + c];
+        }
+        out[rOff + 3] = a[rOff + 0] * b[3] + a[rOff + 1] * b[7] + a[rOff + 2] * b[11] + a[rOff + 3];
+    }
+}
+
+PBRT_HD bool IsIdentityAffine3x4(const float m[12], float eps = 1e-6f) {
+    for (int i = 0; i < 12; ++i) {
+        float expected = (i == 0 || i == 5 || i == 10) ? 1.0f : 0.0f;
+        if (fabsf(m[i] - expected) > eps) {
+            return false;
+        }
+    }
+    return true;
+}
+
+PBRT_HD float Determinant3x3Affine3x4(const float m[12]) {
+    return m[0] * (m[5] * m[10] - m[6] * m[9]) - m[1] * (m[4] * m[10] - m[6] * m[8]) +
+           m[2] * (m[4] * m[9] - m[5] * m[8]);
+}
+
 PBRT_HD_NOINLINE void InvertAffine3x4(const float m[12], float inv[12]) {
     float c00 = m[5] * m[10] - m[6] * m[9];
     float c01 = m[6] * m[8] - m[4] * m[10];
@@ -345,43 +371,80 @@ struct TransformedRayPair {
     Vec3f d;
 };
 
-struct MotionNormalPair {
+struct MotionTriHit {
+    TriVerts verts;
     Normal3f ns;
     Normal3f ng;
 };
+
+struct MotionTriGeomNormals {
+    TriVerts verts;
+    TriNormals normals;
+};
+
+struct TriMotionKeyLerp {
+    float uNorm = 0.0f;
+    uint32_t k0 = 0u;
+    uint32_t k1 = 0u;
+    float frac = 0.0f;
+    bool hasKeyTable = false;
+};
+
+PBRT_HD bool TriMotionHasVertexDeform(const GpuMotionResources* motionRes) {
+    return motionRes != nullptr && (motionRes->GetTriMotionMode() != TriMotionMode::kNone ||
+                                    motionRes->hasBlasTriMotion != 0u);
+}
+
+PBRT_HD TriMotionKeyLerp ComputeTriMotionKeyLerp(const GpuMotionResources* __restrict__ motionRes,
+                                                 float rayTime) {
+    TriMotionKeyLerp kl{};
+    float span = fmaxf(1e-8f, motionRes->timeEnd - motionRes->timeStart);
+    kl.uNorm = Clamp((rayTime - motionRes->timeStart) / span, 0.0f, 1.0f);
+    if (motionRes->GetTriMotionMode() != TriMotionMode::kNone && motionRes->triKeyCount >= 2u) {
+        float uScaled = kl.uNorm * static_cast<float>(motionRes->triKeyCount - 1u);
+        uint32_t k0 = static_cast<uint32_t>(uScaled);
+        if (k0 >= motionRes->triKeyCount - 1u) k0 = motionRes->triKeyCount - 2u;
+        kl.k0 = k0;
+        kl.k1 = k0 + 1u;
+        kl.frac = Clamp(uScaled - static_cast<float>(k0), 0.0f, 1.0f);
+        kl.hasKeyTable = true;
+    }
+    return kl;
+}
+
+PBRT_HD TriVerts EvalMotionTriVertsWithKeyInline(const TriGeom& tg,
+                                                 const TriGeomMotion* __restrict__ triMotion,
+                                                 const GpuMotionResources* __restrict__ motionRes,
+                                                 uint32_t tIdx, const TriMotionKeyLerp& kl) {
+    TriVerts out{tg.v0, tg.v1, tg.v2};
+    if (kl.hasKeyTable && motionRes->triKeyVerts != nullptr &&
+        tg.origTriIdx < motionRes->triCount) {
+        out.v0 = Lerp(
+            kl.frac, motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(kl.k0, tg.origTriIdx, 0u)],
+            motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(kl.k1, tg.origTriIdx, 0u)]);
+        out.v1 = Lerp(
+            kl.frac, motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(kl.k0, tg.origTriIdx, 1u)],
+            motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(kl.k1, tg.origTriIdx, 1u)]);
+        out.v2 = Lerp(
+            kl.frac, motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(kl.k0, tg.origTriIdx, 2u)],
+            motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(kl.k1, tg.origTriIdx, 2u)]);
+    } else if (triMotion != nullptr && kl.uNorm > 0.0f) {
+        const TriGeomMotion& tm = triMotion[tIdx];
+        out.v0 += tm.dv0 * kl.uNorm;
+        out.v1 += tm.dv1 * kl.uNorm;
+        out.v2 += tm.dv2 * kl.uNorm;
+    }
+    return out;
+}
 
 PBRT_HD TriVerts EvalMotionTriVertsInline(const TriGeom* __restrict__ triGeom,
                                           const TriGeomMotion* __restrict__ triMotion,
                                           const GpuMotionResources* __restrict__ motionRes,
                                           uint32_t tIdx, float rayTime) {
     const TriGeom tg = triGeom[tIdx];
-    TriVerts out{tg.v0, tg.v1, tg.v2};
-    if (motionRes == nullptr) return out;
-    float span = fmaxf(1e-8f, motionRes->timeEnd - motionRes->timeStart);
-    float uNorm = Clamp((rayTime - motionRes->timeStart) / span, 0.0f, 1.0f);
-    if (motionRes->GetTriMotionMode() != TriMotionMode::kNone &&
-        motionRes->triKeyVerts != nullptr && tg.origTriIdx < motionRes->triCount) {
-        float uScaled = uNorm * static_cast<float>(motionRes->triKeyCount - 1u);
-        uint32_t k0 = static_cast<uint32_t>(uScaled);
-        if (k0 >= motionRes->triKeyCount - 1u) k0 = motionRes->triKeyCount - 2u;
-        uint32_t k1 = k0 + 1u;
-        float frac = Clamp(uScaled - static_cast<float>(k0), 0.0f, 1.0f);
-        out.v0 =
-            Lerp(frac, motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(k0, tg.origTriIdx, 0u)],
-                 motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(k1, tg.origTriIdx, 0u)]);
-        out.v1 =
-            Lerp(frac, motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(k0, tg.origTriIdx, 1u)],
-                 motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(k1, tg.origTriIdx, 1u)]);
-        out.v2 =
-            Lerp(frac, motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(k0, tg.origTriIdx, 2u)],
-                 motionRes->triKeyVerts[motionRes->TriKeyCornerIndex(k1, tg.origTriIdx, 2u)]);
-    } else if (triMotion != nullptr && uNorm > 0.0f) {
-        const TriGeomMotion& tm = triMotion[tIdx];
-        out.v0 += tm.dv0 * uNorm;
-        out.v1 += tm.dv1 * uNorm;
-        out.v2 += tm.dv2 * uNorm;
-    }
-    return out;
+    if (motionRes == nullptr) return TriVerts{tg.v0, tg.v1, tg.v2};
+    TriMotionKeyLerp kl = ComputeTriMotionKeyLerp(motionRes, rayTime);
+    return EvalMotionTriVertsWithKeyInline(tg, triMotion, motionRes, tIdx, kl);
 }
 
 PBRT_HD_NOINLINE TriVerts EvalMotionTriVerts(const TriGeom* __restrict__ triGeom,
@@ -391,42 +454,32 @@ PBRT_HD_NOINLINE TriVerts EvalMotionTriVerts(const TriGeom* __restrict__ triGeom
     return EvalMotionTriVertsInline(triGeom, triMotion, motionRes, tIdx, rayTime);
 }
 
-PBRT_HD TriNormals EvalMotionTriNormalsInline(const TriGeom* __restrict__ triGeom,
-                                              const TriShading* __restrict__ triShading,
-                                              const TriGeomMotion* __restrict__ triMotion,
-                                              const GpuMotionResources* __restrict__ motionRes,
-                                              uint32_t tIdx, float rayTime) {
-    const TriGeom tg0 = triGeom[tIdx];
-    const TriShading ts = triShading[tIdx];
+PBRT_HD TriNormals EvalMotionTriNormalsWithVertsInline(
+    const TriGeom& tg0, const TriShading& ts, const GpuMotionResources* __restrict__ motionRes,
+    uint32_t tIdx, const TriMotionKeyLerp& kl, const TriVerts& def) {
     TriNormals out{ts.n0, ts.n1, ts.n2, ts.geomNormal};
-    if (motionRes == nullptr) return out;
-    TriVerts def = EvalMotionTriVertsInline(triGeom, triMotion, motionRes, tIdx, rayTime);
-    float span = fmaxf(1e-8f, motionRes->timeEnd - motionRes->timeStart);
-    float uNorm = Clamp((rayTime - motionRes->timeStart) / span, 0.0f, 1.0f);
-    if (motionRes->GetTriMotionMode() != TriMotionMode::kNone &&
-        motionRes->triKeyNormals != nullptr && tg0.origTriIdx < motionRes->triCount) {
-        float uScaled = uNorm * static_cast<float>(motionRes->triKeyCount - 1u);
-        uint32_t k0 = static_cast<uint32_t>(uScaled);
-        if (k0 >= motionRes->triKeyCount - 1u) k0 = motionRes->triKeyCount - 2u;
-        uint32_t k1 = k0 + 1u;
-        float frac = Clamp(uScaled - static_cast<float>(k0), 0.0f, 1.0f);
-        Vec3f a0 = Lerp(
-            frac, motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(k0, tg0.origTriIdx, 0u)],
-            motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(k1, tg0.origTriIdx, 0u)]);
-        Vec3f a1 = Lerp(
-            frac, motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(k0, tg0.origTriIdx, 1u)],
-            motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(k1, tg0.origTriIdx, 1u)]);
-        Vec3f a2 = Lerp(
-            frac, motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(k0, tg0.origTriIdx, 2u)],
-            motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(k1, tg0.origTriIdx, 2u)]);
+    if (kl.hasKeyTable && motionRes->triKeyNormals != nullptr &&
+        tg0.origTriIdx < motionRes->triCount) {
+        Vec3f a0 =
+            Lerp(kl.frac,
+                 motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k0, tg0.origTriIdx, 0u)],
+                 motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k1, tg0.origTriIdx, 0u)]);
+        Vec3f a1 =
+            Lerp(kl.frac,
+                 motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k0, tg0.origTriIdx, 1u)],
+                 motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k1, tg0.origTriIdx, 1u)]);
+        Vec3f a2 =
+            Lerp(kl.frac,
+                 motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k0, tg0.origTriIdx, 2u)],
+                 motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k1, tg0.origTriIdx, 2u)]);
         if (LengthSquared(a0) > 1e-12f) out.n0 = Normalize(a0);
         if (LengthSquared(a1) > 1e-12f) out.n1 = Normalize(a1);
         if (LengthSquared(a2) > 1e-12f) out.n2 = Normalize(a2);
-    } else if (motionRes->triNormalMotion != nullptr && uNorm > 0.0f) {
+    } else if (motionRes->triNormalMotion != nullptr && kl.uNorm > 0.0f) {
         const TriNormalMotion& tnm = motionRes->triNormalMotion[tIdx];
-        Vec3f a0 = ts.n0 + tnm.dn0 * uNorm;
-        Vec3f a1 = ts.n1 + tnm.dn1 * uNorm;
-        Vec3f a2 = ts.n2 + tnm.dn2 * uNorm;
+        Vec3f a0 = ts.n0 + tnm.dn0 * kl.uNorm;
+        Vec3f a1 = ts.n1 + tnm.dn1 * kl.uNorm;
+        Vec3f a2 = ts.n2 + tnm.dn2 * kl.uNorm;
         if (LengthSquared(a0) > 1e-12f) out.n0 = Normalize(a0);
         if (LengthSquared(a1) > 1e-12f) out.n1 = Normalize(a1);
         if (LengthSquared(a2) > 1e-12f) out.n2 = Normalize(a2);
@@ -446,22 +499,38 @@ PBRT_HD TriNormals EvalMotionTriNormalsInline(const TriGeom* __restrict__ triGeo
     return out;
 }
 
-PBRT_HD_NOINLINE MotionNormalPair EvalMotionNormalPair(
-    const TriGeom* __restrict__ triGeom, const TriShading* __restrict__ triShading,
-    const TriGeomMotion* __restrict__ triMotion, const GpuMotionResources* __restrict__ motionRes,
-    uint32_t tIdx, float b1, float b2, float rayTime) {
-    TriNormals mn =
-        EvalMotionTriNormalsInline(triGeom, triShading, triMotion, motionRes, tIdx, rayTime);
+PBRT_HD_NOINLINE MotionTriHit EvalMotionTriHit(const TriGeom* __restrict__ triGeom,
+                                               const TriShading* __restrict__ triShading,
+                                               const TriGeomMotion* __restrict__ triMotion,
+                                               const GpuMotionResources* __restrict__ motionRes,
+                                               uint32_t tIdx, float b1, float b2, float rayTime) {
+    const TriGeom tg0 = triGeom[tIdx];
+    const TriShading ts = triShading[tIdx];
     float b0 = 1.0f - b1 - b2;
-    return {Normalize(b0 * mn.n0 + b1 * mn.n1 + b2 * mn.n2), mn.ng};
+    if (motionRes == nullptr) {
+        return {{tg0.v0, tg0.v1, tg0.v2},
+                Normalize(b0 * ts.n0 + b1 * ts.n1 + b2 * ts.n2),
+                ts.geomNormal};
+    }
+    TriMotionKeyLerp kl = ComputeTriMotionKeyLerp(motionRes, rayTime);
+    TriVerts def = EvalMotionTriVertsWithKeyInline(tg0, triMotion, motionRes, tIdx, kl);
+    TriNormals mn = EvalMotionTriNormalsWithVertsInline(tg0, ts, motionRes, tIdx, kl, def);
+    return {def, Normalize(b0 * mn.n0 + b1 * mn.n1 + b2 * mn.n2), mn.ng};
 }
 
-PBRT_HD_NOINLINE TriNormals EvalMotionTriNormals(const TriGeom* __restrict__ triGeom,
-                                                 const TriShading* __restrict__ triShading,
-                                                 const TriGeomMotion* __restrict__ triMotion,
-                                                 const GpuMotionResources* __restrict__ motionRes,
-                                                 uint32_t tIdx, float rayTime) {
-    return EvalMotionTriNormalsInline(triGeom, triShading, triMotion, motionRes, tIdx, rayTime);
+PBRT_HD_NOINLINE MotionTriGeomNormals EvalMotionTriGeomNormals(
+    const TriGeom* __restrict__ triGeom, const TriShading* __restrict__ triShading,
+    const TriGeomMotion* __restrict__ triMotion, const GpuMotionResources* __restrict__ motionRes,
+    uint32_t tIdx, float rayTime) {
+    const TriGeom tg0 = triGeom[tIdx];
+    const TriShading ts = triShading[tIdx];
+    if (motionRes == nullptr) {
+        return {{tg0.v0, tg0.v1, tg0.v2}, {ts.n0, ts.n1, ts.n2, ts.geomNormal}};
+    }
+    TriMotionKeyLerp kl = ComputeTriMotionKeyLerp(motionRes, rayTime);
+    TriVerts def = EvalMotionTriVertsWithKeyInline(tg0, triMotion, motionRes, tIdx, kl);
+    TriNormals mn = EvalMotionTriNormalsWithVertsInline(tg0, ts, motionRes, tIdx, kl, def);
+    return {def, mn};
 }
 
 PBRT_HD bool InstanceHasMotionKeys(const GpuMotionResources* motionRes, uint32_t canonicalInstId) {

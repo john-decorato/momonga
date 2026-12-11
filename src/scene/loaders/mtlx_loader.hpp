@@ -9,7 +9,7 @@ namespace pbrt {
 
 struct SceneData;
 
-struct MaterialXDisplacement {
+struct MaterialDisplacementDesc {
     std::string mapPath;
     float scale = 1.0f;
     float midlevel = 0.0f;
@@ -17,6 +17,8 @@ struct MaterialXDisplacement {
     bool vectorObjectSpace = false;
     bool valid = false;
 };
+
+using MaterialXDisplacement = MaterialDisplacementDesc;
 
 struct MaterialXResult {
     GpuMaterial material{};
@@ -29,9 +31,6 @@ bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat,
                          std::vector<GpuMaterial>* outMaterials = nullptr,
                          GpuMaterialExt* outExt = nullptr,
                          MaterialXDisplacement* outDisp = nullptr);
-bool LoadMaterialXFile(const std::string& path, GpuMaterial* outMat,
-                       std::vector<GpuMaterial>* outMaterials = nullptr,
-                       GpuMaterialExt* outExt = nullptr, MaterialXDisplacement* outDisp = nullptr);
 
 bool LoadMaterialXString(const std::string& xmlContent, MaterialXResult* outResult);
 bool LoadMaterialXFile(const std::string& path, MaterialXResult* outResult);

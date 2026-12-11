@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <utility>
 
 namespace pbrt {
 
@@ -55,7 +56,7 @@ OptixImage2D MakeFloat2Image(float* ptr, uint32_t w, uint32_t h) {
 } // namespace
 
 struct OptixDenoiserWrapper::Impl {
-    OptixDeviceContext context = nullptr; // Shared via OptixBackend::AcquireSharedOptixContext()
+    SharedOptixContext context;
     OptixDenoiser spatialDenoiser = nullptr;
     OptixDenoiser temporalDenoiser = nullptr;
     size_t stateSize = 0;
@@ -88,7 +89,14 @@ void OptixDenoiserWrapper::Shutdown() {
             optixDenoiserDestroy(impl_->temporalDenoiser);
             impl_->temporalDenoiser = nullptr;
         }
-        impl_->context = nullptr;
+        impl_->dState.Free();
+        impl_->dScratch.Free();
+        impl_->dAvgColor.Free();
+        impl_->dPrevDenoised.Free();
+        for (auto& guide : impl_->dInternalGuide) {
+            guide.Free();
+        }
+        impl_->context.reset();
         delete impl_;
         impl_ = nullptr;
     }
@@ -98,6 +106,10 @@ void OptixDenoiserWrapper::Shutdown() {
     cachedTemporal_ = false;
 }
 
+SharedOptixContext OptixDenoiserWrapper::SharedContext() const {
+    return (impl_ != nullptr) ? impl_->context : SharedOptixContext{};
+}
+
 void OptixDenoiserWrapper::ResetTemporalHistory() {
     if (impl_ != nullptr) {
         impl_->hasTemporalHistory = false;
@@ -105,22 +117,23 @@ void OptixDenoiserWrapper::ResetTemporalHistory() {
     }
 }
 
-bool OptixDenoiserWrapper::Initialize() {
+bool OptixDenoiserWrapper::Initialize(SharedOptixContext sharedContext) {
     if (initialized_) return true;
-    OptixDeviceContext sharedCtx =
-        reinterpret_cast<OptixDeviceContext>(OptixBackend::AcquireSharedOptixContext());
-    if (sharedCtx == nullptr) {
+    if (!sharedContext) {
+        sharedContext = OptixBackend::AcquireSharedOptixContext();
+    }
+    if (!sharedContext) {
         return false;
     }
 
     impl_ = new Impl();
-    impl_->context = sharedCtx;
+    impl_->context = std::move(sharedContext);
 
     OptixDenoiserOptions opts{};
     opts.guideAlbedo = 1u;
     opts.guideNormal = 1u;
     opts.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
-    if (!OPTIX_DN_OK(optixDenoiserCreate(impl_->context, OPTIX_DENOISER_MODEL_KIND_AOV, &opts,
+    if (!OPTIX_DN_OK(optixDenoiserCreate(impl_->context.get(), OPTIX_DENOISER_MODEL_KIND_AOV, &opts,
                                          &impl_->spatialDenoiser))) {
         Shutdown();
         return false;
@@ -132,15 +145,16 @@ bool OptixDenoiserWrapper::Initialize() {
 }
 
 bool OptixDenoiserWrapper::EnsureTemporalCreated() {
-    if (impl_ == nullptr || impl_->context == nullptr) return false;
+    if (impl_ == nullptr || !impl_->context) return false;
     if (impl_->temporalDenoiser != nullptr) return true;
 
     OptixDenoiserOptions opts{};
     opts.guideAlbedo = 1u;
     opts.guideNormal = 1u;
     opts.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
-    if (!OPTIX_DN_OK(optixDenoiserCreate(impl_->context, OPTIX_DENOISER_MODEL_KIND_TEMPORAL_AOV,
-                                         &opts, &impl_->temporalDenoiser))) {
+    if (!OPTIX_DN_OK(optixDenoiserCreate(impl_->context.get(),
+                                         OPTIX_DENOISER_MODEL_KIND_TEMPORAL_AOV, &opts,
+                                         &impl_->temporalDenoiser))) {
         return false;
     }
     return true;

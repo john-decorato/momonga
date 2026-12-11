@@ -1,30 +1,12 @@
 #include "lights/env_map.hpp"
-#include "core/io_utils.hpp"
 
 #include "core/cuda_check.cuh"
 #include "lights/light_bvh_builder.hpp"
-
-#include <stb_image.h>
-
-#define TINYEXR_USE_MINIZ 1
-#define TINYEXR_IMPLEMENTATION
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4702)
-#endif
-#include <tinyexr.h>
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
+#include "scene/texture.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
 
 namespace pbrt {
 
@@ -72,118 +54,7 @@ Mat4f OrthonormalizeUpper3x3(const Mat4f& src) {
 
 bool LoadEnvMapFromFile(const std::string& path, HostEnvMap* out) {
     if (out == nullptr) return false;
-    std::string ext = LowerExtension(path);
-
-    if (ext == ".exr") {
-        float* rgba = nullptr;
-        int w = 0;
-        int h = 0;
-        const char* err = nullptr;
-        int ret = LoadEXR(&rgba, &w, &h, path.c_str(), &err);
-        if (ret != TINYEXR_SUCCESS || rgba == nullptr || w <= 0 || h <= 0) {
-            std::fprintf(stderr, "[EnvMap] Failed to load EXR %s: %s\n", path.c_str(),
-                         err ? err : "unknown");
-            if (err != nullptr) FreeEXRErrorMessage(err);
-            return false;
-        }
-        out->width = static_cast<uint32_t>(w);
-        out->height = static_cast<uint32_t>(h);
-        size_t count = static_cast<size_t>(w) * h * 4;
-        out->rgbaFloat.assign(rgba, rgba + count);
-        std::free(rgba);
-        for (size_t i = 0; i < count; ++i) {
-            if (!std::isfinite(out->rgbaFloat[i]) || out->rgbaFloat[i] < 0.0f) {
-                out->rgbaFloat[i] = 0.0f;
-            }
-        }
-        return true;
-    }
-
-    if (ext == ".pfm") {
-        std::ifstream ifs(path, std::ios::binary);
-        if (!ifs) {
-            std::fprintf(stderr, "[EnvMap] Failed to open PFM %s\n", path.c_str());
-            return false;
-        }
-        std::string magic;
-        int w = 0;
-        int h = 0;
-        float scale = 0.0f;
-        if (!(ifs >> magic >> w >> h >> scale) || (magic != "PF" && magic != "Pf") || w <= 0 ||
-            h <= 0 || scale == 0.0f) {
-            std::fprintf(stderr, "[EnvMap] Invalid PFM header in %s\n", path.c_str());
-            return false;
-        }
-        char ws = 0;
-        ifs.get(ws);
-        const int ch = (magic == "PF") ? 3 : 1;
-        const size_t rawCount = static_cast<size_t>(w) * static_cast<size_t>(h) * ch;
-        std::vector<uint32_t> rawWords(rawCount);
-        ifs.read(reinterpret_cast<char*>(rawWords.data()),
-                 static_cast<std::streamsize>(rawCount * sizeof(uint32_t)));
-        if (!ifs) {
-            std::fprintf(stderr, "[EnvMap] Truncated PFM pixel data in %s\n", path.c_str());
-            return false;
-        }
-        const bool bigEndian = (scale > 0.0f);
-        const float absScale = std::fabs(scale);
-        out->width = static_cast<uint32_t>(w);
-        out->height = static_cast<uint32_t>(h);
-        out->rgbaFloat.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-        auto readPfmFloat = [&](uint32_t word) -> float {
-            if (bigEndian) {
-                word = ((word & 0xFF000000u) >> 24u) | ((word & 0x00FF0000u) >> 8u) |
-                       ((word & 0x0000FF00u) << 8u) | ((word & 0x000000FFu) << 24u);
-            }
-            float v = 0.0f;
-            std::memcpy(&v, &word, sizeof(float));
-            v *= absScale;
-            return (std::isfinite(v) && v > 0.0f) ? v : 0.0f;
-        };
-        for (int y = 0; y < h; ++y) {
-            // PFM stores scanlines bottom-to-top; HostEnvMap expects top-to-bottom
-            int dstY = h - 1 - y;
-            for (int x = 0; x < w; ++x) {
-                size_t srcBase =
-                    (static_cast<size_t>(y) * static_cast<size_t>(w) + static_cast<size_t>(x)) * ch;
-                size_t dstBase =
-                    (static_cast<size_t>(dstY) * static_cast<size_t>(w) + static_cast<size_t>(x)) *
-                    4u;
-                float r = readPfmFloat(rawWords[srcBase]);
-                float g = (ch == 3) ? readPfmFloat(rawWords[srcBase + 1u]) : r;
-                float b = (ch == 3) ? readPfmFloat(rawWords[srcBase + 2u]) : r;
-                out->rgbaFloat[dstBase + 0u] = r;
-                out->rgbaFloat[dstBase + 1u] = g;
-                out->rgbaFloat[dstBase + 2u] = b;
-                out->rgbaFloat[dstBase + 3u] = 1.0f;
-            }
-        }
-        return true;
-    }
-
-    // Radiance .hdr (or fallback via stbi_loadf)
-    int w = 0;
-    int h = 0;
-    int comp = 0;
-    stbi_set_flip_vertically_on_load(0);
-    float* data = stbi_loadf(path.c_str(), &w, &h, &comp, 4);
-    if (data == nullptr || w <= 0 || h <= 0) {
-        std::fprintf(stderr, "[EnvMap] Failed to load HDR %s: %s\n", path.c_str(),
-                     stbi_failure_reason() ? stbi_failure_reason() : "unknown");
-        if (data != nullptr) stbi_image_free(data);
-        return false;
-    }
-    out->width = static_cast<uint32_t>(w);
-    out->height = static_cast<uint32_t>(h);
-    size_t count = static_cast<size_t>(w) * h * 4;
-    out->rgbaFloat.assign(data, data + count);
-    stbi_image_free(data);
-    for (size_t i = 0; i < count; ++i) {
-        if (!std::isfinite(out->rgbaFloat[i]) || out->rgbaFloat[i] < 0.0f) {
-            out->rgbaFloat[i] = 0.0f;
-        }
-    }
-    return true;
+    return LoadFloatImageFromFile(path, &out->width, &out->height, &out->rgbaFloat, true);
 }
 
 EnvMapResource::~EnvMapResource() {
@@ -214,10 +85,10 @@ void EnvMapResource::Clear() {
 void EnvMapResource::UpdateWorldToLight() {
     Mat4f composed = baseLightToWorld_ * Mat4f::Rotate(rotDeg_, Vec3f(0.0f, 1.0f, 0.0f));
     for (int r = 0; r < 3; ++r) {
-        worldToLight_[r * 4 + 0] = composed(0, r);
-        worldToLight_[r * 4 + 1] = composed(1, r);
-        worldToLight_[r * 4 + 2] = composed(2, r);
-        worldToLight_[r * 4 + 3] = 0.0f;
+        worldToLight_(r, 0) = composed(0, r);
+        worldToLight_(r, 1) = composed(1, r);
+        worldToLight_(r, 2) = composed(2, r);
+        worldToLight_(r, 3) = 0.0f;
     }
 }
 
@@ -361,20 +232,6 @@ void EnvMapResource::BuildAndUpload(const HostEnvMap& env, float intensity, floa
     valid_ = true;
 }
 
-DeviceEnvMapView EnvMapResource::View() const {
-    DeviceEnvMapView v;
-    v.texObj = texObj_;
-    v.aliasTable = dAliasTable_.Data();
-    v.sampleW = sampleW_;
-    v.sampleH = sampleH_;
-    v.tint = EffectiveTint();
-    for (int i = 0; i < 12; ++i) {
-        v.worldToLight[i] = worldToLight_[i];
-    }
-    v.valid = valid_;
-    return v;
-}
-
 GpuInfiniteLight EnvMapResource::ToGpuInfiniteLight(float selectionPmf, float sceneRadius,
                                                     uint32_t flags) const {
     GpuInfiniteLight il{};
@@ -384,9 +241,7 @@ GpuInfiniteLight EnvMapResource::ToGpuInfiniteLight(float selectionPmf, float sc
     il.sampleH = sampleH_;
     il.tint = EffectiveTint();
     il.selectionPmf = selectionPmf;
-    for (int i = 0; i < 12; ++i) {
-        il.worldToLight[i] = worldToLight_[i];
-    }
+    worldToLight_.CopyTo(il.worldToLight);
     il.flags = flags;
     il.skyIntensity = 1.0f;
     il.power = TotalFlux(sceneRadius);

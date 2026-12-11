@@ -70,26 +70,16 @@ float Fbm3D(float x, float y, float z, uint32_t seed, int octaves = 4) {
     return sum;
 }
 
-void MultiplyAffine3x4(const float a[12], const float b[12], float out[12]) {
-    for (int r = 0; r < 3; ++r) {
-        const int rOff = r * 4;
-        for (int c = 0; c < 3; ++c) {
-            out[rOff + c] =
-                a[rOff + 0] * b[0 + c] + a[rOff + 1] * b[4 + c] + a[rOff + 2] * b[8 + c];
-        }
-        out[rOff + 3] = a[rOff + 0] * b[3] + a[rOff + 1] * b[7] + a[rOff + 2] * b[11] + a[rOff + 3];
-    }
-}
-
-void BuildScalarChannelBricks(const std::vector<float>& values, uint32_t nx, uint32_t ny,
-                              uint32_t nz, uint32_t bx, uint32_t by, uint32_t bz, bool sparse,
-                              std::vector<int32_t>* brickTables, std::vector<uint16_t>* brickPool,
-                              int32_t* outTableOffset, float* outValScale,
-                              uint32_t* outAllocatedBricks, uint32_t* outTotalBricks) {
+template <uint32_t kComps>
+void BuildChannelBricks(const std::vector<float>& values, uint32_t nx, uint32_t ny, uint32_t nz,
+                        uint32_t bx, uint32_t by, uint32_t bz, bool sparse,
+                        std::vector<int32_t>* brickTables, std::vector<uint16_t>* brickPool,
+                        int32_t* outTableOffset, float* outValScale, uint32_t* outAllocatedBricks,
+                        uint32_t* outTotalBricks) {
     *outTableOffset = -1;
     *outValScale = 1.0f;
     const size_t totalVoxels = static_cast<size_t>(nx) * ny * nz;
-    if (values.size() != totalVoxels || totalVoxels == 0u) return;
+    if (values.size() != totalVoxels * kComps || totalVoxels == 0u) return;
 
     float maxAbs = 0.0f;
     for (float v : values) {
@@ -105,10 +95,10 @@ void BuildScalarChannelBricks(const std::vector<float>& values, uint32_t nx, uin
     const int32_t tableOffset = static_cast<int32_t>(brickTables->size());
     brickTables->resize(brickTables->size() + numBricks, -1);
     if (outTotalBricks != nullptr) {
-        *outTotalBricks += static_cast<uint32_t>(numBricks);
+        *outTotalBricks += static_cast<uint32_t>(numBricks * kComps);
     }
 
-    std::vector<uint16_t> tempBrick(kVolumeBrickStride, 0u);
+    std::vector<uint16_t> tempBricks(static_cast<size_t>(kVolumeBrickStride) * kComps, 0u);
     for (uint32_t bcz = 0u; bcz < bz; ++bcz) {
         for (uint32_t bcy = 0u; bcy < by; ++bcy) {
             for (uint32_t bcx = 0u; bcx < bx; ++bcx) {
@@ -120,95 +110,20 @@ void BuildScalarChannelBricks(const std::vector<float>& values, uint32_t nx, uin
                         const size_t rowBase = (static_cast<size_t>(gz) * ny + gy) * nx;
                         for (uint32_t lx = 0u; lx < kVolumeBrickPaddedDim; ++lx) {
                             const uint32_t gx = std::min(bcx * kVolumeBrickDim + lx, nx - 1u);
-                            float raw = values[rowBase + gx];
-                            if (!std::isfinite(raw)) raw = 0.0f;
-                            if (std::fabs(raw) > 1e-6f) {
-                                anyNonZero = true;
-                            }
+                            const size_t vOff = (rowBase + gx) * kComps;
                             const size_t localIdx =
                                 (static_cast<size_t>(lz) * kVolumeBrickPaddedDim + ly) *
                                     kVolumeBrickPaddedDim +
                                 lx;
-                            tempBrick[localIdx] = VolumeFloatToHalf(raw * invScale);
-                        }
-                    }
-                }
-                if (!anyNonZero) continue;
-                const int32_t brickIdx =
-                    static_cast<int32_t>(brickPool->size() / kVolumeBrickStride);
-                brickPool->insert(brickPool->end(), tempBrick.begin(), tempBrick.end());
-                const size_t bFlat = (static_cast<size_t>(bcz) * by + bcy) * bx + bcx;
-                (*brickTables)[static_cast<size_t>(tableOffset) + bFlat] = brickIdx;
-                if (outAllocatedBricks != nullptr) {
-                    ++(*outAllocatedBricks);
-                }
-            }
-        }
-    }
-
-    *outTableOffset = tableOffset;
-    *outValScale = valScale;
-}
-
-void BuildVec3ChannelBricks(const std::vector<float>& values, uint32_t nx, uint32_t ny, uint32_t nz,
-                            uint32_t bx, uint32_t by, uint32_t bz, bool sparse,
-                            std::vector<int32_t>* brickTables, std::vector<uint16_t>* brickPool,
-                            int32_t* outTableOffset, float* outValScale,
-                            uint32_t* outAllocatedBricks, uint32_t* outTotalBricks) {
-    *outTableOffset = -1;
-    *outValScale = 1.0f;
-    const size_t totalVoxels = static_cast<size_t>(nx) * ny * nz;
-    if (values.size() != totalVoxels * 3u || totalVoxels == 0u) return;
-
-    float maxAbs = 0.0f;
-    for (float v : values) {
-        if (std::isfinite(v)) {
-            maxAbs = std::max(maxAbs, std::fabs(v));
-        }
-    }
-    if (maxAbs <= 1e-6f) return;
-
-    const float valScale = maxAbs;
-    const float invScale = 1.0f / valScale;
-    const size_t numBricks = static_cast<size_t>(bx) * by * bz;
-    const int32_t tableOffset = static_cast<int32_t>(brickTables->size());
-    brickTables->resize(brickTables->size() + numBricks, -1);
-    if (outTotalBricks != nullptr) {
-        *outTotalBricks += static_cast<uint32_t>(numBricks * 3u);
-    }
-
-    std::vector<uint16_t> tempBricks(static_cast<size_t>(kVolumeBrickStride) * 3u, 0u);
-    for (uint32_t bcz = 0u; bcz < bz; ++bcz) {
-        for (uint32_t bcy = 0u; bcy < by; ++bcy) {
-            for (uint32_t bcx = 0u; bcx < bx; ++bcx) {
-                bool anyNonZero = !sparse;
-                for (uint32_t lz = 0u; lz < kVolumeBrickPaddedDim; ++lz) {
-                    const uint32_t gz = std::min(bcz * kVolumeBrickDim + lz, nz - 1u);
-                    for (uint32_t ly = 0u; ly < kVolumeBrickPaddedDim; ++ly) {
-                        const uint32_t gy = std::min(bcy * kVolumeBrickDim + ly, ny - 1u);
-                        const size_t rowBase = (static_cast<size_t>(gz) * ny + gy) * nx;
-                        for (uint32_t lx = 0u; lx < kVolumeBrickPaddedDim; ++lx) {
-                            const uint32_t gx = std::min(bcx * kVolumeBrickDim + lx, nx - 1u);
-                            const size_t vOff = (rowBase + gx) * 3u;
-                            float vx = values[vOff + 0u];
-                            float vy = values[vOff + 1u];
-                            float vz = values[vOff + 2u];
-                            if (!std::isfinite(vx)) vx = 0.0f;
-                            if (!std::isfinite(vy)) vy = 0.0f;
-                            if (!std::isfinite(vz)) vz = 0.0f;
-                            if (std::fabs(vx) > 1e-6f || std::fabs(vy) > 1e-6f ||
-                                std::fabs(vz) > 1e-6f) {
-                                anyNonZero = true;
+                            for (uint32_t c = 0u; c < kComps; ++c) {
+                                float raw = values[vOff + c];
+                                if (!std::isfinite(raw)) raw = 0.0f;
+                                if (std::fabs(raw) > 1e-6f) {
+                                    anyNonZero = true;
+                                }
+                                tempBricks[static_cast<size_t>(c) * kVolumeBrickStride + localIdx] =
+                                    FloatToHalf(raw * invScale);
                             }
-                            const size_t localIdx =
-                                (static_cast<size_t>(lz) * kVolumeBrickPaddedDim + ly) *
-                                    kVolumeBrickPaddedDim +
-                                lx;
-                            tempBricks[localIdx] = VolumeFloatToHalf(vx * invScale);
-                            tempBricks[kVolumeBrickStride + localIdx] =
-                                VolumeFloatToHalf(vy * invScale);
-                            tempBricks[static_cast<size_t>(2u) * kVolumeBrickStride + localIdx] =
-                                VolumeFloatToHalf(vz * invScale);
                         }
                     }
                 }
@@ -219,7 +134,7 @@ void BuildVec3ChannelBricks(const std::vector<float>& values, uint32_t nx, uint3
                 const size_t bFlat = (static_cast<size_t>(bcz) * by + bcy) * bx + bcx;
                 (*brickTables)[static_cast<size_t>(tableOffset) + bFlat] = brickIdx;
                 if (outAllocatedBricks != nullptr) {
-                    *outAllocatedBricks += 3u;
+                    *outAllocatedBricks += kComps;
                 }
             }
         }
@@ -232,24 +147,12 @@ void BuildVec3ChannelBricks(const std::vector<float>& values, uint32_t nx, uint3
 } // namespace
 
 bool HostVolumeGrid::HasNonIdentityTransform() const {
-    static constexpr float kIdentity[12] = {
-        1.0f, 0.0f, 0.0f, 0.0f, //
-        0.0f, 1.0f, 0.0f, 0.0f, //
-        0.0f, 0.0f, 1.0f, 0.0f,
-    };
-    for (int i = 0; i < 12; ++i) {
-        if (std::fabs(worldFromVolume[i] - kIdentity[i]) > 1e-6f) {
-            return true;
-        }
-    }
-    return false;
+    return !IsIdentityAffine3x4(worldFromVolume.Data());
 }
 
-GpuMediumTransform MakeGpuMediumTransformFrom3x4(const float localToWorld[12]) {
+GpuMediumTransform MakeGpuMediumTransformFrom3x4(const Affine3x4& localToWorld) {
     GpuMediumTransform xf{};
-    for (int i = 0; i < 12; ++i) {
-        xf.localToWorld[i] = localToWorld[i];
-    }
+    localToWorld.CopyTo(xf.localToWorld);
     InvertAffine3x4(xf.localToWorld, xf.worldToLocal);
     return xf;
 }
@@ -396,7 +299,7 @@ bool SaveVolFile(const std::string& path, const HostVolumeGrid& grid, int32_t en
     } else if (encoding == 2) {
         std::vector<uint16_t> halfBuf(interleaved.size());
         for (size_t i = 0; i < interleaved.size(); ++i) {
-            halfBuf[i] = VolumeFloatToHalf(interleaved[i]);
+            halfBuf[i] = FloatToHalf(interleaved[i]);
         }
         out.write(reinterpret_cast<const char*>(halfBuf.data()),
                   static_cast<std::streamsize>(halfBuf.size() * sizeof(uint16_t)));
@@ -454,7 +357,7 @@ bool LoadVolFile(const std::string& path, HostVolumeGrid* outGrid) {
                 static_cast<std::streamsize>(totalScalars * sizeof(uint16_t)));
         if (!in.good()) return false;
         for (size_t i = 0; i < totalScalars; ++i) {
-            raw[i] = VolumeHalfToFloat(halfBuf[i]);
+            raw[i] = HalfToFloat(halfBuf[i]);
         }
     } else {
         std::vector<uint8_t> u8Buf(totalScalars);
@@ -568,25 +471,25 @@ void BuildHostSparseVolumes(const std::vector<HostVolumeGrid>& volumes,
         desc.by = (g.ny + kVolumeBrickDim - 1u) / kVolumeBrickDim;
         desc.bz = (g.nz + kVolumeBrickDim - 1u) / kVolumeBrickDim;
 
-        BuildScalarChannelBricks(g.density, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
-                                 &outData->brickTables, &outData->brickPool,
-                                 &desc.densityTableOffset, &desc.densityValScale,
-                                 &outData->allocatedBricks, &outData->totalBricks);
-        BuildScalarChannelBricks(g.temperature, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz,
-                                 g.sparse, &outData->brickTables, &outData->brickPool,
-                                 &desc.tempTableOffset, &desc.tempValScale,
-                                 &outData->allocatedBricks, &outData->totalBricks);
-        BuildVec3ChannelBricks(g.albedo, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
+        BuildChannelBricks<1u>(g.density, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
+                               &outData->brickTables, &outData->brickPool, &desc.densityTableOffset,
+                               &desc.densityValScale, &outData->allocatedBricks,
+                               &outData->totalBricks);
+        BuildChannelBricks<1u>(g.temperature, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
+                               &outData->brickTables, &outData->brickPool, &desc.tempTableOffset,
+                               &desc.tempValScale, &outData->allocatedBricks,
+                               &outData->totalBricks);
+        BuildChannelBricks<3u>(g.albedo, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
                                &outData->brickTables, &outData->brickPool, &desc.albedoTableOffset,
                                &desc.albedoValScale, &outData->allocatedBricks,
                                &outData->totalBricks);
-        BuildVec3ChannelBricks(g.velocity, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
+        BuildChannelBricks<3u>(g.velocity, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
                                &outData->brickTables, &outData->brickPool,
                                &desc.velocityTableOffset, &desc.velocityValScale,
                                &outData->allocatedBricks, &outData->totalBricks);
-        BuildScalarChannelBricks(g.gGrid, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
-                                 &outData->brickTables, &outData->brickPool, &desc.gTableOffset,
-                                 &desc.gValScale, &outData->allocatedBricks, &outData->totalBricks);
+        BuildChannelBricks<1u>(g.gGrid, g.nx, g.ny, g.nz, desc.bx, desc.by, desc.bz, g.sparse,
+                               &outData->brickTables, &outData->brickPool, &desc.gTableOffset,
+                               &desc.gValScale, &outData->allocatedBricks, &outData->totalBricks);
 
         if (desc.albedoTableOffset >= 0) {
             outData->maxAlbedoScales[v] = std::max(1.0f, desc.albedoValScale);
@@ -728,9 +631,9 @@ void GpuVolumeSet::BuildAndUpload(const std::vector<HostVolumeGrid>& volumes,
                     static_cast<size_t>(m.transformIdx) < finalTransforms.size()) {
                     MultiplyAffine3x4(
                         finalTransforms[static_cast<size_t>(m.transformIdx)].localToWorld,
-                        vol.worldFromVolume, combined.localToWorld);
+                        vol.worldFromVolume.Data(), combined.localToWorld);
                 } else {
-                    std::memcpy(combined.localToWorld, vol.worldFromVolume, sizeof(float) * 12u);
+                    vol.worldFromVolume.CopyTo(combined.localToWorld);
                 }
                 InvertAffine3x4(combined.localToWorld, combined.worldToLocal);
                 m.transformIdx = static_cast<int32_t>(finalTransforms.size());
@@ -768,9 +671,8 @@ void GpuVolumeSet::BuildAndUpload(const std::vector<HostVolumeGrid>& volumes,
 
         float detScale = 1.0f;
         if (m.transformIdx >= 0 && static_cast<size_t>(m.transformIdx) < finalTransforms.size()) {
-            const float* a = finalTransforms[static_cast<size_t>(m.transformIdx)].localToWorld;
-            float det = a[0] * (a[5] * a[10] - a[6] * a[9]) - a[1] * (a[4] * a[10] - a[6] * a[8]) +
-                        a[2] * (a[4] * a[9] - a[5] * a[8]);
+            float det = Determinant3x3Affine3x4(
+                finalTransforms[static_cast<size_t>(m.transformIdx)].localToWorld);
             detScale = std::max(1e-6f, std::fabs(det));
         }
 

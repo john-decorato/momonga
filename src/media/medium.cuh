@@ -193,26 +193,18 @@ PBRT_HD Point3f MediumLocalToWorldPoint(const GpuMediumTransform& xf, const Poin
     return TransformPoint3x4(xf.localToWorld, pLocal);
 }
 
-PBRT_HD float VolumeHalfToFloat(uint16_t h) {
-    return HalfToFloat(h);
-}
-
-PBRT_HD uint16_t VolumeFloatToHalf(float f) {
-    return FloatToHalf(f);
-}
-
 PBRT_HD float SampleSparseBrickTrilinear(const uint16_t* brickPool, int32_t brickIdx, uint32_t lx,
                                          uint32_t ly, uint32_t lz, float fx, float fy, float fz) {
     const uint16_t* b = brickPool + static_cast<size_t>(brickIdx) * kVolumeBrickStride;
     const uint32_t base = (lz * kVolumeBrickPaddedDim + ly) * kVolumeBrickPaddedDim + lx;
-    float c000 = VolumeHalfToFloat(b[base]);
-    float c100 = VolumeHalfToFloat(b[base + 1u]);
-    float c010 = VolumeHalfToFloat(b[base + 9u]);
-    float c110 = VolumeHalfToFloat(b[base + 10u]);
-    float c001 = VolumeHalfToFloat(b[base + 81u]);
-    float c101 = VolumeHalfToFloat(b[base + 82u]);
-    float c011 = VolumeHalfToFloat(b[base + 90u]);
-    float c111 = VolumeHalfToFloat(b[base + 91u]);
+    float c000 = HalfToFloat(b[base]);
+    float c100 = HalfToFloat(b[base + 1u]);
+    float c010 = HalfToFloat(b[base + 9u]);
+    float c110 = HalfToFloat(b[base + 10u]);
+    float c001 = HalfToFloat(b[base + 81u]);
+    float c101 = HalfToFloat(b[base + 82u]);
+    float c011 = HalfToFloat(b[base + 90u]);
+    float c111 = HalfToFloat(b[base + 91u]);
     float x00 = c000 + fx * (c100 - c000);
     float x10 = c010 + fx * (c110 - c010);
     float x01 = c001 + fx * (c101 - c001);
@@ -222,12 +214,22 @@ PBRT_HD float SampleSparseBrickTrilinear(const uint16_t* brickPool, int32_t bric
     return y0 + fz * (y1 - y0);
 }
 
-PBRT_HD float SampleSparseVolumeScalar(const GpuSparseVolumeDesc& desc, const int32_t* brickTables,
-                                       const uint16_t* brickPool, int32_t tableOffset,
-                                       float valScale, const Vec3f& uvw) {
+struct SparseVolumeLookup {
+    int32_t brick = -1;
+    uint32_t lx = 0u;
+    uint32_t ly = 0u;
+    uint32_t lz = 0u;
+    float fx = 0.0f;
+    float fy = 0.0f;
+    float fz = 0.0f;
+};
+
+PBRT_HD bool ResolveSparseVolumeBrick(const GpuSparseVolumeDesc& desc, const int32_t* brickTables,
+                                      const uint16_t* brickPool, int32_t tableOffset,
+                                      const Vec3f& uvw, SparseVolumeLookup* out) {
     if (tableOffset < 0 || brickTables == nullptr || brickPool == nullptr || desc.nx == 0u ||
         desc.ny == 0u || desc.nz == 0u || desc.bx == 0u || desc.by == 0u || desc.bz == 0u) {
-        return 0.0f;
+        return false;
     }
     float gx =
         Clamp(uvw.x * static_cast<float>(desc.nx) - 0.5f, 0.0f, static_cast<float>(desc.nx - 1u));
@@ -238,49 +240,49 @@ PBRT_HD float SampleSparseVolumeScalar(const GpuSparseVolumeDesc& desc, const in
     uint32_t ix = static_cast<uint32_t>(floorf(gx));
     uint32_t iy = static_cast<uint32_t>(floorf(gy));
     uint32_t iz = static_cast<uint32_t>(floorf(gz));
-    float fx = gx - static_cast<float>(ix);
-    float fy = gy - static_cast<float>(iy);
-    float fz = gz - static_cast<float>(iz);
     uint32_t bcz = iz >> 3u;
     if (bcz >= desc.bz) bcz = desc.bz - 1u;
     uint32_t bIdx = (bcz * desc.by + (iy >> 3u)) * desc.bx + (ix >> 3u);
     int32_t brick = brickTables[static_cast<size_t>(tableOffset) + bIdx];
-    if (brick < 0) return 0.0f;
-    return SampleSparseBrickTrilinear(brickPool, brick, ix & 7u, iy & 7u, iz & 7u, fx, fy, fz) *
+    if (brick < 0) return false;
+    out->brick = brick;
+    out->lx = ix & 7u;
+    out->ly = iy & 7u;
+    out->lz = iz & 7u;
+    out->fx = gx - static_cast<float>(ix);
+    out->fy = gy - static_cast<float>(iy);
+    out->fz = gz - static_cast<float>(iz);
+    return true;
+}
+
+PBRT_HD float SampleSparseVolumeScalar(const GpuSparseVolumeDesc& desc, const int32_t* brickTables,
+                                       const uint16_t* brickPool, int32_t tableOffset,
+                                       float valScale, const Vec3f& uvw) {
+    SparseVolumeLookup lk{};
+    if (!ResolveSparseVolumeBrick(desc, brickTables, brickPool, tableOffset, uvw, &lk)) {
+        return 0.0f;
+    }
+    return SampleSparseBrickTrilinear(brickPool, lk.brick, lk.lx, lk.ly, lk.lz, lk.fx, lk.fy,
+                                      lk.fz) *
            valScale;
 }
 
 PBRT_HD Vec3f SampleSparseVolumeVec3(const GpuSparseVolumeDesc& desc, const int32_t* brickTables,
                                      const uint16_t* brickPool, int32_t tableOffset, float valScale,
                                      const Vec3f& uvw) {
-    if (tableOffset < 0 || brickTables == nullptr || brickPool == nullptr || desc.nx == 0u ||
-        desc.ny == 0u || desc.nz == 0u || desc.bx == 0u || desc.by == 0u || desc.bz == 0u) {
+    SparseVolumeLookup lk{};
+    if (!ResolveSparseVolumeBrick(desc, brickTables, brickPool, tableOffset, uvw, &lk)) {
         return Vec3f(0.0f);
     }
-    float gx =
-        Clamp(uvw.x * static_cast<float>(desc.nx) - 0.5f, 0.0f, static_cast<float>(desc.nx - 1u));
-    float gy =
-        Clamp(uvw.y * static_cast<float>(desc.ny) - 0.5f, 0.0f, static_cast<float>(desc.ny - 1u));
-    float gz =
-        Clamp(uvw.z * static_cast<float>(desc.nz) - 0.5f, 0.0f, static_cast<float>(desc.nz - 1u));
-    uint32_t ix = static_cast<uint32_t>(floorf(gx));
-    uint32_t iy = static_cast<uint32_t>(floorf(gy));
-    uint32_t iz = static_cast<uint32_t>(floorf(gz));
-    float fx = gx - static_cast<float>(ix);
-    float fy = gy - static_cast<float>(iy);
-    float fz = gz - static_cast<float>(iz);
-    uint32_t bcz = iz >> 3u;
-    if (bcz >= desc.bz) bcz = desc.bz - 1u;
-    uint32_t bIdx = (bcz * desc.by + (iy >> 3u)) * desc.bx + (ix >> 3u);
-    int32_t brick = brickTables[static_cast<size_t>(tableOffset) + bIdx];
-    if (brick < 0) return Vec3f(0.0f);
-    uint32_t lx = ix & 7u;
-    uint32_t ly = iy & 7u;
-    uint32_t lz = iz & 7u;
-    return Vec3f(
-        SampleSparseBrickTrilinear(brickPool, brick + 0, lx, ly, lz, fx, fy, fz) * valScale,
-        SampleSparseBrickTrilinear(brickPool, brick + 1, lx, ly, lz, fx, fy, fz) * valScale,
-        SampleSparseBrickTrilinear(brickPool, brick + 2, lx, ly, lz, fx, fy, fz) * valScale);
+    return Vec3f(SampleSparseBrickTrilinear(brickPool, lk.brick + 0, lk.lx, lk.ly, lk.lz, lk.fx,
+                                            lk.fy, lk.fz) *
+                     valScale,
+                 SampleSparseBrickTrilinear(brickPool, lk.brick + 1, lk.lx, lk.ly, lk.lz, lk.fx,
+                                            lk.fy, lk.fz) *
+                     valScale,
+                 SampleSparseBrickTrilinear(brickPool, lk.brick + 2, lk.lx, lk.ly, lk.lz, lk.fx,
+                                            lk.fy, lk.fz) *
+                     valScale);
 }
 
 PBRT_HD Vec3f AdvectVolumeUVW(const GpuSparseVolumeDesc& desc, const int32_t* brickTables,
@@ -564,15 +566,65 @@ PBRT_HD float2 LookupMacroCellDDA(Point3f o, Vec3f d, float t, float tExit, cons
     return make_float2(h.x * med.majorantSigmaT, h.y);
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    Vec3f
-    EvaluateMediaTransmittance(const GpuMedium* media, uint32_t mediumCount,
-                               const GpuVolumeResources* volRes, const Ray& shadowRay,
-                               uint32_t seed, float rayTime = 0.0f) {
+template <typename Accumulator>
+PBRT_HD bool RatioTrackHeterogeneousSegment(const GpuVolumeResources* vr, const GpuMedium& med,
+                                            const Ray& ray, float t0, float t1, float rayTime,
+                                            uint32_t& rng, Accumulator& acc) {
+    float t = t0;
+    uint32_t steps = 0u;
+    while (t < t1 - 1e-5f && steps < 16384u) {
+        ++steps;
+        float2 dda = LookupMacroCellDDA(ray.o, ray.d, t, t1, med, vr);
+        float muCell = acc.ScaleMajorant(dda.x);
+        float tCellEnd = dda.y;
+        if (muCell <= 1e-6f) {
+            t = tCellEnd;
+            continue;
+        }
+        float dt = -logf(fmaxf(1e-7f, 1.0f - MediumRand01(rng))) / muCell;
+        if (t + dt >= tCellEnd) {
+            t = tCellEnd;
+            continue;
+        }
+        t += dt;
+        float4 s = SampleSparseDensityAlbedo(vr, med, ray.o + t * ray.d, rayTime);
+        acc.Attenuate(s, muCell);
+        float maxTr = acc.MaxComponent();
+        if (maxTr <= 0.0f) {
+            acc.Zero();
+            return false;
+        }
+        if (maxTr < 0.05f) {
+            float q = Clamp(maxTr, 0.05f, 0.95f);
+            if (MediumRand01(rng) >= q) {
+                acc.Zero();
+                return false;
+            }
+            acc.Scale(1.0f / q);
+        }
+    }
+    return true;
+}
+
+struct RgbRatioTrackAccumulator {
+    const GpuMedium& med;
+    Vec3f& tr;
+
+    PBRT_HD float ScaleMajorant(float muCell) const { return muCell; }
+    PBRT_HD void Attenuate(float4 s, float muCell) {
+        Vec3f localSigmaS = med.sigmaS * Vec3f(s.x, s.y, s.z);
+        Vec3f sigmaT = (med.sigmaA + localSigmaS) * s.w;
+        tr *= Max(Vec3f(0.0f), Vec3f(1.0f) - sigmaT * (1.0f / muCell));
+    }
+    PBRT_HD float MaxComponent() const { return pbrt::MaxComponent(tr); }
+    PBRT_HD void Zero() { tr = Vec3f(0.0f); }
+    PBRT_HD void Scale(float s) { tr *= s; }
+};
+
+PBRT_HD_NOINLINE Vec3f EvaluateMediaTransmittance(const GpuMedium* media, uint32_t mediumCount,
+                                                  const GpuVolumeResources* volRes,
+                                                  const Ray& shadowRay, uint32_t seed,
+                                                  float rayTime = 0.0f) {
     if (media == nullptr || mediumCount == 0u) return Vec3f(1.0f);
 
     const GpuMediumTransform* transforms =
@@ -594,35 +646,10 @@ inline
             tr *= Vec3f(SafeMediumExp(sigmaT.x, dist), SafeMediumExp(sigmaT.y, dist),
                         SafeMediumExp(sigmaT.z, dist));
         } else if (volRes != nullptr && med.volumeIdx >= 0) {
-            float t = t0;
-            uint32_t steps = 0u;
-            while (t < t1 - 1e-5f && steps < 16384u) {
-                ++steps;
-                float2 dda = LookupMacroCellDDA(shadowRay.o, shadowRay.d, t, t1, med, volRes);
-                float muCell = dda.x;
-                float tCellEnd = dda.y;
-                if (muCell <= 1e-6f) {
-                    t = tCellEnd;
-                    continue;
-                }
-                float dt = -logf(fmaxf(1e-7f, 1.0f - MediumRand01(rng))) / muCell;
-                if (t + dt >= tCellEnd) {
-                    t = tCellEnd;
-                    continue;
-                }
-                t += dt;
-                float4 s =
-                    SampleSparseDensityAlbedo(volRes, med, shadowRay.o + t * shadowRay.d, rayTime);
-                Vec3f localSigmaS = med.sigmaS * Vec3f(s.x, s.y, s.z);
-                Vec3f sigmaT = (med.sigmaA + localSigmaS) * s.w;
-                tr *= Max(Vec3f(0.0f), Vec3f(1.0f) - sigmaT * (1.0f / muCell));
-                float maxTr = MaxComponent(tr);
-                if (maxTr <= 0.0f) return Vec3f(0.0f);
-                if (maxTr < 0.05f) {
-                    float q = Clamp(maxTr, 0.05f, 0.95f);
-                    if (MediumRand01(rng) >= q) return Vec3f(0.0f);
-                    tr *= (1.0f / q);
-                }
+            RgbRatioTrackAccumulator acc{med, tr};
+            if (!RatioTrackHeterogeneousSegment(volRes, med, shadowRay, t0, t1, rayTime, rng,
+                                                acc)) {
+                return Vec3f(0.0f);
             }
         }
         if (MaxComponent(tr) <= 0.0f) return Vec3f(0.0f);

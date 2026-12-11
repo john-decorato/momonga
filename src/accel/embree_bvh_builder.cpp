@@ -378,6 +378,21 @@ void QuantizeChildBounds(float parentMin, uint8_t biasedExp, float childMin, flo
     qhiOut = static_cast<uint8_t>(qhi);
 }
 
+void SetCWBVHNodeHeaderBounds(CWBVHNode& node, const Bounds3f& bounds) {
+    node.pMin[0] = bounds.pMin.x;
+    node.pMin[1] = bounds.pMin.y;
+    node.pMin[2] = bounds.pMin.z;
+    node.e[0] = ComputeAxisQuantExponent(bounds.pMin.x, bounds.pMax.x);
+    node.e[1] = ComputeAxisQuantExponent(bounds.pMin.y, bounds.pMax.y);
+    node.e[2] = ComputeAxisQuantExponent(bounds.pMin.z, bounds.pMax.z);
+}
+
+void QuantizeCWBVHSlotBounds(CWBVHNode& node, int s, const Bounds3f& cb) {
+    QuantizeChildBounds(node.pMin[0], node.e[0], cb.pMin.x, cb.pMax.x, node.qloX[s], node.qhiX[s]);
+    QuantizeChildBounds(node.pMin[1], node.e[1], cb.pMin.y, cb.pMax.y, node.qloY[s], node.qhiY[s]);
+    QuantizeChildBounds(node.pMin[2], node.e[2], cb.pMin.z, cb.pMax.z, node.qloZ[s], node.qhiZ[s]);
+}
+
 template <typename EmitPrimFn>
 void CollapseAndPackCWBVH8(BinNode* binRoot, const BuildContext& ctx,
                            std::vector<CWBVHNode>& outNodes, uint32_t& outPrimCount,
@@ -437,12 +452,7 @@ void CollapseAndPackCWBVH8(BinNode* binRoot, const BuildContext& ctx,
         AssignOctantSlots(nodeBounds, children, slotToChild);
 
         CWBVHNode node{};
-        node.pMin[0] = nodeBounds.pMin.x;
-        node.pMin[1] = nodeBounds.pMin.y;
-        node.pMin[2] = nodeBounds.pMin.z;
-        node.e[0] = ComputeAxisQuantExponent(nodeBounds.pMin.x, nodeBounds.pMax.x);
-        node.e[1] = ComputeAxisQuantExponent(nodeBounds.pMin.y, nodeBounds.pMax.y);
-        node.e[2] = ComputeAxisQuantExponent(nodeBounds.pMin.z, nodeBounds.pMax.z);
+        SetCWBVHNodeHeaderBounds(node, nodeBounds);
         node.imask = 0;
         node.triBaseIdx = outPrimCount;
 
@@ -474,13 +484,7 @@ void CollapseAndPackCWBVH8(BinNode* binRoot, const BuildContext& ctx,
             }
 
             const WideChild& ch = children[cIdx];
-            const Bounds3f& cb = ch.node->bounds;
-            QuantizeChildBounds(node.pMin[0], node.e[0], cb.pMin.x, cb.pMax.x, node.qloX[s],
-                                node.qhiX[s]);
-            QuantizeChildBounds(node.pMin[1], node.e[1], cb.pMin.y, cb.pMax.y, node.qloY[s],
-                                node.qhiY[s]);
-            QuantizeChildBounds(node.pMin[2], node.e[2], cb.pMin.z, cb.pMax.z, node.qloZ[s],
-                                node.qhiZ[s]);
+            QuantizeCWBVHSlotBounds(node, s, ch.node->bounds);
 
             if (ch.asLeaf) {
                 tmpPrims.clear();
@@ -509,6 +513,157 @@ void CollapseAndPackCWBVH8(BinNode* binRoot, const BuildContext& ctx,
     }
 }
 
+struct ScopedRtcBvh {
+    RTCBVH handle = nullptr;
+    explicit ScopedRtcBvh(RTCDevice device) : handle(rtcNewBVH(device)) {}
+    ~ScopedRtcBvh() {
+        if (handle != nullptr) rtcReleaseBVH(handle);
+    }
+    ScopedRtcBvh(const ScopedRtcBvh&) = delete;
+    ScopedRtcBvh& operator=(const ScopedRtcBvh&) = delete;
+};
+
+template <typename EmitPrimFn>
+void BuildAndPackCWBVH8FromBounds(RTCDevice device, const std::vector<Bounds3f>& primBounds,
+                                  RTCBuildQuality quality, RTCSplitPrimitiveFunction splitFn,
+                                  void* userPtr, std::vector<RTCBuildPrimitive>& primScratch,
+                                  std::vector<CWBVHNode>& outNodes, uint32_t primBaseOffset,
+                                  EmitPrimFn&& emitPrim, uint32_t& outLeafSlots,
+                                  uint32_t& outMaxDepth) {
+    const uint32_t primCount = static_cast<uint32_t>(primBounds.size());
+    const size_t reqCap = (splitFn != nullptr) ? (static_cast<size_t>(primCount) * 2u) : primCount;
+    if (primScratch.size() < reqCap) {
+        primScratch.resize(reqCap);
+    }
+    for (uint32_t i = 0u; i < primCount; ++i) {
+        const Bounds3f& b = primBounds[i];
+        primScratch[i].lower_x = b.pMin.x;
+        primScratch[i].lower_y = b.pMin.y;
+        primScratch[i].lower_z = b.pMin.z;
+        primScratch[i].geomID = 0u;
+        primScratch[i].upper_x = b.pMax.x;
+        primScratch[i].upper_y = b.pMax.y;
+        primScratch[i].upper_z = b.pMax.z;
+        primScratch[i].primID = i;
+    }
+
+    MemoryArena arena;
+    BuildContext ctx;
+    ctx.arena = &arena;
+    ctx.primBounds = primBounds.data();
+    ctx.leafPrims.reserve(primCount);
+
+    BinNode* binRoot = nullptr;
+    {
+        ScopedRtcBvh rtcBvh(device);
+        RTCBuildArguments args = rtcDefaultBuildArguments();
+        args.byteSize = sizeof(args);
+        args.buildQuality = quality;
+        args.maxBranchingFactor = 2;
+        args.maxDepth = 64;
+        args.sahBlockSize = 1;
+        args.minLeafSize = 1;
+        args.maxLeafSize = 3;
+        args.traversalCost = kCostNode;
+        args.intersectionCost = kCostTri;
+        args.bvh = rtcBvh.handle;
+        args.primitives = primScratch.data();
+        args.primitiveCount = primCount;
+        args.primitiveArrayCapacity = reqCap;
+        args.createNode = CreateBinNode;
+        args.setNodeChildren = SetBinNodeChildren;
+        args.setNodeBounds = SetBinNodeBounds;
+        args.createLeaf = CreateBinLeaf;
+        args.splitPrimitive = splitFn;
+        args.userPtr = userPtr;
+
+        void* embreeRoot = rtcBuildBVH(&args);
+        binRoot = CloneAndNormalizeTree(embreeRoot, ctx);
+    }
+
+    ComputeCollapseDP(binRoot);
+
+    uint32_t outPrimCount = 0u;
+    const uint32_t nodeOff = static_cast<uint32_t>(outNodes.size());
+    if (nodeOff == 0u && primBaseOffset == 0u) {
+        CollapseAndPackCWBVH8(binRoot, ctx, outNodes, outPrimCount,
+                              std::forward<EmitPrimFn>(emitPrim), outLeafSlots, outMaxDepth);
+        return;
+    }
+
+    std::vector<CWBVHNode> binNodes;
+    binNodes.reserve(primCount);
+    CollapseAndPackCWBVH8(binRoot, ctx, binNodes, outPrimCount, std::forward<EmitPrimFn>(emitPrim),
+                          outLeafSlots, outMaxDepth);
+    for (CWBVHNode n : binNodes) {
+        n.childBaseIdx += nodeOff;
+        n.triBaseIdx += primBaseOffset;
+        outNodes.push_back(n);
+    }
+}
+
+template <typename IsMovingFn, typename EvalBoundsFn>
+uint32_t SelectTemporalBinCount(uint32_t count, float tStart, float tSpan, bool allow4, bool allow8,
+                                bool fallback2OnFail4, IsMovingFn&& isMoving,
+                                EvalBoundsFn&& evalBounds) {
+    const float tEnd = tStart + tSpan;
+    std::vector<uint8_t> moves(count, 0u);
+    double unionAllArea = 0.0;
+    double unionMovArea = 0.0;
+    for (uint32_t i = 0u; i < count; ++i) {
+        double sa = static_cast<double>(evalBounds(i, tStart, tEnd).SurfaceArea());
+        unionAllArea += sa;
+        if (isMoving(i)) {
+            moves[i] = 1u;
+            unionMovArea += sa;
+        }
+    }
+    if (unionMovArea <= 1e-6) {
+        return 1u;
+    }
+
+    auto evalAvgBinArea = [&](uint32_t B, double* avgAllOut, double* avgMovOut) {
+        double sumMov = 0.0;
+        for (uint32_t b = 0u; b < B; ++b) {
+            float tA = tStart + (static_cast<float>(b) / static_cast<float>(B)) * tSpan;
+            float tB = tStart + (static_cast<float>(b + 1u) / static_cast<float>(B)) * tSpan;
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (moves[i] == 0u) continue;
+                sumMov += static_cast<double>(evalBounds(i, tA, tB).SurfaceArea());
+            }
+        }
+        double staticArea = unionAllArea - unionMovArea;
+        *avgMovOut = sumMov / static_cast<double>(B);
+        *avgAllOut = staticArea + *avgMovOut;
+    };
+
+    auto tryBins2 = [&]() -> uint32_t {
+        double avgAll2 = 0.0;
+        double avgMov2 = 0.0;
+        evalAvgBinArea(2u, &avgAll2, &avgMov2);
+        return (unionAllArea > 1.25 * avgAll2 || unionMovArea > 1.35 * avgMov2) ? 2u : 1u;
+    };
+
+    if (allow4) {
+        double avgAll4 = 0.0;
+        double avgMov4 = 0.0;
+        evalAvgBinArea(4u, &avgAll4, &avgMov4);
+        if (unionAllArea > 1.25 * avgAll4 || unionMovArea > 1.35 * avgMov4) {
+            if (allow8) {
+                double avgAll8 = 0.0;
+                double avgMov8 = 0.0;
+                evalAvgBinArea(8u, &avgAll8, &avgMov8);
+                if (avgMov4 > 1.25 * avgMov8) {
+                    return 8u;
+                }
+            }
+            return 4u;
+        }
+        return fallback2OnFail4 ? tryBins2() : 1u;
+    }
+    return tryBins2();
+}
+
 CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& mesh,
                                     const FlatMotionBuildDesc& motionDesc = {}) {
     auto t0 = std::chrono::high_resolution_clock::now();
@@ -527,12 +682,9 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
                                   motionDesc.triNormalMotion->size() == mesh.geom.size());
     const bool hasMotion = hasKeyVerts || hasTriMotion2;
 
-    float tStart = motionDesc.timeStart;
-    float tEnd = motionDesc.timeEnd;
-    if (tEnd <= tStart) {
-        tStart = 0.0f;
-        tEnd = 1.0f;
-    }
+    float tStart = 0.0f;
+    float tEnd = 1.0f;
+    NormalizeMotionTimeRange(motionDesc.timeStart, motionDesc.timeEnd, &tStart, &tEnd);
     const float tSpan = std::max(1e-8f, tEnd - tStart);
 
     auto evalKeyTriAtTime = [&](uint32_t triIdx, float t, Vec3f* out0, Vec3f* out1, Vec3f* out2) {
@@ -597,77 +749,28 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
 
     uint32_t binCount = 1u;
     if (hasMotion && motionDesc.allowTemporalSplits && triCount <= 500000u) {
-        std::vector<uint8_t> triMoves(triCount, 0u);
-        double unionAllArea = 0.0;
-        double unionMovArea = 0.0;
-        for (uint32_t i = 0; i < triCount; ++i) {
-            Bounds3f ub = evalTriBounds(i, tStart, tEnd);
-            double sa = static_cast<double>(ub.SurfaceArea());
-            unionAllArea += sa;
-            bool moved = false;
+        auto isTriMoving = [&](uint32_t i) -> bool {
             if (hasKeyVerts) {
                 const auto& keys = *motionDesc.triKeyVerts;
                 size_t base = static_cast<size_t>(i) * 3u;
-                for (size_t k = 1; k < keys.size(); ++k) {
+                for (size_t k = 1u; k < keys.size(); ++k) {
                     if (LengthSquared(keys[k][base + 0u] - keys[0][base + 0u]) > 1e-10f ||
                         LengthSquared(keys[k][base + 1u] - keys[0][base + 1u]) > 1e-10f ||
                         LengthSquared(keys[k][base + 2u] - keys[0][base + 2u]) > 1e-10f) {
-                        moved = true;
-                        break;
+                        return true;
                     }
                 }
-            } else if (hasTriMotion2) {
+                return false;
+            }
+            if (hasTriMotion2) {
                 const TriGeomMotion& tm = (*motionDesc.triMotion)[i];
-                moved = (LengthSquared(tm.dv0) + LengthSquared(tm.dv1) + LengthSquared(tm.dv2)) >
-                        1e-10f;
+                return (LengthSquared(tm.dv0) + LengthSquared(tm.dv1) + LengthSquared(tm.dv2)) >
+                       1e-10f;
             }
-            if (moved) {
-                triMoves[i] = 1u;
-                unionMovArea += sa;
-            }
-        }
-
-        auto evalAvgBinArea = [&](uint32_t B, double* avgAllOut, double* avgMovOut) {
-            double sumMov = 0.0;
-            for (uint32_t b = 0u; b < B; ++b) {
-                float tA = tStart + (static_cast<float>(b) / static_cast<float>(B)) * tSpan;
-                float tB = tStart + (static_cast<float>(b + 1u) / static_cast<float>(B)) * tSpan;
-                for (uint32_t i = 0; i < triCount; ++i) {
-                    if (triMoves[i] == 0u) continue;
-                    double sa = static_cast<double>(evalTriBounds(i, tA, tB).SurfaceArea());
-                    sumMov += sa;
-                }
-            }
-            double staticArea = unionAllArea - unionMovArea;
-            *avgMovOut = sumMov / static_cast<double>(B);
-            *avgAllOut = staticArea + *avgMovOut;
+            return false;
         };
-
-        if (unionMovArea > 1e-6) {
-            if (triCount <= 100000u) {
-                double avgAll4 = 0.0;
-                double avgMov4 = 0.0;
-                evalAvgBinArea(4u, &avgAll4, &avgMov4);
-                if (unionAllArea > 1.25 * avgAll4 || unionMovArea > 1.35 * avgMov4) {
-                    binCount = 4u;
-                    if (triCount <= 25000u) {
-                        double avgAll8 = 0.0;
-                        double avgMov8 = 0.0;
-                        evalAvgBinArea(8u, &avgAll8, &avgMov8);
-                        if (avgMov4 > 1.25 * avgMov8) {
-                            binCount = 8u;
-                        }
-                    }
-                }
-            } else {
-                double avgAll2 = 0.0;
-                double avgMov2 = 0.0;
-                evalAvgBinArea(2u, &avgAll2, &avgMov2);
-                if (unionAllArea > 1.25 * avgAll2 || unionMovArea > 1.35 * avgMov2) {
-                    binCount = 2u;
-                }
-            }
-        }
+        binCount = SelectTemporalBinCount(triCount, tStart, tSpan, triCount <= 100000u,
+                                          triCount <= 25000u, false, isTriMoving, evalTriBounds);
     }
 
     const bool hasExtra =
@@ -686,72 +789,23 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
     uint32_t totalLeafSlots = 0u;
     uint32_t maxDepth = 0u;
     std::vector<Bounds3f> triBounds(triCount);
-    std::vector<RTCBuildPrimitive> prims(static_cast<size_t>(triCount) * 2u);
+    std::vector<RTCBuildPrimitive> prims;
 
     for (uint32_t bin = 0u; bin < binCount; ++bin) {
         float tA = tStart + (static_cast<float>(bin) / static_cast<float>(binCount)) * tSpan;
         float tB = tStart + (static_cast<float>(bin + 1u) / static_cast<float>(binCount)) * tSpan;
-
-        for (uint32_t i = 0; i < triCount; ++i) {
-            Bounds3f b = evalTriBounds(i, tA, tB);
-            triBounds[i] = b;
-            result.worldBounds.Expand(b);
-            prims[i].lower_x = b.pMin.x;
-            prims[i].lower_y = b.pMin.y;
-            prims[i].lower_z = b.pMin.z;
-            prims[i].geomID = 0;
-            prims[i].upper_x = b.pMax.x;
-            prims[i].upper_y = b.pMax.y;
-            prims[i].upper_z = b.pMax.z;
-            prims[i].primID = i;
+        for (uint32_t i = 0u; i < triCount; ++i) {
+            triBounds[i] = evalTriBounds(i, tA, tB);
+            result.worldBounds.Expand(triBounds[i]);
         }
 
-        RTCBVH rtcBvh = rtcNewBVH(device);
-        RTCBuildArguments args = rtcDefaultBuildArguments();
-        args.byteSize = sizeof(args);
-        args.buildQuality = RTC_BUILD_QUALITY_HIGH;
-        args.maxBranchingFactor = 2;
-        args.maxDepth = 64;
-        args.sahBlockSize = 1;
-        args.minLeafSize = 1;
-        args.maxLeafSize = 3;
-        args.traversalCost = kCostNode;
-        args.intersectionCost = kCostTri;
-        args.bvh = rtcBvh;
-        args.primitives = prims.data();
-        args.primitiveCount = triCount;
-        args.primitiveArrayCapacity = prims.size();
-        args.createNode = CreateBinNode;
-        args.setNodeChildren = SetBinNodeChildren;
-        args.setNodeBounds = SetBinNodeBounds;
-        args.createLeaf = CreateBinLeaf;
-        args.splitPrimitive = hasMotion ? nullptr : SplitTrianglePrimitive;
-        args.userPtr = const_cast<HostTriangleMesh*>(&mesh);
-
-        void* embreeRoot = rtcBuildBVH(&args);
-
-        MemoryArena arena;
-        BuildContext ctx;
-        ctx.arena = &arena;
-        ctx.primBounds = triBounds.data();
-        ctx.leafPrims.reserve(triCount);
-
-        BinNode* binRoot = CloneAndNormalizeTree(embreeRoot, ctx);
-        rtcReleaseBVH(rtcBvh);
-
-        ComputeCollapseDP(binRoot);
-
-        const uint32_t nodeOff = static_cast<uint32_t>(result.nodes.size());
+        result.temporalRootNodes[bin] = static_cast<uint32_t>(result.nodes.size());
         const uint32_t triOff = static_cast<uint32_t>(result.triGeom.size());
-        result.temporalRootNodes[bin] = nodeOff;
-
-        std::vector<CWBVHNode> binNodes;
-        binNodes.reserve(triCount);
-        uint32_t outPrimCount = 0u;
         uint32_t binLeafSlots = 0u;
         uint32_t binMaxDepth = 0u;
-        CollapseAndPackCWBVH8(
-            binRoot, ctx, binNodes, outPrimCount,
+        BuildAndPackCWBVH8FromBounds(
+            device, triBounds, RTC_BUILD_QUALITY_HIGH, hasMotion ? nullptr : SplitTrianglePrimitive,
+            const_cast<HostTriangleMesh*>(&mesh), prims, result.nodes, triOff,
             [&](uint32_t pid) {
                 TriGeom tgOut = mesh.geom[pid];
                 tgOut.origTriIdx = pid;
@@ -764,12 +818,6 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
                 }
             },
             binLeafSlots, binMaxDepth);
-
-        for (CWBVHNode n : binNodes) {
-            n.childBaseIdx += nodeOff;
-            n.triBaseIdx += triOff;
-            result.nodes.push_back(n);
-        }
         totalLeafSlots += binLeafSlots;
         maxDepth = std::max(maxDepth, binMaxDepth);
     }
@@ -787,27 +835,6 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
     return result;
 }
 
-void CopyRowMajor3x4(const Mat4f& m, float dst[12]) {
-    for (int i = 0; i < 12; ++i) {
-        dst[i] = m.m[i];
-    }
-}
-
-uint32_t PackGpuInstanceFlags(const HostInstanceDesc& desc) {
-    uint32_t flags =
-        (desc.objToWorld.Determinant3x3() < 0.0f) ? kInstFlagFlipWinding : kInstFlagNone;
-    if (desc.materialOverride != kNoMaterialOverride) {
-        flags |= kInstFlagHasMatOverride;
-    }
-    if (desc.forceAlphaTest) {
-        flags |= kInstFlagForceAlphaTest;
-    }
-    if (desc.visibilityMask != kVisAll) {
-        flags |= PackInstanceVisMask(desc.visibilityMask);
-    }
-    return flags;
-}
-
 RTCDevice SharedEmbreeDevice() {
     struct Holder {
         RTCDevice dev = nullptr;
@@ -822,28 +849,12 @@ RTCDevice SharedEmbreeDevice() {
 
 } // namespace
 
-CWBVHData BuildCWBVH8FromEmbree(const HostTriangleMesh& mesh,
-                                const std::vector<TriGeomMotion>* triMotion) {
-    FlatMotionBuildDesc desc{};
-    desc.triMotion = triMotion;
-    return BuildCWBVH8FromEmbreeMotion(mesh, desc);
-}
-
 CWBVHData BuildCWBVH8FromEmbreeMotion(const HostTriangleMesh& mesh,
                                       const FlatMotionBuildDesc& motionDesc) {
     if (mesh.geom.empty()) {
         return CWBVHData{};
     }
     return BuildMeshCWBVH8WithDevice(SharedEmbreeDevice(), mesh, motionDesc);
-}
-
-TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbree(const HostTriangleMesh& staticMesh,
-                                                const std::vector<HostTriangleMesh>& blasMeshes,
-                                                const std::vector<HostInstanceDesc>& instances,
-                                                const std::vector<Mat4f>* instanceEndTransforms) {
-    TwoLevelMotionBuildDesc desc{};
-    desc.instanceEndTransforms = instanceEndTransforms;
-    return BuildTwoLevelCWBVH8FromEmbreeMotion(staticMesh, blasMeshes, instances, desc);
 }
 
 TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
@@ -854,39 +865,21 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
 
     RTCDevice device = SharedEmbreeDevice();
 
-    const uint32_t userBlasCount = static_cast<uint32_t>(blasMeshes.size());
-    const bool hasStatic = !staticMesh.geom.empty();
-    const uint32_t totalBlasSlots = userBlasCount + (hasStatic ? 1u : 0u);
+    const TwoLevelBlasSummary summary =
+        AnalyzeTwoLevelBlasInputs(staticMesh, blasMeshes, &motionDesc);
+    const uint32_t userBlasCount = summary.userBlasCount;
+    const bool hasStatic = summary.hasStaticMesh;
+    const uint32_t totalBlasSlots = summary.totalBlasSlots;
 
-    float tStart = motionDesc.timeStart;
-    float tEnd = motionDesc.timeEnd;
-    if (tEnd <= tStart) {
-        tStart = 0.0f;
-        tEnd = 1.0f;
-    }
+    float tStart = 0.0f;
+    float tEnd = 1.0f;
+    NormalizeMotionTimeRange(motionDesc.timeStart, motionDesc.timeEnd, &tStart, &tEnd);
     const float tSpan = std::max(1e-8f, tEnd - tStart);
 
     std::vector<uint32_t> blasNodeOffsets(totalBlasSlots, 0u);
     std::vector<uint32_t> blasTriOffsets(totalBlasSlots, 0u);
     std::vector<Bounds3f> blasLocalBounds(totalBlasSlots);
     std::vector<uint32_t> blasSourceTriCount(totalBlasSlots, 0u);
-    bool anyExtra = !staticMesh.vertexExtra.empty();
-    bool anyBlasTriMotion = false;
-    bool anyBlasNormalMotion = false;
-    for (uint32_t bi = 0u; bi < userBlasCount; ++bi) {
-        if (!blasMeshes[bi].vertexExtra.empty()) anyExtra = true;
-        if (motionDesc.blasTriMotion != nullptr && bi < motionDesc.blasTriMotion->size() &&
-            (*motionDesc.blasTriMotion)[bi].size() == blasMeshes[bi].geom.size() &&
-            !blasMeshes[bi].geom.empty()) {
-            anyBlasTriMotion = true;
-        }
-        if (motionDesc.blasTriNormalMotion != nullptr &&
-            bi < motionDesc.blasTriNormalMotion->size() &&
-            (*motionDesc.blasTriNormalMotion)[bi].size() == blasMeshes[bi].geom.size() &&
-            !blasMeshes[bi].geom.empty()) {
-            anyBlasNormalMotion = true;
-        }
-    }
 
     for (uint32_t bi = 0; bi < totalBlasSlots; ++bi) {
         const HostTriangleMesh& mesh = (bi < userBlasCount) ? blasMeshes[bi] : staticMesh;
@@ -896,14 +889,10 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
         blasMotion.timeStart = tStart;
         blasMotion.timeEnd = tEnd;
         blasMotion.allowTemporalSplits = false;
-        if (bi < userBlasCount && motionDesc.blasTriMotion != nullptr &&
-            bi < motionDesc.blasTriMotion->size() &&
-            (*motionDesc.blasTriMotion)[bi].size() == mesh.geom.size()) {
+        if (summary.blasHasTriMotion[bi] != 0u) {
             blasMotion.triMotion = &(*motionDesc.blasTriMotion)[bi];
         }
-        if (bi < userBlasCount && motionDesc.blasTriNormalMotion != nullptr &&
-            bi < motionDesc.blasTriNormalMotion->size() &&
-            (*motionDesc.blasTriNormalMotion)[bi].size() == mesh.geom.size()) {
+        if (summary.blasHasNormalMotion[bi] != 0u) {
             blasMotion.triNormalMotion = &(*motionDesc.blasTriNormalMotion)[bi];
         }
 
@@ -925,61 +914,25 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
         result.triGeom.insert(result.triGeom.end(), blas.triGeom.begin(), blas.triGeom.end());
         result.triShading.insert(result.triShading.end(), blas.triShading.begin(),
                                  blas.triShading.end());
-        if (anyExtra) {
-            if (blas.triVertexExtra.size() == blas.triShading.size()) {
-                result.triVertexExtra.insert(result.triVertexExtra.end(),
-                                             blas.triVertexExtra.begin(),
-                                             blas.triVertexExtra.end());
-            } else {
-                TriVertexExtra def{};
-                def.vcol0 = 0xFFFFFFFFu;
-                def.vcol1 = 0xFFFFFFFFu;
-                def.vcol2 = 0xFFFFFFFFu;
-                result.triVertexExtra.insert(result.triVertexExtra.end(), blas.triShading.size(),
-                                             def);
-            }
-        }
-        if (anyBlasTriMotion) {
-            if (blas.triMotion.size() == blas.triGeom.size()) {
-                result.triMotion.insert(result.triMotion.end(), blas.triMotion.begin(),
-                                        blas.triMotion.end());
-            } else {
-                result.triMotion.insert(result.triMotion.end(), blas.triGeom.size(),
-                                        TriGeomMotion{});
-            }
-        }
-        if (anyBlasNormalMotion) {
-            if (blas.triNormalMotion.size() == blas.triGeom.size()) {
-                result.triNormalMotion.insert(result.triNormalMotion.end(),
-                                              blas.triNormalMotion.begin(),
-                                              blas.triNormalMotion.end());
-            } else {
-                result.triNormalMotion.insert(result.triNormalMotion.end(), blas.triGeom.size(),
-                                              TriNormalMotion{});
-            }
-        }
+        AppendBlasOptionalStreams(
+            summary.anyVertexExtra, summary.anyBlasTriMotion, summary.anyBlasNormalMotion,
+            blas.triGeom.size(), blas.triVertexExtra, blas.triMotion, blas.triNormalMotion,
+            &result.triVertexExtra, &result.triMotion, &result.triNormalMotion);
     }
 
-    std::vector<HostInstanceDesc> allInstances = instances;
-    const bool hasKeyInstMotion =
+    std::vector<HostInstanceDesc> allInstances =
+        CollectAllTwoLevelInstances(instances, hasStatic, userBlasCount);
+    const bool hasInstMotion =
         (motionDesc.instanceKeyTransforms != nullptr &&
          motionDesc.instanceKeyTransforms->size() >= 2u && !instances.empty() &&
          (*motionDesc.instanceKeyTransforms)[0].size() == instances.size());
-    const bool hasEndInstMotion =
-        (!hasKeyInstMotion && motionDesc.instanceEndTransforms != nullptr &&
-         motionDesc.instanceEndTransforms->size() == instances.size() && !instances.empty());
-    const bool hasInstMotion = hasKeyInstMotion || hasEndInstMotion;
-
-    if (hasStatic) {
-        allInstances.push_back(HostInstanceDesc{userBlasCount, Mat4f::Identity()});
-    }
 
     result.blasLocalBounds = blasLocalBounds;
     result.blasNodeOffsets = blasNodeOffsets;
     result.blasTriOffsets = blasTriOffsets;
     result.blasSourceTriCounts = blasSourceTriCount;
     result.hasStaticMesh = hasStatic;
-    result.hasBlasTriMotion = anyBlasTriMotion || anyBlasNormalMotion;
+    result.hasBlasTriMotion = summary.anyBlasTriMotion || summary.anyBlasNormalMotion;
     result.userBlasCount = userBlasCount;
     result.timeStart = tStart;
     result.timeEnd = tEnd;
@@ -997,33 +950,10 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
         if (desc.blasIdx >= totalBlasSlots || blasSourceTriCount[desc.blasIdx] == 0u) {
             continue;
         }
-        GpuInstance gi{};
-        Mat4f inv = desc.objToWorld.Inverse();
-        CopyRowMajor3x4(inv, gi.worldToObj);
-        CopyRowMajor3x4(desc.objToWorld, gi.objToWorld);
-        gi.blasNodeOffset = blasNodeOffsets[desc.blasIdx];
-        gi.blasTriOffset = blasTriOffsets[desc.blasIdx];
-        gi.flags = PackGpuInstanceFlags(desc);
-        gi.instanceId = ii;
-
-        AnimatedTransform at;
-        if (hasKeyInstMotion && ii < instances.size()) {
-            const auto& keyList = *motionDesc.instanceKeyTransforms;
-            std::vector<Mat4f> mats(keyList.size());
-            for (size_t k = 0; k < keyList.size(); ++k) {
-                mats[k] = (ii < keyList[k].size()) ? keyList[k][ii] : desc.objToWorld;
-            }
-            at = AnimatedTransform::FromMatrices(mats, tStart, tEnd);
-        } else if (hasEndInstMotion && ii < instances.size()) {
-            std::vector<Mat4f> mats = {desc.objToWorld, (*motionDesc.instanceEndTransforms)[ii]};
-            at = AnimatedTransform::FromMatrices(mats, tStart, tEnd);
-        } else {
-            std::vector<Mat4f> mats = {desc.objToWorld};
-            at = AnimatedTransform::FromMatrices(mats, tStart, tEnd);
-        }
-
-        unorderedInsts.push_back(gi);
-        unorderedAnim.push_back(std::move(at));
+        unorderedInsts.push_back(BuildGpuInstance(desc, blasNodeOffsets[desc.blasIdx],
+                                                  blasTriOffsets[desc.blasIdx], ii));
+        unorderedAnim.push_back(
+            BuildInstanceAnimatedTransform(desc, ii, instances.size(), motionDesc, tStart, tEnd));
         unorderedBlasIdx.push_back(desc.blasIdx);
         effectiveTris += blasSourceTriCount[desc.blasIdx];
     }
@@ -1032,57 +962,12 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
 
     uint32_t binCount = 1u;
     if (instCount > 0u && hasInstMotion && motionDesc.allowTemporalSplits) {
-        std::vector<uint8_t> instMoves(instCount, 0u);
-        double unionAllArea = 0.0;
-        double unionMovArea = 0.0;
-        for (uint32_t i = 0; i < instCount; ++i) {
-            Bounds3f ub =
-                unorderedAnim[i].MotionBounds(blasLocalBounds[unorderedBlasIdx[i]], tStart, tEnd);
-            double sa = static_cast<double>(ub.SurfaceArea());
-            unionAllArea += sa;
-            if (unorderedAnim[i].HasMotion()) {
-                instMoves[i] = 1u;
-                unionMovArea += sa;
-            }
-        }
-        auto evalAvgInstArea = [&](uint32_t B, double* avgAllOut, double* avgMovOut) {
-            double sumMov = 0.0;
-            for (uint32_t b = 0u; b < B; ++b) {
-                float tA = tStart + (static_cast<float>(b) / static_cast<float>(B)) * tSpan;
-                float tB = tStart + (static_cast<float>(b + 1u) / static_cast<float>(B)) * tSpan;
-                for (uint32_t i = 0; i < instCount; ++i) {
-                    if (instMoves[i] == 0u) continue;
-                    Bounds3f bb =
-                        unorderedAnim[i].MotionBounds(blasLocalBounds[unorderedBlasIdx[i]], tA, tB);
-                    sumMov += static_cast<double>(bb.SurfaceArea());
-                }
-            }
-            double staticArea = unionAllArea - unionMovArea;
-            *avgMovOut = sumMov / static_cast<double>(B);
-            *avgAllOut = staticArea + *avgMovOut;
-        };
-
-        if (unionMovArea > 1e-6) {
-            double avgAll4 = 0.0;
-            double avgMov4 = 0.0;
-            evalAvgInstArea(4u, &avgAll4, &avgMov4);
-            if (unionAllArea > 1.25 * avgAll4 || unionMovArea > 1.35 * avgMov4) {
-                binCount = 4u;
-                double avgAll8 = 0.0;
-                double avgMov8 = 0.0;
-                evalAvgInstArea(8u, &avgAll8, &avgMov8);
-                if (avgMov4 > 1.25 * avgMov8) {
-                    binCount = 8u;
-                }
-            } else {
-                double avgAll2 = 0.0;
-                double avgMov2 = 0.0;
-                evalAvgInstArea(2u, &avgAll2, &avgMov2);
-                if (unionAllArea > 1.25 * avgAll2 || unionMovArea > 1.35 * avgMov2) {
-                    binCount = 2u;
-                }
-            }
-        }
+        binCount = SelectTemporalBinCount(
+            instCount, tStart, tSpan, true, true, true,
+            [&](uint32_t i) { return unorderedAnim[i].HasMotion(); },
+            [&](uint32_t i, float tA, float tB) {
+                return unorderedAnim[i].MotionBounds(blasLocalBounds[unorderedBlasIdx[i]], tA, tB);
+            });
     }
 
     result.temporalBinCount = binCount;
@@ -1090,80 +975,28 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
         result.tlasNodes.reserve(static_cast<size_t>(instCount) * binCount);
         result.instances.reserve(static_cast<size_t>(instCount) * binCount);
         std::vector<Bounds3f> instBounds(instCount);
-        std::vector<RTCBuildPrimitive> prims(instCount);
+        std::vector<RTCBuildPrimitive> prims;
         uint32_t totalLeaves = 0u;
 
         for (uint32_t bin = 0u; bin < binCount; ++bin) {
             float tA = tStart + (static_cast<float>(bin) / static_cast<float>(binCount)) * tSpan;
             float tB =
                 tStart + (static_cast<float>(bin + 1u) / static_cast<float>(binCount)) * tSpan;
-            for (uint32_t i = 0; i < instCount; ++i) {
-                Bounds3f b =
+            for (uint32_t i = 0u; i < instCount; ++i) {
+                instBounds[i] =
                     unorderedAnim[i].MotionBounds(blasLocalBounds[unorderedBlasIdx[i]], tA, tB);
-                instBounds[i] = b;
-                result.worldBounds.Expand(b);
-                prims[i].lower_x = b.pMin.x;
-                prims[i].lower_y = b.pMin.y;
-                prims[i].lower_z = b.pMin.z;
-                prims[i].geomID = 0;
-                prims[i].upper_x = b.pMax.x;
-                prims[i].upper_y = b.pMax.y;
-                prims[i].upper_z = b.pMax.z;
-                prims[i].primID = i;
+                result.worldBounds.Expand(instBounds[i]);
             }
 
-            RTCBVH rtcTlas = rtcNewBVH(device);
-            RTCBuildArguments args = rtcDefaultBuildArguments();
-            args.byteSize = sizeof(args);
-            args.buildQuality = RTC_BUILD_QUALITY_HIGH;
-            args.maxBranchingFactor = 2;
-            args.maxDepth = 64;
-            args.sahBlockSize = 1;
-            args.minLeafSize = 1;
-            args.maxLeafSize = 3;
-            args.traversalCost = kCostNode;
-            args.intersectionCost = kCostTri;
-            args.bvh = rtcTlas;
-            args.primitives = prims.data();
-            args.primitiveCount = instCount;
-            args.primitiveArrayCapacity = prims.size();
-            args.createNode = CreateBinNode;
-            args.setNodeChildren = SetBinNodeChildren;
-            args.setNodeBounds = SetBinNodeBounds;
-            args.createLeaf = CreateBinLeaf;
-            args.splitPrimitive = nullptr;
-            args.userPtr = nullptr;
-
-            void* embreeRoot = rtcBuildBVH(&args);
-            MemoryArena arena;
-            BuildContext ctx;
-            ctx.arena = &arena;
-            ctx.primBounds = instBounds.data();
-            ctx.leafPrims.reserve(instCount);
-            BinNode* binRoot = CloneAndNormalizeTree(embreeRoot, ctx);
-            rtcReleaseBVH(rtcTlas);
-
-            ComputeCollapseDP(binRoot);
-
-            const uint32_t nodeOff = static_cast<uint32_t>(result.tlasNodes.size());
+            result.temporalRootNodes[bin] = static_cast<uint32_t>(result.tlasNodes.size());
             const uint32_t instOff = static_cast<uint32_t>(result.instances.size());
-            result.temporalRootNodes[bin] = nodeOff;
-
-            std::vector<CWBVHNode> binNodes;
-            binNodes.reserve(instCount);
-            uint32_t outInstCount = 0u;
             uint32_t tlasLeaves = 0u;
             uint32_t binMaxDepth = 0u;
-            CollapseAndPackCWBVH8(
-                binRoot, ctx, binNodes, outInstCount,
+            BuildAndPackCWBVH8FromBounds(
+                device, instBounds, RTC_BUILD_QUALITY_HIGH, nullptr, nullptr, prims,
+                result.tlasNodes, instOff,
                 [&](uint32_t pid) { result.instances.push_back(unorderedInsts[pid]); }, tlasLeaves,
                 binMaxDepth);
-
-            for (CWBVHNode n : binNodes) {
-                n.childBaseIdx += nodeOff;
-                n.triBaseIdx += instOff;
-                result.tlasNodes.push_back(n);
-            }
             totalLeaves += tlasLeaves;
             result.tlasMaxDepth = std::max(result.tlasMaxDepth, binMaxDepth);
         }
@@ -1184,43 +1017,28 @@ TwoLevelCWBVHData BuildTwoLevelCWBVH8FromEmbreeMotion(
     return result;
 }
 
-void CWBVHBackend::BuildAndUpload(const HostTriangleMesh& mesh) {
-    UploadPrebuilt(BuildCWBVH8FromEmbree(mesh));
+bool CWBVHBackend::BuildEmbree(const AccelBuildDesc& desc) {
+    static const HostTriangleMesh kEmptyMesh{};
+    const HostTriangleMesh& staticMesh =
+        (desc.staticMesh != nullptr) ? *desc.staticMesh : kEmptyMesh;
+    if (desc.IsTwoLevel()) {
+        if (desc.blasMeshes == nullptr || desc.instances == nullptr) return false;
+        UploadPrebuiltTwoLevel(BuildTwoLevelCWBVH8FromEmbreeMotion(
+            staticMesh, *desc.blasMeshes, *desc.instances, desc.twoLevelMotion));
+        return true;
+    }
+    UploadPrebuilt(BuildCWBVH8FromEmbreeMotion(staticMesh, desc.flatMotion));
+    return true;
 }
 
-void CWBVHBackend::BuildAndUploadWithMotion(const HostTriangleMesh& mesh,
-                                            const std::vector<TriGeomMotion>& triMotion) {
-    UploadPrebuilt(BuildCWBVH8FromEmbree(mesh, &triMotion));
-}
-
-void CWBVHBackend::BuildAndUploadWithMotionDesc(const HostTriangleMesh& mesh,
-                                                const FlatMotionBuildDesc& motionDesc) {
-    UploadPrebuilt(BuildCWBVH8FromEmbreeMotion(mesh, motionDesc));
-}
-
-void CWBVHBackend::BuildAndUploadTwoLevel(const HostTriangleMesh& staticMesh,
-                                          const std::vector<HostTriangleMesh>& blasMeshes,
-                                          const std::vector<HostInstanceDesc>& instances) {
-    UploadPrebuiltTwoLevel(BuildTwoLevelCWBVH8FromEmbree(staticMesh, blasMeshes, instances));
-}
-
-void CWBVHBackend::BuildAndUploadTwoLevelWithMotion(const HostTriangleMesh& staticMesh,
-                                                    const std::vector<HostTriangleMesh>& blasMeshes,
-                                                    const std::vector<HostInstanceDesc>& instances,
-                                                    const std::vector<Mat4f>& endTransforms) {
-    UploadPrebuiltTwoLevel(
-        BuildTwoLevelCWBVH8FromEmbree(staticMesh, blasMeshes, instances, &endTransforms));
-}
-
-void CWBVHBackend::BuildAndUploadTwoLevelWithMotionDesc(
-    const HostTriangleMesh& staticMesh, const std::vector<HostTriangleMesh>& blasMeshes,
-    const std::vector<HostInstanceDesc>& instances, const TwoLevelMotionBuildDesc& motionDesc) {
-    UploadPrebuiltTwoLevel(
-        BuildTwoLevelCWBVH8FromEmbreeMotion(staticMesh, blasMeshes, instances, motionDesc));
-}
-
-void CWBVHBackend::RefitFlat(const HostTriangleMesh& mesh) {
-    if (isTwoLevel_ || hostData_.nodes.empty() || mesh.geom.empty()) return;
+bool CWBVHBackend::RefitFlat(const HostTriangleMesh& mesh) {
+    if (isTwoLevel_ || hostMirrorState_ == HostMirrorState::kDeviceOnly ||
+        hostData_.nodes.empty() || mesh.geom.empty()) {
+        return false;
+    }
+    if (uniqueTriCount_ > 0u && mesh.geom.size() != uniqueTriCount_) {
+        return false;
+    }
 
     const bool hasExtra =
         (!hostData_.triVertexExtra.empty() && mesh.vertexExtra.size() == mesh.geom.size());
@@ -1268,48 +1086,36 @@ void CWBVHBackend::RefitFlat(const HostTriangleMesh& mesh) {
         }
 
         nodeBounds[ni] = parentB;
-        node.pMin[0] = parentB.pMin.x;
-        node.pMin[1] = parentB.pMin.y;
-        node.pMin[2] = parentB.pMin.z;
-        node.e[0] = ComputeAxisQuantExponent(parentB.pMin.x, parentB.pMax.x);
-        node.e[1] = ComputeAxisQuantExponent(parentB.pMin.y, parentB.pMax.y);
-        node.e[2] = ComputeAxisQuantExponent(parentB.pMin.z, parentB.pMax.z);
+        SetCWBVHNodeHeaderBounds(node, parentB);
         for (int s = 0; s < 8; ++s) {
             if (!slotValid[s]) continue;
-            QuantizeChildBounds(node.pMin[0], node.e[0], slotBounds[s].pMin.x, slotBounds[s].pMax.x,
-                                node.qloX[s], node.qhiX[s]);
-            QuantizeChildBounds(node.pMin[1], node.e[1], slotBounds[s].pMin.y, slotBounds[s].pMax.y,
-                                node.qloY[s], node.qhiY[s]);
-            QuantizeChildBounds(node.pMin[2], node.e[2], slotBounds[s].pMin.z, slotBounds[s].pMax.z,
-                                node.qloZ[s], node.qhiZ[s]);
+            QuantizeCWBVHSlotBounds(node, s, slotBounds[s]);
         }
     }
     worldBounds_ = nodeBounds[0];
     hostData_.worldBounds = nodeBounds[0];
+    temporalBinCount_ = 1u;
     hostData_.temporalBinCount = 1u;
-    for (uint32_t& r : hostData_.temporalRootNodes) {
-        r = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        temporalRootNodes_[i] = 0u;
+        hostData_.temporalRootNodes[i] = 0u;
     }
     hostData_.triMotion.clear();
     hostData_.triNormalMotion.clear();
-    dTriMotion_.Free();
-    dTriNormalMotion_.Free();
+    geomStore_.ClearMotion();
     dNodes_.Upload(hostData_.nodes);
-    dTriGeom_.Upload(hostData_.triGeom);
-    dTriShading_.Upload(hostData_.triShading);
-    if (!hostData_.triVertexExtra.empty()) {
-        dTriVertexExtra_.Upload(hostData_.triVertexExtra);
-    }
+    geomStore_.UploadTriangles(hostData_.triGeom, hostData_.triShading, hostData_.triVertexExtra);
+    hostMirrorState_ = HostMirrorState::kSynced;
+    return true;
 }
 
-void CWBVHBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances) {
-    if (!isTwoLevel_ || twoLevelHostData_.blasLocalBounds.empty()) return;
-
-    std::vector<HostInstanceDesc> allInstances = instances;
-    if (twoLevelHostData_.hasStaticMesh) {
-        allInstances.push_back(
-            HostInstanceDesc{twoLevelHostData_.userBlasCount, Mat4f::Identity()});
+bool CWBVHBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances) {
+    if (!isTwoLevel_ || !HasValidHostMirror() || twoLevelHostData_.blasLocalBounds.empty()) {
+        return false;
     }
+
+    std::vector<HostInstanceDesc> allInstances = CollectAllTwoLevelInstances(
+        instances, twoLevelHostData_.hasStaticMesh, twoLevelHostData_.userBlasCount);
     const size_t totalSlots = twoLevelHostData_.blasLocalBounds.size();
     std::vector<GpuInstance> unorderedInsts;
     std::vector<Bounds3f> instBounds;
@@ -1320,15 +1126,8 @@ void CWBVHBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances) {
             twoLevelHostData_.blasSourceTriCounts[desc.blasIdx] == 0u) {
             continue;
         }
-        GpuInstance gi{};
-        Mat4f inv = desc.objToWorld.Inverse();
-        CopyRowMajor3x4(inv, gi.worldToObj);
-        CopyRowMajor3x4(desc.objToWorld, gi.objToWorld);
-        gi.blasNodeOffset = twoLevelHostData_.blasNodeOffsets[desc.blasIdx];
-        gi.blasTriOffset = twoLevelHostData_.blasTriOffsets[desc.blasIdx];
-        gi.flags = PackGpuInstanceFlags(desc);
-        gi.instanceId = ii;
-
+        GpuInstance gi = BuildGpuInstance(desc, twoLevelHostData_.blasNodeOffsets[desc.blasIdx],
+                                          twoLevelHostData_.blasTriOffsets[desc.blasIdx], ii);
         Bounds3f ib =
             TransformBounds(desc.objToWorld, twoLevelHostData_.blasLocalBounds[desc.blasIdx]);
         wb.Expand(ib);
@@ -1336,84 +1135,84 @@ void CWBVHBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances) {
         unorderedInsts.push_back(gi);
     }
 
+    const uint32_t instCount = static_cast<uint32_t>(unorderedInsts.size());
+    if (instCount == 0u) {
+        return false;
+    }
+
     twoLevelHostData_.tlasNodes.clear();
     twoLevelHostData_.instances.clear();
+    temporalBinCount_ = 1u;
     twoLevelHostData_.temporalBinCount = 1u;
-    for (uint32_t& r : twoLevelHostData_.temporalRootNodes) {
-        r = 0u;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        temporalRootNodes_[i] = 0u;
+        twoLevelHostData_.temporalRootNodes[i] = 0u;
     }
     twoLevelHostData_.hasBlasTriMotion = false;
     twoLevelHostData_.triMotion.clear();
     twoLevelHostData_.triNormalMotion.clear();
-    dTriMotion_.Free();
-    dTriNormalMotion_.Free();
+    geomStore_.ClearMotion();
 
-    const uint32_t instCount = static_cast<uint32_t>(unorderedInsts.size());
-    if (instCount > 0u) {
-        RTCDevice device = SharedEmbreeDevice();
-        RTCBVH rtcTlas = rtcNewBVH(device);
-        std::vector<RTCBuildPrimitive> prims(instCount);
-        for (uint32_t i = 0; i < instCount; ++i) {
-            const Bounds3f& b = instBounds[i];
-            prims[i].lower_x = b.pMin.x;
-            prims[i].lower_y = b.pMin.y;
-            prims[i].lower_z = b.pMin.z;
-            prims[i].geomID = 0;
-            prims[i].upper_x = b.pMax.x;
-            prims[i].upper_y = b.pMax.y;
-            prims[i].upper_z = b.pMax.z;
-            prims[i].primID = i;
-        }
-        RTCBuildArguments args = rtcDefaultBuildArguments();
-        args.byteSize = sizeof(args);
-        args.buildQuality = RTC_BUILD_QUALITY_LOW;
-        args.maxBranchingFactor = 2;
-        args.maxDepth = 64;
-        args.sahBlockSize = 1;
-        args.minLeafSize = 1;
-        args.maxLeafSize = 3;
-        args.traversalCost = kCostNode;
-        args.intersectionCost = kCostTri;
-        args.bvh = rtcTlas;
-        args.primitives = prims.data();
-        args.primitiveCount = instCount;
-        args.primitiveArrayCapacity = prims.size();
-        args.createNode = CreateBinNode;
-        args.setNodeChildren = SetBinNodeChildren;
-        args.setNodeBounds = SetBinNodeBounds;
-        args.createLeaf = CreateBinLeaf;
-        void* embreeRoot = rtcBuildBVH(&args);
-        MemoryArena arena;
-        BuildContext ctx;
-        ctx.arena = &arena;
-        ctx.primBounds = instBounds.data();
-        ctx.leafPrims.reserve(instCount);
-        BinNode* binRoot = CloneAndNormalizeTree(embreeRoot, ctx);
-        rtcReleaseBVH(rtcTlas);
-        ComputeCollapseDP(binRoot);
-        uint32_t outInstCount = 0;
-        uint32_t tlasLeaves = 0;
-        CollapseAndPackCWBVH8(
-            binRoot, ctx, twoLevelHostData_.tlasNodes, outInstCount,
-            [&](uint32_t pid) { twoLevelHostData_.instances.push_back(unorderedInsts[pid]); },
-            tlasLeaves, twoLevelHostData_.tlasMaxDepth);
-    }
+    std::vector<RTCBuildPrimitive> prims;
+    uint32_t tlasLeaves = 0u;
+    BuildAndPackCWBVH8FromBounds(
+        SharedEmbreeDevice(), instBounds, RTC_BUILD_QUALITY_LOW, nullptr, nullptr, prims,
+        twoLevelHostData_.tlasNodes, 0u,
+        [&](uint32_t pid) { twoLevelHostData_.instances.push_back(unorderedInsts[pid]); },
+        tlasLeaves, twoLevelHostData_.tlasMaxDepth);
+
     worldBounds_ = wb;
     twoLevelHostData_.worldBounds = wb;
     instanceCount_ = static_cast<uint32_t>(twoLevelHostData_.instances.size());
     dTlasNodes_.Upload(twoLevelHostData_.tlasNodes);
-    dInstances_.Upload(twoLevelHostData_.instances);
+    geomStore_.UploadInstances(twoLevelHostData_.instances);
+    hostMirrorState_ = HostMirrorState::kSynced;
+    return true;
+}
+
+bool CWBVHBackend::SyncHostMirrorsFromDevice(cudaStream_t stream) {
+    if (HasValidHostMirror()) {
+        return true;
+    }
+    if (isTwoLevel_) {
+        return false;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    hostData_.nodes.resize(dNodes_.Size());
+    if (!hostData_.nodes.empty()) {
+        dNodes_.Download(hostData_.nodes.data(), hostData_.nodes.size());
+    }
+    geomStore_.DownloadTriangles(&hostData_.triGeom, &hostData_.triShading,
+                                 &hostData_.triVertexExtra);
+    hostData_.triMotion.clear();
+    hostData_.triNormalMotion.clear();
+    hostData_.origTriCount = uniqueTriCount_;
+    hostData_.temporalBinCount = temporalBinCount_;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        hostData_.temporalRootNodes[i] = temporalRootNodes_[i];
+    }
+    hostData_.timeStart = 0.0f;
+    hostData_.timeEnd = 1.0f;
+    hostData_.stats = stats_;
+    hostData_.worldBounds = worldBounds_;
+    hostMirrorState_ = HostMirrorState::kSynced;
+    return true;
 }
 
 void CWBVHBackend::UploadPrebuilt(CWBVHData&& data) {
     isTwoLevel_ = false;
+    hostMirrorState_ = HostMirrorState::kSynced;
     refitLinksValid_ = false;
     twoLevelHostData_ = TwoLevelCWBVHData{};
     dTlasNodes_.Free();
-    dInstances_.Free();
+    geomStore_.ClearInstances();
 
     hostData_ = std::move(data);
     stats_ = hostData_.stats;
+    temporalBinCount_ = hostData_.temporalBinCount;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        temporalRootNodes_[i] = hostData_.temporalRootNodes[i];
+    }
     tlasMaxDepth_ = 0;
     blasMaxDepth_ = stats_.maxDepth;
     uniqueTriCount_ = (hostData_.origTriCount > 0u) ? hostData_.origTriCount : stats_.triCount;
@@ -1421,32 +1220,22 @@ void CWBVHBackend::UploadPrebuilt(CWBVHData&& data) {
     worldBounds_ = hostData_.worldBounds;
 
     dNodes_.Upload(hostData_.nodes);
-    dTriGeom_.Upload(hostData_.triGeom);
-    dTriShading_.Upload(hostData_.triShading);
-    if (!hostData_.triVertexExtra.empty()) {
-        dTriVertexExtra_.Upload(hostData_.triVertexExtra);
-    } else {
-        dTriVertexExtra_.Free();
-    }
-    if (!hostData_.triMotion.empty()) {
-        dTriMotion_.Upload(hostData_.triMotion);
-    } else {
-        dTriMotion_.Free();
-    }
-    if (!hostData_.triNormalMotion.empty()) {
-        dTriNormalMotion_.Upload(hostData_.triNormalMotion);
-    } else {
-        dTriNormalMotion_.Free();
-    }
+    geomStore_.UploadTriangles(hostData_.triGeom, hostData_.triShading, hostData_.triVertexExtra);
+    geomStore_.UploadMotion(hostData_.triMotion, hostData_.triNormalMotion);
 }
 
 void CWBVHBackend::UploadPrebuiltTwoLevel(TwoLevelCWBVHData&& data) {
     isTwoLevel_ = true;
+    hostMirrorState_ = HostMirrorState::kSynced;
     refitLinksValid_ = false;
     hostData_ = CWBVHData{};
 
     twoLevelHostData_ = std::move(data);
     stats_ = twoLevelHostData_.stats;
+    temporalBinCount_ = twoLevelHostData_.temporalBinCount;
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        temporalRootNodes_[i] = twoLevelHostData_.temporalRootNodes[i];
+    }
     tlasMaxDepth_ = twoLevelHostData_.tlasMaxDepth;
     blasMaxDepth_ = twoLevelHostData_.blasMaxDepth;
     uniqueTriCount_ = twoLevelHostData_.uniqueTriCount;
@@ -1454,25 +1243,11 @@ void CWBVHBackend::UploadPrebuiltTwoLevel(TwoLevelCWBVHData&& data) {
     worldBounds_ = twoLevelHostData_.worldBounds;
 
     dTlasNodes_.Upload(twoLevelHostData_.tlasNodes);
-    dInstances_.Upload(twoLevelHostData_.instances);
     dNodes_.Upload(twoLevelHostData_.blasNodes);
-    dTriGeom_.Upload(twoLevelHostData_.triGeom);
-    dTriShading_.Upload(twoLevelHostData_.triShading);
-    if (!twoLevelHostData_.triVertexExtra.empty()) {
-        dTriVertexExtra_.Upload(twoLevelHostData_.triVertexExtra);
-    } else {
-        dTriVertexExtra_.Free();
-    }
-    if (!twoLevelHostData_.triMotion.empty()) {
-        dTriMotion_.Upload(twoLevelHostData_.triMotion);
-    } else {
-        dTriMotion_.Free();
-    }
-    if (!twoLevelHostData_.triNormalMotion.empty()) {
-        dTriNormalMotion_.Upload(twoLevelHostData_.triNormalMotion);
-    } else {
-        dTriNormalMotion_.Free();
-    }
+    geomStore_.UploadInstances(twoLevelHostData_.instances);
+    geomStore_.UploadTriangles(twoLevelHostData_.triGeom, twoLevelHostData_.triShading,
+                               twoLevelHostData_.triVertexExtra);
+    geomStore_.UploadMotion(twoLevelHostData_.triMotion, twoLevelHostData_.triNormalMotion);
 }
 
 } // namespace pbrt

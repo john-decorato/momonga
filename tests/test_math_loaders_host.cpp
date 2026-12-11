@@ -175,30 +175,29 @@ bool TestEnvMapNormalization() {
                         alias.size() == static_cast<size_t>(res.SampleWidth()) * res.SampleHeight(),
                     "Alias table size mismatch");
 
-        DeviceEnvMapView hostView = res.View();
-        hostView.aliasTable = alias.data();
+        GpuInfiniteLight hostLight = res.ToGpuInfiniteLight(1.0f, 1.0f, kInfLightTexEnv);
+        hostLight.aliasTable = alias.data();
 
-        // Monte Carlo integral of EnvMapPdf over sphere should equal 1.0
         constexpr int kSamples = 16384;
         float pdfSum = 0.0f;
         for (int i = 0; i < kSamples; ++i) {
             Vec2f u = SobolSample2D(static_cast<uint32_t>(i), 0u, 9001u);
             Vec3f dir = SampleUniformSphere(u);
-            float p = EnvMapPdf(hostView, dir);
-            TEST_ASSERT(isfinite(p) && p >= 0.0f, "Invalid EnvMapPdf");
+            float p = SingleInfiniteLightPdf(hostLight, dir);
+            TEST_ASSERT(isfinite(p) && p >= 0.0f, "Invalid SingleInfiniteLightPdf");
             pdfSum += p * (4.0f * kPi);
         }
         float integral = pdfSum / static_cast<float>(kSamples);
         TEST_ASSERT(integral > 0.96f && integral < 1.04f,
-                    "EnvMapPdf sphere integral deviated from 1.0");
+                    "SingleInfiniteLightPdf sphere integral deviated from 1.0");
 
         for (int i = 0; i < 64; ++i) {
             Vec2f u = SobolSample2D(static_cast<uint32_t>(i), 1u, 3333u);
-            EnvMapSample es = SampleEnvMapDir(hostView, u);
-            TEST_ASSERT(es.valid, "SampleEnvMapDir invalid");
-            float pCheck = EnvMapPdf(hostView, es.wi);
+            EnvMapSample es = SampleSingleInfiniteLight(hostLight, u);
+            TEST_ASSERT(es.valid, "SampleSingleInfiniteLight invalid");
+            float pCheck = SingleInfiniteLightPdf(hostLight, es.wi);
             TEST_ASSERT(fabsf(es.pdf - pCheck) < 1e-3f * fmaxf(1.0f, es.pdf),
-                        "SampleEnvMapDir PDF mismatch with EnvMapPdf");
+                        "SampleSingleInfiniteLight PDF mismatch with SingleInfiniteLightPdf");
         }
     }
 
@@ -675,9 +674,9 @@ bool TestSpectralLightsGuidingAndSmsHost() {
         sv.punctualLightCount = static_cast<uint32_t>(lb.punctualLights.size());
         sv.probLightBvh = 1.0f;
         SmsCausticResult res{};
-        bool ok = TrySolveSmsCaustic<0>(sv, Point3f(-0.6f, 0.0f, 0.0f), 1e-4f, up, up, mats[0], 0u,
-                                        Normalize(Vec3f(0.0f, 1.0f, 0.3f)), 0u, 123u, 0.0f, 0.0f,
-                                        kAirSpectralMediumIds, &res);
+        bool ok = TrySolveSmsCaustic<BsdfCategoryMode::kMatte>(
+            sv, Point3f(-0.6f, 0.0f, 0.0f), 1e-4f, up, up, mats[0], 0u,
+            Normalize(Vec3f(0.0f, 1.0f, 0.3f)), 0u, 123u, 0.0f, 0.0f, kAirSpectralMediumIds, &res);
         float d0 = sqrtf(0.6f * 0.6f + 1.0f);
         float refVal = (0.8f * kInvPi) * 10.0f * (1.0f / d0) / ((2.0f * d0) * (2.0f * d0));
         TEST_ASSERT(ok && fabsf(res.ld4.x - refVal) / refVal < 0.015f,
@@ -2153,12 +2152,12 @@ bool TestP23EnvPortalsAndHillaireSkyHost() {
     }
     SceneData scPbrt;
     TEST_ASSERT(LoadPbrtScene(pbrtGuard.path, &scPbrt), "LoadPbrtScene failed");
-    TEST_ASSERT(!scPbrt.envMap.rgbaFloat.empty() && scPbrt.infiniteLights.size() == 1u &&
-                    scPbrt.portals.size() == 1u && scPbrt.hasEnvLightToWorld &&
-                    fabsf(scPbrt.envTint.x - 0.4f) < 1e-4f &&
-                    fabsf(scPbrt.envTint.z - 1.2f) < 1e-4f &&
-                    fabsf(scPbrt.infiniteLights[0].tint.x - 0.6f) < 1e-4f &&
-                    fabsf(scPbrt.infiniteLights[0].tint.z - 1.4f) < 1e-4f,
+    TEST_ASSERT(scPbrt.HasEnvMap() && scPbrt.infiniteLights.size() == 2u &&
+                    scPbrt.portals.size() == 1u && scPbrt.infiniteLights[0].hasMatrix &&
+                    fabsf(scPbrt.infiniteLights[0].tint.x - 0.4f) < 1e-4f &&
+                    fabsf(scPbrt.infiniteLights[0].tint.z - 1.2f) < 1e-4f &&
+                    fabsf(scPbrt.infiniteLights[1].tint.x - 0.6f) < 1e-4f &&
+                    fabsf(scPbrt.infiniteLights[1].tint.z - 1.4f) < 1e-4f,
                 "PBRT multiple infinite lights / tint / portal parsing mismatch");
     TEST_ASSERT(fabsf(scPbrt.portals[0].area - 4.0f) < 1e-3f &&
                     fabsf(scPbrt.portals[0].p0.z - 2.0f) < 1e-3f,
@@ -2255,11 +2254,7 @@ bool TestP24VolumeFormatsAndSparseBricks() {
     Mat4f rotXform = Mat4f::Translate(Vec3f(1.5f, -0.5f, 0.25f)) *
                      Mat4f::Rotate(30.0f, Vec3f(0.0f, 1.0f, 0.0f)) *
                      Mat4f::Scale(Vec3f(1.2f, 0.8f, 1.0f));
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            src.worldFromVolume[r * 4 + c] = rotXform(r, c);
-        }
-    }
+    src.worldFromVolume = Affine3x4::FromMat4f(rotXform);
     TEST_ASSERT(src.HasNonIdentityTransform(), "Expected rotated volume to report non-identity");
 
     // 2. Real OpenVDB (.vdb) ZLIB compressed multi-grid + affine transform round-trip
@@ -3404,16 +3399,15 @@ SURF 6
         }
         SceneData sdReal;
         TEST_ASSERT(LoadPbrtScene(tmpReal.path, &sdReal), "LoadPbrtScene realistic failed");
+        const CameraParams& realCam = sdReal.ActiveCamera();
         TEST_ASSERT(
-            sdReal.defaultCamera.type == CameraType::kRealistic &&
-                sdReal.defaultCamera.lensPresetId == 1u &&
-                fabsf(sdReal.defaultCamera.lensRadius - 0.005f) < 1e-6f &&
-                fabsf(sdReal.defaultCamera.focalDistance - 2.5f) < 1e-4f &&
-                fabsf(sdReal.defaultCamera.sensorWidthMm - 24.0f) < 1e-4f &&
-                fabsf(sdReal.defaultCamera.shiftX - 0.15f) < 1e-4f &&
-                fabsf(sdReal.defaultCamera.tiltYDeg - 12.0f) < 1e-4f &&
-                fabsf(sdReal.defaultCamera.radialK1 - (-0.1f)) < 1e-4f &&
-                fabsf(sdReal.defaultCamera.catsEyeStrength - 0.4f) < 1e-4f,
+            sdReal.HasCamera() && realCam.type == CameraType::kRealistic &&
+                realCam.lensPresetId == 1u && fabsf(realCam.lensRadius - 0.005f) < 1e-6f &&
+                fabsf(realCam.focalDistance - 2.5f) < 1e-4f &&
+                fabsf(realCam.sensorWidthMm - 24.0f) < 1e-4f &&
+                fabsf(realCam.shiftX - 0.15f) < 1e-4f && fabsf(realCam.tiltYDeg - 12.0f) < 1e-4f &&
+                fabsf(realCam.radialK1 - (-0.1f)) < 1e-4f &&
+                fabsf(realCam.catsEyeStrength - 0.4f) < 1e-4f,
             "PBRT realistic camera parameters or mm->m aperturediameter conversion mismatch");
 
         TempFileGuard tmpFish("test_p25_cam_fish.pbrt");
@@ -3423,8 +3417,8 @@ SURF 6
         }
         SceneData sdFish;
         TEST_ASSERT(LoadPbrtScene(tmpFish.path, &sdFish) &&
-                        sdFish.defaultCamera.type == CameraType::kFisheye &&
-                        fabsf(sdFish.defaultCamera.fisheyeFovDeg - 210.0f) < 1e-4f,
+                        sdFish.ActiveCamera().type == CameraType::kFisheye &&
+                        fabsf(sdFish.ActiveCamera().fisheyeFovDeg - 210.0f) < 1e-4f,
                     "PBRT fisheye camera parsing failed");
 
         TempFileGuard tmpOds("test_p25_cam_ods.pbrt");
@@ -3434,8 +3428,8 @@ SURF 6
         }
         SceneData sdOds;
         TEST_ASSERT(LoadPbrtScene(tmpOds.path, &sdOds) &&
-                        sdOds.defaultCamera.type == CameraType::kSphericalStereo &&
-                        fabsf(sdOds.defaultCamera.interocularDist - 0.072f) < 1e-5f,
+                        sdOds.ActiveCamera().type == CameraType::kSphericalStereo &&
+                        fabsf(sdOds.ActiveCamera().interocularDist - 0.072f) < 1e-5f,
                     "PBRT spherical stereo (ODS) camera parsing failed");
 
         // Verify unified ApplyCameraCliOverrides semantics:
@@ -3459,9 +3453,7 @@ SURF 6
 
         CameraCliOverrides cliOv2{};
         cliOv2.shutterTime = 0.5f;
-        cliOv2.hasShutterOpen = true;
         cliOv2.shutterOpen = 0.1f;
-        cliOv2.hasShutterClose = true;
         cliOv2.shutterClose = 0.35f;
         ApplyCameraCliOverrides(cliOv2, &camOv);
         TEST_ASSERT(fabsf(camOv.shutterOpen - 0.1f) < 1e-6f &&
@@ -3637,16 +3629,19 @@ bool TestP25SlerpMotionAndStbvhHost() {
     std::vector<HostInstanceDesc> insts = {
         HostInstanceDesc{0u, Mat4f::Translate(Vec3f(-6.0f, 0.0f, 0.0f))},
     };
-    std::vector<Mat4f> instEnds = {Mat4f::Translate(Vec3f(6.0f, 0.0f, 0.0f))};
+    InstanceKeyframesByTime instKeys = {
+        {Mat4f::Translate(Vec3f(-6.0f, 0.0f, 0.0f))},
+        {Mat4f::Translate(Vec3f(6.0f, 0.0f, 0.0f))},
+    };
     HostTriangleMesh emptyStatic;
     TwoLevelMotionBuildDesc tlNoSplit{};
-    tlNoSplit.instanceEndTransforms = &instEnds;
+    tlNoSplit.instanceKeyTransforms = &instKeys;
     tlNoSplit.allowTemporalSplits = false;
     TwoLevelCWBVHData tlSingle =
         BuildTwoLevelCWBVH8FromEmbreeMotion(emptyStatic, blasList, insts, tlNoSplit);
 
     TwoLevelMotionBuildDesc tlSplit{};
-    tlSplit.instanceEndTransforms = &instEnds;
+    tlSplit.instanceKeyTransforms = &instKeys;
     tlSplit.allowTemporalSplits = true;
     TwoLevelCWBVHData tlStbvh =
         BuildTwoLevelCWBVH8FromEmbreeMotion(emptyStatic, blasList, insts, tlSplit);
@@ -3681,16 +3676,20 @@ bool TestP25SlerpMotionAndStbvhHost() {
         }
         SceneData sd;
         TEST_ASSERT(LoadPbrtScene(tmpShutter.path, &sd), "LoadPbrtScene shutter test failed");
-        TEST_ASSERT(sd.defaultCamera.hasEndPose &&
-                        fabsf(sd.defaultCamera.shutterOpen - 0.2f) < 1e-6f &&
-                        fabsf(sd.defaultCamera.shutterClose - 0.8f) < 1e-6f,
+        const CameraParams& sdCam = sd.ActiveCamera();
+        TEST_ASSERT(sdCam.motionKeyframes.size() == 2u && fabsf(sdCam.shutterOpen - 0.2f) < 1e-6f &&
+                        fabsf(sdCam.shutterClose - 0.8f) < 1e-6f &&
+                        fabsf(sdCam.motionKeyframes[0].time - 0.2f) < 1e-6f &&
+                        fabsf(sdCam.motionKeyframes[1].time - 0.8f) < 1e-6f,
                     "PBRT loader failed to preserve explicit shutteropen/shutterclose");
-        Vec3f startDir = Normalize(sd.defaultCamera.lookAt - sd.defaultCamera.position);
-        Vec3f endDir = Normalize(sd.defaultCamera.endLookAt - sd.defaultCamera.endPosition);
+        const CameraKeyframe& startKey = sdCam.motionKeyframes[0];
+        const CameraKeyframe& endKey = sdCam.motionKeyframes[1];
+        Vec3f startDir = Normalize(startKey.lookAt - startKey.position);
+        Vec3f endDir = Normalize(endKey.lookAt - endKey.position);
         Vec3f expStartDir = Normalize(Point3f(0.0f, 1.0f, 0.0f) - Point3f(0.0f, 1.0f, 4.0f));
         Vec3f expEndDir = Normalize(Point3f(0.0f, 1.0f, 0.0f) - Point3f(1.0f, 1.0f, 4.0f));
-        TEST_ASSERT(Length(sd.defaultCamera.position - Point3f(0.0f, 1.0f, 4.0f)) < 1e-4f &&
-                        Length(sd.defaultCamera.endPosition - Point3f(1.0f, 1.0f, 4.0f)) < 1e-4f &&
+        TEST_ASSERT(Length(startKey.position - Point3f(0.0f, 1.0f, 4.0f)) < 1e-4f &&
+                        Length(endKey.position - Point3f(1.0f, 1.0f, 4.0f)) < 1e-4f &&
                         Dot(startDir, expStartDir) > 0.9999f && Dot(endDir, expEndDir) > 0.9999f,
                     "ActiveTransform StartTime/EndTime LookAt camera start/end poses mismatch");
     }
@@ -4071,10 +4070,12 @@ bool TestP31MergeAutoFrameAndMicroTriOracle() {
         blasShade.geomNormal = Normal3f(0.0f, 0.0f, 1.0f);
         staticBlas.shading.push_back(blasShade);
         baseScene.blasMeshes.push_back(std::move(staticBlas));
+        baseScene.instanceKeyTransforms.resize(2u);
         for (int ii = 0; ii < 3; ++ii) {
             Mat4f m = Mat4f::Translate(Vec3f(-10.0f - static_cast<float>(ii), 0.0f, 0.0f));
             baseScene.instances.push_back(HostInstanceDesc{0u, m});
-            baseScene.instanceEndTransforms.push_back(
+            baseScene.instanceKeyTransforms[0].push_back(m);
+            baseScene.instanceKeyTransforms[1].push_back(
                 Mat4f::Translate(Vec3f(-10.0f - static_cast<float>(ii), 1.0f, 0.0f)));
         }
         baseScene.usePhysicalSky = true;
@@ -4088,9 +4089,11 @@ bool TestP31MergeAutoFrameAndMicroTriOracle() {
                         fabsf(baseScene.triMotion[0].dv0.x - 0.25f) < 1e-6f &&
                         LengthSquared(baseScene.triMotion[2].dv0) < 1e-12f,
                     "Static+animated merge failed to preserve/pad triMotion");
-        TEST_ASSERT(baseScene.instanceEndTransforms.size() == 11u &&
-                        fabsf(baseScene.instanceEndTransforms[0](1, 3) - 1.0f) < 1e-6f,
-                    "Static+animated merge failed to preserve/pad instanceEndTransforms");
+        TEST_ASSERT(baseScene.instanceKeyTransforms.size() == 2u &&
+                        baseScene.instanceKeyTransforms[0].size() == 11u &&
+                        baseScene.instanceKeyTransforms[1].size() == 11u &&
+                        fabsf(baseScene.instanceKeyTransforms[1][0](1, 3) - 1.0f) < 1e-6f,
+                    "Static+animated merge failed to preserve/pad instanceKeyTransforms");
         TEST_ASSERT(baseScene.usePhysicalSky &&
                         fabsf(baseScene.physicalSky.sunElevationDeg - 37.0f) < 1e-5f,
                     "Static+animated merge clobbered usePhysicalSky");
@@ -4236,7 +4239,10 @@ bool TestP31MergeAutoFrameAndMicroTriOracle() {
                     "AutoFrameCamera distance mismatch for curve-only scene");
 
         Bounds3f curveExtraBounds;
-        ExpandExtraPrimitiveBounds(curveScene.curves, curveScene.spherePrims, &curveExtraBounds);
+        ExpandExtraPrimitiveBounds(curveScene.curves, curveScene.curveExts, curveScene.curveMotion,
+                                   curveScene.spherePrims, curveScene.analyticPrims,
+                                   curveScene.extraPrimTransforms, curveScene.extraPrimMotion,
+                                   &curveExtraBounds);
         CWBVHBackend curveAccel;
         curveAccel.SetExtraPrimitiveBounds(curveExtraBounds);
         Bounds3f curveWb = curveAccel.WorldBounds();
@@ -4260,7 +4266,10 @@ bool TestP31MergeAutoFrameAndMicroTriOracle() {
                     "AutoFrameCamera distance mismatch for spherePrim-only scene");
 
         Bounds3f sphereExtraBounds;
-        ExpandExtraPrimitiveBounds(sphereScene.curves, sphereScene.spherePrims, &sphereExtraBounds);
+        ExpandExtraPrimitiveBounds(sphereScene.curves, sphereScene.curveExts,
+                                   sphereScene.curveMotion, sphereScene.spherePrims,
+                                   sphereScene.analyticPrims, sphereScene.extraPrimTransforms,
+                                   sphereScene.extraPrimMotion, &sphereExtraBounds);
         CWBVHBackend sphereAccel;
         sphereAccel.SetExtraPrimitiveBounds(sphereExtraBounds);
         Bounds3f sphereWb = sphereAccel.WorldBounds();
@@ -4786,10 +4795,10 @@ bool TestP31HierarchyAndInstanceMasksHostOracle() {
         TEST_ASSERT(UnpackSurfaceDepth(stCam) == 2u && UnpackPassThroughCount(stCam) == 1u &&
                         UnpackVolDepth(stCam) == 3u && GetRayVisMask(stCam) == kVisCamera,
                     "MakeRayDepthState round-trip mismatch");
-        uint32_t stPass = stCam + 0x100u;
+        uint32_t stPass = IncrementPassThroughCount(stCam);
         TEST_ASSERT(UnpackPassThroughCount(stPass) == 2u && GetRayVisMask(stPass) == kVisCamera,
                     "Pass-through increment must preserve rayVisMask");
-        uint32_t stGlossy = WithRayVisMask(stCam + 1u, kVisGlossy);
+        uint32_t stGlossy = WithRayVisMask(IncrementSurfaceDepth(stCam), kVisGlossy);
         TEST_ASSERT(UnpackSurfaceDepth(stGlossy) == 3u && GetRayVisMask(stGlossy) == kVisGlossy,
                     "WithRayVisMask bounce update mismatch");
 
@@ -4870,9 +4879,8 @@ bool TestP31HierarchyAndInstanceMasksHostOracle() {
         sc.groupInstances.push_back(rootInst);
 
         std::vector<HostInstanceDesc> flat;
-        std::vector<Mat4f> endXforms;
         InstanceKeyframesByTime keyXforms;
-        FlattenInstanceHierarchies(sc, &flat, &endXforms, &keyXforms);
+        FlattenInstanceHierarchies(sc, &flat, &keyXforms);
         TEST_ASSERT(flat.size() == 4u, "Expected 4 flattened leaves from 3-level DAG");
         TEST_ASSERT(keyXforms.size() == 2u && keyXforms[0].size() == 4u &&
                         keyXforms[1].size() == 4u,
@@ -4909,19 +4917,42 @@ bool TestP31HierarchyAndInstanceMasksHostOracle() {
         TEST_ASSERT(autoCam.lookAt.x > 8.0f && autoCam.lookAt.y > 3.0f,
                     "AutoFrameCamera did not include nested groupInstances");
 
-        uint64_t fpBase = ComputeSceneAccelFingerprint(sc.mesh, sc.blasMeshes, flat, sc.areaLights);
+        SceneData mixedKeys = sc;
+        mixedKeys.instances.push_back(
+            HostInstanceDesc{0u, Mat4f::Translate(Vec3f(0.0f, 0.0f, 0.0f))});
+        mixedKeys.instanceKeyTransforms = {
+            {Mat4f::Translate(Vec3f(0.0f, 0.0f, 0.0f))},
+            {Mat4f::Translate(Vec3f(2.0f, 0.0f, 0.0f))},
+            {Mat4f::Translate(Vec3f(4.0f, 0.0f, 0.0f))},
+        };
+        std::vector<HostInstanceDesc> flatMixed;
+        InstanceKeyframesByTime keysMixed;
+        FlattenInstanceHierarchies(mixedKeys, &flatMixed, &keysMixed);
+        TEST_ASSERT(flatMixed.size() == 5u && keysMixed.size() == 3u && keysMixed[1].size() == 5u,
+                    "Mixed 3-key direct + 2-key group flatten did not produce 3 keys for 5 leaves");
+        Point3f midGroupLeaf = keysMixed[1][1].TransformPoint(Point3f(0.0f));
+        TEST_ASSERT(fabsf(midGroupLeaf.x - 11.0f) < 1e-4f && fabsf(midGroupLeaf.y - 6.5f) < 1e-4f &&
+                        fabsf(midGroupLeaf.z - 3.0f) < 1e-4f,
+                    "Mixed-key resampled group leaf midpoint transform mismatch");
+
+        auto makeFpInputs = [&](const std::vector<HostInstanceDesc>& insts) {
+            SceneAccelBuildInputs in{};
+            in.accel.staticMesh = &sc.mesh;
+            in.accel.blasMeshes = &sc.blasMeshes;
+            in.accel.instances = &insts;
+            in.areaLights = &sc.areaLights;
+            return in;
+        };
+        uint64_t fpBase = ComputeSceneAccelFingerprint(makeFpInputs(flat));
         std::vector<HostInstanceDesc> flatMat = flat;
         flatMat[0].materialOverride = 0u;
-        uint64_t fpMat =
-            ComputeSceneAccelFingerprint(sc.mesh, sc.blasMeshes, flatMat, sc.areaLights);
+        uint64_t fpMat = ComputeSceneAccelFingerprint(makeFpInputs(flatMat));
         std::vector<HostInstanceDesc> flatVis = flat;
         flatVis[0].visibilityMask = kVisCamera;
-        uint64_t fpVis =
-            ComputeSceneAccelFingerprint(sc.mesh, sc.blasMeshes, flatVis, sc.areaLights);
+        uint64_t fpVis = ComputeSceneAccelFingerprint(makeFpInputs(flatVis));
         std::vector<HostInstanceDesc> flatObj = flat;
         flatObj[0].objectIdOverride = 1234u;
-        uint64_t fpObj =
-            ComputeSceneAccelFingerprint(sc.mesh, sc.blasMeshes, flatObj, sc.areaLights);
+        uint64_t fpObj = ComputeSceneAccelFingerprint(makeFpInputs(flatObj));
         TEST_ASSERT(fpBase != fpMat && fpBase != fpVis && fpBase != fpObj,
                     "ComputeSceneAccelFingerprint must hash materialOverride, visibilityMask, and "
                     "objectIdOverride");
@@ -5518,52 +5549,83 @@ bool TestP31SubdivDisplaceAndLoadersOracle() {
     adaptOpts.adaptive.targetEdgePixels = 80.0f;
     adaptOpts.adaptive.maxLevels = 4u;
 
+    auto countTJunctions = [](const HostTriangleMesh& m) -> uint32_t {
+        std::vector<Point3f> uniqueVerts;
+        for (const TriGeom& tg : m.geom) {
+            for (const Point3f& p : {tg.v0, tg.v1, tg.v2}) {
+                bool found = false;
+                for (const Point3f& u : uniqueVerts) {
+                    if (Length(p - u) < 1e-5f) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) uniqueVerts.push_back(p);
+            }
+        }
+        uint32_t tJunctionCount = 0u;
+        for (const TriGeom& tg : m.geom) {
+            const Point3f edges[3][2] = {{tg.v0, tg.v1}, {tg.v1, tg.v2}, {tg.v2, tg.v0}};
+            for (const auto& e : edges) {
+                Vec3f ab = e[1] - e[0];
+                float ab2 = LengthSquared(ab);
+                if (ab2 < 1e-10f) continue;
+                for (const Point3f& p : uniqueVerts) {
+                    if (Length(p - e[0]) < 1e-4f || Length(p - e[1]) < 1e-4f) continue;
+                    float t = Dot(p - e[0], ab) / ab2;
+                    if (t > 0.01f && t < 0.99f) {
+                        Point3f proj = e[0] + ab * t;
+                        if (Length(p - proj) < 1e-4f) {
+                            ++tJunctionCount;
+                        }
+                    }
+                }
+            }
+        }
+        return tJunctionCount;
+    };
+
     HostTriangleMesh adaptMesh = SubdivideMeshAdaptive(strip, adaptOpts);
     uint32_t nearTris = 0u;
     uint32_t farTris = 0u;
-    std::vector<Point3f> uniqueVerts;
     for (size_t i = 0u; i < adaptMesh.geom.size(); ++i) {
         if (adaptMesh.shading[i].matId == 0u) {
             ++nearTris;
         } else {
             ++farTris;
         }
-        for (const Point3f& p :
-             {adaptMesh.geom[i].v0, adaptMesh.geom[i].v1, adaptMesh.geom[i].v2}) {
-            bool found = false;
-            for (const Point3f& u : uniqueVerts) {
-                if (Length(p - u) < 1e-5f) {
-                    found = true;
-                    break;
-                }
-            }
-            if (!found) uniqueVerts.push_back(p);
-        }
     }
     TEST_ASSERT(nearTris > farTris,
                 "Adaptive tessellation did not refine near quad more finely than far quad");
 
-    uint32_t tJunctionCount = 0u;
-    for (const TriGeom& tg : adaptMesh.geom) {
-        const Point3f edges[3][2] = {{tg.v0, tg.v1}, {tg.v1, tg.v2}, {tg.v2, tg.v0}};
-        for (const auto& e : edges) {
-            Vec3f ab = e[1] - e[0];
-            float ab2 = LengthSquared(ab);
-            if (ab2 < 1e-10f) continue;
-            for (const Point3f& p : uniqueVerts) {
-                if (Length(p - e[0]) < 1e-4f || Length(p - e[1]) < 1e-4f) continue;
-                float t = Dot(p - e[0], ab) / ab2;
-                if (t > 0.01f && t < 0.99f) {
-                    Point3f proj = e[0] + ab * t;
-                    if (Length(p - proj) < 1e-4f) {
-                        ++tJunctionCount;
-                    }
-                }
-            }
-        }
-    }
+    uint32_t tJunctionCount = countTJunctions(adaptMesh);
     TEST_ASSERT(tJunctionCount == 0u,
                 "Adaptive screen-space tessellation produced T-junction cracks");
+
+    {
+        SubdivOptions ccAdaptOpts = adaptOpts;
+        ccAdaptOpts.scheme = SubdivScheme::kCatmullClark;
+        HostTriangleMesh ccAdaptMesh = SubdivideMeshAdaptive(strip, ccAdaptOpts);
+        uint32_t ccNearTris = 0u;
+        uint32_t ccFarTris = 0u;
+        for (size_t i = 0u; i < ccAdaptMesh.geom.size(); ++i) {
+            if (ccAdaptMesh.shading[i].matId == 0u) {
+                ++ccNearTris;
+            } else {
+                ++ccFarTris;
+            }
+        }
+        TEST_ASSERT(ccNearTris > ccFarTris && ccNearTris >= 16u,
+                    "Adaptive Catmull-Clark did not refine near quad more finely than far quad");
+        TEST_ASSERT(countTJunctions(ccAdaptMesh) == 0u,
+                    "Adaptive Catmull-Clark produced T-junction cracks on near/far strip");
+
+        SubdivOptions noneAdaptOpts = adaptOpts;
+        noneAdaptOpts.scheme = SubdivScheme::kNone;
+        HostTriangleMesh noneAdaptMesh = SubdivideMeshAdaptive(strip, noneAdaptOpts);
+        TEST_ASSERT(noneAdaptMesh.geom.size() == 4u,
+                    "Adaptive SubdivScheme::kNone must not subdivide strip");
+    }
 
     {
         HostPolyMesh peak;
@@ -5578,9 +5640,6 @@ bool TestP31SubdivDisplaceAndLoadersOracle() {
         cornerOpts.adaptive.cameraPos = Point3f(0.0f, 2.0f, 0.0f);
         cornerOpts.adaptive.targetEdgePixels = 40.0f;
         cornerOpts.adaptive.maxLevels = 2u;
-        HostTriangleMesh smoothPeak = SubdivideMeshAdaptive(peak, cornerOpts);
-        peak.corners.push_back({4u, 10.0f});
-        HostTriangleMesh sharpPeak = SubdivideMeshAdaptive(peak, cornerOpts);
         auto maxY = [](const HostTriangleMesh& m) {
             float my = -1e9f;
             for (const TriGeom& tg : m.geom) {
@@ -5588,8 +5647,56 @@ bool TestP31SubdivDisplaceAndLoadersOracle() {
             }
             return my;
         };
+
+        SubdivOptions loopOneOpts = cornerOpts;
+        loopOneOpts.scheme = SubdivScheme::kLoop;
+        loopOneOpts.adaptive.maxLevels = 1u;
+        SubdivOptions ccOneOpts = loopOneOpts;
+        ccOneOpts.scheme = SubdivScheme::kCatmullClark;
+        HostTriangleMesh loopOnePeak = SubdivideMeshAdaptive(peak, loopOneOpts);
+        HostTriangleMesh ccOnePeak = SubdivideMeshAdaptive(peak, ccOneOpts);
+        TEST_ASSERT(std::fabs(maxY(ccOnePeak) - 0.5625f) < 1e-4f,
+                    "Adaptive Catmull-Clark peak height did not match exact Catmull-Clark stencil");
+        TEST_ASSERT(std::fabs(maxY(ccOnePeak) - maxY(loopOnePeak)) > 0.05f,
+                    "Adaptive Catmull-Clark must produce geometry distinct from adaptive Loop");
+        TEST_ASSERT(ccOnePeak.geom.size() == 32u && countTJunctions(ccOnePeak) == 0u,
+                    "Adaptive Catmull-Clark level-1 4-quad peak should emit 16 quads = 32 tris "
+                    "with zero T-junctions");
+
+        HostTriangleMesh smoothPeak = SubdivideMeshAdaptive(peak, cornerOpts);
+        SubdivOptions ccCornerOpts = cornerOpts;
+        ccCornerOpts.scheme = SubdivScheme::kCatmullClark;
+        HostTriangleMesh ccSmoothPeak = SubdivideMeshAdaptive(peak, ccCornerOpts);
+        peak.corners.push_back({4u, 10.0f});
+        HostTriangleMesh sharpPeak = SubdivideMeshAdaptive(peak, cornerOpts);
+        HostTriangleMesh ccSharpPeak = SubdivideMeshAdaptive(peak, ccCornerOpts);
         TEST_ASSERT(maxY(smoothPeak) < 0.85f && std::fabs(maxY(sharpPeak) - 1.0f) < 1e-4f,
-                    "SubdivideMeshAdaptive did not pin sharp corner vertex");
+                    "SubdivideMeshAdaptive (Loop) did not pin sharp corner vertex");
+        TEST_ASSERT(maxY(ccSmoothPeak) < 0.60f && std::fabs(maxY(ccSharpPeak) - 1.0f) < 1e-4f &&
+                        countTJunctions(ccSharpPeak) == 0u,
+                    "SubdivideMeshAdaptive (Catmull-Clark) did not pin sharp corner vertex");
+
+        SubdivOptions cubeAdaptOpts = ccCornerOpts;
+        cubeAdaptOpts.adaptive.cameraPos = Point3f(0.0f, 0.0f, 3.0f);
+        cubeAdaptOpts.adaptive.targetEdgePixels = 160.0f;
+        cubeAdaptOpts.adaptive.maxLevels = 2u;
+        HostTriangleMesh ccAdaptCubeSmooth =
+            SubdivideMeshAdaptive(makeUnitCubePoly(0.0f), cubeAdaptOpts);
+        HostTriangleMesh ccAdaptCubeSharp =
+            SubdivideMeshAdaptive(makeUnitCubePoly(10.0f), cubeAdaptOpts);
+        auto maxTriRadius = [](const HostTriangleMesh& m) {
+            float r = 0.0f;
+            for (const TriGeom& tg : m.geom) {
+                r = std::max({r, Length(tg.v0), Length(tg.v1), Length(tg.v2)});
+            }
+            return r;
+        };
+        TEST_ASSERT(maxTriRadius(ccAdaptCubeSmooth) < kCubeCornerR - 0.1f &&
+                        std::fabs(maxTriRadius(ccAdaptCubeSharp) - kCubeCornerR) < 1e-4f,
+                    "Adaptive Catmull-Clark did not honor crease sharpness on cube");
+        TEST_ASSERT(countTJunctions(ccAdaptCubeSmooth) == 0u &&
+                        countTJunctions(ccAdaptCubeSharp) == 0u,
+                    "Adaptive Catmull-Clark produced T-junction cracks on partially refined cube");
     }
 
     const std::string tmpPbrtPath =
@@ -5750,7 +5857,7 @@ def Mesh "Cube" {
     const size_t baseCornellLights = cliScene.areaLights.size();
     SceneGeometryCliOverrides geoOv;
     geoOv.subdivLevels = 1u;
-    geoOv.subdivScheme = "catmullclark";
+    geoOv.subdivScheme = SubdivScheme::kCatmullClark;
     geoOv.displacementMap = tmpExrPath;
     geoOv.displacementScale = 0.01f;
     geoOv.displacementMidlevel = 0.0f;
@@ -5806,6 +5913,30 @@ def Mesh "Cube" {
         compTex.EnsureRgbaLinear();
         TEST_ASSERT(compTex.HasRgbaLinear() && !compTex.HasCompressed(),
                     "HostTexture::EnsureRgbaLinear must clear compressed bcData/bcFormat");
+
+        {
+            HostTexture rgbaMipTex;
+            rgbaMipTex.width = 8u;
+            rgbaMipTex.height = 8u;
+            rgbaMipTex.isSRGB = false;
+            rgbaMipTex.rgba8.assign(8u * 8u * 4u, 128u);
+
+            HostTexture bcMipTex;
+            bcMipTex.width = 16u;
+            bcMipTex.height = 16u;
+            bcMipTex.bcFormat = CompressedTexFormat::kBC1;
+            bcMipTex.bcData.assign((16u + 4u + 1u) * 8u, 0xAAu);
+            bcMipTex.bcMips.push_back(CompressedMipSlice{16u, 16u, 0u, 128u});
+            bcMipTex.bcMips.push_back(CompressedMipSlice{8u, 8u, 128u, 32u});
+            bcMipTex.bcMips.push_back(CompressedMipSlice{4u, 4u, 160u, 8u});
+
+            GpuTextureSet gpuTexSet;
+            gpuTexSet.BuildAndUpload({rgbaMipTex, bcMipTex});
+            const size_t expectedRgbaBytes = (64u + 16u + 4u + 1u) * sizeof(uchar4);
+            const size_t expectedBcBytes = (16u + 4u + 1u) * 8u;
+            TEST_ASSERT(gpuTexSet.TotalVramBytes() == expectedRgbaBytes + expectedBcBytes,
+                        "GpuTextureSet::TotalVramBytes must account for all mipmap levels");
+        }
 
         std::string usdMultiShader = R"(#usda 1.0
 def Scope "Looks" {
@@ -6302,7 +6433,7 @@ bool TestP31AnimSkinningAndPointersHostOracle() {
                     "KHR_animation_pointer material baseColorFactor mismatch");
         TEST_ASSERT(!loaded.cameras.empty() &&
                         std::fabs(loaded.cameras[0].params.vfovDeg - 80.0f) < 1e-2f &&
-                        std::fabs(loaded.defaultCamera.vfovDeg - 80.0f) < 1e-2f,
+                        std::fabs(loaded.ActiveCamera().vfovDeg - 80.0f) < 1e-2f,
                     "KHR_animation_pointer camera yfov mismatch");
     }
 
@@ -6341,6 +6472,278 @@ bool TestP31AnimSkinningAndPointersHostOracle() {
     std::printf("[PASS] TestP31AnimSkinningAndPointersHostOracle "
                 "(invTransOrtho=%.2e rLbs=%.3f rDqs=%.3f)\n",
                 invTransOrthoErr, rLbs, rDqs);
+    return true;
+}
+
+bool TestImageDecodeAndSceneTextureCacheHost() {
+    using namespace pbrt;
+
+    const std::filesystem::path tmpDir = std::filesystem::temp_directory_path();
+
+    {
+        const std::string exrPath = (tmpDir / "test_r6_decode.exr").string();
+        TempFileGuard exrGuard(exrPath);
+        const std::vector<float> exrRgb = {-0.5f, 0.25f, 3.5f, 1.0f,  2.0f, 0.5f,
+                                           0.0f,  -1.0f, 4.0f, 0.75f, 0.5f, 0.25f};
+        TEST_ASSERT(SaveEXR(exrPath, 2u, 2u, exrRgb.data()), "SaveEXR failed for R6 test");
+
+        HostTexture tex;
+        TEST_ASSERT(LoadTextureFromFile(exrPath, false, &tex), "LoadTextureFromFile EXR failed");
+        TEST_ASSERT(tex.isHDR && !tex.isSRGB && tex.width == 2u && tex.height == 2u,
+                    "EXR HostTexture metadata mismatch");
+        Vec4f t00 = tex.FetchLinearTexel(0u, 0u);
+        TEST_ASSERT(std::fabs(t00.x - (-0.5f)) < 1e-4f && std::fabs(t00.y - 0.25f) < 1e-4f &&
+                        std::fabs(t00.z - 3.5f) < 1e-4f,
+                    "EXR HostTexture did not preserve signed HDR values");
+
+        HostEnvMap env;
+        TEST_ASSERT(LoadEnvMapFromFile(exrPath, &env), "LoadEnvMapFromFile EXR failed");
+        TEST_ASSERT(env.width == 2u && env.height == 2u && env.rgbaFloat.size() == 16u,
+                    "EXR HostEnvMap dimensions mismatch");
+        TEST_ASSERT(env.rgbaFloat[0] == 0.0f && std::fabs(env.rgbaFloat[1] - 0.25f) < 1e-4f &&
+                        std::fabs(env.rgbaFloat[2] - 3.5f) < 1e-4f,
+                    "EXR HostEnvMap did not clamp negative radiance");
+    }
+
+    {
+        const std::string pfmLePath = (tmpDir / "test_r6_le.pfm").string();
+        TempFileGuard pfmLeGuard(pfmLePath);
+        {
+            std::ofstream os(pfmLePath, std::ios::binary);
+            os << "PF\n2 2\n-2.0\n";
+            const float words[12] = {0.25f,  0.5f, 1.0f, 0.1f, 0.2f, 0.3f,
+                                     -0.25f, 1.5f, 0.0f, 2.0f, 0.0f, 0.5f};
+            os.write(reinterpret_cast<const char*>(words), sizeof(words));
+        }
+
+        HostTexture pfmTex;
+        TEST_ASSERT(LoadTextureFromFile(pfmLePath, false, &pfmTex),
+                    "LoadTextureFromFile PFM failed");
+        TEST_ASSERT(pfmTex.isHDR && pfmTex.width == 2u && pfmTex.height == 2u,
+                    "PFM HostTexture metadata mismatch");
+        Vec4f topLeft = pfmTex.FetchLinearTexel(0u, 0u);
+        Vec4f botLeft = pfmTex.FetchLinearTexel(0u, 1u);
+        TEST_ASSERT(std::fabs(topLeft.x - (-0.5f)) < 1e-4f && std::fabs(topLeft.y - 3.0f) < 1e-4f &&
+                        std::fabs(botLeft.x - 0.5f) < 1e-4f && std::fabs(botLeft.z - 2.0f) < 1e-4f,
+                    "PFM HostTexture vertical flip / scale / signed decode mismatch");
+
+        HostEnvMap pfmEnv;
+        TEST_ASSERT(LoadEnvMapFromFile(pfmLePath, &pfmEnv), "LoadEnvMapFromFile PFM failed");
+        TEST_ASSERT(pfmEnv.width == 2u && pfmEnv.height == 2u && pfmEnv.rgbaFloat[0] == 0.0f &&
+                        std::fabs(pfmEnv.rgbaFloat[1] - 3.0f) < 1e-4f &&
+                        std::fabs(pfmEnv.rgbaFloat[8] - 0.5f) < 1e-4f,
+                    "PFM HostEnvMap decode or negative clamp mismatch");
+
+        const std::string pfmBePath = (tmpDir / "test_r6_be.pfm").string();
+        TempFileGuard pfmBeGuard(pfmBePath);
+        {
+            std::ofstream os(pfmBePath, std::ios::binary);
+            os << "Pf\n2 1\n1.0\n";
+            auto writeBeFloat = [&](float v) {
+                uint32_t w = 0u;
+                std::memcpy(&w, &v, sizeof(float));
+                uint32_t be = ((w & 0xFF000000u) >> 24u) | ((w & 0x00FF0000u) >> 8u) |
+                              ((w & 0x0000FF00u) << 8u) | ((w & 0x000000FFu) << 24u);
+                os.write(reinterpret_cast<const char*>(&be), sizeof(uint32_t));
+            };
+            writeBeFloat(1.25f);
+            writeBeFloat(2.5f);
+        }
+        uint32_t beW = 0u;
+        uint32_t beH = 0u;
+        std::vector<float> beRgba;
+        TEST_ASSERT(LoadFloatImageFromFile(pfmBePath, &beW, &beH, &beRgba, false),
+                    "LoadFloatImageFromFile big-endian Pf failed");
+        TEST_ASSERT(beW == 2u && beH == 1u && std::fabs(beRgba[0] - 1.25f) < 1e-4f &&
+                        std::fabs(beRgba[1] - 1.25f) < 1e-4f &&
+                        std::fabs(beRgba[2] - 1.25f) < 1e-4f &&
+                        std::fabs(beRgba[3] - 1.0f) < 1e-4f && std::fabs(beRgba[4] - 2.5f) < 1e-4f,
+                    "Big-endian grayscale PFM decode mismatch");
+    }
+
+    {
+        const std::string hdrPath = PBRT_SOURCE_DIR "/assets/samples/studio.hdr";
+        HostTexture hdrTex;
+        HostEnvMap hdrEnv;
+        TEST_ASSERT(LoadTextureFromFile(hdrPath, false, &hdrTex), "LoadTextureFromFile HDR failed");
+        TEST_ASSERT(LoadEnvMapFromFile(hdrPath, &hdrEnv), "LoadEnvMapFromFile HDR failed");
+        TEST_ASSERT(hdrTex.isHDR && hdrTex.width == hdrEnv.width &&
+                        hdrTex.height == hdrEnv.height &&
+                        hdrTex.rgbaLinear.size() == hdrEnv.rgbaFloat.size(),
+                    "HDR texture vs env map dimensions mismatch");
+        Vec4f tex0 = hdrTex.FetchLinearTexel(0u, 0u);
+        TEST_ASSERT(std::fabs(tex0.x - hdrEnv.rgbaFloat[0]) < 1e-5f &&
+                        std::fabs(tex0.y - hdrEnv.rgbaFloat[1]) < 1e-5f &&
+                        std::fabs(tex0.z - hdrEnv.rgbaFloat[2]) < 1e-5f,
+                    "HDR texture vs env map pixel mismatch");
+    }
+
+    {
+        const std::string pngA = (tmpDir / "test_r6_cache_a.png").string();
+        const std::string pngB = (tmpDir / "test_r6_cache_b.png").string();
+        TempFileGuard guardA(pngA);
+        TempFileGuard guardB(pngB);
+        const uint8_t pxA[16] = {200, 50, 25, 255, 200, 50, 25, 255,
+                                 200, 50, 25, 255, 200, 50, 25, 255};
+        const uint8_t pxB[16] = {10, 180, 90, 255, 10, 180, 90, 255,
+                                 10, 180, 90, 255, 10, 180, 90, 255};
+        TEST_ASSERT(SavePNG(pngA, 2u, 2u, pxA), "SavePNG failed for pngA");
+        TEST_ASSERT(SavePNG(pngB, 2u, 2u, pxB), "SavePNG failed for pngB");
+
+        const std::string pbrtPath = (tmpDir / "test_r6_dedup.pbrt").string();
+        TempFileGuard pbrtGuard(pbrtPath);
+        {
+            std::ofstream pf(pbrtPath);
+            pf << "WorldBegin\n"
+               << "Texture \"t1\" \"spectrum\" \"imagemap\" \"string filename\" [ "
+                  "\"test_r6_cache_a.png\" ]\n"
+               << "Texture \"t2\" \"spectrum\" \"imagemap\" \"string filename\" [ "
+                  "\"./test_r6_cache_a.png\" ]\n"
+               << "Texture \"t3\" \"spectrum\" \"imagemap\" \"string filename\" [ "
+                  "\"test_r6_cache_a.png\" ] \"string wrap\" [ \"clamp\" ]\n"
+               << "Texture \"t4\" \"float\" \"imagemap\" \"string filename\" [ "
+                  "\"test_r6_cache_a.png\" ]\n"
+               << "Material \"matte\" \"texture Kd\" \"t1\" \"texture bumpmap\" \"t4\"\n"
+               << "Shape \"trianglemesh\" \"point P\" [ 0 0 0  1 0 0  0 1 0 ] \"integer indices\" "
+                  "[ 0 1 2 ]\n"
+               << "Material \"matte\" \"texture Kd\" \"t2\"\n"
+               << "Shape \"trianglemesh\" \"point P\" [ 1 0 0  2 0 0  1 1 0 ] \"integer indices\" "
+                  "[ 0 1 2 ]\n"
+               << "Material \"matte\" \"texture Kd\" \"t3\"\n"
+               << "Shape \"trianglemesh\" \"point P\" [ 2 0 0  3 0 0  2 1 0 ] \"integer indices\" "
+                  "[ 0 1 2 ]\n"
+               << "WorldEnd\n";
+        }
+        SceneData pbrtScene;
+        TEST_ASSERT(LoadSceneFromFile(pbrtPath, &pbrtScene), "Failed to load R6 PBRT dedup scene");
+        TEST_ASSERT(pbrtScene.mesh.shading.size() == 3u, "Expected 3 PBRT test triangles");
+        const GpuMaterial& pm0 = pbrtScene.materials[pbrtScene.mesh.shading[0].matId];
+        const GpuMaterial& pm1 = pbrtScene.materials[pbrtScene.mesh.shading[1].matId];
+        const GpuMaterial& pm2 = pbrtScene.materials[pbrtScene.mesh.shading[2].matId];
+        TEST_ASSERT(pbrtScene.textures.size() == 3u && pm0.albedoTexId >= 0 &&
+                        pm0.albedoTexId == pm1.albedoTexId && pm0.albedoTexId != pm2.albedoTexId &&
+                        pm0.bumpTexId >= 0 && pm0.albedoTexId != pm0.bumpTexId &&
+                        pbrtScene.textures[pm0.albedoTexId].isSRGB &&
+                        !pbrtScene.textures[pm0.bumpTexId].isSRGB &&
+                        pbrtScene.textures[pm2.albedoTexId].wrap == TextureWrap::kClamp,
+                    "PBRT loader failed end-to-end texture dedup across path/wrap/sRGB");
+
+        const std::string objPath = (tmpDir / "test_r6_dedup.obj").string();
+        const std::string mtlPath = (tmpDir / "test_r6_dedup.mtl").string();
+        TempFileGuard objGuard(objPath);
+        TempFileGuard mtlGuard(mtlPath);
+        {
+            std::ofstream mf(mtlPath);
+            mf << "newmtl matA\nKd 1 1 1\nmap_Kd test_r6_cache_a.png\n"
+               << "newmtl matB\nKd 1 1 1\nmap_Kd ./test_r6_cache_a.png\n";
+            std::ofstream of(objPath);
+            of << "mtllib test_r6_dedup.mtl\n"
+               << "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\n"
+               << "vt 0 0\nvt 1 0\nvt 0 1\nvt 1 1\n"
+               << "usemtl matA\nf 1/1 2/2 3/3\n"
+               << "usemtl matB\nf 2/2 4/4 3/3\n";
+        }
+        SceneData objScene;
+        TEST_ASSERT(LoadSceneFromFile(objPath, &objScene), "Failed to load R6 OBJ dedup scene");
+        TEST_ASSERT(objScene.mesh.shading.size() == 2u, "Expected 2 OBJ test triangles");
+        const GpuMaterial& om0 = objScene.materials[objScene.mesh.shading[0].matId];
+        const GpuMaterial& om1 = objScene.materials[objScene.mesh.shading[1].matId];
+        TEST_ASSERT(objScene.textures.size() == 1u && om0.albedoTexId == 0 && om1.albedoTexId == 0,
+                    "OBJ loader failed end-to-end canonical texture dedup");
+
+        auto readBytes = [](const std::string& p) {
+            std::ifstream ifs(p, std::ios::binary);
+            return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)),
+                                        std::istreambuf_iterator<char>());
+        };
+        const std::vector<uint8_t> bytesA = readBytes(pngA);
+        const std::vector<uint8_t> bytesB = readBytes(pngB);
+        const std::string binPath = (tmpDir / "test_r6_dedup.bin").string();
+        const std::string gltfPath = (tmpDir / "test_r6_dedup.gltf").string();
+        TempFileGuard binGuard(binPath);
+        TempFileGuard gltfGuard(gltfPath);
+        const float triPos[9] = {0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        const float triUv[6] = {0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f};
+        const size_t posBytes = sizeof(triPos);
+        const size_t uvBytes = sizeof(triUv);
+        const size_t img0Off = posBytes + uvBytes;
+        const size_t img1Off = img0Off + bytesA.size();
+        const size_t img2Off = img1Off + bytesA.size();
+        const size_t totalBinBytes = img2Off + bytesB.size();
+        {
+            std::ofstream bf(binPath, std::ios::binary);
+            bf.write(reinterpret_cast<const char*>(triPos), posBytes);
+            bf.write(reinterpret_cast<const char*>(triUv), uvBytes);
+            bf.write(reinterpret_cast<const char*>(bytesA.data()),
+                     static_cast<std::streamsize>(bytesA.size()));
+            bf.write(reinterpret_cast<const char*>(bytesA.data()),
+                     static_cast<std::streamsize>(bytesA.size()));
+            bf.write(reinterpret_cast<const char*>(bytesB.data()),
+                     static_cast<std::streamsize>(bytesB.size()));
+        }
+        {
+            std::ofstream gf(gltfPath);
+            gf << "{\n"
+               << "  \"asset\": {\"version\": \"2.0\"},\n"
+               << "  \"buffers\": [{\"uri\": \"test_r6_dedup.bin\", \"byteLength\": "
+               << totalBinBytes << "}],\n"
+               << "  \"bufferViews\": [\n"
+               << "    {\"buffer\": 0, \"byteOffset\": 0, \"byteLength\": " << posBytes << "},\n"
+               << "    {\"buffer\": 0, \"byteOffset\": " << posBytes
+               << ", \"byteLength\": " << uvBytes << "},\n"
+               << "    {\"buffer\": 0, \"byteOffset\": " << img0Off
+               << ", \"byteLength\": " << bytesA.size() << "},\n"
+               << "    {\"buffer\": 0, \"byteOffset\": " << img1Off
+               << ", \"byteLength\": " << bytesA.size() << "},\n"
+               << "    {\"buffer\": 0, \"byteOffset\": " << img2Off
+               << ", \"byteLength\": " << bytesB.size() << "}\n"
+               << "  ],\n"
+               << "  \"accessors\": [\n"
+               << "    {\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": "
+                  "\"VEC3\", \"min\": [0,0,0], \"max\": [1,1,0]},\n"
+               << "    {\"bufferView\": 1, \"componentType\": 5126, \"count\": 3, \"type\": "
+                  "\"VEC2\"}\n"
+               << "  ],\n"
+               << "  \"images\": [\n"
+               << "    {\"bufferView\": 2, \"mimeType\": \"image/png\"},\n"
+               << "    {\"bufferView\": 3, \"mimeType\": \"image/png\"},\n"
+               << "    {\"bufferView\": 4, \"mimeType\": \"image/png\"}\n"
+               << "  ],\n"
+               << "  \"textures\": [{\"source\": 0}, {\"source\": 1}, {\"source\": 2}],\n"
+               << "  \"materials\": [\n"
+               << "    {\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}, "
+                  "\"metallicRoughnessTexture\": {\"index\": 1}}},\n"
+               << "    {\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 1}}},\n"
+               << "    {\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 2}}}\n"
+               << "  ],\n"
+               << "  \"meshes\": [{\"primitives\": [\n"
+               << "    {\"attributes\": {\"POSITION\": 0, \"TEXCOORD_0\": 1}, \"material\": 0},\n"
+               << "    {\"attributes\": {\"POSITION\": 0, \"TEXCOORD_0\": 1}, \"material\": 1},\n"
+               << "    {\"attributes\": {\"POSITION\": 0, \"TEXCOORD_0\": 1}, \"material\": 2}\n"
+               << "  ]}],\n"
+               << "  \"nodes\": [{\"mesh\": 0}],\n"
+               << "  \"scenes\": [{\"nodes\": [0]}], \"scene\": 0\n"
+               << "}\n";
+        }
+        SceneData gltfScene;
+        TEST_ASSERT(LoadSceneFromFile(gltfPath, &gltfScene),
+                    "Failed to load R6 glTF embedded-image dedup scene");
+        const HostTriangleMesh& gMesh =
+            gltfScene.mesh.shading.empty() ? gltfScene.blasMeshes[0] : gltfScene.mesh;
+        TEST_ASSERT(gMesh.shading.size() == 3u, "Expected 3 glTF test triangles");
+        const GpuMaterial& gm0 = gltfScene.materials[gMesh.shading[0].matId];
+        const GpuMaterial& gm1 = gltfScene.materials[gMesh.shading[1].matId];
+        const GpuMaterial& gm2 = gltfScene.materials[gMesh.shading[2].matId];
+        TEST_ASSERT(gltfScene.textures.size() == 3u && gm0.albedoTexId >= 0 &&
+                        gm0.albedoTexId == gm1.albedoTexId && gm0.roughMetalTexId >= 0 &&
+                        gm0.albedoTexId != gm0.roughMetalTexId &&
+                        gm0.albedoTexId != gm2.albedoTexId &&
+                        gltfScene.textures[gm0.albedoTexId].isSRGB &&
+                        !gltfScene.textures[gm0.roughMetalTexId].isSRGB,
+                    "glTF loader failed end-to-end embedded PNG content-hash dedup / sRGB split");
+    }
+
+    std::printf("[PASS] TestImageDecodeAndSceneTextureCacheHost\n");
     return true;
 }
 

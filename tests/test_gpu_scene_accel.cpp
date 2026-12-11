@@ -7,7 +7,8 @@
 #include "core/cuda_check.cuh"
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
-#include "denoise/oidn_denoiser.hpp"
+#include "denoise/denoiser.hpp"
+#include "denoise/optix_denoiser.hpp"
 #include "display/image_io.hpp"
 #include "gpu/caustics_sms.cuh"
 #include "gpu/path_guiding.cuh"
@@ -64,8 +65,8 @@ bool TestCWBVHOracleAllScenes() {
 
         constexpr uint32_t kRayCount = 4096;
         std::vector<Ray> hostRays(kRayCount);
-        Vec3f fwd = Normalize(sd.defaultCamera.lookAt - sd.defaultCamera.position);
-        Vec3f right = Normalize(Cross(fwd, sd.defaultCamera.up));
+        Vec3f fwd = Normalize(sd.ActiveCamera().lookAt - sd.ActiveCamera().position);
+        Vec3f right = Normalize(Cross(fwd, sd.ActiveCamera().up));
         Vec3f up = Cross(right, fwd);
 
         for (uint32_t i = 0; i < kRayCount; ++i) {
@@ -73,7 +74,7 @@ bool TestCWBVHOracleAllScenes() {
                 Vec2f u = SobolSample2D(i, 0, 12345u);
                 float sx = (2.0f * u.x - 1.0f) * 0.6f;
                 float sy = (2.0f * u.y - 1.0f) * 0.6f;
-                hostRays[i] = Ray(sd.defaultCamera.position, Normalize(fwd + sx * right + sy * up),
+                hostRays[i] = Ray(sd.ActiveCamera().position, Normalize(fwd + sx * right + sy * up),
                                   kInfinity);
             } else {
                 Vec2f uPos = SobolSample2D(i, 1, 54321u);
@@ -248,12 +249,12 @@ bool TestOptixBackendOracle() {
     bool isTwoLevel = false;
     float lumCornellCwbvh = 0.0f;
     float lumCornellOptix = 0.0f;
-    if (!renderAndMeanLum(cornell, cornell.defaultCamera, RayTraceBackend::kCWBVH8, 64u, 64u, 8u, 4,
-                          usedOptix, isTwoLevel, lumCornellCwbvh)) {
+    if (!renderAndMeanLum(cornell, cornell.ActiveCamera(), RayTraceBackend::kCWBVH8, 64u, 64u, 8u,
+                          4, usedOptix, isTwoLevel, lumCornellCwbvh)) {
         return false;
     }
     TEST_ASSERT(!usedOptix && !isTwoLevel, "Expected flat CWBVH8 for Cornell");
-    if (!renderAndMeanLum(cornell, cornell.defaultCamera, RayTraceBackend::kOptiX, 64u, 64u, 8u, 4,
+    if (!renderAndMeanLum(cornell, cornell.ActiveCamera(), RayTraceBackend::kOptiX, 64u, 64u, 8u, 4,
                           usedOptix, isTwoLevel, lumCornellOptix)) {
         return false;
     }
@@ -545,12 +546,12 @@ bool TestNestedDielectricsAndOptixVolumesParity() {
         vSet.maxDepth = 4;
         WavefrontIntegrator cwInteg;
         cwInteg.Initialize(32u, 32u);
-        cwInteg.RenderSamples(cwRes, volSd.defaultCamera, vSet, 16u);
+        cwInteg.RenderSamples(cwRes, volSd.ActiveCamera(), vSet, 16u);
         cwInteg.ResolveAOVs();
 
         WavefrontIntegrator oxInteg;
         oxInteg.Initialize(32u, 32u);
-        oxInteg.RenderSamples(oxRes, volSd.defaultCamera, vSet, 16u);
+        oxInteg.RenderSamples(oxRes, volSd.ActiveCamera(), vSet, 16u);
         oxInteg.ResolveAOVs();
 
         std::vector<float> cwCol = cwInteg.Film().linearColor.DownloadVector();
@@ -595,17 +596,115 @@ bool TestP1AovHitSampleNormalization() {
 
     WavefrontIntegrator integ;
     integ.Initialize(32u, 32u);
+    cudaStream_t nbStream = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithFlags(&nbStream, cudaStreamNonBlocking));
+    integ.SetStream(nbStream);
     RenderSettings settings;
     settings.maxDepth = 2;
     settings.pixelFilter = PixelFilterType::kGaussian;
     settings.filterRadius = 1.5f;
     integ.RenderSamples(res, cam, settings, 16u);
-    integ.ResolveAOVs();
+    integ.ResolveAOVsAsync();
+
+    const std::filesystem::path tmpDir = std::filesystem::temp_directory_path();
+    const std::string exrPath = (tmpDir / "test_e2e_aov_export.exr").string();
+    const std::string pngPath = (tmpDir / "test_e2e_aov_export.png").string();
+    TempFileGuard exrGuard(exrPath);
+    TempFileGuard pngGuard(pngPath);
+    TEST_ASSERT(ExportFilmExr(exrPath, integ.Film(), 32u, 32u, false, true, integ.Stream()),
+                "ExportFilmExr failed on non-blocking stream after ResolveAOVsAsync");
+    TEST_ASSERT(ExportFilmPng(pngPath, integ, 32u, 32u, settings, false),
+                "ExportFilmPng failed on non-blocking stream");
+    integ.SetStream(nullptr);
+    CUDA_CHECK(cudaStreamDestroy(nbStream));
 
     std::vector<uint32_t> pixSmp = integ.Film().pixelSamples.DownloadVector();
     std::vector<uint32_t> hitSmp = integ.Film().hitSamples.DownloadVector();
     std::vector<float> alb = integ.Film().linearAlbedo.DownloadVector();
     std::vector<float> nrm = integ.Film().linearNormal.DownloadVector();
+    std::vector<float> dep = integ.Film().linearDepth.DownloadVector();
+
+    {
+        HostTexture pngTex;
+        TEST_ASSERT(LoadTextureFromFile(pngPath, true, &pngTex) && pngTex.width == 32u &&
+                        pngTex.height == 32u,
+                    "ExportFilmPng output could not be decoded back at 32x32");
+        const Vec4f centerPng = pngTex.FetchLinearTexel(16u, 16u);
+        const Vec4f cornerPng = pngTex.FetchLinearTexel(0u, 0u);
+        TEST_ASSERT(Luminance(Vec3f(centerPng.x, centerPng.y, centerPng.z)) > 0.1f &&
+                        Luminance(Vec3f(cornerPng.x, cornerPng.y, cornerPng.z)) > 0.1f,
+                    "ExportFilmPng produced blank sphere or sky pixels");
+
+        std::ifstream ifs(exrPath, std::ios::binary);
+        TEST_ASSERT(ifs.good(), "Failed to open ExportFilmExr output");
+        const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(ifs)),
+                                         std::istreambuf_iterator<char>());
+        auto readU32 = [&](size_t off) -> uint32_t {
+            uint32_t v = 0u;
+            std::memcpy(&v, bytes.data() + off, sizeof(v));
+            return v;
+        };
+        auto readU64 = [&](size_t off) -> uint64_t {
+            uint64_t v = 0ull;
+            std::memcpy(&v, bytes.data() + off, sizeof(v));
+            return v;
+        };
+        auto readF32 = [&](size_t off) -> float {
+            float v = 0.0f;
+            std::memcpy(&v, bytes.data() + off, sizeof(v));
+            return v;
+        };
+        TEST_ASSERT(bytes.size() > 64u && readU32(0u) == 20000630u && readU32(4u) == 2u,
+                    "ExportFilmExr wrote invalid OpenEXR header");
+        size_t pos = 8u;
+        std::vector<std::string> chNames;
+        while (pos < bytes.size() && bytes[pos] != 0u) {
+            std::string attrName(reinterpret_cast<const char*>(bytes.data() + pos));
+            pos += attrName.size() + 1u;
+            std::string attrType(reinterpret_cast<const char*>(bytes.data() + pos));
+            pos += attrType.size() + 1u;
+            const uint32_t attrSize = readU32(pos);
+            pos += 4u;
+            const size_t attrEnd = pos + attrSize;
+            if (attrName == "channels") {
+                size_t cp = pos;
+                while (cp < attrEnd && bytes[cp] != 0u) {
+                    std::string cn(reinterpret_cast<const char*>(bytes.data() + cp));
+                    cp += cn.size() + 1u + 16u;
+                    chNames.push_back(std::move(cn));
+                }
+            }
+            pos = attrEnd;
+        }
+        ++pos;
+        TEST_ASSERT(chNames.size() == 32u,
+                    "ExportFilmExr multilayer output must contain all 32 canonical AOV channels");
+        auto findCh = [&](const char* name) -> int {
+            for (size_t i = 0u; i < chNames.size(); ++i) {
+                if (chNames[i] == name) return static_cast<int>(i);
+            }
+            return -1;
+        };
+        const int chAlbR = findCh("albedo.R");
+        const int chDepth = findCh("depth.Z");
+        const int chNrmZ = findCh("normal.Z");
+        const int chSmp = findCh("samples.Y");
+        TEST_ASSERT(chAlbR >= 0 && chDepth >= 0 && chNrmZ >= 0 && chSmp >= 0,
+                    "ExportFilmExr multilayer output missing core AOV channels");
+        auto readExrPix = [&](uint32_t x, uint32_t y, int chIdx) -> float {
+            const uint64_t rowOff = readU64(pos + static_cast<size_t>(y) * sizeof(uint64_t));
+            const size_t dataBase = static_cast<size_t>(rowOff) + 8u;
+            return readF32(dataBase + (static_cast<size_t>(chIdx) * 32u + x) * sizeof(float));
+        };
+        const size_t centerIdx = 16u * 32u + 16u;
+        TEST_ASSERT(std::fabs(readExrPix(16u, 16u, chAlbR) - alb[centerIdx * 3u]) < 1e-5f &&
+                        std::fabs(readExrPix(16u, 16u, chNrmZ) - nrm[centerIdx * 3u + 2u]) <
+                            1e-5f &&
+                        std::fabs(readExrPix(16u, 16u, chDepth) - dep[centerIdx]) < 1e-5f &&
+                        std::fabs(readExrPix(16u, 16u, chSmp) - 16.0f) < 1e-5f &&
+                        readExrPix(0u, 0u, chAlbR) == 0.0f && readExrPix(0u, 0u, chDepth) == 0.0f,
+                    "ExportFilmExr scanline pixels disagreed with GPU AOV buffers");
+    }
 
     uint32_t partialEdges = 0u;
     uint32_t pureMiss = 0u;
@@ -657,11 +756,11 @@ bool TestP1TemporalAndTiledOptixDenoiser() {
     settings.maxDepth = 4;
 
     // Frame 1
-    CameraParams cam1 = sd.defaultCamera;
+    CameraParams cam1 = sd.ActiveCamera();
     integ.RenderSamples(res, cam1, settings, 4u);
     integ.ResolveAOVs();
 
-    OidnDenoiser denoiser(DenoiserBackendPref::kOptiX);
+    Denoiser denoiser(DenoiserBackendPref::kOptiX, res.Optix().SharedContext());
     TEST_ASSERT(denoiser.IsReady() && denoiser.UsingOptiX(),
                 "Strict kOptiX denoiser failed to initialize");
     TEST_ASSERT(denoiser.Denoise(kW, kH, integ.Film().linearColor.Data(),
@@ -672,7 +771,7 @@ bool TestP1TemporalAndTiledOptixDenoiser() {
 
     // Frame 2 (shifted camera)
     integ.ResetFilm();
-    CameraParams cam2 = sd.defaultCamera;
+    CameraParams cam2 = sd.ActiveCamera();
     cam2.position.x += 0.25f;
     integ.RenderSamples(res, cam2, settings, 4u);
     integ.ResolveAOVs();
@@ -715,7 +814,38 @@ bool TestP1TemporalAndTiledOptixDenoiser() {
     TEST_ASSERT(spatialRmse < noisyRmse && temporalRmse < noisyRmse,
                 "OptiX AOV/Temporal denoiser failed to reduce RMSE vs 64 spp reference");
 
-    // Verify tiled execution (>1024 px width) cleanly handles multiple tiles
+    denoiser.SetPreference(DenoiserBackendPref::kOIDN);
+    TEST_ASSERT(denoiser.IsReady() && !denoiser.UsingOptiX(),
+                "Denoiser facade failed to switch to OIDN backend");
+    TEST_ASSERT(denoiser.Denoise(kW, kH, integ.Film().linearColor.Data(),
+                                 integ.Film().linearAlbedo.Data(), integ.Film().linearNormal.Data(),
+                                 integ.Film().denoisedColor.Data(), integ.Stream()),
+                "OIDN denoiser backend failed");
+    std::vector<float> oidnOut = integ.Film().denoisedColor.DownloadVector();
+    float oidnRmse = computeRmse(oidnOut);
+    TEST_ASSERT(oidnRmse < noisyRmse, "OIDN denoiser failed to reduce RMSE vs 64 spp reference");
+
+    OptixDenoiserWrapper standaloneOptixDn;
+    {
+        OptixBackend transientBackend;
+        TEST_ASSERT(transientBackend.Initialize(), "Transient OptixBackend failed to initialize");
+        TEST_ASSERT(standaloneOptixDn.Initialize(transientBackend.SharedContext()),
+                    "OptixDenoiserWrapper failed to initialize with shared context");
+        transientBackend.Shutdown();
+    }
+    TEST_ASSERT(standaloneOptixDn.Denoise(kW, kH, integ.Film().linearColor.Data(),
+                                          integ.Film().linearAlbedo.Data(),
+                                          integ.Film().linearNormal.Data(),
+                                          integ.Film().denoisedColor.Data(), integ.Stream()),
+                "OptixDenoiserWrapper failed after OptixBackend destruction");
+    std::vector<float> postShutdownOut = integ.Film().denoisedColor.DownloadVector();
+    float postShutdownRmse = computeRmse(postShutdownOut);
+    TEST_ASSERT(postShutdownRmse < noisyRmse,
+                "OptixDenoiserWrapper RMSE degraded after OptixBackend destruction");
+
+    denoiser.SetPreference(DenoiserBackendPref::kOptiX);
+    TEST_ASSERT(denoiser.IsReady() && denoiser.UsingOptiX(),
+                "Denoiser facade failed to switch back to OptiX");
     constexpr uint32_t kTileW = 1100u;
     constexpr uint32_t kTileH = 64u;
     DeviceBuffer<float> dCol(kTileW * kTileH * 3u);
@@ -870,10 +1000,13 @@ bool TestP12OptixMotionBlurAndRefitParity() {
     instSc.blasMeshes.push_back(std::move(tmpB.mesh));
     instSc.instances.push_back(HostInstanceDesc{0u, Mat4f::Translate(Vec3f(-0.75f, 0.30f, 0.10f))});
     instSc.instances.push_back(HostInstanceDesc{1u, Mat4f::Translate(Vec3f(0.35f, 0.26f, -0.30f))});
-    instSc.instanceEndTransforms.push_back(Mat4f::Translate(Vec3f(-0.05f, 0.30f, 0.35f)) *
-                                           Mat4f::Rotate(32.0f, Vec3f(0.0f, 1.0f, 0.0f)));
-    instSc.instanceEndTransforms.push_back(Mat4f::Translate(Vec3f(0.85f, 0.72f, -0.15f)) *
-                                           Mat4f::Rotate(26.0f, Vec3f(1.0f, 0.0f, 0.0f)));
+    instSc.instanceKeyTransforms = {
+        {instSc.instances[0].objToWorld, instSc.instances[1].objToWorld},
+        {Mat4f::Translate(Vec3f(-0.05f, 0.30f, 0.35f)) *
+             Mat4f::Rotate(32.0f, Vec3f(0.0f, 1.0f, 0.0f)),
+         Mat4f::Translate(Vec3f(0.85f, 0.72f, -0.15f)) *
+             Mat4f::Rotate(26.0f, Vec3f(1.0f, 0.0f, 0.0f))},
+    };
     instSc.enableSky = true;
     instSc.skyIntensity = 0.5f;
 
@@ -921,7 +1054,7 @@ bool TestP12OptixMotionBlurAndRefitParity() {
                     "OptiX RefitFlatMesh did not update bounds in-place");
 
         SceneData resizeSc = instSc;
-        resizeSc.instanceEndTransforms.clear();
+        resizeSc.instanceKeyTransforms.clear();
         SceneResource optixResizeRes;
         optixResizeRes.Build(resizeSc, 0u, "", RayTraceBackend::kOptiX);
         TEST_ASSERT(optixResizeRes.UsingOptix() && optixResizeRes.InstanceCount() == 3u,
@@ -1096,39 +1229,47 @@ bool TestP12BvhCacheTwoLevelRefitAndFingerprint() {
                 "RefitInstances after LoadBVHCache failed to update TLAS bounds");
 
     // Verify fingerprint invalidation on normal, UV, motion, and area light changes
+    auto makeSceneFpInputs = [](const SceneData& s) {
+        SceneAccelBuildInputs in{};
+        in.accel.staticMesh = &s.mesh;
+        in.accel.blasMeshes = &s.blasMeshes;
+        in.accel.instances = &s.instances;
+        in.areaLights = &s.areaLights;
+        return in;
+    };
     SceneData base = CreateBuiltinScene(BuiltinSceneId::kCornell);
-    uint64_t fp0 = ComputeSceneAccelFingerprint(base.mesh, base.blasMeshes, base.instances,
-                                                base.areaLights, nullptr, nullptr);
+    uint64_t fp0 = ComputeSceneAccelFingerprint(makeSceneFpInputs(base));
     SceneData nrmMod = base;
     nrmMod.mesh.shading[0].n0.x += 0.25f;
-    TEST_ASSERT(ComputeSceneAccelFingerprint(nrmMod.mesh, nrmMod.blasMeshes, nrmMod.instances,
-                                             nrmMod.areaLights) != fp0,
+    TEST_ASSERT(ComputeSceneAccelFingerprint(makeSceneFpInputs(nrmMod)) != fp0,
                 "Fingerprint ignored triangle normal mutation");
 
     SceneData uvMod = base;
     uvMod.mesh.shading[0].uv0.x += 0.5f;
-    TEST_ASSERT(ComputeSceneAccelFingerprint(uvMod.mesh, uvMod.blasMeshes, uvMod.instances,
-                                             uvMod.areaLights) != fp0,
+    TEST_ASSERT(ComputeSceneAccelFingerprint(makeSceneFpInputs(uvMod)) != fp0,
                 "Fingerprint ignored triangle UV mutation");
 
     std::vector<TriGeomMotion> tm(base.mesh.geom.size());
     tm[0].dv0 = Vec3f(0.2f, 0.0f, 0.0f);
-    TEST_ASSERT(ComputeSceneAccelFingerprint(base.mesh, base.blasMeshes, base.instances,
-                                             base.areaLights, &tm, nullptr) != fp0,
-                "Fingerprint ignored triMotion mutation");
+    {
+        SceneAccelBuildInputs tmIn = makeSceneFpInputs(base);
+        tmIn.accel.flatMotion.triMotion = &tm;
+        TEST_ASSERT(ComputeSceneAccelFingerprint(tmIn) != fp0,
+                    "Fingerprint ignored triMotion mutation");
+    }
 
-    std::vector<Mat4f> instEnd(sc.instances.size(), Mat4f::Identity());
-    uint64_t fpInst = ComputeSceneAccelFingerprint(sc.mesh, sc.blasMeshes, sc.instances,
-                                                   sc.areaLights, nullptr, &instEnd);
-    instEnd[0] = Mat4f::Translate(Vec3f(0.0f, 1.0f, 0.0f));
-    TEST_ASSERT(ComputeSceneAccelFingerprint(sc.mesh, sc.blasMeshes, sc.instances, sc.areaLights,
-                                             nullptr, &instEnd) != fpInst,
-                "Fingerprint ignored instanceEndTransforms mutation");
+    InstanceKeyframesByTime instKeys(2u,
+                                     std::vector<Mat4f>(sc.instances.size(), Mat4f::Identity()));
+    SceneAccelBuildInputs instFpIn = makeSceneFpInputs(sc);
+    instFpIn.accel.twoLevelMotion.instanceKeyTransforms = &instKeys;
+    uint64_t fpInst = ComputeSceneAccelFingerprint(instFpIn);
+    instKeys[1][0] = Mat4f::Translate(Vec3f(0.0f, 1.0f, 0.0f));
+    TEST_ASSERT(ComputeSceneAccelFingerprint(instFpIn) != fpInst,
+                "Fingerprint ignored instanceKeyTransforms mutation");
 
     SceneData lightMod = base;
     lightMod.areaLights[0].v0.x += 0.1f;
-    TEST_ASSERT(ComputeSceneAccelFingerprint(lightMod.mesh, lightMod.blasMeshes, lightMod.instances,
-                                             lightMod.areaLights) != fp0,
+    TEST_ASSERT(ComputeSceneAccelFingerprint(makeSceneFpInputs(lightMod)) != fp0,
                 "Fingerprint ignored areaLight geometry mutation");
 
     // Watertight edge-tie check on exact shared edge between two triangles
@@ -1244,14 +1385,8 @@ bool TestP24SparseVolumeTransformsAndInstancing() {
     sc.volumes.push_back(std::move(loadedVdb));
 
     auto pushXform = [&](const Mat4f& m) -> int32_t {
-        float m3x4[12];
-        for (int r = 0; r < 3; ++r) {
-            for (int c = 0; c < 4; ++c) {
-                m3x4[r * 4 + c] = m(r, c);
-            }
-        }
         int32_t idx = static_cast<int32_t>(sc.mediumTransforms.size());
-        sc.mediumTransforms.push_back(MakeGpuMediumTransformFrom3x4(m3x4));
+        sc.mediumTransforms.push_back(MakeGpuMediumTransformFrom3x4(Affine3x4::FromMat4f(m)));
         return idx;
     };
 
@@ -1803,7 +1938,10 @@ bool TestP25MotionBlurSlerpMultiKeyAndParityOracle() {
                Point3f(0.65f, 0.0f, 0.0f), 0.0f, mOrange);
         rotSc.blasMeshes.push_back(std::move(blasTmp.mesh));
         rotSc.instances.push_back(HostInstanceDesc{0u, Mat4f::Identity()});
-        rotSc.instanceEndTransforms.push_back(Mat4f::Rotate(150.0f, Vec3f(0.0f, 0.0f, 1.0f)));
+        rotSc.instanceKeyTransforms = {
+            {Mat4f::Identity()},
+            {Mat4f::Rotate(150.0f, Vec3f(0.0f, 0.0f, 1.0f))},
+        };
         rotSc.motionTimeStart = 0.2f;
         rotSc.motionTimeEnd = 0.8f;
         rotSc.enableSky = true;
@@ -1893,11 +2031,13 @@ bool TestP25MotionBlurSlerpMultiKeyAndParityOracle() {
         staticCam.up = Vec3f(0.0f, 1.0f, 0.0f);
         staticCam.vfovDeg = 50.0f;
 
+        const Point3f panEndLookAt(sinf(Radians(120.0f)), 0.0f, -cosf(Radians(120.0f)));
         CameraParams closedShutterCam = staticCam;
-        closedShutterCam.hasEndPose = true;
-        closedShutterCam.endPosition = Point3f(0.0f, 0.0f, 0.0f);
-        closedShutterCam.endLookAt = Point3f(sinf(Radians(120.0f)), 0.0f, -cosf(Radians(120.0f)));
-        closedShutterCam.endUp = Vec3f(0.0f, 1.0f, 0.0f);
+        closedShutterCam.motionKeyframes = {
+            CameraKeyframe{0.0f, Point3f(0.0f, 0.0f, 0.0f), Point3f(0.0f, 0.0f, -1.0f),
+                           Vec3f(0.0f, 1.0f, 0.0f)},
+            CameraKeyframe{1.0f, Point3f(0.0f, 0.0f, 0.0f), panEndLookAt, Vec3f(0.0f, 1.0f, 0.0f)},
+        };
         closedShutterCam.shutterOpen = 0.0f;
         closedShutterCam.shutterClose = 0.0f;
 
@@ -1912,6 +2052,8 @@ bool TestP25MotionBlurSlerpMultiKeyAndParityOracle() {
         CameraParams panCam = closedShutterCam;
         panCam.shutterOpen = 0.2f;
         panCam.shutterClose = 0.8f;
+        panCam.motionKeyframes[0].time = 0.2f;
+        panCam.motionKeyframes[1].time = 0.8f;
         float lPan = 0.0f;
         std::vector<float> imgPan = renderToLinear(res, panCam, 32u, 32u, 16u, 2, &lPan);
         float panVsStatic = computeRmse(imgStatic, imgPan);
@@ -1974,8 +2116,10 @@ bool TestP25MotionBlurSlerpMultiKeyAndParityOracle() {
         arcSc.motionTimeEnd = 1.0f;
 
         SceneData chordSc = arcSc;
-        chordSc.instanceKeyTransforms.clear();
-        chordSc.instanceEndTransforms = {Mat4f::Translate(Vec3f(1.2f, -0.3f, 0.0f))};
+        chordSc.instanceKeyTransforms = {
+            {Mat4f::Translate(Vec3f(-1.2f, -0.3f, 0.0f))},
+            {Mat4f::Translate(Vec3f(1.2f, -0.3f, 0.0f))},
+        };
 
         CameraParams camMid;
         camMid.position = Point3f(0.0f, 0.75f, 2.4f);
@@ -2093,7 +2237,10 @@ bool TestP25MotionBlurSlerpMultiKeyAndParityOracle() {
         uvStaticSc.instances.push_back(HostInstanceDesc{0u, Mat4f::Scale(Vec3f(2.0f, 2.0f, 1.0f))});
 
         uvSc.instances.push_back(HostInstanceDesc{0u, Mat4f::Scale(Vec3f(0.25f, 0.25f, 1.0f))});
-        uvSc.instanceEndTransforms.push_back(Mat4f::Scale(Vec3f(2.0f, 2.0f, 1.0f)));
+        uvSc.instanceKeyTransforms = {
+            {Mat4f::Scale(Vec3f(0.25f, 0.25f, 1.0f))},
+            {Mat4f::Scale(Vec3f(2.0f, 2.0f, 1.0f))},
+        };
 
         CameraParams camEnd = cam;
         camEnd.shutterOpen = 1.0f;
@@ -2141,8 +2288,11 @@ bool TestP25MotionBlurSlerpMultiKeyAndParityOracle() {
         combSc.blasTriMotion.push_back(std::move(bMot));
         combSc.instances.push_back(
             HostInstanceDesc{0u, Mat4f::Translate(Vec3f(-0.6f, -0.2f, 0.0f))});
-        combSc.instanceEndTransforms.push_back(Mat4f::Translate(Vec3f(0.6f, -0.2f, 0.0f)) *
-                                               Mat4f::Rotate(45.0f, Vec3f(0.0f, 0.0f, 1.0f)));
+        combSc.instanceKeyTransforms = {
+            {Mat4f::Translate(Vec3f(-0.6f, -0.2f, 0.0f))},
+            {Mat4f::Translate(Vec3f(0.6f, -0.2f, 0.0f)) *
+             Mat4f::Rotate(45.0f, Vec3f(0.0f, 0.0f, 1.0f))},
+        };
         combSc.enableSky = true;
         combSc.skyIntensity = 0.4f;
 
@@ -2177,7 +2327,7 @@ bool TestP25MotionBlurSlerpMultiKeyAndParityOracle() {
                     "Expected OptiX combined scene to report HasBlasTriMotion before refit");
         SceneData staticComb = combSc;
         staticComb.blasTriMotion.clear();
-        staticComb.instanceEndTransforms.clear();
+        staticComb.instanceKeyTransforms.clear();
         staticComb.instances[0].objToWorld = Mat4f::Translate(Vec3f(0.15f, -0.2f, 0.0f));
         oxComb.RefitInstances(staticComb);
         cwComb.RefitInstances(staticComb);
@@ -2253,7 +2403,10 @@ bool TestP25MotionBlurSlerpMultiKeyAndParityOracle() {
         fastTlas.blasMeshes.push_back(std::move(boxTmp.mesh));
         fastTlas.instances.push_back(
             HostInstanceDesc{0u, Mat4f::Translate(Vec3f(-1.9f, 0.0f, 0.0f))});
-        fastTlas.instanceEndTransforms.push_back(Mat4f::Translate(Vec3f(1.9f, 0.0f, 0.0f)));
+        fastTlas.instanceKeyTransforms = {
+            {Mat4f::Translate(Vec3f(-1.9f, 0.0f, 0.0f))},
+            {Mat4f::Translate(Vec3f(1.9f, 0.0f, 0.0f))},
+        };
         fastTlas.enableSky = true;
         fastTlas.skyIntensity = 1.0f;
 
@@ -3394,7 +3547,17 @@ bool TestP31InstancingMasksOverridesAndGpuBvhOracle() {
         SceneResource cwRefit;
         cwRefit.Build(scInit, 0u, "", RayTraceBackend::kCWBVH8);
         cwRefit.RefitFlatMeshGPU(scDef);
-        cwRefit.AccelMut().RefitFlatDevice();
+        {
+            std::string staleCachePath =
+                std::string(PBRT_SOURCE_DIR) + "/build/test_r5_stale_refit.bvhcache";
+            TempFileGuard staleGuard(staleCachePath);
+            TEST_ASSERT(
+                !SaveBVHCache(staleCachePath, 0x1234ull, cwRefit.Accel(), cwRefit.LightBVH()) &&
+                    !std::filesystem::exists(staleCachePath),
+                "SaveBVHCache must refuse to serialize stale CWBVH8 host mirrors");
+        }
+        TEST_ASSERT(cwRefit.AccelMut().RefitFlatDevice(),
+                    "CWBVHBackend::RefitFlatDevice must return true on valid flat BVH");
 
         SceneResource cwFresh;
         cwFresh.Build(scDef, 0u, "", RayTraceBackend::kCWBVH8);
@@ -3479,6 +3642,20 @@ bool TestP31InstancingMasksOverridesAndGpuBvhOracle() {
                         lbvhNodeCount > 0u && cwLbvh.GetBVHStats().maxDepth > 0u,
                     "GPU LBVH/PLOC CWBVH8 build stats invalid");
 
+        std::string lbvhCachePath =
+            std::string(PBRT_SOURCE_DIR) + "/build/test_r5_lbvh_guard.bvhcache";
+        TempFileGuard lbvhCacheGuard(lbvhCachePath);
+        SceneAccelBuildInputs lbvhFpIn{};
+        lbvhFpIn.accel.staticMesh = &sc.mesh;
+        lbvhFpIn.accel.blasMeshes = &sc.blasMeshes;
+        lbvhFpIn.accel.instances = &sc.instances;
+        lbvhFpIn.areaLights = &sc.areaLights;
+        lbvhFpIn.punctualLights = &sc.punctualLights;
+        const uint64_t lbvhFp = ComputeSceneAccelFingerprint(lbvhFpIn);
+        TEST_ASSERT(!SaveBVHCache(lbvhCachePath, lbvhFp, cwLbvh.Accel(), cwLbvh.LightBVH()) &&
+                        !std::filesystem::exists(lbvhCachePath),
+                    "SaveBVHCache must refuse to serialize device-only LBVH state");
+
         std::vector<float> imgEmbree = renderScene(cwEmbree, cam, kW, kH, kSpp, 3);
         std::vector<float> imgLbvh = renderScene(cwLbvh, cam, kW, kH, kSpp, 3);
         TEST_ASSERT(!imgEmbree.empty() && !imgLbvh.empty(), "Subtest D render failed");
@@ -3499,6 +3676,19 @@ bool TestP31InstancingMasksOverridesAndGpuBvhOracle() {
         TEST_ASSERT(lbvhOxRmse < 0.005f && lbvhOxSsim > 0.999f,
                     "GPU LBVH/PLOC CWBVH8 disagreed with OptiX");
 #endif
+
+        TEST_ASSERT(cwLbvh.AccelMut().SyncHostMirrorsFromDevice(),
+                    "SyncHostMirrorsFromDevice failed on GPU LBVH");
+        TEST_ASSERT(SaveBVHCache(lbvhCachePath, lbvhFp, cwLbvh.Accel(), cwLbvh.LightBVH()),
+                    "SaveBVHCache failed after SyncHostMirrorsFromDevice");
+        SceneResource cwReloaded;
+        cwReloaded.Build(sc, 0u, lbvhCachePath, RayTraceBackend::kCWBVH8);
+        TEST_ASSERT(cwReloaded.LoadedFromCache(),
+                    "SceneResource::Build did not hit synced GPU LBVH cache");
+        std::vector<float> imgReloaded = renderScene(cwReloaded, cam, kW, kH, kSpp, 3);
+        TEST_ASSERT(!imgReloaded.empty() && computeRmse(imgReloaded, imgEmbree) < 0.005f &&
+                        computeSsim(imgReloaded, imgEmbree) > 0.999f,
+                    "Reloaded GPU LBVH cache render disagreed with Embree CWBVH8");
     }
 
     std::printf("[PASS] TestP31InstancingMasksOverridesAndGpuBvhOracle "
@@ -3908,13 +4098,12 @@ bool TestP31GpuSkinningAndAnimatedLightsOracle() {
         cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
         cam.up = Vec3f(0.0f, 1.0f, 0.0f);
         cam.vfovDeg = 42.0f;
-        sd.defaultCamera = cam;
-        sd.hasCamera = true;
+        sd.ActiveCamera() = cam;
         return sd;
     };
 
     SceneData baseCyl = buildTwistCylinderScene();
-    const CameraParams cylCam = baseCyl.defaultCamera;
+    const CameraParams cylCam = baseCyl.ActiveCamera();
 
     SceneResource cwRes;
     cwRes.Build(baseCyl, 0u, "", RayTraceBackend::kCWBVH8);

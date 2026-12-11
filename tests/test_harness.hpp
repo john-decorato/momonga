@@ -152,6 +152,7 @@ bool TestP31ExtraPrimMathAndBvhOracle();
 bool TestP31HierarchyAndInstanceMasksHostOracle();
 bool TestP31SubdivDisplaceAndLoadersOracle();
 bool TestP31AnimSkinningAndPointersHostOracle();
+bool TestImageDecodeAndSceneTextureCacheHost();
 
 // GPU scene, acceleration, OptiX, volumes, AOV, and denoiser tests (tests/test_gpu_scene_accel.cpp)
 bool TestCWBVHOracleAllScenes();
