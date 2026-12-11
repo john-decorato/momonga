@@ -786,6 +786,275 @@ def check_no_unconditional_tile_sync(root: Path) -> list[str]:
     return errors
 
 
+def check_optix_cwbvh_parity_guards(root: Path) -> list[str]:
+    """Enforce OptiX/CWBVH8 extra-prim visibility helper usage and OptiX payload count headroom."""
+    errors: list[str] = []
+    optix_cu = root / "src" / "accel" / "optix_programs.cu"
+    optix_cpp = root / "src" / "accel" / "optix_backend.cpp"
+    if not optix_cu.exists() or not optix_cpp.exists():
+        return errors
+
+    cu_code = "\n".join(
+        c for _, c, _ in strip_comments_and_strings(optix_cu.read_text(encoding="utf-8", errors="replace"))
+    )
+    cpp_code = "\n".join(
+        c for _, c, _ in strip_comments_and_strings(optix_cpp.read_text(encoding="utf-8", errors="replace"))
+    )
+
+    # 1. Every extra-prim IS/AH function must call IsExtraPrimVisible(...) from extra_primitives.cuh
+    skip_funcs = {"__anyhit__sss_local", "__anyhit__sss_ignore"}
+    prog_re = re.compile(
+        r"\b(__intersection__[A-Za-z0-9_]+|__anyhit__sss_[A-Za-z0-9_]+)\s*\([^)]*\)\s*\{"
+    )
+    matched_extra_progs = 0
+    for m in prog_re.finditer(cu_code):
+        fn_name = m.group(1)
+        if fn_name in skip_funcs:
+            continue
+        matched_extra_progs += 1
+        body, end_idx = _extract_brace_body(cu_code, m.end())
+        if end_idx < 0:
+            errors.append(
+                f"src/accel/optix_programs.cu: could not parse body of '{fn_name}' "
+                "for IsExtraPrimVisible check (src/accel/extra_primitives.cuh)"
+            )
+            continue
+        if not re.search(r"\bIsExtraPrimVisible\s*\(", body):
+            errors.append(
+                f"src/accel/optix_programs.cu: '{fn_name}' is missing IsExtraPrimVisible(...) "
+                "from src/accel/extra_primitives.cuh; use IsExtraPrimVisible to maintain OptiX/CWBVH8 parity"
+            )
+    if matched_extra_progs == 0:
+        errors.append(
+            "src/accel/optix_programs.cu: found 0 extra-prim __intersection__*/__anyhit__sss_* "
+            "programs for IsExtraPrimVisible parity check"
+        )
+
+    # 2. pipeCompileOpts.numPayloadValues must exceed max payload slot index used in optix_programs.cu
+    m_np = re.search(r"\bpipeCompileOpts\s*\.\s*numPayloadValues\s*=\s*(\d+)\s*u?\s*;", cpp_code)
+    if not m_np:
+        errors.append(
+            "src/accel/optix_backend.cpp: could not parse pipeCompileOpts.numPayloadValues"
+        )
+    else:
+        num_payload = int(m_np.group(1))
+        used_slots = [int(k) for k in re.findall(r"\boptix(?:Get|Set)Payload_(\d+)\s*\(", cu_code)]
+        if used_slots:
+            max_slot = max(used_slots)
+            if num_payload <= max_slot:
+                errors.append(
+                    f"src/accel/optix_backend.cpp: pipeCompileOpts.numPayloadValues={num_payload} "
+                    f"must be > max payload slot {max_slot} used by optixGet/SetPayload_{max_slot} "
+                    "in src/accel/optix_programs.cu"
+                )
+
+    return errors
+
+
+def check_threadfence_l1_coherence(root: Path) -> list[str]:
+    """Fail if a CUDA function combines cross-CTA __threadfence() + atomics without L1-bypassing ops."""
+    src_dir = root / "src"
+    if not src_dir.exists():
+        return []
+
+    fence_re = re.compile(r"\b__threadfence\s*\(")
+    atomic_re = re.compile(
+        r"\b(?:atomicAdd|atomicSub|atomicExch|atomicCAS|atomicInc|atomicDec)\s*\("
+    )
+    ldcg_re = re.compile(r"\b__ldcg\s*\(")
+    stcg_re = re.compile(r"\b__stcg\s*\(")
+    volatile_re = re.compile(r"\bvolatile\b")
+    cuda_atomic_re = re.compile(r"\bcuda::atomic\b")
+
+    errors: list[str] = []
+    for dirpath, _, filenames in os.walk(src_dir):
+        if "third_party" in Path(dirpath).parts:
+            continue
+        for name in sorted(filenames):
+            p = Path(dirpath) / name
+            if p.suffix.lower() not in CUDA_EXTS:
+                continue
+            raw_text = p.read_text(encoding="utf-8", errors="replace")
+            stripped_lines = strip_comments_and_strings(raw_text)
+            code_full = "\n".join(c for _, c, _ in stripped_lines)
+            if not fence_re.search(code_full):
+                continue
+
+            line_starts = [0]
+            for _, c, _ in stripped_lines:
+                line_starts.append(line_starts[-1] + len(c) + 1)
+
+            stack: list[tuple[int, str | None]] = []
+            scopes: list[tuple[int, int, str]] = []
+            last_delim = 0
+            for idx, ch in enumerate(code_full):
+                if ch == "{":
+                    kind = _classify_scope_header(code_full[last_delim:idx])
+                    stack.append((idx, kind))
+                    last_delim = idx + 1
+                elif ch == "}":
+                    if stack:
+                        open_off, kind = stack.pop()
+                        if kind is not None and kind.startswith("func:"):
+                            scopes.append((open_off, idx, kind))
+                    last_delim = idx + 1
+                elif ch == ";":
+                    last_delim = idx + 1
+
+            rel = p.relative_to(root).as_posix()
+            for open_off, close_off, kind in scopes:
+                body = code_full[open_off + 1 : close_off]
+                if not fence_re.search(body) or not atomic_re.search(body):
+                    continue
+                start_line = bisect.bisect_right(line_starts, open_off)
+                end_line = bisect.bisect_right(line_starts, close_off)
+                raw_span = "\n".join(
+                    stripped_lines[ln - 1][2]
+                    for ln in range(max(1, start_line), min(len(stripped_lines), end_line) + 1)
+                )
+                if "// gpu-lint: allow-threadfence-l1" in raw_span:
+                    continue
+                has_cg = bool(ldcg_re.search(body)) and bool(stcg_re.search(body))
+                has_bypass = has_cg or bool(volatile_re.search(body)) or bool(
+                    cuda_atomic_re.search(body)
+                )
+                if not has_bypass:
+                    fn_name = kind[len("func:") :]
+                    errors.append(
+                        f"{rel}:{start_line}: '{fn_name}' uses cross-CTA __threadfence() with atomics "
+                        "without L1-bypassing global memory ops; use __ldcg/__stcg (or volatile / cuda::atomic) "
+                        "to bypass sm_86 L1 cache on cross-CTA producer/consumer buffers "
+                        "(or mark '// gpu-lint: allow-threadfence-l1')"
+                    )
+    return errors
+
+
+def check_scene_invalidation_and_anim_merge(root: Path) -> list[str]:
+    """Enforce animation merge coverage, mesh topology invalidation, and atomic MaterialX append."""
+    errors: list[str] = []
+
+    # 1. SceneAnimationData vector fields & AnimNode index vectors in AppendSceneAnimation
+    anim_hpp = root / "src" / "scene" / "animation.hpp"
+    anim_cpp = root / "src" / "scene" / "animation.cpp"
+    if anim_hpp.exists() and anim_cpp.exists():
+        hpp_code = "\n".join(
+            c
+            for _, c, _ in strip_comments_and_strings(
+                anim_hpp.read_text(encoding="utf-8", errors="replace")
+            )
+        )
+        cpp_code = "\n".join(
+            c
+            for _, c, _ in strip_comments_and_strings(
+                anim_cpp.read_text(encoding="utf-8", errors="replace")
+            )
+        )
+        m_fn = re.search(r"\bvoid\s+AppendSceneAnimation\s*\([^)]*\)\s*\{", cpp_code)
+        if not m_fn:
+            errors.append("src/scene/animation.cpp: could not locate AppendSceneAnimation")
+        else:
+            fn_body, _ = _extract_brace_body(cpp_code, m_fn.end())
+
+            m_sad = re.search(r"\bstruct\s+SceneAnimationData\s*\{", hpp_code)
+            if not m_sad:
+                errors.append("src/scene/animation.hpp: could not locate struct SceneAnimationData")
+            else:
+                sad_body, _ = _extract_brace_body(hpp_code, m_sad.end())
+                for stmt in _extract_top_level_statements(sad_body):
+                    if "std::vector<" not in stmt:
+                        continue
+                    s_no_init = re.split(r"=", stmt, maxsplit=1)[0].strip()
+                    m_field = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", s_no_init)
+                    if m_field:
+                        vname = m_field.group(1)
+                        if not re.search(rf"\b{re.escape(vname)}\b", fn_body):
+                            errors.append(
+                                f"src/scene/animation.hpp: SceneAnimationData::{vname} (std::vector) "
+                                "is not referenced in AppendSceneAnimation (src/scene/animation.cpp)"
+                            )
+
+            m_node = re.search(r"\bstruct\s+AnimNode\s*\{", hpp_code)
+            if not m_node:
+                errors.append("src/scene/animation.hpp: could not locate struct AnimNode")
+            else:
+                node_body, _ = _extract_brace_body(hpp_code, m_node.end())
+                node_index_vecs: list[str] = []
+                for stmt in _extract_top_level_statements(node_body):
+                    if "std::vector<" not in stmt:
+                        continue
+                    s_no_init = re.split(r"=", stmt, maxsplit=1)[0].strip()
+                    m_field = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", s_no_init)
+                    if m_field and m_field.group(1).endswith("Indices"):
+                        node_index_vecs.append(m_field.group(1))
+                for required_idx in ("instanceIndices", "cameraIndices", "punctualLightIndices"):
+                    if required_idx not in node_index_vecs:
+                        node_index_vecs.append(required_idx)
+                for iname in node_index_vecs:
+                    if not re.search(rf"\b{re.escape(iname)}\b", fn_body):
+                        errors.append(
+                            f"src/scene/animation.hpp: AnimNode::{iname} is not remapped in "
+                            "AppendSceneAnimation (src/scene/animation.cpp)"
+                        )
+
+    # 2. SceneData::InvalidateMeshTopologyDerivedData must clear all mesh/motion-indexed fields
+    scene_hpp = root / "src" / "scene" / "scene.hpp"
+    if scene_hpp.exists():
+        scene_code = "\n".join(
+            c
+            for _, c, _ in strip_comments_and_strings(
+                scene_hpp.read_text(encoding="utf-8", errors="replace")
+            )
+        )
+        m_inv = re.search(
+            r"\bvoid\s+InvalidateMeshTopologyDerivedData\s*\([^)]*\)\s*\{", scene_code
+        )
+        if not m_inv:
+            errors.append(
+                "src/scene/scene.hpp: SceneData::InvalidateMeshTopologyDerivedData(...) not found"
+            )
+        else:
+            inv_body, _ = _extract_brace_body(scene_code, m_inv.end())
+            required_clears = (
+                "deformBindings",
+                "triMotion",
+                "triNormalMotion",
+                "triKeyVerts",
+                "triKeyNormals",
+                "blasTriMotion",
+                "blasTriNormalMotion",
+            )
+            for fname in required_clears:
+                if not re.search(rf"\b{re.escape(fname)}\s*\.\s*clear\s*\(", inv_body):
+                    errors.append(
+                        f"src/scene/scene.hpp: SceneData::InvalidateMeshTopologyDerivedData "
+                        f"must call '{fname}.clear()' when mesh topology changes"
+                    )
+
+    # 3. Loaders invoking LoadMaterialXFile/String must append via AppendMaterialXResult
+    loaders_dir = root / "src" / "scene" / "loaders"
+    if loaders_dir.exists():
+        mtlx_load_re = re.compile(r"\bLoadMaterialX(?:File|String)\s*\(")
+        mtlx_append_re = re.compile(r"\bAppendMaterialXResult\s*\(")
+        for p in sorted(loaders_dir.rglob("*.cpp")):
+            if p.name == "mtlx_loader.cpp":
+                continue
+            code_only = "\n".join(
+                c
+                for _, c, _ in strip_comments_and_strings(
+                    p.read_text(encoding="utf-8", errors="replace")
+                )
+            )
+            if mtlx_load_re.search(code_only) and not mtlx_append_re.search(code_only):
+                rel = p.relative_to(root).as_posix()
+                errors.append(
+                    f"{rel}: calls LoadMaterialXFile/LoadMaterialXString without "
+                    "AppendMaterialXResult(...); use AppendMaterialXResult (src/scene/loaders/mtlx_loader.hpp) "
+                    "to atomically append materials, extraMaterials, and materialExt"
+                )
+
+    return errors
+
+
 def check_optix_cmake_depends(root: Path) -> list[str]:
     """Verify every workspace header transitively included by optix_programs.cu is listed in CMakeLists.txt DEPENDS."""
     optix_src = root / "src" / "accel" / "optix_programs.cu"
@@ -1356,7 +1625,10 @@ def main() -> int:
         all_errors.extend(check_unwired_gpu_struct_fields(args.root))
         all_errors.extend(check_cli_interactive_parity(args.root))
         all_errors.extend(check_scene_merge_coverage(args.root))
+        all_errors.extend(check_scene_invalidation_and_anim_merge(args.root))
         all_errors.extend(check_no_unconditional_tile_sync(args.root))
+        all_errors.extend(check_optix_cwbvh_parity_guards(args.root))
+        all_errors.extend(check_threadfence_l1_coherence(args.root))
         all_errors.extend(check_optix_cmake_depends(args.root))
         all_errors.extend(check_test_and_gate_integrity(args.root))
         all_errors.extend(check_decisions_and_repo_hygiene(args.root))

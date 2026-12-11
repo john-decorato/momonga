@@ -79,6 +79,14 @@ Run-Step "6. CUDA compute-sanitizer Matrix (memcheck, racecheck, initcheck, sync
         if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (showcase spectral) failed" }
         & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene many_lights --restir 1 --width 128 --height 128 --spp 2 --output $sanTemp
         if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (many_lights restir) failed" }
+
+        # P3.1 GPU pipelines: LBVH/PLOC + subdivision + CWBVH8 traversal, and CWBVH8 extra-prim SAH BVH + TLAS + volumes
+        & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene cornell --backend cwbvh --bvh-builder lbvh --subdiv-levels 1 --width 128 --height 128 --spp 2 --output $sanTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (cornell/cwbvh lbvh+subdiv) failed" }
+        & $Sanitizer --tool racecheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene cornell --backend cwbvh --bvh-builder lbvh --subdiv-levels 1 --width 128 --height 128 --spp 2 --output $sanTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer racecheck (cornell/cwbvh lbvh+subdiv) failed" }
+        & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene showcase --backend cwbvh --width 128 --height 128 --spp 2 --output $sanTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (showcase/cwbvh) failed" }
     } finally {
         foreach ($tmp in @($sanTemp, "$Root\build\sanity_memcheck.png", "$Root\build\sanity_racecheck.png")) {
             if (Test-Path $tmp) { Remove-Item $tmp -Force }

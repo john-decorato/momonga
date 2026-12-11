@@ -24,12 +24,15 @@ After any edit to `src/` or `tests/`, run `powershell -ExecutionPolicy Bypass -F
 | `static_assert` size/alignment & zero unwired fields on all `alignas(16)` GPU structs | `scripts/check_gpu_rules.py` (auto-discovered) |
 | Zero `ptxas`/`cuobjdump` register spills across all production kernels | `scripts/check_gpu_rules.py --require-ptxas --ptxas-exe build/momonga.exe` |
 | `optix_programs.cu` transitive headers listed in `CMakeLists.txt` `DEPENDS` | `scripts/check_gpu_rules.py` |
-| Headless `CliOptions` <-> Interactive `LaunchOptions` parity | `scripts/check_gpu_rules.py` + `CameraCliOverrides` / `SceneLightingCliOverrides` |
-| `SceneData` vector fields merged in `AppendSceneFromFile` | `scripts/check_gpu_rules.py` |
+| OptiX/CWBVH8 extra-prim `IsExtraPrimVisible` parity & `numPayloadValues` headroom | `scripts/check_gpu_rules.py` |
+| Cross-CTA `__threadfence()` + atomics L1 bypass (`__ldcg`/`__stcg`) | `scripts/check_gpu_rules.py` |
+| Headless `CliOptions` <-> Interactive `LaunchOptions` parity | `scripts/check_gpu_rules.py` + `CameraCliOverrides` / `SceneLightingCliOverrides` / `SceneGeometryCliOverrides` |
+| `SceneData` / `SceneAnimationData` / `AnimNode` merge, `InvalidateMeshTopologyDerivedData`, & `AppendMaterialXResult` | `scripts/check_gpu_rules.py` |
 | No unconditional `cudaStreamSynchronize` inside `EnqueueTileBounceRange` | `scripts/check_gpu_rules.py` |
 | No static per-pixel seeds in stochastic layered PRNG sinks; no unresolved AOV reads | `scripts/check_gpu_rules.py` |
 | No silent test skips, orphan/duplicate tests, smoke-only tests, or gate-skirting flags | `scripts/check_gpu_rules.py` + `scripts/audit_test_signal.py --fail-on-hazards` |
-| Formatting, `clang-tidy` (`WarningsAsErrors: '*'`), host/GPU oracles, 7-check `compute-sanitizer` | `scripts/verify.ps1` |
+| Chromatic visual diff gates (`--min-rmse`, `--max-psnr`) | `.agents/skills/verify-momonga/scripts/verify_momonga.py` |
+| Formatting, `clang-tidy` (`WarningsAsErrors: '*'`), host/GPU oracles, 10-check `compute-sanitizer` (incl. LBVH+subdiv & CWBVH8 showcase) | `scripts/verify.ps1` |
 
 ## Session Pickup
 - Check `docs/ROADMAP.md` for the next pending milestone, dependencies, and exit criteria.

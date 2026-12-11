@@ -674,10 +674,16 @@ def cmd_diff(args: argparse.Namespace) -> int:
         errors.append(f"Diff command failed: {res}")
     else:
         ssim = res.get("ssim")
+        rmse = res.get("rmse")
+        psnr_db = res.get("psnr_db")
         if args.min_ssim is not None and (ssim is None or ssim < args.min_ssim):
             errors.append(f"SSIM {ssim} < min_ssim {args.min_ssim}")
         if args.max_ssim is not None and (ssim is None or ssim > args.max_ssim):
             errors.append(f"SSIM {ssim} > max_ssim {args.max_ssim}")
+        if args.min_rmse is not None and (rmse is None or rmse < args.min_rmse):
+            errors.append(f"RMSE {rmse} < min_rmse {args.min_rmse}")
+        if args.max_psnr is not None and (psnr_db is None or psnr_db > args.max_psnr):
+            errors.append(f"PSNR {psnr_db} dB > max_psnr {args.max_psnr} dB")
 
     record = {
         "ok": len(errors) == 0,
@@ -689,7 +695,12 @@ def cmd_diff(args: argparse.Namespace) -> int:
         "test": str(test_path.relative_to(REPO_ROOT)) if _is_within(test_path, REPO_ROOT) else str(test_path),
         "heatmap": str(heatmap_path.relative_to(REPO_ROOT)),
         "diff": res,
-        "thresholds": {"min_ssim": args.min_ssim, "max_ssim": args.max_ssim},
+        "thresholds": {
+            "min_ssim": args.min_ssim,
+            "max_ssim": args.max_ssim,
+            "min_rmse": args.min_rmse,
+            "max_psnr": args.max_psnr,
+        },
         "errors": errors,
     }
     out_json = ev_dir / f"{args.step}.json"
@@ -917,6 +928,8 @@ def main() -> int:
     p_diff.add_argument("--gain", type=float, default=4.0)
     p_diff.add_argument("--min-ssim", type=float, default=None)
     p_diff.add_argument("--max-ssim", type=float, default=None)
+    p_diff.add_argument("--min-rmse", type=float, default=None)
+    p_diff.add_argument("--max-psnr", type=float, default=None)
 
     p_pbrt = sub.add_parser("check-pbrt", help="Validate .pbrt LookAt and area-light winding.")
     p_pbrt.add_argument("--run-id", required=True)
