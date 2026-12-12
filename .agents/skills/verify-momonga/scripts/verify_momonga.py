@@ -684,6 +684,16 @@ def cmd_diff(args: argparse.Namespace) -> int:
             errors.append(f"RMSE {rmse} < min_rmse {args.min_rmse}")
         if args.max_psnr is not None and (psnr_db is None or psnr_db > args.max_psnr):
             errors.append(f"PSNR {psnr_db} dB > max_psnr {args.max_psnr} dB")
+        if not getattr(args, "allow_black", False):
+            rc_ref, st_ref = _run_inspector(["stats", str(ref_path), "--json"])
+            rc_tst, st_tst = _run_inspector(["stats", str(test_path), "--json"])
+            ref_max = (st_ref.get("luminance") or {}).get("max", 1.0) if rc_ref == 0 and isinstance(st_ref, dict) else 1.0
+            tst_max = (st_tst.get("luminance") or {}).get("max", 1.0) if rc_tst == 0 and isinstance(st_tst, dict) else 1.0
+            if ref_max <= 1e-6 and tst_max <= 1e-6:
+                errors.append(
+                    "Degenerate all-black comparison: both ref and test have max luminance <= 1e-6 "
+                    "(check scene lighting/winding, or pass --allow-black if intentional)"
+                )
 
     record = {
         "ok": len(errors) == 0,
@@ -930,6 +940,11 @@ def main() -> int:
     p_diff.add_argument("--max-ssim", type=float, default=None)
     p_diff.add_argument("--min-rmse", type=float, default=None)
     p_diff.add_argument("--max-psnr", type=float, default=None)
+    p_diff.add_argument(
+        "--allow-black",
+        action="store_true",
+        help="Permit diffing two all-black images (otherwise rejected to prevent false SSIM=1.0 passes).",
+    )
 
     p_pbrt = sub.add_parser("check-pbrt", help="Validate .pbrt LookAt and area-light winding.")
     p_pbrt.add_argument("--run-id", required=True)

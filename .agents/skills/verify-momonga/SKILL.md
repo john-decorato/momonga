@@ -56,7 +56,7 @@ Prove user-facing behavior through the real `build/momonga.exe --headless` binar
 ## Proof Standards & Silent-Fallback Gotchas
 
 - **Visual inspection:** Open generated `.png` renders, `_aov_sheet.png` contact sheets, and `_diff.png` heatmaps with `read_file` alongside JSON stats (`nan_pixels == 0`, `inf_pixels == 0`).
-- **Silent enum fallbacks:** `momonga.exe` rejects unknown flags with exit code `1`, but unrecognized values on `--scene`, `--backend`, `--denoiser`, `--tonemap`, `--sampler`, `--filter`, and `--lens-preset` silently fall back to defaults. Confirm the active mode via stdout telemetry or a visual `diff`.
+- **Strict CLI parsing & black-frame guard:** `momonga.exe` rejects unknown flags AND invalid enum values (`--scene`, `--backend`, `--denoiser`, `--tonemap`, `--sampler`, `--filter`, `--camera-type`, `--lens-preset`, `--subdiv-scheme`, `--skinning-mode`, `--fog-phase`, `--volume-phase`) with exit code `1` (pointing `--scene <path>` users to `--file`). `verify_momonga.py diff` also fails if both `ref` and `test` are all-black (`max_lum <= 1e-6`, unless `--allow-black` is passed).
 - **Post-fix freshness:** Finish read-only diff audits and `src/` edits before capturing final proof artifacts; verify `"stale_records": []` with `audit`.
 - **Auxiliary profiler JSONs:** Save `gpu_profiler.py` JSON outputs via `--out build/verify-runs/$RUN_ID/bench/<name>.json` (never PowerShell 5.1 `Out-File -Encoding utf8`, which adds a UTF-8 BOM).
 - **Reproducibility:** Prefer built-in scenes (`cornell`, `materials`, `many_lights`, `volumes`, `showcase`) and committed `assets/samples/*` files rather than optional gitignored scenes under `assets/scenes/`.

@@ -87,6 +87,10 @@ Run-Step "6. CUDA compute-sanitizer Matrix (memcheck, racecheck, initcheck, sync
         if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer racecheck (cornell/cwbvh lbvh+subdiv) failed" }
         & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene showcase --backend cwbvh --width 128 --height 128 --spp 2 --output $sanTemp
         if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (showcase/cwbvh) failed" }
+
+        # P3.2 textured glTF pipeline (GPU textures, tex2DGrad, samplers, Toksvig/premult-alpha mipmaps)
+        & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --file "$Root\assets\samples\pbr_scene.glb" --width 128 --height 128 --spp 2 --output $sanTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (pbr_scene.glb textured) failed" }
     } finally {
         foreach ($tmp in @($sanTemp, "$Root\build\sanity_memcheck.png", "$Root\build\sanity_racecheck.png")) {
             if (Test-Path $tmp) { Remove-Item $tmp -Force }

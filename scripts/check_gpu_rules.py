@@ -603,6 +603,28 @@ def check_unwired_gpu_struct_fields(root: Path) -> list[str]:
         return []
 
     errors: list[str] = []
+    # Enforce strict allowlist on '// gpu-lint: allow-host-only' so new GPU structs cannot
+    # quietly embed host-only authoring fields instead of separating host vs device structs.
+    grandfathered_allow_host_only = {
+        ("src/lights/physical_sky.cuh", "power"),
+        ("src/lights/env_map.cuh", "power"),
+        ("src/lights/light_bvh.cuh", "power"),
+        ("src/materials/material.cuh", "proceduralNodeIdx"),
+    }
+    for hp in header_paths:
+        rel_hp = hp.relative_to(root).as_posix()
+        for ln, raw in enumerate(hp.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+            if "// gpu-lint: allow-host-only" not in raw:
+                continue
+            code_part = raw.split("//", 1)[0].split("=", 1)[0].strip().rstrip(";")
+            m_fn = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[[^\]]*\])?$", code_part)
+            fname = m_fn.group(1) if m_fn else ""
+            if (rel_hp, fname) not in grandfathered_allow_host_only:
+                errors.append(
+                    f"{rel_hp}:{ln}: new '// gpu-lint: allow-host-only' on '{fname}' is forbidden; "
+                    "split host-only authoring fields out of the alignas(16) GPU struct instead"
+                )
+
     seen_field_err: set[tuple[str, str]] = set()
     for sname, hp, fname, getters in struct_fields:
         if fname not in written_sites:
@@ -613,7 +635,7 @@ def check_unwired_gpu_struct_fields(root: Path) -> list[str]:
             errors.append(
                 f"{written_sites[fname][0]}: {sname}::{fname} ({hp.relative_to(root).as_posix()}) "
                 "is written on host but never read in any GPU/device consumer "
-                "(add '// gpu-lint: allow-host-only' if host-only)"
+                "(split host-only fields out of the alignas(16) GPU struct)"
             )
     return errors
 
@@ -665,6 +687,13 @@ def check_cli_interactive_parity(root: Path) -> list[str]:
             "place shared options on LaunchOptions (src/display/preview_window.hpp) or "
             "RenderSettings (src/gpu/wavefront_integrator.hpp)"
         )
+
+    for line_no, code, _ in strip_comments_and_strings(main_txt):
+        if re.search(r"\bParseEnumDescriptor\s*\(", code):
+            errors.append(
+                f"src/main.cpp:{line_no}: silent fallback ParseEnumDescriptor() is forbidden in CLI parsing; "
+                "use ParseCliEnumStrict() or TryParseEnumDescriptor() and exit on unknown values"
+            )
     return errors
 
 
@@ -1177,6 +1206,9 @@ def check_canonical_helpers(root: Path) -> list[str]:
     local_io_re = re.compile(
         r"\bstd::string\s+(ToLowerStr|ToLowerAscii|ToUpperAscii|TrimStr|TrimWhitespace|TrimAscii|LowerExt)\s*\("
     )
+    local_normal_decode_re = re.compile(
+        r"\bfloat\s+nx\s*=\s*[A-Za-z_][A-Za-z0-9_]*\.x\s*\*\s*2\.0f\s*-\s*1\.0f\b"
+    )
     for p in sorted(src_dir.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in CPP_EXTS:
             continue
@@ -1203,6 +1235,12 @@ def check_canonical_helpers(root: Path) -> list[str]:
                     errors.append(
                         f"{rel}:{line_no}: duplicate string/path helper '{m_io.group(1)}'; "
                         "use ToLowerAscii/ToUpperAscii/TrimAscii/LowerExtension from src/core/io_utils.hpp"
+                    )
+            if rel != "src/materials/material.cuh":
+                if local_normal_decode_re.search(code):
+                    errors.append(
+                        f"{rel}:{line_no}: duplicated tangent-space normal decode; "
+                        "use DecodeTangentNormalTexel() from src/materials/material.cuh so BC5S signed and 2-channel normals stay in sync"
                     )
     return errors
 
@@ -1339,6 +1377,10 @@ def check_decisions_and_repo_hygiene(root: Path) -> list[str]:
             for idx in range(latest_start_idx, len(raw_lines)):
                 ln = raw_lines[idx]
                 if not ln.strip():
+                    errors.append(
+                        f"decisions.tsv:{idx + 1}: blank line inside latest run stretch is forbidden "
+                        "(append rows without leading extra newlines)"
+                    )
                     continue
                 cols = ln.split("\t")
                 if len(cols) == 6 and iso_re.match(cols[0]):
