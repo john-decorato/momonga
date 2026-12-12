@@ -1421,6 +1421,146 @@ def check_decisions_and_repo_hygiene(root: Path) -> list[str]:
     return errors
 
 
+FAST_MATH_FLAG_RE = re.compile(
+    r"(?:--?use_fast_math|--?ftz\s*=\s*true|--?prec-div\s*=\s*false|--?prec-sqrt\s*=\s*false)\b"
+)
+DEVICE_HEAP_RE = re.compile(r"(?<![.\w>])\b(malloc|calloc|realloc|free)\s*\(")
+DEVICE_NEW_RE = re.compile(r"\bnew\s+(?:\([^)]*\)\s*)?[A-Za-z_]")
+DEVICE_FN_QUAL_RE = re.compile(r"\b(?:__device__|__global__|PBRT_HD|PBRT_D|PBRT_HD_NOINLINE|PBRT_D_NOINLINE)\b")
+
+
+def check_no_fast_math(root: Path) -> list[str]:
+    """Forbid global NVCC fast-math flags in build config (breaks OffsetRayOrigin error bounds & NaN/Inf guards)."""
+    errors: list[str] = []
+    candidates = [root / "CMakeLists.txt", root / "CMakePresets.json"]
+    for p in candidates:
+        if not p.exists():
+            continue
+        rel = p.relative_to(root).as_posix()
+        for ln, raw in enumerate(p.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+            code = raw.split("#", 1)[0] if p.suffix.lower() in {".txt", ".cmake"} else raw
+            for m in FAST_MATH_FLAG_RE.finditer(code):
+                errors.append(
+                    f"{rel}:{ln}: global fast-math flag '{m.group(0)}' is forbidden "
+                    "(breaks OffsetRayOrigin Gamma(n) error bounds and NaN/Inf guards; "
+                    "use explicit __fdividef/__cosf only where precision loss is proven safe)"
+                )
+    return errors
+
+
+def check_cuda_device_hygiene(path: Path, lines: list[tuple[int, str, str]]) -> list[str]:
+    """Enforce zero virtual dispatch/heap allocs, checked <<<>>> launches, and named-namespace __global__ kernels."""
+    parts_low = [part.lower() for part in path.parts]
+    if "third_party" in parts_low or "tests" in parts_low:
+        return []
+
+    errors: list[str] = []
+    for line_no, code, raw in lines:
+        stripped = code.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "// gpu-lint: allow-device-construct" in raw:
+            continue
+        if re.search(r"\bvirtual\b", code):
+            errors.append(
+                f"{path}:{line_no}: 'virtual' is forbidden in CUDA files "
+                "(partition by MaterialCategory or tagged enum instead)"
+            )
+        if re.search(r"\bstd::function\b", code):
+            errors.append(
+                f"{path}:{line_no}: 'std::function' is forbidden in CUDA files "
+                "(use templates or tagged enum dispatch instead)"
+            )
+        m_heap = DEVICE_HEAP_RE.search(code)
+        if m_heap:
+            errors.append(
+                f"{path}:{line_no}: '{m_heap.group(1)}()' is forbidden in CUDA files "
+                "(pre-allocate device memory via DeviceBuffer on host)"
+            )
+        if DEVICE_NEW_RE.search(code):
+            errors.append(
+                f"{path}:{line_no}: operator 'new' is forbidden in CUDA files "
+                "(use stack values or host-allocated DeviceBuffer)"
+            )
+
+    code_full = "\n".join(c for _, c, _ in lines)
+    line_starts = [0]
+    for _, code, _ in lines:
+        line_starts.append(line_starts[-1] + len(code) + 1)
+
+    # Forbid __global__ kernels inside anonymous namespace { ... } (triggers MSVC C4211 under /W4 /WX)
+    for m_ns in re.finditer(r"\bnamespace\s*\{", code_full):
+        body, _end = _extract_brace_body(code_full, m_ns.end())
+        for m_glob in re.finditer(r"\b__global__\b", body):
+            pos = m_ns.end() + m_glob.start()
+            ln = bisect.bisect_right(line_starts, pos)
+            errors.append(
+                f"{path}:{ln}: __global__ kernel inside anonymous namespace is forbidden "
+                "(triggers MSVC C4211 under /W4 /WX; declare in a named namespace like 'namespace pbrt::kernels')"
+            )
+
+    # Track function scopes for std::vector in device code and CUDA_CHECK_LAST() after <<<...>>> launches
+    if "<<<" in code_full or "std::vector" in code_full:
+        stack: list[tuple[int, str | None, str]] = []
+        scopes: list[tuple[int, int, str, str]] = []
+        last_delim = 0
+        for idx, ch in enumerate(code_full):
+            if ch == "{":
+                hdr = code_full[last_delim:idx]
+                stack.append((idx, _classify_scope_header(hdr), hdr))
+                last_delim = idx + 1
+            elif ch == "}":
+                if stack:
+                    open_off, kind, hdr = stack.pop()
+                    if kind is not None:
+                        scopes.append((open_off, idx, kind, hdr))
+                last_delim = idx + 1
+            elif ch == ";":
+                last_delim = idx + 1
+
+        if "std::vector" in code_full:
+            for m_vec in re.finditer(r"\bstd::vector\b", code_full):
+                pos = m_vec.start()
+                ln = bisect.bisect_right(line_starts, pos)
+                enclosing = [s for s in scopes if s[0] < pos < s[1]]
+                enclosing.sort(key=lambda s: s[1] - s[0])
+                if enclosing and DEVICE_FN_QUAL_RE.search(enclosing[0][3]):
+                    errors.append(
+                        f"{path}:{ln}: 'std::vector' is forbidden inside device function {enclosing[0][2]} "
+                        "(pass raw device pointers or Queue::View)"
+                    )
+
+        if "<<<" in code_full:
+            for m_launch in re.finditer(r"<<<", code_full):
+                pos = m_launch.start()
+                ln = bisect.bisect_right(line_starts, pos)
+                raw_line = lines[ln - 1][2] if 1 <= ln <= len(lines) else ""
+                if "// gpu-lint: allow-unchecked-launch" in raw_line:
+                    continue
+                enclosing = [s for s in scopes if s[0] < pos < s[1]]
+                enclosing.sort(key=lambda s: s[1] - s[0])
+                if not enclosing:
+                    errors.append(
+                        f"{path}:{ln}: kernel launch '<<<...>>>' outside function scope has no CUDA_CHECK_LAST()"
+                    )
+                    continue
+                _open_off, close_off, kind, _hdr = enclosing[0]
+                tail = code_full[pos:close_off]
+                ck = tail.find("CUDA_CHECK_LAST")
+                if ck < 0:
+                    errors.append(
+                        f"{path}:{ln}: kernel launch '<<<...>>>' in {kind} is missing CUDA_CHECK_LAST() "
+                        "(add CUDA_CHECK_LAST() after launch)"
+                    )
+                elif re.search(r"\breturn\b", tail[:ck]):
+                    errors.append(
+                        f"{path}:{ln}: 'return' occurs after kernel launch in {kind} before CUDA_CHECK_LAST() "
+                        "(call CUDA_CHECK_LAST() before returning)"
+                    )
+
+    return errors
+
+
 def check_file(path: Path) -> list[str]:
     errors: list[str] = []
     try:
@@ -1489,6 +1629,7 @@ def check_file(path: Path) -> list[str]:
 
     if is_cuda_file:
         errors.extend(check_stochastic_rng_seeds(path, lines))
+        errors.extend(check_cuda_device_hygiene(path, lines))
 
     return errors
 
@@ -1829,6 +1970,7 @@ def main() -> int:
         all_errors.extend(check_optix_cmake_depends(args.root))
         all_errors.extend(check_test_and_gate_integrity(args.root))
         all_errors.extend(check_decisions_and_repo_hygiene(args.root))
+        all_errors.extend(check_no_fast_math(args.root))
 
     if args.check_ptxas is not None:
         fallback_exe = args.ptxas_exe
