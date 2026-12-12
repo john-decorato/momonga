@@ -3,7 +3,7 @@
 ## Session pickup
 
 - Read this file (`docs/ROADMAP.md`) for the current milestone order and acceptance targets, and read [`../decisions.tsv`](../decisions.tsv) for recorded choices and measurements.
-- Pick up at milestone **P3.2** (`Texture Pipeline & Procedural Shader Graph`), which is the next pending item after **P3.1**.
+- Pick up at milestone **P3.3** (`Scene Format Loaders Parity`), which is the next pending item after **P3.2**.
 - Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
 
 ## Milestone status
@@ -25,8 +25,8 @@
 | P2.4 | Participating Media, Sparse Volumes & Nested Dielectrics | Done | `main` | Sparse FP16 brick volumes (`.vdb`/`.nvdb`/multi-ch `.vol`), affine transforms & instancing, 8-slot 32-bit ref-counted `MediumStack` + `kInterface` colored shadows, Miller spectral tracking, capless HDDA+RR, Planck * $\sigma_a$, 5 phase functions, equiangular MIS, emissive-volume NEE, `volumeMaxDepth`, volume AOVs |
 | P2.5 | Camera, Multi-Element Lenses, Motion Blur & Ray Differentials | Done | `main` | Unified `.dat`/`.zmx`/preset lens compiler, thick-lens focus solver, 64-zone exit-pupil radiometry, clipped-ray compaction, fisheye/ODS/tilt-shift/radial/cat's-eye/bokeh, SE(3) SLERP + `OptixSRTMotionTransform`, >2 keyframes + `[shutterOpen, shutterClose]`, vertex normal deltas + motion `uvScale`, combined deform+instance motion, STBVH temporal splits, full `GpuRayDiff` + anisotropic `tex2DGrad` (`maxAnisotropy=8`) |
 | P3.1 | Geometry, Instancing, Animation & Subdivision | Done | `main` | 12-bin SAH extra-prim BVH, recursive Bézier/B-spline/Catmull-Rom/ribbon curves, 6 analytic shapes + instancing/SLERP motion + volumetric scatter, nested instancing + per-instance overrides + 8-bit ray visibility masks, GPU CWBVH8 refit + pure-CUDA LBVH/PLOC builder, Catmull-Clark/Loop subdiv + creases + adaptive + HDR EXR/BC1-BC7/vector displace + PBRT/USD/MtlX/CLI/UI wiring, inverse-transpose + 8-bone/DQS + 6-kernel GPU compute skinning + multi-clip + `KHR_animation_pointer` + multi-file anim merge & micro-tri precision |
-| P3.2 | Texture Pipeline & Procedural Shader Graph | Next | Pending | Depends on P2.1 |
-| P3.3 | Scene Format Loaders Parity | Pending | Pending | Depends on P2.1, P3.1, P3.2 |
+| P3.2 | Texture Pipeline & Procedural Shader Graph | Done | `main` | 16-bit PNG, embedded EXR/HDR, signed BC4S/BC5S/BC6H_SF16 + 18 DXGI/legacy DDS + cubemaps/arrays, Classic/BigTIFF, full WebP (`libwebp` VP8/VP8L/VP8X+ALPH), full KTX2/BasisU (`basis_universal` BasisLZ/UASTC/HDR/Zstd -> GPU BC7/BC6H + VkFormats/ZLIB/ETC2), mirror wrap, point filter, premult-alpha & cascading Toksvig normal mips, 1x1 BCn mips, UDIM host/GPU/displace/merge, 20-node 15-channel topological DAG compiler/VM (`EvalProceduralShadersKernel`), `Pref`/curvature/Embree-32-ray AO, ray-cone AA, UDN/RNM triplanar, PBRT/MaterialX/USD/glTF wiring |
+| P3.3 | Scene Format Loaders Parity | Next | Pending | Depends on P2.1, P3.1, P3.2 |
 | P4.1 | Advanced Light Transport & Production Passes | Pending | Pending | Depends on P1.1, P1.3, P1.4, P2.4 |
 | P4.2 | Post-Processing, Color Management & Image I/O | Pending | Pending | Depends on P1.1, P1.4 |
 | P4.3 | Interactive Viewport & CLI Polish | Pending | Pending | Depends on P1.1, P1.6, P4.2 |
@@ -226,7 +226,7 @@
    - Fix normal skinning (inverse-transpose + zero-weight fallback), add morph-target normal/tangent deltas, 8-bone (`JOINTS_1`/`WEIGHTS_1`) & Dual-Quaternion Skinning, GPU compute skinning, multi-clip selection/blending, cycle protection & bounds checks, and camera/light/material animation (`KHR_animation_pointer`) with LightBVH refit.
 5. **Fix Multi-File Scene Merge** ([scene_loader.cpp](../src/scene/scene_loader.cpp)) & `AutoFrameCamera`: Remap `layerBottomMatId`, `profileTexId`, `AnimNode::instanceIndices`, `DeformableMeshBinding::triStart`; pad/align `triMotion`/`instanceEndTransforms`; merge `usePhysicalSky`; include `curves`/`spherePrims` in `AutoFrameCamera`; relax hardcoded `1e-10f` micro-triangle culling.
 
-### [ ] P3.2 Texture Pipeline & Procedural Shader Graph
+### [x] P3.2 Texture Pipeline & Procedural Shader Graph
 6. **Texture Formats, Filtering & DDS** ([texture.cpp](../src/scene/texture.cpp), [dds_loader.cpp](../src/scene/dds_loader.cpp)):
    - Add `.exr` textures (via bundled `tinyexr`), 16-bit PNG (`stbi_load_16`), embedded HDR (`stbi_loadf_from_memory`), `.ktx2`/BasisU, `.tif`, `.webp`, UDIM multi-tile lookup, and CPU BCn block decompression (fixing DDS emissives/displacement/baking).
    - Add independent U/V wrap + `MIRRORED_REPEAT`, point filtering, premultiplied-alpha & normal-map/Toksvig mipmap generation, complete BCn mip chains, accurate mipmap VRAM accounting, and missing DDS DXGI/signed-BCn/cubemap/array formats.

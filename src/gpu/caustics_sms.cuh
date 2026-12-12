@@ -1,6 +1,7 @@
 #pragma once
 
 #include "accel/bvh_common.cuh"
+#include "accel/cwbvh_traversal.cuh"
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
 #include "lights/light_eval.cuh"
@@ -587,9 +588,21 @@ inline
             if (ls.emissiveTexId >= 0 &&
                 static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
 #if defined(__CUDA_ARCH__)
-                float4 emTex =
-                    tex2DLod<float4>(scene.textures[ls.emissiveTexId], ls.uv.x, ls.uv.y, 0.0f);
-                lightTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
+                int32_t emId = ls.emissiveTexId;
+                float emU = ls.uv.x;
+                float emV = ls.uv.y;
+                if (scene.texExtRes != nullptr && scene.texExtRes->hasUdim != 0u) {
+                    UdimSampleCoord uc = ResolveUdimTexIdDev(scene.texExtRes, emId, emU, emV);
+                    emId = uc.texId;
+                    emU = uc.u;
+                    emV = uc.v;
+                }
+                if (emId >= 0 && static_cast<uint32_t>(emId) < scene.textureCount) {
+                    float4 emTex = tex2DLod<float4>(scene.textures[emId], emU, emV, 0.0f);
+                    lightTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
+                } else {
+                    lightTexScale = Vec3f(0.0f);
+                }
                 if (scene.lights[ls.lightIdx].spdId < 0) lightRad *= lightTexScale;
 #endif
             }

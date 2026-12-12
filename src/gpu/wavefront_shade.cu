@@ -109,9 +109,11 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
             return SampleTexGradDev(scene, texId, u, v, uvGrad);
         };
         const GpuMaterialExt* extTex = getMatExt();
+        float toksvigVar = 0.0f;
         if (mat.normalTexId >= 0 || mat.bumpTexId >= 0 ||
             (extTex != nullptr && extTex->coatNormalTexId >= 0)) {
-            ApplySurfaceNormalAndBump(scene, mat, extTex, matIdFlags, uv, uvGrad, ng, dpduOct, &ns);
+            toksvigVar = ApplySurfaceNormalAndBump(scene, mat, extTex, matIdFlags, uv, uvGrad, ng,
+                                                   dpduOct, &ns);
         }
 
         if (mat.albedoTexId >= 0 && static_cast<uint32_t>(mat.albedoTexId) < scene.textureCount) {
@@ -138,6 +140,9 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
             ApplyMaterialExtTextures(scene, extTex, uv, uvGrad, ns, &mat,
                                      hasTangent ? &dpduOct : nullptr, nullptr);
         }
+        if (toksvigVar > 0.0f) {
+            ApplyToksvigRoughness(toksvigVar, &mat);
+        }
     }
     Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
     float betaW = (q.betaW != nullptr) ? q.betaW[i] : 0.0f;
@@ -150,20 +155,25 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     uint32_t surfDepth = UnpackSurfaceDepth(depthState);
     uint32_t passThrough = UnpackPassThroughCount(depthState);
     uint32_t topMedMatId = LoadTopDielectricMatIdRef(medRef, scene.materials);
-    if ((mat.flags & kMatFlagProcedural) != 0u && mat.proceduralNodeIdx >= 0 &&
-        scene.proceduralNodeCount > 0u) {
-        Vec3f procCol =
-            EvalProceduralNode(scene.proceduralNodes, scene.proceduralNodeCount,
-                               mat.proceduralNodeIdx, p, ns, scene.textures, scene.textureCount);
-        mat.albedo *= procCol;
+    Vec3f procEmit(-1.0f, -1.0f, -1.0f);
+    if (q.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
+        const GpuResolvedProcMat rp = q.procResolved[i];
+        ApplyResolvedProcMatDev(rp, &mat, &procEmit);
+        if constexpr (kCategoryMode == BsdfCategoryMode::kGlassMirror) {
+            if (static_cast<MaterialType>(mat.type) == MaterialType::kMirror &&
+                (rp.channelMask & (1u << 0u)) != 0u) {
+                mat.specular = (rp.albedoReplace != 0u) ? rp.albedo : (mat.specular * rp.albedo);
+            }
+        }
     }
     ApplyVertexColorModulation(q, i, &mat, isTranslucent);
     if ((matIdFlags & kMatFlagFromAreaLight) == 0u) {
         const GpuMaterialExt* extEm = getMatExt();
-        if (extEm != nullptr && extEm->emissionScale > 0.0f &&
-            Luminance(extEm->emissionColor) > 0.0f) {
-            EmitMaterialSurfaceRadiance(scene, mat, extEm, uv, LoadMaterialUvGrad(q, i), beta,
-                                        betaW, heroLambda, surfDepth, pix, film);
+        if (procEmit.x >= 0.0f || (extEm != nullptr && extEm->emissionScale > 0.0f &&
+                                   Luminance(extEm->emissionColor) > 0.0f)) {
+            EmitProceduralOrMaterialRadiance(scene, mat, extEm, procEmit, uv,
+                                             LoadMaterialUvGrad(q, i), beta, betaW, heroLambda,
+                                             surfDepth, pix, film);
         }
     }
 
@@ -657,6 +667,9 @@ __global__ __launch_bounds__(128, 3) void EvalSmsCausticsKernel(
                 ApplyRoughMetalTexture(scene, uv, uvGrad, &mat);
             }
         }
+        if (q.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
+            ApplyResolvedProcMatDev(q.procResolved[i], &mat, nullptr);
+        }
 
         uint32_t topMedMatId =
             LoadTopDielectricMatId(q.medStackIds, q.medStackMeta, q.capacity, i, scene.materials);
@@ -731,6 +744,129 @@ __global__ __launch_bounds__(128, 4) void ApplySmsCausticsKernel(
         Vec3f rgb = (heroLambda != 0.0f) ? SpectralToLinearRGB4(ld4, heroLambda) : BetaVec3(ld4);
         AddFilmRadiance(film, pix, rgb, isDirect);
     }
+}
+
+PBRT_D void FillProcHitTriGeomInline(const TriGeom* triGeom, const TriShading* triShading,
+                                     const TriGeomMotion* triMotion, const GpuInstance* instances,
+                                     const GpuMotionResources* motionRes,
+                                     const GpuProceduralResources* procRes, uint32_t triIdx,
+                                     uint32_t packedInst, float b1, float b2, float rayTime,
+                                     ProcShaderHitCtx* ctx) {
+    if (triGeom == nullptr || triShading == nullptr) return;
+    const TriGeom tg = triGeom[triIdx];
+    const TriShading ts = triShading[triIdx];
+    float b0 = 1.0f - b1 - b2;
+    ctx->pref = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
+
+    Vec3f e01 = tg.v1 - tg.v0;
+    Vec3f e02 = tg.v2 - tg.v0;
+    Vec3f dn01 = Vec3f(ts.n1 - ts.n0);
+    Vec3f dn02 = Vec3f(ts.n2 - ts.n0);
+    float E = Dot(e01, e01);
+    float F = Dot(e01, e02);
+    float G = Dot(e02, e02);
+    float det = E * G - F * F;
+    float meanCurv = 0.0f;
+    if (det > 1e-12f) {
+        float L = Dot(dn01, e01);
+        float M = 0.5f * (Dot(dn01, e02) + Dot(dn02, e01));
+        float N = Dot(dn02, e02);
+        meanCurv = 0.5f * (L * G - 2.0f * M * F + N * E) / det;
+    }
+    ctx->curv = meanCurv;
+
+    bool isTwoLevel = (packedInst != 0xFFFFFFFFu && instances != nullptr);
+    uint32_t cid = 0u;
+    float o2w[12];
+    if (isTwoLevel) {
+        const GpuInstance inst = instances[packedInst];
+        cid = inst.instanceId;
+        ctx->hasInst = 1u;
+        if (InstanceHasMotionKeys(motionRes, cid)) {
+            EvalInstanceMotionMats(motionRes, cid, rayTime, o2w, ctx->w2o);
+        } else {
+            for (int k = 0; k < 12; ++k) {
+                o2w[k] = inst.objToWorld[k];
+                ctx->w2o[k] = inst.worldToObj[k];
+            }
+        }
+        ctx->objNg = TransformNormalInvT3x4(o2w, ctx->ng);
+    }
+    ctx->ao = LookupProceduralTriAoDev(procRes, tg.origTriIdx, cid, isTwoLevel, b1, b2);
+
+    Vec3f e1 = e01;
+    Vec3f e2 = e02;
+    if (TriMotionHasVertexDeform(motionRes)) {
+        TriVerts mv = EvalMotionTriVertsInline(triGeom, triMotion, motionRes, triIdx, rayTime);
+        e1 = mv.v1 - mv.v0;
+        e2 = mv.v2 - mv.v0;
+    }
+    if (isTwoLevel) {
+        e1 = TransformVector3x4(o2w, e1);
+        e2 = TransformVector3x4(o2w, e2);
+    }
+    ctx->e1World = e1;
+    ctx->e2World = e2;
+    ctx->duv1 = ts.uv1 - ts.uv0;
+    ctx->duv2 = ts.uv2 - ts.uv0;
+}
+
+__global__ __launch_bounds__(128, 2) void EvalProceduralShadersKernel(DeviceSceneView scene,
+                                                                      MaterialEvalQueue::View q) {
+    uint32_t rawCount = *q.count;
+    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
+    if (count == 0u || q.procResolved == nullptr || scene.procRes == nullptr) return;
+
+    uint32_t stride = gridDim.x * blockDim.x;
+    uint32_t threadSlot = blockIdx.x * blockDim.x + threadIdx.x;
+    for (uint32_t i = threadSlot; i < count; i += stride) {
+        uint32_t matIdFlags = q.matIdFlags[i];
+        uint32_t matId = matIdFlags & kMatIdMask;
+        const GpuMaterial& mat = scene.materials[matId];
+        GpuResolvedProcMat rp{};
+        if ((mat.flags & kMatFlagProcedural) != 0u) {
+            ProcShaderHitCtx ctx{};
+            ctx.p = Point3f(q.px[i], q.py[i], q.pz[i]);
+            ctx.pref = ctx.p;
+            ctx.ng = DecodeOctUnit(q.ngOct[i]);
+            ctx.objNg = ctx.ng;
+            ctx.ns = DecodeOctUnit(q.nsOct[i]);
+            ctx.wo = DecodeOctUnit(q.woOct[i]);
+            ctx.uv = Vec2f(q.uvX[i], q.uvY[i]);
+            ctx.uvGrad = LoadMaterialUvGrad(q, i);
+            float coneW = (q.coneWidth != nullptr) ? q.coneWidth[i] : 0.0f;
+            ctx.worldFootprint = coneW / fmaxf(0.15f, fabsf(Dot(ctx.ns, ctx.wo)));
+            ctx.curv = 0.0f;
+            ctx.ao = 1.0f;
+            ctx.matNormalScale = mat.normalScale;
+            ctx.bitangentSign = ((matIdFlags & kMatFlagBitangentSignNeg) != 0u) ? -1.0f : 1.0f;
+            ctx.hasTangent = ((matIdFlags & kMatFlagHasTangent) != 0u) ? 1u : 0u;
+            ctx.dpduOct = (ctx.hasTangent != 0u) ? q.dpduOct[i] : 0u;
+            ctx.matId = matId;
+            ctx.threadSlot = threadSlot;
+            if (q.prefPos != nullptr) {
+                float4 pf = q.prefPos[i];
+                uint32_t packedTri = __float_as_uint(pf.x);
+                uint32_t packedInst = __float_as_uint(pf.y);
+                if (packedTri != 0xFFFFFFFFu && packedInst != kHitInstMediumExtraPrim) {
+                    float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
+                    FillProcHitTriGeomInline(scene.triGeom, scene.triShading, scene.triMotion,
+                                             scene.instances, scene.motionRes, scene.procRes,
+                                             packedTri, packedInst, pf.z, pf.w, rayTime, &ctx);
+                }
+            }
+            EvalProceduralMaterialToResolvedDev(scene.procRes, scene.textures, scene.textureCount,
+                                                scene.texExtRes, &ctx, &rp);
+            q.nsOct[i] = EncodeOctUnit(ctx.ns);
+        }
+        q.procResolved[i] = rp;
+    }
+}
+
+void LaunchEvalProceduralShaders(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
+                                 cudaStream_t stream) {
+    EvalProceduralShadersKernel<<<grid, kBlockSize, 0, stream>>>(scene, q);
+    CUDA_CHECK_LAST();
 }
 
 void LaunchEvalMatte(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,

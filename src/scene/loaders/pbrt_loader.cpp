@@ -526,42 +526,83 @@ void ExtractCameraFromWorldToCam(const Mat4f& worldToCam, CameraParams* cam) {
 // ---------------------------------------------------------------------------
 struct PbrtTexture {
     bool isFloat = false;
+    bool hasImageSpec = false;
+    std::string imagePath;
+    bool imageGamma = true;
+    TextureWrap wrap = TextureWrap::kRepeat;
+    TextureFilter filter = TextureFilter::kLinear;
+    float scaleVal = 1.0f;
+    float uscale = 1.0f;
+    float vscale = 1.0f;
+    float udelta = 0.0f;
+    float vdelta = 0.0f;
+
     bool hasImage = false;
     HostTexture image;
     Vec3f constColor{1.0f};
     float constFloat = 1.0f;
     int32_t uploadedId = -1;
+    int32_t procNodeId = -1;
+    bool isConstNode = false;
+
+    bool HasImageTransform() const {
+        return std::fabs(scaleVal - 1.0f) > 1e-5f || std::fabs(uscale - 1.0f) > 1e-5f ||
+               std::fabs(vscale - 1.0f) > 1e-5f || std::fabs(udelta) > 1e-5f ||
+               std::fabs(vdelta) > 1e-5f;
+    }
+    bool IsProceduralGraph() const {
+        return procNodeId >= 0 && !isConstNode && !hasImageSpec && !hasImage;
+    }
 };
 
 using PbrtTexMap = std::unordered_map<std::string, PbrtTexture>;
 
+int32_t EnsurePbrtImageUploaded(PbrtTexture& t, const std::filesystem::path& baseDir,
+                                SceneTextureCache& texCache, SceneData* out,
+                                TextureMipMode mipMode = TextureMipMode::kStandard) {
+    if (out == nullptr) return -1;
+    if (t.hasImageSpec) {
+        if (mipMode == TextureMipMode::kStandard && t.uploadedId >= 0) {
+            return t.uploadedId;
+        }
+        const int32_t id = LoadSceneTextureRelativeOrRaw(texCache, t.imagePath, baseDir,
+                                                         t.imageGamma, &out->textures, t.wrap,
+                                                         TextureWrap::kSameAsU, t.filter, mipMode);
+        if (mipMode == TextureMipMode::kStandard && id >= 0) {
+            t.uploadedId = id;
+        }
+        return id;
+    }
+    if (!t.hasImage) return -1;
+    if (t.uploadedId >= 0 && static_cast<size_t>(t.uploadedId) < out->textures.size()) {
+        if (mipMode != TextureMipMode::kStandard) {
+            out->textures[static_cast<size_t>(t.uploadedId)].mipMode = mipMode;
+        }
+        return t.uploadedId;
+    }
+    HostTexture copy = t.image;
+    copy.mipMode = mipMode;
+    const int32_t id = static_cast<int32_t>(out->textures.size());
+    out->textures.push_back(std::move(copy));
+    t.uploadedId = id;
+    return id;
+}
+
 const HostTexture* GetPbrtTexImage(const PbrtTexture& t, const SceneData& scene) {
-    if (!t.hasImage) return nullptr;
     if (t.uploadedId >= 0 && static_cast<size_t>(t.uploadedId) < scene.textures.size()) {
         return &scene.textures[static_cast<size_t>(t.uploadedId)];
     }
-    return t.image.Valid() ? &t.image : nullptr;
-}
-
-Vec3f EvalPbrtTexColor(const PbrtTexture& t, const SceneData& scene, float u, float v) {
-    const HostTexture* img = GetPbrtTexImage(t, scene);
-    if (img == nullptr) return t.constColor;
-    Vec4f c = img->SampleBilinear(Vec2f(u, v));
-    return {c.x, c.y, c.z};
+    if (t.hasImage && t.image.Valid()) return &t.image;
+    return nullptr;
 }
 
 float EvalPbrtTexFloat(const PbrtTexture& t, const SceneData& scene, float u, float v) {
     const HostTexture* img = GetPbrtTexImage(t, scene);
     if (img == nullptr) return t.constFloat;
-    Vec4f c = img->SampleBilinear(Vec2f(u, v));
+    Vec4f c = (t.uploadedId >= 0)
+                  ? SampleSceneTextureBilinear(scene.textures, t.uploadedId, Vec2f(u, v))
+                  : img->SampleBilinear(Vec2f(u, v));
     return t.isFloat ? c.x : Luminance({c.x, c.y, c.z});
-}
-
-PbrtTexture MakeConstColorTex(const Vec3f& c) {
-    PbrtTexture t;
-    t.constColor = c;
-    t.constFloat = Luminance(c);
-    return t;
 }
 
 PbrtTexture MakeConstFloatTex(float f) {
@@ -572,26 +613,64 @@ PbrtTexture MakeConstFloatTex(float f) {
     return t;
 }
 
-int32_t UploadPbrtTexture(const std::string& texName, PbrtTexMap& texMap, SceneData* out) {
-    if (texName.empty()) return -1;
-    auto it = texMap.find(texName);
-    if (it == texMap.end() || !it->second.hasImage) return -1;
-    if (it->second.uploadedId >= 0) return it->second.uploadedId;
-    int32_t id = static_cast<int32_t>(out->textures.size());
-    out->textures.push_back(it->second.image);
-    it->second.uploadedId = id;
-    return id;
+int32_t EnsurePbrtProcNode(PbrtTexture& t, const std::filesystem::path& baseDir,
+                           SceneTextureCache& texCache, SceneData* out,
+                           TextureMipMode mipMode = TextureMipMode::kStandard) {
+    if (out == nullptr) return -1;
+    if (t.procNodeId >= 0 && mipMode == TextureMipMode::kStandard) {
+        return t.procNodeId;
+    }
+    ProceduralGraphBuilder builder(&out->proceduralNodes, &out->proceduralRampStops);
+    if (t.hasImageSpec || t.hasImage) {
+        const int32_t texId = EnsurePbrtImageUploaded(t, baseDir, texCache, out, mipMode);
+        if (texId < 0) {
+            return builder.EmitConstant(t.constColor, t.constFloat);
+        }
+        int32_t uvNode = -1;
+        if (std::fabs(t.uscale - 1.0f) > 1e-5f || std::fabs(t.vscale - 1.0f) > 1e-5f ||
+            std::fabs(t.udelta) > 1e-5f || std::fabs(t.vdelta) > 1e-5f) {
+            uvNode = builder.EmitUvTransform(-1, Vec2f(t.uscale, t.vscale), 0.0f,
+                                             Vec2f(t.udelta, t.vdelta));
+        }
+        uint32_t imgMode = 0u;
+        if (mipMode == TextureMipMode::kNormalToksvig) {
+            imgMode = 5u;
+        } else if (t.isFloat) {
+            imgMode = 1u;
+        }
+        int32_t nodeId = builder.EmitImage(texId, uvNode, imgMode, Vec3f(1.0f), 1.0f);
+        if (std::fabs(t.scaleVal - 1.0f) > 1e-5f) {
+            nodeId = builder.EmitMath(1u, nodeId, -1, -1, Vec3f(0.0f), Vec3f(t.scaleVal));
+        }
+        if (mipMode == TextureMipMode::kStandard) {
+            t.procNodeId = nodeId;
+            t.isConstNode = false;
+        }
+        return nodeId;
+    }
+    if (t.procNodeId >= 0) return t.procNodeId;
+    t.procNodeId = builder.EmitConstant(t.constColor, t.constFloat);
+    t.isConstNode = true;
+    return t.procNodeId;
 }
 
-PbrtTexture ResolveTexOrColor(const ParamMap& params, const std::string& key,
-                              const PbrtTexMap& texMap, const std::filesystem::path& baseDir,
-                              const Vec3f& def) {
-    std::string tref = GetTextureRef(params, key);
+bool ResolvePbrtProcArg(const ParamMap& params, const std::string& key, PbrtTexMap& texMap,
+                        const std::filesystem::path& baseDir, const Vec3f& defColor, float defFloat,
+                        bool isFloat, SceneTextureCache& texCache, SceneData* out,
+                        int32_t* outNodeId, Vec3f* outConstVec) {
+    const std::string tref = GetTextureRef(params, key);
     if (!tref.empty()) {
         auto it = texMap.find(tref);
-        if (it != texMap.end()) return it->second;
+        if (it != texMap.end()) {
+            *outConstVec = it->second.constColor;
+            *outNodeId = EnsurePbrtProcNode(it->second, baseDir, texCache, out);
+            return true;
+        }
     }
-    return MakeConstColorTex(GetSpectrum(params, key, baseDir, def));
+    *outNodeId = -1;
+    *outConstVec = isFloat ? Vec3f(GetFloat(params, key, defFloat))
+                           : GetSpectrum(params, key, baseDir, defColor);
+    return false;
 }
 
 PbrtTexture ResolveTexOrFloat(const ParamMap& params, const std::string& key,
@@ -604,8 +683,11 @@ PbrtTexture ResolveTexOrFloat(const ParamMap& params, const std::string& key,
     return MakeConstFloatTex(GetFloat(params, key, def));
 }
 
-int32_t BakeRoughnessTexture(const PbrtTexture& uTex, const PbrtTexture& vTex, bool remap,
+int32_t BakeRoughnessTexture(PbrtTexture& uTex, PbrtTexture& vTex, bool remap,
+                             const std::filesystem::path& baseDir, SceneTextureCache& texCache,
                              SceneData* out) {
+    EnsurePbrtImageUploaded(uTex, baseDir, texCache, out);
+    EnsurePbrtImageUploaded(vTex, baseDir, texCache, out);
     const HostTexture* uImg = GetPbrtTexImage(uTex, *out);
     const HostTexture* vImg = GetPbrtTexImage(vTex, *out);
     uint32_t w = std::max(uImg != nullptr ? uImg->width : 1u, vImg != nullptr ? vImg->width : 1u);
@@ -651,20 +733,127 @@ float ConvertPbrtRoughness(float r, bool remap, bool allowZero) {
 
 uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
                            const std::filesystem::path& baseDir, PbrtTexMap& texMap,
+                           SceneTextureCache& texCache,
                            const std::unordered_map<std::string, uint32_t>& namedMaterials,
                            SceneData* out) {
     std::string lower = ToLower(matType);
+
+    int32_t procAlbedoNode = -1;
+    int32_t procRoughNode = -1;
+    int32_t procMetallicNode = -1;
+    int32_t procBumpNode = -1;
+    int32_t procNormalNode = -1;
+    int32_t procOpacityNode = -1;
+    int32_t procEmitNode = -1;
+    int32_t procClearcoatNode = -1;
+    int32_t procClearcoatRoughNode = -1;
+    int32_t procSheenNode = -1;
+    int32_t procSheenRoughNode = -1;
+
+    std::string albedoTexName;
+    TextureMipMode albedoMipMode = TextureMipMode::kStandard;
+    if (lower != "hair") {
+        std::string aRef = GetTextureRef(params, "alpha");
+        if (!aRef.empty() && texMap.count(aRef) > 0) {
+            for (const char* k : {"reflectance", "Kd", "color", "basecolor", "diffuse"}) {
+                std::string kRef = GetTextureRef(params, k);
+                if (!kRef.empty()) {
+                    if (kRef == aRef && !texMap.at(aRef).isFloat &&
+                        !texMap.at(aRef).IsProceduralGraph() &&
+                        !texMap.at(aRef).HasImageTransform() &&
+                        (texMap.at(aRef).hasImageSpec || texMap.at(aRef).hasImage)) {
+                        albedoMipMode = TextureMipMode::kPremultipliedAlpha;
+                    }
+                    break;
+                }
+            }
+        }
+    }
 
     auto resolveColor = [&](const std::string& key, const Vec3f& def, int32_t* texOut) -> Vec3f {
         std::string tref = GetTextureRef(params, key);
         if (!tref.empty()) {
             auto tit = texMap.find(tref);
             if (tit != texMap.end()) {
-                if (tit->second.hasImage) {
-                    if (texOut != nullptr) *texOut = UploadPbrtTexture(tref, texMap, out);
+                PbrtTexture& pt = tit->second;
+                const bool isAlbedoKey =
+                    (key == "Kd" || key == "Kr" || key == "diffuse" || key == "reflectance" ||
+                     key == "color" || key == "basecolor" || key == "Kt" ||
+                     key == "conductor.reflectance");
+                if (pt.IsProceduralGraph() ||
+                    ((pt.hasImageSpec || pt.hasImage) && pt.HasImageTransform())) {
+                    const int32_t nodeId = EnsurePbrtProcNode(pt, baseDir, texCache, out);
+                    if (isAlbedoKey) procAlbedoNode = nodeId;
                     return Vec3f(1.0f);
                 }
-                return tit->second.constColor;
+                if (pt.hasImageSpec || pt.hasImage) {
+                    const TextureMipMode mm =
+                        isAlbedoKey ? albedoMipMode : TextureMipMode::kStandard;
+                    if (texOut != nullptr) {
+                        *texOut = EnsurePbrtImageUploaded(pt, baseDir, texCache, out, mm);
+                    }
+                    if (isAlbedoKey) albedoTexName = tref;
+                    return Vec3f(1.0f);
+                }
+                return pt.constColor;
+            }
+        }
+        return GetSpectrum(params, key, baseDir, def);
+    };
+
+    auto resolveScalarOrProc = [&](const std::string& key, float def, int32_t* procOut,
+                                   int32_t* plainTexOut,
+                                   TextureMipMode mipMode = TextureMipMode::kStandard) -> float {
+        std::string tref = GetTextureRef(params, key);
+        if (!tref.empty()) {
+            auto tit = texMap.find(tref);
+            if (tit != texMap.end()) {
+                PbrtTexture& pt = tit->second;
+                if (pt.IsProceduralGraph() ||
+                    ((pt.hasImageSpec || pt.hasImage) && pt.HasImageTransform())) {
+                    if (procOut != nullptr) {
+                        *procOut = EnsurePbrtProcNode(pt, baseDir, texCache, out, mipMode);
+                    }
+                    return 1.0f;
+                }
+                if (pt.hasImageSpec || pt.hasImage) {
+                    if (plainTexOut != nullptr) {
+                        *plainTexOut = EnsurePbrtImageUploaded(pt, baseDir, texCache, out, mipMode);
+                    } else if (procOut != nullptr) {
+                        *procOut = EnsurePbrtProcNode(pt, baseDir, texCache, out, mipMode);
+                    }
+                    return 1.0f;
+                }
+                return pt.constFloat;
+            }
+        }
+        return GetFloat(params, key, def);
+    };
+
+    auto resolveColorOrProc = [&](const std::string& key, const Vec3f& def, int32_t* procOut,
+                                  int32_t* plainTexOut,
+                                  TextureMipMode mipMode = TextureMipMode::kStandard) -> Vec3f {
+        std::string tref = GetTextureRef(params, key);
+        if (!tref.empty()) {
+            auto tit = texMap.find(tref);
+            if (tit != texMap.end()) {
+                PbrtTexture& pt = tit->second;
+                if (pt.IsProceduralGraph() ||
+                    ((pt.hasImageSpec || pt.hasImage) && pt.HasImageTransform())) {
+                    if (procOut != nullptr) {
+                        *procOut = EnsurePbrtProcNode(pt, baseDir, texCache, out, mipMode);
+                    }
+                    return Vec3f(1.0f);
+                }
+                if (pt.hasImageSpec || pt.hasImage) {
+                    if (plainTexOut != nullptr) {
+                        *plainTexOut = EnsurePbrtImageUploaded(pt, baseDir, texCache, out, mipMode);
+                    } else if (procOut != nullptr) {
+                        *procOut = EnsurePbrtProcNode(pt, baseDir, texCache, out, mipMode);
+                    }
+                    return Vec3f(1.0f);
+                }
+                return pt.constColor;
             }
         }
         return GetSpectrum(params, key, baseDir, def);
@@ -688,8 +877,30 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         if (uRef.empty()) uRef = rRef;
         if (vRef.empty()) vRef = rRef;
 
-        bool uHasImg = !uRef.empty() && texMap.count(uRef) > 0 && texMap.at(uRef).hasImage;
-        bool vHasImg = !vRef.empty() && texMap.count(vRef) > 0 && texMap.at(vRef).hasImage;
+        auto isProcOrUdim = [&](const std::string& ref) -> bool {
+            if (ref.empty() || texMap.count(ref) == 0) return false;
+            const PbrtTexture& pt = texMap.at(ref);
+            return pt.IsProceduralGraph() ||
+                   ((pt.hasImageSpec || pt.hasImage) &&
+                    (pt.HasImageTransform() || IsUdimTexturePattern(pt.imagePath)));
+        };
+        auto isPlainImg = [&](const std::string& ref) -> bool {
+            if (ref.empty() || texMap.count(ref) == 0) return false;
+            const PbrtTexture& pt = texMap.at(ref);
+            return !pt.IsProceduralGraph() && !pt.HasImageTransform() &&
+                   (pt.hasImageSpec || pt.hasImage) && !IsUdimTexturePattern(pt.imagePath);
+        };
+
+        if (prefix.empty() && (isProcOrUdim(rRef) || isProcOrUdim(uRef))) {
+            const std::string& targetRef = isProcOrUdim(rRef) ? rRef : uRef;
+            procRoughNode = EnsurePbrtProcNode(texMap.at(targetRef), baseDir, texCache, out);
+            *outU = 0.5f;
+            *outV = 0.5f;
+            return;
+        }
+
+        const bool uHasImg = isPlainImg(uRef);
+        const bool vHasImg = isPlainImg(vRef);
 
         float uDef = GetFloat(params, kR, defU);
         float vDef = GetFloat(params, kR, defV);
@@ -708,7 +919,7 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
             *outU = 1.0f;
             *outV = 1.0f;
             if (roughTexOut != nullptr) {
-                *roughTexOut = BakeRoughnessTexture(uTex, vTex, remap, out);
+                *roughTexOut = BakeRoughnessTexture(uTex, vTex, remap, baseDir, texCache, out);
             }
         } else {
             *outU = ConvertPbrtRoughness(uTex.constFloat, remap, allowZero);
@@ -725,9 +936,43 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
     int32_t specTex = -1;
     int32_t roughTex = -1;
     int32_t bumpTex = -1;
+    int32_t normalTex = -1;
     std::string bumpRef = GetTextureRef(params, "bumpmap");
     if (!bumpRef.empty()) {
-        bumpTex = UploadPbrtTexture(bumpRef, texMap, out);
+        auto bit = texMap.find(bumpRef);
+        if (bit != texMap.end()) {
+            PbrtTexture& bt = bit->second;
+            if (bt.IsProceduralGraph() ||
+                ((bt.hasImageSpec || bt.hasImage) && bt.HasImageTransform())) {
+                procBumpNode = EnsurePbrtProcNode(bt, baseDir, texCache, out);
+            } else if (bt.hasImageSpec || bt.hasImage) {
+                bumpTex = EnsurePbrtImageUploaded(bt, baseDir, texCache, out);
+            }
+        }
+    }
+
+    std::string normalRef = GetTextureRef(params, "normalmap");
+    if (!normalRef.empty()) {
+        auto nit = texMap.find(normalRef);
+        if (nit != texMap.end()) {
+            PbrtTexture& nt = nit->second;
+            if (nt.IsProceduralGraph() ||
+                ((nt.hasImageSpec || nt.hasImage) && nt.HasImageTransform())) {
+                procNormalNode =
+                    EnsurePbrtProcNode(nt, baseDir, texCache, out, TextureMipMode::kNormalToksvig);
+            } else if (nt.hasImageSpec || nt.hasImage) {
+                nt.imageGamma = false;
+                normalTex = EnsurePbrtImageUploaded(nt, baseDir, texCache, out,
+                                                    TextureMipMode::kNormalToksvig);
+            }
+        }
+    } else {
+        std::string normalFile = GetString(params, "normalmap");
+        if (!normalFile.empty()) {
+            normalTex = LoadSceneTextureRelativeOrRaw(
+                texCache, normalFile, baseDir, false, &out->textures, TextureWrap::kRepeat,
+                TextureWrap::kSameAsU, TextureFilter::kLinear, TextureMipMode::kNormalToksvig);
+        }
     }
 
     bool remapRoughness = GetBool(params, "remaproughness", true);
@@ -896,10 +1141,23 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
             Vec3f lAlb = ClampVec(GetSpectrum(params, "albedo", baseDir, Vec3f(1.0f)), 1e-4f, 1.0f);
             sigmaA = Vec3f(-logf(lAlb.x), -logf(lAlb.y), -logf(lAlb.z));
         }
-        gm = MakeLayeredMaterial(childId, coatEta, coatRU, thickness, sigmaA);
-        gm.roughnessV = coatRV;
-        gm.albedo = botMat.albedo;
-        if (roughTex >= 0) gm.flags |= kMatFlagAnisoRoughTex;
+        if (procAlbedoNode >= 0 || procRoughNode >= 0) {
+            const float effMet = (lower == "coatedconductor") ? 1.0f : 0.0f;
+            gm = MakePrincipledMaterial(botMat.albedo, effMet, botMat.roughness, coatEta,
+                                        botMat.roughnessV);
+            gm.clearcoat = 1.0f;
+            gm.clearcoatRoughness = Clamp(coatRU, 0.02f, 1.0f);
+            albedoTex = botMat.albedoTexId;
+            if (botMat.roughMetalTexId >= 0) {
+                roughTex = botMat.roughMetalTexId;
+                gm.flags |= kMatFlagAnisoRoughTex;
+            }
+        } else {
+            gm = MakeLayeredMaterial(childId, coatEta, coatRU, thickness, sigmaA);
+            gm.roughnessV = coatRV;
+            gm.albedo = botMat.albedo;
+            if (roughTex >= 0) gm.flags |= kMatFlagAnisoRoughTex;
+        }
     } else if (lower == "hair") {
         float betaM = GetFloat(params, "beta_m", 0.3f);
         float betaN = GetFloat(params, "beta_n", 0.3f);
@@ -1023,10 +1281,22 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         } else {
             gm = MakeMatteMaterial(kd);
         }
-    } else if (lower == "disney") {
-        Vec3f color = resolveColor("color", Vec3f(0.5f), &albedoTex);
-        float metallic = Clamp(GetFloat(params, "metallic", 0.0f), 0.0f, 1.0f);
-        float eta = GetFloat(params, "eta", 1.5f);
+    } else if (lower == "disney" || lower == "principled") {
+        Vec3f color = resolveColor("basecolor", Vec3f(-1.0f), &albedoTex);
+        if (color.x < 0.0f && albedoTex < 0 && procAlbedoNode < 0) {
+            color = resolveColor("color", Vec3f(-1.0f), &albedoTex);
+        }
+        if (color.x < 0.0f && albedoTex < 0 && procAlbedoNode < 0) {
+            color = resolveColor("reflectance", Vec3f(-1.0f), &albedoTex);
+        }
+        if (color.x < 0.0f && albedoTex < 0 && procAlbedoNode < 0) {
+            color = resolveColor("Kd", Vec3f(0.5f), &albedoTex);
+        }
+        if (color.x < 0.0f) color = Vec3f(1.0f);
+
+        float metallic =
+            Clamp(resolveScalarOrProc("metallic", 0.0f, &procMetallicNode, nullptr), 0.0f, 1.0f);
+        float eta = GetFloat(params, "eta", GetFloat(params, "ior", 1.5f));
         float rough = Clamp(GetFloat(params, "roughness", 0.5f), 0.01f, 1.0f);
         float aniso = Clamp(GetFloat(params, "anisotropic", 0.0f), 0.0f, 1.0f);
         float specTrans = Clamp(GetFloat(params, "specTrans", 0.0f), 0.0f, 1.0f);
@@ -1036,10 +1306,18 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         float rV = Clamp(rough * std::sqrt(aspect), 0.005f, 1.0f);
 
         std::string rRef = GetTextureRef(params, "roughness");
-        if (!rRef.empty() && texMap.count(rRef) > 0 && texMap.at(rRef).hasImage) {
-            roughTex = BakeRoughnessTexture(texMap.at(rRef), texMap.at(rRef), false, out);
-            rU = 1.0f;
-            rV = 1.0f;
+        if (rRef.empty()) rRef = GetTextureRef(params, "uroughness");
+        if (!rRef.empty() && texMap.count(rRef) > 0) {
+            PbrtTexture& rt = texMap.at(rRef);
+            if (rt.IsProceduralGraph() ||
+                ((rt.hasImageSpec || rt.hasImage) &&
+                 (rt.HasImageTransform() || IsUdimTexturePattern(rt.imagePath)))) {
+                procRoughNode = EnsurePbrtProcNode(rt, baseDir, texCache, out);
+            } else if (rt.hasImageSpec || rt.hasImage) {
+                roughTex = BakeRoughnessTexture(rt, rt, false, baseDir, texCache, out);
+                rU = 1.0f;
+                rV = 1.0f;
+            }
         }
         if (specTrans > 0.5f) {
             gm = MakeGlassMaterial(color, eta, rough < 0.02f ? 0.0f : rough);
@@ -1108,10 +1386,18 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         }
     } else {
         // matte / diffuse / unknown fallback
-        Vec3f kd = resolveColor("reflectance", GetSpectrum(params, "Kd", baseDir, Vec3f(0.5f)),
-                                &albedoTex);
-        if (albedoTex < 0) kd = resolveColor("Kd", kd, &albedoTex);
-        if (albedoTex < 0) {
+        Vec3f kd = resolveColor("reflectance", Vec3f(-1.0f), &albedoTex);
+        if (kd.x < 0.0f && albedoTex < 0 && procAlbedoNode < 0) {
+            kd = resolveColor("basecolor", Vec3f(-1.0f), &albedoTex);
+        }
+        if (kd.x < 0.0f && albedoTex < 0 && procAlbedoNode < 0) {
+            kd = resolveColor("color", Vec3f(-1.0f), &albedoTex);
+        }
+        if (kd.x < 0.0f && albedoTex < 0 && procAlbedoNode < 0) {
+            kd = resolveColor("Kd", Vec3f(0.5f), &albedoTex);
+        }
+        if (kd.x < 0.0f) kd = Vec3f(1.0f);
+        if (albedoTex < 0 && procAlbedoNode < 0) {
             matSpec.albedoSpdId = TryRegisterParamSpd(params, "reflectance", baseDir, out);
             if (matSpec.albedoSpdId < 0) {
                 matSpec.albedoSpdId = TryRegisterParamSpd(params, "Kd", baseDir, out);
@@ -1119,6 +1405,109 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
         }
         float sigma = GetFloat(params, "sigma", 0.0f);
         gm = MakeMatteMaterial(kd, Clamp(sigma / 90.0f, 0.0f, 1.0f));
+    }
+
+    if (procMetallicNode < 0 && params.find("metallic") != params.end() && lower != "disney" &&
+        lower != "principled") {
+        gm.metallic = Clamp(
+            resolveScalarOrProc("metallic", gm.metallic, &procMetallicNode, nullptr), 0.0f, 1.0f);
+    }
+
+    int32_t coatPlainTex = -1;
+    const std::string coatKey = (params.find("clearcoat") != params.end()) ? "clearcoat" : "coat";
+    if (params.find(coatKey) != params.end()) {
+        gm.clearcoat =
+            Clamp(resolveScalarOrProc(coatKey, gm.clearcoat, &procClearcoatNode, &coatPlainTex),
+                  0.0f, 1.0f);
+        if (coatPlainTex >= 0) {
+            matExt.coatTexId = coatPlainTex;
+            gm.flags |= kMatFlagClearcoatTex;
+            hasMatExt = true;
+        }
+    }
+    int32_t coatRoughPlainTex = -1;
+    const std::string coatRoughKey = (params.find("clearcoatroughness") != params.end())
+                                         ? "clearcoatroughness"
+                                         : "coatroughness";
+    if (params.find(coatRoughKey) != params.end()) {
+        gm.clearcoatRoughness =
+            Clamp(resolveScalarOrProc(coatRoughKey, gm.clearcoatRoughness, &procClearcoatRoughNode,
+                                      &coatRoughPlainTex),
+                  0.01f, 1.0f);
+        if (coatRoughPlainTex >= 0) {
+            matExt.coatRoughTexId = coatRoughPlainTex;
+            hasMatExt = true;
+        }
+    }
+
+    int32_t sheenPlainTex = -1;
+    const std::string sheenKey =
+        (params.find("sheencolor") != params.end()) ? "sheencolor" : "sheen";
+    if (params.find(sheenKey) != params.end()) {
+        gm.sheenColor = resolveColorOrProc(sheenKey, gm.sheenColor, &procSheenNode, &sheenPlainTex);
+        if (sheenPlainTex >= 0) {
+            matExt.sheenColorTexId = sheenPlainTex;
+            gm.flags |= kMatFlagSheenTex;
+            hasMatExt = true;
+        }
+    }
+    int32_t sheenRoughPlainTex = -1;
+    if (params.find("sheenroughness") != params.end()) {
+        gm.sheenRoughness = Clamp(resolveScalarOrProc("sheenroughness", gm.sheenRoughness,
+                                                      &procSheenRoughNode, &sheenRoughPlainTex),
+                                  0.02f, 1.0f);
+        if (sheenRoughPlainTex >= 0) {
+            matExt.sheenRoughTexId = sheenRoughPlainTex;
+            hasMatExt = true;
+        }
+    }
+
+    int32_t emitPlainTex = -1;
+    const std::string emitKey = (params.find("emission") != params.end()) ? "emission" : "emit";
+    if (params.find(emitKey) != params.end()) {
+        Vec3f em = resolveColorOrProc(emitKey, Vec3f(0.0f), &procEmitNode, &emitPlainTex);
+        float emScale = GetFloat(params, "emissionscale", 1.0f);
+        if (emitPlainTex >= 0) {
+            gm.emissiveTexId = emitPlainTex;
+            matExt.emissionColor = Vec3f(1.0f);
+            matExt.emissionScale = emScale;
+            hasMatExt = true;
+        } else if (procEmitNode >= 0 || Luminance(em) > 0.0f) {
+            matExt.emissionColor = (procEmitNode >= 0) ? Vec3f(1.0f) : em;
+            matExt.emissionScale = emScale;
+            hasMatExt = true;
+        }
+    }
+
+    if (lower != "hair" && params.find("alpha") != params.end()) {
+        std::string aRef = GetTextureRef(params, "alpha");
+        if (!aRef.empty() && texMap.count(aRef) > 0) {
+            PbrtTexture& at = texMap.at(aRef);
+            if (at.IsProceduralGraph() ||
+                ((at.hasImageSpec || at.hasImage) && at.HasImageTransform())) {
+                procOpacityNode = EnsurePbrtProcNode(at, baseDir, texCache, out);
+                gm.flags |= kMatFlagAlphaMask;
+            } else if (at.hasImageSpec || at.hasImage) {
+                if (albedoMipMode == TextureMipMode::kPremultipliedAlpha && aRef == albedoTexName &&
+                    albedoTex >= 0) {
+                    gm.flags |= kMatFlagAlphaMask;
+                } else {
+                    const TextureMipMode mm = at.isFloat ? TextureMipMode::kStandard
+                                                         : TextureMipMode::kPremultipliedAlpha;
+                    procOpacityNode = EnsurePbrtProcNode(at, baseDir, texCache, out, mm);
+                    gm.flags |= kMatFlagAlphaMask;
+                }
+            } else {
+                gm.opacity = Clamp(at.constFloat, 0.0f, 1.0f);
+                if (gm.opacity < 0.999f) gm.flags |= kMatFlagAlphaMask;
+            }
+        } else {
+            gm.opacity = Clamp(GetFloat(params, "alpha", 1.0f), 0.0f, 1.0f);
+            if (gm.opacity < 0.999f) gm.flags |= kMatFlagAlphaMask;
+        }
+        if (params.find("alphacutoff") != params.end()) {
+            gm.alphaCutoff = Clamp(GetFloat(params, "alphacutoff", 0.5f), 0.0f, 1.0f);
+        }
     }
 
     float tfThick =
@@ -1135,8 +1524,47 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const ParamMap& params,
     gm.specularTexId = specTex;
     gm.roughMetalTexId = roughTex;
     gm.bumpTexId = bumpTex;
+    gm.normalTexId = normalTex;
+    if (normalTex >= 0 && IsTwoChannelNormalTexture(out->textures, normalTex)) {
+        gm.flags |= kMatFlagNormalTwoChannel;
+    }
+    if (params.find("normalscale") != params.end() || params.find("bumpscale") != params.end()) {
+        gm.normalScale = GetFloat(params, "normalscale", GetFloat(params, "bumpscale", 1.0f));
+    }
 
-    return out->AddMaterial(gm, hasMatExt ? &matExt : nullptr, &matSpec);
+    const bool hasAnyProc =
+        (procAlbedoNode >= 0 || procRoughNode >= 0 || procMetallicNode >= 0 || procBumpNode >= 0 ||
+         procNormalNode >= 0 || procOpacityNode >= 0 || procEmitNode >= 0 ||
+         procClearcoatNode >= 0 || procClearcoatRoughNode >= 0 || procSheenNode >= 0 ||
+         procSheenRoughNode >= 0);
+    if (hasAnyProc) {
+        gm.flags |= kMatFlagProcedural;
+    }
+    if (hasMatExt) {
+        gm.flags |= kMatFlagHasExt;
+    }
+
+    const uint32_t addedMatId = out->AddMaterial(gm, hasMatExt ? &matExt : nullptr, &matSpec);
+    if (hasAnyProc) {
+        HostProceduralMaterialBinding pb;
+        pb.matId = addedMatId;
+        pb.albedoReplace = true;
+        pb.bumpStrength = GetFloat(params, "bumpscale", 1.0f);
+        pb.channelNode[static_cast<uint8_t>(ProceduralChannel::kAlbedo)] = procAlbedoNode;
+        pb.channelNode[static_cast<uint8_t>(ProceduralChannel::kRoughness)] = procRoughNode;
+        pb.channelNode[static_cast<uint8_t>(ProceduralChannel::kMetallic)] = procMetallicNode;
+        pb.channelNode[static_cast<uint8_t>(ProceduralChannel::kBump)] = procBumpNode;
+        pb.channelNode[static_cast<uint8_t>(ProceduralChannel::kNormal)] = procNormalNode;
+        pb.channelNode[static_cast<uint8_t>(ProceduralChannel::kOpacity)] = procOpacityNode;
+        pb.channelNode[static_cast<uint8_t>(ProceduralChannel::kEmission)] = procEmitNode;
+        pb.channelNode[static_cast<uint8_t>(ProceduralChannel::kClearcoat)] = procClearcoatNode;
+        pb.channelNode[static_cast<uint8_t>(ProceduralChannel::kClearcoatRough)] =
+            procClearcoatRoughNode;
+        pb.channelNode[static_cast<uint8_t>(ProceduralChannel::kSheen)] = procSheenNode;
+        pb.channelNode[static_cast<uint8_t>(ProceduralChannel::kSheenRough)] = procSheenRoughNode;
+        out->proceduralBindings.push_back(pb);
+    }
+    return addedMatId;
 }
 
 // ---------------------------------------------------------------------------
@@ -1179,21 +1607,30 @@ PbrtMatDisplacement ExtractPbrtDisplacement(const ParamMap& params) {
     return d;
 }
 
-bool ResolvePbrtDisplacementTexture(const PbrtMatDisplacement& d, const PbrtTexMap& texMap,
-                                    const SceneData& scene, const std::filesystem::path& baseDir,
-                                    HostTexture* outTex) {
-    if (!d.desc.valid || outTex == nullptr) return false;
+bool ResolvePbrtDisplacementTexture(const PbrtMatDisplacement& d, PbrtTexMap& texMap,
+                                    SceneTextureCache& texCache, SceneData* scene,
+                                    const std::filesystem::path& baseDir, HostTexture* outTex) {
+    if (!d.desc.valid || scene == nullptr || outTex == nullptr) return false;
     if (!d.texRef.empty()) {
         auto it = texMap.find(d.texRef);
         if (it != texMap.end()) {
-            const HostTexture* img = GetPbrtTexImage(it->second, scene);
-            if (img != nullptr) {
-                *outTex = *img;
+            const int32_t tid = EnsurePbrtImageUploaded(it->second, baseDir, texCache, scene);
+            if (tid >= 0 && static_cast<size_t>(tid) < scene->textures.size()) {
+                *outTex = scene->textures[static_cast<size_t>(tid)];
                 return true;
             }
         }
     }
     const std::string& raw = !d.desc.mapPath.empty() ? d.desc.mapPath : d.texRef;
+    if (IsUdimTexturePattern(raw)) {
+        const int32_t uid = LoadSceneTextureRelativeOrRaw(texCache, raw, baseDir, false,
+                                                          &scene->textures, TextureWrap::kClamp);
+        if (uid >= 0 && static_cast<size_t>(uid) < scene->textures.size()) {
+            *outTex = scene->textures[static_cast<size_t>(uid)];
+            return true;
+        }
+        return false;
+    }
     return LoadTextureRelativeOrRaw(raw, baseDir, false, outTex);
 }
 
@@ -1700,110 +2137,108 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
 
             PbrtTexture pt;
             pt.isFloat = (spectrumType == "float");
+            ProceduralGraphBuilder builder(&out->proceduralNodes, &out->proceduralRampStops);
 
             if (texType == "imagemap") {
                 std::string fname = GetString(params, "filename");
                 if (!fname.empty()) {
-                    bool gamma = GetBool(params, "gamma", !pt.isFloat);
-                    std::string wrapStr = ToLower(GetString(params, "wrap", "repeat"));
-                    TextureWrap wrap = TextureWrap::kRepeat;
-                    if (wrapStr == "clamp") {
-                        wrap = TextureWrap::kClamp;
-                    } else if (wrapStr == "black") {
-                        wrap = TextureWrap::kBlack;
-                    }
-
-                    float scale = GetFloat(params, "scale", 1.0f);
-                    float us = GetFloat(params, "uscale", 1.0f);
-                    float vs = GetFloat(params, "vscale", 1.0f);
-                    float ud = GetFloat(params, "udelta", 0.0f);
-                    float vd = GetFloat(params, "vdelta", 0.0f);
-                    bool needsTransform = (scale != 1.0f || std::fabs(us - 1.0f) > 1e-5f ||
-                                           std::fabs(vs - 1.0f) > 1e-5f || std::fabs(ud) > 1e-5f ||
-                                           std::fabs(vd) > 1e-5f);
-
-                    if (!needsTransform) {
-                        int32_t texId = texCache.LoadFromFile((baseDir / fname).string(), gamma,
-                                                              &out->textures, wrap);
-                        if (texId >= 0) {
-                            pt.hasImage = true;
-                            pt.uploadedId = texId;
-                        }
-                    } else {
-                        HostTexture img;
-                        if (LoadTextureFromFile((baseDir / fname).string(), gamma, &img)) {
-                            img.wrap = wrap;
-                            if (scale != 1.0f) {
-                                img.EnsureRgbaLinear();
-                                for (size_t k = 0; k + 3 < img.rgbaLinear.size(); k += 4) {
-                                    img.rgbaLinear[k + 0] *= scale;
-                                    img.rgbaLinear[k + 1] *= scale;
-                                    img.rgbaLinear[k + 2] *= scale;
-                                }
-                            }
-
-                            if (std::fabs(us - 1.0f) > 1e-5f || std::fabs(vs - 1.0f) > 1e-5f ||
-                                std::fabs(ud) > 1e-5f || std::fabs(vd) > 1e-5f) {
-                                HostTexture remapped;
-                                remapped.width = img.width;
-                                remapped.height = img.height;
-                                remapped.wrap = img.wrap;
-                                remapped.rgbaLinear.resize(static_cast<size_t>(img.width) *
-                                                           img.height * 4);
-                                for (uint32_t y = 0; y < img.height; ++y) {
-                                    float v = ((static_cast<float>(y) + 0.5f) /
-                                               static_cast<float>(img.height)) *
-                                                  vs +
-                                              vd;
-                                    for (uint32_t x = 0; x < img.width; ++x) {
-                                        float u = ((static_cast<float>(x) + 0.5f) /
-                                                   static_cast<float>(img.width)) *
-                                                      us +
-                                                  ud;
-                                        Vec4f c = img.SampleBilinear(Vec2f(u, v));
-                                        size_t idx = (static_cast<size_t>(y) * img.width + x) * 4;
-                                        remapped.rgbaLinear[idx + 0] = c.x;
-                                        remapped.rgbaLinear[idx + 1] = c.y;
-                                        remapped.rgbaLinear[idx + 2] = c.z;
-                                        remapped.rgbaLinear[idx + 3] = c.w;
-                                    }
-                                }
-                                img = std::move(remapped);
-                            }
-
-                            pt.hasImage = true;
-                            pt.image = std::move(img);
-                        }
-                    }
+                    pt.hasImageSpec = true;
+                    pt.imagePath = fname;
+                    pt.imageGamma = GetBool(params, "gamma", !pt.isFloat);
+                    pt.wrap = ParseWrapModeString(GetString(params, "wrap", "repeat"));
+                    pt.filter = ParseFilterModeString(GetString(params, "filter", "linear"));
+                    pt.scaleVal = GetFloat(params, "scale", 1.0f);
+                    pt.uscale = GetFloat(params, "uscale", 1.0f);
+                    pt.vscale = GetFloat(params, "vscale", 1.0f);
+                    pt.udelta = GetFloat(params, "udelta", 0.0f);
+                    pt.vdelta = GetFloat(params, "vdelta", 0.0f);
                 }
-            } else if (texType == "checkerboard") {
-                PbrtTexture t1 = ResolveTexOrColor(params, "tex1", texMap, baseDir, Vec3f(0.15f));
-                PbrtTexture t2 = ResolveTexOrColor(params, "tex2", texMap, baseDir, Vec3f(0.85f));
-                float us = GetFloat(params, "uscale", 2.0f);
-                float vs = GetFloat(params, "vscale", 2.0f);
+            } else if (texType == "constant") {
+                if (pt.isFloat) {
+                    float val = GetFloat(params, "value", 1.0f);
+                    pt.constColor = Vec3f(val);
+                    pt.constFloat = val;
+                } else {
+                    pt.constColor = GetSpectrum(params, "value", baseDir, Vec3f(1.0f));
+                    pt.constFloat = Luminance(pt.constColor);
+                }
+                pt.procNodeId = builder.EmitConstant(pt.constColor, pt.constFloat);
+                pt.isConstNode = true;
+            } else if (texType == "uv") {
+                float us = GetFloat(params, "uscale", 1.0f);
+                float vs = GetFloat(params, "vscale", 1.0f);
                 float ud = GetFloat(params, "udelta", 0.0f);
                 float vd = GetFloat(params, "vdelta", 0.0f);
-                HostTexture img;
-                img.width = 256;
-                img.height = 256;
-                img.rgbaLinear.resize(static_cast<size_t>(256u) * 256u * 4u);
-                for (uint32_t y = 0; y < 256; ++y) {
-                    float v = (static_cast<float>(y) + 0.5f) / 256.0f;
-                    int cy = static_cast<int>(std::floor(v * vs + vd));
-                    for (uint32_t x = 0; x < 256; ++x) {
-                        float u = (static_cast<float>(x) + 0.5f) / 256.0f;
-                        int cx = static_cast<int>(std::floor(u * us + ud));
-                        Vec3f col = ((cx + cy) & 1) ? EvalPbrtTexColor(t2, *out, u, v)
-                                                    : EvalPbrtTexColor(t1, *out, u, v);
-                        size_t idx = (static_cast<size_t>(y) * 256 + x) * 4;
-                        img.rgbaLinear[idx + 0] = col.x;
-                        img.rgbaLinear[idx + 1] = col.y;
-                        img.rgbaLinear[idx + 2] = col.z;
-                        img.rgbaLinear[idx + 3] = 1.0f;
-                    }
+                int32_t uvBase = builder.EmitCoord(2u);
+                if (std::fabs(us - 1.0f) > 1e-5f || std::fabs(vs - 1.0f) > 1e-5f ||
+                    std::fabs(ud) > 1e-5f || std::fabs(vd) > 1e-5f) {
+                    pt.procNodeId =
+                        builder.EmitUvTransform(uvBase, Vec2f(us, vs), 0.0f, Vec2f(ud, vd));
+                } else {
+                    pt.procNodeId = uvBase;
                 }
-                pt.hasImage = true;
-                pt.image = std::move(img);
+                pt.isConstNode = false;
+            } else if (texType == "checkerboard") {
+                const int dim = GetInt(params, "dimension", 2);
+                const float us = GetFloat(params, "uscale", 1.0f);
+                const float vs = GetFloat(params, "vscale", 1.0f);
+                const float ud = GetFloat(params, "udelta", 0.0f);
+                const float vd = GetFloat(params, "vdelta", 0.0f);
+                int32_t n1 = -1;
+                int32_t n2 = -1;
+                Vec3f c1(1.0f);
+                Vec3f c2(0.0f);
+                const bool hasT1 = ResolvePbrtProcArg(params, "tex1", texMap, baseDir, Vec3f(1.0f),
+                                                      1.0f, pt.isFloat, texCache, out, &n1, &c1);
+                const bool hasT2 = ResolvePbrtProcArg(params, "tex2", texMap, baseDir, Vec3f(0.0f),
+                                                      0.0f, pt.isFloat, texCache, out, &n2, &c2);
+
+                GpuProceduralNode chk{};
+                chk.type = static_cast<uint32_t>(ProceduralNodeType::kChecker3D);
+                chk.mode = (dim == 3) ? 0u : 1u;
+                chk.coordSpace = static_cast<uint32_t>(
+                    (dim == 3) ? ProceduralCoordSpace::kObjectPref : ProceduralCoordSpace::kUv);
+                if (dim != 3 && (std::fabs(us - vs) > 1e-5f || std::fabs(ud) > 1e-5f ||
+                                 std::fabs(vd) > 1e-5f)) {
+                    chk.inputA = builder.EmitUvTransform(builder.EmitCoord(2u), Vec2f(us, vs), 0.0f,
+                                                         Vec2f(ud, vd));
+                    chk.scale = 1.0f;
+                } else {
+                    chk.scale = us;
+                    chk.offset = Vec3f(ud, vd, 0.0f);
+                }
+
+                if (hasT1 || hasT2) {
+                    chk.colorA = Vec3f(0.0f);
+                    chk.colorB = Vec3f(1.0f);
+                    int32_t chkId = builder.PushNode(chk);
+                    pt.procNodeId = builder.EmitMix(n1, n2, chkId, c1, c2, 0.5f, 0u);
+                } else {
+                    chk.colorA = c1;
+                    chk.colorB = c2;
+                    pt.procNodeId = builder.PushNode(chk);
+                }
+                pt.isConstNode = false;
+            } else if (texType == "dots") {
+                const float us = GetFloat(params, "uscale", 1.0f);
+                const float vs = GetFloat(params, "vscale", 1.0f);
+                const float ud = GetFloat(params, "udelta", 0.0f);
+                const float vd = GetFloat(params, "vdelta", 0.0f);
+                const std::string inKey =
+                    (params.find("inside") != params.end()) ? "inside" : "tex1";
+                const std::string outKey =
+                    (params.find("outside") != params.end()) ? "outside" : "tex2";
+                int32_t nIn = -1;
+                int32_t nOut = -1;
+                Vec3f cIn(1.0f);
+                Vec3f cOut(0.0f);
+                ResolvePbrtProcArg(params, inKey, texMap, baseDir, Vec3f(1.0f), 1.0f, pt.isFloat,
+                                   texCache, out, &nIn, &cIn);
+                ResolvePbrtProcArg(params, outKey, texMap, baseDir, Vec3f(0.0f), 0.0f, pt.isFloat,
+                                   texCache, out, &nOut, &cOut);
+                pt.procNodeId =
+                    builder.EmitDotPattern(-1, Vec2f(us, vs), Vec2f(ud, vd), nIn, cIn, nOut, cOut);
+                pt.isConstNode = false;
             } else if (texType == "bilerp") {
                 Vec3f v00 = GetSpectrum(params, "v00", baseDir, Vec3f(0.0f));
                 Vec3f v01 = GetSpectrum(params, "v01", baseDir, Vec3f(1.0f));
@@ -1834,89 +2269,72 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 pt.hasImage = true;
                 pt.image = std::move(img);
             } else if (texType == "scale") {
-                PbrtTexture t1 = ResolveTexOrColor(params, "tex1", texMap, baseDir, Vec3f(1.0f));
-                PbrtTexture t2 = ResolveTexOrColor(params, "tex2", texMap, baseDir, Vec3f(1.0f));
-                const HostTexture* img1 = GetPbrtTexImage(t1, *out);
-                const HostTexture* img2 = GetPbrtTexImage(t2, *out);
-                if (img1 == nullptr && img2 == nullptr) {
-                    pt.constColor = t1.constColor * t2.constColor;
-                    pt.constFloat = t1.constFloat * t2.constFloat;
-                } else {
-                    uint32_t w = std::max(img1 != nullptr ? img1->width : 1u,
-                                          img2 != nullptr ? img2->width : 1u);
-                    uint32_t h = std::max(img1 != nullptr ? img1->height : 1u,
-                                          img2 != nullptr ? img2->height : 1u);
-                    HostTexture img;
-                    img.width = w;
-                    img.height = h;
-                    img.wrap = (img1 != nullptr) ? img1->wrap : img2->wrap;
-                    img.rgbaLinear.resize(static_cast<size_t>(w) * h * 4);
-                    for (uint32_t y = 0; y < h; ++y) {
-                        float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(h);
-                        for (uint32_t x = 0; x < w; ++x) {
-                            float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(w);
-                            Vec3f c =
-                                EvalPbrtTexColor(t1, *out, u, v) * EvalPbrtTexColor(t2, *out, u, v);
-                            size_t idx = (static_cast<size_t>(y) * w + x) * 4;
-                            img.rgbaLinear[idx + 0] = c.x;
-                            img.rgbaLinear[idx + 1] = c.y;
-                            img.rgbaLinear[idx + 2] = c.z;
-                            img.rgbaLinear[idx + 3] = 1.0f;
-                        }
-                    }
-                    pt.hasImage = true;
-                    pt.image = std::move(img);
-                }
+                int32_t n1 = -1;
+                int32_t n2 = -1;
+                Vec3f c1(1.0f);
+                Vec3f c2(1.0f);
+                const bool hasT1 = ResolvePbrtProcArg(params, "tex1", texMap, baseDir, Vec3f(1.0f),
+                                                      1.0f, pt.isFloat, texCache, out, &n1, &c1);
+                const bool hasT2 = ResolvePbrtProcArg(params, "tex2", texMap, baseDir, Vec3f(1.0f),
+                                                      1.0f, pt.isFloat, texCache, out, &n2, &c2);
+                pt.constColor = c1 * c2;
+                pt.constFloat = pt.isFloat ? (c1.x * c2.x) : Luminance(pt.constColor);
+                pt.procNodeId = builder.EmitMath(1u, n1, n2, -1, c1, c2, c1.x, c2.x);
+                pt.isConstNode = !(hasT1 || hasT2);
             } else if (texType == "mix") {
-                PbrtTexture t1 = ResolveTexOrColor(params, "tex1", texMap, baseDir, Vec3f(0.0f));
-                PbrtTexture t2 = ResolveTexOrColor(params, "tex2", texMap, baseDir, Vec3f(1.0f));
-                PbrtTexture amt = ResolveTexOrFloat(params, "amount", texMap, 0.5f);
-                const HostTexture* img1 = GetPbrtTexImage(t1, *out);
-                const HostTexture* img2 = GetPbrtTexImage(t2, *out);
-                const HostTexture* imgAmt = GetPbrtTexImage(amt, *out);
-                if (img1 == nullptr && img2 == nullptr && imgAmt == nullptr) {
-                    float a = Clamp(amt.constFloat, 0.0f, 1.0f);
-                    pt.constColor = Lerp(a, t1.constColor, t2.constColor);
-                    pt.constFloat = Lerp(a, t1.constFloat, t2.constFloat);
+                int32_t n1 = -1;
+                int32_t n2 = -1;
+                int32_t nAmt = -1;
+                Vec3f c1(0.0f);
+                Vec3f c2(1.0f);
+                Vec3f cAmt(0.5f);
+                const bool hasT1 = ResolvePbrtProcArg(params, "tex1", texMap, baseDir, Vec3f(0.0f),
+                                                      0.0f, pt.isFloat, texCache, out, &n1, &c1);
+                const bool hasT2 = ResolvePbrtProcArg(params, "tex2", texMap, baseDir, Vec3f(1.0f),
+                                                      1.0f, pt.isFloat, texCache, out, &n2, &c2);
+                const bool hasAmt =
+                    ResolvePbrtProcArg(params, "amount", texMap, baseDir, Vec3f(0.5f), 0.5f, true,
+                                       texCache, out, &nAmt, &cAmt);
+                float a = Clamp(cAmt.x, 0.0f, 1.0f);
+                pt.constColor = Lerp(a, c1, c2);
+                pt.constFloat = Luminance(pt.constColor);
+                pt.procNodeId = builder.EmitMix(n1, n2, nAmt, c1, c2, a, 0u);
+                pt.isConstNode = !(hasT1 || hasT2 || hasAmt);
+            } else if ((texType == "fbm" || texType == "wrinkled" || texType == "windy" ||
+                        texType == "marble") &&
+                       out != nullptr) {
+                GpuProceduralNode pn{};
+                pn.type = static_cast<uint32_t>(ProceduralNodeType::kFbm3D);
+                if (texType == "marble") {
+                    pn.mode = 1u;
+                } else if (texType == "wrinkled") {
+                    pn.mode = 2u;
                 } else {
-                    uint32_t w = std::max({img1 != nullptr ? img1->width : 1u,
-                                           img2 != nullptr ? img2->width : 1u,
-                                           imgAmt != nullptr ? imgAmt->width : 1u});
-                    uint32_t h = std::max({img1 != nullptr ? img1->height : 1u,
-                                           img2 != nullptr ? img2->height : 1u,
-                                           imgAmt != nullptr ? imgAmt->height : 1u});
-                    HostTexture img;
-                    img.width = w;
-                    img.height = h;
-                    img.wrap = (img1 != nullptr) ? img1->wrap
-                                                 : (img2 != nullptr ? img2->wrap : imgAmt->wrap);
-                    img.rgbaLinear.resize(static_cast<size_t>(w) * h * 4);
-                    for (uint32_t y = 0; y < h; ++y) {
-                        float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(h);
-                        for (uint32_t x = 0; x < w; ++x) {
-                            float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(w);
-                            float a = Clamp(EvalPbrtTexFloat(amt, *out, u, v), 0.0f, 1.0f);
-                            Vec3f c = Lerp(a, EvalPbrtTexColor(t1, *out, u, v),
-                                           EvalPbrtTexColor(t2, *out, u, v));
-                            size_t idx = (static_cast<size_t>(y) * w + x) * 4;
-                            img.rgbaLinear[idx + 0] = c.x;
-                            img.rgbaLinear[idx + 1] = c.y;
-                            img.rgbaLinear[idx + 2] = c.z;
-                            img.rgbaLinear[idx + 3] = 1.0f;
-                        }
-                    }
-                    pt.hasImage = true;
-                    pt.image = std::move(img);
+                    pn.mode = 0u;
                 }
-            } else if (texType == "constant") {
-                if (pt.isFloat) {
-                    float val = GetFloat(params, "value", 1.0f);
-                    pt.constColor = Vec3f(val);
-                    pt.constFloat = val;
+                std::string mapStr = ToLower(GetString(params, "mapping", ""));
+                if (mapStr == "uv")
+                    pn.coordSpace = static_cast<uint32_t>(ProceduralCoordSpace::kUv);
+                pn.octaves = static_cast<uint32_t>(std::clamp(GetInt(params, "octaves", 8), 1, 8));
+                pn.gain = Clamp(GetFloat(params, "roughness", 0.5f), 0.0f, 1.0f);
+                pn.lacunarity = fmaxf(1.0f, GetFloat(params, "omega", 2.0f));
+                float variation = GetFloat(params, "variation", 1.0f);
+                pn.scale = fmaxf(1e-3f, GetFloat(params, "scale", 1.0f) *
+                                            ((texType == "marble") ? 1.0f : variation));
+                pn.colorA = Vec3f(0.0f);
+                pn.colorB = Vec3f(1.0f);
+                const int32_t fbmIdx = builder.PushNode(pn);
+                if (texType == "marble") {
+                    pt.procNodeId =
+                        builder.EmitColorRamp(fbmIdx,
+                                              {GpuColorRampStop{0.0f, 0.14f, 0.12f, 0.11f},
+                                               GpuColorRampStop{0.45f, 0.52f, 0.46f, 0.41f},
+                                               GpuColorRampStop{1.0f, 0.90f, 0.87f, 0.82f}},
+                                              3u);
                 } else {
-                    pt.constColor = GetSpectrum(params, "value", baseDir, Vec3f(1.0f));
-                    pt.constFloat = Luminance(pt.constColor);
+                    pt.procNodeId = fbmIdx;
                 }
+                pt.isConstNode = false;
             }
 
             if (!texName.empty()) {
@@ -1926,7 +2344,8 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             std::string name = (pos < tokens.size()) ? tokens[pos++].text : "";
             ParamMap params = ParseParams(tokens, pos);
             std::string type = GetString(params, "type", "matte");
-            uint32_t mid = BuildPbrtMaterial(type, params, baseDir, texMap, namedMaterials, out);
+            uint32_t mid =
+                BuildPbrtMaterial(type, params, baseDir, texMap, texCache, namedMaterials, out);
             namedMaterials[name] = mid;
             PbrtMatDisplacement md = ExtractPbrtDisplacement(params);
             if (md.desc.valid) matDisplacements[mid] = std::move(md);
@@ -1940,7 +2359,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
             std::string type = (pos < tokens.size()) ? tokens[pos++].text : "matte";
             ParamMap params = ParseParams(tokens, pos);
             state.currentMatId =
-                BuildPbrtMaterial(type, params, baseDir, texMap, namedMaterials, out);
+                BuildPbrtMaterial(type, params, baseDir, texMap, texCache, namedMaterials, out);
             PbrtMatDisplacement md = ExtractPbrtDisplacement(params);
             if (md.desc.valid) matDisplacements[state.currentMatId] = std::move(md);
         } else if (cmd == "AreaLightSource") {
@@ -2160,7 +2579,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                     if (cit != mediumMatCache.end()) {
                         shapeMatId = cit->second;
                     } else if (shapeMatId < out->materials.size()) {
-                        const uint32_t newMatId = out->CloneMaterial(shapeMatId);
+                        const uint32_t newMatId = CloneMaterialWithProcedural(out, shapeMatId);
                         GpuMaterialExt& clonedExt = out->EnsureMaterialExt(newMatId);
                         clonedExt.insideMediumId = inId;
                         clonedExt.outsideMediumId = outId;
@@ -2172,6 +2591,37 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                         shapeMatId = newMatId;
                     }
                 }
+            }
+            if (params.find("alpha") != params.end() && shapeMatId < out->materials.size()) {
+                const uint32_t newMatId = CloneMaterialWithProcedural(out, shapeMatId);
+                GpuMaterial& am = out->materials[newMatId];
+                std::string aRef = GetTextureRef(params, "alpha");
+                if (!aRef.empty() && texMap.count(aRef) > 0) {
+                    PbrtTexture& at = texMap.at(aRef);
+                    if (at.IsProceduralGraph() ||
+                        ((at.hasImageSpec || at.hasImage) && at.HasImageTransform())) {
+                        int32_t nodeId = EnsurePbrtProcNode(at, baseDir, texCache, out);
+                        HostProceduralMaterialBinding& pb =
+                            EnsureProceduralMaterialBinding(&out->proceduralBindings, newMatId);
+                        pb.channelNode[static_cast<size_t>(ProceduralChannel::kOpacity)] = nodeId;
+                        am.flags |= kMatFlagAlphaMask | kMatFlagProcedural;
+                    } else if (at.hasImageSpec || at.hasImage) {
+                        TextureMipMode mm = at.isFloat ? TextureMipMode::kStandard
+                                                       : TextureMipMode::kPremultipliedAlpha;
+                        int32_t nodeId = EnsurePbrtProcNode(at, baseDir, texCache, out, mm);
+                        HostProceduralMaterialBinding& pb =
+                            EnsureProceduralMaterialBinding(&out->proceduralBindings, newMatId);
+                        pb.channelNode[static_cast<size_t>(ProceduralChannel::kOpacity)] = nodeId;
+                        am.flags |= kMatFlagAlphaMask | kMatFlagProcedural;
+                    } else {
+                        am.opacity = Clamp(at.constFloat, 0.0f, 1.0f);
+                        if (am.opacity < 0.999f) am.flags |= kMatFlagAlphaMask;
+                    }
+                } else {
+                    am.opacity = Clamp(GetFloat(params, "alpha", 1.0f), 0.0f, 1.0f);
+                    if (am.opacity < 0.999f) am.flags |= kMatFlagAlphaMask;
+                }
+                shapeMatId = newMatId;
             }
 
             size_t prevAreaCount = out->areaLights.size();
@@ -2590,39 +3040,69 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 }
             }
             if (shapeDisp.desc.valid) {
+                auto applyObjCaptureDisplace = [&](auto&& fn) {
+                    size_t sliceN = objCapture->size() - prevObjTriCount;
+                    HostTriangleMesh slice;
+                    slice.geom.resize(sliceN);
+                    slice.shading.resize(sliceN);
+                    for (size_t k = 0u; k < sliceN; ++k) {
+                        const ObjectTri& ot = (*objCapture)[prevObjTriCount + k];
+                        slice.geom[k].v0 = ot.v0;
+                        slice.geom[k].v1 = ot.v1;
+                        slice.geom[k].v2 = ot.v2;
+                        slice.shading[k].n0 = ot.n0;
+                        slice.shading[k].n1 = ot.n1;
+                        slice.shading[k].n2 = ot.n2;
+                        slice.shading[k].uv0 = ot.uv0;
+                        slice.shading[k].uv1 = ot.uv1;
+                        slice.shading[k].uv2 = ot.uv2;
+                        slice.shading[k].matId = ot.matId;
+                    }
+                    fn(&slice);
+                    for (size_t k = 0u; k < sliceN; ++k) {
+                        ObjectTri& ot = (*objCapture)[prevObjTriCount + k];
+                        ot.v0 = slice.geom[k].v0;
+                        ot.v1 = slice.geom[k].v1;
+                        ot.v2 = slice.geom[k].v2;
+                        ot.n0 = slice.shading[k].n0;
+                        ot.n1 = slice.shading[k].n1;
+                        ot.n2 = slice.shading[k].n2;
+                    }
+                };
+                const DisplacementOptions dOpts = ToDisplacementOptions(shapeDisp.desc, true);
+                bool isProcDisp = false;
+                if (!shapeDisp.texRef.empty() && texMap.count(shapeDisp.texRef) > 0) {
+                    PbrtTexture& dt = texMap.at(shapeDisp.texRef);
+                    if (dt.IsProceduralGraph() ||
+                        ((dt.hasImageSpec || dt.hasImage) && dt.HasImageTransform())) {
+                        isProcDisp = true;
+                        const int32_t dispNodeId = EnsurePbrtProcNode(dt, baseDir, texCache, out);
+                        HostProceduralMaterialBinding& pb =
+                            EnsureProceduralMaterialBinding(&out->proceduralBindings, shapeMatId);
+                        pb.channelNode[static_cast<size_t>(ProceduralChannel::kDisplacement)] =
+                            dispNodeId;
+                        if (shapeMatId < out->materials.size()) {
+                            out->materials[shapeMatId].flags |= kMatFlagProcedural;
+                        }
+                        if (objCapture == nullptr && out->mesh.geom.size() > prevTriCount) {
+                            DisplaceSceneMeshSliceProcedural(out, prevTriCount, shapeMatId, dOpts);
+                        } else if (objCapture != nullptr && objCapture->size() > prevObjTriCount) {
+                            applyObjCaptureDisplace([&](HostTriangleMesh* slice) {
+                                DisplaceMeshProcedural(slice, *out, dOpts, shapeMatId);
+                            });
+                        }
+                        pb.displacementApplied = true;
+                    }
+                }
                 HostTexture dispTex;
-                if (ResolvePbrtDisplacementTexture(shapeDisp, texMap, *out, baseDir, &dispTex)) {
-                    DisplacementOptions dOpts = ToDisplacementOptions(shapeDisp.desc, true);
+                if (!isProcDisp && ResolvePbrtDisplacementTexture(shapeDisp, texMap, texCache, out,
+                                                                  baseDir, &dispTex)) {
                     if (objCapture == nullptr && out->mesh.geom.size() > prevTriCount) {
                         DisplaceSceneMeshSlice(out, prevTriCount, dispTex, dOpts);
                     } else if (objCapture != nullptr && objCapture->size() > prevObjTriCount) {
-                        size_t sliceN = objCapture->size() - prevObjTriCount;
-                        HostTriangleMesh slice;
-                        slice.geom.resize(sliceN);
-                        slice.shading.resize(sliceN);
-                        for (size_t k = 0u; k < sliceN; ++k) {
-                            const ObjectTri& ot = (*objCapture)[prevObjTriCount + k];
-                            slice.geom[k].v0 = ot.v0;
-                            slice.geom[k].v1 = ot.v1;
-                            slice.geom[k].v2 = ot.v2;
-                            slice.shading[k].n0 = ot.n0;
-                            slice.shading[k].n1 = ot.n1;
-                            slice.shading[k].n2 = ot.n2;
-                            slice.shading[k].uv0 = ot.uv0;
-                            slice.shading[k].uv1 = ot.uv1;
-                            slice.shading[k].uv2 = ot.uv2;
-                            slice.shading[k].matId = ot.matId;
-                        }
-                        DisplaceMesh(&slice, dispTex, dOpts);
-                        for (size_t k = 0u; k < sliceN; ++k) {
-                            ObjectTri& ot = (*objCapture)[prevObjTriCount + k];
-                            ot.v0 = slice.geom[k].v0;
-                            ot.v1 = slice.geom[k].v1;
-                            ot.v2 = slice.geom[k].v2;
-                            ot.n0 = slice.shading[k].n0;
-                            ot.n1 = slice.shading[k].n1;
-                            ot.n2 = slice.shading[k].n2;
-                        }
+                        applyObjCaptureDisplace([&](HostTriangleMesh* slice) {
+                            DisplaceMesh(slice, dispTex, dOpts, &out->textures);
+                        });
                     }
                 }
             }

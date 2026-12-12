@@ -1,5 +1,6 @@
 #pragma once
 
+#include "accel/cwbvh_traversal.cuh"
 #include "camera/gpu_camera.cuh"
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
@@ -385,8 +386,19 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         if (light.emissiveTexId >= 0 &&
             static_cast<uint32_t>(light.emissiveTexId) < scene.textureCount) {
             Vec2f uv = b0 * light.uv0 + b1 * light.uv1 + b2 * light.uv2;
-            float4 emTex = tex2D<float4>(scene.textures[light.emissiveTexId], uv.x, uv.y);
-            lightTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
+            int32_t emId = light.emissiveTexId;
+            if (scene.texExtRes != nullptr && scene.texExtRes->hasUdim != 0u) {
+                UdimSampleCoord uc = ResolveUdimTexIdDev(scene.texExtRes, emId, uv.x, uv.y);
+                emId = uc.texId;
+                uv.x = uc.u;
+                uv.y = uc.v;
+            }
+            if (emId >= 0 && static_cast<uint32_t>(emId) < scene.textureCount) {
+                float4 emTex = tex2D<float4>(scene.textures[emId], uv.x, uv.y);
+                lightTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
+            } else {
+                lightTexScale = Vec3f(0.0f);
+            }
             rad *= lightTexScale;
         }
 #endif

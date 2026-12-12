@@ -8,6 +8,8 @@
 
 namespace pbrt {
 
+struct SceneData;
+
 enum class SubdivScheme : uint8_t {
     kNone = 0,
     kLoop = 1,
@@ -85,6 +87,8 @@ struct DisplacementOptions {
     bool recomputeNormals = true;
 };
 
+using DisplacementParams = DisplacementOptions;
+
 HostPolyMesh BuildPolyMeshFromTriangles(const HostTriangleMesh& in);
 
 HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivOptions& opts);
@@ -100,6 +104,15 @@ HostTriangleMesh SubdivideMesh(const HostTriangleMesh& in, const SubdivOptions& 
 
 Vec4f SampleHostTextureBilinear(const HostTexture& tex, const Vec2f& uv);
 
-void DisplaceMesh(HostTriangleMesh* mesh, const HostTexture& map, const DisplacementOptions& opts);
+void DisplaceMesh(HostTriangleMesh* mesh, const HostTexture& map, const DisplacementOptions& opts,
+                  const std::vector<HostTexture>* allTextures = nullptr);
+
+void DisplaceMeshProcedural(HostTriangleMesh* mesh, const SceneData& scene,
+                            const DisplacementParams& params, uint32_t matIdFilter = 0xFFFFFFFFu);
+
+inline void DisplaceMeshProcedural(HostTriangleMesh& mesh, const SceneData& scene, uint32_t matId,
+                                   const DisplacementParams& params) {
+    DisplaceMeshProcedural(&mesh, scene, params, matId);
+}
 
 } // namespace pbrt

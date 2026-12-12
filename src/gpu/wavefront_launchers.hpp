@@ -43,13 +43,14 @@ void LaunchTraceClosestHit(bool twoLevel, uint32_t grid, DeviceSceneView scene, 
                            FilmBuffer::View film, unsigned long long* totalRays,
                            uint32_t* rayCursor, uint32_t* gOverflowBase,
                            uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount,
-                           cudaStream_t stream);
+                           cudaStream_t stream, bool useProcPref = false,
+                           bool useProcOpacity = false, GpuProcRawHit* procRawHits = nullptr);
 
 void LaunchTraceSssRays(bool twoLevel, uint32_t grid, DeviceSceneView scene,
                         SssRayQueue::View sssRays, uint32_t sampleIdx,
                         SubsurfaceWalkQueue::View sssWalkQ, unsigned long long* totalRays,
                         uint32_t* rayCursor, uint32_t* gOverflowBase, uint32_t* gOverflowMaskTMin,
-                        uint32_t* gOverflowCount, cudaStream_t stream);
+                        uint32_t* gOverflowCount, cudaStream_t stream, bool useProcOpacity = false);
 
 void LaunchHandleMissRays(uint32_t grid, DeviceSceneView scene, MissQueue::View missQ,
                           uint32_t depth, float indirectClamp, FilmBuffer::View film,
@@ -64,7 +65,9 @@ void LaunchTraceShadowRays(bool twoLevel, bool useInterfaceShadow, uint32_t grid
                            FilmBuffer::View film, unsigned long long* totalRays,
                            uint32_t* rayCursor, uint32_t* gOverflowBase,
                            uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount,
-                           uint8_t* restirOccluded, cudaStream_t stream);
+                           uint8_t* restirOccluded, cudaStream_t stream,
+                           bool useProcOpacity = false, GpuProcRawHit* procRawHits = nullptr,
+                           GpuProcShadowIfcState* procShadowIfc = nullptr);
 
 void LaunchSampleMedium(bool twoLevel, uint32_t grid, DeviceSceneView scene,
                         MediumRayQueue::View mediumQ, uint32_t depth, uint32_t sampleIdx,
@@ -84,6 +87,9 @@ void LaunchShadeVolumeScatter(uint32_t grid, DeviceSceneView scene,
 // ---------------------------------------------------------------------------
 // Material Shading & SMS Caustics Launchers (wavefront_shade.cu)
 // ---------------------------------------------------------------------------
+void LaunchEvalProceduralShaders(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
+                                 cudaStream_t stream);
+
 void LaunchEvalMatte(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
                      uint32_t depth, uint32_t sampleIdx, int maxDepth, int rrStartDepth,
                      float indirectClamp, RayQueue::View nextRays, ShadowRayQueue::View shadowQ,
@@ -134,6 +140,10 @@ void LaunchApplySmsCaustics(uint32_t grid, DeviceSceneView scene, SmsCausticBuff
 // ---------------------------------------------------------------------------
 // Special Materials, Layered & Subsurface Launchers (wavefront_special.cu)
 // ---------------------------------------------------------------------------
+void LaunchResolveMixMaterials(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
+                               uint32_t depth, uint32_t sampleIdx, uint32_t filmWidth,
+                               uint32_t samplerCfg, cudaStream_t stream);
+
 void LaunchEvalSpecialMaterials(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
                                 uint32_t depth, uint32_t sampleIdx, int maxDepth, int rrStartDepth,
                                 float indirectClamp, RayQueue::View nextRays,

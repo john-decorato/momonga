@@ -28,6 +28,10 @@ int main(int argc, char** argv) {
     runner.Run("TestP31AnimSkinningAndPointersHostOracle",
                TestP31AnimSkinningAndPointersHostOracle);
     runner.Run("TestImageDecodeAndSceneTextureCacheHost", TestImageDecodeAndSceneTextureCacheHost);
+    runner.Run("TestP32TextureFormatsAndDdsHost", TestP32TextureFormatsAndDdsHost);
+    runner.Run("TestP32ProceduralGraphHost", TestP32ProceduralGraphHost);
+    runner.Run("TestP32LoaderProceduralAndTextureWiringHost",
+               TestP32LoaderProceduralAndTextureWiringHost);
 
     runner.Run("TestBsdfMatrixOracle", TestBsdfMatrixOracle);
     runner.Run("TestP22Slice1PolarizedThinFilmOracle", TestP22Slice1PolarizedThinFilmOracle);

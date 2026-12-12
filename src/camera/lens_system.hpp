@@ -1,15 +1,27 @@
 #pragma once
 
 #include "camera/lens_presets.hpp"
+#include "core/enum_descriptors.hpp"
 #include "core/math.cuh"
 #include "sampling/alias_table.cuh"
 #include "scene/texture.hpp"
 
+#include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
 namespace pbrt {
+
+inline constexpr std::array<EnumDescriptor<LensPresetId, 1>, 4> kLensPresetDescriptors = {{
+    {LensPresetId::kDoubleGauss50mm, "double_gauss_50mm", "Double Gauss 50mm", {"50mm"}},
+    {LensPresetId::kWide22mm, "wide_22mm", "Wide 22mm", {"22mm"}},
+    {LensPresetId::kTele250mm, "tele_250mm", "Telephoto 250mm", {"250mm"}},
+    {LensPresetId::kNone, "none", "None (Pinhole)", {}},
+}};
+
+std::optional<uint32_t> TryParseLensPresetName(const std::string& name);
 
 inline constexpr uint32_t kExitPupilZones = 64u;
 inline constexpr uint32_t kLensElemFlagStop = 1u << 0u;

@@ -1,7 +1,11 @@
 #pragma once
 
 #include "materials/material.cuh"
+#include "scene/procedural_shader.cuh"
+#include "scene/texture.hpp"
 
+#include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -25,14 +29,62 @@ struct MaterialXResult {
     GpuMaterialExt materialExt{};
     std::vector<GpuMaterial> extraMaterials;
     MaterialXDisplacement displacement{};
+    std::vector<HostTexture> textures;
+    std::vector<GpuProceduralNode> proceduralNodes;
+    std::vector<GpuColorRampStop> proceduralRampStops;
+    std::vector<HostProceduralMaterialBinding> proceduralBindings;
 };
+
+using MaterialXLoadResult = MaterialXResult;
+
+enum class MtlxImageUsageHint : uint8_t {
+    kColor = 0,
+    kData = 1,
+    kNormal = 2,
+    kOpacity = 3,
+    kColorPremultAlpha = 4,
+};
+
+struct MtlxCompiledRef {
+    int32_t procNodeId = -1;
+    int32_t plainTexId = -1;
+    bool isPlainImage = false;
+    bool isNormalMap = false;
+    bool isBumpMap = false;
+    float normalScale = 1.0f;
+    Vec3f constVec{0.0f, 0.0f, 0.0f};
+    float constAlpha = 1.0f;
+    bool isConstant = false;
+    bool valid = false;
+};
+
+struct MtlxPortVal {
+    bool connected = false;
+    MtlxCompiledRef ref{};
+    std::string strVal;
+    Vec3f vecVal{0.0f, 0.0f, 0.0f};
+    float alphaVal = 1.0f;
+    bool hasNumeric = false;
+    int numComponents = 0;
+};
+
+using MtlxPortResolverFn =
+    std::function<MtlxPortVal(const std::string& portName, MtlxImageUsageHint hint)>;
+
+MtlxCompiledRef CompileMtlxProceduralNode(
+    const std::string& opName, const std::string& valueType, const std::string& outputName,
+    const MtlxPortResolverFn& resolvePort, const std::filesystem::path& baseDir,
+    SceneTextureCache& texCache, std::vector<HostTexture>* outTextures,
+    std::vector<GpuProceduralNode>* outNodes, std::vector<GpuColorRampStop>* outRamps,
+    MtlxImageUsageHint usageHint = MtlxImageUsageHint::kColor);
 
 bool LoadMaterialXString(const std::string& xmlContent, GpuMaterial* outMat,
                          std::vector<GpuMaterial>* outMaterials = nullptr,
                          GpuMaterialExt* outExt = nullptr,
                          MaterialXDisplacement* outDisp = nullptr);
 
-bool LoadMaterialXString(const std::string& xmlContent, MaterialXResult* outResult);
+bool LoadMaterialXString(const std::string& xmlContent, MaterialXResult* outResult,
+                         const std::string& baseDir = "");
 bool LoadMaterialXFile(const std::string& path, MaterialXResult* outResult);
 uint32_t AppendMaterialXResult(SceneData* scene, const MaterialXResult& mres);
 

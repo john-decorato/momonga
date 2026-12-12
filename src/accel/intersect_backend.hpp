@@ -3,7 +3,9 @@
 #include "accel/bvh_common.cuh"
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace pbrt {
 
@@ -13,10 +15,21 @@ enum class RayTraceBackend : int {
     kCWBVH8 = 2,
 };
 
-inline RayTraceBackend ParseBackendName(const std::string& name) {
-    if (name == "optix" || name == "OptiX") return RayTraceBackend::kOptiX;
-    if (name == "cwbvh" || name == "cwbvh8" || name == "CWBVH8") return RayTraceBackend::kCWBVH8;
-    return RayTraceBackend::kAuto;
+inline std::optional<RayTraceBackend> TryParseBackendName(std::string_view name) {
+    auto eqCi = [name](const char* lit) {
+        size_t i = 0u;
+        while (i < name.size() && lit[i] != '\0') {
+            char c = name[i];
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (c != lit[i]) return false;
+            ++i;
+        }
+        return i == name.size() && lit[i] == '\0';
+    };
+    if (eqCi("auto")) return RayTraceBackend::kAuto;
+    if (eqCi("optix")) return RayTraceBackend::kOptiX;
+    if (eqCi("cwbvh") || eqCi("cwbvh8")) return RayTraceBackend::kCWBVH8;
+    return std::nullopt;
 }
 
 inline const char* BackendToName(RayTraceBackend b) {

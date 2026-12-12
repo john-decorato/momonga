@@ -366,8 +366,8 @@ SceneData CreateBuiltinScene(BuiltinSceneId id) {
     return BuildCornellScene();
 }
 
-BuiltinSceneId ParseSceneName(const std::string& name) {
-    return ParseEnumDescriptor(kBuiltinSceneDescriptors, name, BuiltinSceneId::kCornell);
+std::optional<BuiltinSceneId> TryParseSceneName(const std::string& name) {
+    return TryParseEnumDescriptor(kBuiltinSceneDescriptors, name);
 }
 
 const char* SceneIdToName(BuiltinSceneId id) {

@@ -3,6 +3,8 @@
 #include "accel/bvh_common.cuh"
 #include "core/math.cuh"
 #include "materials/material.cuh"
+#include "scene/procedural_shader.cuh"
+#include "scene/texture.hpp"
 
 #if defined(__CUDA_ARCH__)
 #include <cuda_fp16.h>
@@ -45,10 +47,57 @@ struct AlphaTestData {
     const cudaTextureObject_t* textures = nullptr;
     uint32_t textureCount = 0u;
     const GpuInstanceExtResources* instExtRes = nullptr;
+    const GpuTextureExtResources* texExtRes = nullptr;
+    const GpuProceduralResources* procRes = nullptr;
 };
 
+PBRT_D_NOINLINE float EvalAlphaTestProceduralDev(
+    const TriShading* triShading, const TriGeom* triGeom, const GpuProceduralResources* procRes,
+    const cudaTextureObject_t* textures, uint32_t textureCount,
+    const GpuTextureExtResources* texExtRes, const GpuInstance* instances,
+    const GpuMotionResources* motionRes, float rayTime, uint32_t instIdx, uint32_t tIdx,
+    uint32_t matId, float b1, float b2, uint32_t threadSlot, float fallbackOpacity) {
+    const Vec3f v0 = triGeom[tIdx].v0;
+    const Vec3f v1 = triGeom[tIdx].v1;
+    const Vec3f v2 = triGeom[tIdx].v2;
+    const Normal3f objNg = triShading[tIdx].geomNormal;
+    const Vec2f uv0 = triShading[tIdx].uv0;
+    const Vec2f uv1 = triShading[tIdx].uv1;
+    const Vec2f uv2 = triShading[tIdx].uv2;
+    float b0 = 1.0f - b1 - b2;
+    Point3f pref = b0 * v0 + b1 * v1 + b2 * v2;
+    Point3f worldPos = pref;
+    Normal3f worldNg = objNg;
+    bool hasInst = false;
+    float w2o[12]{};
+    if (instIdx != 0xFFFFFFFFu && instances != nullptr) {
+        hasInst = true;
+        uint32_t cid = instances[instIdx].instanceId;
+        float o2w[12];
+        if (InstanceHasMotionKeys(motionRes, cid)) {
+            EvalInstanceMotionMats(motionRes, cid, rayTime, o2w, w2o);
+        } else {
+            for (int k = 0; k < 12; ++k) {
+                o2w[k] = instances[instIdx].objToWorld[k];
+                w2o[k] = instances[instIdx].worldToObj[k];
+            }
+        }
+        worldPos = TransformPoint3x4(o2w, pref);
+        worldNg = TransformNormalInvT3x4(w2o, worldNg);
+    }
+    Vec2f uv = b0 * uv0 + b1 * uv1 + b2 * uv2;
+    return EvalProceduralOpacityDev(procRes, matId, pref, worldPos, worldNg, objNg,
+                                    hasInst ? w2o : nullptr, uv, textures, textureCount, texExtRes,
+                                    threadSlot, fallbackOpacity);
+}
+
+template <bool kProceduralOpacity = true>
 PBRT_D bool PassesAlphaMaskTest(uint32_t tIdx, float b1, float b2, const AlphaTestData& alphaTest,
-                                uint32_t alphaHash = 0u, uint32_t canonicalInstId = 0xFFFFFFFFu) {
+                                uint32_t alphaHash = 0u, uint32_t canonicalInstId = 0xFFFFFFFFu,
+                                const TriGeom* triGeom = nullptr, uint32_t instIdx = 0xFFFFFFFFu,
+                                const GpuInstance* instances = nullptr,
+                                const GpuMotionResources* motionRes = nullptr,
+                                float rayTime = 0.0f) {
     if (alphaTest.triShading == nullptr || alphaTest.materials == nullptr) return true;
     const TriShading& ts = alphaTest.triShading[tIdx];
     uint32_t matId = ResolveInstanceMatId(ts.matId, canonicalInstId, alphaTest.instExtRes);
@@ -62,11 +111,46 @@ PBRT_D bool PassesAlphaMaskTest(uint32_t tIdx, float b1, float b2, const AlphaTe
         alphaTest.textures != nullptr) {
         float b0 = 1.0f - b1 - b2;
         Vec2f uv = b0 * ts.uv0 + b1 * ts.uv1 + b2 * ts.uv2;
-        alpha *= tex2D<float4>(alphaTest.textures[mat.albedoTexId], uv.x, uv.y).w;
+        int32_t texId = mat.albedoTexId;
+        if (alphaTest.texExtRes != nullptr && alphaTest.texExtRes->hasUdim != 0u) {
+            UdimSampleCoord uc = ResolveUdimTexIdDev(alphaTest.texExtRes, texId, uv.x, uv.y);
+            texId = uc.texId;
+            uv.x = uc.u;
+            uv.y = uc.v;
+        }
+        if (texId >= 0 && static_cast<uint32_t>(texId) < alphaTest.textureCount) {
+            alpha *= tex2D<float4>(alphaTest.textures[texId], uv.x, uv.y).w;
+        } else {
+            alpha = 0.0f;
+        }
+    }
+    if constexpr (kProceduralOpacity) {
+        if ((mat.flags & kMatFlagProcedural) != 0u && alphaTest.procRes != nullptr &&
+            triGeom != nullptr) {
+#if defined(PBRT_OPTIX_IR)
+            uint32_t threadSlot = optixGetLaunchIndex().x;
+#else
+            uint32_t threadSlot = blockIdx.x * blockDim.x + threadIdx.x;
+#endif
+            alpha = EvalAlphaTestProceduralDev(alphaTest.triShading, triGeom, alphaTest.procRes,
+                                               alphaTest.textures, alphaTest.textureCount,
+                                               alphaTest.texExtRes, instances, motionRes, rayTime,
+                                               instIdx, tIdx, matId, b1, b2, threadSlot, alpha);
+        }
+    } else {
+        (void)instIdx;
+        (void)instances;
+        (void)motionRes;
+        (void)rayTime;
     }
 #else
     (void)b1;
     (void)b2;
+    (void)triGeom;
+    (void)instIdx;
+    (void)instances;
+    (void)motionRes;
+    (void)rayTime;
 #endif
     if (isBlend) {
         if (alpha >= 0.999f) return true;
@@ -498,7 +582,7 @@ PBRT_D void LoadTriVertsWithMotion(const TriGeom* __restrict__ triGeom,
     }
 }
 
-template <bool kTwoLevel, bool kAnyHit, bool kFilterObjId = false>
+template <bool kTwoLevel, bool kAnyHit, bool kFilterObjId = false, bool kProceduralOpacity = false>
 PBRT_D std::conditional_t<kAnyHit, bool, RayHit> TraverseCWBVHCore(
     const CWBVHNode* __restrict__ tlasNodes, const GpuInstance* __restrict__ instances,
     const CWBVHNode* __restrict__ blasNodes, const TriGeom* __restrict__ triGeom, Ray ray,
@@ -577,7 +661,7 @@ PBRT_D std::conditional_t<kAnyHit, bool, RayHit> TraverseCWBVHCore(
             tlas.blasBase = stackPtr;
             uint32_t forceAlphaBit =
                 ((inst.flags & kInstFlagForceAlphaTest) != 0u) ? 0x80000000u : 0u;
-            if constexpr (kAnyHit) {
+            if constexpr (kAnyHit && !kProceduralOpacity) {
                 tlas.curInstMeta = (inst.instanceId & 0x7FFFFFFFu) | forceAlphaBit;
             } else {
                 tlas.curInstMeta = instIdx | forceAlphaBit;
@@ -693,24 +777,32 @@ PBRT_D std::conditional_t<kAnyHit, bool, RayHit> TraverseCWBVHCore(
                         }
                     } else {
                         RayHit cand;
-                        uint32_t canonicalInstId = 0xFFFFFFFFu;
-                        if constexpr (kTwoLevel) {
-                            uint32_t rawMeta = tlas.curInstMeta & 0x7FFFFFFFu;
-                            canonicalInstId = kAnyHit ? rawMeta : instances[rawMeta].instanceId;
-                        }
                         if (IntersectTriangleWatertightPrecomputed(activeRay, wray, v0, v1, v2,
-                                                                   tIdx, &cand) &&
-                            PassesAlphaMaskTest(tIdx, cand.u, cand.v, alphaTest, alphaHash,
-                                                canonicalInstId)) {
-                            if constexpr (kAnyHit) {
-                                return true;
-                            } else {
-                                best = cand;
-                                if constexpr (kTwoLevel) {
-                                    best.instIdx = tlas.curInstMeta & 0x7FFFFFFFu;
-                                    tlas.worldRay.tMax = cand.t;
+                                                                   tIdx, &cand)) {
+                            uint32_t canonicalInstId = 0xFFFFFFFFu;
+                            uint32_t hitInstIdx = 0xFFFFFFFFu;
+                            if constexpr (kTwoLevel) {
+                                uint32_t rawMeta = tlas.curInstMeta & 0x7FFFFFFFu;
+                                if constexpr (kAnyHit && !kProceduralOpacity) {
+                                    canonicalInstId = rawMeta;
+                                } else {
+                                    hitInstIdx = rawMeta;
+                                    canonicalInstId = instances[rawMeta].instanceId;
                                 }
-                                activeRay.tMax = cand.t;
+                            }
+                            if (PassesAlphaMaskTest<kProceduralOpacity>(
+                                    tIdx, cand.u, cand.v, alphaTest, alphaHash, canonicalInstId,
+                                    triGeom, hitInstIdx, instances, motionRes, rayTime)) {
+                                if constexpr (kAnyHit) {
+                                    return true;
+                                } else {
+                                    best = cand;
+                                    if constexpr (kTwoLevel) {
+                                        best.instIdx = tlas.curInstMeta & 0x7FFFFFFFu;
+                                        tlas.worldRay.tMax = cand.t;
+                                    }
+                                    activeRay.tMax = cand.t;
+                                }
                             }
                         }
                     }
@@ -786,7 +878,7 @@ PBRT_D std::conditional_t<kAnyHit, bool, RayHit> TraverseCWBVHCore(
     }
 }
 
-template <bool kFilterObjId = false>
+template <bool kFilterObjId = false, bool kProceduralOpacity = false>
 PBRT_D RayHit IntersectCWBVHShared(
     const CWBVHNode* __restrict__ nodes, const TriGeom* __restrict__ triGeom, Ray ray,
     uint32_t* __restrict__ sStackBase, uint16_t* __restrict__ sStackMask, uint32_t stackStride,
@@ -797,12 +889,13 @@ PBRT_D RayHit IntersectCWBVHShared(
     const TriGeomMotion* __restrict__ triMotion = nullptr, float rayTime = 0.0f,
     uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t filterObjId = 0u,
     const GpuMotionResources* __restrict__ motionRes = nullptr) {
-    return TraverseCWBVHCore<false, false, kFilterObjId>(
+    return TraverseCWBVHCore<false, false, kFilterObjId, kProceduralOpacity>(
         nullptr, nullptr, nodes, triGeom, ray, sStackBase, sStackMask, stackStride, gOverflowBase,
         gOverflowMaskTMin, globalThreadIdx, globalThreadStride, alphaTest, alphaHash, sStackTMin,
         triMotion, motionRes, rayTime, gOverflowCount, filterObjId, kVisAll);
 }
 
+template <bool kProceduralOpacity = false>
 PBRT_D bool
 OccludedCWBVHShared(const CWBVHNode* __restrict__ nodes, const TriGeom* __restrict__ triGeom,
                     Ray ray, uint32_t* __restrict__ sStackBase, uint16_t* __restrict__ sStackMask,
@@ -813,13 +906,13 @@ OccludedCWBVHShared(const CWBVHNode* __restrict__ nodes, const TriGeom* __restri
                     const TriGeomMotion* __restrict__ triMotion = nullptr, float rayTime = 0.0f,
                     uint32_t* __restrict__ gOverflowCount = nullptr,
                     const GpuMotionResources* __restrict__ motionRes = nullptr) {
-    return TraverseCWBVHCore<false, true, false>(
+    return TraverseCWBVHCore<false, true, false, kProceduralOpacity>(
         nullptr, nullptr, nodes, triGeom, ray, sStackBase, sStackMask, stackStride, gOverflowBase,
         gOverflowMaskTMin, globalThreadIdx, globalThreadStride, alphaTest, alphaHash, nullptr,
         triMotion, motionRes, rayTime, gOverflowCount, 0u, kVisAll);
 }
 
-template <bool kFilterObjId = false>
+template <bool kFilterObjId = false, bool kProceduralOpacity = false>
 PBRT_D RayHit IntersectTLASShared(
     const CWBVHNode* __restrict__ tlasNodes, const GpuInstance* __restrict__ instances,
     const CWBVHNode* __restrict__ blasNodes, const TriGeom* __restrict__ triGeom, Ray ray,
@@ -832,12 +925,13 @@ PBRT_D RayHit IntersectTLASShared(
     const GpuMotionResources* __restrict__ motionRes = nullptr, float rayTime = 0.0f,
     uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t filterObjId = 0u,
     uint32_t rayVisMask = kVisAll) {
-    return TraverseCWBVHCore<true, false, kFilterObjId>(
+    return TraverseCWBVHCore<true, false, kFilterObjId, kProceduralOpacity>(
         tlasNodes, instances, blasNodes, triGeom, ray, sStackBase, sStackMask, stackStride,
         gOverflowBase, gOverflowMaskTMin, globalThreadIdx, globalThreadStride, alphaTest, alphaHash,
         sStackTMin, triMotion, motionRes, rayTime, gOverflowCount, filterObjId, rayVisMask);
 }
 
+template <bool kProceduralOpacity = false>
 PBRT_D bool OccludedTLASShared(
     const CWBVHNode* __restrict__ tlasNodes, const GpuInstance* __restrict__ instances,
     const CWBVHNode* __restrict__ blasNodes, const TriGeom* __restrict__ triGeom, Ray ray,
@@ -848,7 +942,7 @@ PBRT_D bool OccludedTLASShared(
     const TriGeomMotion* __restrict__ triMotion = nullptr,
     const GpuMotionResources* __restrict__ motionRes = nullptr, float rayTime = 0.0f,
     uint32_t* __restrict__ gOverflowCount = nullptr, uint32_t rayVisMask = kVisAll) {
-    return TraverseCWBVHCore<true, true, false>(
+    return TraverseCWBVHCore<true, true, false, kProceduralOpacity>(
         tlasNodes, instances, blasNodes, triGeom, ray, sStackBase, sStackMask, stackStride,
         gOverflowBase, gOverflowMaskTMin, globalThreadIdx, globalThreadStride, alphaTest, alphaHash,
         nullptr, triMotion, motionRes, rayTime, gOverflowCount, 0u, rayVisMask);

@@ -296,9 +296,86 @@ void WavefrontIntegrator::EnsureSpectralAllocated() {
 }
 
 void WavefrontIntegrator::EnsureRayDiffAllocated(const SceneResource& scene) {
-    if (scene.TextureCount() == 0u) return;
+    if (scene.TextureCount() == 0u && !scene.HasProceduralShaders()) return;
     ForEachQueue([](auto& q) { q.rayDiff.Allocate(q.capacity); }, rayQueues_[0], rayQueues_[1],
                  matteQueue_, glossyQueue_, glassMirrorQueue_, specialMatQueue_, mediumRayQueue_);
+}
+
+void WavefrontIntegrator::EnsureProceduralAllocated(const SceneResource& scene,
+                                                    DeviceSceneView* sceneView) {
+    if (sceneView == nullptr) return;
+    if (!scene.HasProceduralShaders()) {
+        ForEachQueue(
+            [](auto& q) {
+                if (q.prefPos.IsAllocated()) q.prefPos.Free();
+                if (q.procResolved.IsAllocated()) q.procResolved.Free();
+            },
+            matteQueue_, glossyQueue_, glassMirrorQueue_, specialMatQueue_);
+        dProcRawHits_.Free();
+        dProcShadowIfc_.Free();
+        return;
+    }
+    ForEachQueue(
+        [](auto& q) {
+            q.prefPos.Allocate(q.capacity);
+            q.procResolved.Allocate(q.capacity);
+        },
+        matteQueue_, glossyQueue_, glassMirrorQueue_, specialMatQueue_);
+
+    if (!scene.UsingOptix() && scene.HasProceduralOpacity()) {
+        const size_t needRawHits = std::max<size_t>(rayQueues_[0].capacity, shadowQueue_.capacity);
+        if (dProcRawHits_.Size() < needRawHits) {
+            dProcRawHits_.Resize(needRawHits);
+        }
+        if (scene.HasInterfaceMaterials() || scene.HasMeshBoundedMedia()) {
+            if (dProcShadowIfc_.Size() < shadowQueue_.capacity) {
+                dProcShadowIfc_.Resize(shadowQueue_.capacity);
+            }
+        } else {
+            dProcShadowIfc_.Free();
+        }
+    } else {
+        dProcRawHits_.Free();
+        dProcShadowIfc_.Free();
+    }
+
+    const uint32_t maxLive = scene.MaxProceduralLiveRegs();
+    if (maxLive <= 8u) {
+        cachedBaseProcRes_ = sceneView->procRes;
+        return;
+    }
+    const uint32_t maxOptixLaunch =
+        std::max({1u, rayQueues_[0].capacity, shadowQueue_.capacity, sssRayQueues_[0].capacity});
+    const uint32_t minOpacitySlots =
+        (scene.UsingOptix() && scene.HasProceduralOpacity()) ? maxOptixLaunch : 0u;
+    const uint32_t slotCount = std::max(fixedGrid_ * kernels::kBlockSize, minOpacitySlots);
+    const size_t needElems = static_cast<size_t>(slotCount) * maxLive;
+    bool scratchDirty = false;
+    if (dProcScratch_.Size() < needElems) {
+        dProcScratch_.Resize(needElems);
+        scratchDirty = true;
+    }
+    if (scratchDirty || cachedBaseProcRes_ != sceneView->procRes ||
+        cachedProcScratchStride_ != maxLive || cachedProcScratchSlots_ != slotCount ||
+        dProcResOverride_.Size() == 0u) {
+        if (!hostProcResOverride_) {
+            hostProcResOverride_ = std::make_unique<GpuProceduralResources>();
+        }
+        *hostProcResOverride_ = scene.HostProceduralResources();
+        hostProcResOverride_->scratchSlots = dProcScratch_.Data();
+        hostProcResOverride_->scratchStride = maxLive;
+        hostProcResOverride_->scratchSlotCount = slotCount;
+        if (dProcResOverride_.Size() < 1u) {
+            dProcResOverride_.Resize(1u);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(dProcResOverride_.Data(), hostProcResOverride_.get(),
+                                   sizeof(GpuProceduralResources), cudaMemcpyHostToDevice,
+                                   stream_));
+        cachedBaseProcRes_ = sceneView->procRes;
+        cachedProcScratchStride_ = maxLive;
+        cachedProcScratchSlots_ = slotCount;
+    }
+    sceneView->procRes = dProcResOverride_.Data();
 }
 
 void WavefrontIntegrator::EnsureBloomAllocated(uint32_t pixelCount) {
@@ -611,6 +688,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
         EnsureSpectralAllocated();
     }
     EnsureRayDiffAllocated(scene);
+    EnsureProceduralAllocated(scene, &sceneView);
     if (scene.HasMediumStackUsers()) {
         EnsureMediumStackAllocated(scene.HasShadowMediumStack());
     }
@@ -691,11 +769,12 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             scene.Optix().LaunchShadowRays(shadowParams, launchW, stream_);
 #endif
         } else {
-            kernels::LaunchTraceShadowRays(twoLevel, useInterfaceShadow, cwbvhGrid, sceneView,
-                                           shadowQueue_.GetView(), sampleIdx, filmView,
-                                           dTotalRaysTraced_.Data(), dRayCursor_.Data() + 1,
-                                           dBvhOverflowBase_.Data(), dBvhOverflowMask_.Data(),
-                                           dBvhOverflowCount_.Data(), restirOccPtr, stream_);
+            kernels::LaunchTraceShadowRays(
+                twoLevel, useInterfaceShadow, cwbvhGrid, sceneView, shadowQueue_.GetView(),
+                sampleIdx, filmView, dTotalRaysTraced_.Data(), dRayCursor_.Data() + 1,
+                dBvhOverflowBase_.Data(), dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(),
+                restirOccPtr, stream_, scene.HasProceduralOpacity(), dProcRawHits_.Data(),
+                dProcShadowIfc_.Data());
         }
     };
 
@@ -780,7 +859,8 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                 hitLightQueue_.GetView(), matteQueue_.GetView(), glossyQueue_.GetView(),
                 glassMirrorQueue_.GetView(), specialMatQueue_.GetView(), mediumView, filmView,
                 dTotalRaysTraced_.Data(), dRayCursor_.Data() + 0, dBvhOverflowBase_.Data(),
-                dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), stream_);
+                dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), stream_,
+                scene.HasProceduralShaders(), scene.HasProceduralOpacity(), dProcRawHits_.Data());
         }
 
         if (hasMedia) {
@@ -823,6 +903,30 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             kernels::LaunchCaptureRestirGiSecondary(tileGrid, sceneView, specialMatQueue_.GetView(),
                                                     giCurCapture_.GetView(), hasMedia, false,
                                                     stream_);
+        }
+
+        if (scene.HasProceduralShaders()) {
+            if (scene.HasSpecial()) {
+                kernels::LaunchResolveMixMaterials(
+                    tileGrid, sceneView, specialMatQueue_.GetView(), static_cast<uint32_t>(depth),
+                    sampleIdx, filmView.activeWidth, filmView.samplerCfg, stream_);
+            }
+            if (scene.HasMatte()) {
+                kernels::LaunchEvalProceduralShaders(tileGrid, sceneView, matteQueue_.GetView(),
+                                                     stream_);
+            }
+            if (scene.HasGlossy()) {
+                kernels::LaunchEvalProceduralShaders(tileGrid, sceneView, glossyQueue_.GetView(),
+                                                     stream_);
+            }
+            if (scene.HasGlassMirror()) {
+                kernels::LaunchEvalProceduralShaders(tileGrid, sceneView,
+                                                     glassMirrorQueue_.GetView(), stream_);
+            }
+            if (scene.HasSpecial()) {
+                kernels::LaunchEvalProceduralShaders(tileGrid, sceneView,
+                                                     specialMatQueue_.GetView(), stream_);
+            }
         }
 
         if (scene.HasMatte()) {
@@ -934,7 +1038,8 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                             twoLevel, sssGrid, sceneView, sssRayQueues_[curSss].GetView(),
                             sampleIdx, sssWalkQueue_.GetView(), dTotalRaysTraced_.Data(),
                             dRayCursor_.Data() + 2, dBvhOverflowBase_.Data(),
-                            dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), stream_);
+                            dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), stream_,
+                            scene.HasProceduralOpacity());
                     }
 
                     kernels::LaunchStepSubsurface(

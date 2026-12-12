@@ -1,6 +1,7 @@
 #include "lights/env_map.hpp"
 
 #include "core/cuda_check.cuh"
+#include "core/io_utils.hpp"
 #include "lights/light_bvh_builder.hpp"
 #include "scene/texture.hpp"
 
@@ -53,7 +54,50 @@ Mat4f OrthonormalizeUpper3x3(const Mat4f& src) {
 } // namespace
 
 bool LoadEnvMapFromFile(const std::string& path, HostEnvMap* out) {
-    if (out == nullptr) return false;
+    if (out == nullptr || path.empty()) return false;
+    const std::string ext = LowerExtension(path);
+    if (ext == ".dds" || ext == ".ktx2") {
+        HostTexture tex;
+        if (!LoadTextureFromFile(path, false, &tex)) {
+            return false;
+        }
+        if (tex.isCubemap) {
+            const uint32_t eqW = std::max(4u, 4u * tex.width);
+            const uint32_t eqH = std::max(2u, 2u * tex.width);
+            out->width = eqW;
+            out->height = eqH;
+            out->rgbaFloat.resize(static_cast<size_t>(eqW) * eqH * 4u);
+            for (uint32_t y = 0u; y < eqH; ++y) {
+                const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(eqH);
+                const float theta = v * kPi;
+                const float sinT = std::sin(theta);
+                const float cosT = std::cos(theta);
+                for (uint32_t x = 0u; x < eqW; ++x) {
+                    const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(eqW);
+                    const float phi = u * 2.0f * kPi;
+                    const Vec3f dir(sinT * std::cos(phi), cosT, sinT * std::sin(phi));
+                    const Vec4f c = tex.SampleCubemap(dir);
+                    const size_t idx = (static_cast<size_t>(y) * eqW + x) * 4u;
+                    out->rgbaFloat[idx + 0u] = (std::isfinite(c.x) && c.x > 0.0f) ? c.x : 0.0f;
+                    out->rgbaFloat[idx + 1u] = (std::isfinite(c.y) && c.y > 0.0f) ? c.y : 0.0f;
+                    out->rgbaFloat[idx + 2u] = (std::isfinite(c.z) && c.z > 0.0f) ? c.z : 0.0f;
+                    out->rgbaFloat[idx + 3u] = (std::isfinite(c.w) && c.w > 0.0f) ? c.w : 1.0f;
+                }
+            }
+            return true;
+        }
+        tex.EnsureRgbaLinear();
+        if (!tex.HasRgbaLinear()) return false;
+        out->width = tex.width;
+        out->height = tex.height;
+        out->rgbaFloat = std::move(tex.rgbaLinear);
+        for (float& val : out->rgbaFloat) {
+            if (!std::isfinite(val) || val < 0.0f) {
+                val = 0.0f;
+            }
+        }
+        return true;
+    }
     return LoadFloatImageFromFile(path, &out->width, &out->height, &out->rgbaFloat, true);
 }
 

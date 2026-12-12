@@ -45,6 +45,21 @@ inline constexpr std::array<EnumDescriptor<CameraType, 3>, 6> kCameraTypeDescrip
      {"ods", "spherical", "sphericalstereo"}},
 }};
 
+inline constexpr std::array<EnumDescriptor<PhaseFunctionType, 3>, 5> kPhaseFunctionTypeDescriptors =
+    {{
+        {PhaseFunctionType::kHenyeyGreenstein,
+         "hg",
+         "Henyey-Greenstein",
+         {"henyey-greenstein", "henyey_greenstein"}},
+        {PhaseFunctionType::kDualHenyeyGreenstein,
+         "dual-hg",
+         "Dual Henyey-Greenstein",
+         {"dual_hg", "dualhg"}},
+        {PhaseFunctionType::kRayleigh, "rayleigh", "Rayleigh", {}},
+        {PhaseFunctionType::kMie, "mie", "Mie", {}},
+        {PhaseFunctionType::kHgDraine, "hg-draine", "HG-Draine", {"hg_draine", "draine"}},
+    }};
+
 struct CameraCliOverrides {
     std::optional<int> cameraIdx;
     std::optional<Vec3f> camPos;
@@ -168,8 +183,6 @@ struct PreparedSceneSession {
     bool useGpuLbvh = false;
 };
 
-SubdivScheme ParseSubdivScheme(const std::string& name);
-SkinningMode ParseSkinningMode(const std::string& name);
 bool LoadAndPrepareScene(const SceneSessionLoadParams& params, PreparedSceneSession* out,
                          SceneData* outPreSubdivSnapshot = nullptr);
 

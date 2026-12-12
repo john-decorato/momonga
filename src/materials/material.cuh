@@ -97,7 +97,7 @@ struct alignas(16) GpuMaterial {
     uint32_t dielectricPriority;  // 4B (Nested dielectrics priority; higher wins, default 10)
     uint32_t layerBottomMatId;    // 4B (Bottom material ID for kLayered; 0xFFFFFFFFu = none)
     float layerThickness;         // 4B (Top dielectric coat thickness for kLayered)
-    int32_t proceduralNodeIdx;    // 4B (Phase 6 procedural node index; -1 = none)
+    int32_t proceduralNodeIdx;    // gpu-lint: allow-host-only
 };
 static_assert(sizeof(GpuMaterial) == 208, "GpuMaterial must be 208 bytes");
 static_assert(alignof(GpuMaterial) == 16, "GpuMaterial must be 16-byte aligned");
@@ -243,7 +243,8 @@ PBRT_HD int32_t ResolveIridescenceTexId(const GpuMaterial& mat, const GpuMateria
 PBRT_HD bool MaterialHasAnySurfaceTexture(const GpuMaterial& mat) {
     return (mat.albedoTexId >= 0) || (mat.normalTexId >= 0) || (mat.bumpTexId >= 0) ||
            (mat.roughMetalTexId >= 0) || (mat.specularTexId >= 0) || (mat.extraTexId >= 0) ||
-           (mat.emissiveTexId >= 0) || ((mat.flags & kMatFlagHasExt) != 0u);
+           (mat.emissiveTexId >= 0) || ((mat.flags & kMatFlagHasExt) != 0u) ||
+           ((mat.flags & kMatFlagProcedural) != 0u);
 }
 
 struct BSDFSample {
@@ -311,6 +312,17 @@ PBRT_HD void InitDefaultMaterialFields(GpuMaterial* m) {
     m->layerBottomMatId = 0xFFFFFFFFu;
     m->layerThickness = 0.1f;
     m->proceduralNodeIdx = -1;
+}
+
+PBRT_HD Vec3f DecodeTangentNormalTexel(float4 nTex, bool twoChannel, bool signedNormal,
+                                       float normalScale) {
+    float nx = signedNormal ? nTex.x : (nTex.x * 2.0f - 1.0f);
+    float ny = signedNormal ? nTex.y : (nTex.y * 2.0f - 1.0f);
+    float nz = (signedNormal || twoChannel || (nTex.z <= 0.0f))
+                   ? sqrtf(fmaxf(0.0f, 1.0f - nx * nx - ny * ny))
+                   : (nTex.z * 2.0f - 1.0f);
+    Vec3f n(nx * normalScale, ny * normalScale, nz);
+    return (LengthSquared(n) > 1e-8f) ? Normalize(n) : Vec3f(0.0f, 0.0f, 1.0f);
 }
 
 PBRT_HD GpuMaterial MakeMatteMaterial(const Vec3f& albedo, float roughness = 0.0f) {

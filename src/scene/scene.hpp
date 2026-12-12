@@ -142,6 +142,8 @@ struct SceneData {
     std::vector<std::vector<TriNormalMotion>> blasTriNormalMotion;
     SceneAnimationData animation;
     std::vector<GpuProceduralNode> proceduralNodes;
+    std::vector<GpuColorRampStop> proceduralRampStops;
+    std::vector<HostProceduralMaterialBinding> proceduralBindings;
     std::vector<GpuSpectralCurve> spectralCurves;
     std::vector<float2> spdSamples;
     std::vector<GpuMaterialSpectral> materialSpectral;
@@ -312,6 +314,32 @@ struct SceneData {
         }
     }
 
+    bool HasProceduralShaders() const {
+        if (!proceduralBindings.empty()) return true;
+        for (const GpuMaterial& m : materials) {
+            if ((m.flags & kMatFlagProcedural) != 0u && m.proceduralNodeIdx >= 0) return true;
+        }
+        return false;
+    }
+
+    bool HasProceduralDisplacement() const {
+        for (const HostProceduralMaterialBinding& b : proceduralBindings) {
+            if (b.channelNode[static_cast<size_t>(ProceduralChannel::kDisplacement)] >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool HasProceduralOpacity() const {
+        for (const HostProceduralMaterialBinding& b : proceduralBindings) {
+            if (b.channelNode[static_cast<size_t>(ProceduralChannel::kOpacity)] >= 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool HasRenderableContent() const {
         return !mesh.geom.empty() || !instances.empty() || !groupInstances.empty() ||
                !curves.empty() || !spherePrims.empty() || !analyticPrims.empty() || !media.empty();
@@ -345,6 +373,7 @@ struct DeviceSceneView {
     const GpuMaterialExt* materialExt = nullptr;
     const cudaTextureObject_t* textures = nullptr;
     const float* textureDims = nullptr;
+    const GpuTextureExtResources* texExtRes = nullptr;
     uint32_t textureCount = 0;
     const LightBVHNode* lightNodes = nullptr;
     const GpuAreaLight* lights = nullptr;
@@ -386,8 +415,7 @@ struct DeviceSceneView {
     uint32_t hasGeomMotionBlur = 0u;
     const GpuSpecularPrim* specularPrims = nullptr;
     uint32_t specularPrimCount = 0u;
-    const GpuProceduralNode* proceduralNodes = nullptr;
-    uint32_t proceduralNodeCount = 0u;
+    const GpuProceduralResources* procRes = nullptr;
     const float* rgb2specLut = nullptr;
     const float* dielectricELut = nullptr;
     const float* dielectricEAvgLut = nullptr;
@@ -484,6 +512,10 @@ public:
     }
     bool HasGeomMotionBlur() const { return hasGeomMotionBlur_; }
     uint32_t SpecularPrimCount() const { return specularPrimCount_; }
+    bool HasProceduralShaders() const { return hasProcRes_; }
+    uint32_t MaxProceduralLiveRegs() const { return maxProcLiveRegs_; }
+    bool HasProceduralOpacity() const { return hasProcOpacity_; }
+    const GpuProceduralResources& HostProceduralResources() const { return hostProcRes_; }
     const CWBVHBackend& Accel() const { return accel_; }
     Bounds3f WorldBounds() const { return worldBounds_; }
     const LightBVHResource& LightBVH() const { return lightBvh_; }
@@ -582,8 +614,17 @@ private:
                             const std::vector<HostInstanceDesc>& flatInstances);
     DeviceBuffer<GpuSpecularPrim> dSpecularPrims_;
     uint32_t specularPrimCount_ = 0u;
-    DeviceBuffer<GpuProceduralNode> dProceduralNodes_;
-    uint32_t proceduralNodeCount_ = 0u;
+    DeviceBuffer<GpuProceduralOp> dProcOps_;
+    DeviceBuffer<GpuColorRampStop> dProcRampStops_;
+    DeviceBuffer<GpuProceduralGraphDesc> dProcGraphs_;
+    DeviceBuffer<int32_t> dProcMatToGraph_;
+    DeviceBuffer<uint32_t> dProcTriAo_;
+    DeviceBuffer<uint32_t> dProcInstAoOffsets_;
+    DeviceBuffer<GpuProceduralResources> dProcRes_;
+    GpuProceduralResources hostProcRes_{};
+    bool hasProcRes_ = false;
+    uint32_t maxProcLiveRegs_ = 0u;
+    bool hasProcOpacity_ = false;
     DeviceBuffer<float> dRgb2SpecLut_;
     DeviceBuffer<float> dDielectricELut_;
     DeviceBuffer<float> dDielectricEAvgLut_;

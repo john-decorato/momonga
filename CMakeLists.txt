@@ -68,17 +68,51 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# Third-Party Parsers (miniply, miniz)
+# libwebp v1.5.0 (decoder only)
+# ---------------------------------------------------------------------------
+set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_CWEBP OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_DWEBP OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_GIF2WEBP OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_IMG2WEBP OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_VWEBP OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_WEBPINFO OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_WEBPMUX OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_LIBWEBPMUX OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_WEBP_JS OFF CACHE BOOL "" FORCE)
+set(WEBP_BUILD_FUZZTEST OFF CACHE BOOL "" FORCE)
+add_subdirectory("${THIRD_PARTY_DIR}/libwebp" "${CMAKE_BINARY_DIR}/_deps/libwebp" EXCLUDE_FROM_ALL)
+if(MSVC)
+    foreach(_webp_tgt IN ITEMS webpdecoder webpdecode webpdspdecode webputilsdecode sharpyuv)
+        if(TARGET ${_webp_tgt})
+            target_compile_options(${_webp_tgt} PRIVATE /W0)
+        endif()
+    endforeach()
+endif()
+
+# ---------------------------------------------------------------------------
+# Third-Party Parsers (miniply, miniz, basisu transcoder, zstd decompressor)
 # ---------------------------------------------------------------------------
 add_library(third_party_parsers STATIC
     "${THIRD_PARTY_DIR}/miniply/miniply.cpp"
     "${THIRD_PARTY_DIR}/tinyexr/miniz.c"
+    "${THIRD_PARTY_DIR}/basisu/transcoder/basisu_transcoder.cpp"
+    "${THIRD_PARTY_DIR}/basisu/zstd/zstddeclib.c"
 )
 target_include_directories(third_party_parsers SYSTEM PUBLIC
     "${THIRD_PARTY_DIR}/miniply"
     "${THIRD_PARTY_DIR}/tinyexr"
+    "${THIRD_PARTY_DIR}/basisu/transcoder"
+    "${THIRD_PARTY_DIR}/basisu/zstd"
 )
-target_compile_definitions(third_party_parsers PRIVATE _CRT_SECURE_NO_WARNINGS)
+target_compile_definitions(third_party_parsers
+    PUBLIC
+        BASISD_SUPPORT_KTX2=1
+        BASISD_SUPPORT_KTX2_ZSTD=1
+    PRIVATE
+        _CRT_SECURE_NO_WARNINGS
+)
 if(MSVC)
     target_compile_options(third_party_parsers PRIVATE /W0 /EHsc)
 endif()
@@ -119,9 +153,11 @@ set(PBRT_HOST_SOURCES
     src/scene/animation.cpp
     src/scene/scene_geometry.cpp
     src/scene/builtin_scenes.cpp
+    src/scene/procedural_graph.cpp
     src/scene/subdiv_displace.cpp
     src/scene/texture.cpp
     src/scene/dds_loader.cpp
+    src/scene/image_formats.cpp
     src/scene/scene_loader.cpp
     src/scene/loaders/ply_loader.cpp
     src/scene/loaders/obj_loader.cpp
@@ -146,16 +182,20 @@ target_include_directories(pbrt_host SYSTEM PUBLIC
     "${THIRD_PARTY_DIR}/tinyobjloader"
     "${THIRD_PARTY_DIR}/cgltf"
     "${THIRD_PARTY_DIR}/miniply"
+    "${THIRD_PARTY_DIR}/libwebp/src"
 )
 target_compile_definitions(pbrt_host PRIVATE
     NOMINMAX
     WIN32_LEAN_AND_MEAN
     _CRT_SECURE_NO_WARNINGS
 )
-target_link_libraries(pbrt_host PUBLIC
-    embree4
-    third_party_parsers
-    CUDA::cudart
+target_link_libraries(pbrt_host
+    PUBLIC
+        embree4
+        third_party_parsers
+        CUDA::cudart
+    PRIVATE
+        webpdecoder
 )
 if(MSVC)
     target_compile_options(pbrt_host PRIVATE
@@ -200,6 +240,7 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
             --expt-relaxed-constexpr
             -DWIN32_LEAN_AND_MEAN
             -DNOMINMAX
+            -DPBRT_OPTIX_IR=1
             -I "${CMAKE_SOURCE_DIR}/src"
             -I "${THIRD_PARTY_DIR}/optix/include"
             "${OPTIX_PROGRAM_SRC}"

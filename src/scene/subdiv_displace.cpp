@@ -1,5 +1,7 @@
 #include "scene/subdiv_displace.hpp"
 
+#include "scene/procedural_graph.hpp"
+#include "scene/scene.hpp"
 #include "scene/scene_geometry.hpp"
 
 #include <algorithm>
@@ -1654,8 +1656,10 @@ HostTriangleMesh SubdivideMesh(const HostTriangleMesh& in, const SubdivOptions& 
     return TriangulatePolyMesh(sub, opts.preserveHardEdges);
 }
 
-void DisplaceMesh(HostTriangleMesh* mesh, const HostTexture& map, const DisplacementOptions& opts) {
-    if (mesh == nullptr || mesh->geom.empty() || !map.Valid()) return;
+template <typename CornerSamplerFn>
+void DisplaceMeshImpl(HostTriangleMesh* mesh, const DisplacementOptions& opts,
+                      CornerSamplerFn&& sampleCorner) {
+    if (mesh == nullptr || mesh->geom.empty()) return;
     const size_t nTris = std::min(mesh->geom.size(), mesh->shading.size());
     if (nTris == 0u) return;
 
@@ -1768,11 +1772,14 @@ void DisplaceMesh(HostTriangleMesh* mesh, const HostTexture& map, const Displace
     std::vector<uint32_t> dispCount(nV, 0u);
 
     for (size_t i = 0u; i < nTris; ++i) {
+        const TriGeom& tg = mesh->geom[i];
         const TriShading& ts = mesh->shading[i];
+        const Point3f verts[3] = {Point3f(tg.v0), Point3f(tg.v1), Point3f(tg.v2)};
+        const Normal3f cNorms[3] = {origNormals[i][0], origNormals[i][1], origNormals[i][2]};
         const Vec2f uvs[3] = {ts.uv0, ts.uv1, ts.uv2};
         for (uint32_t c = 0u; c < 3u; ++c) {
             uint32_t vi = triVerts[i][c];
-            Vec4f s = SampleHostTextureBilinear(map, uvs[c]);
+            Vec4f s = sampleCorner(ts.matId, verts[c], ts.geomNormal, cNorms[c], uvs[c]);
             Vec3f d(0.0f);
             if (!opts.isVector) {
                 d = weldN[vi] * ((s.x - opts.midlevel) * opts.scale);
@@ -1863,6 +1870,54 @@ void DisplaceMesh(HostTriangleMesh* mesh, const HostTexture& map, const Displace
             }
         }
     }
+}
+
+void DisplaceMesh(HostTriangleMesh* mesh, const HostTexture& map, const DisplacementOptions& opts,
+                  const std::vector<HostTexture>* allTextures) {
+    if (mesh == nullptr || mesh->geom.empty() || !map.Valid()) return;
+    DisplaceMeshImpl(
+        mesh, opts,
+        [&](uint32_t, const Point3f&, const Normal3f&, const Normal3f&, const Vec2f& uv) -> Vec4f {
+            if (allTextures != nullptr && map.udim.Active()) {
+                Vec2f tileUv = uv;
+                const int32_t tileId = ResolveUdimTile(map.udim, &tileUv);
+                const Vec4f midFallback{opts.midlevel, opts.midlevel, opts.midlevel, 1.0f};
+                return (tileId >= 0)
+                           ? SampleSceneTextureBilinear(*allTextures, tileId, tileUv, midFallback)
+                           : midFallback;
+            }
+            return SampleHostTextureBilinear(map, uv);
+        });
+}
+
+void DisplaceMeshProcedural(HostTriangleMesh* mesh, const SceneData& scene,
+                            const DisplacementParams& params, uint32_t matIdFilter) {
+    if (mesh == nullptr || mesh->geom.empty()) return;
+    CompiledProceduralGraphs compiled;
+    if (!CompileProceduralSceneGraphs(scene, &compiled, nullptr, true) ||
+        !compiled.hasAnyProcedural) {
+        return;
+    }
+    const Vec4f noDisp(params.midlevel, params.midlevel, params.midlevel, 1.0f);
+    DisplaceMeshImpl(mesh, params,
+                     [&](uint32_t matId, const Point3f& p, const Normal3f& ng, const Normal3f& ns,
+                         const Vec2f& uv) -> Vec4f {
+                         if (matIdFilter != 0xFFFFFFFFu && matId != matIdFilter) return noDisp;
+                         ProceduralEvalHostContext ctx;
+                         ctx.pref = p;
+                         ctx.worldPos = p;
+                         ctx.ng = ng;
+                         ctx.ns = ns;
+                         ctx.wo = Vec3f(ng);
+                         ctx.uv = uv;
+                         Vec4f val;
+                         if (!EvalHostProceduralChannel(compiled, scene.textures, matId,
+                                                        ProceduralChannel::kDisplacement, ctx,
+                                                        &val)) {
+                             return noDisp;
+                         }
+                         return val;
+                     });
 }
 
 } // namespace pbrt

@@ -5,6 +5,7 @@
 #include "core/math.cuh"
 #include "core/ray_differential.cuh"
 #include "materials/medium_stack.cuh"
+#include "scene/procedural_shader.cuh"
 
 #include <cstdint>
 
@@ -84,6 +85,33 @@ PBRT_HD uint32_t UnpackHitSurfaceDepth(uint32_t hitFlags) {
 PBRT_HD uint32_t UnpackHitVolDepth(uint32_t hitFlags) {
     return (hitFlags >> 8u) & 0xFFu;
 }
+
+struct alignas(16) GpuProcRawHit {
+    float t = kInfinity;
+    uint32_t triIdx = 0xFFFFFFFFu;
+    uint32_t instIdx = 0xFFFFFFFFu;
+    float u = 0.0f;
+    float v = 0.0f;
+    float errX = 0.0f;
+    float errY = 0.0f;
+    float errZ = 0.0f;
+};
+static_assert(sizeof(GpuProcRawHit) == 32u, "GpuProcRawHit must be 32 bytes");
+static_assert(alignof(GpuProcRawHit) == 16u, "GpuProcRawHit must be 16-byte aligned");
+
+struct alignas(16) GpuProcShadowIfcState {
+    float curOx = 0.0f;
+    float curOy = 0.0f;
+    float curOz = 0.0f;
+    float remT = 0.0f;
+    float4 totalTr4{1.0f, 1.0f, 1.0f, 0.0f};
+    MediumStack curStack{};
+    uint32_t active = 0u;
+    uint32_t pad0 = 0u;
+};
+static_assert(sizeof(GpuProcShadowIfcState) == 80u, "GpuProcShadowIfcState must be 80 bytes");
+static_assert(alignof(GpuProcShadowIfcState) == 16u,
+              "GpuProcShadowIfcState must be 16-byte aligned");
 
 template <typename T> struct OptionalSidecarBuffer {
     DeviceBuffer<T> data;
@@ -497,6 +525,8 @@ struct MaterialEvalQueue {
     SpectralSidecar spectral;
     ObjectIdSidecar objectId;
     MaterialRayDiffSidecar rayDiff;
+    OptionalSidecarBuffer<float4> prefPos;
+    OptionalSidecarBuffer<GpuResolvedProcMat> procResolved;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -528,6 +558,8 @@ struct MaterialEvalQueue {
         spectral.ResizeIfAllocated(cap);
         objectId.ResizeIfAllocated(cap);
         rayDiff.ResizeIfAllocated(cap);
+        prefPos.ResizeIfAllocated(cap);
+        procResolved.ResizeIfAllocated(cap);
         count.Resize(1);
     }
 
@@ -560,6 +592,8 @@ struct MaterialEvalQueue {
         uint32_t* objectId;
         GpuRayDiff* rayDiff;
         float4* uvGrad;
+        float4* prefPos;
+        GpuResolvedProcMat* procResolved;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -593,6 +627,8 @@ struct MaterialEvalQueue {
                 objectId.Data(),
                 rayDiff.diff.Data(),
                 rayDiff.uvGrad.Data(),
+                prefPos.Data(),
+                procResolved.Data(),
                 count.Data(),
                 capacity};
     }

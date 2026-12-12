@@ -4,6 +4,7 @@
 #include "accel/extra_prim_bvh.hpp"
 #include "accel/gpu_skinning.cuh"
 #include "materials/p2_luts.cuh"
+#include "scene/procedural_graph.hpp"
 #include "scene/scene_geometry.hpp"
 
 #include <algorithm>
@@ -339,9 +340,62 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     hasGeomMotionBlur_ =
         hasFlatKeyVerts || hasTriMotion || hasTriNormalMotion || hasInstMotion || hasBlasMotion;
 
+    HostTriangleMesh patchedStaticMesh;
+    std::vector<HostTriangleMesh> patchedBlasMeshes;
+    const HostTriangleMesh* staticMeshPtr = &scene.mesh;
+    const std::vector<HostTriangleMesh>* blasMeshesPtr = &scene.blasMeshes;
+    if (scene.HasProceduralOpacity()) {
+        std::vector<bool> procOpacityMat(scene.materials.size(), false);
+        for (const HostProceduralMaterialBinding& b : scene.proceduralBindings) {
+            if (b.matId < procOpacityMat.size() &&
+                b.channelNode[static_cast<size_t>(ProceduralChannel::kOpacity)] >= 0) {
+                procOpacityMat[b.matId] = true;
+            }
+        }
+        auto patchMesh = [&](const HostTriangleMesh& src, HostTriangleMesh* dst, bool* outPatched) {
+            for (size_t ti = 0; ti < src.geom.size(); ++ti) {
+                if ((src.geom[ti].flags & kTriFlagAlphaMask) != 0u) continue;
+                uint32_t mid = (ti < src.shading.size()) ? src.shading[ti].matId : 0u;
+                if (mid < procOpacityMat.size() && procOpacityMat[mid]) {
+                    if (!*outPatched) {
+                        *dst = src;
+                        *outPatched = true;
+                    }
+                    dst->geom[ti].flags |= kTriFlagAlphaMask;
+                }
+            }
+        };
+        bool patchedStatic = false;
+        patchMesh(scene.mesh, &patchedStaticMesh, &patchedStatic);
+        if (patchedStatic) staticMeshPtr = &patchedStaticMesh;
+
+        bool anyPatchedBlas = false;
+        for (size_t bi = 0; bi < scene.blasMeshes.size(); ++bi) {
+            HostTriangleMesh dummy;
+            bool pBlas = false;
+            patchMesh(scene.blasMeshes[bi], &dummy, &pBlas);
+            if (pBlas) {
+                if (!anyPatchedBlas) {
+                    patchedBlasMeshes = scene.blasMeshes;
+                    anyPatchedBlas = true;
+                }
+                patchedBlasMeshes[bi] = std::move(dummy);
+            }
+        }
+        if (anyPatchedBlas) blasMeshesPtr = &patchedBlasMeshes;
+
+        for (HostInstanceDesc& inst : flatInstances) {
+            if (inst.materialOverride != kNoMaterialOverride &&
+                inst.materialOverride < procOpacityMat.size() &&
+                procOpacityMat[inst.materialOverride]) {
+                inst.forceAlphaTest = true;
+            }
+        }
+    }
+
     AccelBuildDesc buildDesc{};
-    buildDesc.staticMesh = &scene.mesh;
-    buildDesc.blasMeshes = &scene.blasMeshes;
+    buildDesc.staticMesh = staticMeshPtr;
+    buildDesc.blasMeshes = blasMeshesPtr;
     buildDesc.instances = &flatInstances;
     buildDesc.flatMotion.triMotion = hasTriMotion ? &scene.triMotion : nullptr;
     buildDesc.flatMotion.triNormalMotion = hasTriNormalMotion ? &scene.triNormalMotion : nullptr;
@@ -1240,6 +1294,15 @@ void SceneResource::BuildSpecularPrims(const SceneData& scene,
 
 void SceneResource::UpdateMaterials(const SceneData& scene) {
     std::vector<GpuMaterial> mats = scene.materials;
+    for (const HostProceduralMaterialBinding& b : scene.proceduralBindings) {
+        if (b.matId < mats.size()) {
+            mats[b.matId].flags |= kMatFlagProcedural;
+            if (b.channelNode[static_cast<size_t>(ProceduralChannel::kOpacity)] >= 0 &&
+                (mats[b.matId].flags & (kMatFlagAlphaMask | kMatFlagAlphaBlend)) == 0u) {
+                mats[b.matId].flags |= kMatFlagAlphaMask;
+            }
+        }
+    }
     if (!scene.materialExt.empty()) {
         std::vector<GpuMaterialExt> exts = scene.materialExt;
         GpuMaterialExt defExt{};
@@ -1421,11 +1484,78 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
     FlattenInstanceHierarchies(scene, &flatInstances);
     BuildSpecularPrims(scene, flatInstances);
 
-    proceduralNodeCount_ = static_cast<uint32_t>(scene.proceduralNodes.size());
-    if (proceduralNodeCount_ > 0u) {
-        dProceduralNodes_.Upload(scene.proceduralNodes);
+    CompiledProceduralGraphs compiledProc;
+    std::string procErr;
+    hasProcRes_ = false;
+    maxProcLiveRegs_ = 0u;
+    hasProcOpacity_ = false;
+    hostProcRes_ = GpuProceduralResources{};
+    if (!CompileProceduralSceneGraphs(scene, &compiledProc, &procErr, false)) {
+        std::fprintf(stderr, "Failed to compile procedural shader graph: %s\n", procErr.c_str());
+        compiledProc = CompiledProceduralGraphs{};
+    }
+    if (compiledProc.hasAnyProcedural) {
+        if (!compiledProc.ops.empty()) {
+            dProcOps_.Upload(compiledProc.ops);
+        } else {
+            dProcOps_.Free();
+        }
+        if (!compiledProc.rampStops.empty()) {
+            dProcRampStops_.Upload(compiledProc.rampStops);
+        } else {
+            dProcRampStops_.Free();
+        }
+        dProcGraphs_.Upload(compiledProc.graphs);
+        dProcMatToGraph_.Upload(compiledProc.matToGraph);
+
+        std::vector<uint32_t> packedTriAo;
+        std::vector<uint32_t> instAoOffsets;
+        if (compiledProc.hasAo &&
+            BakeSceneTriangleAoEmbree(scene, EstimateProceduralAoRadius(scene), &packedTriAo,
+                                      !flatInstances.empty() ? &instAoOffsets : nullptr) &&
+            !packedTriAo.empty()) {
+            dProcTriAo_.Upload(packedTriAo);
+            if (!instAoOffsets.empty()) {
+                dProcInstAoOffsets_.Upload(instAoOffsets);
+            } else {
+                dProcInstAoOffsets_.Free();
+            }
+        } else {
+            dProcTriAo_.Free();
+            dProcInstAoOffsets_.Free();
+        }
+
+        hostProcRes_.ops = dProcOps_.Data();
+        hostProcRes_.rampStops = dProcRampStops_.Data();
+        hostProcRes_.graphs = dProcGraphs_.Data();
+        hostProcRes_.matToGraph = dProcMatToGraph_.Data();
+        hostProcRes_.triCornerAo = dProcTriAo_.Data();
+        hostProcRes_.instAoOffsets = dProcInstAoOffsets_.Data();
+        hostProcRes_.scratchSlots = nullptr;
+        hostProcRes_.opCount = static_cast<uint32_t>(compiledProc.ops.size());
+        hostProcRes_.rampStopCount = static_cast<uint32_t>(compiledProc.rampStops.size());
+        hostProcRes_.graphCount = static_cast<uint32_t>(compiledProc.graphs.size());
+        hostProcRes_.matToGraphCount = static_cast<uint32_t>(compiledProc.matToGraph.size());
+        hostProcRes_.triCornerAoCount = static_cast<uint32_t>(packedTriAo.size());
+        hostProcRes_.instAoOffsetCount = static_cast<uint32_t>(instAoOffsets.size());
+        hostProcRes_.maxLiveRegs = compiledProc.maxLiveRegs;
+        hostProcRes_.scratchStride = compiledProc.maxLiveRegs;
+        hostProcRes_.hasAo = (!packedTriAo.empty()) ? 1u : 0u;
+        hostProcRes_.scratchSlotCount = 0u;
+
+        std::vector<GpuProceduralResources> resVec(1u, hostProcRes_);
+        dProcRes_.Upload(resVec);
+        hasProcRes_ = true;
+        maxProcLiveRegs_ = compiledProc.maxLiveRegs;
+        hasProcOpacity_ = compiledProc.hasOpacity;
     } else {
-        dProceduralNodes_.Free();
+        dProcOps_.Free();
+        dProcRampStops_.Free();
+        dProcGraphs_.Free();
+        dProcMatToGraph_.Free();
+        dProcTriAo_.Free();
+        dProcInstAoOffsets_.Free();
+        dProcRes_.Free();
     }
 
     dRgb2SpecLut_.Upload(kRgb2SpecLutHost, kRgb2SpecLutFloats);
@@ -1513,6 +1643,7 @@ DeviceSceneView SceneResource::View() const {
     v.materialExt = dMaterialExt_.Data();
     v.textures = textures_.DeviceTextures();
     v.textureDims = textures_.DeviceTextureDims();
+    v.texExtRes = textures_.DeviceTexExtResources();
     v.textureCount = textures_.Count();
     v.lightNodes = lightBvh_.DeviceNodes();
     v.lights = lightBvh_.DeviceLights();
@@ -1556,8 +1687,7 @@ DeviceSceneView SceneResource::View() const {
     v.hasGeomMotionBlur = hasGeomMotionBlur_ ? 1u : 0u;
     v.specularPrims = dSpecularPrims_.Data();
     v.specularPrimCount = specularPrimCount_;
-    v.proceduralNodes = dProceduralNodes_.Data();
-    v.proceduralNodeCount = proceduralNodeCount_;
+    v.procRes = hasProcRes_ ? dProcRes_.Data() : nullptr;
     v.rgb2specLut = dRgb2SpecLut_.Data();
     v.dielectricELut = dDielectricELut_.Data();
     v.dielectricEAvgLut = dDielectricEAvgLut_.Data();

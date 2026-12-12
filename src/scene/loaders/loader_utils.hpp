@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/io_utils.hpp"
 #include "core/transform.hpp"
 #include "media/volume_grid.hpp"
 #include "scene/loaders/mtlx_loader.hpp"
@@ -8,12 +9,327 @@
 #include "scene/subdiv_displace.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace pbrt {
+
+inline TextureWrap ParseWrapModeString(const std::string& raw) {
+    const std::string w = ToLowerAscii(TrimAscii(raw));
+    if (w == "clamp") return TextureWrap::kClamp;
+    if (w == "black" || w == "constant") return TextureWrap::kBlack;
+    if (w == "mirror" || w == "mirrored_repeat") return TextureWrap::kMirror;
+    return TextureWrap::kRepeat;
+}
+
+inline TextureFilter ParseFilterModeString(const std::string& raw) {
+    const std::string f = ToLowerAscii(TrimAscii(raw));
+    if (f == "point" || f == "nearest" || f == "closest") return TextureFilter::kPoint;
+    return TextureFilter::kLinear;
+}
+
+inline bool IsTwoChannelNormalTexture(const std::vector<HostTexture>& textures, int32_t texId) {
+    if (texId < 0 || static_cast<size_t>(texId) >= textures.size()) return false;
+    const HostTexture& tex = textures[static_cast<size_t>(texId)];
+    if (tex.bcFormat == CompressedTexFormat::kBC5 || tex.bcFormat == CompressedTexFormat::kBC5S) {
+        return true;
+    }
+    if (tex.udim.Active()) {
+        for (int32_t tileId : tex.udim.tileTexIds) {
+            if (tileId >= 0 && static_cast<size_t>(tileId) < textures.size()) {
+                const CompressedTexFormat fmt = textures[static_cast<size_t>(tileId)].bcFormat;
+                if (fmt == CompressedTexFormat::kBC5 || fmt == CompressedTexFormat::kBC5S) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+inline int32_t LoadSceneTextureRelativeOrRaw(SceneTextureCache& cache, const std::string& rawPath,
+                                             const std::filesystem::path& baseDir, bool isSRGB,
+                                             std::vector<HostTexture>* outTextures,
+                                             TextureWrap wrapU = TextureWrap::kRepeat,
+                                             TextureWrap wrapV = TextureWrap::kSameAsU,
+                                             TextureFilter filter = TextureFilter::kLinear,
+                                             TextureMipMode mipMode = TextureMipMode::kStandard) {
+    if (rawPath.empty() || outTextures == nullptr) return -1;
+    std::filesystem::path p(rawPath);
+    if (p.is_relative() && !baseDir.empty()) {
+        int32_t id = cache.LoadFromFile((baseDir / p).string(), isSRGB, outTextures, wrapU, wrapV,
+                                        filter, mipMode);
+        if (id >= 0) return id;
+    }
+    return cache.LoadFromFile(rawPath, isSRGB, outTextures, wrapU, wrapV, filter, mipMode);
+}
+
+inline void RemapIdOffset(int32_t* id, int32_t offset) {
+    if (id != nullptr && *id >= 0) {
+        *id += offset;
+    }
+}
+
+inline void RemapMaterialTextureIds(GpuMaterial* m, int32_t texOffset, int32_t procOffset) {
+    if (m == nullptr) return;
+    RemapIdOffset(&m->albedoTexId, texOffset);
+    RemapIdOffset(&m->roughMetalTexId, texOffset);
+    RemapIdOffset(&m->specularTexId, texOffset);
+    RemapIdOffset(&m->bumpTexId, texOffset);
+    RemapIdOffset(&m->normalTexId, texOffset);
+    RemapIdOffset(&m->emissiveTexId, texOffset);
+    RemapIdOffset(&m->extraTexId, texOffset);
+    RemapIdOffset(&m->proceduralNodeIdx, procOffset);
+}
+
+inline void RemapMaterialExtTextureIds(GpuMaterialExt* ext, int32_t texOffset) {
+    if (ext == nullptr) return;
+    RemapIdOffset(&ext->coatTexId, texOffset);
+    RemapIdOffset(&ext->coatRoughTexId, texOffset);
+    RemapIdOffset(&ext->coatNormalTexId, texOffset);
+    RemapIdOffset(&ext->transmissionTexId, texOffset);
+    RemapIdOffset(&ext->sheenColorTexId, texOffset);
+    RemapIdOffset(&ext->sheenRoughTexId, texOffset);
+    RemapIdOffset(&ext->thicknessTexId, texOffset);
+    RemapIdOffset(&ext->iridescenceTexId, texOffset);
+    RemapIdOffset(&ext->iridescenceThickTexId, texOffset);
+    RemapIdOffset(&ext->anisotropyTexId, texOffset);
+    RemapIdOffset(&ext->roughnessUTexId, texOffset);
+    RemapIdOffset(&ext->roughnessVTexId, texOffset);
+    RemapIdOffset(&ext->mixAmountTexId, texOffset);
+    RemapIdOffset(&ext->sssMfpTexId, texOffset);
+}
+
+inline void RemapProceduralNodeOffsets(GpuProceduralNode* pn, int32_t procOffset, int32_t texOffset,
+                                       uint32_t rampOffset) {
+    if (pn == nullptr) return;
+    RemapIdOffset(&pn->inputA, procOffset);
+    RemapIdOffset(&pn->inputB, procOffset);
+    RemapIdOffset(&pn->inputC, procOffset);
+    RemapIdOffset(&pn->texId, texOffset);
+    if (pn->rampCount > 0u) {
+        pn->rampStart += rampOffset;
+    }
+}
+
+inline void RemapProceduralBindingOffsets(HostProceduralMaterialBinding* pb, uint32_t matOffset,
+                                          int32_t procOffset) {
+    if (pb == nullptr) return;
+    pb->matId += matOffset;
+    for (int32_t& chNode : pb->channelNode) {
+        RemapIdOffset(&chNode, procOffset);
+    }
+}
+
+inline HostProceduralMaterialBinding&
+EnsureProceduralMaterialBinding(std::vector<HostProceduralMaterialBinding>* bindings,
+                                uint32_t matId) {
+    for (HostProceduralMaterialBinding& pb : *bindings) {
+        if (pb.matId == matId) return pb;
+    }
+    HostProceduralMaterialBinding nb;
+    nb.matId = matId;
+    nb.albedoReplace = true;
+    bindings->push_back(nb);
+    return bindings->back();
+}
+
+inline uint32_t CloneMaterialWithProcedural(SceneData* scene, uint32_t srcMatId) {
+    const uint32_t newMatId = scene->CloneMaterial(srcMatId);
+    for (size_t i = 0u; i < scene->proceduralBindings.size(); ++i) {
+        if (scene->proceduralBindings[i].matId == srcMatId) {
+            HostProceduralMaterialBinding copy = scene->proceduralBindings[i];
+            copy.matId = newMatId;
+            scene->proceduralBindings.push_back(copy);
+            break;
+        }
+    }
+    return newMatId;
+}
+
+class ProceduralGraphBuilder {
+public:
+    ProceduralGraphBuilder(std::vector<GpuProceduralNode>* nodes,
+                           std::vector<GpuColorRampStop>* rampStops)
+        : nodes_(nodes), rampStops_(rampStops) {
+        coordCache_.fill(-1);
+    }
+
+    int32_t PushNode(const GpuProceduralNode& n) {
+        if (nodes_ == nullptr) return -1;
+        const int32_t idx = static_cast<int32_t>(nodes_->size());
+        nodes_->push_back(n);
+        return idx;
+    }
+
+    int32_t EmitConstant(const Vec3f& c, float alpha = 1.0f) {
+        GpuProceduralNode n{};
+        n.type = static_cast<uint32_t>(ProceduralNodeType::kConstant);
+        n.colorA = c;
+        n.param0 = alpha;
+        return PushNode(n);
+    }
+
+    int32_t EmitCoord(uint32_t mode) {
+        if (mode < coordCache_.size() && coordCache_[mode] >= 0) {
+            return coordCache_[mode];
+        }
+        GpuProceduralNode n{};
+        n.type = static_cast<uint32_t>(ProceduralNodeType::kCoord);
+        n.mode = mode;
+        n.coordSpace =
+            static_cast<uint32_t>((mode == 1u) ? ProceduralCoordSpace::kWorld
+                                               : (mode == 2u ? ProceduralCoordSpace::kUv
+                                                             : ProceduralCoordSpace::kObjectPref));
+        int32_t id = PushNode(n);
+        if (mode < coordCache_.size()) coordCache_[mode] = id;
+        return id;
+    }
+
+    int32_t EmitUvTransform(int32_t inUvNode, const Vec2f& scale, float rotRad, const Vec2f& trans,
+                            const Vec2f& pivot = Vec2f(0.0f, 0.0f)) {
+        GpuProceduralNode n{};
+        n.type = static_cast<uint32_t>(ProceduralNodeType::kUvTransform);
+        n.inputA = inUvNode;
+        n.scale = 1.0f;
+        n.colorA = Vec3f(scale.x, scale.y, 0.0f);
+        n.colorB = Vec3f(pivot.x, pivot.y, 0.0f);
+        n.param0 = rotRad;
+        n.offset = Vec3f(trans.x, trans.y, 0.0f);
+        n.coordSpace = static_cast<uint32_t>(ProceduralCoordSpace::kUv);
+        return PushNode(n);
+    }
+
+    int32_t EmitImage(int32_t texId, int32_t inUvNode, uint32_t mode = 0u,
+                      const Vec3f& fallback = Vec3f(1.0f), float fallbackAlpha = 1.0f) {
+        GpuProceduralNode n{};
+        n.type = static_cast<uint32_t>(ProceduralNodeType::kImage);
+        n.texId = texId;
+        n.inputA = inUvNode;
+        n.mode = mode;
+        n.scale = 1.0f;
+        n.colorA = fallback;
+        n.param0 = fallbackAlpha;
+        n.coordSpace = static_cast<uint32_t>(ProceduralCoordSpace::kUv);
+        return PushNode(n);
+    }
+
+    int32_t EmitMath(uint32_t mode, int32_t inA, int32_t inB, int32_t inC, const Vec3f& cA,
+                     const Vec3f& cB, float p0 = 0.0f, float p1 = 1.0f,
+                     const Vec3f& offset = Vec3f(0.0f)) {
+        GpuProceduralNode n{};
+        n.type = static_cast<uint32_t>(ProceduralNodeType::kMath);
+        n.mode = mode;
+        n.inputA = inA;
+        n.inputB = inB;
+        n.inputC = inC;
+        n.colorA = cA;
+        n.colorB = cB;
+        n.param0 = p0;
+        n.param1 = p1;
+        n.offset = offset;
+        return PushNode(n);
+    }
+
+    int32_t EmitExtractChannel(int32_t inNode, int chanIdx) {
+        if (inNode >= 0 && nodes_ != nullptr && static_cast<size_t>(inNode) < nodes_->size()) {
+            const GpuProceduralNode& src = (*nodes_)[static_cast<size_t>(inNode)];
+            if (src.type == static_cast<uint32_t>(ProceduralNodeType::kImage) && src.mode == 0u &&
+                chanIdx >= 0 && chanIdx <= 3) {
+                GpuProceduralNode copy = src;
+                copy.mode = static_cast<uint32_t>(chanIdx + 1);
+                return PushNode(copy);
+            }
+        }
+        if (chanIdx == 0) {
+            return EmitMath(13u, inNode, -1, -1, Vec3f(0.0f), Vec3f(1.0f, 0.0f, 0.0f));
+        }
+        if (chanIdx == 1) {
+            return EmitMath(13u, inNode, -1, -1, Vec3f(0.0f), Vec3f(0.0f, 1.0f, 0.0f));
+        }
+        if (chanIdx == 2) {
+            return EmitMath(13u, inNode, -1, -1, Vec3f(0.0f), Vec3f(0.0f, 0.0f, 1.0f));
+        }
+        return inNode;
+    }
+
+    int32_t EmitCombine3(int32_t xNode, int32_t yNode, int32_t zNode, const Vec3f& cFallback) {
+        const int32_t xTerm = (xNode >= 0) ? EmitMath(1u, EmitExtractChannel(xNode, 0), -1, -1,
+                                                      Vec3f(0.0f), Vec3f(1.0f, 0.0f, 0.0f))
+                                           : EmitConstant(Vec3f(cFallback.x, 0.0f, 0.0f));
+        const int32_t yTerm = (yNode >= 0) ? EmitMath(1u, EmitExtractChannel(yNode, 0), -1, -1,
+                                                      Vec3f(0.0f), Vec3f(0.0f, 1.0f, 0.0f))
+                                           : EmitConstant(Vec3f(0.0f, cFallback.y, 0.0f));
+        const int32_t zTerm = (zNode >= 0) ? EmitMath(1u, EmitExtractChannel(zNode, 0), -1, -1,
+                                                      Vec3f(0.0f), Vec3f(0.0f, 0.0f, 1.0f))
+                                           : EmitConstant(Vec3f(0.0f, 0.0f, cFallback.z));
+        const int32_t xy = EmitMath(0u, xTerm, yTerm, -1, Vec3f(0.0f), Vec3f(0.0f));
+        return EmitMath(0u, xy, zTerm, -1, Vec3f(0.0f), Vec3f(0.0f));
+    }
+
+    int32_t EmitColorRamp(int32_t inTNode, const std::vector<GpuColorRampStop>& stops,
+                          uint32_t mode = 0u, float p0 = 0.0f, float p1 = 1.0f) {
+        if (rampStops_ == nullptr || stops.empty()) return -1;
+        const uint32_t start = static_cast<uint32_t>(rampStops_->size());
+        rampStops_->insert(rampStops_->end(), stops.begin(), stops.end());
+        GpuProceduralNode n{};
+        n.type = static_cast<uint32_t>(ProceduralNodeType::kColorRamp);
+        n.inputA = inTNode;
+        n.rampStart = start;
+        n.rampCount = static_cast<uint32_t>(stops.size());
+        n.mode = mode;
+        n.param0 = p0;
+        n.param1 = p1;
+        return PushNode(n);
+    }
+
+    int32_t EmitMix(int32_t inA, int32_t inB, int32_t inFac, const Vec3f& cA, const Vec3f& cB,
+                    float fac = 0.5f, uint32_t mode = 0u) {
+        GpuProceduralNode n{};
+        n.type = static_cast<uint32_t>(ProceduralNodeType::kMix);
+        n.inputA = inA;
+        n.inputB = inB;
+        n.inputC = inFac;
+        n.colorA = cA;
+        n.colorB = cB;
+        n.param0 = fac;
+        n.mode = mode;
+        return PushNode(n);
+    }
+
+    int32_t EmitDotPattern(int32_t inUvNode, const Vec2f& scale, const Vec2f& offset,
+                           int32_t insideNode, const Vec3f& insideC, int32_t outsideNode,
+                           const Vec3f& outsideC) {
+        int32_t uvBase = (inUvNode >= 0) ? inUvNode : EmitCoord(2u);
+        int32_t uvScaled =
+            (std::fabs(scale.x - 1.0f) > 1e-5f || std::fabs(scale.y - 1.0f) > 1e-5f ||
+             std::fabs(offset.x) > 1e-5f || std::fabs(offset.y) > 1e-5f)
+                ? EmitUvTransform(uvBase, scale, 0.0f, offset)
+                : uvBase;
+        GpuProceduralNode vor{};
+        vor.type = static_cast<uint32_t>(ProceduralNodeType::kVoronoi3D);
+        vor.inputA = uvScaled;
+        vor.scale = 1.0f;
+        vor.offset = Vec3f(0.0f, 0.0f, 0.5f);
+        vor.mode = 0u;
+        vor.param1 = 0.0f;
+        vor.colorA = Vec3f(0.0f);
+        vor.colorB = Vec3f(1.0f);
+        vor.coordSpace = static_cast<uint32_t>(ProceduralCoordSpace::kUv);
+        int32_t distNode = PushNode(vor);
+        int32_t maskNode = EmitMath(11u, distNode, -1, -1, Vec3f(0.0f), Vec3f(0.0f), 0.36f, 0.30f);
+        return EmitMix(outsideNode, insideNode, maskNode, outsideC, insideC, 0.5f, 0u);
+    }
+
+private:
+    std::vector<GpuProceduralNode>* nodes_ = nullptr;
+    std::vector<GpuColorRampStop>* rampStops_ = nullptr;
+    std::array<int32_t, 6> coordCache_{};
+};
 
 inline std::string ResolveRelativeAssetPath(const std::string& rawPath,
                                             const std::filesystem::path& baseDir) {
@@ -66,6 +382,23 @@ inline bool ApplyDisplacementBinding(HostTriangleMesh* mesh, const MaterialDispl
                                      const std::filesystem::path& baseDir,
                                      bool recomputeNormals = true) {
     if (mesh == nullptr || disp.mapPath.empty()) return false;
+    if (IsUdimTexturePattern(disp.mapPath)) {
+        std::vector<HostTexture> udimTexs;
+        int32_t uid = -1;
+        std::filesystem::path p(disp.mapPath);
+        if (p.is_relative() && !baseDir.empty()) {
+            uid = LoadUdimTextureFromPattern((baseDir / p).string(), false, &udimTexs);
+        }
+        if (uid < 0) {
+            uid = LoadUdimTextureFromPattern(disp.mapPath, false, &udimTexs);
+        }
+        if (uid < 0 || static_cast<size_t>(uid) >= udimTexs.size()) {
+            return false;
+        }
+        DisplaceMesh(mesh, udimTexs[static_cast<size_t>(uid)],
+                     ToDisplacementOptions(disp, recomputeNormals), &udimTexs);
+        return true;
+    }
     HostTexture dispTex;
     if (!LoadTextureRelativeOrRaw(disp.mapPath, baseDir, false, &dispTex)) {
         return false;
@@ -74,8 +407,8 @@ inline bool ApplyDisplacementBinding(HostTriangleMesh* mesh, const MaterialDispl
     return true;
 }
 
-inline void DisplaceSceneMeshSlice(SceneData* scene, size_t startTri, const HostTexture& dispTex,
-                                   const DisplacementOptions& opts) {
+template <typename DisplaceFn>
+inline void DisplaceSceneMeshSliceWith(SceneData* scene, size_t startTri, DisplaceFn&& fn) {
     if (scene == nullptr || startTri >= scene->mesh.geom.size() ||
         scene->mesh.geom.size() != scene->mesh.shading.size()) {
         return;
@@ -86,7 +419,7 @@ inline void DisplaceSceneMeshSlice(SceneData* scene, size_t startTri, const Host
                       scene->mesh.geom.end());
     slice.shading.assign(scene->mesh.shading.begin() + static_cast<std::ptrdiff_t>(startTri),
                          scene->mesh.shading.end());
-    DisplaceMesh(&slice, dispTex, opts);
+    fn(&slice);
     for (size_t k = 0u; k < sliceN; ++k) {
         scene->mesh.geom[startTri + k] = slice.geom[k];
         scene->mesh.shading[startTri + k] = slice.shading[k];
@@ -106,6 +439,20 @@ inline void DisplaceSceneMeshSlice(SceneData* scene, size_t startTri, const Host
             }
         }
     }
+}
+
+inline void DisplaceSceneMeshSlice(SceneData* scene, size_t startTri, const HostTexture& dispTex,
+                                   const DisplacementOptions& opts) {
+    DisplaceSceneMeshSliceWith(scene, startTri, [&](HostTriangleMesh* slice) {
+        DisplaceMesh(slice, dispTex, opts, &scene->textures);
+    });
+}
+
+inline void DisplaceSceneMeshSliceProcedural(SceneData* scene, size_t startTri, uint32_t matId,
+                                             const DisplacementOptions& opts) {
+    DisplaceSceneMeshSliceWith(scene, startTri, [&](HostTriangleMesh* slice) {
+        DisplaceMeshProcedural(slice, *scene, opts, matId);
+    });
 }
 
 inline void AppendMeshTriangle(HostTriangleMesh* mesh, const Point3f& v0, const Point3f& v1,

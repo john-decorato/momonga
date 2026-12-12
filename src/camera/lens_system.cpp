@@ -353,15 +353,21 @@ bool ParseZemaxLensFile(const std::string& path, std::vector<LensElement>* out, 
     return ParseZemaxLensString(text, out, outStopIndex);
 }
 
+std::optional<uint32_t> TryParseLensPresetName(const std::string& name) {
+    const std::optional<LensPresetId> parsed = TryParseEnumDescriptor(kLensPresetDescriptors, name);
+    if (!parsed.has_value()) return std::nullopt;
+    return static_cast<uint32_t>(*parsed);
+}
+
 bool LoadLensElementsAuto(const std::string& lensFileOrPreset, uint32_t fallbackPresetId,
                           std::vector<LensElement>* out, int* outExplicitStop) {
     if (out == nullptr) return false;
     if (outExplicitStop != nullptr) *outExplicitStop = -1;
 
     if (!lensFileOrPreset.empty()) {
-        uint32_t presetFromName = ParseLensPresetName(lensFileOrPreset);
-        if (presetFromName > 0u) {
-            return LoadLensPresetElements(static_cast<LensPresetId>(presetFromName), out);
+        const std::optional<uint32_t> presetFromName = TryParseLensPresetName(lensFileOrPreset);
+        if (presetFromName.has_value() && *presetFromName > 0u) {
+            return LoadLensPresetElements(static_cast<LensPresetId>(*presetFromName), out);
         }
         std::filesystem::path p(lensFileOrPreset);
         std::error_code ec;

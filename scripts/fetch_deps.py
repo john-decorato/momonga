@@ -36,6 +36,11 @@ MINIPLY_CPP_URL = "https://raw.githubusercontent.com/vilya/miniply/master/minipl
 OPTIX_DEV_TAGS_API = "https://api.github.com/repos/NVIDIA/optix-dev/tags"
 OPTIX_DEV_FALLBACK_URL = "https://github.com/NVIDIA/optix-dev/archive/refs/heads/main.zip"
 
+# Image/texture decoders (libwebp decode-only, basis_universal transcoder + zstd)
+LIBWEBP_URL = "https://github.com/webmproject/libwebp/archive/refs/tags/v1.5.0.zip"
+BASISU_URL = "https://github.com/BinomialLLC/basis_universal/archive/refs/tags/v2_0_2.zip"
+BASISU_FALLBACK_URL = "https://github.com/BinomialLLC/basis_universal/archive/refs/heads/master.zip"
+
 
 def download_file(url: str, dst: Path, force: bool = False) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -184,6 +189,26 @@ def main() -> int:
         extract_zip(optix_zip, optix_dir, flatten_single_root=True)
     else:
         print("[exists] third_party/optix")
+
+    # 9. libwebp v1.5.0 (decode-only webpdecoder)
+    webp_dir = THIRD_PARTY / "libwebp"
+    if not (webp_dir / "CMakeLists.txt").exists():
+        webp_zip = download_file(LIBWEBP_URL, CACHE_DIR / "libwebp-1.5.0.zip")
+        extract_zip(webp_zip, webp_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/libwebp")
+
+    # 10. basis_universal transcoder + zstd (KTX2 / BasisLZ / UASTC / Zstd)
+    basisu_dir = THIRD_PARTY / "basisu"
+    if not (basisu_dir / "transcoder" / "basisu_transcoder.cpp").exists():
+        try:
+            basisu_zip = download_file(BASISU_URL, CACHE_DIR / "basis_universal-v2_0_2.zip")
+        except Exception as exc:
+            print(f"[warn] basis_universal tag download failed ({exc}); using fallback")
+            basisu_zip = download_file(BASISU_FALLBACK_URL, CACHE_DIR / "basis_universal.zip")
+        extract_zip(basisu_zip, basisu_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/basisu")
 
     print("All dependencies ready.")
     return 0

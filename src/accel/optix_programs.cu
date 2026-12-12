@@ -1,11 +1,11 @@
+#include <optix.h>
+
 #include "accel/cwbvh_traversal.cuh"
 #include "accel/optix_launch_params.cuh"
 #include "gpu/wavefront_hit_shade.cuh"
 #include "sampling/sampler.cuh"
 #include "spectral/spectral_eval.cuh"
 #include "spectral/spectrum.cuh"
-
-#include <optix.h>
 
 extern "C" {
 __constant__ pbrt::OptixLaunchParams params;
@@ -340,14 +340,18 @@ extern "C" __global__ void __anyhit__curve_closest() {
 
 extern "C" __global__ void __anyhit__alpha_closest() {
     uint32_t triIdx = ResolveOptixGlobalTriIdx();
-    uint32_t canonicalInstId = (params.twoLevel != 0u)
-                                   ? params.scene.instances[optixGetInstanceId()].instanceId
-                                   : 0xFFFFFFFFu;
+    uint32_t instIdx = (params.twoLevel != 0u) ? optixGetInstanceId() : 0xFFFFFFFFu;
+    uint32_t canonicalInstId =
+        (instIdx != 0xFFFFFFFFu) ? params.scene.instances[instIdx].instanceId : 0xFFFFFFFFu;
     float2 bary = optixGetTriangleBarycentrics();
     uint32_t alphaHash = optixGetPayload_5();
-    AlphaTestData alphaTest{params.scene.triShading, params.scene.materials, params.scene.textures,
-                            params.scene.textureCount, params.scene.instExtRes};
-    if (!PassesAlphaMaskTest(triIdx, bary.x, bary.y, alphaTest, alphaHash, canonicalInstId)) {
+    AlphaTestData alphaTest{params.scene.triShading, params.scene.materials,
+                            params.scene.textures,   params.scene.textureCount,
+                            params.scene.instExtRes, params.scene.texExtRes,
+                            params.scene.procRes};
+    if (!PassesAlphaMaskTest(triIdx, bary.x, bary.y, alphaTest, alphaHash, canonicalInstId,
+                             params.scene.triGeom, instIdx, params.scene.instances,
+                             params.scene.motionRes, optixGetRayTime())) {
         optixIgnoreIntersection();
     }
 }
@@ -498,14 +502,18 @@ extern "C" __global__ void __miss__shadow() {
 
 extern "C" __global__ void __anyhit__alpha_shadow() {
     uint32_t triIdx = ResolveOptixGlobalTriIdx();
-    uint32_t canonicalInstId = (params.twoLevel != 0u)
-                                   ? params.scene.instances[optixGetInstanceId()].instanceId
-                                   : 0xFFFFFFFFu;
+    uint32_t instIdx = (params.twoLevel != 0u) ? optixGetInstanceId() : 0xFFFFFFFFu;
+    uint32_t canonicalInstId =
+        (instIdx != 0xFFFFFFFFu) ? params.scene.instances[instIdx].instanceId : 0xFFFFFFFFu;
     float2 bary = optixGetTriangleBarycentrics();
     uint32_t alphaHash = optixGetPayload_1();
-    AlphaTestData alphaTest{params.scene.triShading, params.scene.materials, params.scene.textures,
-                            params.scene.textureCount, params.scene.instExtRes};
-    if (!PassesAlphaMaskTest(triIdx, bary.x, bary.y, alphaTest, alphaHash, canonicalInstId)) {
+    AlphaTestData alphaTest{params.scene.triShading, params.scene.materials,
+                            params.scene.textures,   params.scene.textureCount,
+                            params.scene.instExtRes, params.scene.texExtRes,
+                            params.scene.procRes};
+    if (!PassesAlphaMaskTest(triIdx, bary.x, bary.y, alphaTest, alphaHash, canonicalInstId,
+                             params.scene.triGeom, instIdx, params.scene.instances,
+                             params.scene.motionRes, optixGetRayTime())) {
         optixIgnoreIntersection();
     } else {
         optixTerminateRay();

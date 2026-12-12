@@ -76,4 +76,16 @@ EnumUiLabels(const std::array<EnumDescriptor<EnumT, MaxAliases>, N>& table) {
     return labels;
 }
 
+template <typename EnumT, size_t MaxAliases, size_t N>
+inline std::string
+FormatEnumCliChoices(const std::array<EnumDescriptor<EnumT, MaxAliases>, N>& table) {
+    std::string out;
+    for (size_t i = 0u; i < N; ++i) {
+        if (table[i].cliName == nullptr || table[i].cliName[0] == '\0') continue;
+        if (!out.empty()) out += ", ";
+        out += table[i].cliName;
+    }
+    return out;
+}
+
 } // namespace pbrt

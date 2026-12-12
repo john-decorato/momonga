@@ -52,6 +52,10 @@ int main(int argc, char** argv) {
     runner.Run("TestP31SubdivDisplaceGpuRenderOracle", TestP31SubdivDisplaceGpuRenderOracle);
     runner.Run("TestP31GpuSkinningAndAnimatedLightsOracle",
                TestP31GpuSkinningAndAnimatedLightsOracle);
+    runner.Run("TestP32TextureFilteringToksvigUdimOracle",
+               TestP32TextureFilteringToksvigUdimOracle);
+    runner.Run("TestP32ProceduralGraphGpuOracle", TestP32ProceduralGraphGpuOracle);
+    runner.Run("TestP32LoaderProceduralRenderGpuOracle", TestP32LoaderProceduralRenderGpuOracle);
 
     return runner.PrintSummaryAndExitCode();
 }

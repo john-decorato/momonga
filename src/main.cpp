@@ -1,5 +1,7 @@
 #include "camera/lens_presets.hpp"
+#include "camera/lens_system.hpp"
 #include "core/cuda_check.cuh"
+#include "core/enum_descriptors.hpp"
 #include "denoise/denoiser.hpp"
 #include "display/image_io.hpp"
 #include "display/preview_window.hpp"
@@ -11,10 +13,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -66,6 +70,19 @@ pbrt::Vec3f ParseVec3Arg(const std::string& val, const char* flag) {
     return pbrt::Vec3f(comps[0], comps[1], comps[2]);
 }
 
+template <typename EnumT, size_t MaxAliases, size_t N>
+EnumT ParseCliEnumStrict(const std::array<pbrt::EnumDescriptor<EnumT, MaxAliases>, N>& table,
+                         const char* flagName, const std::string& rawVal) {
+    const std::optional<EnumT> parsed = pbrt::TryParseEnumDescriptor(table, rawVal);
+    if (!parsed.has_value()) {
+        const std::string choices = pbrt::FormatEnumCliChoices(table);
+        std::fprintf(stderr, "Invalid %s '%s' (expected: %s)\n", flagName, rawVal.c_str(),
+                     choices.c_str());
+        std::exit(EXIT_FAILURE);
+    }
+    return *parsed;
+}
+
 CliOptions ParseArgs(int argc, char** argv) {
     CliOptions opt;
     pbrt::LaunchOptions& lo = opt.launch;
@@ -85,7 +102,8 @@ CliOptions ParseArgs(int argc, char** argv) {
             continue;
         }
         if (a == "--subdiv-scheme") {
-            lo.geometryOverrides.subdivScheme = pbrt::ParseSubdivScheme(nextStr("--subdiv-scheme"));
+            lo.geometryOverrides.subdivScheme = ParseCliEnumStrict(
+                pbrt::kSubdivSchemeDescriptors, "--subdiv-scheme", nextStr("--subdiv-scheme"));
             continue;
         }
         if (a == "--adaptive-subdiv") {
@@ -129,7 +147,24 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--benchmark") {
             opt.benchmark = true;
         } else if (a == "--scene") {
-            lo.initialScene = pbrt::ParseSceneName(nextStr("--scene"));
+            const std::string raw = nextStr("--scene");
+            const std::optional<pbrt::BuiltinSceneId> parsed = pbrt::TryParseSceneName(raw);
+            if (!parsed.has_value()) {
+                const std::string choices =
+                    pbrt::FormatEnumCliChoices(pbrt::kBuiltinSceneDescriptors);
+                if (raw.find('/') != std::string::npos || raw.find('\\') != std::string::npos ||
+                    raw.find('.') != std::string::npos) {
+                    std::fprintf(stderr,
+                                 "Invalid --scene '%s' (expected: %s) -- use --file '%s' to load "
+                                 "an external scene file\n",
+                                 raw.c_str(), choices.c_str(), raw.c_str());
+                } else {
+                    std::fprintf(stderr, "Invalid --scene '%s' (expected: %s)\n", raw.c_str(),
+                                 choices.c_str());
+                }
+                std::exit(EXIT_FAILURE);
+            }
+            lo.initialScene = *parsed;
         } else if (a == "--file") {
             lo.sceneFiles.push_back(nextStr("--file"));
         } else if (a == "--camera") {
@@ -222,9 +257,8 @@ CliOptions ParseArgs(int argc, char** argv) {
             lo.enableDenoise = (std::stoi(nextStr("--denoise")) != 0);
             opt.hasDenoiseFlag = true;
         } else if (a == "--denoiser") {
-            lo.denoiserPref =
-                pbrt::ParseEnumDescriptor(pbrt::kDenoiserBackendPrefDescriptors,
-                                          nextStr("--denoiser"), pbrt::DenoiserBackendPref::kAuto);
+            lo.denoiserPref = ParseCliEnumStrict(pbrt::kDenoiserBackendPrefDescriptors,
+                                                 "--denoiser", nextStr("--denoiser"));
         } else if (a == "--restir") {
             rs.enableRestirDI = (std::stoi(nextStr("--restir")) != 0);
             opt.hasRestirFlag = true;
@@ -251,11 +285,19 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--vignette") {
             lo.camera.vignetteStrength = std::stof(nextStr("--vignette"));
         } else if (a == "--lens-preset" || a == "--lens") {
-            lo.camera.lensPresetId = pbrt::ParseLensPresetName(nextStr(a.c_str()));
+            const std::string raw = nextStr(a.c_str());
+            const std::optional<uint32_t> parsed = pbrt::TryParseLensPresetName(raw);
+            if (!parsed.has_value()) {
+                const std::string choices =
+                    pbrt::FormatEnumCliChoices(pbrt::kLensPresetDescriptors);
+                std::fprintf(stderr, "Invalid %s '%s' (expected: %s)\n", a.c_str(), raw.c_str(),
+                             choices.c_str());
+                std::exit(EXIT_FAILURE);
+            }
+            lo.camera.lensPresetId = *parsed;
         } else if (a == "--camera-type") {
-            lo.camera.cameraType =
-                pbrt::ParseEnumDescriptor(pbrt::kCameraTypeDescriptors, nextStr("--camera-type"),
-                                          pbrt::CameraType::kPerspective);
+            lo.camera.cameraType = ParseCliEnumStrict(pbrt::kCameraTypeDescriptors, "--camera-type",
+                                                      nextStr("--camera-type"));
         } else if (a == "--lens-file") {
             lo.camera.lensFile = nextStr("--lens-file");
         } else if (a == "--sensor-width") {
@@ -290,12 +332,20 @@ CliOptions ParseArgs(int argc, char** argv) {
             rs.adaptiveMinSpp =
                 static_cast<uint32_t>(std::max(2, std::stoi(nextStr("--adaptive-min-spp"))));
         } else if (a == "--sampler") {
-            rs.samplerType = pbrt::ParseEnumDescriptor(
-                pbrt::kSamplerTypeDescriptors, nextStr("--sampler"), pbrt::SamplerType::kZSobol);
+            rs.samplerType = ParseCliEnumStrict(pbrt::kSamplerTypeDescriptors, "--sampler",
+                                                nextStr("--sampler"));
         } else if (a == "--sort-rays") {
             rs.sortRays = (std::stoi(nextStr("--sort-rays")) != 0);
         } else if (a == "--backend") {
-            lo.backend = pbrt::ParseBackendName(nextStr("--backend"));
+            const std::string raw = nextStr("--backend");
+            const std::optional<pbrt::RayTraceBackend> parsed = pbrt::TryParseBackendName(raw);
+            if (!parsed.has_value()) {
+                std::fprintf(stderr,
+                             "Invalid --backend '%s' (expected: auto, optix, cwbvh, cwbvh8)\n",
+                             raw.c_str());
+                std::exit(EXIT_FAILURE);
+            }
+            lo.backend = *parsed;
         } else if (a == "--bvh-builder") {
             std::string bb = pbrt::ToLowerAscii(nextStr("--bvh-builder"));
             if (bb != "embree" && bb != "lbvh") {
@@ -343,9 +393,8 @@ CliOptions ParseArgs(int argc, char** argv) {
             lo.lighting.skyAerialScale = std::stof(nextStr("--sky-aerial-scale"));
             lo.lighting.physicalSky = true;
         } else if (a == "--filter") {
-            rs.pixelFilter =
-                pbrt::ParseEnumDescriptor(pbrt::kPixelFilterTypeDescriptors, nextStr("--filter"),
-                                          pbrt::PixelFilterType::kGaussian);
+            rs.pixelFilter = ParseCliEnumStrict(pbrt::kPixelFilterTypeDescriptors, "--filter",
+                                                nextStr("--filter"));
             if (!opt.filterRadiusSpecified) {
                 rs.filterRadius = pbrt::DefaultFilterRadius(rs.pixelFilter);
             }
@@ -361,8 +410,8 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--clamp-indirect") {
             rs.indirectClamp = std::stof(nextStr("--clamp-indirect"));
         } else if (a == "--tonemap") {
-            rs.tonemap = pbrt::ParseEnumDescriptor(pbrt::kTonemapModeDescriptors,
-                                                   nextStr("--tonemap"), pbrt::TonemapMode::kACES);
+            rs.tonemap = ParseCliEnumStrict(pbrt::kTonemapModeDescriptors, "--tonemap",
+                                            nextStr("--tonemap"));
         } else if (a == "--exr-multilayer") {
             opt.exrMultilayer = true;
         } else if (a == "--fog-density") {
@@ -370,7 +419,9 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--fog-g") {
             lo.lighting.fogG = std::stof(nextStr("--fog-g"));
         } else if (a == "--fog-phase") {
-            lo.lighting.fogPhase = nextStr("--fog-phase");
+            const std::string raw = nextStr("--fog-phase");
+            (void)ParseCliEnumStrict(pbrt::kPhaseFunctionTypeDescriptors, "--fog-phase", raw);
+            lo.lighting.fogPhase = raw;
         } else if (a == "--volume") {
             lo.lighting.volumePath = nextStr("--volume");
         } else if (a == "--volume-density") {
@@ -378,7 +429,9 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--volume-g") {
             lo.lighting.volumeG = std::stof(nextStr("--volume-g"));
         } else if (a == "--volume-phase") {
-            lo.lighting.volumePhase = nextStr("--volume-phase");
+            const std::string raw = nextStr("--volume-phase");
+            (void)ParseCliEnumStrict(pbrt::kPhaseFunctionTypeDescriptors, "--volume-phase", raw);
+            lo.lighting.volumePhase = raw;
         } else if (a == "--volume-phase-g2") {
             lo.lighting.volumePhaseG2 = std::stof(nextStr("--volume-phase-g2"));
         } else if (a == "--volume-phase-blend") {
@@ -406,7 +459,8 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--anim-clip") {
             lo.geometryOverrides.animClip = nextStr("--anim-clip");
         } else if (a == "--skinning-mode") {
-            lo.geometryOverrides.skinningMode = pbrt::ParseSkinningMode(nextStr("--skinning-mode"));
+            lo.geometryOverrides.skinningMode = ParseCliEnumStrict(
+                pbrt::kSkinningModeDescriptors, "--skinning-mode", nextStr("--skinning-mode"));
         } else if (a == "--shutter-time") {
             lo.camera.shutterTime = std::stof(nextStr("--shutter-time"));
         } else if (a == "--shutter-open") {

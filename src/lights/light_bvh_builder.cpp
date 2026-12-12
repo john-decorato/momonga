@@ -622,7 +622,7 @@ void BuildTexturedAreaLightDists(const std::vector<HostTexture>& textures,
             continue;
         }
         const HostTexture& tex = textures[l.emissiveTexId];
-        if (!tex.Valid() || tex.width == 0u || tex.height == 0u) {
+        if (!tex.Valid() || (!tex.udim.Active() && (tex.width == 0u || tex.height == 0u))) {
             continue;
         }
 
@@ -649,7 +649,10 @@ void BuildTexturedAreaLightDists(const std::vector<HostTexture>& textures,
                         float b1 = bary.y;
                         float b2 = 1.0f - b0 - b1;
                         Vec2f uv = b0 * l.uv0 + b1 * l.uv1 + b2 * l.uv2;
-                        Vec4f texCol = SampleTextureWrappedHost(tex, uv);
+                        Vec4f texCol =
+                            tex.udim.Active()
+                                ? SampleSceneTextureBilinear(textures, l.emissiveTexId, uv)
+                                : SampleTextureWrappedHost(tex, uv);
                         Vec3f rad = baseRad * Vec3f(texCol.x, texCol.y, texCol.z);
                         cellSum += std::max(0.0, static_cast<double>(Luminance(rad)));
                     }

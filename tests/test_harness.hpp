@@ -153,6 +153,9 @@ bool TestP31HierarchyAndInstanceMasksHostOracle();
 bool TestP31SubdivDisplaceAndLoadersOracle();
 bool TestP31AnimSkinningAndPointersHostOracle();
 bool TestImageDecodeAndSceneTextureCacheHost();
+bool TestP32TextureFormatsAndDdsHost();
+bool TestP32ProceduralGraphHost();
+bool TestP32LoaderProceduralAndTextureWiringHost();
 
 // GPU scene, acceleration, OptiX, volumes, AOV, and denoiser tests (tests/test_gpu_scene_accel.cpp)
 bool TestCWBVHOracleAllScenes();
@@ -172,6 +175,9 @@ bool TestP31ExtraPrimsAndVolScatterOracle();
 bool TestP31InstancingMasksOverridesAndGpuBvhOracle();
 bool TestP31SubdivDisplaceGpuRenderOracle();
 bool TestP31GpuSkinningAndAnimatedLightsOracle();
+bool TestP32TextureFilteringToksvigUdimOracle();
+bool TestP32ProceduralGraphGpuOracle();
+bool TestP32LoaderProceduralRenderGpuOracle();
 
 // GPU integrator, ReSTIR, spectral, guiding/SMS, QMC, and BSDF/SSS oracles
 // (tests/test_gpu_integrators.cpp)

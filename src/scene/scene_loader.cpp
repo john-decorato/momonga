@@ -104,22 +104,8 @@ void RemapTexId(int32_t* texId, int32_t texOffset) {
 }
 
 uint32_t ParsePhaseFunctionName(const std::string& name) {
-    std::string low = name;
-    std::transform(low.begin(), low.end(), low.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (low == "dual-hg" || low == "dual_hg" || low == "dualhg") {
-        return static_cast<uint32_t>(PhaseFunctionType::kDualHenyeyGreenstein);
-    }
-    if (low == "rayleigh") {
-        return static_cast<uint32_t>(PhaseFunctionType::kRayleigh);
-    }
-    if (low == "mie") {
-        return static_cast<uint32_t>(PhaseFunctionType::kMie);
-    }
-    if (low == "hg-draine" || low == "hg_draine" || low == "draine") {
-        return static_cast<uint32_t>(PhaseFunctionType::kHgDraine);
-    }
-    return static_cast<uint32_t>(PhaseFunctionType::kHenyeyGreenstein);
+    return static_cast<uint32_t>(ParseEnumDescriptor(kPhaseFunctionTypeDescriptors, name,
+                                                     PhaseFunctionType::kHenyeyGreenstein));
 }
 
 void PromoteTriangleAreaLightEmissionsToMaterials(SceneData* scene) {
@@ -264,6 +250,33 @@ bool AttachGoboTextureToLight(SceneData* scene, GpuPunctualLight* pl, const std:
 
 void FinalizeLoadedScene(SceneData* outScene) {
     if (outScene == nullptr) return;
+    if (outScene->HasProceduralOpacity()) {
+        std::vector<bool> procOpacityMat(outScene->materials.size(), false);
+        for (const HostProceduralMaterialBinding& b : outScene->proceduralBindings) {
+            if (b.matId < outScene->materials.size()) {
+                outScene->materials[b.matId].flags |= kMatFlagProcedural;
+                if (b.channelNode[static_cast<size_t>(ProceduralChannel::kOpacity)] >= 0) {
+                    procOpacityMat[b.matId] = true;
+                    if ((outScene->materials[b.matId].flags &
+                         (kMatFlagAlphaMask | kMatFlagAlphaBlend)) == 0u) {
+                        outScene->materials[b.matId].flags |= kMatFlagAlphaMask;
+                    }
+                }
+            }
+        }
+        auto syncTriAlpha = [&](HostTriangleMesh* m) {
+            for (size_t i = 0; i < m->geom.size() && i < m->shading.size(); ++i) {
+                const uint32_t mid = m->shading[i].matId;
+                if (mid < procOpacityMat.size() && procOpacityMat[mid]) {
+                    m->geom[i].flags |= kTriFlagAlphaMask;
+                }
+            }
+        };
+        syncTriAlpha(&outScene->mesh);
+        for (HostTriangleMesh& bm : outScene->blasMeshes) {
+            syncTriAlpha(&bm);
+        }
+    }
     if (!outScene->HasCamera()) {
         outScene->ActiveCamera() = AutoFrameCamera(*outScene);
     }
@@ -494,14 +507,6 @@ bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sce
     return true;
 }
 
-SkinningMode ParseSkinningMode(const std::string& name) {
-    return ParseEnumDescriptor(kSkinningModeDescriptors, name, SkinningMode::kLinearBlend);
-}
-
-SubdivScheme ParseSubdivScheme(const std::string& name) {
-    return ParseEnumDescriptor(kSubdivSchemeDescriptors, name, SubdivScheme::kCatmullClark);
-}
-
 void ApplySceneAnimationOverrides(SceneData* scene, const SceneGeometryCliOverrides& ov) {
     if (scene == nullptr) return;
     scene->animation.skinningMode = ov.skinningMode;
@@ -536,11 +541,33 @@ bool ApplySceneGeometryOverrides(SceneData* scene, const SceneGeometryCliOverrid
     const bool doSubdiv =
         (scheme != SubdivScheme::kNone) && (ov.subdivLevels > 0u || ov.adaptiveSubdiv);
     const bool doDisp = !ov.displacementMap.empty();
-    if (!doSubdiv && !doDisp) return true;
+    bool doProcDisp = false;
+    if (!doDisp) {
+        for (const HostProceduralMaterialBinding& b : scene->proceduralBindings) {
+            if (b.channelNode[static_cast<size_t>(ProceduralChannel::kDisplacement)] >= 0 &&
+                !b.displacementApplied) {
+                doProcDisp = true;
+                break;
+            }
+        }
+    }
+    if (!doSubdiv && !doDisp && !doProcDisp) return true;
 
     HostTexture dispTex;
+    std::vector<HostTexture> udimDispTextures;
+    const std::vector<HostTexture>* dispTexPool = &scene->textures;
     if (doDisp) {
-        if (!LoadTextureFromFile(ov.displacementMap, false, &dispTex) || !dispTex.Valid()) {
+        if (IsUdimTexturePattern(ov.displacementMap)) {
+            const int32_t udimId =
+                LoadUdimTextureFromPattern(ov.displacementMap, false, &udimDispTextures);
+            if (udimId < 0 || static_cast<size_t>(udimId) >= udimDispTextures.size()) {
+                std::fprintf(stderr, "[SceneLoader] Failed to load UDIM displacement map '%s'\n",
+                             ov.displacementMap.c_str());
+                return false;
+            }
+            dispTex = udimDispTextures[static_cast<size_t>(udimId)];
+            dispTexPool = &udimDispTextures;
+        } else if (!LoadTextureFromFile(ov.displacementMap, false, &dispTex) || !dispTex.Valid()) {
             std::fprintf(stderr, "[SceneLoader] Failed to load displacement map '%s'\n",
                          ov.displacementMap.c_str());
             return false;
@@ -576,7 +603,14 @@ bool ApplySceneGeometryOverrides(SceneData* scene, const SceneGeometryCliOverrid
             *mesh = SubdivideMesh(*mesh, sOpts);
         }
         if (doDisp) {
-            DisplaceMesh(mesh, dispTex, dOpts);
+            DisplaceMesh(mesh, dispTex, dOpts, dispTexPool);
+        } else if (doProcDisp) {
+            for (const HostProceduralMaterialBinding& b : scene->proceduralBindings) {
+                if (b.channelNode[static_cast<size_t>(ProceduralChannel::kDisplacement)] >= 0 &&
+                    !b.displacementApplied) {
+                    DisplaceMeshProcedural(mesh, *scene, dOpts, b.matId);
+                }
+            }
         }
     };
 
@@ -593,6 +627,77 @@ bool ApplySceneGeometryOverrides(SceneData* scene, const SceneGeometryCliOverrid
 
     RefreshSceneAreaLights(scene);
     return true;
+}
+
+uint32_t AppendMaterialXResult(SceneData* scene, const MaterialXResult& mres) {
+    if (scene == nullptr) return 0u;
+    const int32_t texOffset = static_cast<int32_t>(scene->textures.size());
+    const uint32_t newMatId = static_cast<uint32_t>(scene->materials.size());
+    const int32_t procOffset = static_cast<int32_t>(scene->proceduralNodes.size());
+    const uint32_t rampOffset = static_cast<uint32_t>(scene->proceduralRampStops.size());
+
+    for (HostTexture tex : mres.textures) {
+        for (int32_t& tid : tex.udim.tileTexIds) {
+            RemapTexId(&tid, texOffset);
+        }
+        scene->textures.push_back(std::move(tex));
+    }
+
+    GpuMaterial gm = mres.material;
+    RemapMaterialTextureIds(&gm, texOffset, procOffset);
+    GpuMaterialExt ext = mres.materialExt;
+    RemapMaterialExtTextureIds(&ext, texOffset);
+    if (MaterialExtHasNonDefault(ext)) {
+        gm.flags |= kMatFlagHasExt;
+    }
+
+    std::vector<GpuMaterial> extras = mres.extraMaterials;
+    if (!extras.empty()) {
+        const uint32_t extraBase = newMatId + 1u;
+        if (gm.layerBottomMatId != 0xFFFFFFFFu) {
+            gm.layerBottomMatId += extraBase;
+        }
+        for (GpuMaterial& em : extras) {
+            RemapMaterialTextureIds(&em, texOffset, procOffset);
+            if (em.layerBottomMatId != 0xFFFFFFFFu) {
+                em.layerBottomMatId += extraBase;
+            }
+        }
+    }
+    if (ext.mixMatId0 < 1u + extras.size() &&
+        static_cast<MaterialType>(gm.type) == MaterialType::kMix) {
+        ext.mixMatId0 += newMatId;
+    }
+    if (ext.mixMatId1 < 1u + extras.size() &&
+        static_cast<MaterialType>(gm.type) == MaterialType::kMix) {
+        ext.mixMatId1 += newMatId;
+    }
+
+    const uint32_t id = scene->AddMaterial(gm, &ext);
+    for (const GpuMaterial& em : extras) {
+        scene->AddMaterial(em);
+    }
+
+    scene->proceduralRampStops.insert(scene->proceduralRampStops.end(),
+                                      mres.proceduralRampStops.begin(),
+                                      mres.proceduralRampStops.end());
+    for (GpuProceduralNode pn : mres.proceduralNodes) {
+        RemapProceduralNodeOffsets(&pn, procOffset, texOffset, rampOffset);
+        scene->proceduralNodes.push_back(pn);
+    }
+    for (HostProceduralMaterialBinding pb : mres.proceduralBindings) {
+        RemapProceduralBindingOffsets(&pb, newMatId, procOffset);
+        if (pb.matId < scene->materials.size()) {
+            scene->materials[pb.matId].flags |= kMatFlagProcedural;
+            if (pb.channelNode[static_cast<size_t>(ProceduralChannel::kOpacity)] >= 0 &&
+                (scene->materials[pb.matId].flags & (kMatFlagAlphaMask | kMatFlagAlphaBlend)) ==
+                    0u) {
+                scene->materials[pb.matId].flags |= kMatFlagAlphaMask;
+            }
+        }
+        scene->proceduralBindings.push_back(pb);
+    }
+    return id;
 }
 
 bool LoadSceneFromFile(const std::string& path, SceneData* outScene) {
@@ -643,20 +748,18 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     const bool targetHadMotion = sceneHasMotion(*targetScene);
     const bool partHasMotion = sceneHasMotion(part);
 
+    for (HostTexture& tex : part.textures) {
+        for (int32_t& tid : tex.udim.tileTexIds) {
+            RemapTexId(&tid, texOffset);
+        }
+    }
     targetScene->textures.insert(targetScene->textures.end(),
                                  std::make_move_iterator(part.textures.begin()),
                                  std::make_move_iterator(part.textures.end()));
 
     targetScene->materials.reserve(targetScene->materials.size() + part.materials.size());
     for (GpuMaterial m : part.materials) {
-        RemapTexId(&m.albedoTexId, texOffset);
-        RemapTexId(&m.roughMetalTexId, texOffset);
-        RemapTexId(&m.specularTexId, texOffset);
-        RemapTexId(&m.bumpTexId, texOffset);
-        RemapTexId(&m.normalTexId, texOffset);
-        RemapTexId(&m.emissiveTexId, texOffset);
-        RemapTexId(&m.extraTexId, texOffset);
-        RemapTexId(&m.proceduralNodeIdx, procOffset);
+        RemapMaterialTextureIds(&m, texOffset, procOffset);
         if (m.layerBottomMatId != 0xFFFFFFFFu) {
             m.layerBottomMatId += matOffset;
         }
@@ -670,20 +773,7 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
         }
         for (size_t i = 0; i < part.materials.size(); ++i) {
             GpuMaterialExt ext = (i < part.materialExt.size()) ? part.materialExt[i] : defExt;
-            RemapTexId(&ext.coatTexId, texOffset);
-            RemapTexId(&ext.coatRoughTexId, texOffset);
-            RemapTexId(&ext.coatNormalTexId, texOffset);
-            RemapTexId(&ext.transmissionTexId, texOffset);
-            RemapTexId(&ext.sheenColorTexId, texOffset);
-            RemapTexId(&ext.sheenRoughTexId, texOffset);
-            RemapTexId(&ext.thicknessTexId, texOffset);
-            RemapTexId(&ext.iridescenceTexId, texOffset);
-            RemapTexId(&ext.iridescenceThickTexId, texOffset);
-            RemapTexId(&ext.anisotropyTexId, texOffset);
-            RemapTexId(&ext.roughnessUTexId, texOffset);
-            RemapTexId(&ext.roughnessVTexId, texOffset);
-            RemapTexId(&ext.mixAmountTexId, texOffset);
-            RemapTexId(&ext.sssMfpTexId, texOffset);
+            RemapMaterialExtTextureIds(&ext, texOffset);
             RemapTexId(&ext.insideMediumId, medOffset);
             RemapTexId(&ext.outsideMediumId, medOffset);
             if (ext.mixMatId0 < part.materials.size()) ext.mixMatId0 += matOffset;
@@ -877,11 +967,17 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
         if (ap.motionIdx != kInvalidExtraIndex) ap.motionIdx += extraMotionOffset;
         targetScene->analyticPrims.push_back(ap);
     }
+    const uint32_t rampOffset = static_cast<uint32_t>(targetScene->proceduralRampStops.size());
+    targetScene->proceduralRampStops.insert(targetScene->proceduralRampStops.end(),
+                                            part.proceduralRampStops.begin(),
+                                            part.proceduralRampStops.end());
     for (GpuProceduralNode pn : part.proceduralNodes) {
-        RemapTexId(&pn.inputA, procOffset);
-        RemapTexId(&pn.inputB, procOffset);
-        RemapTexId(&pn.texId, texOffset);
+        RemapProceduralNodeOffsets(&pn, procOffset, texOffset, rampOffset);
         targetScene->proceduralNodes.push_back(pn);
+    }
+    for (HostProceduralMaterialBinding pb : part.proceduralBindings) {
+        RemapProceduralBindingOffsets(&pb, matOffset, procOffset);
+        targetScene->proceduralBindings.push_back(pb);
     }
     if (partHasMotion && !targetHadMotion) {
         targetScene->motionTimeStart = part.motionTimeStart;

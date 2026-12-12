@@ -268,7 +268,16 @@ private:
     void EnsureMediumStackAllocated(bool includeShadows);
     void EnsureSpectralAllocated();
     void EnsureRayDiffAllocated(const SceneResource& scene);
+    void EnsureProceduralAllocated(const SceneResource& scene, DeviceSceneView* sceneView);
     void EnsureBloomAllocated(uint32_t pixelCount);
+    DeviceBuffer<float4> dProcScratch_;
+    DeviceBuffer<GpuProceduralResources> dProcResOverride_;
+    DeviceBuffer<GpuProcRawHit> dProcRawHits_;
+    DeviceBuffer<GpuProcShadowIfcState> dProcShadowIfc_;
+    std::unique_ptr<GpuProceduralResources> hostProcResOverride_;
+    const GpuProceduralResources* cachedBaseProcRes_ = nullptr;
+    uint32_t cachedProcScratchStride_ = 0u;
+    uint32_t cachedProcScratchSlots_ = 0u;
     DeviceBuffer<float> bloomBufA_;
     DeviceBuffer<float> bloomBufB_;
     uint32_t bloomAllocatedPixels_ = 0u;

@@ -51,25 +51,66 @@ const cgltf_image* ResolveDdsExtensionImage(const cgltf_data* data, const cgltf_
     return nullptr;
 }
 
+TextureWrap ToGltfTextureWrap(cgltf_wrap_mode mode) {
+    if (mode == cgltf_wrap_mode_clamp_to_edge) return TextureWrap::kClamp;
+    if (mode == cgltf_wrap_mode_mirrored_repeat) return TextureWrap::kMirror;
+    return TextureWrap::kRepeat;
+}
+
+TextureFilter ToGltfTextureFilter(const cgltf_sampler* sampler) {
+    if (sampler == nullptr) return TextureFilter::kLinear;
+    if (sampler->mag_filter == cgltf_filter_type_nearest ||
+        (sampler->mag_filter == cgltf_filter_type_undefined &&
+         (sampler->min_filter == cgltf_filter_type_nearest ||
+          sampler->min_filter == cgltf_filter_type_nearest_mipmap_nearest ||
+          sampler->min_filter == cgltf_filter_type_nearest_mipmap_linear))) {
+        return TextureFilter::kPoint;
+    }
+    return TextureFilter::kLinear;
+}
+
+bool IsTwoChannelNormalTex(const std::vector<HostTexture>& textures, int32_t texId) {
+    if (texId < 0 || static_cast<size_t>(texId) >= textures.size()) return false;
+    const HostTexture& tex = textures[static_cast<size_t>(texId)];
+    if (tex.bcFormat == CompressedTexFormat::kBC5 || tex.bcFormat == CompressedTexFormat::kBC5S) {
+        return true;
+    }
+    if (tex.udim.Active()) {
+        for (int32_t tileId : tex.udim.tileTexIds) {
+            if (tileId >= 0 && static_cast<size_t>(tileId) < textures.size()) {
+                const CompressedTexFormat fmt = textures[static_cast<size_t>(tileId)].bcFormat;
+                if (fmt == CompressedTexFormat::kBC5 || fmt == CompressedTexFormat::kBC5S) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 int32_t LoadImageCached(const std::filesystem::path& baseDir, const cgltf_image* img, bool isSRGB,
-                        TextureWrap wrap, SceneTextureCache& cache, SceneData* out) {
+                        TextureWrap wrapU, TextureWrap wrapV, TextureFilter filter,
+                        TextureMipMode mipMode, SceneTextureCache& cache, SceneData* out) {
     if (img == nullptr || out == nullptr) return -1;
     if (img->buffer_view != nullptr && img->buffer_view->buffer != nullptr &&
         img->buffer_view->buffer->data != nullptr) {
         const auto* bytes =
             static_cast<const uint8_t*>(img->buffer_view->buffer->data) + img->buffer_view->offset;
-        return cache.LoadFromMemory(bytes, img->buffer_view->size, isSRGB, &out->textures, wrap);
+        return cache.LoadFromMemory(bytes, img->buffer_view->size, isSRGB, &out->textures, wrapU,
+                                    wrapV, filter, mipMode);
     }
     if (img->uri != nullptr) {
         std::string decodedUri(img->uri);
         cgltf_decode_uri(decodedUri.data());
         decodedUri.resize(std::strlen(decodedUri.c_str()));
         std::filesystem::path decodedPath = baseDir / decodedUri;
-        int32_t id = cache.LoadFromFile(decodedPath.string(), isSRGB, &out->textures, wrap);
+        int32_t id = cache.LoadFromFile(decodedPath.string(), isSRGB, &out->textures, wrapU, wrapV,
+                                        filter, mipMode);
         if (id >= 0) return id;
         if (decodedUri != img->uri) {
             std::filesystem::path rawPath = baseDir / img->uri;
-            return cache.LoadFromFile(rawPath.string(), isSRGB, &out->textures, wrap);
+            return cache.LoadFromFile(rawPath.string(), isSRGB, &out->textures, wrapU, wrapV,
+                                      filter, mipMode);
         }
     }
     return -1;
@@ -77,22 +118,26 @@ int32_t LoadImageCached(const std::filesystem::path& baseDir, const cgltf_image*
 
 int32_t LoadGltfTexture(const std::filesystem::path& baseDir, const cgltf_data* data,
                         const cgltf_texture* tex, bool isSRGB, SceneTextureCache& cache,
-                        SceneData* out) {
+                        SceneData* out, TextureMipMode mipMode = TextureMipMode::kStandard) {
     if (tex == nullptr) return -1;
     const cgltf_image* ddsImg = ResolveDdsExtensionImage(data, tex);
     const cgltf_image* fallbackImg = tex->image;
     if (ddsImg == nullptr && fallbackImg == nullptr) return -1;
 
-    TextureWrap wrap = TextureWrap::kRepeat;
-    if (tex->sampler != nullptr && tex->sampler->wrap_s == cgltf_wrap_mode_clamp_to_edge) {
-        wrap = TextureWrap::kClamp;
+    TextureWrap wrapU = TextureWrap::kRepeat;
+    TextureWrap wrapV = TextureWrap::kRepeat;
+    if (tex->sampler != nullptr) {
+        wrapU = ToGltfTextureWrap(tex->sampler->wrap_s);
+        wrapV = ToGltfTextureWrap(tex->sampler->wrap_t);
     }
+    const TextureFilter filter = ToGltfTextureFilter(tex->sampler);
 
     if (ddsImg != nullptr) {
-        int32_t ddsId = LoadImageCached(baseDir, ddsImg, isSRGB, wrap, cache, out);
+        int32_t ddsId =
+            LoadImageCached(baseDir, ddsImg, isSRGB, wrapU, wrapV, filter, mipMode, cache, out);
         if (ddsId >= 0) return ddsId;
     }
-    return LoadImageCached(baseDir, fallbackImg, isSRGB, wrap, cache, out);
+    return LoadImageCached(baseDir, fallbackImg, isSRGB, wrapU, wrapV, filter, mipMode, cache, out);
 }
 
 float SampleWrappedTexLum(const HostTexture& tex, const Vec2f& uv) {
@@ -275,6 +320,11 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
         int32_t sgTexId = -1;
         bool useSpecGloss = false;
 
+        const TextureMipMode baseMipMode =
+            (m.alpha_mode == cgltf_alpha_mode_mask || m.alpha_mode == cgltf_alpha_mode_blend)
+                ? TextureMipMode::kPremultipliedAlpha
+                : TextureMipMode::kStandard;
+
         if (m.has_pbr_metallic_roughness) {
             const auto& pbr = m.pbr_metallic_roughness;
             baseColor =
@@ -282,8 +332,8 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
             alphaFactor = pbr.base_color_factor[3];
             metallic = pbr.metallic_factor;
             roughness = pbr.roughness_factor;
-            baseTexId =
-                LoadGltfTexture(baseDir, data, pbr.base_color_texture.texture, true, imgCache, out);
+            baseTexId = LoadGltfTexture(baseDir, data, pbr.base_color_texture.texture, true,
+                                        imgCache, out, baseMipMode);
             rmTexId = LoadGltfTexture(baseDir, data, pbr.metallic_roughness_texture.texture, false,
                                       imgCache, out);
         } else if (m.has_pbr_specular_glossiness) {
@@ -293,14 +343,14 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
             alphaFactor = sg.diffuse_factor[3];
             roughness = Clamp(1.0f - sg.glossiness_factor, 0.02f, 1.0f);
             specColor = Vec3f(sg.specular_factor[0], sg.specular_factor[1], sg.specular_factor[2]);
-            baseTexId =
-                LoadGltfTexture(baseDir, data, sg.diffuse_texture.texture, true, imgCache, out);
+            baseTexId = LoadGltfTexture(baseDir, data, sg.diffuse_texture.texture, true, imgCache,
+                                        out, baseMipMode);
             sgTexId = LoadGltfTexture(baseDir, data, sg.specular_glossiness_texture.texture, true,
                                       imgCache, out);
         }
 
-        int32_t normalTexId =
-            LoadGltfTexture(baseDir, data, m.normal_texture.texture, false, imgCache, out);
+        int32_t normalTexId = LoadGltfTexture(baseDir, data, m.normal_texture.texture, false,
+                                              imgCache, out, TextureMipMode::kNormalToksvig);
         int32_t emissiveTexId =
             LoadGltfTexture(baseDir, data, m.emissive_texture.texture, true, imgCache, out);
 
@@ -393,8 +443,7 @@ bool LoadGltfScene(const std::string& path, SceneData* out) {
         gm.roughMetalTexId = rmTexId;
         gm.normalTexId = normalTexId;
         gm.normalScale = (normalTexId >= 0) ? m.normal_texture.scale : 1.0f;
-        if (normalTexId >= 0 && static_cast<size_t>(normalTexId) < out->textures.size() &&
-            out->textures[normalTexId].bcFormat == CompressedTexFormat::kBC5) {
+        if (IsTwoChannelNormalTex(out->textures, normalTexId)) {
             gm.flags |= kMatFlagNormalTwoChannel;
         }
         gm.emissiveTexId = emissiveTexId;

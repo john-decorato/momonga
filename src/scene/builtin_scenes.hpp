@@ -4,6 +4,7 @@
 #include "scene/scene.hpp"
 
 #include <array>
+#include <optional>
 #include <string>
 
 namespace pbrt {
@@ -25,7 +26,7 @@ inline constexpr std::array<EnumDescriptor<BuiltinSceneId, 2>, 5> kBuiltinSceneD
 }};
 
 SceneData CreateBuiltinScene(BuiltinSceneId id);
-BuiltinSceneId ParseSceneName(const std::string& name);
+std::optional<BuiltinSceneId> TryParseSceneName(const std::string& name);
 const char* SceneIdToName(BuiltinSceneId id);
 
 } // namespace pbrt
