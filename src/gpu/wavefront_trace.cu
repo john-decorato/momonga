@@ -386,6 +386,13 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
         dir = Normalize(camFwd + camRight * cx + camUp * cy);
     }
 
+    if (cam.clipNear > 0.0f) {
+        float tNear = (camType == CameraType::kOrthographic)
+                          ? cam.clipNear
+                          : (cam.clipNear / fmaxf(Dot(dir, camFwd), 1e-4f));
+        orig += dir * tNear;
+    }
+
     uint32_t raySlot = compactCameraRays ? WarpAtomicInc(outRays.count) : (ly * tile.w + lx);
     if (raySlot >= outRays.capacity) return;
 

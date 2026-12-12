@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
                TestP32TextureFilteringToksvigUdimOracle);
     runner.Run("TestP32ProceduralGraphGpuOracle", TestP32ProceduralGraphGpuOracle);
     runner.Run("TestP32LoaderProceduralRenderGpuOracle", TestP32LoaderProceduralRenderGpuOracle);
+    runner.Run("TestP33SceneLoadersRenderGpuOracle", TestP33SceneLoadersRenderGpuOracle);
 
     return runner.PrintSummaryAndExitCode();
 }

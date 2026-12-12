@@ -109,6 +109,7 @@ enum class ProceduralCoordSpace : uint32_t {
     kObjectPref = 0u,
     kWorld = 1u,
     kUv = 2u,
+    kUv1 = 3u,
 };
 
 enum ProceduralGraphFlags : uint32_t {
@@ -224,6 +225,8 @@ struct alignas(16) GpuProceduralResources {
     const uint32_t* triCornerAo = nullptr;
     const uint32_t* instAoOffsets = nullptr;
     float4* scratchSlots = nullptr;
+    const TriVertexExtra* triVertexExtra = nullptr;
+    uint64_t padProcPtr0 = 0u;
     uint32_t opCount = 0u;
     uint32_t rampStopCount = 0u;
     uint32_t graphCount = 0u;
@@ -235,7 +238,7 @@ struct alignas(16) GpuProceduralResources {
     uint32_t hasAo = 0u;
     uint32_t scratchSlotCount = 0u;
 };
-static_assert(sizeof(GpuProceduralResources) == 96u, "GpuProceduralResources must be 96 bytes");
+static_assert(sizeof(GpuProceduralResources) == 112u, "GpuProceduralResources must be 112 bytes");
 static_assert(alignof(GpuProceduralResources) == 16u,
               "GpuProceduralResources must be 16-byte aligned");
 
@@ -1241,9 +1244,10 @@ PBRT_HD void WriteProcReg8(ProcRegBank8* b, uint32_t reg, const Vec4f& v) {
 }
 
 PBRT_HD Point3f SelectCoordSpace(ProceduralCoordSpace coordSpace, const Point3f& pref,
-                                 const Point3f& worldPos, const Vec2f& uv) {
+                                 const Point3f& worldPos, const Vec2f& uv, const Vec2f& uv1) {
     if (coordSpace == ProceduralCoordSpace::kWorld) return worldPos;
     if (coordSpace == ProceduralCoordSpace::kUv) return Point3f(uv.x, uv.y, 0.0f);
+    if (coordSpace == ProceduralCoordSpace::kUv1) return Point3f(uv1.x, uv1.y, 0.0f);
     return pref;
 }
 
@@ -1429,20 +1433,26 @@ PBRT_D_NOINLINE Vec4f EvalProcColorMathDev(const GpuProceduralOp& op,
                                            Vec4f srcC, Normal3f ns, Vec3f wo) {
     return EvalProcColorMathInline(op, procRes, q, hasA, srcA, hasB, srcB, hasC, srcC, ns, wo);
 }
+
+PBRT_D_NOINLINE Vec4f EvalProcImageUvDev(const GpuProceduralOp& op, bool hasA, Vec4f srcA, Vec2f uv,
+                                         float4 uvGrad, const cudaTextureObject_t* gpuTextures,
+                                         uint32_t gpuTextureCount,
+                                         const GpuTextureExtResources* gpuTexExtRes) {
+    return EvalProcImageAndUvTransformInline(op, hasA, srcA, uv, uvGrad, gpuTextures,
+                                             gpuTextureCount, gpuTexExtRes);
+}
 #endif
 
-PBRT_HD Vec4f EvalProceduralOpSingle(const GpuProceduralOp& op, bool hasA, const Vec4f& srcA,
-                                     bool hasB, const Vec4f& srcB, bool hasC, const Vec4f& srcC,
-                                     const GpuProceduralResources* procRes, Point3f pref,
-                                     Point3f worldPos, Normal3f ng, Normal3f objNg,
-                                     const float* instW2o, Normal3f ns, Vec3f wo, Vec2f uv,
-                                     float4 uvGrad, float worldFootprint, float curvature, float ao,
-                                     const cudaTextureObject_t* gpuTextures,
-                                     uint32_t gpuTextureCount,
-                                     const GpuTextureExtResources* gpuTexExtRes
+PBRT_HD Vec4f EvalProceduralOpSingle(
+    const GpuProceduralOp& op, bool hasA, const Vec4f& srcA, bool hasB, const Vec4f& srcB,
+    bool hasC, const Vec4f& srcC, const GpuProceduralResources* procRes, Point3f pref,
+    Point3f worldPos, Normal3f ng, Normal3f objNg, const float* instW2o, Normal3f ns, Vec3f wo,
+    Vec2f uv, Vec2f uv1, float4 uvGrad, float worldFootprint, float curvature, float ao,
+    const cudaTextureObject_t* gpuTextures, uint32_t gpuTextureCount,
+    const GpuTextureExtResources* gpuTexExtRes
 #if !defined(__CUDA_ARCH__)
-                                     ,
-                                     const std::vector<HostTexture>* hostTextures
+    ,
+    const std::vector<HostTexture>* hostTextures
 #endif
 ) {
     auto type = static_cast<ProceduralNodeType>(op.type);
@@ -1452,7 +1462,7 @@ PBRT_HD Vec4f EvalProceduralOpSingle(const GpuProceduralOp& op, bool hasA, const
          nodeSpace == ProceduralCoordSpace::kObjectPref)
             ? ProceduralCoordSpace::kUv
             : nodeSpace;
-    Point3f origC = SelectCoordSpace(effSpace, pref, worldPos, uv);
+    Point3f origC = SelectCoordSpace(effSpace, pref, worldPos, uv, uv1);
     Point3f baseCoord = hasA ? Point3f(srcA.x, srcA.y, srcA.z) : origC;
     Point3f q(baseCoord.x * op.scale + op.offset.x, baseCoord.y * op.scale + op.offset.y,
               baseCoord.z * op.scale + op.offset.z);
@@ -1499,13 +1509,15 @@ PBRT_HD Vec4f EvalProceduralOpSingle(const GpuProceduralOp& op, bool hasA, const
     }
     case ProceduralNodeType::kImage:
     case ProceduralNodeType::kUvTransform:
-        return EvalProcImageAndUvTransformInline(op, hasA, srcA, uv, uvGrad, gpuTextures,
-                                                 gpuTextureCount, gpuTexExtRes
-#if !defined(__CUDA_ARCH__)
-                                                 ,
-                                                 hostTextures
+#if defined(__CUDA_ARCH__)
+        return EvalProcImageUvDev(op, hasA, srcA,
+                                  (effSpace == ProceduralCoordSpace::kUv1) ? uv1 : uv, uvGrad,
+                                  gpuTextures, gpuTextureCount, gpuTexExtRes);
+#else
+        return EvalProcImageAndUvTransformInline(
+            op, hasA, srcA, (effSpace == ProceduralCoordSpace::kUv1) ? uv1 : uv, uvGrad,
+            gpuTextures, gpuTextureCount, gpuTexExtRes, hostTextures);
 #endif
-        );
     case ProceduralNodeType::kColorRamp:
     case ProceduralNodeType::kMix:
     case ProceduralNodeType::kMath:
@@ -1540,6 +1552,9 @@ PBRT_HD Vec4f EvalProceduralOpSingle(const GpuProceduralOp& op, bool hasA, const
         if (op.mode == 3u) return Vec4f(ns.x, ns.y, ns.z, 1.0f);
         if (op.mode == 4u) return Vec4f(ng.x, ng.y, ng.z, 1.0f);
         if (op.mode == 5u) return Vec4f(wo.x, wo.y, wo.z, 1.0f);
+        if (op.mode == 6u || nodeSpace == ProceduralCoordSpace::kUv1) {
+            return Vec4f(uv1.x, uv1.y, 0.0f, 1.0f);
+        }
         return Vec4f(pref.x, pref.y, pref.z, 1.0f);
     }
     default:
@@ -1550,7 +1565,7 @@ PBRT_HD Vec4f EvalProceduralOpSingle(const GpuProceduralOp& op, bool hasA, const
 PBRT_HD Vec4f EvalProceduralSubgraphRange(
     const GpuProceduralResources* procRes, uint32_t opStart, uint32_t opCount,
     uint32_t liveRegCount, int32_t outReg, uint32_t threadSlot, Point3f pref, Point3f worldPos,
-    Normal3f ng, Normal3f objNg, const float* instW2o, Normal3f ns, Vec3f wo, Vec2f uv,
+    Normal3f ng, Normal3f objNg, const float* instW2o, Normal3f ns, Vec3f wo, Vec2f uv, Vec2f uv1,
     float4 uvGrad, float worldFootprint, float curvature, float ao,
     const cudaTextureObject_t* gpuTextures, uint32_t gpuTextureCount,
     const GpuTextureExtResources* gpuTexExtRes, ProcRegBank8* outSmallBank
@@ -1622,14 +1637,15 @@ PBRT_HD Vec4f EvalProceduralSubgraphRange(
         Vec4f vB = hasB ? readReg(rB) : Vec4f();
         Vec4f vC = hasC ? readReg(rC) : Vec4f();
 
-        Vec4f res = EvalProceduralOpSingle(
-            op, hasA, vA, hasB, vB, hasC, vC, procRes, pref, worldPos, ng, objNg, instW2o, ns, wo,
-            uv, uvGrad, worldFootprint, curvature, ao, gpuTextures, gpuTextureCount, gpuTexExtRes
+        Vec4f res =
+            EvalProceduralOpSingle(op, hasA, vA, hasB, vB, hasC, vC, procRes, pref, worldPos, ng,
+                                   objNg, instW2o, ns, wo, uv, uv1, uvGrad, worldFootprint,
+                                   curvature, ao, gpuTextures, gpuTextureCount, gpuTexExtRes
 #if !defined(__CUDA_ARCH__)
-            ,
-            hostTextures
+                                   ,
+                                   hostTextures
 #endif
-        );
+            );
         if (dst != 0xFFu) {
             writeReg(dst, res);
         }
@@ -1693,7 +1709,7 @@ PBRT_D float LookupProceduralTriAoDev(const GpuProceduralResources* procRes, uin
 
 PBRT_D float EvalProceduralOpacityDev(const GpuProceduralResources* procRes, uint32_t matId,
                                       Point3f pref, Point3f worldPos, Normal3f ng, Normal3f objNg,
-                                      const float* instW2o, Vec2f uv,
+                                      const float* instW2o, Vec2f uv, Vec2f uv1,
                                       const cudaTextureObject_t* gpuTextures,
                                       uint32_t gpuTextureCount,
                                       const GpuTextureExtResources* gpuTexExtRes,
@@ -1715,7 +1731,7 @@ PBRT_D float EvalProceduralOpacityDev(const GpuProceduralResources* procRes, uin
     ProcRegBank8 bank;
     Vec4f v = EvalProceduralSubgraphRange(procRes, desc.opacityOpStart, desc.opacityOpCount,
                                           desc.liveRegCount, desc.opacityOutReg, threadSlot, pref,
-                                          worldPos, ng, objNg, instW2o, ng, ng, uv,
+                                          worldPos, ng, objNg, instW2o, ng, ng, uv, uv1,
                                           make_float4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f, 0.0f, 1.0f,
                                           gpuTextures, gpuTextureCount, gpuTexExtRes, &bank);
     float alpha = ((desc.flags & kProcGraphFlagOpacityAlphaW) != 0u) ? v.w : v.x;
@@ -1729,6 +1745,7 @@ PBRT_D float EvalProceduralOpacityDev(const GpuProceduralResources* procRes, uin
     (void)objNg;
     (void)instW2o;
     (void)uv;
+    (void)uv1;
     (void)gpuTextures;
     (void)gpuTextureCount;
     (void)gpuTexExtRes;
@@ -1754,13 +1771,18 @@ struct ProcShaderHitCtx {
     uint32_t dpduOct;
     uint32_t matId;
     uint32_t threadSlot;
-    uint8_t hasTangent;
-    uint8_t hasInst;
+    Vec2f uv1;
     Vec3f e1World;
     Vec3f e2World;
     Vec2f duv1;
     Vec2f duv2;
     float w2o[12];
+    uint8_t hasTangent;
+    uint8_t hasInst;
+    uint16_t padCtx0 = 0u;
+    uint32_t padCtx1 = 0u;
+    uint32_t padCtx2 = 0u;
+    uint32_t padCtx3 = 0u;
 };
 
 PBRT_D_NOINLINE void EvalProceduralMaterialToResolvedDev(const GpuProceduralResources* procRes,
@@ -1790,6 +1812,7 @@ PBRT_D_NOINLINE void EvalProceduralMaterialToResolvedDev(const GpuProceduralReso
     const Normal3f objNg = ctx->objNg;
     const Vec3f wo = ctx->wo;
     const Vec2f uv = ctx->uv;
+    const Vec2f uv1 = ctx->uv1;
     const float4 uvGrad = ctx->uvGrad;
     const float worldFootprint = ctx->worldFootprint;
     const float curv = ctx->curv;
@@ -1844,7 +1867,7 @@ PBRT_D_NOINLINE void EvalProceduralMaterialToResolvedDev(const GpuProceduralReso
 
         Vec4f res = EvalProceduralSubgraphRange(
             procRes, opStart, opCount, desc.liveRegCount, outReg, threadSlot, evalPref, evalP, ng,
-            objNg, w2oPtr, ns, wo, evalUv, uvGrad, worldFootprint, curv, ao, gpuTextures,
+            objNg, w2oPtr, ns, wo, evalUv, uv1, uvGrad, worldFootprint, curv, ao, gpuTextures,
             gpuTextureCount, gpuTexExtRes, &bank);
 
         if (pass == 0) {

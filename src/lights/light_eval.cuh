@@ -767,13 +767,18 @@ PBRT_HD_NOINLINE Vec3f EvalPhotometricProfile(const GpuPunctualLight& light,
                                               const Vec3f& dirFromLight,
                                               const cudaTextureObject_t* textures,
                                               uint32_t textureCount) {
+    Vec2f uv(0.0f, 0.0f);
+    if ((light.flags & kPunctualFlagGobo) != 0u) {
+        if (!EvalPhotometricUV(light, dirFromLight, &uv)) {
+            return Vec3f(0.0f);
+        }
+    }
 #if defined(__CUDA_ARCH__)
     int32_t texId = light.ProfileTexId();
     if (texId < 0 || textures == nullptr || static_cast<uint32_t>(texId) >= textureCount) {
         return Vec3f(1.0f);
     }
-    Vec2f uv(0.0f, 0.0f);
-    if (!EvalPhotometricUV(light, dirFromLight, &uv)) {
+    if ((light.flags & kPunctualFlagGobo) == 0u && !EvalPhotometricUV(light, dirFromLight, &uv)) {
         return Vec3f(0.0f);
     }
     if ((light.flags & kPunctualFlagScalarProfile) != 0u) {
@@ -783,8 +788,6 @@ PBRT_HD_NOINLINE Vec3f EvalPhotometricProfile(const GpuPunctualLight& light,
     float4 c = tex2D<float4>(textures[texId], uv.x, uv.y);
     return Vec3f(c.x, c.y, c.z);
 #else
-    (void)light;
-    (void)dirFromLight;
     (void)textures;
     (void)textureCount;
     return Vec3f(1.0f);

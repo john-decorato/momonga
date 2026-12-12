@@ -41,6 +41,17 @@ LIBWEBP_URL = "https://github.com/webmproject/libwebp/archive/refs/tags/v1.5.0.z
 BASISU_URL = "https://github.com/BinomialLLC/basis_universal/archive/refs/tags/v2_0_2.zip"
 BASISU_FALLBACK_URL = "https://github.com/BinomialLLC/basis_universal/archive/refs/heads/master.zip"
 
+PUGIXML_URL = "https://github.com/zeux/pugixml/archive/refs/tags/v1.16.zip"
+PUGIXML_FALLBACK_URL = "https://github.com/zeux/pugixml/archive/refs/tags/v1.15.zip"
+MESHOPT_URL = "https://github.com/zeux/meshoptimizer/archive/refs/tags/v1.3.zip"
+MESHOPT_FALLBACK_URL = "https://github.com/zeux/meshoptimizer/archive/refs/tags/v0.22.zip"
+DRACO_URL = "https://github.com/google/draco/archive/refs/tags/1.5.9.zip"
+DRACO_FALLBACK_URL = "https://github.com/google/draco/archive/refs/tags/1.5.7.zip"
+LIGHTUSD_URL = "https://github.com/lighttransport/LightUSD/archive/refs/tags/v1.0.0.zip"
+LIGHTUSD_FALLBACK_URL = "https://github.com/lighttransport/LightUSD/archive/refs/heads/release.zip"
+UFBX_URL = "https://github.com/ufbx/ufbx/archive/refs/tags/v0.23.1.zip"
+UFBX_FALLBACK_URL = "https://github.com/ufbx/ufbx/archive/refs/heads/master.zip"
+
 
 def download_file(url: str, dst: Path, force: bool = False) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
@@ -209,6 +220,61 @@ def main() -> int:
         extract_zip(basisu_zip, basisu_dir, flatten_single_root=True)
     else:
         print("[exists] third_party/basisu")
+
+    pugixml_dir = THIRD_PARTY / "pugixml"
+    if not (pugixml_dir / "src" / "pugixml.cpp").exists():
+        try:
+            pugixml_zip = download_file(PUGIXML_URL, CACHE_DIR / "pugixml-v1.16.zip")
+        except Exception as exc:
+            print(f"[warn] pugixml v1.16 download failed ({exc}); using fallback")
+            pugixml_zip = download_file(PUGIXML_FALLBACK_URL, CACHE_DIR / "pugixml-v1.15.zip")
+        extract_zip(pugixml_zip, pugixml_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/pugixml")
+
+    meshopt_dir = THIRD_PARTY / "meshoptimizer"
+    if not (meshopt_dir / "src" / "vertexcodec.cpp").exists():
+        try:
+            meshopt_zip = download_file(MESHOPT_URL, CACHE_DIR / "meshoptimizer-v1.3.zip")
+        except Exception as exc:
+            print(f"[warn] meshoptimizer v1.3 download failed ({exc}); using fallback")
+            meshopt_zip = download_file(MESHOPT_FALLBACK_URL, CACHE_DIR / "meshoptimizer-v0.22.zip")
+        extract_zip(meshopt_zip, meshopt_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/meshoptimizer")
+
+    draco_dir = THIRD_PARTY / "draco"
+    if not (draco_dir / "CMakeLists.txt").exists():
+        try:
+            draco_zip = download_file(DRACO_URL, CACHE_DIR / "draco-1.5.9.zip")
+        except Exception as exc:
+            print(f"[warn] draco 1.5.9 download failed ({exc}); using fallback")
+            draco_zip = download_file(DRACO_FALLBACK_URL, CACHE_DIR / "draco-1.5.7.zip")
+        extract_zip(draco_zip, draco_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/draco")
+
+    lightusd_dir = THIRD_PARTY / "lightusd"
+    if not (lightusd_dir / "CMakeLists.txt").exists():
+        try:
+            lightusd_zip = download_file(LIGHTUSD_URL, CACHE_DIR / "lightusd-v1.0.0.zip")
+        except Exception as exc:
+            print(f"[warn] LightUSD v1.0.0 download failed ({exc}); using fallback")
+            lightusd_zip = download_file(LIGHTUSD_FALLBACK_URL, CACHE_DIR / "lightusd-release.zip")
+        extract_zip(lightusd_zip, lightusd_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/lightusd")
+
+    ufbx_dir = THIRD_PARTY / "ufbx"
+    if not (ufbx_dir / "ufbx.c").exists():
+        try:
+            ufbx_zip = download_file(UFBX_URL, CACHE_DIR / "ufbx-v0.23.1.zip")
+        except Exception as exc:
+            print(f"[warn] ufbx v0.23.1 download failed ({exc}); using fallback")
+            ufbx_zip = download_file(UFBX_FALLBACK_URL, CACHE_DIR / "ufbx-master.zip")
+        extract_zip(ufbx_zip, ufbx_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/ufbx")
 
     print("All dependencies ready.")
     return 0

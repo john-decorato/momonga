@@ -751,7 +751,9 @@ PBRT_D_NOINLINE void ApplyMaterialExtTextures(const DeviceSceneView& scene,
     if (matExt->iridescenceThickTexId >= 0 &&
         static_cast<uint32_t>(matExt->iridescenceThickTexId) < scene.textureCount) {
         float4 t = SampleTexGradDev(scene, matExt->iridescenceThickTexId, uv.x, uv.y, uvGrad);
-        matOut->iridescenceThicknessNm = fmaxf(0.0f, matOut->iridescenceThicknessNm * t.y);
+        matOut->iridescenceThicknessNm =
+            fmaxf(0.0f, Lerp(Clamp(t.y, 0.0f, 1.0f), matExt->iridescenceThicknessMinNm,
+                             matOut->iridescenceThicknessNm));
     }
     if (matExt->roughnessUTexId >= 0 &&
         static_cast<uint32_t>(matExt->roughnessUTexId) < scene.textureCount) {
@@ -763,28 +765,64 @@ PBRT_D_NOINLINE void ApplyMaterialExtTextures(const DeviceSceneView& scene,
         float4 t = SampleTexGradDev(scene, matExt->roughnessVTexId, uv.x, uv.y, uvGrad);
         matOut->roughnessV = fmaxf(0.02f, matOut->roughnessV * t.y);
     }
-    if (matExt->anisotropyTexId >= 0 &&
-        static_cast<uint32_t>(matExt->anisotropyTexId) < scene.textureCount &&
-        dpduOctOut != nullptr) {
-        float4 t = SampleTexGradDev(scene, matExt->anisotropyTexId, uv.x, uv.y, uvGrad);
-        Vec2f dir(t.x * 2.0f - 1.0f, t.y * 2.0f - 1.0f);
-        float len = sqrtf(dir.x * dir.x + dir.y * dir.y);
-        if (len > 1e-5f) {
-            dir.x /= len;
-            dir.y /= len;
+    bool hasAnisoTex = (matExt->anisotropyTexId >= 0 &&
+                        static_cast<uint32_t>(matExt->anisotropyTexId) < scene.textureCount);
+    if (hasAnisoTex || (matExt->anisotropyRotation != 0.0f && dpduOctOut != nullptr)) {
+        Vec2f dir(1.0f, 0.0f);
+        bool hasDir = (matExt->anisotropyRotation != 0.0f);
+        if (hasAnisoTex) {
+            float4 t = SampleTexGradDev(scene, matExt->anisotropyTexId, uv.x, uv.y, uvGrad);
+            Vec2f tDir(t.x * 2.0f - 1.0f, t.y * 2.0f - 1.0f);
+            float len = sqrtf(tDir.x * tDir.x + tDir.y * tDir.y);
+            if (len > 1e-5f) {
+                dir = Vec2f(tDir.x / len, tDir.y / len);
+                hasDir = true;
+            }
+            float b = Clamp(t.z, 0.0f, 1.0f);
+            float rU2 = matOut->roughness * matOut->roughness;
+            float rV2 = matOut->roughnessV * matOut->roughnessV;
+            matOut->roughness = Clamp(sqrtf(fmaxf(0.0f, Lerp(b * b, rV2, rU2))), 0.02f, 1.0f);
+        }
+        if (hasDir && dpduOctOut != nullptr) {
+            if (matExt->anisotropyRotation != 0.0f) {
+                float c = cosf(matExt->anisotropyRotation);
+                float s = sinf(matExt->anisotropyRotation);
+                dir = Vec2f(dir.x * c - dir.y * s, dir.x * s + dir.y * c);
+            }
             Frame tf = Frame::FromZAndTangent(ns, DecodeOctUnit(*dpduOctOut));
             *dpduOctOut = EncodeOctUnit(Normalize(dir.x * tf.x + dir.y * tf.y));
         }
-    } else if (matExt->anisotropyRotation != 0.0f && dpduOctOut != nullptr) {
-        Frame tf = Frame::FromZAndTangent(ns, DecodeOctUnit(*dpduOctOut));
-        float c = cosf(matExt->anisotropyRotation);
-        float s = sinf(matExt->anisotropyRotation);
-        *dpduOctOut = EncodeOctUnit(Normalize(c * tf.x + s * tf.y));
     }
     if (matExt->sssMfpTexId >= 0 &&
         static_cast<uint32_t>(matExt->sssMfpTexId) < scene.textureCount) {
         float4 t = SampleTexGradDev(scene, matExt->sssMfpTexId, uv.x, uv.y, uvGrad);
         matOut->sssMeanFreePath *= Vec3f(fmaxf(1e-3f, t.x), fmaxf(1e-3f, t.y), fmaxf(1e-3f, t.z));
+    }
+    if (matExt->occlusionTexId >= 0 &&
+        static_cast<uint32_t>(matExt->occlusionTexId) < scene.textureCount) {
+        float4 t = SampleTexGradDev(scene, matExt->occlusionTexId, uv.x, uv.y, uvGrad);
+        matOut->albedo *=
+            Lerp(Clamp(matExt->occlusionStrength, 0.0f, 1.0f), 1.0f, Clamp(t.x, 0.0f, 1.0f));
+    }
+    if (matExt->specularFactorTexId >= 0 &&
+        static_cast<uint32_t>(matExt->specularFactorTexId) < scene.textureCount) {
+        float4 t = SampleTexGradDev(scene, matExt->specularFactorTexId, uv.x, uv.y, uvGrad);
+        matOut->specularFactor = Clamp(matOut->specularFactor * t.w, 0.0f, 1.0f);
+    }
+    if (extOut != nullptr) {
+        if (matExt->diffuseTransmissionTexId >= 0 &&
+            static_cast<uint32_t>(matExt->diffuseTransmissionTexId) < scene.textureCount) {
+            float4 t =
+                SampleTexGradDev(scene, matExt->diffuseTransmissionTexId, uv.x, uv.y, uvGrad);
+            extOut->diffuseTransmissionWeight =
+                Clamp(extOut->diffuseTransmissionWeight * t.w, 0.0f, 1.0f);
+        }
+        if (matExt->diffuseTransmissionColorTexId >= 0 &&
+            static_cast<uint32_t>(matExt->diffuseTransmissionColorTexId) < scene.textureCount) {
+            float4 t =
+                SampleTexGradDev(scene, matExt->diffuseTransmissionColorTexId, uv.x, uv.y, uvGrad);
+            extOut->diffuseTransmissionColor *= Vec3f(t.x, t.y, t.z);
+        }
     }
 }
 
@@ -825,9 +863,9 @@ struct FilmEmitView {
     const float* curFilterWeight = nullptr;
 };
 
-PBRT_D void EmitEvaluatedColorRadiance(const DeviceSceneView& scene, const Vec3f& emitCol,
-                                       Vec3f beta, float betaW, float heroLambda, uint32_t depth,
-                                       uint32_t pix, FilmEmitView film) {
+PBRT_D_NOINLINE void EmitEvaluatedColorRadiance(const DeviceSceneView& scene, const Vec3f& emitCol,
+                                                Vec3f beta, float betaW, float heroLambda,
+                                                uint32_t depth, uint32_t pix, FilmEmitView film) {
     if (Luminance(emitCol) <= 0.0f) return;
     Vec3f c(0.0f);
     if (heroLambda != 0.0f) {
@@ -902,6 +940,15 @@ EmitProceduralOrMaterialRadiance(const DeviceSceneView& scene, const GpuMaterial
                     film.directG, film.directB, film.curFilterWeight};
     EmitProceduralOrMaterialRadianceImpl(scene, mat, matExtPtr, procEmit, uv, uvGrad, beta, betaW,
                                          heroLambda, depth, pix, ev);
+}
+
+__device__ inline void EmitEvaluatedColorRadiance(const DeviceSceneView& scene,
+                                                  const Vec3f& emitCol, Vec3f beta, float betaW,
+                                                  float heroLambda, uint32_t depth, uint32_t pix,
+                                                  const FilmBuffer::View& film) {
+    FilmEmitView ev{film.accumR,  film.accumG,  film.accumB,         film.directR,
+                    film.directG, film.directB, film.curFilterWeight};
+    EmitEvaluatedColorRadiance(scene, emitCol, beta, betaW, heroLambda, depth, pix, ev);
 }
 
 __device__ inline float ResolveIncidentEtaFast(uint32_t topDielectricMatId,

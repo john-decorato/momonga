@@ -654,6 +654,17 @@ struct SpectralPrincipledUberPolicy {
         return EvalPrincipledSssTransSpectral4(mat, wo, wi, alb4, spec4, eta1Eff,
                                                sw.secondaryTerminated);
     }
+    PBRT_HD float4 EvalDiffuseTrans(const GpuMaterial& mat, const GpuMaterialExt& ext,
+                                    const Vec3f& wo, const Vec3f& wi) const {
+        float4 dt4 = EvalRgbOrSpd4Sw(scene, ext.diffuseTransmissionColor, -1, sw);
+        float4 spec4 = EvalRgbOrSpd4Sw(scene, mat.specular, -1, sw);
+        float eta1Eff = (etaI0 > 0.0f)
+                            ? etaI0
+                            : ResolveIncidentEtaSpectralDev(
+                                  scene, UnpackSpectralEtaIMatId(packedMedIds), sw.lambda[0]);
+        return EvalPrincipledSssTransSpectral4(mat, wo, wi, dt4, spec4, eta1Eff,
+                                               sw.secondaryTerminated);
+    }
     PBRT_HD float4 Finalize(float4 c) const {
         return sw.secondaryTerminated ? TerminateSecondary4(c) : c;
     }
@@ -1068,7 +1079,8 @@ PBRT_HD_NOINLINE SpectralBsdfEval EvalLayeredBottomSpectral4(const LayeredSpecCt
         return out;
     }
     if (bType == MaterialType::kPrincipled && botExt != nullptr &&
-        (botExt->transmissionWeight > 1e-5f || botExt->subsurfaceWeight > 1e-5f)) {
+        (botExt->transmissionWeight > 1e-5f || botExt->subsurfaceWeight > 1e-5f ||
+         botExt->diffuseTransmissionWeight > 1e-5f)) {
         bool entering = (wo.z > 0.0f);
         float bEta = fmaxf(1.0f, botMat.eta);
         float bEtaI = entering ? etaIn : bEta;

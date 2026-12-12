@@ -159,7 +159,8 @@ PBRT_HD bool IsLeafBottomTransmissive(const GpuMaterial& botMat, const GpuMateri
         return true;
     }
     if (bType == MaterialType::kPrincipled && botExt != nullptr &&
-        (botExt->transmissionWeight > 1e-5f || botExt->subsurfaceWeight > 1e-5f)) {
+        (botExt->transmissionWeight > 1e-5f || botExt->subsurfaceWeight > 1e-5f ||
+         botExt->diffuseTransmissionWeight > 1e-5f)) {
         return true;
     }
     return false;
@@ -200,7 +201,8 @@ PBRT_HD_NOINLINE float4 EvalLeafBottomBSDFPacked(const LayeredEvalCtx* ctx, Vec3
     } else if (bType == MaterialType::kMatte || bType == MaterialType::kTranslucent) {
         f = EvalMatteBSDF(botMat, wo, wi, &pdf);
     } else if (bType == MaterialType::kPrincipled && ctx->botExt != nullptr &&
-               (ctx->botExt->transmissionWeight > 1e-5f || ctx->botExt->subsurfaceWeight > 1e-5f)) {
+               (ctx->botExt->transmissionWeight > 1e-5f || ctx->botExt->subsurfaceWeight > 1e-5f ||
+                ctx->botExt->diffuseTransmissionWeight > 1e-5f)) {
         bool entering = (wo.z > 0.0f);
         float bEta = fmaxf(1.0f, botMat.eta);
         float bEtaI = entering ? eta2 : bEta;
@@ -253,7 +255,8 @@ PBRT_HD_NOINLINE BSDFSample SampleLeafBottomBSDFCtx(const LayeredEvalCtx* ctx, V
         return SampleMatteBSDF(botMat, wo, u, uChoice);
     }
     if (bType == MaterialType::kPrincipled && ctx->botExt != nullptr &&
-        (ctx->botExt->transmissionWeight > 1e-5f || ctx->botExt->subsurfaceWeight > 1e-5f)) {
+        (ctx->botExt->transmissionWeight > 1e-5f || ctx->botExt->subsurfaceWeight > 1e-5f ||
+         ctx->botExt->diffuseTransmissionWeight > 1e-5f)) {
         bool entering = (wo.z > 0.0f);
         float bEta = fmaxf(1.0f, botMat.eta);
         float bEtaI = entering ? eta2 : bEta;

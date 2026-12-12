@@ -99,6 +99,8 @@ GpuCamera BuildGpuCamera(const CameraParams& cam, uint32_t width, uint32_t heigh
     g.catsEyeStrength = std::fmax(0.0f, cam.catsEyeStrength);
     g.interocularDist = std::fmax(0.0f, cam.interocularDist);
     g.fisheyeFovRad = Radians(Clamp(cam.fisheyeFovDeg, 1.0f, 360.0f));
+    g.clipNear = std::fmax(0.0f, cam.clipNear);
+    g.clipFar = std::fmax(0.0f, cam.clipFar);
     return g;
 }
 

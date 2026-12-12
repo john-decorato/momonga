@@ -1367,11 +1367,15 @@ EvalPrincipledUberCore(const GpuMaterial& mat, const GpuMaterialExt& ext, const 
 
     float transW = Clamp(ext.transmissionWeight, 0.0f, 1.0f);
     float sssW = Clamp(ext.subsurfaceWeight, 0.0f, 1.0f);
+    float dtW = Clamp(ext.diffuseTransmissionWeight, 0.0f, 1.0f);
     float m = Clamp(mat.metallic, 0.0f, 1.0f);
     float glassWeight = (1.0f - m) * transW;
     float remWeight = 1.0f - glassWeight;
-    float sssTransProb = (1.0f - m) * (1.0f - transW) * sssW * 0.5f;
-    float opaqueProb = fmaxf(0.0f, remWeight - sssTransProb);
+    float nonGlassDiel = (1.0f - m) * (1.0f - transW);
+    float sssTransProb = nonGlassDiel * sssW * 0.5f;
+    float dtTransWeight = nonGlassDiel * dtW * (1.0f - 0.5f * sssW);
+    float diffTransProb = fminf(sssTransProb + dtTransWeight, 0.8f * remWeight);
+    float opaqueProb = fmaxf(0.0f, remWeight - diffTransProb);
     float mEff = (remWeight > 1e-6f) ? Clamp(m / remWeight, 0.0f, 1.0f) : 1.0f;
 
     if (wo.z <= 0.0f) {
@@ -1390,7 +1394,8 @@ EvalPrincipledUberCore(const GpuMaterial& mat, const GpuMaterialExt& ext, const 
         if (remWeight > 1e-5f) {
             GpuMaterial opMat = mat;
             opMat.metallic = mEff;
-            fOpaque = policy.EvalOpaque(opMat, ext, wo, wi, 1.0f - 0.5f * sssW, &opPdf);
+            float diffSplitScale = (1.0f - dtW) * (1.0f - 0.5f * sssW);
+            fOpaque = policy.EvalOpaque(opMat, ext, wo, wi, diffSplitScale, &opPdf);
         }
         ColorT fGlassRefl = CT::Zero();
         float gPdf = 0.0f;
@@ -1416,7 +1421,13 @@ EvalPrincipledUberCore(const GpuMaterial& mat, const GpuMaterialExt& ext, const 
     if (sssTransProb > 1e-5f) {
         ColorT fDiffT = policy.EvalSssTrans(mat, wo, wi);
         fTotal = CT::Add(fTotal, CT::Scale(fDiffT, sssTransProb));
-        pdfTotal += sssTransProb * CosineHemispherePdf(-wi.z);
+    }
+    if (dtTransWeight > 1e-5f) {
+        ColorT fDt = policy.EvalDiffuseTrans(mat, ext, wo, wi);
+        fTotal = CT::Add(fTotal, CT::Scale(fDt, dtTransWeight));
+    }
+    if (diffTransProb > 1e-5f) {
+        pdfTotal += diffTransProb * CosineHemispherePdf(-wi.z);
     }
     if (pdfOut != nullptr) *pdfOut = pdfTotal;
     return policy.Finalize(fTotal);
@@ -1443,6 +1454,11 @@ struct RgbPrincipledUberPolicy {
     PBRT_HD Vec3f EvalSssTrans(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi) const {
         return EvalPrincipledSssTransCore<Vec3f>(mat, wo, wi, mat.albedo, mat.specular, eta1Eff);
     }
+    PBRT_HD Vec3f EvalDiffuseTrans(const GpuMaterial& mat, const GpuMaterialExt& ext,
+                                   const Vec3f& wo, const Vec3f& wi) const {
+        return EvalPrincipledSssTransCore<Vec3f>(mat, wo, wi, ext.diffuseTransmissionColor,
+                                                 mat.specular, eta1Eff);
+    }
     PBRT_HD Vec3f Finalize(const Vec3f& c) const { return c; }
     PBRT_HD bool SecondaryTerminated() const { return false; }
 };
@@ -1468,11 +1484,15 @@ PBRT_HD_NOINLINE BSDFSample SamplePrincipledUberBSDF(
 
     float transW = Clamp(ext.transmissionWeight, 0.0f, 1.0f);
     float sssW = Clamp(ext.subsurfaceWeight, 0.0f, 1.0f);
+    float dtW = Clamp(ext.diffuseTransmissionWeight, 0.0f, 1.0f);
     float m = Clamp(mat.metallic, 0.0f, 1.0f);
     float glassWeight = (1.0f - m) * transW;
     float remWeight = 1.0f - glassWeight;
-    float sssTransProb = (1.0f - m) * (1.0f - transW) * sssW * 0.5f;
-    float opaqueProb = fmaxf(0.0f, remWeight - sssTransProb);
+    float nonGlassDiel = (1.0f - m) * (1.0f - transW);
+    float sssTransProb = nonGlassDiel * sssW * 0.5f;
+    float dtTransWeight = nonGlassDiel * dtW * (1.0f - 0.5f * sssW);
+    float diffTransProb = fminf(sssTransProb + dtTransWeight, 0.8f * remWeight);
+    float opaqueProb = fmaxf(0.0f, remWeight - diffTransProb);
     float mEff = (remWeight > 1e-6f) ? Clamp(m / remWeight, 0.0f, 1.0f) : 1.0f;
     float eta1Eff = (etaIOverride > 0.0f) ? etaIOverride : eta1;
 
@@ -1500,12 +1520,12 @@ PBRT_HD_NOINLINE BSDFSample SamplePrincipledUberBSDF(
         return s;
     }
 
-    if (uChoice < glassWeight + sssTransProb) {
+    if (uChoice < glassWeight + diffTransProb) {
         Vec3f wiCos = SampleCosineHemisphere(u);
         s.wiLocal = Vec3f(wiCos.x, wiCos.y, -wiCos.z);
         s.isTransmission = true;
     } else if (opaqueProb > 1e-6f) {
-        float uG = (uChoice - glassWeight - sssTransProb) / opaqueProb;
+        float uG = (uChoice - glassWeight - diffTransProb) / opaqueProb;
         GpuMaterial opMat = mat;
         opMat.metallic = mEff;
         BSDFSample sg = SampleGlossyBSDF(opMat, wo, u, uG, &ext, sheenLtcLut, eta1Eff);

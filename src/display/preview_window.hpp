@@ -43,12 +43,25 @@ inline constexpr std::array<EnumDescriptor<TonemapMode, 2>, 5> kTonemapModeDescr
     {TonemapMode::kPBRNeutral, "pbr-neutral", "PBR Neutral", {"neutral", "pbr_neutral"}},
 }};
 
+struct RenderDirectiveOverrides {
+    bool maxDepth = false;
+    bool sampler = false;
+    bool filter = false;
+    bool filterRadius = false;
+    bool filterSigma = false;
+    bool filterB = false;
+    bool filterC = false;
+    bool exposure = false;
+    bool restir = false;
+};
+
 struct LaunchOptions {
     BuiltinSceneId initialScene = BuiltinSceneId::kCornell;
     std::vector<std::string> sceneFiles;
     SceneLightingCliOverrides lighting;
     CameraCliOverrides camera;
     SceneGeometryCliOverrides geometryOverrides;
+    SceneLoaderOptions loader;
     std::optional<uint32_t> width;
     std::optional<uint32_t> height;
     uint32_t maxTexRes = 0;
@@ -58,11 +71,16 @@ struct LaunchOptions {
     std::string bvhCachePath;
     float animTime = 0.0f;
     RenderSettings render;
+    RenderDirectiveOverrides directiveOverrides;
 };
 
 struct SceneInfo {
     uint64_t sceneRevision = 0;
     bool resetCameraOnRevision = true;
+    uint32_t initialRenderWidth = 0;
+    uint32_t initialRenderHeight = 0;
+    RenderSettings initialSettings{};
+    bool hasInitialSettings = false;
     std::string sceneName = "Loading...";
     BVHStats bvhStats{};
     bool isTwoLevel = false;
@@ -570,6 +588,9 @@ struct ProgressiveRenderSession {
     }
 };
 
+void ApplySceneRenderDirectives(const SceneRenderDirectives& dir,
+                                const RenderDirectiveOverrides& overrides,
+                                RenderSettings* settings);
 int RunInteractivePreview(const LaunchOptions& opts);
 
 } // namespace pbrt

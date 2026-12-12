@@ -54,8 +54,8 @@ struct alignas(16) GpuCamera {
     float catsEyeStrength;
     float interocularDist;
     float fisheyeFovRad;
-    float pad0 = 0.0f;
-    float pad1 = 0.0f;
+    float clipNear = 0.0f;
+    float clipFar = 0.0f;
     float pad2 = 0.0f;
 };
 static_assert(sizeof(GpuCamera) == 224, "GpuCamera must be 224 bytes");
@@ -96,7 +96,8 @@ PBRT_HD bool GpuCameraMatches(const GpuCamera& a, const GpuCamera& b) {
         fabsf(a.radialK2 - b.radialK2) > 1e-6f ||
         fabsf(a.catsEyeStrength - b.catsEyeStrength) > 1e-6f ||
         fabsf(a.interocularDist - b.interocularDist) > 1e-6f ||
-        fabsf(a.fisheyeFovRad - b.fisheyeFovRad) > 1e-6f) {
+        fabsf(a.fisheyeFovRad - b.fisheyeFovRad) > 1e-6f ||
+        fabsf(a.clipNear - b.clipNear) > 1e-6f || fabsf(a.clipFar - b.clipFar) > 1e-6f) {
         return false;
     }
     return true;

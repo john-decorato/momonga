@@ -102,6 +102,10 @@ inline void RemapMaterialExtTextureIds(GpuMaterialExt* ext, int32_t texOffset) {
     RemapIdOffset(&ext->roughnessVTexId, texOffset);
     RemapIdOffset(&ext->mixAmountTexId, texOffset);
     RemapIdOffset(&ext->sssMfpTexId, texOffset);
+    RemapIdOffset(&ext->occlusionTexId, texOffset);
+    RemapIdOffset(&ext->specularFactorTexId, texOffset);
+    RemapIdOffset(&ext->diffuseTransmissionTexId, texOffset);
+    RemapIdOffset(&ext->diffuseTransmissionColorTexId, texOffset);
 }
 
 inline void RemapProceduralNodeOffsets(GpuProceduralNode* pn, int32_t procOffset, int32_t texOffset,
@@ -181,17 +185,22 @@ public:
         GpuProceduralNode n{};
         n.type = static_cast<uint32_t>(ProceduralNodeType::kCoord);
         n.mode = mode;
-        n.coordSpace =
-            static_cast<uint32_t>((mode == 1u) ? ProceduralCoordSpace::kWorld
-                                               : (mode == 2u ? ProceduralCoordSpace::kUv
-                                                             : ProceduralCoordSpace::kObjectPref));
+        ProceduralCoordSpace space = ProceduralCoordSpace::kObjectPref;
+        if (mode == 1u) {
+            space = ProceduralCoordSpace::kWorld;
+        } else if (mode == 2u) {
+            space = ProceduralCoordSpace::kUv;
+        } else if (mode == 6u) {
+            space = ProceduralCoordSpace::kUv1;
+        }
+        n.coordSpace = static_cast<uint32_t>(space);
         int32_t id = PushNode(n);
         if (mode < coordCache_.size()) coordCache_[mode] = id;
         return id;
     }
 
     int32_t EmitUvTransform(int32_t inUvNode, const Vec2f& scale, float rotRad, const Vec2f& trans,
-                            const Vec2f& pivot = Vec2f(0.0f, 0.0f)) {
+                            const Vec2f& pivot = Vec2f(0.0f, 0.0f), int uvSet = 0) {
         GpuProceduralNode n{};
         n.type = static_cast<uint32_t>(ProceduralNodeType::kUvTransform);
         n.inputA = inUvNode;
@@ -200,12 +209,14 @@ public:
         n.colorB = Vec3f(pivot.x, pivot.y, 0.0f);
         n.param0 = rotRad;
         n.offset = Vec3f(trans.x, trans.y, 0.0f);
-        n.coordSpace = static_cast<uint32_t>(ProceduralCoordSpace::kUv);
+        n.coordSpace = static_cast<uint32_t>((uvSet == 1) ? ProceduralCoordSpace::kUv1
+                                                          : ProceduralCoordSpace::kUv);
         return PushNode(n);
     }
 
     int32_t EmitImage(int32_t texId, int32_t inUvNode, uint32_t mode = 0u,
-                      const Vec3f& fallback = Vec3f(1.0f), float fallbackAlpha = 1.0f) {
+                      const Vec3f& fallback = Vec3f(1.0f), float fallbackAlpha = 1.0f,
+                      int uvSet = 0) {
         GpuProceduralNode n{};
         n.type = static_cast<uint32_t>(ProceduralNodeType::kImage);
         n.texId = texId;
@@ -214,8 +225,20 @@ public:
         n.scale = 1.0f;
         n.colorA = fallback;
         n.param0 = fallbackAlpha;
-        n.coordSpace = static_cast<uint32_t>(ProceduralCoordSpace::kUv);
+        n.coordSpace = static_cast<uint32_t>((uvSet == 1) ? ProceduralCoordSpace::kUv1
+                                                          : ProceduralCoordSpace::kUv);
         return PushNode(n);
+    }
+
+    int32_t AddUvTransform(int32_t inUvNode, const Vec2f& scale, float rotRad, const Vec2f& trans,
+                           const Vec2f& pivot = Vec2f(0.0f, 0.0f), int uvSet = 0) {
+        return EmitUvTransform(inUvNode, scale, rotRad, trans, pivot, uvSet);
+    }
+
+    int32_t AddImage(int32_t texId, int32_t inUvNode, uint32_t mode = 0u,
+                     const Vec3f& fallback = Vec3f(1.0f), float fallbackAlpha = 1.0f,
+                     int uvSet = 0) {
+        return EmitImage(texId, inUvNode, mode, fallback, fallbackAlpha, uvSet);
     }
 
     int32_t EmitMath(uint32_t mode, int32_t inA, int32_t inB, int32_t inC, const Vec3f& cA,
@@ -328,7 +351,7 @@ public:
 private:
     std::vector<GpuProceduralNode>* nodes_ = nullptr;
     std::vector<GpuColorRampStop>* rampStops_ = nullptr;
-    std::array<int32_t, 6> coordCache_{};
+    std::array<int32_t, 7> coordCache_{};
 };
 
 inline std::string ResolveRelativeAssetPath(const std::string& rawPath,
@@ -482,9 +505,30 @@ inline void AppendMeshTriangle(HostTriangleMesh* mesh, const Point3f& v0, const 
     mesh->shading.push_back(ts);
 }
 
-inline void AppendTriangleTangents(HostTriangleMesh* mesh, bool writeTangents, const Vec4f& t0,
-                                   const Vec4f& t1, const Vec4f& t2) {
-    if (mesh == nullptr || (!writeTangents && mesh->vertexExtra.empty())) return;
+inline uint32_t PackVertexColorRGBA8(float r, float g, float b, float a = 1.0f) {
+    auto quant = [](float v) -> uint32_t {
+        float clamped = Clamp(v, 0.0f, 1.0f);
+        return static_cast<uint32_t>(std::lround(clamped * 255.0f)) & 0xFFu;
+    };
+    return quant(r) | (quant(g) << 8u) | (quant(b) << 16u) | (quant(a) << 24u);
+}
+
+inline Vec3f SafeNormalize(const Vec3f& v, const Vec3f& fallback = Vec3f(0.0f, 1.0f, 0.0f)) {
+    const float l2 = LengthSquared(v);
+    if (l2 > 1e-16f && std::isfinite(l2)) {
+        return v / std::sqrt(l2);
+    }
+    return fallback;
+}
+
+inline void AppendTriangleVertexExtra(HostTriangleMesh* mesh, bool writeTangents, const Vec4f& t0,
+                                      const Vec4f& t1, const Vec4f& t2, bool writeUv1,
+                                      const Vec2f& uv1_0, const Vec2f& uv1_1, const Vec2f& uv1_2,
+                                      bool writeVcol, uint32_t c0, uint32_t c1, uint32_t c2) {
+    if (mesh == nullptr ||
+        (!writeTangents && !writeUv1 && !writeVcol && mesh->vertexExtra.empty())) {
+        return;
+    }
     TriVertexExtra defVe{};
     defVe.vcol0 = 0xFFFFFFFFu;
     defVe.vcol1 = 0xFFFFFFFFu;
@@ -499,7 +543,25 @@ inline void AppendTriangleTangents(HostTriangleMesh* mesh, bool writeTangents, c
         ve.tangent2 = t2;
         ve.extraFlags |= kTriExtraTangents;
     }
+    if (writeUv1) {
+        ve.uv1_0 = uv1_0;
+        ve.uv1_1 = uv1_1;
+        ve.uv1_2 = uv1_2;
+        ve.extraFlags |= kTriExtraUv1;
+    }
+    if (writeVcol) {
+        ve.vcol0 = c0;
+        ve.vcol1 = c1;
+        ve.vcol2 = c2;
+        ve.extraFlags |= kTriExtraVcol;
+    }
     mesh->vertexExtra.push_back(ve);
+}
+
+inline void AppendTriangleTangents(HostTriangleMesh* mesh, bool writeTangents, const Vec4f& t0,
+                                   const Vec4f& t1, const Vec4f& t2) {
+    AppendTriangleVertexExtra(mesh, writeTangents, t0, t1, t2, false, Vec2f(0.0f), Vec2f(0.0f),
+                              Vec2f(0.0f), false, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 }
 
 inline void TransformTriangleMeshInPlace(HostTriangleMesh* mesh, const Mat4f& xform,
@@ -507,6 +569,17 @@ inline void TransformTriangleMeshInPlace(HostTriangleMesh* mesh, const Mat4f& xf
     if (mesh == nullptr) return;
     const Mat4f invXform = xform.Inverse();
     const size_t n = std::min(mesh->geom.size(), mesh->shading.size());
+    const bool hasExtra = (mesh->vertexExtra.size() >= n);
+    auto transformTangent = [&](Vec4f& t) {
+        Vec3f tv = xform.TransformVector(Vec3f(t.x, t.y, t.z));
+        float l2 = LengthSquared(tv);
+        if (l2 > 1e-12f) {
+            tv = tv / std::sqrt(l2);
+            t.x = tv.x;
+            t.y = tv.y;
+            t.z = tv.z;
+        }
+    };
     for (size_t k = 0u; k < n; ++k) {
         TriGeom& tg = mesh->geom[k];
         TriShading& ts = mesh->shading[k];
@@ -520,6 +593,14 @@ inline void TransformTriangleMeshInPlace(HostTriangleMesh* mesh, const Mat4f& xf
             ts.n0 = -ts.n0;
             ts.n1 = -ts.n1;
             ts.n2 = -ts.n2;
+        }
+        if (hasExtra) {
+            TriVertexExtra& ve = mesh->vertexExtra[k];
+            if ((ve.extraFlags & kTriExtraTangents) != 0u) {
+                transformTangent(ve.tangent0);
+                transformTangent(ve.tangent1);
+                transformTangent(ve.tangent2);
+            }
         }
         ComputeTriangleGeomNormal(tg.v0, tg.v1, tg.v2, &ts.geomNormal);
     }

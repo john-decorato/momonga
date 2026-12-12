@@ -3,7 +3,7 @@
 ## Session pickup
 
 - Read this file (`docs/ROADMAP.md`) for the current milestone order and acceptance targets, and read [`../decisions.tsv`](../decisions.tsv) for recorded choices and measurements.
-- Pick up at milestone **P3.3** (`Scene Format Loaders Parity`), which is the next pending item after **P3.2**.
+- Pick up at milestone **P4.1** (`Advanced Light Transport & Production Passes`), which is the next pending item after **P3.3**.
 - Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
 
 ## Milestone status
@@ -26,7 +26,7 @@
 | P2.5 | Camera, Multi-Element Lenses, Motion Blur & Ray Differentials | Done | `main` | Unified `.dat`/`.zmx`/preset lens compiler, thick-lens focus solver, 64-zone exit-pupil radiometry, clipped-ray compaction, fisheye/ODS/tilt-shift/radial/cat's-eye/bokeh, SE(3) SLERP + `OptixSRTMotionTransform`, >2 keyframes + `[shutterOpen, shutterClose]`, vertex normal deltas + motion `uvScale`, combined deform+instance motion, STBVH temporal splits, full `GpuRayDiff` + anisotropic `tex2DGrad` (`maxAnisotropy=8`) |
 | P3.1 | Geometry, Instancing, Animation & Subdivision | Done | `main` | 12-bin SAH extra-prim BVH, recursive Bézier/B-spline/Catmull-Rom/ribbon curves, 6 analytic shapes + instancing/SLERP motion + volumetric scatter, nested instancing + per-instance overrides + 8-bit ray visibility masks, GPU CWBVH8 refit + pure-CUDA LBVH/PLOC builder, Catmull-Clark/Loop subdiv + creases + adaptive + HDR EXR/BC1-BC7/vector displace + PBRT/USD/MtlX/CLI/UI wiring, inverse-transpose + 8-bone/DQS + 6-kernel GPU compute skinning + multi-clip + `KHR_animation_pointer` + multi-file anim merge & micro-tri precision |
 | P3.2 | Texture Pipeline & Procedural Shader Graph | Done | `main` | 16-bit PNG, embedded EXR/HDR, signed BC4S/BC5S/BC6H_SF16 + 18 DXGI/legacy DDS + cubemaps/arrays, Classic/BigTIFF, full WebP (`libwebp` VP8/VP8L/VP8X+ALPH), full KTX2/BasisU (`basis_universal` BasisLZ/UASTC/HDR/Zstd -> GPU BC7/BC6H + VkFormats/ZLIB/ETC2), mirror wrap, point filter, premult-alpha & cascading Toksvig normal mips, 1x1 BCn mips, UDIM host/GPU/displace/merge, 20-node 15-channel topological DAG compiler/VM (`EvalProceduralShadersKernel`), `Pref`/curvature/Embree-32-ray AO, ray-cone AA, UDN/RNM triplanar, PBRT/MaterialX/USD/glTF wiring |
-| P3.3 | Scene Format Loaders Parity | Next | Pending | Depends on P2.1, P3.1, P3.2 |
+| P3.3 | Scene Format Loaders Parity | Done | `main` | Pinned `pugixml`/`meshoptimizer`/`draco`/`LightUSD`/`ufbx`; full glTF 2.0/GLB, PBRT v3/v4, OpenUSD (`.usd`/`.usdc`/`.usdz`), MaterialX DOM+BSDF/nodegraph, OBJ/MTL, PLY, FBX, and STL parity; `GpuMaterialExt` 240B, `kMatFlagUnlit`, diffuse transmission, UV1 `KHR_texture_transform`, camera clip planes |
 | P4.1 | Advanced Light Transport & Production Passes | Pending | Pending | Depends on P1.1, P1.3, P1.4, P2.4 |
 | P4.2 | Post-Processing, Color Management & Image I/O | Pending | Pending | Depends on P1.1, P1.4 |
 | P4.3 | Interactive Viewport & CLI Polish | Pending | Pending | Depends on P1.1, P1.6, P4.2 |
@@ -235,7 +235,7 @@
    - Pass UV, object-space (`Pref`), and ray-cone differentials for anti-aliased filtering & mipmapped triplanar (with UDN/RNM normal blending & sharpness).
    - Expand node catalog (Simplex/Value/Gabor, turbulence/ridged/domain warp, Voronoi F2/edges/cell-ID/jitter, multi-stop spline ColorRamp, masked Mix + blend modes, full Math/HSV/AO/Curvature/Fresnel/Image/UV) and wire into PBRT, MaterialX, and USD loaders.
 
-### [ ] P3.3 Scene Format Loaders Parity
+### [x] P3.3 Scene Format Loaders Parity
 8. **glTF 2.0 / GLB** ([gltf_loader.cpp](../src/scene/loaders/gltf_loader.cpp)):
    - Per-texture UV sets & `KHR_texture_transform`, `COLOR_0`/`TANGENT`/`JOINTS_1`/`WEIGHTS_1`, `data:` base64 URIs, `occlusionTexture`, non-triangle topologies, full material extension textures (`sheen`, `iridescence`, `clearcoat`, `anisotropy`, `specular`, `volume`, `pbrSpecularGlossiness` alpha), `KHR_materials_unlit` / `diffuse_transmission` / `variants`, Draco/meshopt/BasisU/WebP, multiple scenes, camera aspect/clipping, and fix matrix-authored `AnimNode` & instanced skinned meshes.
 9. **PBRT v3 / v4** ([pbrt_loader.cpp](../src/scene/loaders/pbrt_loader.cpp)):

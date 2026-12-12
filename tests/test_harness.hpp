@@ -156,6 +156,11 @@ bool TestImageDecodeAndSceneTextureCacheHost();
 bool TestP32TextureFormatsAndDdsHost();
 bool TestP32ProceduralGraphHost();
 bool TestP32LoaderProceduralAndTextureWiringHost();
+bool TestP33GltfParityHost();
+bool TestP33PbrtParityHost();
+bool TestP33MtlxParityHost();
+bool TestP33UsdParityHost();
+bool TestP33MeshFormatsParityHost();
 
 // GPU scene, acceleration, OptiX, volumes, AOV, and denoiser tests (tests/test_gpu_scene_accel.cpp)
 bool TestCWBVHOracleAllScenes();
@@ -178,6 +183,7 @@ bool TestP31GpuSkinningAndAnimatedLightsOracle();
 bool TestP32TextureFilteringToksvigUdimOracle();
 bool TestP32ProceduralGraphGpuOracle();
 bool TestP32LoaderProceduralRenderGpuOracle();
+bool TestP33SceneLoadersRenderGpuOracle();
 
 // GPU integrator, ReSTIR, spectral, guiding/SMS, QMC, and BSDF/SSS oracles
 // (tests/test_gpu_integrators.cpp)

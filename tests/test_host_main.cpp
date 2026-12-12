@@ -32,6 +32,11 @@ int main(int argc, char** argv) {
     runner.Run("TestP32ProceduralGraphHost", TestP32ProceduralGraphHost);
     runner.Run("TestP32LoaderProceduralAndTextureWiringHost",
                TestP32LoaderProceduralAndTextureWiringHost);
+    runner.Run("TestP33GltfParityHost", TestP33GltfParityHost);
+    runner.Run("TestP33PbrtParityHost", TestP33PbrtParityHost);
+    runner.Run("TestP33MtlxParityHost", TestP33MtlxParityHost);
+    runner.Run("TestP33UsdParityHost", TestP33UsdParityHost);
+    runner.Run("TestP33MeshFormatsParityHost", TestP33MeshFormatsParityHost);
 
     runner.Run("TestBsdfMatrixOracle", TestBsdfMatrixOracle);
     runner.Run("TestP22Slice1PolarizedThinFilmOracle", TestP22Slice1PolarizedThinFilmOracle);

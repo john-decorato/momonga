@@ -450,6 +450,11 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
             UploadMotionResources(scene, flatInstances, flatKeyTransforms);
             UpdateInstanceLightOffsets(scene, flatInstances);
             SetWorldBounds(optix_.WorldBounds());
+            if (hasProcRes_) {
+                hostProcRes_.triVertexExtra = optix_.Geometry().TriVertexExtraData();
+                std::vector<GpuProceduralResources> resVec(1u, hostProcRes_);
+                dProcRes_.Upload(resVec);
+            }
             if (finalizeDerived) {
                 BuildSpecularPrims(scene, flatInstances);
                 UpdateLightCategoryProbs();
@@ -489,6 +494,11 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     UpdateInstanceLightOffsets(scene, flatInstances);
     accel_.SetExtraPrimitiveBounds(extraBounds);
     SetWorldBounds(accel_.WorldBounds());
+    if (hasProcRes_) {
+        hostProcRes_.triVertexExtra = accel_.Geometry().TriVertexExtraData();
+        std::vector<GpuProceduralResources> resVec(1u, hostProcRes_);
+        dProcRes_.Upload(resVec);
+    }
     if (finalizeDerived) {
         BuildSpecularPrims(scene, flatInstances);
         UpdateLightCategoryProbs();
@@ -1317,6 +1327,8 @@ void SceneResource::UpdateMaterials(const SceneData& scene) {
             if (mats[i].type == static_cast<uint32_t>(MaterialType::kPrincipled)) {
                 const bool hasTrans = (exts[i].transmissionWeight > 0.0f) ||
                                       (exts[i].subsurfaceWeight > 0.0f) ||
+                                      (exts[i].diffuseTransmissionWeight > 0.0f) ||
+                                      (exts[i].diffuseTransmissionTexId >= 0) ||
                                       (ResolveTransmissionTexId(mats[i], &exts[i]) >= 0);
                 if (hasTrans) {
                     mats[i].category = static_cast<uint32_t>(MaterialCategory::kSpecial);
@@ -1532,6 +1544,9 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
         hostProcRes_.triCornerAo = dProcTriAo_.Data();
         hostProcRes_.instAoOffsets = dProcInstAoOffsets_.Data();
         hostProcRes_.scratchSlots = nullptr;
+        hostProcRes_.triVertexExtra =
+            (usingOptix_ ? optix_.Geometry() : accel_.Geometry()).TriVertexExtraData();
+        hostProcRes_.padProcPtr0 = 0u;
         hostProcRes_.opCount = static_cast<uint32_t>(compiledProc.ops.size());
         hostProcRes_.rampStopCount = static_cast<uint32_t>(compiledProc.rampStops.size());
         hostProcRes_.graphCount = static_cast<uint32_t>(compiledProc.graphs.size());

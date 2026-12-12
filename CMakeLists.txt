@@ -91,20 +91,25 @@ if(MSVC)
     endforeach()
 endif()
 
-# ---------------------------------------------------------------------------
-# Third-Party Parsers (miniply, miniz, basisu transcoder, zstd decompressor)
-# ---------------------------------------------------------------------------
 add_library(third_party_parsers STATIC
     "${THIRD_PARTY_DIR}/miniply/miniply.cpp"
     "${THIRD_PARTY_DIR}/tinyexr/miniz.c"
     "${THIRD_PARTY_DIR}/basisu/transcoder/basisu_transcoder.cpp"
     "${THIRD_PARTY_DIR}/basisu/zstd/zstddeclib.c"
+    "${THIRD_PARTY_DIR}/pugixml/src/pugixml.cpp"
+    "${THIRD_PARTY_DIR}/meshoptimizer/src/vertexcodec.cpp"
+    "${THIRD_PARTY_DIR}/meshoptimizer/src/indexcodec.cpp"
+    "${THIRD_PARTY_DIR}/meshoptimizer/src/vertexfilter.cpp"
+    "${THIRD_PARTY_DIR}/ufbx/ufbx.c"
 )
 target_include_directories(third_party_parsers SYSTEM PUBLIC
     "${THIRD_PARTY_DIR}/miniply"
     "${THIRD_PARTY_DIR}/tinyexr"
     "${THIRD_PARTY_DIR}/basisu/transcoder"
     "${THIRD_PARTY_DIR}/basisu/zstd"
+    "${THIRD_PARTY_DIR}/pugixml/src"
+    "${THIRD_PARTY_DIR}/meshoptimizer/src"
+    "${THIRD_PARTY_DIR}/ufbx"
 )
 target_compile_definitions(third_party_parsers
     PUBLIC
@@ -115,6 +120,57 @@ target_compile_definitions(third_party_parsers
 )
 if(MSVC)
     target_compile_options(third_party_parsers PRIVATE /W0 /EHsc)
+endif()
+
+set(DRACO_TESTS OFF CACHE BOOL "" FORCE)
+set(DRACO_UNITY_PLUGIN OFF CACHE BOOL "" FORCE)
+set(DRACO_MAYA_PLUGIN OFF CACHE BOOL "" FORCE)
+set(DRACO_WASM OFF CACHE BOOL "" FORCE)
+set(DRACO_JS_GLUE OFF CACHE BOOL "" FORCE)
+set(DRACO_TRANSCODER_SUPPORTED OFF CACHE BOOL "" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${THIRD_PARTY_DIR}/draco" "${CMAKE_BINARY_DIR}/_deps/draco" EXCLUDE_FROM_ALL)
+if(MSVC)
+    foreach(_draco_tgt IN ITEMS
+            draco draco_static draco_attributes draco_compression_attributes_dec
+            draco_compression_attributes_enc draco_compression_attributes_pred_schemes_dec
+            draco_compression_attributes_pred_schemes_enc draco_compression_bit_coders
+            draco_compression_decode draco_compression_encode draco_compression_entropy
+            draco_compression_mesh_dec draco_compression_mesh_enc
+            draco_compression_point_cloud_dec draco_compression_point_cloud_enc
+            draco_core draco_dec_config draco_enc_config draco_io draco_mesh
+            draco_metadata draco_metadata_dec draco_metadata_enc draco_point_cloud
+            draco_points_common)
+        if(TARGET ${_draco_tgt})
+            target_compile_options(${_draco_tgt} PRIVATE /W0)
+        endif()
+    endforeach()
+endif()
+
+set(LIGHTUSD_NATIVE_PRODUCT "next" CACHE STRING "" FORCE)
+set(LIGHTUSD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LIGHTUSD_NEXT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(LIGHTUSD_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LIGHTUSD_NEXT_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(LIGHTUSD_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LIGHTUSD_NEXT_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LIGHTUSD_HARDENING OFF CACHE BOOL "" FORCE)
+set(LIGHTUSD_WITH_USDOBJ OFF CACHE BOOL "" FORCE)
+set(LIGHTUSD_NEXT_USE_PCH ON CACHE BOOL "" FORCE)
+set(LIGHTUSD_CXX_EXCEPTIONS ON CACHE BOOL "" FORCE)
+set(LIGHTUSD_CXX_RTTI ON CACHE BOOL "" FORCE)
+add_subdirectory("${THIRD_PARTY_DIR}/lightusd" "${CMAKE_BINARY_DIR}/_deps/lightusd" EXCLUDE_FROM_ALL)
+if(MSVC)
+    foreach(_lusd_tgt IN ITEMS lightusd_next lightusd_core_c)
+        if(TARGET ${_lusd_tgt})
+            get_target_property(_lusd_opts ${_lusd_tgt} COMPILE_OPTIONS)
+            if(_lusd_opts)
+                list(REMOVE_ITEM _lusd_opts "/W4")
+                set_target_properties(${_lusd_tgt} PROPERTIES COMPILE_OPTIONS "${_lusd_opts}")
+            endif()
+            target_compile_options(${_lusd_tgt} PRIVATE /w /bigobj)
+        endif()
+    endforeach()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -161,6 +217,8 @@ set(PBRT_HOST_SOURCES
     src/scene/scene_loader.cpp
     src/scene/loaders/ply_loader.cpp
     src/scene/loaders/obj_loader.cpp
+    src/scene/loaders/stl_loader.cpp
+    src/scene/loaders/fbx_loader.cpp
     src/scene/loaders/gltf_loader.cpp
     src/scene/loaders/pbrt_loader.cpp
     src/scene/loaders/usd_loader.cpp
@@ -183,6 +241,10 @@ target_include_directories(pbrt_host SYSTEM PUBLIC
     "${THIRD_PARTY_DIR}/cgltf"
     "${THIRD_PARTY_DIR}/miniply"
     "${THIRD_PARTY_DIR}/libwebp/src"
+    "${THIRD_PARTY_DIR}/draco/src"
+    "${CMAKE_BINARY_DIR}"
+    "${THIRD_PARTY_DIR}/lightusd/src/next"
+    "${THIRD_PARTY_DIR}/lightusd/src"
 )
 target_compile_definitions(pbrt_host PRIVATE
     NOMINMAX
@@ -193,6 +255,8 @@ target_link_libraries(pbrt_host
     PUBLIC
         embree4
         third_party_parsers
+        draco::draco
+        lightusd::next
         CUDA::cudart
     PRIVATE
         webpdecoder
@@ -370,6 +434,11 @@ endif()
 add_library(test_host_lib STATIC
     tests/test_bsdf_host.cpp
     tests/test_math_loaders_host.cpp
+    tests/test_p33_gltf_host.cpp
+    tests/test_p33_pbrt_host.cpp
+    tests/test_p33_mtlx_host.cpp
+    tests/test_p33_usd_host.cpp
+    tests/test_p33_mesh_formats_host.cpp
 )
 target_include_directories(test_host_lib PUBLIC "${CMAKE_SOURCE_DIR}/tests")
 target_compile_definitions(test_host_lib PRIVATE

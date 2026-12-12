@@ -433,13 +433,14 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
     }
 
     std::vector<NodePose> poses = restPoses;
+    std::vector<uint8_t> touchedTrs(nodeCount, 0u);
     if (nodeCount > 0u) {
         if (baseLayers.size() == 1u) {
             const AnimClipBlendLayer& l = baseLayers[0];
             const AnimClip& clip = anim.clips[l.clipIdx];
             const float tSample =
                 WrapAnimTime(timeSec * l.speed + l.timeOffset, clip.duration, anim.wrapMode);
-            SampleClipIntoPoses(clip, tSample, &poses);
+            SampleClipIntoPoses(clip, tSample, &poses, &touchedTrs);
         } else if (baseLayers.size() > 1u) {
             float weightSum = 0.0f;
             for (const AnimClipBlendLayer& l : baseLayers) {
@@ -453,7 +454,7 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
                 const AnimClip& clip = anim.clips[l.clipIdx];
                 const float tSample =
                     WrapAnimTime(timeSec * l.speed + l.timeOffset, clip.duration, anim.wrapMode);
-                SampleClipIntoPoses(clip, tSample, &layerPoses[li]);
+                SampleClipIntoPoses(clip, tSample, &layerPoses[li], &touchedTrs);
             }
 
             for (size_t ni = 0; ni < nodeCount; ++ni) {
@@ -507,6 +508,7 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
             SampleClipIntoPoses(clip, tSample, &aPoses, &touched);
             for (size_t ni = 0; ni < nodeCount; ++ni) {
                 if (touched[ni] == 0u) continue;
+                touchedTrs[ni] |= touched[ni];
                 if ((touched[ni] & 1u) != 0u) {
                     poses[ni].t += (aPoses[ni].t - restPoses[ni].t) * al.weight;
                 }
@@ -535,7 +537,11 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
     std::vector<Mat4f> worldMats(nodeCount, Mat4f::Identity());
     std::vector<VisitState> visitState(nodeCount, VisitState::kUnvisited);
     for (size_t i = 0; i < nodeCount; ++i) {
-        localMats[i] = Mat4f::FromTRS(poses[i].t, poses[i].r, poses[i].s);
+        if (anim.nodes[i].hasBaseMatrix && (touchedTrs[i] & 7u) == 0u) {
+            localMats[i] = anim.nodes[i].baseMatrix.ToMat4f();
+        } else {
+            localMats[i] = Mat4f::FromTRS(poses[i].t, poses[i].r, poses[i].s);
+        }
     }
     auto computeWorld = [&](auto& self, size_t idx) -> Mat4f {
         if (idx >= nodeCount) return Mat4f::Identity();

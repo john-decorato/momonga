@@ -135,6 +135,10 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredNeeKernel(
                                      &botHasExt);
         bool botIsTranslucent =
             (static_cast<MaterialType>(botMat.type) == MaterialType::kTranslucent);
+        bool botThinTrans =
+            botIsTranslucent ||
+            (static_cast<MaterialType>(botMat.type) == MaterialType::kPrincipled && botHasExt &&
+             (botExt.diffuseTransmissionWeight > 1e-5f || botExt.subsurfaceWeight > 1e-5f));
         ApplyVertexColorModulation(q, i, &botMat, botIsTranslucent);
 
         if ((matIdFlags & kMatFlagPrimaryAov) != 0u) {
@@ -144,8 +148,7 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredNeeKernel(
 
         bool layeredTransGlass = (static_cast<MaterialType>(botMat.type) == MaterialType::kGlass);
         if (!layeredTransGlass) {
-            if ((mat.flags & kMatFlagSingleSided) != 0u && !botIsTranslucent &&
-                Dot(ng, wo) < 0.0f) {
+            if ((mat.flags & kMatFlagSingleSided) != 0u && !botThinTrans && Dot(ng, wo) < 0.0f) {
                 continue;
             }
             if (Dot(ng, wo) < 0.0f) ng = -ng;
@@ -162,16 +165,16 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredNeeKernel(
         float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
 
         UnifiedNeeSample nee{};
-        if (!SampleLayeredNeeLight(scene, p, errDist, wo, ng, ns, layeredTransGlass,
-                                   botIsTranslucent, sampleKey, basePair, seed, film.samplerCfg,
-                                   kSpectral, rayTime, kSpectral ? heroLambda : 0.0f, &nee)) {
+        if (!SampleLayeredNeeLight(scene, p, errDist, wo, ng, ns, layeredTransGlass, botThinTrans,
+                                   sampleKey, basePair, seed, film.samplerCfg, kSpectral, rayTime,
+                                   kSpectral ? heroLambda : 0.0f, &nee)) {
             continue;
         }
 
         float cosSurf = fabsf(Dot(ns, nee.wi));
         if (cosSurf <= 0.0f) continue;
 
-        float cosSt = cosSurf * ((!layeredTransGlass && !botIsTranslucent && Dot(ns, nee.wi) > 0.0f)
+        float cosSt = cosSurf * ((!layeredTransGlass && !botThinTrans && Dot(ns, nee.wi) > 0.0f)
                                      ? ShadowTerminatorTerm(ng, ns, nee.wi)
                                      : 1.0f);
         Frame frame =
@@ -368,12 +371,15 @@ __global__ __launch_bounds__(128, 2) void SampleLayeredBounceKernel(
         ApplyVertexColorModulation(
             q, i, &botMat, static_cast<MaterialType>(botMat.type) == MaterialType::kTranslucent);
 
-        bool layeredTransGlass = (static_cast<MaterialType>(botMat.type) == MaterialType::kGlass);
+        const MaterialType botType = static_cast<MaterialType>(botMat.type);
+        const bool botThinTrans =
+            (botType == MaterialType::kTranslucent) || (botType == MaterialType::kSubsurface) ||
+            (botType == MaterialType::kPrincipled && botHasExt &&
+             (botExt.diffuseTransmissionWeight > 1e-5f || botExt.subsurfaceWeight > 1e-5f));
+        bool layeredTransGlass = (botType == MaterialType::kGlass);
         bool enteringGlass = true;
         if (!layeredTransGlass) {
-            if ((mat.flags & kMatFlagSingleSided) != 0u &&
-                static_cast<MaterialType>(botMat.type) != MaterialType::kTranslucent &&
-                Dot(ng, wo) < 0.0f) {
+            if ((mat.flags & kMatFlagSingleSided) != 0u && !botThinTrans && Dot(ng, wo) < 0.0f) {
                 continue;
             }
             if (Dot(ng, wo) < 0.0f) ng = -ng;
@@ -440,8 +446,7 @@ __global__ __launch_bounds__(128, 2) void SampleLayeredBounceKernel(
 
         Vec3f wiWorld = Normalize(frame.ToWorld(bs.wiLocal));
         Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
-        bool twoSidedBounce = layeredTransGlass || (static_cast<MaterialType>(botMat.type) ==
-                                                    MaterialType::kTranslucent);
+        bool twoSidedBounce = layeredTransGlass || botThinTrans;
         uint32_t nextFlags =
             (bs.isDelta ? kPixelFlagSpecular : 0u) | (twoSidedBounce ? kPixelFlagTwoSided : 0u);
         uint8_t nextVisMask =
@@ -648,6 +653,9 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
         bool isTransDielectric =
             (mType == MaterialType::kGlass) ||
             (mType == MaterialType::kPrincipled && matExtLoc.transmissionWeight > 1e-5f);
+        bool isThinDiffuseTrans =
+            (mType == MaterialType::kPrincipled) && !isTransDielectric &&
+            (matExtLoc.subsurfaceWeight > 1e-5f || matExtLoc.diffuseTransmissionWeight > 1e-5f);
         bool enteringGlass = true;
         bool isDispersive = false;
         uint64_t packedMedIds = PackSpectralMediumIds(topMedMatId);
@@ -656,7 +664,7 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
 
         if (!isTransDielectric) {
             if ((mat.flags & kMatFlagSingleSided) != 0u && mType != MaterialType::kTranslucent &&
-                mType != MaterialType::kSubsurface && Dot(ng, wo) < 0.0f) {
+                mType != MaterialType::kSubsurface && !isThinDiffuseTrans && Dot(ng, wo) < 0.0f) {
                 continue;
             }
             if (Dot(ng, wo) < 0.0f) ng = -ng;
@@ -687,7 +695,7 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
             float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
             Normal3f nRef = isTransDielectric ? FaceForward(ns, wo) : ns;
             bool twoSidedCull = (mType != MaterialType::kHair) && !isTransDielectric &&
-                                (mType != MaterialType::kTranslucent);
+                                (mType != MaterialType::kTranslucent) && !isThinDiffuseTrans;
             UnifiedNeeSample nee =
                 SampleUnifiedLightNEE(scene, p, errDist, ng, nRef, twoSidedCull, uLightPick,
                                       uLightPos, heroLambda != 0.0f, rayTime, heroLambda);
@@ -696,7 +704,8 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                 Vec3f wiLocal = frame.ToLocal(nee.wi);
                 float cosSurf = fabsf(Dot(ns, nee.wi));
                 float stTerm = (!isTransDielectric && mType != MaterialType::kHair &&
-                                mType != MaterialType::kTranslucent && Dot(ns, nee.wi) > 0.0f)
+                                mType != MaterialType::kTranslucent && !isThinDiffuseTrans &&
+                                Dot(ns, nee.wi) > 0.0f)
                                    ? ShadowTerminatorTerm(ng, ns, nee.wi)
                                    : 1.0f;
                 if (heroLambda != 0.0f && cosSurf > 0.0f) {
@@ -918,7 +927,7 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
 
         Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
         bool twoSidedSpec = (mType == MaterialType::kHair) || isTransDielectric ||
-                            (mType == MaterialType::kTranslucent);
+                            (mType == MaterialType::kTranslucent) || isThinDiffuseTrans;
         uint32_t nextFlags =
             (bs.isDelta ? kPixelFlagSpecular : 0u) | (twoSidedSpec ? kPixelFlagTwoSided : 0u);
         uint8_t nextVisMask =

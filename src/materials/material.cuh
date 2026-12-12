@@ -53,6 +53,7 @@ enum MaterialFlags : uint32_t {
     kMatFlagProcedural = 1u << 10,
     kMatFlagHasExt = 1u << 11,
     kMatFlagSingleSided = 1u << 12,
+    kMatFlagUnlit = 1u << 13,
 };
 
 struct alignas(16) GpuMaterial {
@@ -144,10 +145,20 @@ struct alignas(16) GpuMaterialExt {
     float sssDwivediWeight;   // 4B (Dwivedi MIS blend weight [0..1] when sssMode==0, default 0.5f)
     int32_t insideMediumId;   // 4B (-1 if unset; mesh-bounded interior medium)
     int32_t outsideMediumId;  // 4B (-1 if unset; exterior medium on back-face exit)
-    uint32_t padMedium0 = 0u; // 4B
-    uint32_t padMedium1 = 0u; // 4B
+    int32_t occlusionTexId = -1;
+    float occlusionStrength = 1.0f;
+    int32_t specularFactorTexId = -1;
+    float iridescenceThicknessMinNm = 0.0f;
+    Vec3f diffuseTransmissionColor{1.0f};
+    float diffuseTransmissionWeight = 0.0f;
+    int32_t diffuseTransmissionTexId = -1;
+    int32_t diffuseTransmissionColorTexId = -1;
+    uint32_t padExt0 = 0u;
+    uint32_t padExt1 = 0u;
+    uint32_t padExt2 = 0u;
+    uint32_t padExt3 = 0u;
 };
-static_assert(sizeof(GpuMaterialExt) == 192, "GpuMaterialExt must be 192 bytes");
+static_assert(sizeof(GpuMaterialExt) == 240, "GpuMaterialExt must be 240 bytes");
 static_assert(alignof(GpuMaterialExt) == 16, "GpuMaterialExt must be 16-byte aligned");
 
 PBRT_HD void InitDefaultMaterialExt(GpuMaterialExt* ext) {
@@ -191,8 +202,18 @@ PBRT_HD void InitDefaultMaterialExt(GpuMaterialExt* ext) {
     ext->sssDwivediWeight = 0.5f;
     ext->insideMediumId = -1;
     ext->outsideMediumId = -1;
-    ext->padMedium0 = 0u;
-    ext->padMedium1 = 0u;
+    ext->occlusionTexId = -1;
+    ext->occlusionStrength = 1.0f;
+    ext->specularFactorTexId = -1;
+    ext->iridescenceThicknessMinNm = 0.0f;
+    ext->diffuseTransmissionColor = Vec3f(1.0f);
+    ext->diffuseTransmissionWeight = 0.0f;
+    ext->diffuseTransmissionTexId = -1;
+    ext->diffuseTransmissionColorTexId = -1;
+    ext->padExt0 = 0u;
+    ext->padExt1 = 0u;
+    ext->padExt2 = 0u;
+    ext->padExt3 = 0u;
 }
 
 PBRT_HD bool MaterialExtHasNonDefault(const GpuMaterialExt& ext) {
@@ -211,7 +232,12 @@ PBRT_HD bool MaterialExtHasNonDefault(const GpuMaterialExt& ext) {
            ext.hairCuticleAngle != 2.0f || ext.hairMedullaWeight != 0.0f ||
            ext.hairMedullaRadius != 0.5f || ext.hairDualScatter != 0.0f || ext.sssMode != 0u ||
            ext.sssMfpTexId >= 0 || ext.sssScale != 1.0f || ext.sssDwivediWeight != 0.5f ||
-           ext.insideMediumId >= 0 || ext.outsideMediumId >= 0;
+           ext.insideMediumId >= 0 || ext.outsideMediumId >= 0 || ext.occlusionTexId >= 0 ||
+           ext.occlusionStrength != 1.0f || ext.specularFactorTexId >= 0 ||
+           ext.iridescenceThicknessMinNm != 0.0f || ext.diffuseTransmissionColor.x != 1.0f ||
+           ext.diffuseTransmissionColor.y != 1.0f || ext.diffuseTransmissionColor.z != 1.0f ||
+           ext.diffuseTransmissionWeight > 0.0f || ext.diffuseTransmissionTexId >= 0 ||
+           ext.diffuseTransmissionColorTexId >= 0;
 }
 
 PBRT_HD const GpuMaterialExt* LookupMaterialExtPtr(const GpuMaterialExt* materialExt,

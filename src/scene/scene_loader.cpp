@@ -6,11 +6,14 @@
 #include "lights/env_map.hpp"
 #include "lights/ies_loader.hpp"
 #include "media/medium.cuh"
+#include "scene/loaders/fbx_loader.hpp"
 #include "scene/loaders/gltf_loader.hpp"
 #include "scene/loaders/loader_utils.hpp"
+#include "scene/loaders/mtlx_loader.hpp"
 #include "scene/loaders/obj_loader.hpp"
 #include "scene/loaders/pbrt_loader.hpp"
 #include "scene/loaders/ply_loader.hpp"
+#include "scene/loaders/stl_loader.hpp"
 #include "scene/loaders/usd_loader.hpp"
 #include "scene/subdiv_displace.hpp"
 #include "scene/texture.hpp"
@@ -27,7 +30,83 @@ namespace pbrt {
 
 namespace {
 
-bool LoadRawSceneFromFile(const std::string& path, SceneData* outScene) {
+void MergeRenderDirectives(const SceneRenderDirectives& src, SceneRenderDirectives* dst) {
+    if (dst == nullptr) return;
+    if (!dst->samplerName.has_value() && src.samplerName.has_value())
+        dst->samplerName = src.samplerName;
+    if (!dst->spp.has_value() && src.spp.has_value()) dst->spp = src.spp;
+    if (!dst->integratorName.has_value() && src.integratorName.has_value()) {
+        dst->integratorName = src.integratorName;
+    }
+    if (!dst->maxDepth.has_value() && src.maxDepth.has_value()) dst->maxDepth = src.maxDepth;
+    if (!dst->pixelFilterName.has_value() && src.pixelFilterName.has_value()) {
+        dst->pixelFilterName = src.pixelFilterName;
+    }
+    if (!dst->filterRadius.has_value() && src.filterRadius.has_value()) {
+        dst->filterRadius = src.filterRadius;
+    }
+    if (!dst->filterSigma.has_value() && src.filterSigma.has_value()) {
+        dst->filterSigma = src.filterSigma;
+    }
+    if (!dst->filterB.has_value() && src.filterB.has_value()) dst->filterB = src.filterB;
+    if (!dst->filterC.has_value() && src.filterC.has_value()) dst->filterC = src.filterC;
+    if (!dst->filmFilename.has_value() && src.filmFilename.has_value()) {
+        dst->filmFilename = src.filmFilename;
+    }
+    if (!dst->cropWindow.has_value() && src.cropWindow.has_value())
+        dst->cropWindow = src.cropWindow;
+    if (!dst->filmScale.has_value() && src.filmScale.has_value()) dst->filmScale = src.filmScale;
+}
+
+bool LoadStandaloneMaterialXScene(const std::string& path, SceneData* outScene) {
+    if (outScene == nullptr) return false;
+    std::vector<MaterialXLibraryEntry> entries;
+    if (!LoadMaterialXLibrary(path, &entries) || entries.empty()) return false;
+
+    const size_t count = entries.size();
+    constexpr float kSphereRadius = 0.9f;
+    constexpr float kSpacing = 2.2f;
+    const int segU = (count <= 4u) ? 64 : 32;
+    const int segV = (count <= 4u) ? 32 : 16;
+
+    for (size_t i = 0u; i < count; ++i) {
+        const uint32_t previewMatId = AppendMaterialXResult(outScene, entries[i].result);
+        const float cx = (static_cast<float>(i) - 0.5f * static_cast<float>(count - 1u)) * kSpacing;
+        AddSphere(*outScene, Point3f(cx, kSphereRadius, 0.0f), kSphereRadius, previewMatId, segU,
+                  segV);
+    }
+
+    const float halfSpan = 0.5f * static_cast<float>(count - 1u) * kSpacing + kSphereRadius;
+    const float floorHalf = std::max(4.0f, halfSpan + 3.1f);
+    uint32_t floorMat = outScene->AddMaterial(MakeMatteMaterial(Vec3f(0.45f, 0.45f, 0.45f)));
+    AddQuad(*outScene, Point3f(-floorHalf, 0.0f, floorHalf), Point3f(floorHalf, 0.0f, floorHalf),
+            Point3f(floorHalf, 0.0f, -floorHalf), Point3f(-floorHalf, 0.0f, -floorHalf), floorMat);
+
+    const float lightHalfX = std::max(1.5f, halfSpan * 0.9f);
+    const float lightY = (count == 1u) ? 3.8f : std::max(3.8f, 2.6f + 0.55f * halfSpan);
+    uint32_t lightMat = outScene->AddMaterial(MakeMatteMaterial(Vec3f(1.0f)));
+    AddQuad(*outScene, Point3f(-lightHalfX, lightY, -1.5f), Point3f(lightHalfX, lightY, -1.5f),
+            Point3f(lightHalfX, lightY, 1.5f), Point3f(-lightHalfX, lightY, 1.5f), lightMat,
+            Vec3f(14.0f, 13.5f, 12.5f));
+    outScene->enableSky = true;
+    outScene->skyIntensity = 0.25f;
+    CameraParams cam{};
+    const float camZ =
+        (count == 1u)
+            ? 3.2f
+            : std::max(3.2f, (halfSpan + 0.45f) / std::tan(Radians(20.0f)) + kSphereRadius);
+    const float camY = (count == 1u) ? 1.25f : 1.25f + 0.12f * (camZ - 3.2f);
+    cam.position = Point3f(0.0f, camY, camZ);
+    cam.lookAt = Point3f(0.0f, 0.85f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 40.0f;
+    outScene->cameras.push_back({"mtlx_preview", cam});
+    outScene->activeCameraIndex = 0u;
+    return true;
+}
+
+bool LoadRawSceneFromFile(const std::string& path, SceneData* outScene,
+                          const SceneLoaderOptions& opts = {}) {
     if (outScene == nullptr) return false;
     *outScene = SceneData{};
     std::filesystem::path fsPath(path);
@@ -43,13 +122,20 @@ bool LoadRawSceneFromFile(const std::string& path, SceneData* outScene) {
     } else if (ext == ".obj") {
         ok = LoadObjScene(path, outScene);
     } else if (ext == ".gltf" || ext == ".glb") {
-        ok = LoadGltfScene(path, outScene);
-    } else if (ext == ".usda") {
+        ok = LoadGltfScene(path, outScene, opts);
+    } else if (ext == ".usda" || ext == ".usd" || ext == ".usdc" || ext == ".usdz") {
         ok = LoadUsdScene(path, outScene);
+    } else if (ext == ".mtlx") {
+        ok = LoadStandaloneMaterialXScene(path, outScene);
+    } else if (ext == ".fbx") {
+        ok = LoadFbxScene(path, outScene);
+    } else if (ext == ".stl") {
+        ok = LoadStlScene(path, outScene);
     } else if (ext == ".ply") {
         uint32_t matId =
             outScene->AddMaterial(MakePrincipledMaterial(Vec3f(0.75f, 0.72f, 0.68f), 0.1f, 0.35f));
-        ok = LoadPlyMesh(path, Mat4f::Identity(), matId, Vec3f(0.0f), outScene);
+        ok = LoadPlyMesh(path, Mat4f::Identity(), matId, Vec3f(0.0f), outScene, false, false,
+                         opts.plySmoothNormals, opts.pointRadius);
     } else {
         std::fprintf(stderr, "[SceneLoader] Unsupported file extension: %s\n", ext.c_str());
         return false;
@@ -652,15 +738,32 @@ uint32_t AppendMaterialXResult(SceneData* scene, const MaterialXResult& mres) {
     }
 
     std::vector<GpuMaterial> extras = mres.extraMaterials;
+    std::vector<GpuMaterialExt> extraExts = mres.extraMaterialExts;
     if (!extras.empty()) {
         const uint32_t extraBase = newMatId + 1u;
         if (gm.layerBottomMatId != 0xFFFFFFFFu) {
             gm.layerBottomMatId += extraBase;
         }
-        for (GpuMaterial& em : extras) {
+        for (size_t ei = 0u; ei < extras.size(); ++ei) {
+            GpuMaterial& em = extras[ei];
             RemapMaterialTextureIds(&em, texOffset, procOffset);
             if (em.layerBottomMatId != 0xFFFFFFFFu) {
                 em.layerBottomMatId += extraBase;
+            }
+            if (ei < extraExts.size()) {
+                GpuMaterialExt& ee = extraExts[ei];
+                RemapMaterialExtTextureIds(&ee, texOffset);
+                if (ee.mixMatId0 < 1u + extras.size() &&
+                    static_cast<MaterialType>(em.type) == MaterialType::kMix) {
+                    ee.mixMatId0 += newMatId;
+                }
+                if (ee.mixMatId1 < 1u + extras.size() &&
+                    static_cast<MaterialType>(em.type) == MaterialType::kMix) {
+                    ee.mixMatId1 += newMatId;
+                }
+                if (MaterialExtHasNonDefault(ee)) {
+                    em.flags |= kMatFlagHasExt;
+                }
             }
         }
     }
@@ -674,8 +777,9 @@ uint32_t AppendMaterialXResult(SceneData* scene, const MaterialXResult& mres) {
     }
 
     const uint32_t id = scene->AddMaterial(gm, &ext);
-    for (const GpuMaterial& em : extras) {
-        scene->AddMaterial(em);
+    for (size_t ei = 0u; ei < extras.size(); ++ei) {
+        const GpuMaterialExt* eePtr = (ei < extraExts.size()) ? &extraExts[ei] : nullptr;
+        scene->AddMaterial(extras[ei], eePtr);
     }
 
     scene->proceduralRampStops.insert(scene->proceduralRampStops.end(),
@@ -700,16 +804,18 @@ uint32_t AppendMaterialXResult(SceneData* scene, const MaterialXResult& mres) {
     return id;
 }
 
-bool LoadSceneFromFile(const std::string& path, SceneData* outScene) {
-    if (!LoadRawSceneFromFile(path, outScene)) return false;
+bool LoadSceneFromFile(const std::string& path, SceneData* outScene,
+                       const SceneLoaderOptions& opts) {
+    if (!LoadRawSceneFromFile(path, outScene, opts)) return false;
     FinalizeLoadedScene(outScene);
     return true;
 }
 
-bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
+bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
+                         const SceneLoaderOptions& opts) {
     if (targetScene == nullptr) return false;
     SceneData part;
-    if (!LoadRawSceneFromFile(path, &part)) return false;
+    if (!LoadRawSceneFromFile(path, &part, opts)) return false;
 
     const int32_t texOffset = static_cast<int32_t>(targetScene->textures.size());
     const uint32_t matOffset = static_cast<uint32_t>(targetScene->materials.size());
@@ -895,6 +1001,7 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
         targetScene->filmHeight = part.filmHeight;
         targetScene->hasFilmResolution = true;
     }
+    MergeRenderDirectives(part.renderDirectives, &targetScene->renderDirectives);
     if (part.usePhysicalSky && !targetScene->usePhysicalSky && !targetScene->HasEnvMap()) {
         targetScene->usePhysicalSky = true;
         targetScene->physicalSky = part.physicalSky;
@@ -1224,11 +1331,12 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene) {
     return true;
 }
 
-bool LoadScenesFromFiles(const std::vector<std::string>& paths, SceneData* outScene) {
+bool LoadScenesFromFiles(const std::vector<std::string>& paths, SceneData* outScene,
+                         const SceneLoaderOptions& opts) {
     if (paths.empty() || outScene == nullptr) return false;
     *outScene = SceneData{};
     for (const std::string& p : paths) {
-        if (!AppendSceneFromFile(p, outScene)) {
+        if (!AppendSceneFromFile(p, outScene, opts)) {
             return false;
         }
     }
@@ -1242,7 +1350,7 @@ bool LoadAndPrepareScene(const SceneSessionLoadParams& params, PreparedSceneSess
     *out = PreparedSceneSession{};
 
     if (!params.sceneFiles.empty()) {
-        if (!LoadScenesFromFiles(params.sceneFiles, &out->scene)) {
+        if (!LoadScenesFromFiles(params.sceneFiles, &out->scene, params.loader)) {
             if (!params.fallbackToBuiltinOnError) {
                 return false;
             }

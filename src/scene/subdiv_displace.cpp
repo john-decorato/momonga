@@ -721,13 +721,16 @@ HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivO
         cur = std::move(next);
     }
 
+    if (opts.scheme != SubdivScheme::kNone) {
+        cur.fvNormals.clear();
+    }
     return cur;
 }
 
 HostPolyMesh SubdivideLoopPolyMesh(const HostPolyMesh& in, const SubdivOptions& opts) {
     if (in.positions.empty() || in.faceVertexCounts.empty()) return in;
     HostPolyMesh cur = ConvertPolyMeshToTriangles(in);
-    if (opts.levels == 0u) return cur;
+    if (opts.levels == 0u || opts.scheme == SubdivScheme::kNone) return cur;
 
     for (uint32_t lvl = 0u; lvl < opts.levels; ++lvl) {
         const size_t nV = cur.positions.size();
@@ -886,6 +889,9 @@ HostPolyMesh SubdivideLoopPolyMesh(const HostPolyMesh& in, const SubdivOptions& 
         cur = std::move(next);
     }
 
+    if (opts.scheme != SubdivScheme::kNone) {
+        cur.fvNormals.clear();
+    }
     return cur;
 }
 
@@ -1016,7 +1022,9 @@ HostTriangleMesh TriangulatePolyMesh(const HostPolyMesh& poly, bool preserveHard
             size_t ci = faceOff[f] + k;
             uint32_t vi = poly.faceVertexIndices[ci];
             if (vi >= nV) continue;
-            if (vertHasHard[vi] == 0u) {
+            if (sf.hasNormal && LengthSquared(Vec3f(poly.fvNormals[ci])) > 1e-10f) {
+                cornerNormals[ci] = Normalize(poly.fvNormals[ci]);
+            } else if (vertHasHard[vi] == 0u) {
                 cornerNormals[ci] = smoothNorm[vi];
             } else {
                 Vec3f acc(0.0f);
@@ -1122,6 +1130,7 @@ HostTriangleMesh SubdivideCatmullClarkAdaptive(const HostPolyMesh& in, const Sub
     HostPolyMesh cur = in;
     const uint32_t maxLevels = opts.adaptive.maxLevels;
     const float targetPx = std::max(0.25f, opts.adaptive.targetEdgePixels);
+    bool didSubdivide = false;
 
     for (uint32_t pass = 0u; pass < maxLevels; ++pass) {
         const size_t nV = cur.positions.size();
@@ -1408,8 +1417,12 @@ HostTriangleMesh SubdivideCatmullClarkAdaptive(const HostPolyMesh& in, const Sub
         }
 
         cur = std::move(next);
+        didSubdivide = true;
     }
 
+    if (didSubdivide && opts.scheme != SubdivScheme::kNone) {
+        cur.fvNormals.clear();
+    }
     return TriangulatePolyMesh(cur, opts.preserveHardEdges);
 }
 
@@ -1417,6 +1430,7 @@ HostTriangleMesh SubdivideLoopAdaptive(const HostPolyMesh& in, const SubdivOptio
     HostPolyMesh cur = ConvertPolyMeshToTriangles(in);
     const uint32_t maxLevels = opts.adaptive.maxLevels;
     const float targetPx = std::max(0.25f, opts.adaptive.targetEdgePixels);
+    bool didSubdivide = false;
 
     for (uint32_t pass = 0u; pass < maxLevels; ++pass) {
         const size_t nV = cur.positions.size();
@@ -1619,8 +1633,12 @@ HostTriangleMesh SubdivideLoopAdaptive(const HostPolyMesh& in, const SubdivOptio
         }
 
         cur = std::move(next);
+        didSubdivide = true;
     }
 
+    if (didSubdivide && opts.scheme != SubdivScheme::kNone) {
+        cur.fvNormals.clear();
+    }
     return TriangulatePolyMesh(cur, opts.preserveHardEdges);
 }
 

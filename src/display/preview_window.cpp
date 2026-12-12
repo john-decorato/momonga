@@ -603,11 +603,20 @@ std::string SanitizeOutputStem(const std::string& raw, BuiltinSceneId fallbackSc
 }
 
 void PublishSceneInfo(SharedSceneInfo& shared, const SceneData& sd, const SceneResource& res,
-                      int preferredCamIdx, bool resetCamera) {
+                      int preferredCamIdx, bool resetCamera, uint32_t renderWidth = 0u,
+                      uint32_t renderHeight = 0u, const RenderSettings* initialSettings = nullptr) {
     std::lock_guard<std::mutex> lock(shared.mtx);
     SceneInfo& dst = shared.data;
     ++dst.sceneRevision;
     dst.resetCameraOnRevision = resetCamera;
+    dst.initialRenderWidth = renderWidth;
+    dst.initialRenderHeight = renderHeight;
+    if (initialSettings != nullptr) {
+        dst.initialSettings = *initialSettings;
+        dst.hasInitialSettings = true;
+    } else {
+        dst.hasInitialSettings = false;
+    }
     dst.sceneName = sd.name;
     dst.bvhStats = res.GetBVHStats();
     dst.isTwoLevel = res.IsTwoLevel();
@@ -1246,9 +1255,10 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Share
     loadParams.lighting = opts.lighting;
     loadParams.camera = opts.camera;
     loadParams.geometry = opts.geometryOverrides;
+    loadParams.loader = opts.loader;
     loadParams.animTime = opts.animTime;
-    loadParams.width = opts.width.value_or(1280u);
-    loadParams.height = opts.height.value_or(720u);
+    loadParams.width = opts.width;
+    loadParams.height = opts.height;
     loadParams.bvhCachePath = opts.bvhCachePath;
     loadParams.fallbackToBuiltinOnError = true;
 
@@ -1273,14 +1283,32 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Share
     sceneRes.Build(sceneData, opts.maxTexRes, prepared.resolvedBvhCachePath, activeBackend,
                    useGpuLbvh);
 
+    RenderSettings resolvedSettings = opts.render;
+    ApplySceneRenderDirectives(sceneData.renderDirectives, opts.directiveOverrides,
+                               &resolvedSettings);
+    resolvedSettings.maxDepth = std::clamp(resolvedSettings.maxDepth, 1, 64);
+    resolvedSettings.volumeMaxDepth = std::clamp(resolvedSettings.volumeMaxDepth, 0, 64);
+    resolvedSettings.sssMaxSteps = std::max(0, resolvedSettings.sssMaxSteps);
+    if (opts.enableDenoise) {
+        resolvedSettings.aovMode = AOVViewMode::kDenoised;
+    }
+
     {
         std::lock_guard<std::mutex> lock(ctrl.mtx);
         ctrl.camera = initCam;
         ctrl.envIntensity = sceneData.PrimaryEnvIntensity();
         ctrl.envRotDeg = sceneData.PrimaryEnvRotationDeg();
+        ctrl.settings = resolvedSettings;
+        if (prepared.renderWidth > 0u && prepared.renderHeight > 0u &&
+            (ctrl.width != prepared.renderWidth || ctrl.height != prepared.renderHeight)) {
+            ctrl.width = prepared.renderWidth;
+            ctrl.height = prepared.renderHeight;
+            ++ctrl.resizeGen;
+        }
         ++ctrl.camGen;
     }
-    PublishSceneInfo(sceneInfo, sceneData, sceneRes, initCamIdx, true);
+    PublishSceneInfo(sceneInfo, sceneData, sceneRes, initCamIdx, true, prepared.renderWidth,
+                     prepared.renderHeight, &resolvedSettings);
 
     ControlSnapshot snap = ReadControlSnapshot(ctrl);
     ProgressiveRenderSession session;
@@ -2018,6 +2046,73 @@ void DrawControlPanels(const cudaDeviceProp& devProp, const ImGuiIO& io, uint32_
 
 } // namespace
 
+namespace {
+
+std::optional<SamplerType> MapDirectiveSampler(const std::string& raw) {
+    if (auto parsed = TryParseEnumDescriptor(kSamplerTypeDescriptors, raw)) {
+        return parsed;
+    }
+    const std::string s = ToLowerAscii(raw);
+    if (s == "halton" || s == "pmj02bn" || s == "stratified") return SamplerType::kZSobol;
+    if (s == "random") return SamplerType::kIndependent;
+    return std::nullopt;
+}
+
+std::optional<PixelFilterType> MapDirectiveFilter(const std::string& raw) {
+    if (auto parsed = TryParseEnumDescriptor(kPixelFilterTypeDescriptors, raw)) {
+        return parsed;
+    }
+    const std::string s = ToLowerAscii(raw);
+    if (s == "triangle") return PixelFilterType::kBox;
+    if (s == "sinc" || s == "lanczos") return PixelFilterType::kBlackmanHarris;
+    return std::nullopt;
+}
+
+} // namespace
+
+void ApplySceneRenderDirectives(const SceneRenderDirectives& dir,
+                                const RenderDirectiveOverrides& overrides,
+                                RenderSettings* settings) {
+    if (settings == nullptr) return;
+    if (!overrides.maxDepth && dir.maxDepth.has_value() && *dir.maxDepth > 0) {
+        settings->maxDepth = *dir.maxDepth;
+    }
+    if (!overrides.sampler && dir.samplerName.has_value()) {
+        if (auto mapped = MapDirectiveSampler(*dir.samplerName)) {
+            settings->samplerType = *mapped;
+        }
+    }
+    if (!overrides.filter && dir.pixelFilterName.has_value()) {
+        if (auto mapped = MapDirectiveFilter(*dir.pixelFilterName)) {
+            settings->pixelFilter = *mapped;
+            if (!overrides.filterRadius && !dir.filterRadius.has_value()) {
+                settings->filterRadius = DefaultFilterRadius(settings->pixelFilter);
+            }
+        }
+    }
+    if (!overrides.filterRadius && dir.filterRadius.has_value() && *dir.filterRadius > 0.0f) {
+        settings->filterRadius = std::max(0.1f, *dir.filterRadius);
+    }
+    if (!overrides.filterSigma && dir.filterSigma.has_value() && *dir.filterSigma > 0.0f) {
+        settings->filterSigma = std::max(0.05f, *dir.filterSigma);
+    }
+    if (!overrides.filterB && dir.filterB.has_value()) {
+        settings->filterB = *dir.filterB;
+    }
+    if (!overrides.filterC && dir.filterC.has_value()) {
+        settings->filterC = *dir.filterC;
+    }
+    if (dir.integratorName.has_value()) {
+        const std::string iname = ToLowerAscii(*dir.integratorName);
+        if (iname == "restir" && !overrides.restir) {
+            settings->enableRestirDI = true;
+        }
+    }
+    if (!overrides.exposure && dir.filmScale.has_value() && *dir.filmScale > 0.0f) {
+        settings->exposure += std::log2(*dir.filmScale);
+    }
+}
+
 int RunInteractivePreview(const LaunchOptions& opts) {
     uint32_t width = opts.width.value_or(1280u);
     uint32_t height = opts.height.value_or(720u);
@@ -2085,6 +2180,7 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     ui.InitializeFrom(opts, ctrl.settings);
     SceneInfo cachedScene;
     uint64_t seenSceneRevision = 0;
+    bool syncedInitialSettings = false;
     auto prevFrameTime = ProgressiveRenderSession::Clock::now();
 
     while (!glfwWindowShouldClose(window)) {
@@ -2096,6 +2192,19 @@ int RunInteractivePreview(const LaunchOptions& opts) {
         prevFrameTime = now;
 
         if (sceneInfo.PollIfChanged(&seenSceneRevision, &cachedScene)) {
+            if (!syncedInitialSettings && cachedScene.hasInitialSettings) {
+                ui.settings = cachedScene.initialSettings;
+                syncedInitialSettings = true;
+                if (!opts.width.has_value() && !opts.height.has_value() &&
+                    cachedScene.initialRenderWidth > 0u && cachedScene.initialRenderHeight > 0u &&
+                    (cachedScene.initialRenderWidth != width ||
+                     cachedScene.initialRenderHeight != height)) {
+                    width = cachedScene.initialRenderWidth;
+                    height = cachedScene.initialRenderHeight;
+                    glfwSetWindowSize(window, static_cast<int>(width), static_cast<int>(height));
+                    viewport.Resize(width, height);
+                }
+            }
             ui.animClipIdx = cachedScene.activeAnimClip;
             ui.skinningMode = cachedScene.skinningMode;
             ui.envIntensity = cachedScene.envIntensity;
@@ -2166,7 +2275,9 @@ int RunInteractivePreview(const LaunchOptions& opts) {
                 ctrl.envRotDeg = ui.envRotDeg;
                 ++ctrl.envGen;
             }
-            ctrl.settings = ui.settings;
+            if (syncedInitialSettings) {
+                ctrl.settings = ui.settings;
+            }
             ctrl.enableDenoise = ui.enableDenoise;
             ctrl.pauseRender = ui.pauseRender;
             ctrl.dynamicInteractive = ui.dynamicInteractive;

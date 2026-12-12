@@ -510,8 +510,9 @@ bool EvalHostProceduralChannel(const CompiledProceduralGraphs& compiled,
 
     *outVal = EvalProceduralSubgraphRange(
         &res, opStart, opCount, desc.liveRegCount, outReg, 0u, ctx.pref, ctx.worldPos, ctx.ng,
-        ctx.ng, nullptr, ctx.ns, ctx.wo, ctx.uv, float4{0.0f, 0.0f, 0.0f, 0.0f}, ctx.worldFootprint,
-        ctx.curvature, ctx.ao, nullptr, 0u, nullptr, &bank, &textures, scratchPtr);
+        ctx.ng, nullptr, ctx.ns, ctx.wo, ctx.uv, ctx.uv1.value_or(ctx.uv),
+        float4{0.0f, 0.0f, 0.0f, 0.0f}, ctx.worldFootprint, ctx.curvature, ctx.ao, nullptr, 0u,
+        nullptr, &bank, &textures, scratchPtr);
     if (channel == ProceduralChannel::kOpacity &&
         (desc.flags & kProcGraphFlagOpacityAlphaW) != 0u) {
         outVal->x = outVal->w;

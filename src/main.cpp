@@ -15,9 +15,11 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <vector>
@@ -35,6 +37,19 @@ struct CliOptions {
     bool exrMultilayer = false;
     std::string outputPng = "render.png";
     std::string outputExr;
+};
+
+struct CliExplicitFlags {
+    bool spp = false;
+    bool maxDepth = false;
+    bool sampler = false;
+    bool filter = false;
+    bool filterSigma = false;
+    bool filterB = false;
+    bool filterC = false;
+    bool outputPng = false;
+    bool outputExr = false;
+    bool exposure = false;
 };
 
 std::vector<float> ParseFloatListArg(const std::string& val, int expectedCount, const char* flag) {
@@ -83,8 +98,9 @@ EnumT ParseCliEnumStrict(const std::array<pbrt::EnumDescriptor<EnumT, MaxAliases
     return *parsed;
 }
 
-CliOptions ParseArgs(int argc, char** argv) {
+CliOptions ParseArgs(int argc, char** argv, CliExplicitFlags* cliSet = nullptr) {
     CliOptions opt;
+    CliExplicitFlags explicitFlags;
     pbrt::LaunchOptions& lo = opt.launch;
     pbrt::RenderSettings& rs = lo.render;
     for (int i = 1; i < argc; ++i) {
@@ -144,9 +160,13 @@ CliOptions ParseArgs(int argc, char** argv) {
         }
         if (a == "--headless") {
             opt.headless = true;
-        } else if (a == "--benchmark") {
+            continue;
+        }
+        if (a == "--benchmark") {
             opt.benchmark = true;
-        } else if (a == "--scene") {
+            continue;
+        }
+        if (a == "--scene") {
             const std::string raw = nextStr("--scene");
             const std::optional<pbrt::BuiltinSceneId> parsed = pbrt::TryParseSceneName(raw);
             if (!parsed.has_value()) {
@@ -165,19 +185,54 @@ CliOptions ParseArgs(int argc, char** argv) {
                 std::exit(EXIT_FAILURE);
             }
             lo.initialScene = *parsed;
-        } else if (a == "--file") {
+            continue;
+        }
+        if (a == "--file") {
             lo.sceneFiles.push_back(nextStr("--file"));
-        } else if (a == "--camera") {
+            continue;
+        }
+        if (a == "--gltf-scene") {
+            lo.loader.gltfSceneIndex = std::stoi(nextStr("--gltf-scene"));
+            continue;
+        }
+        if (a == "--gltf-variant") {
+            lo.loader.gltfVariant = nextStr("--gltf-variant");
+            continue;
+        }
+        if (a == "--ply-smooth-normals") {
+            if (i + 1 < argc &&
+                (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) {
+                lo.loader.plySmoothNormals = (std::stoi(argv[++i]) != 0);
+            } else {
+                lo.loader.plySmoothNormals = true;
+            }
+            continue;
+        }
+        if (a == "--point-radius") {
+            lo.loader.pointRadius = std::max(1e-5f, std::stof(nextStr("--point-radius")));
+            continue;
+        }
+        if (a == "--camera") {
             lo.camera.cameraIdx = std::stoi(nextStr("--camera"));
-        } else if (a == "--cam-pos") {
+            continue;
+        }
+        if (a == "--cam-pos") {
             lo.camera.camPos = ParseVec3Arg(nextStr("--cam-pos"), "--cam-pos");
-        } else if (a == "--cam-lookat") {
+            continue;
+        }
+        if (a == "--cam-lookat") {
             lo.camera.camLookAt = ParseVec3Arg(nextStr("--cam-lookat"), "--cam-lookat");
-        } else if (a == "--cam-up") {
+            continue;
+        }
+        if (a == "--cam-up") {
             lo.camera.camUp = ParseVec3Arg(nextStr("--cam-up"), "--cam-up");
-        } else if (a == "--cam-fov") {
+            continue;
+        }
+        if (a == "--cam-fov") {
             lo.camera.camFov = std::stof(nextStr("--cam-fov"));
-        } else if (a == "--env") {
+            continue;
+        }
+        if (a == "--env") {
             lo.lighting.envMapPath = nextStr("--env");
         } else if (a == "--env-intensity") {
             lo.lighting.envIntensity = std::stof(nextStr("--env-intensity"));
@@ -197,6 +252,7 @@ CliOptions ParseArgs(int argc, char** argv) {
             }
         } else if (a == "--exposure") {
             rs.exposure = std::stof(nextStr("--exposure"));
+            explicitFlags.exposure = true;
         } else if (a == "--sky-intensity") {
             lo.lighting.skyIntensity = std::stof(nextStr("--sky-intensity"));
         } else if (a == "--sun-dir") {
@@ -245,8 +301,10 @@ CliOptions ParseArgs(int argc, char** argv) {
             lo.camera.focalDistance = std::stof(nextStr("--focal-distance"));
         } else if (a == "--spp") {
             opt.spp = static_cast<uint32_t>(std::stoul(nextStr("--spp")));
+            explicitFlags.spp = true;
         } else if (a == "--max-depth") {
             rs.maxDepth = std::stoi(nextStr("--max-depth"));
+            explicitFlags.maxDepth = true;
         } else if (a == "--volume-max-depth") {
             rs.volumeMaxDepth = std::max(0, std::stoi(nextStr("--volume-max-depth")));
         } else if (a == "--equiangular") {
@@ -334,6 +392,7 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--sampler") {
             rs.samplerType = ParseCliEnumStrict(pbrt::kSamplerTypeDescriptors, "--sampler",
                                                 nextStr("--sampler"));
+            explicitFlags.sampler = true;
         } else if (a == "--sort-rays") {
             rs.sortRays = (std::stoi(nextStr("--sort-rays")) != 0);
         } else if (a == "--backend") {
@@ -395,6 +454,7 @@ CliOptions ParseArgs(int argc, char** argv) {
         } else if (a == "--filter") {
             rs.pixelFilter = ParseCliEnumStrict(pbrt::kPixelFilterTypeDescriptors, "--filter",
                                                 nextStr("--filter"));
+            explicitFlags.filter = true;
             if (!opt.filterRadiusSpecified) {
                 rs.filterRadius = pbrt::DefaultFilterRadius(rs.pixelFilter);
             }
@@ -403,10 +463,13 @@ CliOptions ParseArgs(int argc, char** argv) {
             opt.filterRadiusSpecified = true;
         } else if (a == "--filter-sigma") {
             rs.filterSigma = std::max(0.05f, std::stof(nextStr("--filter-sigma")));
+            explicitFlags.filterSigma = true;
         } else if (a == "--filter-b") {
             rs.filterB = std::stof(nextStr("--filter-b"));
+            explicitFlags.filterB = true;
         } else if (a == "--filter-c") {
             rs.filterC = std::stof(nextStr("--filter-c"));
+            explicitFlags.filterC = true;
         } else if (a == "--clamp-indirect") {
             rs.indirectClamp = std::stof(nextStr("--clamp-indirect"));
         } else if (a == "--tonemap") {
@@ -472,8 +535,10 @@ CliOptions ParseArgs(int argc, char** argv) {
                 static_cast<uint32_t>(std::max(2, std::stoi(nextStr("--motion-steps"))));
         } else if (a == "--output") {
             opt.outputPng = nextStr("--output");
+            explicitFlags.outputPng = true;
         } else if (a == "--exr") {
             opt.outputExr = nextStr("--exr");
+            explicitFlags.outputExr = true;
         } else {
             if (a.size() >= 4u && a.compare(a.size() - 4u, 4u, ".exr") == 0) {
                 std::fprintf(stderr,
@@ -486,10 +551,22 @@ CliOptions ParseArgs(int argc, char** argv) {
             std::exit(EXIT_FAILURE);
         }
     }
+    lo.directiveOverrides.maxDepth = explicitFlags.maxDepth;
+    lo.directiveOverrides.sampler = explicitFlags.sampler;
+    lo.directiveOverrides.filter = explicitFlags.filter;
+    lo.directiveOverrides.filterRadius = opt.filterRadiusSpecified;
+    lo.directiveOverrides.filterSigma = explicitFlags.filterSigma;
+    lo.directiveOverrides.filterB = explicitFlags.filterB;
+    lo.directiveOverrides.filterC = explicitFlags.filterC;
+    lo.directiveOverrides.exposure = explicitFlags.exposure;
+    lo.directiveOverrides.restir = opt.hasRestirFlag;
+    if (cliSet != nullptr) {
+        *cliSet = explicitFlags;
+    }
     return opt;
 }
 
-int RunHeadless(const CliOptions& opt) {
+int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
     const pbrt::LaunchOptions& lo = opt.launch;
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -500,6 +577,7 @@ int RunHeadless(const CliOptions& opt) {
     loadParams.lighting = lo.lighting;
     loadParams.camera = lo.camera;
     loadParams.geometry = lo.geometryOverrides;
+    loadParams.loader = lo.loader;
     loadParams.animTime = lo.animTime;
     loadParams.width = lo.width;
     loadParams.height = lo.height;
@@ -515,6 +593,20 @@ int RunHeadless(const CliOptions& opt) {
     const pbrt::CameraParams& cam = sceneData.ActiveCamera();
     const uint32_t renderWidth = prepared.renderWidth;
     const uint32_t renderHeight = prepared.renderHeight;
+    const pbrt::SceneRenderDirectives& dir = sceneData.renderDirectives;
+
+    uint32_t effSpp = (!cliSet.spp && dir.spp.has_value() && *dir.spp > 0u) ? *dir.spp : opt.spp;
+    std::string effPng = opt.outputPng;
+    std::string effExr = opt.outputExr;
+    if (dir.filmFilename.has_value() && !dir.filmFilename->empty()) {
+        std::string fext =
+            pbrt::ToLowerAscii(std::filesystem::path(*dir.filmFilename).extension().string());
+        if (fext == ".exr") {
+            if (!cliSet.outputExr && effExr.empty()) effExr = *dir.filmFilename;
+        } else if (fext == ".png") {
+            if (!cliSet.outputPng) effPng = *dir.filmFilename;
+        }
+    }
 
     pbrt::SceneResource sceneRes;
     sceneRes.Build(sceneData, lo.maxTexRes, prepared.resolvedBvhCachePath, lo.backend,
@@ -525,11 +617,35 @@ int RunHeadless(const CliOptions& opt) {
     integrator.Initialize(renderWidth, renderHeight);
 
     pbrt::RenderSettings settings = lo.render;
+    pbrt::ApplySceneRenderDirectives(dir, lo.directiveOverrides, &settings);
     settings.rrStartDepth = 3;
-    settings.targetSpp = opt.spp;
+    settings.targetSpp = effSpp;
     settings.aovMode = lo.enableDenoise ? pbrt::AOVViewMode::kDenoised : pbrt::AOVViewMode::kBeauty;
 
-    pbrt::SampleStats st = integrator.RenderSamples(sceneRes, cam, settings, opt.spp);
+    pbrt::SampleStats st{};
+    bool usedCropTile = false;
+    if (dir.cropWindow.has_value()) {
+        const auto& cw = *dir.cropWindow;
+        float x0 = pbrt::Clamp(cw[0], 0.0f, 1.0f);
+        float x1 = pbrt::Clamp(cw[1], 0.0f, 1.0f);
+        float y0 = pbrt::Clamp(cw[2], 0.0f, 1.0f);
+        float y1 = pbrt::Clamp(cw[3], 0.0f, 1.0f);
+        uint32_t tx0 = static_cast<uint32_t>(std::floor(x0 * static_cast<float>(renderWidth)));
+        uint32_t tx1 = static_cast<uint32_t>(std::ceil(x1 * static_cast<float>(renderWidth)));
+        uint32_t ty0 = static_cast<uint32_t>(std::floor(y0 * static_cast<float>(renderHeight)));
+        uint32_t ty1 = static_cast<uint32_t>(std::ceil(y1 * static_cast<float>(renderHeight)));
+        tx1 = std::min(tx1, renderWidth);
+        ty1 = std::min(ty1, renderHeight);
+        if (tx1 > tx0 && ty1 > ty0 &&
+            (tx0 > 0u || ty0 > 0u || tx1 < renderWidth || ty1 < renderHeight)) {
+            pbrt::RenderTile tile{tx0, ty0, tx1 - tx0, ty1 - ty0};
+            st = integrator.RenderTileSamples(sceneRes, cam, settings, tile, 0u, effSpp);
+            usedCropTile = true;
+        }
+    }
+    if (!usedCropTile) {
+        st = integrator.RenderSamples(sceneRes, cam, settings, effSpp);
+    }
     uint64_t totalRays = st.raysTraced;
     double totalGpuMs = st.gpuTimeMs;
     integrator.ResolveAOVs();
@@ -552,14 +668,14 @@ int RunHeadless(const CliOptions& opt) {
         denoiseMs = denoiser.LastDenoiseMs();
     }
 
-    if (!pbrt::ExportFilmPng(opt.outputPng, integrator, renderWidth, renderHeight, settings,
+    if (!pbrt::ExportFilmPng(effPng, integrator, renderWidth, renderHeight, settings,
                              hasDenoised)) {
         return 1;
     }
 
-    if (!opt.outputExr.empty() &&
-        !pbrt::ExportFilmExr(opt.outputExr, integrator.Film(), renderWidth, renderHeight,
-                             hasDenoised, opt.exrMultilayer, integrator.Stream())) {
+    if (!effExr.empty() &&
+        !pbrt::ExportFilmExr(effExr, integrator.Film(), renderWidth, renderHeight, hasDenoised,
+                             opt.exrMultilayer, integrator.Stream())) {
         return 1;
     }
 
@@ -572,17 +688,17 @@ int RunHeadless(const CliOptions& opt) {
         "Lights: %u (+%u punctual) | Tex: %u (%.1f MB) | Env: %s | Rays: %llu in %.2f ms "
         "(%.2f Mrays/s) | Denoise: %s (%.2f ms) -> %s\n",
         sceneData.name.c_str(), prop.name, sceneRes.BackendName(), renderWidth, renderHeight,
-        opt.spp, bStats.nodeCount, bStats.triCount, bStats.maxDepth, bStats.buildTimeMs,
+        effSpp, bStats.nodeCount, bStats.triCount, bStats.maxDepth, bStats.buildTimeMs,
         sceneRes.LightCount(), sceneRes.PunctualLightCount(), sceneRes.TextureCount(), texMb,
         sceneRes.HasEnvMap() ? "HDR" : "None", static_cast<unsigned long long>(totalRays),
-        totalGpuMs, mraysPerSec, denoiseBackend.c_str(), denoiseMs, opt.outputPng.c_str());
+        totalGpuMs, mraysPerSec, denoiseBackend.c_str(), denoiseMs, effPng.c_str());
     if (settings.adaptiveThreshold > 0.0f && st.totalPixels > 0u) {
         double convPct =
             100.0 * static_cast<double>(st.convergedPixels) / static_cast<double>(st.totalPixels);
         std::printf("[Adaptive] threshold=%.4f minSpp=%u | completed=%u/%u passes | "
                     "converged=%.1f%% (%u/%u)%s\n",
                     settings.adaptiveThreshold, settings.adaptiveMinSpp, st.completedSamples,
-                    opt.spp, convPct, st.convergedPixels, st.totalPixels,
+                    effSpp, convPct, st.convergedPixels, st.totalPixels,
                     st.allConverged ? " [early-exit]" : "");
     }
     if (sceneRes.IsTwoLevel()) {
@@ -597,9 +713,10 @@ int RunHeadless(const CliOptions& opt) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    CliOptions opt = ParseArgs(argc, argv);
+    CliExplicitFlags cliSet;
+    CliOptions opt = ParseArgs(argc, argv, &cliSet);
     if (opt.headless || opt.benchmark) {
-        return RunHeadless(opt);
+        return RunHeadless(opt, cliSet);
     }
     pbrt::LaunchOptions lo = std::move(opt.launch);
     lo.enableDenoise = opt.hasDenoiseFlag ? lo.enableDenoise : pbrt::OptixBackend::IsAvailable();

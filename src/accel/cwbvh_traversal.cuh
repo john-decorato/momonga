@@ -57,13 +57,11 @@ PBRT_D_NOINLINE float EvalAlphaTestProceduralDev(
     const GpuTextureExtResources* texExtRes, const GpuInstance* instances,
     const GpuMotionResources* motionRes, float rayTime, uint32_t instIdx, uint32_t tIdx,
     uint32_t matId, float b1, float b2, uint32_t threadSlot, float fallbackOpacity) {
+    const TriShading& ts = triShading[tIdx];
     const Vec3f v0 = triGeom[tIdx].v0;
     const Vec3f v1 = triGeom[tIdx].v1;
     const Vec3f v2 = triGeom[tIdx].v2;
-    const Normal3f objNg = triShading[tIdx].geomNormal;
-    const Vec2f uv0 = triShading[tIdx].uv0;
-    const Vec2f uv1 = triShading[tIdx].uv1;
-    const Vec2f uv2 = triShading[tIdx].uv2;
+    const Normal3f objNg = ts.geomNormal;
     float b0 = 1.0f - b1 - b2;
     Point3f pref = b0 * v0 + b1 * v1 + b2 * v2;
     Point3f worldPos = pref;
@@ -85,10 +83,17 @@ PBRT_D_NOINLINE float EvalAlphaTestProceduralDev(
         worldPos = TransformPoint3x4(o2w, pref);
         worldNg = TransformNormalInvT3x4(w2o, worldNg);
     }
-    Vec2f uv = b0 * uv0 + b1 * uv1 + b2 * uv2;
+    Vec2f uv = b0 * ts.uv0 + b1 * ts.uv1 + b2 * ts.uv2;
+    Vec2f uv1Interp = uv;
+    if (procRes != nullptr && procRes->triVertexExtra != nullptr) {
+        const TriVertexExtra& ve = procRes->triVertexExtra[tIdx];
+        if ((ve.extraFlags & kTriExtraUv1) != 0u) {
+            uv1Interp = b0 * ve.uv1_0 + b1 * ve.uv1_1 + b2 * ve.uv1_2;
+        }
+    }
     return EvalProceduralOpacityDev(procRes, matId, pref, worldPos, worldNg, objNg,
-                                    hasInst ? w2o : nullptr, uv, textures, textureCount, texExtRes,
-                                    threadSlot, fallbackOpacity);
+                                    hasInst ? w2o : nullptr, uv, uv1Interp, textures, textureCount,
+                                    texExtRes, threadSlot, fallbackOpacity);
 }
 
 template <bool kProceduralOpacity = true>

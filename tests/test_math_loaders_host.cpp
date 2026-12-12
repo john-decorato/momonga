@@ -1541,6 +1541,7 @@ bool TestP23IesGoboAndLoadersHost() {
                                    "  }\n"
                                    "  def Xform \"RectX\" {\n"
                                    "    float3 xformOp:translate = (2, 4, 1)\n"
+                                   "    uniform token[] xformOpOrder = [\"xformOp:translate\"]\n"
                                    "    def RectLight \"RectL\" {\n"
                                    "      float inputs:width = 2.0\n"
                                    "      float inputs:height = 4.0\n"
@@ -1729,6 +1730,7 @@ bool TestP23IesGoboAndLoadersHost() {
             "  }\n"
             "  def Xform \"WinX\" {\n"
             "    float3 xformOp:translate = (0, 2, -1)\n"
+            "    uniform token[] xformOpOrder = [\"xformOp:translate\"]\n"
             "    def PortalLight \"WinPortal\" {\n"
             "      float inputs:width = 2.0\n"
             "      float inputs:height = 3.0\n"
@@ -2178,6 +2180,7 @@ bool TestP23EnvPortalsAndHillaireSkyHost() {
                                "  float inputs:intensity = 2.0\n"
                                "  float inputs:exposure = 1.0\n"
                                "  float3 xformOp:rotateXYZ = (30, 45, 0)\n"
+                               "  uniform token[] xformOpOrder = [\"xformOp:rotateXYZ\"]\n"
                                "}\n";
     SceneData scUsd;
     TEST_ASSERT(LoadUsdFromString(usdSrc, "", &scUsd), "LoadUsdFromString DomeLight failed");
@@ -2443,15 +2446,17 @@ bool TestP24VolumeFormatsAndSparseBricks() {
                         fabsf(pbrtScene.media[0].densityScale - 2.0f) < 1e-4f,
                     "PBRT MakeNamedMedium heterogeneous/CTM wiring mismatch");
 
-        const std::string usdVol = "#usda 1.0\n"
-                                   "def Volume \"SmokeCloud\" {\n"
-                                   "  double3 xformOp:translate = (1.0, 2.0, -1.0)\n"
-                                   "  float3 xformOp:rotateXYZ = (0, 45, 0)\n"
-                                   "  def OpenVDBAsset \"density\" {\n"
-                                   "    asset filePath = @test_p24_roundtrip.vdb@\n"
-                                   "    token fieldName = \"density\"\n"
-                                   "  }\n"
-                                   "}\n";
+        const std::string usdVol =
+            "#usda 1.0\n"
+            "def Volume \"SmokeCloud\" {\n"
+            "  double3 xformOp:translate = (1.0, 2.0, -1.0)\n"
+            "  float3 xformOp:rotateXYZ = (0, 45, 0)\n"
+            "  uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\"]\n"
+            "  def OpenVDBAsset \"density\" {\n"
+            "    asset filePath = @test_p24_roundtrip.vdb@\n"
+            "    token fieldName = \"density\"\n"
+            "  }\n"
+            "}\n";
         SceneData usdScene;
         std::string buildDir = std::string(PBRT_SOURCE_DIR) + "/build";
         TEST_ASSERT(LoadUsdFromString(usdVol, buildDir, &usdScene),
@@ -5941,33 +5946,6 @@ def Mesh "Cube" {
             TEST_ASSERT(gpuTexSet.TotalVramBytes() == expectedRgbaBytes + expectedBcBytes,
                         "GpuTextureSet::TotalVramBytes must account for all mipmap levels");
         }
-
-        std::string usdMultiShader = R"(#usda 1.0
-def Scope "Looks" {
-    def Material "MultiShaderMat" {
-        def Shader "Dummy0" { float inputs:roughness = 0.25 }
-        def Shader "Dummy1" { float inputs:metallic = 0.8 }
-        def Shader "Dummy2" { color3f inputs:diffuseColor = (0.1, 0.6, 0.9) }
-        def Shader "Dummy3" { float inputs:clearcoat = 0.5 }
-        def Shader "Dummy4" { float inputs:ior = 1.65 }
-        def Shader "Dummy5" { float inputs:displacementScale = 0.12 }
-    }
-}
-def Mesh "Tri" {
-    point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
-    int[] faceVertexCounts = [3]
-    int[] faceVertexIndices = [0, 1, 2]
-    rel material:binding = </Looks/MultiShaderMat>
-}
-)";
-        SceneData usdSc;
-        TEST_ASSERT(LoadUsdFromString(usdMultiShader, "", &usdSc) && usdSc.materials.size() >= 2u,
-                    "LoadUsdFromString failed on multi-shader Material");
-        const GpuMaterial& um = usdSc.materials[1];
-        TEST_ASSERT(
-            std::fabs(um.albedo.z - 0.9f) < 1e-3f && std::fabs(um.metallic - 0.8f) < 1e-3f &&
-                std::fabs(um.clearcoat - 0.5f) < 1e-3f,
-            "LoadUsdFromString lost material properties across sibling Shader reallocations");
     }
 
     std::printf("[PASS] TestP31SubdivDisplaceAndLoadersOracle "

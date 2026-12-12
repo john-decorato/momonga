@@ -4,6 +4,7 @@
 #include "scene/texture.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -45,6 +46,7 @@ struct ProceduralEvalHostContext {
     Normal3f ns{0.0f, 1.0f, 0.0f};
     Vec3f wo{0.0f, 0.0f, 1.0f};
     Vec2f uv{0.0f, 0.0f};
+    std::optional<Vec2f> uv1;
     float worldFootprint = 0.0f;
     float curvature = 0.0f;
     float ao = 1.0f;

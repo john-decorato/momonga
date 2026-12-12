@@ -2,1801 +2,2246 @@
 
 #include "core/io_utils.hpp"
 #include "core/transform.hpp"
-#include "lights/ies_loader.hpp"
-#include "media/volume_grid.hpp"
+#include "lights/env_map.hpp"
+#include "media/medium.cuh"
 #include "scene/loaders/loader_utils.hpp"
 #include "scene/loaders/mtlx_loader.hpp"
 #include "scene/scene_geometry.hpp"
 #include "scene/scene_loader.hpp"
 #include "scene/subdiv_displace.hpp"
 
+#include <c/lightusd-core-c.h>
+#include <eval/xform-eval.hh>
+#include <layer/asset-anchor.hh>
+#include <lightusd-next.hh>
+#include <types/value-view.hh>
+
 #include <algorithm>
-#include <cctype>
+#include <atomic>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
-#include <sstream>
+#include <functional>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <optional>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace pbrt {
-
 namespace {
 
-std::string StripUsdComments(const std::string& src) {
-    std::string out;
-    out.reserve(src.size());
-    bool inStr = false;
-    for (size_t i = 0; i < src.size(); ++i) {
-        char c = src[i];
-        if (c == '"') {
-            inStr = !inStr;
-            out.push_back(c);
-        } else if (!inStr && c == '#') {
-            while (i < src.size() && src[i] != '\n')
-                ++i;
-            out.push_back('\n');
+namespace lusd = lightusd::next;
+namespace fs = std::filesystem;
+using Hint = MtlxImageUsageHint;
+using Ch = ProceduralChannel;
+using Names = std::initializer_list<const char*>;
+
+constexpr double kDefaultT = std::numeric_limits<double>::quiet_NaN();
+
+std::string CleanSlash(std::string s) {
+    std::replace(s.begin(), s.end(), '\\', '/');
+    s = fs::path(s).lexically_normal().string();
+    std::replace(s.begin(), s.end(), '\\', '/');
+    while (s.size() >= 2u && s[0] == '.' && s[1] == '/')
+        s.erase(0, 2);
+    return s;
+}
+
+std::string ParentPrimPath(const std::string& p) {
+    if (p.empty() || p == "/") return "";
+    const size_t sl = p.find_last_of('/');
+    return (sl == std::string::npos || sl == 0u) ? "/" : p.substr(0, sl);
+}
+
+std::string ResolvePrimPath(const std::string& ref, const std::string& owner) {
+    if (ref.empty() || ref[0] == '/') return ref;
+    std::string cur = owner;
+    size_t pos = 0u;
+    while (pos < ref.size()) {
+        if (ref.compare(pos, 3u, "../") == 0) {
+            cur = ParentPrimPath(cur);
+            pos += 3u;
+        } else if (ref.compare(pos, 2u, "./") == 0) {
+            pos += 2u;
         } else {
-            out.push_back(c);
-        }
-    }
-    return out;
-}
-
-std::vector<float> ParseNumberList(const std::string& text) {
-    std::vector<float> vals;
-    const char* p = text.c_str();
-    while (*p != '\0') {
-        while (*p != '\0' && (std::isspace(static_cast<unsigned char>(*p)) || *p == '(' ||
-                              *p == ')' || *p == '[' || *p == ']' || *p == ',')) {
-            ++p;
-        }
-        if (*p == '\0') break;
-        char* endPtr = nullptr;
-        float v = std::strtof(p, &endPtr);
-        if (endPtr == p) {
-            ++p;
-        } else {
-            vals.push_back(v);
-            p = endPtr;
-        }
-    }
-    return vals;
-}
-
-std::vector<int> ParseIntList(const std::string& text) {
-    std::vector<int> vals;
-    const char* p = text.c_str();
-    while (*p != '\0') {
-        while (*p != '\0' && (std::isspace(static_cast<unsigned char>(*p)) || *p == '[' ||
-                              *p == ']' || *p == ',')) {
-            ++p;
-        }
-        if (*p == '\0') break;
-        char* endPtr = nullptr;
-        long v = std::strtol(p, &endPtr, 10);
-        if (endPtr == p) {
-            ++p;
-        } else {
-            vals.push_back(static_cast<int>(v));
-            p = endPtr;
-        }
-    }
-    return vals;
-}
-
-std::string ExtractQuoted(const std::string& s) {
-    size_t a = s.find('"');
-    if (a == std::string::npos) return "";
-    size_t b = s.find('"', a + 1);
-    if (b == std::string::npos) return "";
-    return s.substr(a + 1, b - a - 1);
-}
-
-std::string ExtractAnglePath(const std::string& s) {
-    size_t a = s.find('<');
-    if (a == std::string::npos) return "";
-    size_t b = s.find('>', a + 1);
-    if (b == std::string::npos) return "";
-    return s.substr(a + 1, b - a - 1);
-}
-
-std::string ExtractUsdAssetPath(const std::string& s) {
-    size_t a = s.find('@');
-    if (a != std::string::npos) {
-        size_t b = s.find('@', a + 1);
-        if (b != std::string::npos) return s.substr(a + 1, b - a - 1);
-    }
-    std::string quoted = ExtractQuoted(s);
-    if (!quoted.empty()) return quoted;
-    return ExtractAnglePath(s);
-}
-
-bool ParseUsdBool(const std::string& s) {
-    std::string t = TrimAscii(s);
-    for (char& c : t) {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    }
-    if (t == "true") return true;
-    if (t == "false") return false;
-    return std::strtol(t.c_str(), nullptr, 10) != 0;
-}
-
-std::string ExtractAfterEquals(const std::string& stmt, const std::string& fullBody,
-                               size_t stmtPos) {
-    size_t eq = stmt.find('=');
-    if (eq == std::string::npos) return "";
-    std::string rhs = TrimAscii(stmt.substr(eq + 1));
-    if (!rhs.empty() && rhs.front() == '[' && rhs.find(']') == std::string::npos) {
-        size_t absStart = stmtPos + eq + 1;
-        size_t closeBracket = fullBody.find(']', absStart);
-        if (closeBracket != std::string::npos) {
-            rhs = fullBody.substr(absStart, closeBracket - absStart + 1);
-        }
-    }
-    return rhs;
-}
-
-struct UsdAttrVal {
-    std::string typeName;
-    std::string rawRhs;
-    std::string strVal;
-    std::vector<float> nums;
-    bool hasValue = false;
-    bool hasBool = false;
-    bool boolVal = false;
-    bool isConnect = false;
-    std::string connectPrim;
-    std::string connectPort;
-};
-
-struct UsdScope {
-    std::string type;
-    std::string name;
-    std::string primPath;
-    std::string parentPath;
-    std::string infoId;
-    std::vector<std::pair<std::string, UsdAttrVal>> attrs;
-    Mat4f localXform = Mat4f::Identity();
-    Mat4f worldXform = Mat4f::Identity();
-    std::vector<Point3f> points;
-    std::vector<int> faceCounts;
-    std::vector<int> faceIndices;
-    std::vector<Normal3f> normals;
-    std::vector<Vec2f> uvs;
-    std::string matBinding;
-    bool hasMaterialProps = false;
-    Vec3f diffuseColor{0.65f, 0.65f, 0.65f};
-    float metallic = 0.0f;
-    float roughness = 0.4f;
-    float ior = 1.5f;
-    float opacity = 1.0f;
-    float clearcoat = 0.0f;
-    float clearcoatRoughness = 0.1f;
-    Vec3f emissiveColor{0.0f};
-    float lightIntensity = 1.0f;
-    float lightExposure = 0.0f;
-    float lightRadius = 0.25f;
-    float rectWidth = 1.0f;
-    float rectHeight = 1.0f;
-    Vec3f lightColor{1.0f};
-    bool treatAsPoint = false;
-    bool hasConeAngle = false;
-    float coneAngleDeg = 90.0f;
-    float coneSoftness = 0.0f;
-    std::string iesFile;
-    bool iesNormalize = false;
-    std::string goboFile;
-    bool hasGoboAspect = false;
-    float goboAspect = 1.0f;
-    float goboRollDeg = 0.0f;
-    std::string rectTexFile;
-    float focalLength = 50.0f;
-    float focusDistance = 1e6f;
-    float fStop = 0.0f;
-    std::string vdbFilePath;
-    std::string vdbFieldName;
-    std::string subdivScheme;
-    int subdivLevels = -1;
-    std::vector<int> creaseIndices;
-    std::vector<int> creaseLengths;
-    std::vector<float> creaseSharpnesses;
-    std::vector<int> cornerIndices;
-    std::vector<float> cornerSharpnesses;
-    std::string interpolateBoundary;
-    std::string fvLinearInterpolation;
-    MaterialDisplacementDesc displacement{};
-    std::string mtlxFile;
-
-    const UsdAttrVal* FindAttr(const std::string& propName) const {
-        for (const auto& kv : attrs) {
-            if (kv.first == propName) return &kv.second;
-        }
-        return nullptr;
-    }
-
-    UsdAttrVal& GetOrAddAttr(const std::string& propName) {
-        for (auto& kv : attrs) {
-            if (kv.first == propName) return kv.second;
-        }
-        attrs.emplace_back(propName, UsdAttrVal{});
-        return attrs.back().second;
-    }
-};
-
-std::string ResolveUsdConnectPrimPath(std::string relPath, const std::string& parentPath) {
-    if (relPath.empty() || relPath[0] == '/') return relPath;
-    std::string base = (parentPath == "/") ? "" : parentPath;
-    while (relPath.rfind("../", 0u) == 0u) {
-        relPath = relPath.substr(3u);
-        size_t sl = base.rfind('/');
-        base = (sl == std::string::npos) ? "" : base.substr(0u, sl);
-    }
-    if (relPath.rfind("./", 0u) == 0u) {
-        relPath = relPath.substr(2u);
-    }
-    return base + "/" + relPath;
-}
-
-bool ParseUsdAttrStmt(const std::string& line, const std::string& rhs,
-                      const std::string& parentPath, std::string* outPropName,
-                      std::string* outTypeName, bool* outIsConnect, UsdAttrVal* outParsed) {
-    size_t eq = line.find('=');
-    if (eq == std::string::npos) return false;
-    const std::string lhs = TrimAscii(line.substr(0u, eq));
-    if (lhs.empty()) return false;
-
-    std::istringstream lss(lhs);
-    std::vector<std::string> toks;
-    std::string tok;
-    while (lss >> tok) {
-        toks.push_back(tok);
-    }
-    if (toks.empty()) return false;
-
-    std::string propSpec = toks.back();
-    std::string typeName;
-    if (toks.size() >= 2u) {
-        const std::string& prev = toks[toks.size() - 2u];
-        if (prev != "uniform" && prev != "custom" && prev != "prepend" && prev != "append" &&
-            prev != "add" && prev != "delete") {
-            typeName = prev;
-        }
-    }
-
-    bool isConnect = false;
-    constexpr const char kConnSuffix[] = ".connect";
-    constexpr size_t kConnLen = sizeof(kConnSuffix) - 1u;
-    if (propSpec.size() > kConnLen &&
-        propSpec.compare(propSpec.size() - kConnLen, kConnLen, kConnSuffix) == 0) {
-        isConnect = true;
-        propSpec = propSpec.substr(0u, propSpec.size() - kConnLen);
-    }
-
-    *outPropName = propSpec;
-    *outTypeName = typeName;
-    *outIsConnect = isConnect;
-
-    UsdAttrVal parsed{};
-    parsed.typeName = typeName;
-    parsed.rawRhs = rhs;
-    if (isConnect) {
-        std::string target = ExtractAnglePath(rhs);
-        if (!target.empty()) {
-            parsed.isConnect = true;
-            size_t outPos = target.find(".outputs:");
-            size_t inPos = target.find(".inputs:");
-            if (outPos != std::string::npos) {
-                parsed.connectPrim =
-                    ResolveUsdConnectPrimPath(target.substr(0u, outPos), parentPath);
-                parsed.connectPort = target.substr(outPos + 9u);
-            } else if (inPos != std::string::npos) {
-                parsed.connectPrim =
-                    ResolveUsdConnectPrimPath(target.substr(0u, inPos), parentPath);
-                parsed.connectPort = "inputs:" + target.substr(inPos + 8u);
-            } else {
-                size_t dotPos = target.rfind('.');
-                if (dotPos != std::string::npos) {
-                    parsed.connectPrim =
-                        ResolveUsdConnectPrimPath(target.substr(0u, dotPos), parentPath);
-                    parsed.connectPort = target.substr(dotPos + 1u);
-                } else {
-                    parsed.connectPrim = ResolveUsdConnectPrimPath(target, parentPath);
-                }
-            }
-        }
-    } else {
-        parsed.hasValue = true;
-        const bool hasStringToken = (rhs.find('@') != std::string::npos) ||
-                                    (rhs.find('"') != std::string::npos) ||
-                                    (rhs.find('<') != std::string::npos);
-        if (hasStringToken) {
-            parsed.strVal = ExtractUsdAssetPath(rhs);
-        } else {
-            parsed.nums = ParseNumberList(rhs);
-            const std::string lowRhs = ToLowerAscii(TrimAscii(rhs));
-            if (lowRhs == "true") {
-                parsed.hasBool = true;
-                parsed.boolVal = true;
-            } else if (lowRhs == "false") {
-                parsed.hasBool = true;
-                parsed.boolVal = false;
-            } else if (typeName == "token" && !lowRhs.empty()) {
-                parsed.strVal = TrimAscii(rhs);
-            }
-        }
-    }
-    *outParsed = std::move(parsed);
-    return true;
-}
-
-void RecordUsdAttr(UsdScope* sc, const std::string& propName, const UsdAttrVal& val) {
-    if (sc == nullptr || propName.empty()) return;
-    UsdAttrVal& dst = sc->GetOrAddAttr(propName);
-    if (dst.typeName.empty()) dst.typeName = val.typeName;
-    if (val.isConnect) {
-        dst.isConnect = true;
-        dst.connectPrim = val.connectPrim;
-        dst.connectPort = val.connectPort;
-    } else {
-        dst.hasValue = val.hasValue;
-        dst.rawRhs = val.rawRhs;
-        dst.strVal = val.strVal;
-        dst.nums = val.nums;
-        dst.hasBool = val.hasBool;
-        dst.boolVal = val.boolVal;
-    }
-}
-
-void ParseUsdBlock(const std::string& src, size_t start, size_t end, const std::string& parentPath,
-                   const Mat4f& parentXform, std::vector<UsdScope>* allPrims) {
-    size_t i = start;
-    size_t curMatOwnerIdx = std::string::npos;
-    if (!allPrims->empty() && allPrims->back().primPath == parentPath) {
-        curMatOwnerIdx = allPrims->size() - 1u;
-    }
-    auto curMatOwner = [&]() -> UsdScope* {
-        return (curMatOwnerIdx < allPrims->size()) ? &(*allPrims)[curMatOwnerIdx] : nullptr;
-    };
-
-    while (i < end) {
-        while (i < end && std::isspace(static_cast<unsigned char>(src[i])))
-            ++i;
-        if (i >= end) break;
-
-        if (src.compare(i, 3, "def") == 0 &&
-            (i + 3 >= end || std::isspace(static_cast<unsigned char>(src[i + 3])))) {
-            size_t brace = src.find('{', i);
-            if (brace == std::string::npos || brace >= end) break;
-            std::string header = TrimAscii(src.substr(i, brace - i));
-
-            // Header format: def TypeName "PrimName"
-            std::istringstream iss(header);
-            std::string kw, primType;
-            iss >> kw >> primType;
-            std::string primName = ExtractQuoted(header);
-            if (primName.empty()) primName = "Prim";
-
-            // Find optional metadata (...) before '{'
-            size_t metaStart = header.find('(');
-            if (metaStart != std::string::npos && primName == "Prim") {
-                std::string beforeMeta = TrimAscii(header.substr(0, metaStart));
-                primName = ExtractQuoted(beforeMeta);
-            }
-
-            // Skip header metadata parens matching inside outer block cleanly
-            int depth = 1;
-            size_t b = brace + 1;
-            while (b < end && depth > 0) {
-                if (src[b] == '{')
-                    ++depth;
-                else if (src[b] == '}')
-                    --depth;
-                ++b;
-            }
-            size_t blockClose = (b > brace) ? (b - 1) : end;
-
-            UsdScope sc;
-            sc.type = primType;
-            sc.name = primName;
-            sc.primPath = (parentPath == "/" ? "" : parentPath) + "/" + primName;
-            sc.parentPath = parentPath;
-            sc.worldXform = parentXform;
-
-            // Pre-scan attributes in [brace+1, blockClose) before child defs to get local xform
-            size_t p = brace + 1;
-            std::string lastAttrProp;
-            int attrMetaParenDepth = 0;
-            while (p < blockClose) {
-                while (p < blockClose && std::isspace(static_cast<unsigned char>(src[p])))
-                    ++p;
-                if (p >= blockClose) break;
-                if (src.compare(p, 3, "def") == 0 &&
-                    (p + 3 >= blockClose || std::isspace(static_cast<unsigned char>(src[p + 3])))) {
-                    size_t childBrace = src.find('{', p);
-                    if (childBrace == std::string::npos || childBrace >= blockClose) break;
-                    int cd = 1;
-                    size_t cp = childBrace + 1;
-                    while (cp < blockClose && cd > 0) {
-                        if (src[cp] == '{')
-                            ++cd;
-                        else if (src[cp] == '}')
-                            --cd;
-                        ++cp;
-                    }
-                    p = cp;
-                    attrMetaParenDepth = 0;
-                    lastAttrProp.clear();
-                    continue;
-                }
-                size_t lineEnd = src.find('\n', p);
-                if (lineEnd == std::string::npos || lineEnd > blockClose) lineEnd = blockClose;
-                std::string line = TrimAscii(src.substr(p, lineEnd - p));
-                std::string rhs = ExtractAfterEquals(line, src, p);
-                size_t advancePos = lineEnd + 1;
-                if (line.find('=') != std::string::npos && rhs.find(']') != std::string::npos &&
-                    line.find(']') == std::string::npos) {
-                    size_t rb = src.find(']', p);
-                    if (rb != std::string::npos && rb < blockClose) advancePos = rb + 1;
-                }
-
-                if (attrMetaParenDepth > 0) {
-                    std::string propName, typeName;
-                    bool isConn = false;
-                    UsdAttrVal parsedMeta{};
-                    if (ParseUsdAttrStmt(line, rhs, sc.parentPath, &propName, &typeName, &isConn,
-                                         &parsedMeta)) {
-                        if (propName == "colorSpace" && lastAttrProp == "inputs:file" &&
-                            !parsedMeta.strVal.empty() &&
-                            sc.FindAttr("inputs:sourceColorSpace") == nullptr) {
-                            UsdAttrVal csVal{};
-                            csVal.typeName = "token";
-                            csVal.hasValue = true;
-                            csVal.strVal = parsedMeta.strVal;
-                            RecordUsdAttr(&sc, "inputs:sourceColorSpace", csVal);
-                        }
-                    }
-                    for (char ch : line) {
-                        if (ch == '(')
-                            ++attrMetaParenDepth;
-                        else if (ch == ')' && attrMetaParenDepth > 0)
-                            --attrMetaParenDepth;
-                    }
-                    p = advancePos;
-                    continue;
-                }
-
-                std::string propName, typeName;
-                bool isConn = false;
-                UsdAttrVal parsedAttr{};
-                if (ParseUsdAttrStmt(line, rhs, sc.parentPath, &propName, &typeName, &isConn,
-                                     &parsedAttr)) {
-                    RecordUsdAttr(&sc, propName, parsedAttr);
-                    lastAttrProp = propName;
-                    if (!rhs.empty() && rhs.back() == '(') {
-                        attrMetaParenDepth = 1;
-                    }
-                    if (!isConn && propName == "info:id" && !parsedAttr.strVal.empty()) {
-                        sc.infoId = parsedAttr.strVal;
-                    }
-                } else {
-                    lastAttrProp.clear();
-                }
-
-                if (isConn) {
-                    p = advancePos;
-                    continue;
-                }
-
-                if (line.find("xformOp:transform") != std::string::npos) {
-                    auto m = ParseNumberList(rhs);
-                    if (m.size() >= 16) {
-                        Mat4f mat;
-                        // USD uses row-vector row-major matrices -> transpose to column-vector
-                        // Mat4f
-                        for (int r = 0; r < 4; ++r)
-                            for (int c = 0; c < 4; ++c)
-                                mat(r, c) = m[static_cast<size_t>(c) * 4u + static_cast<size_t>(r)];
-                        sc.localXform = sc.localXform * mat;
-                    }
-                } else if (line.find("xformOp:translate") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (v.size() >= 3)
-                        sc.localXform = sc.localXform * Mat4f::Translate({v[0], v[1], v[2]});
-                } else if (line.find("xformOp:rotateXYZ") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (v.size() >= 3) {
-                        sc.localXform = sc.localXform * Mat4f::Rotate(v[2], {0.0f, 0.0f, 1.0f}) *
-                                        Mat4f::Rotate(v[1], {0.0f, 1.0f, 0.0f}) *
-                                        Mat4f::Rotate(v[0], {1.0f, 0.0f, 0.0f});
-                    }
-                } else if (line.find("xformOp:scale") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (v.size() >= 3)
-                        sc.localXform = sc.localXform * Mat4f::Scale({v[0], v[1], v[2]});
-                } else if (line.find("points") != std::string::npos &&
-                           line.find("[]") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    for (size_t k = 0; k + 2 < v.size(); k += 3) {
-                        sc.points.emplace_back(v[k], v[k + 1], v[k + 2]);
-                    }
-                } else if (line.find("faceVertexCounts") != std::string::npos) {
-                    sc.faceCounts = ParseIntList(rhs);
-                } else if (line.find("faceVertexIndices") != std::string::npos) {
-                    sc.faceIndices = ParseIntList(rhs);
-                } else if (line.find("normals") != std::string::npos &&
-                           line.find("[]") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    for (size_t k = 0; k + 2 < v.size(); k += 3) {
-                        sc.normals.emplace_back(Normalize(Vec3f(v[k], v[k + 1], v[k + 2])));
-                    }
-                } else if (line.find("primvars:st") != std::string::npos &&
-                           line.find("[]") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    for (size_t k = 0; k + 1 < v.size(); k += 2) {
-                        sc.uvs.emplace_back(v[k], v[k + 1]);
-                    }
-                } else if (line.find("material:binding") != std::string::npos) {
-                    sc.matBinding = ExtractAnglePath(rhs);
-                } else if (propName == "inputs:diffuseColor") {
-                    if (parsedAttr.nums.size() >= 3 && curMatOwner() != nullptr) {
-                        curMatOwner()->diffuseColor =
-                            Vec3f(parsedAttr.nums[0], parsedAttr.nums[1], parsedAttr.nums[2]);
-                        curMatOwner()->hasMaterialProps = true;
-                    }
-                } else if (propName == "inputs:metallic") {
-                    if (!parsedAttr.nums.empty() && curMatOwner() != nullptr) {
-                        curMatOwner()->metallic = parsedAttr.nums[0];
-                        curMatOwner()->hasMaterialProps = true;
-                    }
-                } else if (propName == "inputs:roughness") {
-                    if (!parsedAttr.nums.empty() && curMatOwner() != nullptr) {
-                        curMatOwner()->roughness = parsedAttr.nums[0];
-                        curMatOwner()->hasMaterialProps = true;
-                    }
-                } else if (propName == "inputs:ior") {
-                    if (!parsedAttr.nums.empty() && curMatOwner() != nullptr) {
-                        curMatOwner()->ior = parsedAttr.nums[0];
-                        curMatOwner()->hasMaterialProps = true;
-                    }
-                } else if (propName == "inputs:opacity") {
-                    if (!parsedAttr.nums.empty() && curMatOwner() != nullptr) {
-                        curMatOwner()->opacity = parsedAttr.nums[0];
-                        curMatOwner()->hasMaterialProps = true;
-                    }
-                } else if (propName == "inputs:clearcoatRoughness") {
-                    if (!parsedAttr.nums.empty() && curMatOwner() != nullptr)
-                        curMatOwner()->clearcoatRoughness = parsedAttr.nums[0];
-                } else if (propName == "inputs:clearcoat") {
-                    if (!parsedAttr.nums.empty() && curMatOwner() != nullptr)
-                        curMatOwner()->clearcoat = parsedAttr.nums[0];
-                } else if (propName == "inputs:emissiveColor") {
-                    if (parsedAttr.nums.size() >= 3 && curMatOwner() != nullptr) {
-                        curMatOwner()->emissiveColor =
-                            Vec3f(parsedAttr.nums[0], parsedAttr.nums[1], parsedAttr.nums[2]);
-                        curMatOwner()->hasMaterialProps = true;
-                    }
-                } else if (line.find("inputs:intensity") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) sc.lightIntensity = v[0];
-                } else if (line.find("inputs:exposure") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) sc.lightExposure = v[0];
-                } else if (line.find("inputs:radius") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) sc.lightRadius = v[0];
-                } else if (line.find("inputs:width") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) sc.rectWidth = v[0];
-                } else if (line.find("inputs:height") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) sc.rectHeight = v[0];
-                } else if (line.find("inputs:color") != std::string::npos &&
-                           line.find("colorTemperature") == std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (v.size() >= 3) sc.lightColor = Vec3f(v[0], v[1], v[2]);
-                } else if (line.find("treatAsPoint") != std::string::npos) {
-                    sc.treatAsPoint = ParseUsdBool(rhs);
-                } else if (line.find("inputs:shaping:cone:angle") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) {
-                        sc.coneAngleDeg = v[0];
-                        sc.hasConeAngle = true;
-                    }
-                } else if (line.find("inputs:shaping:cone:softness") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) sc.coneSoftness = v[0];
-                } else if (line.find("inputs:shaping:ies:file") != std::string::npos) {
-                    sc.iesFile = ExtractUsdAssetPath(rhs);
-                } else if (line.find("inputs:shaping:ies:normalize") != std::string::npos) {
-                    sc.iesNormalize = ParseUsdBool(rhs);
-                } else if (line.find("inputs:shaping:gobo:file") != std::string::npos) {
-                    sc.goboFile = ExtractUsdAssetPath(rhs);
-                } else if (line.find("inputs:shaping:gobo:aspect") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) {
-                        sc.goboAspect = v[0];
-                        sc.hasGoboAspect = true;
-                    }
-                } else if (line.find("inputs:shaping:gobo:roll") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) sc.goboRollDeg = v[0];
-                } else if (line.find("inputs:texture:file") != std::string::npos) {
-                    sc.rectTexFile = ExtractUsdAssetPath(rhs);
-                } else if (line.find("focalLength") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) sc.focalLength = v[0];
-                } else if (line.find("focusDistance") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) sc.focusDistance = v[0];
-                } else if (line.find("fStop") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) sc.fStop = v[0];
-                } else if (line.find("filePath") != std::string::npos) {
-                    sc.vdbFilePath = ExtractUsdAssetPath(rhs);
-                } else if (line.find("fieldName") != std::string::npos) {
-                    sc.vdbFieldName = ExtractQuoted(rhs);
-                } else if (line.find("subdivisionScheme") != std::string::npos) {
-                    sc.subdivScheme = ExtractQuoted(rhs);
-                } else if (line.find("creaseIndices") != std::string::npos) {
-                    sc.creaseIndices = ParseIntList(rhs);
-                } else if (line.find("creaseLengths") != std::string::npos) {
-                    sc.creaseLengths = ParseIntList(rhs);
-                } else if (line.find("creaseSharpnesses") != std::string::npos) {
-                    sc.creaseSharpnesses = ParseNumberList(rhs);
-                } else if (line.find("cornerIndices") != std::string::npos) {
-                    sc.cornerIndices = ParseIntList(rhs);
-                } else if (line.find("cornerSharpnesses") != std::string::npos) {
-                    sc.cornerSharpnesses = ParseNumberList(rhs);
-                } else if (line.find("interpolateBoundary") != std::string::npos) {
-                    sc.interpolateBoundary = ExtractQuoted(rhs);
-                } else if (line.find("faceVaryingLinearInterpolation") != std::string::npos) {
-                    sc.fvLinearInterpolation = ExtractQuoted(rhs);
-                } else if (line.find("subdivLevels") != std::string::npos) {
-                    auto v = ParseIntList(rhs);
-                    if (!v.empty()) sc.subdivLevels = v[0];
-                } else if (line.find("displacementScale") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) {
-                        sc.displacement.scale = v[0];
-                        if (curMatOwner() != nullptr) curMatOwner()->displacement.scale = v[0];
-                    }
-                } else if (line.find("displacementMidlevel") != std::string::npos) {
-                    auto v = ParseNumberList(rhs);
-                    if (!v.empty()) {
-                        sc.displacement.midlevel = v[0];
-                        if (curMatOwner() != nullptr) curMatOwner()->displacement.midlevel = v[0];
-                    }
-                } else if (propName == "inputs:displacement") {
-                    std::string ap = parsedAttr.strVal;
-                    if (!ap.empty()) {
-                        sc.displacement.mapPath = ap;
-                        sc.displacement.valid = true;
-                        if (curMatOwner() != nullptr) {
-                            curMatOwner()->displacement.mapPath = ap;
-                            curMatOwner()->displacement.valid = true;
-                        }
-                    }
-                } else if (line.find("mtlx:sourceAsset") != std::string::npos ||
-                           line.find(".mtlx") != std::string::npos) {
-                    std::string ap = ExtractUsdAssetPath(rhs);
-                    if (!ap.empty()) {
-                        sc.mtlxFile = ap;
-                        if (curMatOwner() != nullptr) curMatOwner()->mtlxFile = ap;
-                    }
-                }
-                p = advancePos;
-            }
-
-            sc.worldXform = parentXform * sc.localXform;
-            allPrims->push_back(sc);
-            ParseUsdBlock(src, brace + 1, blockClose, sc.primPath, sc.worldXform, allPrims);
-            i = blockClose + 1;
-        } else {
-            size_t nl = src.find('\n', i);
-            i = (nl == std::string::npos) ? end : (nl + 1);
-        }
-    }
-}
-
-bool ParseNdShaderInfoId(const std::string& infoId, std::string* outOp, std::string* outValueType) {
-    if (infoId.rfind("ND_", 0u) != 0u) return false;
-    const std::string body = infoId.substr(3u);
-    const std::string low = ToLowerAscii(body);
-    if (low == "normalmap") {
-        *outOp = "normalmap";
-        *outValueType = "vector3";
-        return true;
-    }
-    static constexpr const char* kTypeSuffixes[] = {
-        "displacementshader",
-        "surfaceshader",
-        "volumeshader",
-        "color3fa",
-        "color4fa",
-        "vector3fa",
-        "vector2fa",
-        "matrix33",
-        "matrix44",
-        "vector2",
-        "vector3",
-        "vector4",
-        "color3",
-        "color4",
-        "filename",
-        "integer",
-        "boolean",
-        "string",
-        "float",
-    };
-    std::string op = low;
-    std::string vt;
-    for (const char* suf : kTypeSuffixes) {
-        std::string needle = std::string("_") + suf;
-        if (op.size() > needle.size() &&
-            op.compare(op.size() - needle.size(), needle.size(), needle) == 0) {
-            vt = suf;
-            op = op.substr(0u, op.size() - needle.size());
             break;
         }
     }
-    if (op.rfind("convert_", 0u) == 0u) {
-        op = "convert";
-    } else if (op.rfind("swizzle_", 0u) == 0u) {
-        op = "swizzle";
-    } else if (op.rfind("extract_", 0u) == 0u) {
-        op = "extract";
-    } else if (op.rfind("separate3_", 0u) == 0u) {
-        op = "separate3";
-    } else if (op.rfind("separate4_", 0u) == 0u) {
-        op = "separate4";
-    } else if (op.rfind("combine3_", 0u) == 0u) {
-        op = "combine3";
-    }
-    *outOp = op;
-    *outValueType = vt;
-    return !op.empty();
+    const std::string tail = ref.substr(pos);
+    if (tail.empty()) return cur.empty() ? "/" : cur;
+    return (cur.empty() || cur == "/") ? ("/" + tail) : (cur + "/" + tail);
 }
 
-bool IsApproxUsdTangentNormalScaleBias(const Vec3f& scale, const Vec3f& bias) {
-    const bool isUnit = (std::fabs(scale.x - 1.0f) < 1e-4f && std::fabs(scale.y - 1.0f) < 1e-4f &&
-                         std::fabs(scale.z - 1.0f) < 1e-4f && std::fabs(bias.x) < 1e-4f &&
-                         std::fabs(bias.y) < 1e-4f && std::fabs(bias.z) < 1e-4f);
-    const bool isUnpack = (std::fabs(scale.x - 2.0f) < 1e-4f && std::fabs(scale.y - 2.0f) < 1e-4f &&
-                           std::fabs(scale.z - 2.0f) < 1e-4f && std::fabs(bias.x + 1.0f) < 1e-4f &&
-                           std::fabs(bias.y + 1.0f) < 1e-4f && std::fabs(bias.z + 1.0f) < 1e-4f);
-    return isUnit || isUnpack;
+template <typename Src, typename Dst>
+bool CopyView(const lusd::Value& val,
+              bool (*fn)(const lusd::Value&, lusd::ArrayScratch<Src>*, lusd::ArrayView<Src>*),
+              std::vector<Dst>* out) {
+    lusd::ArrayScratch<Src> sc;
+    lusd::ArrayView<Src> vw;
+    if (!fn(val, &sc, &vw)) return false;
+    out->reserve(vw.size);
+    for (Src v : vw)
+        out->push_back(static_cast<Dst>(v));
+    return true;
 }
 
-class UsdShaderCompiler {
-public:
-    UsdShaderCompiler(const std::unordered_map<std::string, const UsdScope*>& primMap,
-                      const std::filesystem::path& baseDir, SceneTextureCache& texCache,
-                      SceneData* outScene)
-        : primMap_(primMap), baseDir_(baseDir), texCache_(texCache), outScene_(outScene),
-          builder_(&outScene->proceduralNodes, &outScene->proceduralRampStops) {}
+template <typename Dst, typename Src> bool PushScalar(const Src* p, std::vector<Dst>* out) {
+    if (p == nullptr) return false;
+    out->push_back(static_cast<Dst>(*p));
+    return true;
+}
 
-    MtlxCompiledRef CompileOutput(const std::string& primPath, const std::string& rawOutPort,
-                                  MtlxImageUsageHint usageHint) {
-        if (primPath.empty() || outScene_ == nullptr) return MtlxCompiledRef{};
-        const Key k{primPath, rawOutPort, static_cast<uint8_t>(usageHint)};
-        auto cached = cache_.find(k);
-        if (cached != cache_.end()) return cached->second;
-        if (!visiting_.insert(k).second) return MtlxCompiledRef{};
-
-        MtlxCompiledRef result = CompileUncached(primPath, rawOutPort, usageHint);
-        visiting_.erase(k);
-        cache_[k] = result;
-        return result;
-    }
-
-    static bool AttrVecVal(const UsdAttrVal* attr, Vec3f* outVec, float* outAlpha) {
-        if (attr == nullptr || !attr->hasValue || attr->nums.empty()) return false;
-        if (attr->nums.size() == 1u) {
-            *outVec = Vec3f(attr->nums[0]);
-            *outAlpha = 1.0f;
-        } else if (attr->nums.size() == 2u) {
-            *outVec = Vec3f(attr->nums[0], attr->nums[1], 0.0f);
-            *outAlpha = 1.0f;
-        } else {
-            *outVec = Vec3f(attr->nums[0], attr->nums[1], attr->nums[2]);
-            *outAlpha = (attr->nums.size() >= 4u) ? attr->nums[3] : 1.0f;
+bool ValueToFloats(const lusd::Value& val, std::vector<float>* out) {
+    if (out == nullptr || val.is_empty()) return false;
+    out->clear();
+    if (val.is_array()) {
+        if (CopyView<float, float>(val, &lusd::GetFloatArrayView, out) ||
+            CopyView<double, float>(val, &lusd::GetDoubleArrayView, out)) {
+            return true;
         }
+        if (lu_value_array_component(static_cast<uint16_t>(val.type_id())) == LU_TYPE_HALF) {
+            const lusd::Value mat = val.is_lazy() ? val.materialized_copy() : val;
+            size_t nb = 0u;
+            if (const uint8_t* b = mat.raw_bytes(&nb); b != nullptr && nb >= 2u) {
+                const auto* h = reinterpret_cast<const uint16_t*>(b);
+                out->reserve(nb / 2u);
+                for (size_t i = 0u; i < nb / 2u; ++i)
+                    out->push_back(lu_half_to_float(h[i]));
+                return true;
+            }
+        }
+        return CopyView<int32_t, float>(val, &lusd::GetIntArrayView, out);
+    }
+    const lusd::ValueView vw = val.view();
+    float buf[4] = {0, 0, 0, 1};
+    if (const int n = vw.to_float4(buf)   ? 4
+                      : vw.to_float3(buf) ? 3
+                      : vw.to_float2(buf) ? 2
+                      : vw.to_float(buf)  ? 1
+                                          : 0;
+        n > 0) {
+        out->assign(buf, buf + n);
         return true;
+    }
+    if (const double* m = vw.as_matrix4d()) {
+        out->reserve(16u);
+        for (int i = 0; i < 16; ++i)
+            out->push_back(static_cast<float>(m[i]));
+        return true;
+    }
+    if (const float* m = vw.as_matrix4f()) {
+        out->assign(m, m + 16);
+        return true;
+    }
+    return PushScalar(vw.as_int(), out) || PushScalar(vw.as_int64(), out) ||
+           PushScalar(vw.as_uint(), out) || PushScalar(vw.as_uchar(), out) ||
+           PushScalar(vw.as_bool(), out);
+}
+
+bool ValueToInts(const lusd::Value& val, std::vector<int32_t>* out) {
+    if (out == nullptr || val.is_empty()) return false;
+    out->clear();
+    if (val.is_array()) {
+        return CopyView<int32_t, int32_t>(val, &lusd::GetIntArrayView, out) ||
+               CopyView<uint32_t, int32_t>(val, &lusd::GetUIntArrayView, out) ||
+               CopyView<int64_t, int32_t>(val, &lusd::GetInt64ArrayView, out);
+    }
+    const lusd::ValueView vw = val.view();
+    return PushScalar(vw.as_int(), out) || PushScalar(vw.as_int64(), out) ||
+           PushScalar(vw.as_uint(), out);
+}
+
+bool ValueToString(const lusd::Value& val, std::string* out) {
+    if (out == nullptr || val.is_empty()) return false;
+    const lusd::ValueView vw = val.view();
+    const lusd::StringView s =
+        vw.as_asset_path() ? vw.as_asset_path() : (vw.as_token() ? vw.as_token() : vw.as_string());
+    if (!s) return false;
+    *out = std::string(s.data(), s.size());
+    return true;
+}
+
+bool ValueToBool(const lusd::Value& val, bool* out) {
+    if (out == nullptr || val.is_empty()) return false;
+    const lusd::ValueView vw = val.view();
+    if (const bool* b = vw.as_bool()) {
+        *out = *b;
+        return true;
+    }
+    auto set = [&](const auto* p) { return p != nullptr && (*out = (*p != 0), true); };
+    if (set(vw.as_int()) || set(vw.as_int64()) || set(vw.as_uint())) return true;
+    float f = 0.0f;
+    return vw.to_float(&f) && (*out = (std::fabs(f) > 0.5f), true);
+}
+
+void UnpackVecAlpha(const std::vector<float>& f, Vec3f* v, float* a, int* comps = nullptr) {
+    if (comps != nullptr) *comps = static_cast<int>(f.size());
+    *v = f.size() == 1u ? Vec3f(f[0])
+                        : (f.size() == 2u ? Vec3f(f[0], f[1], 0) : Vec3f(f[0], f[1], f[2]));
+    if (a != nullptr) *a = f.size() == 1u ? f[0] : (f.size() >= 4u ? f[3] : 1.0f);
+}
+
+bool ReadPrimValue(const lusd::UsdPrim& prim, const std::string& prop, double time,
+                   lusd::Value* outVal) {
+    if (!prim.IsValid() || outVal == nullptr) return false;
+    if (!std::isnan(time)) {
+        if (lusd::Value iv = prim.GetInterpolatedValue(prop, time); !iv.is_empty()) {
+            *outVal = std::move(iv);
+            return true;
+        }
+        if (const lusd::Value* h = prim.GetValueAtTime(prop, time);
+            h != nullptr && !h->is_empty()) {
+            *outVal = *h;
+            return true;
+        }
+    }
+    const lusd::Value* d = prim.GetPropertyValue(prop);
+    if (d == nullptr || d->is_empty()) return false;
+    *outVal = *d;
+    return true;
+}
+
+bool HasAttrName(const lusd::UsdPrim& prim, const std::string& prop) {
+    if (!prim.IsValid()) return false;
+    const lusd::PrimSpec* s = prim.GetPrimSpec();
+    return (s != nullptr && s->property_value(prop) != nullptr) || prim.HasTimeSamples(prop);
+}
+
+bool ReadFloatArray(const lusd::UsdPrim& p, const std::string& n, std::vector<float>* o,
+                    double t = kDefaultT) {
+    lusd::Value v;
+    return ReadPrimValue(p, n, t, &v) && ValueToFloats(v, o);
+}
+
+bool ReadIntArray(const lusd::UsdPrim& p, const std::string& n, std::vector<int32_t>* o,
+                  double t = kDefaultT) {
+    lusd::Value v;
+    return ReadPrimValue(p, n, t, &v) && ValueToInts(v, o);
+}
+
+template <typename Fn> bool ReadFirst(const lusd::UsdPrim& p, Names names, double t, Fn&& fn) {
+    for (const char* name : names) {
+        if (lusd::Value v; ReadPrimValue(p, name, t, &v) && fn(v)) return true;
+    }
+    return false;
+}
+
+bool ReadAttr(const lusd::UsdPrim& p, Names names, float* out, double t = kDefaultT) {
+    return ReadFirst(p, names, t, [&](const lusd::Value& v) {
+        std::vector<float> f;
+        return ValueToFloats(v, &f) && !f.empty() && (*out = f[0], true);
+    });
+}
+bool ReadAttr(const lusd::UsdPrim& p, Names names, bool* out, double t = kDefaultT) {
+    return ReadFirst(p, names, t, [&](const lusd::Value& v) { return ValueToBool(v, out); });
+}
+bool ReadAttr(const lusd::UsdPrim& p, Names names, std::string* out, double t = kDefaultT) {
+    return ReadFirst(p, names, t, [&](const lusd::Value& v) { return ValueToString(v, out); });
+}
+bool ReadAttr(const lusd::UsdPrim& p, Names names, Vec3f* v, double t = kDefaultT,
+              float* a = nullptr, int* comps = nullptr) {
+    return ReadFirst(p, names, t, [&](const lusd::Value& val) {
+        std::vector<float> f;
+        return ValueToFloats(val, &f) && !f.empty() && (UnpackVecAlpha(f, v, a, comps), true);
+    });
+}
+
+Mat4f RowVec16ToMat4f(const double m[16]) {
+    Mat4f res;
+    for (int r = 0; r < 4; ++r) {
+        for (int c = 0; c < 4; ++c)
+            res(r, c) = static_cast<float>(m[static_cast<size_t>(c) * 4u + static_cast<size_t>(r)]);
+    }
+    return res;
+}
+
+std::vector<std::string> CollectPropNames(const lusd::UsdPrim& prim) {
+    std::vector<std::string> names = prim.GetPropertyNames();
+    std::unordered_set<std::string> seen(names.begin(), names.end());
+    if (const lusd::PrimSpec* spec = prim.GetPrimSpec()) {
+        const auto& tbl = lusd::GetPropNameTable();
+        for (lusd::PropNameId pid : spec->time_sampled_properties()) {
+            if (std::string n(tbl.get(pid)); seen.insert(n).second) names.push_back(std::move(n));
+        }
+    }
+    return names;
+}
+
+Mat4f ExtractLocalXform(const lusd::UsdPrim& prim, double time) {
+    if (!prim.IsValid()) return Mat4f::Identity();
+    double dm[16]{};
+    return lusd::ComputeLocalTransform(prim, dm, time) ? RowVec16ToMat4f(dm) : Mat4f::Identity();
+}
+
+Mat4f ExtractWorldXform(const lusd::Stage& stage, const lusd::UsdPrim& prim, double time) {
+    if (!prim.IsValid()) return Mat4f::Identity();
+    std::vector<lusd::UsdPrim> chain;
+    for (std::string p = prim.GetPath().prim_path().str(); !p.empty() && p != "/";
+         p = ParentPrimPath(p)) {
+        if (lusd::UsdPrim cur = stage.GetPrimAtPath(p); cur.IsValid()) chain.push_back(cur);
+    }
+    Mat4f acc = Mat4f::Identity();
+    for (size_t i = chain.size(); i > 0u; --i) {
+        const lusd::UsdPrim& cur = chain[i - 1u];
+        const Mat4f loc = ExtractLocalXform(cur, time);
+        acc = lusd::HasResetXformStack(cur) ? loc : (acc * loc);
+    }
+    return acc;
+}
+
+struct ResolvedAssetBytes {
+    bool found = false, fromMemory = false;
+    std::string diskPath, logicalName;
+    const uint8_t* bytes = nullptr;
+    size_t byteSize = 0u;
+};
+
+class UsdAssetStore {
+public:
+    UsdAssetStore(const std::string& rootFile, const fs::path& baseDir, uint32_t rootAnchorId)
+        : rootFile_(rootFile), baseDir_(baseDir), rootAnchorId_(rootAnchorId) {
+        if (ToLowerAscii(fs::path(rootFile_).extension().string()) != ".usdz") return;
+        rootPkg_ = OpenPkg(rootFile_);
+        if (const int idx = rootPkg_ ? rootPkg_->FindRootLayer() : -1; idx >= 0) {
+            const std::string e = rootPkg_->EntryName(idx);
+            if (const size_t sl = e.find_last_of('/'); sl != std::string::npos)
+                rootSubdir_ = e.substr(0, sl + 1u);
+        }
+    }
+
+    const fs::path& BaseDir() const { return baseDir_; }
+
+    int32_t LoadTexture(SceneTextureCache& tc, const lusd::UsdPrim& prim, const std::string& raw,
+                        bool srgb, std::vector<HostTexture>* out, TextureWrap wu, TextureWrap wv,
+                        TextureFilter flt, TextureMipMode mip) {
+        if (raw.empty() || out == nullptr) return -1;
+        if (IsUdimTexturePattern(raw)) {
+            if (const int32_t u = TryLoadPkgUdim(tc, prim, raw, srgb, out, wu, wv, flt, mip);
+                u >= 0) {
+                return u;
+            }
+        }
+        const ResolvedAssetBytes r = Resolve(prim, raw);
+        if (r.found) {
+            return r.fromMemory
+                       ? tc.LoadFromMemory(r.bytes, r.byteSize, srgb, out, wu, wv, flt, mip)
+                       : tc.LoadFromFile(r.diskPath, srgb, out, wu, wv, flt, mip);
+        }
+        return LoadSceneTextureRelativeOrRaw(tc, raw, baseDir_, srgb, out, wu, wv, flt, mip);
+    }
+
+    bool LoadMaterialX(const lusd::UsdPrim& prim, const std::string& raw, MaterialXResult* out) {
+        if (out == nullptr || raw.empty()) return false;
+        const ResolvedAssetBytes r = Resolve(prim, raw);
+        return (r.found && r.fromMemory)
+                   ? LoadMaterialXString(
+                         std::string(reinterpret_cast<const char*>(r.bytes), r.byteSize), out,
+                         baseDir_.string())
+                   : LoadMaterialXFile(
+                         r.found ? r.diskPath : ResolveRelativeAssetPath(raw, baseDir_), out);
+    }
+
+    template <typename Fn>
+    bool WithAssetFile(const lusd::UsdPrim& prim, const std::string& raw, Fn&& onFile) {
+        if (raw.empty()) return false;
+        const ResolvedAssetBytes r = Resolve(prim, raw);
+        if (!r.found || !r.fromMemory) {
+            const std::string disk = r.found ? r.diskPath : ResolveRelativeAssetPath(raw, baseDir_);
+            return onFile(disk, disk);
+        }
+        static std::atomic<uint64_t> seq{0};
+        const std::string ext = fs::path(raw).extension().string();
+        const fs::path tmp =
+            fs::temp_directory_path() /
+            ("momonga_usdz_" + std::to_string(seq.fetch_add(1)) + (ext.empty() ? ".bin" : ext));
+        bool wrote = false;
+        if (std::ofstream out(tmp, std::ios::binary | std::ios::trunc); out.is_open()) {
+            out.write(reinterpret_cast<const char*>(r.bytes),
+                      static_cast<std::streamsize>(r.byteSize));
+            wrote = out.good();
+        }
+        const bool ok = wrote && onFile(tmp.string(), r.logicalName);
+        std::error_code ec;
+        fs::remove(tmp, ec);
+        return ok;
     }
 
 private:
-    struct Key {
-        std::string primPath;
-        std::string outPort;
-        uint8_t hint = 0u;
-        bool operator==(const Key& o) const {
-            return primPath == o.primPath && outPort == o.outPort && hint == o.hint;
+    std::string AnchorPath(const lusd::UsdPrim& prim, const std::string& raw) const {
+        uint32_t id = rootAnchorId_;
+        if (const lusd::PrimSpec* s = prim.IsValid() ? prim.GetPrimSpec() : nullptr;
+            s != nullptr && s->asset_anchor_id() != 0u) {
+            id = s->asset_anchor_id();
         }
-    };
-    struct KeyHash {
-        size_t operator()(const Key& k) const {
-            size_t h = std::hash<std::string>{}(k.primPath);
-            h ^= std::hash<std::string>{}(k.outPort) + 0x9e3779b9u + (h << 6u) + (h >> 2u);
-            h ^= std::hash<uint8_t>{}(k.hint) + 0x9e3779b9u + (h << 6u) + (h >> 2u);
-            return h;
-        }
-    };
-
-    const UsdScope* FindPrim(const std::string& path) const {
-        auto it = primMap_.find(path);
-        return (it != primMap_.end()) ? it->second : nullptr;
+        return id != 0u ? lusd::ResolveAssetAnchorPath(raw, id) : raw;
     }
 
-    MtlxPortVal ResolvePort(const UsdScope& sc, const std::string& propName,
-                            MtlxImageUsageHint hint) {
-        MtlxPortVal pv{};
-        const UsdAttrVal* attr = sc.FindAttr(propName);
-        if (attr == nullptr) return pv;
-        if (attr->hasValue) {
-            pv.strVal = attr->strVal;
-            pv.numComponents = static_cast<int>(attr->nums.size());
-            pv.hasNumeric = AttrVecVal(attr, &pv.vecVal, &pv.alphaVal);
-        }
-        if (attr->isConnect && !attr->connectPrim.empty()) {
-            MtlxCompiledRef sub = CompileOutput(attr->connectPrim, attr->connectPort, hint);
-            if (sub.valid) {
-                pv.connected = true;
-                pv.ref = sub;
-            }
-        }
-        return pv;
+    lusd::USDZReader* OpenPkg(const std::string& path) {
+        if (path.empty()) return nullptr;
+        const std::string key = CleanSlash(path);
+        if (auto it = pkgs_.find(key); it != pkgs_.end()) return it->second.get();
+        auto r = std::make_unique<lusd::USDZReader>();
+        if (!r->OpenFile(path, lusd::USDZReadOptions{})) return pkgs_[key] = nullptr, nullptr;
+        return (pkgs_[key] = std::move(r)).get();
     }
 
-    MtlxCompiledRef CompileUncached(const std::string& primPath, const std::string& rawOutPort,
-                                    MtlxImageUsageHint usageHint) {
-        MtlxCompiledRef out{};
-        const UsdScope* sc = FindPrim(primPath);
-        if (sc == nullptr) return out;
-
-        if (rawOutPort.rfind("inputs:", 0u) == 0u) {
-            MtlxPortVal ipv = ResolvePort(*sc, rawOutPort, usageHint);
-            if (ipv.connected) return ipv.ref;
-            if (ipv.hasNumeric) {
-                out.procNodeId = builder_.EmitConstant(ipv.vecVal, ipv.alphaVal);
-                out.constVec = ipv.vecVal;
-                out.constAlpha = ipv.alphaVal;
-                out.isConstant = true;
-                out.valid = true;
+    bool FindPkgEntry(const lusd::USDZReader* r, const std::string& rawEntry,
+                      ResolvedAssetBytes* out) const {
+        if (r == nullptr || rawEntry.empty()) return false;
+        const std::string tLow = ToLowerAscii(CleanSlash(rawEntry));
+        for (size_t i = 0u, n = r->NumEntries(); i < n; ++i) {
+            if (ToLowerAscii(CleanSlash(r->EntryName(i))) == tLow) {
+                out->found = out->fromMemory = true;
+                out->bytes = r->EntryData(i);
+                out->byteSize = r->EntrySize(i);
+                return out->bytes != nullptr && out->byteSize > 0u;
             }
-            return out;
         }
+        return false;
+    }
 
-        if (sc->type == "NodeGraph" || sc->type == "Material") {
-            const std::string outName = rawOutPort.empty() ? "out" : rawOutPort;
-            const UsdAttrVal* outAttr = sc->FindAttr("outputs:" + outName);
-            if (outAttr == nullptr) outAttr = sc->FindAttr("outputs:out");
-            if (outAttr == nullptr) outAttr = sc->FindAttr("outputs:result");
-            if (outAttr == nullptr) outAttr = sc->FindAttr("outputs:rgb");
-            if (outAttr != nullptr && outAttr->isConnect) {
-                return CompileOutput(outAttr->connectPrim, outAttr->connectPort, usageHint);
+    lusd::USDZReader* ResolvePkg(const std::string& anc, const std::string& raw,
+                                 std::string* entry) {
+        if (std::string pkg; lusd::AssetResolver::ParsePackagePath(anc, &pkg, entry))
+            return OpenPkg(pkg);
+        return rootPkg_ ? (*entry = raw, rootPkg_) : nullptr;
+    }
+
+    ResolvedAssetBytes Resolve(const lusd::UsdPrim& prim, const std::string& raw) {
+        ResolvedAssetBytes res{};
+        if (raw.empty()) return res;
+        const std::string anc = AnchorPath(prim, raw);
+        std::string entry;
+        if (lusd::USDZReader* rdr = ResolvePkg(anc, raw, &entry); rdr != nullptr) {
+            const bool isRoot = (rdr == rootPkg_ && entry == raw);
+            if (FindPkgEntry(rdr, entry, &res) ||
+                (isRoot && !rootSubdir_.empty() && FindPkgEntry(rdr, rootSubdir_ + raw, &res))) {
+                res.logicalName = isRoot ? (rootFile_ + "[" + raw + "]") : anc;
+                return res;
             }
-            return out;
         }
-
-        const std::string idLow = ToLowerAscii(sc->infoId);
-
-        if (idLow == "usdprimvarreader_float2" || idLow == "usdprimvarreader_float3" ||
-            idLow == "usdprimvarreader_float") {
-            const UsdAttrVal* vnAttr = sc->FindAttr("inputs:varname");
-            const std::string vn = vnAttr ? ToLowerAscii(vnAttr->strVal) : "st";
-            uint32_t coordMode = 2u;
-            if (vn == "p" || vn == "position") {
-                coordMode = 0u;
-            } else if (vn == "n" || vn == "normal") {
-                coordMode = 3u;
-            }
-            out.procNodeId = builder_.EmitCoord(coordMode);
-            out.valid = true;
-            return out;
+        std::error_code ec;
+        auto tryDisk = [&](const fs::path& p) {
+            if (p.empty() || !fs::exists(p, ec)) return false;
+            res.found = true;
+            res.diskPath = res.logicalName = p.string();
+            return true;
+        };
+        const fs::path ap =
+            (!anc.empty() && anc.find('[') == std::string::npos) ? fs::path(anc) : fs::path();
+        const fs::path rp(raw);
+        if (tryDisk(ap) || (!baseDir_.empty() && ap.is_relative() && tryDisk(baseDir_ / ap)) ||
+            (rp.is_absolute() && tryDisk(rp)) ||
+            (!baseDir_.empty() && rp.is_relative() && tryDisk(baseDir_ / rp)) ||
+            (!rootFile_.empty() && tryDisk(fs::path(rootFile_).parent_path() / rp))) {
+            return res;
         }
+        return res;
+    }
 
-        if (idLow == "usdtransform2d") {
-            MtlxPortVal inPort = ResolvePort(*sc, "inputs:in", MtlxImageUsageHint::kData);
-            MtlxPortVal scPort = ResolvePort(*sc, "inputs:scale", MtlxImageUsageHint::kData);
-            MtlxPortVal rotPort = ResolvePort(*sc, "inputs:rotation", MtlxImageUsageHint::kData);
-            MtlxPortVal trPort = ResolvePort(*sc, "inputs:translation", MtlxImageUsageHint::kData);
-
-            int32_t inUv = (inPort.connected && inPort.ref.procNodeId >= 0)
-                               ? inPort.ref.procNodeId
-                               : builder_.EmitCoord(2u);
-            Vec2f uvScale(1.0f, 1.0f);
-            if (scPort.hasNumeric) {
-                uvScale = (scPort.numComponents == 1) ? Vec2f(scPort.vecVal.x, scPort.vecVal.x)
-                                                      : Vec2f(scPort.vecVal.x, scPort.vecVal.y);
-            }
-            const float rotDeg = rotPort.hasNumeric ? rotPort.vecVal.x : 0.0f;
-            const Vec2f uvTrans =
-                trPort.hasNumeric ? Vec2f(trPort.vecVal.x, trPort.vecVal.y) : Vec2f(0.0f, 0.0f);
-            out.procNodeId = builder_.EmitUvTransform(inUv, uvScale, Radians(rotDeg), uvTrans);
-            out.valid = true;
-            return out;
+    int32_t TryLoadPkgUdim(SceneTextureCache& tc, const lusd::UsdPrim& prim, const std::string& pat,
+                           bool srgb, std::vector<HostTexture>* out, TextureWrap wu, TextureWrap wv,
+                           TextureFilter flt, TextureMipMode mip) {
+        std::string entryPat;
+        lusd::USDZReader* rdr = ResolvePkg(AnchorPath(prim, pat), pat, &entryPat);
+        if (rdr == nullptr) return -1;
+        const std::string pl = ToLowerAscii(CleanSlash(entryPat));
+        size_t tPos = pl.find("<udim>"), tLen = 6u;
+        if (tPos == std::string::npos) {
+            tPos = pl.find("%(udim)d");
+            tLen = 8u;
         }
-
-        if (idLow == "usduvtexture") {
-            const UsdAttrVal* fileAttr = sc->FindAttr("inputs:file");
-            const std::string filePath = (fileAttr != nullptr) ? fileAttr->strVal : "";
-            const UsdAttrVal* wsAttr = sc->FindAttr("inputs:wrapS");
-            const UsdAttrVal* wtAttr = sc->FindAttr("inputs:wrapT");
-            const UsdAttrVal* flAttr = sc->FindAttr("inputs:filtertype");
-            if (flAttr == nullptr) flAttr = sc->FindAttr("inputs:filter");
-            const UsdAttrVal* csAttr = sc->FindAttr("inputs:sourceColorSpace");
-            const UsdAttrVal* scAttr = sc->FindAttr("inputs:scale");
-            const UsdAttrVal* biAttr = sc->FindAttr("inputs:bias");
-
-            const TextureWrap wrapU = (wsAttr != nullptr && !wsAttr->strVal.empty())
-                                          ? ParseWrapModeString(wsAttr->strVal)
-                                          : TextureWrap::kRepeat;
-            const TextureWrap wrapV = (wtAttr != nullptr && !wtAttr->strVal.empty())
-                                          ? ParseWrapModeString(wtAttr->strVal)
-                                          : TextureWrap::kRepeat;
-            const TextureFilter filt = (flAttr != nullptr && !flAttr->strVal.empty())
-                                           ? ParseFilterModeString(flAttr->strVal)
-                                           : TextureFilter::kLinear;
-
-            const std::string portLow = ToLowerAscii(rawOutPort);
-            int outChan = -1;
-            if (portLow == "r")
-                outChan = 0;
-            else if (portLow == "g")
-                outChan = 1;
-            else if (portLow == "b")
-                outChan = 2;
-            else if (portLow == "a")
-                outChan = 3;
-
-            const std::string csLow = (csAttr != nullptr) ? ToLowerAscii(csAttr->strVal) : "";
-            bool isSRGB = ((usageHint == MtlxImageUsageHint::kColor ||
-                            usageHint == MtlxImageUsageHint::kColorPremultAlpha) &&
-                           outChan != 3);
-            if (csLow == "raw" || csLow == "linear" || csLow == "lin_rec709" || csLow == "none") {
-                isSRGB = false;
-            } else if (csLow == "srgb") {
-                isSRGB = (outChan != 3);
+        if (tPos == std::string::npos) return -1;
+        const std::string pre = pl.substr(0, tPos), suf = pl.substr(tPos + tLen);
+        struct UdimTile {
+            int u = 0, v = 0;
+            int32_t id = -1;
+        };
+        std::vector<UdimTile> tiles;
+        int uMin = 99, uMax = 0, vMin = 999, vMax = 0;
+        for (size_t i = 0u, n = rdr->NumEntries(); i < n; ++i) {
+            const std::string el = ToLowerAscii(CleanSlash(rdr->EntryName(i)));
+            if (el.size() != pre.size() + 4u + suf.size() || el.compare(0, pre.size(), pre) != 0 ||
+                el.compare(pre.size() + 4u, suf.size(), suf) != 0) {
+                continue;
             }
-
-            TextureMipMode mipMode = TextureMipMode::kStandard;
-            if (usageHint == MtlxImageUsageHint::kNormal) {
-                mipMode = TextureMipMode::kNormalToksvig;
-                isSRGB = false;
-            } else if (usageHint == MtlxImageUsageHint::kOpacity) {
-                mipMode = TextureMipMode::kPremultipliedAlpha;
-                isSRGB = false;
-            } else if (usageHint == MtlxImageUsageHint::kColorPremultAlpha) {
-                mipMode = TextureMipMode::kPremultipliedAlpha;
-            } else if (usageHint == MtlxImageUsageHint::kData) {
-                isSRGB = false;
+            const std::string d = el.substr(pre.size(), 4u);
+            if (!std::all_of(d.begin(), d.end(), [](char c) { return c >= '0' && c <= '9'; }))
+                continue;
+            const int udim = std::stoi(d);
+            if (udim < 1001 || udim > 9999 || rdr->EntryData(i) == nullptr ||
+                rdr->EntrySize(i) == 0u) {
+                continue;
             }
-
-            const int32_t texId =
-                LoadSceneTextureRelativeOrRaw(texCache_, filePath, baseDir_, isSRGB,
-                                              &outScene_->textures, wrapU, wrapV, filt, mipMode);
-
-            MtlxPortVal stPort = ResolvePort(*sc, "inputs:st", MtlxImageUsageHint::kData);
-            int32_t uvNode = -1;
-            bool hasUvXform = false;
-            if (stPort.connected && stPort.ref.procNodeId >= 0) {
-                const size_t stIdx = static_cast<size_t>(stPort.ref.procNodeId);
-                if (stIdx < outScene_->proceduralNodes.size()) {
-                    const GpuProceduralNode& stNode = outScene_->proceduralNodes[stIdx];
-                    const bool isDefaultUv =
-                        (stNode.type == static_cast<uint32_t>(ProceduralNodeType::kCoord) &&
-                         stNode.mode == 2u);
-                    if (!isDefaultUv) {
-                        uvNode = stPort.ref.procNodeId;
-                        hasUvXform = true;
-                    }
-                }
+            if (const int32_t tid = tc.LoadFromMemory(rdr->EntryData(i), rdr->EntrySize(i), srgb,
+                                                      out, wu, wv, flt, mip);
+                tid >= 0) {
+                const int u = (udim - 1001) % 10, v = (udim - 1001) / 10;
+                uMin = std::min(uMin, u);
+                uMax = std::max(uMax, u);
+                vMin = std::min(vMin, v);
+                vMax = std::max(vMax, v);
+                tiles.push_back(UdimTile{u, v, tid});
             }
-
-            Vec3f scVec(1.0f);
-            float scA = 1.0f;
-            if (AttrVecVal(scAttr, &scVec, &scA) && scAttr->nums.size() == 1u) {
-                scA = scAttr->nums[0];
-            }
-            Vec3f biVec(0.0f);
-            float biA = 0.0f;
-            if (AttrVecVal(biAttr, &biVec, &biA) && biAttr->nums.size() == 1u) {
-                biA = biAttr->nums[0];
-            }
-
-            if (usageHint == MtlxImageUsageHint::kNormal &&
-                IsApproxUsdTangentNormalScaleBias(scVec, biVec)) {
-                out.procNodeId = builder_.EmitImage(texId, uvNode, 5u);
-                out.plainTexId = texId;
-                out.isPlainImage = (texId >= 0) && !hasUvXform;
-                out.isNormalMap = true;
-                out.valid = (texId >= 0 || out.procNodeId >= 0);
-                return out;
-            }
-
-            const uint32_t imgMode = (outChan >= 0) ? static_cast<uint32_t>(outChan + 1) : 0u;
-            int32_t imgNode = builder_.EmitImage(texId, uvNode, imgMode);
-
-            Vec3f effScale = scVec;
-            Vec3f effBias = biVec;
-            if (outChan == 0) {
-                effScale = Vec3f(scVec.x);
-                effBias = Vec3f(biVec.x);
-            } else if (outChan == 1) {
-                effScale = Vec3f(scVec.y);
-                effBias = Vec3f(biVec.y);
-            } else if (outChan == 2) {
-                effScale = Vec3f(scVec.z);
-                effBias = Vec3f(biVec.z);
-            } else if (outChan == 3) {
-                effScale = Vec3f(scA);
-                effBias = Vec3f(biA);
-            }
-            const bool hasScale =
-                (std::fabs(effScale.x - 1.0f) > 1e-4f || std::fabs(effScale.y - 1.0f) > 1e-4f ||
-                 std::fabs(effScale.z - 1.0f) > 1e-4f);
-            const bool hasBias = (std::fabs(effBias.x) > 1e-4f || std::fabs(effBias.y) > 1e-4f ||
-                                  std::fabs(effBias.z) > 1e-4f);
-
-            int32_t finalNode = imgNode;
-            if (hasScale) {
-                finalNode = builder_.EmitMath(1u, finalNode, -1, -1, Vec3f(0.0f), effScale);
-            }
-            if (hasBias) {
-                finalNode = builder_.EmitMath(0u, finalNode, -1, -1, Vec3f(0.0f), effBias);
-            }
-
-            out.procNodeId = finalNode;
-            out.plainTexId = texId;
-            out.isPlainImage = (texId >= 0) && !hasUvXform && !hasScale && !hasBias &&
-                               (outChan < 0 || usageHint != MtlxImageUsageHint::kColor);
-            out.valid = (texId >= 0 || out.procNodeId >= 0);
-            return out;
         }
-
-        std::string ndOp, ndValueType;
-        if (ParseNdShaderInfoId(sc->infoId, &ndOp, &ndValueType)) {
-            auto resolver = [&](const std::string& port, MtlxImageUsageHint subHint) {
-                return ResolvePort(*sc, "inputs:" + port, subHint);
-            };
-            return CompileMtlxProceduralNode(
-                ndOp, ndValueType, rawOutPort, resolver, baseDir_, texCache_, &outScene_->textures,
-                &outScene_->proceduralNodes, &outScene_->proceduralRampStops, usageHint);
+        if (tiles.empty()) return -1;
+        HostTexture ctrl;
+        ctrl.width = ctrl.height = 1u;
+        ctrl.rgba8 = {255u, 255u, 255u, 255u};
+        ctrl.isSRGB = srgb;
+        ctrl.wrap = wu;
+        ctrl.wrapV = wv;
+        ctrl.filter = flt;
+        ctrl.mipMode = mip;
+        const uint32_t uc = static_cast<uint32_t>(uMax - uMin + 1),
+                       vc = static_cast<uint32_t>(vMax - vMin + 1);
+        ctrl.udim = {uMin, vMin, uc, vc, std::vector<int32_t>(static_cast<size_t>(uc) * vc, -1)};
+        for (const UdimTile& t : tiles) {
+            ctrl.udim.tileTexIds[static_cast<size_t>(t.v - vMin) * uc +
+                                 static_cast<size_t>(t.u - uMin)] = t.id;
         }
+        out->push_back(std::move(ctrl));
+        return static_cast<int32_t>(out->size() - 1u);
+    }
 
+    std::string rootFile_, rootSubdir_;
+    fs::path baseDir_;
+    uint32_t rootAnchorId_ = 0u;
+    std::unordered_map<std::string, std::unique_ptr<lusd::USDZReader>> pkgs_;
+    lusd::USDZReader* rootPkg_ = nullptr;
+};
+
+bool GetConn(const lusd::UsdPrim& prim, const std::string& attr, std::string* outP,
+             std::string* outProp) {
+    const lusd::PrimSpec* s = prim.IsValid() ? prim.GetPrimSpec() : nullptr;
+    const auto* conns = s ? s->connection(attr) : nullptr;
+    if (conns == nullptr || conns->empty() || conns->front().empty() ||
+        conns->front().str().empty()) {
+        return false;
+    }
+    const lusd::Path& p = conns->front();
+    const std::string owner = prim.GetPath().prim_path().str();
+    if (!p.has_property()) {
+        *outP = ResolvePrimPath(!p.prim_path().empty() ? p.prim_path().str() : p.str(), owner);
+        outProp->clear();
+        return !outP->empty();
+    }
+    *outP = ResolvePrimPath(p.prim_path().str(), owner);
+    *outProp = p.property_name();
+    return !outP->empty() && !outProp->empty();
+}
+
+bool GetFirstConn(const lusd::UsdPrim& prim, Names names, std::string* outP, std::string* outProp) {
+    for (const char* n : names) {
+        if (GetConn(prim, n, outP, outProp)) return true;
+    }
+    return false;
+}
+
+struct UsdCompiledRef {
+    MtlxCompiledRef ref{};
+    bool usesUv1 = false, usesDisplayColor = false;
+    Vec3f texScale{1.0f};
+    std::string customUvVarname;
+};
+
+class UsdStageShaderCompiler {
+public:
+    UsdStageShaderCompiler(const lusd::Stage& stage, UsdAssetStore& assets, SceneTextureCache& tc,
+                           SceneData* outScene)
+        : stage_(stage), assets_(assets), tc_(tc), outScene_(outScene),
+          builder_(&outScene->proceduralNodes, &outScene->proceduralRampStops) {}
+
+    UsdCompiledRef CompileOutput(const std::string& primPath, const std::string& rawOut, Hint hint,
+                                 std::string* outPrimUv = nullptr,
+                                 std::string* outSecUv = nullptr) {
+        const std::string key = primPath + '\n' + StripOut(rawOut) + '\n' +
+                                static_cast<char>('0' + static_cast<int>(hint));
+        auto prop = [&](const UsdCompiledRef& r) {
+            auto* dst = r.usesUv1 ? outSecUv : outPrimUv;
+            if (dst && dst->empty() && !r.customUvVarname.empty()) *dst = r.customUvVarname;
+            return r;
+        };
+        if (auto it = cache_.find(key); it != cache_.end()) return prop(it->second);
+        if (!visiting_.insert(key).second) return UsdCompiledRef{};
+        UsdCompiledRef c = CompileUncached(primPath, rawOut, hint);
+        visiting_.erase(key);
+        return prop(cache_.emplace(key, std::move(c)).first->second);
+    }
+
+    ProceduralGraphBuilder& Builder() { return builder_; }
+
+private:
+    struct PortRes {
+        MtlxPortVal portVal{};
+        bool usesUv1 = false, usesDisplayColor = false;
+        std::string customUvVarname;
+    };
+
+    static std::string StripOut(const std::string& p) {
+        return p.rfind("outputs:", 0) == 0 ? p.substr(8) : p;
+    }
+
+    static Vec3f Swizzle(const Vec3f& v, float a, int ch) {
+        return ch == 0   ? Vec3f(v.x)
+               : ch == 1 ? Vec3f(v.y)
+               : ch == 2 ? Vec3f(v.z)
+               : ch == 3 ? Vec3f(a)
+                         : v;
+    }
+
+    UsdCompiledRef MakeConst(const Vec3f& v, float a) {
+        UsdCompiledRef out{};
+        out.ref.procNodeId = builder_.EmitConstant(v, a);
+        out.ref.constVec = v;
+        out.ref.constAlpha = a;
+        out.ref.isConstant = out.ref.valid = true;
         return out;
     }
 
-    const std::unordered_map<std::string, const UsdScope*>& primMap_;
-    const std::filesystem::path& baseDir_;
-    SceneTextureCache& texCache_;
+    PortRes ResolvePort(const lusd::UsdPrim& prim, const std::string& prop, Hint hint) {
+        PortRes res{};
+        if (lusd::Value val; ReadPrimValue(prim, prop, kDefaultT, &val)) {
+            ValueToString(val, &res.portVal.strVal);
+            if (std::vector<float> nums; ValueToFloats(val, &nums) && !nums.empty()) {
+                res.portVal.hasNumeric = true;
+                UnpackVecAlpha(nums, &res.portVal.vecVal, &res.portVal.alphaVal,
+                               &res.portVal.numComponents);
+            }
+        }
+        if (std::string tP, tPr; GetConn(prim, prop, &tP, &tPr)) {
+            if (UsdCompiledRef sub = CompileOutput(tP, tPr, hint); sub.ref.valid) {
+                res.portVal.connected = true;
+                res.portVal.ref = sub.ref;
+                res.usesUv1 = sub.usesUv1;
+                res.usesDisplayColor = sub.usesDisplayColor;
+                res.customUvVarname = std::move(sub.customUvVarname);
+            }
+        }
+        return res;
+    }
+
+    UsdCompiledRef CompileUncached(const std::string& primPath, const std::string& rawOut,
+                                   Hint hint) {
+        UsdCompiledRef out{};
+        const lusd::UsdPrim prim = stage_.GetPrimAtPath(primPath);
+        if (!prim.IsValid()) return out;
+
+        if (rawOut.rfind("inputs:", 0) == 0) {
+            const PortRes p = ResolvePort(prim, rawOut, hint);
+            if (p.portVal.connected) {
+                return {p.portVal.ref, p.usesUv1, p.usesDisplayColor, Vec3f(1.0f),
+                        p.customUvVarname};
+            }
+            return p.portVal.hasNumeric ? MakeConst(p.portVal.vecVal, p.portVal.alphaVal) : out;
+        }
+        if (const std::string& pt = prim.GetTypeName(); pt == "NodeGraph" || pt == "Material") {
+            const std::string p = StripOut(rawOut),
+                              cA = p.empty() ? "outputs:out" : ("outputs:" + p);
+            std::string tP, tPr;
+            return GetFirstConn(prim,
+                                {cA.c_str(), "outputs:out", "outputs:result", "outputs:rgb",
+                                 "outputs:surface", "outputs:displacement"},
+                                &tP, &tPr)
+                       ? CompileOutput(tP, tPr, hint)
+                       : out;
+        }
+
+        const std::string infoId = lusd::GetShaderId(prim), idLow = ToLowerAscii(infoId);
+        if (idLow.rfind("usdprimvarreader", 0) == 0) {
+            std::string vnRaw = "st";
+            ReadAttr(prim, {"inputs:varname", "varname"}, &vnRaw);
+            const std::string vn = ToLowerAscii(TrimAscii(vnRaw));
+            if (vn == "displaycolor") {
+                out = MakeConst(Vec3f(1.0f), 1.0f);
+                out.usesDisplayColor = true;
+                return out;
+            }
+            const bool isUv1 = vn == "st1" || vn == "uv1" || vn == "st_1" || vn == "uv_1" ||
+                               vn == "texcoord1" || vn == "map1";
+            const bool isDefUv = vn.empty() || vn == "st" || vn == "uv" || vn == "st0" ||
+                                 vn == "uv0" || vn == "texcoord" || vn == "texcoord0" ||
+                                 vn == "map0";
+            const uint32_t mode = (vn == "p" || vn == "position") ? 0u
+                                  : (vn == "n" || vn == "normal") ? 3u
+                                  : isUv1                         ? 6u
+                                                                  : 2u;
+            out.usesUv1 = isUv1;
+            if (isUv1 || (mode == 2u && !isDefUv)) out.customUvVarname = vnRaw;
+            out.ref.procNodeId = builder_.EmitCoord(mode);
+            out.ref.valid = true;
+            return out;
+        }
+        if (idLow == "usdtransform2d") {
+            const auto inP = ResolvePort(prim, "inputs:in", Hint::kData);
+            const auto scP = ResolvePort(prim, "inputs:scale", Hint::kData).portVal;
+            const auto rotP = ResolvePort(prim, "inputs:rotation", Hint::kData).portVal;
+            const auto trP = ResolvePort(prim, "inputs:translation", Hint::kData).portVal;
+            const int uvSet = inP.usesUv1 ? 1 : 0;
+            const int32_t inUv =
+                (inP.portVal.connected && inP.portVal.ref.valid && inP.portVal.ref.procNodeId >= 0)
+                    ? inP.portVal.ref.procNodeId
+                    : builder_.EmitCoord(uvSet ? 6u : 2u);
+            const Vec2f sc = !scP.hasNumeric          ? Vec2f(1.0f)
+                             : scP.numComponents == 1 ? Vec2f(scP.vecVal.x)
+                                                      : Vec2f(scP.vecVal.x, scP.vecVal.y);
+            const Vec2f tr = trP.hasNumeric ? Vec2f(trP.vecVal.x, trP.vecVal.y) : Vec2f(0.0f);
+            out.ref.procNodeId = builder_.EmitUvTransform(
+                inUv, sc, Radians(rotP.hasNumeric ? rotP.vecVal.x : 0.0f), tr, {0, 0}, uvSet);
+            out.ref.valid = true;
+            out.usesUv1 = inP.usesUv1;
+            out.customUvVarname = inP.customUvVarname;
+            return out;
+        }
+        if (idLow == "usduvtexture")
+            return CompileTextureShader(prim, StripOut(rawOut), hint, true);
+        if (infoId.rfind("ND_", 0) == 0) {
+            const std::string body = infoId.substr(3);
+            const size_t us = body.find_last_of('_');
+            const bool hasT = us != std::string::npos && us > 0u && us + 1u < body.size();
+            const std::string op = ToLowerAscii(hasT ? body.substr(0, us) : body);
+            const std::string ty = hasT ? ToLowerAscii(body.substr(us + 1u)) : "color3";
+            if (op == "texcoord") {
+                float fidx = 0.0f;
+                ReadAttr(prim, {"inputs:index"}, &fidx);
+                out.usesUv1 = (static_cast<int>(std::lround(fidx)) == 1);
+                out.ref.procNodeId = builder_.EmitCoord(out.usesUv1 ? 6u : 2u);
+                out.ref.valid = true;
+                return out;
+            }
+            if (op == "image" || op == "tiledimage")
+                return CompileTextureShader(prim, "", hint, false);
+            std::string primUv, secUv;
+            auto res = [&](const std::string& port, Hint subH) {
+                PortRes r = ResolvePort(prim, "inputs:" + port, subH);
+                out.usesUv1 |= r.usesUv1;
+                out.usesDisplayColor |= r.usesDisplayColor;
+                auto& dst = r.usesUv1 ? secUv : primUv;
+                if (dst.empty() && !r.customUvVarname.empty()) dst = r.customUvVarname;
+                return r.portVal;
+            };
+            out.ref = CompileMtlxProceduralNode(
+                op, ty, StripOut(rawOut), res, assets_.BaseDir(), tc_, &outScene_->textures,
+                &outScene_->proceduralNodes, &outScene_->proceduralRampStops, hint);
+            out.customUvVarname = out.usesUv1 ? secUv : primUv;
+        }
+        return out;
+    }
+
+    UsdCompiledRef CompileTextureShader(const lusd::UsdPrim& prim, const std::string& portName,
+                                        Hint hint, bool isUsd) {
+        UsdCompiledRef out{};
+        std::string filePath, ws, wt, fl, cs;
+        ReadAttr(prim, {"inputs:file", "file"}, &filePath);
+        ReadAttr(prim, isUsd ? Names{"inputs:wrapS", "wrapS"} : Names{"inputs:uaddressmode"}, &ws);
+        ReadAttr(prim, isUsd ? Names{"inputs:wrapT", "wrapT"} : Names{"inputs:vaddressmode"}, &wt);
+        if (isUsd) {
+            ReadAttr(prim, {"inputs:filtertype", "inputs:filter"}, &fl);
+            ReadAttr(prim, {"inputs:sourceColorSpace", "sourceColorSpace"}, &cs);
+        }
+        if (cs.empty()) {
+            if (const auto* fm = prim.GetPropertyMeta("inputs:file")) cs = fm->colorSpace;
+        }
+
+        const std::string pl = isUsd ? ToLowerAscii(portName) : std::string();
+        const int ch = pl == "r" ? 0 : pl == "g" ? 1 : pl == "b" ? 2 : pl == "a" ? 3 : -1;
+        const std::string csL = ToLowerAscii(cs);
+        const bool isLinear = csL == "raw" || csL == "linear" || csL == "lin_rec709" ||
+                              csL == "none" || hint == Hint::kNormal || hint == Hint::kOpacity ||
+                              hint == Hint::kData;
+        const bool srgb =
+            !isLinear && ch != 3 &&
+            (csL == "srgb" || hint == Hint::kColor || hint == Hint::kColorPremultAlpha);
+        const TextureMipMode mip = hint == Hint::kNormal ? TextureMipMode::kNormalToksvig
+                                   : (hint == Hint::kOpacity || hint == Hint::kColorPremultAlpha)
+                                       ? TextureMipMode::kPremultipliedAlpha
+                                       : TextureMipMode::kStandard;
+        const int32_t texId = assets_.LoadTexture(
+            tc_, prim, filePath, srgb, &outScene_->textures,
+            ws.empty() ? TextureWrap::kRepeat : ParseWrapModeString(ws),
+            wt.empty() ? TextureWrap::kRepeat : ParseWrapModeString(wt),
+            fl.empty() ? TextureFilter::kLinear : ParseFilterModeString(fl), mip);
+
+        const PortRes uvP = ResolvePort(prim, isUsd ? "inputs:st" : "inputs:texcoord", Hint::kData);
+        const int uvSet = uvP.usesUv1 ? 1 : 0;
+        out.usesUv1 = uvP.usesUv1;
+        out.customUvVarname = uvP.customUvVarname;
+        int32_t uvNode = -1;
+        if (const int32_t id = uvP.portVal.ref.procNodeId;
+            uvP.portVal.connected && id >= 0 &&
+            static_cast<size_t>(id) < outScene_->proceduralNodes.size()) {
+            const auto& n = outScene_->proceduralNodes[static_cast<size_t>(id)];
+            if (n.type != static_cast<uint32_t>(ProceduralNodeType::kCoord) ||
+                (n.mode != 2u && n.mode != 6u)) {
+                uvNode = id;
+            }
+        }
+        auto finish = [&](int32_t node, bool plain, bool isNorm = false) {
+            out.ref.procNodeId = node;
+            out.ref.plainTexId = texId;
+            out.ref.isPlainImage = (texId >= 0) && (uvNode < 0) && plain;
+            out.ref.isNormalMap = isNorm;
+            out.ref.valid = (texId >= 0 || node >= 0);
+            return out;
+        };
+
+        Vec3f fbV(0.0f), scV(1.0f), biV(0.0f);
+        float fbA = 1.0f, scA = 1.0f, biA = 0.0f;
+        const bool hasFb =
+            ReadAttr(prim, {isUsd ? "inputs:fallback" : "inputs:default"}, &fbV, kDefaultT, &fbA);
+        if (!isUsd) {
+            return finish(builder_.EmitImage(texId, uvNode, 0u, hasFb ? fbV : Vec3f(1),
+                                             hasFb ? fbA : 1.0f, uvSet),
+                          true);
+        }
+        ReadAttr(prim, {"inputs:scale"}, &scV, kDefaultT, &scA);
+        ReadAttr(prim, {"inputs:bias"}, &biV, kDefaultT, &biA);
+        if (hint == Hint::kNormal && LengthSquared(scV - Vec3f(2)) < 0.0075f &&
+            LengthSquared(biV + Vec3f(1)) < 0.0075f) {
+            return finish(builder_.EmitImage(texId, uvNode, 5u, fbV, fbA, uvSet), true, true);
+        }
+        const float effFbA = hasFb ? fbA : 1.0f;
+        const Vec3f effFb = Swizzle(hasFb ? fbV : Vec3f(1), effFbA, ch);
+        if (texId < 0 && hasFb) {
+            UsdCompiledRef c = MakeConst(effFb, effFbA);
+            c.usesUv1 = out.usesUv1;
+            c.customUvVarname = out.customUvVarname;
+            return c;
+        }
+        int32_t node = builder_.EmitImage(
+            texId, uvNode, ch >= 0 ? static_cast<uint32_t>(ch + 1) : 0u, effFb, effFbA, uvSet);
+        const Vec3f effSc = Swizzle(scV, scA, ch), effBi = Swizzle(biV, biA, ch);
+        out.texScale = effSc;
+        const bool hasSc = LengthSquared(effSc - Vec3f(1)) > 1e-8f,
+                   hasBi = LengthSquared(effBi) > 1e-8f;
+        if (hasSc) node = builder_.EmitMath(1u, node, -1, -1, Vec3f(0), effSc);
+        if (hasBi) node = builder_.EmitMath(0u, node, -1, -1, Vec3f(0), effBi);
+        return finish(node, !hasSc && !hasBi && (ch < 0 || hint != Hint::kColor));
+    }
+
+    const lusd::Stage& stage_;
+    UsdAssetStore& assets_;
+    SceneTextureCache& tc_;
     SceneData* outScene_ = nullptr;
     ProceduralGraphBuilder builder_;
-    std::unordered_map<Key, MtlxCompiledRef, KeyHash> cache_;
-    std::unordered_set<Key, KeyHash> visiting_;
+    std::unordered_map<std::string, UsdCompiledRef> cache_;
+    std::unordered_set<std::string> visiting_;
 };
 
-const UsdScope*
-FindUsdSurfaceShader(const UsdScope& matScope, const std::vector<UsdScope>& prims,
-                     const std::unordered_map<std::string, const UsdScope*>& primMap,
-                     const UsdScope** outDispShader = nullptr) {
-    auto followConn = [&](const UsdAttrVal* a) -> const UsdScope* {
-        if (a == nullptr || !a->isConnect) return nullptr;
-        auto it = primMap.find(a->connectPrim);
-        if (it == primMap.end()) return nullptr;
-        const UsdScope* target = it->second;
-        while (target != nullptr && target->type == "NodeGraph") {
-            const UsdAttrVal* ngOut = target->FindAttr("outputs:surface");
-            if (ngOut == nullptr) ngOut = target->FindAttr("outputs:mtlx:surface");
-            if (ngOut == nullptr || !ngOut->isConnect) break;
-            auto nit = primMap.find(ngOut->connectPrim);
-            target = (nit != primMap.end()) ? nit->second : nullptr;
+struct UsdMatInfo {
+    uint32_t matId = 0u;
+    Vec3f emission{0.0f};
+    MaterialDisplacementDesc disp{};
+    std::string primaryUvVarname, secondaryUvVarname;
+};
+
+lusd::UsdPrim FindTerminalShader(const lusd::Stage& stage, const lusd::UsdPrim& matPrim,
+                                 Names ports, const char* fbPort, bool isSurface) {
+    auto unwrap = [&](lusd::UsdPrim cur, std::string prop) {
+        for (int hop = 0; hop < 8 && cur.IsValid() && cur.GetTypeName() == "NodeGraph"; ++hop) {
+            const std::string pAttr = prop.empty() ? std::string(fbPort) : prop;
+            std::string nP, nPr;
+            if (!GetFirstConn(cur, {pAttr.c_str(), fbPort, "outputs:out", "outputs:result"}, &nP,
+                              &nPr)) {
+                break;
+            }
+            cur = stage.GetPrimAtPath(nP);
+            prop = std::move(nPr);
         }
-        return target;
+        return cur;
     };
-
-    if (outDispShader != nullptr) {
-        const UsdAttrVal* dConn = matScope.FindAttr("outputs:displacement");
-        if (dConn == nullptr) dConn = matScope.FindAttr("outputs:mtlx:displacement");
-        if (dConn != nullptr && dConn->isConnect) {
-            auto dit = primMap.find(dConn->connectPrim);
-            if (dit != primMap.end()) *outDispShader = dit->second;
-        }
+    if (std::string tP, tPr; GetFirstConn(matPrim, ports, &tP, &tPr)) {
+        if (lusd::UsdPrim r = unwrap(stage.GetPrimAtPath(tP), tPr); r.IsValid()) return r;
     }
-
-    const UsdAttrVal* sConn = matScope.FindAttr("outputs:surface");
-    if (sConn == nullptr) sConn = matScope.FindAttr("outputs:mtlx:surface");
-    if (const UsdScope* linked = followConn(sConn)) {
-        return linked;
-    }
-
-    const std::string prefix = matScope.primPath + "/";
-    const UsdScope* fallbackChild = nullptr;
-    for (const UsdScope& c : prims) {
-        if (c.type != "Shader" || c.primPath.rfind(prefix, 0u) != 0u) continue;
-        const std::string lowId = ToLowerAscii(c.infoId);
-        if (lowId == "usdpreviewsurface" || lowId.rfind("nd_standard_surface", 0u) == 0u ||
-            lowId.rfind("nd_open_pbr_surface", 0u) == 0u) {
-            return &c;
-        }
-        if (fallbackChild == nullptr && c.parentPath == matScope.primPath &&
-            (c.FindAttr("inputs:diffuseColor") != nullptr ||
-             c.FindAttr("inputs:base_color") != nullptr ||
-             c.FindAttr("inputs:roughness") != nullptr ||
-             c.FindAttr("inputs:specular_roughness") != nullptr)) {
-            fallbackChild = &c;
-        }
-    }
-    return fallbackChild;
+    const std::string fb = isSurface
+                               ? lusd::GetSurfaceShaderWithRenderContextFallback(stage, matPrim)
+                               : lusd::GetDisplacementShader(stage, matPrim);
+    return fb.empty() ? lusd::UsdPrim{} : unwrap(stage.GetPrimAtPath(fb), fbPort);
 }
 
-bool HasProceduralChannelOnMat(const SceneData* scene, uint32_t matId, ProceduralChannel ch) {
-    if (scene == nullptr) return false;
-    for (const HostProceduralMaterialBinding& b : scene->proceduralBindings) {
-        if (b.matId == matId) {
-            return b.channelNode[static_cast<size_t>(ch)] >= 0;
+class UsdMaterialResolver {
+public:
+    UsdMaterialResolver(const lusd::Stage& stage, UsdAssetStore& assets, SceneTextureCache& tc,
+                        SceneData* outScene, uint32_t defMatId)
+        : stage_(stage), assets_(assets), outScene_(outScene),
+          compiler_(stage, assets, tc, outScene), defaultMatId_(defMatId) {
+        UsdMatInfo defInfo{};
+        defInfo.matId = defaultMatId_;
+        byMatId_[defaultMatId_] = std::move(defInfo);
+    }
+
+    const UsdMatInfo& GetInfoForId(uint32_t id) const {
+        auto it = byMatId_.find(id);
+        return it != byMatId_.end() ? it->second : byMatId_.at(defaultMatId_);
+    }
+
+    std::string FindBoundMaterialPath(const lusd::UsdPrim& prim) const {
+        if (!prim.IsValid()) return "";
+        const std::string p = prim.GetPath().prim_path().str();
+        if (auto mp = lusd::GetInheritedBoundMaterialPath(stage_, p); !mp.empty()) return mp;
+        for (const char* purp : {"full", "preview"}) {
+            if (auto mp = lusd::GetInheritedBoundMaterialPathForPurpose(stage_, p, purp);
+                !mp.empty()) {
+                return mp;
+            }
+        }
+        return "";
+    }
+
+    const UsdMatInfo& ResolveForPrim(const lusd::UsdPrim& prim, bool forceDS) {
+        return ResolveAtPath(FindBoundMaterialPath(prim), forceDS);
+    }
+
+    const UsdMatInfo& ResolveAtPath(const std::string& matPath, bool forceDS) {
+        const lusd::UsdPrim matPrim =
+            matPath.empty() ? lusd::UsdPrim{} : stage_.GetPrimAtPath(matPath);
+        if (!matPrim.IsValid() && !forceDS) return byMatId_.at(defaultMatId_);
+        const std::string key =
+            (matPrim.IsValid() ? matPath : "__DEFAULT__") + (forceDS ? "|DS1" : "|DS0");
+        if (auto it = pathCache_.find(key); it != pathCache_.end()) return it->second;
+        UsdMatInfo info{};
+        if (matPrim.IsValid()) {
+            info = BuildMaterialInfo(matPrim, forceDS);
+        } else {
+            info.matId = CloneMaterialWithProcedural(outScene_, defaultMatId_);
+            outScene_->materials[info.matId].flags |= kMatFlagDoubleSided;
+        }
+        const uint32_t id = info.matId;
+        auto& ref = (pathCache_[key] = std::move(info));
+        return byMatId_[id] = ref;
+    }
+
+private:
+    UsdMatInfo BuildMaterialInfo(const lusd::UsdPrim& matPrim, bool forceDS) {
+        UsdMatInfo info{};
+        const lusd::UsdPrim surf = FindTerminalShader(
+            stage_, matPrim, {"outputs:mtlx:surface", "outputs:ri:surface", "outputs:surface"},
+            "outputs:surface", true);
+        std::vector<lusd::UsdPrim> sources;
+        if (surf.IsValid()) sources.push_back(surf);
+        sources.push_back(matPrim);
+
+        for (const lusd::UsdPrim& p : sources) {
+            std::string asset;
+            if (ReadAttr(p, {"inputs:mtlx:sourceAsset", "mtlx:sourceAsset"}, &asset) &&
+                !asset.empty()) {
+                if (MaterialXResult mr{}; assets_.LoadMaterialX(p, asset, &mr)) {
+                    info.matId = AppendMaterialXResult(outScene_, mr);
+                    if (forceDS) outScene_->materials[info.matId].flags |= kMatFlagDoubleSided;
+                    if (mr.displacement.valid) info.disp = mr.displacement;
+                    return info;
+                }
+            }
+        }
+        const lusd::UsdPrim dispShader = FindTerminalShader(
+            stage_, matPrim,
+            {"outputs:mtlx:displacement", "outputs:ri:displacement", "outputs:displacement"},
+            "outputs:displacement", false);
+
+        auto getVal = [&](Names names, auto def, bool* found = nullptr) {
+            auto val = def;
+            for (const lusd::UsdPrim& s : sources) {
+                if (ReadAttr(s, names, &val)) {
+                    if (found) *found = true;
+                    return val;
+                }
+            }
+            if (found) *found = false;
+            return def;
+        };
+        auto findConn = [&](Names names, std::string* tp, std::string* tpr) {
+            for (const lusd::UsdPrim& s : sources) {
+                if (GetFirstConn(s, names, tp, tpr)) return true;
+            }
+            return false;
+        };
+
+        bool hasGraph = false, hasProc = false;
+        HostProceduralMaterialBinding procBind{};
+        auto compileConn = [&](const std::string& tp, const std::string& tpr, Hint h) {
+            UsdCompiledRef r = compiler_.CompileOutput(tp, tpr, h, &info.primaryUvVarname,
+                                                       &info.secondaryUvVarname);
+            hasGraph |= r.ref.valid;
+            return r;
+        };
+        auto compileFirst = [&](Names names, Hint h) {
+            std::string tp, tpr;
+            return findConn(names, &tp, &tpr) ? compileConn(tp, tpr, h) : UsdCompiledRef{};
+        };
+        auto bindProc = [&](Ch ch, int32_t id) {
+            if (id >= 0) {
+                procBind.channelNode[static_cast<size_t>(ch)] = id;
+                hasProc = true;
+            }
+        };
+        auto isPlain = [](const UsdCompiledRef& r) {
+            return r.ref.isPlainImage && r.ref.plainTexId >= 0;
+        };
+
+        const Names kDiff = {"inputs:diffuseColor", "inputs:base_color"};
+        const Names kOp = {"inputs:opacity", "inputs:geometry_opacity"};
+        const Names kEmit = {"inputs:emissiveColor", "inputs:emission_color"};
+        const Names kSpec = {"inputs:specularColor", "inputs:specular_color"};
+        const Names kMetal = {"inputs:metallic", "inputs:metalness", "inputs:base_metalness"};
+        const Names kRough = {"inputs:roughness", "inputs:specular_roughness"};
+        const Names kCoat = {"inputs:clearcoat", "inputs:coat", "inputs:coat_weight"};
+        const Names kCoatR = {"inputs:clearcoatRoughness", "inputs:coat_roughness"};
+
+        bool hasDiff = false, hasOpThresh = false, hasOcc = false;
+        Vec3f diffCol = getVal(kDiff, Vec3f(0.18f), &hasDiff);
+        if (!hasDiff && sources.size() > 1u) diffCol = Vec3f(0.65f);
+        const bool useSpec = getVal({"inputs:useSpecularWorkflow"}, false);
+        const float metallic = useSpec ? 0.0f : getVal(kMetal, 0.0f);
+        const float rough = getVal(kRough, 0.5f);
+        const float ior = getVal({"inputs:ior", "inputs:specular_IOR"}, 1.5f);
+        const float opacity = getVal(kOp, 1.0f);
+        const float opThresh = getVal({"inputs:opacityThreshold"}, 0.0f, &hasOpThresh);
+        const float occScalar = getVal({"inputs:occlusion"}, 1.0f, &hasOcc);
+        const Vec3f emitCol = getVal(kEmit, Vec3f(0));
+        const float emW = getVal({"inputs:emission_luminance", "inputs:emission"}, 1.0f);
+
+        bool sameBaseOp = false;
+        if (std::string aP, aPr, oP, oPr;
+            findConn(kDiff, &aP, &aPr) && findConn(kOp, &oP, &oPr) && aP == oP) {
+            const std::string pA = ToLowerAscii(aPr), pO = ToLowerAscii(oPr);
+            sameBaseOp = (pA.empty() || pA == "outputs:rgb" || pA == "rgb" || pA == "outputs:out" ||
+                          pA == "out" || pA == "outputs:result" || pA == "result") &&
+                         (pO == "outputs:a" || pO == "a" || pO == pA);
+        }
+
+        const UsdCompiledRef rAlb =
+            compileFirst(kDiff, sameBaseOp ? Hint::kColorPremultAlpha : Hint::kColor);
+        sameBaseOp &= rAlb.ref.valid && rAlb.ref.isPlainImage;
+        if (rAlb.usesDisplayColor && !hasDiff) diffCol = Vec3f(1.0f);
+        const UsdCompiledRef rOp = sameBaseOp ? rAlb : compileFirst(kOp, Hint::kOpacity);
+        const UsdCompiledRef rSpec = useSpec ? compileFirst(kSpec, Hint::kColor) : UsdCompiledRef{};
+        const UsdCompiledRef rNorm = compileFirst({"inputs:normal"}, Hint::kNormal);
+        const UsdCompiledRef rEmit = compileFirst(kEmit, Hint::kColor);
+        const UsdCompiledRef rOcc = compileFirst({"inputs:occlusion"}, Hint::kData);
+
+        for (auto [ch, ns] : std::initializer_list<std::pair<Ch, Names>>{
+                 {Ch::kRoughness, kRough},
+                 {Ch::kMetallic, useSpec ? Names{} : kMetal},
+                 {Ch::kClearcoat, kCoat},
+                 {Ch::kClearcoatRough, kCoatR}}) {
+            if (const UsdCompiledRef r = compileFirst(ns, Hint::kData); r.ref.valid)
+                bindProc(ch, r.ref.procNodeId);
+        }
+
+        UsdCompiledRef rDisp{};
+        float dispScale = getVal({"inputs:displacementScale", "displacementScale"}, 1.0f);
+        if (std::string dp, dpr; findConn({"inputs:displacement"}, &dp, &dpr)) {
+            rDisp = compileConn(dp, dpr, Hint::kData);
+        } else if (dispShader.IsValid()) {
+            if (ToLowerAscii(lusd::GetShaderId(dispShader)).rfind("nd_displacement", 0) == 0) {
+                ReadAttr(dispShader, {"inputs:scale"}, &dispScale);
+                std::string ip, ipr;
+                float dc = 0.0f;
+                if (GetConn(dispShader, "inputs:displacement", &ip, &ipr)) {
+                    rDisp = compileConn(ip, ipr, Hint::kData);
+                } else if (ReadAttr(dispShader, {"inputs:displacement"}, &dc)) {
+                    rDisp.ref.procNodeId = compiler_.Builder().EmitConstant(Vec3f(dc), 1.0f);
+                    rDisp.ref.valid = hasGraph = true;
+                }
+            } else {
+                rDisp = compileConn(dispShader.GetPath().prim_path().str(), "out", Hint::kData);
+            }
+        }
+
+        const bool isGlass = !hasGraph && opacity < 0.5f && metallic < 0.2f && !hasOpThresh;
+        GpuMaterial gm = isGlass ? MakeGlassMaterial(diffCol, ior, rough)
+                                 : MakePrincipledMaterial(diffCol, metallic, rough, ior);
+        if (!isGlass) {
+            gm.clearcoat = getVal(kCoat, 0.0f);
+            gm.clearcoatRoughness = Clamp(getVal(kCoatR, 0.01f), 0.01f, 1.0f);
+            gm.opacity = Clamp(opacity, 0.0f, 1.0f);
+            if (useSpec) {
+                gm.specular = getVal(kSpec, Vec3f(0));
+                gm.specularFactor = 1.0f;
+            }
+            if (hasOpThresh && opThresh > 0.0f) {
+                gm.flags |= kMatFlagAlphaMask;
+                gm.alphaCutoff = Clamp(opThresh, 0.001f, 0.999f);
+            }
+        }
+
+        GpuMaterialExt ext{};
+        InitDefaultMaterialExt(&ext);
+        ext.coatColor = getVal({"inputs:coat_color"}, Vec3f(1.0f));
+        ext.coatIor = getVal({"inputs:coat_IOR"}, 1.5f);
+        ext.transmissionWeight =
+            Clamp(getVal({"inputs:transmission", "inputs:transmission_weight"}, 0.0f), 0.0f, 1.0f);
+        ext.subsurfaceWeight =
+            std::max(0.0f, getVal({"inputs:subsurface", "inputs:subsurface_weight"}, 0.0f));
+
+        if (rAlb.ref.valid) {
+            gm.albedo = Vec3f(1.0f);
+            if (isPlain(rAlb)) {
+                gm.albedoTexId = rAlb.ref.plainTexId;
+                if (rAlb.usesUv1) ext.uvSetMask |= 1u;
+            } else {
+                bindProc(Ch::kAlbedo, rAlb.ref.procNodeId);
+            }
+        }
+        if (rSpec.ref.valid && isPlain(rSpec)) {
+            gm.specularTexId = rSpec.ref.plainTexId;
+            gm.specular = Vec3f(1.0f);
+        }
+        if (rNorm.ref.valid) {
+            gm.normalScale = rNorm.ref.normalScale;
+            if (rNorm.ref.isBumpMap) {
+                procBind.bumpStrength = rNorm.ref.normalScale;
+                isPlain(rNorm) ? (void)(gm.bumpTexId = rNorm.ref.plainTexId)
+                               : bindProc(Ch::kBump, rNorm.ref.procNodeId);
+            } else if (isPlain(rNorm)) {
+                gm.normalTexId = rNorm.ref.plainTexId;
+                if (IsTwoChannelNormalTexture(outScene_->textures, rNorm.ref.plainTexId))
+                    gm.flags |= kMatFlagNormalTwoChannel;
+            } else if (rNorm.ref.procNodeId >= 0) {
+                bindProc(Ch::kNormal, rNorm.ref.procNodeId);
+                const size_t i = static_cast<size_t>(rNorm.ref.procNodeId);
+                if (i < outScene_->proceduralNodes.size() &&
+                    outScene_->proceduralNodes[i].type ==
+                        static_cast<uint32_t>(ProceduralNodeType::kTriplanar) &&
+                    (outScene_->proceduralNodes[i].mode == 1u ||
+                     outScene_->proceduralNodes[i].mode == 2u)) {
+                    procBind.normalIsWorldSpace = true;
+                }
+            }
+        }
+        if (rOp.ref.valid) {
+            gm.flags |= kMatFlagAlphaMask;
+            gm.alphaCutoff = hasOpThresh ? Clamp(opThresh, 0.001f, 0.999f) : 0.5f;
+            if (!sameBaseOp) bindProc(Ch::kOpacity, rOp.ref.procNodeId);
+        }
+        if (rOcc.ref.valid && rOcc.ref.plainTexId >= 0) {
+            ext.occlusionTexId = rOcc.ref.plainTexId;
+            ext.occlusionStrength = Clamp(rOcc.texScale.x, 0.0f, 1.0f);
+        } else if (!rOcc.ref.valid && hasOcc && occScalar < 0.999f) {
+            ext.occlusionStrength = Clamp(occScalar, 0.0f, 1.0f);
+        }
+        if (rEmit.ref.valid && emW > 0.0f) {
+            isPlain(rEmit) ? (void)(gm.emissiveTexId = rEmit.ref.plainTexId)
+                           : bindProc(Ch::kEmission, rEmit.ref.procNodeId);
+            ext.emissionColor = Vec3f(1.0f);
+            ext.emissionScale = emW;
+        } else if (const Vec3f sc = emW > 0.0f ? emitCol * emW : Vec3f(0); Luminance(sc) > 0.0f) {
+            ext.emissionColor = emitCol;
+            ext.emissionScale = emW;
+            info.emission = sc;
+        }
+        if (rDisp.ref.valid && rDisp.ref.procNodeId >= 0) {
+            bindProc(Ch::kDisplacement, rDisp.ref.procNodeId);
+            info.disp.valid = true;
+            info.disp.scale = dispScale;
+        }
+
+        if (forceDS) gm.flags |= kMatFlagDoubleSided;
+        if (hasProc) gm.flags |= kMatFlagProcedural;
+        const bool hasExt = MaterialExtHasNonDefault(ext);
+        if (hasExt) gm.flags |= kMatFlagHasExt;
+        info.matId = outScene_->AddMaterial(gm, hasExt ? &ext : nullptr);
+        if (hasProc) {
+            procBind.matId = info.matId;
+            outScene_->proceduralBindings.push_back(procBind);
+        }
+        return info;
+    }
+
+    const lusd::Stage& stage_;
+    UsdAssetStore& assets_;
+    SceneData* outScene_ = nullptr;
+    UsdStageShaderCompiler compiler_;
+    uint32_t defaultMatId_ = 0u;
+    std::unordered_map<std::string, UsdMatInfo> pathCache_;
+    std::unordered_map<uint32_t, UsdMatInfo> byMatId_;
+};
+
+enum class UsdInterpMode : uint8_t { kAuto, kConstant, kUniform, kVertex, kFaceVarying };
+
+struct UsdPrimvarData {
+    std::vector<float> raw;
+    std::vector<int32_t> idxs;
+    UsdInterpMode mode = UsdInterpMode::kAuto;
+    int comps = 1;
+    bool valid = false;
+
+    size_t Lookup(size_t f, size_t c, int32_t vi) const {
+        const size_t n = raw.size() / static_cast<size_t>(comps);
+        if (n == 0u) return 0u;
+        const size_t k = mode == UsdInterpMode::kFaceVarying ? c
+                         : mode == UsdInterpMode::kVertex ? (vi >= 0 ? static_cast<size_t>(vi) : 0u)
+                         : mode == UsdInterpMode::kUniform ? f
+                                                           : 0u;
+        return !idxs.empty() ? ((k < idxs.size() && idxs[k] >= 0)
+                                    ? std::min(static_cast<size_t>(idxs[k]), n - 1u)
+                                    : 0u)
+                             : std::min(k, n - 1u);
+    }
+};
+
+UsdPrimvarData ExtractPrimvar(const lusd::UsdPrim& prim, const std::vector<std::string>& names,
+                              int comps, size_t nF, size_t nC, size_t nP, double t) {
+    const size_t cs = static_cast<size_t>(comps);
+    for (const std::string& name : names) {
+        std::vector<float> f;
+        if (!ReadFloatArray(prim, name, &f, t) || f.size() < cs) continue;
+        std::vector<int32_t> idxs;
+        ReadIntArray(prim, name + ":indices", &idxs, t);
+        UsdInterpMode mode = UsdInterpMode::kAuto;
+        if (const auto* pm = prim.GetPropertyMeta(name);
+            pm != nullptr && (pm->authored & lusd::PropMeta::kInterpolation) != 0u) {
+            const std::string l = ToLowerAscii(TrimAscii(pm->interpolation));
+            mode = l == "facevarying"                  ? UsdInterpMode::kFaceVarying
+                   : (l == "vertex" || l == "varying") ? UsdInterpMode::kVertex
+                   : l == "uniform"                    ? UsdInterpMode::kUniform
+                   : l == "constant"                   ? UsdInterpMode::kConstant
+                                                       : UsdInterpMode::kAuto;
+        }
+        const size_t nEl = idxs.empty() ? (f.size() / cs) : idxs.size();
+        if (mode == UsdInterpMode::kAuto) {
+            mode = (nEl == nC && nC > 0u)   ? UsdInterpMode::kFaceVarying
+                   : (nEl == nP && nP > 0u) ? UsdInterpMode::kVertex
+                   : (nEl == nF && nF > 0u) ? UsdInterpMode::kUniform
+                   : nEl >= 1u              ? UsdInterpMode::kConstant
+                                            : UsdInterpMode::kAuto;
+        }
+        if (mode != UsdInterpMode::kAuto) return {std::move(f), std::move(idxs), mode, comps, true};
+    }
+    return {};
+}
+
+template <typename T> void ReverseCorners(std::vector<T>& v, size_t s, size_t n) {
+    if (n >= 3u && s + n <= v.size()) {
+        std::reverse(v.begin() + static_cast<std::ptrdiff_t>(s + 1u),
+                     v.begin() + static_cast<std::ptrdiff_t>(s + n));
+    }
+}
+
+bool ExtractMeshPolyAndMat(const lusd::UsdPrim& prim, double t, UsdMaterialResolver& matRes,
+                           const UsdMatInfo& baseMat, bool ds, bool isLH, HostPolyMesh* outPoly,
+                           MaterialDisplacementDesc* outDisp) {
+    std::vector<float> pts;
+    std::vector<int32_t> counts, idxs;
+    if (!ReadFloatArray(prim, "points", &pts, t) || pts.size() < 9u ||
+        !ReadIntArray(prim, "faceVertexCounts", &counts, t) || counts.empty() ||
+        !ReadIntArray(prim, "faceVertexIndices", &idxs, t) || idxs.empty()) {
+        return false;
+    }
+
+    HostPolyMesh& poly = *outPoly;
+    poly = HostPolyMesh{};
+    const size_t numPts = pts.size() / 3u, nF = counts.size(), nC = idxs.size();
+    poly.positions.reserve(numPts);
+    for (size_t i = 0u; i < numPts; ++i)
+        poly.positions.emplace_back(pts[i * 3u], pts[i * 3u + 1u], pts[i * 3u + 2u]);
+
+    std::vector<uint32_t> faceMats(nF, baseMat.matId);
+    for (const lusd::UsdPrim& ch : prim.GetChildren()) {
+        if (!ch.IsActive() || ch.GetTypeName() != "GeomSubset") continue;
+        std::string et = "face";
+        ReadAttr(ch, {"elementType"}, &et);
+        const std::string mp = ToLowerAscii(et) == "face" ? matRes.FindBoundMaterialPath(ch) : "";
+        std::vector<int32_t> subFaces;
+        if (mp.empty() || !ReadIntArray(ch, "indices", &subFaces, t)) continue;
+        const uint32_t mid = matRes.ResolveAtPath(mp, ds).matId;
+        for (int32_t fi : subFaces) {
+            if (fi >= 0 && static_cast<size_t>(fi) < nF) faceMats[static_cast<size_t>(fi)] = mid;
+        }
+    }
+
+    auto extPv = [&](int c, const std::vector<std::string>& ns) {
+        return ExtractPrimvar(prim, ns, c, nF, nC, numPts, t);
+    };
+    auto uvCands = [](const std::string& c, Names defs) {
+        std::vector<std::string> out;
+        if (!c.empty()) out = {"primvars:" + c, c};
+        out.insert(out.end(), defs.begin(), defs.end());
+        return out;
+    };
+    const auto nPv = extPv(3, {"normals", "primvars:normals"});
+    const auto uv0Pv =
+        extPv(2, uvCands(baseMat.primaryUvVarname, {"primvars:st", "primvars:uv", "primvars:st0",
+                                                    "primvars:UVMap", "st", "uv"}));
+    const auto uv1Pv =
+        extPv(2, uvCands(baseMat.secondaryUvVarname, {"primvars:st1", "primvars:uv1",
+                                                      "primvars:st_1", "primvars:uv_1", "st1"}));
+    const auto colPv = extPv(3, {"primvars:displayColor", "displayColor"});
+    const auto opPv =
+        colPv.valid ? extPv(1, {"primvars:displayOpacity", "displayOpacity"}) : UsdPrimvarData{};
+
+    for (size_t f = 0u, cur = 0u; f < nF; cur += static_cast<size_t>(std::max(0, counts[f++]))) {
+        const int fc = counts[f];
+        if (fc < 3 || cur + static_cast<size_t>(fc) > nC) continue;
+        const size_t fcu = static_cast<size_t>(fc);
+        if (!std::all_of(idxs.begin() + static_cast<std::ptrdiff_t>(cur),
+                         idxs.begin() + static_cast<std::ptrdiff_t>(cur + fcu),
+                         [&](int32_t vi) { return vi >= 0 && static_cast<size_t>(vi) < numPts; })) {
+            continue;
+        }
+        const size_t c0 = poly.faceVertexIndices.size();
+        poly.faceVertexCounts.push_back(static_cast<uint32_t>(fc));
+        poly.faceMatIds.push_back(faceMats[f]);
+        for (size_t k = 0u; k < fcu; ++k) {
+            const size_t rc = cur + k;
+            const int32_t vi = idxs[rc];
+            poly.faceVertexIndices.push_back(static_cast<uint32_t>(vi));
+            if (nPv.valid) {
+                const size_t ni = nPv.Lookup(f, rc, vi) * 3u;
+                poly.fvNormals.push_back(
+                    SafeNormalize(Vec3f(nPv.raw[ni], nPv.raw[ni + 1u], nPv.raw[ni + 2u])));
+            }
+            if (uv0Pv.valid) {
+                const size_t ui = uv0Pv.Lookup(f, rc, vi) * 2u;
+                poly.fvUvs.emplace_back(uv0Pv.raw[ui], uv0Pv.raw[ui + 1u]);
+            }
+            if (uv1Pv.valid) {
+                const size_t ui = uv1Pv.Lookup(f, rc, vi) * 2u;
+                poly.fvUv1s.emplace_back(uv1Pv.raw[ui], uv1Pv.raw[ui + 1u]);
+            }
+            if (colPv.valid) {
+                const size_t ci = colPv.Lookup(f, rc, vi) * 3u;
+                const float a = opPv.valid ? opPv.raw[opPv.Lookup(f, rc, vi)] : 1.0f;
+                poly.fvVcolPacked.push_back(
+                    PackVertexColorRGBA8(colPv.raw[ci], colPv.raw[ci + 1u], colPv.raw[ci + 2u], a));
+            }
+        }
+        if (isLH) {
+            ReverseCorners(poly.faceVertexIndices, c0, fcu);
+            if (nPv.valid) ReverseCorners(poly.fvNormals, c0, fcu);
+            if (uv0Pv.valid) ReverseCorners(poly.fvUvs, c0, fcu);
+            if (uv1Pv.valid) ReverseCorners(poly.fvUv1s, c0, fcu);
+            if (colPv.valid) ReverseCorners(poly.fvVcolPacked, c0, fcu);
+        }
+    }
+    if (poly.faceVertexCounts.empty()) return false;
+
+    std::vector<int32_t> crIdx, crLen, coIdx;
+    std::vector<float> crShp, coShp;
+    if (ReadIntArray(prim, "creaseIndices", &crIdx, t) &&
+        ReadIntArray(prim, "creaseLengths", &crLen, t) &&
+        ReadFloatArray(prim, "creaseSharpnesses", &crShp, t) && !crShp.empty()) {
+        size_t totE = 0u;
+        for (int32_t cl : crLen)
+            totE += cl >= 2 ? static_cast<size_t>(cl - 1) : 0u;
+        const bool perEdge = (crShp.size() == totE && crShp.size() != crLen.size());
+        for (size_t c = 0u, ci = 0u, ei = 0u; c < crLen.size();
+             ci += static_cast<size_t>(std::max(0, crLen[c++]))) {
+            const int32_t cl = crLen[c];
+            if (cl < 2 || ci + static_cast<size_t>(cl) > crIdx.size()) continue;
+            for (int32_t k = 0; k + 1 < cl; ++k, ++ei) {
+                const int32_t v0 = crIdx[ci + static_cast<size_t>(k)],
+                              v1 = crIdx[ci + static_cast<size_t>(k + 1)];
+                const float sh = crShp[std::min(perEdge ? ei : c, crShp.size() - 1u)];
+                if (v0 >= 0 && v1 >= 0 && static_cast<size_t>(v0) < numPts &&
+                    static_cast<size_t>(v1) < numPts && sh > 0.0f) {
+                    poly.creases.push_back(
+                        {static_cast<uint32_t>(v0), static_cast<uint32_t>(v1), sh});
+                }
+            }
+        }
+    }
+    if (ReadIntArray(prim, "cornerIndices", &coIdx, t) &&
+        ReadFloatArray(prim, "cornerSharpnesses", &coShp, t)) {
+        for (size_t i = 0u; i < std::min(coIdx.size(), coShp.size()); ++i) {
+            if (coIdx[i] >= 0 && static_cast<size_t>(coIdx[i]) < numPts && coShp[i] > 0.0f)
+                poly.corners.push_back({static_cast<uint32_t>(coIdx[i]), coShp[i]});
+        }
+    }
+    if (outDisp != nullptr) {
+        if (std::string dm;
+            ReadAttr(prim,
+                     {"inputs:displacementMap", "displacementMap", "primvars:displacementMap"},
+                     &dm) &&
+            !dm.empty()) {
+            outDisp->valid = true;
+            outDisp->mapPath = std::move(dm);
+        }
+        ReadAttr(prim,
+                 {"inputs:displacementScale", "displacementScale", "primvars:displacementScale"},
+                 &outDisp->scale);
+    }
+    return true;
+}
+
+Vec3f AxisMap(const std::string& ax, float x, float y, float z) {
+    return (ax == "X" || ax == "x") ? Vec3f(z, x, y)
+                                    : ((ax == "Y" || ax == "y") ? Vec3f(x, z, -y) : Vec3f(x, y, z));
+}
+
+HostPolyMesh BuildPrimGeometryPoly(const lusd::UsdPrim& prim, const std::string& pType,
+                                   uint32_t matId, bool isLH) {
+    HostPolyMesh poly;
+    auto pushFace = [&](std::initializer_list<uint32_t> idxs, std::initializer_list<Normal3f> nrms,
+                        std::initializer_list<Vec2f> uvs) {
+        const size_t s = poly.faceVertexIndices.size(), n = idxs.size();
+        poly.faceVertexCounts.push_back(static_cast<uint32_t>(n));
+        poly.faceMatIds.push_back(matId);
+        poly.faceVertexIndices.insert(poly.faceVertexIndices.end(), idxs);
+        poly.fvNormals.insert(poly.fvNormals.end(), nrms);
+        poly.fvUvs.insert(poly.fvUvs.end(), uvs);
+        if (isLH) {
+            ReverseCorners(poly.faceVertexIndices, s, n);
+            ReverseCorners(poly.fvNormals, s, n);
+            ReverseCorners(poly.fvUvs, s, n);
+        }
+    };
+
+    auto addPoly = [&](std::initializer_list<Point3f> pts, std::initializer_list<Normal3f> nrms,
+                       std::initializer_list<Vec2f> uvs) {
+        const uint32_t b = static_cast<uint32_t>(poly.positions.size());
+        poly.positions.insert(poly.positions.end(), pts);
+        if (pts.size() == 3u)
+            pushFace({b, b + 1u, b + 2u}, nrms, uvs);
+        else
+            pushFace({b, b + 1u, b + 2u, b + 3u}, nrms, uvs);
+    };
+
+    if (pType == "Cube") {
+        float sz = 2.0f;
+        ReadAttr(prim, {"size"}, &sz);
+        const float h = 0.5f * sz;
+        const Vec3f faces[6][2] = {{{0, 0, 1}, {1, 0, 0}},  {{0, 0, -1}, {-1, 0, 0}},
+                                   {{1, 0, 0}, {0, 0, -1}}, {{-1, 0, 0}, {0, 0, 1}},
+                                   {{0, 1, 0}, {1, 0, 0}},  {{0, -1, 0}, {1, 0, 0}}};
+        for (const auto& f : faces) {
+            const Vec3f n = f[0], u = f[1], v = Cross(n, u), c = n * h;
+            addPoly({c - u * h - v * h, c + u * h - v * h, c + u * h + v * h, c - u * h + v * h},
+                    {n, n, n, n}, {{0, 0}, {1, 0}, {1, 1}, {0, 1}});
+        }
+    } else if (pType == "Sphere") {
+        float r = 1.0f;
+        ReadAttr(prim, {"radius"}, &r);
+        constexpr int kSt = 16, kSl = 24;
+        for (int iy = 0; iy <= kSt; ++iy) {
+            const float phi = (static_cast<float>(iy) / kSt) * kPi;
+            for (int ix = 0; ix <= kSl; ++ix) {
+                const float th = (static_cast<float>(ix) / kSl) * 2.0f * kPi;
+                poly.positions.emplace_back(r * std::sin(phi) * std::cos(th), r * std::cos(phi),
+                                            r * std::sin(phi) * std::sin(th));
+            }
+        }
+        const uint32_t st = static_cast<uint32_t>(kSl + 1);
+        auto nAt = [&](uint32_t i) { return Normalize(poly.positions[i]); };
+        for (int iy = 0; iy < kSt; ++iy) {
+            const float v0 = 1.0f - static_cast<float>(iy) / kSt,
+                        v1 = 1.0f - static_cast<float>(iy + 1) / kSt;
+            for (int ix = 0; ix < kSl; ++ix) {
+                const float u0 = static_cast<float>(ix) / kSl,
+                            u1 = static_cast<float>(ix + 1) / kSl;
+                const uint32_t a = static_cast<uint32_t>(iy) * st + static_cast<uint32_t>(ix),
+                               b = a + 1u, c = a + st, d = c + 1u;
+                if (iy > 0)
+                    pushFace({a, b, c}, {nAt(a), nAt(b), nAt(c)}, {{u0, v0}, {u1, v0}, {u0, v1}});
+                if (iy + 1 < kSt)
+                    pushFace({b, d, c}, {nAt(b), nAt(d), nAt(c)}, {{u1, v0}, {u1, v1}, {u0, v1}});
+            }
+        }
+    } else if (pType == "Cylinder" || pType == "Cone") {
+        float r = 1.0f, h = 2.0f;
+        std::string ax = "Z";
+        ReadAttr(prim, {"radius"}, &r);
+        ReadAttr(prim, {"height"}, &h);
+        ReadAttr(prim, {"axis"}, &ax);
+        const float hh = 0.5f * h;
+        constexpr int kSegs = 24;
+        const Point3f botC = AxisMap(ax, 0, 0, -hh), topC = AxisMap(ax, 0, 0, hh);
+        const Normal3f botN = AxisMap(ax, 0, 0, -1), topN = AxisMap(ax, 0, 0, 1);
+        for (int i = 0; i < kSegs; ++i) {
+            const float u0 = static_cast<float>(i) / kSegs, u1 = static_cast<float>(i + 1) / kSegs;
+            const float c0 = std::cos(u0 * 2.0f * kPi), s0 = std::sin(u0 * 2.0f * kPi),
+                        c1 = std::cos(u1 * 2.0f * kPi), s1 = std::sin(u1 * 2.0f * kPi);
+            const Point3f b0 = AxisMap(ax, r * c0, r * s0, -hh),
+                          b1 = AxisMap(ax, r * c1, r * s1, -hh);
+            addPoly({botC, b1, b0}, {botN, botN, botN}, {{0.5f, 0.5f}, {0.5f, 0.5f}, {0.5f, 0.5f}});
+            if (pType == "Cylinder") {
+                const Point3f t0 = AxisMap(ax, r * c0, r * s0, hh),
+                              t1 = AxisMap(ax, r * c1, r * s1, hh);
+                addPoly({topC, t0, t1}, {topN, topN, topN},
+                        {{0.5f, 0.5f}, {0.5f, 0.5f}, {0.5f, 0.5f}});
+                const Normal3f n0 = AxisMap(ax, c0, s0, 0), n1 = AxisMap(ax, c1, s1, 0);
+                addPoly({b0, b1, t1, t0}, {n0, n1, n1, n0}, {{u0, 0}, {u1, 0}, {u1, 1}, {u0, 1}});
+            } else {
+                const Normal3f n0 = Normalize(AxisMap(ax, c0 * h, s0 * h, r)),
+                               n1 = Normalize(AxisMap(ax, c1 * h, s1 * h, r));
+                addPoly({b0, b1, topC}, {n0, n1, Normalize(n0 + n1)}, {{0, 0}, {1, 0}, {0.5f, 1}});
+            }
+        }
+    }
+    return poly;
+}
+
+HostTriangleMesh BuildTriMeshFromPoly(const lusd::UsdPrim& prim, HostPolyMesh poly,
+                                      const MaterialDisplacementDesc& disp, const fs::path& baseDir,
+                                      SceneData* outScene) {
+    std::string scheme = "none", bnd = "edgeAndCorner", fv = "cornersPlus1";
+    float sl = 0.0f;
+    ReadAttr(prim, {"subdivisionScheme"}, &scheme);
+    ReadAttr(prim, {"interpolateBoundary"}, &bnd);
+    ReadAttr(prim, {"faceVaryingLinearInterpolation"}, &fv);
+    ReadAttr(prim, {"subdivLevels", "inputs:subdivLevels", "primvars:subdivLevels"}, &sl);
+    scheme = ToLowerAscii(scheme);
+    bnd = ToLowerAscii(bnd);
+    fv = ToLowerAscii(fv);
+    SubdivOptions opts;
+    opts.scheme = scheme == "catmullclark" ? SubdivScheme::kCatmullClark
+                  : scheme == "loop"       ? SubdivScheme::kLoop
+                                           : SubdivScheme::kNone;
+    opts.levels = static_cast<uint32_t>(std::max(0, static_cast<int>(std::lround(sl))));
+    opts.boundaryRule = bnd == "none"       ? SubdivBoundaryRule::kNone
+                        : bnd == "edgeonly" ? SubdivBoundaryRule::kEdgeOnly
+                                            : SubdivBoundaryRule::kEdgeAndCorner;
+    opts.fvRule = fv == "all"           ? FaceVaryingRule::kAll
+                  : fv == "cornersonly" ? FaceVaryingRule::kCornersOnly
+                  : fv == "boundaries"  ? FaceVaryingRule::kBoundaries
+                  : fv == "none"        ? FaceVaryingRule::kNone
+                                        : FaceVaryingRule::kCornersPlus1;
+    opts.preserveHardEdges = true;
+    if (opts.levels > 0u && opts.scheme != SubdivScheme::kNone) {
+        poly = opts.scheme == SubdivScheme::kCatmullClark
+                   ? SubdivideCatmullClarkPolyMesh(poly, opts)
+                   : SubdivideLoopPolyMesh(poly, opts);
+    }
+    HostTriangleMesh mesh = TriangulatePolyMesh(poly, opts.preserveHardEdges);
+    if (!disp.mapPath.empty()) {
+        (void)ApplyDisplacementBinding(&mesh, disp, baseDir);
+    } else if (disp.valid) {
+        const uint32_t matId = mesh.shading.empty() ? 0u : mesh.shading[0].matId;
+        DisplaceMeshProcedural(&mesh, *outScene, ToDisplacementOptions(disp, true), matId);
+        for (auto& pb : outScene->proceduralBindings) {
+            if (pb.matId == matId && pb.channelNode[static_cast<size_t>(Ch::kDisplacement)] >= 0)
+                pb.displacementApplied = true;
+        }
+    }
+    return mesh;
+}
+
+void AppendTriMesh(const HostTriangleMesh& src, HostTriangleMesh* dstMesh, SceneData* dstScene,
+                   const UsdMaterialResolver* matRes) {
+    if (src.geom.empty()) return;
+    const size_t n = std::min(src.geom.size(), src.shading.size());
+    const bool hasEx = (src.vertexExtra.size() >= n);
+    auto copyEx = [&](size_t k, HostTriangleMesh* dst) {
+        if (!hasEx && dst->vertexExtra.empty()) return;
+        const TriVertexExtra ve = hasEx ? src.vertexExtra[k] : TriVertexExtra{};
+        AppendTriangleVertexExtra(
+            dst, (ve.extraFlags & kTriExtraTangents) != 0u, ve.tangent0, ve.tangent1, ve.tangent2,
+            (ve.extraFlags & kTriExtraUv1) != 0u, ve.uv1_0, ve.uv1_1, ve.uv1_2,
+            (ve.extraFlags & kTriExtraVcol) != 0u, ve.vcol0, ve.vcol1, ve.vcol2);
+    };
+    for (size_t k = 0u; k < n; ++k) {
+        const TriGeom& tg = src.geom[k];
+        const TriShading& ts = src.shading[k];
+        if (dstScene != nullptr && matRes != nullptr) {
+            const size_t prev = dstScene->mesh.geom.size();
+            AddTriangle(*dstScene, tg.v0, tg.v1, tg.v2, ts.n0, ts.n1, ts.n2, ts.uv0, ts.uv1, ts.uv2,
+                        ts.matId, matRes->GetInfoForId(ts.matId).emission);
+            if (dstScene->mesh.geom.size() == prev + 1u) copyEx(k, &dstScene->mesh);
+        } else if (dstMesh != nullptr) {
+            Normal3f gn = ts.geomNormal;
+            if (!ComputeTriangleGeomNormal(tg.v0, tg.v1, tg.v2, &gn)) continue;
+            AppendMeshTriangle(dstMesh, tg.v0, tg.v1, tg.v2, ts.n0, ts.n1, ts.n2, ts.uv0, ts.uv1,
+                               ts.uv2, ts.matId, ts.lightId, (tg.flags & kTriFlagAlphaMask) != 0u,
+                               gn);
+            copyEx(k, dstMesh);
+        }
+    }
+}
+
+void CollectSubtreeTimes(const lusd::UsdPrim& prim, std::vector<double>* out) {
+    if (!prim.IsValid()) return;
+    for (const std::string& pn : CollectPropNames(prim)) {
+        if (const auto ts = prim.GetTimeSampleTimes(pn); !ts.empty())
+            out->insert(out->end(), ts.begin(), ts.end());
+    }
+    for (const lusd::UsdPrim& c : prim.GetChildren())
+        CollectSubtreeTimes(c, out);
+}
+
+bool PrimHasXformMotion(const lusd::Stage& stage, const lusd::UsdPrim& prim) {
+    for (std::string p = prim.GetPath().prim_path().str(); !p.empty() && p != "/";
+         p = ParentPrimPath(p)) {
+        if (const lusd::UsdPrim cur = stage.GetPrimAtPath(p); cur.IsValid()) {
+            for (const std::string& pn : CollectPropNames(cur)) {
+                if (pn.rfind("xformOp:", 0) == 0 && cur.GetTimeSampleTimes(pn).size() >= 2u)
+                    return true;
+            }
         }
     }
     return false;
 }
 
-std::string FindUsdMtlxFile(const UsdScope& matScope, const std::vector<UsdScope>& prims) {
-    if (!matScope.mtlxFile.empty()) return matScope.mtlxFile;
-    const std::string prefix = matScope.primPath + "/";
-    for (const UsdScope& c : prims) {
-        if (c.primPath.rfind(prefix, 0u) == 0u && !c.mtlxFile.empty()) {
-            return c.mtlxFile;
+bool PrimHasSamples(const lusd::UsdPrim& prim, Names names) {
+    for (const char* n : names) {
+        if (prim.GetTimeSampleTimes(n).size() >= 2u) return true;
+    }
+    return false;
+}
+
+struct StageMotionTiming {
+    bool hasMotion = false;
+    double tStart = 0.0, tEnd = 1.0, evalStaticTime = kDefaultT;
+    size_t keyCount = 1u;
+};
+
+StageMotionTiming AnalyzeStageMotion(const lusd::Stage& stage) {
+    StageMotionTiming info{};
+    std::vector<double> ts;
+    for (const lusd::UsdPrim& rp : stage.GetRootPrims())
+        CollectSubtreeTimes(rp, &ts);
+    std::sort(ts.begin(), ts.end());
+    ts.erase(std::unique(ts.begin(), ts.end(),
+                         [](double a, double b) { return std::fabs(a - b) < 1e-6; }),
+             ts.end());
+    const lusd::StageMeta& sm = stage.GetMeta();
+    const bool hasMeta =
+        sm.startTimeCode_set && sm.endTimeCode_set && sm.endTimeCode > sm.startTimeCode + 1e-6;
+    if (ts.size() >= 2u) {
+        info.hasMotion = true;
+        info.tStart = info.evalStaticTime = hasMeta ? sm.startTimeCode : ts.front();
+        info.tEnd = hasMeta ? sm.endTimeCode : ts.back();
+        const size_t inR = static_cast<size_t>(std::count_if(ts.begin(), ts.end(), [&](double t) {
+            return t >= info.tStart - 1e-5 && t <= info.tEnd + 1e-5;
+        }));
+        info.keyCount = std::clamp<size_t>(inR, 2u, 17u);
+    } else if (!ts.empty() || sm.startTimeCode_set) {
+        info.evalStaticTime = !ts.empty() ? ts[0] : sm.startTimeCode;
+    }
+    return info;
+}
+
+double LerpTime(double t0, double t1, size_t i, size_t n) {
+    return n <= 1u ? t0 : (t0 + (t1 - t0) * (static_cast<double>(i) / (n - 1u)));
+}
+
+void ExtractCamPose(const Mat4f& m, Point3f* pos, Point3f* lookAt, Vec3f* up) {
+    *pos = m.TransformPoint(Point3f(0.0f));
+    *lookAt = *pos + SafeNormalize(m.TransformVector(Vec3f(0, 0, -1)), Vec3f(0, 0, -1));
+    *up = SafeNormalize(m.TransformVector(Vec3f(0, 1, 0)));
+}
+
+bool IsGeomType(const std::string& t) {
+    return t == "Mesh" || t == "Sphere" || t == "Cube" || t == "Cylinder" || t == "Cone";
+}
+
+class UsdStageImporter {
+public:
+    UsdStageImporter(const lusd::Stage& stage, const std::string& rootFile, const fs::path& baseDir,
+                     SceneData* outScene)
+        : stage_(stage), baseDir_(baseDir), outScene_(outScene),
+          assets_(rootFile, baseDir,
+                  stage.GetRootLayer() ? stage.GetRootLayer()->source_asset_anchor_id() : 0u),
+          defaultMatId_(
+              outScene->AddMaterial(MakePrincipledMaterial(Vec3f(0.65f), 0.0f, 0.4f, 1.5f))),
+          matRes_(stage_, assets_, tc_, outScene_, defaultMatId_) {
+        const lusd::StageMeta& sm = stage_.GetMeta();
+        if (sm.metersPerUnit_set && sm.metersPerUnit > 0.0)
+            unitScale_ = static_cast<float>(sm.metersPerUnit);
+        rootXform_ = ((sm.upAxis_set && ToLowerAscii(sm.upAxis) == "z")
+                          ? Mat4f::Rotate(-90.0f, Vec3f(1, 0, 0))
+                          : Mat4f::Identity()) *
+                     Mat4f::Scale(Vec3f(unitScale_));
+        timing_ = AnalyzeStageMotion(stage_);
+        if (timing_.hasMotion) {
+            outScene_->motionTimeStart = static_cast<float>(timing_.tStart);
+            outScene_->motionTimeEnd = static_cast<float>(timing_.tEnd);
         }
     }
-    return "";
+
+    bool Import() {
+        for (const lusd::UsdPrim& rp : stage_.GetRootPrims())
+            TraversePrim(rp, true);
+        FinalizeMotion();
+        RefreshSceneAreaLights(outScene_);
+        return outScene_->HasRenderableContent();
+    }
+
+private:
+    bool IsVisible(const lusd::UsdPrim& p, bool parentVis) const {
+        if (!parentVis || !p.IsActive() || p.IsAbstract()) return false;
+        std::string vis = "inherited";
+        return !ReadAttr(p, {"visibility"}, &vis, timing_.evalStaticTime) ||
+               ToLowerAscii(vis) != "invisible";
+    }
+
+    Mat4f WorldXform(const lusd::UsdPrim& p, double t) const {
+        return rootXform_ * ExtractWorldXform(stage_, p, t);
+    }
+
+    bool BuildLocalGeom(const lusd::UsdPrim& p, const std::string& pType, double t,
+                        HostTriangleMesh* outLocal) {
+        bool ds = false;
+        std::string orient = "rightHanded";
+        ReadAttr(p, {"doubleSided"}, &ds);
+        ReadAttr(p, {"orientation"}, &orient);
+        const bool isLH = ToLowerAscii(orient) == "lefthanded";
+        const UsdMatInfo& mat = matRes_.ResolveForPrim(p, ds);
+        HostPolyMesh poly;
+        MaterialDisplacementDesc disp = mat.disp;
+        if (pType == "Mesh") {
+            if (!ExtractMeshPolyAndMat(p, t, matRes_, mat, ds, isLH, &poly, &disp)) return false;
+        } else if (poly = BuildPrimGeometryPoly(p, pType, mat.matId, isLH);
+                   poly.faceVertexCounts.empty()) {
+            return false;
+        }
+        *outLocal = BuildTriMeshFromPoly(p, std::move(poly), disp, baseDir_, outScene_);
+        return !outLocal->geom.empty();
+    }
+
+    void TraversePrim(const lusd::UsdPrim& prim, bool parentVis) {
+        if (!prim.IsValid() || !IsVisible(prim, parentVis)) return;
+        const std::string& t = prim.GetTypeName();
+        if (t == "PointInstancer") return ImportPointInstancer(prim);
+        if (IsGeomType(t))
+            ImportGeomPrim(prim, t);
+        else if (t == "SphereLight" || t == "DiskLight" || t == "RectLight" ||
+                 t == "DistantLight" || t == "DomeLight" || t == "PortalLight")
+            ImportLight(prim, t);
+        else if (t == "Camera")
+            ImportCamera(prim);
+        else if (t == "Volume")
+            ImportVolume(prim);
+        for (const lusd::UsdPrim& ch : prim.GetChildren())
+            TraversePrim(ch, true);
+    }
+
+    void ImportGeomPrim(const lusd::UsdPrim& prim, const std::string& pType) {
+        const bool hasDeform =
+            timing_.hasMotion && pType == "Mesh" && PrimHasSamples(prim, {"points", "normals"});
+        const bool isAnim = hasDeform || (timing_.hasMotion && PrimHasXformMotion(stage_, prim));
+        const double t0 = isAnim ? timing_.tStart : timing_.evalStaticTime;
+        HostTriangleMesh local0;
+        if (!BuildLocalGeom(prim, pType, t0, &local0)) return;
+        HostTriangleMesh tri0 = local0;
+        TransformTriangleMeshInPlace(&tri0, WorldXform(prim, t0));
+        if (tri0.geom.empty()) return;
+
+        const size_t triStart = outScene_->mesh.geom.size();
+        AppendTriMesh(tri0, nullptr, outScene_, &matRes_);
+        const size_t emitted = outScene_->mesh.geom.size() - triStart;
+        if (emitted == 0u || !isAnim) return;
+
+        std::vector<HostTriangleMesh> keys(timing_.keyCount);
+        keys[0] = std::move(tri0);
+        bool stable = keys[0].geom.size() == emitted;
+        for (size_t k = 1u; k < timing_.keyCount && stable; ++k) {
+            const double tk = LerpTime(timing_.tStart, timing_.tEnd, k, timing_.keyCount);
+            stable = !hasDeform ||
+                     (BuildLocalGeom(prim, pType, tk, &keys[k]) && keys[k].geom.size() == emitted);
+            if (!hasDeform) keys[k] = local0;
+            if (stable) TransformTriangleMeshInPlace(&keys[k], WorldXform(prim, tk));
+        }
+        if (!stable || keys.size() < 2u) return;
+
+        AnimMeshRec rec{triStart, keys.size(), std::vector<std::vector<Vec3f>>(keys.size()),
+                        std::vector<std::vector<Normal3f>>(keys.size())};
+        for (size_t k = 0u; k < keys.size(); ++k) {
+            rec.keyV[k].reserve(emitted * 3u);
+            rec.keyN[k].reserve(emitted * 3u);
+            for (size_t i = 0u; i < emitted; ++i) {
+                const auto& tg = keys[k].geom[i];
+                const auto& ts = keys[k].shading[i];
+                rec.keyV[k].insert(rec.keyV[k].end(), {tg.v0, tg.v1, tg.v2});
+                rec.keyN[k].insert(rec.keyN[k].end(), {ts.n0, ts.n1, ts.n2});
+            }
+        }
+        animMeshRecs_.push_back(std::move(rec));
+    }
+
+    uint32_t BuildProtoBlas(const lusd::UsdPrim& protoRoot) {
+        if (!protoRoot.IsValid()) return UINT32_MAX;
+        const std::string pPath = protoRoot.GetPath().prim_path().str();
+        if (auto it = protoBlas_.find(pPath); it != protoBlas_.end()) return it->second;
+        HostTriangleMesh blas;
+        std::function<void(const lusd::UsdPrim&, const Mat4f&, bool)> walk =
+            [&](const lusd::UsdPrim& cur, const Mat4f& par, bool isRoot) {
+                if (!cur.IsValid() || !cur.IsActive() || cur.IsAbstract()) return;
+                if (!isRoot && !IsVisible(cur, true)) return;
+                const Mat4f loc = ExtractLocalXform(cur, timing_.evalStaticTime);
+                const Mat4f acc = (isRoot || lusd::HasResetXformStack(cur)) ? loc : (par * loc);
+                if (const std::string& ct = cur.GetTypeName(); IsGeomType(ct)) {
+                    if (HostTriangleMesh pc; BuildLocalGeom(cur, ct, timing_.evalStaticTime, &pc)) {
+                        TransformTriangleMeshInPlace(&pc, acc);
+                        AppendTriMesh(pc, &blas, nullptr, nullptr);
+                    }
+                }
+                for (const lusd::UsdPrim& ch : cur.GetChildren())
+                    walk(ch, acc, false);
+            };
+        walk(protoRoot, Mat4f::Identity(), true);
+        if (blas.geom.empty()) return UINT32_MAX;
+        const uint32_t idx = static_cast<uint32_t>(outScene_->blasMeshes.size());
+        outScene_->blasMeshes.push_back(std::move(blas));
+        return protoBlas_[pPath] = idx;
+    }
+
+    void ImportPointInstancer(const lusd::UsdPrim& prim) {
+        lusd::UsdGeomPointInstancer inst(prim);
+        std::vector<lusd::Path> protos = inst.GetPrototypes();
+        if (protos.empty()) prim.GetForwardedRelationshipTargets("prototypes", &protos);
+        if (protos.empty()) return;
+
+        std::vector<uint32_t> protoIds(protos.size(), UINT32_MAX);
+        for (size_t i = 0u; i < protos.size(); ++i) {
+            lusd::UsdPrim pp = stage_.GetPrimAtPath(
+                ResolvePrimPath(protos[i].prim_path().str(), prim.GetPath().prim_path().str()));
+            if (!pp.IsValid()) pp = stage_.GetPrimAtPath(protos[i].str());
+            protoIds[i] = BuildProtoBlas(pp);
+        }
+
+        const bool hasAnim =
+            timing_.hasMotion &&
+            (PrimHasXformMotion(stage_, prim) ||
+             PrimHasSamples(prim, {"positions", "orientations", "scales", "protoIndices"}));
+        auto evalAt = [&](double t, std::vector<uint32_t>* outB, std::vector<Mat4f>* outW) {
+            outB->clear();
+            outW->clear();
+            const std::vector<int32_t> pIdxs = inst.GetProtoIndices(t);
+            if (pIdxs.empty()) return;
+            std::vector<float> posF, oriF, sclF;
+            ReadFloatArray(prim, "positions", &posF, t);
+            ReadFloatArray(prim, "orientations", &oriF, t);
+            ReadFloatArray(prim, "scales", &sclF, t);
+            const std::vector<bool> mask = inst.ComputeMaskAtTime(t);
+            const Mat4f iWorld = WorldXform(prim, t);
+            for (size_t i = 0u; i < pIdxs.size(); ++i) {
+                if ((i < mask.size() && !mask[i]) || pIdxs[i] < 0 ||
+                    static_cast<size_t>(pIdxs[i]) >= protoIds.size()) {
+                    continue;
+                }
+                const uint32_t bid = protoIds[static_cast<size_t>(pIdxs[i])];
+                if (bid == UINT32_MAX) continue;
+                const Vec3f tr = i * 3u + 2u < posF.size()
+                                     ? Vec3f(posF[i * 3u], posF[i * 3u + 1u], posF[i * 3u + 2u])
+                                     : Vec3f(0);
+                const Quaternion q = i * 4u + 3u < oriF.size()
+                                         ? Quaternion{oriF[i * 4u + 1u], oriF[i * 4u + 2u],
+                                                      oriF[i * 4u + 3u], oriF[i * 4u]}
+                                         : Quaternion{0, 0, 0, 1};
+                const Vec3f sc = i * 3u + 2u < sclF.size()
+                                     ? Vec3f(sclF[i * 3u], sclF[i * 3u + 1u], sclF[i * 3u + 2u])
+                                     : Vec3f(1);
+                outB->push_back(bid);
+                outW->push_back(iWorld * Mat4f::FromTRS(tr, q, sc));
+            }
+        };
+
+        std::vector<uint32_t> blas0;
+        std::vector<Mat4f> world0;
+        evalAt(hasAnim ? timing_.tStart : timing_.evalStaticTime, &blas0, &world0);
+        if (blas0.empty()) return;
+
+        const size_t instStart = outScene_->instances.size();
+        outScene_->instances.reserve(instStart + blas0.size());
+        for (size_t i = 0u; i < blas0.size(); ++i) {
+            HostInstanceDesc d{};
+            d.blasIdx = blas0[i];
+            d.objToWorld = world0[i];
+            outScene_->instances.push_back(d);
+        }
+        if (!hasAnim) return;
+        AnimInstRec rec{instStart, blas0.size(), std::vector<std::vector<Mat4f>>(timing_.keyCount)};
+        rec.keyMats[0] = std::move(world0);
+        bool ok = true;
+        for (size_t k = 1u; k < timing_.keyCount && ok; ++k) {
+            std::vector<uint32_t> tmpB;
+            evalAt(LerpTime(timing_.tStart, timing_.tEnd, k, timing_.keyCount), &tmpB,
+                   &rec.keyMats[k]);
+            ok = rec.keyMats[k].size() == rec.instCount;
+        }
+        if (ok && rec.keyMats.size() >= 2u) animInstRecs_.push_back(std::move(rec));
+    }
+
+    void ImportLight(const lusd::UsdPrim& prim, const std::string& pType) {
+        const double t = timing_.evalStaticTime;
+        const Mat4f xf = WorldXform(prim, t);
+        auto read = [&](const char* bare, auto* out) {
+            const std::string in = std::string("inputs:") + bare;
+            return ReadAttr(prim, {in.c_str(), bare}, out, t);
+        };
+
+        float intensity = 1.0f, exposure = 0.0f, colorTemp = 6500.0f;
+        Vec3f color(1.0f);
+        bool enableTemp = false, normPow = false;
+        std::string texFile;
+        read("intensity", &intensity);
+        read("exposure", &exposure);
+        read("color", &color);
+        read("enableColorTemperature", &enableTemp);
+        read("colorTemperature", &colorTemp);
+        read("normalize", &normPow);
+        read("texture:file", &texFile);
+        if (enableTemp) {
+            const Vec3f raw = BlackbodyPlanckRGB(Clamp(colorTemp, 1000.0f, 15000.0f));
+            color = color * Max(Vec3f(0), raw / std::max(1e-8f, Luminance(raw)));
+        }
+        const Vec3f baseP = color * intensity * std::exp2(exposure);
+        const Vec3f wDir = SafeNormalize(xf.TransformVector(Vec3f(0, 0, -1)), Vec3f(0, 0, -1));
+        const Vec3f wEu = SafeNormalize(xf.TransformVector(Vec3f(1, 0, 0)), Vec3f(1, 0, 0));
+
+        if (pType == "DomeLight") {
+            HostInfiniteLight il;
+            il.intensity = 1.0f;
+            il.tint = baseP;
+            const Vec3f c[3] = {wEu, SafeNormalize(xf.TransformVector(Vec3f(0, 1, 0))),
+                                SafeNormalize(xf.TransformVector(Vec3f(0, 0, 1)), Vec3f(0, 0, 1))};
+            il.lightToWorld = Mat4f::Identity();
+            for (int col = 0; col < 3; ++col) {
+                il.lightToWorld(0, col) = c[col].x;
+                il.lightToWorld(1, col) = c[col].y;
+                il.lightToWorld(2, col) = c[col].z;
+            }
+            il.hasMatrix = true;
+            if (!assets_.WithAssetFile(
+                    prim, texFile, [&](const std::string& p, const std::string& n) {
+                        return LoadEnvMapFromFile(p, &il.envMap) && (il.envMapPath = n, true);
+                    })) {
+                il.envMap.width = 4u;
+                il.envMap.height = 2u;
+                il.envMap.rgbaFloat.assign(32ull, 1.0f);
+            }
+            outScene_->infiniteLights.push_back(std::move(il));
+            return;
+        }
+
+        GpuPunctualLight pl{};
+        pl.direction = wDir;
+        pl.edgeU = wEu;
+        if (pType == "PortalLight" || pType == "RectLight") {
+            float w = 1.0f, h = 1.0f;
+            read("width", &w);
+            read("height", &h);
+            const Vec3f eU = xf.TransformVector(Vec3f(w, 0, 0)),
+                        eV = xf.TransformVector(Vec3f(0, h, 0));
+            const Point3f v0 = xf.TransformPoint(Point3f(0)) - 0.5f * eU - 0.5f * eV;
+            if (pType == "PortalLight") {
+                if (const auto p = MakePortalLight(v0, v0 + eU, v0 + eU + eV, v0 + eV);
+                    p.area > 1e-8f) {
+                    outScene_->portals.push_back(p);
+                }
+                return;
+            }
+            pl.type = static_cast<uint32_t>(PunctualLightType::kQuad);
+            pl.position = v0;
+            pl.edgeU = eU;
+            pl.edgeV = eV;
+            pl.colorIntensity = normPow ? (baseP / std::max(1e-6f, Length(Cross(eU, eV)))) : baseP;
+            if (const int32_t tid = assets_.LoadTexture(
+                    tc_, prim, texFile, true, &outScene_->textures, TextureWrap::kClamp,
+                    TextureWrap::kClamp, TextureFilter::kLinear, TextureMipMode::kStandard);
+                tid >= 0) {
+                pl.SetProfileTexId(tid);
+            }
+        } else if (pType == "DistantLight") {
+            float angleDeg = 0.53f;
+            read("angle", &angleDeg);
+            const float halfRad = Radians(0.5f * Clamp(angleDeg, 0.0f, 180.0f));
+            pl.type = static_cast<uint32_t>(PunctualLightType::kDirectional);
+            pl.colorIntensity = baseP;
+            pl.radius = halfRad;
+            pl.cosOuter = pl.cosInner = std::cos(halfRad);
+        } else {
+            const bool isDisk = pType == "DiskLight";
+            float radius = 0.5f, cone = 90.0f, soft = 0.0f, focus = 0.0f, gAsp = 1.0f, gRoll = 0.0f;
+            bool ptLight = false, iesNorm = false;
+            std::string iesFile, goboFile;
+            read("radius", &radius);
+            if (!isDisk) read("treatAsPoint", &ptLight);
+            const bool hasCone = read("shaping:cone:angle", &cone);
+            read("shaping:cone:softness", &soft);
+            const bool hasFocus = read("shaping:focus", &focus);
+            read("shaping:ies:file", &iesFile);
+            read("shaping:ies:normalize", &iesNorm);
+            read("shaping:gobo:file", &goboFile);
+            const bool hasGAsp = read("shaping:gobo:aspect", &gAsp);
+            read("shaping:gobo:roll", &gRoll);
+
+            const float lx = Length(xf.TransformVector(Vec3f(1, 0, 0))),
+                        ly = Length(xf.TransformVector(Vec3f(0, 1, 0))),
+                        lz = Length(xf.TransformVector(Vec3f(0, 0, 1)));
+            pl.position = xf.TransformPoint(Point3f(0));
+            pl.type = static_cast<uint32_t>(
+                isDisk ? PunctualLightType::kDisk
+                       : (ptLight ? PunctualLightType::kPoint : PunctualLightType::kSphere));
+            pl.radius = std::max(0.01f, radius * (isDisk ? std::sqrt(std::max(1e-12f, lx * ly))
+                                                         : std::max({lx, ly, lz, 1e-6f})));
+            const float area = std::max(1e-6f, (isDisk ? kPi : 4.0f * kPi) * pl.radius * pl.radius);
+            pl.colorIntensity = (normPow && (isDisk || !ptLight)) ? (baseP / area) : baseP;
+            if (hasCone) {
+                const float outer = Clamp(cone, 0.0f, 180.0f);
+                pl.cosOuter = std::cos(Radians(outer));
+                pl.cosInner = std::cos(Radians(outer * (1.0f - Clamp(soft, 0.0f, 1.0f))));
+                if (!isDisk) pl.type = static_cast<uint32_t>(PunctualLightType::kSpot);
+            } else if (hasFocus && focus > 0.0f && isDisk) {
+                const float fd = Clamp(90.0f / std::sqrt(1.0f + focus), 5.0f, 89.0f);
+                pl.cosOuter = std::cos(Radians(fd));
+                pl.cosInner = std::cos(Radians(0.5f * fd));
+            }
+            const std::string goboRel = !goboFile.empty() ? goboFile : (hasCone ? texFile : "");
+            if (!iesFile.empty()) {
+                assets_.WithAssetFile(prim, iesFile, [&](const std::string& p, const std::string&) {
+                    return AttachIESProfileToLight(outScene_, &pl, p, baseDir_.string(), 0.0f,
+                                                   iesNorm);
+                });
+            } else if (!goboRel.empty()) {
+                assets_.WithAssetFile(prim, goboRel, [&](const std::string& p, const std::string&) {
+                    return AttachGoboTextureToLight(
+                        outScene_, &pl, p, hasGAsp ? std::optional<float>(gAsp) : std::nullopt,
+                        gRoll, !hasCone, 90.0f);
+                });
+            }
+        }
+        outScene_->punctualLights.push_back(pl);
+    }
+
+    void ImportCamera(const lusd::UsdPrim& prim) {
+        const bool hasAnim = timing_.hasMotion && (PrimHasXformMotion(stage_, prim) ||
+                                                   PrimHasSamples(prim, {"focalLength"}));
+        const double evalT = hasAnim ? timing_.tStart : timing_.evalStaticTime;
+        lusd::CameraData cd{};
+        lusd::GetCameraData(stage_, prim, &cd, evalT);
+
+        CameraParams cam;
+        ExtractCamPose(WorldXform(prim, evalT), &cam.position, &cam.lookAt, &cam.up);
+        const float ha = std::max(1e-4f, cd.horizontal_aperture),
+                    va = std::max(1e-4f, cd.vertical_aperture),
+                    fl = std::max(1.0f, cd.focal_length);
+        cam.focalLengthMm = fl;
+        cam.sensorWidthMm = ha;
+        cam.vfovDeg = (2.0f * std::atan((0.5f * va) / fl)) * (180.0f / kPi);
+        cam.focalDistance = cd.focus_distance > 0.0f ? cd.focus_distance * unitScale_ : 1e6f;
+        if (cd.f_stop > 0.0f) cam.lensRadius = (fl * 0.001f) / (2.0f * cd.f_stop);
+
+        if (cd.projection == lusd::CameraProjection::Orthographic) {
+            cam.type = CameraType::kOrthographic;
+            const float os = 0.1f * unitScale_, hw = 0.5f * ha * os, hh = 0.5f * va * os;
+            const float ox = cd.horizontal_aperture_offset * os,
+                        oy = cd.vertical_aperture_offset * os;
+            cam.screenWindow[0] = ox - hw;
+            cam.screenWindow[1] = ox + hw;
+            cam.screenWindow[2] = oy - hh;
+            cam.screenWindow[3] = oy + hh;
+            cam.hasScreenWindow = true;
+        } else {
+            cam.type = CameraType::kPerspective;
+            if (std::fabs(cd.horizontal_aperture_offset) > 1e-6f ||
+                std::fabs(cd.vertical_aperture_offset) > 1e-6f) {
+                cam.shiftX = (2.0f * cd.horizontal_aperture_offset) / va;
+                cam.shiftY = (2.0f * cd.vertical_aperture_offset) / va;
+            }
+        }
+        if (HasAttrName(prim, "clippingRange")) {
+            cam.clipNear = std::max(0.0f, cd.clipping_near * unitScale_);
+            cam.clipFar = std::max(0.0f, cd.clipping_far * unitScale_);
+        }
+
+        float shO = 0.0f, shC = 0.0f;
+        const bool hasO = ReadAttr(prim, {"shutter:open"}, &shO),
+                   hasC = ReadAttr(prim, {"shutter:close"}, &shC);
+        if (hasO || hasC) {
+            cam.shutterOpen = shO;
+            cam.shutterClose = hasC ? shC : shO;
+        } else if (hasAnim) {
+            cam.shutterOpen = static_cast<float>(timing_.tStart);
+            cam.shutterClose = static_cast<float>(timing_.tEnd);
+        }
+        if (hasAnim && timing_.keyCount >= 2u) {
+            const bool useSh = cam.shutterClose > cam.shutterOpen;
+            const bool inRng = (hasO || hasC) && useSh &&
+                               cam.shutterOpen >= timing_.tStart - 1e-4 &&
+                               cam.shutterClose <= timing_.tEnd + 1e-4;
+            const double u0 = inRng ? cam.shutterOpen : timing_.tStart,
+                         u1 = inRng ? cam.shutterClose : timing_.tEnd;
+            const double k0 = useSh ? cam.shutterOpen : u0, k1 = useSh ? cam.shutterClose : u1;
+            cam.motionKeyframes.resize(timing_.keyCount);
+            for (size_t k = 0u; k < timing_.keyCount; ++k) {
+                auto& kf = cam.motionKeyframes[k];
+                kf.time = static_cast<float>(LerpTime(k0, k1, k, timing_.keyCount));
+                ExtractCamPose(WorldXform(prim, LerpTime(u0, u1, k, timing_.keyCount)),
+                               &kf.position, &kf.lookAt, &kf.up);
+            }
+        }
+        outScene_->cameras.push_back(NamedCamera{prim.GetName(), std::move(cam)});
+    }
+
+    void ImportVolume(const lusd::UsdPrim& prim) {
+        std::string vdbRel;
+        lusd::UsdPrim vdbPrim = prim;
+        ReadAttr(prim, {"filePath"}, &vdbRel, timing_.evalStaticTime);
+        for (const lusd::UsdPrim& ch : prim.GetChildren()) {
+            std::string cFile, fName;
+            if (!ch.IsActive() || ch.GetTypeName() != "OpenVDBAsset" ||
+                !ReadAttr(ch, {"filePath"}, &cFile, timing_.evalStaticTime) || cFile.empty()) {
+                continue;
+            }
+            ReadAttr(ch, {"fieldName"}, &fName);
+            if (vdbRel.empty() || fName == "density" || fName.empty()) {
+                vdbRel = std::move(cFile);
+                vdbPrim = ch;
+                if (fName == "density" || fName.empty()) break;
+            }
+        }
+        HostVolumeGrid vol;
+        if (!assets_.WithAssetFile(vdbPrim, vdbRel, [&](const std::string& p, const std::string&) {
+                return LoadVolumeFile(p, &vol) ||
+                       LoadVolumeGridRelativeOrRaw(vdbRel, baseDir_, &vol);
+            })) {
+            return;
+        }
+        GpuMedium med{};
+        med.sigmaA = Vec3f(0.05f);
+        med.sigmaS = Vec3f(1.0f);
+        med.densityScale = 1.0f;
+        ReadAttr(prim, {"inputs:absorption", "absorption"}, &med.sigmaA);
+        ReadAttr(prim, {"inputs:scattering", "scattering"}, &med.sigmaS);
+        ReadAttr(prim, {"inputs:anisotropy", "anisotropy"}, &med.g);
+        ReadAttr(prim, {"inputs:densityScale", "densityScale"}, &med.densityScale);
+        (void)RegisterHeterogeneousVolumeMedium(outScene_, std::move(vol), med,
+                                                WorldXform(prim, timing_.evalStaticTime));
+    }
+
+    void FinalizeMotion() {
+        if (!animMeshRecs_.empty() && !outScene_->mesh.geom.empty()) {
+            const size_t nTris = outScene_->mesh.geom.size();
+            size_t maxK = 2u;
+            for (const AnimMeshRec& r : animMeshRecs_)
+                maxK = std::max(maxK, r.keyCount);
+            std::vector<Vec3f> baseV, baseN;
+            baseV.reserve(nTris * 3u);
+            baseN.reserve(nTris * 3u);
+            for (size_t i = 0u; i < nTris; ++i) {
+                const auto& tg = outScene_->mesh.geom[i];
+                const auto& ts = outScene_->mesh.shading[i];
+                baseV.insert(baseV.end(), {tg.v0, tg.v1, tg.v2});
+                baseN.insert(baseN.end(), {ts.n0, ts.n1, ts.n2});
+            }
+            outScene_->triKeyVerts.assign(maxK, baseV);
+            outScene_->triKeyNormals.assign(maxK, baseN);
+            for (const AnimMeshRec& r : animMeshRecs_) {
+                const auto off = static_cast<std::ptrdiff_t>(r.triStart * 3u);
+                for (size_t k = 0u, uK = std::min(maxK, r.keyCount); k < uK; ++k) {
+                    std::copy(r.keyV[k].begin(), r.keyV[k].end(),
+                              outScene_->triKeyVerts[k].begin() + off);
+                    std::copy(r.keyN[k].begin(), r.keyN[k].end(),
+                              outScene_->triKeyNormals[k].begin() + off);
+                }
+            }
+            outScene_->triMotion.assign(nTris, TriGeomMotion{});
+            outScene_->triNormalMotion.assign(nTris, TriNormalMotion{});
+            const auto &vS = outScene_->triKeyVerts.front(), &vE = outScene_->triKeyVerts.back();
+            const auto &nS = outScene_->triKeyNormals.front(),
+                       &nE = outScene_->triKeyNormals.back();
+            for (size_t i = 0u; i < nTris; ++i) {
+                auto& tm = outScene_->triMotion[i];
+                auto& nm = outScene_->triNormalMotion[i];
+                tm.dv0 = vE[i * 3u] - vS[i * 3u];
+                tm.dv1 = vE[i * 3u + 1u] - vS[i * 3u + 1u];
+                tm.dv2 = vE[i * 3u + 2u] - vS[i * 3u + 2u];
+                nm.dn0 = nE[i * 3u] - nS[i * 3u];
+                nm.dn1 = nE[i * 3u + 1u] - nS[i * 3u + 1u];
+                nm.dn2 = nE[i * 3u + 2u] - nS[i * 3u + 2u];
+            }
+        }
+        if (!animInstRecs_.empty() && !outScene_->instances.empty()) {
+            size_t maxK = 2u;
+            for (const AnimInstRec& r : animInstRecs_)
+                maxK = std::max(maxK, r.keyMats.size());
+            std::vector<Mat4f> baseM;
+            baseM.reserve(outScene_->instances.size());
+            for (const HostInstanceDesc& d : outScene_->instances)
+                baseM.push_back(d.objToWorld);
+            outScene_->instanceKeyTransforms.assign(maxK, baseM);
+            for (const AnimInstRec& r : animInstRecs_) {
+                for (size_t k = 0u, uK = std::min(maxK, r.keyMats.size()); k < uK; ++k) {
+                    std::copy(r.keyMats[k].begin(), r.keyMats[k].end(),
+                              outScene_->instanceKeyTransforms[k].begin() +
+                                  static_cast<std::ptrdiff_t>(r.instStart));
+                }
+            }
+        }
+    }
+
+    struct AnimMeshRec {
+        size_t triStart = 0u, keyCount = 0u;
+        std::vector<std::vector<Vec3f>> keyV;
+        std::vector<std::vector<Normal3f>> keyN;
+    };
+    struct AnimInstRec {
+        size_t instStart = 0u, instCount = 0u;
+        std::vector<std::vector<Mat4f>> keyMats;
+    };
+
+    const lusd::Stage& stage_;
+    fs::path baseDir_;
+    SceneData* outScene_ = nullptr;
+    SceneTextureCache tc_;
+    UsdAssetStore assets_;
+    uint32_t defaultMatId_ = 0u;
+    UsdMaterialResolver matRes_;
+    float unitScale_ = 1.0f;
+    Mat4f rootXform_ = Mat4f::Identity();
+    StageMotionTiming timing_{};
+    std::unordered_map<std::string, uint32_t> protoBlas_;
+    std::vector<AnimMeshRec> animMeshRecs_;
+    std::vector<AnimInstRec> animInstRecs_;
+};
+
+bool LoadUsdStage(const std::string& path, const std::string* mem, const std::string& baseDir,
+                  SceneData* outScene) {
+    lusd::LoadUSDOptions lo;
+    lo.input_policy = lusd::InputPolicy::Trusted;
+    lusd::pcp::CompositionOptions co;
+    co.load_payloads = co.detect_instances = true;
+    lusd::Stage stage;
+    std::string warn, err;
+    if (mem != nullptr) {
+        if (!lusd::LoadUSDFromMemory(reinterpret_cast<const uint8_t*>(mem->data()), mem->size(),
+                                     &stage, lo, &warn, &err)) {
+            std::fprintf(stderr, "[USDLoader] Failed to parse USD memory buffer: %s\n",
+                         err.c_str());
+            return false;
+        }
+        const fs::path bDir = baseDir.empty() ? fs::path() : fs::path(baseDir);
+        const std::string anchor = baseDir.empty() ? "" : (bDir / "_memory_root.usda").string();
+        if (lusd::StageNeedsComposition(stage)) {
+            lusd::AssetResolver resolver;
+            if (!baseDir.empty()) {
+                resolver.SetWorkingDirectory(baseDir);
+                resolver.AddSearchPath(baseDir);
+            }
+            if (!lusd::ComposeLoadedStage(&stage, resolver, anchor, lo, &warn, &err, &co)) {
+                std::fprintf(stderr, "[USDLoader] Composition failed for USD string: %s\n",
+                             err.c_str());
+                return false;
+            }
+        }
+        return UsdStageImporter(stage, anchor, bDir, outScene).Import();
+    }
+    if (!lusd::LoadUSDComposed(path, &stage, lo, &warn, &err, &co)) {
+        std::fprintf(stderr, "[USDLoader] Failed to load %s: %s\n", path.c_str(), err.c_str());
+        return false;
+    }
+    return UsdStageImporter(stage, path, fs::path(path).parent_path(), outScene).Import();
 }
 
 } // namespace
 
 bool LoadUsdFromString(const std::string& content, const std::string& baseDir,
                        SceneData* outScene) {
-    if (outScene == nullptr || content.empty()) return false;
-    std::string clean = StripUsdComments(content);
-
-    std::vector<UsdScope> prims;
-    ParseUsdBlock(clean, 0, clean.size(), "/", Mat4f::Identity(), &prims);
-    if (prims.empty()) return false;
-
-    std::unordered_map<std::string, uint32_t> matPathToId;
-    struct UsdMatDispInfo {
-        MaterialDisplacementDesc disp{};
-        Vec3f emission{0.0f};
-    };
-    std::unordered_map<std::string, UsdMatDispInfo> matPathDisp;
-    uint32_t defaultMatId = outScene->AddMaterial(MakePrincipledMaterial(Vec3f(0.7f), 0.0f, 0.4f));
-    const std::filesystem::path basePath(baseDir);
-
-    std::unordered_map<std::string, const UsdScope*> primByPath;
-    for (const UsdScope& s : prims) {
-        primByPath[s.primPath] = &s;
-    }
-
-    SceneTextureCache texCache;
-    UsdShaderCompiler shaderCompiler(primByPath, basePath, texCache, outScene);
-
-    for (const UsdScope& s : prims) {
-        if (s.type == "Material") {
-            GpuMaterial gm{};
-            UsdMatDispInfo mdi{};
-            mdi.disp = s.displacement;
-            mdi.emission = s.emissiveColor;
-
-            bool loadedMtlx = false;
-            MaterialXResult mres;
-            const std::string mtlxPath = FindUsdMtlxFile(s, prims);
-            if (!mtlxPath.empty()) {
-                std::string mp = ResolveRelativeAssetPath(mtlxPath, basePath);
-                if (LoadMaterialXFile(mp, &mres) || LoadMaterialXFile(mtlxPath, &mres)) {
-                    if (mres.displacement.valid && mdi.disp.mapPath.empty()) {
-                        mdi.disp = mres.displacement;
-                    }
-                    loadedMtlx = true;
-                }
-            }
-            if (loadedMtlx) {
-                const uint32_t mId = AppendMaterialXResult(outScene, mres);
-                matPathToId[s.primPath] = mId;
-                const bool hasProcEmit =
-                    HasProceduralChannelOnMat(outScene, mId, ProceduralChannel::kEmission);
-                const bool hasTexEmit = (mId < outScene->materials.size() &&
-                                         outScene->materials[mId].emissiveTexId >= 0);
-                if (hasProcEmit || hasTexEmit) {
-                    mdi.emission = Vec3f(0.0f);
-                }
-            } else {
-                const UsdScope* dispShader = nullptr;
-                const UsdScope* surfShader =
-                    FindUsdSurfaceShader(s, prims, primByPath, &dispShader);
-                const UsdScope& propSrc = (surfShader != nullptr) ? *surfShader : s;
-
-                auto getScalarProp = [&](std::initializer_list<const char*> names, float defVal) {
-                    for (const char* nm : names) {
-                        if (const UsdAttrVal* a = propSrc.FindAttr(nm)) {
-                            if (a->hasValue && !a->nums.empty()) return a->nums[0];
-                        }
-                    }
-                    return defVal;
-                };
-                auto getVec3Prop = [&](std::initializer_list<const char*> names, Vec3f defVal) {
-                    for (const char* nm : names) {
-                        if (const UsdAttrVal* a = propSrc.FindAttr(nm)) {
-                            Vec3f v(0.0f);
-                            float alpha = 1.0f;
-                            if (UsdShaderCompiler::AttrVecVal(a, &v, &alpha)) return v;
-                        }
-                    }
-                    return defVal;
-                };
-                auto findConnProp =
-                    [&](std::initializer_list<const char*> names) -> const UsdAttrVal* {
-                    for (const char* nm : names) {
-                        if (const UsdAttrVal* a = propSrc.FindAttr(nm)) {
-                            if (a->isConnect && !a->connectPrim.empty()) return a;
-                        }
-                    }
-                    return nullptr;
-                };
-                auto compileFirst = [&](std::initializer_list<const char*> names,
-                                        MtlxImageUsageHint hint) -> MtlxCompiledRef {
-                    if (const UsdAttrVal* a = findConnProp(names)) {
-                        return shaderCompiler.CompileOutput(a->connectPrim, a->connectPort, hint);
-                    }
-                    return MtlxCompiledRef{};
-                };
-
-                Vec3f diffCol =
-                    getVec3Prop({"inputs:diffuseColor", "inputs:base_color"}, s.diffuseColor);
-                float metallicVal = getScalarProp(
-                    {"inputs:metallic", "inputs:metalness", "inputs:base_metalness"}, s.metallic);
-                float roughVal =
-                    getScalarProp({"inputs:roughness", "inputs:specular_roughness"}, s.roughness);
-                float iorVal = getScalarProp({"inputs:ior", "inputs:specular_IOR"}, s.ior);
-                float opVal =
-                    getScalarProp({"inputs:opacity", "inputs:geometry_opacity"}, s.opacity);
-                float coatVal = getScalarProp(
-                    {"inputs:clearcoat", "inputs:coat", "inputs:coat_weight"}, s.clearcoat);
-                float coatRoughVal = getScalarProp(
-                    {"inputs:clearcoatRoughness", "inputs:coat_roughness"}, s.clearcoatRoughness);
-                Vec3f emitVal =
-                    getVec3Prop({"inputs:emissiveColor", "inputs:emission_color"}, s.emissiveColor);
-                float opThresh = getScalarProp({"inputs:opacityThreshold"}, 0.0f);
-                const UsdAttrVal* opThreshAttr = propSrc.FindAttr("inputs:opacityThreshold");
-                const bool hasOpThresh = (opThreshAttr != nullptr && opThreshAttr->hasValue &&
-                                          !opThreshAttr->nums.empty());
-
-                const UsdAttrVal* albConn =
-                    findConnProp({"inputs:diffuseColor", "inputs:base_color"});
-                const UsdAttrVal* opConn =
-                    findConnProp({"inputs:opacity", "inputs:geometry_opacity"});
-                bool samePlainBaseOpacity = false;
-                if (albConn != nullptr && opConn != nullptr &&
-                    albConn->connectPrim == opConn->connectPrim) {
-                    const std::string pA = ToLowerAscii(albConn->connectPort);
-                    const std::string pO = ToLowerAscii(opConn->connectPort);
-                    if ((pA.empty() || pA == "rgb" || pA == "out" || pA == "result") &&
-                        (pO == "a" || pO == pA)) {
-                        samePlainBaseOpacity = true;
-                    }
-                }
-
-                MtlxCompiledRef rAlb =
-                    compileFirst({"inputs:diffuseColor", "inputs:base_color"},
-                                 samePlainBaseOpacity ? MtlxImageUsageHint::kColorPremultAlpha
-                                                      : MtlxImageUsageHint::kColor);
-                if (samePlainBaseOpacity && !(rAlb.valid && rAlb.isPlainImage)) {
-                    samePlainBaseOpacity = false;
-                }
-                MtlxCompiledRef rOp =
-                    samePlainBaseOpacity
-                        ? rAlb
-                        : compileFirst({"inputs:opacity", "inputs:geometry_opacity"},
-                                       MtlxImageUsageHint::kOpacity);
-                MtlxCompiledRef rRough = compileFirst(
-                    {"inputs:roughness", "inputs:specular_roughness"}, MtlxImageUsageHint::kData);
-                MtlxCompiledRef rMetal =
-                    compileFirst({"inputs:metallic", "inputs:metalness", "inputs:base_metalness"},
-                                 MtlxImageUsageHint::kData);
-                MtlxCompiledRef rNorm =
-                    compileFirst({"inputs:normal"}, MtlxImageUsageHint::kNormal);
-                MtlxCompiledRef rEmit = compileFirst(
-                    {"inputs:emissiveColor", "inputs:emission_color"}, MtlxImageUsageHint::kColor);
-                MtlxCompiledRef rCoat =
-                    compileFirst({"inputs:clearcoat", "inputs:coat", "inputs:coat_weight"},
-                                 MtlxImageUsageHint::kData);
-                MtlxCompiledRef rCoatRough =
-                    compileFirst({"inputs:clearcoatRoughness", "inputs:coat_roughness"},
-                                 MtlxImageUsageHint::kData);
-
-                MtlxCompiledRef rDisp{};
-                float dispScale = s.displacement.valid ? s.displacement.scale : 1.0f;
-                const UsdAttrVal* dispConn = findConnProp({"inputs:displacement"});
-                if (dispConn == nullptr) dispConn = s.FindAttr("inputs:displacement");
-                if (dispConn != nullptr && dispConn->isConnect) {
-                    rDisp = shaderCompiler.CompileOutput(
-                        dispConn->connectPrim, dispConn->connectPort, MtlxImageUsageHint::kData);
-                } else if (dispShader != nullptr) {
-                    const std::string dispIdLow = ToLowerAscii(dispShader->infoId);
-                    if (dispIdLow.rfind("nd_displacement", 0u) == 0u) {
-                        if (const UsdAttrVal* dsAttr = dispShader->FindAttr("inputs:scale")) {
-                            if (dsAttr->hasValue && !dsAttr->nums.empty()) {
-                                dispScale = dsAttr->nums[0];
-                            }
-                        }
-                        const UsdAttrVal* dIn = dispShader->FindAttr("inputs:displacement");
-                        if (dIn != nullptr && dIn->isConnect) {
-                            rDisp = shaderCompiler.CompileOutput(dIn->connectPrim, dIn->connectPort,
-                                                                 MtlxImageUsageHint::kData);
-                        } else if (dIn != nullptr && dIn->hasValue && !dIn->nums.empty()) {
-                            ProceduralGraphBuilder tmpB(&outScene->proceduralNodes,
-                                                        &outScene->proceduralRampStops);
-                            rDisp.procNodeId = tmpB.EmitConstant(Vec3f(dIn->nums[0]), 1.0f);
-                            rDisp.valid = true;
-                        }
-                    } else {
-                        rDisp = shaderCompiler.CompileOutput(dispShader->primPath, "out",
-                                                             MtlxImageUsageHint::kData);
-                    }
-                }
-
-                const bool hasAnyGraph = rAlb.valid || rOp.valid || rRough.valid || rMetal.valid ||
-                                         rNorm.valid || rEmit.valid || rCoat.valid ||
-                                         rCoatRough.valid || rDisp.valid;
-
-                if (!hasAnyGraph && opVal < 0.5f && metallicVal < 0.2f && !hasOpThresh) {
-                    gm = MakeGlassMaterial(diffCol, iorVal, roughVal);
-                } else {
-                    gm = MakePrincipledMaterial(diffCol, metallicVal, roughVal, iorVal);
-                    gm.clearcoat = coatVal;
-                    gm.clearcoatRoughness = Clamp(coatRoughVal, 0.01f, 1.0f);
-                    gm.opacity = Clamp(opVal, 0.0f, 1.0f);
-                    if (hasOpThresh && opThresh > 0.0f) {
-                        gm.flags |= kMatFlagAlphaMask;
-                        gm.alphaCutoff = Clamp(opThresh, 0.001f, 0.999f);
-                    }
-                }
-
-                HostProceduralMaterialBinding procBind{};
-                bool hasProcBind = false;
-                auto bindProc = [&](ProceduralChannel ch, int32_t nodeId) {
-                    if (nodeId >= 0) {
-                        procBind.channelNode[static_cast<size_t>(ch)] = nodeId;
-                        hasProcBind = true;
-                    }
-                };
-
-                if (rAlb.valid) {
-                    if (rAlb.isPlainImage && rAlb.plainTexId >= 0) {
-                        gm.albedoTexId = rAlb.plainTexId;
-                        gm.albedo = Vec3f(1.0f);
-                    } else if (rAlb.procNodeId >= 0) {
-                        gm.albedo = Vec3f(1.0f);
-                        bindProc(ProceduralChannel::kAlbedo, rAlb.procNodeId);
-                    }
-                }
-                if (rRough.valid && rRough.procNodeId >= 0) {
-                    bindProc(ProceduralChannel::kRoughness, rRough.procNodeId);
-                }
-                if (rMetal.valid && rMetal.procNodeId >= 0) {
-                    bindProc(ProceduralChannel::kMetallic, rMetal.procNodeId);
-                }
-                if (rNorm.valid) {
-                    if (rNorm.isBumpMap) {
-                        procBind.bumpStrength = rNorm.normalScale;
-                        if (rNorm.isPlainImage && rNorm.plainTexId >= 0) {
-                            gm.bumpTexId = rNorm.plainTexId;
-                            gm.normalScale = rNorm.normalScale;
-                        } else if (rNorm.procNodeId >= 0) {
-                            bindProc(ProceduralChannel::kBump, rNorm.procNodeId);
-                        }
-                    } else if (rNorm.isPlainImage && rNorm.plainTexId >= 0) {
-                        gm.normalTexId = rNorm.plainTexId;
-                        gm.normalScale = rNorm.normalScale;
-                        if (IsTwoChannelNormalTexture(outScene->textures, rNorm.plainTexId)) {
-                            gm.flags |= kMatFlagNormalTwoChannel;
-                        }
-                    } else if (rNorm.procNodeId >= 0) {
-                        bindProc(ProceduralChannel::kNormal, rNorm.procNodeId);
-                        gm.normalScale = rNorm.normalScale;
-                        if (static_cast<size_t>(rNorm.procNodeId) <
-                            outScene->proceduralNodes.size()) {
-                            const GpuProceduralNode& rn =
-                                outScene->proceduralNodes[static_cast<size_t>(rNorm.procNodeId)];
-                            if (rn.type == static_cast<uint32_t>(ProceduralNodeType::kTriplanar) &&
-                                (rn.mode == 1u || rn.mode == 2u)) {
-                                procBind.normalIsWorldSpace = true;
-                            }
-                        }
-                    }
-                }
-                if (rCoat.valid && rCoat.procNodeId >= 0) {
-                    bindProc(ProceduralChannel::kClearcoat, rCoat.procNodeId);
-                }
-                if (rCoatRough.valid && rCoatRough.procNodeId >= 0) {
-                    bindProc(ProceduralChannel::kClearcoatRough, rCoatRough.procNodeId);
-                }
-                if (rOp.valid) {
-                    gm.flags |= kMatFlagAlphaMask;
-                    gm.alphaCutoff = hasOpThresh ? Clamp(opThresh, 0.001f, 0.999f) : 0.5f;
-                    if (!samePlainBaseOpacity && rOp.procNodeId >= 0) {
-                        bindProc(ProceduralChannel::kOpacity, rOp.procNodeId);
-                    }
-                }
-
-                GpuMaterialExt matExt{};
-                InitDefaultMaterialExt(&matExt);
-                const float emWeight =
-                    getScalarProp({"inputs:emission_luminance", "inputs:emission"}, 1.0f);
-                if (rEmit.valid && emWeight > 0.0f) {
-                    if (rEmit.isPlainImage && rEmit.plainTexId >= 0) {
-                        gm.emissiveTexId = rEmit.plainTexId;
-                        matExt.emissionColor = Vec3f(1.0f);
-                        matExt.emissionScale = emWeight;
-                    } else if (rEmit.procNodeId >= 0) {
-                        bindProc(ProceduralChannel::kEmission, rEmit.procNodeId);
-                        matExt.emissionColor = Vec3f(1.0f);
-                        matExt.emissionScale = emWeight;
-                    }
-                    mdi.emission = Vec3f(0.0f);
-                } else {
-                    mdi.emission = (emWeight > 0.0f) ? emitVal : Vec3f(0.0f);
-                }
-
-                if (rDisp.valid && rDisp.procNodeId >= 0) {
-                    bindProc(ProceduralChannel::kDisplacement, rDisp.procNodeId);
-                    mdi.disp.valid = true;
-                    mdi.disp.mapPath.clear();
-                    mdi.disp.scale = dispScale;
-                }
-
-                if (hasProcBind) {
-                    gm.flags |= kMatFlagProcedural;
-                }
-                if (MaterialExtHasNonDefault(matExt)) {
-                    gm.flags |= kMatFlagHasExt;
-                }
-
-                const uint32_t newMatId =
-                    outScene->AddMaterial(gm, MaterialExtHasNonDefault(matExt) ? &matExt : nullptr);
-                if (hasProcBind) {
-                    procBind.matId = newMatId;
-                    outScene->proceduralBindings.push_back(procBind);
-                }
-                matPathToId[s.primPath] = newMatId;
-            }
-            if (mdi.disp.valid || !mdi.disp.mapPath.empty() || Luminance(mdi.emission) > 0.0f) {
-                matPathDisp[s.primPath] = mdi;
-            }
-        }
-    }
-    for (const UsdScope& s : prims) {
-        if (s.type == "Mesh" && !s.points.empty() && !s.faceIndices.empty()) {
-            uint32_t matId = defaultMatId;
-            UsdMatDispInfo matDisp{};
-            if (!s.matBinding.empty()) {
-                auto mit = matPathToId.find(s.matBinding);
-                if (mit != matPathToId.end()) matId = mit->second;
-                auto dit = matPathDisp.find(s.matBinding);
-                if (dit != matPathDisp.end()) matDisp = dit->second;
-            }
-
-            std::vector<int> fallbackCounts;
-            const std::vector<int>* counts = &s.faceCounts;
-            if (counts->empty()) {
-                fallbackCounts.assign(s.faceIndices.size() / 3u, 3);
-                counts = &fallbackCounts;
-            }
-
-            HostPolyMesh poly;
-            poly.positions = s.points;
-            const bool hasVertNorm = (s.normals.size() == s.points.size());
-            const bool hasFvNorm = (!hasVertNorm && s.normals.size() == s.faceIndices.size());
-            const bool hasVertUv = (s.uvs.size() == s.points.size());
-            const bool hasFvUv = (!hasVertUv && s.uvs.size() == s.faceIndices.size());
-
-            size_t idxCursor = 0u;
-            for (int fc : *counts) {
-                if (fc < 3 || idxCursor + static_cast<size_t>(fc) > s.faceIndices.size()) {
-                    idxCursor += static_cast<size_t>(std::max(0, fc));
-                    continue;
-                }
-                bool validFace = true;
-                for (int k = 0; k < fc; ++k) {
-                    int vi = s.faceIndices[idxCursor + static_cast<size_t>(k)];
-                    if (vi < 0 || static_cast<size_t>(vi) >= s.points.size()) {
-                        validFace = false;
-                        break;
-                    }
-                }
-                if (validFace) {
-                    poly.faceVertexCounts.push_back(static_cast<uint32_t>(fc));
-                    poly.faceMatIds.push_back(matId);
-                    for (int k = 0; k < fc; ++k) {
-                        size_t cIdx = idxCursor + static_cast<size_t>(k);
-                        uint32_t vi = static_cast<uint32_t>(s.faceIndices[cIdx]);
-                        poly.faceVertexIndices.push_back(vi);
-                        if (hasVertNorm) {
-                            poly.fvNormals.push_back(s.normals[vi]);
-                        } else if (hasFvNorm) {
-                            poly.fvNormals.push_back(s.normals[cIdx]);
-                        }
-                        if (hasVertUv) {
-                            poly.fvUvs.push_back(s.uvs[vi]);
-                        } else if (hasFvUv) {
-                            poly.fvUvs.push_back(s.uvs[cIdx]);
-                        }
-                    }
-                }
-                idxCursor += static_cast<size_t>(fc);
-            }
-
-            if (!s.creaseIndices.empty() && !s.creaseLengths.empty() &&
-                !s.creaseSharpnesses.empty()) {
-                size_t totalCreaseEdges = 0u;
-                for (int cl : s.creaseLengths) {
-                    if (cl >= 2) totalCreaseEdges += static_cast<size_t>(cl - 1);
-                }
-                const bool perEdgeSharp = (s.creaseSharpnesses.size() == totalCreaseEdges &&
-                                           s.creaseSharpnesses.size() != s.creaseLengths.size());
-                size_t ciCursor = 0u;
-                size_t edgeCursor = 0u;
-                for (size_t c = 0u; c < s.creaseLengths.size(); ++c) {
-                    int cl = s.creaseLengths[c];
-                    if (cl < 2 || ciCursor + static_cast<size_t>(cl) > s.creaseIndices.size()) {
-                        ciCursor += static_cast<size_t>(std::max(0, cl));
-                        continue;
-                    }
-                    for (int k = 0; k + 1 < cl; ++k) {
-                        int v0 = s.creaseIndices[ciCursor + static_cast<size_t>(k)];
-                        int v1 = s.creaseIndices[ciCursor + static_cast<size_t>(k + 1)];
-                        float sh =
-                            perEdgeSharp
-                                ? s.creaseSharpnesses[std::min(edgeCursor,
-                                                               s.creaseSharpnesses.size() - 1u)]
-                                : s.creaseSharpnesses[std::min(c, s.creaseSharpnesses.size() - 1u)];
-                        if (v0 >= 0 && v1 >= 0 && static_cast<size_t>(v0) < s.points.size() &&
-                            static_cast<size_t>(v1) < s.points.size() && sh > 0.0f) {
-                            poly.creases.push_back(
-                                {static_cast<uint32_t>(v0), static_cast<uint32_t>(v1), sh});
-                        }
-                        ++edgeCursor;
-                    }
-                    ciCursor += static_cast<size_t>(cl);
-                }
-            }
-            for (size_t ci = 0u; ci < std::min(s.cornerIndices.size(), s.cornerSharpnesses.size());
-                 ++ci) {
-                int vi = s.cornerIndices[ci];
-                if (vi >= 0 && static_cast<size_t>(vi) < s.points.size() &&
-                    s.cornerSharpnesses[ci] > 0.0f) {
-                    poly.corners.push_back({static_cast<uint32_t>(vi), s.cornerSharpnesses[ci]});
-                }
-            }
-
-            std::string schemeLow = ToLowerAscii(s.subdivScheme);
-            SubdivScheme scheme = SubdivScheme::kNone;
-            if (schemeLow == "catmullclark") {
-                scheme = SubdivScheme::kCatmullClark;
-            } else if (schemeLow == "loop") {
-                scheme = SubdivScheme::kLoop;
-            }
-
-            SubdivOptions sOpts;
-            sOpts.scheme = scheme;
-            sOpts.levels = (s.subdivLevels >= 0) ? static_cast<uint32_t>(s.subdivLevels)
-                                                 : ((scheme != SubdivScheme::kNone) ? 2u : 0u);
-            std::string bndLow = ToLowerAscii(s.interpolateBoundary);
-            if (bndLow == "none") {
-                sOpts.boundaryRule = SubdivBoundaryRule::kNone;
-            } else if (bndLow == "edgeonly") {
-                sOpts.boundaryRule = SubdivBoundaryRule::kEdgeOnly;
-            } else {
-                sOpts.boundaryRule = SubdivBoundaryRule::kEdgeAndCorner;
-            }
-            std::string fvLow = ToLowerAscii(s.fvLinearInterpolation);
-            if (fvLow == "all") {
-                sOpts.fvRule = FaceVaryingRule::kAll;
-            } else if (fvLow == "cornersonly") {
-                sOpts.fvRule = FaceVaryingRule::kCornersOnly;
-            } else if (fvLow == "boundaries") {
-                sOpts.fvRule = FaceVaryingRule::kBoundaries;
-            } else if (fvLow == "none") {
-                sOpts.fvRule = FaceVaryingRule::kNone;
-            } else {
-                sOpts.fvRule = FaceVaryingRule::kCornersPlus1;
-            }
-            sOpts.preserveHardEdges = true;
-
-            if (scheme == SubdivScheme::kCatmullClark && sOpts.levels > 0u) {
-                poly = SubdivideCatmullClarkPolyMesh(poly, sOpts);
-            } else if (scheme == SubdivScheme::kLoop && sOpts.levels > 0u) {
-                poly = SubdivideLoopPolyMesh(poly, sOpts);
-            }
-
-            HostTriangleMesh triMesh = TriangulatePolyMesh(poly, sOpts.preserveHardEdges);
-            TransformTriangleMeshInPlace(&triMesh, s.worldXform);
-
-            const MaterialDisplacementDesc& activeDisp =
-                !s.displacement.mapPath.empty() ? s.displacement : matDisp.disp;
-            if (!activeDisp.mapPath.empty()) {
-                (void)ApplyDisplacementBinding(&triMesh, activeDisp, basePath);
-            } else if (activeDisp.valid) {
-                DisplaceMeshProcedural(&triMesh, *outScene, ToDisplacementOptions(activeDisp, true),
-                                       matId);
-                for (HostProceduralMaterialBinding& pb : outScene->proceduralBindings) {
-                    if (pb.matId == matId &&
-                        pb.channelNode[static_cast<size_t>(ProceduralChannel::kDisplacement)] >=
-                            0) {
-                        pb.displacementApplied = true;
-                    }
-                }
-            }
-
-            for (size_t k = 0u; k < triMesh.geom.size(); ++k) {
-                const TriGeom& tg = triMesh.geom[k];
-                const TriShading& ts = triMesh.shading[k];
-                AddTriangle(*outScene, tg.v0, tg.v1, tg.v2, ts.n0, ts.n1, ts.n2, ts.uv0, ts.uv1,
-                            ts.uv2, matId, matDisp.emission);
-            }
-        } else if (s.type == "SphereLight" || s.type == "DiskLight") {
-            Vec3f baseColorInt = s.lightColor * s.lightIntensity * std::exp2(s.lightExposure);
-            GpuPunctualLight pl{};
-            if (s.type == "DiskLight") {
-                pl.type = static_cast<uint32_t>(PunctualLightType::kDisk);
-            } else {
-                pl.type = static_cast<uint32_t>(s.treatAsPoint ? PunctualLightType::kPoint
-                                                               : PunctualLightType::kSphere);
-            }
-            pl.position = s.worldXform.TransformPoint(Point3f(0.0f));
-            Vec3f dir = s.worldXform.TransformVector(Vec3f(0.0f, 0.0f, -1.0f));
-            pl.direction =
-                (LengthSquared(dir) > 1e-12f) ? Normalize(dir) : Vec3f(0.0f, 0.0f, -1.0f);
-            Vec3f eu = s.worldXform.TransformVector(Vec3f(1.0f, 0.0f, 0.0f));
-            pl.edgeU = (LengthSquared(eu) > 1e-12f) ? Normalize(eu) : Vec3f(1.0f, 0.0f, 0.0f);
-            pl.colorIntensity = baseColorInt;
-            pl.radius = std::max(0.01f, s.lightRadius);
-
-            if (s.hasConeAngle) {
-                pl.type = static_cast<uint32_t>(PunctualLightType::kSpot);
-                float outerDeg = Clamp(s.coneAngleDeg, 0.0f, 180.0f);
-                float soft = Clamp(s.coneSoftness, 0.0f, 1.0f);
-                float innerDeg = outerDeg * (1.0f - soft);
-                pl.cosOuter = std::cos(Radians(outerDeg));
-                pl.cosInner = std::cos(Radians(innerDeg));
-            }
-            const std::string goboRel =
-                !s.goboFile.empty() ? s.goboFile : (s.hasConeAngle ? s.rectTexFile : "");
-            if (!s.iesFile.empty()) {
-                (void)AttachIESProfileToLight(outScene, &pl,
-                                              ResolveRelativeAssetPath(s.iesFile, basePath),
-                                              baseDir, 0.0f, s.iesNormalize);
-            } else if (!goboRel.empty()) {
-                const std::optional<float> optAspect =
-                    s.hasGoboAspect ? std::optional<float>(s.goboAspect) : std::nullopt;
-                (void)AttachGoboTextureToLight(outScene, &pl,
-                                               ResolveRelativeAssetPath(goboRel, basePath),
-                                               optAspect, s.goboRollDeg, !s.hasConeAngle, 90.0f);
-            }
-            outScene->punctualLights.push_back(pl);
-        } else if (s.type == "PortalLight") {
-            Vec3f edgeU = s.worldXform.TransformVector(Vec3f(s.rectWidth, 0.0f, 0.0f));
-            Vec3f edgeV = s.worldXform.TransformVector(Vec3f(0.0f, s.rectHeight, 0.0f));
-            Point3f center = s.worldXform.TransformPoint(Point3f(0.0f));
-            Point3f v0 = center - 0.5f * edgeU - 0.5f * edgeV;
-            Point3f v1 = v0 + edgeU;
-            Point3f v2 = v1 + edgeV;
-            Point3f v3 = v0 + edgeV;
-            GpuPortalLight portal = MakePortalLight(v0, v1, v2, v3);
-            if (portal.area > 1e-8f) {
-                outScene->portals.push_back(portal);
-            }
-        } else if (s.type == "DistantLight") {
-            GpuPunctualLight pl{};
-            pl.type = static_cast<uint32_t>(PunctualLightType::kDirectional);
-            Vec3f dir = s.worldXform.TransformVector(Vec3f(0.0f, 0.0f, -1.0f));
-            pl.direction =
-                (LengthSquared(dir) > 1e-12f) ? Normalize(dir) : Vec3f(0.0f, 0.0f, -1.0f);
-            pl.colorIntensity = s.lightColor * s.lightIntensity * std::exp2(s.lightExposure);
-            outScene->punctualLights.push_back(pl);
-        } else if (s.type == "RectLight") {
-            GpuPunctualLight pl{};
-            pl.type = static_cast<uint32_t>(PunctualLightType::kQuad);
-            Vec3f dir = s.worldXform.TransformVector(Vec3f(0.0f, 0.0f, -1.0f));
-            pl.direction =
-                (LengthSquared(dir) > 1e-12f) ? Normalize(dir) : Vec3f(0.0f, 0.0f, -1.0f);
-            pl.edgeU = s.worldXform.TransformVector(Vec3f(s.rectWidth, 0.0f, 0.0f));
-            pl.edgeV = s.worldXform.TransformVector(Vec3f(0.0f, s.rectHeight, 0.0f));
-            Point3f center = s.worldXform.TransformPoint(Point3f(0.0f));
-            pl.position = center - 0.5f * pl.edgeU - 0.5f * pl.edgeV;
-            pl.colorIntensity = s.lightColor * s.lightIntensity * std::exp2(s.lightExposure);
-            if (!s.rectTexFile.empty()) {
-                std::string texPath = ResolveRelativeAssetPath(s.rectTexFile, basePath);
-                int32_t texId =
-                    texCache.LoadFromFile(texPath, true, &outScene->textures, TextureWrap::kClamp);
-                if (texId >= 0) {
-                    pl.SetProfileTexId(texId);
-                }
-            }
-            outScene->punctualLights.push_back(pl);
-        } else if (s.type == "DomeLight") {
-            HostInfiniteLight il;
-            il.intensity = 1.0f;
-            il.tint = s.lightColor * s.lightIntensity * std::exp2(s.lightExposure);
-            il.lightToWorld = s.worldXform;
-            il.hasMatrix = true;
-            bool loaded = false;
-            if (!s.rectTexFile.empty()) {
-                std::string texPath = ResolveRelativeAssetPath(s.rectTexFile, basePath);
-                if (LoadEnvMapFromFile(texPath, &il.envMap)) {
-                    il.envMapPath = texPath;
-                    loaded = true;
-                }
-            }
-            if (!loaded) {
-                il.envMap.width = 4u;
-                il.envMap.height = 2u;
-                il.envMap.rgbaFloat.assign(32ull, 1.0f);
-            }
-            outScene->infiniteLights.push_back(std::move(il));
-        } else if (s.type == "Camera") {
-            CameraParams cam;
-            cam.position = s.worldXform.TransformPoint(Point3f(0.0f));
-            Vec3f fwd = Normalize(s.worldXform.TransformVector(Vec3f(0.0f, 0.0f, -1.0f)));
-            cam.lookAt = cam.position + fwd;
-            cam.up = Normalize(s.worldXform.TransformVector(Vec3f(0.0f, 1.0f, 0.0f)));
-            float fl = std::max(5.0f, s.focalLength);
-            cam.vfovDeg = (2.0f * std::atan(12.0f / fl)) * (180.0f / kPi);
-            cam.focalDistance = s.focusDistance;
-            if (s.fStop > 0.0f) cam.lensRadius = (fl * 0.001f) / (2.0f * s.fStop);
-            outScene->cameras.emplace_back(NamedCamera{s.name, cam});
-        } else if (s.type == "Volume") {
-            std::string vdbRel = s.vdbFilePath;
-            for (const UsdScope& child : prims) {
-                if (child.type == "OpenVDBAsset" && child.parentPath == s.primPath &&
-                    !child.vdbFilePath.empty()) {
-                    vdbRel = child.vdbFilePath;
-                    if (child.vdbFieldName == "density" || child.vdbFieldName.empty()) {
-                        break;
-                    }
-                }
-            }
-            if (!vdbRel.empty()) {
-                HostVolumeGrid vol;
-                if (LoadVolumeGridRelativeOrRaw(vdbRel, basePath, &vol)) {
-                    GpuMedium med{};
-                    med.sigmaA = Vec3f(0.05f);
-                    med.sigmaS = Vec3f(1.0f);
-                    med.g = 0.0f;
-                    med.densityScale = 1.0f;
-                    (void)RegisterHeterogeneousVolumeMedium(outScene, std::move(vol), med,
-                                                            s.worldXform);
-                }
-            }
-        }
-    }
-
-    return outScene->HasRenderableContent();
+    return outScene != nullptr && !content.empty() && LoadUsdStage("", &content, baseDir, outScene);
 }
 
 bool LoadUsdScene(const std::string& path, SceneData* outScene) {
-    std::ifstream in(path);
-    if (!in.is_open()) {
-        std::fprintf(stderr, "[USDLoader] Failed to open %s\n", path.c_str());
-        return false;
-    }
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    std::string baseDir = std::filesystem::path(path).parent_path().string();
-    return LoadUsdFromString(ss.str(), baseDir, outScene);
+    return outScene != nullptr && !path.empty() && LoadUsdStage(path, nullptr, "", outScene);
 }
 
 } // namespace pbrt

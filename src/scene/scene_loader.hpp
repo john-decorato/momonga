@@ -162,12 +162,20 @@ struct SceneGeometryCliOverrides {
     std::string bvhBuilder = "embree";
 };
 
+struct SceneLoaderOptions {
+    std::optional<int> gltfSceneIndex;
+    std::string gltfVariant;
+    bool plySmoothNormals = false;
+    float pointRadius = 0.01f;
+};
+
 struct SceneSessionLoadParams {
     BuiltinSceneId builtinScene = BuiltinSceneId::kCornell;
     std::vector<std::string> sceneFiles;
     SceneLightingCliOverrides lighting;
     CameraCliOverrides camera;
     SceneGeometryCliOverrides geometry;
+    SceneLoaderOptions loader;
     float animTime = 0.0f;
     std::optional<uint32_t> width;
     std::optional<uint32_t> height;
@@ -200,8 +208,11 @@ bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sce
 void ApplySceneAnimationOverrides(SceneData* scene, const SceneGeometryCliOverrides& ov);
 bool ApplySceneGeometryOverrides(SceneData* scene, const SceneGeometryCliOverrides& ov,
                                  uint32_t viewportHeight = 720u);
-bool LoadSceneFromFile(const std::string& path, SceneData* outScene);
-bool AppendSceneFromFile(const std::string& path, SceneData* targetScene);
-bool LoadScenesFromFiles(const std::vector<std::string>& paths, SceneData* outScene);
+bool LoadSceneFromFile(const std::string& path, SceneData* outScene,
+                       const SceneLoaderOptions& opts = {});
+bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
+                         const SceneLoaderOptions& opts = {});
+bool LoadScenesFromFiles(const std::vector<std::string>& paths, SceneData* outScene,
+                         const SceneLoaderOptions& opts = {});
 
 } // namespace pbrt

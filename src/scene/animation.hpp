@@ -103,6 +103,8 @@ struct AnimNode {
     Vec3f baseT{0.0f, 0.0f, 0.0f};
     float baseR[4] = {0.0f, 0.0f, 0.0f, 1.0f};
     Vec3f baseS{1.0f, 1.0f, 1.0f};
+    bool hasBaseMatrix = false;
+    Affine3x4 baseMatrix = Affine3x4::Identity();
     std::vector<int32_t> instanceIndices;
     std::vector<int32_t> cameraIndices;
     std::vector<int32_t> punctualLightIndices;

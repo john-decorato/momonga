@@ -19,8 +19,10 @@
 #include "scene/texture.hpp"
 #include "spectral/spectrum.cuh"
 
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -66,8 +68,25 @@ struct CameraParams {
     float catsEyeStrength = 0.0f;
     float interocularDist = 0.065f;
     float fisheyeFovDeg = 180.0f;
+    float clipNear = 0.0f;
+    float clipFar = 0.0f;
     std::string apertureMapPath;
     HostTexture apertureMap;
+};
+
+struct SceneRenderDirectives {
+    std::optional<std::string> samplerName;
+    std::optional<uint32_t> spp;
+    std::optional<std::string> integratorName;
+    std::optional<int> maxDepth;
+    std::optional<std::string> pixelFilterName;
+    std::optional<float> filterRadius;
+    std::optional<float> filterSigma;
+    std::optional<float> filterB;
+    std::optional<float> filterC;
+    std::optional<std::string> filmFilename;
+    std::optional<std::array<float, 4>> cropWindow;
+    std::optional<float> filmScale;
 };
 
 struct NamedCamera {
@@ -116,6 +135,7 @@ struct SceneData {
     uint32_t filmWidth = 0;
     uint32_t filmHeight = 0;
     bool hasFilmResolution = false;
+    SceneRenderDirectives renderDirectives;
     bool enableSky = false;
     float skyIntensity = 1.0f;
     bool usePhysicalSky = false;
