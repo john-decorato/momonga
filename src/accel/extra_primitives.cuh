@@ -343,21 +343,14 @@ PBRT_HD bool ResolveExtraPrimTransform(uint32_t transformIdx, uint32_t motionIdx
 PBRT_HD bool ResolveExtraPrimWorldToObj(uint32_t transformIdx, uint32_t motionIdx,
                                         const GpuExtraPrimResources* res, float rayTime,
                                         float w2o[12]) {
-    if (res == nullptr) return false;
-    if (motionIdx != kInvalidExtraIndex && res->motionTransforms != nullptr &&
-        motionIdx < res->motionTransformCount) {
-        float o2w[12];
-        return EvalExtraPrimMotionTransform(res->motionTransforms[motionIdx], rayTime, o2w, w2o);
-    }
-    if (transformIdx != kInvalidExtraIndex && res->transforms != nullptr &&
-        transformIdx < res->transformCount) {
-        const GpuExtraPrimTransform& xf = res->transforms[transformIdx];
-        for (int k = 0; k < 12; ++k) {
-            w2o[k] = xf.worldToObj[k];
-        }
-        return true;
-    }
-    return false;
+    float o2w[12];
+    return ResolveExtraPrimTransform(transformIdx, motionIdx, res, rayTime, o2w, w2o);
+}
+
+PBRT_HD uint32_t ExtraPrimKindToHitInst(uint32_t kind) {
+    if (kind == kExtraKindSphere) return kHitInstSphere;
+    if (kind == kExtraKindAnalytic) return kHitInstAnalytic;
+    return kHitInstCurveCustom;
 }
 
 enum class ExtraPrimEvalMode : uint32_t {
@@ -832,6 +825,44 @@ PBRT_HD_NOINLINE bool IntersectCurveRecursiveObjFull(const Ray& ray, const Point
         ray, cp, w0, w1, type, n0, n1, matId, curveIdx, objectId, outHit, outT);
 }
 
+template <ExtraPrimEvalMode kMode, typename FullObjFn, typename FastObjFn>
+PBRT_HD bool IntersectExtraPrimTransformed(const Ray& ray, float rayTime, uint32_t transformIdx,
+                                           uint32_t motionIdx, const GpuExtraPrimResources* res,
+                                           ExtraPrimHit* outHit, float* outT, FullObjFn&& fullObjFn,
+                                           FastObjFn&& fastObjFn) {
+    Ray workRay = ray;
+    float dLen = 1.0f;
+    bool hasXform = false;
+    if (!TransformRayToExtraPrimObj(transformIdx, motionIdx, res, rayTime, ray, &workRay, &dLen,
+                                    &hasXform)) {
+        return false;
+    }
+
+    float tObj = workRay.tMax;
+    if constexpr (kMode == ExtraPrimEvalMode::kFull) {
+        if (!fullObjFn(workRay, &tObj)) return false;
+        if (hasXform) {
+            float tWorld = tObj / dLen;
+            if (tWorld <= 0.0f || tWorld >= ray.tMax) return false;
+            if (outT != nullptr) *outT = tWorld;
+            if (outHit != nullptr) {
+                TransformExtraPrimHitToWorld(transformIdx, motionIdx, res, rayTime, dLen, outHit);
+            }
+        } else if (outT != nullptr) {
+            *outT = tObj;
+        }
+        return true;
+    } else {
+        if (!fastObjFn(workRay, &tObj)) return false;
+        if constexpr (kMode == ExtraPrimEvalMode::kClosestT) {
+            float tWorld = hasXform ? (tObj / dLen) : tObj;
+            if (tWorld <= 0.0f || tWorld >= ray.tMax) return false;
+            if (outT != nullptr) *outT = tWorld;
+        }
+        return true;
+    }
+}
+
 template <ExtraPrimEvalMode kMode>
 PBRT_HD bool IntersectCurvePrimCore(const Ray& ray, float rayTime, const GpuCurve& c,
                                     uint32_t curveIdx, const GpuExtraPrimResources* res,
@@ -874,43 +905,17 @@ PBRT_HD bool IntersectCurvePrimCore(const Ray& ray, float rayTime, const GpuCurv
         objectId = ext.objectId;
     }
 
-    Ray workRay = ray;
-    float dLen = 1.0f;
-    bool hasXform = false;
-    if (!TransformRayToExtraPrimObj(transformIdx, motionIdx, res, rayTime, ray, &workRay, &dLen,
-                                    &hasXform)) {
-        return false;
-    }
-
-    float tObj = workRay.tMax;
-    if constexpr (kMode == ExtraPrimEvalMode::kFull) {
-        if (!IntersectCurveRecursiveObjFull(workRay, bezCp, w0, w1, GetCurveType(c.flags), n0, n1,
-                                            c.matId, curveIdx, objectId, outHit, &tObj)) {
-            return false;
-        }
-        if (hasXform) {
-            float tWorld = tObj / dLen;
-            if (tWorld <= 0.0f || tWorld >= ray.tMax) return false;
-            if (outT != nullptr) *outT = tWorld;
-            if (outHit != nullptr) {
-                TransformExtraPrimHitToWorld(transformIdx, motionIdx, res, rayTime, dLen, outHit);
-            }
-        } else if (outT != nullptr) {
-            *outT = tObj;
-        }
-        return true;
-    } else {
-        if (!IntersectCurveRecursiveObj<kMode>(workRay, bezCp, w0, w1, GetCurveType(c.flags), n0,
-                                               n1, c.matId, curveIdx, objectId, nullptr, &tObj)) {
-            return false;
-        }
-        if constexpr (kMode == ExtraPrimEvalMode::kClosestT) {
-            float tWorld = hasXform ? (tObj / dLen) : tObj;
-            if (tWorld <= 0.0f || tWorld >= ray.tMax) return false;
-            if (outT != nullptr) *outT = tWorld;
-        }
-        return true;
-    }
+    return IntersectExtraPrimTransformed<kMode>(
+        ray, rayTime, transformIdx, motionIdx, res, outHit, outT,
+        [&](const Ray& wRay, float* tObj) {
+            return IntersectCurveRecursiveObjFull(wRay, bezCp, w0, w1, GetCurveType(c.flags), n0,
+                                                  n1, c.matId, curveIdx, objectId, outHit, tObj);
+        },
+        [&](const Ray& wRay, float* tObj) {
+            return IntersectCurveRecursiveObj<kMode>(wRay, bezCp, w0, w1, GetCurveType(c.flags), n0,
+                                                     n1, c.matId, curveIdx, objectId, nullptr,
+                                                     tObj);
+        });
 }
 
 template <ExtraPrimEvalMode kMode>
@@ -1247,42 +1252,14 @@ template <ExtraPrimEvalMode kMode>
 PBRT_HD bool IntersectAnalyticPrimCore(const Ray& ray, float rayTime, const GpuAnalyticPrim& ap,
                                        uint32_t primIdx, const GpuExtraPrimResources* res,
                                        ExtraPrimHit* outHit, float* outT) {
-    Ray workRay = ray;
-    float dLen = 1.0f;
-    bool hasXform = false;
-    if (!TransformRayToExtraPrimObj(ap.transformIdx, ap.motionIdx, res, rayTime, ray, &workRay,
-                                    &dLen, &hasXform)) {
-        return false;
-    }
-
-    float tObj = workRay.tMax;
-    if constexpr (kMode == ExtraPrimEvalMode::kFull) {
-        if (!IntersectAnalyticPrimObjFull(workRay, ap, primIdx, outHit, &tObj)) {
-            return false;
-        }
-        if (hasXform) {
-            float tWorld = tObj / dLen;
-            if (tWorld <= 0.0f || tWorld >= ray.tMax) return false;
-            if (outT != nullptr) *outT = tWorld;
-            if (outHit != nullptr) {
-                TransformExtraPrimHitToWorld(ap.transformIdx, ap.motionIdx, res, rayTime, dLen,
-                                             outHit);
-            }
-        } else if (outT != nullptr) {
-            *outT = tObj;
-        }
-        return true;
-    } else {
-        if (!IntersectAnalyticPrimObj<kMode>(workRay, ap, primIdx, nullptr, &tObj)) {
-            return false;
-        }
-        if constexpr (kMode == ExtraPrimEvalMode::kClosestT) {
-            float tWorld = hasXform ? (tObj / dLen) : tObj;
-            if (tWorld <= 0.0f || tWorld >= ray.tMax) return false;
-            if (outT != nullptr) *outT = tWorld;
-        }
-        return true;
-    }
+    return IntersectExtraPrimTransformed<kMode>(
+        ray, rayTime, ap.transformIdx, ap.motionIdx, res, outHit, outT,
+        [&](const Ray& wRay, float* tObj) {
+            return IntersectAnalyticPrimObjFull(wRay, ap, primIdx, outHit, tObj);
+        },
+        [&](const Ray& wRay, float* tObj) {
+            return IntersectAnalyticPrimObj<kMode>(wRay, ap, primIdx, nullptr, tObj);
+        });
 }
 
 template <ExtraPrimEvalMode kMode>
@@ -1406,83 +1383,38 @@ PBRT_HD uint32_t GetExtraPrimObjectId(const GpuExtraPrimResources* res, uint32_t
     return 0u;
 }
 
-template <bool kShadowLink>
-PBRT_HD ExtraPrimClosestResult IntersectExtraPrimitivesClosestBVHImpl(
-    const Ray& ray, float rayTime, const GpuExtraPrimResources* res, uint32_t visMask,
-    const GpuPassResources* passRes, uint64_t shadowLinkMask) {
-    ExtraPrimClosestResult out{ray.tMax, 0xFFFFFFFFu};
-    if (res == nullptr) return out;
-    Ray activeRay = ray;
-    bool checkShadowLinks =
-        kShadowLink && (passRes != nullptr && (passRes->passFlags & kPassFlagHasShadowLinks) != 0u);
+template <bool kOrderedChildren, bool kRecheckNodeBox = true, typename LeafFn>
+PBRT_HD bool TraverseExtraPrimBvh(const GpuExtraPrimResources* res, const Ray& activeRay,
+                                  uint32_t* outVisitedNodes, LeafFn&& onLeafPrim) {
+    Vec3f invD = ExtraSafeInvDir(activeRay.d);
+    if (!IntersectExtraBvhNodeBox(res->bvhNodes[0], activeRay.o, invD, activeRay.tMax, nullptr)) {
+        return false;
+    }
+    uint32_t stackIdx[32];
+    int sp = 0;
+    stackIdx[sp++] = 0u;
 
-    if (res->bvhNodes != nullptr && res->bvhPrimRefs != nullptr && res->bvhNodeCount > 0u) {
-        Vec3f invD = ExtraSafeInvDir(activeRay.d);
-        if (!IntersectExtraBvhNodeBox(res->bvhNodes[0], activeRay.o, invD, activeRay.tMax,
-                                      nullptr)) {
-            return out;
-        }
-        uint32_t stackIdx[32];
-        int sp = 0;
-        stackIdx[sp++] = 0u;
-
-        while (sp > 0) {
-            uint32_t nodeIdx = stackIdx[--sp];
-            const GpuExtraPrimBvhNode node = res->bvhNodes[nodeIdx];
+    while (sp > 0) {
+        uint32_t nodeIdx = stackIdx[--sp];
+        const GpuExtraPrimBvhNode node = res->bvhNodes[nodeIdx];
+        if constexpr (kRecheckNodeBox) {
             if (!IntersectExtraBvhNodeBox(node, activeRay.o, invD, activeRay.tMax, nullptr)) {
                 continue;
             }
-
-            if (node.IsLeaf()) {
-                uint32_t count = node.PrimCount();
-                uint32_t start = node.leftOrStart;
-                for (uint32_t i = 0u; i < count; ++i) {
-                    uint32_t ref = res->bvhPrimRefs[start + i];
-                    uint32_t kind = UnpackExtraPrimKind(ref);
-                    uint32_t idx = UnpackExtraPrimIdx(ref);
-                    if constexpr (kShadowLink) {
-                        if (checkShadowLinks &&
-                            !IsObjectShadowLinked(passRes, GetExtraPrimObjectId(res, kind, idx),
-                                                  shadowLinkMask)) {
-                            continue;
-                        }
-                    } else {
-                        (void)checkShadowLinks;
-                        (void)passRes;
-                        (void)shadowLinkMask;
-                    }
-                    float candT = -1.0f;
-                    if (kind == kExtraKindSphere) {
-                        if (res->spheres != nullptr && idx < res->sphereCount &&
-                            IsExtraPrimVisible(res->spheres[idx].flags, visMask)) {
-                            float spT = activeRay.tMax;
-                            if (IntersectSpherePrimTOnly(activeRay, res->spheres[idx], &spT,
-                                                         visMask)) {
-                                candT = spT;
-                            }
-                        }
-                    } else if (kind == kExtraKindCurve) {
-                        if (res->curves != nullptr && idx < res->curveCount &&
-                            IsExtraPrimVisible(res->curves[idx].flags, visMask)) {
-                            candT = IntersectCurvePrimClosestT(activeRay, rayTime, res->curves[idx],
-                                                               idx, res);
-                        }
-                    } else if (kind == kExtraKindAnalytic) {
-                        if (res->analyticPrims != nullptr && idx < res->analyticPrimCount &&
-                            IsExtraPrimVisible(res->analyticPrims[idx].flags, visMask)) {
-                            candT = IntersectAnalyticPrimClosestT(activeRay, rayTime,
-                                                                  res->analyticPrims[idx], res);
-                        }
-                    }
-                    if (candT > 0.0f && candT < activeRay.tMax) {
-                        activeRay.tMax = candT;
-                        out.t = candT;
-                        out.primRef = ref;
-                    }
+        }
+        if (outVisitedNodes != nullptr) ++(*outVisitedNodes);
+        if (node.IsLeaf()) {
+            uint32_t count = node.PrimCount();
+            uint32_t start = node.leftOrStart;
+            for (uint32_t i = 0u; i < count; ++i) {
+                if (onLeafPrim(res->bvhPrimRefs[start + i])) {
+                    return true;
                 }
-            } else {
-                uint32_t leftIdx = node.leftOrStart;
-                uint32_t rightIdx = node.RightChild();
+            }
+        } else {
+            uint32_t leftIdx = node.leftOrStart;
+            uint32_t rightIdx = node.RightChild();
+            if constexpr (kOrderedChildren) {
                 float tL = kInfinity;
                 float tR = kInfinity;
                 bool hitL = IntersectExtraBvhNodeBox(res->bvhNodes[leftIdx], activeRay.o, invD,
@@ -1502,8 +1434,77 @@ PBRT_HD ExtraPrimClosestResult IntersectExtraPrimitivesClosestBVHImpl(
                 } else if (hitR) {
                     if (sp < 32) stackIdx[sp++] = rightIdx;
                 }
+            } else {
+                if (IntersectExtraBvhNodeBox(res->bvhNodes[leftIdx], activeRay.o, invD,
+                                             activeRay.tMax, nullptr) &&
+                    sp < 32) {
+                    stackIdx[sp++] = leftIdx;
+                }
+                if (IntersectExtraBvhNodeBox(res->bvhNodes[rightIdx], activeRay.o, invD,
+                                             activeRay.tMax, nullptr) &&
+                    sp < 32) {
+                    stackIdx[sp++] = rightIdx;
+                }
             }
         }
+    }
+    return false;
+}
+
+template <bool kShadowLink>
+PBRT_HD ExtraPrimClosestResult IntersectExtraPrimitivesClosestBVHImpl(
+    const Ray& ray, float rayTime, const GpuExtraPrimResources* res, uint32_t visMask,
+    const GpuPassResources* passRes, uint64_t shadowLinkMask) {
+    ExtraPrimClosestResult out{ray.tMax, 0xFFFFFFFFu};
+    if (res == nullptr) return out;
+    Ray activeRay = ray;
+    bool checkShadowLinks =
+        kShadowLink && (passRes != nullptr && (passRes->passFlags & kPassFlagHasShadowLinks) != 0u);
+
+    if (res->bvhNodes != nullptr && res->bvhPrimRefs != nullptr && res->bvhNodeCount > 0u) {
+        TraverseExtraPrimBvh<true, true>(res, activeRay, nullptr, [&](uint32_t ref) -> bool {
+            uint32_t kind = UnpackExtraPrimKind(ref);
+            uint32_t idx = UnpackExtraPrimIdx(ref);
+            if constexpr (kShadowLink) {
+                if (checkShadowLinks &&
+                    !IsObjectShadowLinked(passRes, GetExtraPrimObjectId(res, kind, idx),
+                                          shadowLinkMask)) {
+                    return false;
+                }
+            } else {
+                (void)checkShadowLinks;
+                (void)passRes;
+                (void)shadowLinkMask;
+            }
+            float candT = -1.0f;
+            if (kind == kExtraKindSphere) {
+                if (res->spheres != nullptr && idx < res->sphereCount &&
+                    IsExtraPrimVisible(res->spheres[idx].flags, visMask)) {
+                    float spT = activeRay.tMax;
+                    if (IntersectSpherePrimTOnly(activeRay, res->spheres[idx], &spT, visMask)) {
+                        candT = spT;
+                    }
+                }
+            } else if (kind == kExtraKindCurve) {
+                if (res->curves != nullptr && idx < res->curveCount &&
+                    IsExtraPrimVisible(res->curves[idx].flags, visMask)) {
+                    candT =
+                        IntersectCurvePrimClosestT(activeRay, rayTime, res->curves[idx], idx, res);
+                }
+            } else if (kind == kExtraKindAnalytic) {
+                if (res->analyticPrims != nullptr && idx < res->analyticPrimCount &&
+                    IsExtraPrimVisible(res->analyticPrims[idx].flags, visMask)) {
+                    candT = IntersectAnalyticPrimClosestT(activeRay, rayTime,
+                                                          res->analyticPrims[idx], res);
+                }
+            }
+            if (candT > 0.0f && candT < activeRay.tMax) {
+                activeRay.tMax = candT;
+                out.t = candT;
+                out.primRef = ref;
+            }
+            return false;
+        });
         return out;
     }
 
@@ -1570,58 +1571,17 @@ inline bool IntersectExtraPrimitivesClosestBVHHost(const Ray& ray, float rayTime
     Ray activeRay = ray;
 
     if (res->bvhNodes != nullptr && res->bvhPrimRefs != nullptr && res->bvhNodeCount > 0u) {
-        Vec3f invD = ExtraSafeInvDir(activeRay.d);
-        if (!IntersectExtraBvhNodeBox(res->bvhNodes[0], activeRay.o, invD, activeRay.tMax,
-                                      nullptr)) {
-            return false;
-        }
-        uint32_t stackIdx[32];
-        int sp = 0;
-        stackIdx[sp++] = 0u;
-        while (sp > 0) {
-            uint32_t nodeIdx = stackIdx[--sp];
-            const GpuExtraPrimBvhNode node = res->bvhNodes[nodeIdx];
-            if (!IntersectExtraBvhNodeBox(node, activeRay.o, invD, activeRay.tMax, nullptr)) {
-                continue;
-            }
-            if (outVisitedNodes != nullptr) ++(*outVisitedNodes);
-            if (node.IsLeaf()) {
-                uint32_t count = node.PrimCount();
-                uint32_t start = node.leftOrStart;
-                for (uint32_t i = 0u; i < count; ++i) {
-                    uint32_t ref = res->bvhPrimRefs[start + i];
-                    float candT = activeRay.tMax;
-                    if (IntersectExtraPrimRefMode<ExtraPrimEvalMode::kClosestT>(
-                            activeRay, rayTime, ref, res, nullptr, &candT, visMask)) {
-                        activeRay.tMax = candT;
-                        bestRef = ref;
-                        found = true;
-                    }
+        TraverseExtraPrimBvh<true, true>(
+            res, activeRay, outVisitedNodes, [&](uint32_t ref) -> bool {
+                float candT = activeRay.tMax;
+                if (IntersectExtraPrimRefMode<ExtraPrimEvalMode::kClosestT>(
+                        activeRay, rayTime, ref, res, nullptr, &candT, visMask)) {
+                    activeRay.tMax = candT;
+                    bestRef = ref;
+                    found = true;
                 }
-            } else {
-                uint32_t leftIdx = node.leftOrStart;
-                uint32_t rightIdx = node.RightChild();
-                float tL = kInfinity;
-                float tR = kInfinity;
-                bool hitL = IntersectExtraBvhNodeBox(res->bvhNodes[leftIdx], activeRay.o, invD,
-                                                     activeRay.tMax, &tL);
-                bool hitR = IntersectExtraBvhNodeBox(res->bvhNodes[rightIdx], activeRay.o, invD,
-                                                     activeRay.tMax, &tR);
-                if (hitL && hitR) {
-                    if (tL <= tR) {
-                        if (sp < 32) stackIdx[sp++] = rightIdx;
-                        if (sp < 32) stackIdx[sp++] = leftIdx;
-                    } else {
-                        if (sp < 32) stackIdx[sp++] = leftIdx;
-                        if (sp < 32) stackIdx[sp++] = rightIdx;
-                    }
-                } else if (hitL) {
-                    if (sp < 32) stackIdx[sp++] = leftIdx;
-                } else if (hitR) {
-                    if (sp < 32) stackIdx[sp++] = rightIdx;
-                }
-            }
-        }
+                return false;
+            });
         if (found) {
             if (outT != nullptr) *outT = activeRay.tMax;
             if (outPrimRef != nullptr) *outPrimRef = bestRef;
@@ -1648,55 +1608,23 @@ PBRT_HD bool OccludedExtraPrimitivesBVHImpl(const Ray& ray, float rayTime,
     bool checkShadowLinks =
         kShadowLink && (passRes != nullptr && (passRes->passFlags & kPassFlagHasShadowLinks) != 0u);
     if (res->bvhNodes != nullptr && res->bvhPrimRefs != nullptr && res->bvhNodeCount > 0u) {
-        Vec3f invD = ExtraSafeInvDir(ray.d);
-        if (!IntersectExtraBvhNodeBox(res->bvhNodes[0], ray.o, invD, ray.tMax, nullptr)) {
-            return false;
-        }
-        uint32_t stackIdx[32];
-        int sp = 0;
-        stackIdx[sp++] = 0u;
-        while (sp > 0) {
-            uint32_t nodeIdx = stackIdx[--sp];
-            const GpuExtraPrimBvhNode node = res->bvhNodes[nodeIdx];
-            if (node.IsLeaf()) {
-                uint32_t count = node.PrimCount();
-                uint32_t start = node.leftOrStart;
-                for (uint32_t i = 0u; i < count; ++i) {
-                    uint32_t ref = res->bvhPrimRefs[start + i];
-                    if constexpr (kShadowLink) {
-                        if (checkShadowLinks) {
-                            uint32_t hitObjId = GetExtraPrimObjectId(res, UnpackExtraPrimKind(ref),
-                                                                     UnpackExtraPrimIdx(ref));
-                            if (!IsObjectShadowLinked(passRes, hitObjId, shadowLinkMask)) {
-                                continue;
-                            }
-                        }
-                    } else {
-                        (void)checkShadowLinks;
-                        (void)passRes;
-                        (void)shadowLinkMask;
-                    }
-                    if (IntersectExtraPrimRefMode<ExtraPrimEvalMode::kAnyHit>(
-                            ray, rayTime, ref, res, nullptr, nullptr, visMask)) {
-                        return true;
+        return TraverseExtraPrimBvh<false, false>(res, ray, nullptr, [&](uint32_t ref) -> bool {
+            if constexpr (kShadowLink) {
+                if (checkShadowLinks) {
+                    uint32_t hitObjId = GetExtraPrimObjectId(res, UnpackExtraPrimKind(ref),
+                                                             UnpackExtraPrimIdx(ref));
+                    if (!IsObjectShadowLinked(passRes, hitObjId, shadowLinkMask)) {
+                        return false;
                     }
                 }
             } else {
-                uint32_t leftIdx = node.leftOrStart;
-                uint32_t rightIdx = node.RightChild();
-                if (IntersectExtraBvhNodeBox(res->bvhNodes[leftIdx], ray.o, invD, ray.tMax,
-                                             nullptr) &&
-                    sp < 32) {
-                    stackIdx[sp++] = leftIdx;
-                }
-                if (IntersectExtraBvhNodeBox(res->bvhNodes[rightIdx], ray.o, invD, ray.tMax,
-                                             nullptr) &&
-                    sp < 32) {
-                    stackIdx[sp++] = rightIdx;
-                }
+                (void)checkShadowLinks;
+                (void)passRes;
+                (void)shadowLinkMask;
             }
-        }
-        return false;
+            return IntersectExtraPrimRefMode<ExtraPrimEvalMode::kAnyHit>(ray, rayTime, ref, res,
+                                                                         nullptr, nullptr, visMask);
+        });
     }
 
 #if !defined(__CUDA_ARCH__)
@@ -1749,68 +1677,35 @@ PBRT_HD_NOINLINE bool IntersectExtraPrimitivesSssBVH(const Ray& ray, float rayTi
     bool found = false;
     Ray activeRay = ray;
 
-    auto testRef = [&](uint32_t primRef) {
+    auto testRef = [&](uint32_t primRef) -> bool {
         uint32_t kind = UnpackExtraPrimKind(primRef);
         uint32_t idx = UnpackExtraPrimIdx(primRef);
         if (kind == kExtraKindSphere) {
-            if (res->spheres == nullptr || idx >= res->sphereCount) return;
-            if (!IsExtraPrimVisible(res->spheres[idx].flags, kVisSss)) return;
-            if ((res->spheres[idx].matId + 1u) != targetObjId) return;
+            if (res->spheres == nullptr || idx >= res->sphereCount) return false;
+            if (!IsExtraPrimVisible(res->spheres[idx].flags, kVisSss)) return false;
+            if ((res->spheres[idx].matId + 1u) != targetObjId) return false;
             if (IntersectSpherePrim(activeRay, res->spheres[idx], idx, outHit)) {
                 activeRay.tMax = outHit->t;
                 found = true;
             }
         } else if (kind == kExtraKindAnalytic) {
-            if (res->analyticPrims == nullptr || idx >= res->analyticPrimCount) return;
+            if (res->analyticPrims == nullptr || idx >= res->analyticPrimCount) return false;
             const GpuAnalyticPrim& ap = res->analyticPrims[idx];
-            if (!IsExtraPrimVisible(ap.flags, kVisSss)) return;
-            if (!IsClosedAnalyticPrimType(ap.type)) return;
+            if (!IsExtraPrimVisible(ap.flags, kVisSss)) return false;
+            if (!IsClosedAnalyticPrimType(ap.type)) return false;
             uint32_t objId = (ap.objectId != 0u) ? ap.objectId : (ap.matId + 1u);
-            if (objId != targetObjId) return;
+            if (objId != targetObjId) return false;
             if (IntersectAnalyticPrimImpl<ExtraPrimEvalMode::kFull>(activeRay, rayTime, ap, idx,
                                                                     res, outHit, nullptr)) {
                 activeRay.tMax = outHit->t;
                 found = true;
             }
         }
+        return false;
     };
 
     if (res->bvhNodes != nullptr && res->bvhPrimRefs != nullptr && res->bvhNodeCount > 0u) {
-        Vec3f invD = ExtraSafeInvDir(activeRay.d);
-        if (!IntersectExtraBvhNodeBox(res->bvhNodes[0], activeRay.o, invD, activeRay.tMax,
-                                      nullptr)) {
-            return false;
-        }
-        uint32_t stackIdx[32];
-        int sp = 0;
-        stackIdx[sp++] = 0u;
-        while (sp > 0) {
-            uint32_t nodeIdx = stackIdx[--sp];
-            const GpuExtraPrimBvhNode node = res->bvhNodes[nodeIdx];
-            if (!IntersectExtraBvhNodeBox(node, activeRay.o, invD, activeRay.tMax, nullptr)) {
-                continue;
-            }
-            if (node.IsLeaf()) {
-                uint32_t count = node.PrimCount();
-                uint32_t start = node.leftOrStart;
-                for (uint32_t i = 0u; i < count; ++i) {
-                    testRef(res->bvhPrimRefs[start + i]);
-                }
-            } else {
-                uint32_t leftIdx = node.leftOrStart;
-                uint32_t rightIdx = node.RightChild();
-                if (IntersectExtraBvhNodeBox(res->bvhNodes[leftIdx], activeRay.o, invD,
-                                             activeRay.tMax, nullptr) &&
-                    sp < 32) {
-                    stackIdx[sp++] = leftIdx;
-                }
-                if (IntersectExtraBvhNodeBox(res->bvhNodes[rightIdx], activeRay.o, invD,
-                                             activeRay.tMax, nullptr) &&
-                    sp < 32) {
-                    stackIdx[sp++] = rightIdx;
-                }
-            }
-        }
+        TraverseExtraPrimBvh<false, true>(res, activeRay, nullptr, testRef);
         return found;
     }
 

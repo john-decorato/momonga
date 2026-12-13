@@ -312,57 +312,65 @@ struct alignas(16) GpuPassResources {
 static_assert(sizeof(GpuPassResources) == 192u, "GpuPassResources must be 192 bytes");
 static_assert(alignof(GpuPassResources) == 16u, "GpuPassResources must be 16-byte aligned");
 
+PBRT_HD bool LookupPassVisMask(const uint8_t* masks, uint32_t count, uint32_t idx,
+                               uint8_t rayVisMask) {
+    if (masks == nullptr || idx >= count) return true;
+    return (masks[idx] & rayVisMask) != 0u;
+}
+
+PBRT_HD uint64_t LookupPassBitMask(const uint64_t* bits, uint32_t count, uint32_t idx,
+                                   uint64_t fallback) {
+    return (bits != nullptr && idx < count) ? bits[idx] : fallback;
+}
+
 PBRT_HD bool IsObjectVisible(const GpuPassResources* passRes, uint32_t objectId,
                              uint8_t rayVisMask) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasObjectVis) == 0u ||
-        passRes->objectVisMasks == nullptr || objectId >= passRes->objectVisMaskCount) {
-        return true;
-    }
-    return (passRes->objectVisMasks[objectId] & rayVisMask) != 0u;
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasObjectVis) == 0u) return true;
+    return LookupPassVisMask(passRes->objectVisMasks, passRes->objectVisMaskCount, objectId,
+                             rayVisMask);
 }
 
 PBRT_HD bool IsAreaLightVisible(const GpuPassResources* passRes, uint32_t lightId,
                                 uint8_t rayVisMask) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightVis) == 0u ||
-        passRes->areaLightVisMasks == nullptr || lightId >= passRes->areaLightVisMaskCount) {
-        return true;
-    }
-    return (passRes->areaLightVisMasks[lightId] & rayVisMask) != 0u;
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightVis) == 0u) return true;
+    return LookupPassVisMask(passRes->areaLightVisMasks, passRes->areaLightVisMaskCount, lightId,
+                             rayVisMask);
 }
 
 PBRT_HD bool IsPunctualLightVisible(const GpuPassResources* passRes, uint32_t punctualIdx,
                                     uint8_t rayVisMask) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightVis) == 0u ||
-        passRes->punctualLightVisMasks == nullptr ||
-        punctualIdx >= passRes->punctualLightVisMaskCount) {
-        return true;
-    }
-    return (passRes->punctualLightVisMasks[punctualIdx] & rayVisMask) != 0u;
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightVis) == 0u) return true;
+    return LookupPassVisMask(passRes->punctualLightVisMasks, passRes->punctualLightVisMaskCount,
+                             punctualIdx, rayVisMask);
 }
 
 PBRT_HD bool IsInfiniteLightVisible(const GpuPassResources* passRes, uint32_t infIdx,
                                     uint8_t rayVisMask) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightVis) == 0u ||
-        passRes->infiniteLightVisMasks == nullptr || infIdx >= passRes->infiniteLightVisMaskCount) {
-        return true;
-    }
-    return (passRes->infiniteLightVisMasks[infIdx] & rayVisMask) != 0u;
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightVis) == 0u) return true;
+    return LookupPassVisMask(passRes->infiniteLightVisMasks, passRes->infiniteLightVisMaskCount,
+                             infIdx, rayVisMask);
 }
 
 PBRT_HD uint64_t GetObjectLightLinkBits(const GpuPassResources* passRes, uint32_t objId) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightLinks) == 0u ||
-        passRes->objectLightLinkBits == nullptr || objId >= passRes->objectLightLinkCount) {
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightLinks) == 0u) {
         return kDefaultLinkBit;
     }
-    return passRes->objectLightLinkBits[objId];
+    return LookupPassBitMask(passRes->objectLightLinkBits, passRes->objectLightLinkCount, objId,
+                             kDefaultLinkBit);
 }
 
 PBRT_HD uint64_t GetObjectShadowLinkBits(const GpuPassResources* passRes, uint32_t objId) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasShadowLinks) == 0u ||
-        passRes->objectShadowLinkBits == nullptr || objId >= passRes->objectShadowLinkCount) {
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasShadowLinks) == 0u) {
         return kDefaultLinkBit;
     }
-    return passRes->objectShadowLinkBits[objId];
+    return LookupPassBitMask(passRes->objectShadowLinkBits, passRes->objectShadowLinkCount, objId,
+                             kDefaultLinkBit);
+}
+
+PBRT_HD bool IsLightLinkedMask(const GpuPassResources* passRes, uint32_t objId,
+                               const uint64_t* masks, uint32_t count, uint32_t lightIdx) {
+    return (GetObjectLightLinkBits(passRes, objId) &
+            LookupPassBitMask(masks, count, lightIdx, kDefaultLinkMask)) != 0ull;
 }
 
 PBRT_HD bool IsAreaLightLinked(const GpuPassResources* passRes, uint32_t objId, uint32_t lightId) {
@@ -370,11 +378,8 @@ PBRT_HD bool IsAreaLightLinked(const GpuPassResources* passRes, uint32_t objId, 
         objId == kNoLightLinkObjId) {
         return true;
     }
-    uint64_t lightMask =
-        (passRes->areaLightLinkMasks != nullptr && lightId < passRes->areaLightLinkCount)
-            ? passRes->areaLightLinkMasks[lightId]
-            : kDefaultLinkMask;
-    return (GetObjectLightLinkBits(passRes, objId) & lightMask) != 0ull;
+    return IsLightLinkedMask(passRes, objId, passRes->areaLightLinkMasks,
+                             passRes->areaLightLinkCount, lightId);
 }
 
 PBRT_HD bool IsPunctualLightLinked(const GpuPassResources* passRes, uint32_t objId,
@@ -383,11 +388,8 @@ PBRT_HD bool IsPunctualLightLinked(const GpuPassResources* passRes, uint32_t obj
         objId == kNoLightLinkObjId) {
         return true;
     }
-    uint64_t lightMask = (passRes->punctualLightLinkMasks != nullptr &&
-                          punctualIdx < passRes->punctualLightLinkCount)
-                             ? passRes->punctualLightLinkMasks[punctualIdx]
-                             : kDefaultLinkMask;
-    return (GetObjectLightLinkBits(passRes, objId) & lightMask) != 0ull;
+    return IsLightLinkedMask(passRes, objId, passRes->punctualLightLinkMasks,
+                             passRes->punctualLightLinkCount, punctualIdx);
 }
 
 PBRT_HD bool IsInfiniteLightLinked(const GpuPassResources* passRes, uint32_t objId,
@@ -396,36 +398,32 @@ PBRT_HD bool IsInfiniteLightLinked(const GpuPassResources* passRes, uint32_t obj
         objId == kNoLightLinkObjId) {
         return true;
     }
-    uint64_t lightMask =
-        (passRes->infiniteLightLinkMasks != nullptr && infIdx < passRes->infiniteLightLinkCount)
-            ? passRes->infiniteLightLinkMasks[infIdx]
-            : kDefaultLinkMask;
-    return (GetObjectLightLinkBits(passRes, objId) & lightMask) != 0ull;
+    return IsLightLinkedMask(passRes, objId, passRes->infiniteLightLinkMasks,
+                             passRes->infiniteLightLinkCount, infIdx);
 }
 
 PBRT_HD uint64_t GetAreaLightShadowMask(const GpuPassResources* passRes, uint32_t lightId) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasShadowLinks) == 0u ||
-        passRes->areaShadowLinkMasks == nullptr || lightId >= passRes->areaShadowLinkCount) {
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasShadowLinks) == 0u) {
         return kDefaultLinkMask;
     }
-    return passRes->areaShadowLinkMasks[lightId];
+    return LookupPassBitMask(passRes->areaShadowLinkMasks, passRes->areaShadowLinkCount, lightId,
+                             kDefaultLinkMask);
 }
 
 PBRT_HD uint64_t GetPunctualLightShadowMask(const GpuPassResources* passRes, uint32_t punctualIdx) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasShadowLinks) == 0u ||
-        passRes->punctualShadowLinkMasks == nullptr ||
-        punctualIdx >= passRes->punctualShadowLinkCount) {
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasShadowLinks) == 0u) {
         return kDefaultLinkMask;
     }
-    return passRes->punctualShadowLinkMasks[punctualIdx];
+    return LookupPassBitMask(passRes->punctualShadowLinkMasks, passRes->punctualShadowLinkCount,
+                             punctualIdx, kDefaultLinkMask);
 }
 
 PBRT_HD uint64_t GetInfiniteLightShadowMask(const GpuPassResources* passRes, uint32_t infIdx) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasShadowLinks) == 0u ||
-        passRes->infiniteShadowLinkMasks == nullptr || infIdx >= passRes->infiniteShadowLinkCount) {
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasShadowLinks) == 0u) {
         return kDefaultLinkMask;
     }
-    return passRes->infiniteShadowLinkMasks[infIdx];
+    return LookupPassBitMask(passRes->infiniteShadowLinkMasks, passRes->infiniteShadowLinkCount,
+                             infIdx, kDefaultLinkMask);
 }
 
 PBRT_HD bool IsObjectShadowLinked(const GpuPassResources* passRes, uint32_t hitObjId,
@@ -444,29 +442,28 @@ PBRT_HD uint32_t ClampLightGroupId(const GpuPassResources* passRes, uint32_t g) 
     return (g < maxG) ? g : 0u;
 }
 
+PBRT_HD uint32_t LookupLightGroup(const GpuPassResources* passRes, const uint8_t* groups,
+                                  uint32_t count, uint32_t idx) {
+    if (groups == nullptr || idx >= count) return 0u;
+    return ClampLightGroupId(passRes, groups[idx]);
+}
+
 PBRT_HD uint32_t GetAreaLightGroup(const GpuPassResources* passRes, uint32_t lightId) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightGroups) == 0u ||
-        passRes->areaLightGroups == nullptr || lightId >= passRes->areaLightGroupCount) {
-        return 0u;
-    }
-    return ClampLightGroupId(passRes, passRes->areaLightGroups[lightId]);
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightGroups) == 0u) return 0u;
+    return LookupLightGroup(passRes, passRes->areaLightGroups, passRes->areaLightGroupCount,
+                            lightId);
 }
 
 PBRT_HD uint32_t GetPunctualLightGroup(const GpuPassResources* passRes, uint32_t punctualIdx) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightGroups) == 0u ||
-        passRes->punctualLightGroups == nullptr ||
-        punctualIdx >= passRes->punctualLightGroupCount) {
-        return 0u;
-    }
-    return ClampLightGroupId(passRes, passRes->punctualLightGroups[punctualIdx]);
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightGroups) == 0u) return 0u;
+    return LookupLightGroup(passRes, passRes->punctualLightGroups, passRes->punctualLightGroupCount,
+                            punctualIdx);
 }
 
 PBRT_HD uint32_t GetInfiniteLightGroup(const GpuPassResources* passRes, uint32_t infIdx) {
-    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightGroups) == 0u ||
-        passRes->infiniteLightGroups == nullptr || infIdx >= passRes->infiniteLightGroupCount) {
-        return 0u;
-    }
-    return ClampLightGroupId(passRes, passRes->infiniteLightGroups[infIdx]);
+    if (passRes == nullptr || (passRes->passFlags & kPassFlagHasLightGroups) == 0u) return 0u;
+    return LookupLightGroup(passRes, passRes->infiniteLightGroups, passRes->infiniteLightGroupCount,
+                            infIdx);
 }
 
 inline constexpr uint32_t kPathDiffuseShift = 0u;

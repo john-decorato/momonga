@@ -642,7 +642,7 @@ PBRT_D_NOINLINE float4 ComputeTriHitUvGradDev(const DeviceSceneView& scene, uint
     uint32_t effMatId = ts.matId;
     if constexpr (kTwoLevel) {
         if (instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
-            effMatId = ResolveInstanceMatId(ts.matId, scene.instances[instIdx].instanceId,
+            effMatId = ResolveInstanceMatId(ts.matId, CanonicalInstanceId(scene.instances[instIdx]),
                                             scene.instExtRes);
         }
     }
@@ -663,17 +663,11 @@ PBRT_D_NOINLINE float4 ComputeTriHitUvGradDev(const DeviceSceneView& scene, uint
     }
     if constexpr (kTwoLevel) {
         if (instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
-            const GpuInstance inst = scene.instances[instIdx];
-            if (InstanceHasMotionKeys(scene.motionRes, inst.instanceId)) {
-                float o2w[12];
-                float w2o[12];
-                EvalInstanceMotionMats(scene.motionRes, inst.instanceId, rayTime, o2w, w2o);
-                surfDpdu = TransformVector3x4(o2w, surfDpdu);
-                surfDpdv = TransformVector3x4(o2w, surfDpdv);
-            } else {
-                surfDpdu = TransformVector3x4(inst.objToWorld, surfDpdu);
-                surfDpdv = TransformVector3x4(inst.objToWorld, surfDpdv);
-            }
+            float o2w[12];
+            float w2o[12];
+            LoadInstanceMats(scene.instances[instIdx], scene.motionRes, rayTime, o2w, w2o);
+            surfDpdu = TransformVector3x4(o2w, surfDpdu);
+            surfDpdv = TransformVector3x4(o2w, surfDpdv);
         }
     }
     return ComputeSurfaceUvGrad(p, ng, surfDpdu, surfDpdv, inRayDiffs[inRaySlot],
@@ -733,6 +727,120 @@ PBRT_HD void ApplyDielectricBeerLambert(const DeviceSceneView& scene, const Medi
     betaW = b4.w;
 }
 
+struct HitAreaLightCtx {
+    HitAreaLightQueue::View lightQ;
+    uint32_t prevNOct;
+    float prevPdf;
+    int32_t worldLightId;
+    uint32_t prevObjId;
+};
+
+template <bool kProceduralPref = true, bool kAllowAreaLight = true, typename UvGradFn>
+PBRT_D void
+FinalizeSurfaceHitAndPush(const DeviceSceneView& scene, const Ray& ray, uint32_t rayFlags,
+                          Vec3f beta, uint32_t pix, uint32_t depthState, const Point3f& p,
+                          float errDist, const Vec3f& wo, const Normal3f& ng, const Normal3f& ns,
+                          const Vec2f& uv, float hitT, float hitConeWidth, float coneSpread,
+                          float coneFootprint, uint32_t matId, const GpuMaterial& mat,
+                          uint32_t hitObjId, uint32_t vcolPacked, uint32_t dpduOct, bool writeDpdu,
+                          uint32_t extraMatFlags, uint32_t prefPackedTri, uint32_t prefPackedInst,
+                          float prefB1, float prefB2, const MediumStackRef& medRef,
+                          const HitAreaLightCtx* areaLightCtx, MaterialEvalQueue::View matteQ,
+                          MaterialEvalQueue::View glossyQ, MaterialEvalQueue::View glassMirrorQ,
+                          MaterialEvalQueue::View specialMatQ, FilmBuffer::View film, float rayTime,
+                          float heroLambda, float betaW, const GpuRayDiff* inRayDiffs,
+                          uint32_t inRaySlot, uint32_t pathState, UvGradFn&& computeUvGrad) {
+    uint32_t surfDepth = UnpackSurfaceDepth(depthState);
+    uint32_t volDepth = UnpackVolDepth(depthState);
+    bool isInterfaceMat = (static_cast<MaterialType>(mat.type) == MaterialType::kInterface);
+    bool isPrimaryAov =
+        (surfDepth == 0u && volDepth == 0u) || ((rayFlags & kPixelFlagPrimaryAov) != 0u);
+    if (isPrimaryAov && (mat.flags & kMatFlagHoldout) != 0u) {
+        return;
+    }
+
+    ApplyDielectricBeerLambert(scene, medRef, hitT, heroLambda, beta, betaW);
+    if (scene.aerialPerspective != nullptr) {
+        float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+        float4 b4 = ApplyAerialPerspectiveHit(scene.aerialPerspective, scene.rgb2specLut, ray.o,
+                                              ray.d, hitT, heroLambda, surfDepth == 0u, pix, fw,
+                                              film.accumR, film.accumG, film.accumB, film.directR,
+                                              film.directG, film.directB, film.passFilm,
+                                              scene.passRes, pathState, MakeBeta4(beta, betaW));
+        beta = BetaVec3(b4);
+        betaW = b4.w;
+    }
+
+    const bool isMixMat = (static_cast<MaterialType>(mat.type) == MaterialType::kMix);
+    if (isPrimaryAov && !isInterfaceMat) {
+        if (film.hitSamples != nullptr) film.hitSamples[pix] += 1u;
+        if (film.depthAccum != nullptr) film.depthAccum[pix] += hitT;
+        if (film.posX != nullptr) {
+            film.posX[pix] += p.x;
+            film.posY[pix] += p.y;
+            film.posZ[pix] += p.z;
+        }
+        if (film.objectId != nullptr) {
+            film.objectId[pix] = hitObjId;
+        }
+        if (film.passFilm != nullptr) {
+            RecordPrimaryPassHitDev(film.passFilm, pix, hitObjId, matId,
+                                    !isMixMat && (mat.flags & kMatFlagShadowCatcher) == 0u);
+        }
+    }
+
+    if constexpr (kAllowAreaLight) {
+        if (areaLightCtx != nullptr && areaLightCtx->worldLightId >= 0) {
+            uint8_t hitVisMask = GetRayVisMask(depthState);
+            uint32_t lightId = static_cast<uint32_t>(areaLightCtx->worldLightId);
+            if (IsAreaLightVisible(scene.passRes, lightId, hitVisMask)) {
+                PushHitAreaLight(areaLightCtx->lightQ, ray, areaLightCtx->prevNOct, beta, hitT,
+                                 areaLightCtx->prevPdf, prefB1, prefB2, lightId, pix, rayFlags,
+                                 surfDepth, volDepth, heroLambda, betaW, hitVisMask, pathState,
+                                 areaLightCtx->prevObjId);
+            }
+            if (mat.emissiveTexId < 0) {
+                if (isPrimaryAov) {
+                    film.albedoR[pix] += 1.0f;
+                    film.albedoG[pix] += 1.0f;
+                    film.albedoB[pix] += 1.0f;
+                    Normal3f nVis = FaceForward(ns, wo);
+                    film.normalX[pix] += nVis.x;
+                    film.normalY[pix] += nVis.y;
+                    film.normalZ[pix] += nVis.z;
+                }
+                return;
+            }
+        }
+    }
+
+    uint32_t matIdFlags = (matId & kMatIdMask) | extraMatFlags;
+    if (isPrimaryAov) {
+        matIdFlags |= kMatFlagPrimaryAov;
+        if (isMixMat) matIdFlags |= kMatFlagDeferredAlpha;
+    }
+    if constexpr (kAllowAreaLight) {
+        if (areaLightCtx != nullptr && areaLightCtx->worldLightId >= 0) {
+            matIdFlags |= kMatFlagFromAreaLight;
+        }
+    }
+    if ((rayFlags & (kPixelFlagSpecular | kPixelFlagMediumScatter | kPixelFlagSubsurface)) != 0u) {
+        matIdFlags |= kMatFlagFromNonSms;
+    }
+
+    float4 uvGrad = computeUvGrad();
+    float4* dstPrefPtr = PushMaterialByCategory(
+        mat, matteQ, glossyQ, glassMirrorQ, specialMatQ, p, errDist, wo, ng, ns, dpduOct, writeDpdu,
+        beta, uv, matIdFlags, pix, medRef, depthState, hitConeWidth, coneSpread, coneFootprint,
+        rayTime, heroLambda, betaW, vcolPacked, hitObjId, inRayDiffs, inRaySlot, uvGrad, pathState);
+    if constexpr (kProceduralPref) {
+        if (dstPrefPtr != nullptr && ((mat.flags & kMatFlagProcedural) != 0u || isMixMat)) {
+            *dstPrefPtr = make_float4(__uint_as_float(prefPackedTri),
+                                      __uint_as_float(prefPackedInst), prefB1, prefB2);
+        }
+    }
+}
+
 PBRT_D void ProcessExtraPrimitiveHit(
     const DeviceSceneView& scene, const Ray& ray, Vec3f beta, uint32_t pix, uint32_t depthState,
     uint32_t rayFlags, const ExtraPrimHit& eh, const MediumStackRef& medRef, float coneWidth,
@@ -740,72 +848,21 @@ PBRT_D void ProcessExtraPrimitiveHit(
     MaterialEvalQueue::View glassMirrorQ, MaterialEvalQueue::View specialMatQ,
     FilmBuffer::View film, float rayTime = 0.0f, float heroLambda = 0.0f, float betaW = 0.0f,
     const GpuRayDiff* inRayDiffs = nullptr, uint32_t inRaySlot = 0u, uint32_t pathState = 0u) {
-    Vec3f wo = -ray.d;
-    float hitConeWidth = coneWidth + eh.t * coneSpread;
-    float errDist = eh.errDist;
-    uint32_t surfDepth = UnpackSurfaceDepth(depthState);
-    uint32_t volDepth = UnpackVolDepth(depthState);
-
+    const float hitConeWidth = coneWidth + eh.t * coneSpread;
     const GpuMaterial mat = scene.materials[eh.matId];
-    bool isInterfaceMat = (static_cast<MaterialType>(mat.type) == MaterialType::kInterface);
-    bool isPrimaryAov =
-        (surfDepth == 0u && volDepth == 0u) || ((rayFlags & kPixelFlagPrimaryAov) != 0u);
-    if (isPrimaryAov && (mat.flags & kMatFlagHoldout) != 0u) {
-        return;
-    }
-    ApplyDielectricBeerLambert(scene, medRef, eh.t, heroLambda, beta, betaW);
-    if (scene.aerialPerspective != nullptr) {
-        float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
-        float4 b4 = ApplyAerialPerspectiveHit(scene.aerialPerspective, scene.rgb2specLut, ray.o,
-                                              ray.d, eh.t, heroLambda, surfDepth == 0u, pix, fw,
-                                              film.accumR, film.accumG, film.accumB, film.directR,
-                                              film.directG, film.directB, film.passFilm,
-                                              scene.passRes, pathState, MakeBeta4(beta, betaW));
-        beta = BetaVec3(b4);
-        betaW = b4.w;
-    }
-    const bool isMixMat = (static_cast<MaterialType>(mat.type) == MaterialType::kMix);
-    uint32_t objId = (eh.objectId != 0u) ? eh.objectId : (eh.matId + 1u);
-    if (isPrimaryAov && !isInterfaceMat) {
-        if (film.hitSamples != nullptr) film.hitSamples[pix] += 1u;
-        if (film.depthAccum != nullptr) film.depthAccum[pix] += eh.t;
-        if (film.posX != nullptr) {
-            film.posX[pix] += eh.p.x;
-            film.posY[pix] += eh.p.y;
-            film.posZ[pix] += eh.p.z;
-        }
-        if (film.objectId != nullptr) {
-            film.objectId[pix] = objId;
-        }
-        if (film.passFilm != nullptr) {
-            RecordPrimaryPassHitDev(film.passFilm, pix, objId, eh.matId,
-                                    !isMixMat && (mat.flags & kMatFlagShadowCatcher) == 0u);
-        }
-    }
-
-    uint32_t matIdFlags = (eh.matId & kMatIdMask) | kMatFlagHasTangent;
-    if (isPrimaryAov) {
-        matIdFlags |= kMatFlagPrimaryAov;
-        if (isMixMat) matIdFlags |= kMatFlagDeferredAlpha;
-    }
-    if ((rayFlags & (kPixelFlagSpecular | kPixelFlagMediumScatter | kPixelFlagSubsurface)) != 0u) {
-        matIdFlags |= kMatFlagFromNonSms;
-    }
-    Frame tFrame = Frame::FromZAndTangent(eh.ng, eh.dpdu);
-    uint32_t dpduOct = EncodeOctUnit(tFrame.x);
-    float4 uvGrad = (inRayDiffs != nullptr) ? ComputeExtraHitUvGradDev(inRayDiffs, inRaySlot, eh.p,
-                                                                       eh.ng, eh.dpdu, hitConeWidth)
-                                            : MakeIsoUvGrad(hitConeWidth);
-    float4* dstPrefPtr = PushMaterialByCategory(
-        mat, matteQ, glossyQ, glassMirrorQ, specialMatQ, eh.p, errDist, wo, eh.ng, eh.ng, dpduOct,
-        true, beta, eh.uv, matIdFlags, pix, medRef, depthState, hitConeWidth, coneSpread,
-        hitConeWidth, rayTime, heroLambda, betaW, 0xFFFFFFFFu, objId, inRayDiffs, inRaySlot, uvGrad,
-        pathState);
-    if (dstPrefPtr != nullptr && ((mat.flags & kMatFlagProcedural) != 0u ||
-                                  static_cast<MaterialType>(mat.type) == MaterialType::kMix)) {
-        *dstPrefPtr = make_float4(__uint_as_float(0xFFFFFFFFu),
-                                  __uint_as_float(kMediumHitExtraPrimInst), 0.0f, 0.0f);
-    }
+    const uint32_t objId = (eh.objectId != 0u) ? eh.objectId : (eh.matId + 1u);
+    const Frame tFrame = Frame::FromZAndTangent(eh.ng, eh.dpdu);
+    const uint32_t dpduOct = EncodeOctUnit(tFrame.x);
+    FinalizeSurfaceHitAndPush<true, false>(
+        scene, ray, rayFlags, beta, pix, depthState, eh.p, eh.errDist, -ray.d, eh.ng, eh.ng, eh.uv,
+        eh.t, hitConeWidth, coneSpread, hitConeWidth, eh.matId, mat, objId, 0xFFFFFFFFu, dpduOct,
+        true, kMatFlagHasTangent, 0xFFFFFFFFu, kMediumHitExtraPrimInst, 0.0f, 0.0f, medRef, nullptr,
+        matteQ, glossyQ, glassMirrorQ, specialMatQ, film, rayTime, heroLambda, betaW, inRayDiffs,
+        inRaySlot, pathState, [&]() {
+            return (inRayDiffs != nullptr) ? ComputeExtraHitUvGradDev(inRayDiffs, inRaySlot, eh.p,
+                                                                      eh.ng, eh.dpdu, hitConeWidth)
+                                           : MakeIsoUvGrad(hitConeWidth);
+        });
 }
 
 struct TriExtraEval {
@@ -937,17 +994,8 @@ PBRT_D void ProcessClosestHitSurface(
         if constexpr (kTwoLevel) {
             if (instIdx != 0xFFFFFFFFu) {
                 hasInst = true;
-                const GpuInstance inst = scene.instances[instIdx];
-                canonicalInstId =
-                    ((inst.flags & kInstFlagStaticMesh) != 0u) ? 0xFFFFFFFFu : inst.instanceId;
-                if (InstanceHasMotionKeys(scene.motionRes, canonicalInstId)) {
-                    EvalInstanceMotionMats(scene.motionRes, canonicalInstId, rayTime, o2w, w2o);
-                } else {
-                    for (int k = 0; k < 12; ++k) {
-                        o2w[k] = inst.objToWorld[k];
-                        w2o[k] = inst.worldToObj[k];
-                    }
-                }
+                LoadInstanceMats(scene.instances[instIdx], scene.motionRes, rayTime, o2w, w2o,
+                                 &canonicalInstId);
             }
         }
 
@@ -1037,110 +1085,40 @@ PBRT_D void ProcessClosestHitSurface(
             hasAnyTex ? (hitConeWidth * uvScale / fmaxf(0.15f, fabsf(Dot(ns, wo)))) : 0.0f;
     }
 
-    uint32_t surfDepth = UnpackSurfaceDepth(depthState);
-    uint32_t volDepth = UnpackVolDepth(depthState);
-    bool isInterfaceMat = (static_cast<MaterialType>(mat.type) == MaterialType::kInterface);
-    bool isPrimaryAov =
-        (surfDepth == 0u && volDepth == 0u) || ((rayFlags & kPixelFlagPrimaryAov) != 0u);
-    if (isPrimaryAov && (mat.flags & kMatFlagHoldout) != 0u) {
-        return;
-    }
-
-    ApplyDielectricBeerLambert(scene, medRef, hitT, heroLambda, beta, betaW);
-    if (scene.aerialPerspective != nullptr) {
-        float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
-        float4 b4 = ApplyAerialPerspectiveHit(scene.aerialPerspective, scene.rgb2specLut, ray.o,
-                                              ray.d, hitT, heroLambda, surfDepth == 0u, pix, fw,
-                                              film.accumR, film.accumG, film.accumB, film.directR,
-                                              film.directG, film.directB, film.passFilm,
-                                              scene.passRes, pathState, MakeBeta4(beta, betaW));
-        beta = BetaVec3(b4);
-        betaW = b4.w;
-    }
-    const bool isMixMat = (static_cast<MaterialType>(mat.type) == MaterialType::kMix);
-    if (isPrimaryAov && !isInterfaceMat) {
-        if (film.hitSamples != nullptr) film.hitSamples[pix] += 1u;
-        if (film.depthAccum != nullptr) film.depthAccum[pix] += hitT;
-        if (film.posX != nullptr) {
-            film.posX[pix] += p.x;
-            film.posY[pix] += p.y;
-            film.posZ[pix] += p.z;
-        }
-        if (film.objectId != nullptr) {
-            film.objectId[pix] = hitObjId;
-        }
-        if (film.passFilm != nullptr) {
-            RecordPrimaryPassHitDev(film.passFilm, pix, hitObjId, matId,
-                                    !isMixMat && (mat.flags & kMatFlagShadowCatcher) == 0u);
-        }
-    }
-    if (worldLightId >= 0) {
-        uint8_t hitVisMask = GetRayVisMask(depthState);
-        if (IsAreaLightVisible(scene.passRes, static_cast<uint32_t>(worldLightId), hitVisMask)) {
-            PushHitAreaLight(lightQ, ray, prevNOct, beta, hitT, prevPdf, b1, b2,
-                             static_cast<uint32_t>(worldLightId), pix, rayFlags, surfDepth,
-                             volDepth, heroLambda, betaW, hitVisMask, pathState, prevObjId);
-        }
-        if (mat.emissiveTexId < 0) {
-            if (isPrimaryAov) {
-                film.albedoR[pix] += 1.0f;
-                film.albedoG[pix] += 1.0f;
-                film.albedoB[pix] += 1.0f;
-                Normal3f nVis = FaceForward(ns, wo);
-                film.normalX[pix] += nVis.x;
-                film.normalY[pix] += nVis.y;
-                film.normalZ[pix] += nVis.z;
-            }
-            return;
-        }
-    }
-
-    uint32_t matIdFlags = matId & kMatIdMask;
-    if (isPrimaryAov) {
-        matIdFlags |= kMatFlagPrimaryAov;
-        if (isMixMat) matIdFlags |= kMatFlagDeferredAlpha;
-    }
-    if (worldLightId >= 0) matIdFlags |= kMatFlagFromAreaLight;
-    if ((rayFlags & (kPixelFlagSpecular | kPixelFlagMediumScatter | kPixelFlagSubsurface)) != 0u) {
-        matIdFlags |= kMatFlagFromNonSms;
-    }
     uint32_t dpduOct = 0u;
+    uint32_t extraMatFlags = 0u;
     if (needTangent) {
         Frame tFrame = Frame::FromZAndTangent(ns, dpdu);
         dpduOct = EncodeOctUnit(tFrame.x);
-        matIdFlags |= kMatFlagHasTangent;
+        extraMatFlags |= kMatFlagHasTangent;
         if (!isExtraPrim) {
             if (usedMikkTangent) {
-                if (mikkSign < 0.0f) matIdFlags |= kMatFlagBitangentSignNeg;
+                if (mikkSign < 0.0f) extraMatFlags |= kMatFlagBitangentSignNeg;
             } else if (Dot(tFrame.y, dpdv) > 0.0f) {
-                matIdFlags |= kMatFlagBitangentSignNeg;
+                extraMatFlags |= kMatFlagBitangentSignNeg;
             }
         }
     }
 
-    float4 uvGrad = MakeIsoUvGrad(coneFootprint);
-    if (inRayDiffs != nullptr) {
-        if (isExtraPrim) {
-            uvGrad = ComputeExtraHitUvGradDev(inRayDiffs, inRaySlot, p, ng, dpdu, hitConeWidth);
-        } else if (hasAnyTex) {
-            uvGrad = ComputeTriHitUvGradDev<kTwoLevel>(scene, triIdx, instIdx, rayTime, p, ng,
-                                                       inRayDiffs, inRaySlot, coneFootprint);
-        }
-    }
-
-    float4* dstPrefPtr = PushMaterialByCategory(
-        mat, matteQ, glossyQ, glassMirrorQ, specialMatQ, p, errDist, wo, ng, ns, dpduOct,
-        needTangent, beta, uv, matIdFlags, pix, medRef, depthState, hitConeWidth, coneSpread,
-        coneFootprint, rayTime, heroLambda, betaW, vcolPacked, hitObjId, inRayDiffs, inRaySlot,
-        uvGrad, pathState);
-    if constexpr (kProceduralPref) {
-        if (dstPrefPtr != nullptr && ((mat.flags & kMatFlagProcedural) != 0u ||
-                                      static_cast<MaterialType>(mat.type) == MaterialType::kMix)) {
-            uint32_t packedTri = isExtraPrim ? 0xFFFFFFFFu : triIdx;
-            *dstPrefPtr =
-                make_float4(__uint_as_float(packedTri), __uint_as_float(prefPackedInst), b1, b2);
-        }
-    }
+    const HitAreaLightCtx areaLightCtx{lightQ, prevNOct, prevPdf, worldLightId, prevObjId};
+    FinalizeSurfaceHitAndPush<kProceduralPref, true>(
+        scene, ray, rayFlags, beta, pix, depthState, p, errDist, wo, ng, ns, uv, hitT, hitConeWidth,
+        coneSpread, coneFootprint, matId, mat, hitObjId, vcolPacked, dpduOct, needTangent,
+        extraMatFlags, isExtraPrim ? 0xFFFFFFFFu : triIdx, prefPackedInst, b1, b2, medRef,
+        &areaLightCtx, matteQ, glossyQ, glassMirrorQ, specialMatQ, film, rayTime, heroLambda, betaW,
+        inRayDiffs, inRaySlot, pathState, [&]() {
+            if (inRayDiffs != nullptr) {
+                if (isExtraPrim) {
+                    return ComputeExtraHitUvGradDev(inRayDiffs, inRaySlot, p, ng, dpdu,
+                                                    hitConeWidth);
+                }
+                if (hasAnyTex) {
+                    return ComputeTriHitUvGradDev<kTwoLevel>(scene, triIdx, instIdx, rayTime, p, ng,
+                                                             inRayDiffs, inRaySlot, coneFootprint);
+                }
+            }
+            return MakeIsoUvGrad(coneFootprint);
+        });
 }
 
 PBRT_D void ProcessAnalyticLightHit(const DeviceSceneView& scene, const Ray& ray, uint32_t prevNOct,
@@ -1278,6 +1256,75 @@ PBRT_D void FinalizeShadowVisibility(const DeviceSceneView& scene,
     }
 }
 
+struct TriHitGeomBase {
+    Point3f p;
+    Normal3f ng;
+    Normal3f ns;
+    Vec3f pErr;
+    Vec3f e0;
+    Vec3f e1;
+    Vec2f uv;
+    uint32_t canonicalInstId;
+    uint32_t baseMatId;
+    bool instHasMotion;
+};
+
+template <bool kTwoLevel, bool kNeedEdges = false, bool kNeedShading = true>
+PBRT_D TriHitGeomBase ResolveTriHitGeomBase(const DeviceSceneView& scene, uint32_t triIdx,
+                                            uint32_t instIdx, float b1, float b2, float rayTime) {
+    TriHitGeomBase out{};
+    const TriShading ts = scene.triShading[triIdx];
+    TriGeom tg = scene.triGeom[triIdx];
+    const float b0 = 1.0f - b1 - b2;
+    out.baseMatId = ts.matId;
+    out.canonicalInstId = kInvalidIndex;
+    if (TriMotionHasVertexDeform(scene.motionRes)) {
+        MotionTriHit mh = EvalMotionTriHit(scene.triGeom, scene.triShading, scene.triMotion,
+                                           scene.motionRes, triIdx, b1, b2, rayTime);
+        tg.v0 = mh.verts.v0;
+        tg.v1 = mh.verts.v1;
+        tg.v2 = mh.verts.v2;
+        out.ng = mh.ng;
+        if constexpr (kNeedShading) out.ns = mh.ns;
+    } else {
+        out.ng = ts.geomNormal;
+        if constexpr (kNeedShading) out.ns = Normalize(b0 * ts.n0 + b1 * ts.n1 + b2 * ts.n2);
+    }
+    out.p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
+    const float triScale =
+        fmaxf(MaxComponent(Vec3f(Abs(tg.v0))),
+              fmaxf(MaxComponent(Vec3f(Abs(tg.v1))), MaxComponent(Vec3f(Abs(tg.v2)))));
+    const Vec3f objPError =
+        Gamma(7) * (Vec3f(Abs(b0 * tg.v0)) + Vec3f(Abs(b1 * tg.v1)) + Vec3f(Abs(b2 * tg.v2)));
+    const float minErr = Gamma(7) * triScale;
+    out.pErr =
+        Vec3f(fmaxf(objPError.x, minErr), fmaxf(objPError.y, minErr), fmaxf(objPError.z, minErr));
+    if constexpr (kNeedShading) out.uv = b0 * ts.uv0 + b1 * ts.uv1 + b2 * ts.uv2;
+    if constexpr (kNeedEdges) {
+        out.e0 = tg.v1 - tg.v0;
+        out.e1 = tg.v2 - tg.v0;
+    }
+    if constexpr (kTwoLevel) {
+        if (instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
+            float o2w[12];
+            float w2o[12];
+            out.instHasMotion = LoadInstanceMats(scene.instances[instIdx], scene.motionRes, rayTime,
+                                                 o2w, w2o, &out.canonicalInstId);
+            out.pErr = TransformPointError3x4(o2w, out.p, out.pErr);
+            out.p = TransformPoint3x4(o2w, out.p);
+            out.ng = TransformNormalInvT3x4(w2o, out.ng);
+            if constexpr (kNeedShading) out.ns = TransformNormalInvT3x4(w2o, out.ns);
+            if constexpr (kNeedEdges) {
+                out.e0 = TransformVector3x4(o2w, out.e0);
+                out.e1 = TransformVector3x4(o2w, out.e1);
+            }
+        }
+    } else {
+        (void)instIdx;
+    }
+    return out;
+}
+
 template <bool kTwoLevel>
 PBRT_D_NOINLINE float4 ComputeInterfaceTriCrossing(const DeviceSceneView& scene, uint32_t triIdx,
                                                    uint32_t instIdx, float b1, float b2,
@@ -1287,61 +1334,27 @@ PBRT_D_NOINLINE float4 ComputeInterfaceTriCrossing(const DeviceSceneView& scene,
     uint32_t effMatId = ts.matId;
     if constexpr (kTwoLevel) {
         if (instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
-            effMatId = ResolveInstanceMatId(ts.matId, scene.instances[instIdx].instanceId,
+            effMatId = ResolveInstanceMatId(ts.matId, CanonicalInstanceId(scene.instances[instIdx]),
                                             scene.instExtRes);
         }
     }
     if (static_cast<MaterialType>(scene.materials[effMatId].type) != MaterialType::kInterface) {
         return make_float4(0.0f, 0.0f, 0.0f, __uint_as_float(0xFFFFFFFFu));
     }
-    TriGeom tg = scene.triGeom[triIdx];
-    Normal3f ng = ts.geomNormal;
-    if (TriMotionHasVertexDeform(scene.motionRes)) {
-        MotionTriHit mh = EvalMotionTriHit(scene.triGeom, scene.triShading, scene.triMotion,
-                                           scene.motionRes, triIdx, b1, b2, rayTime);
-        tg.v0 = mh.verts.v0;
-        tg.v1 = mh.verts.v1;
-        tg.v2 = mh.verts.v2;
-        ng = mh.ng;
-    }
-    float b0 = 1.0f - b1 - b2;
-    Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
-    float triScale = fmaxf(MaxComponent(Vec3f(Abs(tg.v0))),
-                           fmaxf(MaxComponent(Vec3f(Abs(tg.v1))), MaxComponent(Vec3f(Abs(tg.v2)))));
-    Vec3f objPError =
-        Gamma(7) * (Vec3f(Abs(b0 * tg.v0)) + Vec3f(Abs(b1 * tg.v1)) + Vec3f(Abs(b2 * tg.v2)));
-    float minErr = Gamma(7) * triScale;
-    Vec3f pErr(fmaxf(objPError.x, minErr), fmaxf(objPError.y, minErr), fmaxf(objPError.z, minErr));
+    TriHitGeomBase g =
+        ResolveTriHitGeomBase<kTwoLevel, false, false>(scene, triIdx, instIdx, b1, b2, rayTime);
     if constexpr (kTwoLevel) {
-        if (instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
-            const GpuInstance inst = scene.instances[instIdx];
-            float o2w[12];
-            float w2o[12];
-            const bool instHasMotion = InstanceHasMotionKeys(scene.motionRes, inst.instanceId);
-            if (instHasMotion) {
-                EvalInstanceMotionMats(scene.motionRes, inst.instanceId, rayTime, o2w, w2o);
-            } else {
-                for (int k = 0; k < 12; ++k) {
-                    o2w[k] = inst.objToWorld[k];
-                    w2o[k] = inst.worldToObj[k];
-                }
-            }
-            pErr = TransformPointError3x4(o2w, p, pErr);
-            p = TransformPoint3x4(o2w, p);
-            if (instHasMotion) {
-                Point3f pRay = curO + hitT * dir;
-                pErr += Abs(p - pRay) + Gamma(7) * Vec3f(Abs(pRay));
-            }
-            ng = TransformNormalInvT3x4(w2o, ng);
+        if (g.instHasMotion) {
+            Point3f pRay = curO + hitT * dir;
+            g.pErr += Abs(g.p - pRay) + Gamma(7) * Vec3f(Abs(pRay));
         }
     } else {
-        (void)instIdx;
         (void)curO;
         (void)hitT;
     }
-    float errDist = Dot(Abs(ng), pErr);
-    Point3f nextO = OffsetRayOriginDist(p, errDist, ng, dir);
-    uint32_t packed = (effMatId & 0x7FFFFFFFu) | ((Dot(ng, -dir) > 0.0f) ? 0x80000000u : 0u);
+    float errDist = Dot(Abs(g.ng), g.pErr);
+    Point3f nextO = OffsetRayOriginDist(g.p, errDist, g.ng, dir);
+    uint32_t packed = (effMatId & 0x7FFFFFFFu) | ((Dot(g.ng, -dir) > 0.0f) ? 0x80000000u : 0u);
     return make_float4(nextO.x, nextO.y, nextO.z, __uint_as_float(packed));
 }
 
@@ -1431,70 +1444,21 @@ template <bool kTwoLevel>
 PBRT_D void ResolveSssTriangleHitGeomBase(const DeviceSceneView& scene, uint32_t triIdx,
                                           uint32_t instIdx, float b1, float b2, float rayTime,
                                           SssTriangleHitResolved* out) {
-    const TriShading ts = scene.triShading[triIdx];
-    TriGeom tg = scene.triGeom[triIdx];
-    float b0 = 1.0f - b1 - b2;
-    Normal3f ns;
-    Normal3f ng;
-    if (TriMotionHasVertexDeform(scene.motionRes)) {
-        MotionTriHit mh = EvalMotionTriHit(scene.triGeom, scene.triShading, scene.triMotion,
-                                           scene.motionRes, triIdx, b1, b2, rayTime);
-        tg.v0 = mh.verts.v0;
-        tg.v1 = mh.verts.v1;
-        tg.v2 = mh.verts.v2;
-        ns = mh.ns;
-        ng = mh.ng;
-    } else {
-        ns = Normalize(b0 * ts.n0 + b1 * ts.n1 + b2 * ts.n2);
-        ng = ts.geomNormal;
-    }
-    Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
-    float triScale = fmaxf(MaxComponent(Vec3f(Abs(tg.v0))),
-                           fmaxf(MaxComponent(Vec3f(Abs(tg.v1))), MaxComponent(Vec3f(Abs(tg.v2)))));
-    Vec3f objPError =
-        Gamma(7) * (Vec3f(Abs(b0 * tg.v0)) + Vec3f(Abs(b1 * tg.v1)) + Vec3f(Abs(b2 * tg.v2)));
-    float minErr = Gamma(7) * triScale;
-    Vec3f pErr(fmaxf(objPError.x, minErr), fmaxf(objPError.y, minErr), fmaxf(objPError.z, minErr));
-    Vec2f uv = b0 * ts.uv0 + b1 * ts.uv1 + b2 * ts.uv2;
-    Vec3f e0 = tg.v1 - tg.v0;
-    Vec3f e1 = tg.v2 - tg.v0;
+    TriHitGeomBase g =
+        ResolveTriHitGeomBase<kTwoLevel, true, true>(scene, triIdx, instIdx, b1, b2, rayTime);
+    if (Dot(g.ns, g.ng) < 0.0f) g.ns = -g.ns;
 
-    if constexpr (kTwoLevel) {
-        if (instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
-            uint32_t cid = scene.instances[instIdx].instanceId;
-            float o2w[12];
-            float w2o[12];
-            if (InstanceHasMotionKeys(scene.motionRes, cid)) {
-                EvalInstanceMotionMats(scene.motionRes, cid, rayTime, o2w, w2o);
-            } else {
-                for (int k = 0; k < 12; ++k) {
-                    o2w[k] = scene.instances[instIdx].objToWorld[k];
-                    w2o[k] = scene.instances[instIdx].worldToObj[k];
-                }
-            }
-            pErr = TransformPointError3x4(o2w, p, pErr);
-            p = TransformPoint3x4(o2w, p);
-            ns = TransformNormalInvT3x4(w2o, ns);
-            ng = TransformNormalInvT3x4(w2o, ng);
-            e0 = TransformVector3x4(o2w, e0);
-            e1 = TransformVector3x4(o2w, e1);
-        }
-    } else {
-        (void)instIdx;
-    }
-    if (Dot(ns, ng) < 0.0f) ns = -ns;
-
-    float errDist = Dot(Abs(ng), pErr);
+    const TriShading& ts = scene.triShading[triIdx];
     float uvArea = fabsf((ts.uv1.x - ts.uv0.x) * (ts.uv2.y - ts.uv0.y) -
                          (ts.uv1.y - ts.uv0.y) * (ts.uv2.x - ts.uv0.x));
-    float worldArea = Length(Cross(e0, e1));
+    float worldArea = Length(Cross(g.e0, g.e1));
     float uvScale = sqrtf(fmaxf(1e-12f, uvArea) / fmaxf(1e-12f, worldArea));
 
-    out->p = p;
-    out->ng = ng;
-    out->ns = ns;
-    out->uv = uv;
-    out->errDist = errDist;
+    out->p = g.p;
+    out->ng = g.ng;
+    out->ns = g.ns;
+    out->uv = g.uv;
+    out->errDist = Dot(Abs(g.ng), g.pErr);
     out->hitConeWidth = 0.0f;
     out->coneFootprint = uvScale;
 }

@@ -367,4 +367,45 @@ private:
     cudaEvent_t allocEvent_ = nullptr;
 };
 
+template <typename... Bufs> inline void ResizeBuffers(std::size_t count, Bufs&... bufs) {
+    (bufs.Resize(count), ...);
+}
+
+template <typename... Sidecars>
+inline void ResizeIfAllocatedAll(uint32_t cap, Sidecars&... sidecars) {
+    (sidecars.ResizeIfAllocated(cap), ...);
+}
+
+template <typename... Bufs> inline void ZeroBuffers(Bufs&... bufs) {
+    (bufs.Zero(), ...);
+}
+
+template <typename... Bufs> inline void ZeroBuffersAsync(cudaStream_t stream, Bufs&... bufs) {
+    (bufs.ZeroAsync(stream), ...);
+}
+
+template <typename... Bufs> inline void FreeBuffers(Bufs&... bufs) {
+    (bufs.Free(), ...);
+}
+
+template <typename T>
+inline bool EnsureBufferElems(DeviceBuffer<T>& buf, std::size_t elems, cudaStream_t stream,
+                              bool zeroOnGrow) {
+    if (buf.Size() >= elems) return false;
+    buf.Resize(elems);
+    if (zeroOnGrow) buf.ZeroAsync(stream);
+    return true;
+}
+
+template <typename... Bufs>
+inline bool EnsureBuffersElems(std::size_t elems, cudaStream_t stream, bool zeroOnGrow,
+                               Bufs&... bufs) {
+    bool grew = false;
+    auto check = [&](auto& buf) {
+        if (EnsureBufferElems(buf, elems, stream, zeroOnGrow)) grew = true;
+    };
+    (check(bufs), ...);
+    return grew;
+}
+
 } // namespace pbrt

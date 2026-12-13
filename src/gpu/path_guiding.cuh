@@ -75,10 +75,8 @@ struct GuidingPathBuffer {
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
-        cellKey.Resize(static_cast<size_t>(cap) * kGuidingMaxTrainDepth);
-        hashBase.Resize(static_cast<size_t>(cap) * kGuidingMaxTrainDepth);
-        wiOct.Resize(static_cast<size_t>(cap) * kGuidingMaxTrainDepth);
-        betaNextLum.Resize(static_cast<size_t>(cap) * kGuidingMaxTrainDepth);
+        ResizeBuffers(static_cast<size_t>(cap) * kGuidingMaxTrainDepth, cellKey, hashBase, wiOct,
+                      betaNextLum);
         prevFilmLum.Resize(cap);
         depthDeltaLum.Resize(static_cast<size_t>(cap) * (kGuidingMaxTrainDepth + 1u));
     }

@@ -136,31 +136,9 @@ struct SppmVisiblePointBuffer {
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
-        px.Resize(cap);
-        py.Resize(cap);
-        pz.Resize(cap);
-        woOct.Resize(cap);
-        ngOct.Resize(cap);
-        nsOct.Resize(cap);
-        dpduOct.Resize(cap);
-        uvX.Resize(cap);
-        uvY.Resize(cap);
-        matIdFlags.Resize(cap);
-        vcolPacked.Resize(cap);
-        betaR.Resize(cap);
-        betaG.Resize(cap);
-        betaB.Resize(cap);
-        albedoR.Resize(cap);
-        albedoG.Resize(cap);
-        albedoB.Resize(cap);
-        specR.Resize(cap);
-        specG.Resize(cap);
-        specB.Resize(cap);
-        roughU.Resize(cap);
-        roughV.Resize(cap);
-        metallic.Resize(cap);
-        eta.Resize(cap);
-        valid.Resize(cap);
+        ResizeBuffers(cap, px, py, pz, woOct, ngOct, nsOct, dpduOct, uvX, uvY, matIdFlags,
+                      vcolPacked, betaR, betaG, betaB, albedoR, albedoG, albedoB, specR, specG,
+                      specB, roughU, roughV, metallic, eta, valid);
     }
 
     struct View {
@@ -218,18 +196,8 @@ struct SppmPixelStateBuffer {
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
-        radius.Resize(cap);
-        N.Resize(cap);
-        tauR.Resize(cap);
-        tauG.Resize(cap);
-        tauB.Resize(cap);
-        phiR.Resize(cap);
-        phiG.Resize(cap);
-        phiB.Resize(cap);
-        M.Resize(cap);
-        directR.Resize(cap);
-        directG.Resize(cap);
-        directB.Resize(cap);
+        ResizeBuffers(cap, radius, N, tauR, tauG, tauB, phiR, phiG, phiB, M, directR, directG,
+                      directB);
         totalPhotonsEmitted = 0ull;
         iterationCount = 0u;
     }
@@ -238,17 +206,8 @@ struct SppmPixelStateBuffer {
         totalPhotonsEmitted = 0ull;
         iterationCount = 0u;
         if (capacity == 0u) return;
-        N.ZeroAsync(stream);
-        tauR.ZeroAsync(stream);
-        tauG.ZeroAsync(stream);
-        tauB.ZeroAsync(stream);
-        phiR.ZeroAsync(stream);
-        phiG.ZeroAsync(stream);
-        phiB.ZeroAsync(stream);
-        M.ZeroAsync(stream);
-        directR.ZeroAsync(stream);
-        directG.ZeroAsync(stream);
-        directB.ZeroAsync(stream);
+        ZeroBuffersAsync(stream, radius, N, tauR, tauG, tauB, phiR, phiG, phiB, M, directR, directG,
+                         directB);
     }
 
     struct View {
@@ -284,24 +243,15 @@ struct SppmHashGridBuffer {
     uint32_t nodeCapacity = 0u;
 
     void Resize(uint32_t framePixels) {
-        if (head.Size() < kSppmHashSize) {
-            head.Resize(kSppmHashSize);
-        }
+        EnsureBufferElems(head, kSppmHashSize, nullptr, false);
         uint32_t needNodes = std::max(1u, framePixels * 8u);
         if (nodeCapacity < needNodes) {
             nodeCapacity = needNodes;
-            nodeNext.Resize(needNodes);
-            nodePixel.Resize(needNodes);
+            ResizeBuffers(needNodes, nodeNext, nodePixel);
         }
-        if (nodeCount.Size() < 1u) {
-            nodeCount.Resize(1u);
-        }
-        if (gridParams.Size() < 2u) {
-            gridParams.Resize(2u);
-        }
-        if (boundsAtomic.Size() < 7u) {
-            boundsAtomic.Resize(7u);
-        }
+        EnsureBufferElems(nodeCount, 1u, nullptr, false);
+        EnsureBufferElems(gridParams, 2u, nullptr, false);
+        EnsureBufferElems(boundsAtomic, 7u, nullptr, false);
     }
 
     struct View {
@@ -332,22 +282,11 @@ struct SppmPhotonQueue {
     void Resize(uint32_t cap, bool spectral) {
         if (cap > capacity) {
             capacity = cap;
-            ox.Resize(cap);
-            oy.Resize(cap);
-            oz.Resize(cap);
-            dx.Resize(cap);
-            dy.Resize(cap);
-            dz.Resize(cap);
-            fluxR.Resize(cap);
-            fluxG.Resize(cap);
-            fluxB.Resize(cap);
-            rayTime.Resize(cap);
+            ResizeBuffers(cap, ox, oy, oz, dx, dy, dz, fluxR, fluxG, fluxB, rayTime);
             if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
             count.Resize(1u);
         }
-        if (spectral && heroLambda.Size() < capacity) {
-            heroLambda.Resize(capacity);
-        }
+        if (spectral) EnsureBufferElems(heroLambda, capacity, nullptr, false);
     }
 
     struct View {

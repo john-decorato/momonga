@@ -30,15 +30,8 @@ struct SmsCausticBuffer {
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
-        radR.Resize(cap);
-        radG.Resize(cap);
-        radB.Resize(cap);
-        radW.Resize(cap);
-        heroLambda.Resize(cap);
-        rayTime.Resize(cap);
-        pixelIdx.Resize(cap);
-        seg1Slot.Resize(cap);
-        seg2Slot.Resize(cap);
+        ResizeBuffers(cap, radR, radG, radB, radW, heroLambda, rayTime, pixelIdx, seg1Slot,
+                      seg2Slot);
         count.Resize(1);
     }
 
@@ -120,6 +113,23 @@ PBRT_HD Vec3f EvalManifoldRawResidual(const Point3f& xDiff, const Point3f& xLigh
     return h - Dot(nSpec, h) * Vec3f(nSpec);
 }
 
+PBRT_HD float EvalManifoldDet2x2(const Vec2f& c, const Vec2f& cU, const Vec2f& cV, float invStep) {
+    return ((cU.x - c.x) * (cV.y - c.y) - (cV.x - c.x) * (cU.y - c.y)) * (invStep * invStep);
+}
+
+PBRT_HD bool SolveManifoldNewtonStep2x2(const Vec2f& c, const Vec2f& cU, const Vec2f& cV,
+                                        float invStep, float* duOut, float* dvOut) {
+    float j00 = (cU.x - c.x) * invStep;
+    float j10 = (cU.y - c.y) * invStep;
+    float j01 = (cV.x - c.x) * invStep;
+    float j11 = (cV.y - c.y) * invStep;
+    float det = j00 * j11 - j01 * j10;
+    if (fabsf(det) < 1e-10f) return false;
+    *duOut = (-j11 * c.x + j01 * c.y) / det;
+    *dvOut = (j10 * c.x - j00 * c.y) / det;
+    return true;
+}
+
 #if defined(__CUDA_ARCH__)
 __device__ __noinline__
 #else
@@ -170,15 +180,9 @@ inline
                                            specMat.eta, isMirror);
         Vec2f cV(Dot(f0.x, rV), Dot(f0.y, rV));
 
-        float j00 = (cU.x - c.x) * (1.0f / kEps);
-        float j10 = (cU.y - c.y) * (1.0f / kEps);
-        float j01 = (cV.x - c.x) * (1.0f / kEps);
-        float j11 = (cV.y - c.y) * (1.0f / kEps);
-        float det = j00 * j11 - j01 * j10;
-        if (fabsf(det) < 1e-10f) break;
-
-        float du = (-j11 * c.x + j01 * c.y) / det;
-        float dv = (j10 * c.x - j00 * c.y) / det;
+        float du = 0.0f;
+        float dv = 0.0f;
+        if (!SolveManifoldNewtonStep2x2(c, cU, cV, 1.0f / kEps, &du, &dv)) break;
         float stepMag = sqrtf(du * du + dv * dv);
         float damp = (stepMag > 0.35f) ? (0.35f / stepMag) : 1.0f;
         u += du * damp;
@@ -233,11 +237,8 @@ inline
     }
     Vec3f dV = hV - Vec3f(nV);
 
-    float j00 = (Dot(f0.x, dU) - c.x) * (1.0f / kEps);
-    float j10 = (Dot(f0.y, dU) - c.y) * (1.0f / kEps);
-    float j01 = (Dot(f0.x, dV) - c.x) * (1.0f / kEps);
-    float j11 = (Dot(f0.y, dV) - c.y) * (1.0f / kEps);
-    float detUV = fabsf(j00 * j11 - j01 * j10);
+    float detUV = fabsf(EvalManifoldDet2x2(c, Vec2f(Dot(f0.x, dU), Dot(f0.y, dU)),
+                                           Vec2f(Dot(f0.x, dV), Dot(f0.y, dV)), 1.0f / kEps));
     float twoArea = Length(Cross(tg.v1 - tg.v0, tg.v2 - tg.v0));
     if (twoArea <= 1e-10f || detUV <= 1e-7f * twoArea) return false;
 
@@ -309,16 +310,13 @@ inline
             Vec3f rV = EvalManifoldRawResidual(xDiff, xLight, isDirectional, lightDir, pV, nV,
                                                specMat.eta, isMirror);
 
-            float ds = r * kEps;
-            float j00 = (Dot(f.x, rU) - c.x) / ds;
-            float j10 = (Dot(f.y, rU) - c.y) / ds;
-            float j01 = (Dot(f.x, rV) - c.x) / ds;
-            float j11 = (Dot(f.y, rV) - c.y) / ds;
-            float det = j00 * j11 - j01 * j10;
-            if (fabsf(det) < 1e-10f) break;
-
-            float duM = (-j11 * c.x + j01 * c.y) / det;
-            float dvM = (j10 * c.x - j00 * c.y) / det;
+            float duM = 0.0f;
+            float dvM = 0.0f;
+            if (!SolveManifoldNewtonStep2x2(c, Vec2f(Dot(f.x, rU), Dot(f.y, rU)),
+                                            Vec2f(Dot(f.x, rV), Dot(f.y, rV)), 1.0f / (r * kEps),
+                                            &duM, &dvM)) {
+                break;
+            }
             float stepAng = sqrtf(duM * duM + dvM * dvM) / r;
             float damp = (stepAng > 0.35f) ? (0.35f / stepAng) : 1.0f;
             float angU = (duM / r) * damp;
@@ -361,12 +359,9 @@ inline
         }
         Vec3f dV = hV - Vec3f(nV);
 
-        float ds = r * kEps;
-        float j00 = (Dot(f.x, dU) - c.x) / ds;
-        float j10 = (Dot(f.y, dU) - c.y) / ds;
-        float j01 = (Dot(f.x, dV) - c.x) / ds;
-        float j11 = (Dot(f.y, dV) - c.y) / ds;
-        float detST = fabsf(j00 * j11 - j01 * j10);
+        float detST =
+            fabsf(EvalManifoldDet2x2(c, Vec2f(Dot(f.x, dU), Dot(f.y, dU)),
+                                     Vec2f(Dot(f.x, dV), Dot(f.y, dV)), 1.0f / (r * kEps)));
         if (detST <= 1e-7f) continue;
 
         *outSpecPos = p;
@@ -444,17 +439,11 @@ inline
         }
         if (sp.instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
             const GpuInstance inst = scene.instances[sp.instIdx];
-            specMatId = ResolveInstanceMatId(ts.matId, inst.instanceId, scene.instExtRes);
             float o2w[12];
             float w2o[12];
-            if (InstanceHasMotionKeys(scene.motionRes, inst.instanceId)) {
-                EvalInstanceMotionMats(scene.motionRes, inst.instanceId, rayTime, o2w, w2o);
-            } else {
-                for (int k = 0; k < 12; ++k) {
-                    o2w[k] = inst.objToWorld[k];
-                    w2o[k] = inst.worldToObj[k];
-                }
-            }
+            uint32_t cid = kInvalidIndex;
+            LoadInstanceMats(inst, scene.motionRes, rayTime, o2w, w2o, &cid);
+            specMatId = ResolveInstanceMatId(ts.matId, cid, scene.instExtRes);
             tg.v0 = TransformPoint3x4(o2w, tg.v0);
             tg.v1 = TransformPoint3x4(o2w, tg.v1);
             tg.v2 = TransformPoint3x4(o2w, tg.v2);

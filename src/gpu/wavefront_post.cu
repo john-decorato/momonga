@@ -524,31 +524,22 @@ PBRT_D Vec3f EvalPixelPostProcess(const FilmBuffer::View& film, uint32_t outIdx,
         uint32_t p01 = y1 * film.activeWidth + x0;
         uint32_t p11 = y1 * film.activeWidth + x1;
 
-        Vec3f c00 = FetchFilmAOV(film, p00, pp.aovMode, pp.hasDenoised);
-        Vec3f c10 = FetchFilmAOV(film, p10, pp.aovMode, pp.hasDenoised);
-        Vec3f c01 = FetchFilmAOV(film, p01, pp.aovMode, pp.hasDenoised);
-        Vec3f c11 = FetchFilmAOV(film, p11, pp.aovMode, pp.hasDenoised);
-        Vec3f c0 = c00 * (1.0f - tx) + c10 * tx;
-        Vec3f c1 = c01 * (1.0f - tx) + c11 * tx;
-        col = c0 * (1.0f - ty) + c1 * ty;
-
+        auto bilerp4 = [&](auto&& sampleAt) {
+            auto v0 = sampleAt(p00) * (1.0f - tx) + sampleAt(p10) * tx;
+            auto v1 = sampleAt(p01) * (1.0f - tx) + sampleAt(p11) * tx;
+            return v0 * (1.0f - ty) + v1 * ty;
+        };
+        col =
+            bilerp4([&](uint32_t p) { return FetchFilmAOV(film, p, pp.aovMode, pp.hasDenoised); });
         if (wantBloom) {
-            Vec3f b00(bloomBuf[p00 * 3u + 0u], bloomBuf[p00 * 3u + 1u], bloomBuf[p00 * 3u + 2u]);
-            Vec3f b10(bloomBuf[p10 * 3u + 0u], bloomBuf[p10 * 3u + 1u], bloomBuf[p10 * 3u + 2u]);
-            Vec3f b01(bloomBuf[p01 * 3u + 0u], bloomBuf[p01 * 3u + 1u], bloomBuf[p01 * 3u + 2u]);
-            Vec3f b11(bloomBuf[p11 * 3u + 0u], bloomBuf[p11 * 3u + 1u], bloomBuf[p11 * 3u + 2u]);
-            Vec3f b0 = b00 * (1.0f - tx) + b10 * tx;
-            Vec3f b1 = b01 * (1.0f - tx) + b11 * tx;
-            bloomAdd = (b0 * (1.0f - ty) + b1 * ty) * pp.bloomStrength;
+            bloomAdd = bilerp4([&](uint32_t p) {
+                           return Vec3f(bloomBuf[p * 3u + 0u], bloomBuf[p * 3u + 1u],
+                                        bloomBuf[p * 3u + 2u]);
+                       }) *
+                       pp.bloomStrength;
         }
         if (pp.transparentBackground) {
-            float a00 = FetchFilmAlpha(film, p00);
-            float a10 = FetchFilmAlpha(film, p10);
-            float a01 = FetchFilmAlpha(film, p01);
-            float a11 = FetchFilmAlpha(film, p11);
-            float a0 = a00 * (1.0f - tx) + a10 * tx;
-            float a1 = a01 * (1.0f - tx) + a11 * tx;
-            alpha = a0 * (1.0f - ty) + a1 * ty;
+            alpha = bilerp4([&](uint32_t p) { return FetchFilmAlpha(film, p); });
         }
     }
 
@@ -611,6 +602,15 @@ __global__ __launch_bounds__(128, 6) void TonemapTileKernel(FilmBuffer::View fil
     outRgba[pix] = PackDisplayRGBA8(disp, alpha);
 }
 
+template <typename Kernel, typename... Args>
+inline void LaunchTile2D(RenderTile tile, cudaStream_t stream, Kernel kernel, Args... args) {
+    if (tile.w == 0u || tile.h == 0u) return;
+    dim3 block2D(16, 8);
+    dim3 grid2D((tile.w + block2D.x - 1u) / block2D.x, (tile.h + block2D.y - 1u) / block2D.y);
+    kernel<<<grid2D, block2D, 0, stream>>>(args...);
+    CUDA_CHECK_LAST();
+}
+
 void LaunchResolveAOVs(FilmBuffer::View film, const GpuCamera& curCam, const GpuCamera& prevCam,
                        bool hasPrevCam, cudaStream_t stream) {
     uint32_t total = film.activeWidth * film.activeHeight;
@@ -622,26 +622,15 @@ void LaunchResolveAOVs(FilmBuffer::View film, const GpuCamera& curCam, const Gpu
 
 void LaunchResolveAOVsTile(FilmBuffer::View film, RenderTile tile, const GpuCamera& curCam,
                            const GpuCamera& prevCam, bool hasPrevCam, cudaStream_t stream) {
-    dim3 block2D(16, 8);
-    dim3 grid2D((tile.w + block2D.x - 1u) / block2D.x, (tile.h + block2D.y - 1u) / block2D.y);
-    ResolveAOVsTileKernel<<<grid2D, block2D, 0, stream>>>(film, tile, curCam, prevCam, hasPrevCam);
-    CUDA_CHECK_LAST();
+    LaunchTile2D(tile, stream, ResolveAOVsTileKernel, film, tile, curCam, prevCam, hasPrevCam);
 }
 
 void LaunchResolveLightGroupsAndLpe(FilmBuffer::View film, RenderTile tile, cudaStream_t stream) {
-    if (tile.w == 0u || tile.h == 0u) return;
-    dim3 block2D(16, 8);
-    dim3 grid2D((tile.w + block2D.x - 1u) / block2D.x, (tile.h + block2D.y - 1u) / block2D.y);
-    ResolveLightGroupsAndLpeKernel<<<grid2D, block2D, 0, stream>>>(film, tile);
-    CUDA_CHECK_LAST();
+    LaunchTile2D(tile, stream, ResolveLightGroupsAndLpeKernel, film, tile);
 }
 
 void LaunchResolveCryptomatte(FilmBuffer::View film, RenderTile tile, cudaStream_t stream) {
-    if (tile.w == 0u || tile.h == 0u) return;
-    dim3 block2D(16, 8);
-    dim3 grid2D((tile.w + block2D.x - 1u) / block2D.x, (tile.h + block2D.y - 1u) / block2D.y);
-    ResolveCryptomatteKernel<<<grid2D, block2D, 0, stream>>>(film, tile);
-    CUDA_CHECK_LAST();
+    LaunchTile2D(tile, stream, ResolveCryptomatteKernel, film, tile);
 }
 
 void LaunchBloomPyramid(const float* srcCol, const BloomMipLevel* mips, uint32_t mipCount,
@@ -709,10 +698,7 @@ void LaunchTonemapRGBA16(FilmBuffer::View film, ushort4* outRgba16, uint32_t out
 
 void LaunchTonemapTile(FilmBuffer::View film, uchar4* outRgba, RenderTile tile,
                        const GpuPostProcessParams& pp, const float* bloomRgb, cudaStream_t stream) {
-    dim3 block2D(16, 8);
-    dim3 grid2D((tile.w + block2D.x - 1u) / block2D.x, (tile.h + block2D.y - 1u) / block2D.y);
-    TonemapTileKernel<<<grid2D, block2D, 0, stream>>>(film, outRgba, tile, pp, bloomRgb);
-    CUDA_CHECK_LAST();
+    LaunchTile2D(tile, stream, TonemapTileKernel, film, outRgba, tile, pp, bloomRgb);
 }
 
 } // namespace kernels

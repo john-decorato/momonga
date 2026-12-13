@@ -40,12 +40,12 @@ PBRT_D void CopyDiReservoirSlot(DiReservoirBuffer::View src, uint32_t sIdx,
     dst.M[dIdx] = src.M[sIdx];
 }
 
-PBRT_D void ZeroDiReservoirSlot(DiReservoirBuffer::View dst, uint32_t dIdx) {
+PBRT_D void ZeroDiReservoirSlot(DiReservoirBuffer::View dst, uint32_t dIdx, uint32_t m = 0u) {
     dst.lightTypeAndIdx[dIdx] = 0u;
     dst.sampleUV[dIdx] = make_float2(0.0f, 0.0f);
     dst.weightSum[dIdx] = 0.0f;
     dst.targetPdf[dIdx] = 0.0f;
-    dst.M[dIdx] = 0u;
+    dst.M[dIdx] = m;
 }
 
 PBRT_D void CopyGiReservoirSlot(GiReservoirBuffer::View src, uint32_t sIdx,
@@ -56,6 +56,657 @@ PBRT_D void CopyGiReservoirSlot(GiReservoirBuffer::View src, uint32_t sIdx,
     dst.nsOct[dIdx] = src.nsOct[sIdx];
     dst.M[dIdx] = src.M[sIdx];
     dst.valid[dIdx] = src.valid[sIdx];
+}
+
+PBRT_D void ZeroGiReservoirSlot(GiReservoirBuffer::View dst, uint32_t dIdx,
+                                GiReservoirState state = GiReservoirState::kInvalid,
+                                uint32_t m = 0u) {
+    dst.valid[dIdx] = state;
+    dst.loW[dIdx] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    dst.targetPdf[dIdx] = 0.0f;
+    dst.M[dIdx] = m;
+}
+
+PBRT_D uint32_t PackSpatialVisMask(uint32_t curVisMask, uint32_t neighVisMask, uint32_t kAcc) {
+    return (curVisMask & 0xFFu) | ((neighVisMask & 0xFFu) << 8u) | ((kAcc & 0xFFu) << 16u);
+}
+
+PBRT_D void UnpackSpatialVisMask(uint32_t meta, uint32_t* curVisMask, uint32_t* neighVisMask,
+                                 uint32_t* kAcc) {
+    *curVisMask = meta & 0xFFu;
+    *neighVisMask = (meta >> 8u) & 0xFFu;
+    *kAcc = (meta >> 16u) & 0xFFu;
+}
+
+template <bool kClampToBounds>
+PBRT_D bool SampleSpatialDiskNeighbor(uint32_t qmcIdx, uint32_t dim, uint32_t hashSeed, uint32_t cx,
+                                      uint32_t cy, float radius, uint32_t minX, uint32_t maxX,
+                                      uint32_t minY, uint32_t maxY, uint32_t frameWidth,
+                                      uint32_t* outPix) {
+    Vec2f uDisk = SobolSample2D(qmcIdx, dim, hashSeed);
+    float rad = radius * sqrtf(uDisk.x);
+    float ang = 2.0f * kPi * uDisk.y;
+    int32_t nx = static_cast<int32_t>(cx) + static_cast<int32_t>(rintf(rad * cosf(ang)));
+    int32_t ny = static_cast<int32_t>(cy) + static_cast<int32_t>(rintf(rad * sinf(ang)));
+    if constexpr (kClampToBounds) {
+        if (nx < static_cast<int32_t>(minX)) nx = static_cast<int32_t>(minX);
+        if (ny < static_cast<int32_t>(minY)) ny = static_cast<int32_t>(minY);
+        if (nx >= static_cast<int32_t>(maxX)) nx = static_cast<int32_t>(maxX) - 1;
+        if (ny >= static_cast<int32_t>(maxY)) ny = static_cast<int32_t>(maxY) - 1;
+        *outPix = static_cast<uint32_t>(ny) * frameWidth + static_cast<uint32_t>(nx);
+        return true;
+    } else {
+        if (nx < static_cast<int32_t>(minX) || nx >= static_cast<int32_t>(maxX) ||
+            ny < static_cast<int32_t>(minY) || ny >= static_cast<int32_t>(maxY)) {
+            *outPix = cy * frameWidth + cx;
+            return false;
+        }
+        *outPix = static_cast<uint32_t>(ny) * frameWidth + static_cast<uint32_t>(nx);
+        return true;
+    }
+}
+
+struct RestirDiReusePolicy {
+    using ResView = DiReservoirBuffer::View;
+    static constexpr uint8_t kGbValidFlag = kGbFlagDiValid;
+    static constexpr bool kClampDiskToBounds = true;
+    static constexpr uint32_t kMaxTemporalM = kRestirMaxTemporalM;
+    static constexpr uint32_t kMaxSpatialM = kRestirMaxTemporalM * 4u;
+    static constexpr uint32_t kTemporalSelDim = 29u;
+    static constexpr uint32_t kTemporalSelSalt = 0x5BF03635u;
+    static constexpr uint32_t kSpatialDiskDim = 15u;
+    static constexpr uint32_t kSpatialDiskMul = 0x9E3779B9u;
+    static constexpr uint32_t kSpatialDiskAdd = 0x94D049BBu;
+    static constexpr uint32_t kSpatialSelDimBase = 32u;
+    static constexpr uint32_t kSpatialSelMul = 0x9E3779B9u;
+    static constexpr uint32_t kSpatialSelAdd = 0xD1B54A35u;
+
+    PBRT_D static bool IsPixelValid(uint8_t gbV, const ResView&, uint32_t) {
+        return (gbV & kGbValidFlag) != 0u;
+    }
+
+    PBRT_D static bool HasValidSample(const ResView& res, uint32_t idx, bool requireTargetAndM) {
+        if (res.weightSum[idx] <= 0.0f || res.lightTypeAndIdx[idx] == 0u) return false;
+        return !requireTargetAndM || (res.targetPdf[idx] > 0.0f && res.M[idx] > 0u);
+    }
+
+    PBRT_D static float TargetPdf(const ResView& res, uint32_t idx) { return res.targetPdf[idx]; }
+    PBRT_D static float WeightSum(const ResView& res, uint32_t idx) { return res.weightSum[idx]; }
+
+    PBRT_D static uint32_t ClampTemporalOutM(uint32_t mSum) { return mSum; }
+    PBRT_D static uint32_t ClampSpatialOutM(uint32_t mSum) {
+        return (mSum < kMaxSpatialM) ? mSum : kMaxSpatialM;
+    }
+
+    PBRT_D static void CopySlot(const ResView& src, uint32_t sIdx, ResView dst, uint32_t dIdx) {
+        CopyDiReservoirSlot(src, sIdx, dst, dIdx);
+    }
+
+    PBRT_D static void CopyConvergedTemporal(const ResView& curRes, const ResView&, ResView outRes,
+                                             uint32_t pix) {
+        CopyDiReservoirSlot(curRes, pix, outRes, pix);
+    }
+
+    PBRT_D static void ZeroInvalid(ResView dst, uint32_t idx) { ZeroDiReservoirSlot(dst, idx, 0u); }
+    PBRT_D static void ZeroEmpty(ResView dst, uint32_t idx, uint32_t mOut) {
+        ZeroDiReservoirSlot(dst, idx, mOut);
+    }
+
+    PBRT_D static void WriteWinner(const ResView& src, uint32_t srcIdx, ResView dst,
+                                   uint32_t dstIdx, float wSum, float winTarget, uint32_t mOut) {
+        uint32_t winLight = src.lightTypeAndIdx[srcIdx];
+        if (wSum <= 0.0f || winTarget <= 0.0f || winLight == 0u) {
+            ZeroDiReservoirSlot(dst, dstIdx, mOut);
+            return;
+        }
+        dst.lightTypeAndIdx[dstIdx] = winLight;
+        dst.sampleUV[dstIdx] = src.sampleUV[srcIdx];
+        dst.weightSum[dstIdx] = wSum / winTarget;
+        dst.targetPdf[dstIdx] = winTarget;
+        dst.M[dstIdx] = mOut;
+    }
+
+    PBRT_D static bool AcceptTemporalNeighbor(const DeviceSceneView& scene, const GpuCamera& curCam,
+                                              const GpuCamera& prevCam,
+                                              const PrimaryGBuffer::View& gb, uint32_t pix,
+                                              const Point3f& p, const Normal3f& curNg,
+                                              const PrimaryGBuffer::View& prevGb, uint32_t prevPix,
+                                              const ResView&, bool usedDynMotion) {
+        if ((prevGb.valid[prevPix] & kGbFlagDiValid) == 0u ||
+            gb.matId[pix] != prevGb.matId[prevPix]) {
+            return false;
+        }
+        Normal3f prevNg = DecodeOctNormal(prevGb.octFrames[prevPix].x);
+        float4 prevPe = prevGb.posErr[prevPix];
+        Point3f prevP(prevPe.x, prevPe.y, prevPe.z);
+        float depthCur = Length(p - curCam.pos);
+        float depthPrev = Length(prevP - prevCam.pos);
+        if (Dot(curNg, prevNg) <= 0.88f) return false;
+        if (usedDynMotion) {
+            return fabsf(depthCur - depthPrev) < 0.08f * fmaxf(1.0f, depthCur);
+        }
+        float sceneDiag = ComputeSceneDiag(scene.worldBoundsInvDiag);
+        float distTol = fminf(0.05f * sceneDiag, 0.05f * fmaxf(1.0f, depthCur));
+        return Length(p - prevP) < distTol;
+    }
+
+    PBRT_D static bool AcceptSpatialNeighbor(const DeviceSceneView&, const Point3f& curCamPos,
+                                             const PrimaryGBuffer::View& gb, uint32_t pix,
+                                             const Point3f& cP, const Normal3f& cNg, uint32_t nPix,
+                                             const ResView&) {
+        if ((gb.valid[nPix] & kGbFlagDiValid) == 0u || gb.matId[nPix] != gb.matId[pix]) {
+            return false;
+        }
+        Normal3f nNg = DecodeOctNormal(gb.octFrames[nPix].x);
+        float4 nPe = gb.posErr[nPix];
+        Point3f nP(nPe.x, nPe.y, nPe.z);
+        float cDist = Length(cP - curCamPos);
+        float nDist = Length(nP - curCamPos);
+        return Dot(cNg, nNg) > 0.9f && fabsf(cDist - nDist) < 0.1f * fmaxf(cDist, 0.1f);
+    }
+
+    PBRT_D static float EvalShiftedTarget(const DeviceSceneView& scene,
+                                          const PrimaryGBuffer::View& dstGb, uint32_t dstPix,
+                                          const Point3f&, const Point3f&, const ResView& srcRes,
+                                          uint32_t srcPix, Vec3f* outWi, float* outTMax,
+                                          Point3f* outOrig, float* outJac) {
+        *outJac = 1.0f;
+        Vec3f tmpContrib(0.0f);
+        return EvalReSTIRLightSample(scene, dstGb, dstPix, srcRes.lightTypeAndIdx[srcPix],
+                                     srcRes.sampleUV[srcPix], outWi, &tmpContrib, outTMax, outOrig);
+    }
+};
+
+struct RestirGiReusePolicy {
+    using ResView = GiReservoirBuffer::View;
+    static constexpr uint8_t kGbValidFlag = kGbFlagGiValid;
+    static constexpr bool kClampDiskToBounds = false;
+    static constexpr uint32_t kMaxTemporalM = kRestirGiMaxM;
+    static constexpr uint32_t kMaxSpatialM = kRestirGiMaxM;
+    static constexpr uint32_t kTemporalSelDim = 33u;
+    static constexpr uint32_t kTemporalSelSalt = 0x85EBCA6Bu;
+    static constexpr uint32_t kSpatialDiskDim = 18u;
+    static constexpr uint32_t kSpatialDiskMul = 0x9E3779B9u;
+    static constexpr uint32_t kSpatialDiskAdd = 73u;
+    static constexpr uint32_t kSpatialSelDimBase = 40u;
+    static constexpr uint32_t kSpatialSelMul = 0x85EBCA6Bu;
+    static constexpr uint32_t kSpatialSelAdd = 0x9E3779B9u;
+
+    PBRT_D static bool IsPixelValid(uint8_t gbV, const ResView& res, uint32_t pix) {
+        return (gbV & kGbValidFlag) != 0u && res.valid[pix] != GiReservoirState::kInvalid;
+    }
+
+    PBRT_D static bool HasValidSample(const ResView& res, uint32_t idx, bool requireTargetAndM) {
+        if (res.valid[idx] != GiReservoirState::kHasSample || res.loW[idx].w <= 0.0f ||
+            res.targetPdf[idx] <= 0.0f) {
+            return false;
+        }
+        return !requireTargetAndM || (res.M[idx] > 0u);
+    }
+
+    PBRT_D static float TargetPdf(const ResView& res, uint32_t idx) {
+        return (res.valid[idx] == GiReservoirState::kHasSample) ? res.targetPdf[idx] : 0.0f;
+    }
+
+    PBRT_D static float WeightSum(const ResView& res, uint32_t idx) {
+        return (res.valid[idx] == GiReservoirState::kHasSample) ? res.loW[idx].w : 0.0f;
+    }
+
+    PBRT_D static uint32_t ClampTemporalOutM(uint32_t mSum) {
+        return (mSum < kRestirGiMaxM) ? mSum : kRestirGiMaxM;
+    }
+
+    PBRT_D static uint32_t ClampSpatialOutM(uint32_t mSum) {
+        return (mSum < kRestirGiMaxM) ? mSum : kRestirGiMaxM;
+    }
+
+    PBRT_D static void CopySlot(const ResView& src, uint32_t sIdx, ResView dst, uint32_t dIdx) {
+        CopyGiReservoirSlot(src, sIdx, dst, dIdx);
+    }
+
+    PBRT_D static void CopyConvergedTemporal(const ResView&, const ResView& prevRes, ResView outRes,
+                                             uint32_t pix) {
+        CopyGiReservoirSlot(prevRes, pix, outRes, pix);
+    }
+
+    PBRT_D static void ZeroInvalid(ResView dst, uint32_t idx) {
+        ZeroGiReservoirSlot(dst, idx, GiReservoirState::kInvalid, 0u);
+    }
+
+    PBRT_D static void ZeroEmpty(ResView dst, uint32_t idx, uint32_t mOut) {
+        ZeroGiReservoirSlot(dst, idx, GiReservoirState::kEmpty, mOut);
+    }
+
+    PBRT_D static void WriteWinner(const ResView& src, uint32_t srcIdx, ResView dst,
+                                   uint32_t dstIdx, float wSum, float winTarget, uint32_t mOut) {
+        if (wSum <= 0.0f || winTarget <= 0.0f || !isfinite(wSum)) {
+            ZeroGiReservoirSlot(dst, dstIdx, GiReservoirState::kEmpty, mOut);
+            return;
+        }
+        dst.xsPad[dstIdx] = src.xsPad[srcIdx];
+        float4 lw = src.loW[srcIdx];
+        dst.loW[dstIdx] = make_float4(lw.x, lw.y, lw.z, wSum / winTarget);
+        dst.nsOct[dstIdx] = src.nsOct[srcIdx];
+        dst.targetPdf[dstIdx] = winTarget;
+        dst.M[dstIdx] = mOut;
+        dst.valid[dstIdx] = GiReservoirState::kHasSample;
+    }
+
+    PBRT_D static bool AcceptTemporalNeighbor(const DeviceSceneView& scene, const GpuCamera& curCam,
+                                              const GpuCamera& prevCam,
+                                              const PrimaryGBuffer::View& gb, uint32_t pix,
+                                              const Point3f& xv, const Normal3f& curNg,
+                                              const PrimaryGBuffer::View& prevGb, uint32_t prevPix,
+                                              const ResView& prevRes, bool usedDynMotion) {
+        if ((prevGb.valid[prevPix] & kGbFlagGiValid) == 0u ||
+            prevRes.valid[prevPix] == GiReservoirState::kInvalid) {
+            return false;
+        }
+        float curRough = gb.albedoRoughU[pix].w;
+        float curMetal = gb.metalCoatTime[pix].x;
+        Normal3f prevNg = DecodeOctNormal(prevGb.octFrames[prevPix].x);
+        float prevRough = prevGb.albedoRoughU[prevPix].w;
+        float prevMetal = prevGb.metalCoatTime[prevPix].x;
+        float4 prevPe = prevGb.posErr[prevPix];
+        Point3f xvPrev(prevPe.x, prevPe.y, prevPe.z);
+        float depthCur = Length(xv - curCam.pos);
+        float depthPrev = Length(xvPrev - prevCam.pos);
+        float minDot = (curRough < 0.15f) ? 0.95f : 0.85f;
+        float roughTol = fminf(0.25f, 0.05f + 0.5f * fminf(curRough, prevRough));
+        if (Dot(curNg, prevNg) <= minDot || fabsf(curRough - prevRough) > roughTol ||
+            fabsf(curMetal - prevMetal) > 0.25f) {
+            return false;
+        }
+        if (usedDynMotion) {
+            return fabsf(depthCur - depthPrev) < 0.08f * fmaxf(1.0f, depthCur);
+        }
+        float sceneDiag = ComputeSceneDiag(scene.worldBoundsInvDiag);
+        return Length(xv - xvPrev) < 0.05f * sceneDiag;
+    }
+
+    PBRT_D static bool AcceptSpatialNeighbor(const DeviceSceneView& scene, const Point3f&,
+                                             const PrimaryGBuffer::View& gb, uint32_t pix,
+                                             const Point3f& xv, const Normal3f& cNg, uint32_t qPix,
+                                             const ResView& inRes) {
+        if ((gb.valid[qPix] & kGbFlagGiValid) == 0u ||
+            inRes.valid[qPix] == GiReservoirState::kInvalid) {
+            return false;
+        }
+        float cRough = gb.albedoRoughU[pix].w;
+        float cMetal = gb.metalCoatTime[pix].x;
+        float4 nPe = gb.posErr[qPix];
+        Point3f xvQ(nPe.x, nPe.y, nPe.z);
+        Normal3f nNg = DecodeOctNormal(gb.octFrames[qPix].x);
+        float nRough = gb.albedoRoughU[qPix].w;
+        float nMetal = gb.metalCoatTime[qPix].x;
+        float minDot = (cRough < 0.15f) ? 0.95f : 0.85f;
+        float roughTol = fminf(0.25f, 0.05f + 0.5f * fminf(cRough, nRough));
+        float distThresh = 0.08f * ComputeSceneDiag(scene.worldBoundsInvDiag);
+        return Dot(cNg, nNg) > minDot && fabsf(cRough - nRough) <= roughTol &&
+               fabsf(cMetal - nMetal) <= 0.25f && Length(xv - xvQ) < distThresh;
+    }
+
+    PBRT_D static float EvalShiftedTarget(const DeviceSceneView& scene,
+                                          const PrimaryGBuffer::View& dstGb, uint32_t dstPix,
+                                          const Point3f& dstP, const Point3f& srcP,
+                                          const ResView& srcRes, uint32_t srcPix, Vec3f* outWi,
+                                          float* outTMax, Point3f* outOrig, float* outJac) {
+        float4 xp = srcRes.xsPad[srcPix];
+        Point3f xs(xp.x, xp.y, xp.z);
+        Normal3f ns = DecodeOctNormal(srcRes.nsOct[srcPix]);
+        float j = ComputeGiShiftJacobian(dstP, srcP, xs, ns);
+        *outJac = j;
+        if (j <= 0.0f) return 0.0f;
+        float4 lw = srcRes.loW[srcPix];
+        Vec3f tmpContrib(0.0f);
+        return EvalGiSample(scene, dstGb, dstPix, xs, Vec3f(lw.x, lw.y, lw.z), xp.w, outWi,
+                            &tmpContrib, outTMax, outOrig);
+    }
+};
+
+template <typename Policy>
+__device__ __forceinline__ void RestirTemporalPrepImpl(
+    const DeviceSceneView& scene, const GpuCamera& curCam, const GpuCamera& prevCam, uint32_t width,
+    uint32_t height, uint32_t pix, uint32_t lIdx, const PrimaryGBuffer::View& gb,
+    const PrimaryGBuffer::View& prevGb, const float* linearMotion, const float* objMotionX,
+    const float* objMotionY, const uint32_t* hitSamples, const typename Policy::ResView& curRes,
+    const typename Policy::ResView& prevRes, uint32_t* neighborPix, uint32_t* visMaskOut,
+    ShadowRayQueue::View shadowQ) {
+    uint8_t gbV = gb.valid[pix];
+    if (!Policy::IsPixelValid(gbV, curRes, pix) || (gbV & kGbFlagConverged) != 0u) {
+        neighborPix[lIdx] = 0xFFFFFFFFu;
+        visMaskOut[lIdx] = 0u;
+        return;
+    }
+
+    float4 pe = gb.posErr[pix];
+    Point3f curP(pe.x, pe.y, pe.z);
+    Normal3f curNg = DecodeOctNormal(gb.octFrames[pix].x);
+
+    uint32_t prevPix = 0u;
+    bool usedDynMotion = false;
+    bool prevValid =
+        ReprojectRestirPixel(curCam, prevCam, curP, pix, width, height, linearMotion, objMotionX,
+                             objMotionY, hitSamples, &prevPix, &usedDynMotion);
+    if (prevValid) {
+        prevValid = Policy::AcceptTemporalNeighbor(scene, curCam, prevCam, gb, pix, curP, curNg,
+                                                   prevGb, prevPix, prevRes, usedDynMotion);
+    }
+
+    if (!prevValid) {
+        neighborPix[lIdx] = 0xFFFFFFFFu;
+        visMaskOut[lIdx] = 0u;
+        return;
+    }
+
+    neighborPix[lIdx] = prevPix;
+    uint32_t mask = 0u;
+    Vec3f tmpWi(0.0f);
+    float tmpTMax = 0.0f;
+    Point3f tmpOrig(0.0f);
+    float tmpJac = 1.0f;
+
+    float4 prevPe = prevGb.posErr[prevPix];
+    Point3f prevP(prevPe.x, prevPe.y, prevPe.z);
+
+    if (Policy::HasValidSample(curRes, pix, false)) {
+        float pHatPrevC = Policy::EvalShiftedTarget(scene, prevGb, prevPix, prevP, curP, curRes,
+                                                    pix, &tmpWi, &tmpTMax, &tmpOrig, &tmpJac);
+        if (pHatPrevC > 0.0f) {
+            mask |= 1u;
+            float prevTime = prevGb.metalCoatTime[prevPix].w;
+            PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), lIdx * 2u + 0u,
+                          prevTime);
+        }
+    }
+
+    if (Policy::HasValidSample(prevRes, prevPix, false)) {
+        float pHatCurP = Policy::EvalShiftedTarget(scene, gb, pix, curP, prevP, prevRes, prevPix,
+                                                   &tmpWi, &tmpTMax, &tmpOrig, &tmpJac);
+        if (pHatCurP > 0.0f) {
+            mask |= 2u;
+            float curTime = gb.metalCoatTime[pix].w;
+            PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), lIdx * 2u + 1u,
+                          curTime);
+        }
+    }
+
+    visMaskOut[lIdx] = mask;
+}
+
+template <typename Policy>
+__device__ __forceinline__ void RestirTemporalCombineImpl(
+    const DeviceSceneView& scene, uint32_t sampleIdx, uint32_t pix, uint32_t lIdx,
+    const PrimaryGBuffer::View& gb, const PrimaryGBuffer::View& prevGb,
+    const typename Policy::ResView& curRes, const typename Policy::ResView& prevRes,
+    typename Policy::ResView outRes, const uint32_t* neighborPix, const uint32_t* visMaskIn,
+    const uint8_t* occluded) {
+    uint8_t gbV = gb.valid[pix];
+    if (!Policy::IsPixelValid(gbV, curRes, pix)) {
+        Policy::ZeroInvalid(outRes, pix);
+        return;
+    }
+    if ((gbV & kGbFlagConverged) != 0u) {
+        Policy::CopyConvergedTemporal(curRes, prevRes, outRes, pix);
+        return;
+    }
+
+    uint32_t qPix = neighborPix[lIdx];
+    if (qPix == 0xFFFFFFFFu) {
+        Policy::CopySlot(curRes, pix, outRes, pix);
+        return;
+    }
+
+    uint32_t mC = curRes.M[pix];
+    uint32_t mP =
+        (prevRes.M[qPix] < Policy::kMaxTemporalM) ? prevRes.M[qPix] : Policy::kMaxTemporalM;
+    float fMc = static_cast<float>(mC);
+    float fMp = static_cast<float>(mP);
+
+    float curTarget = Policy::TargetPdf(curRes, pix);
+    float curW = Policy::WeightSum(curRes, pix);
+    float prevTarget = Policy::TargetPdf(prevRes, qPix);
+    float prevW = Policy::WeightSum(prevRes, qPix);
+
+    float4 pe = gb.posErr[pix];
+    Point3f curP(pe.x, pe.y, pe.z);
+    float4 prevPe = prevGb.posErr[qPix];
+    Point3f prevP(prevPe.x, prevPe.y, prevPe.z);
+
+    Vec3f tmpWi(0.0f);
+    float tmpTMax = 0.0f;
+    Point3f tmpOrig(0.0f);
+    uint32_t mask = visMaskIn[lIdx];
+
+    float pHatPrevVisC = 0.0f;
+    float jCurToPrev = 0.0f;
+    if (curW > 0.0f && curTarget > 0.0f && (mask & 1u) != 0u && occluded[lIdx * 2u + 0u] == 0u) {
+        pHatPrevVisC = Policy::EvalShiftedTarget(scene, prevGb, qPix, prevP, curP, curRes, pix,
+                                                 &tmpWi, &tmpTMax, &tmpOrig, &jCurToPrev);
+    }
+
+    float pHatCurVisP = 0.0f;
+    float jPrevToCur = 0.0f;
+    if (prevW > 0.0f && prevTarget > 0.0f && (mask & 2u) != 0u && occluded[lIdx * 2u + 1u] == 0u) {
+        pHatCurVisP = Policy::EvalShiftedTarget(scene, gb, pix, curP, prevP, prevRes, qPix, &tmpWi,
+                                                &tmpTMax, &tmpOrig, &jPrevToCur);
+    }
+
+    float wC = 0.0f;
+    if (curW > 0.0f && curTarget > 0.0f) {
+        float denomC = fMc * curTarget + fMp * pHatPrevVisC * jCurToPrev;
+        float misC = (denomC > 0.0f) ? ((fMc * curTarget) / denomC) : 0.0f;
+        wC = misC * curTarget * curW;
+    }
+
+    float wP = 0.0f;
+    if (prevW > 0.0f && prevTarget > 0.0f && pHatCurVisP > 0.0f && jPrevToCur > 0.0f) {
+        float denomP = fMp * prevTarget + fMc * pHatCurVisP * jPrevToCur;
+        float misP = (denomP > 0.0f) ? ((fMp * prevTarget) / denomP) : 0.0f;
+        wP = misP * pHatCurVisP * jPrevToCur * prevW;
+    }
+
+    float wSum = wC + wP;
+    float uSel = SobolSample1D(sampleIdx, Policy::kTemporalSelDim,
+                               HashCombine(pix, Policy::kTemporalSelSalt));
+    bool pickPrev = (wSum > 0.0f && uSel * wSum < wP);
+    float winTarget = pickPrev ? pHatCurVisP : curTarget;
+    uint32_t mOut = Policy::ClampTemporalOutM(mC + mP);
+
+    if (pickPrev) {
+        Policy::WriteWinner(prevRes, qPix, outRes, pix, wSum, winTarget, mOut);
+    } else {
+        Policy::WriteWinner(curRes, pix, outRes, pix, wSum, winTarget, mOut);
+    }
+}
+
+template <typename Policy>
+__device__ __forceinline__ void
+RestirSpatialPrepImpl(const DeviceSceneView& scene, const Point3f& curCamPos, uint32_t width,
+                      uint32_t height, uint32_t minX, uint32_t maxX, uint32_t minY, uint32_t maxY,
+                      uint32_t sampleIdx, uint32_t passIdx, uint32_t spatialK, uint32_t cx,
+                      uint32_t cy, uint32_t pix, uint32_t lIdx, const PrimaryGBuffer::View& gb,
+                      const typename Policy::ResView& inRes, uint32_t* neighborPix,
+                      uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
+    uint8_t gbV = gb.valid[pix];
+    if (!Policy::IsPixelValid(gbV, inRes, pix) || (gbV & kGbFlagConverged) != 0u) {
+        visMaskOut[lIdx] = 0u;
+        return;
+    }
+
+    float4 cPe = gb.posErr[pix];
+    Point3f cP(cPe.x, cPe.y, cPe.z);
+    Normal3f cNg = DecodeOctNormal(gb.octFrames[pix].x);
+    float cRayTime = gb.metalCoatTime[pix].w;
+
+    uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
+    uint32_t qmcIdx = sampleIdx * 4u + passIdx;
+    float maxDim = static_cast<float>((width > height) ? width : height);
+    float radius = fminf(24.0f, fmaxf(4.0f, 0.08f * maxDim));
+
+    bool hasCenterSample = Policy::HasValidSample(inRes, pix, false);
+
+    Vec3f tmpWi(0.0f);
+    float tmpTMax = 0.0f;
+    Point3f tmpOrig(0.0f);
+    float tmpJac = 1.0f;
+
+    uint32_t kAcc = 0u;
+    uint32_t curVisMask = 0u;
+    uint32_t neighVisMask = 0u;
+    for (uint32_t k = 0u; k < K; ++k) {
+        uint32_t nPix = pix;
+        bool inBounds = SampleSpatialDiskNeighbor<Policy::kClampDiskToBounds>(
+            qmcIdx, Policy::kSpatialDiskDim,
+            HashCombine(pix, k * Policy::kSpatialDiskMul + Policy::kSpatialDiskAdd), cx, cy, radius,
+            minX, maxX, minY, maxY, width, &nPix);
+
+        bool accept =
+            inBounds && (nPix != pix) &&
+            Policy::AcceptSpatialNeighbor(scene, curCamPos, gb, pix, cP, cNg, nPix, inRes);
+
+        uint32_t nSlot = lIdx * K + k;
+        neighborPix[nSlot] = accept ? nPix : 0xFFFFFFFFu;
+        if (!accept) continue;
+
+        ++kAcc;
+        uint32_t visBase = nSlot * 2u;
+        float4 nPe = gb.posErr[nPix];
+        Point3f nP(nPe.x, nPe.y, nPe.z);
+
+        if (hasCenterSample) {
+            float pHatN = Policy::EvalShiftedTarget(scene, gb, nPix, nP, cP, inRes, pix, &tmpWi,
+                                                    &tmpTMax, &tmpOrig, &tmpJac);
+            if (pHatN > 0.0f) {
+                curVisMask |= (1u << k);
+                float nRayTime = gb.metalCoatTime[nPix].w;
+                PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), visBase + 0u,
+                              nRayTime);
+            }
+        }
+        if (Policy::HasValidSample(inRes, nPix, true)) {
+            float pHatC = Policy::EvalShiftedTarget(scene, gb, pix, cP, nP, inRes, nPix, &tmpWi,
+                                                    &tmpTMax, &tmpOrig, &tmpJac);
+            if (pHatC > 0.0f) {
+                neighVisMask |= (1u << k);
+                PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), visBase + 1u,
+                              cRayTime);
+            }
+        }
+    }
+
+    visMaskOut[lIdx] = PackSpatialVisMask(curVisMask, neighVisMask, kAcc);
+}
+
+template <typename Policy>
+__device__ __forceinline__ void
+RestirSpatialCombineImpl(const DeviceSceneView& scene, uint32_t sampleIdx, uint32_t passIdx,
+                         uint32_t spatialK, uint32_t pix, uint32_t lIdx,
+                         const PrimaryGBuffer::View& gb, const typename Policy::ResView& inRes,
+                         typename Policy::ResView outRes, const uint32_t* neighborPix,
+                         const uint32_t* visMaskIn, const uint8_t* occluded) {
+    uint8_t gbV = gb.valid[pix];
+    if (!Policy::IsPixelValid(gbV, inRes, pix)) {
+        Policy::ZeroInvalid(outRes, pix);
+        return;
+    }
+    if ((gbV & kGbFlagConverged) != 0u) {
+        Policy::CopySlot(inRes, pix, outRes, pix);
+        return;
+    }
+
+    uint32_t curVisMask = 0u;
+    uint32_t neighVisMask = 0u;
+    uint32_t kAcc = 0u;
+    UnpackSpatialVisMask(visMaskIn[lIdx], &curVisMask, &neighVisMask, &kAcc);
+    if (kAcc == 0u) {
+        Policy::CopySlot(inRes, pix, outRes, pix);
+        return;
+    }
+
+    uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
+    float fKAcc = static_cast<float>(kAcc);
+    uint32_t mC = inRes.M[pix];
+    float fMc = static_cast<float>((mC > 0u) ? mC : 1u);
+    float fMcPerK = fMc / fKAcc;
+
+    bool hasCenter = Policy::HasValidSample(inRes, pix, false);
+    float curTarget = hasCenter ? Policy::TargetPdf(inRes, pix) : 0.0f;
+    float curW = hasCenter ? Policy::WeightSum(inRes, pix) : 0.0f;
+    hasCenter = hasCenter && (curTarget > 0.0f) && (curW > 0.0f);
+
+    float4 cPe = gb.posErr[pix];
+    Point3f cP(cPe.x, cPe.y, cPe.z);
+
+    Vec3f tmpWi(0.0f);
+    float tmpTMax = 0.0f;
+    Point3f tmpOrig(0.0f);
+
+    float mCanonSum = 0.0f;
+    uint32_t mSum = mC;
+    for (uint32_t k = 0u; k < K; ++k) {
+        uint32_t nSlot = lIdx * K + k;
+        uint32_t nPix = neighborPix[nSlot];
+        if (nPix == 0xFFFFFFFFu) continue;
+        uint32_t mN = inRes.M[nPix];
+        mSum += mN;
+        if (hasCenter) {
+            float pHatVisN = 0.0f;
+            float jCurToN = 0.0f;
+            if ((curVisMask & (1u << k)) != 0u && occluded[nSlot * 2u + 0u] == 0u) {
+                float4 nPe = gb.posErr[nPix];
+                pHatVisN =
+                    Policy::EvalShiftedTarget(scene, gb, nPix, Point3f(nPe.x, nPe.y, nPe.z), cP,
+                                              inRes, pix, &tmpWi, &tmpTMax, &tmpOrig, &jCurToN);
+            }
+            float num = fMcPerK * curTarget;
+            float denom = num + static_cast<float>(mN) * pHatVisN * jCurToN;
+            mCanonSum += (denom > 0.0f) ? (num / denom) : 0.0f;
+        }
+    }
+
+    float wSum = hasCenter ? ((mCanonSum / fKAcc) * curTarget * curW) : 0.0f;
+    uint32_t winSrcPix = pix;
+    bool winIsCenter = true;
+    float winTarget = curTarget;
+
+    for (uint32_t k = 0u; k < K; ++k) {
+        uint32_t nSlot = lIdx * K + k;
+        uint32_t nPix = neighborPix[nSlot];
+        if (nPix == 0xFFFFFFFFu) continue;
+        if ((neighVisMask & (1u << k)) == 0u || occluded[nSlot * 2u + 1u] != 0u) continue;
+        if (!Policy::HasValidSample(inRes, nPix, true)) continue;
+
+        float4 nPe = gb.posErr[nPix];
+        float jNToCur = 0.0f;
+        float pHatVisC =
+            Policy::EvalShiftedTarget(scene, gb, pix, cP, Point3f(nPe.x, nPe.y, nPe.z), inRes, nPix,
+                                      &tmpWi, &tmpTMax, &tmpOrig, &jNToCur);
+        if (pHatVisC > 0.0f && jNToCur > 0.0f) {
+            float numN = static_cast<float>(inRes.M[nPix]) * Policy::TargetPdf(inRes, nPix);
+            float denom = numN + fMcPerK * pHatVisC * jNToCur;
+            float misK = (denom > 0.0f) ? (numN / (fKAcc * denom)) : 0.0f;
+            float wK = misK * pHatVisC * jNToCur * Policy::WeightSum(inRes, nPix);
+            if (wK > 0.0f && isfinite(wK)) {
+                wSum += wK;
+                float uSel = SobolSample1D(
+                    sampleIdx * 4u + passIdx, Policy::kSpatialSelDimBase + (k & 7u),
+                    HashCombine(pix, k * Policy::kSpatialSelMul + Policy::kSpatialSelAdd));
+                if (uSel * wSum < wK) {
+                    winSrcPix = nPix;
+                    winIsCenter = false;
+                    winTarget = pHatVisC;
+                }
+            }
+        }
+    }
+
+    uint32_t mOut = Policy::ClampSpatialOutM(mSum);
+    if (winIsCenter && !hasCenter) {
+        Policy::ZeroEmpty(outRes, pix, mOut);
+        return;
+    }
+    Policy::WriteWinner(inRes, winSrcPix, outRes, pix, wSum, winTarget, mOut);
 }
 
 __global__ __launch_bounds__(128, 6) void PrepareRestirGBufferKernel(
@@ -75,10 +726,7 @@ __global__ __launch_bounds__(128, 6) void PrepareRestirGBufferKernel(
         if (pix < curGb.capacity) curGb.valid[pix] = 0u;
     }
     if (clearGiCur && pix < giCur.capacity) {
-        giCur.valid[pix] = GiReservoirState::kInvalid;
-        giCur.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        giCur.targetPdf[pix] = 0.0f;
-        giCur.M[pix] = 0u;
+        ZeroGiReservoirSlot(giCur, pix);
     }
 }
 
@@ -322,91 +970,10 @@ __global__ __launch_bounds__(128, 3) void ReSTIRTemporalPrepKernel(
     DiReservoirBuffer::View curRes, DiReservoirBuffer::View prevRes, uint32_t* neighborPix,
     uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t pixelCount = width * height;
-    if (pix >= pixelCount) return;
-
-    uint8_t v = gb.valid[pix];
-    if ((v & kGbFlagDiValid) == 0u || (v & kGbFlagConverged) != 0u) {
-        neighborPix[pix] = 0xFFFFFFFFu;
-        visMaskOut[pix] = 0u;
-        return;
-    }
-
-    float4 pe = gb.posErr[pix];
-    Point3f p(pe.x, pe.y, pe.z);
-    Normal3f curNg = DecodeOctNormal(gb.octFrames[pix].x);
-
-    uint32_t prevPix = 0u;
-    bool usedDynMotion = false;
-    bool prevValid =
-        ReprojectRestirPixel(curCam, prevCam, p, pix, width, height, linearMotion, objMotionX,
-                             objMotionY, hitSamples, &prevPix, &usedDynMotion);
-    if (prevValid) {
-        if ((prevGb.valid[prevPix] & kGbFlagDiValid) == 0u ||
-            gb.matId[pix] != prevGb.matId[prevPix]) {
-            prevValid = false;
-        } else {
-            Normal3f prevNg = DecodeOctNormal(prevGb.octFrames[prevPix].x);
-            float4 prevPe = prevGb.posErr[prevPix];
-            Point3f prevP(prevPe.x, prevPe.y, prevPe.z);
-            float depthCur = Length(p - curCam.pos);
-            float depthPrev = Length(prevP - prevCam.pos);
-            if (Dot(curNg, prevNg) <= 0.88f) {
-                prevValid = false;
-            } else if (usedDynMotion) {
-                if (fabsf(depthCur - depthPrev) >= 0.08f * fmaxf(1.0f, depthCur)) {
-                    prevValid = false;
-                }
-            } else {
-                float sceneDiag = ComputeSceneDiag(scene.worldBoundsInvDiag);
-                float distTol = fminf(0.05f * sceneDiag, 0.05f * fmaxf(1.0f, depthCur));
-                if (Length(p - prevP) >= distTol) {
-                    prevValid = false;
-                }
-            }
-        }
-    }
-
-    if (!prevValid) {
-        neighborPix[pix] = 0xFFFFFFFFu;
-        visMaskOut[pix] = 0u;
-        return;
-    }
-
-    neighborPix[pix] = prevPix;
-    uint32_t mask = 0u;
-    Vec3f tmpWi(0.0f);
-    Vec3f tmpContrib(0.0f);
-    float tmpTMax = 0.0f;
-    Point3f tmpOrig(0.0f);
-
-    uint32_t curLight = curRes.lightTypeAndIdx[pix];
-    if (curRes.weightSum[pix] > 0.0f && curLight != 0u) {
-        float pHatPrevC =
-            EvalReSTIRLightSample(scene, prevGb, prevPix, curLight, curRes.sampleUV[pix], &tmpWi,
-                                  &tmpContrib, &tmpTMax, &tmpOrig);
-        if (pHatPrevC > 0.0f) {
-            mask |= 1u;
-            float prevTime = prevGb.metalCoatTime[prevPix].w;
-            PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), pix * 2u + 0u,
-                          prevTime);
-        }
-    }
-
-    uint32_t prevLight = prevRes.lightTypeAndIdx[prevPix];
-    if (prevRes.weightSum[prevPix] > 0.0f && prevLight != 0u) {
-        float pHatCurrP =
-            EvalReSTIRLightSample(scene, gb, pix, prevLight, prevRes.sampleUV[prevPix], &tmpWi,
-                                  &tmpContrib, &tmpTMax, &tmpOrig);
-        if (pHatCurrP > 0.0f) {
-            mask |= 2u;
-            float curTime = gb.metalCoatTime[pix].w;
-            PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), pix * 2u + 1u,
-                          curTime);
-        }
-    }
-
-    visMaskOut[pix] = mask;
+    if (pix >= width * height) return;
+    RestirTemporalPrepImpl<RestirDiReusePolicy>(
+        scene, curCam, prevCam, width, height, pix, pix, gb, prevGb, linearMotion, objMotionX,
+        objMotionY, hitSamples, curRes, prevRes, neighborPix, visMaskOut, shadowQ);
 }
 
 __global__ __launch_bounds__(128, 3) void ReSTIRTemporalCombineKernel(
@@ -420,86 +987,9 @@ __global__ __launch_bounds__(128, 3) void ReSTIRTemporalCombineKernel(
         if (shadowCursor != nullptr) *shadowCursor = 0u;
     }
     if (pix >= pixelCount) return;
-
-    uint8_t v = gb.valid[pix];
-    if ((v & kGbFlagDiValid) == 0u) {
-        ZeroDiReservoirSlot(outRes, pix);
-        return;
-    }
-    if ((v & kGbFlagConverged) != 0u) {
-        CopyDiReservoirSlot(curRes, pix, outRes, pix);
-        return;
-    }
-
-    uint32_t curLight = curRes.lightTypeAndIdx[pix];
-    float2 curUV = curRes.sampleUV[pix];
-    float curW = curRes.weightSum[pix];
-    float curTarget = curRes.targetPdf[pix];
-    uint32_t mC = curRes.M[pix];
-
-    uint32_t prevPix = neighborPix[pix];
-    if (prevPix == 0xFFFFFFFFu) {
-        CopyDiReservoirSlot(curRes, pix, outRes, pix);
-        return;
-    }
-
-    uint32_t mask = visMaskIn[pix];
-    uint32_t mP =
-        (prevRes.M[prevPix] < kRestirMaxTemporalM) ? prevRes.M[prevPix] : kRestirMaxTemporalM;
-    uint32_t prevLight = prevRes.lightTypeAndIdx[prevPix];
-    float2 prevUV = prevRes.sampleUV[prevPix];
-    float prevW = prevRes.weightSum[prevPix];
-    float prevTarget = prevRes.targetPdf[prevPix];
-
-    Vec3f tmpWi(0.0f);
-    Vec3f tmpContrib(0.0f);
-    float tmpTMax = 0.0f;
-    Point3f tmpOrig(0.0f);
-
-    float pHatPrevVisC = 0.0f;
-    if ((mask & 1u) != 0u && occluded[pix * 2u + 0u] == 0u) {
-        pHatPrevVisC = EvalReSTIRLightSample(scene, prevGb, prevPix, curLight, curUV, &tmpWi,
-                                             &tmpContrib, &tmpTMax, &tmpOrig);
-    }
-
-    float pHatCurrVisP = 0.0f;
-    if ((mask & 2u) != 0u && occluded[pix * 2u + 1u] == 0u) {
-        pHatCurrVisP = EvalReSTIRLightSample(scene, gb, pix, prevLight, prevUV, &tmpWi, &tmpContrib,
-                                             &tmpTMax, &tmpOrig);
-    }
-
-    float fMc = static_cast<float>(mC);
-    float fMp = static_cast<float>(mP);
-    float denomC = fMc * curTarget + fMp * pHatPrevVisC;
-    float misC = (denomC > 0.0f) ? ((fMc * curTarget) / denomC) : 0.0f;
-    float wC = misC * curTarget * curW;
-
-    float denomP = fMp * prevTarget + fMc * pHatCurrVisP;
-    float misP = (denomP > 0.0f && pHatCurrVisP > 0.0f) ? ((fMp * prevTarget) / denomP) : 0.0f;
-    float wP = misP * pHatCurrVisP * prevW;
-
-    float wSum = wC + wP;
-    float uSel = SobolSample1D(sampleIdx, 29u, HashCombine(pix, 0x5BF03635u));
-    uint32_t chosen = (wSum > 0.0f && uSel * wSum < wP) ? 1u : 0u;
-
-    uint32_t winLight = chosen ? prevLight : curLight;
-    float2 winUV = chosen ? prevUV : curUV;
-    float winTarget = chosen ? pHatCurrVisP : curTarget;
-
-    if (wSum <= 0.0f || winTarget <= 0.0f || winLight == 0u) {
-        outRes.lightTypeAndIdx[pix] = 0u;
-        outRes.sampleUV[pix] = make_float2(0.0f, 0.0f);
-        outRes.weightSum[pix] = 0.0f;
-        outRes.targetPdf[pix] = 0.0f;
-        outRes.M[pix] = mC + mP;
-        return;
-    }
-
-    outRes.lightTypeAndIdx[pix] = winLight;
-    outRes.sampleUV[pix] = winUV;
-    outRes.weightSum[pix] = wSum / winTarget;
-    outRes.targetPdf[pix] = winTarget;
-    outRes.M[pix] = mC + mP;
+    RestirTemporalCombineImpl<RestirDiReusePolicy>(scene, sampleIdx, pix, pix, gb, prevGb, curRes,
+                                                   prevRes, outRes, neighborPix, visMaskIn,
+                                                   occluded);
 }
 
 __global__ __launch_bounds__(128, 3) void ReSTIRSpatialPrepKernel(
@@ -507,97 +997,10 @@ __global__ __launch_bounds__(128, 3) void ReSTIRSpatialPrepKernel(
     uint32_t passIdx, uint32_t spatialK, PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes,
     uint32_t* neighborPix, uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t pixelCount = width * height;
-    if (pix >= pixelCount) return;
-
-    uint8_t v = gb.valid[pix];
-    if ((v & kGbFlagDiValid) == 0u || (v & kGbFlagConverged) != 0u) {
-        visMaskOut[pix] = 0u;
-        return;
-    }
-
-    uint32_t cx = pix % width;
-    uint32_t cy = pix / width;
-    float4 cPe = gb.posErr[pix];
-    Point3f cP(cPe.x, cPe.y, cPe.z);
-    Normal3f cNg = DecodeOctNormal(gb.octFrames[pix].x);
-    uint32_t cMat = gb.matId[pix];
-    float cDist = Length(cP - curCam.pos);
-    float cRayTime = gb.metalCoatTime[pix].w;
-
-    uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
-    uint32_t qmcIdx = sampleIdx * 4u + passIdx;
-    float maxDim = static_cast<float>((width > height) ? width : height);
-    float radius = fminf(24.0f, fmaxf(4.0f, 0.08f * maxDim));
-
-    uint32_t curLight = inRes.lightTypeAndIdx[pix];
-    float2 curUV = inRes.sampleUV[pix];
-    float curW = inRes.weightSum[pix];
-    bool hasCenterSample = (curW > 0.0f && curLight != 0u);
-
-    Vec3f tmpWi(0.0f);
-    Vec3f tmpContrib(0.0f);
-    float tmpTMax = 0.0f;
-    Point3f tmpOrig(0.0f);
-
-    uint32_t kAcc = 0u;
-    uint32_t curVisMask = 0u;
-    uint32_t neighVisMask = 0u;
-    for (uint32_t k = 0u; k < K; ++k) {
-        Vec2f uDisk = SobolSample2D(qmcIdx, 15u, HashCombine(pix, k * 0x9E3779B9u + 0x94D049BBu));
-        float rad = radius * sqrtf(uDisk.x);
-        float ang = 2.0f * kPi * uDisk.y;
-        int32_t nx = static_cast<int32_t>(cx) + static_cast<int32_t>(rintf(rad * cosf(ang)));
-        int32_t ny = static_cast<int32_t>(cy) + static_cast<int32_t>(rintf(rad * sinf(ang)));
-        if (nx < 0) nx = 0;
-        if (ny < 0) ny = 0;
-        if (nx >= static_cast<int32_t>(width)) nx = static_cast<int32_t>(width) - 1;
-        if (ny >= static_cast<int32_t>(height)) ny = static_cast<int32_t>(height) - 1;
-        uint32_t nPix = static_cast<uint32_t>(ny) * width + static_cast<uint32_t>(nx);
-
-        bool accept =
-            (nPix != pix) && ((gb.valid[nPix] & kGbFlagDiValid) != 0u) && (gb.matId[nPix] == cMat);
-        if (accept) {
-            Normal3f nNg = DecodeOctNormal(gb.octFrames[nPix].x);
-            float4 nPe = gb.posErr[nPix];
-            Point3f nP(nPe.x, nPe.y, nPe.z);
-            float nDist = Length(nP - curCam.pos);
-            if (Dot(cNg, nNg) <= 0.9f || fabsf(cDist - nDist) >= 0.1f * fmaxf(cDist, 0.1f)) {
-                accept = false;
-            }
-        }
-
-        uint32_t nSlot = pix * K + k;
-        neighborPix[nSlot] = accept ? nPix : 0xFFFFFFFFu;
-        if (!accept) continue;
-
-        ++kAcc;
-        uint32_t visBase = nSlot * 2u;
-        if (hasCenterSample) {
-            float pHatN = EvalReSTIRLightSample(scene, gb, nPix, curLight, curUV, &tmpWi,
-                                                &tmpContrib, &tmpTMax, &tmpOrig);
-            if (pHatN > 0.0f) {
-                curVisMask |= (1u << k);
-                float nRayTime = gb.metalCoatTime[nPix].w;
-                PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), visBase + 0u,
-                              nRayTime);
-            }
-        }
-        uint32_t nLight = inRes.lightTypeAndIdx[nPix];
-        if (inRes.weightSum[nPix] > 0.0f && nLight != 0u && inRes.targetPdf[nPix] > 0.0f &&
-            inRes.M[nPix] > 0u) {
-            float pHatC = EvalReSTIRLightSample(scene, gb, pix, nLight, inRes.sampleUV[nPix],
-                                                &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
-            if (pHatC > 0.0f) {
-                neighVisMask |= (1u << k);
-                PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), visBase + 1u,
-                              cRayTime);
-            }
-        }
-    }
-
-    visMaskOut[pix] =
-        (curVisMask & 0xFFu) | ((neighVisMask & 0xFFu) << 8u) | ((kAcc & 0xFFu) << 16u);
+    if (pix >= width * height) return;
+    RestirSpatialPrepImpl<RestirDiReusePolicy>(
+        scene, curCam.pos, width, height, 0u, width, 0u, height, sampleIdx, passIdx, spatialK,
+        pix % width, pix / width, pix, pix, gb, inRes, neighborPix, visMaskOut, shadowQ);
 }
 
 __global__ __launch_bounds__(128, 3) void ReSTIRSpatialCombineKernel(
@@ -611,117 +1014,8 @@ __global__ __launch_bounds__(128, 3) void ReSTIRSpatialCombineKernel(
         if (shadowCursor != nullptr) *shadowCursor = 0u;
     }
     if (pix >= pixelCount) return;
-
-    uint8_t v = gb.valid[pix];
-    if ((v & kGbFlagDiValid) == 0u) {
-        ZeroDiReservoirSlot(outRes, pix);
-        return;
-    }
-    if ((v & kGbFlagConverged) != 0u) {
-        CopyDiReservoirSlot(inRes, pix, outRes, pix);
-        return;
-    }
-
-    uint32_t meta = visMaskIn[pix];
-    uint32_t curVisMask = meta & 0xFFu;
-    uint32_t neighVisMask = (meta >> 8u) & 0xFFu;
-    uint32_t kAcc = (meta >> 16u) & 0xFFu;
-
-    uint32_t curLight = inRes.lightTypeAndIdx[pix];
-    float2 curUV = inRes.sampleUV[pix];
-    float curW = inRes.weightSum[pix];
-    float curTarget = inRes.targetPdf[pix];
-    uint32_t mC = inRes.M[pix];
-
-    if (kAcc == 0u) {
-        CopyDiReservoirSlot(inRes, pix, outRes, pix);
-        return;
-    }
-
-    uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
-    float fKAcc = static_cast<float>(kAcc);
-    float fMc = static_cast<float>((mC > 0u) ? mC : 1u);
-    float fMcPerK = fMc / fKAcc;
-
-    Vec3f tmpWi(0.0f);
-    Vec3f tmpContrib(0.0f);
-    float tmpTMax = 0.0f;
-    Point3f tmpOrig(0.0f);
-
-    float mCanonSum = 0.0f;
-    uint32_t mSum = mC;
-    for (uint32_t k = 0u; k < K; ++k) {
-        uint32_t nSlot = pix * K + k;
-        uint32_t nPix = neighborPix[nSlot];
-        if (nPix == 0xFFFFFFFFu) continue;
-        uint32_t mN = inRes.M[nPix];
-        mSum += mN;
-        if (curW > 0.0f && curTarget > 0.0f) {
-            float pHatVisN = 0.0f;
-            if ((curVisMask & (1u << k)) != 0u && occluded[nSlot * 2u + 0u] == 0u) {
-                pHatVisN = EvalReSTIRLightSample(scene, gb, nPix, curLight, curUV, &tmpWi,
-                                                 &tmpContrib, &tmpTMax, &tmpOrig);
-            }
-            float num = fMcPerK * curTarget;
-            float denom = num + static_cast<float>(mN) * pHatVisN;
-            mCanonSum += (denom > 0.0f) ? (num / denom) : 0.0f;
-        }
-    }
-
-    float wSum =
-        (curW > 0.0f && curTarget > 0.0f) ? ((mCanonSum / fKAcc) * curTarget * curW) : 0.0f;
-    uint32_t winLight = curLight;
-    float2 winUV = curUV;
-    float winTarget = curTarget;
-
-    for (uint32_t k = 0u; k < K; ++k) {
-        uint32_t nSlot = pix * K + k;
-        uint32_t nPix = neighborPix[nSlot];
-        if (nPix == 0xFFFFFFFFu) continue;
-        if ((neighVisMask & (1u << k)) == 0u || occluded[nSlot * 2u + 1u] != 0u) continue;
-        uint32_t nLight = inRes.lightTypeAndIdx[nPix];
-        float nW = inRes.weightSum[nPix];
-        float nTarget = inRes.targetPdf[nPix];
-        uint32_t mN = inRes.M[nPix];
-        if (nW > 0.0f && nLight != 0u && nTarget > 0.0f && mN > 0u) {
-            float2 nUV = inRes.sampleUV[nPix];
-            float pHatVisC = EvalReSTIRLightSample(scene, gb, pix, nLight, nUV, &tmpWi, &tmpContrib,
-                                                   &tmpTMax, &tmpOrig);
-            if (pHatVisC > 0.0f) {
-                float numN = static_cast<float>(mN) * nTarget;
-                float denom = numN + fMcPerK * pHatVisC;
-                float misK = (denom > 0.0f) ? (numN / (fKAcc * denom)) : 0.0f;
-                float wK = misK * pHatVisC * nW;
-                if (wK > 0.0f && isfinite(wK)) {
-                    wSum += wK;
-                    float uSel = SobolSample1D(sampleIdx * 4u + passIdx, 32u + (k & 7u),
-                                               HashCombine(pix, k * 0x9E3779B9u + 0xD1B54A35u));
-                    if (uSel * wSum < wK) {
-                        winLight = nLight;
-                        winUV = nUV;
-                        winTarget = pHatVisC;
-                    }
-                }
-            }
-        }
-    }
-
-    uint32_t mMaxSpatial = kRestirMaxTemporalM * 4u;
-    uint32_t mClamped = (mSum < mMaxSpatial) ? mSum : mMaxSpatial;
-    if (wSum <= 0.0f || winTarget <= 0.0f || winLight == 0u) {
-        outRes.lightTypeAndIdx[pix] = 0u;
-        outRes.sampleUV[pix] = make_float2(0.0f, 0.0f);
-        outRes.weightSum[pix] = 0.0f;
-        outRes.targetPdf[pix] = 0.0f;
-        outRes.M[pix] = mClamped;
-        return;
-    }
-
-    outRes.lightTypeAndIdx[pix] = winLight;
-    outRes.sampleUV[pix] = winUV;
-    outRes.weightSum[pix] = wSum / winTarget;
-    outRes.targetPdf[pix] = winTarget;
-    outRes.M[pix] = mClamped;
+    RestirSpatialCombineImpl<RestirDiReusePolicy>(scene, sampleIdx, passIdx, spatialK, pix, pix, gb,
+                                                  inRes, outRes, neighborPix, visMaskIn, occluded);
 }
 
 __global__ __launch_bounds__(128, 4) void ReSTIRSpatialResolveAndShadeKernel(
@@ -921,10 +1215,7 @@ __global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
     uint8_t gbV = (pix < gb.capacity) ? gb.valid[pix] : 0u;
     if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u) {
         if ((gbV & kGbFlagGiValid) == 0u) {
-            gi.valid[pix] = GiReservoirState::kInvalid;
-            gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            gi.targetPdf[pix] = 0.0f;
-            gi.M[pix] = 0u;
+            ZeroGiReservoirSlot(gi, pix);
         }
         return;
     }
@@ -962,10 +1253,7 @@ __global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
             gi.M[pix] = 1u;
             gi.valid[pix] = GiReservoirState::kHasSample;
         } else {
-            gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            gi.targetPdf[pix] = 0.0f;
-            gi.M[pix] = 1u;
-            gi.valid[pix] = GiReservoirState::kEmpty;
+            ZeroGiReservoirSlot(gi, pix, GiReservoirState::kEmpty, 1u);
         }
         return;
     }
@@ -983,17 +1271,11 @@ __global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
             film.directG[pix] = snap.snapDirG[pix] + dirDiff.y * bounceBeta.y;
             film.directB[pix] = snap.snapDirB[pix] + dirDiff.z * bounceBeta.z;
         }
-        gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        gi.targetPdf[pix] = 0.0f;
-        gi.M[pix] = 1u;
-        gi.valid[pix] = GiReservoirState::kEmpty;
+        ZeroGiReservoirSlot(gi, pix, GiReservoirState::kEmpty, 1u);
         return;
     }
 
-    gi.valid[pix] = GiReservoirState::kInvalid;
-    gi.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    gi.targetPdf[pix] = 0.0f;
-    gi.M[pix] = 0u;
+    ZeroGiReservoirSlot(gi, pix);
 }
 
 __global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
@@ -1005,114 +1287,11 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
     uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= tile.w || ly >= tile.h) return;
-
     uint32_t lIdx = ly * tile.w + lx;
     uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
-
-    uint8_t gbV = gb.valid[pix];
-    if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u ||
-        curRes.valid[pix] == GiReservoirState::kInvalid) {
-        neighborPix[lIdx] = 0xFFFFFFFFu;
-        visMaskOut[lIdx] = 0u;
-        return;
-    }
-
-    float4 pe = gb.posErr[pix];
-    Point3f xv(pe.x, pe.y, pe.z);
-    Normal3f curNg = DecodeOctNormal(gb.octFrames[pix].x);
-    float curRough = gb.albedoRoughU[pix].w;
-    float curMetal = gb.metalCoatTime[pix].x;
-
-    uint32_t prevPix = 0u;
-    bool usedDynMotion = false;
-    bool prevValid =
-        ReprojectRestirPixel(curCam, prevCam, xv, pix, width, height, linearMotion, objMotionX,
-                             objMotionY, hitSamples, &prevPix, &usedDynMotion);
-    if (prevValid) {
-        if ((prevGb.valid[prevPix] & kGbFlagGiValid) == 0u ||
-            prevRes.valid[prevPix] == GiReservoirState::kInvalid) {
-            prevValid = false;
-        } else {
-            Normal3f prevNg = DecodeOctNormal(prevGb.octFrames[prevPix].x);
-            float prevRough = prevGb.albedoRoughU[prevPix].w;
-            float prevMetal = prevGb.metalCoatTime[prevPix].x;
-            float4 prevPe = prevGb.posErr[prevPix];
-            Point3f xvPrev(prevPe.x, prevPe.y, prevPe.z);
-            float depthCur = Length(xv - curCam.pos);
-            float depthPrev = Length(xvPrev - prevCam.pos);
-            float minDot = (curRough < 0.15f) ? 0.95f : 0.85f;
-            float roughTol = fminf(0.25f, 0.05f + 0.5f * fminf(curRough, prevRough));
-            if (Dot(curNg, prevNg) <= minDot || fabsf(curRough - prevRough) > roughTol ||
-                fabsf(curMetal - prevMetal) > 0.25f) {
-                prevValid = false;
-            } else if (usedDynMotion) {
-                if (fabsf(depthCur - depthPrev) >= 0.08f * fmaxf(1.0f, depthCur)) {
-                    prevValid = false;
-                }
-            } else {
-                float sceneDiag = ComputeSceneDiag(scene.worldBoundsInvDiag);
-                if (Length(xv - xvPrev) >= 0.05f * sceneDiag) {
-                    prevValid = false;
-                }
-            }
-        }
-    }
-
-    if (!prevValid) {
-        neighborPix[lIdx] = 0xFFFFFFFFu;
-        visMaskOut[lIdx] = 0u;
-        return;
-    }
-
-    neighborPix[lIdx] = prevPix;
-    uint32_t mask = 0u;
-    Vec3f tmpWi(0.0f);
-    Vec3f tmpContrib(0.0f);
-    float tmpTMax = 0.0f;
-    Point3f tmpOrig(0.0f);
-
-    float4 prevPe = prevGb.posErr[prevPix];
-    Point3f xvPrev(prevPe.x, prevPe.y, prevPe.z);
-
-    if (curRes.valid[pix] == GiReservoirState::kHasSample && curRes.loW[pix].w > 0.0f &&
-        curRes.targetPdf[pix] > 0.0f) {
-        float4 xpC = curRes.xsPad[pix];
-        Point3f xsC(xpC.x, xpC.y, xpC.z);
-        Normal3f nsC = DecodeOctNormal(curRes.nsOct[pix]);
-        float jCurToPrev = ComputeGiShiftJacobian(xvPrev, xv, xsC, nsC);
-        if (jCurToPrev > 0.0f) {
-            float4 lwC = curRes.loW[pix];
-            float pHatPrevC = EvalGiSample(scene, prevGb, prevPix, xsC, Vec3f(lwC.x, lwC.y, lwC.z),
-                                           xpC.w, &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
-            if (pHatPrevC > 0.0f) {
-                mask |= 1u;
-                float prevTime = prevGb.metalCoatTime[prevPix].w;
-                PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), lIdx * 2u + 0u,
-                              prevTime);
-            }
-        }
-    }
-
-    if (prevRes.valid[prevPix] == GiReservoirState::kHasSample && prevRes.loW[prevPix].w > 0.0f &&
-        prevRes.targetPdf[prevPix] > 0.0f) {
-        float4 xpP = prevRes.xsPad[prevPix];
-        Point3f xsP(xpP.x, xpP.y, xpP.z);
-        Normal3f nsP = DecodeOctNormal(prevRes.nsOct[prevPix]);
-        float jPrevToCur = ComputeGiShiftJacobian(xv, xvPrev, xsP, nsP);
-        if (jPrevToCur > 0.0f) {
-            float4 lwP = prevRes.loW[prevPix];
-            float pHatCurP = EvalGiSample(scene, gb, pix, xsP, Vec3f(lwP.x, lwP.y, lwP.z), xpP.w,
-                                          &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
-            if (pHatCurP > 0.0f) {
-                mask |= 2u;
-                float curTime = gb.metalCoatTime[pix].w;
-                PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), lIdx * 2u + 1u,
-                              curTime);
-            }
-        }
-    }
-
-    visMaskOut[lIdx] = mask;
+    RestirTemporalPrepImpl<RestirGiReusePolicy>(
+        scene, curCam, prevCam, width, height, pix, lIdx, gb, prevGb, linearMotion, objMotionX,
+        objMotionY, hitSamples, curRes, prevRes, neighborPix, visMaskOut, shadowQ);
 }
 
 __global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
@@ -1128,123 +1307,11 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
         if (shadowCursor != nullptr) *shadowCursor = 0u;
     }
     if (lx >= tile.w || ly >= tile.h) return;
-
     uint32_t lIdx = ly * tile.w + lx;
     uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
-
-    uint8_t gbV = gb.valid[pix];
-    if ((gbV & kGbFlagGiValid) == 0u || curRes.valid[pix] == GiReservoirState::kInvalid) {
-        outRes.valid[pix] = GiReservoirState::kInvalid;
-        outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        outRes.targetPdf[pix] = 0.0f;
-        outRes.M[pix] = 0u;
-        return;
-    }
-    if ((gbV & kGbFlagConverged) != 0u) {
-        CopyGiReservoirSlot(prevRes, pix, outRes, pix);
-        return;
-    }
-
-    uint32_t qPix = neighborPix[lIdx];
-    if (qPix == 0xFFFFFFFFu) {
-        CopyGiReservoirSlot(curRes, pix, outRes, pix);
-        return;
-    }
-
-    uint32_t mC = curRes.M[pix];
-    uint32_t mP = (prevRes.M[qPix] < kRestirGiMaxM) ? prevRes.M[qPix] : kRestirGiMaxM;
-    float fMc = static_cast<float>(mC);
-    float fMp = static_cast<float>(mP);
-
-    float curTarget =
-        (curRes.valid[pix] == GiReservoirState::kHasSample) ? curRes.targetPdf[pix] : 0.0f;
-    float curW = (curRes.valid[pix] == GiReservoirState::kHasSample) ? curRes.loW[pix].w : 0.0f;
-    float prevTarget =
-        (prevRes.valid[qPix] == GiReservoirState::kHasSample) ? prevRes.targetPdf[qPix] : 0.0f;
-    float prevW =
-        (prevRes.valid[qPix] == GiReservoirState::kHasSample) ? prevRes.loW[qPix].w : 0.0f;
-
-    float4 pe = gb.posErr[pix];
-    Point3f xv(pe.x, pe.y, pe.z);
-    float4 prevPe = prevGb.posErr[qPix];
-    Point3f xvPrev(prevPe.x, prevPe.y, prevPe.z);
-
-    Vec3f tmpWi(0.0f);
-    Vec3f tmpContrib(0.0f);
-    float tmpTMax = 0.0f;
-    Point3f tmpOrig(0.0f);
-    uint32_t mask = visMaskIn[lIdx];
-
-    float pHatPrevVisC = 0.0f;
-    float jCurToPrev = 0.0f;
-    if (curW > 0.0f && curTarget > 0.0f && (mask & 1u) != 0u && occluded[lIdx * 2u + 0u] == 0u) {
-        float4 xpC = curRes.xsPad[pix];
-        Point3f xsC(xpC.x, xpC.y, xpC.z);
-        Normal3f nsC = DecodeOctNormal(curRes.nsOct[pix]);
-        jCurToPrev = ComputeGiShiftJacobian(xvPrev, xv, xsC, nsC);
-        if (jCurToPrev > 0.0f) {
-            float4 lwC = curRes.loW[pix];
-            pHatPrevVisC = EvalGiSample(scene, prevGb, qPix, xsC, Vec3f(lwC.x, lwC.y, lwC.z), xpC.w,
-                                        &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
-        }
-    }
-
-    float pHatCurVisP = 0.0f;
-    float jPrevToCur = 0.0f;
-    if (prevW > 0.0f && prevTarget > 0.0f && (mask & 2u) != 0u && occluded[lIdx * 2u + 1u] == 0u) {
-        float4 xpP = prevRes.xsPad[qPix];
-        Point3f xsP(xpP.x, xpP.y, xpP.z);
-        Normal3f nsP = DecodeOctNormal(prevRes.nsOct[qPix]);
-        jPrevToCur = ComputeGiShiftJacobian(xv, xvPrev, xsP, nsP);
-        if (jPrevToCur > 0.0f) {
-            float4 lwP = prevRes.loW[qPix];
-            pHatCurVisP = EvalGiSample(scene, gb, pix, xsP, Vec3f(lwP.x, lwP.y, lwP.z), xpP.w,
-                                       &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
-        }
-    }
-
-    float wC = 0.0f;
-    if (curW > 0.0f && curTarget > 0.0f) {
-        float denomC = fMc * curTarget + fMp * pHatPrevVisC * jCurToPrev;
-        float misC = (denomC > 0.0f) ? ((fMc * curTarget) / denomC) : 0.0f;
-        wC = misC * curTarget * curW;
-    }
-
-    float wP = 0.0f;
-    if (prevW > 0.0f && prevTarget > 0.0f && pHatCurVisP > 0.0f && jPrevToCur > 0.0f) {
-        float denomP = fMp * prevTarget + fMc * pHatCurVisP * jPrevToCur;
-        float misP = (denomP > 0.0f) ? ((fMp * prevTarget) / denomP) : 0.0f;
-        wP = misP * pHatCurVisP * jPrevToCur * prevW;
-    }
-
-    float wSum = wC + wP;
-    float uSel = SobolSample1D(sampleIdx, 33u, HashCombine(pix, 0x85EBCA6Bu));
-    bool pickPrev = (wSum > 0.0f && uSel * wSum < wP);
-    float winTarget = pickPrev ? pHatCurVisP : curTarget;
-    uint32_t mOut = (mC + mP < kRestirGiMaxM) ? (mC + mP) : kRestirGiMaxM;
-
-    if (wSum <= 0.0f || winTarget <= 0.0f || !isfinite(wSum)) {
-        outRes.valid[pix] = GiReservoirState::kEmpty;
-        outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        outRes.targetPdf[pix] = 0.0f;
-        outRes.M[pix] = mOut;
-        return;
-    }
-
-    if (pickPrev) {
-        outRes.xsPad[pix] = prevRes.xsPad[qPix];
-        float4 lwP = prevRes.loW[qPix];
-        outRes.loW[pix] = make_float4(lwP.x, lwP.y, lwP.z, wSum / winTarget);
-        outRes.nsOct[pix] = prevRes.nsOct[qPix];
-    } else {
-        outRes.xsPad[pix] = curRes.xsPad[pix];
-        float4 lwC = curRes.loW[pix];
-        outRes.loW[pix] = make_float4(lwC.x, lwC.y, lwC.z, wSum / winTarget);
-        outRes.nsOct[pix] = curRes.nsOct[pix];
-    }
-    outRes.targetPdf[pix] = winTarget;
-    outRes.M[pix] = mOut;
-    outRes.valid[pix] = GiReservoirState::kHasSample;
+    RestirTemporalCombineImpl<RestirGiReusePolicy>(scene, sampleIdx, pix, lIdx, gb, prevGb, curRes,
+                                                   prevRes, outRes, neighborPix, visMaskIn,
+                                                   occluded);
 }
 
 __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
@@ -1254,119 +1321,14 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
     uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= tile.w || ly >= tile.h) return;
-
     uint32_t lIdx = ly * tile.w + lx;
-    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
-
-    uint8_t gbV = gb.valid[pix];
-    if ((gbV & kGbFlagGiValid) == 0u || (gbV & kGbFlagConverged) != 0u ||
-        inRes.valid[pix] == GiReservoirState::kInvalid) {
-        visMaskOut[lIdx] = 0u;
-        return;
-    }
-
-    float4 cPe = gb.posErr[pix];
-    Point3f xv(cPe.x, cPe.y, cPe.z);
-    Normal3f cNg = DecodeOctNormal(gb.octFrames[pix].x);
-    float cRough = gb.albedoRoughU[pix].w;
-    float4 cMc = gb.metalCoatTime[pix];
-    float cMetal = cMc.x;
-    float cRayTime = cMc.w;
-    float sceneDiag = ComputeSceneDiag(scene.worldBoundsInvDiag);
-    float distThresh = 0.08f * sceneDiag;
-    float maxDim = static_cast<float>((width > height) ? width : height);
-    float radius = fminf(24.0f, fmaxf(4.0f, 0.08f * maxDim));
-
-    uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
-    uint32_t qmcIdx = sampleIdx * 4u + passIdx;
-
-    bool hasCenterSample = (inRes.valid[pix] == GiReservoirState::kHasSample &&
-                            inRes.loW[pix].w > 0.0f && inRes.targetPdf[pix] > 0.0f);
-    float4 xpC = inRes.xsPad[pix];
-    Point3f xsC(xpC.x, xpC.y, xpC.z);
-    Normal3f nsC = DecodeOctNormal(inRes.nsOct[pix]);
-    float4 lwC = inRes.loW[pix];
-    Vec3f loC(lwC.x, lwC.y, lwC.z);
-
-    Vec3f tmpWi(0.0f);
-    Vec3f tmpContrib(0.0f);
-    float tmpTMax = 0.0f;
-    Point3f tmpOrig(0.0f);
-
-    uint32_t kAcc = 0u;
-    uint32_t curVisMask = 0u;
-    uint32_t neighVisMask = 0u;
-    for (uint32_t k = 0u; k < K; ++k) {
-        Vec2f uDisk = SobolSample2D(qmcIdx, 18u, HashCombine(pix, k * 0x9E3779B9u + 73u));
-        float rad = radius * sqrtf(uDisk.x);
-        float ang = 2.0f * kPi * uDisk.y;
-        int32_t nx =
-            static_cast<int32_t>(tile.x + lx) + static_cast<int32_t>(rintf(rad * cosf(ang)));
-        int32_t ny =
-            static_cast<int32_t>(tile.y + ly) + static_cast<int32_t>(rintf(rad * sinf(ang)));
-        bool inTile =
-            (nx >= static_cast<int32_t>(tile.x) && nx < static_cast<int32_t>(tile.x + tile.w) &&
-             ny >= static_cast<int32_t>(tile.y) && ny < static_cast<int32_t>(tile.y + tile.h));
-
-        uint32_t qPix =
-            inTile ? (static_cast<uint32_t>(ny) * width + static_cast<uint32_t>(nx)) : pix;
-        bool accept = inTile && (qPix != pix) && ((gb.valid[qPix] & kGbFlagGiValid) != 0u) &&
-                      (inRes.valid[qPix] != GiReservoirState::kInvalid);
-        Point3f xvQ(0.0f);
-        if (accept) {
-            float4 nPe = gb.posErr[qPix];
-            xvQ = Point3f(nPe.x, nPe.y, nPe.z);
-            Normal3f nNg = DecodeOctNormal(gb.octFrames[qPix].x);
-            float nRough = gb.albedoRoughU[qPix].w;
-            float nMetal = gb.metalCoatTime[qPix].x;
-            float minDot = (cRough < 0.15f) ? 0.95f : 0.85f;
-            float roughTol = fminf(0.25f, 0.05f + 0.5f * fminf(cRough, nRough));
-            if (Dot(cNg, nNg) <= minDot || fabsf(cRough - nRough) > roughTol ||
-                fabsf(cMetal - nMetal) > 0.25f || Length(xv - xvQ) >= distThresh) {
-                accept = false;
-            }
-        }
-
-        uint32_t nSlot = lIdx * K + k;
-        neighborPix[nSlot] = accept ? qPix : 0xFFFFFFFFu;
-        if (!accept) continue;
-
-        ++kAcc;
-        uint32_t visBase = nSlot * 2u;
-        if (hasCenterSample) {
-            float jCurToQ = ComputeGiShiftJacobian(xvQ, xv, xsC, nsC);
-            if (jCurToQ > 0.0f) {
-                float pHatQ = EvalGiSample(scene, gb, qPix, xsC, loC, xpC.w, &tmpWi, &tmpContrib,
-                                           &tmpTMax, &tmpOrig);
-                if (pHatQ > 0.0f) {
-                    curVisMask |= (1u << k);
-                    float nRayTime = gb.metalCoatTime[qPix].w;
-                    PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), visBase + 0u,
-                                  nRayTime);
-                }
-            }
-        }
-        if (inRes.valid[qPix] == GiReservoirState::kHasSample && inRes.loW[qPix].w > 0.0f &&
-            inRes.targetPdf[qPix] > 0.0f && inRes.M[qPix] > 0u) {
-            float4 xpQ = inRes.xsPad[qPix];
-            Point3f xsQ(xpQ.x, xpQ.y, xpQ.z);
-            Normal3f nsQ = DecodeOctNormal(inRes.nsOct[qPix]);
-            float jQToCur = ComputeGiShiftJacobian(xv, xvQ, xsQ, nsQ);
-            if (jQToCur > 0.0f) {
-                float4 lwQ = inRes.loW[qPix];
-                float pHatC = EvalGiSample(scene, gb, pix, xsQ, Vec3f(lwQ.x, lwQ.y, lwQ.z), xpQ.w,
-                                           &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
-                if (pHatC > 0.0f) {
-                    neighVisMask |= (1u << k);
-                    PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), visBase + 1u,
-                                  cRayTime);
-                }
-            }
-        }
-    }
-
-    visMaskOut[lIdx] =
-        (curVisMask & 0xFFu) | ((neighVisMask & 0xFFu) << 8u) | ((kAcc & 0xFFu) << 16u);
+    uint32_t cx = tile.x + lx;
+    uint32_t cy = tile.y + ly;
+    uint32_t pix = cy * width + cx;
+    RestirSpatialPrepImpl<RestirGiReusePolicy>(scene, Point3f(0.0f), width, height, tile.x,
+                                               tile.x + tile.w, tile.y, tile.y + tile.h, sampleIdx,
+                                               passIdx, spatialK, cx, cy, pix, lIdx, gb, inRes,
+                                               neighborPix, visMaskOut, shadowQ);
 }
 
 __global__ __launch_bounds__(128, 3) void RestirGiSpatialCombineKernel(
@@ -1381,141 +1343,11 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialCombineKernel(
         if (shadowCursor != nullptr) *shadowCursor = 0u;
     }
     if (lx >= tile.w || ly >= tile.h) return;
-
     uint32_t lIdx = ly * tile.w + lx;
     uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
-
-    uint8_t gbV = gb.valid[pix];
-    if ((gbV & kGbFlagGiValid) == 0u || inRes.valid[pix] == GiReservoirState::kInvalid) {
-        outRes.valid[pix] = GiReservoirState::kInvalid;
-        outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        outRes.targetPdf[pix] = 0.0f;
-        outRes.M[pix] = 0u;
-        return;
-    }
-    if ((gbV & kGbFlagConverged) != 0u) {
-        CopyGiReservoirSlot(inRes, pix, outRes, pix);
-        return;
-    }
-
-    uint32_t meta = visMaskIn[lIdx];
-    uint32_t curVisMask = meta & 0xFFu;
-    uint32_t neighVisMask = (meta >> 8u) & 0xFFu;
-    uint32_t kAcc = (meta >> 16u) & 0xFFu;
-    if (kAcc == 0u) {
-        CopyGiReservoirSlot(inRes, pix, outRes, pix);
-        return;
-    }
-
-    uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
-    float fKAcc = static_cast<float>(kAcc);
-    uint32_t mC = inRes.M[pix];
-    float fMc = static_cast<float>((mC > 0u) ? mC : 1u);
-    float fMcPerK = fMc / fKAcc;
-
-    bool hasCenter = (inRes.valid[pix] == GiReservoirState::kHasSample && inRes.loW[pix].w > 0.0f &&
-                      inRes.targetPdf[pix] > 0.0f);
-    float curTarget = hasCenter ? inRes.targetPdf[pix] : 0.0f;
-    float curW = hasCenter ? inRes.loW[pix].w : 0.0f;
-
-    float4 cPe = gb.posErr[pix];
-    Point3f xv(cPe.x, cPe.y, cPe.z);
-    float4 xpC = inRes.xsPad[pix];
-    Point3f xsC(xpC.x, xpC.y, xpC.z);
-    Normal3f nsC = DecodeOctNormal(inRes.nsOct[pix]);
-    float4 lwC = inRes.loW[pix];
-    Vec3f loC(lwC.x, lwC.y, lwC.z);
-
-    Vec3f tmpWi(0.0f);
-    Vec3f tmpContrib(0.0f);
-    float tmpTMax = 0.0f;
-    Point3f tmpOrig(0.0f);
-
-    float mCanonSum = 0.0f;
-    uint32_t mSum = mC;
-    for (uint32_t k = 0u; k < K; ++k) {
-        uint32_t nSlot = lIdx * K + k;
-        uint32_t qPix = neighborPix[nSlot];
-        if (qPix == 0xFFFFFFFFu) continue;
-        uint32_t mN = inRes.M[qPix];
-        mSum += mN;
-        if (hasCenter) {
-            float pHatVisN = 0.0f;
-            float jCurToQ = 0.0f;
-            if ((curVisMask & (1u << k)) != 0u && occluded[nSlot * 2u + 0u] == 0u) {
-                float4 nPe = gb.posErr[qPix];
-                jCurToQ = ComputeGiShiftJacobian(Point3f(nPe.x, nPe.y, nPe.z), xv, xsC, nsC);
-                if (jCurToQ > 0.0f) {
-                    pHatVisN = EvalGiSample(scene, gb, qPix, xsC, loC, xpC.w, &tmpWi, &tmpContrib,
-                                            &tmpTMax, &tmpOrig);
-                }
-            }
-            float num = fMcPerK * curTarget;
-            float denom = num + static_cast<float>(mN) * pHatVisN * jCurToQ;
-            mCanonSum += (denom > 0.0f) ? (num / denom) : 0.0f;
-        }
-    }
-
-    float wSum = hasCenter ? ((mCanonSum / fKAcc) * curTarget * curW) : 0.0f;
-    uint32_t winSrcPix = pix;
-    bool winIsCenter = true;
-    float winTarget = curTarget;
-
-    for (uint32_t k = 0u; k < K; ++k) {
-        uint32_t nSlot = lIdx * K + k;
-        uint32_t qPix = neighborPix[nSlot];
-        if (qPix == 0xFFFFFFFFu) continue;
-        if ((neighVisMask & (1u << k)) == 0u || occluded[nSlot * 2u + 1u] != 0u) continue;
-        if (inRes.valid[qPix] != GiReservoirState::kHasSample || inRes.loW[qPix].w <= 0.0f ||
-            inRes.targetPdf[qPix] <= 0.0f || inRes.M[qPix] == 0u) {
-            continue;
-        }
-        float4 nPe = gb.posErr[qPix];
-        Point3f xvQ(nPe.x, nPe.y, nPe.z);
-        float4 xpQ = inRes.xsPad[qPix];
-        Point3f xsQ(xpQ.x, xpQ.y, xpQ.z);
-        Normal3f nsQ = DecodeOctNormal(inRes.nsOct[qPix]);
-        float jQToCur = ComputeGiShiftJacobian(xv, xvQ, xsQ, nsQ);
-        if (jQToCur <= 0.0f) continue;
-
-        float4 lwQ = inRes.loW[qPix];
-        float pHatVisC = EvalGiSample(scene, gb, pix, xsQ, Vec3f(lwQ.x, lwQ.y, lwQ.z), xpQ.w,
-                                      &tmpWi, &tmpContrib, &tmpTMax, &tmpOrig);
-        if (pHatVisC > 0.0f) {
-            float fMn = static_cast<float>(inRes.M[qPix]);
-            float numN = fMn * inRes.targetPdf[qPix];
-            float denom = numN + fMcPerK * pHatVisC * jQToCur;
-            float misK = (denom > 0.0f) ? (numN / (fKAcc * denom)) : 0.0f;
-            float wK = misK * pHatVisC * jQToCur * lwQ.w;
-            if (wK > 0.0f && isfinite(wK)) {
-                wSum += wK;
-                float uSel = SobolSample1D(sampleIdx * 4u + passIdx, 40u + (k & 7u),
-                                           HashCombine(pix, k * 0x85EBCA6Bu + 0x9E3779B9u));
-                if (uSel * wSum < wK) {
-                    winSrcPix = qPix;
-                    winIsCenter = false;
-                    winTarget = pHatVisC;
-                }
-            }
-        }
-    }
-
-    uint32_t mOut = (mSum < kRestirGiMaxM) ? mSum : kRestirGiMaxM;
-    if (wSum <= 0.0f || winTarget <= 0.0f || !isfinite(wSum) || (winIsCenter && !hasCenter)) {
-        outRes.valid[pix] = GiReservoirState::kEmpty;
-        outRes.loW[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        outRes.targetPdf[pix] = 0.0f;
-        outRes.M[pix] = mOut;
-        return;
-    }
-
-    outRes.xsPad[pix] = inRes.xsPad[winSrcPix];
-    float4 lwW = inRes.loW[winSrcPix];
-    outRes.loW[pix] = make_float4(lwW.x, lwW.y, lwW.z, wSum / winTarget);
-    outRes.nsOct[pix] = inRes.nsOct[winSrcPix];
-    outRes.targetPdf[pix] = winTarget;
-    outRes.M[pix] = mOut;
-    outRes.valid[pix] = GiReservoirState::kHasSample;
+    RestirSpatialCombineImpl<RestirGiReusePolicy>(scene, sampleIdx, passIdx, spatialK, pix, lIdx,
+                                                  gb, inRes, outRes, neighborPix, visMaskIn,
+                                                  occluded);
 }
 
 __global__ __launch_bounds__(128, 4) void RestirGiApplyKernel(

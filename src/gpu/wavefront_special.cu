@@ -77,6 +77,103 @@ __device__ __noinline__ void ResolveLayeredTopTextures(const DeviceSceneView& sc
     *matOut = mat;
 }
 
+struct LayeredMaterialHit {
+    GpuMaterial topMat;
+    GpuMaterial botMat;
+    GpuMaterialExt botExt;
+    Point3f p;
+    float errDist;
+    Vec3f wo;
+    uint32_t dpduOct;
+    Normal3f ng;
+    uint32_t botId;
+    Normal3f ns;
+    bool hasTangent;
+    bool botHasExt;
+    bool botThinTrans;
+    bool layeredTransGlass;
+};
+
+__device__ __forceinline__ bool
+LoadLayeredMaterialHit(const DeviceSceneView& scene, const MaterialEvalQueue::View& q, uint32_t i,
+                       uint32_t matId, uint32_t matIdFlags, uint32_t bounceCtrl,
+                       bool includeSssThinTrans, LayeredMaterialHit* out) {
+    out->p = Point3f(q.px[i], q.py[i], q.pz[i]);
+    out->errDist = q.errDist[i];
+    out->wo = DecodeOctUnit(q.woOct[i]);
+    out->ng = DecodeOctNormal(q.ngOct[i]);
+    out->ns = DecodeOctNormal(q.nsOct[i]);
+    Vec2f uv(q.uvX[i], q.uvY[i]);
+    float4 uvGrad = LoadMaterialUvGrad(q, i);
+    out->hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
+    out->dpduOct = out->hasTangent ? q.dpduOct[i] : 0u;
+
+    ResolveLayeredTopTextures(scene, matId, matIdFlags, uv, uvGrad, out->ng, &out->topMat, &out->ns,
+                              &out->dpduOct);
+    if (q.procResolved != nullptr && (out->topMat.flags & kMatFlagProcedural) != 0u) {
+        ApplyResolvedProcMatDev(q.procResolved[i], &out->topMat, nullptr);
+    }
+
+    out->botId = 0xFFFFFFFFu;
+    out->botHasExt = false;
+    ResolveLayeredBottomMaterial(scene, out->topMat, uv, uvGrad, out->ns, &out->botId, &out->botMat,
+                                 &out->botExt, &out->botHasExt);
+    if (q.procResolved != nullptr && (out->topMat.flags & kMatFlagProcedural) != 0u) {
+        const GpuResolvedProcMat& rp = q.procResolved[i];
+        if ((rp.channelMask & (1u << 0u)) != 0u) {
+            out->botMat.albedo =
+                (rp.albedoReplace != 0u) ? rp.albedo : (out->botMat.albedo * rp.albedo);
+        }
+    }
+    const MaterialType botType = static_cast<MaterialType>(out->botMat.type);
+    const bool botIsTranslucent = (botType == MaterialType::kTranslucent);
+    out->botThinTrans =
+        botIsTranslucent || (includeSssThinTrans && botType == MaterialType::kSubsurface) ||
+        (botType == MaterialType::kPrincipled && out->botHasExt &&
+         (out->botExt.diffuseTransmissionWeight > 1e-5f || out->botExt.subsurfaceWeight > 1e-5f));
+    ApplyVertexColorModulation(q, i, &out->botMat, botIsTranslucent);
+
+    if (q.pathState != nullptr && IsPathRegularizationEnabled(bounceCtrl)) {
+        uint32_t curPs = q.pathState[i];
+        ApplyPathRegularization(&out->topMat, bounceCtrl, curPs);
+        ApplyPathRegularization(&out->botMat, bounceCtrl, curPs);
+    }
+
+    out->layeredTransGlass = (botType == MaterialType::kGlass);
+    if (!out->layeredTransGlass) {
+        if ((out->topMat.flags & kMatFlagSingleSided) != 0u && !out->botThinTrans &&
+            Dot(out->ng, out->wo) < 0.0f) {
+            return false;
+        }
+        if (Dot(out->ng, out->wo) < 0.0f) out->ng = -out->ng;
+        if (Dot(out->ns, out->wo) < 0.0f) out->ns = -out->ns;
+    } else if (Dot(out->ng, out->ns) < 0.0f) {
+        out->ns = -out->ns;
+    }
+    return true;
+}
+
+__device__ __forceinline__ LayeredSpecCall
+BuildLayeredSpecCall(const DeviceSceneView& scene, const GpuMaterial& topMat, uint32_t matId,
+                     GpuMaterial* botMat, uint32_t botId, const GpuMaterialExt* botExt,
+                     float heroLambda, uint32_t layerSeed, uint32_t topMedMatId, int nSamples) {
+    const GpuMaterial* specBotPtr = botMat;
+    if (static_cast<MaterialType>(botMat->type) == MaterialType::kLayered) {
+        specBotPtr = ResolveLayeredInnerBottomPtr(*botMat, scene.materials, botMat);
+    }
+    return LayeredSpecCall{&scene,
+                           &topMat,
+                           matId,
+                           specBotPtr,
+                           botId,
+                           botExt,
+                           heroLambda,
+                           layerSeed,
+                           topMedMatId,
+                           nSamples,
+                           kDefaultLayeredMaxDepth};
+}
+
 __device__ __noinline__ bool
 SampleLayeredNeeLight(const DeviceSceneView& scene, const Point3f& p, float errDist,
                       const Vec3f& wo, const Normal3f& ng, const Normal3f& ns,
@@ -116,61 +213,13 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredNeeKernel(
         }
 
         uint32_t pix = q.pixelIdx[i];
-        Point3f p(q.px[i], q.py[i], q.pz[i]);
-        float errDist = q.errDist[i];
-        Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
-        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
-        Vec2f uv(q.uvX[i], q.uvY[i]);
-        float4 uvGrad = LoadMaterialUvGrad(q, i);
-        bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
-        uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
-
-        GpuMaterial mat{};
-        ResolveLayeredTopTextures(scene, matId, matIdFlags, uv, uvGrad, ng, &mat, &ns, &dpduOct);
-        if (q.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
-            ApplyResolvedProcMatDev(q.procResolved[i], &mat, nullptr);
+        LayeredMaterialHit lh{};
+        if (!LoadLayeredMaterialHit(scene, q, i, matId, matIdFlags, film.bounceCtrl, false, &lh)) {
+            continue;
         }
-
-        uint32_t botId = 0xFFFFFFFFu;
-        GpuMaterial botMat{};
-        GpuMaterialExt botExt{};
-        bool botHasExt = false;
-        ResolveLayeredBottomMaterial(scene, mat, uv, uvGrad, ns, &botId, &botMat, &botExt,
-                                     &botHasExt);
-        if (q.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
-            const GpuResolvedProcMat& rp = q.procResolved[i];
-            if ((rp.channelMask & (1u << 0u)) != 0u) {
-                botMat.albedo = (rp.albedoReplace != 0u) ? rp.albedo : (botMat.albedo * rp.albedo);
-            }
-        }
-        bool botIsTranslucent =
-            (static_cast<MaterialType>(botMat.type) == MaterialType::kTranslucent);
-        bool botThinTrans =
-            botIsTranslucent ||
-            (static_cast<MaterialType>(botMat.type) == MaterialType::kPrincipled && botHasExt &&
-             (botExt.diffuseTransmissionWeight > 1e-5f || botExt.subsurfaceWeight > 1e-5f));
-        ApplyVertexColorModulation(q, i, &botMat, botIsTranslucent);
-
         if ((matIdFlags & kMatFlagPrimaryAov) != 0u) {
-            AccumulatePrimaryMaterialAov(film, pix, botMat.albedo, ns, wo, mat.roughness,
-                                         botMat.metallic);
-        }
-        if (q.pathState != nullptr && IsPathRegularizationEnabled(film.bounceCtrl)) {
-            uint32_t curPs = q.pathState[i];
-            ApplyPathRegularization(&mat, film.bounceCtrl, curPs);
-            ApplyPathRegularization(&botMat, film.bounceCtrl, curPs);
-        }
-
-        bool layeredTransGlass = (static_cast<MaterialType>(botMat.type) == MaterialType::kGlass);
-        if (!layeredTransGlass) {
-            if ((mat.flags & kMatFlagSingleSided) != 0u && !botThinTrans && Dot(ng, wo) < 0.0f) {
-                continue;
-            }
-            if (Dot(ng, wo) < 0.0f) ng = -ng;
-            if (Dot(ns, wo) < 0.0f) ns = -ns;
-        } else {
-            if (Dot(ng, ns) < 0.0f) ns = -ns;
+            AccumulatePrimaryMaterialAov(film, pix, lh.botMat.albedo, lh.ns, lh.wo,
+                                         lh.topMat.roughness, lh.botMat.metallic);
         }
 
         uint32_t basePair = 4u + depth * 8u;
@@ -180,27 +229,28 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredNeeKernel(
         float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
         float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
 
-        uint8_t layeredNeeVis = layeredTransGlass
+        uint8_t layeredNeeVis = lh.layeredTransGlass
                                     ? static_cast<uint8_t>(kVisGlossy | kVisTransmission)
                                     : static_cast<uint8_t>(kVisGlossy | kVisDiffuse);
         uint32_t layeredObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
         UnifiedNeeSample nee{};
-        if (!SampleLayeredNeeLight(scene, p, errDist, wo, ng, ns, layeredTransGlass, botThinTrans,
-                                   sampleKey, basePair, seed, film.samplerCfg, kSpectral, rayTime,
-                                   kSpectral ? heroLambda : 0.0f, &nee, layeredNeeVis,
-                                   layeredObjId)) {
+        if (!SampleLayeredNeeLight(
+                scene, lh.p, lh.errDist, lh.wo, lh.ng, lh.ns, lh.layeredTransGlass, lh.botThinTrans,
+                sampleKey, basePair, seed, film.samplerCfg, kSpectral, rayTime,
+                kSpectral ? heroLambda : 0.0f, &nee, layeredNeeVis, layeredObjId)) {
             continue;
         }
 
-        float cosSurf = fabsf(Dot(ns, nee.wi));
+        float cosSurf = fabsf(Dot(lh.ns, nee.wi));
         if (cosSurf <= 0.0f) continue;
 
-        float cosSt = cosSurf * ((!layeredTransGlass && !botThinTrans && Dot(ns, nee.wi) > 0.0f)
-                                     ? ShadowTerminatorTerm(ng, ns, nee.wi)
-                                     : 1.0f);
-        Frame frame =
-            hasTangent ? Frame::FromZAndTangent(ns, DecodeOctUnit(dpduOct)) : Frame::FromZ(ns);
-        Vec3f woLocal = frame.ToLocal(wo);
+        float cosSt =
+            cosSurf * ((!lh.layeredTransGlass && !lh.botThinTrans && Dot(lh.ns, nee.wi) > 0.0f)
+                           ? ShadowTerminatorTerm(lh.ng, lh.ns, nee.wi)
+                           : 1.0f);
+        Frame frame = lh.hasTangent ? Frame::FromZAndTangent(lh.ns, DecodeOctUnit(lh.dpduOct))
+                                    : Frame::FromZ(lh.ns);
+        Vec3f woLocal = frame.ToLocal(lh.wo);
         Vec3f wiLocal = frame.ToLocal(nee.wi);
 
         MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
@@ -211,39 +261,27 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredNeeKernel(
         Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
 
         uint8_t layeredNeeSym = (wiLocal.z * woLocal.z < 0.0f)
-                                    ? (botThinTrans ? kLpeTransmitDiffuse : kLpeTransmitGlossy)
+                                    ? (lh.botThinTrans ? kLpeTransmitDiffuse : kLpeTransmitGlossy)
                                     : kLpeReflectGlossy;
         uint32_t layerSeed = HashCombine(seed, sampleIdx * 0x9E3779B9u + 0x7F4A7C15u);
         if constexpr (kSpectral) {
             float betaW = (q.betaW != nullptr) ? q.betaW[i] : 0.0f;
             float4 beta4 = MakeBeta4(beta, betaW);
-            const GpuMaterial* specBotPtr = &botMat;
-            if (static_cast<MaterialType>(botMat.type) == MaterialType::kLayered) {
-                specBotPtr = ResolveLayeredInnerBottomPtr(botMat, scene.materials, &botMat);
-            }
-            LayeredSpecCall call{&scene,
-                                 &mat,
-                                 matId,
-                                 specBotPtr,
-                                 botId,
-                                 botHasExt ? &botExt : nullptr,
-                                 heroLambda,
-                                 layerSeed,
-                                 topMedMatId,
-                                 kDefaultLayeredSamples,
-                                 kDefaultLayeredMaxDepth};
+            LayeredSpecCall call = BuildLayeredSpecCall(
+                scene, lh.topMat, matId, &lh.botMat, lh.botId, lh.botHasExt ? &lh.botExt : nullptr,
+                heroLambda, layerSeed, topMedMatId, kDefaultLayeredSamples);
             SpectralBsdfEval lr = EvalLayeredBsdfSpectral4Impl(&call, woLocal, wiLocal);
             PushNeeShadowSpectral4(scene, shadowQ, nee, beta4, lr.f4, lr.pdf, cosSt, surfDepth,
                                    indirectClamp, pix, rayTime, heroLambda, medRef, film.passFilm,
                                    q.pathState, i, layeredNeeSym);
         } else {
-            if (static_cast<MaterialType>(botMat.type) == MaterialType::kLayered) {
+            if (static_cast<MaterialType>(lh.botMat.type) == MaterialType::kLayered) {
                 continue;
             }
             float eta1 = ResolveIncidentEtaFast(topMedMatId, scene.materials);
-            LayeredEvalCtx lctx{&mat,
-                                &botMat,
-                                botHasExt ? &botExt : nullptr,
+            LayeredEvalCtx lctx{&lh.topMat,
+                                &lh.botMat,
+                                lh.botHasExt ? &lh.botExt : nullptr,
                                 scene.dielectricELut,
                                 scene.dielectricEAvgLut,
                                 scene.sheenLtcLut,
@@ -374,14 +412,25 @@ __global__ __launch_bounds__(128, 2) void SampleLayeredBounceKernel(
         }
 
         uint32_t pix = q.pixelIdx[i];
-        Point3f p(q.px[i], q.py[i], q.pz[i]);
-        float errDist = q.errDist[i];
-        Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
-        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
+        LayeredMaterialHit lh{};
+        if (!LoadLayeredMaterialHit(scene, q, i, matId, matIdFlags, bounceCtrl, true, &lh)) {
+            continue;
+        }
+        const Point3f& p = lh.p;
+        const float errDist = lh.errDist;
+        const Vec3f& wo = lh.wo;
+        const Normal3f& ng = lh.ng;
+        const Normal3f& ns = lh.ns;
+        const GpuMaterial& mat = lh.topMat;
+        GpuMaterial& botMat = lh.botMat;
+        const uint32_t botId = lh.botId;
+        const GpuMaterialExt& botExt = lh.botExt;
+        const bool botHasExt = lh.botHasExt;
+        const bool botThinTrans = lh.botThinTrans;
+        const bool layeredTransGlass = lh.layeredTransGlass;
+        const bool enteringGlass = !layeredTransGlass || (Dot(ng, wo) > 0.0f);
+
         Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
-        Vec2f uv(q.uvX[i], q.uvY[i]);
-        GpuMaterial mat = scene.materials[matId];
         MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
         uint32_t topMedMatId = LoadTopDielectricMatIdRef(medRef, scene.materials);
         float coneWidth = (q.coneWidth != nullptr) ? q.coneWidth[i] : 0.0f;
@@ -395,54 +444,8 @@ __global__ __launch_bounds__(128, 2) void SampleLayeredBounceKernel(
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
 
-        const bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
-        uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
-        float4 uvGrad = LoadMaterialUvGrad(q, i);
-        ResolveLayeredTopTextures(scene, matId, matIdFlags, uv, uvGrad, ng, &mat, &ns, &dpduOct);
-        if (q.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
-            ApplyResolvedProcMatDev(q.procResolved[i], &mat, nullptr);
-        }
-
-        uint32_t botId = 0xFFFFFFFFu;
-        GpuMaterial botMat{};
-        GpuMaterialExt botExt{};
-        bool botHasExt = false;
-        ResolveLayeredBottomMaterial(scene, mat, uv, uvGrad, ns, &botId, &botMat, &botExt,
-                                     &botHasExt);
-        if (q.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
-            const GpuResolvedProcMat& rp = q.procResolved[i];
-            if ((rp.channelMask & (1u << 0u)) != 0u) {
-                botMat.albedo = (rp.albedoReplace != 0u) ? rp.albedo : (botMat.albedo * rp.albedo);
-            }
-        }
-        ApplyVertexColorModulation(
-            q, i, &botMat, static_cast<MaterialType>(botMat.type) == MaterialType::kTranslucent);
-        if (q.pathState != nullptr && IsPathRegularizationEnabled(bounceCtrl)) {
-            uint32_t curPs = q.pathState[i];
-            ApplyPathRegularization(&mat, bounceCtrl, curPs);
-            ApplyPathRegularization(&botMat, bounceCtrl, curPs);
-        }
-
-        const MaterialType botType = static_cast<MaterialType>(botMat.type);
-        const bool botThinTrans =
-            (botType == MaterialType::kTranslucent) || (botType == MaterialType::kSubsurface) ||
-            (botType == MaterialType::kPrincipled && botHasExt &&
-             (botExt.diffuseTransmissionWeight > 1e-5f || botExt.subsurfaceWeight > 1e-5f));
-        bool layeredTransGlass = (botType == MaterialType::kGlass);
-        bool enteringGlass = true;
-        if (!layeredTransGlass) {
-            if ((mat.flags & kMatFlagSingleSided) != 0u && !botThinTrans && Dot(ng, wo) < 0.0f) {
-                continue;
-            }
-            if (Dot(ng, wo) < 0.0f) ng = -ng;
-            if (Dot(ns, wo) < 0.0f) ns = -ns;
-        } else {
-            if (Dot(ng, ns) < 0.0f) ns = -ns;
-            enteringGlass = (Dot(ng, wo) > 0.0f);
-        }
-
-        Frame frame =
-            hasTangent ? Frame::FromZAndTangent(ns, DecodeOctUnit(dpduOct)) : Frame::FromZ(ns);
+        Frame frame = lh.hasTangent ? Frame::FromZAndTangent(ns, DecodeOctUnit(lh.dpduOct))
+                                    : Frame::FromZ(ns);
         Vec3f woLocal = frame.ToLocal(wo);
 
         Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, samplerCfg);
@@ -453,21 +456,9 @@ __global__ __launch_bounds__(128, 2) void SampleLayeredBounceKernel(
         float4 newBeta4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         uint32_t layerSeed = HashCombine(seed, sampleIdx * 0x9E3779B9u + 0x517CC1B7u);
         if constexpr (kSpectral) {
-            const GpuMaterial* specBotPtr = &botMat;
-            if (static_cast<MaterialType>(botMat.type) == MaterialType::kLayered) {
-                specBotPtr = ResolveLayeredInnerBottomPtr(botMat, scene.materials, &botMat);
-            }
-            LayeredSpecCall call{&scene,
-                                 &mat,
-                                 matId,
-                                 specBotPtr,
-                                 botId,
-                                 botHasExt ? &botExt : nullptr,
-                                 heroLambda,
-                                 layerSeed,
-                                 topMedMatId,
-                                 1,
-                                 kDefaultLayeredMaxDepth};
+            LayeredSpecCall call = BuildLayeredSpecCall(scene, mat, matId, &botMat, botId,
+                                                        botHasExt ? &botExt : nullptr, heroLambda,
+                                                        layerSeed, topMedMatId, 1);
             SpectralLayeredSample sbs =
                 SampleLayeredBsdfSpectral4Impl(&call, woLocal, uBsdf, uChoice);
             bs = sbs.bs;
@@ -550,24 +541,8 @@ __global__ __launch_bounds__(128, 4) void ResolveMixMaterialsKernel(
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
 
-        for (int mixDepth = 0;
-             mixDepth < 4 &&
-             static_cast<MaterialType>(scene.materials[matId].type) == MaterialType::kMix;
-             ++mixDepth) {
-            GpuMaterialExt mixExt = scene.materialExt[matId];
-            float wMix = Clamp(mixExt.mixAmount, 0.0f, 1.0f);
-            if (mixExt.mixAmountTexId >= 0 &&
-                static_cast<uint32_t>(mixExt.mixAmountTexId) < scene.textureCount) {
-                float4 mixGrad = LoadMaterialUvGrad(q, i);
-                wMix = Clamp(wMix * SampleTexGradDev(scene, mixExt.mixAmountTexId, q.uvX[i],
-                                                     q.uvY[i], mixGrad)
-                                        .x,
-                             0.0f, 1.0f);
-            }
-            float uMix = SampleQmc1D(
-                sampleKey, basePair * 2u + 10u + static_cast<uint32_t>(mixDepth), seed, samplerCfg);
-            matId = (uMix < wMix) ? mixExt.mixMatId1 : mixExt.mixMatId0;
-        }
+        matId =
+            ResolveMixMaterialIdQmcDev(scene, q, i, matId, sampleKey, basePair, seed, samplerCfg);
         q.matIdFlags[i] = (matIdFlags & ~kMatIdMask) | (matId & kMatIdMask);
     }
 }
@@ -589,26 +564,8 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
 
-        for (int mixDepth = 0;
-             mixDepth < 4 &&
-             static_cast<MaterialType>(scene.materials[matId].type) == MaterialType::kMix;
-             ++mixDepth) {
-            if (scene.materialExt == nullptr) break;
-            GpuMaterialExt mixExt = scene.materialExt[matId];
-            float wMix = Clamp(mixExt.mixAmount, 0.0f, 1.0f);
-            if (mixExt.mixAmountTexId >= 0 &&
-                static_cast<uint32_t>(mixExt.mixAmountTexId) < scene.textureCount) {
-                float4 mixGrad = LoadMaterialUvGrad(q, i);
-                wMix = Clamp(wMix * SampleTexGradDev(scene, mixExt.mixAmountTexId, q.uvX[i],
-                                                     q.uvY[i], mixGrad)
-                                        .x,
-                             0.0f, 1.0f);
-            }
-            float uMix =
-                SampleQmc1D(sampleKey, basePair * 2u + 10u + static_cast<uint32_t>(mixDepth), seed,
-                            film.samplerCfg);
-            matId = (uMix < wMix) ? mixExt.mixMatId1 : mixExt.mixMatId0;
-        }
+        matId = ResolveMixMaterialIdQmcDev(scene, q, i, matId, sampleKey, basePair, seed,
+                                           film.samplerCfg);
 
         auto mType = static_cast<MaterialType>(scene.materials[matId].type);
         if ((matIdFlags & kMatFlagPrimaryAov) != 0u) {
@@ -675,50 +632,13 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
         bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
         uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
 
-        if (scene.textureCount > 0u) {
-            float4 uvGrad = LoadMaterialUvGrad(q, i);
-            float toksvigVar = 0.0f;
-            if (mat.normalTexId >= 0 || mat.bumpTexId >= 0 ||
-                (matExtPtr != nullptr && matExtPtr->coatNormalTexId >= 0)) {
-                toksvigVar = ApplySurfaceNormalAndBump(scene, mat, matExtPtr, matIdFlags, uv,
-                                                       uvGrad, ng, dpduOct, &ns);
-            }
-            if (mat.albedoTexId >= 0 &&
-                static_cast<uint32_t>(mat.albedoTexId) < scene.textureCount) {
-                float4 t = SampleTexGradDev(scene, mat.albedoTexId, uv.x, uv.y, uvGrad);
-                mat.albedo *= Vec3f(t.x, t.y, t.z);
-                if (static_cast<MaterialType>(mat.type) == MaterialType::kTranslucent) {
-                    mat.k *= Vec3f(t.x, t.y, t.z);
-                }
-            }
-            if (mat.specularTexId >= 0 &&
-                static_cast<uint32_t>(mat.specularTexId) < scene.textureCount) {
-                float4 t = SampleTexGradDev(scene, mat.specularTexId, uv.x, uv.y, uvGrad);
-                mat.specular *= Vec3f(t.x, t.y, t.z);
-            }
-            ApplyRoughMetalTexture(scene, uv, uvGrad, &mat);
-            if (matExtPtr != nullptr) {
-                ApplyMaterialExtTextures(scene, matExtPtr, uv, uvGrad, ns, &mat,
-                                         hasTangent ? &dpduOct : nullptr, &matExtLoc);
-            }
-            if (toksvigVar > 0.0f) {
-                ApplyToksvigRoughness(toksvigVar, &mat);
-            }
+        Vec3f procEmit = EvalMaterialTexturesAndProc<BsdfCategoryMode::kSpecial>(
+            scene, q, i, matId, matIdFlags, uv, ng, &mat, &ns, &dpduOct, &matExtLoc);
+        if (procEmit.x >= 0.0f) {
+            matExtLoc.emissionColor = (Luminance(matExtLoc.emissionColor) > 0.0f)
+                                          ? (matExtLoc.emissionColor * procEmit)
+                                          : procEmit;
         }
-        if (q.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
-            Vec3f procEmit(-1.0f, -1.0f, -1.0f);
-            const GpuResolvedProcMat rp = q.procResolved[i];
-            ApplyResolvedProcMatDev(rp, &mat, &procEmit);
-            if (mType == MaterialType::kMirror && (rp.channelMask & (1u << 0u)) != 0u) {
-                mat.specular = (rp.albedoReplace != 0u) ? rp.albedo : (mat.specular * rp.albedo);
-            }
-            if (procEmit.x >= 0.0f) {
-                matExtLoc.emissionColor = (Luminance(matExtLoc.emissionColor) > 0.0f)
-                                              ? (matExtLoc.emissionColor * procEmit)
-                                              : procEmit;
-            }
-        }
-        ApplyVertexColorModulation(q, i, &mat, mType == MaterialType::kTranslucent);
         if ((matIdFlags & kMatFlagFromAreaLight) == 0u && matExtLoc.emissionScale > 0.0f &&
             Luminance(matExtLoc.emissionColor) > 0.0f) {
             uint32_t emitPs = (q.pathState != nullptr) ? q.pathState[i] : 0u;

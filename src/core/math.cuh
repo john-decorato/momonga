@@ -1270,18 +1270,7 @@ PBRT_HD Point3f OffsetRayOrigin(const Point3f& p, const Vec3f& pError, const Nor
     return OffsetRayOriginDist(p, d, n, w);
 }
 
-// Octahedral unit-vector 32-bit encoding (2x int16 quantized in [-1, 1])
-PBRT_HD uint32_t EncodeOctUnit(const Vec3f& vIn) {
-    float len2 = LengthSquared(vIn);
-    if (!(len2 > 1e-20f)) {
-        // Fallback unit +Z -> (0, 0)
-        return 0u;
-    }
-#if defined(__CUDA_ARCH__)
-    Vec3f v = vIn * rsqrtf(len2);
-#else
-    Vec3f v = vIn * (1.0f / sqrtf(len2));
-#endif
+PBRT_HD float2 OctProjectUnit(const Vec3f& v) {
     float l1 = fabsf(v.x) + fabsf(v.y) + fabsf(v.z);
     float invL1 = (l1 > 0.0f) ? (1.0f / l1) : 1.0f;
     float ox = v.x * invL1;
@@ -1292,8 +1281,53 @@ PBRT_HD uint32_t EncodeOctUnit(const Vec3f& vIn) {
         ox = nx;
         oy = ny;
     }
-    int ix = static_cast<int>(rintf(Clamp(ox, -1.0f, 1.0f) * 32767.0f));
-    int iy = static_cast<int>(rintf(Clamp(oy, -1.0f, 1.0f) * 32767.0f));
+    return make_float2(Clamp(ox, -1.0f, 1.0f), Clamp(oy, -1.0f, 1.0f));
+}
+
+PBRT_HD float2 EncodeOctUnitFloat2(const Vec3f& vIn) {
+    float len2 = LengthSquared(vIn);
+    if (!(len2 > 1e-20f)) {
+        return make_float2(0.0f, 0.0f);
+    }
+#if defined(__CUDA_ARCH__)
+    Vec3f v = vIn * rsqrtf(len2);
+#else
+    Vec3f v = vIn * (1.0f / sqrtf(len2));
+#endif
+    return OctProjectUnit(v);
+}
+
+PBRT_HD Vec3f DecodeOctUnitFloat2(float2 enc) {
+    float ox = Clamp(enc.x, -1.0f, 1.0f);
+    float oy = Clamp(enc.y, -1.0f, 1.0f);
+    float oz = 1.0f - fabsf(ox) - fabsf(oy);
+    if (oz < 0.0f) {
+        float nx = (1.0f - fabsf(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
+        float ny = (1.0f - fabsf(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
+        ox = nx;
+        oy = ny;
+    }
+    Vec3f v(ox, oy, oz);
+#if defined(__CUDA_ARCH__)
+    return v * rsqrtf(fmaxf(LengthSquared(v), 1e-20f));
+#else
+    return Normalize(v);
+#endif
+}
+
+PBRT_HD uint32_t EncodeOctUnit(const Vec3f& vIn) {
+    float len2 = LengthSquared(vIn);
+    if (!(len2 > 1e-20f)) {
+        return 0u;
+    }
+#if defined(__CUDA_ARCH__)
+    Vec3f v = vIn * rsqrtf(len2);
+#else
+    Vec3f v = vIn * (1.0f / sqrtf(len2));
+#endif
+    float2 enc = OctProjectUnit(v);
+    int ix = static_cast<int>(rintf(enc.x * 32767.0f));
+    int iy = static_cast<int>(rintf(enc.y * 32767.0f));
     uint32_t ux = static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(ix)));
     uint32_t uy = static_cast<uint32_t>(static_cast<uint16_t>(static_cast<int16_t>(iy)));
     return ux | (uy << 16u);
@@ -1306,21 +1340,8 @@ PBRT_HD uint32_t EncodeOctUnit(const Normal3f& nIn) {
 PBRT_HD Vec3f DecodeOctUnit(uint32_t packed) {
     int16_t ix = static_cast<int16_t>(packed & 0xFFFFu);
     int16_t iy = static_cast<int16_t>((packed >> 16u) & 0xFFFFu);
-    float ox = Clamp(static_cast<float>(ix) * (1.0f / 32767.0f), -1.0f, 1.0f);
-    float oy = Clamp(static_cast<float>(iy) * (1.0f / 32767.0f), -1.0f, 1.0f);
-    float oz = 1.0f - fabsf(ox) - fabsf(oy);
-    if (oz < 0.0f) {
-        float nx = (1.0f - fabsf(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
-        float ny = (1.0f - fabsf(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
-        ox = nx;
-        oy = ny;
-    }
-#if defined(__CUDA_ARCH__)
-    Vec3f v(ox, oy, oz);
-    return v * rsqrtf(fmaxf(LengthSquared(v), 1e-20f));
-#else
-    return Normalize(Vec3f(ox, oy, oz));
-#endif
+    return DecodeOctUnitFloat2(make_float2(static_cast<float>(ix) * (1.0f / 32767.0f),
+                                           static_cast<float>(iy) * (1.0f / 32767.0f)));
 }
 
 PBRT_HD Normal3f DecodeOctNormal(uint32_t packed) {

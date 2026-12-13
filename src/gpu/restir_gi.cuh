@@ -32,31 +32,18 @@ struct GiReservoirBuffer {
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
-        xsPad.Resize(cap);
-        loW.Resize(cap);
-        targetPdf.Resize(cap);
-        nsOct.Resize(cap);
-        M.Resize(cap);
-        valid.Resize(cap);
+        ResizeBuffers(cap, xsPad, loW, targetPdf, nsOct, M, valid);
         Zero();
     }
 
     void Zero() {
         if (capacity == 0u) return;
-        xsPad.Zero();
-        loW.Zero();
-        targetPdf.Zero();
-        nsOct.Zero();
-        M.Zero();
-        valid.Zero();
+        ZeroBuffers(xsPad, loW, targetPdf, nsOct, M, valid);
     }
 
     void ZeroAsync(cudaStream_t stream) {
         if (capacity == 0u) return;
-        valid.ZeroAsync(stream);
-        M.ZeroAsync(stream);
-        targetPdf.ZeroAsync(stream);
-        loW.ZeroAsync(stream);
+        ZeroBuffersAsync(stream, xsPad, loW, targetPdf, nsOct, M, valid);
     }
 
     struct View {
@@ -84,25 +71,13 @@ struct GiSnapshotBuffer {
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
-        snapR.Resize(cap);
-        snapG.Resize(cap);
-        snapB.Resize(cap);
-        snapDirR.Resize(cap);
-        snapDirG.Resize(cap);
-        snapDirB.Resize(cap);
-        bounceBetaPdf.Resize(cap);
+        ResizeBuffers(cap, snapR, snapG, snapB, snapDirR, snapDirG, snapDirB, bounceBetaPdf);
         Zero();
     }
 
     void Zero() {
         if (capacity == 0u) return;
-        snapR.Zero();
-        snapG.Zero();
-        snapB.Zero();
-        snapDirR.Zero();
-        snapDirG.Zero();
-        snapDirB.Zero();
-        bounceBetaPdf.Zero();
+        ZeroBuffers(snapR, snapG, snapB, snapDirR, snapDirG, snapDirB, bounceBetaPdf);
     }
 
     struct CaptureView {

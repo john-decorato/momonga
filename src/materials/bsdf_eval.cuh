@@ -1601,14 +1601,11 @@ PBRT_HD_NOINLINE BSDFSample SamplePrincipledUberBSDF(
     return s;
 }
 
-// ---------------------------------------------------------------------------
-// Generic Dispatchers (used by host/unit tests)
-// ---------------------------------------------------------------------------
 PBRT_HD Vec3f EvalBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi,
                        float* pdfOut = nullptr, const GpuMaterialExt* matExt = nullptr,
                        const float* dielectricELut = nullptr,
                        const float* dielectricEAvgLut = nullptr, const float* sheenLtcLut = nullptr,
-                       float eta1 = 1.0f) {
+                       float eta1 = 1.0f, float etaI = -1.0f, float etaT = -1.0f) {
     auto cat = static_cast<MaterialCategory>(mat.category);
     if (cat == MaterialCategory::kMatte) {
         return EvalMatteBSDF(mat, wo, wi, pdfOut, eta1);
@@ -1621,23 +1618,23 @@ PBRT_HD Vec3f EvalBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi,
         if (type == MaterialType::kHair) return EvalHairBSDF(mat, wo, wi, pdfOut, 0.0f, matExt);
         if (type == MaterialType::kInterface) return EvalInterfaceBSDF(pdfOut);
         if (type == MaterialType::kPrincipled && matExt != nullptr) {
-            return EvalPrincipledUberBSDF(mat, *matExt, wo, wi, pdfOut, -1.0f, -1.0f,
-                                          dielectricELut, dielectricEAvgLut, sheenLtcLut, eta1);
+            return EvalPrincipledUberBSDF(mat, *matExt, wo, wi, pdfOut, etaI, etaT, dielectricELut,
+                                          dielectricEAvgLut, sheenLtcLut, eta1);
         }
         if (type == MaterialType::kLayered || type == MaterialType::kPrincipled) {
             return EvalGlossyBSDF(mat, wo, wi, pdfOut, matExt, sheenLtcLut, 1.0f, eta1);
         }
         return EvalMatteBSDF(mat, wo, wi, pdfOut, eta1);
     }
-    return EvalGlassMirrorBSDF(mat, wo, wi, pdfOut, -1.0f, -1.0f, dielectricELut,
-                               dielectricEAvgLut);
+    return EvalGlassMirrorBSDF(mat, wo, wi, pdfOut, etaI, etaT, dielectricELut, dielectricEAvgLut);
 }
 
 PBRT_HD BSDFSample SampleBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec2f& u,
                               float uChoice, const GpuMaterialExt* matExt = nullptr,
                               const float* dielectricELut = nullptr,
                               const float* dielectricEAvgLut = nullptr,
-                              const float* sheenLtcLut = nullptr, float eta1 = 1.0f) {
+                              const float* sheenLtcLut = nullptr, float eta1 = 1.0f,
+                              float etaI = -1.0f, float etaT = -1.0f) {
     auto cat = static_cast<MaterialCategory>(mat.category);
     if (cat == MaterialCategory::kMatte) {
         return SampleMatteBSDF(mat, wo, u, uChoice, eta1);
@@ -1650,7 +1647,7 @@ PBRT_HD BSDFSample SampleBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec
         if (type == MaterialType::kHair) return SampleHairBSDF(mat, wo, u, uChoice, 0.0f, matExt);
         if (type == MaterialType::kInterface) return SampleInterfaceBSDF(wo);
         if (type == MaterialType::kPrincipled && matExt != nullptr) {
-            return SamplePrincipledUberBSDF(mat, *matExt, wo, u, uChoice, -1.0f, -1.0f,
+            return SamplePrincipledUberBSDF(mat, *matExt, wo, u, uChoice, etaI, etaT,
                                             dielectricELut, dielectricEAvgLut, sheenLtcLut, eta1);
         }
         if (type == MaterialType::kLayered || type == MaterialType::kPrincipled) {
@@ -1658,7 +1655,7 @@ PBRT_HD BSDFSample SampleBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec
         }
         return SampleMatteBSDF(mat, wo, u, uChoice, eta1);
     }
-    return SampleGlassMirrorBSDF(mat, wo, u, uChoice, -1.0f, -1.0f, dielectricELut,
+    return SampleGlassMirrorBSDF(mat, wo, u, uChoice, etaI, etaT, dielectricELut,
                                  dielectricEAvgLut);
 }
 

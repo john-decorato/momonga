@@ -125,51 +125,8 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     }
 
     uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
-    if (scene.textureCount > 0u) {
-        float4 uvGrad = LoadMaterialUvGrad(q, i);
-        auto sampleTexGrad = [&](int32_t texId, float u, float v) -> float4 {
-            return SampleTexGradDev(scene, texId, u, v, uvGrad);
-        };
-        const GpuMaterialExt* extTex = getMatExt();
-        float toksvigVar = 0.0f;
-        if (mat.normalTexId >= 0 || mat.bumpTexId >= 0 ||
-            (extTex != nullptr && extTex->coatNormalTexId >= 0)) {
-            toksvigVar = ApplySurfaceNormalAndBump(scene, mat, extTex, matIdFlags, uv, uvGrad, ng,
-                                                   dpduOct, &ns);
-        }
-
-        if (mat.albedoTexId >= 0 && static_cast<uint32_t>(mat.albedoTexId) < scene.textureCount) {
-            float4 texel = sampleTexGrad(mat.albedoTexId, uv.x, uv.y);
-            Vec3f texCol(texel.x, texel.y, texel.z);
-            mat.albedo *= texCol;
-            if constexpr (kCategoryMode == BsdfCategoryMode::kMatte) {
-                if (isTranslucent) {
-                    mat.k *= texCol;
-                }
-            }
-        }
-        ApplyRoughMetalTexture(scene, uv, uvGrad, &mat, kCategoryMode == BsdfCategoryMode::kMatte);
-        if constexpr (kCategoryMode != BsdfCategoryMode::kMatte) {
-            if (mat.specularTexId >= 0 &&
-                static_cast<uint32_t>(mat.specularTexId) < scene.textureCount) {
-                float4 texel = sampleTexGrad(mat.specularTexId, uv.x, uv.y);
-                Vec3f specCol(texel.x, texel.y, texel.z);
-                mat.specular *= specCol;
-                if constexpr (kCategoryMode == BsdfCategoryMode::kGlassMirror) {
-                    if (static_cast<MaterialType>(mat.type) == MaterialType::kMirror) {
-                        mat.albedo *= specCol;
-                    }
-                }
-            }
-        }
-        if (extTex != nullptr) {
-            ApplyMaterialExtTextures(scene, extTex, uv, uvGrad, ns, &mat,
-                                     hasTangent ? &dpduOct : nullptr, nullptr);
-        }
-        if (toksvigVar > 0.0f) {
-            ApplyToksvigRoughness(toksvigVar, &mat);
-        }
-    }
+    Vec3f procEmit = EvalMaterialTexturesAndProc<kCategoryMode>(scene, q, i, matId, matIdFlags, uv,
+                                                                ng, &mat, &ns, &dpduOct);
     Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
     float betaW = (q.betaW != nullptr) ? q.betaW[i] : 0.0f;
     float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
@@ -179,18 +136,6 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     uint32_t depthState =
         (q.rayDepthState != nullptr) ? q.rayDepthState[i] : PackRayDepthState(depth, 0u);
     uint32_t surfDepth = UnpackSurfaceDepth(depthState);
-    Vec3f procEmit(-1.0f, -1.0f, -1.0f);
-    if (q.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
-        const GpuResolvedProcMat rp = q.procResolved[i];
-        ApplyResolvedProcMatDev(rp, &mat, &procEmit);
-        if constexpr (kCategoryMode == BsdfCategoryMode::kGlassMirror) {
-            if (static_cast<MaterialType>(mat.type) == MaterialType::kMirror &&
-                (rp.channelMask & (1u << 0u)) != 0u) {
-                mat.specular = (rp.albedoReplace != 0u) ? rp.albedo : (mat.specular * rp.albedo);
-            }
-        }
-    }
-    ApplyVertexColorModulation(q, i, &mat, isTranslucent);
     if constexpr (kCategoryMode == BsdfCategoryMode::kMatte) {
         if ((mat.flags & kMatFlagUnlit) != 0u) {
             if ((matIdFlags & kMatFlagPrimaryAov) != 0u) {
@@ -625,7 +570,8 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     }
 }
 
-__global__ __launch_bounds__(128, 3) void EvalMatteKernel(
+template <BsdfCategoryMode kCategoryMode>
+__global__ __launch_bounds__(128, 3) void EvalMaterialKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, const GuidingCell* guidingCells,
@@ -639,14 +585,15 @@ __global__ __launch_bounds__(128, 3) void EvalMatteKernel(
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         if (IsPrimaryShadowCatcherItem(scene, q, i)) continue;
-        ShadeMaterialItem<BsdfCategoryMode::kMatte, false>(
-            i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ,
-            film, unusedGb, RestirBounceFlags::kNone, unusedGi, guidingCells, guidingPaths,
-            enableSmsCaustics);
+        ShadeMaterialItem<kCategoryMode, false>(i, scene, q, depth, sampleIdx, maxDepth,
+                                                rrStartDepth, indirectClamp, nextRays, shadowQ,
+                                                film, unusedGb, RestirBounceFlags::kNone, unusedGi,
+                                                guidingCells, guidingPaths, enableSmsCaustics);
     }
 }
 
-__global__ __launch_bounds__(128, 3) void EvalMatteRestirKernel(
+template <BsdfCategoryMode kCategoryMode>
+__global__ __launch_bounds__(128, 3) void EvalMaterialRestirKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
     int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
     ShadowRayQueue::View shadowQ, FilmBuffer::View film, PrimaryGBuffer::View restirGb,
@@ -659,47 +606,7 @@ __global__ __launch_bounds__(128, 3) void EvalMatteRestirKernel(
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         if (IsPrimaryShadowCatcherItem(scene, q, i)) continue;
-        ShadeMaterialItem<BsdfCategoryMode::kMatte, true>(
-            i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ,
-            film, restirGb, restirFlags, giCap, guidingCells, guidingPaths, enableSmsCaustics);
-    }
-}
-
-__global__ __launch_bounds__(128, 3) void EvalGlossyKernel(
-    DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
-    int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
-    ShadowRayQueue::View shadowQ, FilmBuffer::View film, const GuidingCell* guidingCells,
-    GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics) {
-    uint32_t rawCount = *q.count;
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
-    if (count == 0u) return;
-
-    PrimaryGBuffer::View unusedGb{};
-    GiSnapshotBuffer::CaptureView unusedGi{};
-    uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        if (IsPrimaryShadowCatcherItem(scene, q, i)) continue;
-        ShadeMaterialItem<BsdfCategoryMode::kGlossy, false>(
-            i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ,
-            film, unusedGb, RestirBounceFlags::kNone, unusedGi, guidingCells, guidingPaths,
-            enableSmsCaustics);
-    }
-}
-
-__global__ __launch_bounds__(128, 3) void EvalGlossyRestirKernel(
-    DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
-    int maxDepth, int rrStartDepth, float indirectClamp, RayQueue::View nextRays,
-    ShadowRayQueue::View shadowQ, FilmBuffer::View film, PrimaryGBuffer::View restirGb,
-    RestirBounceFlags restirFlags, GiSnapshotBuffer::CaptureView giCap,
-    const GuidingCell* guidingCells, GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics) {
-    uint32_t rawCount = *q.count;
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
-    if (count == 0u) return;
-
-    uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        if (IsPrimaryShadowCatcherItem(scene, q, i)) continue;
-        ShadeMaterialItem<BsdfCategoryMode::kGlossy, true>(
+        ShadeMaterialItem<kCategoryMode, true>(
             i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ,
             film, restirGb, restirFlags, giCap, guidingCells, guidingPaths, enableSmsCaustics);
     }
@@ -901,23 +808,16 @@ PBRT_D void FillProcHitTriGeomInline(const TriGeom* triGeom, const TriShading* t
     ctx->curv = meanCurv;
 
     bool isTwoLevel = (packedInst != 0xFFFFFFFFu && instances != nullptr);
-    uint32_t cid = 0u;
+    uint32_t aoInstId = 0u;
     float o2w[12];
     if (isTwoLevel) {
         const GpuInstance inst = instances[packedInst];
-        cid = inst.instanceId;
+        aoInstId = inst.instanceId;
         ctx->hasInst = 1u;
-        if (InstanceHasMotionKeys(motionRes, cid)) {
-            EvalInstanceMotionMats(motionRes, cid, rayTime, o2w, ctx->w2o);
-        } else {
-            for (int k = 0; k < 12; ++k) {
-                o2w[k] = inst.objToWorld[k];
-                ctx->w2o[k] = inst.worldToObj[k];
-            }
-        }
+        LoadInstanceMats(inst, motionRes, rayTime, o2w, ctx->w2o);
         ctx->objNg = TransformNormalInvT3x4(o2w, ctx->ng);
     }
-    ctx->ao = LookupProceduralTriAoDev(procRes, tg.origTriIdx, cid, isTwoLevel, b1, b2);
+    ctx->ao = LookupProceduralTriAoDev(procRes, tg.origTriIdx, aoInstId, isTwoLevel, b1, b2);
 
     Vec3f e1 = e01;
     Vec3f e2 = e02;
@@ -1026,7 +926,7 @@ void LaunchEvalMatte(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::Vi
                      FilmBuffer::View film, const GuidingCell* guidingCells,
                      GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics,
                      cudaStream_t stream) {
-    EvalMatteKernel<<<grid, kBlockSize, 0, stream>>>(
+    EvalMaterialKernel<BsdfCategoryMode::kMatte><<<grid, kBlockSize, 0, stream>>>(
         scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ, film,
         guidingCells, guidingPaths, enableSmsCaustics);
     CUDA_CHECK_LAST();
@@ -1040,7 +940,7 @@ void LaunchEvalMatteRestir(uint32_t grid, DeviceSceneView scene, MaterialEvalQue
                            GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
                            GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics,
                            cudaStream_t stream) {
-    EvalMatteRestirKernel<<<grid, kBlockSize, 0, stream>>>(
+    EvalMaterialRestirKernel<BsdfCategoryMode::kMatte><<<grid, kBlockSize, 0, stream>>>(
         scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ, film,
         restirGb, restirFlags, giCap, guidingCells, guidingPaths, enableSmsCaustics);
     CUDA_CHECK_LAST();
@@ -1052,7 +952,7 @@ void LaunchEvalGlossy(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::V
                       FilmBuffer::View film, const GuidingCell* guidingCells,
                       GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics,
                       cudaStream_t stream) {
-    EvalGlossyKernel<<<grid, kBlockSize, 0, stream>>>(
+    EvalMaterialKernel<BsdfCategoryMode::kGlossy><<<grid, kBlockSize, 0, stream>>>(
         scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ, film,
         guidingCells, guidingPaths, enableSmsCaustics);
     CUDA_CHECK_LAST();
@@ -1066,7 +966,7 @@ void LaunchEvalGlossyRestir(uint32_t grid, DeviceSceneView scene, MaterialEvalQu
                             GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
                             GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics,
                             cudaStream_t stream) {
-    EvalGlossyRestirKernel<<<grid, kBlockSize, 0, stream>>>(
+    EvalMaterialRestirKernel<BsdfCategoryMode::kGlossy><<<grid, kBlockSize, 0, stream>>>(
         scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ, film,
         restirGb, restirFlags, giCap, guidingCells, guidingPaths, enableSmsCaustics);
     CUDA_CHECK_LAST();

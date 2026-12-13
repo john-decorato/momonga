@@ -23,6 +23,8 @@
 
 namespace pbrt {
 
+struct OptixLaunchParams;
+
 enum class IntegratorType : uint32_t {
     kPath = 0u,
     kSppm = 1u,
@@ -302,6 +304,35 @@ private:
     void EnqueueSppmIteration(const SceneResource& scene, const CameraParams& cam,
                               const RenderSettings& settings, const RenderTile& tile,
                               uint32_t iterIdx);
+
+    template <typename Fn> void ForEachActiveMaterialQueue(const SceneResource& scene, Fn&& fn) {
+        if (scene.HasMatte()) fn(matteQueue_);
+        if (scene.HasGlossy()) fn(glossyQueue_);
+        if (scene.HasGlassMirror()) fn(glassMirrorQueue_);
+        if (scene.HasSpecial()) fn(specialMatQueue_);
+    }
+    void SetupCommonSidecars(const SceneResource& scene, const RenderSettings& settings,
+                             uint32_t filmPixels, DeviceSceneView* sceneView);
+    void LaunchCameraRaysForTile(const CameraParams& cam, const GpuCamera& gpuCam,
+                                 const RenderTile& tile, uint32_t sampleIdx,
+                                 const RenderSettings& settings, const DeviceSceneView& sceneView,
+                                 const FilmBuffer::View& filmView, bool adaptiveActive);
+    OptixLaunchParams BuildBaseOptixParams(const SceneResource& scene,
+                                           const DeviceSceneView& sceneView, uint32_t sampleIdx,
+                                           const FilmBuffer::View& filmView);
+    void LaunchPrimaryTraceAndLights(const SceneResource& scene, const DeviceSceneView& sceneView,
+                                     const OptixLaunchParams& baseOptixParams, uint32_t depth,
+                                     uint32_t sampleIdx, int cur, int next, uint32_t tilePixels,
+                                     uint32_t tileGrid, const uint32_t* sortedIdxPtr, bool hasMedia,
+                                     bool hasSss, const FilmBuffer::View& filmView,
+                                     const RenderSettings& settings,
+                                     OptixLaunchParams* outOptixParams = nullptr);
+    void TraceShadowRaysAsync(const SceneResource& scene, const DeviceSceneView& sceneView,
+                              const OptixLaunchParams& baseOptixParams, uint32_t launchW,
+                              uint32_t cwbvhGrid, uint32_t sampleIdx,
+                              const FilmBuffer::View& filmView, uint8_t* restirOccPtr);
+    void ResolvePassAovsTileAsync(const FilmBuffer::View& fv, const RenderTile& tile);
+    const float* RunBloomPyramidAsync(const float* srcCol, const RenderSettings& settings);
 
     RayQueue rayQueues_[2];
     MissQueue missQueue_;

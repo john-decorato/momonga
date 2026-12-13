@@ -63,17 +63,9 @@ struct PrimaryGBuffer {
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
-        posErr.Resize(cap);
-        octFrames.Resize(cap);
-        albedoRoughU.Resize(cap);
-        specRoughV.Resize(cap);
-        kEta.Resize(cap);
-        sheenIrid.Resize(cap);
-        metalCoatTime.Resize(cap);
-        betaLambda.Resize(cap);
+        ResizeBuffers(cap, posErr, octFrames, albedoRoughU, specRoughV, kEta, sheenIrid,
+                      metalCoatTime, betaLambda, matId, valid);
         if (betaW.Size() > 0u) betaW.Resize(cap);
-        matId.Resize(cap);
-        valid.Resize(cap);
         valid.Zero();
     }
 
@@ -119,30 +111,18 @@ struct DiReservoirBuffer {
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
-        lightTypeAndIdx.Resize(cap);
-        sampleUV.Resize(cap);
-        weightSum.Resize(cap);
-        targetPdf.Resize(cap);
-        M.Resize(cap);
+        ResizeBuffers(cap, lightTypeAndIdx, sampleUV, weightSum, targetPdf, M);
         Zero();
     }
 
     void Zero() {
         if (capacity == 0u) return;
-        lightTypeAndIdx.Zero();
-        sampleUV.Zero();
-        weightSum.Zero();
-        targetPdf.Zero();
-        M.Zero();
+        ZeroBuffers(lightTypeAndIdx, sampleUV, weightSum, targetPdf, M);
     }
 
     void ZeroAsync(cudaStream_t stream) {
         if (capacity == 0u) return;
-        lightTypeAndIdx.ZeroAsync(stream);
-        sampleUV.ZeroAsync(stream);
-        weightSum.ZeroAsync(stream);
-        targetPdf.ZeroAsync(stream);
-        M.ZeroAsync(stream);
+        ZeroBuffersAsync(stream, lightTypeAndIdx, sampleUV, weightSum, targetPdf, M);
     }
 
     struct View {
@@ -170,49 +150,6 @@ PBRT_HD uint32_t UnpackRestirLightType(uint32_t packed) {
 
 PBRT_HD uint32_t UnpackRestirLightIdx(uint32_t packed) {
     return packed & kRestirLightIdxMask;
-}
-
-PBRT_HD float2 EncodeOctUnitFloat2(const Vec3f& vIn) {
-    float len2 = LengthSquared(vIn);
-    if (!(len2 > 1e-20f)) {
-        return make_float2(0.0f, 0.0f);
-    }
-#if defined(__CUDA_ARCH__)
-    Vec3f v = vIn * rsqrtf(len2);
-#else
-    Vec3f v = vIn * (1.0f / sqrtf(len2));
-#endif
-    float l1 = fabsf(v.x) + fabsf(v.y) + fabsf(v.z);
-    float invL1 = (l1 > 0.0f) ? (1.0f / l1) : 1.0f;
-    float ox = v.x * invL1;
-    float oy = v.y * invL1;
-    if (v.z < 0.0f) {
-        float nx = (1.0f - fabsf(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
-        float ny = (1.0f - fabsf(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
-        ox = nx;
-        oy = ny;
-    }
-    return make_float2(Clamp(ox, -1.0f, 1.0f), Clamp(oy, -1.0f, 1.0f));
-}
-
-PBRT_HD Vec3f DecodeOctUnitFloat2(float2 enc) {
-    float ox = Clamp(enc.x, -1.0f, 1.0f);
-    float oy = Clamp(enc.y, -1.0f, 1.0f);
-    float oz = 1.0f - fabsf(ox) - fabsf(oy);
-    if (oz < 0.0f) {
-        float nx = (1.0f - fabsf(oy)) * ((ox >= 0.0f) ? 1.0f : -1.0f);
-        float ny = (1.0f - fabsf(ox)) * ((oy >= 0.0f) ? 1.0f : -1.0f);
-        ox = nx;
-        oy = ny;
-    }
-    Vec3f v(ox, oy, oz);
-    float len2 = LengthSquared(v);
-    if (!(len2 > 1e-20f)) return Vec3f(0.0f, 0.0f, 1.0f);
-#if defined(__CUDA_ARCH__)
-    return v * rsqrtf(len2);
-#else
-    return v * (1.0f / sqrtf(len2));
-#endif
 }
 
 PBRT_HD float ComputeSceneDiag(const Vec3f& invDiag) {

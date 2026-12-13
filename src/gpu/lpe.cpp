@@ -380,76 +380,29 @@ private:
             return true;
         }
 
-        if (body == "RD") {
-            *outMask = kMaskRD;
-            return true;
-        }
-        if (body == "TD") {
-            *outMask = kMaskTD;
-            return true;
-        }
-        if (body == "RG") {
-            *outMask = kMaskRG;
-            return true;
-        }
-        if (body == "TG") {
-            *outMask = kMaskTG;
-            return true;
-        }
-        if (body == "RS") {
-            *outMask = kMaskRS;
-            return true;
-        }
-        if (body == "TS") {
-            *outMask = kMaskTS;
-            return true;
-        }
-        if (body == "R." || body == "R") {
-            *outMask = kMaskR;
-            return true;
-        }
-        if (body == "T." || body == "T") {
-            *outMask = kMaskT;
-            return true;
-        }
-        if (body == "V" || body == "V.") {
-            *outMask = kMaskV;
-            return true;
-        }
-        if (body == "L" || body == "L.") {
-            hasUntaggedLight_ = true;
-            *outMask = kMaskLight;
-            return true;
-        }
-        if (body == "O" || body == "O.") {
-            hasUntaggedLight_ = true;
-            *outMask = kMaskArea;
-            return true;
-        }
-        if (body == "B" || body == "B.") {
-            hasUntaggedLight_ = true;
-            *outMask = kMaskEnv;
-            return true;
-        }
-        if (body == "C" || body == "C.") {
-            *outMask = kMaskCamera;
-            return true;
-        }
-        if (body == "D" || body == ".D") {
-            *outMask = kMaskD;
-            return true;
-        }
-        if (body == "G" || body == ".G") {
-            *outMask = kMaskG;
-            return true;
-        }
-        if (body == "S" || body == ".S") {
-            *outMask = kMaskS;
-            return true;
-        }
-        if (body == ".." || body == ".") {
-            *outMask = kMaskScatter;
-            return true;
+        struct AngleEventEntry {
+            const char* a;
+            const char* b;
+            uint32_t mask;
+            bool untaggedLight;
+        };
+        static constexpr AngleEventEntry kAngleEvents[] = {
+            {"RD", nullptr, kMaskRD, false},  {"TD", nullptr, kMaskTD, false},
+            {"RG", nullptr, kMaskRG, false},  {"TG", nullptr, kMaskTG, false},
+            {"RS", nullptr, kMaskRS, false},  {"TS", nullptr, kMaskTS, false},
+            {"R.", "R", kMaskR, false},       {"T.", "T", kMaskT, false},
+            {"V", "V.", kMaskV, false},       {"L", "L.", kMaskLight, true},
+            {"O", "O.", kMaskArea, true},     {"B", "B.", kMaskEnv, true},
+            {"C", "C.", kMaskCamera, false},  {"D", ".D", kMaskD, false},
+            {"G", ".G", kMaskG, false},       {"S", ".S", kMaskS, false},
+            {"..", ".", kMaskScatter, false},
+        };
+        for (const AngleEventEntry& e : kAngleEvents) {
+            if (body == e.a || (e.b != nullptr && body == e.b)) {
+                if (e.untaggedLight) hasUntaggedLight_ = true;
+                *outMask = e.mask;
+                return true;
+            }
         }
 
         SetErr("Unknown angle-bracketed LPE event '<" + body + ">'");

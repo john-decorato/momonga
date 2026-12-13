@@ -5069,6 +5069,47 @@ bool TestP31HierarchyAndInstanceMasksHostOracle() {
                     "Expected 9 flattened instances (8 direct + 1 from group) after append");
     }
 
+    {
+        HostInstanceDesc staticDesc{};
+        staticDesc.objToWorld = Mat4f::Identity();
+        staticDesc.isStaticMesh = true;
+        GpuInstance staticInst = BuildGpuInstance(staticDesc, 0u, 0u, 0u);
+        HostInstanceDesc dynDesc{};
+        dynDesc.objToWorld = Mat4f::Translate(Vec3f(2.0f, 0.0f, 0.0f));
+        GpuInstance dynInst = BuildGpuInstance(dynDesc, 0u, 0u, 0u);
+
+        GpuDecomposedTransform keys[2]{};
+        keys[0] = DecomposeAffine3x4ToSRT(
+            Affine3x4::FromMat4f(Mat4f::Translate(Vec3f(2.0f, 0.0f, 0.0f))).Data(), 0.0f);
+        keys[1] = DecomposeAffine3x4ToSRT(
+            Affine3x4::FromMat4f(Mat4f::Translate(Vec3f(6.0f, 0.0f, 0.0f))).Data(), 1.0f);
+        GpuMotionKeyRange range{0u, 2u};
+        GpuMotionResources motionRes{};
+        motionRes.instKeys = keys;
+        motionRes.instKeyRanges = &range;
+        motionRes.instCount = 1u;
+
+        uint32_t matOv[1] = {7u};
+        GpuInstanceExtResources extRes{};
+        extRes.matOverrides = matOv;
+        extRes.count = 1u;
+
+        float o2w[12]{};
+        float w2o[12]{};
+        uint32_t staticCid = 0u;
+        bool staticMoved = LoadInstanceMats(staticInst, &motionRes, 0.5f, o2w, w2o, &staticCid);
+        TEST_ASSERT(!staticMoved && staticCid == kInvalidIndex && fabsf(o2w[3]) < 1e-6f &&
+                        ResolveInstanceMatId(3u, staticCid, &extRes) == 3u,
+                    "kInstFlagStaticMesh must mask canonicalInstId to kInvalidIndex and ignore "
+                    "motion keys and instance overrides");
+
+        uint32_t dynCid = kInvalidIndex;
+        bool dynMoved = LoadInstanceMats(dynInst, &motionRes, 0.5f, o2w, w2o, &dynCid);
+        TEST_ASSERT(dynMoved && dynCid == 0u && fabsf(o2w[3] - 4.0f) < 1e-4f &&
+                        ResolveInstanceMatId(3u, dynCid, &extRes) == 7u,
+                    "Non-static instance must evaluate motion keys and apply material override");
+    }
+
     std::printf("[PASS] TestP31HierarchyAndInstanceMasksHostOracle\n");
     return true;
 }

@@ -559,6 +559,26 @@ PBRT_HD_NOINLINE void EvalInstanceMotionMats(const GpuMotionResources* __restric
     InvertAffine3x4(o2w, w2o);
 }
 
+PBRT_HD uint32_t CanonicalInstanceId(const GpuInstance& inst) {
+    return ((inst.flags & kInstFlagStaticMesh) != 0u) ? kInvalidIndex : inst.instanceId;
+}
+
+PBRT_HD bool LoadInstanceMats(const GpuInstance& inst, const GpuMotionResources* motionRes,
+                              float rayTime, float o2w[12], float w2o[12],
+                              uint32_t* outCanonicalInstId = nullptr) {
+    const uint32_t cid = CanonicalInstanceId(inst);
+    if (outCanonicalInstId != nullptr) *outCanonicalInstId = cid;
+    if (InstanceHasMotionKeys(motionRes, cid)) {
+        EvalInstanceMotionMats(motionRes, cid, rayTime, o2w, w2o);
+        return true;
+    }
+    for (int k = 0; k < 12; ++k) {
+        o2w[k] = inst.objToWorld[k];
+        w2o[k] = inst.worldToObj[k];
+    }
+    return false;
+}
+
 struct RayHit {
     float t = kInfinity;
     float u = 0.0f;

@@ -329,127 +329,87 @@ std::shared_ptr<SharedOptixPipeline> EnsureSharedOptixPipelineLocked(const Share
     OptixModule mod = next->module;
     OptixModule curveMod = next->curveIsModule;
 
+    struct PgEntry {
+        OptixPgIndex id;
+        OptixProgramGroupKind kind;
+        const char* primaryEntry;
+        const char* ah;
+        const char* is;
+        bool useCurveIs;
+    };
+    const PgEntry kPgTable[kOptixPgCount] = {
+        {kPgRaygenClosest, OPTIX_PROGRAM_GROUP_KIND_RAYGEN, "__raygen__closest_hit", nullptr,
+         nullptr, false},
+        {kPgRaygenShadow, OPTIX_PROGRAM_GROUP_KIND_RAYGEN, "__raygen__shadow", nullptr, nullptr,
+         false},
+        {kPgRaygenSss, OPTIX_PROGRAM_GROUP_KIND_RAYGEN, "__raygen__sss", nullptr, nullptr, false},
+        {kPgRaygenPhoton, OPTIX_PROGRAM_GROUP_KIND_RAYGEN, "__raygen__photon", nullptr, nullptr,
+         false},
+        {kPgMissClosest, OPTIX_PROGRAM_GROUP_KIND_MISS, "__miss__closest", nullptr, nullptr, false},
+        {kPgMissShadow, OPTIX_PROGRAM_GROUP_KIND_MISS, "__miss__shadow", nullptr, nullptr, false},
+        {kPgTriOpaqueClosest, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, "__closesthit__closest", nullptr,
+         nullptr, false},
+        {kPgTriOpaqueShadow, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, nullptr, nullptr, nullptr, false},
+        {kPgTriOpaqueSss, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, "__closesthit__closest",
+         "__anyhit__sss_local", nullptr, false},
+        {kPgTriAlphaClosest, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, "__closesthit__closest",
+         "__anyhit__alpha_closest", nullptr, false},
+        {kPgTriAlphaShadow, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, nullptr, "__anyhit__alpha_shadow",
+         nullptr, false},
+        {kPgTriAlphaSss, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, "__closesthit__closest",
+         "__anyhit__sss_local", nullptr, false},
+        {kPgSphereClosest, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, "__closesthit__sphere", nullptr,
+         "__intersection__sphere", false},
+        {kPgSphereShadow, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, nullptr, nullptr,
+         "__intersection__sphere", false},
+        {kPgSphereSss, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, "__closesthit__sphere",
+         "__anyhit__sss_sphere", "__intersection__sphere", false},
+        {kPgCurveBuiltinClosest, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, "__closesthit__curve",
+         "__anyhit__curve_closest", nullptr, true},
+        {kPgCurveBuiltinShadow, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, nullptr,
+         "__anyhit__curve_shadow", nullptr, true},
+        {kPgCurveBuiltinSss, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, nullptr, "__anyhit__sss_ignore",
+         nullptr, true},
+        {kPgCurveCustomClosest, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, "__closesthit__curve_custom",
+         nullptr, "__intersection__curve_custom", false},
+        {kPgCurveCustomShadow, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, nullptr, nullptr,
+         "__intersection__curve_custom", false},
+        {kPgCurveCustomSss, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, nullptr, "__anyhit__sss_ignore",
+         "__intersection__curve_custom", false},
+        {kPgAnalyticClosest, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, "__closesthit__analytic", nullptr,
+         "__intersection__analytic", false},
+        {kPgAnalyticShadow, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, nullptr, nullptr,
+         "__intersection__analytic", false},
+        {kPgAnalyticSss, OPTIX_PROGRAM_GROUP_KIND_HITGROUP, "__closesthit__analytic",
+         "__anyhit__sss_analytic", "__intersection__analytic", false},
+    };
     OptixProgramGroupDesc descs[kOptixPgCount]{};
-    descs[kPgRaygenClosest].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    descs[kPgRaygenClosest].raygen.module = mod;
-    descs[kPgRaygenClosest].raygen.entryFunctionName = "__raygen__closest_hit";
-
-    descs[kPgRaygenShadow].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    descs[kPgRaygenShadow].raygen.module = mod;
-    descs[kPgRaygenShadow].raygen.entryFunctionName = "__raygen__shadow";
-
-    descs[kPgRaygenSss].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    descs[kPgRaygenSss].raygen.module = mod;
-    descs[kPgRaygenSss].raygen.entryFunctionName = "__raygen__sss";
-
-    descs[kPgRaygenPhoton].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
-    descs[kPgRaygenPhoton].raygen.module = mod;
-    descs[kPgRaygenPhoton].raygen.entryFunctionName = "__raygen__photon";
-
-    descs[kPgMissClosest].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-    descs[kPgMissClosest].miss.module = mod;
-    descs[kPgMissClosest].miss.entryFunctionName = "__miss__closest";
-
-    descs[kPgMissShadow].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
-    descs[kPgMissShadow].miss.module = mod;
-    descs[kPgMissShadow].miss.entryFunctionName = "__miss__shadow";
-
-    descs[kPgTriOpaqueClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgTriOpaqueClosest].hitgroup.moduleCH = mod;
-    descs[kPgTriOpaqueClosest].hitgroup.entryFunctionNameCH = "__closesthit__closest";
-
-    descs[kPgTriOpaqueShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-
-    descs[kPgTriOpaqueSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgTriOpaqueSss].hitgroup.moduleCH = mod;
-    descs[kPgTriOpaqueSss].hitgroup.entryFunctionNameCH = "__closesthit__closest";
-    descs[kPgTriOpaqueSss].hitgroup.moduleAH = mod;
-    descs[kPgTriOpaqueSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
-
-    descs[kPgTriAlphaClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgTriAlphaClosest].hitgroup.moduleCH = mod;
-    descs[kPgTriAlphaClosest].hitgroup.entryFunctionNameCH = "__closesthit__closest";
-    descs[kPgTriAlphaClosest].hitgroup.moduleAH = mod;
-    descs[kPgTriAlphaClosest].hitgroup.entryFunctionNameAH = "__anyhit__alpha_closest";
-
-    descs[kPgTriAlphaShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgTriAlphaShadow].hitgroup.moduleAH = mod;
-    descs[kPgTriAlphaShadow].hitgroup.entryFunctionNameAH = "__anyhit__alpha_shadow";
-
-    descs[kPgTriAlphaSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgTriAlphaSss].hitgroup.moduleCH = mod;
-    descs[kPgTriAlphaSss].hitgroup.entryFunctionNameCH = "__closesthit__closest";
-    descs[kPgTriAlphaSss].hitgroup.moduleAH = mod;
-    descs[kPgTriAlphaSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_local";
-
-    descs[kPgSphereClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgSphereClosest].hitgroup.moduleCH = mod;
-    descs[kPgSphereClosest].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
-    descs[kPgSphereClosest].hitgroup.moduleIS = mod;
-    descs[kPgSphereClosest].hitgroup.entryFunctionNameIS = "__intersection__sphere";
-
-    descs[kPgSphereShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgSphereShadow].hitgroup.moduleIS = mod;
-    descs[kPgSphereShadow].hitgroup.entryFunctionNameIS = "__intersection__sphere";
-
-    descs[kPgSphereSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgSphereSss].hitgroup.moduleCH = mod;
-    descs[kPgSphereSss].hitgroup.entryFunctionNameCH = "__closesthit__sphere";
-    descs[kPgSphereSss].hitgroup.moduleAH = mod;
-    descs[kPgSphereSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_sphere";
-    descs[kPgSphereSss].hitgroup.moduleIS = mod;
-    descs[kPgSphereSss].hitgroup.entryFunctionNameIS = "__intersection__sphere";
-
-    descs[kPgCurveBuiltinClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgCurveBuiltinClosest].hitgroup.moduleCH = mod;
-    descs[kPgCurveBuiltinClosest].hitgroup.entryFunctionNameCH = "__closesthit__curve";
-    descs[kPgCurveBuiltinClosest].hitgroup.moduleAH = mod;
-    descs[kPgCurveBuiltinClosest].hitgroup.entryFunctionNameAH = "__anyhit__curve_closest";
-    descs[kPgCurveBuiltinClosest].hitgroup.moduleIS = curveMod;
-
-    descs[kPgCurveBuiltinShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgCurveBuiltinShadow].hitgroup.moduleAH = mod;
-    descs[kPgCurveBuiltinShadow].hitgroup.entryFunctionNameAH = "__anyhit__curve_shadow";
-    descs[kPgCurveBuiltinShadow].hitgroup.moduleIS = curveMod;
-
-    descs[kPgCurveBuiltinSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgCurveBuiltinSss].hitgroup.moduleAH = mod;
-    descs[kPgCurveBuiltinSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_ignore";
-    descs[kPgCurveBuiltinSss].hitgroup.moduleIS = curveMod;
-
-    descs[kPgCurveCustomClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgCurveCustomClosest].hitgroup.moduleCH = mod;
-    descs[kPgCurveCustomClosest].hitgroup.entryFunctionNameCH = "__closesthit__curve_custom";
-    descs[kPgCurveCustomClosest].hitgroup.moduleIS = mod;
-    descs[kPgCurveCustomClosest].hitgroup.entryFunctionNameIS = "__intersection__curve_custom";
-
-    descs[kPgCurveCustomShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgCurveCustomShadow].hitgroup.moduleIS = mod;
-    descs[kPgCurveCustomShadow].hitgroup.entryFunctionNameIS = "__intersection__curve_custom";
-
-    descs[kPgCurveCustomSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgCurveCustomSss].hitgroup.moduleAH = mod;
-    descs[kPgCurveCustomSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_ignore";
-    descs[kPgCurveCustomSss].hitgroup.moduleIS = mod;
-    descs[kPgCurveCustomSss].hitgroup.entryFunctionNameIS = "__intersection__curve_custom";
-
-    descs[kPgAnalyticClosest].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgAnalyticClosest].hitgroup.moduleCH = mod;
-    descs[kPgAnalyticClosest].hitgroup.entryFunctionNameCH = "__closesthit__analytic";
-    descs[kPgAnalyticClosest].hitgroup.moduleIS = mod;
-    descs[kPgAnalyticClosest].hitgroup.entryFunctionNameIS = "__intersection__analytic";
-
-    descs[kPgAnalyticShadow].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgAnalyticShadow].hitgroup.moduleIS = mod;
-    descs[kPgAnalyticShadow].hitgroup.entryFunctionNameIS = "__intersection__analytic";
-
-    descs[kPgAnalyticSss].kind = OPTIX_PROGRAM_GROUP_KIND_HITGROUP;
-    descs[kPgAnalyticSss].hitgroup.moduleCH = mod;
-    descs[kPgAnalyticSss].hitgroup.entryFunctionNameCH = "__closesthit__analytic";
-    descs[kPgAnalyticSss].hitgroup.moduleAH = mod;
-    descs[kPgAnalyticSss].hitgroup.entryFunctionNameAH = "__anyhit__sss_analytic";
-    descs[kPgAnalyticSss].hitgroup.moduleIS = mod;
-    descs[kPgAnalyticSss].hitgroup.entryFunctionNameIS = "__intersection__analytic";
+    for (const PgEntry& e : kPgTable) {
+        OptixProgramGroupDesc& d = descs[e.id];
+        d.kind = e.kind;
+        if (e.kind == OPTIX_PROGRAM_GROUP_KIND_RAYGEN) {
+            d.raygen.module = mod;
+            d.raygen.entryFunctionName = e.primaryEntry;
+        } else if (e.kind == OPTIX_PROGRAM_GROUP_KIND_MISS) {
+            d.miss.module = mod;
+            d.miss.entryFunctionName = e.primaryEntry;
+        } else {
+            if (e.primaryEntry != nullptr) {
+                d.hitgroup.moduleCH = mod;
+                d.hitgroup.entryFunctionNameCH = e.primaryEntry;
+            }
+            if (e.ah != nullptr) {
+                d.hitgroup.moduleAH = mod;
+                d.hitgroup.entryFunctionNameAH = e.ah;
+            }
+            if (e.useCurveIs) {
+                d.hitgroup.moduleIS = curveMod;
+            } else if (e.is != nullptr) {
+                d.hitgroup.moduleIS = mod;
+                d.hitgroup.entryFunctionNameIS = e.is;
+            }
+        }
+    }
 
     for (size_t i = 0; i < kOptixPgCount; ++i) {
         if (!makePg(descs[i], &next->pgs[i])) {

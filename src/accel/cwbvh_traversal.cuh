@@ -72,16 +72,8 @@ PBRT_D_NOINLINE float EvalAlphaTestProceduralDev(
     float w2o[12]{};
     if (instIdx != 0xFFFFFFFFu && instances != nullptr) {
         hasInst = true;
-        uint32_t cid = instances[instIdx].instanceId;
         float o2w[12];
-        if (InstanceHasMotionKeys(motionRes, cid)) {
-            EvalInstanceMotionMats(motionRes, cid, rayTime, o2w, w2o);
-        } else {
-            for (int k = 0; k < 12; ++k) {
-                o2w[k] = instances[instIdx].objToWorld[k];
-                w2o[k] = instances[instIdx].worldToObj[k];
-            }
-        }
+        LoadInstanceMats(instances[instIdx], motionRes, rayTime, o2w, w2o);
         worldPos = TransformPoint3x4(o2w, pref);
         worldNg = TransformNormalInvT3x4(w2o, worldNg);
     }
@@ -675,9 +667,10 @@ PBRT_D std::conditional_t<kAnyHit, bool, RayHit> TraverseCWBVHCore(
 #else
             const GpuInstance inst = instances[instIdx];
 #endif
-            if (InstanceHasMotionKeys(motionRes, inst.instanceId)) {
+            const uint32_t instCid = CanonicalInstanceId(inst);
+            if (InstanceHasMotionKeys(motionRes, instCid)) {
                 TransformedRayPair tr = TransformRayToMotionInstanceObj(
-                    motionRes, inst.instanceId, rayTime, tlas.worldRay.o, tlas.worldRay.d);
+                    motionRes, instCid, rayTime, tlas.worldRay.o, tlas.worldRay.d);
                 activeRay = Ray(tr.o, tr.d, tlas.worldRay.tMax);
             } else {
                 activeRay =
