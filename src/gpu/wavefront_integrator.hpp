@@ -163,7 +163,7 @@ struct RenderSettings {
     uint32_t sppmPhotonsPerIter = 0u;
     float sppmInitialRadius = 0.0f;
     float sppmAlpha = 2.0f / 3.0f;
-    float sppmGlossyThreshold = 0.1f;
+    float sppmGlossyThreshold = 0.30f;
 };
 
 struct SampleStats {

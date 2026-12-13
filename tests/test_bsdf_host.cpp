@@ -409,6 +409,28 @@ bool TestBsdfMatrixOracle() {
                     "specularFactor=0 must suppress dielectric specular lobe");
     }
 
+    {
+        GpuMaterial goldGrazing =
+            MakeMetalMaterial(Vec3f(0.18f, 0.42f, 1.37f), Vec3f(3.42f, 2.35f, 1.77f), 0.12f);
+        for (float cosO : {5e-7f, 1e-6f, 1e-5f}) {
+            Vec3f woG = Normalize(Vec3f(sqrtf(fmaxf(0.0f, 1.0f - cosO * cosO)), 0.0f, cosO));
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                Vec2f u = SobolSample2D(i, 0u, 0x2468u);
+                float uChoice = SobolSample1D(i, 2u, 0x2468u);
+                BSDFSample s = SampleGlossyBSDF(goldGrazing, woG, u, uChoice);
+                if (!s.valid) continue;
+                Vec3f weight = s.f * (fabsf(s.wiLocal.z) / s.pdf);
+                TEST_ASSERT(IsFinite(weight) && MaxComponent(weight) <= 2.5f,
+                            "Grazing GGX metal BSDF sample weight must remain bounded");
+                float ePdf = 0.0f;
+                Vec3f eF = EvalGlossyBSDF(goldGrazing, woG, s.wiLocal, &ePdf);
+                TEST_ASSERT(fabsf(ePdf - s.pdf) <= 1e-3f * fmaxf(1.0f, s.pdf) &&
+                                Length(eF - s.f) <= 1e-3f * fmaxf(1.0f, Length(s.f)),
+                            "Grazing GGX metal Sample/Eval mismatch");
+            }
+        }
+    }
+
     std::printf("[PASS] TestBsdfMatrixOracle (types=%u, mix=%u, uberGrid=%u)\n", testedTypes,
                 mixIdx, uberIdx);
     return true;

@@ -744,8 +744,8 @@ extern "C" __global__ void __raygen__photon() {
         kInfinity);
     float rayTime =
         (params.sppmPhotons.rayTime != nullptr) ? params.sppmPhotons.rayTime[idx] : 0.0f;
-    uint32_t alphaHash =
-        HashCombine(idx, HashCombine(params.sampleIdx, params.depth * 0x9E3779B9u + 7u));
+    uint32_t photonId = params.sppmPhotons.photonId[idx];
+    uint32_t alphaHash = SppmPhotonAlphaHash(photonId, params.sampleIdx, params.depth);
 
     uint32_t triIdx = 0xFFFFFFFFu;
     uint32_t instIdx = 0xFFFFFFFFu;

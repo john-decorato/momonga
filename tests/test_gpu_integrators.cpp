@@ -6341,11 +6341,102 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         *outNonFinite = bad;
     };
 
+    auto renderLinear = [](const SceneResource& res, const CameraParams& cam,
+                           const RenderSettings& settings, uint32_t w, uint32_t h, uint32_t spp,
+                           std::vector<uint32_t>* outObjIds = nullptr) {
+        WavefrontIntegrator integ;
+        integ.Initialize(w, h);
+        integ.RenderSamples(res, cam, settings, spp);
+        integ.ResolveAOVs();
+        if (outObjIds != nullptr) *outObjIds = integ.Film().objectId.DownloadVector();
+        return integ.Film().linearColor.DownloadVector();
+    };
+
+    auto repeatRmse = [&](const SceneResource& res, const CameraParams& cam,
+                          const RenderSettings& settings, uint32_t w, uint32_t h, uint32_t spp,
+                          double* outMeanLum, uint32_t* outNonFinite) {
+        std::vector<float> a = renderLinear(res, cam, settings, w, h, spp);
+        std::vector<float> b = renderLinear(res, cam, settings, w, h, spp);
+        double lumA = 0.0, lumB = 0.0;
+        uint32_t badA = 0u, badB = 0u;
+        computeImageStats(a, w, h, &lumA, &badA);
+        computeImageStats(b, w, h, &lumB, &badB);
+        if (outMeanLum != nullptr) *outMeanLum = lumA;
+        if (outNonFinite != nullptr) *outNonFinite = badA + badB;
+        double sq = 0.0;
+        for (size_t i = 0u; i < a.size(); ++i) {
+            double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+            sq += d * d;
+        }
+        return static_cast<float>(std::sqrt(sq / static_cast<double>(a.size())));
+    };
+
+    struct MaskMetrics {
+        uint32_t count = 0u;
+        uint32_t interior = 0u;
+        double meanLum = 0.0;
+        double refMeanLum = 0.0;
+        float rgbRmse = 0.0f;
+        float lapRms = 0.0f;
+        float refLapRms = 0.0f;
+    };
+
+    auto measureMask = [](const std::vector<float>& img, const std::vector<float>& ref,
+                          const std::vector<uint32_t>& objIds, uint32_t targetId, uint32_t w,
+                          uint32_t h) {
+        MaskMetrics m{};
+        double sum = 0.0, refSum = 0.0, sqDiff = 0.0, lapSq = 0.0, refLapSq = 0.0;
+        auto lumAt = [](const std::vector<float>& buf, size_t idx) {
+            const size_t k = idx * 3u;
+            return static_cast<double>(Luminance(Vec3f(buf[k], buf[k + 1u], buf[k + 2u])));
+        };
+        for (uint32_t y = 1u; y + 1u < h; ++y) {
+            for (uint32_t x = 1u; x + 1u < w; ++x) {
+                const size_t pIdx = static_cast<size_t>(y) * w + x;
+                if (objIds[pIdx] != targetId) continue;
+                ++m.count;
+                sum += lumAt(img, pIdx);
+                refSum += lumAt(ref, pIdx);
+                for (size_t ch = 0u; ch < 3u; ++ch) {
+                    double d = static_cast<double>(img[pIdx * 3u + ch]) -
+                               static_cast<double>(ref[pIdx * 3u + ch]);
+                    sqDiff += d * d;
+                }
+                if (objIds[pIdx - 1u] == targetId && objIds[pIdx + 1u] == targetId &&
+                    objIds[pIdx - w] == targetId && objIds[pIdx + w] == targetId) {
+                    double dImg =
+                        lumAt(img, pIdx) - 0.25 * (lumAt(img, pIdx - 1u) + lumAt(img, pIdx + 1u) +
+                                                   lumAt(img, pIdx - w) + lumAt(img, pIdx + w));
+                    double dRef =
+                        lumAt(ref, pIdx) - 0.25 * (lumAt(ref, pIdx - 1u) + lumAt(ref, pIdx + 1u) +
+                                                   lumAt(ref, pIdx - w) + lumAt(ref, pIdx + w));
+                    lapSq += dImg * dImg;
+                    refLapSq += dRef * dRef;
+                    ++m.interior;
+                }
+            }
+        }
+        if (m.count > 0u) {
+            m.meanLum = sum / static_cast<double>(m.count);
+            m.refMeanLum = refSum / static_cast<double>(m.count);
+            m.rgbRmse = static_cast<float>(std::sqrt(sqDiff / static_cast<double>(m.count * 3u)));
+        }
+        if (m.interior > 0u) {
+            m.lapRms = static_cast<float>(std::sqrt(lapSq / static_cast<double>(m.interior)));
+            m.refLapRms = static_cast<float>(std::sqrt(refLapSq / static_cast<double>(m.interior)));
+        }
+        return m;
+    };
+
     double meanPt = 0.0;
     double meanSppmCw = 0.0;
     double meanSppmOx = 0.0;
     float cornellRelErr = 0.0f;
     float cornellOxErr = 0.0f;
+    MaskMetrics goldCw{};
+    float goldOxRmse = 0.0f;
+    float cornellDetCwRmse = 0.0f;
+    float cornellDetOxRmse = 0.0f;
     {
         SceneData cornell = CreateBuiltinScene(BuiltinSceneId::kCornell);
         const CameraParams& cam = cornell.ActiveCamera();
@@ -6366,6 +6457,7 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         ptInteg.RenderSamples(resCw, cam, ptSettings, 64u);
         ptInteg.ResolveAOVs();
         std::vector<float> ptRgb = ptInteg.Film().linearColor.DownloadVector();
+        std::vector<uint32_t> ptObjIds = ptInteg.Film().objectId.DownloadVector();
         uint32_t ptBad = 0u;
         computeImageStats(ptRgb, w, h, &meanPt, &ptBad);
         TEST_ASSERT(ptBad == 0u, "Cornell PT produced NaN/Inf pixels");
@@ -6403,20 +6495,56 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         TEST_ASSERT(meanRad < static_cast<double>(sppmSettings.sppmInitialRadius) * 0.9,
                     "Cornell SPPM search radius must shrink progressively");
 
+        uint32_t goldObjId = 0u;
+        for (size_t mi = 0u; mi < cornell.materials.size(); ++mi) {
+            if (static_cast<MaterialType>(cornell.materials[mi].type) == MaterialType::kMetal) {
+                goldObjId = static_cast<uint32_t>(mi) + 1u;
+                break;
+            }
+        }
+        TEST_ASSERT(goldObjId != 0u, "Cornell scene must contain a kMetal gold sphere material");
+        goldCw = measureMask(sppmCwRgb, ptRgb, ptObjIds, goldObjId, w, h);
+        TEST_ASSERT(goldCw.count >= 500u && goldCw.interior >= 400u,
+                    "Cornell gold sphere mask unexpectedly small");
+        const float goldMeanRelErr = static_cast<float>(
+            std::fabs(goldCw.meanLum - goldCw.refMeanLum) / std::max(1e-4, goldCw.refMeanLum));
+        TEST_ASSERT(goldMeanRelErr < 0.08f,
+                    "Cornell SPPM gold sphere mean luminance must match PT within < 8%");
+        TEST_ASSERT(goldCw.rgbRmse < 0.25f,
+                    "Cornell SPPM gold sphere RGB RMSE vs PT must be < 0.25");
+        TEST_ASSERT(goldCw.lapRms < goldCw.refLapRms * 1.4f,
+                    "Cornell SPPM gold sphere local speckle must stay within 1.4x of PT");
+
+        RenderSettings detSettings = sppmSettings;
+        detSettings.sppmPhotonsPerIter = 65536u;
+        uint32_t detCwBad = 0u;
+        cornellDetCwRmse = repeatRmse(resCw, cam, detSettings, w, h, 8u, nullptr, &detCwBad);
+        TEST_ASSERT(detCwBad == 0u && cornellDetCwRmse <= 1e-4f,
+                    "Cornell SPPM (CWBVH8) repeat runs must be deterministic (RMSE <= 1e-4)");
+
         if (hasOptix) {
             SceneResource resOx;
             resOx.Build(cornell, 0u, "", RayTraceBackend::kOptiX);
-            WavefrontIntegrator sppmOx;
-            sppmOx.Initialize(w, h);
-            sppmOx.RenderSamples(resOx, cam, sppmSettings, 32u);
-            sppmOx.ResolveAOVs();
-            std::vector<float> sppmOxRgb = sppmOx.Film().linearColor.DownloadVector();
+            std::vector<float> sppmOxRgb = renderLinear(resOx, cam, sppmSettings, w, h, 32u);
             uint32_t sppmOxBad = 0u;
             computeImageStats(sppmOxRgb, w, h, &meanSppmOx, &sppmOxBad);
             TEST_ASSERT(sppmOxBad == 0u, "Cornell SPPM (OptiX) produced NaN/Inf pixels");
             cornellOxErr = static_cast<float>(std::fabs(meanSppmOx - meanSppmCw) / meanSppmCw);
             TEST_ASSERT(cornellOxErr < 0.02f,
                         "Cornell SPPM CWBVH8 vs OptiX mean luminance must match within < 2%");
+
+            MaskMetrics goldOx = measureMask(sppmOxRgb, ptRgb, ptObjIds, goldObjId, w, h);
+            goldOxRmse = goldOx.rgbRmse;
+            TEST_ASSERT(
+                std::fabs(goldOx.meanLum - goldCw.meanLum) / std::max(1e-4, goldCw.meanLum) < 0.02,
+                "Cornell SPPM gold sphere CWBVH8 vs OptiX mean must match within < 2%");
+            TEST_ASSERT(goldOx.rgbRmse < 0.25f,
+                        "Cornell SPPM (OptiX) gold sphere RGB RMSE vs PT must be < 0.25");
+
+            uint32_t detOxBad = 0u;
+            cornellDetOxRmse = repeatRmse(resOx, cam, detSettings, w, h, 8u, nullptr, &detOxBad);
+            TEST_ASSERT(detOxBad == 0u && cornellDetOxRmse <= 1e-4f,
+                        "Cornell SPPM (OptiX) repeat runs must be deterministic (RMSE <= 1e-4)");
         }
     }
 
@@ -6748,13 +6876,142 @@ bool TestP41SppmSdsCausticsGpuOracle() {
                     "without bucket-walk truncation");
     }
 
+    float alphaDetCwRmse = 0.0f;
+    float alphaDetOxRmse = 0.0f;
+    {
+        SceneData abSc{};
+        abSc.name = "sppm_alpha_blend_determinism";
+        abSc.enableSky = false;
+        uint32_t mWall = abSc.AddMaterial(MakeMatteMaterial(Vec3f(0.82f, 0.82f, 0.82f)));
+        GpuMaterial alphaMat = MakeMatteMaterial(Vec3f(0.85f, 0.45f, 0.15f));
+        alphaMat.flags |= kMatFlagAlphaBlend;
+        alphaMat.opacity = 0.5f;
+        uint32_t mAlpha = abSc.AddMaterial(alphaMat);
+        AddQuad(abSc, Point3f(-1.5f, 0.0f, -1.5f), Point3f(-1.5f, 0.0f, 1.5f),
+                Point3f(1.5f, 0.0f, 1.5f), Point3f(1.5f, 0.0f, -1.5f), mWall);
+        AddQuad(abSc, Point3f(-1.5f, 2.0f, -1.5f), Point3f(1.5f, 2.0f, -1.5f),
+                Point3f(1.5f, 2.0f, 1.5f), Point3f(-1.5f, 2.0f, 1.5f), mWall);
+        AddQuad(abSc, Point3f(-1.4f, 0.9f, -1.4f), Point3f(-1.4f, 0.9f, 1.4f),
+                Point3f(1.4f, 0.9f, 1.4f), Point3f(1.4f, 0.9f, -1.4f), mAlpha);
+        GpuPunctualLight apl{};
+        apl.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+        apl.position = Point3f(0.0f, 1.75f, -0.2f);
+        apl.colorIntensity = Vec3f(35.0f, 35.0f, 35.0f);
+        abSc.punctualLights.push_back(apl);
+
+        CameraParams abCam;
+        abCam.position = Point3f(0.0f, 0.45f, 1.4f);
+        abCam.lookAt = Point3f(0.0f, 0.55f, -0.5f);
+        abCam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        abCam.vfovDeg = 55.0f;
+
+        RenderSettings abSet{};
+        abSet.integrator = IntegratorType::kSppm;
+        abSet.maxDepth = 6;
+        abSet.sppmPhotonsPerIter = 32768u;
+        abSet.sppmInitialRadius = 0.08f;
+        abSet.pixelFilter = PixelFilterType::kBox;
+        abSet.filterRadius = 0.5f;
+
+        auto checkAlphaDet = [&](RayTraceBackend backend, float* outRmse) {
+            SceneResource res;
+            res.Build(abSc, 0u, "", backend);
+            double lum = 0.0;
+            uint32_t bad = 0u;
+            *outRmse = repeatRmse(res, abCam, abSet, 64u, 64u, 4u, &lum, &bad);
+            return bad == 0u && lum > 0.01 && *outRmse <= 1e-4f;
+        };
+        TEST_ASSERT(checkAlphaDet(RayTraceBackend::kCWBVH8, &alphaDetCwRmse),
+                    "Alpha-blend SPPM (CWBVH8) repeat runs must be finite, lit, and deterministic");
+        if (hasOptix) {
+            TEST_ASSERT(
+                checkAlphaDet(RayTraceBackend::kOptiX, &alphaDetOxRmse),
+                "Alpha-blend SPPM (OptiX) repeat runs must be finite, lit, and deterministic");
+        }
+    }
+
+    MaskMetrics pmCw{};
+    float pmRelErr = 0.0f;
+    float pmOxErr = 0.0f;
+    {
+        SceneData pmSc{};
+        pmSc.name = "sppm_punctual_glossy_metal";
+        pmSc.enableSky = false;
+        uint32_t mFloor = pmSc.AddMaterial(MakeMatteMaterial(Vec3f(0.22f, 0.22f, 0.22f)));
+        uint32_t mMetal = pmSc.AddMaterial(
+            MakeMetalMaterial(Vec3f(0.18f, 0.42f, 1.37f), Vec3f(3.42f, 2.35f, 1.77f), 0.12f));
+        AddQuad(pmSc, Point3f(-3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, 3.0f),
+                Point3f(3.0f, 0.0f, -3.0f), Point3f(-3.0f, 0.0f, -3.0f), mFloor);
+        AddSphere(pmSc, Point3f(0.0f, 0.5f, 0.0f), 0.5f, mMetal, 48, 24);
+        GpuPunctualLight ppl{};
+        ppl.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+        ppl.position = Point3f(0.6f, 2.4f, 1.6f);
+        ppl.colorIntensity = Vec3f(60.0f, 60.0f, 60.0f);
+        pmSc.punctualLights.push_back(ppl);
+
+        CameraParams pmCam{};
+        pmCam.position = Point3f(0.0f, 1.15f, 2.35f);
+        pmCam.lookAt = Point3f(0.0f, 0.45f, 0.0f);
+        pmCam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        pmCam.vfovDeg = 42.0f;
+
+        RenderSettings pmPtSet{};
+        pmPtSet.integrator = IntegratorType::kPath;
+        pmPtSet.maxDepth = 8;
+        pmPtSet.pixelFilter = PixelFilterType::kBox;
+        pmPtSet.filterRadius = 0.5f;
+
+        RenderSettings pmSppmSet = pmPtSet;
+        pmSppmSet.integrator = IntegratorType::kSppm;
+        pmSppmSet.sppmPhotonsPerIter = 65536u;
+        pmSppmSet.sppmInitialRadius = 0.05f;
+
+        SceneResource pmResCw;
+        pmResCw.Build(pmSc, 0u, "", RayTraceBackend::kCWBVH8);
+        std::vector<uint32_t> pmObjIds;
+        std::vector<float> pmPtRgb =
+            renderLinear(pmResCw, pmCam, pmPtSet, 64u, 64u, 64u, &pmObjIds);
+        std::vector<float> pmSppmCwRgb = renderLinear(pmResCw, pmCam, pmSppmSet, 64u, 64u, 32u);
+        double pmLum = 0.0;
+        uint32_t pmBad = 0u;
+        computeImageStats(pmSppmCwRgb, 64u, 64u, &pmLum, &pmBad);
+        TEST_ASSERT(pmBad == 0u, "Punctual-metal SPPM (CWBVH8) produced NaN/Inf pixels");
+
+        pmCw = measureMask(pmSppmCwRgb, pmPtRgb, pmObjIds, mMetal + 1u, 64u, 64u);
+        pmRelErr = static_cast<float>(std::fabs(pmCw.meanLum - pmCw.refMeanLum) /
+                                      std::max(1e-4, pmCw.refMeanLum));
+        TEST_ASSERT(pmCw.count >= 200u && pmCw.refMeanLum > 0.25 && pmCw.meanLum > 0.25,
+                    "Punctual-metal SPPM sphere must preserve direct delta point-light highlight");
+        TEST_ASSERT(pmRelErr < 0.15f,
+                    "Punctual-metal SPPM sphere mean luminance must match PT within < 15%");
+
+        if (hasOptix) {
+            SceneResource pmResOx;
+            pmResOx.Build(pmSc, 0u, "", RayTraceBackend::kOptiX);
+            std::vector<float> pmSppmOxRgb = renderLinear(pmResOx, pmCam, pmSppmSet, 64u, 64u, 32u);
+            computeImageStats(pmSppmOxRgb, 64u, 64u, &pmLum, &pmBad);
+            TEST_ASSERT(pmBad == 0u, "Punctual-metal SPPM (OptiX) produced NaN/Inf pixels");
+            MaskMetrics pmOx = measureMask(pmSppmOxRgb, pmPtRgb, pmObjIds, mMetal + 1u, 64u, 64u);
+            pmOxErr = static_cast<float>(std::fabs(pmOx.meanLum - pmCw.meanLum) /
+                                         std::max(1e-4, pmCw.meanLum));
+            TEST_ASSERT(
+                pmOxErr < 0.05f,
+                "Punctual-metal SPPM CWBVH8 vs OptiX sphere mean luminance must match within < 5%");
+        }
+    }
+
     std::printf("[PASS] TestP41SppmSdsCausticsGpuOracle "
                 "(cornellPt=%.4f sppmCw=%.4f relErr=%.2f%% oxErr=%.2f%% | "
+                "gold[rmse=%.4f oxRmse=%.4f lap=%.4f/%.4f] | "
+                "punctualMetal[pt=%.4f sppm=%.4f relErr=%.2f%% oxErr=%.2f%%] | "
+                "det[cornell=%.2e/%.2e alpha=%.2e/%.2e] | "
                 "sdsPeak=%.2f amb=%.2f sppmMean=%.2f ptMean=%.2f oxDiff=%.2f%% | "
                 "dispMaxChroma=%.2f chromaVar=%.4f)\n",
-                meanPt, meanSppmCw, cornellRelErr * 100.0f, cornellOxErr * 100.0f, sdsCausticPeak,
-                sdsFloorAmbient, sdsCausticMeanSppm, sdsCausticMeanPt, sdsOxRelDiff * 100.0f,
-                maxPixelChroma, chromaSpreadVar);
+                meanPt, meanSppmCw, cornellRelErr * 100.0f, cornellOxErr * 100.0f, goldCw.rgbRmse,
+                goldOxRmse, goldCw.lapRms, goldCw.refLapRms, pmCw.refMeanLum, pmCw.meanLum,
+                pmRelErr * 100.0f, pmOxErr * 100.0f, cornellDetCwRmse, cornellDetOxRmse,
+                alphaDetCwRmse, alphaDetOxRmse, sdsCausticPeak, sdsFloorAmbient, sdsCausticMeanSppm,
+                sdsCausticMeanPt, sdsOxRelDiff * 100.0f, maxPixelChroma, chromaSpreadVar);
     return true;
 }
 

@@ -86,10 +86,12 @@ PBRT_HD float GGX_D(const Vec3f& wh, float alpha) {
 }
 
 PBRT_HD float GGX_Lambda(const Vec3f& w, float ax, float ay) {
-    float cosTheta2 = Cos2Theta(w);
-    if (cosTheta2 <= 1e-12f) return 0.0f;
-    float alpha2Tan2 = (ax * ax * w.x * w.x + ay * ay * w.y * w.y) / cosTheta2;
-    return 0.5f * (sqrtf(1.0f + alpha2Tan2) - 1.0f);
+    float absCos = AbsCosTheta(w);
+    float alpha2Sin2 = ax * ax * w.x * w.x + ay * ay * w.y * w.y;
+    if (alpha2Sin2 <= 0.0f) return 0.0f;
+    if (absCos <= 1e-18f) return kInfinity;
+    float root = sqrtf(absCos * absCos + alpha2Sin2);
+    return alpha2Sin2 / (2.0f * absCos * (root + absCos));
 }
 
 PBRT_HD float GGX_Lambda(const Vec3f& w, float alpha) {
@@ -129,8 +131,10 @@ PBRT_HD Vec3f SampleGGXVNDF(const Vec3f& wo, float alpha, const Vec2f& u) {
 
 PBRT_HD float PdfGGXVNDF(const Vec3f& wo, const Vec3f& wh, float ax, float ay) {
     float absCosO = AbsCosTheta(wo);
-    if (absCosO <= 1e-6f) return 0.0f;
-    return GGX_D(wh, ax, ay) * GGX_G1(wo, ax, ay) * fmaxf(0.0f, Dot(wo, wh)) / absCosO;
+    float denom =
+        absCosO + sqrtf(absCosO * absCosO + ax * ax * wo.x * wo.x + ay * ay * wo.y * wo.y);
+    if (denom <= 1e-12f) return 0.0f;
+    return (2.0f * GGX_D(wh, ax, ay) * fmaxf(0.0f, Dot(wo, wh))) / denom;
 }
 
 PBRT_HD float PdfGGXVNDF(const Vec3f& wo, const Vec3f& wh, float alpha) {

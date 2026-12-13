@@ -32,6 +32,16 @@ PBRT_HD uint32_t SppmHashCell(int32_t ix, int32_t iy, int32_t iz) {
     return ((ux * 73856093u) ^ (uy * 19349663u) ^ (uz * 83492791u)) & (kSppmHashSize - 1u);
 }
 
+PBRT_HD uint32_t SppmPhotonAlphaHash(uint32_t photonId, uint32_t iterIdx, uint32_t bounce) {
+    return HashCombine(photonId, HashCombine(iterIdx, bounce * 0x9E3779B9u + 7u));
+}
+
+PBRT_HD uint32_t SppmPhotonBounceRng(uint32_t photonId, uint32_t iterIdx, uint32_t bounce) {
+    uint32_t rng = HashCombine(photonId + 1u, HashCombine(iterIdx * 0x9E3779B9u + 17u,
+                                                          bounce * 0x85EBCA6Bu + 0xC2B2AE35u));
+    return (rng == 0u) ? 0x87654321u : rng;
+}
+
 struct SppmCellCoord {
     int32_t x = 0;
     int32_t y = 0;
@@ -275,6 +285,7 @@ struct SppmPhotonQueue {
     DeviceBuffer<float> dx, dy, dz;
     DeviceBuffer<float> fluxR, fluxG, fluxB;
     DeviceBuffer<float> rayTime;
+    DeviceBuffer<uint32_t> photonId;
     DeviceBuffer<float> heroLambda;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0u;
@@ -282,7 +293,7 @@ struct SppmPhotonQueue {
     void Resize(uint32_t cap, bool spectral) {
         if (cap > capacity) {
             capacity = cap;
-            ResizeBuffers(cap, ox, oy, oz, dx, dy, dz, fluxR, fluxG, fluxB, rayTime);
+            ResizeBuffers(cap, ox, oy, oz, dx, dy, dz, fluxR, fluxG, fluxB, rayTime, photonId);
             if (heroLambda.Size() > 0u) heroLambda.Resize(cap);
             count.Resize(1u);
         }
@@ -300,15 +311,16 @@ struct SppmPhotonQueue {
         float* fluxG;
         float* fluxB;
         float* rayTime;
+        uint32_t* photonId;
         float* heroLambda;
         uint32_t* count;
         uint32_t capacity;
     };
 
     View GetView() {
-        return {ox.Data(),         oy.Data(),    oz.Data(),    dx.Data(),    dy.Data(),
-                dz.Data(),         fluxR.Data(), fluxG.Data(), fluxB.Data(), rayTime.Data(),
-                heroLambda.Data(), count.Data(), capacity};
+        return {ox.Data(),       oy.Data(),         oz.Data(),    dx.Data(),    dy.Data(),
+                dz.Data(),       fluxR.Data(),      fluxG.Data(), fluxB.Data(), rayTime.Data(),
+                photonId.Data(), heroLambda.Data(), count.Data(), capacity};
     }
 };
 
