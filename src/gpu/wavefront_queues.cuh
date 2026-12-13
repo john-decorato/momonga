@@ -4,10 +4,13 @@
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
 #include "core/ray_differential.cuh"
+#include "gpu/pass_resources.cuh"
 #include "materials/medium_stack.cuh"
 #include "scene/procedural_shader.cuh"
 
 #include <cstdint>
+#include <string>
+#include <vector>
 
 namespace pbrt {
 
@@ -18,11 +21,13 @@ inline constexpr uint32_t kPixelFlagMediumScatter = 1u << 28u;
 inline constexpr uint32_t kPixelFlagSubsurface = 1u << 29u;
 inline constexpr uint32_t kPixelFlagSpecular = 1u << 30u;
 inline constexpr uint32_t kPixelFlagRestirHandled = 1u << 31u;
+inline constexpr uint32_t kShadowFlagShadowCatcher = 1u << 27u;
 inline constexpr uint32_t kShadowFlagPrimaryVolScatter = 1u << 28u;
 inline constexpr uint32_t kShadowFlagVolume = 1u << 29u;
 inline constexpr uint32_t kShadowFlagDirect = 1u << 30u;
 
-inline constexpr uint32_t kMatIdMask = 0x07FFFFFFu;
+inline constexpr uint32_t kMatIdMask = 0x03FFFFFFu;
+inline constexpr uint32_t kMatFlagDeferredAlpha = 1u << 26u;
 inline constexpr uint32_t kMatFlagFromAreaLight = 1u << 27u;
 inline constexpr uint32_t kMatFlagPrimaryAov = 1u << 28u;
 inline constexpr uint32_t kMatFlagFromNonSms = 1u << 29u;
@@ -76,14 +81,19 @@ PBRT_HD uint32_t UnpackVolDepth(uint32_t depthState) {
     return (depthState >> 16u) & 0xFFu;
 }
 PBRT_HD uint32_t PackHitFlagsWithDepth(uint32_t rayFlags, uint32_t surfaceDepth,
-                                       uint32_t volDepth = 0u) {
-    return (rayFlags & ~kPixelIdxMask) | (surfaceDepth & 0xFFu) | ((volDepth & 0xFFu) << 8u);
+                                       uint32_t volDepth = 0u, uint8_t rayVisMask = 0xFFu) {
+    return (rayFlags & ~kPixelIdxMask) | (surfaceDepth & 0xFFu) | ((volDepth & 0xFFu) << 8u) |
+           (static_cast<uint32_t>(rayVisMask) << 16u);
 }
 PBRT_HD uint32_t UnpackHitSurfaceDepth(uint32_t hitFlags) {
     return hitFlags & 0xFFu;
 }
 PBRT_HD uint32_t UnpackHitVolDepth(uint32_t hitFlags) {
     return (hitFlags >> 8u) & 0xFFu;
+}
+PBRT_HD uint8_t UnpackHitRayVisMask(uint32_t hitFlags) {
+    uint32_t m = (hitFlags >> 16u) & 0xFFu;
+    return (m == 0u) ? 0xFFu : static_cast<uint8_t>(m);
 }
 
 struct alignas(16) GpuProcRawHit {
@@ -191,6 +201,8 @@ struct MediumStackSidecar {
 
 using RayDiffSidecar = OptionalSidecarBuffer<GpuRayDiff>;
 using ObjectIdSidecar = OptionalSidecarBuffer<uint32_t>;
+using PathStateSidecar = OptionalSidecarBuffer<uint32_t>;
+using ShadowLinkMaskSidecar = OptionalSidecarBuffer<uint64_t>;
 
 struct MaterialRayDiffSidecar {
     OptionalSidecarBuffer<GpuRayDiff> diff;
@@ -265,6 +277,8 @@ struct RayQueue {
     DeviceBuffer<float> rayTime;
     SpectralSidecar spectral;
     RayDiffSidecar rayDiff;
+    PathStateSidecar pathState;
+    ObjectIdSidecar prevObjectId;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -290,6 +304,8 @@ struct RayQueue {
         rayTime.Resize(cap);
         spectral.ResizeIfAllocated(cap);
         rayDiff.ResizeIfAllocated(cap);
+        pathState.ResizeIfAllocated(cap);
+        prevObjectId.ResizeIfAllocated(cap);
         count.Resize(1);
     }
 
@@ -315,6 +331,8 @@ struct RayQueue {
         float* heroLambda;
         float* betaW;
         GpuRayDiff* rayDiff;
+        uint32_t* pathState;
+        uint32_t* prevObjectId;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -341,6 +359,8 @@ struct RayQueue {
                 spectral.heroLambda.Data(),
                 spectral.weightW.Data(),
                 rayDiff.Data(),
+                pathState.Data(),
+                prevObjectId.Data(),
                 count.Data(),
                 capacity};
     }
@@ -354,6 +374,8 @@ struct MissQueue {
     DeviceBuffer<uint32_t> pixelIdx;
     SpectralSidecar spectral;
     PortalSidecar portal;
+    PathStateSidecar pathState;
+    ObjectIdSidecar prevObjectId;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -371,6 +393,8 @@ struct MissQueue {
         pixelIdx.Resize(cap);
         spectral.ResizeIfAllocated(cap);
         portal.ResizeIfAllocated(cap);
+        pathState.ResizeIfAllocated(cap);
+        prevObjectId.ResizeIfAllocated(cap);
         count.Resize(1);
     }
 
@@ -390,6 +414,8 @@ struct MissQueue {
         float* prevOy;
         float* prevOz;
         uint32_t* prevNOct;
+        uint32_t* pathState;
+        uint32_t* prevObjectId;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -410,6 +436,8 @@ struct MissQueue {
                 portal.prevOy.Data(),
                 portal.prevOz.Data(),
                 portal.prevNOct.Data(),
+                pathState.Data(),
+                prevObjectId.Data(),
                 count.Data(),
                 capacity};
     }
@@ -427,6 +455,8 @@ struct HitAreaLightQueue {
     DeviceBuffer<uint32_t> pixelIdx;
     DeviceBuffer<uint32_t> flags;
     SpectralSidecar spectral;
+    PathStateSidecar pathState;
+    ObjectIdSidecar prevObjectId;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -451,6 +481,8 @@ struct HitAreaLightQueue {
         pixelIdx.Resize(cap);
         flags.Resize(cap);
         spectral.ResizeIfAllocated(cap);
+        pathState.ResizeIfAllocated(cap);
+        prevObjectId.ResizeIfAllocated(cap);
         count.Resize(1);
     }
 
@@ -474,6 +506,8 @@ struct HitAreaLightQueue {
         uint32_t* flags;
         float* heroLambda;
         float* betaW;
+        uint32_t* pathState;
+        uint32_t* prevObjectId;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -498,6 +532,8 @@ struct HitAreaLightQueue {
                 flags.Data(),
                 spectral.heroLambda.Data(),
                 spectral.weightW.Data(),
+                pathState.Data(),
+                prevObjectId.Data(),
                 count.Data(),
                 capacity};
     }
@@ -527,6 +563,7 @@ struct MaterialEvalQueue {
     MaterialRayDiffSidecar rayDiff;
     OptionalSidecarBuffer<float4> prefPos;
     OptionalSidecarBuffer<GpuResolvedProcMat> procResolved;
+    PathStateSidecar pathState;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -560,6 +597,7 @@ struct MaterialEvalQueue {
         rayDiff.ResizeIfAllocated(cap);
         prefPos.ResizeIfAllocated(cap);
         procResolved.ResizeIfAllocated(cap);
+        pathState.ResizeIfAllocated(cap);
         count.Resize(1);
     }
 
@@ -594,6 +632,7 @@ struct MaterialEvalQueue {
         float4* uvGrad;
         float4* prefPos;
         GpuResolvedProcMat* procResolved;
+        uint32_t* pathState;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -629,6 +668,7 @@ struct MaterialEvalQueue {
                 rayDiff.uvGrad.Data(),
                 prefPos.Data(),
                 procResolved.Data(),
+                pathState.Data(),
                 count.Data(),
                 capacity};
     }
@@ -653,6 +693,7 @@ struct SssRayQueue {
     DeviceBuffer<float> coneSpread;
     DeviceBuffer<float> rayTime;
     SpectralSidecar spectral;
+    PathStateSidecar pathState;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -689,6 +730,7 @@ struct SssRayQueue {
         coneSpread.Resize(cap);
         rayTime.Resize(cap);
         spectral.ResizeIfAllocated(cap);
+        pathState.ResizeIfAllocated(cap);
         count.Resize(1);
     }
 
@@ -725,6 +767,7 @@ struct SssRayQueue {
         float* rayTime;
         float* heroLambda;
         float* betaW;
+        uint32_t* pathState;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -762,6 +805,7 @@ struct SssRayQueue {
                 rayTime.Data(),
                 spectral.heroLambda.Data(),
                 spectral.weightW.Data(),
+                pathState.Data(),
                 count.Data(),
                 capacity};
     }
@@ -791,6 +835,7 @@ struct SubsurfaceWalkQueue {
     DeviceBuffer<float> coneSpread;
     DeviceBuffer<float> rayTime;
     SpectralSidecar spectral;
+    PathStateSidecar pathState;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -831,6 +876,7 @@ struct SubsurfaceWalkQueue {
         coneSpread.Resize(cap);
         rayTime.Resize(cap);
         spectral.ResizeIfAllocated(cap);
+        pathState.ResizeIfAllocated(cap);
         count.Resize(1);
     }
 
@@ -871,6 +917,7 @@ struct SubsurfaceWalkQueue {
         float* rayTime;
         float* heroLambda;
         float* betaW;
+        uint32_t* pathState;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -912,6 +959,7 @@ struct SubsurfaceWalkQueue {
                 rayTime.Data(),
                 spectral.heroLambda.Data(),
                 spectral.weightW.Data(),
+                pathState.Data(),
                 count.Data(),
                 capacity};
     }
@@ -936,6 +984,8 @@ struct MediumRayQueue {
     DeviceBuffer<float> rayTime;
     SpectralSidecar spectral;
     RayDiffSidecar rayDiff;
+    PathStateSidecar pathState;
+    ObjectIdSidecar prevObjectId;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -969,6 +1019,8 @@ struct MediumRayQueue {
         rayTime.Resize(cap);
         spectral.ResizeIfAllocated(cap);
         rayDiff.ResizeIfAllocated(cap);
+        pathState.ResizeIfAllocated(cap);
+        prevObjectId.ResizeIfAllocated(cap);
         count.Resize(1);
     }
 
@@ -1002,6 +1054,8 @@ struct MediumRayQueue {
         float* heroLambda;
         float* betaW;
         GpuRayDiff* rayDiff;
+        uint32_t* pathState;
+        uint32_t* prevObjectId;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -1036,6 +1090,8 @@ struct MediumRayQueue {
                 spectral.heroLambda.Data(),
                 spectral.weightW.Data(),
                 rayDiff.Data(),
+                pathState.Data(),
+                prevObjectId.Data(),
                 count.Data(),
                 capacity};
     }
@@ -1057,6 +1113,7 @@ struct VolumeScatterQueue {
     DeviceBuffer<float> segT0, segT1, scatterT;
     DeviceBuffer<float> pdfTrans;
     MediumStackSidecar mediumStack;
+    PathStateSidecar pathState;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -1088,6 +1145,7 @@ struct VolumeScatterQueue {
         scatterT.Resize(cap);
         pdfTrans.Resize(cap);
         mediumStack.ResizeIfAllocated(cap);
+        pathState.ResizeIfAllocated(cap);
         count.Resize(1);
     }
 
@@ -1119,6 +1177,7 @@ struct VolumeScatterQueue {
         float* pdfTrans;
         uint32_t* medStackIds;
         uint64_t* medStackMeta;
+        uint32_t* pathState;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -1151,6 +1210,7 @@ struct VolumeScatterQueue {
                 pdfTrans.Data(),
                 mediumStack.ids.Data(),
                 mediumStack.meta.Data(),
+                pathState.Data(),
                 count.Data(),
                 capacity};
     }
@@ -1165,6 +1225,9 @@ struct ShadowRayQueue {
     SpectralSidecar spectral;
     DeviceBuffer<uint32_t> pixelIdx;
     MediumStackSidecar mediumStack;
+    PathStateSidecar pathState;
+    ShadowLinkMaskSidecar shadowLinkMask;
+    OptionalSidecarBuffer<uint32_t> shadowPassTag;
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
@@ -1185,6 +1248,9 @@ struct ShadowRayQueue {
         spectral.ResizeIfAllocated(cap);
         pixelIdx.Resize(cap);
         mediumStack.ResizeIfAllocated(cap);
+        pathState.ResizeIfAllocated(cap);
+        shadowLinkMask.ResizeIfAllocated(cap);
+        shadowPassTag.ResizeIfAllocated(cap);
         count.Resize(1);
     }
 
@@ -1205,6 +1271,9 @@ struct ShadowRayQueue {
         uint32_t* pixelIdx;
         uint32_t* medStackIds;
         uint64_t* medStackMeta;
+        uint32_t* pathState;
+        uint64_t* shadowLinkMask;
+        uint32_t* shadowPassTag;
         uint32_t* count;
         uint32_t capacity;
     };
@@ -1226,8 +1295,340 @@ struct ShadowRayQueue {
                 pixelIdx.Data(),
                 mediumStack.ids.Data(),
                 mediumStack.meta.Data(),
+                pathState.Data(),
+                shadowLinkMask.Data(),
+                shadowPassTag.Data(),
                 count.Data(),
                 capacity};
+    }
+};
+
+struct PassFilmBuffers {
+    GpuPassFilmView hostView{};
+    DeviceBuffer<float> alphaAccum;
+    DeviceBuffer<float> linearAlpha;
+    DeviceBuffer<float> scLitR, scLitG, scLitB;
+    DeviceBuffer<float> scUnoccR, scUnoccG, scUnoccB;
+    DeviceBuffer<float> scBgR, scBgG, scBgB;
+    DeviceBuffer<uint32_t> scSamples;
+    DeviceBuffer<float> linearShadowCatcher;
+    DeviceBuffer<float> lightGroupAccum;
+    DeviceBuffer<float> linearLightGroups;
+    DeviceBuffer<float> lpeAccum;
+    DeviceBuffer<float> linearLpe;
+    DeviceBuffer<GpuLpeDfa> dLpeDfa;
+    DeviceBuffer<uint2> cryptoObjSlots;
+    DeviceBuffer<uint2> cryptoMatSlots;
+    DeviceBuffer<float> linearCryptoObj;
+    DeviceBuffer<float> linearCryptoMat;
+    DeviceBuffer<GpuPassFilmView> dView;
+    std::vector<std::string> lightGroupNames;
+    std::vector<std::string> lpeNames;
+    std::string cryptoObjManifest;
+    std::string cryptoMatManifest;
+    const uint32_t* objectCryptoHashesPtr = nullptr;
+    const uint32_t* materialCryptoHashesPtr = nullptr;
+    uint64_t lpeSpecHash = 0ull;
+    uint32_t objectCryptoHashCount = 0u;
+    uint32_t materialCryptoHashCount = 0u;
+    uint32_t lightGroupCount = 0u;
+    uint32_t lpeCount = 0u;
+    uint32_t passAovFlags = kPassAovNone;
+    uint32_t capacity = 0u;
+
+    bool HasAlpha() const { return (passAovFlags & kPassAovAlpha) != 0u; }
+    bool HasShadowCatcher() const { return (passAovFlags & kPassAovShadowCatcher) != 0u; }
+    bool HasLightGroups() const { return (passAovFlags & kPassAovLightGroups) != 0u; }
+    bool HasLpe() const { return (passAovFlags & kPassAovLpe) != 0u; }
+    bool HasCryptomatte() const { return (passAovFlags & kPassAovCryptomatte) != 0u; }
+
+    void SyncView(cudaStream_t stream = nullptr) {
+        if (passAovFlags == kPassAovNone) return;
+        hostView = GpuPassFilmView{};
+        hostView.alphaAccum = alphaAccum.Data();
+        hostView.linearAlpha = linearAlpha.Data();
+        hostView.scLitR = scLitR.Data();
+        hostView.scLitG = scLitG.Data();
+        hostView.scLitB = scLitB.Data();
+        hostView.scUnoccR = scUnoccR.Data();
+        hostView.scUnoccG = scUnoccG.Data();
+        hostView.scUnoccB = scUnoccB.Data();
+        hostView.scBgR = scBgR.Data();
+        hostView.scBgG = scBgG.Data();
+        hostView.scBgB = scBgB.Data();
+        hostView.scSamples = scSamples.Data();
+        hostView.linearShadowCatcher = linearShadowCatcher.Data();
+        hostView.lightGroupAccum = HasLightGroups() ? lightGroupAccum.Data() : nullptr;
+        hostView.linearLightGroups = HasLightGroups() ? linearLightGroups.Data() : nullptr;
+        hostView.lpeAccum = HasLpe() ? lpeAccum.Data() : nullptr;
+        hostView.linearLpe = HasLpe() ? linearLpe.Data() : nullptr;
+        hostView.lpeDfa = (HasLpe() && dLpeDfa.Size() > 0u) ? dLpeDfa.Data() : nullptr;
+        hostView.cryptoObjSlots = HasCryptomatte() ? cryptoObjSlots.Data() : nullptr;
+        hostView.cryptoMatSlots = HasCryptomatte() ? cryptoMatSlots.Data() : nullptr;
+        hostView.linearCryptoObj = HasCryptomatte() ? linearCryptoObj.Data() : nullptr;
+        hostView.linearCryptoMat = HasCryptomatte() ? linearCryptoMat.Data() : nullptr;
+        hostView.objectCryptoHashes = HasCryptomatte() ? objectCryptoHashesPtr : nullptr;
+        hostView.materialCryptoHashes = HasCryptomatte() ? materialCryptoHashesPtr : nullptr;
+        hostView.passAovFlags = passAovFlags;
+        hostView.objectCryptoHashCount = HasCryptomatte() ? objectCryptoHashCount : 0u;
+        hostView.materialCryptoHashCount = HasCryptomatte() ? materialCryptoHashCount : 0u;
+        hostView.lightGroupCount = HasLightGroups() ? lightGroupCount : 0u;
+        hostView.lpeCount = HasLpe() ? lpeCount : 0u;
+        hostView.filmPixelCount = capacity;
+        if (dView.Size() < 1u) dView.Resize(1u);
+        CUDA_CHECK(cudaMemcpyAsync(dView.Data(), &hostView, sizeof(GpuPassFilmView),
+                                   cudaMemcpyHostToDevice, stream));
+    }
+
+    void EnsureAlpha(uint32_t pixelCount, cudaStream_t stream = nullptr) {
+        if (pixelCount == 0u) return;
+        bool needUpload = !HasAlpha() || (alphaAccum.Size() < pixelCount) ||
+                          (linearAlpha.Size() < pixelCount) || (dView.Size() < 1u) ||
+                          (capacity != pixelCount);
+        passAovFlags |= kPassAovAlpha;
+        if (pixelCount > capacity) capacity = pixelCount;
+        if (alphaAccum.Size() < pixelCount) {
+            alphaAccum.Resize(pixelCount);
+            alphaAccum.ZeroAsync(stream);
+        }
+        if (linearAlpha.Size() < pixelCount) {
+            linearAlpha.Resize(pixelCount);
+            linearAlpha.ZeroAsync(stream);
+        }
+        if (needUpload) SyncView(stream);
+    }
+
+    void EnsureShadowCatcher(uint32_t pixelCount, cudaStream_t stream = nullptr) {
+        if (pixelCount == 0u) return;
+        EnsureAlpha(pixelCount, stream);
+        bool needUpload = !HasShadowCatcher() || (scSamples.Size() < pixelCount) ||
+                          (dView.Size() < 1u) || (capacity != pixelCount);
+        passAovFlags |= kPassAovShadowCatcher;
+        if (pixelCount > capacity) capacity = pixelCount;
+        if (scSamples.Size() < pixelCount) {
+            scLitR.Resize(pixelCount);
+            scLitG.Resize(pixelCount);
+            scLitB.Resize(pixelCount);
+            scUnoccR.Resize(pixelCount);
+            scUnoccG.Resize(pixelCount);
+            scUnoccB.Resize(pixelCount);
+            scBgR.Resize(pixelCount);
+            scBgG.Resize(pixelCount);
+            scBgB.Resize(pixelCount);
+            scSamples.Resize(pixelCount);
+            linearShadowCatcher.Resize(static_cast<size_t>(pixelCount) * 3u);
+            ResetShadowCatcherAsync(stream);
+        }
+        if (needUpload) SyncView(stream);
+    }
+
+    void DisableShadowCatcher(cudaStream_t stream = nullptr) {
+        if (!HasShadowCatcher()) return;
+        passAovFlags &= ~kPassAovShadowCatcher;
+        if (passAovFlags != kPassAovNone) SyncView(stream);
+    }
+
+    void EnsureLightGroups(uint32_t pixelCount, const std::vector<std::string>& names,
+                           cudaStream_t stream = nullptr) {
+        if (pixelCount == 0u) return;
+        uint32_t grpCount = names.empty() ? 1u : static_cast<uint32_t>(names.size());
+        if (grpCount > kMaxLightGroups) grpCount = kMaxLightGroups;
+        const size_t needElems = static_cast<size_t>(grpCount) * pixelCount * 3u;
+        bool needUpload = !HasLightGroups() || (lightGroupCount != grpCount) ||
+                          (lightGroupAccum.Size() < needElems) || (capacity != pixelCount) ||
+                          (dView.Size() < 1u);
+        passAovFlags |= kPassAovLightGroups;
+        if (pixelCount > capacity) capacity = pixelCount;
+        lightGroupCount = grpCount;
+        lightGroupNames = names.empty() ? std::vector<std::string>{"default"} : names;
+        if (lightGroupNames.size() > kMaxLightGroups) {
+            lightGroupNames.resize(kMaxLightGroups);
+        }
+        if (lightGroupAccum.Size() < needElems) {
+            lightGroupAccum.Resize(needElems);
+            lightGroupAccum.ZeroAsync(stream);
+        }
+        if (linearLightGroups.Size() < needElems) {
+            linearLightGroups.Resize(needElems);
+            linearLightGroups.ZeroAsync(stream);
+        }
+        if (needUpload) SyncView(stream);
+    }
+
+    void DisableLightGroups(cudaStream_t stream = nullptr) {
+        if (!HasLightGroups()) return;
+        passAovFlags &= ~kPassAovLightGroups;
+        if (passAovFlags != kPassAovNone) SyncView(stream);
+    }
+
+    void EnsureLpe(uint32_t pixelCount, const std::vector<std::string>& names, const GpuLpeDfa& dfa,
+                   uint64_t specHash, cudaStream_t stream = nullptr) {
+        if (pixelCount == 0u || dfa.aovCount == 0u) return;
+        uint32_t nAov = (dfa.aovCount > kMaxLpeAovs) ? kMaxLpeAovs : dfa.aovCount;
+        const size_t needElems = static_cast<size_t>(nAov) * pixelCount * 3u;
+        bool dfaChanged = (lpeSpecHash != specHash) || (dLpeDfa.Size() < 1u);
+        bool needUpload = !HasLpe() || (lpeCount != nAov) || (lpeAccum.Size() < needElems) ||
+                          (capacity != pixelCount) || dfaChanged || (dView.Size() < 1u);
+        passAovFlags |= kPassAovLpe;
+        if (pixelCount > capacity) capacity = pixelCount;
+        lpeCount = nAov;
+        lpeNames = names;
+        if (lpeNames.size() > nAov) lpeNames.resize(nAov);
+        if (dfaChanged) {
+            if (dLpeDfa.Size() < 1u) dLpeDfa.Resize(1u);
+            CUDA_CHECK(cudaMemcpyAsync(dLpeDfa.Data(), &dfa, sizeof(GpuLpeDfa),
+                                       cudaMemcpyHostToDevice, stream));
+            lpeSpecHash = specHash;
+        }
+        if (lpeAccum.Size() < needElems) {
+            lpeAccum.Resize(needElems);
+            lpeAccum.ZeroAsync(stream);
+        }
+        if (linearLpe.Size() < needElems) {
+            linearLpe.Resize(needElems);
+            linearLpe.ZeroAsync(stream);
+        }
+        if (needUpload) SyncView(stream);
+    }
+
+    void DisableLpe(cudaStream_t stream = nullptr) {
+        if (!HasLpe()) return;
+        passAovFlags &= ~kPassAovLpe;
+        if (passAovFlags != kPassAovNone) SyncView(stream);
+    }
+
+    void EnsureCryptomatte(uint32_t pixelCount, const uint32_t* objHashes, uint32_t objHashCount,
+                           const uint32_t* matHashes, uint32_t matHashCount,
+                           std::string objManifest, std::string matManifest,
+                           cudaStream_t stream = nullptr) {
+        if (pixelCount == 0u) return;
+        const size_t slotElems = static_cast<size_t>(pixelCount) * kCryptoMaxSlots;
+        const size_t layerElems = static_cast<size_t>(kCryptoLayerCount) * pixelCount * 4u;
+        bool ptrChanged =
+            (objectCryptoHashesPtr != objHashes) || (objectCryptoHashCount != objHashCount) ||
+            (materialCryptoHashesPtr != matHashes) || (materialCryptoHashCount != matHashCount);
+        bool needUpload = !HasCryptomatte() || (cryptoObjSlots.Size() < slotElems) ||
+                          (linearCryptoObj.Size() < layerElems) || (capacity != pixelCount) ||
+                          ptrChanged || (dView.Size() < 1u);
+        passAovFlags |= kPassAovCryptomatte;
+        if (pixelCount > capacity) capacity = pixelCount;
+        objectCryptoHashesPtr = objHashes;
+        objectCryptoHashCount = objHashCount;
+        materialCryptoHashesPtr = matHashes;
+        materialCryptoHashCount = matHashCount;
+        cryptoObjManifest = std::move(objManifest);
+        cryptoMatManifest = std::move(matManifest);
+        if (cryptoObjSlots.Size() < slotElems) {
+            cryptoObjSlots.Resize(slotElems);
+            cryptoObjSlots.ZeroAsync(stream);
+        }
+        if (cryptoMatSlots.Size() < slotElems) {
+            cryptoMatSlots.Resize(slotElems);
+            cryptoMatSlots.ZeroAsync(stream);
+        }
+        if (linearCryptoObj.Size() < layerElems) {
+            linearCryptoObj.Resize(layerElems);
+            linearCryptoObj.ZeroAsync(stream);
+        }
+        if (linearCryptoMat.Size() < layerElems) {
+            linearCryptoMat.Resize(layerElems);
+            linearCryptoMat.ZeroAsync(stream);
+        }
+        if (needUpload) SyncView(stream);
+    }
+
+    void DisableCryptomatte(cudaStream_t stream = nullptr) {
+        if (!HasCryptomatte()) return;
+        passAovFlags &= ~kPassAovCryptomatte;
+        if (passAovFlags != kPassAovNone) SyncView(stream);
+    }
+
+    void ResizeIfAllocated(uint32_t pixelCount, cudaStream_t stream = nullptr) {
+        if (passAovFlags == kPassAovNone || pixelCount == 0u) return;
+        bool changed = (capacity != pixelCount);
+        capacity = pixelCount;
+        if (HasAlpha() && (alphaAccum.Size() < pixelCount || linearAlpha.Size() < pixelCount)) {
+            alphaAccum.Resize(pixelCount);
+            linearAlpha.Resize(pixelCount);
+            changed = true;
+        }
+        if (HasShadowCatcher() && scSamples.Size() < pixelCount) {
+            scLitR.Resize(pixelCount);
+            scLitG.Resize(pixelCount);
+            scLitB.Resize(pixelCount);
+            scUnoccR.Resize(pixelCount);
+            scUnoccG.Resize(pixelCount);
+            scUnoccB.Resize(pixelCount);
+            scBgR.Resize(pixelCount);
+            scBgG.Resize(pixelCount);
+            scBgB.Resize(pixelCount);
+            scSamples.Resize(pixelCount);
+            linearShadowCatcher.Resize(static_cast<size_t>(pixelCount) * 3u);
+            changed = true;
+        }
+        if (HasLightGroups() && lightGroupCount > 0u) {
+            size_t need = static_cast<size_t>(lightGroupCount) * pixelCount * 3u;
+            if (lightGroupAccum.Size() < need || linearLightGroups.Size() < need) {
+                lightGroupAccum.Resize(need);
+                linearLightGroups.Resize(need);
+                changed = true;
+            }
+        }
+        if (HasLpe() && lpeCount > 0u) {
+            size_t need = static_cast<size_t>(lpeCount) * pixelCount * 3u;
+            if (lpeAccum.Size() < need || linearLpe.Size() < need) {
+                lpeAccum.Resize(need);
+                linearLpe.Resize(need);
+                changed = true;
+            }
+        }
+        if (HasCryptomatte()) {
+            size_t slotElems = static_cast<size_t>(pixelCount) * kCryptoMaxSlots;
+            size_t layerElems = static_cast<size_t>(kCryptoLayerCount) * pixelCount * 4u;
+            if (cryptoObjSlots.Size() < slotElems || linearCryptoObj.Size() < layerElems) {
+                cryptoObjSlots.Resize(slotElems);
+                cryptoMatSlots.Resize(slotElems);
+                linearCryptoObj.Resize(layerElems);
+                linearCryptoMat.Resize(layerElems);
+                changed = true;
+            }
+        }
+        if (changed) SyncView(stream);
+    }
+
+    void ResetShadowCatcherAsync(cudaStream_t stream) {
+        if (!HasShadowCatcher()) return;
+        scLitR.ZeroAsync(stream);
+        scLitG.ZeroAsync(stream);
+        scLitB.ZeroAsync(stream);
+        scUnoccR.ZeroAsync(stream);
+        scUnoccG.ZeroAsync(stream);
+        scUnoccB.ZeroAsync(stream);
+        scBgR.ZeroAsync(stream);
+        scBgG.ZeroAsync(stream);
+        scBgB.ZeroAsync(stream);
+        scSamples.ZeroAsync(stream);
+        linearShadowCatcher.ZeroAsync(stream);
+    }
+
+    void ResetAsync(cudaStream_t stream) {
+        if (HasAlpha()) {
+            alphaAccum.ZeroAsync(stream);
+            linearAlpha.ZeroAsync(stream);
+        }
+        ResetShadowCatcherAsync(stream);
+        if (lightGroupAccum.Size() > 0u) lightGroupAccum.ZeroAsync(stream);
+        if (linearLightGroups.Size() > 0u) linearLightGroups.ZeroAsync(stream);
+        if (lpeAccum.Size() > 0u) lpeAccum.ZeroAsync(stream);
+        if (linearLpe.Size() > 0u) linearLpe.ZeroAsync(stream);
+        if (cryptoObjSlots.Size() > 0u) cryptoObjSlots.ZeroAsync(stream);
+        if (cryptoMatSlots.Size() > 0u) cryptoMatSlots.ZeroAsync(stream);
+        if (linearCryptoObj.Size() > 0u) linearCryptoObj.ZeroAsync(stream);
+        if (linearCryptoMat.Size() > 0u) linearCryptoMat.ZeroAsync(stream);
+    }
+
+    const GpuPassFilmView* DeviceView() const {
+        return (passAovFlags != kPassAovNone && dView.Size() > 0u) ? dView.Data() : nullptr;
     }
 };
 
@@ -1269,6 +1670,7 @@ struct FilmBuffer {
     DeviceBuffer<float> linearError;
     DeviceBuffer<uint8_t> pixelConverged;
     DeviceBuffer<uint32_t> dConvergedCount;
+    PassFilmBuffers passBuffers;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t activeWidth = 0;
@@ -1276,6 +1678,7 @@ struct FilmBuffer {
     uint32_t sampleCount = 0;
     uint32_t samplerCfg = 0u;
     uint32_t zSobolLog2Spp = 8u;
+    uint32_t bounceCtrl = kBounceCtrlDefault;
 
     void Resize(uint32_t w, uint32_t h) {
         if (w == width && h == height) return;
@@ -1341,7 +1744,16 @@ struct FilmBuffer {
         linearError.Resize(n);
         pixelConverged.Resize(n);
         dConvergedCount.Resize(1u);
+        passBuffers.ResizeIfAllocated(n);
         Reset();
+    }
+
+    void EnsureAlphaAllocated(cudaStream_t stream = nullptr) {
+        passBuffers.EnsureAlpha(width * height, stream);
+    }
+
+    void EnsureShadowCatcherAllocated(cudaStream_t stream = nullptr) {
+        passBuffers.EnsureShadowCatcher(width * height, stream);
     }
 
     void SetActiveResolution(uint32_t aw, uint32_t ah) {
@@ -1404,6 +1816,7 @@ struct FilmBuffer {
         linearError.ZeroAsync(stream);
         pixelConverged.ZeroAsync(stream);
         dConvergedCount.ZeroAsync(stream);
+        passBuffers.ResetAsync(stream);
         sampleCount = 0;
         zSobolLog2Spp = 8u;
     }
@@ -1472,6 +1885,8 @@ struct FilmBuffer {
         uint32_t activeHeight;
         uint32_t sampleCount;
         uint32_t samplerCfg;
+        uint32_t bounceCtrl;
+        const GpuPassFilmView* passFilm;
     };
 
     View GetView() {
@@ -1537,7 +1952,9 @@ struct FilmBuffer {
                 activeWidth,
                 activeHeight,
                 sampleCount,
-                samplerCfg};
+                samplerCfg,
+                bounceCtrl,
+                passBuffers.DeviceView()};
     }
 };
 

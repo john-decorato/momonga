@@ -3,9 +3,12 @@
 #include "camera/gpu_camera.cuh"
 #include "camera/lens_system.hpp"
 #include "gpu/caustics_sms.cuh"
+#include "gpu/lpe.hpp"
+#include "gpu/pass_resources.cuh"
 #include "gpu/path_guiding.cuh"
 #include "gpu/restir_di.cuh"
 #include "gpu/restir_gi.cuh"
+#include "gpu/sppm.cuh"
 #include "gpu/wavefront_queues.cuh"
 #include "sampling/pixel_filter.cuh"
 #include "sampling/sampler.cuh"
@@ -15,6 +18,11 @@
 #include <memory>
 
 namespace pbrt {
+
+enum class IntegratorType : uint32_t {
+    kPath = 0u,
+    kSppm = 1u,
+};
 
 enum class TonemapMode : int {
     kACES = 0,
@@ -41,6 +49,8 @@ enum class AOVViewMode : int {
     kAdaptiveError = 13,
     kVolume = 14,
     kVolumeScatter = 15,
+    kAlpha = 16,
+    kShadowCatcher = 17,
 };
 
 constexpr float DefaultFilterRadius(PixelFilterType type) {
@@ -58,9 +68,15 @@ constexpr float DefaultFilterRadius(PixelFilterType type) {
 
 struct RenderSettings {
     int maxDepth = 8;
+    int maxDiffuseDepth = -1;
+    int maxGlossyDepth = -1;
+    int maxTransmissionDepth = -1;
+    int maxSssDepth = -1;
     int volumeMaxDepth = 8;
     int rrStartDepth = 3;
     int sssMaxSteps = 128;
+    bool enablePathRegularization = false;
+    RenderCropWindow cropWindow{};
     bool enableEquiangular = true;
     TonemapMode tonemap = TonemapMode::kACES;
     AOVViewMode aovMode = AOVViewMode::kBeauty;
@@ -86,6 +102,14 @@ struct RenderSettings {
     bool enableSpectral = false;
     float bloomStrength = 0.0f;
     float bloomThreshold = 1.0f;
+    bool enableLightGroups = false;
+    bool enableCryptomatte = false;
+    std::vector<LpeSpec> lpeExpressions;
+    IntegratorType integrator = IntegratorType::kPath;
+    uint32_t sppmPhotonsPerIter = 0u;
+    float sppmInitialRadius = 0.0f;
+    float sppmAlpha = 2.0f / 3.0f;
+    float sppmGlossyThreshold = 0.1f;
 };
 
 struct SampleStats {
@@ -96,13 +120,6 @@ struct SampleStats {
     uint32_t convergedPixels = 0;
     uint32_t totalPixels = 0;
     bool allConverged = false;
-};
-
-struct RenderTile {
-    uint32_t x = 0;
-    uint32_t y = 0;
-    uint32_t w = 0;
-    uint32_t h = 0;
 };
 
 struct CameraHistoryState {
@@ -195,6 +212,7 @@ public:
     FilmBuffer& Film() { return film_; }
     const FilmBuffer& Film() const { return film_; }
     uint32_t SampleCount() const { return film_.sampleCount; }
+    const SppmPixelStateBuffer& SppmState() const { return sppmState_; }
 
 private:
     SampleStats RenderTileWork(const SceneResource& scene, const CameraParams& cam,
@@ -204,6 +222,10 @@ private:
     void EnqueueTileBounceRange(const SceneResource& scene, const CameraParams& cam,
                                 const RenderSettings& settings, const RenderTile& tile,
                                 uint32_t sampleIdx, int startDepth, int endDepth);
+    void EnsureSppmAllocated(uint32_t framePixels, uint32_t photonsPerIter, bool spectral);
+    void EnqueueSppmIteration(const SceneResource& scene, const CameraParams& cam,
+                              const RenderSettings& settings, const RenderTile& tile,
+                              uint32_t iterIdx);
 
     RayQueue rayQueues_[2];
     MissQueue missQueue_;
@@ -263,10 +285,21 @@ private:
     DeviceBuffer<uint8_t> dSmsOccluded_;
     uint32_t smsAllocatedPixels_ = 0u;
 
+    SppmVisiblePointBuffer sppmVp_;
+    SppmPixelStateBuffer sppmState_;
+    SppmHashGridBuffer sppmGrid_;
+    SppmPhotonQueue sppmPhotons_[2];
+    DeviceBuffer<SppmPhotonHit> sppmPhotonHits_;
+    bool sppmStateInitialized_ = false;
+    float sppmLastInitRadius_ = 0.0f;
+
     // Phase 6: Spectral sidecar allocation + GPU Bloom ping-pong buffers
     void EnsureSssAllocated(uint32_t capacity, bool spectral);
     void EnsureMediumStackAllocated(bool includeShadows);
     void EnsureSpectralAllocated();
+    void EnsurePathStateAllocated();
+    void EnsureLightLinkSidecarsAllocated();
+    void EnsureShadowLinkSidecarsAllocated();
     void EnsureRayDiffAllocated(const SceneResource& scene);
     void EnsureProceduralAllocated(const SceneResource& scene, DeviceSceneView* sceneView);
     void EnsureBloomAllocated(uint32_t pixelCount);

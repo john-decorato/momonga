@@ -5,6 +5,55 @@
 namespace pbrt {
 namespace kernels {
 
+PBRT_D_NOINLINE void ResolvePassFilmPixel(const FilmBuffer::View& film, uint32_t pix,
+                                          uint32_t spp) {
+    const GpuPassFilmView* pf = film.passFilm;
+    if (pf == nullptr) return;
+    float invSpp = (spp > 0u) ? (1.0f / static_cast<float>(spp)) : 0.0f;
+    uint32_t base = pix * 3u;
+    float alpha = 0.0f;
+    if ((pf->passAovFlags & kPassAovAlpha) != 0u && pf->alphaAccum != nullptr) {
+        alpha = pf->alphaAccum[pix] * invSpp;
+    }
+    if ((pf->passAovFlags & kPassAovShadowCatcher) != 0u && pf->scSamples != nullptr) {
+        uint32_t scSmp = pf->scSamples[pix];
+        if (scSmp > 0u) {
+            float scFrac = fminf(1.0f, static_cast<float>(scSmp) * invSpp);
+            float invSc = 1.0f / static_cast<float>(scSmp);
+            float uR = (pf->scUnoccR != nullptr) ? pf->scUnoccR[pix] : 0.0f;
+            float uG = (pf->scUnoccG != nullptr) ? pf->scUnoccG[pix] : 0.0f;
+            float uB = (pf->scUnoccB != nullptr) ? pf->scUnoccB[pix] : 0.0f;
+            float lR = (pf->scLitR != nullptr) ? pf->scLitR[pix] : 0.0f;
+            float lG = (pf->scLitG != nullptr) ? pf->scLitG[pix] : 0.0f;
+            float lB = (pf->scLitB != nullptr) ? pf->scLitB[pix] : 0.0f;
+            Vec3f ratio((uR > 1e-6f) ? Clamp(lR / uR, 0.0f, 1.0f) : 1.0f,
+                        (uG > 1e-6f) ? Clamp(lG / uG, 0.0f, 1.0f) : 1.0f,
+                        (uB > 1e-6f) ? Clamp(lB / uB, 0.0f, 1.0f) : 1.0f);
+            if (pf->linearShadowCatcher != nullptr) {
+                pf->linearShadowCatcher[base + 0u] = ratio.x;
+                pf->linearShadowCatcher[base + 1u] = ratio.y;
+                pf->linearShadowCatcher[base + 2u] = ratio.z;
+            }
+            float scAlpha = Clamp(1.0f - Luminance(ratio), 0.0f, 1.0f);
+            alpha = Clamp(alpha + scFrac * scAlpha, 0.0f, 1.0f);
+            Vec3f bgAvg(((pf->scBgR != nullptr) ? pf->scBgR[pix] : 0.0f) * invSc,
+                        ((pf->scBgG != nullptr) ? pf->scBgG[pix] : 0.0f) * invSc,
+                        ((pf->scBgB != nullptr) ? pf->scBgB[pix] : 0.0f) * invSc);
+            Vec3f scComp = bgAvg * ratio * scFrac;
+            film.linearColor[base + 0u] = fmaxf(0.0f, film.linearColor[base + 0u] + scComp.x);
+            film.linearColor[base + 1u] = fmaxf(0.0f, film.linearColor[base + 1u] + scComp.y);
+            film.linearColor[base + 2u] = fmaxf(0.0f, film.linearColor[base + 2u] + scComp.z);
+        } else if (pf->linearShadowCatcher != nullptr) {
+            pf->linearShadowCatcher[base + 0u] = 1.0f;
+            pf->linearShadowCatcher[base + 1u] = 1.0f;
+            pf->linearShadowCatcher[base + 2u] = 1.0f;
+        }
+    }
+    if ((pf->passAovFlags & kPassAovAlpha) != 0u && pf->linearAlpha != nullptr) {
+        pf->linearAlpha[pix] = Clamp(alpha, 0.0f, 1.0f);
+    }
+}
+
 PBRT_D void ResolvePixelAOV(FilmBuffer::View film, uint32_t pix, const GpuCamera& curCam,
                             const GpuCamera& prevCam, bool hasPrevCam) {
     uint32_t spp = (film.pixelSamples != nullptr) ? film.pixelSamples[pix] : film.sampleCount;
@@ -97,6 +146,9 @@ PBRT_D void ResolvePixelAOV(FilmBuffer::View film, uint32_t pix, const GpuCamera
         film.linearMotion[pix * 2u + 0u] = mvX;
         film.linearMotion[pix * 2u + 1u] = mvY;
     }
+    if (film.passFilm != nullptr) {
+        ResolvePassFilmPixel(film, pix, spp);
+    }
 }
 
 __global__ __launch_bounds__(256, 4) void ResolveAOVsKernel(FilmBuffer::View film, GpuCamera curCam,
@@ -120,6 +172,110 @@ __global__ __launch_bounds__(128, 6) void ResolveAOVsTileKernel(FilmBuffer::View
     if (x >= film.activeWidth || y >= film.activeHeight) return;
 
     ResolvePixelAOV(film, y * film.activeWidth + x, curCam, prevCam, hasPrevCam);
+}
+
+__global__ __launch_bounds__(128, 6) void ResolveLightGroupsAndLpeKernel(FilmBuffer::View film,
+                                                                         RenderTile tile) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tile.w || ly >= tile.h) return;
+
+    uint32_t x = tile.x + lx;
+    uint32_t y = tile.y + ly;
+    if (x >= film.activeWidth || y >= film.activeHeight) return;
+
+    const GpuPassFilmView* pf = film.passFilm;
+    if (pf == nullptr) return;
+    uint32_t pix = y * film.activeWidth + x;
+    if (pix >= pf->filmPixelCount) return;
+
+    uint32_t spp = (film.pixelSamples != nullptr) ? film.pixelSamples[pix] : film.sampleCount;
+    float invSpp = (spp > 0u) ? (1.0f / static_cast<float>(spp)) : 0.0f;
+    float wSum = (film.filterWeightSum != nullptr) ? film.filterWeightSum[pix] : 0.0f;
+    float invW = (fabsf(wSum) > 1e-4f) ? (1.0f / wSum) : invSpp;
+    uint32_t planePixels = pf->filmPixelCount;
+
+    if ((pf->passAovFlags & kPassAovLightGroups) != 0u && pf->lightGroupAccum != nullptr &&
+        pf->linearLightGroups != nullptr) {
+        uint32_t nGrp =
+            (pf->lightGroupCount < kMaxLightGroups) ? pf->lightGroupCount : kMaxLightGroups;
+        for (uint32_t g = 0u; g < nGrp; ++g) {
+            size_t base = (static_cast<size_t>(g) * planePixels + pix) * 3u;
+            pf->linearLightGroups[base + 0u] = fmaxf(0.0f, pf->lightGroupAccum[base + 0u] * invW);
+            pf->linearLightGroups[base + 1u] = fmaxf(0.0f, pf->lightGroupAccum[base + 1u] * invW);
+            pf->linearLightGroups[base + 2u] = fmaxf(0.0f, pf->lightGroupAccum[base + 2u] * invW);
+        }
+    }
+
+    if ((pf->passAovFlags & kPassAovLpe) != 0u && pf->lpeAccum != nullptr &&
+        pf->linearLpe != nullptr) {
+        uint32_t nLpe = (pf->lpeCount < kMaxLpeAovs) ? pf->lpeCount : kMaxLpeAovs;
+        for (uint32_t k = 0u; k < nLpe; ++k) {
+            size_t base = (static_cast<size_t>(k) * planePixels + pix) * 3u;
+            pf->linearLpe[base + 0u] = fmaxf(0.0f, pf->lpeAccum[base + 0u] * invW);
+            pf->linearLpe[base + 1u] = fmaxf(0.0f, pf->lpeAccum[base + 1u] * invW);
+            pf->linearLpe[base + 2u] = fmaxf(0.0f, pf->lpeAccum[base + 2u] * invW);
+        }
+    }
+}
+
+PBRT_D void ResolveCryptoChannelSet(const uint2* slots, float* linearOut, uint32_t pix,
+                                    uint32_t planePixels, float invSpp) {
+    if (slots == nullptr || linearOut == nullptr) return;
+    const uint2* row = slots + static_cast<size_t>(pix) * kCryptoMaxSlots;
+    uint2 arr[kCryptoMaxSlots];
+#pragma unroll
+    for (uint32_t i = 0u; i < kCryptoMaxSlots; ++i) {
+        arr[i] = row[i];
+    }
+#pragma unroll
+    for (uint32_t pass = 0u; pass < kCryptoMaxSlots - 1u; ++pass) {
+#pragma unroll
+        for (uint32_t j = 0u; j < kCryptoMaxSlots - 1u; ++j) {
+            bool swap = (arr[j + 1u].y > arr[j].y) ||
+                        (arr[j + 1u].y == arr[j].y && arr[j + 1u].x > arr[j].x);
+            if (swap) {
+                uint2 tmp = arr[j];
+                arr[j] = arr[j + 1u];
+                arr[j + 1u] = tmp;
+            }
+        }
+    }
+#pragma unroll
+    for (uint32_t l = 0u; l < kCryptoLayerCount; ++l) {
+        size_t outIdx = (static_cast<size_t>(l) * planePixels + pix) * 4u;
+        uint2 r0 = arr[l * kCryptoRanksPerLayer + 0u];
+        uint2 r1 = arr[l * kCryptoRanksPerLayer + 1u];
+        bool v0 = (r0.y > 0u && invSpp > 0.0f);
+        bool v1 = (r1.y > 0u && invSpp > 0.0f);
+        linearOut[outIdx + 0u] = v0 ? CryptoBitsToFloat(r0.x) : 0.0f;
+        linearOut[outIdx + 1u] = v0 ? Clamp(static_cast<float>(r0.y) * invSpp, 0.0f, 1.0f) : 0.0f;
+        linearOut[outIdx + 2u] = v1 ? CryptoBitsToFloat(r1.x) : 0.0f;
+        linearOut[outIdx + 3u] = v1 ? Clamp(static_cast<float>(r1.y) * invSpp, 0.0f, 1.0f) : 0.0f;
+    }
+}
+
+__global__ __launch_bounds__(128, 6) void ResolveCryptomatteKernel(FilmBuffer::View film,
+                                                                   RenderTile tile) {
+    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
+    if (lx >= tile.w || ly >= tile.h) return;
+
+    uint32_t x = tile.x + lx;
+    uint32_t y = tile.y + ly;
+    if (x >= film.activeWidth || y >= film.activeHeight) return;
+
+    const GpuPassFilmView* pf = film.passFilm;
+    if (pf == nullptr || (pf->passAovFlags & kPassAovCryptomatte) == 0u) return;
+    uint32_t pix = y * film.activeWidth + x;
+    if (pix >= pf->filmPixelCount) return;
+
+    uint32_t spp = (film.pixelSamples != nullptr) ? film.pixelSamples[pix] : film.sampleCount;
+    float invSpp = (spp > 0u) ? (1.0f / static_cast<float>(spp)) : 0.0f;
+    ResolveCryptoChannelSet(pf->cryptoObjSlots, pf->linearCryptoObj, pix, pf->filmPixelCount,
+                            invSpp);
+    ResolveCryptoChannelSet(pf->cryptoMatSlots, pf->linearCryptoMat, pix, pf->filmPixelCount,
+                            invSpp);
 }
 
 PBRT_D Vec3f ACESFitted(const Vec3f& x) {
@@ -256,6 +412,25 @@ PBRT_D Vec3f FetchFilmAOV(const FilmBuffer::View& film, uint32_t pix, AOVViewMod
         return Vec3f(film.linearVolumeScatter[base], film.linearVolumeScatter[base + 1u],
                      film.linearVolumeScatter[base + 2u]);
     }
+    if (aovMode == AOVViewMode::kAlpha) {
+        float a = (film.passFilm != nullptr && film.passFilm->linearAlpha != nullptr)
+                      ? film.passFilm->linearAlpha[pix]
+                      : ((film.hitSamples != nullptr && film.pixelSamples != nullptr &&
+                          film.pixelSamples[pix] > 0u)
+                             ? Clamp(static_cast<float>(film.hitSamples[pix]) /
+                                         static_cast<float>(film.pixelSamples[pix]),
+                                     0.0f, 1.0f)
+                             : 0.0f);
+        return Vec3f(a);
+    }
+    if (aovMode == AOVViewMode::kShadowCatcher) {
+        if (film.passFilm != nullptr && film.passFilm->linearShadowCatcher != nullptr) {
+            return Vec3f(film.passFilm->linearShadowCatcher[base],
+                         film.passFilm->linearShadowCatcher[base + 1u],
+                         film.passFilm->linearShadowCatcher[base + 2u]);
+        }
+        return Vec3f(1.0f);
+    }
     if (aovMode == AOVViewMode::kDenoised && hasDenoised) {
         return Vec3f(film.denoisedColor[base], film.denoisedColor[base + 1u],
                      film.denoisedColor[base + 2u]);
@@ -377,6 +552,22 @@ void LaunchResolveAOVsTile(FilmBuffer::View film, RenderTile tile, const GpuCame
     dim3 block2D(16, 8);
     dim3 grid2D((tile.w + block2D.x - 1u) / block2D.x, (tile.h + block2D.y - 1u) / block2D.y);
     ResolveAOVsTileKernel<<<grid2D, block2D, 0, stream>>>(film, tile, curCam, prevCam, hasPrevCam);
+    CUDA_CHECK_LAST();
+}
+
+void LaunchResolveLightGroupsAndLpe(FilmBuffer::View film, RenderTile tile, cudaStream_t stream) {
+    if (tile.w == 0u || tile.h == 0u) return;
+    dim3 block2D(16, 8);
+    dim3 grid2D((tile.w + block2D.x - 1u) / block2D.x, (tile.h + block2D.y - 1u) / block2D.y);
+    ResolveLightGroupsAndLpeKernel<<<grid2D, block2D, 0, stream>>>(film, tile);
+    CUDA_CHECK_LAST();
+}
+
+void LaunchResolveCryptomatte(FilmBuffer::View film, RenderTile tile, cudaStream_t stream) {
+    if (tile.w == 0u || tile.h == 0u) return;
+    dim3 block2D(16, 8);
+    dim3 grid2D((tile.w + block2D.x - 1u) / block2D.x, (tile.h + block2D.y - 1u) / block2D.y);
+    ResolveCryptomatteKernel<<<grid2D, block2D, 0, stream>>>(film, tile);
     CUDA_CHECK_LAST();
 }
 

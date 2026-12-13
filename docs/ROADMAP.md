@@ -3,7 +3,7 @@
 ## Session pickup
 
 - Read this file (`docs/ROADMAP.md`) for the current milestone order and acceptance targets, and read [`../decisions.tsv`](../decisions.tsv) for recorded choices and measurements.
-- Pick up at milestone **P4.1** (`Advanced Light Transport & Production Passes`), which is the next pending item after **P3.3**.
+- Pick up at milestone **P4.2** (`Post-Processing, Color Management & Image I/O`), which is the next pending item after **P4.1**.
 - Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
 
 ## Milestone status
@@ -27,7 +27,7 @@
 | P3.1 | Geometry, Instancing, Animation & Subdivision | Done | `main` | 12-bin SAH extra-prim BVH, recursive Bézier/B-spline/Catmull-Rom/ribbon curves, 6 analytic shapes + instancing/SLERP motion + volumetric scatter, nested instancing + per-instance overrides + 8-bit ray visibility masks, GPU CWBVH8 refit + pure-CUDA LBVH/PLOC builder, Catmull-Clark/Loop subdiv + creases + adaptive + HDR EXR/BC1-BC7/vector displace + PBRT/USD/MtlX/CLI/UI wiring, inverse-transpose + 8-bone/DQS + 6-kernel GPU compute skinning + multi-clip + `KHR_animation_pointer` + multi-file anim merge & micro-tri precision |
 | P3.2 | Texture Pipeline & Procedural Shader Graph | Done | `main` | 16-bit PNG, embedded EXR/HDR, signed BC4S/BC5S/BC6H_SF16 + 18 DXGI/legacy DDS + cubemaps/arrays, Classic/BigTIFF, full WebP (`libwebp` VP8/VP8L/VP8X+ALPH), full KTX2/BasisU (`basis_universal` BasisLZ/UASTC/HDR/Zstd -> GPU BC7/BC6H + VkFormats/ZLIB/ETC2), mirror wrap, point filter, premult-alpha & cascading Toksvig normal mips, 1x1 BCn mips, UDIM host/GPU/displace/merge, 20-node 15-channel topological DAG compiler/VM (`EvalProceduralShadersKernel`), `Pref`/curvature/Embree-32-ray AO, ray-cone AA, UDN/RNM triplanar, PBRT/MaterialX/USD/glTF wiring |
 | P3.3 | Scene Format Loaders Parity | Done | `main` | Pinned `pugixml`/`meshoptimizer`/`draco`/`LightUSD`/`ufbx`; full glTF 2.0/GLB, PBRT v3/v4, OpenUSD (`.usd`/`.usdc`/`.usdz`), MaterialX DOM+BSDF/nodegraph, OBJ/MTL, PLY, FBX, and STL parity; `GpuMaterialExt` 240B, `kMatFlagUnlit`, diffuse transmission, UV1 `KHR_texture_transform`, camera clip planes |
-| P4.1 | Advanced Light Transport & Production Passes | Pending | Pending | Depends on P1.1, P1.3, P1.4, P2.4 |
+| P4.1 | Advanced Light Transport & Production Passes | Done | `main` | GPU SPPM (SDS + spectral dispersive caustics, CWBVH8/OptiX parity), OSL LPE DFA compiler + Light Groups + Cryptomatte 1.2.0 EXR, Holdout/Shadow Catcher + alpha, per-object/per-light visibility, 64-bit light/shadow linking, crop window, per-type bounce limits, path regularization |
 | P4.2 | Post-Processing, Color Management & Image I/O | Pending | Pending | Depends on P1.1, P1.4 |
 | P4.3 | Interactive Viewport & CLI Polish | Pending | Pending | Depends on P1.1, P1.6, P4.2 |
 | P5.1 | Test Suite & Verification Rigor | Done | `a8c607b` | Strict-oracles and extended sanitizer verification gate |
@@ -255,7 +255,7 @@
 
 *High-value production features for artists, look-dev, and difficult lighting transport.*
 
-### [ ] P4.1 Advanced Light Transport & Production Passes
+### [x] P4.1 Advanced Light Transport & Production Passes
 1. **Bidirectional / Photon Integrator**: Add **SPPM (Stochastic Progressive Photon Mapping)** or **VCM / BDPT** for robust SDS caustics (underwater caustics, mirror-reflected glass caustics) where unidirectional PT and SMS struggle.
 2. **Production Compositing & Look-Dev Passes**:
    - **Light Path Expressions (LPE)** and **Light Groups** (per-light relighting AOVs).

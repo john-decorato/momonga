@@ -1108,9 +1108,13 @@ void StepFullResProgressive(RenderWorkerContext& ctx, const ControlSnapshot& sna
         return;
     }
 
-    const RenderTile fullTile{0u, 0u, sess.fullWidth, sess.fullHeight};
+    const RenderTile fullTile =
+        snap.settings.cropWindow.IsFullFrame()
+            ? RenderTile{0u, 0u, sess.fullWidth, sess.fullHeight}
+            : snap.settings.cropWindow.ToPixelTile(sess.fullWidth, sess.fullHeight);
+    const bool isSppm = (snap.settings.integrator == IntegratorType::kSppm);
 
-    if (sess.ShouldRunColdStart()) {
+    if (!isSppm && sess.ShouldRunColdStart()) {
         SampleStats st = ctx.integrator.RenderTileBounceRange(
             ctx.sceneRes, snap.camera, snap.settings, fullTile, sess.completedSpp, 0, 1);
         const bool sampleCompleted = sess.RecordColdStartBounce(st, snap.settings.maxDepth);
@@ -1133,8 +1137,8 @@ void StepFullResProgressive(RenderWorkerContext& ctx, const ControlSnapshot& sna
         return;
     }
 
-    if (sess.ShouldUseTier1FullFrame(snap.targetSliceMs)) {
-        const uint32_t batch = sess.ChooseFullFrameBatch(snap.targetSliceMs);
+    if (isSppm || sess.ShouldUseTier1FullFrame(snap.targetSliceMs)) {
+        const uint32_t batch = isSppm ? 1u : sess.ChooseFullFrameBatch(snap.targetSliceMs);
         SampleStats st = ctx.integrator.RenderTileSamples(ctx.sceneRes, snap.camera, snap.settings,
                                                           fullTile, sess.completedSpp, batch);
         const uint32_t effBatch = sess.RecordFullFrameBatch(st, snap.settings.maxDepth);
@@ -1197,11 +1201,11 @@ void StepFullResProgressive(RenderWorkerContext& ctx, const ControlSnapshot& sna
         return;
     }
 
-    sess.EnsureCoarseTilePlan(snap.targetSliceMs);
+    sess.EnsureCoarseTilePlan(snap.targetSliceMs, fullTile);
     if (!sess.tilePlan.empty() && sess.currentTileIdx < sess.tilePlan.size()) {
         const RenderTile tile = sess.tilePlan[sess.currentTileIdx];
-        const int bouncesPerTile =
-            sess.ChooseTileBounces(tile, snap.targetSliceMs, snap.settings.maxDepth);
+        const int bouncesPerTile = sess.ChooseTileBounces(
+            tile, snap.targetSliceMs, snap.settings.maxDepth, fullTile.w * fullTile.h);
         const int prevDepth = sess.tileDepth;
         const int endDepth = std::min(prevDepth + bouncesPerTile, snap.settings.maxDepth);
 
@@ -1852,6 +1856,13 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
         c.denoiserPref = kDenoiserBackendPrefDescriptors[static_cast<size_t>(ui.denoiserIdx)].value;
         mut.pendingCmds.push_back(std::move(c));
     }
+    constexpr auto kIntegratorNames = EnumUiLabels(kIntegratorTypeDescriptors);
+    int integIdx = EnumDescriptorIndex(kIntegratorTypeDescriptors, ui.settings.integrator);
+    if (ImGui::Combo("Integrator", &integIdx, kIntegratorNames.data(),
+                     static_cast<int>(kIntegratorNames.size()))) {
+        ui.settings.integrator = kIntegratorTypeDescriptors[static_cast<size_t>(integIdx)].value;
+        mut.resetChanged = true;
+    }
     if (ImGui::Checkbox("ReSTIR DI", &ui.settings.enableRestirDI)) {
         mut.resetChanged = true;
     }
@@ -1966,9 +1977,10 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
     const char* aovNames[] = {"Beauty",       "Denoised",       "Albedo AOV", "Normal AOV",
                               "Depth Z",      "World Pos",      "Roughness",  "Metallic",
                               "Object ID",    "Direct",         "Indirect",   "Motion Vec",
-                              "Sample Count", "Adaptive Error", "Volume",     "Volume Scatter"};
+                              "Sample Count", "Adaptive Error", "Volume",     "Volume Scatter",
+                              "Alpha",        "Shadow Catcher"};
     int aovIdx = static_cast<int>(ui.settings.aovMode);
-    if (ImGui::Combo("View AOV", &aovIdx, aovNames, 16)) {
+    if (ImGui::Combo("View AOV", &aovIdx, aovNames, 18)) {
         ui.settings.aovMode = static_cast<AOVViewMode>(aovIdx);
         mut.displayChanged = true;
     }
@@ -2107,9 +2119,24 @@ void ApplySceneRenderDirectives(const SceneRenderDirectives& dir,
         if (iname == "restir" && !overrides.restir) {
             settings->enableRestirDI = true;
         }
+        if (!overrides.integrator) {
+            if (auto mapped = TryParseEnumDescriptor(kIntegratorTypeDescriptors, iname)) {
+                settings->integrator = *mapped;
+            }
+        }
     }
     if (!overrides.exposure && dir.filmScale.has_value() && *dir.filmScale > 0.0f) {
         settings->exposure += std::log2(*dir.filmScale);
+    }
+    if (!overrides.cropWindow && dir.cropWindow.has_value()) {
+        const auto& cw = *dir.cropWindow;
+        RenderCropWindow rcw{cw[0], cw[1], cw[2], cw[3]};
+        if (rcw.xMax > rcw.xMin && rcw.yMax > rcw.yMin) {
+            settings->cropWindow = rcw;
+        }
+    }
+    if (!overrides.regularize && dir.regularize.has_value()) {
+        settings->enablePathRegularization = *dir.regularize;
     }
 }
 

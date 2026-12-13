@@ -80,6 +80,123 @@ PBRT_D void AddFilmVolumeRadiance(FilmBuffer::View film, uint32_t pix, const Vec
                         film.volumeScatterG, film.volumeScatterB, pix, c, isPrimaryScatter);
 }
 
+PBRT_D void AddFilmPrimaryAlpha(const FilmBuffer::View& film, uint32_t pix, float alphaVal) {
+#if defined(__CUDA_ARCH__)
+    if (film.passFilm != nullptr && (film.passFilm->passAovFlags & kPassAovAlpha) != 0u &&
+        film.passFilm->alphaAccum != nullptr) {
+        atomicAdd(&film.passFilm->alphaAccum[pix], alphaVal);
+    }
+#else
+    (void)film;
+    (void)pix;
+    (void)alphaVal;
+#endif
+}
+
+PBRT_D_NOINLINE void DepositPassRadianceDev(const GpuPassFilmView* pf, float filterW, uint32_t pix,
+                                            Vec3f c, uint32_t passTag) {
+#if defined(__CUDA_ARCH__)
+    if (pf == nullptr || !IsFinite(c) || pix >= pf->filmPixelCount) return;
+    Vec3f wc = c * filterW;
+    if (wc.x == 0.0f && wc.y == 0.0f && wc.z == 0.0f) return;
+    if ((pf->passAovFlags & kPassAovLightGroups) != 0u && pf->lightGroupAccum != nullptr &&
+        pf->lightGroupCount > 0u) {
+        uint32_t g = UnpackPassTagGroup(passTag);
+        if (g >= pf->lightGroupCount) g = 0u;
+        size_t base = (static_cast<size_t>(g) * pf->filmPixelCount + pix) * 3u;
+        if (wc.x != 0.0f) atomicAdd(&pf->lightGroupAccum[base + 0u], wc.x);
+        if (wc.y != 0.0f) atomicAdd(&pf->lightGroupAccum[base + 1u], wc.y);
+        if (wc.z != 0.0f) atomicAdd(&pf->lightGroupAccum[base + 2u], wc.z);
+    }
+    if ((pf->passAovFlags & kPassAovLpe) != 0u && pf->lpeAccum != nullptr && pf->lpeCount > 0u) {
+        uint16_t mask = UnpackPassTagLpeMask(passTag);
+        if (mask != 0u) {
+            uint32_t nLpe = (pf->lpeCount < kMaxLpeAovs) ? pf->lpeCount : kMaxLpeAovs;
+            for (uint32_t k = 0u; k < nLpe; ++k) {
+                if ((mask & (1u << k)) == 0u) continue;
+                size_t base = (static_cast<size_t>(k) * pf->filmPixelCount + pix) * 3u;
+                if (wc.x != 0.0f) atomicAdd(&pf->lpeAccum[base + 0u], wc.x);
+                if (wc.y != 0.0f) atomicAdd(&pf->lpeAccum[base + 1u], wc.y);
+                if (wc.z != 0.0f) atomicAdd(&pf->lpeAccum[base + 2u], wc.z);
+            }
+        }
+    }
+#else
+    (void)pf;
+    (void)filterW;
+    (void)pix;
+    (void)c;
+    (void)passTag;
+#endif
+}
+
+PBRT_D_NOINLINE void DepositPassRadianceFromPathDev(const GpuPassFilmView* pf, float filterW,
+                                                    uint32_t pix, Vec3f c, uint8_t curLpeState,
+                                                    uint8_t lightSym, uint32_t lightGroupId) {
+    if (pf == nullptr) return;
+    uint16_t lpeMask = 0u;
+    if ((pf->passAovFlags & kPassAovLpe) != 0u && pf->lpeDfa != nullptr) {
+        lpeMask = EvalLpeAcceptMask(pf->lpeDfa, curLpeState, lightSym, lightGroupId);
+    }
+    DepositPassRadianceDev(pf, filterW, pix, c, PackPassTag(lightGroupId, lpeMask));
+}
+
+PBRT_D_NOINLINE uint32_t CryptoHashFallbackIdDev(bool isMaterial, uint32_t id) {
+    return CryptoHashFallbackId(isMaterial, id);
+}
+
+PBRT_D void InsertCryptoSlotDev(uint2* slots, uint32_t pix, uint32_t hashBits) {
+    if (slots == nullptr || hashBits == 0u) return;
+    uint2* row = slots + static_cast<size_t>(pix) * kCryptoMaxSlots;
+    for (uint32_t s = 0u; s < kCryptoMaxSlots; ++s) {
+        uint2 cur = row[s];
+        if (cur.x == hashBits) {
+            row[s].y = cur.y + 1u;
+            return;
+        }
+        if (cur.x == 0u) {
+            row[s] = make_uint2(hashBits, 1u);
+            return;
+        }
+    }
+}
+
+PBRT_D_NOINLINE void RecordCryptomatteHitDev(const GpuPassFilmView* pf, uint32_t pix,
+                                             uint32_t objId, uint32_t matId) {
+    if (pf == nullptr || (pf->passAovFlags & kPassAovCryptomatte) == 0u ||
+        pix >= pf->filmPixelCount) {
+        return;
+    }
+    if (objId != kInvalidIndex) {
+        uint32_t objHash = (pf->objectCryptoHashes != nullptr && objId < pf->objectCryptoHashCount)
+                               ? pf->objectCryptoHashes[objId]
+                               : CryptoHashFallbackIdDev(false, objId);
+        InsertCryptoSlotDev(pf->cryptoObjSlots, pix, objHash);
+    }
+    if (matId != kInvalidIndex) {
+        uint32_t matHash =
+            (pf->materialCryptoHashes != nullptr && matId < pf->materialCryptoHashCount)
+                ? pf->materialCryptoHashes[matId]
+                : CryptoHashFallbackIdDev(true, matId);
+        InsertCryptoSlotDev(pf->cryptoMatSlots, pix, matHash);
+    }
+}
+
+PBRT_D_NOINLINE void RecordPrimaryPassHitDev(const GpuPassFilmView* pf, uint32_t pix,
+                                             uint32_t objId, uint32_t matId, bool addAlpha) {
+    if (pf == nullptr) return;
+#if defined(__CUDA_ARCH__)
+    if (addAlpha && (pf->passAovFlags & kPassAovAlpha) != 0u && pf->alphaAccum != nullptr) {
+        atomicAdd(&pf->alphaAccum[pix], 1.0f);
+    }
+#else
+    (void)addAlpha;
+#endif
+    if ((pf->passAovFlags & kPassAovCryptomatte) != 0u) {
+        RecordCryptomatteHitDev(pf, pix, objId, matId);
+    }
+}
+
 PBRT_HD uint32_t ComputeHitObjectId(const TriShading& ts, uint32_t instIdx) {
     return (instIdx != 0xFFFFFFFFu) ? (instIdx + 1u)
                                     : ((ts.objectId != 0u) ? ts.objectId : (ts.matId + 1u));
@@ -124,16 +241,14 @@ PBRT_HD void WriteQueueMediumStack(uint32_t* dstIds, uint64_t* dstMeta, uint32_t
     StoreMediumStack(dstIds, dstMeta, dstCap, dstSlot, src);
 }
 
-PBRT_D float4* PushMaterialHit(MaterialEvalQueue::View q, const Point3f& p, float errDist,
-                               const Vec3f& wo, const Normal3f& ng, const Normal3f& ns,
-                               uint32_t dpduOct, bool writeDpdu, const Vec3f& beta, const Vec2f& uv,
-                               uint32_t matIdFlags, uint32_t pix, const MediumStackRef& medRef,
-                               uint32_t depthState, float coneWidth, float coneSpread,
-                               float coneFootprint, float rayTime = 0.0f, float heroLambda = 0.0f,
-                               float betaW = 0.0f, uint32_t vcolPacked = 0xFFFFFFFFu,
-                               uint32_t objectId = 0u, const GpuRayDiff* inRayDiffs = nullptr,
-                               uint32_t inRaySlot = 0u,
-                               float4 uvGrad = make_float4(0.0f, 0.0f, 0.0f, 0.0f)) {
+PBRT_D float4* PushMaterialHit(
+    MaterialEvalQueue::View q, const Point3f& p, float errDist, const Vec3f& wo, const Normal3f& ng,
+    const Normal3f& ns, uint32_t dpduOct, bool writeDpdu, const Vec3f& beta, const Vec2f& uv,
+    uint32_t matIdFlags, uint32_t pix, const MediumStackRef& medRef, uint32_t depthState,
+    float coneWidth, float coneSpread, float coneFootprint, float rayTime = 0.0f,
+    float heroLambda = 0.0f, float betaW = 0.0f, uint32_t vcolPacked = 0xFFFFFFFFu,
+    uint32_t objectId = 0u, const GpuRayDiff* inRayDiffs = nullptr, uint32_t inRaySlot = 0u,
+    float4 uvGrad = make_float4(0.0f, 0.0f, 0.0f, 0.0f), uint32_t pathState = 0u) {
     uint32_t idx = WarpAtomicInc(q.count);
     if (idx >= q.capacity) return nullptr;
     q.px[idx] = p.x;
@@ -167,6 +282,7 @@ PBRT_D float4* PushMaterialHit(MaterialEvalQueue::View q, const Point3f& p, floa
     if (q.rayDiff != nullptr) {
         q.rayDiff[idx] = (inRayDiffs != nullptr) ? inRayDiffs[inRaySlot] : GpuRayDiff::Invalid();
     }
+    if (q.pathState != nullptr) q.pathState[idx] = pathState;
     return (q.prefPos != nullptr) ? &q.prefPos[idx] : nullptr;
 }
 
@@ -175,7 +291,8 @@ PBRT_D void PushSssRay(SssRayQueue::View q, const Ray& ray, const Point3f& entry
                        uint32_t entryNOct, const Vec3f& alb, const Vec3f& mfp, const Vec3f& beta,
                        uint32_t sssObjId, uint32_t sssMatId, uint32_t sssFlags, uint32_t pix,
                        const MedArg& medArg, uint32_t depthState, float coneWidth, float coneSpread,
-                       float rayTime = 0.0f, float heroLambda = 0.0f, float betaW = 0.0f) {
+                       float rayTime = 0.0f, float heroLambda = 0.0f, float betaW = 0.0f,
+                       uint32_t pathState = 0u) {
     if (q.ox == nullptr) return;
     uint32_t idx = WarpAtomicInc(q.count);
     if (idx >= q.capacity) return;
@@ -210,6 +327,7 @@ PBRT_D void PushSssRay(SssRayQueue::View q, const Ray& ray, const Point3f& entry
     if (q.rayTime != nullptr) q.rayTime[idx] = rayTime;
     if (q.heroLambda != nullptr) q.heroLambda[idx] = heroLambda;
     if (q.betaW != nullptr) q.betaW[idx] = betaW;
+    if (q.pathState != nullptr) q.pathState[idx] = pathState;
 }
 
 PBRT_D void PushSssWalkHit(SubsurfaceWalkQueue::View q, const Point3f& p, float hitT, float errDist,
@@ -219,7 +337,8 @@ PBRT_D void PushSssWalkHit(SubsurfaceWalkQueue::View q, const Point3f& p, float 
                            const Vec3f& beta, uint32_t sssObjId, uint32_t sssMatId,
                            uint32_t sssFlags, uint32_t pix, const MediumStackRef& medRef,
                            uint32_t depthState, float coneWidth, float coneSpread,
-                           float rayTime = 0.0f, float heroLambda = 0.0f, float betaW = 0.0f) {
+                           float rayTime = 0.0f, float heroLambda = 0.0f, float betaW = 0.0f,
+                           uint32_t pathState = 0u) {
     uint32_t idx = WarpAtomicInc(q.count);
     if (idx >= q.capacity) return;
     q.px[idx] = p.x;
@@ -257,13 +376,15 @@ PBRT_D void PushSssWalkHit(SubsurfaceWalkQueue::View q, const Point3f& p, float 
     if (q.rayTime != nullptr) q.rayTime[idx] = rayTime;
     if (q.heroLambda != nullptr) q.heroLambda[idx] = heroLambda;
     if (q.betaW != nullptr) q.betaW[idx] = betaW;
+    if (q.pathState != nullptr) q.pathState[idx] = pathState;
 }
 
 PBRT_D void PushMissItem(MissQueue::View missQ, const Vec3f& dir, const Vec3f& beta, float prevPdf,
                          uint32_t rayFlags, uint32_t pix, uint32_t surfDepth = 0u,
                          float heroLambda = 0.0f, float betaW = 0.0f,
                          const Point3f& prevO = Point3f(0.0f), uint32_t prevNOct = 0u,
-                         uint32_t volDepth = 0u) {
+                         uint32_t volDepth = 0u, uint8_t rayVisMask = kVisAll,
+                         uint32_t pathState = 0u, uint32_t prevObjId = kNoLightLinkObjId) {
     uint32_t mIdx = WarpAtomicInc(missQ.count);
     if (mIdx < missQ.capacity) {
         missQ.dx[mIdx] = dir.x;
@@ -273,7 +394,7 @@ PBRT_D void PushMissItem(MissQueue::View missQ, const Vec3f& dir, const Vec3f& b
         missQ.betaG[mIdx] = beta.y;
         missQ.betaB[mIdx] = beta.z;
         missQ.prevPdf[mIdx] = prevPdf;
-        missQ.flags[mIdx] = PackHitFlagsWithDepth(rayFlags, surfDepth, volDepth);
+        missQ.flags[mIdx] = PackHitFlagsWithDepth(rayFlags, surfDepth, volDepth, rayVisMask);
         missQ.pixelIdx[mIdx] = pix;
         if (missQ.heroLambda != nullptr) missQ.heroLambda[mIdx] = heroLambda;
         if (missQ.betaW != nullptr) missQ.betaW[mIdx] = betaW;
@@ -283,13 +404,17 @@ PBRT_D void PushMissItem(MissQueue::View missQ, const Vec3f& dir, const Vec3f& b
             missQ.prevOz[mIdx] = prevO.z;
             missQ.prevNOct[mIdx] = prevNOct;
         }
+        if (missQ.pathState != nullptr) missQ.pathState[mIdx] = pathState;
+        if (missQ.prevObjectId != nullptr) missQ.prevObjectId[mIdx] = prevObjId;
     }
 }
 
 PBRT_D void PushHitAreaLight(HitAreaLightQueue::View lightQ, const Ray& ray, uint32_t prevNOct,
                              const Vec3f& beta, float hitDist, float prevPdf, float uvX, float uvY,
                              uint32_t lightId, uint32_t pix, uint32_t rayFlags, uint32_t surfDepth,
-                             uint32_t volDepth, float heroLambda = 0.0f, float betaW = 0.0f) {
+                             uint32_t volDepth, float heroLambda = 0.0f, float betaW = 0.0f,
+                             uint8_t rayVisMask = kVisAll, uint32_t pathState = 0u,
+                             uint32_t prevObjId = kNoLightLinkObjId) {
     uint32_t lIdx = WarpAtomicInc(lightQ.count);
     if (lIdx >= lightQ.capacity) return;
     lightQ.prevOx[lIdx] = ray.o.x;
@@ -308,9 +433,11 @@ PBRT_D void PushHitAreaLight(HitAreaLightQueue::View lightQ, const Ray& ray, uin
     lightQ.uvY[lIdx] = uvY;
     lightQ.lightId[lIdx] = lightId;
     lightQ.pixelIdx[lIdx] = pix;
-    lightQ.flags[lIdx] = PackHitFlagsWithDepth(rayFlags, surfDepth, volDepth);
+    lightQ.flags[lIdx] = PackHitFlagsWithDepth(rayFlags, surfDepth, volDepth, rayVisMask);
     if (lightQ.heroLambda != nullptr) lightQ.heroLambda[lIdx] = heroLambda;
     if (lightQ.betaW != nullptr) lightQ.betaW[lIdx] = betaW;
+    if (lightQ.pathState != nullptr) lightQ.pathState[lIdx] = pathState;
+    if (lightQ.prevObjectId != nullptr) lightQ.prevObjectId[lIdx] = prevObjId;
 }
 
 PBRT_D_NOINLINE float4 ApplyAerialPerspectiveHit(
@@ -318,7 +445,8 @@ PBRT_D_NOINLINE float4 ApplyAerialPerspectiveHit(
     Point3f rayO, Vec3f rayD, float hitDist, float heroLambda, bool isDirect, uint32_t pix,
     float filterW, float* __restrict__ accumR, float* __restrict__ accumG,
     float* __restrict__ accumB, float* __restrict__ directR, float* __restrict__ directG,
-    float* __restrict__ directB, float4 b4) {
+    float* __restrict__ directB, const GpuPassFilmView* passFilm, const GpuPassResources* passRes,
+    uint32_t pathState, float4 b4) {
     Vec3f trans(1.0f);
     Vec3f inscatter(0.0f);
     EvalAerialPerspectivePtr(apPtr, rayO, rayD, hitDist, &trans, &inscatter);
@@ -329,16 +457,28 @@ PBRT_D_NOINLINE float4 ApplyAerialPerspectiveHit(
             float4 in4 = EvalRgbSpectrum4(rgb2specLut, inscatter, sw.lambda);
             if (sw.secondaryTerminated) in4 = TerminateSecondary4(in4);
             float4 contrib4 = Mul4(b4, in4);
+            Vec3f inscRgb = SpectralToLinearRGB4(contrib4, heroLambda);
             AddFilmRadiancePtrs(filterW, accumR, accumG, accumB, directR, directG, directB, pix,
-                                SpectralToLinearRGB4(contrib4, heroLambda), isDirect);
+                                inscRgb, isDirect);
+            if (passFilm != nullptr) {
+                DepositPassRadianceFromPathDev(passFilm, filterW, pix, inscRgb,
+                                               UnpackLpeState(pathState), kLpeLightEnv,
+                                               GetInfiniteLightGroup(passRes, 0u));
+            }
         }
         float4 tr4 = EvalRgbSpectrum4(rgb2specLut, trans, sw.lambda);
         if (sw.secondaryTerminated) tr4 = TerminateSecondary4(tr4);
         return Mul4(b4, tr4);
     }
     if (MaxComponent(inscatter) > 0.0f) {
+        Vec3f inscRgb = BetaVec3(b4) * inscatter;
         AddFilmRadiancePtrs(filterW, accumR, accumG, accumB, directR, directG, directB, pix,
-                            BetaVec3(b4) * inscatter, isDirect);
+                            inscRgb, isDirect);
+        if (passFilm != nullptr) {
+            DepositPassRadianceFromPathDev(passFilm, filterW, pix, inscRgb,
+                                           UnpackLpeState(pathState), kLpeLightEnv,
+                                           GetInfiniteLightGroup(passRes, 0u));
+        }
     }
     return make_float4(b4.x * trans.x, b4.y * trans.y, b4.z * trans.z, b4.w);
 }
@@ -391,7 +531,8 @@ PBRT_D void PushMediumRayItem(MediumRayQueue::View mq, const Ray& ray, uint32_t 
                               const Vec3f& beta, float hitT, uint32_t triIdx, uint32_t instIdx,
                               float b1, float b2, const Vec3f& objPError, float rayTime = 0.0f,
                               float heroLambda = 0.0f, float betaW = 0.0f,
-                              const GpuRayDiff* inRayDiffs = nullptr, uint32_t inRaySlot = 0u) {
+                              const GpuRayDiff* inRayDiffs = nullptr, uint32_t inRaySlot = 0u,
+                              uint32_t pathState = 0u, uint32_t prevObjId = kNoLightLinkObjId) {
     uint32_t idx = WarpAtomicInc(mq.count);
     if (idx >= mq.capacity) return;
     mq.ox[idx] = ray.o.x;
@@ -424,6 +565,8 @@ PBRT_D void PushMediumRayItem(MediumRayQueue::View mq, const Ray& ray, uint32_t 
     if (mq.rayDiff != nullptr) {
         mq.rayDiff[idx] = (inRayDiffs != nullptr) ? inRayDiffs[inRaySlot] : GpuRayDiff::Invalid();
     }
+    if (mq.pathState != nullptr) mq.pathState[idx] = pathState;
+    if (mq.prevObjectId != nullptr) mq.prevObjectId[idx] = prevObjId;
 }
 
 PBRT_D void PushVolumeScatterItem(VolumeScatterQueue::View vq, const Point3f& pScatter,
@@ -431,7 +574,8 @@ PBRT_D void PushVolumeScatterItem(VolumeScatterQueue::View vq, const Point3f& pS
                                   uint32_t packedPix, uint32_t depthState, uint32_t mediumIdx,
                                   float gLocal, float rayTime, float heroLambda, float coneWidth,
                                   float coneSpread, const Point3f& segO, float segT0, float segT1,
-                                  float scatterT, float pdfTrans, const MediumStackRef& medRef) {
+                                  float scatterT, float pdfTrans, const MediumStackRef& medRef,
+                                  uint32_t pathState = 0u) {
     if (vq.px == nullptr) return;
     uint32_t idx = WarpAtomicInc(vq.count);
     if (idx >= vq.capacity) return;
@@ -461,6 +605,7 @@ PBRT_D void PushVolumeScatterItem(VolumeScatterQueue::View vq, const Point3f& pS
     vq.scatterT[idx] = scatterT;
     vq.pdfTrans[idx] = pdfTrans;
     CopyMediumStackRef(vq.medStackIds, vq.medStackMeta, vq.capacity, idx, medRef);
+    if (vq.pathState != nullptr) vq.pathState[idx] = pathState;
 }
 
 PBRT_D_NOINLINE float4 ComputeExtraHitUvGradDev(const GpuRayDiff* __restrict__ inRayDiffs,
@@ -544,28 +689,28 @@ PBRT_D float4* PushMaterialByCategory(
     float coneFootprint, float rayTime = 0.0f, float heroLambda = 0.0f, float betaW = 0.0f,
     uint32_t vcolPacked = 0xFFFFFFFFu, uint32_t objectId = 0u,
     const GpuRayDiff* inRayDiffs = nullptr, uint32_t inRaySlot = 0u,
-    float4 uvGrad = make_float4(0.0f, 0.0f, 0.0f, 0.0f)) {
+    float4 uvGrad = make_float4(0.0f, 0.0f, 0.0f, 0.0f), uint32_t pathState = 0u) {
     auto cat = static_cast<MaterialCategory>(mat.category);
     if (cat == MaterialCategory::kMatte) {
         return PushMaterialHit(matteQ, p, errDist, wo, ng, ns, dpduOct, writeDpdu, beta, uv,
                                matIdFlags, pix, medRef, depthState, coneWidth, coneSpread,
                                coneFootprint, rayTime, heroLambda, betaW, vcolPacked, objectId,
-                               inRayDiffs, inRaySlot, uvGrad);
+                               inRayDiffs, inRaySlot, uvGrad, pathState);
     } else if (cat == MaterialCategory::kGlossy) {
         return PushMaterialHit(glossyQ, p, errDist, wo, ng, ns, dpduOct, writeDpdu, beta, uv,
                                matIdFlags, pix, medRef, depthState, coneWidth, coneSpread,
                                coneFootprint, rayTime, heroLambda, betaW, vcolPacked, objectId,
-                               inRayDiffs, inRaySlot, uvGrad);
+                               inRayDiffs, inRaySlot, uvGrad, pathState);
     } else if (cat == MaterialCategory::kGlassMirror) {
         return PushMaterialHit(glassMirrorQ, p, errDist, wo, ng, ns, dpduOct, writeDpdu, beta, uv,
                                matIdFlags, pix, medRef, depthState, coneWidth, coneSpread,
                                coneFootprint, rayTime, heroLambda, betaW, vcolPacked, objectId,
-                               inRayDiffs, inRaySlot, uvGrad);
+                               inRayDiffs, inRaySlot, uvGrad, pathState);
     } else if (specialMatQ.px != nullptr) {
         return PushMaterialHit(specialMatQ, p, errDist, wo, ng, ns, dpduOct, writeDpdu, beta, uv,
                                matIdFlags, pix, medRef, depthState, coneWidth, coneSpread,
                                coneFootprint, rayTime, heroLambda, betaW, vcolPacked, objectId,
-                               inRayDiffs, inRaySlot, uvGrad);
+                               inRayDiffs, inRaySlot, uvGrad, pathState);
     }
     return nullptr;
 }
@@ -594,27 +739,32 @@ PBRT_D void ProcessExtraPrimitiveHit(
     float coneSpread, MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
     MaterialEvalQueue::View glassMirrorQ, MaterialEvalQueue::View specialMatQ,
     FilmBuffer::View film, float rayTime = 0.0f, float heroLambda = 0.0f, float betaW = 0.0f,
-    const GpuRayDiff* inRayDiffs = nullptr, uint32_t inRaySlot = 0u) {
+    const GpuRayDiff* inRayDiffs = nullptr, uint32_t inRaySlot = 0u, uint32_t pathState = 0u) {
     Vec3f wo = -ray.d;
     float hitConeWidth = coneWidth + eh.t * coneSpread;
     float errDist = eh.errDist;
     uint32_t surfDepth = UnpackSurfaceDepth(depthState);
     uint32_t volDepth = UnpackVolDepth(depthState);
 
+    const GpuMaterial mat = scene.materials[eh.matId];
+    bool isInterfaceMat = (static_cast<MaterialType>(mat.type) == MaterialType::kInterface);
+    bool isPrimaryAov =
+        (surfDepth == 0u && volDepth == 0u) || ((rayFlags & kPixelFlagPrimaryAov) != 0u);
+    if (isPrimaryAov && (mat.flags & kMatFlagHoldout) != 0u) {
+        return;
+    }
     ApplyDielectricBeerLambert(scene, medRef, eh.t, heroLambda, beta, betaW);
     if (scene.aerialPerspective != nullptr) {
         float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
         float4 b4 = ApplyAerialPerspectiveHit(scene.aerialPerspective, scene.rgb2specLut, ray.o,
                                               ray.d, eh.t, heroLambda, surfDepth == 0u, pix, fw,
                                               film.accumR, film.accumG, film.accumB, film.directR,
-                                              film.directG, film.directB, MakeBeta4(beta, betaW));
+                                              film.directG, film.directB, film.passFilm,
+                                              scene.passRes, pathState, MakeBeta4(beta, betaW));
         beta = BetaVec3(b4);
         betaW = b4.w;
     }
-    const GpuMaterial mat = scene.materials[eh.matId];
-    bool isInterfaceMat = (static_cast<MaterialType>(mat.type) == MaterialType::kInterface);
-    bool isPrimaryAov =
-        (surfDepth == 0u && volDepth == 0u) || ((rayFlags & kPixelFlagPrimaryAov) != 0u);
+    const bool isMixMat = (static_cast<MaterialType>(mat.type) == MaterialType::kMix);
     uint32_t objId = (eh.objectId != 0u) ? eh.objectId : (eh.matId + 1u);
     if (isPrimaryAov && !isInterfaceMat) {
         if (film.hitSamples != nullptr) film.hitSamples[pix] += 1u;
@@ -627,10 +777,17 @@ PBRT_D void ProcessExtraPrimitiveHit(
         if (film.objectId != nullptr) {
             film.objectId[pix] = objId;
         }
+        if (film.passFilm != nullptr) {
+            RecordPrimaryPassHitDev(film.passFilm, pix, objId, eh.matId,
+                                    !isMixMat && (mat.flags & kMatFlagShadowCatcher) == 0u);
+        }
     }
 
     uint32_t matIdFlags = (eh.matId & kMatIdMask) | kMatFlagHasTangent;
-    if (isPrimaryAov) matIdFlags |= kMatFlagPrimaryAov;
+    if (isPrimaryAov) {
+        matIdFlags |= kMatFlagPrimaryAov;
+        if (isMixMat) matIdFlags |= kMatFlagDeferredAlpha;
+    }
     if ((rayFlags & (kPixelFlagSpecular | kPixelFlagMediumScatter | kPixelFlagSubsurface)) != 0u) {
         matIdFlags |= kMatFlagFromNonSms;
     }
@@ -642,8 +799,8 @@ PBRT_D void ProcessExtraPrimitiveHit(
     float4* dstPrefPtr = PushMaterialByCategory(
         mat, matteQ, glossyQ, glassMirrorQ, specialMatQ, eh.p, errDist, wo, eh.ng, eh.ng, dpduOct,
         true, beta, eh.uv, matIdFlags, pix, medRef, depthState, hitConeWidth, coneSpread,
-        hitConeWidth, rayTime, heroLambda, betaW, 0xFFFFFFFFu, objId, inRayDiffs, inRaySlot,
-        uvGrad);
+        hitConeWidth, rayTime, heroLambda, betaW, 0xFFFFFFFFu, objId, inRayDiffs, inRaySlot, uvGrad,
+        pathState);
     if (dstPrefPtr != nullptr && ((mat.flags & kMatFlagProcedural) != 0u ||
                                   static_cast<MaterialType>(mat.type) == MaterialType::kMix)) {
         *dstPrefPtr = make_float4(__uint_as_float(0xFFFFFFFFu),
@@ -705,7 +862,8 @@ PBRT_D void ProcessClosestHitSurface(
     MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
     MaterialEvalQueue::View glassMirrorQ, MaterialEvalQueue::View specialMatQ,
     FilmBuffer::View film, float rayTime = 0.0f, float heroLambda = 0.0f, float betaW = 0.0f,
-    const GpuRayDiff* inRayDiffs = nullptr, uint32_t inRaySlot = 0u) {
+    const GpuRayDiff* inRayDiffs = nullptr, uint32_t inRaySlot = 0u, uint32_t pathState = 0u,
+    uint32_t prevObjId = kNoLightLinkObjId) {
     Vec3f wo = -ray.d;
     Point3f p(0.0f);
     Normal3f ns(0.0f, 1.0f, 0.0f);
@@ -779,7 +937,8 @@ PBRT_D void ProcessClosestHitSurface(
             if (instIdx != 0xFFFFFFFFu) {
                 hasInst = true;
                 const GpuInstance inst = scene.instances[instIdx];
-                canonicalInstId = inst.instanceId;
+                canonicalInstId =
+                    ((inst.flags & kInstFlagStaticMesh) != 0u) ? 0xFFFFFFFFu : inst.instanceId;
                 if (InstanceHasMotionKeys(scene.motionRes, canonicalInstId)) {
                     EvalInstanceMotionMats(scene.motionRes, canonicalInstId, rayTime, o2w, w2o);
                 } else {
@@ -879,6 +1038,12 @@ PBRT_D void ProcessClosestHitSurface(
 
     uint32_t surfDepth = UnpackSurfaceDepth(depthState);
     uint32_t volDepth = UnpackVolDepth(depthState);
+    bool isInterfaceMat = (static_cast<MaterialType>(mat.type) == MaterialType::kInterface);
+    bool isPrimaryAov =
+        (surfDepth == 0u && volDepth == 0u) || ((rayFlags & kPixelFlagPrimaryAov) != 0u);
+    if (isPrimaryAov && (mat.flags & kMatFlagHoldout) != 0u) {
+        return;
+    }
 
     ApplyDielectricBeerLambert(scene, medRef, hitT, heroLambda, beta, betaW);
     if (scene.aerialPerspective != nullptr) {
@@ -886,13 +1051,12 @@ PBRT_D void ProcessClosestHitSurface(
         float4 b4 = ApplyAerialPerspectiveHit(scene.aerialPerspective, scene.rgb2specLut, ray.o,
                                               ray.d, hitT, heroLambda, surfDepth == 0u, pix, fw,
                                               film.accumR, film.accumG, film.accumB, film.directR,
-                                              film.directG, film.directB, MakeBeta4(beta, betaW));
+                                              film.directG, film.directB, film.passFilm,
+                                              scene.passRes, pathState, MakeBeta4(beta, betaW));
         beta = BetaVec3(b4);
         betaW = b4.w;
     }
-    bool isInterfaceMat = (static_cast<MaterialType>(mat.type) == MaterialType::kInterface);
-    bool isPrimaryAov =
-        (surfDepth == 0u && volDepth == 0u) || ((rayFlags & kPixelFlagPrimaryAov) != 0u);
+    const bool isMixMat = (static_cast<MaterialType>(mat.type) == MaterialType::kMix);
     if (isPrimaryAov && !isInterfaceMat) {
         if (film.hitSamples != nullptr) film.hitSamples[pix] += 1u;
         if (film.depthAccum != nullptr) film.depthAccum[pix] += hitT;
@@ -904,11 +1068,18 @@ PBRT_D void ProcessClosestHitSurface(
         if (film.objectId != nullptr) {
             film.objectId[pix] = hitObjId;
         }
+        if (film.passFilm != nullptr) {
+            RecordPrimaryPassHitDev(film.passFilm, pix, hitObjId, matId,
+                                    !isMixMat && (mat.flags & kMatFlagShadowCatcher) == 0u);
+        }
     }
     if (worldLightId >= 0) {
-        PushHitAreaLight(lightQ, ray, prevNOct, beta, hitT, prevPdf, b1, b2,
-                         static_cast<uint32_t>(worldLightId), pix, rayFlags, surfDepth, volDepth,
-                         heroLambda, betaW);
+        uint8_t hitVisMask = GetRayVisMask(depthState);
+        if (IsAreaLightVisible(scene.passRes, static_cast<uint32_t>(worldLightId), hitVisMask)) {
+            PushHitAreaLight(lightQ, ray, prevNOct, beta, hitT, prevPdf, b1, b2,
+                             static_cast<uint32_t>(worldLightId), pix, rayFlags, surfDepth,
+                             volDepth, heroLambda, betaW, hitVisMask, pathState, prevObjId);
+        }
         if (mat.emissiveTexId < 0) {
             if (isPrimaryAov) {
                 film.albedoR[pix] += 1.0f;
@@ -924,7 +1095,10 @@ PBRT_D void ProcessClosestHitSurface(
     }
 
     uint32_t matIdFlags = matId & kMatIdMask;
-    if (isPrimaryAov) matIdFlags |= kMatFlagPrimaryAov;
+    if (isPrimaryAov) {
+        matIdFlags |= kMatFlagPrimaryAov;
+        if (isMixMat) matIdFlags |= kMatFlagDeferredAlpha;
+    }
     if (worldLightId >= 0) matIdFlags |= kMatFlagFromAreaLight;
     if ((rayFlags & (kPixelFlagSpecular | kPixelFlagMediumScatter | kPixelFlagSubsurface)) != 0u) {
         matIdFlags |= kMatFlagFromNonSms;
@@ -957,7 +1131,7 @@ PBRT_D void ProcessClosestHitSurface(
         mat, matteQ, glossyQ, glassMirrorQ, specialMatQ, p, errDist, wo, ng, ns, dpduOct,
         needTangent, beta, uv, matIdFlags, pix, medRef, depthState, hitConeWidth, coneSpread,
         coneFootprint, rayTime, heroLambda, betaW, vcolPacked, hitObjId, inRayDiffs, inRaySlot,
-        uvGrad);
+        uvGrad, pathState);
     if constexpr (kProceduralPref) {
         if (dstPrefPtr != nullptr && ((mat.flags & kMatFlagProcedural) != 0u ||
                                       static_cast<MaterialType>(mat.type) == MaterialType::kMix)) {
@@ -973,7 +1147,8 @@ PBRT_D void ProcessAnalyticLightHit(const DeviceSceneView& scene, const Ray& ray
                                     uint32_t depthState, const AnalyticLightHit& ah,
                                     const MediumStackRef& medRef, HitAreaLightQueue::View lightQ,
                                     FilmBuffer::View film, float heroLambda = 0.0f,
-                                    float betaW = 0.0f) {
+                                    float betaW = 0.0f, uint32_t pathState = 0u,
+                                    uint32_t prevObjId = kNoLightLinkObjId) {
     uint32_t surfDepth = UnpackSurfaceDepth(depthState);
     uint32_t volDepth = UnpackVolDepth(depthState);
     ApplyDielectricBeerLambert(scene, medRef, ah.t, heroLambda, beta, betaW);
@@ -982,7 +1157,8 @@ PBRT_D void ProcessAnalyticLightHit(const DeviceSceneView& scene, const Ray& ray
         float4 b4 = ApplyAerialPerspectiveHit(scene.aerialPerspective, scene.rgb2specLut, ray.o,
                                               ray.d, ah.t, heroLambda, surfDepth == 0u, pix, fw,
                                               film.accumR, film.accumG, film.accumB, film.directR,
-                                              film.directG, film.directB, MakeBeta4(beta, betaW));
+                                              film.directG, film.directB, film.passFilm,
+                                              scene.passRes, pathState, MakeBeta4(beta, betaW));
         beta = BetaVec3(b4);
         betaW = b4.w;
     }
@@ -1008,11 +1184,15 @@ PBRT_D void ProcessAnalyticLightHit(const DeviceSceneView& scene, const Ray& ray
         film.normalX[pix] += nVis.x;
         film.normalY[pix] += nVis.y;
         film.normalZ[pix] += nVis.z;
+        if (film.passFilm != nullptr) {
+            RecordPrimaryPassHitDev(film.passFilm, pix, 0x40000000u | (ah.punctualIdx + 1u),
+                                    kInvalidIndex, true);
+        }
     }
 
     PushHitAreaLight(lightQ, ray, prevNOct, beta, ah.t, prevPdf, ah.uv.x, ah.uv.y,
                      ah.punctualIdx | kHitLightAnalyticFlag, pix, rayFlags, surfDepth, volDepth,
-                     heroLambda, betaW);
+                     heroLambda, betaW, GetRayVisMask(depthState), pathState, prevObjId);
 }
 
 enum class ShadowCrossingResult : uint8_t {
@@ -1020,6 +1200,12 @@ enum class ShadowCrossingResult : uint8_t {
     kContinue = 1u,
     kReachedLight = 2u,
 };
+
+PBRT_D void AddShadowCatcherLitDev(const GpuPassFilmView* pf, uint32_t pix, Vec3f rgb) {
+    if (pf != nullptr && (pf->passAovFlags & kPassAovShadowCatcher) != 0u && IsFinite(rgb)) {
+        AtomicAddRgbChannel(pf->scLitR, pf->scLitG, pf->scLitB, pix, rgb);
+    }
+}
 
 template <bool kPrecomputedTr>
 PBRT_D void FinalizeShadowVisibility(const DeviceSceneView& scene,
@@ -1073,9 +1259,18 @@ PBRT_D void FinalizeShadowVisibility(const DeviceSceneView& scene,
     if (MeanActive4(ld4, heroLambda) > 0.0f) {
         uint32_t rawPix = shadowQ.pixelIdx[idx];
         uint32_t pix = UnpackRayPixel(rawPix);
-        bool isDirect = (rawPix & kShadowFlagDirect) != 0u;
         Vec3f rgb = (heroLambda != 0.0f) ? SpectralToLinearRGB4(ld4, heroLambda) : BetaVec3(ld4);
+        if ((rawPix & kShadowFlagShadowCatcher) != 0u) {
+            AddShadowCatcherLitDev(film.passFilm, pix, rgb);
+            return;
+        }
+        bool isDirect = (rawPix & kShadowFlagDirect) != 0u;
         AddFilmRadiance(film, pix, rgb, isDirect);
+        if (film.passFilm != nullptr && shadowQ.shadowPassTag != nullptr &&
+            (film.passFilm->passAovFlags & (kPassAovLightGroups | kPassAovLpe)) != 0u) {
+            float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+            DepositPassRadianceDev(film.passFilm, fw, pix, rgb, shadowQ.shadowPassTag[idx]);
+        }
         if ((rawPix & kShadowFlagVolume) != 0u) {
             AddFilmVolumeRadiance(film, pix, rgb, (rawPix & kShadowFlagPrimaryVolScatter) != 0u);
         }

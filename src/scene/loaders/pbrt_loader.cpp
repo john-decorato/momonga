@@ -2047,6 +2047,7 @@ bool HandlePbrtCameraAndFilm(PbrtLoaderState& st, const std::string& cmd, const 
         } else if (cmd == "Integrator") {
             if (!tn.empty()) rd.integratorName = tn;
             if (p.Has("maxdepth")) rd.maxDepth = std::max(1, p.Int("maxdepth", 5));
+            if (p.Has("regularize")) rd.regularize = p.Bool("regularize", false);
         } else if (cmd == "PixelFilter") {
             if (!tn.empty()) rd.pixelFilterName = tn;
             if (p.Has("radius"))

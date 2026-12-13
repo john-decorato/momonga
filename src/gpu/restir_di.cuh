@@ -359,6 +359,11 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
 
     if (lType == kRestirLightArea) {
         if (lIdx >= scene.lightCount) return 0.0f;
+        uint8_t restirVisMask =
+            (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
+                ? kVisDiffuse
+                : static_cast<uint8_t>(kVisDiffuse | kVisGlossy);
+        if (!IsAreaLightVisible(scene.passRes, lIdx, restirVisMask)) return 0.0f;
         const GpuAreaLight light = scene.lights[lIdx];
         float b0 = sampleUV.x;
         float b1 = sampleUV.y;
@@ -406,6 +411,11 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         tMax = segLen * 0.999f;
     } else if (lType == kRestirLightPunctual) {
         if (lIdx >= scene.punctualLightCount) return 0.0f;
+        uint8_t restirVisMask =
+            (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
+                ? kVisDiffuse
+                : static_cast<uint8_t>(kVisDiffuse | kVisGlossy);
+        if (!IsPunctualLightVisible(scene.passRes, lIdx, restirVisMask)) return 0.0f;
         PunctualSampleResult ps = SamplePunctualLightDist(scene.punctualLights[lIdx], p, errDist,
                                                           ng, Vec2f(sampleUV.x, sampleUV.y),
                                                           scene.textures, scene.textureCount);
@@ -423,12 +433,29 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         wi = DecodeOctUnitFloat2(sampleUV);
         float cosSurf = fabsf(Dot(ns, wi));
         if (cosSurf <= 0.0f) return 0.0f;
+        uint8_t restirVisMask =
+            (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
+                ? kVisDiffuse
+                : static_cast<uint8_t>(kVisDiffuse | kVisGlossy);
         if (lIdx == 1u) {
-            if (scene.sunDisk == nullptr || scene.sunDisk->enabled == 0u) return 0.0f;
+            if (scene.sunDisk == nullptr || scene.sunDisk->enabled == 0u ||
+                !IsInfiniteLightVisible(scene.passRes, 0u, restirVisMask)) {
+                return 0.0f;
+            }
             rad = EvalSunDiskRadiance(*scene.sunDisk, wi);
         } else {
             if (scene.infiniteLightCount == 0u || scene.infiniteLights == nullptr) return 0.0f;
-            rad = EvalAllInfiniteLightsList(scene.infiniteLights, scene.infiniteLightCount, wi);
+            if (scene.passRes != nullptr &&
+                (scene.passRes->passFlags & kPassFlagHasLightVis) != 0u) {
+                rad = Vec3f(0.0f);
+                for (uint32_t k = 0u; k < scene.infiniteLightCount; ++k) {
+                    if (IsInfiniteLightVisible(scene.passRes, k, restirVisMask)) {
+                        rad += EvalSingleInfiniteLight(scene.infiniteLights[k], wi);
+                    }
+                }
+            } else {
+                rad = EvalAllInfiniteLightsList(scene.infiniteLights, scene.infiniteLightCount, wi);
+            }
         }
         geomTerm = cosSurf;
         tMax = kInfinity;

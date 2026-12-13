@@ -61,7 +61,8 @@ enum OptixPgIndex : uint8_t {
     kPgAnalyticClosest = 20u,
     kPgAnalyticShadow = 21u,
     kPgAnalyticSss = 22u,
-    kOptixPgCount = 23u,
+    kPgRaygenPhoton = 23u,
+    kOptixPgCount = 24u,
 };
 
 struct alignas(OPTIX_SBT_RECORD_ALIGNMENT) EmptyRecord {
@@ -197,11 +198,13 @@ struct SharedOptixPipeline {
     OptixSbtBuffer dRaygenClosestSbt;
     OptixSbtBuffer dRaygenShadowSbt;
     OptixSbtBuffer dRaygenSssSbt;
+    OptixSbtBuffer dRaygenPhotonSbt;
     OptixSbtBuffer dMissSbt;
     OptixSbtBuffer dHitgroupSbt;
     OptixShaderBindingTable sbtClosest{};
     OptixShaderBindingTable sbtShadow{};
     OptixShaderBindingTable sbtSss{};
+    OptixShaderBindingTable sbtPhoton{};
     bool valid = false;
 
     SharedOptixPipeline() = default;
@@ -220,6 +223,7 @@ struct SharedOptixPipeline {
         dRaygenClosestSbt.Reset();
         dRaygenShadowSbt.Reset();
         dRaygenSssSbt.Reset();
+        dRaygenPhotonSbt.Reset();
         dMissSbt.Reset();
         dHitgroupSbt.Reset();
         if (pipeline != nullptr) {
@@ -249,6 +253,7 @@ struct SharedOptixPipeline {
         sbtClosest = {};
         sbtShadow = {};
         sbtSss = {};
+        sbtPhoton = {};
         valid = false;
     }
 };
@@ -366,6 +371,10 @@ std::shared_ptr<SharedOptixPipeline> EnsureSharedOptixPipelineLocked(const Share
     descs[kPgRaygenSss].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
     descs[kPgRaygenSss].raygen.module = mod;
     descs[kPgRaygenSss].raygen.entryFunctionName = "__raygen__sss";
+
+    descs[kPgRaygenPhoton].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+    descs[kPgRaygenPhoton].raygen.module = mod;
+    descs[kPgRaygenPhoton].raygen.entryFunctionName = "__raygen__photon";
 
     descs[kPgMissClosest].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
     descs[kPgMissClosest].miss.module = mod;
@@ -533,6 +542,7 @@ std::shared_ptr<SharedOptixPipeline> EnsureSharedOptixPipelineLocked(const Share
     next->dRaygenClosestSbt.Upload(&recs[kPgRaygenClosest], sizeof(EmptyRecord));
     next->dRaygenShadowSbt.Upload(&recs[kPgRaygenShadow], sizeof(EmptyRecord));
     next->dRaygenSssSbt.Upload(&recs[kPgRaygenSss], sizeof(EmptyRecord));
+    next->dRaygenPhotonSbt.Upload(&recs[kPgRaygenPhoton], sizeof(EmptyRecord));
     next->dMissSbt.Upload(&recs[kPgMissClosest], kOptixMissCount * sizeof(EmptyRecord));
     next->dHitgroupSbt.Upload(hitgroupRecs, kSbtHitgroupCount * sizeof(EmptyRecord));
 
@@ -549,6 +559,9 @@ std::shared_ptr<SharedOptixPipeline> EnsureSharedOptixPipelineLocked(const Share
 
     next->sbtSss = next->sbtClosest;
     next->sbtSss.raygenRecord = next->dRaygenSssSbt.DevicePtr();
+
+    next->sbtPhoton = next->sbtClosest;
+    next->sbtPhoton.raygenRecord = next->dRaygenPhotonSbt.DevicePtr();
 
     next->valid = true;
     gSharedPipeline = next;
@@ -576,6 +589,7 @@ struct OptixBackend::Impl {
     OptixShaderBindingTable sbtClosest{};
     OptixShaderBindingTable sbtShadow{};
     OptixShaderBindingTable sbtSss{};
+    OptixShaderBindingTable sbtPhoton{};
 
     DeviceBuffer<OptixLaunchParams> dParamsRing;
     ScopedPinnedBuffer<OptixLaunchParams> hParamsRing;
@@ -719,6 +733,7 @@ bool OptixBackend::Initialize() {
     impl_->sbtClosest = impl_->sharedPipeline->sbtClosest;
     impl_->sbtShadow = impl_->sharedPipeline->sbtShadow;
     impl_->sbtSss = impl_->sharedPipeline->sbtSss;
+    impl_->sbtPhoton = impl_->sharedPipeline->sbtPhoton;
 
     impl_->dParamsRing.Resize(kParamRingSize);
     impl_->hParamsRing.AllocateZeroed(kParamRingSize);
@@ -1767,6 +1782,14 @@ void OptixBackend::LaunchSssRays(const OptixLaunchParams& params, uint32_t launc
     LaunchOptixPipeline(impl_->pipeline, impl_->hParamsRing.Data(), impl_->dParamsRing.Data(),
                         impl_->ringEvents, ringIdx_, impl_->sbtSss, params, launchWidth, stream,
                         "SSS-ray");
+}
+
+void OptixBackend::LaunchPhotonRays(const OptixLaunchParams& params, uint32_t launchWidth,
+                                    cudaStream_t stream) const {
+    if (!IsReady() || launchWidth == 0u) return;
+    LaunchOptixPipeline(impl_->pipeline, impl_->hParamsRing.Data(), impl_->dParamsRing.Data(),
+                        impl_->ringEvents, ringIdx_, impl_->sbtPhoton, params, launchWidth, stream,
+                        "Photon-ray");
 }
 
 } // namespace pbrt

@@ -7,6 +7,7 @@
 #include "camera/gpu_camera.cuh"
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
+#include "gpu/pass_resources.cuh"
 #include "lights/env_map.hpp"
 #include "lights/light_bvh_builder.hpp"
 #include "lights/physical_sky.cuh"
@@ -87,6 +88,7 @@ struct SceneRenderDirectives {
     std::optional<std::string> filmFilename;
     std::optional<std::array<float, 4>> cropWindow;
     std::optional<float> filmScale;
+    std::optional<bool> regularize;
 };
 
 struct NamedCamera {
@@ -167,6 +169,159 @@ struct SceneData {
     std::vector<GpuSpectralCurve> spectralCurves;
     std::vector<float2> spdSamples;
     std::vector<GpuMaterialSpectral> materialSpectral;
+    std::vector<uint8_t> objectVisMasks;
+    std::vector<uint8_t> areaLightVisMasks;
+    std::vector<uint8_t> punctualLightVisMasks;
+    std::vector<uint8_t> infiniteLightVisMasks;
+    std::vector<uint64_t> objectLightLinkBits;
+    std::vector<uint64_t> objectShadowLinkBits;
+    std::vector<uint64_t> areaLightLinkMasks;
+    std::vector<uint64_t> areaShadowLinkMasks;
+    std::vector<uint64_t> punctualLightLinkMasks;
+    std::vector<uint64_t> punctualShadowLinkMasks;
+    std::vector<uint64_t> infiniteLightLinkMasks;
+    std::vector<uint64_t> infiniteShadowLinkMasks;
+    std::vector<std::string> lightGroupNames;
+    std::vector<uint8_t> areaLightGroups;
+    std::vector<uint8_t> punctualLightGroups;
+    std::vector<uint8_t> infiniteLightGroups;
+    std::vector<std::string> objectNames;
+    std::vector<std::string> materialNames;
+
+    void SetObjectVisibilityMask(uint32_t objId, uint8_t mask) {
+        if (objectVisMasks.size() <= objId) {
+            objectVisMasks.resize(static_cast<size_t>(objId) + 1u, kVisAll);
+        }
+        objectVisMasks[objId] = mask;
+    }
+
+    void SetAreaLightVisibilityMask(uint32_t lightIdx, uint8_t mask) {
+        if (areaLightVisMasks.size() <= lightIdx) {
+            areaLightVisMasks.resize(static_cast<size_t>(lightIdx) + 1u, kVisAll);
+        }
+        areaLightVisMasks[lightIdx] = mask;
+    }
+
+    void SetPunctualLightVisibilityMask(uint32_t punctualIdx, uint8_t mask) {
+        if (punctualLightVisMasks.size() <= punctualIdx) {
+            punctualLightVisMasks.resize(static_cast<size_t>(punctualIdx) + 1u, kVisAll);
+        }
+        punctualLightVisMasks[punctualIdx] = mask;
+    }
+
+    void SetInfiniteLightVisibilityMask(uint32_t infIdx, uint8_t mask) {
+        if (infiniteLightVisMasks.size() <= infIdx) {
+            infiniteLightVisMasks.resize(static_cast<size_t>(infIdx) + 1u, kVisAll);
+        }
+        infiniteLightVisMasks[infIdx] = mask;
+    }
+
+    void SetObjectLightLinkBits(uint32_t objId, uint64_t bits) {
+        if (objectLightLinkBits.size() <= objId) {
+            objectLightLinkBits.resize(static_cast<size_t>(objId) + 1u, kDefaultLinkBit);
+        }
+        objectLightLinkBits[objId] = bits;
+    }
+
+    void SetObjectShadowLinkBits(uint32_t objId, uint64_t bits) {
+        if (objectShadowLinkBits.size() <= objId) {
+            objectShadowLinkBits.resize(static_cast<size_t>(objId) + 1u, kDefaultLinkBit);
+        }
+        objectShadowLinkBits[objId] = bits;
+    }
+
+    void SetAreaLightLinkMask(uint32_t lightIdx, uint64_t mask) {
+        if (areaLightLinkMasks.size() <= lightIdx) {
+            areaLightLinkMasks.resize(static_cast<size_t>(lightIdx) + 1u, kDefaultLinkMask);
+        }
+        areaLightLinkMasks[lightIdx] = mask;
+    }
+
+    void SetAreaLightShadowMask(uint32_t lightIdx, uint64_t mask) {
+        if (areaShadowLinkMasks.size() <= lightIdx) {
+            areaShadowLinkMasks.resize(static_cast<size_t>(lightIdx) + 1u, kDefaultLinkMask);
+        }
+        areaShadowLinkMasks[lightIdx] = mask;
+    }
+
+    void SetPunctualLightLinkMask(uint32_t punctualIdx, uint64_t mask) {
+        if (punctualLightLinkMasks.size() <= punctualIdx) {
+            punctualLightLinkMasks.resize(static_cast<size_t>(punctualIdx) + 1u, kDefaultLinkMask);
+        }
+        punctualLightLinkMasks[punctualIdx] = mask;
+    }
+
+    void SetPunctualLightShadowMask(uint32_t punctualIdx, uint64_t mask) {
+        if (punctualShadowLinkMasks.size() <= punctualIdx) {
+            punctualShadowLinkMasks.resize(static_cast<size_t>(punctualIdx) + 1u, kDefaultLinkMask);
+        }
+        punctualShadowLinkMasks[punctualIdx] = mask;
+    }
+
+    void SetInfiniteLightLinkMask(uint32_t infIdx, uint64_t mask) {
+        if (infiniteLightLinkMasks.size() <= infIdx) {
+            infiniteLightLinkMasks.resize(static_cast<size_t>(infIdx) + 1u, kDefaultLinkMask);
+        }
+        infiniteLightLinkMasks[infIdx] = mask;
+    }
+
+    void SetInfiniteLightShadowMask(uint32_t infIdx, uint64_t mask) {
+        if (infiniteShadowLinkMasks.size() <= infIdx) {
+            infiniteShadowLinkMasks.resize(static_cast<size_t>(infIdx) + 1u, kDefaultLinkMask);
+        }
+        infiniteShadowLinkMasks[infIdx] = mask;
+    }
+
+    uint8_t GetOrAddLightGroup(const std::string& groupName) {
+        if (lightGroupNames.empty()) {
+            lightGroupNames.emplace_back("default");
+        }
+        for (size_t i = 0u; i < lightGroupNames.size() && i < kMaxLightGroups; ++i) {
+            if (lightGroupNames[i] == groupName) {
+                return static_cast<uint8_t>(i);
+            }
+        }
+        if (lightGroupNames.size() >= kMaxLightGroups) {
+            return 0u;
+        }
+        lightGroupNames.push_back(groupName);
+        return static_cast<uint8_t>(lightGroupNames.size() - 1u);
+    }
+
+    void SetAreaLightGroup(uint32_t idx, uint8_t grp) {
+        if (areaLightGroups.size() <= idx) {
+            areaLightGroups.resize(static_cast<size_t>(idx) + 1u, 0u);
+        }
+        areaLightGroups[idx] = (grp < kMaxLightGroups) ? grp : 0u;
+    }
+
+    void SetPunctualLightGroup(uint32_t idx, uint8_t grp) {
+        if (punctualLightGroups.size() <= idx) {
+            punctualLightGroups.resize(static_cast<size_t>(idx) + 1u, 0u);
+        }
+        punctualLightGroups[idx] = (grp < kMaxLightGroups) ? grp : 0u;
+    }
+
+    void SetInfiniteLightGroup(uint32_t idx, uint8_t grp) {
+        if (infiniteLightGroups.size() <= idx) {
+            infiniteLightGroups.resize(static_cast<size_t>(idx) + 1u, 0u);
+        }
+        infiniteLightGroups[idx] = (grp < kMaxLightGroups) ? grp : 0u;
+    }
+
+    void SetObjectName(uint32_t objId, const std::string& objName) {
+        if (objectNames.size() <= objId) {
+            objectNames.resize(static_cast<size_t>(objId) + 1u);
+        }
+        objectNames[objId] = objName;
+    }
+
+    void SetMaterialName(uint32_t matId, const std::string& matName) {
+        if (materialNames.size() <= matId) {
+            materialNames.resize(static_cast<size_t>(matId) + 1u);
+        }
+        materialNames[matId] = matName;
+    }
 
     uint32_t AddMaterial(const GpuMaterial& mat, const GpuMaterialExt* ext = nullptr,
                          const GpuMaterialSpectral* spectral = nullptr) {
@@ -445,6 +600,7 @@ struct DeviceSceneView {
     const float2* spdSamples = nullptr;
     const GpuMaterialSpectral* materialSpectral = nullptr;
     uint32_t materialSpectralCount = 0u;
+    const GpuPassResources* passRes = nullptr;
 };
 
 class SceneResource {
@@ -506,6 +662,24 @@ public:
     bool HasGlassMirror() const { return hasGlassMirror_; }
     bool HasSpecial() const { return hasSpecial_; }
     bool HasSubsurface() const { return hasSubsurface_; }
+    bool HasHoldoutMaterials() const { return hasHoldoutMaterials_; }
+    bool HasShadowCatcherMaterials() const { return hasShadowCatcherMaterials_; }
+    bool HasLightLinks() const { return hasLightLinks_; }
+    bool HasShadowLinks() const { return hasShadowLinks_; }
+    bool HasLightGroups() const { return hasLightGroups_; }
+    const std::vector<std::string>& LightGroupNames() const { return lightGroupNames_; }
+    uint32_t LightGroupCount() const {
+        return lightGroupNames_.empty() ? 1u : static_cast<uint32_t>(lightGroupNames_.size());
+    }
+    const uint32_t* DeviceObjectCryptoHashes() const { return dObjectCryptoHashes_.Data(); }
+    uint32_t ObjectCryptoHashCount() const {
+        return static_cast<uint32_t>(dObjectCryptoHashes_.Size());
+    }
+    const uint32_t* DeviceMaterialCryptoHashes() const { return dMaterialCryptoHashes_.Data(); }
+    uint32_t MaterialCryptoHashCount() const {
+        return static_cast<uint32_t>(dMaterialCryptoHashes_.Size());
+    }
+    std::string BuildCryptomatteManifestJson(bool isMaterial) const;
     bool HasMedia() const {
         return mediumCount_ > 0u || hasMeshBoundedMedia_ || cameraMediumId_ >= 0;
     }
@@ -564,6 +738,7 @@ private:
                                     const std::vector<HostInstanceDesc>& flatInstances);
     void UploadInstanceExtResources(const std::vector<HostInstanceDesc>& flatInstances,
                                     bool hasStaticMesh);
+    void UploadPassResources(const SceneData& scene);
     void UpdateLightCategoryProbs();
     void UpdatePhysicalSkyOrientationAndScale();
     DeviceBuffer<uint32_t> dInstanceMatOverrides_;
@@ -595,6 +770,8 @@ private:
     bool hasGlassMirror_ = false;
     bool hasSpecial_ = false;
     bool hasSubsurface_ = false;
+    bool hasHoldoutMaterials_ = false;
+    bool hasShadowCatcherMaterials_ = false;
     bool hasInterfaceMaterials_ = false;
     bool hasMeshBoundedMedia_ = false;
     bool hasAbsorbingDielectrics_ = false;
@@ -654,6 +831,33 @@ private:
     DeviceBuffer<GpuMaterialSpectral> dMaterialSpectral_;
     uint32_t spectralCurveCount_ = 0u;
     uint32_t materialSpectralCount_ = 0u;
+    DeviceBuffer<uint8_t> dObjectVisMasks_;
+    DeviceBuffer<uint8_t> dAreaLightVisMasks_;
+    DeviceBuffer<uint8_t> dPunctualLightVisMasks_;
+    DeviceBuffer<uint8_t> dInfiniteLightVisMasks_;
+    DeviceBuffer<uint64_t> dObjectLightLinkBits_;
+    DeviceBuffer<uint64_t> dObjectShadowLinkBits_;
+    DeviceBuffer<uint64_t> dAreaLightLinkMasks_;
+    DeviceBuffer<uint64_t> dAreaShadowLinkMasks_;
+    DeviceBuffer<uint64_t> dPunctualLightLinkMasks_;
+    DeviceBuffer<uint64_t> dPunctualShadowLinkMasks_;
+    DeviceBuffer<uint64_t> dInfiniteLightLinkMasks_;
+    DeviceBuffer<uint64_t> dInfiniteShadowLinkMasks_;
+    DeviceBuffer<uint8_t> dAreaLightGroups_;
+    DeviceBuffer<uint8_t> dPunctualLightGroups_;
+    DeviceBuffer<uint8_t> dInfiniteLightGroups_;
+    DeviceBuffer<uint32_t> dObjectCryptoHashes_;
+    DeviceBuffer<uint32_t> dMaterialCryptoHashes_;
+    std::vector<std::string> lightGroupNames_;
+    std::vector<std::pair<std::string, uint32_t>> cryptoObjEntries_;
+    std::vector<std::pair<std::string, uint32_t>> cryptoMatEntries_;
+    std::vector<int32_t> expandedAreaLightSrcIds_;
+    std::vector<uint8_t> expandedAreaLightInstVis_;
+    DeviceBuffer<GpuPassResources> dPassRes_;
+    bool hasPassRes_ = false;
+    bool hasLightLinks_ = false;
+    bool hasShadowLinks_ = false;
+    bool hasLightGroups_ = false;
     std::unique_ptr<GpuSkinningState> skinningState_;
 };
 

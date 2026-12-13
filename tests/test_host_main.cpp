@@ -37,6 +37,10 @@ int main(int argc, char** argv) {
     runner.Run("TestP33MtlxParityHost", TestP33MtlxParityHost);
     runner.Run("TestP33UsdParityHost", TestP33UsdParityHost);
     runner.Run("TestP33MeshFormatsParityHost", TestP33MeshFormatsParityHost);
+    runner.Run("TestP41RenderControlsHost", TestP41RenderControlsHost);
+    runner.Run("TestP41HoldoutCatcherLinkHost", TestP41HoldoutCatcherLinkHost);
+    runner.Run("TestP41LpeLightGroupCryptoHost", TestP41LpeLightGroupCryptoHost);
+    runner.Run("TestP41SppmMathAndCliHost", TestP41SppmMathAndCliHost);
 
     runner.Run("TestBsdfMatrixOracle", TestBsdfMatrixOracle);
     runner.Run("TestP22Slice1PolarizedThinFilmOracle", TestP22Slice1PolarizedThinFilmOracle);

@@ -102,6 +102,7 @@ enum InstanceFlags : uint32_t {
     kInstFlagHasMatOverride = 1u << 1u,
     kInstFlagForceAlphaTest = 1u << 2u,
     kInstFlagHasVisMask = 1u << 3u,
+    kInstFlagStaticMesh = 1u << 4u,
 };
 
 inline constexpr uint32_t kInstVisMaskShift = 8u;

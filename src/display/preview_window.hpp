@@ -53,6 +53,9 @@ struct RenderDirectiveOverrides {
     bool filterC = false;
     bool exposure = false;
     bool restir = false;
+    bool cropWindow = false;
+    bool regularize = false;
+    bool integrator = false;
 };
 
 struct LaunchOptions {
@@ -477,7 +480,8 @@ struct ProgressiveRenderSession {
         completedSpp += st.completedSamples;
         uint32_t effBatch = std::max(1u, st.completedSamples);
         float perSampleMs = st.gpuTimeMs / static_cast<float>(effBatch);
-        emaFullResMs = 0.7f * emaFullResMs + 0.3f * perSampleMs;
+        emaFullResMs = hasFullResTiming ? (0.7f * emaFullResMs + 0.3f * perSampleMs) : perSampleMs;
+        hasFullResTiming = true;
         emaBounceMs = emaFullResMs / static_cast<float>(std::max(1, maxDepth));
         convergedPixels = st.convergedPixels;
         totalPixels = st.totalPixels;
@@ -521,30 +525,38 @@ struct ProgressiveRenderSession {
         return false;
     }
 
-    void EnsureCoarseTilePlan(float targetSliceMs) {
+    void EnsureCoarseTilePlan(float targetSliceMs, const RenderTile& bounds) {
         if (!tilePlan.empty()) return;
+        const uint32_t bw = (bounds.w > 0u) ? bounds.w : fullWidth;
+        const uint32_t bh = (bounds.h > 0u) ? bounds.h : fullHeight;
         constexpr uint32_t kMinTilePixels = 262144u;
-        uint32_t maxTilesByFloor = std::max(2u, (fullWidth * fullHeight) / kMinTilePixels);
+        uint32_t maxTilesByFloor = std::max(2u, (bw * bh) / kMinTilePixels);
         uint32_t desiredTiles = std::clamp(
             static_cast<uint32_t>(std::ceil(emaBounceMs / std::max(1.0f, targetSliceMs))), 2u,
             maxTilesByFloor);
-        float aspect = static_cast<float>(fullWidth) / static_cast<float>(std::max(1u, fullHeight));
+        float aspect = static_cast<float>(bw) / static_cast<float>(std::max(1u, bh));
         uint32_t tilesY =
             std::max(1u, static_cast<uint32_t>(std::round(std::sqrt(
                              static_cast<float>(desiredTiles) / std::max(0.1f, aspect)))));
         uint32_t tilesX = std::max(1u, (desiredTiles + tilesY - 1u) / tilesY);
-        uint32_t tw = std::max(64u, ((fullWidth + tilesX - 1u) / tilesX + 15u) & ~15u);
-        uint32_t th = std::max(64u, ((fullHeight + tilesY - 1u) / tilesY + 15u) & ~15u);
-        tilePlan = BuildCenterOutTiles(fullWidth, fullHeight, tw, th);
+        uint32_t tw = std::max(64u, ((bw + tilesX - 1u) / tilesX + 15u) & ~15u);
+        uint32_t th = std::max(64u, ((bh + tilesY - 1u) / tilesY + 15u) & ~15u);
+        tilePlan = BuildCenterOutTiles(bw, bh, tw, th);
+        for (RenderTile& t : tilePlan) {
+            t.x += bounds.x;
+            t.y += bounds.y;
+        }
         currentTileIdx = 0u;
         tileDepth = 0;
         sampleGpuMsAccum = 0.0f;
         sampleRaysAccum = 0ull;
     }
 
-    int ChooseTileBounces(const RenderTile& tile, float targetSliceMs, int maxDepth) const {
-        float tileFrac = static_cast<float>(tile.w * tile.h) /
-                         static_cast<float>(std::max(1u, fullWidth * fullHeight));
+    int ChooseTileBounces(const RenderTile& tile, float targetSliceMs, int maxDepth,
+                          uint32_t boundsPixels = 0u) const {
+        const uint32_t denom = (boundsPixels > 0u) ? boundsPixels : (fullWidth * fullHeight);
+        float tileFrac =
+            static_cast<float>(tile.w * tile.h) / static_cast<float>(std::max(1u, denom));
         float estTileBounceMs = std::max(0.5f, emaBounceMs * tileFrac);
         return std::clamp(static_cast<int>(std::floor(targetSliceMs / estTileBounceMs)), 1,
                           maxDepth);

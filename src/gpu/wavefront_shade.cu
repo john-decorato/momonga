@@ -65,6 +65,31 @@ __device__ __noinline__ void RecordGuidingPathVertex(GuidingPathBuffer::View gui
     guidingPaths.betaNextLum[vIdx] = bEnterLum;
 }
 
+__device__ __noinline__ float4 WriteGiCapFallbackDev(GiSnapshotBuffer::CaptureView giCap,
+                                                     uint32_t pix, float4 beta4, float4 newBeta4,
+                                                     Vec3f bsF, float bsPdf, float cosTerm,
+                                                     float rrProb, float heroLambda) {
+    float effPdf = bsPdf * rrProb;
+    Vec3f giFallbackBeta =
+        (heroLambda != 0.0f)
+            ? (Vec3f(MeanActive4(beta4, heroLambda)) * bsF * (cosTerm / fmaxf(1e-7f, effPdf)))
+            : BetaVec3(newBeta4);
+    giCap.bounceBetaPdf[pix] =
+        make_float4(giFallbackBeta.x, giFallbackBeta.y, giFallbackBeta.z, effPdf);
+    giCap.giValid[pix] = GiReservoirState::kEmpty;
+    return (heroLambda < 0.0f) ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
+                               : ((heroLambda > 0.0f) ? make_float4(1.0f, 1.0f, 1.0f, 1.0f)
+                                                      : make_float4(1.0f, 1.0f, 1.0f, 0.0f));
+}
+
+__device__ __forceinline__ bool IsPrimaryShadowCatcherItem(const DeviceSceneView& scene,
+                                                           const MaterialEvalQueue::View& q,
+                                                           uint32_t i) {
+    uint32_t mf = q.matIdFlags[i];
+    return ((mf & kMatFlagPrimaryAov) != 0u) &&
+           ((scene.materials[mf & kMatIdMask].flags & kMatFlagShadowCatcher) != 0u);
+}
+
 __device__ __noinline__ BSDFSample SampleGlossyMaterialDev(const GpuMaterial& mat, Vec3f woLocal,
                                                            Vec2f uBsdf, float uChoice,
                                                            const GpuMaterialExt* matExt,
@@ -81,12 +106,6 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                   GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells = nullptr,
                   GuidingPathBuffer::View guidingPaths = {}, bool enableSmsCaustics = false) {
     uint32_t pix = q.pixelIdx[i];
-    Point3f pEarly{};
-    float errDistEarly = 0.0f;
-    if constexpr (kCategoryMode != BsdfCategoryMode::kGlassMirror) {
-        pEarly = Point3f(q.px[i], q.py[i], q.pz[i]);
-        errDistEarly = q.errDist[i];
-    }
     Vec3f wo = DecodeOctUnit(q.woOct[i]);
     Normal3f ng = DecodeOctUnit(q.ngOct[i]);
     Normal3f ns = DecodeOctUnit(q.nsOct[i]);
@@ -154,23 +173,12 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
     float betaW = (q.betaW != nullptr) ? q.betaW[i] : 0.0f;
     float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
-    float4 beta4 = (kCategoryMode != BsdfCategoryMode::kGlassMirror) ? MakeBeta4(beta, betaW)
-                                                                     : make_float4(0, 0, 0, 0);
-    auto getBeta4 = [&]() -> float4 {
-        if constexpr (kCategoryMode != BsdfCategoryMode::kGlassMirror) {
-            return beta4;
-        } else {
-            return MakeBeta4(beta, betaW);
-        }
-    };
+    auto getBeta4 = [&]() -> float4 { return MakeBeta4(beta, betaW); };
     auto loadRayTime = [&]() -> float { return (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f; };
     MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
     uint32_t depthState =
         (q.rayDepthState != nullptr) ? q.rayDepthState[i] : PackRayDepthState(depth, 0u);
     uint32_t surfDepth = UnpackSurfaceDepth(depthState);
-    uint32_t topMedMatIdEarly = (kCategoryMode != BsdfCategoryMode::kGlassMirror)
-                                    ? LoadTopDielectricMatIdRef(medRef, scene.materials)
-                                    : 0xFFFFFFFFu;
     Vec3f procEmit(-1.0f, -1.0f, -1.0f);
     if (q.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
         const GpuResolvedProcMat rp = q.procResolved[i];
@@ -189,8 +197,9 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 AccumulatePrimaryMaterialAov(film, pix, mat.albedo, ns, wo, mat.roughness,
                                              mat.metallic);
             }
+            uint32_t emitPs = (q.pathState != nullptr) ? q.pathState[i] : 0u;
             EmitEvaluatedColorRadiance(scene, mat.albedo, beta, betaW, heroLambda, surfDepth, pix,
-                                       film);
+                                       film, emitPs);
             return;
         }
     }
@@ -198,19 +207,17 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         const GpuMaterialExt* extEm = getMatExt();
         if (procEmit.x >= 0.0f || (extEm != nullptr && extEm->emissionScale > 0.0f &&
                                    Luminance(extEm->emissionColor) > 0.0f)) {
+            uint32_t emitPs = (q.pathState != nullptr) ? q.pathState[i] : 0u;
             EmitProceduralOrMaterialRadiance(scene, mat, extEm, procEmit, uv,
                                              LoadMaterialUvGrad(q, i), beta, betaW, heroLambda,
-                                             surfDepth, pix, film);
+                                             surfDepth, pix, film, emitPs);
         }
     }
 
-    Point3f p = (kCategoryMode == BsdfCategoryMode::kGlassMirror)
-                    ? Point3f(q.px[i], q.py[i], q.pz[i])
-                    : pEarly;
-    float errDist = (kCategoryMode == BsdfCategoryMode::kGlassMirror) ? q.errDist[i] : errDistEarly;
+    Point3f p(q.px[i], q.py[i], q.pz[i]);
+    float errDist = q.errDist[i];
     bool hasAnyLight = SceneHasAnyLight(scene);
-    bool handleByRestir = false;
-    bool canGi = false;
+    uint8_t restirMask = 0u;
     if constexpr (kCategoryMode != BsdfCategoryMode::kGlassMirror && kRestirMode) {
         bool roughEnoughForRestir = true;
         bool roughEnoughForGi = true;
@@ -222,14 +229,14 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         bool hasBeta = (MaxComponent4(getBeta4()) > 0.0f);
         bool canDi = HasRestirBounceFlag(restirFlags, RestirBounceFlags::kDi) && !isTranslucent &&
                      roughEnoughForRestir && hasAnyLight && hasBeta && (pix < restirGb.capacity);
-        canGi = HasRestirBounceFlag(restirFlags, RestirBounceFlags::kGi) && !isTranslucent &&
-                roughEnoughForGi && hasBeta && (static_cast<int>(surfDepth) + 1 < maxDepth) &&
-                (pix < restirGb.capacity) && (pix < giCap.capacity);
+        bool canGi = HasRestirBounceFlag(restirFlags, RestirBounceFlags::kGi) && !isTranslucent &&
+                     roughEnoughForGi && hasBeta && (static_cast<int>(surfDepth) + 1 < maxDepth) &&
+                     (pix < restirGb.capacity) && (pix < giCap.capacity);
         if (canDi || canGi) {
             PopulateRestirGBuffer(restirGb, pix, p, errDist, wo, ng, ns, mat, beta, betaW,
                                   heroLambda, loadRayTime(), matId, hasTangent, dpduOct,
                                   (kCategoryMode != BsdfCategoryMode::kMatte), canDi, canGi);
-            handleByRestir = canDi;
+            restirMask = static_cast<uint8_t>((canDi ? 1u : 0u) | (canGi ? 2u : 0u));
         }
     }
 
@@ -244,21 +251,31 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         AccumulatePrimaryMaterialAov(film, pix, alb, ns, wo, mat.roughness, mat.metallic);
     }
 
-    uint32_t topMedMatId = (kCategoryMode == BsdfCategoryMode::kGlassMirror)
-                               ? LoadTopDielectricMatIdRef(medRef, scene.materials)
-                               : topMedMatIdEarly;
+    if (q.pathState != nullptr) {
+        ApplyPathRegularizationDev(&mat, film.bounceCtrl, q.pathState, i);
+    }
+
+    uint32_t topMedMatId = LoadTopDielectricMatIdRef(medRef, scene.materials);
     bool isGlass = false;
     bool isSmoothDelta = false;
     bool isDispersive = false;
     bool enteringGlass = true;
-    uint64_t packedMedIds = PackSpectralMediumIds(topMedMatId);
+    uint64_t packedMedIds = (kCategoryMode == BsdfCategoryMode::kGlassMirror)
+                                ? PackSpectralMediumIds(topMedMatId)
+                                : 0ull;
+    auto getPackedMedIds = [&]() -> uint64_t {
+        if constexpr (kCategoryMode == BsdfCategoryMode::kGlassMirror) {
+            return packedMedIds;
+        } else {
+            return PackSpectralMediumIds(topMedMatId);
+        }
+    };
     float etaIOver = -1.0f;
     float etaTOver = -1.0f;
     if constexpr (kCategoryMode == BsdfCategoryMode::kGlassMirror) {
         auto type = static_cast<MaterialType>(mat.type);
         isGlass = (type == MaterialType::kGlass);
-        isSmoothDelta = (type == MaterialType::kMirror) ||
-                        (isGlass && mat.roughness < 0.005f && mat.roughnessV < 0.005f);
+        isSmoothDelta = (mat.roughness < 0.005f && mat.roughnessV < 0.005f);
         if (!isGlass) {
             if (Dot(ng, wo) < 0.0f) ng = -ng;
             if (Dot(ns, wo) < 0.0f) ns = -ns;
@@ -295,13 +312,26 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
 
     // 1. Direct Lighting (ReSTIR DI at depth 0 if active, else NEE via Unified Light BVH / Env /
     // Dir)
-    if (!handleByRestir && !isSmoothDelta && hasAnyLight) {
+    if ((restirMask & 1u) == 0u && !isSmoothDelta && hasAnyLight) {
         Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
         float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
         Normal3f nRef = isGlass ? FaceForward(ns, wo) : ns;
-        UnifiedNeeSample nee =
-            SampleUnifiedLightNEE(scene, p, errDist, ng, nRef, twoSidedCull, uLightPick, uLightPos,
-                                  heroLambda != 0.0f, loadRayTime(), heroLambda);
+        uint8_t neeVisMask = kVisAll;
+        if constexpr (kCategoryMode == BsdfCategoryMode::kMatte) {
+            neeVisMask =
+                isTranslucent ? static_cast<uint8_t>(kVisDiffuse | kVisTransmission) : kVisDiffuse;
+        } else if constexpr (kCategoryMode == BsdfCategoryMode::kGlossy) {
+            neeVisMask =
+                (static_cast<MaterialType>(mat.type) == MaterialType::kMetal || mat.metallic > 0.5f)
+                    ? kVisGlossy
+                    : static_cast<uint8_t>(kVisGlossy | kVisDiffuse);
+        } else {
+            neeVisMask = isGlass ? static_cast<uint8_t>(kVisGlossy | kVisTransmission) : kVisGlossy;
+        }
+        uint32_t neeObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
+        UnifiedNeeSample nee = SampleUnifiedLightNEE(
+            scene, p, errDist, ng, nRef, twoSidedCull, uLightPick, uLightPos, heroLambda != 0.0f,
+            loadRayTime(), heroLambda, neeVisMask, neeObjId);
 
         if (nee.valid) {
             Vec3f wiLocal = frame.ToLocal(nee.wi);
@@ -310,14 +340,15 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 float stTerm = (!isGlass && !isTranslucent && Dot(ns, nee.wi) > 0.0f)
                                    ? ShadowTerminatorTerm(ng, ns, nee.wi)
                                    : 1.0f;
+                uint32_t shadowSlot = 0xFFFFFFFFu;
                 if (heroLambda != 0.0f) {
                     float bsdfPdf = 0.0f;
                     float4 f4 = EvalMaterialBsdfSpectral4<kCategoryMode>(
                         scene, mat, matId, woLocal, wiLocal, heroLambda, 0u, etaIOver, etaTOver,
-                        packedMedIds, enteringGlass, &bsdfPdf);
-                    PushNeeShadowSpectral4(scene, shadowQ, nee, getBeta4(), f4, bsdfPdf,
-                                           cosSurf * stTerm, surfDepth, indirectClamp, pix,
-                                           loadRayTime(), heroLambda, medRef);
+                        getPackedMedIds(), enteringGlass, &bsdfPdf);
+                    shadowSlot = PushNeeShadowSpectral4Slot(
+                        scene, shadowQ, nee, getBeta4(), f4, bsdfPdf, cosSurf * stTerm, surfDepth,
+                        indirectClamp, pix, loadRayTime(), heroLambda, medRef);
                 } else {
                     float bsdfPdf = 0.0f;
                     Vec3f f(0.0f);
@@ -334,8 +365,31 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                         f = EvalGlassMirrorBSDF(mat, woLocal, wiLocal, &bsdfPdf, etaIOver, etaTOver,
                                                 scene.dielectricELut, scene.dielectricEAvgLut);
                     }
-                    PushNeeShadowRgb(shadowQ, nee, beta, f, bsdfPdf, cosSurf * stTerm, surfDepth,
-                                     indirectClamp, pix, loadRayTime(), heroLambda, medRef);
+                    shadowSlot = PushNeeShadowRgbSlot(shadowQ, nee, beta, f, bsdfPdf,
+                                                      cosSurf * stTerm, surfDepth, indirectClamp,
+                                                      pix, loadRayTime(), heroLambda, medRef);
+                }
+                if (shadowSlot != 0xFFFFFFFFu &&
+                    (shadowQ.shadowLinkMask != nullptr || shadowQ.shadowPassTag != nullptr)) {
+                    uint8_t neeSym = kLpeReflectGlossy;
+                    if constexpr (kCategoryMode == BsdfCategoryMode::kMatte) {
+                        neeSym = (isTranslucent && wiLocal.z < 0.0f) ? kLpeTransmitDiffuse
+                                                                     : kLpeReflectDiffuse;
+                    } else if constexpr (kCategoryMode == BsdfCategoryMode::kGlassMirror) {
+                        neeSym = (isGlass && wiLocal.z * woLocal.z < 0.0f) ? kLpeTransmitGlossy
+                                                                           : kLpeReflectGlossy;
+                    } else if constexpr (!kRestirMode) {
+                        if (film.passFilm != nullptr &&
+                            (film.passFilm->passAovFlags & kPassAovLpe) != 0u) {
+                            neeSym = IsGlossyNeeDiffuseDominant(mat, woLocal, wiLocal)
+                                         ? kLpeReflectDiffuse
+                                         : kLpeReflectGlossy;
+                        }
+                    }
+                    StoreShadowPassSidecarsDev(shadowQ.shadowLinkMask, shadowQ.shadowPassTag,
+                                               shadowSlot, scene.passRes, scene.infiniteLightCount,
+                                               nee.packedShadowLight, film.passFilm, q.pathState, i,
+                                               neeSym);
                 }
             }
         }
@@ -424,7 +478,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     }
     if (!bs.valid || bs.pdf <= 1e-6f) {
         if constexpr (kCategoryMode != BsdfCategoryMode::kGlassMirror && kRestirMode) {
-            if (canGi) {
+            if ((restirMask & 2u) != 0u) {
                 giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 giCap.giValid[pix] = GiReservoirState::kEmpty;
             }
@@ -437,8 +491,8 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     if (heroLambda != 0.0f) {
         bool termSec = false;
         float4 w4 = EvalSampledBsdfWeight4<kCategoryMode>(
-            scene, mat, matId, woLocal, bs, packedMedIds, enteringGlass, isDispersive, etaIOver,
-            etaTOver, heroLambda, 0u, &termSec);
+            scene, mat, matId, woLocal, bs, getPackedMedIds(), enteringGlass, isDispersive,
+            etaIOver, etaTOver, heroLambda, 0u, &termSec);
         newBeta4 = Mul4(getBeta4(), w4);
         if (termSec && heroLambda > 0.0f) {
             heroLambda = -heroLambda;
@@ -450,7 +504,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
     }
     if (!IsFinite4(newBeta4) || MaxComponent4(newBeta4) <= 0.0f) {
         if constexpr (kCategoryMode != BsdfCategoryMode::kGlassMirror && kRestirMode) {
-            if (canGi) {
+            if ((restirMask & 2u) != 0u) {
                 giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 giCap.giValid[pix] = GiReservoirState::kEmpty;
             }
@@ -466,7 +520,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                                 film.samplerCfg);
         if (uRR >= qProb) {
             if constexpr (kCategoryMode != BsdfCategoryMode::kGlassMirror && kRestirMode) {
-                if (canGi) {
+                if ((restirMask & 2u) != 0u) {
                     giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     giCap.giValid[pix] = GiReservoirState::kEmpty;
                 }
@@ -479,19 +533,9 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
 
     float4 outBeta4 = newBeta4;
     if constexpr (kCategoryMode != BsdfCategoryMode::kGlassMirror && kRestirMode) {
-        if (canGi && !bs.isDelta) {
-            float effPdf = bs.pdf * rrProb;
-            Vec3f giFallbackBeta = (heroLambda != 0.0f)
-                                       ? (Vec3f(MeanActive4(getBeta4(), heroLambda)) * bs.f *
-                                          (cosTerm / fmaxf(1e-7f, effPdf)))
-                                       : BetaVec3(newBeta4);
-            giCap.bounceBetaPdf[pix] =
-                make_float4(giFallbackBeta.x, giFallbackBeta.y, giFallbackBeta.z, effPdf);
-            giCap.giValid[pix] = GiReservoirState::kEmpty;
-            outBeta4 = (heroLambda < 0.0f)
-                           ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
-                           : ((heroLambda > 0.0f) ? make_float4(1.0f, 1.0f, 1.0f, 1.0f)
-                                                  : make_float4(1.0f, 1.0f, 1.0f, 0.0f));
+        if ((restirMask & 2u) != 0u && !bs.isDelta) {
+            outBeta4 = WriteGiCapFallbackDev(giCap, pix, getBeta4(), newBeta4, bs.f, bs.pdf,
+                                             cosTerm, rrProb, heroLambda);
         }
     }
 
@@ -506,9 +550,39 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
         }
     }
 
+    uint8_t nextVisMask = kVisGlossy;
+    bool isNonSpecBounce = false;
+    uint8_t lpeBounceSym = kLpeReflectGlossy;
+    if constexpr (kCategoryMode == BsdfCategoryMode::kMatte) {
+        nextVisMask = bs.isTransmission ? kVisTransmission : kVisDiffuse;
+        isNonSpecBounce = true;
+        lpeBounceSym = bs.isTransmission ? kLpeTransmitDiffuse : kLpeReflectDiffuse;
+    } else if constexpr (kCategoryMode == BsdfCategoryMode::kGlossy) {
+        nextVisMask = bs.isDiffuse ? kVisDiffuse : kVisGlossy;
+        isNonSpecBounce = bs.isDiffuse || IsNonSpecularRoughness(mat.roughness, mat.roughnessV);
+        lpeBounceSym = ClassifyBsdfLpeSymbol(bs.isDelta, bs.isDiffuse, bs.isTransmission);
+    } else {
+        nextVisMask = bs.isTransmission ? kVisTransmission : kVisGlossy;
+        isNonSpecBounce = !bs.isDelta && IsNonSpecularRoughness(mat.roughness, mat.roughnessV);
+        lpeBounceSym = ClassifyBsdfLpeSymbol(bs.isDelta, false, bs.isTransmission);
+    }
+    uint32_t nextPathState = 0u;
+    if (q.pathState != nullptr) {
+        uint32_t bounceMeta = PackBounceAdvanceMeta(nextVisMask, lpeBounceSym, isNonSpecBounce);
+        if (!AdvancePathBounceStateDev(film.bounceCtrl, q.pathState, i, bounceMeta, film.passFilm,
+                                       &nextPathState)) {
+            if constexpr (kCategoryMode != BsdfCategoryMode::kGlassMirror && kRestirMode) {
+                if ((restirMask & 2u) != 0u) {
+                    giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    giCap.giValid[pix] = GiReservoirState::kEmpty;
+                }
+            }
+            return;
+        }
+    }
     Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
     uint32_t nextFlags = (bs.isDelta ? kPixelFlagSpecular : 0u) |
-                         (handleByRestir ? kPixelFlagRestirHandled : 0u) |
+                         (((restirMask & 1u) != 0u) ? kPixelFlagRestirHandled : 0u) |
                          (twoSidedCull ? 0u : kPixelFlagTwoSided);
     float nextConeWidth = (q.coneWidth != nullptr) ? q.coneWidth[i] : 0.0f;
     float nextConeSpread = (q.coneSpread != nullptr) ? q.coneSpread[i] : 0.0f;
@@ -520,14 +594,6 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
             outPrevPdf = -1.0f;
         }
     }
-    uint8_t nextVisMask = kVisGlossy;
-    if constexpr (kCategoryMode == BsdfCategoryMode::kMatte) {
-        nextVisMask = bs.isTransmission ? kVisTransmission : kVisDiffuse;
-    } else if constexpr (kCategoryMode == BsdfCategoryMode::kGlossy) {
-        nextVisMask = bs.isDiffuse ? kVisDiffuse : kVisGlossy;
-    } else {
-        nextVisMask = bs.isTransmission ? kVisTransmission : kVisGlossy;
-    }
     uint32_t nextDepthState = WithRayVisMask(IncrementSurfaceDepth(depthState), nextVisMask);
     uint32_t dstIdx = 0xFFFFFFFFu;
     float diffEta = 1.0f;
@@ -537,12 +603,15 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
             scene, q, i, nextRays, medRef, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(outBeta4),
             outBeta4.w, ns, outPrevPdf, pix, nextFlags, nextDepthState, nextConeWidth, outSpread,
             loadRayTime(), heroLambda, isGlass, bs.isTransmission, bs.isDelta, matId, mat.flags,
-            mat.eta, enteringGlass, etaIOver, etaTOver, &diffEta, &diffFlags);
+            mat.eta, enteringGlass, etaIOver, etaTOver, &diffEta, &diffFlags, nextPathState);
     } else {
         if (bs.isDelta) diffFlags = kRayDiffFlagDelta;
         dstIdx = PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(outBeta4), ns,
                              outPrevPdf, pix, nextFlags, medRef, nextDepthState, nextConeWidth,
-                             outSpread, loadRayTime(), heroLambda, outBeta4.w);
+                             outSpread, loadRayTime(), heroLambda, outBeta4.w, nextPathState);
+    }
+    if (nextRays.prevObjectId != nullptr && dstIdx != 0xFFFFFFFFu) {
+        nextRays.prevObjectId[dstIdx] = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
     }
     if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
         Point3f hitP(q.px[i], q.py[i], q.pz[i]);
@@ -569,6 +638,7 @@ __global__ __launch_bounds__(128, 3) void EvalMatteKernel(
     GiSnapshotBuffer::CaptureView unusedGi{};
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
+        if (IsPrimaryShadowCatcherItem(scene, q, i)) continue;
         ShadeMaterialItem<BsdfCategoryMode::kMatte, false>(
             i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ,
             film, unusedGb, RestirBounceFlags::kNone, unusedGi, guidingCells, guidingPaths,
@@ -588,6 +658,7 @@ __global__ __launch_bounds__(128, 3) void EvalMatteRestirKernel(
 
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
+        if (IsPrimaryShadowCatcherItem(scene, q, i)) continue;
         ShadeMaterialItem<BsdfCategoryMode::kMatte, true>(
             i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ,
             film, restirGb, restirFlags, giCap, guidingCells, guidingPaths, enableSmsCaustics);
@@ -607,6 +678,7 @@ __global__ __launch_bounds__(128, 3) void EvalGlossyKernel(
     GiSnapshotBuffer::CaptureView unusedGi{};
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
+        if (IsPrimaryShadowCatcherItem(scene, q, i)) continue;
         ShadeMaterialItem<BsdfCategoryMode::kGlossy, false>(
             i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ,
             film, unusedGb, RestirBounceFlags::kNone, unusedGi, guidingCells, guidingPaths,
@@ -626,6 +698,7 @@ __global__ __launch_bounds__(128, 3) void EvalGlossyRestirKernel(
 
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
+        if (IsPrimaryShadowCatcherItem(scene, q, i)) continue;
         ShadeMaterialItem<BsdfCategoryMode::kGlossy, true>(
             i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ,
             film, restirGb, restirFlags, giCap, guidingCells, guidingPaths, enableSmsCaustics);
@@ -645,6 +718,7 @@ __global__ __launch_bounds__(128, 3) void EvalGlassMirrorKernel(
     GuidingPathBuffer::View unusedGp{};
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
+        if (IsPrimaryShadowCatcherItem(scene, q, i)) continue;
         ShadeMaterialItem<BsdfCategoryMode::kGlassMirror, false>(
             i, scene, q, depth, sampleIdx, maxDepth, rrStartDepth, indirectClamp, nextRays, shadowQ,
             film, unusedGb, RestirBounceFlags::kNone, unusedGi, nullptr, unusedGp,
@@ -731,6 +805,14 @@ __global__ __launch_bounds__(128, 3) void EvalSmsCausticsKernel(
                                         heroLambda, 0.0f);
         uint32_t s2 = PushShadowRaySlot(shadowQ, res.seg2, Vec3f(0.0f), cIdx * 2u + 1u, rayTime,
                                         heroLambda, 0.0f);
+        if (shadowQ.shadowLinkMask != nullptr) {
+            if (s1 != 0xFFFFFFFFu) shadowQ.shadowLinkMask[s1] = kDefaultLinkMask;
+            if (s2 != 0xFFFFFFFFu) shadowQ.shadowLinkMask[s2] = kDefaultLinkMask;
+        }
+        if (shadowQ.shadowPassTag != nullptr) {
+            if (s1 != 0xFFFFFFFFu) shadowQ.shadowPassTag[s1] = 0u;
+            if (s2 != 0xFFFFFFFFu) shadowQ.shadowPassTag[s2] = 0u;
+        }
         smsBuf.radR[cIdx] = ld4.x;
         smsBuf.radG[cIdx] = ld4.y;
         smsBuf.radB[cIdx] = ld4.z;
@@ -906,6 +988,30 @@ __global__ __launch_bounds__(128, 2) void EvalProceduralShadersKernel(DeviceScen
         }
         q.procResolved[i] = rp;
     }
+}
+
+__global__ __launch_bounds__(128, 3) void EvalShadowCatcherKernel(
+    DeviceSceneView scene, MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
+    ShadowRayQueue::View shadowQ, FilmBuffer::View film) {
+    uint32_t rawCount = *q.count;
+    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
+    if (count == 0u) return;
+    uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
+        uint32_t matIdFlags = q.matIdFlags[i];
+        if ((matIdFlags & kMatFlagPrimaryAov) == 0u) continue;
+        uint32_t matId = matIdFlags & kMatIdMask;
+        if ((scene.materials[matId].flags & kMatFlagShadowCatcher) == 0u) continue;
+        ShadePrimaryShadowCatcherDev(scene, q, i, depth, sampleIdx, shadowQ, film);
+    }
+}
+
+void LaunchEvalShadowCatcher(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
+                             uint32_t depth, uint32_t sampleIdx, ShadowRayQueue::View shadowQ,
+                             FilmBuffer::View film, cudaStream_t stream) {
+    EvalShadowCatcherKernel<<<grid, kBlockSize, 0, stream>>>(scene, q, depth, sampleIdx, shadowQ,
+                                                             film);
+    CUDA_CHECK_LAST();
 }
 
 void LaunchEvalProceduralShaders(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,

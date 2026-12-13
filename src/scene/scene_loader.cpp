@@ -56,6 +56,8 @@ void MergeRenderDirectives(const SceneRenderDirectives& src, SceneRenderDirectiv
     if (!dst->cropWindow.has_value() && src.cropWindow.has_value())
         dst->cropWindow = src.cropWindow;
     if (!dst->filmScale.has_value() && src.filmScale.has_value()) dst->filmScale = src.filmScale;
+    if (!dst->regularize.has_value() && src.regularize.has_value())
+        dst->regularize = src.regularize;
 }
 
 bool LoadStandaloneMaterialXScene(const std::string& path, SceneData* outScene) {
@@ -590,6 +592,35 @@ bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sce
                       Mat4f::Scale(opt.volumeScale);
         (void)RegisterHeterogeneousVolumeMedium(sceneData, std::move(vol), med, xfMat);
     }
+    if (opt.hideEnvCamera) {
+        size_t infCount = (sceneData->usePhysicalSky ? 1u : 0u) + sceneData->infiniteLights.size();
+        if (infCount == 0u && sceneData->enableSky) {
+            infCount = 1u;
+        }
+        for (size_t i = 0u; i < infCount; ++i) {
+            uint8_t curMask = (i < sceneData->infiniteLightVisMasks.size())
+                                  ? sceneData->infiniteLightVisMasks[i]
+                                  : kVisAll;
+            sceneData->SetInfiniteLightVisibilityMask(static_cast<uint32_t>(i),
+                                                      static_cast<uint8_t>(curMask & ~kVisCamera));
+        }
+    }
+    for (uint32_t matId : opt.holdoutMaterials) {
+        if (matId < sceneData->materials.size()) {
+            sceneData->materials[matId].flags |= kMatFlagHoldout;
+        } else {
+            std::fprintf(stderr, "Warning: --holdout-mat %u out of range (%zu materials)\n", matId,
+                         sceneData->materials.size());
+        }
+    }
+    for (uint32_t matId : opt.shadowCatcherMaterials) {
+        if (matId < sceneData->materials.size()) {
+            sceneData->materials[matId].flags |= kMatFlagShadowCatcher;
+        } else {
+            std::fprintf(stderr, "Warning: --shadow-catcher-mat %u out of range (%zu materials)\n",
+                         matId, sceneData->materials.size());
+        }
+    }
     return true;
 }
 
@@ -887,12 +918,65 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
             targetScene->materialExt.push_back(ext);
         }
     }
+    if (!targetScene->materialNames.empty() || !part.materialNames.empty()) {
+        if (targetScene->materialNames.size() < matOffset) {
+            targetScene->materialNames.resize(matOffset);
+        }
+        for (size_t i = 0u; i < part.materials.size(); ++i) {
+            targetScene->materialNames.push_back(
+                (i < part.materialNames.size()) ? part.materialNames[i] : std::string{});
+        }
+    }
+
+    std::vector<uint8_t> partLightGroupRemap(part.lightGroupNames.size(), 0u);
+    for (size_t g = 0u; g < part.lightGroupNames.size(); ++g) {
+        partLightGroupRemap[g] = targetScene->GetOrAddLightGroup(part.lightGroupNames[g]);
+    }
+    auto remapLightGroup = [&](uint8_t srcGrp) -> uint8_t {
+        if (srcGrp < partLightGroupRemap.size()) {
+            return partLightGroupRemap[srcGrp];
+        }
+        return (srcGrp < kMaxLightGroups) ? srcGrp : 0u;
+    };
 
     targetScene->areaLights.reserve(targetScene->areaLights.size() + part.areaLights.size());
     for (GpuAreaLight l : part.areaLights) {
         RemapTexId(&l.emissiveTexId, texOffset);
         RemapTexId(&l.spdId, spdOffset);
         targetScene->areaLights.push_back(l);
+    }
+    if (!targetScene->areaLightVisMasks.empty() || !part.areaLightVisMasks.empty()) {
+        if (targetScene->areaLightVisMasks.size() < static_cast<size_t>(lightOffset)) {
+            targetScene->areaLightVisMasks.resize(static_cast<size_t>(lightOffset), kVisAll);
+        }
+        for (size_t i = 0u; i < part.areaLights.size(); ++i) {
+            uint8_t m = (i < part.areaLightVisMasks.size()) ? part.areaLightVisMasks[i] : kVisAll;
+            targetScene->areaLightVisMasks.push_back(m);
+        }
+    }
+    auto appendMaskU64 = [](std::vector<uint64_t>* dst, const std::vector<uint64_t>& src,
+                            size_t baseOffset, size_t partCount, uint64_t defVal) {
+        if (dst->empty() && src.empty()) return;
+        if (dst->size() < baseOffset) {
+            dst->resize(baseOffset, defVal);
+        }
+        for (size_t i = 0u; i < partCount; ++i) {
+            uint64_t m = (i < src.size()) ? src[i] : defVal;
+            dst->push_back(m);
+        }
+    };
+    appendMaskU64(&targetScene->areaLightLinkMasks, part.areaLightLinkMasks,
+                  static_cast<size_t>(lightOffset), part.areaLights.size(), kDefaultLinkMask);
+    appendMaskU64(&targetScene->areaShadowLinkMasks, part.areaShadowLinkMasks,
+                  static_cast<size_t>(lightOffset), part.areaLights.size(), kDefaultLinkMask);
+    if (!targetScene->areaLightGroups.empty() || !part.areaLightGroups.empty()) {
+        if (targetScene->areaLightGroups.size() < static_cast<size_t>(lightOffset)) {
+            targetScene->areaLightGroups.resize(static_cast<size_t>(lightOffset), 0u);
+        }
+        for (size_t i = 0u; i < part.areaLights.size(); ++i) {
+            uint8_t g = (i < part.areaLightGroups.size()) ? part.areaLightGroups[i] : 0u;
+            targetScene->areaLightGroups.push_back(remapLightGroup(g));
+        }
     }
 
     targetScene->punctualLights.reserve(targetScene->punctualLights.size() +
@@ -905,6 +989,147 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
         RemapTexId(&pl.spdId, spdOffset);
         targetScene->punctualLights.push_back(pl);
     }
+    if (!targetScene->punctualLightVisMasks.empty() || !part.punctualLightVisMasks.empty()) {
+        if (targetScene->punctualLightVisMasks.size() < punctualOffset) {
+            targetScene->punctualLightVisMasks.resize(punctualOffset, kVisAll);
+        }
+        for (size_t i = 0u; i < part.punctualLights.size(); ++i) {
+            uint8_t m =
+                (i < part.punctualLightVisMasks.size()) ? part.punctualLightVisMasks[i] : kVisAll;
+            targetScene->punctualLightVisMasks.push_back(m);
+        }
+    }
+    appendMaskU64(&targetScene->punctualLightLinkMasks, part.punctualLightLinkMasks, punctualOffset,
+                  part.punctualLights.size(), kDefaultLinkMask);
+    appendMaskU64(&targetScene->punctualShadowLinkMasks, part.punctualShadowLinkMasks,
+                  punctualOffset, part.punctualLights.size(), kDefaultLinkMask);
+    if (!targetScene->punctualLightGroups.empty() || !part.punctualLightGroups.empty()) {
+        if (targetScene->punctualLightGroups.size() < punctualOffset) {
+            targetScene->punctualLightGroups.resize(punctualOffset, 0u);
+        }
+        for (size_t i = 0u; i < part.punctualLights.size(); ++i) {
+            uint8_t g = (i < part.punctualLightGroups.size()) ? part.punctualLightGroups[i] : 0u;
+            targetScene->punctualLightGroups.push_back(remapLightGroup(g));
+        }
+    }
+    auto computeMaxObjId = [](const SceneData& s) -> uint32_t {
+        uint32_t maxId = 0u;
+        auto bump = [&](uint32_t oid) {
+            if (oid != 0xFFFFFFFFu && oid > maxId) maxId = oid;
+        };
+        for (const TriShading& ts : s.mesh.shading) {
+            bump((ts.objectId != 0u) ? ts.objectId : (ts.matId + 1u));
+        }
+        for (size_t i = 0u; i < s.instances.size(); ++i) {
+            bump((s.instances[i].objectIdOverride != 0xFFFFFFFFu) ? s.instances[i].objectIdOverride
+                                                                  : static_cast<uint32_t>(i + 1u));
+        }
+        for (const HostInstanceGroup& grp : s.instanceGroups) {
+            for (const HostInstanceDesc& leaf : grp.leafInstances) {
+                bump(leaf.objectIdOverride);
+            }
+            for (const HostChildGroupRef& child : grp.childGroups) {
+                bump(child.objectIdOverride);
+            }
+        }
+        for (const HostGroupInstance& gi : s.groupInstances) {
+            bump(gi.objectIdOverride);
+        }
+        for (const GpuSpherePrim& sp : s.spherePrims) {
+            bump(sp.matId + 1u);
+        }
+        for (const GpuAnalyticPrim& ap : s.analyticPrims) {
+            bump((ap.objectId != 0u) ? ap.objectId : (ap.matId + 1u));
+        }
+        for (size_t i = 0u; i < s.curves.size(); ++i) {
+            uint32_t extOid = (i < s.curveExts.size()) ? s.curveExts[i].objectId : 0u;
+            bump((extOid != 0u) ? extOid : (s.curves[i].matId + 1u));
+        }
+        if (!s.objectNames.empty()) bump(static_cast<uint32_t>(s.objectNames.size() - 1u));
+        if (!s.objectVisMasks.empty()) bump(static_cast<uint32_t>(s.objectVisMasks.size() - 1u));
+        if (!s.objectLightLinkBits.empty()) {
+            bump(static_cast<uint32_t>(s.objectLightLinkBits.size() - 1u));
+        }
+        if (!s.objectShadowLinkBits.empty()) {
+            bump(static_cast<uint32_t>(s.objectShadowLinkBits.size() - 1u));
+        }
+        return maxId;
+    };
+    const bool partHasObjTables = !part.objectNames.empty() || !part.objectVisMasks.empty() ||
+                                  !part.objectLightLinkBits.empty() ||
+                                  !part.objectShadowLinkBits.empty();
+    const bool targetHasObjTables =
+        !targetScene->objectNames.empty() || !targetScene->objectVisMasks.empty() ||
+        !targetScene->objectLightLinkBits.empty() || !targetScene->objectShadowLinkBits.empty();
+    bool partHasExplicitObjIds = false;
+    for (const TriShading& ts : part.mesh.shading) {
+        if (ts.objectId != 0u) {
+            partHasExplicitObjIds = true;
+            break;
+        }
+    }
+    if (!partHasExplicitObjIds) {
+        for (const HostInstanceDesc& inst : part.instances) {
+            if (inst.objectIdOverride != 0xFFFFFFFFu) {
+                partHasExplicitObjIds = true;
+                break;
+            }
+        }
+    }
+    if (!partHasExplicitObjIds) {
+        for (const HostGroupInstance& gi : part.groupInstances) {
+            if (gi.objectIdOverride != 0xFFFFFFFFu) {
+                partHasExplicitObjIds = true;
+                break;
+            }
+        }
+    }
+    const uint32_t targetMaxObjId = computeMaxObjId(*targetScene);
+    const uint32_t objIdOffset =
+        (targetMaxObjId > 0u && (partHasObjTables || targetHasObjTables || partHasExplicitObjIds))
+            ? targetMaxObjId
+            : 0u;
+
+    if (!part.objectNames.empty()) {
+        const size_t dstSize = static_cast<size_t>(objIdOffset) + part.objectNames.size();
+        if (targetScene->objectNames.size() < dstSize) {
+            targetScene->objectNames.resize(dstSize);
+        }
+        for (size_t i = 0u; i < part.objectNames.size(); ++i) {
+            if (part.objectNames[i].empty()) continue;
+            const size_t dstIdx = (i == 0u) ? 0u : (static_cast<size_t>(objIdOffset) + i);
+            if (targetScene->objectNames[dstIdx].empty()) {
+                targetScene->objectNames[dstIdx] = part.objectNames[i];
+            }
+        }
+    }
+    if (!part.objectVisMasks.empty()) {
+        const size_t dstSize = static_cast<size_t>(objIdOffset) + part.objectVisMasks.size();
+        if (targetScene->objectVisMasks.size() < dstSize) {
+            targetScene->objectVisMasks.resize(dstSize, kVisAll);
+        }
+        for (size_t i = 0u; i < part.objectVisMasks.size(); ++i) {
+            if (part.objectVisMasks[i] == kVisAll) continue;
+            const size_t dstIdx = (i == 0u) ? 0u : (static_cast<size_t>(objIdOffset) + i);
+            targetScene->objectVisMasks[dstIdx] =
+                static_cast<uint8_t>(targetScene->objectVisMasks[dstIdx] & part.objectVisMasks[i]);
+        }
+    }
+    auto mergeObjectBits = [&](std::vector<uint64_t>* dst, const std::vector<uint64_t>& src) {
+        if (src.empty()) return;
+        const size_t dstSize = static_cast<size_t>(objIdOffset) + src.size();
+        if (dst->size() < dstSize) {
+            dst->resize(dstSize, kDefaultLinkBit);
+        }
+        for (size_t i = 0u; i < src.size(); ++i) {
+            if (src[i] == kDefaultLinkBit) continue;
+            const size_t dstIdx = (i == 0u) ? 0u : (static_cast<size_t>(objIdOffset) + i);
+            (*dst)[dstIdx] =
+                ((*dst)[dstIdx] == kDefaultLinkBit) ? src[i] : ((*dst)[dstIdx] | src[i]);
+        }
+    };
+    mergeObjectBits(&targetScene->objectLightLinkBits, part.objectLightLinkBits);
+    mergeObjectBits(&targetScene->objectShadowLinkBits, part.objectShadowLinkBits);
 
     targetScene->mesh.geom.reserve(targetScene->mesh.geom.size() + part.mesh.geom.size());
     for (size_t i = 0; i < part.mesh.geom.size(); ++i) {
@@ -915,6 +1140,11 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
 
     targetScene->mesh.shading.reserve(targetScene->mesh.shading.size() + part.mesh.shading.size());
     for (TriShading ts : part.mesh.shading) {
+        if (ts.objectId != 0u) {
+            ts.objectId += objIdOffset;
+        } else if (partHasObjTables && objIdOffset > 0u) {
+            ts.objectId = (ts.matId + 1u) + objIdOffset;
+        }
         ts.matId += matOffset;
         if (ts.lightId >= 0) {
             ts.lightId += lightOffset;
@@ -947,10 +1177,16 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
     }
 
     targetScene->instances.reserve(targetScene->instances.size() + part.instances.size());
-    for (HostInstanceDesc inst : part.instances) {
+    for (size_t i = 0u; i < part.instances.size(); ++i) {
+        HostInstanceDesc inst = part.instances[i];
         inst.blasIdx += blasOffset;
         if (inst.materialOverride != kNoMaterialOverride) {
             inst.materialOverride += matOffset;
+        }
+        if (inst.objectIdOverride != 0xFFFFFFFFu) {
+            inst.objectIdOverride += objIdOffset;
+        } else if (partHasObjTables && objIdOffset > 0u) {
+            inst.objectIdOverride = static_cast<uint32_t>(i + 1u) + objIdOffset;
         }
         targetScene->instances.push_back(inst);
     }
@@ -963,11 +1199,17 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
             if (leaf.materialOverride != kNoMaterialOverride) {
                 leaf.materialOverride += matOffset;
             }
+            if (leaf.objectIdOverride != 0xFFFFFFFFu) {
+                leaf.objectIdOverride += objIdOffset;
+            }
         }
         for (HostChildGroupRef& child : grp.childGroups) {
             child.groupIdx += groupOffset;
             if (child.materialOverride != kNoMaterialOverride) {
                 child.materialOverride += matOffset;
+            }
+            if (child.objectIdOverride != 0xFFFFFFFFu) {
+                child.objectIdOverride += objIdOffset;
             }
         }
         targetScene->instanceGroups.push_back(std::move(grp));
@@ -980,6 +1222,9 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
         if (gi.materialOverride != kNoMaterialOverride) {
             gi.materialOverride += matOffset;
         }
+        if (gi.objectIdOverride != 0xFFFFFFFFu) {
+            gi.objectIdOverride += objIdOffset;
+        }
         targetScene->groupInstances.push_back(std::move(gi));
     }
 
@@ -990,8 +1235,86 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
     if (!targetHadCamera && part.HasCamera()) {
         targetScene->activeCameraIndex = camOffset + part.ActiveCameraIndex();
     }
+    const bool targetHadPhysicalSky = targetScene->usePhysicalSky;
+    const bool targetHadEnvMap = targetScene->HasEnvMap();
+    const bool adoptPartSky = part.usePhysicalSky && !targetHadPhysicalSky && !targetHadEnvMap;
+    const size_t targetSkySlots = targetHadPhysicalSky ? 1u : 0u;
+    const size_t partSkySlots = part.usePhysicalSky ? 1u : 0u;
+    const size_t infOffset = targetSkySlots + targetScene->infiniteLights.size();
+    const size_t partInfCount = part.infiniteLights.size();
     for (HostInfiniteLight& il : part.infiniteLights) {
         targetScene->infiniteLights.push_back(std::move(il));
+    }
+    if (adoptPartSky) {
+        targetScene->usePhysicalSky = true;
+        targetScene->physicalSky = part.physicalSky;
+    }
+    if (!targetScene->infiniteLightVisMasks.empty() || !part.infiniteLightVisMasks.empty()) {
+        if (targetScene->infiniteLightVisMasks.size() < infOffset) {
+            targetScene->infiniteLightVisMasks.resize(infOffset, kVisAll);
+        }
+        if (adoptPartSky) {
+            uint8_t skyM =
+                !part.infiniteLightVisMasks.empty() ? part.infiniteLightVisMasks[0] : kVisAll;
+            targetScene->infiniteLightVisMasks.push_back(skyM);
+        }
+        if (partInfCount > 0u) {
+            for (size_t i = 0u; i < partInfCount; ++i) {
+                size_t srcIdx = partSkySlots + i;
+                uint8_t m = (srcIdx < part.infiniteLightVisMasks.size())
+                                ? part.infiniteLightVisMasks[srcIdx]
+                                : kVisAll;
+                targetScene->infiniteLightVisMasks.push_back(m);
+            }
+        } else if (!adoptPartSky && targetScene->infiniteLightVisMasks.empty() &&
+                   !part.infiniteLightVisMasks.empty()) {
+            targetScene->infiniteLightVisMasks = part.infiniteLightVisMasks;
+        }
+    }
+    auto mergeInfMaskU64 = [&](std::vector<uint64_t>* dst, const std::vector<uint64_t>& src) {
+        if (dst->empty() && src.empty()) return;
+        if (dst->size() < infOffset) {
+            dst->resize(infOffset, kDefaultLinkMask);
+        }
+        if (adoptPartSky) {
+            uint64_t skyM = !src.empty() ? src[0] : kDefaultLinkMask;
+            dst->push_back(skyM);
+        }
+        if (partInfCount > 0u) {
+            for (size_t i = 0u; i < partInfCount; ++i) {
+                size_t srcIdx = partSkySlots + i;
+                uint64_t m = (srcIdx < src.size()) ? src[srcIdx] : kDefaultLinkMask;
+                dst->push_back(m);
+            }
+        } else if (!adoptPartSky && dst->empty() && !src.empty()) {
+            *dst = src;
+        }
+    };
+    mergeInfMaskU64(&targetScene->infiniteLightLinkMasks, part.infiniteLightLinkMasks);
+    mergeInfMaskU64(&targetScene->infiniteShadowLinkMasks, part.infiniteShadowLinkMasks);
+    if (!targetScene->infiniteLightGroups.empty() || !part.infiniteLightGroups.empty()) {
+        if (targetScene->infiniteLightGroups.size() < infOffset) {
+            targetScene->infiniteLightGroups.resize(infOffset, 0u);
+        }
+        if (adoptPartSky) {
+            uint8_t skyG = !part.infiniteLightGroups.empty() ? part.infiniteLightGroups[0] : 0u;
+            targetScene->infiniteLightGroups.push_back(remapLightGroup(skyG));
+        }
+        if (partInfCount > 0u) {
+            for (size_t i = 0u; i < partInfCount; ++i) {
+                size_t srcIdx = partSkySlots + i;
+                uint8_t g = (srcIdx < part.infiniteLightGroups.size())
+                                ? part.infiniteLightGroups[srcIdx]
+                                : 0u;
+                targetScene->infiniteLightGroups.push_back(remapLightGroup(g));
+            }
+        } else if (!adoptPartSky && targetScene->infiniteLightGroups.empty() &&
+                   !part.infiniteLightGroups.empty()) {
+            targetScene->infiniteLightGroups.reserve(part.infiniteLightGroups.size());
+            for (uint8_t g : part.infiniteLightGroups) {
+                targetScene->infiniteLightGroups.push_back(remapLightGroup(g));
+            }
+        }
     }
     for (const GpuPortalLight& portal : part.portals) {
         targetScene->portals.push_back(portal);
@@ -1002,10 +1325,6 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
         targetScene->hasFilmResolution = true;
     }
     MergeRenderDirectives(part.renderDirectives, &targetScene->renderDirectives);
-    if (part.usePhysicalSky && !targetScene->usePhysicalSky && !targetScene->HasEnvMap()) {
-        targetScene->usePhysicalSky = true;
-        targetScene->physicalSky = part.physicalSky;
-    }
     if (part.enableSky && !targetScene->enableSky) {
         targetScene->enableSky = true;
         targetScene->skyIntensity = part.skyIntensity;
@@ -1036,7 +1355,8 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
         cv.matId += matOffset;
         targetScene->curves.push_back(cv);
     }
-    if (!targetScene->curveExts.empty() || !part.curveExts.empty()) {
+    if (!targetScene->curveExts.empty() || !part.curveExts.empty() ||
+        (partHasObjTables && objIdOffset > 0u && !part.curves.empty())) {
         GpuCurveExt defExt{};
         defExt.n0 = Normal3f(0.0f, 1.0f, 0.0f);
         defExt.transformIdx = kInvalidExtraIndex;
@@ -1050,6 +1370,11 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
             GpuCurveExt ext = (i < part.curveExts.size()) ? part.curveExts[i] : defExt;
             if (ext.transformIdx != kInvalidExtraIndex) ext.transformIdx += extraXformOffset;
             if (ext.motionIdx != kInvalidExtraIndex) ext.motionIdx += extraMotionOffset;
+            if (ext.objectId != 0u) {
+                ext.objectId += objIdOffset;
+            } else if (partHasObjTables && objIdOffset > 0u) {
+                ext.objectId = (part.curves[i].matId + 1u) + objIdOffset;
+            }
             targetScene->curveExts.push_back(ext);
         }
     }
@@ -1069,6 +1394,11 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
         targetScene->spherePrims.push_back(sp);
     }
     for (GpuAnalyticPrim ap : part.analyticPrims) {
+        if (ap.objectId != 0u) {
+            ap.objectId += objIdOffset;
+        } else if (partHasObjTables && objIdOffset > 0u) {
+            ap.objectId = (ap.matId + 1u) + objIdOffset;
+        }
         ap.matId += matOffset;
         if (ap.transformIdx != kInvalidExtraIndex) ap.transformIdx += extraXformOffset;
         if (ap.motionIdx != kInvalidExtraIndex) ap.motionIdx += extraMotionOffset;

@@ -1,5 +1,6 @@
 #include "display/image_io.hpp"
 
+#include "gpu/lpe.hpp"
 #include "gpu/wavefront_queues.cuh"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -68,12 +69,14 @@ bool SaveEXR(const std::string& path, uint32_t width, uint32_t height, const flo
 
 // Standard OpenEXR 2.0 single-part uncompressed FLOAT multi-channel scanline writer
 bool SaveMultiLayerEXR(const std::string& path, uint32_t width, uint32_t height,
-                       const std::vector<ExrLayer>& layers) {
+                       const std::vector<ExrLayer>& layers,
+                       const std::vector<ExrStringAttr>& stringAttrs) {
     if (width == 0 || height == 0 || layers.empty()) return false;
 
     std::vector<ExrChannelEntry> chs;
     for (const ExrLayer& l : layers) {
         if (l.data == nullptr) continue;
+        if (l.channels == 0u || l.channels > 4u) return false;
         std::string pfx = l.prefix.empty() ? "" : (l.prefix + ".");
         if (l.channels == 1u) {
             std::string suffix = (l.prefix == "depth" || l.prefix == "Z") ? "Z" : "Y";
@@ -81,7 +84,7 @@ bool SaveMultiLayerEXR(const std::string& path, uint32_t width, uint32_t height,
         } else if (l.channels == 2u) {
             chs.push_back({pfx + "X", l.data, 2u, 0u});
             chs.push_back({pfx + "Y", l.data, 2u, 1u});
-        } else if (l.channels >= 3u) {
+        } else {
             bool xyz = (l.prefix == "normal" || l.prefix == "N" || l.prefix == "position" ||
                         l.prefix == "P");
             const char* c0 = xyz ? "X" : "R";
@@ -90,6 +93,9 @@ bool SaveMultiLayerEXR(const std::string& path, uint32_t width, uint32_t height,
             chs.push_back({pfx + c0, l.data, l.channels, 0u});
             chs.push_back({pfx + c1, l.data, l.channels, 1u});
             chs.push_back({pfx + c2, l.data, l.channels, 2u});
+            if (l.channels == 4u) {
+                chs.push_back({pfx + "A", l.data, l.channels, 3u});
+            }
         }
     }
     if (chs.empty()) return false;
@@ -146,6 +152,14 @@ bool SaveMultiLayerEXR(const std::string& path, uint32_t width, uint32_t height,
 
     WriteAttrHeader(os, "screenWindowWidth", "float", 4);
     WriteVal<float>(os, 1.0f);
+
+    for (const ExrStringAttr& attr : stringAttrs) {
+        if (attr.name.empty()) continue;
+        WriteAttrHeader(os, attr.name.c_str(), "string", static_cast<int32_t>(attr.value.size()));
+        if (!attr.value.empty()) {
+            WriteBytes(os, attr.value.data(), attr.value.size());
+        }
+    }
 
     WriteVal<uint8_t>(os, 0); // End of header
 
@@ -230,7 +244,7 @@ bool ExportFilmExr(const std::string& path, const FilmBuffer& film, uint32_t wid
         hSmp[si] = static_cast<float>(hSmpU32[si]);
     }
 
-    const std::vector<ExrLayer> layers = {
+    std::vector<ExrLayer> layers = {
         {"", hExr.data(), 3u},
         {"albedo", hAlb.data(), 3u},
         {"normal", hNrm.data(), 3u},
@@ -247,7 +261,89 @@ bool ExportFilmExr(const std::string& path, const FilmBuffer& film, uint32_t wid
         {"samples", hSmp.data(), 1u},
         {"error", hErr.data(), 1u},
     };
-    return SaveMultiLayerEXR(path, width, height, layers);
+    std::vector<float> hAlpha;
+    if (film.passBuffers.HasAlpha() &&
+        DownloadFilmFloatBuf(film.passBuffers.linearAlpha, pixels, &hAlpha)) {
+        layers.push_back({"alpha", hAlpha.data(), 1u});
+    }
+    std::vector<float> hShadowCatcher;
+    if (film.passBuffers.HasShadowCatcher() &&
+        DownloadFilmFloatBuf(film.passBuffers.linearShadowCatcher, rgbCount, &hShadowCatcher)) {
+        layers.push_back({"shadowCatcher", hShadowCatcher.data(), 3u});
+    }
+
+    const size_t planePixels = std::max<size_t>(pixels, film.passBuffers.hostView.filmPixelCount);
+    std::vector<float> hLightGroups;
+    if (film.passBuffers.HasLightGroups() && film.passBuffers.lightGroupCount > 0u) {
+        const size_t totalFloats =
+            static_cast<size_t>(film.passBuffers.lightGroupCount) * planePixels * 3u;
+        if (DownloadFilmFloatBuf(film.passBuffers.linearLightGroups, totalFloats, &hLightGroups)) {
+            for (uint32_t g = 0u; g < film.passBuffers.lightGroupCount; ++g) {
+                std::string gName = (g < film.passBuffers.lightGroupNames.size() &&
+                                     !film.passBuffers.lightGroupNames[g].empty())
+                                        ? film.passBuffers.lightGroupNames[g]
+                                        : ("group_" + std::to_string(g));
+                layers.push_back({"lightgroup_" + gName,
+                                  hLightGroups.data() + static_cast<size_t>(g) * planePixels * 3u,
+                                  3u});
+            }
+        }
+    }
+
+    std::vector<float> hLpe;
+    if (film.passBuffers.HasLpe() && film.passBuffers.lpeCount > 0u) {
+        const size_t totalFloats =
+            static_cast<size_t>(film.passBuffers.lpeCount) * planePixels * 3u;
+        if (DownloadFilmFloatBuf(film.passBuffers.linearLpe, totalFloats, &hLpe)) {
+            for (uint32_t k = 0u; k < film.passBuffers.lpeCount; ++k) {
+                std::string lName =
+                    (k < film.passBuffers.lpeNames.size() && !film.passBuffers.lpeNames[k].empty())
+                        ? film.passBuffers.lpeNames[k]
+                        : ("lpe_" + std::to_string(k));
+                layers.push_back(
+                    {"lpe_" + lName, hLpe.data() + static_cast<size_t>(k) * planePixels * 3u, 3u});
+            }
+        }
+    }
+
+    std::vector<float> hCryptoObj;
+    std::vector<float> hCryptoMat;
+    std::vector<ExrStringAttr> stringAttrs;
+    if (film.passBuffers.HasCryptomatte()) {
+        const size_t totalFloats = static_cast<size_t>(kCryptoLayerCount) * planePixels * 4u;
+        if (DownloadFilmFloatBuf(film.passBuffers.linearCryptoObj, totalFloats, &hCryptoObj)) {
+            for (uint32_t l = 0u; l < kCryptoLayerCount; ++l) {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "crypto_object%02u", l);
+                layers.push_back(
+                    {buf, hCryptoObj.data() + static_cast<size_t>(l) * planePixels * 4u, 4u});
+            }
+            std::string pfx = "cryptomatte/" + CryptoLayerPrefixId("crypto_object") + "/";
+            stringAttrs.push_back({pfx + "name", "crypto_object"});
+            stringAttrs.push_back({pfx + "hash", "MurmurHash3_32"});
+            stringAttrs.push_back({pfx + "conversion", "uint32_to_float32"});
+            stringAttrs.push_back({pfx + "manifest", film.passBuffers.cryptoObjManifest.empty()
+                                                         ? "{}"
+                                                         : film.passBuffers.cryptoObjManifest});
+        }
+        if (DownloadFilmFloatBuf(film.passBuffers.linearCryptoMat, totalFloats, &hCryptoMat)) {
+            for (uint32_t l = 0u; l < kCryptoLayerCount; ++l) {
+                char buf[32];
+                std::snprintf(buf, sizeof(buf), "crypto_material%02u", l);
+                layers.push_back(
+                    {buf, hCryptoMat.data() + static_cast<size_t>(l) * planePixels * 4u, 4u});
+            }
+            std::string pfx = "cryptomatte/" + CryptoLayerPrefixId("crypto_material") + "/";
+            stringAttrs.push_back({pfx + "name", "crypto_material"});
+            stringAttrs.push_back({pfx + "hash", "MurmurHash3_32"});
+            stringAttrs.push_back({pfx + "conversion", "uint32_to_float32"});
+            stringAttrs.push_back({pfx + "manifest", film.passBuffers.cryptoMatManifest.empty()
+                                                         ? "{}"
+                                                         : film.passBuffers.cryptoMatManifest});
+        }
+    }
+
+    return SaveMultiLayerEXR(path, width, height, layers, stringAttrs);
 }
 
 } // namespace pbrt

@@ -161,6 +161,10 @@ bool TestP33PbrtParityHost();
 bool TestP33MtlxParityHost();
 bool TestP33UsdParityHost();
 bool TestP33MeshFormatsParityHost();
+bool TestP41RenderControlsHost();
+bool TestP41HoldoutCatcherLinkHost();
+bool TestP41LpeLightGroupCryptoHost();
+bool TestP41SppmMathAndCliHost();
 
 // GPU scene, acceleration, OptiX, volumes, AOV, and denoiser tests (tests/test_gpu_scene_accel.cpp)
 bool TestCWBVHOracleAllScenes();
@@ -201,5 +205,9 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle();
 bool TestP24VolumetricTransportOracles();
 bool TestP25RealisticCameraAndModesGpuOracle();
 bool TestP25RayDiffAndAnisoTex2DGradGpuOracle();
+bool TestP41CropBounceRegVisGpuOracle();
+bool TestP41HoldoutCatcherLinkingGpuOracle();
+bool TestP41LpeLightGroupsCryptomatteGpuOracle();
+bool TestP41SppmSdsCausticsGpuOracle();
 
 } // namespace pbrt_tests

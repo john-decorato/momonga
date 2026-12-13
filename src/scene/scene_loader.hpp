@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/enum_descriptors.hpp"
+#include "gpu/wavefront_integrator.hpp"
 #include "scene/builtin_scenes.hpp"
 #include "scene/scene.hpp"
 #include "scene/subdiv_displace.hpp"
@@ -12,6 +13,11 @@
 #include <vector>
 
 namespace pbrt {
+
+inline constexpr std::array<EnumDescriptor<IntegratorType, 2>, 2> kIntegratorTypeDescriptors = {{
+    {IntegratorType::kPath, "path", "Path Tracer", {"pt", "pathtracer"}},
+    {IntegratorType::kSppm, "sppm", "SPPM (Photon Mapping)", {"photon", "photons"}},
+}};
 
 inline constexpr std::array<EnumDescriptor<SubdivScheme, 3>, 3> kSubdivSchemeDescriptors = {{
     {SubdivScheme::kCatmullClark,
@@ -142,6 +148,9 @@ struct SceneLightingCliOverrides {
     Vec3f volumeRotDeg{0.0f, 0.0f, 0.0f};
     float volumeTempScale = 2800.0f;
     float volumeBlackbodyIntensity = 0.0f;
+    bool hideEnvCamera = false;
+    std::vector<uint32_t> holdoutMaterials;
+    std::vector<uint32_t> shadowCatcherMaterials;
 
     bool HasSunOverride() const {
         return sunDir.has_value() || sunColor.has_value() || sunIntensity.has_value();

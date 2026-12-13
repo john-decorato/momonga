@@ -50,6 +50,9 @@ struct CliExplicitFlags {
     bool outputPng = false;
     bool outputExr = false;
     bool exposure = false;
+    bool cropWindow = false;
+    bool regularize = false;
+    bool integrator = false;
 };
 
 std::vector<float> ParseFloatListArg(const std::string& val, int expectedCount, const char* flag) {
@@ -166,6 +169,31 @@ CliOptions ParseArgs(int argc, char** argv, CliExplicitFlags* cliSet = nullptr) 
             opt.benchmark = true;
             continue;
         }
+        if (a == "--light-groups") {
+            rs.enableLightGroups = (std::stoi(nextStr("--light-groups")) != 0);
+            continue;
+        }
+        if (a == "--cryptomatte") {
+            rs.enableCryptomatte = (std::stoi(nextStr("--cryptomatte")) != 0);
+            continue;
+        }
+        if (a == "--lpe") {
+            std::string raw = nextStr("--lpe");
+            size_t eq = raw.find('=');
+            if (eq == std::string::npos || eq == 0u || eq + 1u >= raw.size()) {
+                std::fprintf(stderr, "Invalid --lpe '%s' (expected <name>=<expr>)\n", raw.c_str());
+                std::exit(EXIT_FAILURE);
+            }
+            pbrt::LpeSpec spec{raw.substr(0u, eq), raw.substr(eq + 1u)};
+            rs.lpeExpressions.push_back(std::move(spec));
+            pbrt::GpuLpeDfa testDfa{};
+            std::string lpeErr;
+            if (!pbrt::CompileLpeSet(rs.lpeExpressions, {}, &testDfa, &lpeErr)) {
+                std::fprintf(stderr, "Invalid --lpe '%s': %s\n", raw.c_str(), lpeErr.c_str());
+                std::exit(EXIT_FAILURE);
+            }
+            continue;
+        }
         if (a == "--scene") {
             const std::string raw = nextStr("--scene");
             const std::optional<pbrt::BuiltinSceneId> parsed = pbrt::TryParseSceneName(raw);
@@ -230,6 +258,25 @@ CliOptions ParseArgs(int argc, char** argv, CliExplicitFlags* cliSet = nullptr) 
         }
         if (a == "--cam-fov") {
             lo.camera.camFov = std::stof(nextStr("--cam-fov"));
+            continue;
+        }
+        if (a == "--integrator") {
+            rs.integrator = ParseCliEnumStrict(pbrt::kIntegratorTypeDescriptors, "--integrator",
+                                               nextStr("--integrator"));
+            explicitFlags.integrator = true;
+            continue;
+        }
+        if (a == "--sppm-photons") {
+            rs.sppmPhotonsPerIter =
+                static_cast<uint32_t>(std::max(0, std::stoi(nextStr("--sppm-photons"))));
+            continue;
+        }
+        if (a == "--sppm-radius") {
+            rs.sppmInitialRadius = std::max(0.0f, std::stof(nextStr("--sppm-radius")));
+            continue;
+        }
+        if (a == "--sppm-alpha") {
+            rs.sppmAlpha = std::clamp(std::stof(nextStr("--sppm-alpha")), 0.01f, 1.0f);
             continue;
         }
         if (a == "--env") {
@@ -305,6 +352,45 @@ CliOptions ParseArgs(int argc, char** argv, CliExplicitFlags* cliSet = nullptr) 
         } else if (a == "--max-depth") {
             rs.maxDepth = std::stoi(nextStr("--max-depth"));
             explicitFlags.maxDepth = true;
+        } else if (a == "--max-diffuse-depth") {
+            rs.maxDiffuseDepth = std::max(-1, std::stoi(nextStr("--max-diffuse-depth")));
+        } else if (a == "--max-glossy-depth") {
+            rs.maxGlossyDepth = std::max(-1, std::stoi(nextStr("--max-glossy-depth")));
+        } else if (a == "--max-transmission-depth") {
+            rs.maxTransmissionDepth = std::max(-1, std::stoi(nextStr("--max-transmission-depth")));
+        } else if (a == "--max-sss-depth") {
+            rs.maxSssDepth = std::max(-1, std::stoi(nextStr("--max-sss-depth")));
+        } else if (a == "--regularize") {
+            rs.enablePathRegularization = (std::stoi(nextStr("--regularize")) != 0);
+            explicitFlags.regularize = true;
+        } else if (a == "--crop") {
+            std::vector<float> cw = ParseFloatListArg(nextStr("--crop"), 4, "--crop");
+            if (!std::isfinite(cw[0]) || !std::isfinite(cw[1]) || !std::isfinite(cw[2]) ||
+                !std::isfinite(cw[3]) || cw[0] < 0.0f || cw[1] > 1.0f || cw[2] < 0.0f ||
+                cw[3] > 1.0f || !(cw[0] < cw[1]) || !(cw[2] < cw[3])) {
+                std::fprintf(stderr,
+                             "Invalid --crop values (require 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= "
+                             "1)\n");
+                std::exit(EXIT_FAILURE);
+            }
+            rs.cropWindow = pbrt::RenderCropWindow{cw[0], cw[1], cw[2], cw[3]};
+            explicitFlags.cropWindow = true;
+        } else if (a == "--hide-env-camera") {
+            lo.lighting.hideEnvCamera = (std::stoi(nextStr("--hide-env-camera")) != 0);
+        } else if (a == "--holdout-mat") {
+            int mid = std::stoi(nextStr("--holdout-mat"));
+            if (mid < 0) {
+                std::fprintf(stderr, "Invalid --holdout-mat %d (must be >= 0)\n", mid);
+                std::exit(EXIT_FAILURE);
+            }
+            lo.lighting.holdoutMaterials.push_back(static_cast<uint32_t>(mid));
+        } else if (a == "--shadow-catcher-mat") {
+            int mid = std::stoi(nextStr("--shadow-catcher-mat"));
+            if (mid < 0) {
+                std::fprintf(stderr, "Invalid --shadow-catcher-mat %d (must be >= 0)\n", mid);
+                std::exit(EXIT_FAILURE);
+            }
+            lo.lighting.shadowCatcherMaterials.push_back(static_cast<uint32_t>(mid));
         } else if (a == "--volume-max-depth") {
             rs.volumeMaxDepth = std::max(0, std::stoi(nextStr("--volume-max-depth")));
         } else if (a == "--equiangular") {
@@ -560,6 +646,9 @@ CliOptions ParseArgs(int argc, char** argv, CliExplicitFlags* cliSet = nullptr) 
     lo.directiveOverrides.filterC = explicitFlags.filterC;
     lo.directiveOverrides.exposure = explicitFlags.exposure;
     lo.directiveOverrides.restir = opt.hasRestirFlag;
+    lo.directiveOverrides.cropWindow = explicitFlags.cropWindow;
+    lo.directiveOverrides.regularize = explicitFlags.regularize;
+    lo.directiveOverrides.integrator = explicitFlags.integrator;
     if (cliSet != nullptr) {
         *cliSet = explicitFlags;
     }
@@ -622,30 +711,7 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
     settings.targetSpp = effSpp;
     settings.aovMode = lo.enableDenoise ? pbrt::AOVViewMode::kDenoised : pbrt::AOVViewMode::kBeauty;
 
-    pbrt::SampleStats st{};
-    bool usedCropTile = false;
-    if (dir.cropWindow.has_value()) {
-        const auto& cw = *dir.cropWindow;
-        float x0 = pbrt::Clamp(cw[0], 0.0f, 1.0f);
-        float x1 = pbrt::Clamp(cw[1], 0.0f, 1.0f);
-        float y0 = pbrt::Clamp(cw[2], 0.0f, 1.0f);
-        float y1 = pbrt::Clamp(cw[3], 0.0f, 1.0f);
-        uint32_t tx0 = static_cast<uint32_t>(std::floor(x0 * static_cast<float>(renderWidth)));
-        uint32_t tx1 = static_cast<uint32_t>(std::ceil(x1 * static_cast<float>(renderWidth)));
-        uint32_t ty0 = static_cast<uint32_t>(std::floor(y0 * static_cast<float>(renderHeight)));
-        uint32_t ty1 = static_cast<uint32_t>(std::ceil(y1 * static_cast<float>(renderHeight)));
-        tx1 = std::min(tx1, renderWidth);
-        ty1 = std::min(ty1, renderHeight);
-        if (tx1 > tx0 && ty1 > ty0 &&
-            (tx0 > 0u || ty0 > 0u || tx1 < renderWidth || ty1 < renderHeight)) {
-            pbrt::RenderTile tile{tx0, ty0, tx1 - tx0, ty1 - ty0};
-            st = integrator.RenderTileSamples(sceneRes, cam, settings, tile, 0u, effSpp);
-            usedCropTile = true;
-        }
-    }
-    if (!usedCropTile) {
-        st = integrator.RenderSamples(sceneRes, cam, settings, effSpp);
-    }
+    pbrt::SampleStats st = integrator.RenderSamples(sceneRes, cam, settings, effSpp);
     uint64_t totalRays = st.raysTraced;
     double totalGpuMs = st.gpuTimeMs;
     integrator.ResolveAOVs();

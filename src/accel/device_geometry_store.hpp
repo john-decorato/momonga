@@ -32,6 +32,7 @@ struct HostInstanceDesc {
     uint8_t visibilityMask = kVisAll;
     uint32_t objectIdOverride = 0xFFFFFFFFu;
     bool forceAlphaTest = false;
+    bool isStaticMesh = false;
 };
 
 struct FlatMotionBuildDesc {

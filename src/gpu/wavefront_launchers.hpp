@@ -87,6 +87,10 @@ void LaunchShadeVolumeScatter(uint32_t grid, DeviceSceneView scene,
 // ---------------------------------------------------------------------------
 // Material Shading & SMS Caustics Launchers (wavefront_shade.cu)
 // ---------------------------------------------------------------------------
+void LaunchEvalShadowCatcher(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
+                             uint32_t depth, uint32_t sampleIdx, ShadowRayQueue::View shadowQ,
+                             FilmBuffer::View film, cudaStream_t stream);
+
 void LaunchEvalProceduralShaders(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
                                  cudaStream_t stream);
 
@@ -158,18 +162,21 @@ void LaunchEvalLayeredNee(bool spectral, uint32_t grid, DeviceSceneView scene,
 void LaunchEvalLayeredStackedNee(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
                                  uint32_t depth, uint32_t sampleIdx, float indirectClamp,
                                  ShadowRayQueue::View shadowQ, uint32_t filmWidth,
-                                 uint32_t samplerCfg, cudaStream_t stream);
+                                 uint32_t samplerCfg, uint32_t bounceCtrl,
+                                 const GpuPassFilmView* passFilm, cudaStream_t stream);
 
 void LaunchSampleLayeredBounce(bool spectral, uint32_t grid, DeviceSceneView scene,
                                MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
                                int maxDepth, int rrStartDepth, RayQueue::View nextRays,
-                               uint32_t filmWidth, uint32_t samplerCfg, cudaStream_t stream);
+                               uint32_t filmWidth, uint32_t samplerCfg, uint32_t bounceCtrl,
+                               const GpuPassFilmView* passFilm, cudaStream_t stream);
 
 void LaunchStepSubsurface(uint32_t grid, DeviceSceneView scene, SubsurfaceWalkQueue::View walkQ,
                           uint32_t depth, uint32_t sssStep, uint32_t sampleIdx, int rrStartDepth,
                           float indirectClamp, SssRayQueue::View nextSssRays,
                           RayQueue::View nextRays, ShadowRayQueue::View shadowQ, uint32_t filmWidth,
-                          uint32_t samplerCfg, cudaStream_t stream);
+                          uint32_t samplerCfg, uint32_t bounceCtrl, const GpuPassFilmView* passFilm,
+                          cudaStream_t stream);
 
 // ---------------------------------------------------------------------------
 // ReSTIR DI/GI, Path Guiding & Adaptive Launchers (wavefront_restir.cu)
@@ -299,6 +306,47 @@ void LaunchCommitGuidingPaths(uint32_t grid, GuidingCell* cells, GuidingPathBuff
 
 void LaunchFinalizeGuidingGrid(GuidingCell* cells, uint32_t cellCount, cudaStream_t stream);
 
+void LaunchInitSppmPixelState(SppmPixelStateBuffer::View state, uint32_t pixelCount,
+                              float initRadius, cudaStream_t stream);
+
+void LaunchPrepareSppmIteration(SppmVisiblePointBuffer::View vp, SppmPixelStateBuffer::View state,
+                                RenderTile tile, uint32_t frameWidth, cudaStream_t stream);
+
+void LaunchEvalSppmEyePass(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
+                           uint32_t depth, uint32_t iterIdx, int maxDepth, float glossyThreshold,
+                           RayQueue::View nextRays, ShadowRayQueue::View shadowQ,
+                           FilmBuffer::View eyeFilm, SppmVisiblePointBuffer::View vp,
+                           cudaStream_t stream);
+
+void LaunchBuildSppmHashGrid(SppmVisiblePointBuffer::View vp, SppmPixelStateBuffer::View state,
+                             SppmHashGridBuffer::View grid, RenderTile tile, uint32_t frameWidth,
+                             float minCellSize, cudaStream_t stream);
+
+void LaunchEmitSppmPhotons(uint32_t grid, DeviceSceneView scene, uint32_t photonsPerIter,
+                           uint32_t iterIdx, Point3f worldCenter, float worldRadius,
+                           float shutterOpen, float shutterClose, bool enableSpectral,
+                           SppmPhotonQueue::View photonsOut, cudaStream_t stream);
+
+void LaunchTraceSppmPhotonsCWBVH(bool twoLevel, uint32_t grid, DeviceSceneView scene,
+                                 SppmPhotonQueue::View photons, uint32_t bounce, uint32_t iterIdx,
+                                 SppmPhotonHit* hitsOut, unsigned long long* totalRays,
+                                 uint32_t* rayCursor, uint32_t* gOverflowBase,
+                                 uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount,
+                                 cudaStream_t stream);
+
+void LaunchShadeSppmPhotonsAndSplat(bool twoLevel, uint32_t grid, DeviceSceneView scene,
+                                    SppmPhotonQueue::View photonsIn, const SppmPhotonHit* hits,
+                                    SppmVisiblePointBuffer::View vp,
+                                    SppmPixelStateBuffer::View state,
+                                    SppmHashGridBuffer::View gridBuf, uint32_t bounce,
+                                    uint32_t iterIdx, int maxDepth, int rrStartDepth,
+                                    float glossyThreshold, float indirectClamp, bool enableSpectral,
+                                    SppmPhotonQueue::View photonsOut, cudaStream_t stream);
+
+void LaunchUpdateSppmPixels(SppmVisiblePointBuffer::View vp, SppmPixelStateBuffer::View state,
+                            FilmBuffer::View film, RenderTile tile, uint32_t frameWidth,
+                            float alpha, uint64_t totalPhotonsEmitted, cudaStream_t stream);
+
 // ---------------------------------------------------------------------------
 // AOV Resolve, Bloom & Tonemap Launchers (wavefront_post.cu)
 // ---------------------------------------------------------------------------
@@ -307,6 +355,10 @@ void LaunchResolveAOVs(FilmBuffer::View film, const GpuCamera& curCam, const Gpu
 
 void LaunchResolveAOVsTile(FilmBuffer::View film, RenderTile tile, const GpuCamera& curCam,
                            const GpuCamera& prevCam, bool hasPrevCam, cudaStream_t stream);
+
+void LaunchResolveLightGroupsAndLpe(FilmBuffer::View film, RenderTile tile, cudaStream_t stream);
+
+void LaunchResolveCryptomatte(FilmBuffer::View film, RenderTile tile, cudaStream_t stream);
 
 void LaunchBloom(const float* srcCol, float* bufA, float* bufB, uint32_t width, uint32_t height,
                  float threshold, cudaStream_t stream);

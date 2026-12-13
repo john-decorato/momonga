@@ -315,8 +315,31 @@ PBRT_HD_NOINLINE SpectralBsdfEval EvalGlassMirrorBsdfSpectral4Impl(
     Vec3f wiLocal, float encodedHeroLambda, float etaI0, float etaT0, uint64_t packedMedIds,
     bool entering) {
     SpectralBsdfEval res{make_float4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f};
-    if (static_cast<MaterialType>(mat.type) == MaterialType::kMirror ||
-        (mat.roughness < 0.005f && mat.roughnessV < 0.005f)) {
+    if (mat.roughness < 0.005f && mat.roughnessV < 0.005f) {
+        return res;
+    }
+    if (static_cast<MaterialType>(mat.type) == MaterialType::kMirror) {
+        if (!SameHemisphere(woLocal, wiLocal) || woLocal.z <= 1e-6f || wiLocal.z <= 1e-6f) {
+            return res;
+        }
+        Vec3f wh = woLocal + wiLocal;
+        float len2 = LengthSquared(wh);
+        if (len2 < 1e-12f) return res;
+        wh = wh * (1.0f / sqrtf(len2));
+        float ax = RoughnessToAlpha(mat.roughness);
+        float ay = RoughnessToAlpha(mat.roughnessV);
+        float D = GGX_D(wh, ax, ay);
+        float G = GGX_G(woLocal, wiLocal, ax, ay);
+        float specScalar = (D * G) / fmaxf(1e-7f, 4.0f * woLocal.z * wiLocal.z);
+        float woDotWh = Dot(woLocal, wh);
+        float pdf = (woDotWh > 1e-6f) ? (PdfGGXVNDF(woLocal, wh, ax, ay) / (4.0f * woDotWh)) : 0.0f;
+        if (pdf <= 1e-6f) return res;
+        SampledWavelengths sw{};
+        ReconstructHeroWavelengths(encodedHeroLambda, &sw);
+        float4 col4 = EvalRgbOrSpd4Sw(scene, mat.specular, -1, sw);
+        res.f4 = make_float4(col4.x * specScalar, col4.y * specScalar, col4.z * specScalar,
+                             col4.w * specScalar);
+        res.pdf = pdf;
         return res;
     }
 

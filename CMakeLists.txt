@@ -224,6 +224,7 @@ set(PBRT_HOST_SOURCES
     src/scene/loaders/usd_loader.cpp
     src/scene/loaders/mtlx_loader.cpp
     src/display/image_io.cpp
+    src/gpu/lpe.cpp
     src/spectral/rgb2spec_lut.cpp
 )
 
@@ -282,6 +283,7 @@ set(PBRT_CORE_SOURCES
     src/gpu/wavefront_shade.cu
     src/gpu/wavefront_special.cu
     src/gpu/wavefront_restir.cu
+    src/gpu/wavefront_sppm.cu
     src/gpu/wavefront_post.cu
 )
 
@@ -326,6 +328,8 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
             "${CMAKE_SOURCE_DIR}/src/core/quaternion.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/ray_differential.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/transform.hpp"
+            "${CMAKE_SOURCE_DIR}/src/gpu/pass_resources.cuh"
+            "${CMAKE_SOURCE_DIR}/src/gpu/sppm.cuh"
             "${CMAKE_SOURCE_DIR}/src/gpu/wavefront_hit_shade.cuh"
             "${CMAKE_SOURCE_DIR}/src/gpu/wavefront_queues.cuh"
             "${CMAKE_SOURCE_DIR}/src/lights/env_map.cuh"

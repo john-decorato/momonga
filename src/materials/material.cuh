@@ -54,6 +54,8 @@ enum MaterialFlags : uint32_t {
     kMatFlagHasExt = 1u << 11,
     kMatFlagSingleSided = 1u << 12,
     kMatFlagUnlit = 1u << 13,
+    kMatFlagHoldout = 1u << 14,
+    kMatFlagShadowCatcher = 1u << 15,
 };
 
 struct alignas(16) GpuMaterial {

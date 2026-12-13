@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu/sppm.cuh"
 #include "gpu/wavefront_queues.cuh"
 #include "scene/scene.hpp"
 
@@ -61,6 +62,8 @@ struct OptixLaunchParams {
     FilmBuffer::View film{};
     unsigned long long* totalRays = nullptr;
     uint8_t* restirOccluded = nullptr;
+    SppmPhotonQueue::View sppmPhotons{};
+    SppmPhotonHit* sppmPhotonHits = nullptr;
 };
 
 } // namespace pbrt

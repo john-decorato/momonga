@@ -420,6 +420,12 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     if (outRays.rayDepthState != nullptr) {
         outRays.rayDepthState[raySlot] = PackRayDepthState(0u, 0u, 0u, kVisCamera);
     }
+    if (outRays.pathState != nullptr) {
+        outRays.pathState[raySlot] = 0u;
+    }
+    if (outRays.prevObjectId != nullptr) {
+        outRays.prevObjectId[raySlot] = kNoLightLinkObjId;
+    }
     float hCam = fmaxf(1.0f, static_cast<float>(cam.height));
     float spanY = fabsf(cam.screenMaxY - cam.screenMinY);
     if (outRays.coneWidth != nullptr) {
@@ -805,24 +811,29 @@ ResolveClosestHitItemImpl(DeviceSceneView scene, RayQueue::View rays, uint32_t r
         (rays.rayDepthState != nullptr) ? rays.rayDepthState[rIdx] : PackRayDepthState(depth, 0u);
     uint32_t surfDepth = UnpackSurfaceDepth(depthState);
     uint32_t volDepth = UnpackVolDepth(depthState);
+    uint8_t rayVisMask = GetRayVisMask(depthState);
     int32_t stackMedId = LoadTopMediumIdRef(medRef, scene.materials, scene.materialExt);
     float coneWidth = (rays.coneWidth != nullptr) ? rays.coneWidth[rIdx] : 0.0f;
     float coneSpread = (rays.coneSpread != nullptr) ? rays.coneSpread[rIdx] : 0.0f;
     float heroLambda = (rays.heroLambda != nullptr) ? rays.heroLambda[rIdx] : 0.0f;
+    uint32_t pathState = (rays.pathState != nullptr) ? rays.pathState[rIdx] : 0u;
+    uint32_t prevObjId =
+        (rays.prevObjectId != nullptr) ? rays.prevObjectId[rIdx] : kNoLightLinkObjId;
 
     if (scene.hasAnalyticLights != 0u) {
         AnalyticLightHit ah{};
-        if (IntersectAnalyticLightsBVH(scene, Ray(ray.o, ray.d, hit.t), &ah)) {
+        if (IntersectAnalyticLightsBVH(scene, Ray(ray.o, ray.d, hit.t), &ah, rayVisMask)) {
             if (scene.mediumCount > 0u && mediumQ.ox != nullptr &&
                 RayOverlapsAnyMedium(scene, ray, ah.t, stackMedId)) {
                 PushMediumRayItem(mediumQ, ray, prevNOct, prevPdf, packedPix, medRef, depthState,
                                   coneWidth, coneSpread, beta, ah.t, ah.punctualIdx,
                                   kMediumHitAnalyticInst, ah.uv.x, ah.uv.y,
                                   Vec3f(ah.normal.x, ah.normal.y, ah.normal.z), rayTime, heroLambda,
-                                  betaW, rays.rayDiff, rIdx);
+                                  betaW, rays.rayDiff, rIdx, pathState, prevObjId);
             } else {
                 ProcessAnalyticLightHit(scene, ray, prevNOct, prevPdf, rayFlags, beta, pix,
-                                        depthState, ah, medRef, lightQ, film, heroLambda, betaW);
+                                        depthState, ah, medRef, lightQ, film, heroLambda, betaW,
+                                        pathState, prevObjId);
             }
             return;
         }
@@ -831,15 +842,17 @@ ResolveClosestHitItemImpl(DeviceSceneView scene, RayQueue::View rays, uint32_t r
         RayOverlapsAnyMedium(scene, ray, hit.t, stackMedId)) {
         PushMediumRayItem(mediumQ, ray, prevNOct, prevPdf, packedPix, medRef, depthState, coneWidth,
                           coneSpread, beta, hit.t, hit.triIdx, hit.instIdx, hit.u, hit.v,
-                          hit.pError, rayTime, heroLambda, betaW, rays.rayDiff, rIdx);
+                          hit.pError, rayTime, heroLambda, betaW, rays.rayDiff, rIdx, pathState,
+                          prevObjId);
     } else if (hit.triIdx == 0xFFFFFFFFu) {
         PushMissItem(missQ, ray.d, beta, prevPdf, rayFlags, pix, surfDepth, heroLambda, betaW,
-                     ray.o, prevNOct, volDepth);
+                     ray.o, prevNOct, volDepth, rayVisMask, pathState, prevObjId);
     } else {
         ProcessClosestHitSurface<kTwoLevel, kProceduralPref>(
             scene, ray, prevNOct, prevPdf, rayFlags, beta, pix, depthState, hit.triIdx, hit.instIdx,
             hit.t, hit.u, hit.v, hit.pError, medRef, coneWidth, coneSpread, lightQ, matteQ, glossyQ,
-            glassMirrorQ, specialMatQ, film, rayTime, heroLambda, betaW, rays.rayDiff, rIdx);
+            glassMirrorQ, specialMatQ, film, rayTime, heroLambda, betaW, rays.rayDiff, rIdx,
+            pathState, prevObjId);
     }
 }
 
@@ -884,14 +897,15 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
             uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, depth * 0x9E3779B9u + 1u));
 
             RayHit hit;
-            AlphaTestData alphaTest{scene.triShading,   scene.materials,  scene.textures,
-                                    scene.textureCount, scene.instExtRes, scene.texExtRes,
-                                    scene.procRes};
+            AlphaTestData alphaTest{scene.triShading, scene.materials,
+                                    scene.textures,   scene.textureCount,
+                                    scene.instExtRes, scene.texExtRes,
+                                    scene.procRes,    kTwoLevel ? nullptr : scene.passRes};
+            uint32_t rayVisMask =
+                (rays.rayDepthState != nullptr)
+                    ? static_cast<uint32_t>(GetRayVisMask(rays.rayDepthState[rIdx]))
+                    : static_cast<uint32_t>(kVisAll);
             if constexpr (kTwoLevel) {
-                uint32_t rayVisMask =
-                    (rays.rayDepthState != nullptr)
-                        ? static_cast<uint32_t>(GetRayVisMask(rays.rayDepthState[rIdx]))
-                        : static_cast<uint32_t>(kVisAll);
                 hit = IntersectTLASShared<false, kProceduralOpacity>(
                     scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, ray,
                     sStackBase, sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin, globalTid,
@@ -901,7 +915,8 @@ TraceClosestHitImpl(DeviceSceneView scene, RayQueue::View rays, const uint32_t* 
                 hit = IntersectCWBVHShared<false, kProceduralOpacity>(
                     scene.bvhNodes, scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
                     gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
-                    sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes);
+                    sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes,
+                    rayVisMask);
             }
             ResolveClosestHitItemImpl<kTwoLevel, kProceduralPref>(
                 scene, rays, rIdx, depth, ray, hit, packedPix, pix, rayTime, missQ, lightQ, matteQ,
@@ -944,15 +959,16 @@ __device__ __forceinline__ void TraceClosestHitAlphaBvhImpl(
             uint32_t pix = UnpackRayPixel(rays.pixelIdx[rIdx]);
             float rayTime = (rays.rayTime != nullptr) ? rays.rayTime[rIdx] : 0.0f;
             uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, depth * 0x9E3779B9u + 1u));
-            AlphaTestData alphaTest{scene.triShading,   scene.materials,  scene.textures,
-                                    scene.textureCount, scene.instExtRes, scene.texExtRes,
-                                    scene.procRes};
+            AlphaTestData alphaTest{scene.triShading, scene.materials,
+                                    scene.textures,   scene.textureCount,
+                                    scene.instExtRes, scene.texExtRes,
+                                    scene.procRes,    kTwoLevel ? nullptr : scene.passRes};
+            uint32_t rayVisMask =
+                (rays.rayDepthState != nullptr)
+                    ? static_cast<uint32_t>(GetRayVisMask(rays.rayDepthState[rIdx]))
+                    : static_cast<uint32_t>(kVisAll);
             RayHit hit;
             if constexpr (kTwoLevel) {
-                uint32_t rayVisMask =
-                    (rays.rayDepthState != nullptr)
-                        ? static_cast<uint32_t>(GetRayVisMask(rays.rayDepthState[rIdx]))
-                        : static_cast<uint32_t>(kVisAll);
                 hit = IntersectTLASShared<false, true>(
                     scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, ray,
                     sStackBase, sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin, globalTid,
@@ -962,7 +978,8 @@ __device__ __forceinline__ void TraceClosestHitAlphaBvhImpl(
                 hit = IntersectCWBVHShared<false, true>(
                     scene.bvhNodes, scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
                     gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
-                    sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes);
+                    sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes,
+                    rayVisMask);
             }
             GpuProcRawHit out{};
             out.t = hit.hit ? hit.t : kInfinity;
@@ -1161,9 +1178,10 @@ TraceSssRaysImpl(DeviceSceneView scene, SssRayQueue::View sssRays, uint32_t samp
             float rayTime = (sssRays.rayTime != nullptr) ? sssRays.rayTime[i] : 0.0f;
             uint32_t alphaHash =
                 HashCombine(sssRays.pixelIdx[i], HashCombine(sampleIdx, 0x517CC1B7u));
-            AlphaTestData alphaTest{scene.triShading,   scene.materials,  scene.textures,
-                                    scene.textureCount, scene.instExtRes, scene.texExtRes,
-                                    scene.procRes};
+            AlphaTestData alphaTest{scene.triShading, scene.materials,
+                                    scene.textures,   scene.textureCount,
+                                    scene.instExtRes, scene.texExtRes,
+                                    scene.procRes,    kTwoLevel ? nullptr : scene.passRes};
 
             RayHit hit;
             if constexpr (kTwoLevel) {
@@ -1177,7 +1195,7 @@ TraceSssRaysImpl(DeviceSceneView scene, SssRayQueue::View sssRays, uint32_t samp
                     scene.bvhNodes, scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
                     gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
                     sStackTMin, scene.triMotion, rayTime, gOverflowCount, targetObjId,
-                    scene.motionRes);
+                    scene.motionRes, kVisSss);
             }
 
             auto pushSssWalkFromRay = [&](const Point3f& p, float t, float errDist,
@@ -1196,10 +1214,11 @@ TraceSssRaysImpl(DeviceSceneView scene, SssRayQueue::View sssRays, uint32_t samp
                                           : PackRayDepthState(0u, 0u);
                 float heroLambda = (sssRays.heroLambda != nullptr) ? sssRays.heroLambda[i] : 0.0f;
                 float betaW = (sssRays.betaW != nullptr) ? sssRays.betaW[i] : 0.0f;
+                uint32_t pathState = (sssRays.pathState != nullptr) ? sssRays.pathState[i] : 0u;
                 PushSssWalkHit(sssWalkQ, p, t, errDist, -ray.d, ng, ns, entryP, entryNOct, alb, mfp,
                                exitUv, coneFootprint, beta, targetObjId, sssRays.sssMatId[i],
                                sssRays.sssFlags[i], sssRays.pixelIdx[i], medRef, depthState,
-                               hitConeWidth, coneSpread, rayTime, heroLambda, betaW);
+                               hitConeWidth, coneSpread, rayTime, heroLambda, betaW, pathState);
             };
 
             if (scene.extraPrimRes != nullptr) {
@@ -1287,11 +1306,8 @@ __global__ __launch_bounds__(128, 2) void TraceSssRaysTLASProcAlphaKernel(
                                  sStackMask, sStackTMin);
 }
 
-PBRT_D void AccumulateMissEmission(const float* __restrict__ rgb2specLut, const Vec3f& le,
-                                   float weight, float4 beta4, float heroLambda, bool isBounce,
-                                   float indirectClamp, uint32_t pix, bool isDirect, bool isFromVol,
-                                   bool isPrimaryVolScatter, FilmBuffer::View film) {
-    Vec3f rgb(0.0f);
+PBRT_D Vec3f ComputeMissRgb(const float* __restrict__ rgb2specLut, const Vec3f& le, float weight,
+                            float4 beta4, float heroLambda, bool isBounce, float indirectClamp) {
     if (heroLambda != 0.0f) {
         SampledWavelengths sw{};
         ReconstructHeroWavelengths(heroLambda, &sw);
@@ -1299,13 +1315,27 @@ PBRT_D void AccumulateMissEmission(const float* __restrict__ rgb2specLut, const 
         if (sw.secondaryTerminated) le4 = TerminateSecondary4(le4);
         float4 rad4 = Scale4(Mul4(beta4, le4), weight);
         if (isBounce) rad4 = ClampRadiance4(rad4, indirectClamp);
-        rgb = SpectralToLinearRGB4(rad4, heroLambda);
-    } else {
-        Vec3f rad = BetaVec3(beta4) * le * weight;
-        if (isBounce) rad = ClampRadiance(rad, indirectClamp);
-        rgb = rad;
+        return SpectralToLinearRGB4(rad4, heroLambda);
     }
+    Vec3f rad = BetaVec3(beta4) * le * weight;
+    if (isBounce) rad = ClampRadiance(rad, indirectClamp);
+    return rad;
+}
+
+PBRT_D void AccumulateMissEmission(const float* __restrict__ rgb2specLut, const Vec3f& le,
+                                   float weight, float4 beta4, float heroLambda, bool isBounce,
+                                   float indirectClamp, uint32_t pix, bool isDirect, bool isFromVol,
+                                   bool isPrimaryVolScatter, FilmBuffer::View film,
+                                   uint32_t pathState = 0u, uint32_t lightGroupId = 0u,
+                                   bool depositPass = true) {
+    Vec3f rgb = ComputeMissRgb(rgb2specLut, le, weight, beta4, heroLambda, isBounce, indirectClamp);
     AddFilmRadiance(film, pix, rgb, isDirect);
+    if (depositPass && film.passFilm != nullptr &&
+        (film.passFilm->passAovFlags & (kPassAovLightGroups | kPassAovLpe)) != 0u) {
+        float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+        DepositPassRadianceFromPathDev(film.passFilm, fw, pix, rgb, UnpackLpeState(pathState),
+                                       kLpeLightEnv, lightGroupId);
+    }
     if (isFromVol) {
         AddFilmVolumeRadiance(film, pix, rgb, isPrimaryVolScatter);
     }
@@ -1318,9 +1348,24 @@ PBRT_D_NOINLINE void EvalMissInfiniteAndSun(
     float probSunDisk, const Vec3f& dir, const Point3f& prevO, const Normal3f& prevN,
     bool hasPrevNormal, bool applyMis, float prevPdf, float4 beta4, float heroLambda, bool isBounce,
     float indirectClamp, uint32_t pix, bool isDirect, bool isFromVol, bool isPrimaryVolScatter,
-    FilmBuffer::View film) {
+    FilmBuffer::View film, const GpuPassResources* passRes, uint8_t rayVisMask,
+    uint32_t prevObjId = kNoLightLinkObjId, uint32_t pathState = 0u) {
+    const bool wantPassDeposit =
+        (film.passFilm != nullptr) &&
+        ((film.passFilm->passAovFlags & (kPassAovLightGroups | kPassAovLpe)) != 0u);
     if (infiniteLights != nullptr && infiniteLightCount > 0u) {
-        Vec3f le = EvalAllInfiniteLightsList(infiniteLights, infiniteLightCount, dir);
+        Vec3f le(0.0f);
+        if (passRes != nullptr &&
+            (passRes->passFlags & (kPassFlagHasLightVis | kPassFlagHasLightLinks)) != 0u) {
+            for (uint32_t k = 0u; k < infiniteLightCount; ++k) {
+                if (IsInfiniteLightVisible(passRes, k, rayVisMask) &&
+                    IsInfiniteLightLinked(passRes, prevObjId, k)) {
+                    le += EvalSingleInfiniteLight(infiniteLights[k], dir);
+                }
+            }
+        } else {
+            le = EvalAllInfiniteLightsList(infiniteLights, infiniteLightCount, dir);
+        }
         if (MaxComponent(le) > 0.0f) {
             float weight = 1.0f;
             if (applyMis && probEnv > 0.0f) {
@@ -1331,12 +1376,48 @@ PBRT_D_NOINLINE void EvalMissInfiniteAndSun(
                                    : InfiniteLightsPdfList(infiniteLights, infiniteLightCount, dir);
                 weight = PowerHeuristic(1, prevPdf, 1, envPdf * probEnv);
             }
-            AccumulateMissEmission(rgb2specLut, le, weight, beta4, heroLambda, isBounce,
-                                   indirectClamp, pix, isDirect, isFromVol, isPrimaryVolScatter,
-                                   film);
+            if (!wantPassDeposit || infiniteLightCount == 1u) {
+                uint32_t envGrp = GetInfiniteLightGroup(passRes, 0u);
+                AccumulateMissEmission(rgb2specLut, le, weight, beta4, heroLambda, isBounce,
+                                       indirectClamp, pix, isDirect, isFromVol, isPrimaryVolScatter,
+                                       film, pathState, envGrp, wantPassDeposit);
+            } else {
+                AccumulateMissEmission(rgb2specLut, le, weight, beta4, heroLambda, isBounce,
+                                       indirectClamp, pix, isDirect, isFromVol, isPrimaryVolScatter,
+                                       film, pathState, 0u, false);
+                float clampScale = 1.0f;
+                if (isBounce && indirectClamp > 0.0f) {
+                    Vec3f unclampedTot =
+                        ComputeMissRgb(rgb2specLut, le, weight, beta4, heroLambda, false, 0.0f);
+                    Vec3f clampedTot = ComputeMissRgb(rgb2specLut, le, weight, beta4, heroLambda,
+                                                      true, indirectClamp);
+                    float uLum = Luminance(unclampedTot);
+                    float cLum = Luminance(clampedTot);
+                    if (uLum > 1e-12f && cLum < uLum) {
+                        clampScale = cLum / uLum;
+                    }
+                }
+                float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+                uint8_t lpeS = UnpackLpeState(pathState);
+                for (uint32_t k = 0u; k < infiniteLightCount; ++k) {
+                    if (!IsInfiniteLightVisible(passRes, k, rayVisMask) ||
+                        !IsInfiniteLightLinked(passRes, prevObjId, k)) {
+                        continue;
+                    }
+                    Vec3f lek = EvalSingleInfiniteLight(infiniteLights[k], dir);
+                    if (MaxComponent(lek) <= 0.0f) continue;
+                    Vec3f rgbK =
+                        ComputeMissRgb(rgb2specLut, lek, weight, beta4, heroLambda, false, 0.0f) *
+                        clampScale;
+                    DepositPassRadianceFromPathDev(film.passFilm, fw, pix, rgbK, lpeS, kLpeLightEnv,
+                                                   GetInfiniteLightGroup(passRes, k));
+                }
+            }
         }
     }
-    if (sunDisk != nullptr && sunDisk->enabled != 0u) {
+    if (sunDisk != nullptr && sunDisk->enabled != 0u &&
+        IsInfiniteLightVisible(passRes, 0u, rayVisMask) &&
+        IsInfiniteLightLinked(passRes, prevObjId, 0u)) {
         Vec3f sunLe = EvalSunDiskRadiance(*sunDisk, dir);
         if (MaxComponent(sunLe) > 0.0f) {
             float weight = 1.0f;
@@ -1346,7 +1427,8 @@ PBRT_D_NOINLINE void EvalMissInfiniteAndSun(
             }
             AccumulateMissEmission(rgb2specLut, sunLe, weight, beta4, heroLambda, isBounce,
                                    indirectClamp, pix, isDirect, isFromVol, isPrimaryVolScatter,
-                                   film);
+                                   film, pathState, GetInfiniteLightGroup(passRes, 0u),
+                                   wantPassDeposit);
         }
     }
 }
@@ -1366,6 +1448,7 @@ __global__ __launch_bounds__(128, 6) void HandleMissRaysKernel(DeviceSceneView s
         uint32_t flags = missQ.flags[i];
         uint32_t surfDepth = UnpackHitSurfaceDepth(flags);
         uint32_t volDepth = UnpackHitVolDepth(flags);
+        uint8_t rayVisMask = UnpackHitRayVisMask(flags);
         bool isFromVol = ((flags & kPixelFlagMediumScatter) != 0u) || (volDepth > 0u);
         bool isBounce = (surfDepth > 0u) || isFromVol;
         bool isDirect = (surfDepth == 0u && volDepth <= 1u) || (surfDepth == 1u && volDepth == 0u);
@@ -1388,12 +1471,32 @@ __global__ __launch_bounds__(128, 6) void HandleMissRaysKernel(DeviceSceneView s
                 prevN = DecodeOctUnit(missQ.prevNOct[i]);
             }
         }
+        uint32_t linkObjId = (surfDepth > 0u && missQ.prevObjectId != nullptr)
+                                 ? missQ.prevObjectId[i]
+                                 : kNoLightLinkObjId;
+        uint32_t missPathState = (missQ.pathState != nullptr) ? missQ.pathState[i] : 0u;
         EvalMissInfiniteAndSun(scene.infiniteLights, scene.infiniteLightCount, scene.portals,
                                scene.portalCount, scene.sunDisk, scene.rgb2specLut, scene.probEnv,
                                scene.probSunDisk, dir, prevO, prevN, hasPrevNormal, applyMis,
                                missQ.prevPdf[i], beta4, heroLambda, isBounce, indirectClamp,
-                               missQ.pixelIdx[i], isDirect, isFromVol, isPrimaryVolScatter, film);
+                               missQ.pixelIdx[i], isDirect, isFromVol, isPrimaryVolScatter, film,
+                               scene.passRes, rayVisMask, linkObjId, missPathState);
     }
+}
+
+PBRT_D_NOINLINE void DepositAreaLightPassRadianceDev(const GpuPassFilmView* pf,
+                                                     const float* curFilterWeight,
+                                                     const GpuPassResources* passRes,
+                                                     const uint32_t* pathStateArr, uint32_t idx,
+                                                     uint32_t lid, uint32_t pix, Vec3f outRgb) {
+    if (pf == nullptr) return;
+    bool isAnalytic = (lid & kHitLightAnalyticFlag) != 0u;
+    uint32_t groupId = isAnalytic ? GetPunctualLightGroup(passRes, lid & ~kHitLightAnalyticFlag)
+                                  : GetAreaLightGroup(passRes, lid);
+    uint8_t lightSym = isAnalytic ? kLpeLightPunctual : kLpeLightArea;
+    uint8_t curLpeState = (pathStateArr != nullptr) ? UnpackLpeState(pathStateArr[idx]) : 0u;
+    float fw = (curFilterWeight != nullptr) ? curFilterWeight[pix] : 1.0f;
+    DepositPassRadianceFromPathDev(pf, fw, pix, outRgb, curLpeState, lightSym, groupId);
 }
 
 __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneView scene,
@@ -1412,6 +1515,7 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
         uint32_t flags = lightQ.flags[i];
         uint32_t surfDepth = UnpackHitSurfaceDepth(flags);
         uint32_t volDepth = UnpackHitVolDepth(flags);
+        uint8_t rayVisMask = UnpackHitRayVisMask(flags);
         bool isFromVol = ((flags & kPixelFlagMediumScatter) != 0u) || (volDepth > 0u);
         bool isBounce = (surfDepth > 0u) || isFromVol;
         bool isDirect = (surfDepth == 0u && volDepth <= 1u) || (surfDepth == 1u && volDepth == 0u);
@@ -1421,6 +1525,9 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
             continue;
         }
         uint32_t lid = lightQ.lightId[i];
+        uint32_t linkObjId = (surfDepth > 0u && lightQ.prevObjectId != nullptr)
+                                 ? lightQ.prevObjectId[i]
+                                 : kNoLightLinkObjId;
 
         Vec3f rad(0.0f);
         Vec3f texCol(1.0f);
@@ -1432,6 +1539,8 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
         if ((lid & kHitLightAnalyticFlag) != 0u) {
             uint32_t pIdx = lid & ~kHitLightAnalyticFlag;
             if (pIdx >= scene.punctualLightCount || scene.punctualLights == nullptr) continue;
+            if (!IsPunctualLightVisible(scene.passRes, pIdx, rayVisMask)) continue;
+            if (!IsPunctualLightLinked(scene.passRes, linkObjId, pIdx)) continue;
             const GpuPunctualLight pl = scene.punctualLights[pIdx];
             auto type = static_cast<PunctualLightType>(pl.type);
             Vec3f wi(lightQ.dirX[i], lightQ.dirY[i], lightQ.dirZ[i]);
@@ -1478,6 +1587,8 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
             }
         } else {
             if (lid >= scene.lightCount || scene.lights == nullptr) continue;
+            if (!IsAreaLightVisible(scene.passRes, lid, rayVisMask)) continue;
+            if (!IsAreaLightLinked(scene.passRes, linkObjId, lid)) continue;
             const GpuAreaLight light = scene.lights[lid];
             Vec3f wi(lightQ.dirX[i], lightQ.dirY[i], lightQ.dirZ[i]);
             float dotLight = Dot(light.normal, -wi);
@@ -1540,13 +1651,18 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
             outRgb = contrib;
         }
         AddFilmRadiance(film, lightQ.pixelIdx[i], outRgb, isDirect);
+        if (film.passFilm != nullptr &&
+            (film.passFilm->passAovFlags & (kPassAovLightGroups | kPassAovLpe)) != 0u) {
+            DepositAreaLightPassRadianceDev(film.passFilm, film.curFilterWeight, scene.passRes,
+                                            lightQ.pathState, i, lid, lightQ.pixelIdx[i], outRgb);
+        }
         if (isFromVol) {
             AddFilmVolumeRadiance(film, lightQ.pixelIdx[i], outRgb, isPrimaryVolScatter);
         }
     }
 }
 
-template <bool kTwoLevel, bool kProceduralOpacity = false>
+template <bool kTwoLevel, bool kProceduralOpacity = false, bool kShadowLink = false>
 __device__ __forceinline__ void
 TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_t sampleIdx,
                     FilmBuffer::View film, unsigned long long* totalRays, uint32_t* rayCursor,
@@ -1581,22 +1697,32 @@ TraceShadowRaysImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_
                 HashCombine(shadowQ.pixelIdx[i], HashCombine(sampleIdx, 0x9E3779B9u));
             AlphaTestData alphaTest{scene.triShading,   scene.materials,  scene.textures,
                                     scene.textureCount, scene.instExtRes, scene.texExtRes,
-                                    scene.procRes};
+                                    scene.procRes,      scene.passRes};
+            uint64_t shMask = kDefaultLinkMask;
+            if constexpr (kShadowLink) {
+                shMask = (shadowQ.shadowLinkMask != nullptr) ? shadowQ.shadowLinkMask[i]
+                                                             : kDefaultLinkMask;
+            }
             bool occ = false;
             if constexpr (kTwoLevel) {
-                occ = OccludedTLASShared<kProceduralOpacity>(
+                occ = OccludedTLASShared<kProceduralOpacity, kShadowLink>(
                     scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, ray,
                     sStackBase, sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin, globalTid,
                     stride, alphaTest, alphaHash, scene.triMotion, scene.motionRes, rayTime,
-                    gOverflowCount, kVisShadow);
+                    gOverflowCount, kVisShadow, shMask);
             } else {
-                occ = OccludedCWBVHShared<kProceduralOpacity>(
+                occ = OccludedCWBVHShared<kProceduralOpacity, kShadowLink>(
                     scene.bvhNodes, scene.triGeom, ray, sStackBase, sStackMask, kBlockSize,
                     gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
-                    scene.triMotion, rayTime, gOverflowCount, scene.motionRes);
+                    scene.triMotion, rayTime, gOverflowCount, scene.motionRes, kVisShadow, shMask);
             }
             if (!occ && scene.extraPrimRes != nullptr) {
-                occ = OccludedExtraPrimitivesBVH(ray, rayTime, scene.extraPrimRes, kVisShadow);
+                if constexpr (kShadowLink) {
+                    occ = OccludedExtraPrimitivesShadowLinkBVH(ray, rayTime, scene.extraPrimRes,
+                                                               kVisShadow, scene.passRes, shMask);
+                } else {
+                    occ = OccludedExtraPrimitivesBVH(ray, rayTime, scene.extraPrimRes, kVisShadow);
+                }
             }
             if (!occ && scene.hasAnalyticLights != 0u) {
                 occ = OccludedAnalyticLightsBVH(scene, ray);
@@ -1613,9 +1739,9 @@ __global__ __launch_bounds__(128, 4) void TraceShadowRaysKernel(
     uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, uint8_t* restirOccluded) {
     __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
-    TraceShadowRaysImpl<false>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor, gOverflowBase,
-                               gOverflowMaskTMin, gOverflowCount, sStackBase, sStackMask,
-                               restirOccluded);
+    TraceShadowRaysImpl<false, false, false>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
+                                             gOverflowBase, gOverflowMaskTMin, gOverflowCount,
+                                             sStackBase, sStackMask, restirOccluded);
 }
 
 __global__ __launch_bounds__(128, 4) void TraceShadowRaysTLASKernel(
@@ -1624,9 +1750,31 @@ __global__ __launch_bounds__(128, 4) void TraceShadowRaysTLASKernel(
     uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, uint8_t* restirOccluded) {
     __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
-    TraceShadowRaysImpl<true, false>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
-                                     gOverflowBase, gOverflowMaskTMin, gOverflowCount, sStackBase,
-                                     sStackMask, restirOccluded);
+    TraceShadowRaysImpl<true, false, false>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
+                                            gOverflowBase, gOverflowMaskTMin, gOverflowCount,
+                                            sStackBase, sStackMask, restirOccluded);
+}
+
+__global__ __launch_bounds__(128, 3) void TraceShadowRaysShadowLinkKernel(
+    DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_t sampleIdx, FilmBuffer::View film,
+    unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
+    uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, uint8_t* restirOccluded) {
+    __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
+    __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
+    TraceShadowRaysImpl<false, false, true>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
+                                            gOverflowBase, gOverflowMaskTMin, gOverflowCount,
+                                            sStackBase, sStackMask, restirOccluded);
+}
+
+__global__ __launch_bounds__(128, 3) void TraceShadowRaysTLASShadowLinkKernel(
+    DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_t sampleIdx, FilmBuffer::View film,
+    unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
+    uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, uint8_t* restirOccluded) {
+    __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
+    __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
+    TraceShadowRaysImpl<true, false, true>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
+                                           gOverflowBase, gOverflowMaskTMin, gOverflowCount,
+                                           sStackBase, sStackMask, restirOccluded);
 }
 
 __global__ __launch_bounds__(128, 2) void TraceShadowRaysProcAlphaKernel(
@@ -1635,9 +1783,9 @@ __global__ __launch_bounds__(128, 2) void TraceShadowRaysProcAlphaKernel(
     uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, uint8_t* restirOccluded) {
     __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
-    TraceShadowRaysImpl<false, true>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
-                                     gOverflowBase, gOverflowMaskTMin, gOverflowCount, sStackBase,
-                                     sStackMask, restirOccluded);
+    TraceShadowRaysImpl<false, true, true>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
+                                           gOverflowBase, gOverflowMaskTMin, gOverflowCount,
+                                           sStackBase, sStackMask, restirOccluded);
 }
 
 __global__ __launch_bounds__(128, 2) void TraceShadowRaysTLASProcAlphaKernel(
@@ -1646,22 +1794,31 @@ __global__ __launch_bounds__(128, 2) void TraceShadowRaysTLASProcAlphaKernel(
     uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, uint8_t* restirOccluded) {
     __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
-    TraceShadowRaysImpl<true, true>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
-                                    gOverflowBase, gOverflowMaskTMin, gOverflowCount, sStackBase,
-                                    sStackMask, restirOccluded);
+    TraceShadowRaysImpl<true, true, true>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
+                                          gOverflowBase, gOverflowMaskTMin, gOverflowCount,
+                                          sStackBase, sStackMask, restirOccluded);
 }
 
-template <bool kTwoLevel>
+template <bool kTwoLevel, bool kShadowLink = false>
 __device__ __forceinline__ ShadowCrossingResult StepShadowInterfaceCrossingImpl(
     const DeviceSceneView& scene, const Ray& segRay, RayHit hit, uint32_t alphaHash,
     uint32_t crossing, float rayTime, float heroLambda, const uint8_t* restirOccluded,
-    float4& totalTr4, Point3f& curO, float& remT, MediumStack& curStack) {
+    float4& totalTr4, Point3f& curO, float& remT, MediumStack& curStack,
+    uint64_t shadowLinkMask = kDefaultLinkMask) {
     if (!hit.hit) {
         hit.t = remT;
     }
     if (scene.extraPrimRes != nullptr) {
-        ExtraPrimClosestResult ex = IntersectExtraPrimitivesClosestBVH(
-            Ray(curO, segRay.d, hit.t), rayTime, scene.extraPrimRes, kVisShadow);
+        ExtraPrimClosestResult ex{};
+        if constexpr (kShadowLink) {
+            ex = IntersectExtraPrimitivesClosestShadowLinkBVH(Ray(curO, segRay.d, hit.t), rayTime,
+                                                              scene.extraPrimRes, kVisShadow,
+                                                              scene.passRes, shadowLinkMask);
+        } else {
+            (void)shadowLinkMask;
+            ex = IntersectExtraPrimitivesClosestBVH(Ray(curO, segRay.d, hit.t), rayTime,
+                                                    scene.extraPrimRes, kVisShadow);
+        }
         if (ex.primRef != 0xFFFFFFFFu) {
             hit.hit = true;
             hit.t = ex.t;
@@ -1690,7 +1847,7 @@ __device__ __forceinline__ ShadowCrossingResult StepShadowInterfaceCrossingImpl(
                                                      curStack);
 }
 
-template <bool kTwoLevel>
+template <bool kTwoLevel, bool kShadowLink = false>
 __device__ __forceinline__ void TraceShadowRaysInterfaceImpl(
     DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_t sampleIdx, FilmBuffer::View film,
     unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
@@ -1733,28 +1890,34 @@ __device__ __forceinline__ void TraceShadowRaysInterfaceImpl(
                                   : ((heroLambda < 0.0f) ? make_float4(1.0f, 0.0f, 0.0f, 0.0f)
                                                          : make_float4(1.0f, 1.0f, 1.0f, 1.0f));
             bool occ = true;
+            uint64_t shMask = kDefaultLinkMask;
+            if constexpr (kShadowLink) {
+                shMask = (shadowQ.shadowLinkMask != nullptr) ? shadowQ.shadowLinkMask[i]
+                                                             : kDefaultLinkMask;
+            }
 
             for (uint32_t crossing = 0u; crossing < kMaxInterfacePassThrough; ++crossing) {
                 Ray segRay(curO, dir, remT);
                 RayHit hit;
                 AlphaTestData alphaTest{scene.triShading,   scene.materials,  scene.textures,
                                         scene.textureCount, scene.instExtRes, scene.texExtRes,
-                                        scene.procRes};
+                                        scene.procRes,      scene.passRes};
                 if constexpr (kTwoLevel) {
-                    hit = IntersectTLASShared<false, false>(
+                    hit = IntersectTLASShared<false, false, kShadowLink>(
                         scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, segRay,
                         sStackBase, sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin,
                         globalTid, stride, alphaTest, alphaHash, sStackTMin, scene.triMotion,
-                        scene.motionRes, rayTime, gOverflowCount, 0u, kVisShadow);
+                        scene.motionRes, rayTime, gOverflowCount, 0u, kVisShadow, shMask);
                 } else {
-                    hit = IntersectCWBVHShared<false, false>(
+                    hit = IntersectCWBVHShared<false, false, kShadowLink>(
                         scene.bvhNodes, scene.triGeom, segRay, sStackBase, sStackMask, kBlockSize,
                         gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
-                        sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes);
+                        sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes,
+                        kVisShadow, shMask);
                 }
-                ShadowCrossingResult cr = StepShadowInterfaceCrossingImpl<kTwoLevel>(
+                ShadowCrossingResult cr = StepShadowInterfaceCrossingImpl<kTwoLevel, kShadowLink>(
                     scene, segRay, hit, alphaHash, crossing, rayTime, heroLambda, restirOccluded,
-                    totalTr4, curO, remT, curStack);
+                    totalTr4, curO, remT, curStack, shMask);
                 if (cr != ShadowCrossingResult::kContinue) {
                     occ = (cr != ShadowCrossingResult::kReachedLight);
                     break;
@@ -1775,9 +1938,9 @@ __global__ __launch_bounds__(128, 3) void TraceShadowRaysInterfaceKernel(
     __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackTMin[kCWBVHSharedStackDepth * kBlockSize];
-    TraceShadowRaysInterfaceImpl<false>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
-                                        gOverflowBase, gOverflowMaskTMin, gOverflowCount,
-                                        sStackBase, sStackMask, sStackTMin, restirOccluded);
+    TraceShadowRaysInterfaceImpl<false, false>(
+        scene, shadowQ, sampleIdx, film, totalRays, rayCursor, gOverflowBase, gOverflowMaskTMin,
+        gOverflowCount, sStackBase, sStackMask, sStackTMin, restirOccluded);
 }
 
 __global__ __launch_bounds__(128, 3) void TraceShadowRaysInterfaceTLASKernel(
@@ -1787,9 +1950,33 @@ __global__ __launch_bounds__(128, 3) void TraceShadowRaysInterfaceTLASKernel(
     __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
     __shared__ uint16_t sStackTMin[kCWBVHSharedStackDepth * kBlockSize];
-    TraceShadowRaysInterfaceImpl<true>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
-                                       gOverflowBase, gOverflowMaskTMin, gOverflowCount, sStackBase,
-                                       sStackMask, sStackTMin, restirOccluded);
+    TraceShadowRaysInterfaceImpl<true, false>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
+                                              gOverflowBase, gOverflowMaskTMin, gOverflowCount,
+                                              sStackBase, sStackMask, sStackTMin, restirOccluded);
+}
+
+__global__ __launch_bounds__(128, 2) void TraceShadowRaysInterfaceShadowLinkKernel(
+    DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_t sampleIdx, FilmBuffer::View film,
+    unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
+    uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, uint8_t* restirOccluded) {
+    __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
+    __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
+    __shared__ uint16_t sStackTMin[kCWBVHSharedStackDepth * kBlockSize];
+    TraceShadowRaysInterfaceImpl<false, true>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
+                                              gOverflowBase, gOverflowMaskTMin, gOverflowCount,
+                                              sStackBase, sStackMask, sStackTMin, restirOccluded);
+}
+
+__global__ __launch_bounds__(128, 2) void TraceShadowRaysInterfaceTLASShadowLinkKernel(
+    DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_t sampleIdx, FilmBuffer::View film,
+    unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
+    uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, uint8_t* restirOccluded) {
+    __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth * kBlockSize];
+    __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth * kBlockSize];
+    __shared__ uint16_t sStackTMin[kCWBVHSharedStackDepth * kBlockSize];
+    TraceShadowRaysInterfaceImpl<true, true>(scene, shadowQ, sampleIdx, film, totalRays, rayCursor,
+                                             gOverflowBase, gOverflowMaskTMin, gOverflowCount,
+                                             sStackBase, sStackMask, sStackTMin, restirOccluded);
 }
 
 __global__ __launch_bounds__(128,
@@ -1842,19 +2029,22 @@ TraceShadowIfcAlphaBvhImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ,
         uint32_t alphaHash = HashCombine(shadowQ.pixelIdx[i], HashCombine(sampleIdx, 0x9E3779B9u));
         AlphaTestData alphaTest{scene.triShading,   scene.materials,  scene.textures,
                                 scene.textureCount, scene.instExtRes, scene.texExtRes,
-                                scene.procRes};
+                                scene.procRes,      scene.passRes};
+        uint64_t shMask =
+            (shadowQ.shadowLinkMask != nullptr) ? shadowQ.shadowLinkMask[i] : kDefaultLinkMask;
         RayHit hit;
         if constexpr (kTwoLevel) {
-            hit = IntersectTLASShared<false, true>(
+            hit = IntersectTLASShared<false, true, true>(
                 scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, segRay, sStackBase,
                 sStackMask, kBlockSize, gOverflowBase, gOverflowMaskTMin, globalTid, stride,
                 alphaTest, alphaHash, sStackTMin, scene.triMotion, scene.motionRes, rayTime,
-                gOverflowCount, 0u, kVisShadow);
+                gOverflowCount, 0u, kVisShadow, shMask);
         } else {
-            hit = IntersectCWBVHShared<false, true>(
+            hit = IntersectCWBVHShared<false, true, true>(
                 scene.bvhNodes, scene.triGeom, segRay, sStackBase, sStackMask, kBlockSize,
                 gOverflowBase, gOverflowMaskTMin, globalTid, stride, alphaTest, alphaHash,
-                sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes);
+                sStackTMin, scene.triMotion, rayTime, gOverflowCount, 0u, scene.motionRes,
+                kVisShadow, shMask);
         }
         GpuProcRawHit out{};
         out.t = hit.hit ? hit.t : kInfinity;
@@ -1917,9 +2107,11 @@ AdvanceShadowIfcAlphaImpl(DeviceSceneView scene, ShadowRayQueue::View shadowQ,
         hit.instIdx = rh.instIdx;
         hit.u = rh.u;
         hit.v = rh.v;
-        ShadowCrossingResult cr = StepShadowInterfaceCrossingImpl<kTwoLevel>(
+        uint64_t shMask =
+            (shadowQ.shadowLinkMask != nullptr) ? shadowQ.shadowLinkMask[i] : kDefaultLinkMask;
+        ShadowCrossingResult cr = StepShadowInterfaceCrossingImpl<kTwoLevel, true>(
             scene, Ray(curO, dir, remT), hit, alphaHash, crossing, rayTime, heroLambda,
-            restirOccluded, st.totalTr4, curO, remT, st.curStack);
+            restirOccluded, st.totalTr4, curO, remT, st.curStack, shMask);
         if (cr != ShadowCrossingResult::kContinue || isLastCrossing) {
             bool occ = (cr != ShadowCrossingResult::kReachedLight);
             FinalizeShadowVisibility<true>(scene, shadowQ, i, film, restirOccluded, occ,
@@ -2569,11 +2761,11 @@ __device__ __noinline__ void TrackRayThroughMedia(const DeviceSceneView& scene, 
 // ---------------------------------------------------------------------------
 // Power-weighted LightBVH sampling + Equiangular NEE pass (Homogeneous media)
 // ---------------------------------------------------------------------------
-PBRT_D_NOINLINE void EvalEquiangularMediaNEE(const DeviceSceneView& scene, const Ray& ray,
-                                             int32_t stackMedId, float4 origBeta4, uint4 meta,
-                                             uint4 cfg, float4 scalars,
-                                             const MediumStackRef& medRef,
-                                             ShadowRayQueue::View shadowQ) {
+PBRT_D_NOINLINE void
+EvalEquiangularMediaNEE(const DeviceSceneView& scene, const Ray& ray, int32_t stackMedId,
+                        float4 origBeta4, uint4 meta, uint4 cfg, float4 scalars,
+                        const MediumStackRef& medRef, ShadowRayQueue::View shadowQ,
+                        const GpuPassFilmView* passFilm = nullptr, uint32_t curPathState = 0u) {
     uint32_t depth = meta.x;
     uint32_t sampleIdx = meta.y;
     uint32_t pix = meta.z;
@@ -2662,6 +2854,7 @@ PBRT_D_NOINLINE void EvalEquiangularMediaNEE(const DeviceSceneView& scene, const
 
         if (isPunctual) {
             if (scene.punctualLights == nullptr || lIdx >= scene.punctualLightCount) continue;
+            if (!IsPunctualLightVisible(scene.passRes, lIdx, kVisVolume)) continue;
             const GpuPunctualLight pl = scene.punctualLights[lIdx];
             auto pt = static_cast<PunctualLightType>(pl.type);
             if (pt != PunctualLightType::kPoint && pt != PunctualLightType::kSpot) {
@@ -2671,6 +2864,7 @@ PBRT_D_NOINLINE void EvalEquiangularMediaNEE(const DeviceSceneView& scene, const
             isDelta = true;
         } else {
             if (scene.lights == nullptr || lIdx >= scene.lightCount) continue;
+            if (!IsAreaLightVisible(scene.passRes, lIdx, kVisVolume)) continue;
             const GpuAreaLight light = scene.lights[lIdx];
             Vec2f uTri = uPos;
             if (light.distId >= 0 && scene.lightAliasEntries != nullptr &&
@@ -2790,10 +2984,13 @@ PBRT_D_NOINLINE void EvalEquiangularMediaNEE(const DeviceSceneView& scene, const
         bool isIndirect = (surfDepth > 0u || volDepth > 0u);
         bool useSpd = (heroLambda != 0.0f && spdId >= 0 && scene.spectralCurves != nullptr &&
                        static_cast<uint32_t>(spdId) < scene.spectralCurveCount);
+        uint32_t eqPackedLight =
+            PackShadowLinkLight(isPunctual ? kShadowLightKindPunctual : kShadowLightKindArea, lIdx);
         PushScalarNeeShadow(scene, shadowQ, Ray(pEq, wi, tShadowMax),
                             (useSpd && hasTexCol) ? texCol : rad, 0.0f, spdId, useSpd && hasTexCol,
                             scatterBeta4, scalarW, isIndirect, indirectClamp, pix | shadowFlags,
-                            rayTime, heroLambda, medRef);
+                            rayTime, heroLambda, medRef, eqPackedLight, passFilm, curPathState,
+                            kLpeVolume);
     }
 }
 
@@ -2813,7 +3010,7 @@ PBRT_D_NOINLINE void SampleVolumeLightBvhNEE(const DeviceSceneView& scene, const
         scene.lightNodes, scene.lights, scene.punctualLights, scene.lightAliasEntries,
         scene.lightAliasDescs, scene.textures, scene.textureCount, scene.lightNodeCount, p, 0.0f,
         Normal3f(0.0f, 1.0f, 0.0f), Normal3f(0.0f, 1.0f, 0.0f), false, uBvh, uLightPos);
-    PackLightBvhNeeSample(scene, ls, spectralMode, &out.base);
+    PackLightBvhNeeSample(scene, ls, spectralMode, &out.base, kVisVolume);
     if (out.base.valid) {
         bool eqOk = false;
         float leafPower = 0.0f;
@@ -2850,15 +3047,14 @@ PBRT_D_NOINLINE void SampleVolumeLightNonBvhNEE(const DeviceSceneView& scene, co
                                                 UnifiedNeeSample* outPtr) {
     SampleNonBvhLightNEECore(scene, p, 0.0f, Normal3f(0.0f, 1.0f, 0.0f), Normal3f(0.0f, 1.0f, 0.0f),
                              false, uLightPick, uLightPos, spectralMode, rayTime, heroLambda,
-                             outPtr);
+                             outPtr, kVisVolume);
 }
 
-PBRT_D_NOINLINE void
-ShadeVolumeScatterNeeStep(const DeviceSceneView& scene, const VolumeScatterQueue::View& vq,
-                          uint32_t i, float4 beta4, float heroLambda, uint32_t pix,
-                          uint32_t depthState, uint32_t sampleKey, uint32_t basePair, uint32_t seed,
-                          uint32_t samplerCfg, float indirectClamp, bool enableEquiangular,
-                          const ShadowRayQueue::View& shadowQ) {
+PBRT_D_NOINLINE void ShadeVolumeScatterNeeStep(
+    const DeviceSceneView& scene, const VolumeScatterQueue::View& vq, uint32_t i, float4 beta4,
+    float heroLambda, uint32_t pix, uint32_t depthState, uint32_t sampleKey, uint32_t basePair,
+    uint32_t seed, uint32_t samplerCfg, float indirectClamp, bool enableEquiangular,
+    const ShadowRayQueue::View& shadowQ, const GpuPassFilmView* passFilm = nullptr) {
     Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, samplerCfg);
     float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, samplerCfg);
     Point3f pScatter(vq.px[i], vq.py[i], vq.pz[i]);
@@ -2911,16 +3107,19 @@ ShadeVolumeScatterNeeStep(const DeviceSceneView& scene, const VolumeScatterQueue
         kShadowFlagVolume |
         (isPrimaryScatter ? (kShadowFlagDirect | kShadowFlagPrimaryVolScatter) : 0u);
     MediumStackRef medRef{vq.medStackIds, vq.medStackMeta, vq.capacity, i};
+    uint32_t curPathState = (vq.pathState != nullptr) ? vq.pathState[i] : 0u;
     PushScalarNeeShadow(scene, shadowQ, Ray(vnee.base.shadowOrig, vnee.base.wi, vnee.base.tMax),
                         vnee.base.radiance, vnee.base.radianceW, vnee.base.spdId,
                         vnee.base.hasTexScale, beta4, scalarW, isIndirect, indirectClamp,
-                        pix | shadowFlags, rayTime, heroLambda, medRef);
+                        pix | shadowFlags, rayTime, heroLambda, medRef, vnee.base.packedShadowLight,
+                        passFilm, curPathState, kLpeVolume);
 }
 
 PBRT_D_NOINLINE void ShadeVolumeScatterBounceStep(
     const DeviceSceneView& scene, const VolumeScatterQueue::View& vq, uint32_t i, float4 beta4,
     float heroLambda, uint32_t pix, uint32_t depthState, uint32_t sampleKey, uint32_t basePair,
-    uint32_t seed, uint32_t samplerCfg, int rrStartDepth, const RayQueue::View& nextRays) {
+    uint32_t seed, uint32_t samplerCfg, int rrStartDepth, const RayQueue::View& nextRays,
+    const GpuPassFilmView* passFilm = nullptr) {
     uint32_t volDepth = UnpackVolDepth(depthState);
     Vec2f uPhase =
         SampleQmc2D(sampleKey, basePair + 2u, HashCombine(seed, 0x94D049BBu), samplerCfg);
@@ -2950,12 +3149,19 @@ PBRT_D_NOINLINE void ShadeVolumeScatterBounceStep(
     float coneSpread = vq.coneSpread[i];
     float nextConeWidth = vq.coneWidth[i] + vq.scatterT[i] * coneSpread;
     MediumStackRef medRef{vq.medStackIds, vq.medStackMeta, vq.capacity, i};
+    uint32_t curPathState = (vq.pathState != nullptr) ? vq.pathState[i] : 0u;
+    uint32_t nextPathState = SetPathNonSpecular(curPathState);
+    if (passFilm != nullptr && (passFilm->passAovFlags & kPassAovLpe) != 0u &&
+        passFilm->lpeDfa != nullptr) {
+        nextPathState = WithLpeState(
+            nextPathState, StepLpeDfa(passFilm->lpeDfa, UnpackLpeState(curPathState), kLpeVolume));
+    }
     uint32_t dstIdx = PushNextRay(
         nextRays, Ray(pScatter, wi, kInfinity), BetaVec3(newBeta4), Normal3f(0.0f, 1.0f, 0.0f),
         phasePdf, pix, kPixelFlagMediumScatter, medRef,
         PackRayDepthState(UnpackSurfaceDepth(depthState), UnpackPassThroughCount(depthState),
                           volDepth + 1u, kVisVolume),
-        nextConeWidth, coneSpread, vq.rayTime[i], heroLambda, newBeta4.w);
+        nextConeWidth, coneSpread, vq.rayTime[i], heroLambda, newBeta4.w, nextPathState);
     if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
         StoreConeRayDiffDev(nextRays.rayDiff, dstIdx, pScatter, wi, nextConeWidth, coneSpread);
     }
@@ -2991,14 +3197,14 @@ __global__ __launch_bounds__(128, 4) void ShadeVolumeScatterKernel(
         if (SceneHasAnyLight(scene)) {
             ShadeVolumeScatterNeeStep(scene, vq, i, beta4, heroLambda, pix, depthState, sampleKey,
                                       basePair, seed, samplerCfg, indirectClamp, enableEquiangular,
-                                      shadowQ);
+                                      shadowQ, film.passFilm);
         }
 
         // 2. Phase function bounce controlled by dedicated volumeMaxDepth (independent of maxDepth)
         if (static_cast<int>(UnpackVolDepth(depthState)) + 1 < volumeMaxDepth) {
             ShadeVolumeScatterBounceStep(scene, vq, i, beta4, heroLambda, pix, depthState,
                                          sampleKey, basePair, seed, samplerCfg, rrStartDepth,
-                                         nextRays);
+                                         nextRays, film.passFilm);
         }
     }
 }
@@ -3033,6 +3239,7 @@ __device__ __forceinline__ void SampleMediumImpl(
                                                                  : PackRayDepthState(depth, 0u);
         uint32_t surfDepth = UnpackSurfaceDepth(depthState);
         uint32_t volDepth = UnpackVolDepth(depthState);
+        uint32_t pathState = (mediumQ.pathState != nullptr) ? mediumQ.pathState[i] : 0u;
         uint32_t seed = HashCombine(pix, HashCombine(sampleIdx * 0x9E3779B9u + depth, 0x85EBCA6Bu));
         MediumStackRef medRef{mediumQ.medStackIds, mediumQ.medStackMeta, mediumQ.capacity, i};
 
@@ -3042,7 +3249,8 @@ __device__ __forceinline__ void SampleMediumImpl(
             EvalEquiangularMediaNEE(
                 scene, ray, stackMedId, origBeta4, make_uint4(depth, sampleIdx, pix, seed),
                 make_uint4(surfDepth, volDepth, film.activeWidth, film.samplerCfg),
-                make_float4(hitT, indirectClamp, rayTime, heroLambda), medRef, shadowQ);
+                make_float4(hitT, indirectClamp, rayTime, heroLambda), medRef, shadowQ,
+                film.passFilm, pathState);
         }
 
         bool isBounce =
@@ -3059,6 +3267,12 @@ __device__ __forceinline__ void SampleMediumImpl(
             float4 em4 = isBounce ? ClampRadiance4(tr.emission4, indirectClamp) : tr.emission4;
             Vec3f em = (heroLambda != 0.0f) ? SpectralToLinearRGB4(em4, heroLambda) : BetaVec3(em4);
             AddFilmRadiance(film, pix, em, !isBounce);
+            if (film.passFilm != nullptr &&
+                (film.passFilm->passAovFlags & (kPassAovLightGroups | kPassAovLpe)) != 0u) {
+                float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+                DepositPassRadianceFromPathDev(film.passFilm, fw, pix, em,
+                                               UnpackLpeState(pathState), kLpeLightArea, 0u);
+            }
             AddFilmVolumeRadiance(film, pix, em, false);
         }
 
@@ -3067,7 +3281,7 @@ __device__ __forceinline__ void SampleMediumImpl(
             PushVolumeScatterItem(volScatterQ, pScatter, -ray.d, BetaVec3(tr.beta4), tr.beta4.w,
                                   packedPix, depthState, tr.scatterMedIdx, tr.scatterG, rayTime,
                                   heroLambda, mediumQ.coneWidth[i], mediumQ.coneSpread[i], ray.o,
-                                  tr.segT0, tr.segT1, tr.scatterT, tr.pdfTrans, medRef);
+                                  tr.segT0, tr.segT1, tr.scatterT, tr.pdfTrans, medRef, pathState);
             continue;
         }
 
@@ -3077,9 +3291,12 @@ __device__ __forceinline__ void SampleMediumImpl(
         float coneSpread = mediumQ.coneSpread[i];
         uint32_t triIdx = mediumQ.triIdx[i];
         uint32_t instIdx = mediumQ.instIdx[i];
+        uint32_t prevObjId =
+            (mediumQ.prevObjectId != nullptr) ? mediumQ.prevObjectId[i] : kNoLightLinkObjId;
         if (triIdx == 0xFFFFFFFFu) {
             PushMissItem(missQ, ray.d, BetaVec3(tr.beta4), prevPdf, rayFlags, pix, surfDepth,
-                         heroLambda, tr.beta4.w, ray.o, prevNOct, volDepth);
+                         heroLambda, tr.beta4.w, ray.o, prevNOct, volDepth,
+                         GetRayVisMask(depthState), pathState, prevObjId);
         } else if (instIdx == kMediumHitAnalyticInst) {
             AnalyticLightHit ah{};
             ah.punctualIdx = triIdx;
@@ -3089,14 +3306,14 @@ __device__ __forceinline__ void SampleMediumImpl(
             ah.hit = true;
             ProcessAnalyticLightHit(scene, ray, prevNOct, prevPdf, rayFlags, BetaVec3(tr.beta4),
                                     pix, depthState, ah, medRef, lightQ, film, heroLambda,
-                                    tr.beta4.w);
+                                    tr.beta4.w, pathState, prevObjId);
         } else {
             Vec3f pErr(mediumQ.errX[i], mediumQ.errY[i], mediumQ.errZ[i]);
             ProcessClosestHitSurface<kTwoLevel>(
                 scene, ray, prevNOct, prevPdf, rayFlags, BetaVec3(tr.beta4), pix, depthState,
                 triIdx, instIdx, hitT, mediumQ.b1[i], mediumQ.b2[i], pErr, medRef, coneWidth,
                 coneSpread, lightQ, matteQ, glossyQ, glassMirrorQ, specialMatQ, film, rayTime,
-                heroLambda, tr.beta4.w, mediumQ.rayDiff, i);
+                heroLambda, tr.beta4.w, mediumQ.rayDiff, i, pathState, prevObjId);
         }
     }
 }
@@ -3142,10 +3359,22 @@ void ConfigureTraceKernels() {
     CUDA_CHECK(cudaFuncSetAttribute(TraceShadowRaysTLASKernel,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared));
+    CUDA_CHECK(cudaFuncSetAttribute(TraceShadowRaysShadowLinkKernel,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared));
+    CUDA_CHECK(cudaFuncSetAttribute(TraceShadowRaysTLASShadowLinkKernel,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared));
     CUDA_CHECK(cudaFuncSetAttribute(TraceShadowRaysInterfaceKernel,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared));
     CUDA_CHECK(cudaFuncSetAttribute(TraceShadowRaysInterfaceTLASKernel,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared));
+    CUDA_CHECK(cudaFuncSetAttribute(TraceShadowRaysInterfaceShadowLinkKernel,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout,
+                                    cudaSharedmemCarveoutMaxShared));
+    CUDA_CHECK(cudaFuncSetAttribute(TraceShadowRaysInterfaceTLASShadowLinkKernel,
                                     cudaFuncAttributePreferredSharedMemoryCarveout,
                                     cudaSharedmemCarveoutMaxShared));
     CUDA_CHECK(cudaFuncSetAttribute(TraceClosestHitPrefKernel,
@@ -3376,12 +3605,33 @@ void LaunchTraceShadowRays(bool twoLevel, bool useInterfaceShadow, uint32_t grid
                 gOverflowMaskTMin, gOverflowCount, restirOccluded);
         }
     } else if (useInterfaceShadow) {
-        if (twoLevel) {
+        bool hasShadowLinks = (shadowQ.shadowLinkMask != nullptr);
+        if (hasShadowLinks) {
+            if (twoLevel) {
+                TraceShadowRaysInterfaceTLASShadowLinkKernel<<<grid, kBlockSize, 0, stream>>>(
+                    scene, shadowQ, sampleIdx, film, totalRays, rayCursor, gOverflowBase,
+                    gOverflowMaskTMin, gOverflowCount, restirOccluded);
+            } else {
+                TraceShadowRaysInterfaceShadowLinkKernel<<<grid, kBlockSize, 0, stream>>>(
+                    scene, shadowQ, sampleIdx, film, totalRays, rayCursor, gOverflowBase,
+                    gOverflowMaskTMin, gOverflowCount, restirOccluded);
+            }
+        } else if (twoLevel) {
             TraceShadowRaysInterfaceTLASKernel<<<grid, kBlockSize, 0, stream>>>(
                 scene, shadowQ, sampleIdx, film, totalRays, rayCursor, gOverflowBase,
                 gOverflowMaskTMin, gOverflowCount, restirOccluded);
         } else {
             TraceShadowRaysInterfaceKernel<<<grid, kBlockSize, 0, stream>>>(
+                scene, shadowQ, sampleIdx, film, totalRays, rayCursor, gOverflowBase,
+                gOverflowMaskTMin, gOverflowCount, restirOccluded);
+        }
+    } else if (shadowQ.shadowLinkMask != nullptr) {
+        if (twoLevel) {
+            TraceShadowRaysTLASShadowLinkKernel<<<grid, kBlockSize, 0, stream>>>(
+                scene, shadowQ, sampleIdx, film, totalRays, rayCursor, gOverflowBase,
+                gOverflowMaskTMin, gOverflowCount, restirOccluded);
+        } else {
+            TraceShadowRaysShadowLinkKernel<<<grid, kBlockSize, 0, stream>>>(
                 scene, shadowQ, sampleIdx, film, totalRays, rayCursor, gOverflowBase,
                 gOverflowMaskTMin, gOverflowCount, restirOccluded);
         }

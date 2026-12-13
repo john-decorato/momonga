@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.cuh"
+#include "gpu/pass_resources.cuh"
 #include "lights/env_map.cuh"
 #include "lights/light_bvh.cuh"
 #include "sampling/alias_table.cuh"
@@ -298,7 +299,9 @@ PBRT_HD_NOINLINE bool IntersectAnalyticLightsBVHImpl(const LightBVHNode* __restr
                                                      uint32_t nodeCount,
                                                      const GpuPunctualLight* __restrict__ lights,
                                                      uint32_t punctualCount, const Ray& ray,
-                                                     AnalyticLightHit* outHit) {
+                                                     AnalyticLightHit* outHit,
+                                                     const GpuPassResources* passRes = nullptr,
+                                                     uint8_t rayVisMask = kVisAll) {
     if (nodes == nullptr || nodeCount == 0u || lights == nullptr || punctualCount == 0u) {
         return false;
     }
@@ -319,7 +322,7 @@ PBRT_HD_NOINLINE bool IntersectAnalyticLightsBVHImpl(const LightBVHNode* __restr
 
         if (node.isLeaf == 2u) {
             uint32_t pIdx = node.leftOrLight;
-            if (pIdx < punctualCount) {
+            if (pIdx < punctualCount && IsPunctualLightVisible(passRes, pIdx, rayVisMask)) {
                 AnalyticLightHit cand{};
                 if (IntersectAnalyticLight(curRay, lights[pIdx], &cand) && cand.t < curRay.tMax) {
                     curRay.tMax = cand.t;
@@ -348,7 +351,9 @@ PBRT_HD_NOINLINE bool IntersectAnalyticLightsBVHImpl(const LightBVHNode* __restr
 PBRT_HD_NOINLINE bool OccludedAnalyticLightsBVHImpl(const LightBVHNode* __restrict__ nodes,
                                                     uint32_t nodeCount,
                                                     const GpuPunctualLight* __restrict__ lights,
-                                                    uint32_t punctualCount, const Ray& ray) {
+                                                    uint32_t punctualCount, const Ray& ray,
+                                                    const GpuPassResources* passRes = nullptr,
+                                                    uint8_t rayVisMask = kVisShadow) {
     if (nodes == nullptr || nodeCount == 0u || lights == nullptr || punctualCount == 0u) {
         return false;
     }
@@ -367,7 +372,8 @@ PBRT_HD_NOINLINE bool OccludedAnalyticLightsBVHImpl(const LightBVHNode* __restri
 
         if (node.isLeaf == 2u) {
             uint32_t pIdx = node.leftOrLight;
-            if (pIdx < punctualCount && IntersectAnalyticLight(ray, lights[pIdx], nullptr)) {
+            if (pIdx < punctualCount && IsPunctualLightVisible(passRes, pIdx, rayVisMask) &&
+                IntersectAnalyticLight(ray, lights[pIdx], nullptr)) {
                 return true;
             }
         } else if (node.isLeaf == 0u) {
@@ -386,18 +392,20 @@ PBRT_HD_NOINLINE bool OccludedAnalyticLightsBVHImpl(const LightBVHNode* __restri
 
 template <typename SceneT>
 PBRT_HD bool IntersectAnalyticLightsBVH(const SceneT& scene, const Ray& ray,
-                                        AnalyticLightHit* outHit) {
+                                        AnalyticLightHit* outHit, uint8_t rayVisMask = kVisAll) {
     if (scene.hasAnalyticLights == 0u) return false;
     return IntersectAnalyticLightsBVHImpl(scene.lightNodes, scene.lightNodeCount,
                                           scene.punctualLights, scene.punctualLightCount, ray,
-                                          outHit);
+                                          outHit, scene.passRes, rayVisMask);
 }
 
 template <typename SceneT>
-PBRT_HD bool OccludedAnalyticLightsBVH(const SceneT& scene, const Ray& ray) {
+PBRT_HD bool OccludedAnalyticLightsBVH(const SceneT& scene, const Ray& ray,
+                                       uint8_t rayVisMask = kVisShadow) {
     if (scene.hasAnalyticLights == 0u) return false;
     return OccludedAnalyticLightsBVHImpl(scene.lightNodes, scene.lightNodeCount,
-                                         scene.punctualLights, scene.punctualLightCount, ray);
+                                         scene.punctualLights, scene.punctualLightCount, ray,
+                                         scene.passRes, rayVisMask);
 }
 
 struct DiskConeParams {

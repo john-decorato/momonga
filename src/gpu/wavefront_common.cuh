@@ -11,6 +11,7 @@
 #include "lights/physical_sky.cuh"
 #include "materials/material.cuh"
 #include "materials/medium_stack.cuh"
+#include "sampling/sampler.cuh"
 #include "scene/scene.hpp"
 #include "spectral/spectral_eval.cuh"
 #include "spectral/spectrum.cuh"
@@ -25,7 +26,8 @@ PBRT_D uint32_t PushNextRay(RayQueue::View q, const Ray& ray, const Vec3f& beta,
                             const Normal3f& prevN, float prevPdf, uint32_t pix, uint32_t flags,
                             const MedArg& medArg, uint32_t depthState, float coneWidth = 0.0f,
                             float coneSpread = 0.0f, float rayTime = 0.0f, float heroLambda = 0.0f,
-                            float betaW = 0.0f) {
+                            float betaW = 0.0f, uint32_t pathState = 0u,
+                            uint32_t prevObjId = kNoLightLinkObjId) {
     uint32_t idx = WarpAtomicInc(q.count);
     if (idx >= q.capacity) return 0xFFFFFFFFu;
     q.ox[idx] = ray.o.x;
@@ -47,6 +49,8 @@ PBRT_D uint32_t PushNextRay(RayQueue::View q, const Ray& ray, const Vec3f& beta,
     if (q.rayTime != nullptr) q.rayTime[idx] = rayTime;
     if (q.heroLambda != nullptr) q.heroLambda[idx] = heroLambda;
     if (q.betaW != nullptr) q.betaW[idx] = betaW;
+    if (q.pathState != nullptr) q.pathState[idx] = pathState;
+    if (q.prevObjectId != nullptr) q.prevObjectId[idx] = prevObjId;
     return idx;
 }
 
@@ -90,10 +94,48 @@ PBRT_D_NOINLINE void StoreConeRayDiffDev(GpuRayDiff* __restrict__ outRayDiffs, u
     outRayDiffs[dstIdx] = MakeConeRayDiff(p, wi, coneWidth, coneSpread);
 }
 
+inline constexpr uint32_t kShadowLightKindNone = 0u;
+inline constexpr uint32_t kShadowLightKindArea = 1u;
+inline constexpr uint32_t kShadowLightKindPunctual = 2u;
+inline constexpr uint32_t kShadowLightKindInfinite = 3u;
+inline constexpr uint32_t kShadowLightIdxMask = 0x3FFFFFFFu;
+
+PBRT_HD uint32_t PackShadowLinkLight(uint32_t kind, uint32_t idx) {
+    return ((kind & 3u) << 30u) | (idx & kShadowLightIdxMask);
+}
+
+PBRT_D_NOINLINE void StoreShadowLinkMaskDev(uint64_t* shadowLinkMask, uint32_t idx,
+                                            const GpuPassResources* passRes,
+                                            uint32_t infiniteLightCount,
+                                            uint32_t packedShadowLight) {
+    uint64_t mask = kDefaultLinkMask;
+    if (passRes != nullptr && (passRes->passFlags & kPassFlagHasShadowLinks) != 0u) {
+        uint32_t kind = packedShadowLight >> 30u;
+        uint32_t lIdx = packedShadowLight & kShadowLightIdxMask;
+        if (kind == kShadowLightKindArea) {
+            mask = GetAreaLightShadowMask(passRes, lIdx);
+        } else if (kind == kShadowLightKindPunctual) {
+            mask = GetPunctualLightShadowMask(passRes, lIdx);
+        } else if (kind == kShadowLightKindInfinite) {
+            if (lIdx == kShadowLightIdxMask) {
+                uint64_t acc = 0ull;
+                for (uint32_t k = 0u; k < infiniteLightCount; ++k) {
+                    acc |= GetInfiniteLightShadowMask(passRes, k);
+                }
+                mask = (infiniteLightCount > 0u) ? acc : kDefaultLinkMask;
+            } else {
+                mask = GetInfiniteLightShadowMask(passRes, lIdx);
+            }
+        }
+    }
+    shadowLinkMask[idx] = mask;
+}
+
 template <typename MedArg = MediumStackRef>
 PBRT_D uint32_t PushShadowRaySlot(ShadowRayQueue::View q, const Ray& ray, const Vec3f& ld,
                                   uint32_t pix, float rayTime = 0.0f, float heroLambda = 0.0f,
-                                  float ldW = 0.0f, const MedArg& medArg = MediumStackRef{}) {
+                                  float ldW = 0.0f, const MedArg& medArg = MediumStackRef{},
+                                  uint32_t pathState = 0u) {
     uint32_t idx = WarpAtomicInc(q.count);
     if (idx >= q.capacity) return 0xFFFFFFFFu;
     q.ox[idx] = ray.o.x;
@@ -111,14 +153,92 @@ PBRT_D uint32_t PushShadowRaySlot(ShadowRayQueue::View q, const Ray& ray, const 
     if (q.ldW != nullptr) q.ldW[idx] = ldW;
     q.pixelIdx[idx] = pix;
     WriteQueueMediumStack(q.medStackIds, q.medStackMeta, q.capacity, idx, medArg);
+    if (q.pathState != nullptr) q.pathState[idx] = pathState;
     return idx;
+}
+
+PBRT_D_NOINLINE void
+StoreShadowPassSidecarsDev(uint64_t* shadowLinkMask, uint32_t* shadowPassTag, uint32_t idx,
+                           const GpuPassResources* passRes, uint32_t infiniteLightCount,
+                           uint32_t packedShadowLight, const GpuPassFilmView* pf,
+                           const uint32_t* pathStateArr, uint32_t srcSlot, uint8_t scatterSym) {
+    if (shadowLinkMask != nullptr) {
+        StoreShadowLinkMaskDev(shadowLinkMask, idx, passRes, infiniteLightCount, packedShadowLight);
+    }
+    if (shadowPassTag != nullptr) {
+        uint32_t kind = packedShadowLight >> 30u;
+        uint32_t lIdx = packedShadowLight & kShadowLightIdxMask;
+        uint32_t lightGroupId = 0u;
+        uint8_t lightSym = kLpeLightArea;
+        if (kind == kShadowLightKindArea) {
+            lightGroupId = GetAreaLightGroup(passRes, lIdx);
+            lightSym = kLpeLightArea;
+        } else if (kind == kShadowLightKindPunctual) {
+            lightGroupId = GetPunctualLightGroup(passRes, lIdx);
+            lightSym = kLpeLightPunctual;
+        } else if (kind == kShadowLightKindInfinite) {
+            uint32_t infIdx = (lIdx == kShadowLightIdxMask) ? 0u : lIdx;
+            lightGroupId = GetInfiniteLightGroup(passRes, infIdx);
+            lightSym = kLpeLightEnv;
+        }
+        uint16_t lpeMask = 0u;
+        if (pf != nullptr && (pf->passAovFlags & kPassAovLpe) != 0u && pf->lpeDfa != nullptr) {
+            uint8_t curState =
+                (pathStateArr != nullptr) ? UnpackLpeState(pathStateArr[srcSlot]) : 0u;
+            uint8_t midState = StepLpeDfa(pf->lpeDfa, curState, scatterSym);
+            lpeMask = EvalLpeAcceptMask(pf->lpeDfa, midState, lightSym, lightGroupId);
+        }
+        shadowPassTag[idx] = PackPassTag(lightGroupId, lpeMask);
+    }
+}
+
+PBRT_D_NOINLINE void StoreShadowPassTagScalarDev(uint32_t* shadowPassTag, uint32_t idx,
+                                                 const GpuPassFilmView* pf, uint32_t curPathState,
+                                                 uint8_t scatterSym,
+                                                 const GpuPassResources* passRes,
+                                                 uint32_t packedShadowLight) {
+    uint32_t kind = packedShadowLight >> 30u;
+    uint32_t lIdx = packedShadowLight & kShadowLightIdxMask;
+    uint32_t lightGroupId = 0u;
+    uint8_t lightSym = kLpeLightArea;
+    if (kind == kShadowLightKindArea) {
+        lightGroupId = GetAreaLightGroup(passRes, lIdx);
+        lightSym = kLpeLightArea;
+    } else if (kind == kShadowLightKindPunctual) {
+        lightGroupId = GetPunctualLightGroup(passRes, lIdx);
+        lightSym = kLpeLightPunctual;
+    } else if (kind == kShadowLightKindInfinite) {
+        uint32_t infIdx = (lIdx == kShadowLightIdxMask) ? 0u : lIdx;
+        lightGroupId = GetInfiniteLightGroup(passRes, infIdx);
+        lightSym = kLpeLightEnv;
+    }
+    uint16_t lpeMask = 0u;
+    if (pf != nullptr && (pf->passAovFlags & kPassAovLpe) != 0u && pf->lpeDfa != nullptr) {
+        uint8_t midState = StepLpeDfa(pf->lpeDfa, UnpackLpeState(curPathState), scatterSym);
+        lpeMask = EvalLpeAcceptMask(pf->lpeDfa, midState, lightSym, lightGroupId);
+    }
+    shadowPassTag[idx] = PackPassTag(lightGroupId, lpeMask);
 }
 
 template <typename MedArg = MediumStackRef>
 PBRT_D void PushShadowRay(ShadowRayQueue::View q, const Ray& ray, const Vec3f& ld, uint32_t pix,
                           float rayTime = 0.0f, float heroLambda = 0.0f, float ldW = 0.0f,
-                          const MedArg& medArg = MediumStackRef{}) {
-    PushShadowRaySlot(q, ray, ld, pix, rayTime, heroLambda, ldW, medArg);
+                          const MedArg& medArg = MediumStackRef{}, uint32_t pathState = 0u,
+                          const GpuPassResources* passRes = nullptr,
+                          uint32_t infiniteLightCount = 0u, uint32_t packedShadowLight = 0u,
+                          const GpuPassFilmView* passFilm = nullptr,
+                          uint8_t scatterSym = kLpeReflectDiffuse) {
+    uint32_t idx = PushShadowRaySlot(q, ray, ld, pix, rayTime, heroLambda, ldW, medArg, pathState);
+    if (idx != 0xFFFFFFFFu) {
+        if (q.shadowLinkMask != nullptr) {
+            StoreShadowLinkMaskDev(q.shadowLinkMask, idx, passRes, infiniteLightCount,
+                                   packedShadowLight);
+        }
+        if (q.shadowPassTag != nullptr) {
+            StoreShadowPassTagScalarDev(q.shadowPassTag, idx, passFilm, pathState, scatterSym,
+                                        passRes, packedShadowLight);
+        }
+    }
 }
 
 inline constexpr int32_t kNeeSpdDirectSpectral = -2;
@@ -130,6 +250,7 @@ struct UnifiedNeeSample {
     Point3f shadowOrig{0.0f};
     float tMax = kInfinity;
     float pdf = 0.0f;
+    uint32_t packedShadowLight = 0u;
     int32_t spdId = -1;
     bool hasTexScale = false;
     bool isDelta = false;
@@ -305,9 +426,24 @@ __device__ inline float4 SampleTexGradDev(const DeviceSceneView& scene, int32_t 
 }
 
 PBRT_D void PackLightBvhNeeSample(const DeviceSceneView& scene, const LightSampleResult& ls,
-                                  bool spectralMode, UnifiedNeeSample* outRes) {
+                                  bool spectralMode, UnifiedNeeSample* outRes,
+                                  uint8_t neeVisMask = kVisAll,
+                                  uint32_t objId = kNoLightLinkObjId) {
     float lightPdf = ls.areaPdf * scene.probLightBvh;
     if (!ls.valid || lightPdf <= 1e-9f) return;
+    if (scene.passRes != nullptr) {
+        if ((scene.passRes->passFlags & kPassFlagHasLightVis) != 0u) {
+            bool vis = ls.isPunctual
+                           ? IsPunctualLightVisible(scene.passRes, ls.lightIdx, neeVisMask)
+                           : IsAreaLightVisible(scene.passRes, ls.lightIdx, neeVisMask);
+            if (!vis) return;
+        }
+        if ((scene.passRes->passFlags & kPassFlagHasLightLinks) != 0u) {
+            bool linked = ls.isPunctual ? IsPunctualLightLinked(scene.passRes, objId, ls.lightIdx)
+                                        : IsAreaLightLinked(scene.passRes, objId, ls.lightIdx);
+            if (!linked) return;
+        }
+    }
     Vec3f rad = ls.radiance;
     bool hasTex = false;
     Vec3f texCol(1.0f);
@@ -332,6 +468,8 @@ PBRT_D void PackLightBvhNeeSample(const DeviceSceneView& scene, const LightSampl
         outRes->shadowOrig = ls.shadowOrig;
         outRes->tMax = ls.tMax;
         outRes->pdf = lightPdf;
+        outRes->packedShadowLight = PackShadowLinkLight(
+            ls.isPunctual ? kShadowLightKindPunctual : kShadowLightKindArea, ls.lightIdx);
         outRes->spdId = ls.spdId;
         outRes->isDelta = ls.isDelta;
         outRes->valid = true;
@@ -341,7 +479,9 @@ PBRT_D void PackLightBvhNeeSample(const DeviceSceneView& scene, const LightSampl
 PBRT_D void SampleNonBvhLightNEECore(const DeviceSceneView& scene, const Point3f& p, float errDist,
                                      const Normal3f& ng, const Normal3f& nRef, bool hasNormal,
                                      float uLightPick, const Vec2f& uLightPos, bool spectralMode,
-                                     float rayTime, float heroLambda, UnifiedNeeSample* outRes) {
+                                     float rayTime, float heroLambda, UnifiedNeeSample* outRes,
+                                     uint8_t neeVisMask = kVisAll,
+                                     uint32_t objId = kNoLightLinkObjId) {
     UnifiedNeeSample res{};
     bool hasEnv =
         (scene.infiniteLightCount > 0u && scene.infiniteLights != nullptr && scene.probEnv > 0.0f);
@@ -368,6 +508,80 @@ PBRT_D void SampleNonBvhLightNEECore(const DeviceSceneView& scene, const Point3f
                 scene.infiniteLights, scene.infiniteLightCount, scene.portals, scene.portalCount, p,
                 nRef, hasNormal, uEnvPick, uLightPos, &wi, &rad, &envPdf);
         }
+        uint32_t envPackedLight = PackShadowLinkLight(
+            kShadowLightKindInfinite, (scene.infiniteLightCount == 1u) ? 0u : kShadowLightIdxMask);
+        uint32_t envGroupId = GetInfiniteLightGroup(scene.passRes, 0u);
+        if (ok && scene.passRes != nullptr &&
+            (scene.passRes->passFlags &
+             (kPassFlagHasLightVis | kPassFlagHasLightLinks | kPassFlagHasLightGroups)) != 0u) {
+            bool multiInfGroups = false;
+            if ((scene.passRes->passFlags & kPassFlagHasLightGroups) != 0u &&
+                scene.infiniteLightCount > 1u) {
+                for (uint32_t k = 1u; k < scene.infiniteLightCount; ++k) {
+                    if (GetInfiniteLightGroup(scene.passRes, k) != envGroupId) {
+                        multiInfGroups = true;
+                        break;
+                    }
+                }
+            }
+            if (multiInfGroups) {
+                float lumSum = 0.0f;
+                for (uint32_t k = 0u; k < scene.infiniteLightCount; ++k) {
+                    if (IsInfiniteLightVisible(scene.passRes, k, neeVisMask) &&
+                        IsInfiniteLightLinked(scene.passRes, objId, k)) {
+                        lumSum += fmaxf(
+                            0.0f, Luminance(EvalSingleInfiniteLight(scene.infiniteLights[k], wi)));
+                    }
+                }
+                if (lumSum > 0.0f) {
+                    float uGrp = fmodf(uEnvPick * 7.31f + uLightPos.x * 13.17f, 1.0f);
+                    float target = uGrp * lumSum;
+                    float acc = 0.0f;
+                    uint32_t chosenInf = 0u;
+                    Vec3f chosenRad(0.0f);
+                    float chosenLum = 0.0f;
+                    for (uint32_t k = 0u; k < scene.infiniteLightCount; ++k) {
+                        if (!IsInfiniteLightVisible(scene.passRes, k, neeVisMask) ||
+                            !IsInfiniteLightLinked(scene.passRes, objId, k)) {
+                            continue;
+                        }
+                        Vec3f rk = EvalSingleInfiniteLight(scene.infiniteLights[k], wi);
+                        float lk = fmaxf(0.0f, Luminance(rk));
+                        if (lk <= 0.0f) continue;
+                        chosenInf = k;
+                        chosenRad = rk;
+                        chosenLum = lk;
+                        acc += lk;
+                        if (acc >= target) break;
+                    }
+                    rad = chosenRad * (lumSum / fmaxf(1e-12f, chosenLum));
+                    envGroupId = GetInfiniteLightGroup(scene.passRes, chosenInf);
+                    envPackedLight = PackShadowLinkLight(kShadowLightKindInfinite, chosenInf);
+                    ok = (Luminance(rad) > 0.0f);
+                } else {
+                    ok = false;
+                }
+            } else if ((scene.passRes->passFlags &
+                        (kPassFlagHasLightVis | kPassFlagHasLightLinks)) != 0u) {
+                Vec3f visRad(0.0f);
+                uint32_t firstLinked = kShadowLightIdxMask;
+                uint32_t linkedCount = 0u;
+                for (uint32_t k = 0u; k < scene.infiniteLightCount; ++k) {
+                    if (IsInfiniteLightVisible(scene.passRes, k, neeVisMask) &&
+                        IsInfiniteLightLinked(scene.passRes, objId, k)) {
+                        visRad += EvalSingleInfiniteLight(scene.infiniteLights[k], wi);
+                        if (linkedCount == 0u) firstLinked = k;
+                        ++linkedCount;
+                    }
+                }
+                rad = visRad;
+                ok = (Luminance(rad) > 0.0f);
+                if (linkedCount == 1u) {
+                    envPackedLight = PackShadowLinkLight(kShadowLightKindInfinite, firstLinked);
+                    envGroupId = GetInfiniteLightGroup(scene.passRes, firstLinked);
+                }
+            }
+        }
         if (ok) {
             float lightPdf = envPdf * scene.probEnv;
             if (lightPdf > 1e-10f) {
@@ -376,6 +590,7 @@ PBRT_D void SampleNonBvhLightNEECore(const DeviceSceneView& scene, const Point3f
                 res.shadowOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, wi) : p;
                 res.tMax = kInfinity;
                 res.pdf = lightPdf;
+                res.packedShadowLight = envPackedLight;
                 res.isDelta = false;
                 res.valid = true;
             }
@@ -385,6 +600,11 @@ PBRT_D void SampleNonBvhLightNEECore(const DeviceSceneView& scene, const Point3f
     }
 
     if (hasSun && uLightPick < (scene.probEnv + scene.probSunDisk)) {
+        if (!IsInfiniteLightVisible(scene.passRes, 0u, neeVisMask) ||
+            !IsInfiniteLightLinked(scene.passRes, objId, 0u)) {
+            *outRes = res;
+            return;
+        }
         float sunPdf = 0.0f;
         const GpuSunDisk disk = *scene.sunDisk;
         Vec3f wi = SampleSunDisk(disk, uLightPos, &sunPdf);
@@ -397,6 +617,7 @@ PBRT_D void SampleNonBvhLightNEECore(const DeviceSceneView& scene, const Point3f
                 res.shadowOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, wi) : p;
                 res.tMax = kInfinity;
                 res.pdf = lightPdf;
+                res.packedShadowLight = PackShadowLinkLight(kShadowLightKindInfinite, 0u);
                 res.isDelta = false;
                 res.valid = true;
             }
@@ -415,7 +636,9 @@ PBRT_D void SampleNonBvhLightNEECore(const DeviceSceneView& scene, const Point3f
             SampleDirectionalIndex(scene.directionalCdf, scene.directionalCount, uDir);
         uint32_t pIdx = scene.directionalIndices[dirSlot];
         float dirPmf = scene.directionalPmf[dirSlot];
-        if (pIdx < scene.punctualLightCount && scene.punctualLights != nullptr) {
+        if (pIdx < scene.punctualLightCount && scene.punctualLights != nullptr &&
+            IsPunctualLightVisible(scene.passRes, pIdx, neeVisMask) &&
+            IsPunctualLightLinked(scene.passRes, objId, pIdx)) {
             const GpuPunctualLight pl = scene.punctualLights[pIdx];
             float lightPdf = scene.probDirectional * dirPmf;
             if ((Luminance(pl.colorIntensity) > 0.0f || pl.spdId >= 0) && lightPdf > 1e-10f) {
@@ -425,6 +648,7 @@ PBRT_D void SampleNonBvhLightNEECore(const DeviceSceneView& scene, const Point3f
                 res.shadowOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, dirWi) : p;
                 res.tMax = kInfinity;
                 res.pdf = lightPdf;
+                res.packedShadowLight = PackShadowLinkLight(kShadowLightKindPunctual, pIdx);
                 res.spdId = pl.spdId;
                 res.isDelta = true;
                 res.valid = true;
@@ -442,12 +666,12 @@ PBRT_D void SampleNonBvhLightNEECore(const DeviceSceneView& scene, const Point3f
     *outRes = res;
 }
 
-PBRT_D_NOINLINE void SampleUnifiedLightNEEOut(const DeviceSceneView& scene, const Point3f& p,
-                                              float errDist, const Normal3f& ng,
-                                              const Normal3f& nRef, bool hasNormal,
-                                              float uLightPick, const Vec2f& uLightPos,
-                                              bool spectralMode, float rayTime, float heroLambda,
-                                              UnifiedNeeSample* outRes) {
+PBRT_D_NOINLINE void
+SampleUnifiedLightNEEOut(const DeviceSceneView& scene, const Point3f& p, float errDist,
+                         const Normal3f& ng, const Normal3f& nRef, bool hasNormal, float uLightPick,
+                         const Vec2f& uLightPos, bool spectralMode, float rayTime, float heroLambda,
+                         UnifiedNeeSample* outRes, uint8_t neeVisMask = kVisAll,
+                         uint32_t objId = kNoLightLinkObjId) {
     bool hasBvh =
         (scene.lightNodeCount > 0u && scene.lightNodes != nullptr && scene.probLightBvh > 0.0f);
     float bvhStart = scene.probEnv + scene.probSunDisk;
@@ -459,12 +683,12 @@ PBRT_D_NOINLINE void SampleUnifiedLightNEEOut(const DeviceSceneView& scene, cons
             scene.lightNodes, scene.lights, scene.punctualLights, scene.lightAliasEntries,
             scene.lightAliasDescs, scene.textures, scene.textureCount, scene.lightNodeCount, p,
             errDist, ng, nRef, hasNormal, uBvh, uLightPos);
-        PackLightBvhNeeSample(scene, ls, spectralMode, &res);
+        PackLightBvhNeeSample(scene, ls, spectralMode, &res, neeVisMask, objId);
         *outRes = res;
         return;
     }
     SampleNonBvhLightNEECore(scene, p, errDist, ng, nRef, hasNormal, uLightPick, uLightPos,
-                             spectralMode, rayTime, heroLambda, outRes);
+                             spectralMode, rayTime, heroLambda, outRes, neeVisMask, objId);
 }
 
 PBRT_D UnifiedNeeSample SampleUnifiedLightNEE(const DeviceSceneView& scene, const Point3f& p,
@@ -472,10 +696,11 @@ PBRT_D UnifiedNeeSample SampleUnifiedLightNEE(const DeviceSceneView& scene, cons
                                               const Normal3f& nRef, bool hasNormal,
                                               float uLightPick, const Vec2f& uLightPos,
                                               bool spectralMode, float rayTime = 0.0f,
-                                              float heroLambda = 0.0f) {
+                                              float heroLambda = 0.0f, uint8_t neeVisMask = kVisAll,
+                                              uint32_t objId = kNoLightLinkObjId) {
     UnifiedNeeSample res{};
     SampleUnifiedLightNEEOut(scene, p, errDist, ng, nRef, hasNormal, uLightPick, uLightPos,
-                             spectralMode, rayTime, heroLambda, &res);
+                             spectralMode, rayTime, heroLambda, &res, neeVisMask, objId);
     return res;
 }
 
@@ -497,12 +722,13 @@ PBRT_D float4 ClampRadiance4(float4 c, float maxComp) {
     return c;
 }
 
-PBRT_D void PushNeeShadowSpectral4(const DeviceSceneView& scene,
-                                   const ShadowRayQueue::View& shadowQ, const UnifiedNeeSample& nee,
-                                   float4 beta4, float4 f4, float bsdfPdf, float geomFactor,
-                                   uint32_t surfDepth, float indirectClamp, uint32_t pix,
-                                   float rayTime, float heroLambda, const MediumStackRef& medRef) {
-    if ((!nee.isDelta && bsdfPdf <= 1e-6f) || MaxComponent4(f4) <= 0.0f) return;
+PBRT_D uint32_t PushNeeShadowSpectral4Slot(const DeviceSceneView& scene,
+                                           const ShadowRayQueue::View& shadowQ,
+                                           const UnifiedNeeSample& nee, float4 beta4, float4 f4,
+                                           float bsdfPdf, float geomFactor, uint32_t surfDepth,
+                                           float indirectClamp, uint32_t pix, float rayTime,
+                                           float heroLambda, const MediumStackRef& medRef) {
+    if ((!nee.isDelta && bsdfPdf <= 1e-6f) || MaxComponent4(f4) <= 0.0f) return 0xFFFFFFFFu;
     float misW = nee.isDelta ? 1.0f : PowerHeuristic(1, nee.pdf, 1, bsdfPdf);
     float4 rad4 = ResolveNeeRadiance4(scene, nee.radiance, nee.radianceW, nee.spdId,
                                       nee.hasTexScale, heroLambda);
@@ -510,23 +736,63 @@ PBRT_D void PushNeeShadowSpectral4(const DeviceSceneView& scene,
     if (surfDepth > 0u) ld4 = ClampRadiance4(ld4, indirectClamp);
     if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
         uint32_t shadowPix = (surfDepth == 0u) ? (pix | kShadowFlagDirect) : pix;
-        PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), BetaVec3(ld4), shadowPix,
-                      rayTime, heroLambda, ld4.w, medRef);
+        return PushShadowRaySlot(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), BetaVec3(ld4),
+                                 shadowPix, rayTime, heroLambda, ld4.w, medRef);
+    }
+    return 0xFFFFFFFFu;
+}
+
+PBRT_D void PushNeeShadowSpectral4(const DeviceSceneView& scene,
+                                   const ShadowRayQueue::View& shadowQ, const UnifiedNeeSample& nee,
+                                   float4 beta4, float4 f4, float bsdfPdf, float geomFactor,
+                                   uint32_t surfDepth, float indirectClamp, uint32_t pix,
+                                   float rayTime, float heroLambda, const MediumStackRef& medRef,
+                                   const GpuPassFilmView* passFilm = nullptr,
+                                   const uint32_t* pathStateArr = nullptr, uint32_t srcSlot = 0u,
+                                   uint8_t scatterSym = kLpeReflectDiffuse) {
+    uint32_t slot =
+        PushNeeShadowSpectral4Slot(scene, shadowQ, nee, beta4, f4, bsdfPdf, geomFactor, surfDepth,
+                                   indirectClamp, pix, rayTime, heroLambda, medRef);
+    if (slot != 0xFFFFFFFFu &&
+        (shadowQ.shadowLinkMask != nullptr || shadowQ.shadowPassTag != nullptr)) {
+        StoreShadowPassSidecarsDev(shadowQ.shadowLinkMask, shadowQ.shadowPassTag, slot,
+                                   scene.passRes, scene.infiniteLightCount, nee.packedShadowLight,
+                                   passFilm, pathStateArr, srcSlot, scatterSym);
     }
 }
 
-PBRT_D void PushNeeShadowRgb(const ShadowRayQueue::View& shadowQ, const UnifiedNeeSample& nee,
-                             const Vec3f& beta, const Vec3f& f, float bsdfPdf, float geomFactor,
-                             uint32_t surfDepth, float indirectClamp, uint32_t pix, float rayTime,
-                             float heroLambda, const MediumStackRef& medRef) {
-    if ((!nee.isDelta && bsdfPdf <= 1e-6f) || Luminance(f) <= 0.0f) return;
+PBRT_D uint32_t PushNeeShadowRgbSlot(const ShadowRayQueue::View& shadowQ,
+                                     const UnifiedNeeSample& nee, const Vec3f& beta, const Vec3f& f,
+                                     float bsdfPdf, float geomFactor, uint32_t surfDepth,
+                                     float indirectClamp, uint32_t pix, float rayTime,
+                                     float heroLambda, const MediumStackRef& medRef) {
+    if ((!nee.isDelta && bsdfPdf <= 1e-6f) || Luminance(f) <= 0.0f) return 0xFFFFFFFFu;
     float misW = nee.isDelta ? 1.0f : PowerHeuristic(1, nee.pdf, 1, bsdfPdf);
     Vec3f ld = beta * f * nee.radiance * (geomFactor * misW / nee.pdf);
     if (surfDepth > 0u) ld = ClampRadiance(ld, indirectClamp);
     if (IsFinite(ld) && Luminance(ld) > 0.0f) {
         uint32_t shadowPix = (surfDepth == 0u) ? (pix | kShadowFlagDirect) : pix;
-        PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), ld, shadowPix, rayTime,
-                      heroLambda, 0.0f, medRef);
+        return PushShadowRaySlot(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), ld, shadowPix,
+                                 rayTime, heroLambda, 0.0f, medRef);
+    }
+    return 0xFFFFFFFFu;
+}
+
+PBRT_D void PushNeeShadowRgb(const DeviceSceneView& scene, const ShadowRayQueue::View& shadowQ,
+                             const UnifiedNeeSample& nee, const Vec3f& beta, const Vec3f& f,
+                             float bsdfPdf, float geomFactor, uint32_t surfDepth,
+                             float indirectClamp, uint32_t pix, float rayTime, float heroLambda,
+                             const MediumStackRef& medRef,
+                             const GpuPassFilmView* passFilm = nullptr,
+                             const uint32_t* pathStateArr = nullptr, uint32_t srcSlot = 0u,
+                             uint8_t scatterSym = kLpeReflectDiffuse) {
+    uint32_t slot = PushNeeShadowRgbSlot(shadowQ, nee, beta, f, bsdfPdf, geomFactor, surfDepth,
+                                         indirectClamp, pix, rayTime, heroLambda, medRef);
+    if (slot != 0xFFFFFFFFu &&
+        (shadowQ.shadowLinkMask != nullptr || shadowQ.shadowPassTag != nullptr)) {
+        StoreShadowPassSidecarsDev(shadowQ.shadowLinkMask, shadowQ.shadowPassTag, slot,
+                                   scene.passRes, scene.infiniteLightCount, nee.packedShadowLight,
+                                   passFilm, pathStateArr, srcSlot, scatterSym);
     }
 }
 
@@ -534,20 +800,26 @@ PBRT_D void PushScalarNeeShadow(const DeviceSceneView& scene, const ShadowRayQue
                                 const Ray& shadowRay, const Vec3f& rad, float radW, int32_t spdId,
                                 bool hasTexScale, float4 beta4, float scalarW, bool applyClamp,
                                 float indirectClamp, uint32_t shadowPix, float rayTime,
-                                float heroLambda, const MediumStackRef& medRef) {
+                                float heroLambda, const MediumStackRef& medRef,
+                                uint32_t packedShadowLight = 0u,
+                                const GpuPassFilmView* passFilm = nullptr,
+                                uint32_t curPathState = 0u, uint8_t scatterSym = kLpeVolume) {
     if (heroLambda != 0.0f) {
         float4 rad4 = ResolveNeeRadiance4(scene, rad, radW, spdId, hasTexScale, heroLambda);
         float4 ld4 = Scale4(Mul4(beta4, rad4), scalarW);
         if (applyClamp) ld4 = ClampRadiance4(ld4, indirectClamp);
         if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
             PushShadowRay(shadowQ, shadowRay, BetaVec3(ld4), shadowPix, rayTime, heroLambda, ld4.w,
-                          medRef);
+                          medRef, curPathState, scene.passRes, scene.infiniteLightCount,
+                          packedShadowLight, passFilm, scatterSym);
         }
     } else {
         Vec3f ld = BetaVec3(beta4) * rad * scalarW;
         if (applyClamp) ld = ClampRadiance(ld, indirectClamp);
         if (IsFinite(ld) && Luminance(ld) > 0.0f) {
-            PushShadowRay(shadowQ, shadowRay, ld, shadowPix, rayTime, heroLambda, 0.0f, medRef);
+            PushShadowRay(shadowQ, shadowRay, ld, shadowPix, rayTime, heroLambda, 0.0f, medRef,
+                          curPathState, scene.passRes, scene.infiniteLightCount, packedShadowLight,
+                          passFilm, scatterSym);
         }
     }
 }
@@ -608,6 +880,49 @@ __device__ inline void ApplyToksvigRoughness(float toksvigVar, GpuMaterial* mat)
     if (toksvigVar <= 0.0f || mat == nullptr) return;
     mat->roughness = ApplyToksvigVarianceToRoughness(mat->roughness, toksvigVar);
     mat->roughnessV = ApplyToksvigVarianceToRoughness(mat->roughnessV, toksvigVar);
+}
+
+PBRT_D_NOINLINE void ApplyPathRegularizationDev(GpuMaterial* mat, uint32_t bounceCtrl,
+                                                const uint32_t* pathStateArr, uint32_t i) {
+    if (mat == nullptr || pathStateArr == nullptr) return;
+    ApplyPathRegularizationRoughness(&mat->roughness, &mat->roughnessV, &mat->clearcoatRoughness,
+                                     mat->clearcoat, bounceCtrl, pathStateArr[i]);
+}
+
+PBRT_HD uint32_t PackBounceAdvanceMeta(uint8_t nextVisMask, uint8_t lpeBounceSym,
+                                       bool isNonSpecBounce) {
+    return static_cast<uint32_t>(nextVisMask) | (static_cast<uint32_t>(lpeBounceSym) << 8u) |
+           (isNonSpecBounce ? (1u << 16u) : 0u);
+}
+
+PBRT_D_NOINLINE bool AdvancePathBounceStateDev(uint32_t bounceCtrl, const uint32_t* pathStateArr,
+                                               uint32_t i, uint32_t bounceMeta,
+                                               const GpuPassFilmView* passFilm,
+                                               uint32_t* nextPathStateOut) {
+    uint8_t nextVisMask = static_cast<uint8_t>(bounceMeta & 0xFFu);
+    uint8_t lpeBounceSym = static_cast<uint8_t>((bounceMeta >> 8u) & 0xFFu);
+    bool isNonSpecBounce = (bounceMeta & (1u << 16u)) != 0u;
+    uint32_t curPs = (pathStateArr != nullptr) ? pathStateArr[i] : 0u;
+    uint32_t nextPs = curPs;
+    if (!TryAdvancePathBounceState(bounceCtrl, curPs, nextVisMask, isNonSpecBounce, &nextPs)) {
+        return false;
+    }
+    if (passFilm != nullptr && (passFilm->passAovFlags & kPassAovLpe) != 0u &&
+        passFilm->lpeDfa != nullptr) {
+        uint8_t nextLpe = StepLpeDfa(passFilm->lpeDfa, UnpackLpeState(curPs), lpeBounceSym);
+        nextPs = WithLpeState(nextPs, nextLpe);
+    }
+    if (nextPathStateOut != nullptr) {
+        *nextPathStateOut = nextPs;
+    }
+    return true;
+}
+
+__device__ inline void ApplyPathRegularization(GpuMaterial* mat, uint32_t bounceCtrl,
+                                               uint32_t curPathState) {
+    if (mat == nullptr) return;
+    ApplyPathRegularizationRoughness(&mat->roughness, &mat->roughnessV, &mat->clearcoatRoughness,
+                                     mat->clearcoat, bounceCtrl, curPathState);
 }
 
 PBRT_D_NOINLINE float ApplySurfaceNormalAndBump(const DeviceSceneView& scene,
@@ -861,6 +1176,8 @@ struct FilmEmitView {
     float* directG = nullptr;
     float* directB = nullptr;
     const float* curFilterWeight = nullptr;
+    const GpuPassFilmView* passFilm = nullptr;
+    uint8_t curLpeState = 0u;
 };
 
 PBRT_D_NOINLINE void EmitEvaluatedColorRadiance(const DeviceSceneView& scene, const Vec3f& emitCol,
@@ -878,6 +1195,11 @@ PBRT_D_NOINLINE void EmitEvaluatedColorRadiance(const DeviceSceneView& scene, co
     float fw = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
     AddFilmRadiancePtrs(fw, film.accumR, film.accumG, film.accumB, film.directR, film.directG,
                         film.directB, pix, c, depth == 0u);
+    if (film.passFilm != nullptr &&
+        (film.passFilm->passAovFlags & (kPassAovLightGroups | kPassAovLpe)) != 0u) {
+        DepositPassRadianceFromPathDev(film.passFilm, fw, pix, c, film.curLpeState, kLpeLightArea,
+                                       0u);
+    }
 }
 
 PBRT_D_NOINLINE void EmitMaterialSurfaceRadianceImpl(const DeviceSceneView& scene,
@@ -894,14 +1216,14 @@ PBRT_D_NOINLINE void EmitMaterialSurfaceRadianceImpl(const DeviceSceneView& scen
     EmitEvaluatedColorRadiance(scene, emitCol, beta, betaW, heroLambda, depth, pix, film);
 }
 
-__device__ inline void EmitMaterialSurfaceRadiance(const DeviceSceneView& scene,
-                                                   const GpuMaterial& mat,
-                                                   const GpuMaterialExt* matExtPtr, Vec2f uv,
-                                                   float4 uvGrad, Vec3f beta, float betaW,
-                                                   float heroLambda, uint32_t depth, uint32_t pix,
-                                                   const FilmBuffer::View& film) {
-    FilmEmitView ev{film.accumR,  film.accumG,  film.accumB,         film.directR,
-                    film.directG, film.directB, film.curFilterWeight};
+__device__ inline void
+EmitMaterialSurfaceRadiance(const DeviceSceneView& scene, const GpuMaterial& mat,
+                            const GpuMaterialExt* matExtPtr, Vec2f uv, float4 uvGrad, Vec3f beta,
+                            float betaW, float heroLambda, uint32_t depth, uint32_t pix,
+                            const FilmBuffer::View& film, uint32_t curPathState = 0u) {
+    FilmEmitView ev{film.accumR,          film.accumG,   film.accumB,
+                    film.directR,         film.directG,  film.directB,
+                    film.curFilterWeight, film.passFilm, UnpackLpeState(curPathState)};
     EmitMaterialSurfaceRadianceImpl(scene, mat, matExtPtr, uv, uvGrad, beta, betaW, heroLambda,
                                     depth, pix, ev);
 }
@@ -931,13 +1253,13 @@ EmitProceduralOrMaterialRadianceImpl(const DeviceSceneView& scene, const GpuMate
     EmitEvaluatedColorRadiance(scene, emitCol, beta, betaW, heroLambda, depth, pix, film);
 }
 
-__device__ inline void
-EmitProceduralOrMaterialRadiance(const DeviceSceneView& scene, const GpuMaterial& mat,
-                                 const GpuMaterialExt* matExtPtr, const Vec3f& procEmit, Vec2f uv,
-                                 float4 uvGrad, Vec3f beta, float betaW, float heroLambda,
-                                 uint32_t depth, uint32_t pix, const FilmBuffer::View& film) {
-    FilmEmitView ev{film.accumR,  film.accumG,  film.accumB,         film.directR,
-                    film.directG, film.directB, film.curFilterWeight};
+__device__ inline void EmitProceduralOrMaterialRadiance(
+    const DeviceSceneView& scene, const GpuMaterial& mat, const GpuMaterialExt* matExtPtr,
+    const Vec3f& procEmit, Vec2f uv, float4 uvGrad, Vec3f beta, float betaW, float heroLambda,
+    uint32_t depth, uint32_t pix, const FilmBuffer::View& film, uint32_t curPathState = 0u) {
+    FilmEmitView ev{film.accumR,          film.accumG,   film.accumB,
+                    film.directR,         film.directG,  film.directB,
+                    film.curFilterWeight, film.passFilm, UnpackLpeState(curPathState)};
     EmitProceduralOrMaterialRadianceImpl(scene, mat, matExtPtr, procEmit, uv, uvGrad, beta, betaW,
                                          heroLambda, depth, pix, ev);
 }
@@ -945,9 +1267,11 @@ EmitProceduralOrMaterialRadiance(const DeviceSceneView& scene, const GpuMaterial
 __device__ inline void EmitEvaluatedColorRadiance(const DeviceSceneView& scene,
                                                   const Vec3f& emitCol, Vec3f beta, float betaW,
                                                   float heroLambda, uint32_t depth, uint32_t pix,
-                                                  const FilmBuffer::View& film) {
-    FilmEmitView ev{film.accumR,  film.accumG,  film.accumB,         film.directR,
-                    film.directG, film.directB, film.curFilterWeight};
+                                                  const FilmBuffer::View& film,
+                                                  uint32_t curPathState = 0u) {
+    FilmEmitView ev{film.accumR,          film.accumG,   film.accumB,
+                    film.directR,         film.directG,  film.directB,
+                    film.curFilterWeight, film.passFilm, UnpackLpeState(curPathState)};
     EmitEvaluatedColorRadiance(scene, emitCol, beta, betaW, heroLambda, depth, pix, ev);
 }
 
@@ -970,9 +1294,10 @@ PBRT_D void PushPassThroughInterfaceRay(
     float coneW = (q.coneWidth != nullptr) ? q.coneWidth[i] : 0.0f;
     float coneS = (q.coneSpread != nullptr) ? q.coneSpread[i] : 0.0f;
     float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
+    uint32_t curPathState = (q.pathState != nullptr) ? q.pathState[i] : 0u;
     uint32_t dstIdx = PushNextRay(nextRays, Ray(nextOrig, -wo, kInfinity), beta, ns, 1.0f, pix,
                                   ifaceFlags, nextStack, IncrementPassThroughCount(depthState),
-                                  coneW, coneS, rayTime, heroLambda, betaW);
+                                  coneW, coneS, rayTime, heroLambda, betaW, curPathState);
     if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
         CopyRayDiffSlotDev(nextRays.rayDiff, dstIdx, q.rayDiff, i);
     }
@@ -1027,6 +1352,118 @@ PBRT_D bool ResolveShadingDielectricInterface(
     return true;
 }
 
+PBRT_D Vec3f EvalInfiniteLightsForShadowCatcher(const DeviceSceneView& scene, const Vec3f& dir) {
+    Vec3f bg(0.0f);
+    if (scene.infiniteLights != nullptr && scene.infiniteLightCount > 0u) {
+        if (scene.passRes != nullptr && (scene.passRes->passFlags & kPassFlagHasLightVis) != 0u) {
+            for (uint32_t k = 0u; k < scene.infiniteLightCount; ++k) {
+                if (IsInfiniteLightVisible(scene.passRes, k, kVisCamera)) {
+                    bg += EvalSingleInfiniteLight(scene.infiniteLights[k], dir);
+                }
+            }
+        } else {
+            bg = EvalAllInfiniteLightsList(scene.infiniteLights, scene.infiniteLightCount, dir);
+        }
+    }
+    if (scene.sunDisk != nullptr && scene.sunDisk->enabled != 0u &&
+        IsInfiniteLightVisible(scene.passRes, 0u, kVisCamera)) {
+        bg += EvalSunDiskRadiance(*scene.sunDisk, dir);
+    }
+    return bg;
+}
+
+PBRT_D void ShadePrimaryShadowCatcherDev(const DeviceSceneView& scene,
+                                         const MaterialEvalQueue::View& q, uint32_t i,
+                                         uint32_t depth, uint32_t sampleIdx,
+                                         const ShadowRayQueue::View& shadowQ,
+                                         const FilmBuffer::View& film) {
+    uint32_t pix = q.pixelIdx[i];
+    uint32_t matId = q.matIdFlags[i] & kMatIdMask;
+    const GpuMaterial mat = scene.materials[matId];
+    Point3f p(q.px[i], q.py[i], q.pz[i]);
+    float errDist = q.errDist[i];
+    Vec3f wo = DecodeOctUnit(q.woOct[i]);
+    Normal3f ng = DecodeOctUnit(q.ngOct[i]);
+    Normal3f ns = DecodeOctUnit(q.nsOct[i]);
+    if (Dot(ng, wo) < 0.0f) ng = -ng;
+    if (Dot(ns, wo) < 0.0f) ns = -ns;
+
+    FilmBuffer::View filmCopy = film;
+    AccumulatePrimaryMaterialAov(filmCopy, pix, mat.albedo, ns, wo, mat.roughness, mat.metallic);
+
+    const GpuPassFilmView* pf = film.passFilm;
+    if (pf == nullptr || (pf->passAovFlags & kPassAovShadowCatcher) == 0u ||
+        pf->scSamples == nullptr) {
+        return;
+    }
+#if defined(__CUDA_ARCH__)
+    atomicAdd(&pf->scSamples[pix], 1u);
+#endif
+
+    Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
+    float betaW = (q.betaW != nullptr) ? q.betaW[i] : 0.0f;
+    float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
+    float4 beta4 = MakeBeta4(beta, betaW);
+
+    Vec3f bgRaw = EvalInfiniteLightsForShadowCatcher(scene, -wo);
+    if (MaxComponent(bgRaw) > 0.0f) {
+        Vec3f bgRgb(0.0f);
+        if (heroLambda != 0.0f) {
+            float4 bg4 = EvalRgbOrSpd4(scene, bgRaw, -1, heroLambda);
+            bgRgb = SpectralToLinearRGB4(Mul4(beta4, bg4), heroLambda);
+        } else {
+            bgRgb = beta * bgRaw;
+        }
+        if (IsFinite(bgRgb)) {
+            AtomicAddRgbChannel(pf->scBgR, pf->scBgG, pf->scBgB, pix, bgRgb);
+        }
+    }
+
+    if (!SceneHasAnyLight(scene)) return;
+
+    uint32_t basePair = 4u + depth * 8u;
+    uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
+    uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
+    Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
+    float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
+    float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
+    uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
+
+    UnifiedNeeSample nee =
+        SampleUnifiedLightNEE(scene, p, errDist, ng, ns, true, uLightPick, uLightPos,
+                              heroLambda != 0.0f, rayTime, heroLambda, kVisDiffuse, objId);
+    if (!nee.valid) return;
+
+    float cosSurf = Dot(ns, nee.wi);
+    if (cosSurf <= 0.0f) return;
+    float stTerm = ShadowTerminatorTerm(ng, ns, nee.wi);
+    float geomW = cosSurf * stTerm * kInvPi / fmaxf(1e-10f, nee.pdf);
+    MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
+
+    if (heroLambda != 0.0f) {
+        float4 rad4 = ResolveNeeRadiance4(scene, nee.radiance, nee.radianceW, nee.spdId,
+                                          nee.hasTexScale, heroLambda);
+        float4 ld4 = Scale4(Mul4(beta4, rad4), geomW);
+        if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
+            Vec3f unoccRgb = SpectralToLinearRGB4(ld4, heroLambda);
+            if (IsFinite(unoccRgb)) {
+                AtomicAddRgbChannel(pf->scUnoccR, pf->scUnoccG, pf->scUnoccB, pix, unoccRgb);
+            }
+            PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), BetaVec3(ld4),
+                          pix | kShadowFlagShadowCatcher, rayTime, heroLambda, ld4.w, medRef, 0u,
+                          scene.passRes, scene.infiniteLightCount, nee.packedShadowLight);
+        }
+    } else {
+        Vec3f ld = beta * nee.radiance * geomW;
+        if (IsFinite(ld) && Luminance(ld) > 0.0f) {
+            AtomicAddRgbChannel(pf->scUnoccR, pf->scUnoccG, pf->scUnoccB, pix, ld);
+            PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), ld,
+                          pix | kShadowFlagShadowCatcher, rayTime, heroLambda, 0.0f, medRef, 0u,
+                          scene.passRes, scene.infiniteLightCount, nee.packedShadowLight);
+        }
+    }
+}
+
 PBRT_D uint32_t PushDielectricBounceRay(
     const DeviceSceneView& scene, const MaterialEvalQueue::View& q, uint32_t i,
     const RayQueue::View& nextRays, const MediumStackRef& medRef, const Ray& nextRay,
@@ -1034,7 +1471,8 @@ PBRT_D uint32_t PushDielectricBounceRay(
     uint32_t nextFlags, uint32_t nextDepthState, float coneWidth, float outSpread, float rayTime,
     float heroLambda, bool isTransDielectric, bool isTransmission, bool isDelta,
     uint32_t transMatId, uint32_t transMatFlags, float transMatEta, bool enteringGlass,
-    float etaIOver, float etaTOver, float* diffEtaOut, uint32_t* diffFlagsOut) {
+    float etaIOver, float etaTOver, float* diffEtaOut, uint32_t* diffFlagsOut,
+    uint32_t nextPathState = 0u, uint32_t prevObjId = kNoLightLinkObjId) {
     float diffEta = 1.0f;
     uint32_t diffFlags = isDelta ? kRayDiffFlagDelta : 0u;
     uint32_t dstIdx = 0xFFFFFFFFu;
@@ -1051,14 +1489,16 @@ PBRT_D uint32_t PushDielectricBounceRay(
             diffFlags = kRayDiffFlagDelta | kRayDiffFlagTransmission;
         }
         dstIdx = PushNextRay(nextRays, nextRay, outBeta, ns, outPrevPdf, pix, nextFlags, outStack,
-                             nextDepthState, coneWidth, outSpread, rayTime, heroLambda, outBetaW);
+                             nextDepthState, coneWidth, outSpread, rayTime, heroLambda, outBetaW,
+                             nextPathState, prevObjId);
     } else {
         if (isTransDielectric && isDelta && isTransmission &&
             (transMatFlags & kMatFlagThinWalled) != 0u) {
             diffFlags = kRayDiffFlagPassThrough;
         }
         dstIdx = PushNextRay(nextRays, nextRay, outBeta, ns, outPrevPdf, pix, nextFlags, medRef,
-                             nextDepthState, coneWidth, outSpread, rayTime, heroLambda, outBetaW);
+                             nextDepthState, coneWidth, outSpread, rayTime, heroLambda, outBetaW,
+                             nextPathState, prevObjId);
     }
     if (diffEtaOut != nullptr) *diffEtaOut = diffEta;
     if (diffFlagsOut != nullptr) *diffFlagsOut = diffFlags;

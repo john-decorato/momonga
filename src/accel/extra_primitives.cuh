@@ -3,6 +3,7 @@
 #include "accel/bvh_common.cuh"
 #include "core/math.cuh"
 #include "core/quaternion.cuh"
+#include "gpu/pass_resources.cuh"
 
 #include <cstdint>
 
@@ -1374,11 +1375,39 @@ struct ExtraPrimClosestResult {
     uint32_t primRef;
 };
 
-PBRT_HD_NOINLINE ExtraPrimClosestResult IntersectExtraPrimitivesClosestBVH(
-    const Ray& ray, float rayTime, const GpuExtraPrimResources* res, uint32_t visMask = 0xFFu) {
+PBRT_HD uint32_t GetExtraPrimObjectId(const GpuExtraPrimResources* res, uint32_t kind,
+                                      uint32_t idx) {
+    if (res == nullptr) return 0u;
+    if (kind == kExtraKindSphere) {
+        if (res->spheres != nullptr && idx < res->sphereCount) {
+            return res->spheres[idx].matId + 1u;
+        }
+    } else if (kind == kExtraKindCurve) {
+        if (res->curves != nullptr && idx < res->curveCount) {
+            if (res->curveExts != nullptr && idx < res->curveExtCount &&
+                res->curveExts[idx].objectId != 0u) {
+                return res->curveExts[idx].objectId;
+            }
+            return res->curves[idx].matId + 1u;
+        }
+    } else if (kind == kExtraKindAnalytic) {
+        if (res->analyticPrims != nullptr && idx < res->analyticPrimCount) {
+            uint32_t oid = res->analyticPrims[idx].objectId;
+            return (oid != 0u) ? oid : (res->analyticPrims[idx].matId + 1u);
+        }
+    }
+    return 0u;
+}
+
+template <bool kShadowLink>
+PBRT_HD ExtraPrimClosestResult IntersectExtraPrimitivesClosestBVHImpl(
+    const Ray& ray, float rayTime, const GpuExtraPrimResources* res, uint32_t visMask,
+    const GpuPassResources* passRes, uint64_t shadowLinkMask) {
     ExtraPrimClosestResult out{ray.tMax, 0xFFFFFFFFu};
     if (res == nullptr) return out;
     Ray activeRay = ray;
+    bool checkShadowLinks =
+        kShadowLink && (passRes != nullptr && (passRes->passFlags & kPassFlagHasShadowLinks) != 0u);
 
     if (res->bvhNodes != nullptr && res->bvhPrimRefs != nullptr && res->bvhNodeCount > 0u) {
         Vec3f invD = ExtraSafeInvDir(activeRay.d);
@@ -1404,6 +1433,17 @@ PBRT_HD_NOINLINE ExtraPrimClosestResult IntersectExtraPrimitivesClosestBVH(
                     uint32_t ref = res->bvhPrimRefs[start + i];
                     uint32_t kind = UnpackExtraPrimKind(ref);
                     uint32_t idx = UnpackExtraPrimIdx(ref);
+                    if constexpr (kShadowLink) {
+                        if (checkShadowLinks &&
+                            !IsObjectShadowLinked(passRes, GetExtraPrimObjectId(res, kind, idx),
+                                                  shadowLinkMask)) {
+                            continue;
+                        }
+                    } else {
+                        (void)checkShadowLinks;
+                        (void)passRes;
+                        (void)shadowLinkMask;
+                    }
                     float candT = -1.0f;
                     if (kind == kExtraKindSphere) {
                         if (res->spheres != nullptr && idx < res->sphereCount &&
@@ -1499,6 +1539,19 @@ PBRT_HD_NOINLINE ExtraPrimClosestResult IntersectExtraPrimitivesClosestBVH(
     return out;
 }
 
+PBRT_HD_NOINLINE ExtraPrimClosestResult IntersectExtraPrimitivesClosestBVH(
+    const Ray& ray, float rayTime, const GpuExtraPrimResources* res, uint32_t visMask = 0xFFu) {
+    return IntersectExtraPrimitivesClosestBVHImpl<false>(ray, rayTime, res, visMask, nullptr,
+                                                         kDefaultLinkMask);
+}
+
+PBRT_HD_NOINLINE ExtraPrimClosestResult IntersectExtraPrimitivesClosestShadowLinkBVH(
+    const Ray& ray, float rayTime, const GpuExtraPrimResources* res, uint32_t visMask,
+    const GpuPassResources* passRes, uint64_t shadowLinkMask) {
+    return IntersectExtraPrimitivesClosestBVHImpl<true>(ray, rayTime, res, visMask, passRes,
+                                                        shadowLinkMask);
+}
+
 #if !defined(__CUDA_ARCH__)
 inline bool IntersectExtraPrimitivesClosestBVHHost(const Ray& ray, float rayTime,
                                                    const GpuExtraPrimResources* res, float* outT,
@@ -1579,10 +1632,14 @@ inline bool IntersectExtraPrimitivesClosestBVHHost(const Ray& ray, float rayTime
 }
 #endif
 
-PBRT_HD_NOINLINE bool OccludedExtraPrimitivesBVH(const Ray& ray, float rayTime,
-                                                 const GpuExtraPrimResources* res,
-                                                 uint32_t visMask = 0xFFu) {
+template <bool kShadowLink>
+PBRT_HD bool OccludedExtraPrimitivesBVHImpl(const Ray& ray, float rayTime,
+                                            const GpuExtraPrimResources* res, uint32_t visMask,
+                                            const GpuPassResources* passRes,
+                                            uint64_t shadowLinkMask) {
     if (res == nullptr) return false;
+    bool checkShadowLinks =
+        kShadowLink && (passRes != nullptr && (passRes->passFlags & kPassFlagHasShadowLinks) != 0u);
     if (res->bvhNodes != nullptr && res->bvhPrimRefs != nullptr && res->bvhNodeCount > 0u) {
         Vec3f invD = ExtraSafeInvDir(ray.d);
         if (!IntersectExtraBvhNodeBox(res->bvhNodes[0], ray.o, invD, ray.tMax, nullptr)) {
@@ -1598,9 +1655,22 @@ PBRT_HD_NOINLINE bool OccludedExtraPrimitivesBVH(const Ray& ray, float rayTime,
                 uint32_t count = node.PrimCount();
                 uint32_t start = node.leftOrStart;
                 for (uint32_t i = 0u; i < count; ++i) {
+                    uint32_t ref = res->bvhPrimRefs[start + i];
+                    if constexpr (kShadowLink) {
+                        if (checkShadowLinks) {
+                            uint32_t hitObjId = GetExtraPrimObjectId(res, UnpackExtraPrimKind(ref),
+                                                                     UnpackExtraPrimIdx(ref));
+                            if (!IsObjectShadowLinked(passRes, hitObjId, shadowLinkMask)) {
+                                continue;
+                            }
+                        }
+                    } else {
+                        (void)checkShadowLinks;
+                        (void)passRes;
+                        (void)shadowLinkMask;
+                    }
                     if (IntersectExtraPrimRefMode<ExtraPrimEvalMode::kAnyHit>(
-                            ray, rayTime, res->bvhPrimRefs[start + i], res, nullptr, nullptr,
-                            visMask)) {
+                            ray, rayTime, ref, res, nullptr, nullptr, visMask)) {
                         return true;
                     }
                 }
@@ -1646,6 +1716,22 @@ PBRT_HD_NOINLINE bool OccludedExtraPrimitivesBVH(const Ray& ray, float rayTime,
     }
 #endif
     return false;
+}
+
+PBRT_HD_NOINLINE bool OccludedExtraPrimitivesBVH(const Ray& ray, float rayTime,
+                                                 const GpuExtraPrimResources* res,
+                                                 uint32_t visMask = 0xFFu) {
+    return OccludedExtraPrimitivesBVHImpl<false>(ray, rayTime, res, visMask, nullptr,
+                                                 kDefaultLinkMask);
+}
+
+PBRT_HD_NOINLINE bool OccludedExtraPrimitivesShadowLinkBVH(const Ray& ray, float rayTime,
+                                                           const GpuExtraPrimResources* res,
+                                                           uint32_t visMask,
+                                                           const GpuPassResources* passRes,
+                                                           uint64_t shadowLinkMask) {
+    return OccludedExtraPrimitivesBVHImpl<true>(ray, rayTime, res, visMask, passRes,
+                                                shadowLinkMask);
 }
 
 PBRT_HD_NOINLINE bool IntersectExtraPrimitivesSssBVH(const Ray& ray, float rayTime,

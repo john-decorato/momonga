@@ -145,6 +145,9 @@ uint32_t PackGpuInstanceFlags(const HostInstanceDesc& desc) {
     if (desc.visibilityMask != kVisAll) {
         flags |= PackInstanceVisMask(desc.visibilityMask);
     }
+    if (desc.isStaticMesh) {
+        flags |= kInstFlagStaticMesh;
+    }
     return flags;
 }
 
@@ -166,7 +169,9 @@ CollectAllTwoLevelInstances(const std::vector<HostInstanceDesc>& instances, bool
                             uint32_t userBlasCount) {
     std::vector<HostInstanceDesc> allInstances = instances;
     if (hasStaticMesh) {
-        allInstances.push_back(HostInstanceDesc{userBlasCount, Mat4f::Identity()});
+        HostInstanceDesc staticInst{userBlasCount, Mat4f::Identity()};
+        staticInst.isStaticMesh = true;
+        allInstances.push_back(staticInst);
     }
     return allInstances;
 }
