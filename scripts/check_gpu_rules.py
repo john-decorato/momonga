@@ -27,6 +27,7 @@ HEADLESS_ONLY_CLI_FIELDS = {
     "launch",
     "headless",
     "benchmark",
+    "bench",
     "hasDenoiseFlag",
     "hasRestirFlag",
     "filterRadiusSpecified",

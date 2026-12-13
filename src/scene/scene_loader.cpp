@@ -376,7 +376,8 @@ void FinalizeLoadedScene(SceneData* outScene) {
     }
 }
 
-void ApplyCameraCliOverrides(const CameraCliOverrides& opt, CameraParams* cam) {
+void ApplyCameraCliOverrides(const CameraCliOverrides& opt, CameraParams* cam, uint32_t renderWidth,
+                             uint32_t renderHeight) {
     if (cam == nullptr) return;
     if (opt.camPos.has_value()) {
         cam->position = Point3f(opt.camPos->x, opt.camPos->y, opt.camPos->z);
@@ -406,6 +407,9 @@ void ApplyCameraCliOverrides(const CameraCliOverrides& opt, CameraParams* cam) {
     if (opt.apertureBlades > 0) {
         cam->apertureBlades = opt.apertureBlades;
     }
+    if (opt.apertureRotationDeg.has_value()) {
+        cam->apertureRotation = Radians(*opt.apertureRotationDeg);
+    }
     if (opt.vignetteStrength > 0.0f) {
         cam->vignetteStrength = opt.vignetteStrength;
     }
@@ -424,6 +428,19 @@ void ApplyCameraCliOverrides(const CameraCliOverrides& opt, CameraParams* cam) {
     }
     if (opt.sensorWidthMm.has_value()) {
         cam->sensorWidthMm = *opt.sensorWidthMm;
+    }
+    if (opt.focalLengthMm.has_value()) {
+        cam->focalLengthMm = std::max(1.0f, *opt.focalLengthMm);
+        if (!opt.camFov.has_value()) {
+            const float aspect =
+                (renderWidth > 0u && renderHeight > 0u)
+                    ? (static_cast<float>(renderWidth) / static_cast<float>(renderHeight))
+                    : 1.5f;
+            const float sensorH = std::max(1.0f, cam->sensorWidthMm) / std::max(0.1f, aspect);
+            cam->vfovDeg =
+                Clamp(2.0f * std::atan((0.5f * sensorH) / cam->focalLengthMm) * (180.0f / kPi),
+                      1.0f, 179.0f);
+        }
     }
     if (!opt.apertureMapPath.empty()) {
         cam->apertureMapPath = opt.apertureMapPath;
@@ -1723,7 +1740,8 @@ bool LoadAndPrepareScene(const SceneSessionLoadParams& params, PreparedSceneSess
             }
         }
     }
-    ApplyCameraCliOverrides(params.camera, &out->scene.ActiveCamera());
+    ApplyCameraCliOverrides(params.camera, &out->scene.ActiveCamera(), out->renderWidth,
+                            out->renderHeight);
 
     if (outPreSubdivSnapshot != nullptr) {
         *outPreSubdivSnapshot = out->scene;

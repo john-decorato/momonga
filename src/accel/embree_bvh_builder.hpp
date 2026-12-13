@@ -80,6 +80,8 @@ public:
                              cudaStream_t stream = nullptr);
     bool BuildFlatLBVHGPU(const HostTriangleMesh& mesh, cudaStream_t stream = nullptr);
     bool RefitTLAS(const std::vector<HostInstanceDesc>& instances);
+    bool SyncTriShading(const HostTriangleMesh& staticMesh,
+                        const std::vector<HostTriangleMesh>& blasMeshes);
     bool SyncHostMirrorsFromDevice(cudaStream_t stream = nullptr);
     void UploadPrebuilt(CWBVHData&& data);
     void UploadPrebuiltTwoLevel(TwoLevelCWBVHData&& data);

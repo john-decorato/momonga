@@ -1,0 +1,956 @@
+#include "core/enum_descriptors.hpp"
+#include "core/io_utils.hpp"
+#include "core/math.cuh"
+#include "display/benchmark_harness.hpp"
+#include "display/preview_window.hpp"
+#include "display/viewport_ux.hpp"
+#include "scene/scene_loader.hpp"
+#include "test_harness.hpp"
+
+#include <cctype>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <filesystem>
+#include <limits>
+#include <map>
+#include <string>
+#include <vector>
+
+namespace pbrt_tests {
+
+namespace {
+
+bool ParseCsvLines(const std::string& text, std::vector<std::vector<std::string>>* outRows) {
+    if (outRows == nullptr) return false;
+    outRows->clear();
+    std::vector<std::string> row;
+    std::string field;
+    bool inQuotes = false;
+    bool atFieldStart = true;
+
+    for (size_t i = 0u; i < text.size(); ++i) {
+        const char ch = text[i];
+        if (inQuotes) {
+            if (ch == '"') {
+                if (i + 1u < text.size() && text[i + 1u] == '"') {
+                    field.push_back('"');
+                    ++i;
+                } else {
+                    inQuotes = false;
+                }
+            } else {
+                field.push_back(ch);
+            }
+        } else {
+            if (atFieldStart && ch == '"') {
+                inQuotes = true;
+                atFieldStart = false;
+            } else if (ch == ',') {
+                row.push_back(field);
+                field.clear();
+                atFieldStart = true;
+            } else if (ch == '\n') {
+                row.push_back(field);
+                field.clear();
+                outRows->push_back(row);
+                row.clear();
+                atFieldStart = true;
+            } else if (ch != '\r') {
+                field.push_back(ch);
+                atFieldStart = false;
+            }
+        }
+    }
+    if (inQuotes) return false;
+    if (!atFieldStart || !field.empty() || !row.empty()) {
+        row.push_back(field);
+        outRows->push_back(row);
+    }
+    return true;
+}
+
+struct JsonValue {
+    enum class Kind { kNull, kBool, kNumber, kString, kArray, kObject };
+    Kind kind = Kind::kNull;
+    bool boolVal = false;
+    double numVal = 0.0;
+    std::string strVal;
+    std::vector<JsonValue> arrVal;
+    std::map<std::string, JsonValue> objVal;
+};
+
+class StrictJsonParser {
+public:
+    explicit StrictJsonParser(const std::string& src) : src_(src) {}
+
+    bool ParseRoot(JsonValue* out) {
+        SkipWs();
+        if (!ParseValue(out)) return false;
+        SkipWs();
+        return pos_ == src_.size();
+    }
+
+private:
+    const std::string& src_;
+    size_t pos_ = 0u;
+
+    void SkipWs() {
+        while (pos_ < src_.size() && (src_[pos_] == ' ' || src_[pos_] == '\t' ||
+                                      src_[pos_] == '\n' || src_[pos_] == '\r')) {
+            ++pos_;
+        }
+    }
+
+    bool ParseValue(JsonValue* out) {
+        SkipWs();
+        if (pos_ >= src_.size()) return false;
+        const char c = src_[pos_];
+        if (c == '{') return ParseObject(out);
+        if (c == '[') return ParseArray(out);
+        if (c == '"') {
+            out->kind = JsonValue::Kind::kString;
+            return ParseString(&out->strVal);
+        }
+        if (c == 't' && src_.compare(pos_, 4u, "true") == 0) {
+            pos_ += 4u;
+            out->kind = JsonValue::Kind::kBool;
+            out->boolVal = true;
+            return true;
+        }
+        if (c == 'f' && src_.compare(pos_, 5u, "false") == 0) {
+            pos_ += 5u;
+            out->kind = JsonValue::Kind::kBool;
+            out->boolVal = false;
+            return true;
+        }
+        if (c == 'n' && src_.compare(pos_, 4u, "null") == 0) {
+            pos_ += 4u;
+            out->kind = JsonValue::Kind::kNull;
+            return true;
+        }
+        return ParseNumber(out);
+    }
+
+    bool ParseString(std::string* out) {
+        if (pos_ >= src_.size() || src_[pos_] != '"') return false;
+        ++pos_;
+        out->clear();
+        while (pos_ < src_.size()) {
+            const char c = src_[pos_++];
+            if (c == '"') return true;
+            if (static_cast<unsigned char>(c) < 0x20u) return false;
+            if (c == '\\') {
+                if (pos_ >= src_.size()) return false;
+                const char esc = src_[pos_++];
+                switch (esc) {
+                case '"':
+                    out->push_back('"');
+                    break;
+                case '\\':
+                    out->push_back('\\');
+                    break;
+                case '/':
+                    out->push_back('/');
+                    break;
+                case 'b':
+                    out->push_back('\b');
+                    break;
+                case 'f':
+                    out->push_back('\f');
+                    break;
+                case 'n':
+                    out->push_back('\n');
+                    break;
+                case 'r':
+                    out->push_back('\r');
+                    break;
+                case 't':
+                    out->push_back('\t');
+                    break;
+                case 'u': {
+                    if (pos_ + 4u > src_.size()) return false;
+                    unsigned int code = 0u;
+                    for (int k = 0; k < 4; ++k) {
+                        const char h = src_[pos_++];
+                        if (!std::isxdigit(static_cast<unsigned char>(h))) return false;
+                        code <<= 4u;
+                        if (h >= '0' && h <= '9')
+                            code |= static_cast<unsigned int>(h - '0');
+                        else if (h >= 'a' && h <= 'f')
+                            code |= static_cast<unsigned int>(h - 'a' + 10);
+                        else
+                            code |= static_cast<unsigned int>(h - 'A' + 10);
+                    }
+                    if (code < 0x80u) out->push_back(static_cast<char>(code));
+                    break;
+                }
+                default:
+                    return false;
+                }
+            } else {
+                out->push_back(c);
+            }
+        }
+        return false;
+    }
+
+    bool ParseNumber(JsonValue* out) {
+        const char* start = src_.c_str() + pos_;
+        char* endPtr = nullptr;
+        const double val = std::strtod(start, &endPtr);
+        if (endPtr == start || !std::isfinite(val)) return false;
+        pos_ = static_cast<size_t>(endPtr - src_.c_str());
+        out->kind = JsonValue::Kind::kNumber;
+        out->numVal = val;
+        return true;
+    }
+
+    bool ParseArray(JsonValue* out) {
+        ++pos_;
+        out->kind = JsonValue::Kind::kArray;
+        out->arrVal.clear();
+        SkipWs();
+        if (pos_ < src_.size() && src_[pos_] == ']') {
+            ++pos_;
+            return true;
+        }
+        while (pos_ < src_.size()) {
+            JsonValue elem;
+            if (!ParseValue(&elem)) return false;
+            out->arrVal.push_back(std::move(elem));
+            SkipWs();
+            if (pos_ >= src_.size()) return false;
+            if (src_[pos_] == ']') {
+                ++pos_;
+                return true;
+            }
+            if (src_[pos_] != ',') return false;
+            ++pos_;
+        }
+        return false;
+    }
+
+    bool ParseObject(JsonValue* out) {
+        ++pos_;
+        out->kind = JsonValue::Kind::kObject;
+        out->objVal.clear();
+        SkipWs();
+        if (pos_ < src_.size() && src_[pos_] == '}') {
+            ++pos_;
+            return true;
+        }
+        while (pos_ < src_.size()) {
+            SkipWs();
+            std::string key;
+            if (!ParseString(&key)) return false;
+            SkipWs();
+            if (pos_ >= src_.size() || src_[pos_] != ':') return false;
+            ++pos_;
+            JsonValue val;
+            if (!ParseValue(&val)) return false;
+            out->objVal[key] = std::move(val);
+            SkipWs();
+            if (pos_ >= src_.size()) return false;
+            if (src_[pos_] == '}') {
+                ++pos_;
+                return true;
+            }
+            if (src_[pos_] != ',') return false;
+            ++pos_;
+        }
+        return false;
+    }
+};
+
+} // namespace
+
+bool TestP43BenchmarkAndCliOverridesHost() {
+    using namespace pbrt;
+
+    {
+        const BenchmarkSummary emptySum = ComputeBenchmarkSummary({}, 2u);
+        TEST_ASSERT(emptySum.warmupTrials == 2u && emptySum.measureTrials == 0u &&
+                        emptySum.meanMs == 0.0 && emptySum.medianMs == 0.0 &&
+                        emptySum.p95Ms == 0.0 && emptySum.stddevMs == 0.0 &&
+                        emptySum.medianTrialRays == 0ull && emptySum.medianTrialMs == 0.0,
+                    "Empty ComputeBenchmarkSummary mismatch");
+
+        const std::vector<BenchmarkTrial> oneTrial = {
+            {0u, 25.0, 5000000ull, 200.0, 16u},
+        };
+        const BenchmarkSummary oneSum = ComputeBenchmarkSummary(oneTrial, 1u);
+        TEST_ASSERT(
+            oneSum.measureTrials == 1u && fabs(oneSum.minMs - 25.0) < 1e-9 &&
+                fabs(oneSum.maxMs - 25.0) < 1e-9 && fabs(oneSum.meanMs - 25.0) < 1e-9 &&
+                fabs(oneSum.medianMs - 25.0) < 1e-9 && fabs(oneSum.p95Ms - 25.0) < 1e-9 &&
+                fabs(oneSum.stddevMs) < 1e-9 && fabs(oneSum.medianMraysPerSec - 200.0) < 1e-9 &&
+                oneSum.medianTrialRays == 5000000ull && fabs(oneSum.medianTrialMs - 25.0) < 1e-9,
+            "Single-trial ComputeBenchmarkSummary mismatch");
+
+        const std::vector<BenchmarkTrial> oddTrials = {
+            {0u, 40.0, 4000000ull, 100.0, 8u}, {1u, 10.0, 1000000ull, 100.0, 8u},
+            {2u, 30.0, 3333000ull, 111.1, 8u}, {3u, 50.0, 4500000ull, 90.0, 8u},
+            {4u, 20.0, 2200000ull, 110.0, 8u},
+        };
+        const BenchmarkSummary oddSum = ComputeBenchmarkSummary(oddTrials, 1u);
+        const double expectedOddStddev = std::sqrt(1000.0 / 4.0);
+        const double expectedOddMeanMrays = (100.0 + 100.0 + 111.1 + 90.0 + 110.0) / 5.0;
+        TEST_ASSERT(oddSum.warmupTrials == 1u && oddSum.measureTrials == 5u &&
+                        fabs(oddSum.minMs - 10.0) < 1e-9 && fabs(oddSum.maxMs - 50.0) < 1e-9 &&
+                        fabs(oddSum.meanMs - 30.0) < 1e-9 && fabs(oddSum.medianMs - 30.0) < 1e-9 &&
+                        fabs(oddSum.p95Ms - 48.0) < 1e-9 &&
+                        fabs(oddSum.stddevMs - expectedOddStddev) < 1e-9 &&
+                        fabs(oddSum.meanMraysPerSec - expectedOddMeanMrays) < 1e-9 &&
+                        fabs(oddSum.medianMraysPerSec - 100.0) < 1e-9 &&
+                        fabs(oddSum.minMraysPerSec - 90.0) < 1e-9 &&
+                        fabs(oddSum.maxMraysPerSec - 111.1) < 1e-9 &&
+                        oddSum.medianTrialRays == 3333000ull &&
+                        fabs(oddSum.medianTrialMs - 30.0) < 1e-9,
+                    "5-trial odd ComputeBenchmarkSummary mismatch");
+
+        const std::vector<BenchmarkTrial> evenTrials = {
+            {0u, 40.0, 4000000ull, 100.0, 4u},
+            {1u, 10.0, 2000000ull, 200.0, 4u},
+            {2u, 20.0, 3000000ull, 150.0, 4u},
+            {3u, 30.0, 3600000ull, 120.0, 4u},
+        };
+        const BenchmarkSummary evenSum = ComputeBenchmarkSummary(evenTrials, 2u);
+        const double expectedEvenStddev = std::sqrt(500.0 / 3.0);
+        TEST_ASSERT(evenSum.measureTrials == 4u && fabs(evenSum.medianMs - 25.0) < 1e-9 &&
+                        fabs(evenSum.p95Ms - 38.5) < 1e-9 && fabs(evenSum.meanMs - 25.0) < 1e-9 &&
+                        fabs(evenSum.stddevMs - expectedEvenStddev) < 1e-9 &&
+                        fabs(evenSum.medianMraysPerSec - 135.0) < 1e-9 &&
+                        evenSum.medianTrialRays == 3600000ull &&
+                        fabs(evenSum.medianTrialMs - 30.0) < 1e-9,
+                    "4-trial even ComputeBenchmarkSummary mismatch");
+    }
+
+    {
+        const std::filesystem::path tmpDir = std::filesystem::temp_directory_path();
+        TempFileGuard csvGuard((tmpDir / "momonga_p43_bench_test.csv").string());
+        TempFileGuard jsonGuard((tmpDir / "momonga_p43_bench_test.json").string());
+
+        BenchmarkMetadata meta;
+        meta.sceneName = "cornell, \"box\"\\test\nline";
+        meta.gpuName = "RTX 3080 \"Ampere\"";
+        meta.backendName = "OptiX";
+        meta.integratorName = "path";
+        meta.width = 256u;
+        meta.height = 192u;
+        meta.spp = 16u;
+        meta.maxDepth = 8;
+        meta.bvhNodes = 123u;
+        meta.bvhTris = 456u;
+        meta.bvhBuildMs = 2.5;
+
+        const std::vector<BenchmarkTrial> trials = {
+            {0u, 12.5, 2500000ull, 200.0, 16u},
+            {1u, 15.0, 2700000ull, 180.0, 16u},
+            {2u, 20.0, 3200000ull, 160.0, 16u},
+        };
+        const BenchmarkSummary summary = ComputeBenchmarkSummary(trials, 1u);
+
+        TEST_ASSERT(WriteBenchmarkCsv(csvGuard.path, meta, trials, summary),
+                    "WriteBenchmarkCsv failed");
+        TEST_ASSERT(WriteBenchmarkJson(jsonGuard.path, meta, trials, summary),
+                    "WriteBenchmarkJson failed");
+
+        std::string csvText;
+        TEST_ASSERT(ReadTextFile(csvGuard.path, &csvText), "Failed to read written benchmark CSV");
+        std::vector<std::vector<std::string>> csvRows;
+        TEST_ASSERT(ParseCsvLines(csvText, &csvRows) && csvRows.size() == 4u,
+                    "Benchmark CSV must parse into 1 header + 3 trial rows");
+        TEST_ASSERT(csvRows[0].size() == 26u && csvRows[0][0] == "trial_index" &&
+                        csvRows[0][3] == "scene" && csvRows[0][14] == "gpu_time_ms" &&
+                        csvRows[0][19] == "summary_median_ms" && csvRows[0][20] == "summary_p95_ms",
+                    "Benchmark CSV header columns mismatch");
+        for (size_t r = 1u; r < csvRows.size(); ++r) {
+            TEST_ASSERT(csvRows[r].size() == 26u, "Benchmark CSV row column count mismatch");
+            TEST_ASSERT(csvRows[r][3] == meta.sceneName && csvRows[r][4] == meta.gpuName &&
+                            csvRows[r][5] == "OptiX" && csvRows[r][6] == "path",
+                        "Benchmark CSV escaped string round-trip mismatch");
+            TEST_ASSERT(std::stod(csvRows[r][14]) > 10.0 &&
+                            fabs(std::stod(csvRows[r][19]) - summary.medianMs) < 1e-3 &&
+                            fabs(std::stod(csvRows[r][20]) - summary.p95Ms) < 1e-3,
+                        "Benchmark CSV numeric trial/summary mismatch");
+        }
+
+        std::vector<uint8_t> jsonBytes;
+        TEST_ASSERT(ReadBinaryFile(jsonGuard.path, &jsonBytes) && jsonBytes.size() >= 3u,
+                    "Failed to read written benchmark JSON");
+        TEST_ASSERT(!(jsonBytes[0] == 0xEFu && jsonBytes[1] == 0xBBu && jsonBytes[2] == 0xBFu),
+                    "Benchmark JSON must not contain a UTF-8 BOM");
+        const std::string jsonText(jsonBytes.begin(), jsonBytes.end());
+        JsonValue root;
+        StrictJsonParser parser(jsonText);
+        TEST_ASSERT(parser.ParseRoot(&root) && root.kind == JsonValue::Kind::kObject,
+                    "Benchmark JSON failed strict JSON parse");
+        TEST_ASSERT(root.objVal.count("metadata") == 1u && root.objVal.count("summary") == 1u &&
+                        root.objVal.count("trials") == 1u,
+                    "Benchmark JSON missing top-level metadata/summary/trials keys");
+        const auto& jMeta = root.objVal.at("metadata").objVal;
+        const auto& jSum = root.objVal.at("summary").objVal;
+        const auto& jTrials = root.objVal.at("trials").arrVal;
+        TEST_ASSERT(jMeta.at("scene").strVal == meta.sceneName &&
+                        jMeta.at("gpu").strVal == meta.gpuName &&
+                        static_cast<uint32_t>(jMeta.at("width").numVal) == 256u &&
+                        static_cast<uint32_t>(jMeta.at("spp").numVal) == 16u,
+                    "Benchmark JSON metadata mismatch");
+        TEST_ASSERT(static_cast<uint32_t>(jSum.at("warmup_trials").numVal) == 1u &&
+                        static_cast<uint32_t>(jSum.at("measure_trials").numVal) == 3u &&
+                        fabs(jSum.at("median_ms").numVal - summary.medianMs) < 1e-3 &&
+                        fabs(jSum.at("p95_ms").numVal - summary.p95Ms) < 1e-3 &&
+                        static_cast<uint64_t>(jSum.at("median_trial_rays").numVal) ==
+                            summary.medianTrialRays,
+                    "Benchmark JSON summary mismatch");
+        TEST_ASSERT(jTrials.size() == 3u &&
+                        fabs(jTrials[1].objVal.at("gpu_time_ms").numVal - 15.0) < 1e-4 &&
+                        static_cast<uint64_t>(jTrials[1].objVal.at("rays_traced").numVal) ==
+                            2700000ull,
+                    "Benchmark JSON trials mismatch");
+
+        TEST_ASSERT(!WriteBenchmarkCsv("", meta, trials, summary) &&
+                        !WriteBenchmarkJson("", meta, trials, summary) &&
+                        !WriteBenchmarkCsv(tmpDir.string(), meta, trials, summary) &&
+                        !WriteBenchmarkJson(tmpDir.string(), meta, trials, summary),
+                    "WriteBenchmarkCsv/Json must return false on invalid paths");
+    }
+
+    {
+        CameraCliOverrides ov169;
+        ov169.focalLengthMm = 35.0f;
+        ov169.sensorWidthMm = 36.0f;
+        ov169.apertureRotationDeg = 36.0f;
+        CameraParams cam169{};
+        ApplyCameraCliOverrides(ov169, &cam169, 1920u, 1080u);
+        const float aspect169 = 1920.0f / 1080.0f;
+        const float sensorH169 = 36.0f / aspect169;
+        const float expFov169 = 2.0f * std::atan((0.5f * sensorH169) / 35.0f) * (180.0f / kPi);
+        TEST_ASSERT(fabsf(cam169.focalLengthMm - 35.0f) < 1e-5f &&
+                        fabsf(cam169.vfovDeg - expFov169) < 1e-4f &&
+                        fabsf(cam169.apertureRotation - Radians(36.0f)) < 1e-6f,
+                    "ApplyCameraCliOverrides 16:9 focalLengthMm or apertureRotationDeg mismatch");
+
+        CameraParams camSq{};
+        ApplyCameraCliOverrides(ov169, &camSq, 512u, 512u);
+        const float expFovSq = 2.0f * std::atan(18.0f / 35.0f) * (180.0f / kPi);
+        TEST_ASSERT(fabsf(camSq.vfovDeg - expFovSq) < 1e-4f &&
+                        camSq.vfovDeg > cam169.vfovDeg + 15.0f,
+                    "ApplyCameraCliOverrides 1:1 focalLengthMm vfov mismatch");
+
+        CameraCliOverrides ovExplicitFov = ov169;
+        ovExplicitFov.camFov = 60.0f;
+        CameraParams camExplicit{};
+        ApplyCameraCliOverrides(ovExplicitFov, &camExplicit, 1920u, 1080u);
+        TEST_ASSERT(fabsf(camExplicit.vfovDeg - 60.0f) < 1e-5f &&
+                        fabsf(camExplicit.focalLengthMm - 35.0f) < 1e-5f,
+                    "Explicit camFov must take precedence over focalLengthMm vfov calculation");
+    }
+
+    {
+        static_assert(kAovViewModeDescriptors.size() == 18u,
+                      "kAovViewModeDescriptors must cover all 18 AOVViewMode values");
+        const char* kCanonicalNames[18] = {
+            "beauty",    "denoised", "albedo",    "normal",         "depth",    "world-pos",
+            "roughness", "metallic", "object-id", "direct",         "indirect", "motion",
+            "samples",   "error",    "volume",    "volume-scatter", "alpha",    "shadow-catcher",
+        };
+        for (size_t i = 0u; i < 18u; ++i) {
+            TEST_ASSERT(static_cast<size_t>(kAovViewModeDescriptors[i].value) == i,
+                        "kAovViewModeDescriptors index order mismatch");
+            const auto parsed = TryParseEnumDescriptor(kAovViewModeDescriptors, kCanonicalNames[i]);
+            TEST_ASSERT(parsed.has_value() && static_cast<size_t>(*parsed) == i,
+                        "Failed to parse canonical AOV descriptor name");
+        }
+
+        const auto labels = EnumUiLabels(kAovViewModeDescriptors);
+        for (const char* lbl : labels) {
+            TEST_ASSERT(lbl != nullptr && lbl[0] != '\0', "Empty AOV UI label");
+        }
+
+        TEST_ASSERT(
+            TryParseEnumDescriptor(kAovViewModeDescriptors, "worldpos") == AOVViewMode::kWorldPos &&
+                TryParseEnumDescriptor(kAovViewModeDescriptors, "pos") == AOVViewMode::kWorldPos &&
+                TryParseEnumDescriptor(kAovViewModeDescriptors, "objectid") ==
+                    AOVViewMode::kObjectId &&
+                TryParseEnumDescriptor(kAovViewModeDescriptors, "motion-vec") ==
+                    AOVViewMode::kMotionVec &&
+                TryParseEnumDescriptor(kAovViewModeDescriptors, "sample-count") ==
+                    AOVViewMode::kSampleCount &&
+                TryParseEnumDescriptor(kAovViewModeDescriptors, "adaptive-error") ==
+                    AOVViewMode::kAdaptiveError &&
+                TryParseEnumDescriptor(kAovViewModeDescriptors, "volumescatter") ==
+                    AOVViewMode::kVolumeScatter &&
+                TryParseEnumDescriptor(kAovViewModeDescriptors, "shadowcatcher") ==
+                    AOVViewMode::kShadowCatcher &&
+                TryParseEnumDescriptor(kAovViewModeDescriptors, "NORMAL") == AOVViewMode::kNormal,
+            "AOV alias or case-insensitive parse failed");
+
+        TEST_ASSERT(!TryParseEnumDescriptor(kAovViewModeDescriptors, "").has_value() &&
+                        !TryParseEnumDescriptor(kAovViewModeDescriptors, "bogus").has_value() &&
+                        !TryParseEnumDescriptor(kAovViewModeDescriptors, "beauty2").has_value(),
+                    "Invalid AOV strings must not parse");
+    }
+
+    std::printf("[PASS] TestP43BenchmarkAndCliOverridesHost\n");
+    return true;
+}
+
+bool TestP43ViewportUxHost() {
+    using namespace pbrt;
+
+    {
+        static_assert(kAspectLockModeDescriptors.size() == 6u,
+                      "kAspectLockModeDescriptors must cover all 6 AspectLockMode values");
+        const char* kNames[6] = {"free", "native", "16:9", "4:3", "1:1", "custom"};
+        for (size_t i = 0u; i < 6u; ++i) {
+            TEST_ASSERT(static_cast<size_t>(kAspectLockModeDescriptors[i].value) == i,
+                        "kAspectLockModeDescriptors ordering mismatch");
+            const auto parsed = TryParseEnumDescriptor(kAspectLockModeDescriptors, kNames[i]);
+            TEST_ASSERT(parsed.has_value() && static_cast<size_t>(*parsed) == i,
+                        "AspectLockMode descriptor parse failed");
+        }
+        const auto labels = EnumUiLabels(kAspectLockModeDescriptors);
+        for (const char* lbl : labels) {
+            TEST_ASSERT(lbl != nullptr && lbl[0] != '\0', "AspectLockMode UI label is empty");
+        }
+
+        const ViewportRect zeroWin = ComputeFittedViewportRect(0u, 720u, 1280u, 720u, true);
+        TEST_ASSERT(zeroWin.x == 0 && zeroWin.y == 0 && zeroWin.w == 0 && zeroWin.h == 0,
+                    "Zero window must produce empty ViewportRect");
+
+        const ViewportRect freeRect = ComputeFittedViewportRect(1920u, 1080u, 512u, 512u, false);
+        TEST_ASSERT(freeRect.x == 0 && freeRect.y == 0 && freeRect.w == 1920 && freeRect.h == 1080,
+                    "Free aspect mode must fill full window");
+
+        const ViewportRect exactRect = ComputeFittedViewportRect(1280u, 720u, 640u, 360u, true);
+        TEST_ASSERT(exactRect.x == 0 && exactRect.y == 0 && exactRect.w == 1280 &&
+                        exactRect.h == 720,
+                    "Matching aspect must fill full window");
+
+        const ViewportRect pillarRect = ComputeFittedViewportRect(1920u, 1080u, 512u, 512u, true);
+        TEST_ASSERT(pillarRect.h == 1080 && pillarRect.w == 1080 && pillarRect.x == 420 &&
+                        pillarRect.y == 0 &&
+                        std::fabs(static_cast<double>(pillarRect.w) / pillarRect.h - 1.0) < 1e-6,
+                    "Pillarboxed square film rect mismatch");
+
+        const ViewportRect letterRect = ComputeFittedViewportRect(800u, 1000u, 1600u, 900u, true);
+        const double letterAspect = static_cast<double>(letterRect.w) / letterRect.h;
+        TEST_ASSERT(letterRect.w == 800 && letterRect.h == 450 && letterRect.x == 0 &&
+                        letterRect.y == 275 && std::fabs(letterAspect - (16.0 / 9.0)) < 1e-3,
+                    "Letterboxed 16:9 film rect mismatch");
+
+        const ViewportRect extremeRect = ComputeFittedViewportRect(10000u, 10u, 1u, 1000u, true);
+        TEST_ASSERT(extremeRect.w >= 1 && extremeRect.h >= 1,
+                    "Extreme aspect must clamp viewport dimensions >= 1");
+    }
+
+    {
+        const ViewportRect asymRect{100, 150, 800, 400};
+        uint32_t px = 999u;
+        uint32_t py = 999u;
+        float nx = -1.0f;
+        float ny = -1.0f;
+
+        TEST_ASSERT(!WindowToFilmPixel(500.0f, 200.0f, 1200u, 1000u, asymRect, 400u, 200u, &px, &py,
+                                       &nx, &ny) &&
+                        !WindowToFilmPixel(500.0f, 900.0f, 1200u, 1000u, asymRect, 400u, 200u, &px,
+                                           &py, &nx, &ny) &&
+                        !WindowToFilmPixel(50.0f, 650.0f, 1200u, 1000u, asymRect, 400u, 200u, &px,
+                                           &py, &nx, &ny) &&
+                        !WindowToFilmPixel(950.0f, 650.0f, 1200u, 1000u, asymRect, 400u, 200u, &px,
+                                           &py, &nx, &ny),
+                    "WindowToFilmPixel must reject clicks in letterbox/pillarbox margins");
+
+        TEST_ASSERT(WindowToFilmPixel(100.5f, 450.5f, 1200u, 1000u, asymRect, 400u, 200u, &px, &py,
+                                      &nx, &ny) &&
+                        px == 0u && py == 0u && fabsf(nx - 0.5f / 800.0f) < 1e-5f &&
+                        fabsf(ny - 0.5f / 400.0f) < 1e-5f,
+                    "Top-left fitted rect click mapping failed");
+
+        TEST_ASSERT(WindowToFilmPixel(899.5f, 849.5f, 1200u, 1000u, asymRect, 400u, 200u, &px, &py,
+                                      &nx, &ny) &&
+                        px == 399u && py == 199u,
+                    "Bottom-right fitted rect click mapping failed");
+
+        TEST_ASSERT(WindowToFilmPixel(500.0f, 650.0f, 1200u, 1000u, asymRect, 400u, 200u, &px, &py,
+                                      &nx, &ny) &&
+                        px == 200u && py == 100u && fabsf(nx - 0.5f) < 1e-5f &&
+                        fabsf(ny - 0.5f) < 1e-5f,
+                    "Center fitted rect click mapping failed");
+
+        const ViewportOverlayRect ov =
+            FilmNormRectToWindowOverlay(0.25f, 0.75f, 0.125f, 0.875f, 1000u, asymRect);
+        TEST_ASSERT(fabsf(ov.x0 - 300.0f) < 1e-4f && fabsf(ov.x1 - 700.0f) < 1e-4f &&
+                        fabsf(ov.y0 - 500.0f) < 1e-4f && fabsf(ov.y1 - 800.0f) < 1e-4f,
+                    "FilmNormRectToWindowOverlay coordinates mismatch");
+
+        float rtNx0 = 0.0f;
+        float rtNy0 = 0.0f;
+        float rtNx1 = 0.0f;
+        float rtNy1 = 0.0f;
+        TEST_ASSERT(WindowToFilmPixel(ov.x0, ov.y0, 1200u, 1000u, asymRect, 400u, 200u, &px, &py,
+                                      &rtNx0, &rtNy0) &&
+                        WindowToFilmPixel(ov.x1 - 1e-3f, ov.y1 - 1e-3f, 1200u, 1000u, asymRect,
+                                          400u, 200u, &px, &py, &rtNx1, &rtNy1) &&
+                        fabsf(rtNx0 - 0.25f) < 1e-4f && fabsf(rtNy0 - 0.125f) < 1e-4f &&
+                        fabsf(rtNx1 - 0.75f) < 1e-4f && fabsf(rtNy1 - 0.875f) < 1e-4f,
+                    "FilmNormRectToWindowOverlay <-> WindowToFilmPixel round-trip mismatch");
+    }
+
+    {
+        CropMarqueeState marquee;
+        float x0 = 0.0f;
+        float x1 = 0.0f;
+        float y0 = 0.0f;
+        float y1 = 0.0f;
+        TEST_ASSERT(marquee.phase == CropMarqueePhase::kIdle &&
+                        !marquee.NormalizedBounds(&x0, &x1, &y0, &y1) &&
+                        !marquee.EndDrag().has_value(),
+                    "Idle CropMarqueeState must reject NormalizedBounds and EndDrag");
+
+        marquee.BeginDrag(0.2f, 0.3f);
+        marquee.UpdateDrag(0.7f, 0.85f);
+        TEST_ASSERT(marquee.phase == CropMarqueePhase::kDragging &&
+                        marquee.NormalizedBounds(&x0, &x1, &y0, &y1) && fabsf(x0 - 0.2f) < 1e-6f &&
+                        fabsf(x1 - 0.7f) < 1e-6f && fabsf(y0 - 0.3f) < 1e-6f &&
+                        fabsf(y1 - 0.85f) < 1e-6f,
+                    "Forward marquee drag NormalizedBounds mismatch");
+        const std::optional<RenderCropWindow> cw1 = marquee.EndDrag(0.01f);
+        TEST_ASSERT(cw1.has_value() && marquee.phase == CropMarqueePhase::kIdle &&
+                        fabsf(cw1->xMin - 0.2f) < 1e-6f && fabsf(cw1->xMax - 0.7f) < 1e-6f &&
+                        fabsf(cw1->yMin - 0.3f) < 1e-6f && fabsf(cw1->yMax - 0.85f) < 1e-6f,
+                    "Forward marquee EndDrag mismatch");
+
+        marquee.BeginDrag(1.25f, 0.9f);
+        marquee.UpdateDrag(0.15f, -0.1f);
+        const std::optional<RenderCropWindow> cw2 = marquee.EndDrag(0.01f);
+        TEST_ASSERT(cw2.has_value() && fabsf(cw2->xMin - 0.15f) < 1e-6f &&
+                        fabsf(cw2->xMax - 1.0f) < 1e-6f && fabsf(cw2->yMin - 0.0f) < 1e-6f &&
+                        fabsf(cw2->yMax - 0.9f) < 1e-6f,
+                    "Reversed clamped marquee EndDrag mismatch");
+
+        marquee.BeginDrag(0.5f, 0.5f);
+        marquee.UpdateDrag(0.504f, 0.505f);
+        TEST_ASSERT(!marquee.EndDrag(0.01f).has_value() && marquee.phase == CropMarqueePhase::kIdle,
+                    "Tiny marquee drag < minSpan must be rejected");
+
+        marquee.BeginDrag(0.1f, 0.1f);
+        marquee.UpdateDrag(0.8f, 0.8f);
+        marquee.Cancel();
+        TEST_ASSERT(marquee.phase == CropMarqueePhase::kIdle &&
+                        !marquee.NormalizedBounds(&x0, &x1, &y0, &y1) &&
+                        !marquee.EndDrag().has_value(),
+                    "Cancelled marquee must reset to idle");
+    }
+
+    {
+        AnimationPlaybackState anim;
+        anim.speed = 1.5f;
+        TEST_ASSERT(!anim.Advance(0.5f, 2.0f) && fabsf(anim.timeSec) < 1e-6f,
+                    "Paused animation must not advance");
+
+        anim.TogglePlay(2.0f);
+        TEST_ASSERT(anim.playing && anim.Advance(0.5f, 2.0f) && fabsf(anim.timeSec - 0.75f) < 1e-5f,
+                    "Playing animation speed scaling failed");
+
+        TEST_ASSERT(anim.Advance(1.0f, 2.0f) && anim.playing && fabsf(anim.timeSec - 0.25f) < 1e-5f,
+                    "Loop wraparound failed");
+
+        anim.TogglePlay(2.0f);
+        TEST_ASSERT(!anim.playing && !anim.Advance(0.5f, 2.0f) &&
+                        fabsf(anim.timeSec - 0.25f) < 1e-5f,
+                    "Pause must stop advancing and preserve timeSec");
+
+        anim.loop = false;
+        anim.TogglePlay(2.0f);
+        TEST_ASSERT(anim.Advance(2.0f, 2.0f) && !anim.playing && fabsf(anim.timeSec - 2.0f) < 1e-5f,
+                    "Non-loop animation must clamp to durationSec and stop");
+        TEST_ASSERT(!anim.Advance(0.5f, 2.0f), "Stopped animation at end must not advance further");
+
+        anim.TogglePlay(2.0f);
+        TEST_ASSERT(anim.playing && fabsf(anim.timeSec) < 1e-6f,
+                    "TogglePlay at end of non-looping clip must restart from 0");
+    }
+
+    {
+        const std::vector<std::string> sceneExts = {
+            "scene.pbrt", "C:\\work\\test.PBRT", "model.gltf", "model.GLB", "mesh.obj",  "scan.PLY",
+            "stage.usd",  "stage.USDA",          "stage.usdc", "pkg.usdz",  "look.mtlx", "rig.FBX",
+            "part.stl",
+        };
+        for (const std::string& p : sceneExts) {
+            TEST_ASSERT(ClassifyDroppedFile(p) == DroppedFileKind::kScene,
+                        "Scene extension classification failed");
+        }
+        TEST_ASSERT(ClassifyDroppedFile("sky.hdr") == DroppedFileKind::kEnvMap &&
+                        ClassifyDroppedFile("ENV.EXR") == DroppedFileKind::kEnvMap,
+                    "EnvMap extension classification failed");
+        TEST_ASSERT(ClassifyDroppedFile("film.cube") == DroppedFileKind::kLutOrOcio &&
+                        ClassifyDroppedFile("config.OCIO") == DroppedFileKind::kLutOrOcio,
+                    "LUT/OCIO extension classification failed");
+        TEST_ASSERT(ClassifyDroppedFile("dgauss.dat") == DroppedFileKind::kLensFile &&
+                        ClassifyDroppedFile("lens.ZMX") == DroppedFileKind::kLensFile,
+                    "Lens file extension classification failed");
+        TEST_ASSERT(ClassifyDroppedFile("") == DroppedFileKind::kUnknown &&
+                        ClassifyDroppedFile("README") == DroppedFileKind::kUnknown &&
+                        ClassifyDroppedFile("dir.pbrt/noext") == DroppedFileKind::kUnknown &&
+                        ClassifyDroppedFile("photo.png") == DroppedFileKind::kUnknown &&
+                        ClassifyDroppedFile("notes.txt") == DroppedFileKind::kUnknown,
+                    "Unknown file extension classification failed");
+    }
+
+    {
+        const float vfovs[4] = {18.0f, 40.0f, 75.0f, 120.0f};
+        const float sensors[2] = {36.0f, 24.0f};
+        const float aspects[3] = {16.0f / 9.0f, 4.0f / 3.0f, 1.0f};
+        for (float fov : vfovs) {
+            for (float sw : sensors) {
+                for (float asp : aspects) {
+                    const float fl = ComputeFocalLengthMmFromFov(fov, sw, asp);
+                    const float rtFov = ComputeFovDegFromFocalLengthMm(fl, sw, asp);
+                    TEST_ASSERT(fl > 0.1f && fabsf(rtFov - fov) < 1e-4f,
+                                "Focal length <-> vFOV round-trip error exceeded 1e-4 deg");
+                }
+            }
+        }
+        TEST_ASSERT(ComputeFovDegFromFocalLengthMm(85.0f, 36.0f, 1.5f) <
+                        ComputeFovDegFromFocalLengthMm(24.0f, 36.0f, 1.5f),
+                    "Longer focal length must yield narrower vFOV");
+    }
+
+    {
+        CameraParams cam{};
+        cam.position = Point3f(0.0f, 1.0f, 3.5f);
+        cam.lookAt = Point3f(0.0f, 1.0f, 0.0f);
+        cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+
+        PixelProbeResult invalidProbe{};
+        TEST_ASSERT(!ComputeAutofocusDistance(invalidProbe, cam).has_value(),
+                    "Invalid probe must not return autofocus distance");
+
+        PixelProbeResult missProbe{};
+        missProbe.valid = true;
+        missProbe.hasHit = false;
+        missProbe.depth = 5.0f;
+        TEST_ASSERT(!ComputeAutofocusDistance(missProbe, cam).has_value(),
+                    "Miss probe must not return autofocus distance");
+
+        PixelProbeResult depthProbe{};
+        depthProbe.valid = true;
+        depthProbe.hasHit = true;
+        depthProbe.depth = 4.25f;
+        const std::optional<float> d1 = ComputeAutofocusDistance(depthProbe, cam);
+        TEST_ASSERT(d1.has_value() && fabsf(*d1 - 4.25f) < 1e-5f,
+                    "ComputeAutofocusDistance depth mismatch");
+
+        PixelProbeResult posProbe{};
+        posProbe.valid = true;
+        posProbe.hasHit = true;
+        posProbe.depth = 0.0f;
+        posProbe.worldPos = Point3f(0.5f, 1.2f, 0.0f);
+        const std::optional<float> d2 = ComputeAutofocusDistance(posProbe, cam);
+        TEST_ASSERT(d2.has_value() && fabsf(*d2 - 3.5f) < 1e-5f,
+                    "ComputeAutofocusDistance worldPos fallback mismatch");
+
+        depthProbe.depth = 0.005f;
+        const std::optional<float> dLow = ComputeAutofocusDistance(depthProbe, cam);
+        depthProbe.depth = 5000.0f;
+        const std::optional<float> dHigh = ComputeAutofocusDistance(depthProbe, cam);
+        TEST_ASSERT(dLow.has_value() && fabsf(*dLow - 0.05f) < 1e-6f && dHigh.has_value() &&
+                        fabsf(*dHigh - 1000.0f) < 1e-3f,
+                    "ComputeAutofocusDistance clamping to [0.05, 1000] failed");
+    }
+
+    {
+        ProgressiveRenderSession sess;
+        sess.ConfigureFullResolution(640u, 480u);
+        const auto t0 = ProgressiveRenderSession::Clock::now();
+        sess.ResetPassTimer(t0, true);
+
+        sess.completedSpp = 0u;
+        TEST_ASSERT(!sess.HasReachedTargetSpp(0u), "targetSpp=0 must never stop at 0 spp");
+        sess.completedSpp = 10000u;
+        TEST_ASSERT(!sess.HasReachedTargetSpp(0u), "targetSpp=0 must never stop at high spp");
+
+        sess.completedSpp = 15u;
+        TEST_ASSERT(!sess.HasReachedTargetSpp(16u), "Must not stop before targetSpp");
+        sess.completedSpp = 16u;
+        TEST_ASSERT(sess.HasReachedTargetSpp(16u), "Must stop at exact targetSpp boundary");
+        sess.completedSpp = 20u;
+        TEST_ASSERT(sess.HasReachedTargetSpp(16u), "Must stop above targetSpp");
+
+        const auto tFuture = t0 + std::chrono::seconds(100);
+        TEST_ASSERT(
+            !sess.HasReachedTimeLimit(0.0f, tFuture) && !sess.HasReachedTimeLimit(-2.0f, tFuture) &&
+                !sess.HasReachedTimeLimit(std::numeric_limits<float>::infinity(), tFuture) &&
+                !sess.HasReachedTimeLimit(std::numeric_limits<float>::quiet_NaN(), tFuture),
+            "Non-positive or non-finite maxRenderTimeSec must never stop");
+
+        const auto tBefore = t0 + std::chrono::milliseconds(2499);
+        const auto tExact = t0 + std::chrono::milliseconds(2500);
+        const auto tAfter = t0 + std::chrono::milliseconds(3000);
+        TEST_ASSERT(fabsf(sess.ElapsedPassSec(tExact) - 2.5f) < 1e-5f,
+                    "ElapsedPassSec exact boundary mismatch");
+        TEST_ASSERT(!sess.HasReachedTimeLimit(2.5f, tBefore),
+                    "Must not stop before maxRenderTimeSec");
+        TEST_ASSERT(sess.HasReachedTimeLimit(2.5f, tExact),
+                    "Must stop at exact maxRenderTimeSec boundary");
+        TEST_ASSERT(sess.HasReachedTimeLimit(2.5f, tAfter), "Must stop past maxRenderTimeSec");
+
+        sess.ResetPassTimer(t0, true);
+        const auto tPause = t0 + std::chrono::milliseconds(1500);
+        sess.PausePassTimer(tPause);
+        sess.PausePassTimer(t0 + std::chrono::milliseconds(5000));
+        const auto tWhilePaused = t0 + std::chrono::seconds(20);
+        TEST_ASSERT(fabsf(sess.ElapsedPassSec(tWhilePaused) - 1.5f) < 1e-5f &&
+                        !sess.HasReachedTimeLimit(2.5f, tWhilePaused),
+                    "Paused duration must be excluded from ElapsedPassSec and HasReachedTimeLimit");
+        sess.ResumePassTimer(tWhilePaused);
+        sess.ResumePassTimer(tWhilePaused + std::chrono::milliseconds(500));
+        TEST_ASSERT(
+            fabsf(sess.ElapsedPassSec(tWhilePaused + std::chrono::milliseconds(999)) - 2.499f) <
+                    1e-5f &&
+                !sess.HasReachedTimeLimit(2.5f, tWhilePaused + std::chrono::milliseconds(999)),
+            "Resumed active time before limit must not trigger HasReachedTimeLimit");
+        TEST_ASSERT(
+            fabsf(sess.ElapsedPassSec(tWhilePaused + std::chrono::milliseconds(1000)) - 2.5f) <
+                    1e-5f &&
+                sess.HasReachedTimeLimit(2.5f, tWhilePaused + std::chrono::milliseconds(1000)),
+            "Resumed active time at limit must trigger HasReachedTimeLimit");
+
+        sess.ResetPassTimer(t0 - std::chrono::seconds(60), true);
+        TEST_ASSERT(sess.HasReachedTimeLimit(10.0f, ProgressiveRenderSession::Clock::now()),
+                    "Stale pass timer should trigger time limit before reset");
+        sess.BeginFullResPass();
+        TEST_ASSERT(!sess.HasReachedTimeLimit(10.0f, ProgressiveRenderSession::Clock::now()),
+                    "BeginFullResPass must reset pass timer");
+        sess.ResetPassTimer(t0 - std::chrono::seconds(60), true);
+        sess.ResetForSceneChange(false);
+        TEST_ASSERT(!sess.HasReachedTimeLimit(10.0f, ProgressiveRenderSession::Clock::now()),
+                    "ResetForSceneChange must reset pass timer");
+    }
+
+    {
+        std::deque<RenderCommand> q;
+        PushCoalescedCommand(nullptr, RenderCommand{});
+
+        RenderCommand anim1;
+        anim1.type = RenderCommandType::kSetAnimTime;
+        anim1.animTime = 0.5f;
+        PushCoalescedCommand(&q, anim1);
+        RenderCommand anim2;
+        anim2.type = RenderCommandType::kSetAnimTime;
+        anim2.animTime = 1.25f;
+        PushCoalescedCommand(&q, anim2);
+        TEST_ASSERT(q.size() == 1u && fabsf(q[0].animTime - 1.25f) < 1e-6f,
+                    "kSetAnimTime must coalesce to latest time");
+
+        RenderCommand sky1;
+        sky1.type = RenderCommandType::kUpdatePhysicalSky;
+        sky1.physicalSky.turbidity = 2.0f;
+        PushCoalescedCommand(&q, sky1);
+        RenderCommand sky2;
+        sky2.type = RenderCommandType::kUpdatePhysicalSky;
+        sky2.physicalSky.turbidity = 4.5f;
+        PushCoalescedCommand(&q, sky2);
+        TEST_ASSERT(q.size() == 2u && fabsf(q[1].physicalSky.turbidity - 4.5f) < 1e-6f,
+                    "kUpdatePhysicalSky must coalesce");
+
+        RenderCommand fog1;
+        fog1.type = RenderCommandType::kUpdateFog;
+        fog1.fogDensity = 0.2f;
+        PushCoalescedCommand(&q, fog1);
+        RenderCommand fog2;
+        fog2.type = RenderCommandType::kUpdateFog;
+        fog2.fogDensity = 0.8f;
+        PushCoalescedCommand(&q, fog2);
+        TEST_ASSERT(q.size() == 3u && fabsf(q[2].fogDensity - 0.8f) < 1e-6f,
+                    "kUpdateFog must coalesce");
+
+        RenderCommand mat0a;
+        mat0a.type = RenderCommandType::kUpdateMaterial;
+        mat0a.materialId = 0u;
+        mat0a.materialEmissionChanged = true;
+        mat0a.materialEdit.roughness = 0.1f;
+        PushCoalescedCommand(&q, mat0a);
+
+        RenderCommand mat1;
+        mat1.type = RenderCommandType::kUpdateMaterial;
+        mat1.materialId = 1u;
+        mat1.materialEdit.roughness = 0.4f;
+        PushCoalescedCommand(&q, mat1);
+
+        RenderCommand mat0b;
+        mat0b.type = RenderCommandType::kUpdateMaterial;
+        mat0b.materialId = 0u;
+        mat0b.materialEmissionChanged = false;
+        mat0b.materialEdit.roughness = 0.7f;
+        PushCoalescedCommand(&q, mat0b);
+        TEST_ASSERT(
+            q.size() == 5u && q[3].materialId == 0u &&
+                fabsf(q[3].materialEdit.roughness - 0.7f) < 1e-6f && q[3].materialEmissionChanged &&
+                q[4].materialId == 1u,
+            "kUpdateMaterial must coalesce per materialId and preserve emission dirty flag");
+
+        RenderCommand l0a;
+        l0a.type = RenderCommandType::kUpdateLight;
+        l0a.lightIndex = 0u;
+        l0a.lightEdit.intensity = 2.0f;
+        PushCoalescedCommand(&q, l0a);
+
+        RenderCommand lAdd;
+        lAdd.type = RenderCommandType::kUpdateLight;
+        lAdd.addNewLight = true;
+        lAdd.lightIndex = 1u;
+        PushCoalescedCommand(&q, lAdd);
+
+        RenderCommand l0b;
+        l0b.type = RenderCommandType::kUpdateLight;
+        l0b.lightIndex = 0u;
+        l0b.lightEdit.intensity = 9.0f;
+        PushCoalescedCommand(&q, l0b);
+        TEST_ASSERT(q.size() == 7u && q[5].lightIndex == 0u &&
+                        fabsf(q[5].lightEdit.intensity - 9.0f) < 1e-6f && q[6].addNewLight,
+                    "kUpdateLight must coalesce per lightIndex without coalescing addNewLight");
+    }
+
+    {
+        SceneData volSc = CreateBuiltinScene(BuiltinSceneId::kVolumes);
+        TEST_ASSERT(volSc.media.size() == 3u && volSc.media[0].isBounded == 1u &&
+                        !IsGlobalHomogeneousFogMedium(volSc.media[0]),
+                    "kVolumes bounded homogeneous medium must not match global fog predicate");
+        const Vec3f origSigmaS = volSc.media[0].sigmaS;
+
+        ApplyGlobalFogEdit(&volSc, 0.0f, 0.3f, PhaseFunctionType::kHenyeyGreenstein);
+        TEST_ASSERT(volSc.media.size() == 3u && volSc.media[0].isBounded == 1u &&
+                        Length(volSc.media[0].sigmaS - origSigmaS) < 1e-6f,
+                    "Disabling global fog must not delete kVolumes bounded homogeneous medium");
+
+        ApplyGlobalFogEdit(&volSc, 0.4f, 0.25f, PhaseFunctionType::kHenyeyGreenstein);
+        TEST_ASSERT(volSc.media.size() == 4u && volSc.media[0].isBounded == 1u &&
+                        Length(volSc.media[0].sigmaS - origSigmaS) < 1e-6f &&
+                        IsGlobalHomogeneousFogMedium(volSc.media[3]),
+                    "Adding global fog must append unbounded fog and preserve bounded medium");
+
+        ApplyGlobalFogEdit(&volSc, 0.0f, 0.25f, PhaseFunctionType::kHenyeyGreenstein);
+        TEST_ASSERT(volSc.media.size() == 3u && volSc.media[0].isBounded == 1u &&
+                        Length(volSc.media[0].sigmaS - origSigmaS) < 1e-6f,
+                    "Clearing global fog must remove only unbounded fog");
+
+        SceneData cornell = CreateBuiltinScene(BuiltinSceneId::kCornell);
+        TEST_ASSERT(cornell.areaLights.size() == 2u, "Expected 2 ceiling quad area-light tris");
+        ClearMaterialAreaLights(&cornell, 3u);
+        RefreshSceneAreaLights(&cornell);
+        TEST_ASSERT(cornell.areaLights.empty(),
+                    "ClearMaterialAreaLights + RefreshSceneAreaLights must disable AddQuad light");
+    }
+
+    std::printf("[PASS] TestP43ViewportUxHost\n");
+    return true;
+}
+
+} // namespace pbrt_tests

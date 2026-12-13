@@ -43,6 +43,8 @@ int main(int argc, char** argv) {
     runner.Run("TestP41SppmMathAndCliHost", TestP41SppmMathAndCliHost);
     runner.Run("TestP42ColorSpacesGradingAndOcioHost", TestP42ColorSpacesGradingAndOcioHost);
     runner.Run("TestP42ImageIoFormatsAndExrHost", TestP42ImageIoFormatsAndExrHost);
+    runner.Run("TestP43BenchmarkAndCliOverridesHost", TestP43BenchmarkAndCliOverridesHost);
+    runner.Run("TestP43ViewportUxHost", TestP43ViewportUxHost);
 
     runner.Run("TestBsdfMatrixOracle", TestBsdfMatrixOracle);
     runner.Run("TestP22Slice1PolarizedThinFilmOracle", TestP22Slice1PolarizedThinFilmOracle);

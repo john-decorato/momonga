@@ -40,6 +40,9 @@ public:
     bool RefitFlat(const HostTriangleMesh& mesh, cudaStream_t stream = nullptr);
     bool RefitFlatDevice(const TriGeom* dTriGeom, uint32_t triCount, cudaStream_t stream = nullptr);
     bool RefitTLAS(const std::vector<HostInstanceDesc>& instances, cudaStream_t stream = nullptr);
+    bool SyncTriShading(const HostTriangleMesh& staticMesh,
+                        const std::vector<HostTriangleMesh>& blasMeshes);
+    bool UploadTriShadingDirect(const std::vector<TriShading>& shading);
 
     void LaunchClosestHit(const OptixLaunchParams& params, uint32_t launchWidth,
                           cudaStream_t stream) const;

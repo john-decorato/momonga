@@ -84,6 +84,7 @@ public:
 
     void UploadTriangles(const std::vector<TriGeom>& geom, const std::vector<TriShading>& shading,
                          const std::vector<TriVertexExtra>& vertexExtra);
+    bool UploadTriShading(const std::vector<TriShading>& shading);
     void UploadMotion(const std::vector<TriGeomMotion>& triMotion,
                       const std::vector<TriNormalMotion>& triNormalMotion);
     void UploadInstances(const std::vector<GpuInstance>& instances);
@@ -174,5 +175,7 @@ void AppendBlasOptionalStreams(bool anyVertexExtra, bool anyTriMotion, bool anyN
 PackedTwoLevelMesh PackTwoLevelMeshes(const HostTriangleMesh& staticMesh,
                                       const std::vector<HostTriangleMesh>& blasMeshes,
                                       const TwoLevelMotionBuildDesc* motionDesc = nullptr);
+std::vector<TriShading> PackTwoLevelTriShading(const HostTriangleMesh& staticMesh,
+                                               const std::vector<HostTriangleMesh>& blasMeshes);
 
 } // namespace pbrt

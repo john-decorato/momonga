@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -195,17 +196,171 @@ inline bool ExportFilmJpeg(const std::string& path, IntegratorT& integrator, uin
 }
 
 template <typename IntegratorT, typename SettingsT>
+inline bool ExtractLinearFilmAovRgb(IntegratorT& integrator, uint32_t width, uint32_t height,
+                                    const SettingsT& settings, bool hasDenoised, bool bakeBloom,
+                                    std::vector<float>* outRgb, bool* outIsRadiometric = nullptr) {
+    if (width == 0u || height == 0u || outRgb == nullptr) return false;
+    using AovT = std::decay_t<decltype(settings.aovMode)>;
+    const AovT aov = settings.aovMode;
+    const bool useDenoised = (aov == AovT::kDenoised && hasDenoised);
+    const bool isRadiometric =
+        (aov == AovT::kBeauty || aov == AovT::kDenoised || aov == AovT::kDirect ||
+         aov == AovT::kIndirect || aov == AovT::kVolume || aov == AovT::kVolumeScatter);
+    if (outIsRadiometric != nullptr) *outIsRadiometric = isRadiometric;
+
+    const size_t pixelCount = static_cast<size_t>(width) * height;
+    const size_t rgbCount = pixelCount * 3u;
+    outRgb->assign(rgbCount, 0.0f);
+
+    const bool isBeautyOrDenoised = (aov == AovT::kBeauty || aov == AovT::kDenoised);
+    if (isBeautyOrDenoised && bakeBloom && settings.bloomStrength > 0.0f) {
+        SettingsT bloomSettings = settings;
+        bloomSettings.aovMode = useDenoised ? AovT::kDenoised : AovT::kBeauty;
+        DeviceBuffer<float> dBaked(rgbCount);
+        integrator.BakeBloomToLinearAsync(dBaked, bloomSettings, useDenoised);
+        CUDA_CHECK(cudaStreamSynchronize(integrator.Stream()));
+        dBaked.Download(outRgb->data(), rgbCount);
+        return true;
+    }
+
+    CUDA_CHECK(cudaStreamSynchronize(integrator.Stream()));
+    const auto& film = integrator.Film();
+
+    auto downloadRgb = [&](const DeviceBuffer<float>& buf) -> bool {
+        if (buf.Size() < rgbCount) return false;
+        buf.Download(outRgb->data(), rgbCount);
+        return true;
+    };
+    auto downloadScalarToRgb = [&](const DeviceBuffer<float>& buf) -> bool {
+        if (buf.Size() < pixelCount) return false;
+        std::vector<float> scalar(pixelCount);
+        buf.Download(scalar.data(), pixelCount);
+        for (size_t i = 0u; i < pixelCount; ++i) {
+            const float v = scalar[i];
+            (*outRgb)[i * 3u + 0u] = v;
+            (*outRgb)[i * 3u + 1u] = v;
+            (*outRgb)[i * 3u + 2u] = v;
+        }
+        return true;
+    };
+
+    bool ok = false;
+    switch (aov) {
+    case AovT::kDenoised:
+        ok = useDenoised ? downloadRgb(film.denoisedColor) : downloadRgb(film.linearColor);
+        break;
+    case AovT::kBeauty:
+        ok = downloadRgb(film.linearColor);
+        break;
+    case AovT::kAlbedo:
+        ok = downloadRgb(film.linearAlbedo);
+        break;
+    case AovT::kNormal:
+        ok = downloadRgb(film.linearNormal);
+        break;
+    case AovT::kWorldPos:
+        ok = downloadRgb(film.linearPos);
+        break;
+    case AovT::kDirect:
+        ok = downloadRgb(film.linearDirect);
+        break;
+    case AovT::kIndirect:
+        ok = downloadRgb(film.linearIndirect);
+        break;
+    case AovT::kVolume:
+        ok = downloadRgb(film.linearVolume);
+        break;
+    case AovT::kVolumeScatter:
+        ok = downloadRgb(film.linearVolumeScatter);
+        break;
+    case AovT::kDepth:
+        ok = downloadScalarToRgb(film.linearDepth);
+        break;
+    case AovT::kRoughness:
+        ok = downloadScalarToRgb(film.linearRoughness);
+        break;
+    case AovT::kMetallic:
+        ok = downloadScalarToRgb(film.linearMetallic);
+        break;
+    case AovT::kObjectId:
+        ok = downloadScalarToRgb(film.linearObjectId);
+        break;
+    case AovT::kAdaptiveError:
+        ok = downloadScalarToRgb(film.linearError);
+        break;
+    case AovT::kAlpha:
+        if (film.passBuffers.HasAlpha()) {
+            ok = downloadScalarToRgb(film.passBuffers.linearAlpha);
+        } else if (film.hitSamples.Size() >= pixelCount && film.pixelSamples.Size() >= pixelCount) {
+            std::vector<uint32_t> hits(pixelCount);
+            std::vector<uint32_t> smps(pixelCount);
+            film.hitSamples.Download(hits.data(), pixelCount);
+            film.pixelSamples.Download(smps.data(), pixelCount);
+            for (size_t i = 0u; i < pixelCount; ++i) {
+                const float a =
+                    (smps[i] > 0u)
+                        ? std::clamp(static_cast<float>(hits[i]) / static_cast<float>(smps[i]),
+                                     0.0f, 1.0f)
+                        : 0.0f;
+                (*outRgb)[i * 3u + 0u] = a;
+                (*outRgb)[i * 3u + 1u] = a;
+                (*outRgb)[i * 3u + 2u] = a;
+            }
+            ok = true;
+        }
+        break;
+    case AovT::kSampleCount:
+        if (film.pixelSamples.Size() >= pixelCount) {
+            std::vector<uint32_t> smps(pixelCount);
+            film.pixelSamples.Download(smps.data(), pixelCount);
+            for (size_t i = 0u; i < pixelCount; ++i) {
+                const float s = static_cast<float>(smps[i]);
+                (*outRgb)[i * 3u + 0u] = s;
+                (*outRgb)[i * 3u + 1u] = s;
+                (*outRgb)[i * 3u + 2u] = s;
+            }
+            ok = true;
+        }
+        break;
+    case AovT::kMotionVec:
+        if (film.linearMotion.Size() >= pixelCount * 2u) {
+            std::vector<float> mot(pixelCount * 2u);
+            film.linearMotion.Download(mot.data(), pixelCount * 2u);
+            for (size_t i = 0u; i < pixelCount; ++i) {
+                (*outRgb)[i * 3u + 0u] = mot[i * 2u + 0u];
+                (*outRgb)[i * 3u + 1u] = mot[i * 2u + 1u];
+                (*outRgb)[i * 3u + 2u] = 0.0f;
+            }
+            ok = true;
+        }
+        break;
+    case AovT::kShadowCatcher:
+        if (film.passBuffers.HasShadowCatcher()) {
+            ok = downloadRgb(film.passBuffers.linearShadowCatcher);
+        }
+        break;
+    default:
+        break;
+    }
+
+    if (!ok) {
+        ok = downloadRgb(film.linearColor);
+    }
+    return ok;
+}
+
+template <typename IntegratorT, typename SettingsT>
 inline bool ExportFilmExr(const std::string& path, IntegratorT& integrator, uint32_t width,
                           uint32_t height, const SettingsT& settings, bool hasDenoised,
                           const ExrWriteOptions& opts, const ExrMetadata* metadata = nullptr) {
     if (width == 0u || height == 0u) return false;
+    using AovT = std::decay_t<decltype(settings.aovMode)>;
     const size_t pixelCount = static_cast<size_t>(width) * height;
     const size_t rgbCount = pixelCount * 3u;
-    const bool useDenoised = hasDenoised;
+    const bool useDenoised = (settings.aovMode == AovT::kDenoised && hasDenoised);
 
     SettingsT bloomSettings = settings;
-    bloomSettings.aovMode =
-        useDenoised ? decltype(settings.aovMode)::kDenoised : decltype(settings.aovMode)::kBeauty;
+    bloomSettings.aovMode = useDenoised ? AovT::kDenoised : AovT::kBeauty;
 
     std::vector<float> beautyRgb(rgbCount, 0.0f);
     std::vector<float> bloomRgb;
@@ -265,26 +420,13 @@ inline bool ExportFilmImage(const std::string& path, IntegratorT& integrator, ui
     }
     if (ext == ".pfm" || ext == ".hdr" || ext == ".pic") {
         const size_t pixelCount = static_cast<size_t>(width) * height;
-        const size_t rgbCount = pixelCount * 3u;
-        const bool useDenoised = hasDenoised;
-        SettingsT bloomSettings = settings;
-        bloomSettings.aovMode = useDenoised ? decltype(settings.aovMode)::kDenoised
-                                            : decltype(settings.aovMode)::kBeauty;
-
-        std::vector<float> linearRgb(rgbCount, 0.0f);
-        if (exrOpts.bakeBloom && settings.bloomStrength > 0.0f) {
-            DeviceBuffer<float> dBaked(rgbCount);
-            integrator.BakeBloomToLinearAsync(dBaked, bloomSettings, useDenoised);
-            CUDA_CHECK(cudaStreamSynchronize(integrator.Stream()));
-            dBaked.Download(linearRgb.data(), rgbCount);
-        } else {
-            CUDA_CHECK(cudaStreamSynchronize(integrator.Stream()));
-            const auto& srcBuf =
-                useDenoised ? integrator.Film().denoisedColor : integrator.Film().linearColor;
-            if (srcBuf.Size() < rgbCount) return false;
-            srcBuf.Download(linearRgb.data(), rgbCount);
+        std::vector<float> linearRgb;
+        bool isRadiometric = true;
+        if (!ExtractLinearFilmAovRgb(integrator, width, height, settings, hasDenoised,
+                                     exrOpts.bakeBloom, &linearRgb, &isRadiometric)) {
+            return false;
         }
-        if (exrOpts.colorSpace != ColorSpace::kLinearSRGB) {
+        if (isRadiometric && exrOpts.colorSpace != ColorSpace::kLinearSRGB) {
             ApplyColorSpaceMatrixInPlace(linearRgb.data(), pixelCount, exrOpts.colorSpace);
         }
         if (ext == ".pfm") {

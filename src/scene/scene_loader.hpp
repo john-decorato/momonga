@@ -79,10 +79,12 @@ struct CameraCliOverrides {
     std::optional<float> shutterClose;
     uint32_t motionSteps = 2u;
     int apertureBlades = 0;
+    std::optional<float> apertureRotationDeg;
     float vignetteStrength = 0.0f;
     uint32_t lensPresetId = 0u;
     std::optional<CameraType> cameraType;
     std::string lensFile;
+    std::optional<float> focalLengthMm;
     std::optional<float> sensorWidthMm;
     std::string apertureMapPath;
     float shiftX = 0.0f;
@@ -212,7 +214,8 @@ bool AttachGoboTextureToLight(SceneData* scene, GpuPunctualLight* pl, const std:
                               float defaultFovDeg = 45.0f);
 
 void FinalizeLoadedScene(SceneData* outScene);
-void ApplyCameraCliOverrides(const CameraCliOverrides& opt, CameraParams* cam);
+void ApplyCameraCliOverrides(const CameraCliOverrides& opt, CameraParams* cam,
+                             uint32_t renderWidth = 0u, uint32_t renderHeight = 0u);
 bool ApplyLightingOverrides(const SceneLightingCliOverrides& opt, SceneData* sceneData);
 void ApplySceneAnimationOverrides(SceneData* scene, const SceneGeometryCliOverrides& ov);
 bool ApplySceneGeometryOverrides(SceneData* scene, const SceneGeometryCliOverrides& ov,

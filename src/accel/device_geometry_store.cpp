@@ -42,6 +42,14 @@ void DeviceGeometryStore::UploadTriangles(const std::vector<TriGeom>& geom,
     }
 }
 
+bool DeviceGeometryStore::UploadTriShading(const std::vector<TriShading>& shading) {
+    if (shading.empty() || shading.size() != dTriShading_.Size()) {
+        return false;
+    }
+    dTriShading_.Upload(shading);
+    return true;
+}
+
 void DeviceGeometryStore::UploadMotion(const std::vector<TriGeomMotion>& triMotion,
                                        const std::vector<TriNormalMotion>& triNormalMotion) {
     if (!triMotion.empty()) {
@@ -328,6 +336,19 @@ PackedTwoLevelMesh PackTwoLevelMeshes(const HostTriangleMesh& staticMesh,
                                   &out.triNormalMotion);
     }
 
+    return out;
+}
+
+std::vector<TriShading> PackTwoLevelTriShading(const HostTriangleMesh& staticMesh,
+                                               const std::vector<HostTriangleMesh>& blasMeshes) {
+    const TwoLevelBlasSummary summary = AnalyzeTwoLevelBlasInputs(staticMesh, blasMeshes, nullptr);
+    std::vector<TriShading> out;
+    out.reserve(summary.totalUniqueTris);
+    for (uint32_t bi = 0u; bi < summary.totalBlasSlots; ++bi) {
+        const HostTriangleMesh& mesh = (bi < summary.userBlasCount) ? blasMeshes[bi] : staticMesh;
+        if (mesh.geom.empty()) continue;
+        out.insert(out.end(), mesh.shading.begin(), mesh.shading.end());
+    }
     return out;
 }
 

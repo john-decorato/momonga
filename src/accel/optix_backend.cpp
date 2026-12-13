@@ -1739,6 +1739,25 @@ bool OptixBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances, cud
     return true;
 }
 
+bool OptixBackend::SyncTriShading(const HostTriangleMesh& staticMesh,
+                                  const std::vector<HostTriangleMesh>& blasMeshes) {
+    if (!IsReady() || geomStore_.ShadingCount() == 0u) {
+        return false;
+    }
+    if (!isTwoLevel_) {
+        return geomStore_.UploadTriShading(staticMesh.shading);
+    }
+    const std::vector<TriShading> packed = PackTwoLevelTriShading(staticMesh, blasMeshes);
+    return geomStore_.UploadTriShading(packed);
+}
+
+bool OptixBackend::UploadTriShadingDirect(const std::vector<TriShading>& shading) {
+    if (!IsReady()) {
+        return false;
+    }
+    return geomStore_.UploadTriShading(shading);
+}
+
 static void LaunchOptixPipeline(OptixPipeline pipeline, OptixLaunchParams* hRing,
                                 OptixLaunchParams* dRing,
                                 std::array<ScopedCudaEvent, kParamRingSize>& ringEvents,

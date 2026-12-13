@@ -137,6 +137,7 @@ struct RenderSettings {
     uint32_t adaptiveMinSpp = 8u;
     SamplerType samplerType = SamplerType::kZSobol;
     uint32_t targetSpp = 0u;
+    float maxRenderTimeSec = 0.0f;
     PixelFilterType pixelFilter = PixelFilterType::kGaussian;
     float filterRadius = 1.5f;
     float filterSigma = 0.5f;
@@ -170,6 +171,24 @@ struct SampleStats {
     uint32_t convergedPixels = 0;
     uint32_t totalPixels = 0;
     bool allConverged = false;
+};
+
+struct PixelProbeResult {
+    bool valid = false;
+    bool hasHit = false;
+    uint32_t x = 0u;
+    uint32_t y = 0u;
+    Vec3f linearRgb{0.0f, 0.0f, 0.0f};
+    Vec3f denoisedRgb{0.0f, 0.0f, 0.0f};
+    bool hasDenoised = false;
+    float luminance = 0.0f;
+    float depth = 0.0f;
+    Point3f worldPos{0.0f, 0.0f, 0.0f};
+    Vec3f albedo{0.0f, 0.0f, 0.0f};
+    Vec3f normal{0.0f, 0.0f, 0.0f};
+    uint32_t objectId = 0u;
+    uint32_t sampleCount = 0u;
+    uint32_t hitCount = 0u;
 };
 
 struct CameraHistoryState {
@@ -263,6 +282,7 @@ public:
                               const RenderSettings& settings, bool hasDenoised);
     void TonemapTileToRGBA8Async(uchar4* deviceOutRgba8, const RenderTile& tile,
                                  const RenderSettings& settings, bool hasDenoised);
+    bool ProbeFilmPixel(uint32_t px, uint32_t py, bool hasDenoised, PixelProbeResult* out) const;
 
     FilmBuffer& Film() { return film_; }
     const FilmBuffer& Film() const { return film_; }

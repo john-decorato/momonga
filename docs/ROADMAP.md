@@ -3,7 +3,7 @@
 ## Session pickup
 
 - Read this file (`docs/ROADMAP.md`) for the current milestone order and acceptance targets, and read [`../decisions.tsv`](../decisions.tsv) for recorded choices and measurements.
-- Pick up at milestone **P4.3** (`Interactive Viewport & CLI Polish`), which is the next pending item after **P4.2**.
+- Pick up at milestone **P5.2** (`Core Math, Memory & Cross-Platform Portability`), which is the next pending item after **P4.3**.
 - Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
 
 ## Milestone status
@@ -29,7 +29,7 @@
 | P3.3 | Scene Format Loaders Parity | Done | `main` | Pinned `pugixml`/`meshoptimizer`/`draco`/`LightUSD`/`ufbx`; full glTF 2.0/GLB, PBRT v3/v4, OpenUSD (`.usd`/`.usdc`/`.usdz`), MaterialX DOM+BSDF/nodegraph, OBJ/MTL, PLY, FBX, and STL parity; `GpuMaterialExt` 240B, `kMatFlagUnlit`, diffuse transmission, UV1 `KHR_texture_transform`, camera clip planes |
 | P4.1 | Advanced Light Transport & Production Passes | Done | `main` | GPU SPPM (SDS + spectral dispersive caustics, CWBVH8/OptiX parity), OSL LPE DFA compiler + Light Groups + Cryptomatte 1.2.0 EXR, Holdout/Shadow Catcher + alpha, per-object/per-light visibility, 64-bit light/shadow linking, crop window, per-type bounce limits, path regularization |
 | P4.2 | Post-Processing, Color Management & Image I/O | Done | `main` | Jimenez post-exposure mipmap bloom (Tier 3 tiled + EXR bake + `bloom` layer), OpenColorIO v2.4.2 + 65^3 GPU `tex3D` LUTs, wide-gamut ACEScg/Rec.2020/Display P3, AgX Punchy/Golden looks, Bradford WB & grading, transparent background alpha, OpenEXRCore v3.3.3 (`NONE`/`RLE`/`ZIPS`/`ZIP`/`PIZ`/`DWAA`, 16-bit HALF + float32 Cryptomatte/depth protection, camera/render/chromaticities metadata), full-res interactive EXR/Multi-EXR, 16-bit PNG/JPEG/PFM/HDR |
-| P4.3 | Interactive Viewport & CLI Polish | Pending | Pending | Depends on P1.1, P1.6, P4.2 |
+| P4.3 | Interactive Viewport & CLI Polish | Done | `main` | `--help`/`-h` + strict CLI validation, multi-trial `--benchmark` (warmup/mean/median/p95/CSV/JSON), `--rr-start-depth`/`--restir-candidates`/`--restir-spatial`/`--aov`/`--max-time`/`--aperture-rotation`/`--focal-length`, single-source AOV descriptors, live sky/fog/material/light GPU updates (`SyncTriShading` + `UpdateEnvironmentAndSky` + `UpdateMedia`), GPU `ProbeFilmPixel` autofocus & pixel inspector HUD, crop marquee, target SPP/time auto-stop, drag-and-drop & Win32 file dialogs, film aspect-ratio lock, GL shader compile/link checks |
 | P5.1 | Test Suite & Verification Rigor | Done | `a8c607b` | Strict-oracles and extended sanitizer verification gate |
 | P5.2 | Core Math, Memory & Cross-Platform Portability | Pending | Pending | Linux portability and configurable CUDA targets |
 
@@ -270,7 +270,7 @@
 4. **Image I/O Upgrades** ([image_io.cpp](../src/display/image_io.cpp)):
    - Add compressed (ZIP/PIZ/DWAA/RLE) and 16-bit HALF Multi-Layer EXR with camera/render metadata; add interactive Multi-Layer EXR export (at full resolution, never interactive sub-res); add 16-bit PNG, JPEG, PFM, and Radiance `.hdr` export.
 
-### [ ] P4.3 Interactive Viewport & CLI Polish
+### [x] P4.3 Interactive Viewport & CLI Polish
 5. **CLI Completeness** ([main.cpp](../src/main.cpp)):
    - Add `--help` / `-h` and reject unknown flags.
    - Turn `--benchmark` into a real multi-trial benchmark harness (warmup, mean/median/p95 ms, Mrays/s, CSV/JSON output).

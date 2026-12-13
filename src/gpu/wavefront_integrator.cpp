@@ -2125,4 +2125,75 @@ void WavefrontIntegrator::TonemapTileToRGBA8Async(uchar4* deviceOutRgba8, const 
     kernels::LaunchTonemapTile(film_.GetView(), deviceOutRgba8, clamped, pp, bloomPtr, stream_);
 }
 
+bool WavefrontIntegrator::ProbeFilmPixel(uint32_t px, uint32_t py, bool hasDenoised,
+                                         PixelProbeResult* out) const {
+    if (out == nullptr) return false;
+    *out = PixelProbeResult{};
+    if (film_.activeWidth == 0u || film_.activeHeight == 0u || px >= film_.activeWidth ||
+        py >= film_.activeHeight) {
+        return false;
+    }
+    const size_t pix = static_cast<size_t>(py) * film_.activeWidth + px;
+    const size_t vec3Off = pix * 3u;
+    if (film_.linearColor.Size() < vec3Off + 3u || film_.linearDepth.Size() <= pix ||
+        film_.linearPos.Size() < vec3Off + 3u || film_.linearAlbedo.Size() < vec3Off + 3u ||
+        film_.linearNormal.Size() < vec3Off + 3u || film_.linearObjectId.Size() <= pix ||
+        film_.pixelSamples.Size() <= pix || film_.hitSamples.Size() <= pix) {
+        return false;
+    }
+
+    float rgb[3] = {0.0f, 0.0f, 0.0f};
+    float denRgb[3] = {0.0f, 0.0f, 0.0f};
+    float depth = 0.0f;
+    float pos[3] = {0.0f, 0.0f, 0.0f};
+    float alb[3] = {0.0f, 0.0f, 0.0f};
+    float nrm[3] = {0.0f, 0.0f, 0.0f};
+    float objIdF = 0.0f;
+    uint32_t sampleCount = 0u;
+    uint32_t hitCount = 0u;
+
+    const bool readDenoised = hasDenoised && film_.denoisedColor.Size() >= vec3Off + 3u &&
+                              film_.denoisedColor.Data() != nullptr;
+
+    CUDA_CHECK(cudaMemcpyAsync(rgb, film_.linearColor.Data() + vec3Off, sizeof(rgb),
+                               cudaMemcpyDeviceToHost, stream_));
+    if (readDenoised) {
+        CUDA_CHECK(cudaMemcpyAsync(denRgb, film_.denoisedColor.Data() + vec3Off, sizeof(denRgb),
+                                   cudaMemcpyDeviceToHost, stream_));
+    }
+    CUDA_CHECK(cudaMemcpyAsync(&depth, film_.linearDepth.Data() + pix, sizeof(depth),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(pos, film_.linearPos.Data() + vec3Off, sizeof(pos),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(alb, film_.linearAlbedo.Data() + vec3Off, sizeof(alb),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(nrm, film_.linearNormal.Data() + vec3Off, sizeof(nrm),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&objIdF, film_.linearObjectId.Data() + pix, sizeof(objIdF),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&sampleCount, film_.pixelSamples.Data() + pix, sizeof(sampleCount),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&hitCount, film_.hitSamples.Data() + pix, sizeof(hitCount),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    out->valid = true;
+    out->hasHit = (hitCount > 0u && depth > 0.0f && std::isfinite(depth));
+    out->x = px;
+    out->y = py;
+    out->linearRgb = Vec3f(rgb[0], rgb[1], rgb[2]);
+    out->hasDenoised = readDenoised;
+    out->denoisedRgb = readDenoised ? Vec3f(denRgb[0], denRgb[1], denRgb[2]) : Vec3f(0.0f);
+    out->luminance = Luminance(out->linearRgb);
+    out->depth = depth;
+    out->worldPos = Point3f(pos[0], pos[1], pos[2]);
+    out->albedo = Vec3f(alb[0], alb[1], alb[2]);
+    out->normal = Vec3f(nrm[0], nrm[1], nrm[2]);
+    out->objectId =
+        (hitCount > 0u) ? static_cast<uint32_t>(std::lround(std::max(0.0f, objIdF))) : 0u;
+    out->sampleCount = sampleCount;
+    out->hitCount = hitCount;
+    return true;
+}
+
 } // namespace pbrt

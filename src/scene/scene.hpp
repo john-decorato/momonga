@@ -623,7 +623,10 @@ public:
     AnimEvalDirtyFlags SkinAndRefitMeshGPU(SceneData& scene, float timeSec,
                                            cudaStream_t stream = nullptr);
     void UpdateMaterials(const SceneData& scene);
+    void SyncTriShading(const SceneData& scene);
     void UpdateLights(const SceneData& scene);
+    void UpdateEnvironmentAndSky(const SceneData& scene, bool finalizeDerived = true);
+    void UpdateMedia(const SceneData& scene, bool finalizeDerived = true);
     void BuildFlatLBVHGPU(const SceneData& scene, cudaStream_t stream = nullptr);
     CWBVHBackend& AccelMut() { return accel_; }
     void SetEnvMap(const HostEnvMap& env, float intensity, float rotDeg);
@@ -916,6 +919,14 @@ GpuAreaLight MakeTriangleAreaLight(const Point3f& v0, const Point3f& v1, const P
                                    int32_t emissiveTexId, bool doubleSided, int32_t spdId = -1,
                                    float emissionFluxScale = 1.0f);
 
+void ClearMaterialAreaLights(SceneData* scene, uint32_t materialId);
 void RefreshSceneAreaLights(SceneData* scene);
+
+inline bool IsGlobalHomogeneousFogMedium(const GpuMedium& med) {
+    return med.isBounded == 0u && med.isMeshBounded == 0u && med.volumeIdx < 0 &&
+           static_cast<MediumType>(med.type) == MediumType::kHomogeneous;
+}
+
+void ApplyGlobalFogEdit(SceneData* scene, float fogDensity, float fogG, PhaseFunctionType fogPhase);
 
 } // namespace pbrt

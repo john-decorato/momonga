@@ -171,6 +171,9 @@ bool TestP41SppmMathAndCliHost();
 bool TestP42ColorSpacesGradingAndOcioHost();
 bool TestP42ImageIoFormatsAndExrHost();
 
+bool TestP43BenchmarkAndCliOverridesHost();
+bool TestP43ViewportUxHost();
+
 // GPU scene, acceleration, OptiX, volumes, AOV, and denoiser tests (tests/test_gpu_scene_accel.cpp)
 bool TestCWBVHOracleAllScenes();
 bool TestAlphaMaskTraversalAndShadows();
@@ -216,5 +219,7 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle();
 bool TestP41SppmSdsCausticsGpuOracle();
 bool TestP42BloomColorMgmtAndAlphaGpuOracle();
 bool TestP42ExportPipelineGpuOracle();
+bool TestP43CliFlagsAndAovRenderOracle();
+bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle();
 
 } // namespace pbrt_tests

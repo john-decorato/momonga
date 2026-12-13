@@ -264,6 +264,7 @@ set(PBRT_HOST_SOURCES
     src/scene/loaders/pbrt_loader.cpp
     src/scene/loaders/usd_loader.cpp
     src/scene/loaders/mtlx_loader.cpp
+    src/display/benchmark_harness.cpp
     src/display/image_io.cpp
     src/gpu/lpe.cpp
     src/spectral/rgb2spec_lut.cpp
@@ -323,6 +324,7 @@ set(PBRT_CORE_SOURCES
     src/scene/scene.cpp
     src/denoise/denoiser.cpp
     src/denoise/oidn_denoiser.cpp
+    src/display/file_dialog.cpp
     src/display/preview_window.cpp
     src/gpu/wavefront_integrator.cpp
     src/gpu/wavefront_trace.cu
@@ -452,6 +454,10 @@ target_link_libraries(pbrt_core PUBLIC
     OpenGL::GL
 )
 
+if(WIN32)
+    target_link_libraries(pbrt_core PUBLIC comdlg32)
+endif()
+
 if(PBRT_OPTIX_AVAILABLE)
     target_compile_definitions(pbrt_core PUBLIC PBRT_HAS_OPTIX=1)
     target_include_directories(pbrt_core SYSTEM PUBLIC "${THIRD_PARTY_DIR}/optix/include")
@@ -490,6 +496,7 @@ add_library(test_host_lib STATIC
     tests/test_p33_usd_host.cpp
     tests/test_p33_mesh_formats_host.cpp
     tests/test_p42_color_io_host.cpp
+    tests/test_p43_cli_viewport_host.cpp
 )
 target_include_directories(test_host_lib PUBLIC "${CMAKE_SOURCE_DIR}/tests")
 target_compile_definitions(test_host_lib PRIVATE

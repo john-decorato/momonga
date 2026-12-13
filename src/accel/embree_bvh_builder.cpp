@@ -1170,6 +1170,80 @@ bool CWBVHBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances) {
     return true;
 }
 
+bool CWBVHBackend::SyncTriShading(const HostTriangleMesh& staticMesh,
+                                  const std::vector<HostTriangleMesh>& blasMeshes) {
+    if (geomStore_.ShadingCount() == 0u) {
+        return false;
+    }
+    if (!isTwoLevel_) {
+        if (HasValidHostMirror()) {
+            if (hostData_.triGeom.size() != hostData_.triShading.size() ||
+                hostData_.triShading.size() != geomStore_.ShadingCount()) {
+                return false;
+            }
+            for (size_t k = 0u; k < hostData_.triGeom.size(); ++k) {
+                const uint32_t src = hostData_.triGeom[k].origTriIdx;
+                if (src < staticMesh.shading.size()) {
+                    hostData_.triShading[k] = staticMesh.shading[src];
+                }
+            }
+            return geomStore_.UploadTriShading(hostData_.triShading);
+        }
+
+        if (geomStore_.TriCount() != geomStore_.ShadingCount()) {
+            return false;
+        }
+        std::vector<TriGeom> devGeom;
+        std::vector<TriShading> devShading;
+        geomStore_.DownloadTriangles(&devGeom, &devShading, nullptr);
+        if (devGeom.size() != devShading.size()) {
+            return false;
+        }
+        for (size_t k = 0u; k < devGeom.size(); ++k) {
+            const uint32_t src = devGeom[k].origTriIdx;
+            if (src < staticMesh.shading.size()) {
+                devShading[k].lightId = staticMesh.shading[src].lightId;
+            }
+        }
+        return geomStore_.UploadTriShading(devShading);
+    }
+
+    if (!HasValidHostMirror() ||
+        twoLevelHostData_.triGeom.size() != twoLevelHostData_.triShading.size() ||
+        twoLevelHostData_.triShading.size() != geomStore_.ShadingCount()) {
+        return false;
+    }
+    const size_t totalSlots = twoLevelHostData_.blasTriOffsets.size();
+    for (size_t bi = 0u; bi < totalSlots; ++bi) {
+        if (bi >= twoLevelHostData_.blasSourceTriCounts.size() ||
+            twoLevelHostData_.blasSourceTriCounts[bi] == 0u) {
+            continue;
+        }
+        const HostTriangleMesh* srcMesh =
+            (bi < twoLevelHostData_.userBlasCount)
+                ? ((bi < blasMeshes.size()) ? &blasMeshes[bi] : nullptr)
+                : &staticMesh;
+        if (srcMesh == nullptr || srcMesh->shading.empty()) continue;
+
+        const uint32_t triStart = twoLevelHostData_.blasTriOffsets[bi];
+        uint32_t triEnd = static_cast<uint32_t>(twoLevelHostData_.triGeom.size());
+        for (size_t nextBi = bi + 1u; nextBi < totalSlots; ++nextBi) {
+            if (nextBi < twoLevelHostData_.blasSourceTriCounts.size() &&
+                twoLevelHostData_.blasSourceTriCounts[nextBi] != 0u) {
+                triEnd = std::min(triEnd, twoLevelHostData_.blasTriOffsets[nextBi]);
+                break;
+            }
+        }
+        for (uint32_t k = triStart; k < triEnd; ++k) {
+            const uint32_t src = twoLevelHostData_.triGeom[k].origTriIdx;
+            if (src < srcMesh->shading.size()) {
+                twoLevelHostData_.triShading[k] = srcMesh->shading[src];
+            }
+        }
+    }
+    return geomStore_.UploadTriShading(twoLevelHostData_.triShading);
+}
+
 bool CWBVHBackend::SyncHostMirrorsFromDevice(cudaStream_t stream) {
     if (HasValidHostMirror()) {
         return true;

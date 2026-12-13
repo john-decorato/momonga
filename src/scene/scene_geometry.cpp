@@ -469,6 +469,22 @@ GpuAreaLight MakeTriangleAreaLight(const Point3f& v0, const Point3f& v1, const P
     return light;
 }
 
+void ClearMaterialAreaLights(SceneData* scene, uint32_t materialId) {
+    if (scene == nullptr) return;
+    for (TriShading& ts : scene->mesh.shading) {
+        if (ts.matId == materialId) {
+            ts.lightId = -1;
+        }
+    }
+    for (HostTriangleMesh& bm : scene->blasMeshes) {
+        for (TriShading& ts : bm.shading) {
+            if (ts.matId == materialId) {
+                ts.lightId = -1;
+            }
+        }
+    }
+}
+
 void RefreshSceneAreaLights(SceneData* scene) {
     if (scene == nullptr) return;
     std::vector<GpuAreaLight> oldLights = std::move(scene->areaLights);
@@ -522,6 +538,51 @@ void RefreshSceneAreaLights(SceneData* scene) {
                 ts.lightId = -1;
             }
         }
+    }
+}
+
+void ApplyGlobalFogEdit(SceneData* scene, float fogDensity, float fogG,
+                        PhaseFunctionType fogPhase) {
+    if (scene == nullptr) return;
+    int fogIdx = -1;
+    for (size_t i = 0u; i < scene->media.size(); ++i) {
+        if (IsGlobalHomogeneousFogMedium(scene->media[i])) {
+            fogIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    if (fogDensity <= 0.0f) {
+        if (fogIdx >= 0) {
+            scene->media.erase(scene->media.begin() + fogIdx);
+            if (scene->cameraMediumId == fogIdx) {
+                scene->cameraMediumId = -1;
+            } else if (scene->cameraMediumId > fogIdx) {
+                --scene->cameraMediumId;
+            }
+            for (GpuMaterialExt& ext : scene->materialExt) {
+                if (ext.insideMediumId == fogIdx) {
+                    ext.insideMediumId = -1;
+                } else if (ext.insideMediumId > fogIdx) {
+                    --ext.insideMediumId;
+                }
+                if (ext.outsideMediumId == fogIdx) {
+                    ext.outsideMediumId = -1;
+                } else if (ext.outsideMediumId > fogIdx) {
+                    --ext.outsideMediumId;
+                }
+            }
+        }
+        return;
+    }
+
+    const Vec3f sigmaS(fogDensity * 0.9f);
+    const Vec3f sigmaA(fogDensity * 0.1f);
+    GpuMedium fogMed = MakeHomogeneousMedium(sigmaA, sigmaS, fogG, kInfinity);
+    fogMed.phaseType = static_cast<uint32_t>(fogPhase);
+    if (fogIdx >= 0) {
+        scene->media[static_cast<size_t>(fogIdx)] = fogMed;
+    } else {
+        scene->media.push_back(fogMed);
     }
 }
 

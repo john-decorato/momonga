@@ -6,6 +6,7 @@
 #include "denoise/denoiser.hpp"
 #include "display/image_io.hpp"
 #include "gpu/wavefront_integrator.hpp"
+#include "lights/light_bvh.cuh"
 #include "scene/builtin_scenes.hpp"
 #include "scene/scene_loader.hpp"
 
@@ -14,8 +15,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace pbrt {
@@ -44,6 +47,33 @@ inline constexpr std::array<EnumDescriptor<TonemapMode, 2>, 5> kTonemapModeDescr
     {TonemapMode::kPBRNeutral, "pbr-neutral", "PBR Neutral", {"neutral", "pbr_neutral"}},
 }};
 
+inline constexpr std::array<EnumDescriptor<AOVViewMode, 2>, 18> kAovViewModeDescriptors = {{
+    {AOVViewMode::kBeauty, "beauty", "Beauty", {}},
+    {AOVViewMode::kDenoised, "denoised", "Denoised", {}},
+    {AOVViewMode::kAlbedo, "albedo", "Albedo AOV", {}},
+    {AOVViewMode::kNormal, "normal", "Normal AOV", {}},
+    {AOVViewMode::kDepth, "depth", "Depth Z", {}},
+    {AOVViewMode::kWorldPos, "world-pos", "World Pos", {"worldpos", "pos"}},
+    {AOVViewMode::kRoughness, "roughness", "Roughness", {}},
+    {AOVViewMode::kMetallic, "metallic", "Metallic", {}},
+    {AOVViewMode::kObjectId, "object-id", "Object ID", {"objectid", "object_id"}},
+    {AOVViewMode::kDirect, "direct", "Direct", {}},
+    {AOVViewMode::kIndirect, "indirect", "Indirect", {}},
+    {AOVViewMode::kMotionVec, "motion", "Motion Vec", {"motion-vec", "motion_vec"}},
+    {AOVViewMode::kSampleCount, "samples", "Sample Count", {"sample-count", "sample_count"}},
+    {AOVViewMode::kAdaptiveError, "error", "Adaptive Error", {"adaptive-error", "adaptive_error"}},
+    {AOVViewMode::kVolume, "volume", "Volume", {}},
+    {AOVViewMode::kVolumeScatter,
+     "volume-scatter",
+     "Volume Scatter",
+     {"volumescatter", "volume_scatter"}},
+    {AOVViewMode::kAlpha, "alpha", "Alpha", {}},
+    {AOVViewMode::kShadowCatcher,
+     "shadow-catcher",
+     "Shadow Catcher",
+     {"shadowcatcher", "shadow_catcher"}},
+}};
+
 struct RenderDirectiveOverrides {
     bool maxDepth = false;
     bool sampler = false;
@@ -70,6 +100,7 @@ struct LaunchOptions {
     std::optional<uint32_t> height;
     uint32_t maxTexRes = 0;
     bool enableDenoise = false;
+    bool aovExplicit = false;
     DenoiserBackendPref denoiserPref = DenoiserBackendPref::kAuto;
     RayTraceBackend backend = RayTraceBackend::kAuto;
     std::string bvhCachePath;
@@ -80,6 +111,116 @@ struct LaunchOptions {
     bool png16 = false;
     int jpegQuality = 92;
 };
+
+struct MaterialInspectorEntry {
+    uint32_t id = 0u;
+    std::string name;
+    MaterialType type = MaterialType::kMatte;
+    Vec3f albedo{0.8f, 0.8f, 0.8f};
+    float roughness = 0.0f;
+    float metallic = 0.0f;
+    float ior = 1.5f;
+    float clearcoat = 0.0f;
+    Vec3f emissionColor{0.0f, 0.0f, 0.0f};
+    float emissionScale = 1.0f;
+    float transmissionWeight = 0.0f;
+    float subsurfaceWeight = 0.0f;
+};
+
+struct PunctualLightInspectorEntry {
+    uint32_t index = 0u;
+    PunctualLightType type = PunctualLightType::kPoint;
+    Point3f position{0.0f, 0.0f, 0.0f};
+    Vec3f direction{0.0f, -1.0f, 0.0f};
+    Vec3f color{1.0f, 1.0f, 1.0f};
+    float intensity = 1.0f;
+    float radius = 0.0f;
+    float spotCosOuter = 0.0f;
+    float spotCosInner = 0.0f;
+};
+
+enum class RenderCommandType : uint8_t {
+    kLoadBuiltin,
+    kLoadFile,
+    kAppendFile,
+    kLoadEnv,
+    kSwitchBackend,
+    kSwitchDenoiser,
+    kSetAnimTime,
+    kApplySubdivDisplace,
+    kUpdatePhysicalSky,
+    kUpdateFog,
+    kUpdateMaterial,
+    kUpdateLight,
+    kSavePng,
+    kSaveExr,
+    kSaveMultiLayerExr,
+};
+
+struct RenderCommand {
+    RenderCommandType type = RenderCommandType::kLoadBuiltin;
+    BuiltinSceneId builtinId = BuiltinSceneId::kCornell;
+    RayTraceBackend backend = RayTraceBackend::kAuto;
+    DenoiserBackendPref denoiserPref = DenoiserBackendPref::kAuto;
+    std::string path;
+    std::string envPath;
+    uint32_t maxTexRes = 0u;
+    bool useBvhCache = false;
+    float animTime = 0.0f;
+    uint64_t animFrameGen = 0u;
+    int animClipIdx = -1;
+    int skinningMode = -1;
+    SceneGeometryCliOverrides geometryOverrides{};
+    bool usePhysicalSky = false;
+    PhysicalSkyParams physicalSky{};
+    float fogDensity = 0.0f;
+    float fogG = 0.3f;
+    PhaseFunctionType fogPhase = PhaseFunctionType::kHenyeyGreenstein;
+    uint32_t materialId = 0u;
+    MaterialInspectorEntry materialEdit{};
+    bool materialEmissionChanged = false;
+    uint32_t lightIndex = 0u;
+    PunctualLightInspectorEntry lightEdit{};
+    bool addNewLight = false;
+};
+
+inline void PushCoalescedCommand(std::deque<RenderCommand>* queue, RenderCommand cmd) {
+    if (queue == nullptr) return;
+    auto isSameCoalescable = [&](const RenderCommand& existing) -> bool {
+        if (existing.type != cmd.type) return false;
+        switch (cmd.type) {
+        case RenderCommandType::kSetAnimTime:
+        case RenderCommandType::kUpdatePhysicalSky:
+        case RenderCommandType::kUpdateFog:
+            return true;
+        case RenderCommandType::kUpdateMaterial:
+            return existing.materialId == cmd.materialId;
+        case RenderCommandType::kUpdateLight:
+            return !cmd.addNewLight && !existing.addNewLight &&
+                   existing.lightIndex == cmd.lightIndex;
+        default:
+            return false;
+        }
+    };
+    auto isSceneBarrier = [](RenderCommandType t) {
+        return t == RenderCommandType::kLoadBuiltin || t == RenderCommandType::kLoadFile ||
+               t == RenderCommandType::kAppendFile;
+    };
+    for (auto it = queue->rbegin(); it != queue->rend(); ++it) {
+        if (isSameCoalescable(*it)) {
+            if (cmd.type == RenderCommandType::kUpdateMaterial) {
+                cmd.materialEmissionChanged =
+                    cmd.materialEmissionChanged || it->materialEmissionChanged;
+            }
+            *it = std::move(cmd);
+            return;
+        }
+        if (isSceneBarrier(it->type)) {
+            break;
+        }
+    }
+    queue->push_back(std::move(cmd));
+}
 
 struct SceneInfo {
     uint64_t sceneRevision = 0;
@@ -95,10 +236,17 @@ struct SceneInfo {
     uint32_t uniqueTriCount = 0;
     uint32_t lightCount = 0;
     uint32_t punctualLightCount = 0;
+    uint32_t areaLightCount = 0;
     uint32_t textureCount = 0;
     size_t textureVramBytes = 0;
     bool hasEnvMap = false;
     bool enableSky = false;
+    bool usePhysicalSky = false;
+    PhysicalSkyParams physicalSky{};
+    float fogDensity = 0.0f;
+    float fogG = 0.3f;
+    PhaseFunctionType fogPhase = PhaseFunctionType::kHenyeyGreenstein;
+    float nativeAspectRatio = 16.0f / 9.0f;
     std::vector<NamedCamera> cameras;
     int preferredCamIdx = 0;
     bool loadedFromCache = false;
@@ -112,6 +260,9 @@ struct SceneInfo {
     float envIntensity = 1.0f;
     float envRotDeg = 0.0f;
     std::string envMapPath;
+    std::vector<std::string> objectNames;
+    std::vector<MaterialInspectorEntry> materialEntries;
+    std::vector<PunctualLightInspectorEntry> punctualLights;
 
     const CameraParams& ActiveCamera() const {
         if (!cameras.empty()) {
@@ -145,6 +296,8 @@ struct TelemetryData {
     uint32_t convergedPixels = 0u;
     uint32_t totalPixels = 0u;
     bool allConverged = false;
+    float elapsedPassSec = 0.0f;
+    uint64_t completedAnimFrameGen = 0u;
     std::string exportMsg;
     uint64_t exportMsgGen = 0;
 };
@@ -188,6 +341,9 @@ struct ProgressiveRenderSession {
     uint32_t lastDenoisedSpp = 0u;
     Clock::time_point lastDenoiseTime = Clock::now();
     Clock::time_point lastPublishTime = Clock::now() - std::chrono::seconds(1);
+    double activePassSec = 0.0;
+    Clock::time_point activeRunStart = Clock::now();
+    bool timingActive = false;
     bool filmDirtyForResolve = false;
     bool hasPendingTilePublish = false;
 
@@ -275,11 +431,12 @@ struct ProgressiveRenderSession {
         tileDepth = 0;
         convergedPixels = 0u;
         allConverged = false;
+        interactiveTileIdx = 0u;
         if (clearInteractiveTiles) {
             interactiveTiles.clear();
-            interactiveTileIdx = 0u;
             inInteractiveMode = false;
         }
+        ResetPassTimer(Clock::now(), true);
     }
 
     void ResetForSceneChange(bool resetTimings) {
@@ -290,6 +447,25 @@ struct ProgressiveRenderSession {
         activeWidth = fullWidth;
         activeHeight = fullHeight;
         totalPixels = fullWidth * fullHeight;
+        ResetPassTimer(Clock::now(), true);
+    }
+
+    void ResetPassTimer(Clock::time_point now = Clock::now(), bool startActive = true) {
+        activePassSec = 0.0;
+        activeRunStart = now;
+        timingActive = startActive;
+    }
+
+    void PausePassTimer(Clock::time_point now = Clock::now()) {
+        if (!timingActive) return;
+        activePassSec += std::max(0.0, std::chrono::duration<double>(now - activeRunStart).count());
+        timingActive = false;
+    }
+
+    void ResumePassTimer(Clock::time_point now = Clock::now()) {
+        if (timingActive) return;
+        activeRunStart = now;
+        timingActive = true;
     }
 
     void ResetDenoiserState() {
@@ -299,6 +475,22 @@ struct ProgressiveRenderSession {
     }
 
     bool AtSampleBoundary() const { return currentDepth == 0 && tilePlan.empty(); }
+
+    bool HasReachedTargetSpp(uint32_t targetSpp) const {
+        return targetSpp > 0u && completedSpp >= targetSpp;
+    }
+
+    float ElapsedPassSec(Clock::time_point now) const {
+        double total = activePassSec;
+        if (timingActive) {
+            total += std::max(0.0, std::chrono::duration<double>(now - activeRunStart).count());
+        }
+        return static_cast<float>(std::max(0.0, total));
+    }
+
+    bool HasReachedTimeLimit(float maxTimeSec, Clock::time_point now) const {
+        return maxTimeSec > 0.0f && std::isfinite(maxTimeSec) && ElapsedPassSec(now) >= maxTimeSec;
+    }
 
     bool NeedsFullResPromotionForExport() const {
         return inInteractiveMode || activeWidth != fullWidth || activeHeight != fullHeight ||
@@ -398,6 +590,7 @@ struct ProgressiveRenderSession {
         activeHeight = fullHeight;
         totalPixels = fullWidth * fullHeight;
         ResetProgress(false, true);
+        ResetPassTimer(Clock::now(), true);
     }
 
     bool ShouldDenoiseNow(bool enableDenoise, bool denoiserReady, bool usingOptix,

@@ -692,7 +692,29 @@ void SceneResource::BuildFlatLBVHGPU(const SceneData& scene, cudaStream_t stream
     UploadPassResources(scene);
 }
 
+void SceneResource::SyncTriShading(const SceneData& scene) {
+    if (usingOptix_) {
+        if (!IsTwoLevel() && skinningState_ && skinningState_->valid &&
+            optix_.Geometry().ShadingCount() == scene.mesh.shading.size() &&
+            !scene.mesh.shading.empty()) {
+            std::vector<TriShading> devShading;
+            optix_.Geometry().DownloadTriangles(nullptr, &devShading, nullptr);
+            if (devShading.size() == scene.mesh.shading.size()) {
+                for (size_t i = 0u; i < devShading.size(); ++i) {
+                    devShading[i].lightId = scene.mesh.shading[i].lightId;
+                }
+                optix_.UploadTriShadingDirect(devShading);
+                return;
+            }
+        }
+        optix_.SyncTriShading(scene.mesh, scene.blasMeshes);
+        return;
+    }
+    accel_.SyncTriShading(scene.mesh, scene.blasMeshes);
+}
+
 void SceneResource::UpdateLights(const SceneData& scene) {
+    SyncTriShading(scene);
     std::vector<HostInstanceDesc> flatInstances;
     FlattenInstanceHierarchies(scene, &flatInstances);
     SyncLightBvh(scene, flatInstances);
@@ -1496,16 +1518,13 @@ void SceneResource::UpdateMaterials(const SceneData& scene) {
     }
 }
 
-void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
-                          const std::string& bvhCachePath, RayTraceBackend requestedBackend,
-                          bool useGpuLbvh) {
-    RebuildAccel(scene, bvhCachePath, requestedBackend, useGpuLbvh, false);
-    UpdateMaterials(scene);
-    textures_.BuildAndUpload(scene.textures, maxTextureDim);
+void SceneResource::UpdateEnvironmentAndSky(const SceneData& scene, bool finalizeDerived) {
     infiniteLightRes_.clear();
     usePhysicalSky_ = false;
     hasSunDisk_ = false;
     hasAerialPerspective_ = false;
+    sunDisk_ = GpuSunDisk{};
+    aerialPerspective_ = GpuAerialPerspective{};
     dSunDisk_.Free();
     dAerialPerspective_.Free();
     dTransLut_.Free();
@@ -1557,6 +1576,13 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
     enableSky_ = scene.enableSky;
     skyIntensity_ = scene.skyIntensity;
 
+    if (finalizeDerived) {
+        UpdateLightCategoryProbs();
+        UploadPassResources(scene);
+    }
+}
+
+void SceneResource::UpdateMedia(const SceneData& scene, bool finalizeDerived) {
     mediumCount_ = static_cast<uint32_t>(scene.media.size());
     cameraMediumId_ =
         (scene.cameraMediumId >= 0 && static_cast<uint32_t>(scene.cameraMediumId) < mediumCount_)
@@ -1591,6 +1617,20 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
         volumes_.Clear();
         dMedia_.Free();
     }
+
+    if (finalizeDerived) {
+        UpdateLightCategoryProbs();
+    }
+}
+
+void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
+                          const std::string& bvhCachePath, RayTraceBackend requestedBackend,
+                          bool useGpuLbvh) {
+    RebuildAccel(scene, bvhCachePath, requestedBackend, useGpuLbvh, false);
+    UpdateMaterials(scene);
+    textures_.BuildAndUpload(scene.textures, maxTextureDim);
+    UpdateEnvironmentAndSky(scene, false);
+    UpdateMedia(scene, false);
 
     UpdateLightCategoryProbs();
     UploadPassResources(scene);
