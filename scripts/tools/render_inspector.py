@@ -46,6 +46,7 @@ def read_exr(path: Path) -> dict[str, Any]:
 
     off = 8
     channels: list[tuple[str, int, int, int]] = []
+    string_attrs: dict[str, str] = {}
     compression = EXR_COMPRESSION_NONE
     data_window: tuple[int, int, int, int] | None = None
 
@@ -75,6 +76,8 @@ def read_exr(path: Path) -> dict[str, Any]:
             compression = attr_bytes[0]
         elif attr_name == "dataWindow" and attr_size == 16:
             data_window = struct.unpack_from("<4i", attr_bytes, 0)
+        elif attr_type == "string":
+            string_attrs[attr_name] = attr_bytes.decode("utf-8", errors="replace")
 
     if compression != EXR_COMPRESSION_NONE:
         raise ValueError(f"Compressed EXR (compression={compression}) is not supported: {path}")
@@ -153,7 +156,17 @@ def read_exr(path: Path) -> dict[str, Any]:
             pfx, comp = ch_name, "Y"
         rem_groups.setdefault(pfx, {})[comp] = arr
 
+    rgba_layers: dict[str, np.ndarray] = {}
+    if {"R", "G", "B", "A"}.issubset(ch_arrays):
+        rgba_layers["beauty"] = np.stack(
+            [ch_arrays["R"], ch_arrays["G"], ch_arrays["B"], ch_arrays["A"]], axis=-1
+        )
+
     for pfx, comps in rem_groups.items():
+        if {"R", "G", "B", "A"}.issubset(comps):
+            rgba_layers[pfx] = np.stack(
+                [comps["R"], comps["G"], comps["B"], comps["A"]], axis=-1
+            )
         if pfx in layers:
             continue
         if {"R", "G", "B"}.issubset(comps):
@@ -168,7 +181,10 @@ def read_exr(path: Path) -> dict[str, Any]:
         "width": width,
         "height": height,
         "channels": [c[0] for c in channels],
+        "raw_channels": ch_arrays,
         "layers": layers,
+        "rgba_layers": rgba_layers,
+        "string_attrs": string_attrs,
     }
 
 
@@ -535,6 +551,90 @@ def make_aov_sheet(exr_path: Path, out_path: Path) -> dict[str, Any]:
     }
 
 
+def _render_cryptomatte_false_color(
+    rgba_layers: dict[str, np.ndarray], prefix_base: str
+) -> np.ndarray | None:
+    first = rgba_layers.get(f"{prefix_base}00")
+    if first is None:
+        return None
+    h, w, _ = first.shape
+    out = np.zeros((h, w, 3), dtype=np.float32)
+    for idx in range(3):
+        arr = rgba_layers.get(f"{prefix_base}{idx:02d}")
+        if arr is None:
+            continue
+        for id_i, cov_i in ((0, 1), (2, 3)):
+            ids = np.ascontiguousarray(arr[..., id_i], dtype=np.float32)
+            cov = np.clip(np.nan_to_num(arr[..., cov_i], nan=0.0), 0.0, 1.0)
+            bits = ids.view(np.uint32)
+            nz = (bits != 0).astype(np.float32)
+            r = ((bits * np.uint32(2654435761)) >> np.uint32(24)).astype(np.float32) / 255.0
+            g = ((bits * np.uint32(2246822519)) >> np.uint32(24)).astype(np.float32) / 255.0
+            b = ((bits * np.uint32(3266489917)) >> np.uint32(24)).astype(np.float32) / 255.0
+            col = np.stack([0.18 + 0.82 * r, 0.18 + 0.82 * g, 0.18 + 0.82 * b], axis=-1) * nz[..., None]
+            out += col * cov[..., None]
+    return np.clip(out, 0.0, 1.0)
+
+
+def make_pass_sheet(exr_path: Path, out_path: Path) -> dict[str, Any]:
+    """Render a production pass contact sheet (Beauty, LPEs, Light Groups, Alpha, Shadow Catcher, Cryptomatte)."""
+    exr = read_exr(exr_path)
+    layers: dict[str, np.ndarray] = exr["layers"]
+    rgba_layers: dict[str, np.ndarray] = exr["rgba_layers"]
+    string_attrs: dict[str, str] = exr["string_attrs"]
+
+    tiles: list[Image.Image] = []
+    included: list[str] = []
+
+    if "beauty" in layers:
+        tiles.append(_draw_labeled_tile(tonemap_aces_approx(layers["beauty"]), "Beauty"))
+        included.append("beauty")
+
+    for name in sorted(k for k in layers if k.startswith("lpe_")):
+        tiles.append(_draw_labeled_tile(tonemap_aces_approx(layers[name]), name))
+        included.append(name)
+
+    for name in sorted(k for k in layers if k.startswith("lightgroup_")):
+        tiles.append(_draw_labeled_tile(tonemap_aces_approx(layers[name]), name))
+        included.append(name)
+
+    if "alpha" in layers:
+        vis = linear_to_srgb(np.clip(np.nan_to_num(layers["alpha"], nan=0.0), 0.0, 1.0))
+        tiles.append(_draw_labeled_tile(vis, "alpha"))
+        included.append("alpha")
+
+    if "shadowCatcher" in layers:
+        vis = linear_to_srgb(np.clip(np.nan_to_num(layers["shadowCatcher"], nan=0.0), 0.0, 1.0))
+        tiles.append(_draw_labeled_tile(vis, "shadowCatcher"))
+        included.append("shadowCatcher")
+
+    for base, label in (("crypto_object", "crypto_object (6-rank)"), ("crypto_material", "crypto_material (6-rank)")):
+        fc = _render_cryptomatte_false_color(rgba_layers, base)
+        if fc is not None:
+            tiles.append(_draw_labeled_tile(fc, label))
+            included.append(base)
+
+    if not tiles:
+        raise ValueError(f"No beauty or production pass layers found in {exr_path}")
+
+    cols = min(4, len(tiles))
+    rows = (len(tiles) + cols - 1) // cols
+    tw, th = tiles[0].size
+    sheet = Image.new("RGB", (tw * cols, th * rows), (16, 16, 20))
+    for i, tile in enumerate(tiles):
+        sheet.paste(tile, ((i % cols) * tw, (i // cols) * th))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_path)
+    return {
+        "source_exr": str(exr_path),
+        "out_png": str(out_path),
+        "sheet_size": [sheet.width, sheet.height],
+        "rendered_panels": included,
+        "cryptomatte_attrs": sorted(k for k in string_attrs if k.startswith("cryptomatte/")),
+    }
+
+
 def crop_image(path: Path, x: int, y: int, w: int, h: int, scale: int, out_path: Path) -> dict[str, Any]:
     arr, is_hdr, _ = load_image(path)
     img_h, img_w, _ = arr.shape
@@ -820,6 +920,14 @@ def main() -> int:
     p_aov.add_argument("--out", type=Path, required=True)
     p_aov.add_argument("--json", action="store_true")
 
+    p_pass = sub.add_parser(
+        "pass-sheet",
+        help="Render production pass contact sheet (LPE, Light Groups, Alpha, Shadow Catcher, Cryptomatte).",
+    )
+    p_pass.add_argument("exr", type=Path)
+    p_pass.add_argument("--out", type=Path, required=True)
+    p_pass.add_argument("--json", action="store_true")
+
     p_crop = sub.add_parser("crop", help="Nearest-neighbor upscaled inspection crop.")
     p_crop.add_argument("image", type=Path)
     p_crop.add_argument("--x", type=int, required=True)
@@ -843,6 +951,8 @@ def main() -> int:
             res = compute_diff(args.ref, args.test, args.out, args.gain)
         elif args.cmd == "aov-sheet":
             res = make_aov_sheet(args.exr, args.out)
+        elif args.cmd == "pass-sheet":
+            res = make_pass_sheet(args.exr, args.out)
         elif args.cmd == "crop":
             res = crop_image(args.image, args.x, args.y, args.w, args.h, args.scale, args.out)
         elif args.cmd == "check-pbrt":

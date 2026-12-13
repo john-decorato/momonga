@@ -1245,6 +1245,42 @@ def check_canonical_helpers(root: Path) -> list[str]:
     return errors
 
 
+def check_shadow_ray_sidecar_writes(root: Path) -> list[str]:
+    """Ensure every direct PushShadowRaySlot() caller outside wavefront_common.cuh writes both shadowLinkMask and shadowPassTag."""
+    src_dir = root / "src"
+    if not src_dir.exists():
+        return []
+    errors: list[str] = []
+    call_re = re.compile(r"\bPushShadowRaySlot\s*\(")
+    for p in sorted(src_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in CUDA_EXTS:
+            continue
+        rel = p.relative_to(root).as_posix()
+        if rel == "src/gpu/wavefront_common.cuh":
+            continue
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        stripped_lines = strip_comments_and_strings(txt)
+        call_lines = [ln for ln, code, _ in stripped_lines if call_re.search(code)]
+        if not call_lines:
+            continue
+        for call_ln in call_lines:
+            window_lines = [
+                code for ln, code, _ in stripped_lines if call_ln <= ln <= call_ln + 30
+            ]
+            window = "\n".join(window_lines)
+            missing = [
+                field
+                for field in ("shadowLinkMask", "shadowPassTag")
+                if field not in window
+            ]
+            if missing:
+                errors.append(
+                    f"{rel}:{call_ln}: direct PushShadowRaySlot() missing {', '.join(missing)} initialization; "
+                    "use PushShadowRay() or initialize both shadowLinkMask and shadowPassTag immediately after PushShadowRaySlot()"
+                )
+    return errors
+
+
 def check_optix_cmake_depends(root: Path) -> list[str]:
     """Verify every workspace header transitively included by optix_programs.cu is listed in CMakeLists.txt DEPENDS."""
     optix_src = root / "src" / "accel" / "optix_programs.cu"
@@ -1964,6 +2000,7 @@ def main() -> int:
         all_errors.extend(check_material_sidecar_encapsulation(args.root))
         all_errors.extend(check_gpu_struct_zero_padding(args.root))
         all_errors.extend(check_canonical_helpers(args.root))
+        all_errors.extend(check_shadow_ray_sidecar_writes(args.root))
         all_errors.extend(check_no_unconditional_tile_sync(args.root))
         all_errors.extend(check_optix_cwbvh_parity_guards(args.root))
         all_errors.extend(check_threadfence_l1_coherence(args.root))

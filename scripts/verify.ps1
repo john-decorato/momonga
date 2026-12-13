@@ -91,8 +91,17 @@ Run-Step "6. CUDA compute-sanitizer Matrix (memcheck, racecheck, initcheck, sync
         # P3.2 textured glTF pipeline (GPU textures, tex2DGrad, samplers, Toksvig/premult-alpha mipmaps)
         & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --file "$Root\assets\samples\pbr_scene.glb" --width 128 --height 128 --spp 2 --output $sanTemp
         if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (pbr_scene.glb textured) failed" }
+
+        # P4.1 GPU SPPM and production passes (LPE, Light Groups, Cryptomatte, Holdout, Shadow Catcher, Crop, Regularize)
+        $sanExr = "$Root\build\sanity_verify_passes.exr"
+        & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene cornell --integrator sppm --sppm-photons 32768 --width 128 --height 128 --spp 4 --denoise 0 --output $sanTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (cornell/optix sppm) failed" }
+        & $Sanitizer --tool racecheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene cornell --backend cwbvh --integrator sppm --sppm-photons 16384 --width 64 --height 64 --spp 2 --denoise 0 --output $sanTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer racecheck (cornell/cwbvh sppm) failed" }
+        & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene cornell --width 128 --height 128 --spp 4 --denoise 0 --restir 0 --light-groups 1 --cryptomatte 1 --lpe "all=C.*L" --lpe "diff=C<RD>L" --regularize 1 --holdout-mat 4 --shadow-catcher-mat 0 --crop 0.1,0.9,0.1,0.9 --exr $sanExr --exr-multilayer --output $sanTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (cornell/optix p4.1 passes) failed" }
     } finally {
-        foreach ($tmp in @($sanTemp, "$Root\build\sanity_memcheck.png", "$Root\build\sanity_racecheck.png")) {
+        foreach ($tmp in @($sanTemp, "$Root\build\sanity_verify_passes.exr", "$Root\build\sanity_memcheck.png", "$Root\build\sanity_racecheck.png")) {
             if (Test-Path $tmp) { Remove-Item $tmp -Force }
         }
     }

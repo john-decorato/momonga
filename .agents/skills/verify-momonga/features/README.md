@@ -21,6 +21,11 @@ Non-obvious thresholds, verification recipes, and operational gotchas for `verif
 - **Adaptive early-exit:** Tight thresholds (e.g. `0.05`) at low SPP may not trigger `[early-exit]`; use `cornell` (`256x256 @ 32 spp`) with `--adaptive 0.08 --adaptive-min-spp 4` and verify `telemetry.adaptive.converged_pct > 0` and `completed_passes <= 32`.
 - **Gotcha:** `--restir`, `--restir-gi`, `--path-guiding`, `--sms-caustics`, and `--spectral` require an explicit `1` or `0` (not bare flags).
 
+## SPPM & Production Passes (`sppm-and-passes`)
+- **SPPM parity & SDS caustics:** Render `--integrator sppm --sppm-photons 262144 --spp 32..48 --denoise 0` on OptiX vs `--backend cwbvh` (`--min-ssim 0.99` on diffuse/caustic scenes, `--min-ssim 0.95` on glossy scenes with `|signed_mean_diff_lum| < 0.01`). When comparing un-denoised PT vs SPPM, check `signed_mean_diff_lum` rather than tight pixel SSIM (PT Monte Carlo noise lowers raw SSIM even when global radiance agrees within `< 1%`).
+- **LPE, Light Groups & Cryptomatte EXR:** Render `materials` with `--restir 0 --denoise 0 --light-groups 1 --cryptomatte 1 --lpe "all=C.*L" --lpe "direct_diff=C<RD>L" --exr <out.exr> --exr-multilayer`, then inspect via `scripts/tools/render_inspector.py pass-sheet <out.exr> --out <sheet.png>` and verify `lpe_all` and `lightgroup_*` sum match beauty (`RMSE < 1e-4`) and `cryptomatte/*/manifest` string attributes are present.
+- **Gotchas:** In PowerShell, always quote `--lpe "name=C<RD>L"` so `<` and `>` are not parsed as shell redirection. In `.pbrt` mirror test scenes, set `"bool remaproughness" [false]` on `conductor` with `"float roughness" [0.0]` (otherwise PBRT remaps tiny roughness to ~`0.25`).
+
 ## Camera Models, Realistic Lenses & Motion Blur (`camera-and-optics`)
 - **Realistic lens focus & parity:** Render `cornell` (`384x384 @ 32 spp`) with `--camera-type realistic --lens-preset double_gauss_50mm --aperture-diameter 18 --focal-distance 3.6` on OptiX vs CWBVH8 (`--min-ssim 0.99`) and vs `--focal-distance 1.4` (`--max-ssim 0.98`).
 - **Motion blur:** Render an animated `.glb` with `--shutter-open 0.0 --shutter-close 0.5 --motion-steps 8` vs `--shutter-close 0.0` (`--max-ssim 0.98`).
