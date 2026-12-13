@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "momonga",
+  "project_id": "d265cffe-3437-4caa-ae46-3e67ae1cd073"
+}
