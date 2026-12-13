@@ -2,6 +2,7 @@
 #include "core/io_utils.hpp"
 
 #include "core/cuda_check.cuh"
+#include "display/image_io.hpp"
 #include "scene/dds_loader.hpp"
 #include "scene/image_formats.hpp"
 
@@ -324,6 +325,49 @@ void SanitizeFloatRgba(std::vector<float>& rgba, bool clampNegative) {
 
 bool DecodeExrRgba(const std::string& path, bool clampNegative, uint32_t* outW, uint32_t* outH,
                    std::vector<float>* outRgba) {
+    ExrReadInfo info;
+    std::string exrErr;
+    if (ReadExrFile(path, &info, &exrErr) && info.width > 0u && info.height > 0u) {
+        auto findPlane = [&](const char* exact, const char* alt) -> const std::vector<float>* {
+            auto it = info.channels.find(exact);
+            if (it != info.channels.end()) return &it->second;
+            if (alt != nullptr) {
+                it = info.channels.find(alt);
+                if (it != info.channels.end()) return &it->second;
+            }
+            return nullptr;
+        };
+        const std::vector<float>* chR = findPlane("R", "r");
+        const std::vector<float>* chG = findPlane("G", "g");
+        const std::vector<float>* chB = findPlane("B", "b");
+        const std::vector<float>* chA = findPlane("A", "a");
+        const std::vector<float>* chY = findPlane("Y", "y");
+        if (chR == nullptr && chG == nullptr && chB == nullptr && chY != nullptr) {
+            chR = chG = chB = chY;
+        }
+        if (chR == nullptr && chG == nullptr && chB == nullptr && !info.channelNames.empty()) {
+            const auto it = info.channels.find(info.channelNames.front());
+            if (it != info.channels.end()) {
+                chR = chG = chB = &it->second;
+            }
+        }
+        if (chR != nullptr || chG != nullptr || chB != nullptr) {
+            const size_t pixels =
+                static_cast<size_t>(info.width) * static_cast<size_t>(info.height);
+            outRgba->resize(pixels * 4u);
+            for (size_t i = 0u; i < pixels; ++i) {
+                (*outRgba)[i * 4u + 0u] = (chR != nullptr) ? (*chR)[i] : 0.0f;
+                (*outRgba)[i * 4u + 1u] = (chG != nullptr) ? (*chG)[i] : 0.0f;
+                (*outRgba)[i * 4u + 2u] = (chB != nullptr) ? (*chB)[i] : 0.0f;
+                (*outRgba)[i * 4u + 3u] = (chA != nullptr) ? (*chA)[i] : 1.0f;
+            }
+            SanitizeFloatRgba(*outRgba, clampNegative);
+            *outW = info.width;
+            *outH = info.height;
+            return true;
+        }
+    }
+
     float* rgba = nullptr;
     int w = 0;
     int h = 0;
@@ -331,7 +375,7 @@ bool DecodeExrRgba(const std::string& path, bool clampNegative, uint32_t* outW, 
     int ret = LoadEXR(&rgba, &w, &h, path.c_str(), &err);
     if (ret != TINYEXR_SUCCESS || rgba == nullptr || w <= 0 || h <= 0) {
         std::fprintf(stderr, "[Image] Failed to load EXR %s: %s\n", path.c_str(),
-                     err != nullptr ? err : "unknown");
+                     err != nullptr ? err : (!exrErr.empty() ? exrErr.c_str() : "unknown"));
         if (err != nullptr) FreeEXRErrorMessage(err);
         return false;
     }

@@ -62,6 +62,8 @@ int main(int argc, char** argv) {
     runner.Run("TestP41LpeLightGroupsCryptomatteGpuOracle",
                TestP41LpeLightGroupsCryptomatteGpuOracle);
     runner.Run("TestP41SppmSdsCausticsGpuOracle", TestP41SppmSdsCausticsGpuOracle);
+    runner.Run("TestP42BloomColorMgmtAndAlphaGpuOracle", TestP42BloomColorMgmtAndAlphaGpuOracle);
+    runner.Run("TestP42ExportPipelineGpuOracle", TestP42ExportPipelineGpuOracle);
 
     return runner.PrintSummaryAndExitCode();
 }

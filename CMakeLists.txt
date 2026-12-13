@@ -174,6 +174,46 @@ if(MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
+# OpenEXR v3.3.3 (OpenEXRCore + Imath + libdeflate) & OpenColorIO v2.4.2
+# ---------------------------------------------------------------------------
+set(IMATH_INSTALL OFF CACHE BOOL "" FORCE)
+set(IMATH_INSTALL_PKG_CONFIG OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+add_subdirectory("${THIRD_PARTY_DIR}/imath" "${CMAKE_BINARY_DIR}/_deps/imath" EXCLUDE_FROM_ALL)
+
+set(FETCHCONTENT_SOURCE_DIR_IMATH "${THIRD_PARTY_DIR}/imath" CACHE PATH "" FORCE)
+set(FETCHCONTENT_SOURCE_DIR_DEFLATE "${THIRD_PARTY_DIR}/libdeflate" CACHE PATH "" FORCE)
+set(OPENEXR_FORCE_INTERNAL_DEFLATE ON CACHE BOOL "" FORCE)
+set(OPENEXR_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(OPENEXR_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(OPENEXR_INSTALL OFF CACHE BOOL "" FORCE)
+set(OPENEXR_INSTALL_TOOLS OFF CACHE BOOL "" FORCE)
+set(OPENEXR_INSTALL_PKG_CONFIG OFF CACHE BOOL "" FORCE)
+set(OPENEXR_TEST_LIBRARIES OFF CACHE BOOL "" FORCE)
+set(OPENEXR_TEST_TOOLS OFF CACHE BOOL "" FORCE)
+set(OPENEXR_TEST_PYTHON OFF CACHE BOOL "" FORCE)
+add_subdirectory("${THIRD_PARTY_DIR}/openexr" "${CMAKE_BINARY_DIR}/_deps/openexr" EXCLUDE_FROM_ALL)
+if(MSVC)
+    foreach(_exr_tgt IN ITEMS Imath OpenEXRCore OpenEXR OpenEXRUtil IlmThread Iex)
+        if(TARGET ${_exr_tgt})
+            target_compile_options(${_exr_tgt} PRIVATE /w)
+            get_target_property(_exr_iface_opts ${_exr_tgt} INTERFACE_COMPILE_OPTIONS)
+            if(_exr_iface_opts)
+                list(REMOVE_ITEM _exr_iface_opts "/EHsc" "/MP")
+                set_target_properties(${_exr_tgt} PROPERTIES INTERFACE_COMPILE_OPTIONS "${_exr_iface_opts}")
+            endif()
+        endif()
+    endforeach()
+endif()
+
+add_library(ocio SHARED IMPORTED)
+set_target_properties(ocio PROPERTIES
+    IMPORTED_IMPLIB "${THIRD_PARTY_DIR}/ocio/lib/OpenColorIO.lib"
+    IMPORTED_LOCATION "${THIRD_PARTY_DIR}/ocio/bin/OpenColorIO_2_4.dll"
+    INTERFACE_INCLUDE_DIRECTORIES "${THIRD_PARTY_DIR}/ocio/include"
+)
+
+# ---------------------------------------------------------------------------
 # Prebuilt Embree 4 & OIDN 2.3.3
 # ---------------------------------------------------------------------------
 add_library(embree4 SHARED IMPORTED)
@@ -199,6 +239,7 @@ set(PBRT_HOST_SOURCES
     src/accel/embree_bvh_builder.cpp
     src/accel/extra_prim_bvh.cpp
     src/camera/lens_system.cpp
+    src/color/color_management.cpp
     src/lights/light_bvh_builder.cpp
     src/lights/env_map.cpp
     src/lights/ies_loader.cpp
@@ -236,6 +277,9 @@ target_include_directories(pbrt_host PUBLIC
 target_include_directories(pbrt_host SYSTEM PUBLIC
     "${THIRD_PARTY_DIR}/embree/include"
     "${THIRD_PARTY_DIR}/oidn/include"
+    "${THIRD_PARTY_DIR}/ocio/include"
+    "${THIRD_PARTY_DIR}/openexr/src/lib/OpenEXRCore"
+    "${THIRD_PARTY_DIR}/imath/src/Imath"
     "${THIRD_PARTY_DIR}/stb"
     "${THIRD_PARTY_DIR}/tinyexr"
     "${THIRD_PARTY_DIR}/tinyobjloader"
@@ -255,6 +299,8 @@ target_compile_definitions(pbrt_host PRIVATE
 target_link_libraries(pbrt_host
     PUBLIC
         embree4
+        ocio
+        OpenEXR::OpenEXRCore
         third_party_parsers
         draco::draco
         lightusd::next
@@ -443,6 +489,7 @@ add_library(test_host_lib STATIC
     tests/test_p33_mtlx_host.cpp
     tests/test_p33_usd_host.cpp
     tests/test_p33_mesh_formats_host.cpp
+    tests/test_p42_color_io_host.cpp
 )
 target_include_directories(test_host_lib PUBLIC "${CMAKE_SOURCE_DIR}/tests")
 target_compile_definitions(test_host_lib PRIVATE
@@ -489,11 +536,13 @@ endif()
 # ---------------------------------------------------------------------------
 file(GLOB EMBREE_DLLS "${THIRD_PARTY_DIR}/embree/bin/*.dll")
 file(GLOB OIDN_DLLS "${THIRD_PARTY_DIR}/oidn/bin/*.dll")
+file(GLOB OCIO_DLLS "${THIRD_PARTY_DIR}/ocio/bin/*.dll")
 
 add_custom_target(copy_runtime_dlls
     COMMAND ${CMAKE_COMMAND} -E copy ${OIDN_DLLS} "${CMAKE_BINARY_DIR}"
     COMMAND ${CMAKE_COMMAND} -E copy ${EMBREE_DLLS} "${CMAKE_BINARY_DIR}"
-    COMMENT "Copying OIDN and Embree runtime DLLs to build directory"
+    COMMAND ${CMAKE_COMMAND} -E copy ${OCIO_DLLS} "${CMAKE_BINARY_DIR}"
+    COMMENT "Copying OIDN, Embree, and OpenColorIO runtime DLLs to build directory"
 )
 add_dependencies(momonga copy_runtime_dlls)
 add_dependencies(test_host copy_runtime_dlls)

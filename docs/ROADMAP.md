@@ -3,7 +3,7 @@
 ## Session pickup
 
 - Read this file (`docs/ROADMAP.md`) for the current milestone order and acceptance targets, and read [`../decisions.tsv`](../decisions.tsv) for recorded choices and measurements.
-- Pick up at milestone **P4.2** (`Post-Processing, Color Management & Image I/O`), which is the next pending item after **P4.1**.
+- Pick up at milestone **P4.3** (`Interactive Viewport & CLI Polish`), which is the next pending item after **P4.2**.
 - Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
 
 ## Milestone status
@@ -28,7 +28,7 @@
 | P3.2 | Texture Pipeline & Procedural Shader Graph | Done | `main` | 16-bit PNG, embedded EXR/HDR, signed BC4S/BC5S/BC6H_SF16 + 18 DXGI/legacy DDS + cubemaps/arrays, Classic/BigTIFF, full WebP (`libwebp` VP8/VP8L/VP8X+ALPH), full KTX2/BasisU (`basis_universal` BasisLZ/UASTC/HDR/Zstd -> GPU BC7/BC6H + VkFormats/ZLIB/ETC2), mirror wrap, point filter, premult-alpha & cascading Toksvig normal mips, 1x1 BCn mips, UDIM host/GPU/displace/merge, 20-node 15-channel topological DAG compiler/VM (`EvalProceduralShadersKernel`), `Pref`/curvature/Embree-32-ray AO, ray-cone AA, UDN/RNM triplanar, PBRT/MaterialX/USD/glTF wiring |
 | P3.3 | Scene Format Loaders Parity | Done | `main` | Pinned `pugixml`/`meshoptimizer`/`draco`/`LightUSD`/`ufbx`; full glTF 2.0/GLB, PBRT v3/v4, OpenUSD (`.usd`/`.usdc`/`.usdz`), MaterialX DOM+BSDF/nodegraph, OBJ/MTL, PLY, FBX, and STL parity; `GpuMaterialExt` 240B, `kMatFlagUnlit`, diffuse transmission, UV1 `KHR_texture_transform`, camera clip planes |
 | P4.1 | Advanced Light Transport & Production Passes | Done | `main` | GPU SPPM (SDS + spectral dispersive caustics, CWBVH8/OptiX parity), OSL LPE DFA compiler + Light Groups + Cryptomatte 1.2.0 EXR, Holdout/Shadow Catcher + alpha, per-object/per-light visibility, 64-bit light/shadow linking, crop window, per-type bounce limits, path regularization |
-| P4.2 | Post-Processing, Color Management & Image I/O | Pending | Pending | Depends on P1.1, P1.4 |
+| P4.2 | Post-Processing, Color Management & Image I/O | Done | `main` | Jimenez post-exposure mipmap bloom (Tier 3 tiled + EXR bake + `bloom` layer), OpenColorIO v2.4.2 + 65^3 GPU `tex3D` LUTs, wide-gamut ACEScg/Rec.2020/Display P3, AgX Punchy/Golden looks, Bradford WB & grading, transparent background alpha, OpenEXRCore v3.3.3 (`NONE`/`RLE`/`ZIPS`/`ZIP`/`PIZ`/`DWAA`, 16-bit HALF + float32 Cryptomatte/depth protection, camera/render/chromaticities metadata), full-res interactive EXR/Multi-EXR, 16-bit PNG/JPEG/PFM/HDR |
 | P4.3 | Interactive Viewport & CLI Polish | Pending | Pending | Depends on P1.1, P1.6, P4.2 |
 | P5.1 | Test Suite & Verification Rigor | Done | `a8c607b` | Strict-oracles and extended sanitizer verification gate |
 | P5.2 | Core Math, Memory & Cross-Platform Portability | Pending | Pending | Linux portability and configurable CUDA targets |
@@ -263,7 +263,7 @@
    - **Shadow Catcher**, **Holdout / Matte**, **per-object/per-light Ray Visibility Flags**, and **Light/Shadow Linking**.
    - **Render Region / Crop Window**, separate ray-type max bounce limits (diffuse/glossy/transmission/volume/SSS), and path regularization.
 
-### [ ] P4.2 Post-Processing, Color Management & Image I/O
+### [x] P4.2 Post-Processing, Color Management & Image I/O
 3. **Production Bloom & Tonemapping** ([postprocess.cuh](../src/gpu/postprocess.cuh), [wavefront_kernels.cu](../src/gpu/wavefront_kernels.cu)):
    - Replace fixed 2-pass blur with a resolution-independent mipmap-pyramid Bloom (works in Tier 3 tiled mode, runs post-exposure, soft knee, bilinear upscale, optional EXR bake).
    - Add **OpenColorIO (OCIO)** / 3D LUT / wide-gamut color spaces (ACEScg, Rec.2020, Display P3), AgX look presets (Punchy/Golden), white balance / color grading, and transparent background alpha export.

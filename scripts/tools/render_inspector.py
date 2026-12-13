@@ -9,6 +9,7 @@ import math
 import re
 import struct
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +18,13 @@ from PIL import Image, ImageDraw, ImageFont
 
 
 EXR_MAGIC = 20000630
+EXR_PIXEL_UINT = 0
 EXR_PIXEL_HALF = 1
 EXR_PIXEL_FLOAT = 2
 EXR_COMPRESSION_NONE = 0
+EXR_COMPRESSION_RLE = 1
+EXR_COMPRESSION_ZIPS = 2
+EXR_COMPRESSION_ZIP = 3
 
 
 def _read_cstr(buf: bytes, offset: int) -> tuple[str, int]:
@@ -29,8 +34,49 @@ def _read_cstr(buf: bytes, offset: int) -> tuple[str, int]:
     return buf[offset:end].decode("utf-8", errors="replace"), end + 1
 
 
+def _exr_rle_decompress(src: bytes, expected_len: int) -> bytes:
+    out = bytearray()
+    pos = 0
+    n = len(src)
+    while pos < n:
+        count = struct.unpack_from("<b", src, pos)[0]
+        pos += 1
+        if count < 0:
+            run = -count
+            if pos + run > n:
+                raise ValueError("Truncated EXR RLE literal run")
+            out.extend(src[pos : pos + run])
+            pos += run
+        else:
+            run = count + 1
+            if pos >= n:
+                raise ValueError("Truncated EXR RLE repeat run")
+            out.extend(bytes([src[pos]]) * run)
+            pos += 1
+    if len(out) != expected_len:
+        raise ValueError(f"EXR RLE size mismatch: got {len(out)}, expected {expected_len}")
+    return bytes(out)
+
+
+def _exr_unpredict_and_reconstruct(raw: bytes) -> bytes:
+    arr = np.frombuffer(raw, dtype=np.uint8).astype(np.int64)
+    n = arr.size
+    if n == 0:
+        return b""
+    if n > 1:
+        arr[1:] -= 128
+        arr = (np.cumsum(arr) & 0xFF).astype(np.uint8)
+    else:
+        arr = arr.astype(np.uint8)
+    out = np.empty(n, dtype=np.uint8)
+    half = (n + 1) // 2
+    out[0::2] = arr[:half]
+    out[1::2] = arr[half:]
+    return out.tobytes()
+
+
 def read_exr(path: Path) -> dict[str, Any]:
-    """Read an uncompressed OpenEXR 2.0 FLOAT (or HALF) scanline file matching image_io.cpp."""
+    """Read an OpenEXR 2.0 scanline file (NONE/RLE/ZIPS/ZIP, HALF/FLOAT) with metadata."""
     data = path.read_bytes()
     if len(data) < 8:
         raise ValueError(f"File too small to be EXR: {path}")
@@ -47,6 +93,7 @@ def read_exr(path: Path) -> dict[str, Any]:
     off = 8
     channels: list[tuple[str, int, int, int]] = []
     string_attrs: dict[str, str] = {}
+    attrs: dict[str, Any] = {}
     compression = EXR_COMPRESSION_NONE
     data_window: tuple[int, int, int, int] | None = None
 
@@ -77,9 +124,32 @@ def read_exr(path: Path) -> dict[str, Any]:
         elif attr_name == "dataWindow" and attr_size == 16:
             data_window = struct.unpack_from("<4i", attr_bytes, 0)
         elif attr_type == "string":
-            string_attrs[attr_name] = attr_bytes.decode("utf-8", errors="replace")
+            val = attr_bytes.decode("utf-8", errors="replace")
+            string_attrs[attr_name] = val
+            attrs[attr_name] = val
+        elif attr_type == "float" and attr_size == 4:
+            attrs[attr_name] = struct.unpack_from("<f", attr_bytes, 0)[0]
+        elif attr_type == "int" and attr_size == 4:
+            attrs[attr_name] = struct.unpack_from("<i", attr_bytes, 0)[0]
+        elif attr_type == "v3f" and attr_size == 12:
+            attrs[attr_name] = list(struct.unpack_from("<3f", attr_bytes, 0))
+        elif attr_type == "m44f" and attr_size == 64:
+            attrs[attr_name] = list(struct.unpack_from("<16f", attr_bytes, 0))
+        elif attr_type == "chromaticities" and attr_size == 32:
+            r_x, r_y, g_x, g_y, b_x, b_y, w_x, w_y = struct.unpack_from("<8f", attr_bytes, 0)
+            attrs[attr_name] = {
+                "r": [r_x, r_y],
+                "g": [g_x, g_y],
+                "b": [b_x, b_y],
+                "w": [w_x, w_y],
+            }
 
-    if compression != EXR_COMPRESSION_NONE:
+    if compression not in (
+        EXR_COMPRESSION_NONE,
+        EXR_COMPRESSION_RLE,
+        EXR_COMPRESSION_ZIPS,
+        EXR_COMPRESSION_ZIP,
+    ):
         raise ValueError(f"Compressed EXR (compression={compression}) is not supported: {path}")
     if data_window is None or not channels:
         raise ValueError(f"Missing dataWindow or channels in EXR header: {path}")
@@ -96,30 +166,55 @@ def read_exr(path: Path) -> dict[str, Any]:
                 f"Unsupported EXR pixel type {pixel_type} on channel '{ch_name}' in {path}"
             )
 
-    offsets = struct.unpack_from(f"<{height}Q", data, off)
+    lines_per_chunk = 16 if compression == EXR_COMPRESSION_ZIP else 1
+    num_chunks = (height + lines_per_chunk - 1) // lines_per_chunk
+    offsets = struct.unpack_from(f"<{num_chunks}Q", data, off)
     ch_arrays: dict[str, np.ndarray] = {
         name: np.zeros((height, width), dtype=np.float32) for name, _, _, _ in channels
     }
+    row_bytes = sum(width * (4 if pt == EXR_PIXEL_FLOAT else 2) for _, pt, _, _ in channels)
 
-    for row_idx, chunk_off in enumerate(offsets):
+    for chunk_off in offsets:
         y_coord, data_size = struct.unpack_from("<ii", data, chunk_off)
-        row = y_coord - ymin
-        if not (0 <= row < height):
+        row_start = y_coord - ymin
+        if not (0 <= row_start < height):
             raise ValueError(f"Scanline y={y_coord} out of dataWindow [{ymin}, {ymax}]")
-        cur = chunk_off + 8
-        end_chunk = cur + data_size
+        cur_start = chunk_off + 8
+        end_chunk = cur_start + data_size
         if end_chunk > len(data):
-            raise ValueError(f"Truncated EXR scanline at y={y_coord}")
-        for ch_name, pixel_type, _, _ in channels:
-            if pixel_type == EXR_PIXEL_FLOAT:
-                nbytes = width * 4
-                ch_arrays[ch_name][row, :] = np.frombuffer(data, dtype="<f4", count=width, offset=cur)
-            else:
-                nbytes = width * 2
-                ch_arrays[ch_name][row, :] = np.frombuffer(
-                    data, dtype="<f2", count=width, offset=cur
-                ).astype(np.float32)
-            cur += nbytes
+            raise ValueError(f"Truncated EXR scanline chunk at y={y_coord}")
+
+        lines_in_chunk = min(lines_per_chunk, height - row_start)
+        expected_unpacked = lines_in_chunk * row_bytes
+        raw_chunk = data[cur_start:end_chunk]
+
+        if compression == EXR_COMPRESSION_NONE or data_size == expected_unpacked:
+            chunk_buf = raw_chunk
+        elif compression == EXR_COMPRESSION_RLE:
+            chunk_buf = _exr_unpredict_and_reconstruct(_exr_rle_decompress(raw_chunk, expected_unpacked))
+        else:
+            inflated = zlib.decompress(raw_chunk)
+            if len(inflated) != expected_unpacked:
+                raise ValueError(
+                    f"EXR ZIP size mismatch at y={y_coord}: got {len(inflated)}, expected {expected_unpacked}"
+                )
+            chunk_buf = _exr_unpredict_and_reconstruct(inflated)
+
+        cur = 0
+        for dy in range(lines_in_chunk):
+            row = row_start + dy
+            for ch_name, pixel_type, _, _ in channels:
+                if pixel_type == EXR_PIXEL_FLOAT:
+                    nbytes = width * 4
+                    ch_arrays[ch_name][row, :] = np.frombuffer(
+                        chunk_buf, dtype="<f4", count=width, offset=cur
+                    )
+                else:
+                    nbytes = width * 2
+                    ch_arrays[ch_name][row, :] = np.frombuffer(
+                        chunk_buf, dtype="<f2", count=width, offset=cur
+                    ).astype(np.float32)
+                cur += nbytes
 
     layers: dict[str, np.ndarray] = {}
     used: set[str] = set()
@@ -180,12 +275,86 @@ def read_exr(path: Path) -> dict[str, Any]:
     return {
         "width": width,
         "height": height,
+        "compression": compression,
         "channels": [c[0] for c in channels],
         "raw_channels": ch_arrays,
         "layers": layers,
         "rgba_layers": rgba_layers,
         "string_attrs": string_attrs,
+        "attrs": attrs,
     }
+
+
+def _try_read_png16_rgb(path: Path) -> np.ndarray | None:
+    raw = path.read_bytes()
+    if len(raw) < 33 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+        return None
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat_parts: list[bytes] = []
+    while pos + 12 <= len(raw):
+        (chunk_len,) = struct.unpack_from(">I", raw, pos)
+        ctype = raw[pos + 4 : pos + 8]
+        cdata = raw[pos + 8 : pos + 8 + chunk_len]
+        pos += 12 + chunk_len
+        if ctype == b"IHDR" and len(cdata) >= 13:
+            width, height, bit_depth, color_type, _comp, _flt, interlace = struct.unpack_from(
+                ">IIBBBBB", cdata, 0
+            )
+            if bit_depth != 16 or interlace != 0:
+                return None
+        elif ctype == b"IDAT":
+            idat_parts.append(cdata)
+        elif ctype == b"IEND":
+            break
+    if bit_depth != 16 or width <= 0 or height <= 0 or not idat_parts:
+        return None
+    ch_map = {0: 1, 2: 3, 4: 2, 6: 4}
+    nch = ch_map.get(color_type)
+    if nch is None:
+        return None
+    bpp = nch * 2
+    stride = width * bpp
+    inflated = zlib.decompress(b"".join(idat_parts))
+    if len(inflated) < height * (1 + stride):
+        return None
+    recon = bytearray(height * stride)
+    for y in range(height):
+        flt = inflated[y * (1 + stride)]
+        src_off = y * (1 + stride) + 1
+        dst_off = y * stride
+        row = bytearray(inflated[src_off : src_off + stride])
+        if flt == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif flt == 2 and y > 0:
+            prev_off = (y - 1) * stride
+            for i in range(stride):
+                row[i] = (row[i] + recon[prev_off + i]) & 0xFF
+        elif flt == 3:
+            prev_off = (y - 1) * stride
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                up = recon[prev_off + i] if y > 0 else 0
+                row[i] = (row[i] + ((left + up) >> 1)) & 0xFF
+        elif flt == 4:
+            prev_off = (y - 1) * stride
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = recon[prev_off + i] if y > 0 else 0
+                c = recon[prev_off + i - bpp] if (y > 0 and i >= bpp) else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        recon[dst_off : dst_off + stride] = row
+    u16 = np.frombuffer(recon, dtype=">u2").reshape((height, width, nch))
+    f32 = u16.astype(np.float32) / 65535.0
+    if nch == 1:
+        return np.repeat(f32, 3, axis=-1)
+    if nch == 2:
+        return np.repeat(f32[..., :1], 3, axis=-1)
+    return f32[..., :3]
 
 
 def load_image(path: Path, layer: str = "beauty") -> tuple[np.ndarray, bool, list[str]]:
@@ -204,7 +373,17 @@ def load_image(path: Path, layer: str = "beauty") -> tuple[np.ndarray, bool, lis
             raise KeyError(f"Layer '{layer}' not found in {path}. Available: {avail}")
         return arr.astype(np.float32), True, avail
 
+    if path.suffix.lower() == ".png":
+        arr16 = _try_read_png16_rgb(path)
+        if arr16 is not None:
+            return arr16, False, ["rgb"]
+
     with Image.open(path) as im:
+        if im.mode.startswith("I;16"):
+            arr = np.asarray(im, dtype=np.float32) / 65535.0
+            if arr.ndim == 2:
+                arr = np.repeat(arr[..., None], 3, axis=-1)
+            return arr[..., :3], False, ["rgb"]
         rgb = im.convert("RGB")
         arr = np.asarray(rgb, dtype=np.float32) / 255.0
     return arr, False, ["rgb"]

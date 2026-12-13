@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
+import subprocess
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -51,6 +53,11 @@ LIGHTUSD_URL = "https://github.com/lighttransport/LightUSD/archive/refs/tags/v1.
 LIGHTUSD_FALLBACK_URL = "https://github.com/lighttransport/LightUSD/archive/refs/heads/release.zip"
 UFBX_URL = "https://github.com/ufbx/ufbx/archive/refs/tags/v0.23.1.zip"
 UFBX_FALLBACK_URL = "https://github.com/ufbx/ufbx/archive/refs/heads/master.zip"
+
+IMATH_URL = "https://github.com/AcademySoftwareFoundation/Imath/archive/refs/tags/v3.1.12.zip"
+LIBDEFLATE_URL = "https://github.com/ebiggers/libdeflate/archive/refs/tags/v1.18.zip"
+OPENEXR_URL = "https://github.com/AcademySoftwareFoundation/openexr/archive/refs/tags/v3.3.3.zip"
+OCIO_URL = "https://github.com/AcademySoftwareFoundation/OpenColorIO/archive/refs/tags/v2.4.2.zip"
 
 
 def download_file(url: str, dst: Path, force: bool = False) -> Path:
@@ -275,6 +282,68 @@ def main() -> int:
         extract_zip(ufbx_zip, ufbx_dir, flatten_single_root=True)
     else:
         print("[exists] third_party/ufbx")
+
+    imath_dir = THIRD_PARTY / "imath"
+    if not (imath_dir / "CMakeLists.txt").exists():
+        imath_zip = download_file(IMATH_URL, CACHE_DIR / "Imath-v3.1.12.zip")
+        extract_zip(imath_zip, imath_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/imath")
+
+    libdeflate_dir = THIRD_PARTY / "libdeflate"
+    if not (libdeflate_dir / "libdeflate.h").exists():
+        deflate_zip = download_file(LIBDEFLATE_URL, CACHE_DIR / "libdeflate-v1.18.zip")
+        extract_zip(deflate_zip, libdeflate_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/libdeflate")
+
+    openexr_dir = THIRD_PARTY / "openexr"
+    if not (openexr_dir / "CMakeLists.txt").exists():
+        openexr_zip = download_file(OPENEXR_URL, CACHE_DIR / "openexr-v3.3.3.zip")
+        extract_zip(openexr_zip, openexr_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/openexr")
+
+    ocio_src_dir = THIRD_PARTY / "ocio_src"
+    if not (ocio_src_dir / "CMakeLists.txt").exists():
+        ocio_zip = download_file(OCIO_URL, CACHE_DIR / "OpenColorIO-v2.4.2.zip")
+        extract_zip(ocio_zip, ocio_src_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/ocio_src")
+
+    ocio_install_dir = THIRD_PARTY / "ocio"
+    if not (ocio_install_dir / "include" / "OpenColorIO" / "OpenColorIO.h").exists():
+        ocio_build_dir = THIRD_PARTY / "_build_ocio"
+        if ocio_build_dir.exists():
+            shutil.rmtree(ocio_build_dir, ignore_errors=True)
+        vcvars = r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+        cmake_args = (
+            f'cmake -G Ninja -S "{ocio_src_dir}" -B "{ocio_build_dir}" '
+            f'-DCMAKE_BUILD_TYPE=Release '
+            f'-DCMAKE_POLICY_VERSION_MINIMUM=3.5 '
+            f'-DCMAKE_INSTALL_PREFIX="{ocio_install_dir}" '
+            f'-DBUILD_SHARED_LIBS=ON '
+            f'-DOCIO_INSTALL_EXT_PACKAGES=ALL '
+            f'-DOCIO_BUILD_APPS=OFF '
+            f'-DOCIO_BUILD_TESTS=OFF '
+            f'-DOCIO_BUILD_GPU_TESTS=OFF '
+            f'-DOCIO_BUILD_PYTHON=OFF '
+            f'-DOCIO_BUILD_DOCS=OFF '
+            f'-DOCIO_BUILD_JAVA=OFF '
+            f'-DOCIO_WARNING_AS_ERROR=OFF '
+            f'&& cmake --build "{ocio_build_dir}" --target install'
+        )
+        print("[build] Building OpenColorIO v2.4.2 into third_party/ocio ...")
+        ocio_env = os.environ.copy()
+        ocio_env["CMAKE_POLICY_VERSION_MINIMUM"] = "3.5"
+        if os.name == "nt" and Path(vcvars).exists():
+            cmd = f'call "{vcvars}" > nul && {cmake_args}'
+            subprocess.run(cmd, shell=True, check=True, env=ocio_env)
+        else:
+            subprocess.run(cmake_args, shell=True, check=True, env=ocio_env)
+        shutil.rmtree(ocio_build_dir, ignore_errors=True)
+    else:
+        print("[exists] third_party/ocio")
 
     print("All dependencies ready.")
     return 0

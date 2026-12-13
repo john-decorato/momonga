@@ -54,7 +54,7 @@ void LaunchTraceSssRays(bool twoLevel, uint32_t grid, DeviceSceneView scene,
 
 void LaunchHandleMissRays(uint32_t grid, DeviceSceneView scene, MissQueue::View missQ,
                           uint32_t depth, float indirectClamp, FilmBuffer::View film,
-                          cudaStream_t stream);
+                          cudaStream_t stream, bool suppressPrimaryEnv = false);
 
 void LaunchHandleAreaLightHits(uint32_t grid, DeviceSceneView scene, HitAreaLightQueue::View lightQ,
                                uint32_t depth, float indirectClamp, FilmBuffer::View film,
@@ -360,16 +360,23 @@ void LaunchResolveLightGroupsAndLpe(FilmBuffer::View film, RenderTile tile, cuda
 
 void LaunchResolveCryptomatte(FilmBuffer::View film, RenderTile tile, cudaStream_t stream);
 
-void LaunchBloom(const float* srcCol, float* bufA, float* bufB, uint32_t width, uint32_t height,
-                 float threshold, cudaStream_t stream);
+void LaunchBloomPyramid(const float* srcCol, const BloomMipLevel* mips, uint32_t mipCount,
+                        float exposureScale, float threshold, float knee, float radius,
+                        float scatter, cudaStream_t stream);
+
+void LaunchBakeBloomToLinear(const float* srcLinear, const float* bloomMip0, float* outBakedLinear,
+                             uint32_t pixelCount, float bloomStrength, float invExposureScale,
+                             cudaStream_t stream);
 
 void LaunchTonemap(FilmBuffer::View film, uchar4* outRgba, uint32_t outW, uint32_t outH,
-                   TonemapMode tonemap, AOVViewMode aovMode, float exposure, bool hasDenoised,
-                   bool preserveEmptyPixels, const float* bloomRgb, float bloomStrength,
-                   cudaStream_t stream);
+                   const GpuPostProcessParams& pp, const float* bloomRgb, cudaStream_t stream);
 
-void LaunchTonemapTile(FilmBuffer::View film, uchar4* outRgba, RenderTile tile, TonemapMode tonemap,
-                       AOVViewMode aovMode, float exposure, bool hasDenoised, cudaStream_t stream);
+void LaunchTonemapRGBA16(FilmBuffer::View film, ushort4* outRgba16, uint32_t outW, uint32_t outH,
+                         const GpuPostProcessParams& pp, const float* bloomRgb,
+                         cudaStream_t stream);
+
+void LaunchTonemapTile(FilmBuffer::View film, uchar4* outRgba, RenderTile tile,
+                       const GpuPostProcessParams& pp, const float* bloomRgb, cudaStream_t stream);
 
 } // namespace kernels
 } // namespace pbrt

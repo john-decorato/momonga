@@ -6808,4 +6808,678 @@ bool TestP41SppmSdsCausticsGpuOracle() {
     return true;
 }
 
+bool TestP42BloomColorMgmtAndAlphaGpuOracle() {
+    auto rgbaRmse = [](const std::vector<uchar4>& a, const std::vector<uchar4>& b) -> float {
+        if (a.size() != b.size() || a.empty()) return 1.0f;
+        double sumSq = 0.0;
+        for (size_t i = 0u; i < a.size(); ++i) {
+            const double dr = (static_cast<double>(a[i].x) - static_cast<double>(b[i].x)) / 255.0;
+            const double dg = (static_cast<double>(a[i].y) - static_cast<double>(b[i].y)) / 255.0;
+            const double db = (static_cast<double>(a[i].z) - static_cast<double>(b[i].z)) / 255.0;
+            sumSq += dr * dr + dg * dg + db * db;
+        }
+        return static_cast<float>(std::sqrt(sumSq / static_cast<double>(a.size() * 3u)));
+    };
+
+    auto roiRgbaLuma = [](const std::vector<uchar4>& img, uint32_t w, uint32_t x0, uint32_t y0,
+                          uint32_t x1, uint32_t y1) -> float {
+        double sum = 0.0;
+        uint32_t count = 0u;
+        for (uint32_t y = y0; y < y1; ++y) {
+            for (uint32_t x = x0; x < x1; ++x) {
+                const uchar4 p = img[static_cast<size_t>(y) * w + x];
+                const double r = static_cast<double>(p.x) / 255.0;
+                const double g = static_cast<double>(p.y) / 255.0;
+                const double b = static_cast<double>(p.z) / 255.0;
+                sum += 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                ++count;
+            }
+        }
+        return (count > 0u) ? static_cast<float>(sum / static_cast<double>(count)) : 0.0f;
+    };
+
+    auto tonemapRgba8 = [](WavefrontIntegrator& integ, const RenderSettings& set, uint32_t w,
+                           uint32_t h) -> std::vector<uchar4> {
+        DeviceBuffer<uchar4> dOut(static_cast<size_t>(w) * h);
+        integ.TonemapToRGBA8(dOut.Data(), set, false);
+        return dOut.DownloadVector();
+    };
+
+    float bloomHaloDelta = 0.0f;
+    float resIndepRelDiff = 0.0f;
+    float tiledParityRmse = 1.0f;
+    float bakeMaxFormulaErr = 1.0f;
+    float postExpDarkHalo = 0.0f;
+    float softKneeDarkHalo = 0.0f;
+
+    {
+        SceneData halfSc;
+        uint32_t mBlack = halfSc.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
+        AddQuad(halfSc, Point3f(-2.0f, -2.0f, -2.0f), Point3f(0.0f, -2.0f, -2.0f),
+                Point3f(0.0f, 2.0f, -2.0f), Point3f(-2.0f, 2.0f, -2.0f), mBlack,
+                Vec3f(0.6f, 0.6f, 0.6f));
+        AddQuad(halfSc, Point3f(0.0f, -2.0f, -2.0f), Point3f(2.0f, -2.0f, -2.0f),
+                Point3f(2.0f, 2.0f, -2.0f), Point3f(0.0f, 2.0f, -2.0f), mBlack, Vec3f(0.0f));
+
+        CameraParams halfCam{};
+        halfCam.position = Point3f(0.0f, 0.0f, 0.0f);
+        halfCam.lookAt = Point3f(0.0f, 0.0f, -2.0f);
+        halfCam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        halfCam.vfovDeg = 55.0f;
+
+        SceneResource halfRes;
+        halfRes.Build(halfSc, 0u, "", RayTraceBackend::kAuto);
+
+        constexpr uint32_t kW = 128u;
+        constexpr uint32_t kH = 128u;
+        RenderSettings set{};
+        set.maxDepth = 2;
+        set.pixelFilter = PixelFilterType::kBox;
+        set.filterRadius = 0.5f;
+        set.tonemap = TonemapMode::kLinearClamp;
+
+        WavefrontIntegrator integ;
+        integ.Initialize(kW, kH);
+        integ.RenderSamples(halfRes, halfCam, set, 4u);
+        integ.ResolveAOVs();
+
+        RenderSettings exp0Set = set;
+        exp0Set.exposure = 0.0f;
+        exp0Set.bloomStrength = 0.8f;
+        exp0Set.bloomThreshold = 1.5f;
+        exp0Set.bloomKnee = 0.0f;
+        exp0Set.bloomRadius = 1.0f;
+        exp0Set.bloomScatter = 0.7f;
+        const std::vector<uchar4> exp0Img = tonemapRgba8(integ, exp0Set, kW, kH);
+        const float darkLumExp0 = roiRgbaLuma(exp0Img, kW, 72u, 16u, 112u, 112u);
+
+        RenderSettings exp2Set = exp0Set;
+        exp2Set.exposure = 2.0f;
+        const std::vector<uchar4> exp2Img = tonemapRgba8(integ, exp2Set, kW, kH);
+        postExpDarkHalo = roiRgbaLuma(exp2Img, kW, 72u, 16u, 112u, 112u);
+        TEST_ASSERT(darkLumExp0 < 1e-4f && postExpDarkHalo > 0.03f,
+                    "Post-exposure bloom did not remain zero at 0EV and activate at +2EV");
+
+        RenderSettings hardKneeSet = set;
+        hardKneeSet.exposure = 0.0f;
+        hardKneeSet.bloomStrength = 1.0f;
+        hardKneeSet.bloomThreshold = 0.8f;
+        hardKneeSet.bloomKnee = 0.0f;
+        const std::vector<uchar4> hardKneeImg = tonemapRgba8(integ, hardKneeSet, kW, kH);
+        const float hardKneeDarkLum = roiRgbaLuma(hardKneeImg, kW, 72u, 16u, 112u, 112u);
+
+        RenderSettings softKneeSet = hardKneeSet;
+        softKneeSet.bloomKnee = 0.8f;
+        const std::vector<uchar4> softKneeImg = tonemapRgba8(integ, softKneeSet, kW, kH);
+        softKneeDarkHalo = roiRgbaLuma(softKneeImg, kW, 72u, 16u, 112u, 112u);
+        TEST_ASSERT(hardKneeDarkLum < 1e-4f && softKneeDarkHalo > 0.015f,
+                    "Bloom soft knee did not activate smoothly below threshold");
+    }
+
+    SceneData cornellSc = CreateBuiltinScene(BuiltinSceneId::kCornell);
+    CameraParams cornellCam = cornellSc.ActiveCamera();
+    SceneResource cornellRes;
+    cornellRes.Build(cornellSc, 0u, "", RayTraceBackend::kAuto);
+
+    constexpr uint32_t kW128 = 128u;
+    constexpr uint32_t kH128 = 128u;
+    constexpr uint32_t kW256 = 256u;
+    constexpr uint32_t kH256 = 256u;
+
+    RenderSettings cornellBase{};
+    cornellBase.maxDepth = 4;
+    cornellBase.pixelFilter = PixelFilterType::kBox;
+    cornellBase.filterRadius = 0.5f;
+    cornellBase.tonemap = TonemapMode::kACES;
+
+    WavefrontIntegrator integ128;
+    integ128.Initialize(kW128, kH128);
+    integ128.RenderSamples(cornellRes, cornellCam, cornellBase, 16u);
+    integ128.ResolveAOVs();
+
+    WavefrontIntegrator integ256;
+    integ256.Initialize(kW256, kH256);
+    integ256.RenderSamples(cornellRes, cornellCam, cornellBase, 16u);
+    integ256.ResolveAOVs();
+
+    RenderSettings bloomSet = cornellBase;
+    bloomSet.bloomStrength = 0.5f;
+    bloomSet.bloomThreshold = 1.2f;
+    bloomSet.bloomKnee = 0.5f;
+    bloomSet.bloomRadius = 1.0f;
+    bloomSet.bloomScatter = 0.7f;
+
+    const std::vector<uchar4> noBloomRgba = tonemapRgba8(integ128, cornellBase, kW128, kH128);
+    const std::vector<uchar4> bloomRgba = tonemapRgba8(integ128, bloomSet, kW128, kH128);
+    const float upperNoBloom = roiRgbaLuma(noBloomRgba, kW128, 16u, 8u, 112u, 44u);
+    const float upperBloom = roiRgbaLuma(bloomRgba, kW128, 16u, 8u, 112u, 44u);
+    bloomHaloDelta = upperBloom - upperNoBloom;
+    TEST_ASSERT(bloomHaloDelta > 0.02f,
+                "Mipmap bloom did not brighten upper ceiling halo around Cornell area light");
+
+    const std::vector<float> rawLin128 = integ128.Film().linearColor.DownloadVector();
+    const std::vector<float> rawLin256 = integ256.Film().linearColor.DownloadVector();
+    auto meanUpperBloomEnergy = [](WavefrontIntegrator& integ, const std::vector<float>& raw,
+                                   const RenderSettings& set, uint32_t w, uint32_t h) -> float {
+        DeviceBuffer<float> dBaked(static_cast<size_t>(w) * h * 3u);
+        integ.BakeBloomToLinearAsync(dBaked, set, false);
+        CUDA_CHECK(cudaStreamSynchronize(integ.Stream()));
+        const std::vector<float> baked = dBaked.DownloadVector();
+        double sum = 0.0;
+        uint32_t count = 0u;
+        for (uint32_t y = 0u; y < h / 2u; ++y) {
+            for (uint32_t x = 0u; x < w; ++x) {
+                const size_t base = (static_cast<size_t>(y) * w + x) * 3u;
+                const Vec3f diff(baked[base + 0u] - raw[base + 0u],
+                                 baked[base + 1u] - raw[base + 1u],
+                                 baked[base + 2u] - raw[base + 2u]);
+                sum += static_cast<double>(Luminance(diff));
+                ++count;
+            }
+        }
+        return static_cast<float>(sum / static_cast<double>(count));
+    };
+    const float bloomEnergy128 = meanUpperBloomEnergy(integ128, rawLin128, bloomSet, kW128, kH128);
+    const float bloomEnergy256 = meanUpperBloomEnergy(integ256, rawLin256, bloomSet, kW256, kH256);
+    resIndepRelDiff = fabsf(bloomEnergy256 - bloomEnergy128) / fmaxf(1e-5f, bloomEnergy128);
+    TEST_ASSERT(bloomEnergy128 > 0.05f && bloomEnergy256 > 0.05f && resIndepRelDiff < 0.35f,
+                "Mipmap bloom energy was not resolution-independent between 128x128 and 256x256");
+
+    {
+        RenderSettings tiledSet = bloomSet;
+        tiledSet.tonemap = TonemapMode::kAgX;
+        tiledSet.colorMgmt.agxLook = AgXLook::kPunchy;
+        tiledSet.colorMgmt.whiteBalanceTempK = 5200.0f;
+        tiledSet.colorMgmt.contrast = 1.15f;
+        tiledSet.colorMgmt.saturation = 1.20f;
+
+        const std::vector<uchar4> fullRef = tonemapRgba8(integ128, tiledSet, kW128, kH128);
+        DeviceBuffer<uchar4> dTiled(static_cast<size_t>(kW128) * kH128);
+        dTiled.ZeroAsync(integ128.Stream());
+        const RenderTile tiles[4] = {
+            {0u, 0u, 64u, 64u},
+            {64u, 0u, 64u, 64u},
+            {0u, 64u, 64u, 64u},
+            {64u, 64u, 64u, 64u},
+        };
+        for (const RenderTile& t : tiles) {
+            integ128.TonemapTileToRGBA8Async(dTiled.Data(), t, tiledSet, false);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(integ128.Stream()));
+        const std::vector<uchar4> tiledOut = dTiled.DownloadVector();
+        tiledParityRmse = rgbaRmse(fullRef, tiledOut);
+        TEST_ASSERT(tiledParityRmse == 0.0f,
+                    "Tier 3 TonemapTileToRGBA8Async did not exactly match TonemapToRGBA8Async");
+    }
+
+    {
+        RenderSettings bakeSet = bloomSet;
+        bakeSet.exposure = 1.0f;
+        bakeSet.bloomStrength = 0.5f;
+
+        DeviceBuffer<float> dBaked(static_cast<size_t>(kW128) * kH128 * 3u);
+        integ128.BakeBloomToLinearAsync(dBaked, bakeSet, false);
+        const float* dBloomMip0 = integ128.ComputeBloomAsync(bakeSet, false);
+        TEST_ASSERT(dBloomMip0 != nullptr, "ComputeBloomAsync returned null when bloom active");
+        CUDA_CHECK(cudaStreamSynchronize(integ128.Stream()));
+
+        const std::vector<float> rawLin = integ128.Film().linearColor.DownloadVector();
+        const std::vector<float> bakedLin = dBaked.DownloadVector();
+        std::vector<float> bloomHost(static_cast<size_t>(kW128) * kH128 * 3u, 0.0f);
+        CUDA_CHECK(cudaMemcpy(bloomHost.data(), dBloomMip0, bloomHost.size() * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+
+        const float scale = bakeSet.bloomStrength * exp2f(-bakeSet.exposure);
+        bakeMaxFormulaErr = 0.0f;
+        double rawUpper = 0.0;
+        double bakedUpper = 0.0;
+        for (size_t i = 0u; i < bakedLin.size(); ++i) {
+            TEST_ASSERT(std::isfinite(bakedLin[i]), "BakeBloomToLinearAsync emitted NaN/Inf");
+            const float expected = fmaxf(0.0f, rawLin[i] + bloomHost[i] * scale);
+            bakeMaxFormulaErr = fmaxf(bakeMaxFormulaErr, fabsf(bakedLin[i] - expected));
+        }
+        for (uint32_t y = 8u; y < 44u; ++y) {
+            for (uint32_t x = 16u; x < 112u; ++x) {
+                const size_t b = (static_cast<size_t>(y) * kW128 + x) * 3u;
+                rawUpper += Luminance(Vec3f(rawLin[b], rawLin[b + 1u], rawLin[b + 2u]));
+                bakedUpper += Luminance(Vec3f(bakedLin[b], bakedLin[b + 1u], bakedLin[b + 2u]));
+            }
+        }
+        const float haloGain =
+            static_cast<float>((bakedUpper - rawUpper) / static_cast<double>(36u * 96u));
+        TEST_ASSERT(bakeMaxFormulaErr < 1e-4f && haloGain > 0.05f,
+                    "Bloom EXR bake deviated from linear + bloom * strength * 2^-exposure");
+    }
+
+    float agxPunchyRmse = 0.0f;
+    float agxGoldenRmse = 0.0f;
+    float ocioMeanAbsErr = 1.0f;
+    float cubeSwapRmse = 1.0f;
+    float rgba16MaxDiff = 1.0f;
+    {
+        RenderSettings agxNone = cornellBase;
+        agxNone.tonemap = TonemapMode::kAgX;
+        agxNone.colorMgmt.agxLook = AgXLook::kNone;
+        RenderSettings agxPunchy = agxNone;
+        agxPunchy.colorMgmt.agxLook = AgXLook::kPunchy;
+        RenderSettings agxGolden = agxNone;
+        agxGolden.colorMgmt.agxLook = AgXLook::kGolden;
+
+        const std::vector<uchar4> imgNone = tonemapRgba8(integ128, agxNone, kW128, kH128);
+        const std::vector<uchar4> imgPunchy = tonemapRgba8(integ128, agxPunchy, kW128, kH128);
+        const std::vector<uchar4> imgGolden = tonemapRgba8(integ128, agxGolden, kW128, kH128);
+        agxPunchyRmse = rgbaRmse(imgNone, imgPunchy);
+        agxGoldenRmse = rgbaRmse(imgNone, imgGolden);
+        const float punchyVsGolden = rgbaRmse(imgPunchy, imgGolden);
+        TEST_ASSERT(agxPunchyRmse > 0.02f && agxGoldenRmse > 0.02f && punchyVsGolden > 0.02f,
+                    "GPU AgX looks (kNone/kPunchy/kGolden) did not produce distinct outputs");
+
+        auto meanRbRatio = [](const std::vector<uchar4>& img) -> float {
+            double sumR = 0.0;
+            double sumB = 0.0;
+            for (const uchar4& p : img) {
+                sumR += static_cast<double>(p.x);
+                sumB += static_cast<double>(p.z);
+            }
+            return static_cast<float>(sumR / fmax(1.0, sumB));
+        };
+        RenderSettings wb6500 = cornellBase;
+        RenderSettings wb4000 = cornellBase;
+        wb4000.colorMgmt.whiteBalanceTempK = 4000.0f;
+        RenderSettings wb9000 = cornellBase;
+        wb9000.colorMgmt.whiteBalanceTempK = 9000.0f;
+
+        const float rb6500 = meanRbRatio(tonemapRgba8(integ128, wb6500, kW128, kH128));
+        const float rb4000 = meanRbRatio(tonemapRgba8(integ128, wb4000, kW128, kH128));
+        const float rb9000 = meanRbRatio(tonemapRgba8(integ128, wb9000, kW128, kH128));
+        TEST_ASSERT(rb4000 < rb6500 - 0.10f && rb9000 > rb6500 + 0.10f,
+                    "GPU Bradford white balance 4000K/9000K did not shift R/B in opposite ways");
+
+        RenderSettings spAces = cornellBase;
+        spAces.colorMgmt.outputColorSpace = ColorSpace::kACEScg;
+        RenderSettings sp2020 = cornellBase;
+        sp2020.colorMgmt.outputColorSpace = ColorSpace::kRec2020;
+        RenderSettings spP3 = cornellBase;
+        spP3.colorMgmt.outputColorSpace = ColorSpace::kDisplayP3;
+
+        const std::vector<uchar4> imgSrgb = tonemapRgba8(integ128, cornellBase, kW128, kH128);
+        const std::vector<uchar4> imgAces = tonemapRgba8(integ128, spAces, kW128, kH128);
+        const std::vector<uchar4> img2020 = tonemapRgba8(integ128, sp2020, kW128, kH128);
+        const std::vector<uchar4> imgP3 = tonemapRgba8(integ128, spP3, kW128, kH128);
+
+        TEST_ASSERT(rgbaRmse(imgSrgb, imgAces) > 0.015f && rgbaRmse(imgSrgb, img2020) > 0.015f &&
+                        rgbaRmse(imgSrgb, imgP3) > 0.015f && rgbaRmse(imgAces, imgP3) > 0.015f,
+                    "GPU wide-gamut output spaces did not produce distinct chromatic transforms");
+
+        RenderSettings ocioSet = cornellBase;
+        ocioSet.colorMgmt.ocioConfig = "builtin://cg";
+        ocioSet.colorMgmt.lutIntensity = 1.0f;
+        const std::vector<uchar4> ocioGpu = tonemapRgba8(integ128, ocioSet, kW128, kH128);
+
+        std::vector<float> cpuRgb = integ128.Film().linearColor.DownloadVector();
+        std::string ocioErr;
+        const size_t pixCount = static_cast<size_t>(kW128) * kH128;
+        TEST_ASSERT(ApplyOcioCpuDirect(ocioSet.colorMgmt, cpuRgb.data(), pixCount, &ocioErr),
+                    ocioErr.c_str());
+
+        double absErrSum = 0.0;
+        for (size_t i = 0u; i < pixCount; ++i) {
+            const float gpuR = static_cast<float>(ocioGpu[i].x) / 255.0f;
+            const float gpuG = static_cast<float>(ocioGpu[i].y) / 255.0f;
+            const float gpuB = static_cast<float>(ocioGpu[i].z) / 255.0f;
+            const float cpuR = Clamp(cpuRgb[i * 3u + 0u], 0.0f, 1.0f);
+            const float cpuG = Clamp(cpuRgb[i * 3u + 1u], 0.0f, 1.0f);
+            const float cpuB = Clamp(cpuRgb[i * 3u + 2u], 0.0f, 1.0f);
+            absErrSum += fabs(static_cast<double>(gpuR - cpuR)) +
+                         fabs(static_cast<double>(gpuG - cpuG)) +
+                         fabs(static_cast<double>(gpuB - cpuB));
+        }
+        ocioMeanAbsErr = static_cast<float>(absErrSum / static_cast<double>(pixCount * 3u));
+        TEST_ASSERT(ocioMeanAbsErr < 0.015f,
+                    "GPU OCIO builtin://cg tex3D LUT differed from CPU ApplyOcioCpuDirect");
+
+        const std::string swapCubePath =
+            (std::filesystem::temp_directory_path() / "momonga_p42_gpu_rb_swap.cube").string();
+        TempFileGuard swapCubeGuard(swapCubePath);
+        {
+            constexpr uint32_t kN = 9u;
+            std::ofstream ofs(swapCubePath, std::ios::binary);
+            TEST_ASSERT(ofs.good(), "Failed to create temporary R/B swap .cube LUT");
+            ofs << "TITLE \"Momonga GPU RB Swap\"\n"
+                << "LUT_3D_SIZE 9\n"
+                << "DOMAIN_MIN 0.0 0.0 0.0\n"
+                << "DOMAIN_MAX 1.0 1.0 1.0\n";
+            char line[96] = {};
+            for (uint32_t bi = 0u; bi < kN; ++bi) {
+                const float bf = static_cast<float>(bi) / static_cast<float>(kN - 1u);
+                for (uint32_t gi = 0u; gi < kN; ++gi) {
+                    const float gf = static_cast<float>(gi) / static_cast<float>(kN - 1u);
+                    for (uint32_t ri = 0u; ri < kN; ++ri) {
+                        const float rf = static_cast<float>(ri) / static_cast<float>(kN - 1u);
+                        std::snprintf(line, sizeof(line), "%.6f %.6f %.6f\n", bf, gf, rf);
+                        ofs << line;
+                    }
+                }
+            }
+            TEST_ASSERT(ofs.good(), "Failed writing temporary R/B swap .cube LUT");
+        }
+
+        RenderSettings cubeSet = cornellBase;
+        cubeSet.colorMgmt.lutPath = swapCubePath;
+        cubeSet.colorMgmt.lutIntensity = 1.0f;
+        const std::vector<uchar4> swapGpu = tonemapRgba8(integ128, cubeSet, kW128, kH128);
+        std::vector<uchar4> expectedSwap = imgSrgb;
+        for (uchar4& p : expectedSwap) {
+            std::swap(p.x, p.z);
+        }
+        cubeSwapRmse = rgbaRmse(swapGpu, expectedSwap);
+        const float origVsSwap = rgbaRmse(swapGpu, imgSrgb);
+        TEST_ASSERT(cubeSwapRmse < 0.01f && origVsSwap > 0.05f,
+                    "GPU .cube 3D LUT did not accurately swap R and B channels");
+
+        DeviceBuffer<ushort4> dOut16(pixCount);
+        integ128.TonemapToRGBA16Async(dOut16.Data(), kW128, kH128, cornellBase, false);
+        CUDA_CHECK(cudaStreamSynchronize(integ128.Stream()));
+        const std::vector<ushort4> img16 = dOut16.DownloadVector();
+
+        rgba16MaxDiff = 0.0f;
+        uint32_t fineCodes = 0u;
+        for (size_t i = 0u; i < pixCount; ++i) {
+            const float r8 = static_cast<float>(imgSrgb[i].x) / 255.0f;
+            const float g8 = static_cast<float>(imgSrgb[i].y) / 255.0f;
+            const float b8 = static_cast<float>(imgSrgb[i].z) / 255.0f;
+            const float r16 = static_cast<float>(img16[i].x) / 65535.0f;
+            const float g16 = static_cast<float>(img16[i].y) / 65535.0f;
+            const float b16 = static_cast<float>(img16[i].z) / 65535.0f;
+            rgba16MaxDiff = fmaxf(rgba16MaxDiff, fabsf(r16 - r8));
+            rgba16MaxDiff = fmaxf(rgba16MaxDiff, fabsf(g16 - g8));
+            rgba16MaxDiff = fmaxf(rgba16MaxDiff, fabsf(b16 - b8));
+            TEST_ASSERT(img16[i].w == 65535u, "Opaque RGBA16 alpha must be 65535");
+            if ((img16[i].x % 257u) != 0u || (img16[i].y % 257u) != 0u ||
+                (img16[i].z % 257u) != 0u) {
+                ++fineCodes;
+            }
+        }
+        TEST_ASSERT(
+            rgba16MaxDiff <= (1.0f / 255.0f) + 1e-4f && fineCodes > pixCount / 2u,
+            "TonemapToRGBA16Async did not match RGBA8 quantization or preserve 16-bit precision");
+    }
+
+    float fgLitLuma = 0.0f;
+    {
+        SceneData skySc;
+        skySc.enableSky = true;
+        skySc.skyIntensity = 1.5f;
+        uint32_t mWhite = skySc.AddMaterial(MakeMatteMaterial(Vec3f(0.8f, 0.8f, 0.8f)));
+        AddSphere(skySc, Point3f(0.0f, 0.0f, -2.5f), 0.65f, mWhite, 32, 24);
+
+        CameraParams skyCam{};
+        skyCam.position = Point3f(0.0f, 0.0f, 0.0f);
+        skyCam.lookAt = Point3f(0.0f, 0.0f, -2.5f);
+        skyCam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        skyCam.vfovDeg = 55.0f;
+
+        SceneResource skyRes;
+        skyRes.Build(skySc, 0u, "", RayTraceBackend::kAuto);
+
+        constexpr uint32_t kW = 64u;
+        constexpr uint32_t kH = 64u;
+        RenderSettings opaqueSet{};
+        opaqueSet.maxDepth = 4;
+        opaqueSet.pixelFilter = PixelFilterType::kBox;
+        opaqueSet.filterRadius = 0.5f;
+        opaqueSet.transparentBackground = false;
+
+        WavefrontIntegrator opaqueInteg;
+        opaqueInteg.Initialize(kW, kH);
+        opaqueInteg.RenderSamples(skyRes, skyCam, opaqueSet, 8u);
+        opaqueInteg.ResolveAOVs();
+        const std::vector<uchar4> opaqueImg = tonemapRgba8(opaqueInteg, opaqueSet, kW, kH);
+
+        for (const uchar4& p : opaqueImg) {
+            TEST_ASSERT(p.w == 255u, "Opaque background must produce alpha == 255 everywhere");
+        }
+        const float opaqueSkyCorner = roiRgbaLuma(opaqueImg, kW, 1u, 1u, 10u, 10u);
+        TEST_ASSERT(opaqueSkyCorner > 0.15f, "Opaque background sky corners must be visible");
+
+        RenderSettings transpSet = opaqueSet;
+        transpSet.transparentBackground = true;
+        WavefrontIntegrator transpInteg;
+        transpInteg.Initialize(kW, kH);
+        transpInteg.RenderSamples(skyRes, skyCam, transpSet, 8u);
+        transpInteg.ResolveAOVs();
+        const std::vector<uchar4> transpImg = tonemapRgba8(transpInteg, transpSet, kW, kH);
+
+        DeviceBuffer<ushort4> dTransp16(static_cast<size_t>(kW) * kH);
+        transpInteg.TonemapToRGBA16Async(dTransp16.Data(), kW, kH, transpSet, false);
+        CUDA_CHECK(cudaStreamSynchronize(transpInteg.Stream()));
+        const std::vector<ushort4> transpImg16 = dTransp16.DownloadVector();
+
+        for (uint32_t y = 1u; y < 10u; ++y) {
+            for (uint32_t x = 1u; x < 10u; ++x) {
+                const size_t idx = static_cast<size_t>(y) * kW + x;
+                const uchar4 p8 = transpImg[idx];
+                const ushort4 p16 = transpImg16[idx];
+                TEST_ASSERT(p8.w == 0u && p8.x == 0u && p8.y == 0u && p8.z == 0u,
+                            "Transparent sky pixel must have RGBA8 == (0,0,0,0)");
+                TEST_ASSERT(p16.w == 0u && p16.x == 0u && p16.y == 0u && p16.z == 0u,
+                            "Transparent sky pixel must have RGBA16 == (0,0,0,0)");
+            }
+        }
+        for (uint32_t y = 26u; y < 38u; ++y) {
+            for (uint32_t x = 26u; x < 38u; ++x) {
+                const size_t idx = static_cast<size_t>(y) * kW + x;
+                TEST_ASSERT(transpImg[idx].w == 255u && transpImg16[idx].w == 65535u,
+                            "Opaque foreground sphere must have full alpha in RGBA8 and RGBA16");
+            }
+        }
+        fgLitLuma = roiRgbaLuma(transpImg, kW, 26u, 26u, 38u, 38u);
+        const float opaqueFgLuma = roiRgbaLuma(opaqueImg, kW, 26u, 26u, 38u, 38u);
+        TEST_ASSERT(fgLitLuma > 0.25f && fabsf(fgLitLuma - opaqueFgLuma) < 0.05f,
+                    "Foreground sphere lost environment illumination under transparentBackground");
+    }
+
+    std::printf("[PASS] TestP42BloomColorMgmtAndAlphaGpuOracle "
+                "(bloomDelta=%.3f postExp=%.3f softKnee=%.3f resRelDiff=%.2f%% tiledRmse=%.4f "
+                "bakeErr=%.2e | agxPunchy=%.3f agxGolden=%.3f ocioMae=%.4f cubeSwapRmse=%.4f "
+                "rgba16MaxDiff=%.4f | fgLit=%.3f)\n",
+                bloomHaloDelta, postExpDarkHalo, softKneeDarkHalo, resIndepRelDiff * 100.0f,
+                tiledParityRmse, bakeMaxFormulaErr, agxPunchyRmse, agxGoldenRmse, ocioMeanAbsErr,
+                cubeSwapRmse, rgba16MaxDiff, fgLitLuma);
+    return true;
+}
+
+bool TestP42ExportPipelineGpuOracle() {
+    using namespace pbrt;
+
+    SceneData sc;
+    sc.name = "p42_export_oracle";
+    sc.enableSky = true;
+    sc.skyIntensity = 1.2f;
+    const uint32_t mFloor = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.75f, 0.75f, 0.75f)));
+    const uint32_t mEmit = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.1f, 0.1f, 0.1f)));
+    AddQuad(sc, Point3f(-2.5f, -0.75f, 1.5f), Point3f(2.5f, -0.75f, 1.5f),
+            Point3f(2.5f, -0.75f, -4.5f), Point3f(-2.5f, -0.75f, -4.5f), mFloor);
+    AddSphere(sc, Point3f(0.0f, 0.15f, -2.4f), 0.55f, mEmit, 24, 16, Vec3f(14.0f, 9.0f, 4.0f));
+
+    CameraParams cam{};
+    cam.position = Point3f(0.0f, 0.3f, 0.5f);
+    cam.lookAt = Point3f(0.0f, 0.0f, -2.4f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 52.0f;
+
+    SceneResource res;
+    res.Build(sc, 0u, "", RayTraceBackend::kAuto);
+
+    constexpr uint32_t kW = 64u;
+    constexpr uint32_t kH = 64u;
+    const size_t kPix = static_cast<size_t>(kW) * kH;
+
+    RenderSettings settings{};
+    settings.maxDepth = 4;
+    settings.pixelFilter = PixelFilterType::kBox;
+    settings.filterRadius = 0.5f;
+    settings.bloomStrength = 0.6f;
+    settings.bloomThreshold = 0.8f;
+    settings.bloomKnee = 0.4f;
+    settings.bloomBakeExr = true;
+    settings.transparentBackground = true;
+    settings.colorMgmt.outputColorSpace = ColorSpace::kACEScg;
+
+    WavefrontIntegrator integ;
+    integ.Initialize(kW, kH);
+    const SampleStats st = integ.RenderSamples(res, cam, settings, 8u);
+    integ.ResolveAOVs();
+
+    const std::filesystem::path tmpDir = std::filesystem::temp_directory_path();
+    const std::string unbakedExrPath = (tmpDir / "momonga_p42_gpu_unbaked.exr").string();
+    const std::string bakedExrPath = (tmpDir / "momonga_p42_gpu_baked.exr").string();
+    const std::string png16Path = (tmpDir / "momonga_p42_gpu_export.png").string();
+    const std::string jpgPath = (tmpDir / "momonga_p42_gpu_export.jpg").string();
+    const std::string pfmPath = (tmpDir / "momonga_p42_gpu_export.pfm").string();
+    const std::string hdrPath = (tmpDir / "momonga_p42_gpu_export.hdr").string();
+    TempFileGuard gUnbaked(unbakedExrPath);
+    TempFileGuard gBaked(bakedExrPath);
+    TempFileGuard gPng16(png16Path);
+    TempFileGuard gJpg(jpgPath);
+    TempFileGuard gPfm(pfmPath);
+    TempFileGuard gHdr(hdrPath);
+
+    ExrWriteOptions unbakedOpts{};
+    unbakedOpts.compression = ExrCompression::kZip;
+    unbakedOpts.pixelType = ExrPixelType::kHalf;
+    unbakedOpts.multilayer = true;
+    unbakedOpts.bakeBloom = false;
+    unbakedOpts.includeAlpha = true;
+    unbakedOpts.colorSpace = ColorSpace::kACEScg;
+
+    ExrWriteOptions bakedOpts = unbakedOpts;
+    bakedOpts.bakeBloom = true;
+
+    const ExrMetadata meta = BuildExrMetadata(
+        cam, kW, kH, sc.name, "path", res.BackendName(), "disabled", "aces", ColorSpace::kACEScg,
+        8u, settings.maxDepth, st.gpuTimeMs, settings.exposure, settings.bloomStrength, true);
+
+    TEST_ASSERT(ExportFilmExr(unbakedExrPath, integ, kW, kH, settings, false, unbakedOpts, &meta),
+                "ExportFilmExr (unbaked ZIP+HALF multilayer) failed");
+    TEST_ASSERT(ExportFilmExr(bakedExrPath, integ, kW, kH, settings, false, bakedOpts, &meta),
+                "ExportFilmExr (baked ZIP+HALF multilayer) failed");
+
+    ExrReadInfo rdUnbaked;
+    ExrReadInfo rdBaked;
+    std::string exrErr;
+    TEST_ASSERT(ReadExrFile(unbakedExrPath, &rdUnbaked, &exrErr), exrErr.c_str());
+    TEST_ASSERT(ReadExrFile(bakedExrPath, &rdBaked, &exrErr), exrErr.c_str());
+
+    TEST_ASSERT(rdBaked.width == kW && rdBaked.height == kH &&
+                    rdBaked.compression == ExrCompression::kZip,
+                "GPU exported EXR dimensions or compression mismatch");
+    TEST_ASSERT(rdBaked.channelPixelTypes.at("R") == ExrPixelType::kHalf &&
+                    rdBaked.channelPixelTypes.at("A") == ExrPixelType::kHalf &&
+                    rdBaked.channelPixelTypes.at("depth.Z") == ExrPixelType::kFloat,
+                "GPU exported EXR must store beauty RGBA as HALF and depth.Z as FLOAT");
+    TEST_ASSERT(rdBaked.channels.count("bloom.R") == 1u &&
+                    rdBaked.channels.count("bloom.G") == 1u &&
+                    rdBaked.channels.count("bloom.B") == 1u,
+                "GPU multilayer EXR missing bloom.R/G/B layer");
+
+    const ColorSpaceChromaticities acesChr = GetColorSpaceChromaticities(ColorSpace::kACEScg);
+    TEST_ASSERT(rdBaked.hasChromaticities &&
+                    fabsf(rdBaked.chromaticities.rX - acesChr.rX) < 1e-5f &&
+                    fabsf(rdBaked.chromaticities.wX - acesChr.wX) < 1e-5f,
+                "GPU exported EXR missing ACEScg chromaticities");
+    TEST_ASSERT(rdBaked.m44fAttrs.count("worldToCamera") == 1u &&
+                    rdBaked.m44fAttrs.count("worldToNDC") == 1u,
+                "GPU exported EXR missing camera matrices");
+
+    double unbakedLumSum = 0.0;
+    double bakedLumSum = 0.0;
+    double bloomLumSum = 0.0;
+    for (size_t i = 0u; i < kPix; ++i) {
+        const Vec3f uRgb(rdUnbaked.channels.at("R")[i], rdUnbaked.channels.at("G")[i],
+                         rdUnbaked.channels.at("B")[i]);
+        const Vec3f bRgb(rdBaked.channels.at("R")[i], rdBaked.channels.at("G")[i],
+                         rdBaked.channels.at("B")[i]);
+        const Vec3f blRgb(rdBaked.channels.at("bloom.R")[i], rdBaked.channels.at("bloom.G")[i],
+                          rdBaked.channels.at("bloom.B")[i]);
+        TEST_ASSERT(IsFinite(uRgb) && IsFinite(bRgb) && IsFinite(blRgb),
+                    "GPU exported EXR contains NaN/Inf");
+        unbakedLumSum += Luminance(uRgb);
+        bakedLumSum += Luminance(bRgb);
+        bloomLumSum += Luminance(blRgb);
+    }
+    const float unbakedMeanLum = static_cast<float>(unbakedLumSum / static_cast<double>(kPix));
+    const float bakedMeanLum = static_cast<float>(bakedLumSum / static_cast<double>(kPix));
+    const float bloomMeanLum = static_cast<float>(bloomLumSum / static_cast<double>(kPix));
+    TEST_ASSERT(bloomMeanLum > 0.05f && bakedMeanLum > unbakedMeanLum + 0.05f,
+                "GPU baked EXR beauty did not increase over unbaked with active bloom");
+
+    const auto& rdAlpha = rdBaked.channels.at("A");
+    TEST_ASSERT(rdAlpha[1u * kW + 1u] < 1e-3f && rdAlpha[(kH / 2u) * kW + (kW / 2u)] > 0.95f,
+                "GPU exported EXR beauty alpha channel did not separate sky vs foreground");
+
+    TEST_ASSERT(
+        ExportFilmImage(png16Path, integ, kW, kH, settings, false, bakedOpts, &meta, true, 90),
+        "ExportFilmImage PNG16 failed");
+    TEST_ASSERT(
+        ExportFilmImage(jpgPath, integ, kW, kH, settings, false, bakedOpts, &meta, false, 90),
+        "ExportFilmImage JPEG failed");
+    TEST_ASSERT(
+        ExportFilmImage(pfmPath, integ, kW, kH, settings, false, bakedOpts, &meta, false, 90),
+        "ExportFilmImage PFM failed");
+    TEST_ASSERT(
+        ExportFilmImage(hdrPath, integ, kW, kH, settings, false, bakedOpts, &meta, false, 90),
+        "ExportFilmImage Radiance HDR failed");
+
+    HostTexture texPng16;
+    TEST_ASSERT(LoadTextureFromFile(png16Path, false, &texPng16) && texPng16.width == kW &&
+                    texPng16.height == kH && texPng16.HasRgbaLinear(),
+                "GPU exported PNG16 failed to decode as 16-bit RGBA");
+    TEST_ASSERT(texPng16.rgbaLinear[(1u * kW + 1u) * 4u + 3u] < 1e-3f &&
+                    texPng16.rgbaLinear[((kH / 2u) * kW + (kW / 2u)) * 4u + 3u] > 0.95f,
+                "GPU exported PNG16 alpha did not preserve transparent background");
+
+    HostTexture texJpg;
+    TEST_ASSERT(LoadTextureFromFile(jpgPath, false, &texJpg) && texJpg.width == kW &&
+                    texJpg.height == kH && texJpg.HasRgba8(),
+                "GPU exported JPEG failed to decode");
+    uint32_t jpgNonZero = 0u;
+    for (size_t i = 0u; i < kPix; ++i) {
+        if (texJpg.rgba8[i * 4u] > 10u || texJpg.rgba8[i * 4u + 1u] > 10u ||
+            texJpg.rgba8[i * 4u + 2u] > 10u) {
+            ++jpgNonZero;
+        }
+    }
+    TEST_ASSERT(jpgNonZero > kPix / 8u, "GPU exported JPEG appears unexpectedly blank");
+
+    uint32_t pw = 0u;
+    uint32_t ph = 0u;
+    std::vector<float> pfmRgba;
+    TEST_ASSERT(LoadFloatImageFromFile(pfmPath, &pw, &ph, &pfmRgba, false) && pw == kW && ph == kH,
+                "GPU exported PFM failed to decode");
+    float pfmPeak = 0.0f;
+    for (size_t i = 0u; i < kPix * 4u; ++i) {
+        TEST_ASSERT(std::isfinite(pfmRgba[i]), "GPU exported PFM contains NaN/Inf");
+        if ((i % 4u) < 3u) pfmPeak = fmaxf(pfmPeak, pfmRgba[i]);
+    }
+    TEST_ASSERT(pfmPeak > 1.5f, "GPU exported PFM did not preserve HDR > 1.5 radiance");
+
+    uint32_t rw = 0u;
+    uint32_t rh = 0u;
+    std::vector<float> hdrRgba;
+    TEST_ASSERT(LoadFloatImageFromFile(hdrPath, &rw, &rh, &hdrRgba, false) && rw == kW && rh == kH,
+                "GPU exported Radiance HDR failed to decode");
+    float hdrPeak = 0.0f;
+    for (size_t i = 0u; i < kPix * 4u; ++i) {
+        TEST_ASSERT(std::isfinite(hdrRgba[i]), "GPU exported Radiance HDR contains NaN/Inf");
+        if ((i % 4u) < 3u) hdrPeak = fmaxf(hdrPeak, hdrRgba[i]);
+    }
+    TEST_ASSERT(hdrPeak > 1.5f, "GPU exported Radiance HDR did not preserve HDR > 1.5 radiance");
+
+    std::printf("[PASS] TestP42ExportPipelineGpuOracle "
+                "(unbakedLum=%.3f bakedLum=%.3f bloomLum=%.3f pfmPeak=%.2f hdrPeak=%.2f)\n",
+                unbakedMeanLum, bakedMeanLum, bloomMeanLum, pfmPeak, hdrPeak);
+    return true;
+}
+
 } // namespace pbrt_tests

@@ -424,6 +424,7 @@ enum class RenderCommandType : uint8_t {
     kApplySubdivDisplace,
     kSavePng,
     kSaveExr,
+    kSaveMultiLayerExr,
 };
 
 struct RenderCommand {
@@ -467,6 +468,9 @@ struct ControlStateData {
     float targetSliceMs = 20.0f;
     int interactiveMaxDepth = 3;
     float minInteractiveScale = 0.25f;
+    ExrWriteOptions exrOptions{};
+    bool png16 = false;
+    int jpegQuality = 92;
 };
 
 struct SharedControlState : ControlStateData {
@@ -728,6 +732,36 @@ struct RenderWorkerContext {
     }
 };
 
+bool EnsureFullResForExport(RenderWorkerContext& ctx, const ControlSnapshot& snap) {
+    if (ctx.session.fullWidth == 0u || ctx.session.fullHeight == 0u) return false;
+    CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
+    if (ctx.session.NeedsFullResPromotionForExport()) {
+        ctx.session.BeginFullResPass();
+        ctx.integrator.SetActiveResolution(ctx.session.fullWidth, ctx.session.fullHeight);
+        ctx.integrator.ResetFilmAsync();
+        ctx.integrator.RenderSample(ctx.sceneRes, snap.camera, snap.settings);
+        ctx.session.completedSpp = 1u;
+        ctx.integrator.ResolveAOVsAsync();
+        ctx.session.filmDirtyForResolve = false;
+        if (snap.enableDenoise && ctx.denoiser.IsReady()) {
+            const bool ok = ctx.denoiser.Denoise(
+                ctx.session.fullWidth, ctx.session.fullHeight,
+                ctx.integrator.Film().linearColor.Data(), ctx.integrator.Film().linearAlbedo.Data(),
+                ctx.integrator.Film().linearNormal.Data(),
+                ctx.integrator.Film().denoisedColor.Data(), ctx.renderStream);
+            if (ok) {
+                ctx.session.RecordDenoiseSuccess(ProgressiveRenderSession::Clock::now());
+            }
+        }
+        CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
+    } else if (ctx.session.filmDirtyForResolve && ctx.session.AtSampleBoundary()) {
+        ctx.integrator.ResolveAOVsAsync();
+        ctx.session.filmDirtyForResolve = false;
+        CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
+    }
+    return true;
+}
+
 void HandleRenderCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
                          const ControlSnapshot& snap) {
     if (cmd.type == RenderCommandType::kLoadBuiltin || cmd.type == RenderCommandType::kLoadFile ||
@@ -884,34 +918,49 @@ void HandleRenderCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
         ctx.integrator.ClearRestirHistoryAsync();
         ctx.integrator.ResetFilmAsync();
     } else if (cmd.type == RenderCommandType::kSavePng) {
-        CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
-        if (ctx.session.filmDirtyForResolve && ctx.session.AtSampleBoundary()) {
-            ctx.integrator.ResolveAOVsAsync();
-            ctx.session.filmDirtyForResolve = false;
-        }
-        if (ctx.session.activeWidth > 0u && ctx.session.activeHeight > 0u) {
-            std::string fname =
+        if (EnsureFullResForExport(ctx, snap)) {
+            const std::string fname =
                 SanitizeOutputStem(ctx.sceneData.name, ctx.currentBuiltinId) + "_preview.png";
-            if (ExportFilmPng(fname, ctx.integrator, ctx.session.activeWidth,
-                              ctx.session.activeHeight, snap.settings, ctx.session.hasDenoised)) {
-                ctx.telem.SetExportMessage("Saved " + fname);
+            const bool saved =
+                snap.png16
+                    ? ExportFilmPng16(fname, ctx.integrator, ctx.session.fullWidth,
+                                      ctx.session.fullHeight, snap.settings,
+                                      ctx.session.hasDenoised)
+                    : ExportFilmPng(fname, ctx.integrator, ctx.session.fullWidth,
+                                    ctx.session.fullHeight, snap.settings, ctx.session.hasDenoised);
+            if (saved) {
+                ctx.telem.SetExportMessage("Saved " + fname + (snap.png16 ? " (16-bit)" : ""));
             } else {
                 ctx.telem.SetExportMessage("Failed to save " + fname);
             }
         }
-    } else if (cmd.type == RenderCommandType::kSaveExr) {
-        CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
-        if (ctx.session.filmDirtyForResolve && ctx.session.AtSampleBoundary()) {
-            ctx.integrator.ResolveAOVsAsync();
-            ctx.session.filmDirtyForResolve = false;
-        }
-        if (ctx.session.activeWidth > 0u && ctx.session.activeHeight > 0u) {
+    } else if (cmd.type == RenderCommandType::kSaveExr ||
+               cmd.type == RenderCommandType::kSaveMultiLayerExr) {
+        if (EnsureFullResForExport(ctx, snap)) {
+            const bool multi = (cmd.type == RenderCommandType::kSaveMultiLayerExr);
             const bool useDenoised =
                 (snap.settings.aovMode == AOVViewMode::kDenoised && ctx.session.hasDenoised);
-            std::string fname =
-                SanitizeOutputStem(ctx.sceneData.name, ctx.currentBuiltinId) + "_preview.exr";
-            if (ExportFilmExr(fname, ctx.integrator.Film(), ctx.session.activeWidth,
-                              ctx.session.activeHeight, useDenoised, false, ctx.renderStream)) {
+            ExrWriteOptions exrOpts = snap.exrOptions;
+            exrOpts.multilayer = multi;
+            exrOpts.bakeBloom = snap.settings.bloomBakeExr;
+            exrOpts.includeAlpha =
+                snap.settings.transparentBackground || ctx.integrator.Film().passBuffers.HasAlpha();
+            exrOpts.colorSpace = snap.settings.colorMgmt.outputColorSpace;
+
+            const ExrMetadata meta = BuildExrMetadata(
+                snap.camera, ctx.session.fullWidth, ctx.session.fullHeight, ctx.sceneData.name,
+                EnumCliName(kIntegratorTypeDescriptors, snap.settings.integrator),
+                ctx.sceneRes.BackendName(), ctx.denoiser.BackendName(),
+                EnumCliName(kTonemapModeDescriptors, snap.settings.tonemap),
+                snap.settings.colorMgmt.outputColorSpace, ctx.session.completedSpp,
+                snap.settings.maxDepth, ctx.session.emaFullResMs, snap.settings.exposure,
+                snap.settings.bloomStrength,
+                exrOpts.bakeBloom && snap.settings.bloomStrength > 0.0f);
+
+            const std::string fname = SanitizeOutputStem(ctx.sceneData.name, ctx.currentBuiltinId) +
+                                      (multi ? "_multilayer.exr" : "_preview.exr");
+            if (ExportFilmExr(fname, ctx.integrator, ctx.session.fullWidth, ctx.session.fullHeight,
+                              snap.settings, useDenoised, exrOpts, &meta)) {
                 ctx.telem.SetExportMessage("Saved " + fname);
             } else {
                 ctx.telem.SetExportMessage("Failed to save " + fname);
@@ -1216,8 +1265,14 @@ void StepFullResProgressive(RenderWorkerContext& ctx, const ControlSnapshot& sna
 
         if (step.tileFinished) {
             ctx.integrator.ResolveAOVsTileAsync(tile);
-            ctx.integrator.TonemapTileToRGBA8Async(ctx.resolvedRgba.Data(), tile, snap.settings,
-                                                   sess.hasDenoised);
+            if (step.sampleFinished && snap.settings.bloomStrength > 0.0f) {
+                ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth,
+                                                   sess.fullHeight, snap.settings, sess.hasDenoised,
+                                                   false);
+            } else {
+                ctx.integrator.TonemapTileToRGBA8Async(ctx.resolvedRgba.Data(), tile, snap.settings,
+                                                       sess.hasDenoised);
+            }
 
             const auto publishNowTime = ProgressiveRenderSession::Clock::now();
             if (sess.completedSpp == 0u || step.sampleFinished ||
@@ -1493,6 +1548,11 @@ struct PreviewUiState {
     int interactiveMaxDepth = 3;
     float minInteractiveScale = 0.25f;
     RenderSettings settings;
+    ExrWriteOptions exrOptions{};
+    bool png16 = false;
+    int jpegQuality = 92;
+    char ocioConfigBuf[512]{};
+    char lutPathBuf[512]{};
 
     int animClipIdx = 0;
     int skinningMode = 0;
@@ -1536,6 +1596,13 @@ struct PreviewUiState {
         adaptiveThresh =
             (opts.render.adaptiveThreshold > 0.0f) ? opts.render.adaptiveThreshold : 0.015f;
         settings = initialSettings;
+        exrOptions = opts.exrOptions;
+        png16 = opts.png16;
+        jpegQuality = opts.jpegQuality;
+        std::snprintf(ocioConfigBuf, sizeof(ocioConfigBuf), "%s",
+                      initialSettings.colorMgmt.ocioConfig.c_str());
+        std::snprintf(lutPathBuf, sizeof(lutPathBuf), "%s",
+                      initialSettings.colorMgmt.lutPath.c_str());
 
         skinningMode =
             EnumDescriptorIndex(kSkinningModeDescriptors, opts.geometryOverrides.skinningMode);
@@ -1967,6 +2034,97 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
         }
     }
 
+    if (ImGui::CollapsingHeader("Post-Processing & Color")) {
+        if (ImGui::SliderFloat("Bloom Strength", &ui.settings.bloomStrength, 0.0f, 2.0f, "%.2f")) {
+            mut.displayChanged = true;
+        }
+        if (ImGui::SliderFloat("Bloom Threshold", &ui.settings.bloomThreshold, 0.0f, 10.0f,
+                               "%.2f")) {
+            mut.displayChanged = true;
+        }
+        if (ImGui::SliderFloat("Bloom Soft Knee", &ui.settings.bloomKnee, 0.0f, 1.0f, "%.2f")) {
+            mut.displayChanged = true;
+        }
+        if (ImGui::SliderFloat("Bloom Radius", &ui.settings.bloomRadius, 0.25f, 3.0f, "%.2f")) {
+            mut.displayChanged = true;
+        }
+        if (ImGui::SliderFloat("Bloom Scatter", &ui.settings.bloomScatter, 0.1f, 1.0f, "%.2f")) {
+            mut.displayChanged = true;
+        }
+        ImGui::Checkbox("Bake Bloom to EXR", &ui.settings.bloomBakeExr);
+
+        constexpr auto kColorSpaceNames = EnumUiLabels(kColorSpaceDescriptors);
+        int csIdx =
+            EnumDescriptorIndex(kColorSpaceDescriptors, ui.settings.colorMgmt.outputColorSpace);
+        if (ImGui::Combo("Output Color Space", &csIdx, kColorSpaceNames.data(),
+                         static_cast<int>(kColorSpaceNames.size()))) {
+            ui.settings.colorMgmt.outputColorSpace =
+                kColorSpaceDescriptors[static_cast<size_t>(csIdx)].value;
+            mut.displayChanged = true;
+        }
+        if (ui.settings.tonemap == TonemapMode::kAgX) {
+            constexpr auto kAgxLookNames = EnumUiLabels(kAgXLookDescriptors);
+            int lookIdx = EnumDescriptorIndex(kAgXLookDescriptors, ui.settings.colorMgmt.agxLook);
+            if (ImGui::Combo("AgX Look", &lookIdx, kAgxLookNames.data(),
+                             static_cast<int>(kAgxLookNames.size()))) {
+                ui.settings.colorMgmt.agxLook =
+                    kAgXLookDescriptors[static_cast<size_t>(lookIdx)].value;
+                mut.displayChanged = true;
+            }
+        }
+        if (ImGui::SliderFloat("WB Temp (K)", &ui.settings.colorMgmt.whiteBalanceTempK, 2000.0f,
+                               15000.0f, "%.0f K")) {
+            mut.displayChanged = true;
+        }
+        if (ImGui::SliderFloat("WB Tint", &ui.settings.colorMgmt.whiteBalanceTint, -1.0f, 1.0f,
+                               "%.2f")) {
+            mut.displayChanged = true;
+        }
+        if (ImGui::SliderFloat("Contrast", &ui.settings.colorMgmt.contrast, 0.25f, 3.0f, "%.2f")) {
+            mut.displayChanged = true;
+        }
+        if (ImGui::SliderFloat("Saturation", &ui.settings.colorMgmt.saturation, 0.0f, 2.5f,
+                               "%.2f")) {
+            mut.displayChanged = true;
+        }
+        if (ImGui::SliderFloat("Hue Shift", &ui.settings.colorMgmt.hueShiftDeg, -180.0f, 180.0f,
+                               "%.1f deg")) {
+            mut.displayChanged = true;
+        }
+        float liftArr[3] = {ui.settings.colorMgmt.lift.x, ui.settings.colorMgmt.lift.y,
+                            ui.settings.colorMgmt.lift.z};
+        if (ImGui::SliderFloat3("Lift", liftArr, -0.5f, 0.5f, "%.2f")) {
+            ui.settings.colorMgmt.lift = Vec3f(liftArr[0], liftArr[1], liftArr[2]);
+            mut.displayChanged = true;
+        }
+        float gammaArr[3] = {ui.settings.colorMgmt.gamma.x, ui.settings.colorMgmt.gamma.y,
+                             ui.settings.colorMgmt.gamma.z};
+        if (ImGui::SliderFloat3("Gamma", gammaArr, 0.2f, 3.0f, "%.2f")) {
+            ui.settings.colorMgmt.gamma = Vec3f(gammaArr[0], gammaArr[1], gammaArr[2]);
+            mut.displayChanged = true;
+        }
+        float gainArr[3] = {ui.settings.colorMgmt.gain.x, ui.settings.colorMgmt.gain.y,
+                            ui.settings.colorMgmt.gain.z};
+        if (ImGui::SliderFloat3("Gain", gainArr, 0.0f, 3.0f, "%.2f")) {
+            ui.settings.colorMgmt.gain = Vec3f(gainArr[0], gainArr[1], gainArr[2]);
+            mut.displayChanged = true;
+        }
+        if (ImGui::Checkbox("Transparent Background", &ui.settings.transparentBackground)) {
+            mut.resetChanged = true;
+        }
+        ImGui::InputText("OCIO Config", ui.ocioConfigBuf, sizeof(ui.ocioConfigBuf));
+        ImGui::InputText("3D LUT Path", ui.lutPathBuf, sizeof(ui.lutPathBuf));
+        if (ImGui::Button("Apply OCIO / LUT")) {
+            ui.settings.colorMgmt.ocioConfig = ui.ocioConfigBuf;
+            ui.settings.colorMgmt.lutPath = ui.lutPathBuf;
+            mut.displayChanged = true;
+        }
+        if (ImGui::SliderFloat("LUT Intensity", &ui.settings.colorMgmt.lutIntensity, 0.0f, 1.0f,
+                               "%.2f")) {
+            mut.displayChanged = true;
+        }
+    }
+
     if (ImGui::CollapsingHeader("Interactivity Tuning")) {
         ImGui::Checkbox("Dynamic Interactivity", &ui.dynamicInteractive);
         ImGui::SliderFloat("GPU Slice Budget", &ui.targetSliceMs, 4.0f, 60.0f, "%.1f ms");
@@ -2014,6 +2172,20 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
     }
     if (ImGui::IsItemActive()) mut.sliderInteracting = true;
 
+    constexpr auto kExrCompNames = EnumUiLabels(kExrCompressionDescriptors);
+    int exrCompIdx = EnumDescriptorIndex(kExrCompressionDescriptors, ui.exrOptions.compression);
+    if (ImGui::Combo("EXR Compression", &exrCompIdx, kExrCompNames.data(),
+                     static_cast<int>(kExrCompNames.size()))) {
+        ui.exrOptions.compression =
+            kExrCompressionDescriptors[static_cast<size_t>(exrCompIdx)].value;
+    }
+    bool exrHalf = (ui.exrOptions.pixelType == ExrPixelType::kHalf);
+    if (ImGui::Checkbox("EXR 16-bit Half", &exrHalf)) {
+        ui.exrOptions.pixelType = exrHalf ? ExrPixelType::kHalf : ExrPixelType::kFloat;
+    }
+    ImGui::SameLine();
+    ImGui::Checkbox("16-bit PNG", &ui.png16);
+
     if (ImGui::Button("Reset Camera")) {
         const CameraParams& resetCam =
             (ui.activeCamIdx >= 0 && static_cast<size_t>(ui.activeCamIdx) < scene.cameras.size())
@@ -2032,6 +2204,12 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
     if (ImGui::Button("Save EXR")) {
         RenderCommand c;
         c.type = RenderCommandType::kSaveExr;
+        mut.pendingCmds.push_back(std::move(c));
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Save Multi-EXR")) {
+        RenderCommand c;
+        c.type = RenderCommandType::kSaveMultiLayerExr;
         mut.pendingCmds.push_back(std::move(c));
     }
     if (!rep.exportMsg.empty()) {
@@ -2194,6 +2372,9 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     }
     ctrl.envIntensity = opts.lighting.envIntensity.value_or(1.0f);
     ctrl.envRotDeg = opts.lighting.envRotDeg.value_or(0.0f);
+    ctrl.exrOptions = opts.exrOptions;
+    ctrl.png16 = opts.png16;
+    ctrl.jpegQuality = opts.jpegQuality;
     ctrl.lastInteractTime = ProgressiveRenderSession::Clock::now() - std::chrono::seconds(2);
 
     SharedTelemetry telem;
@@ -2311,6 +2492,9 @@ int RunInteractivePreview(const LaunchOptions& opts) {
             ctrl.targetSliceMs = ui.targetSliceMs;
             ctrl.interactiveMaxDepth = ui.interactiveMaxDepth;
             ctrl.minInteractiveScale = ui.minInteractiveScale;
+            ctrl.exrOptions = ui.exrOptions;
+            ctrl.png16 = ui.png16;
+            ctrl.jpegQuality = ui.jpegQuality;
             ctrl.interacting = interactingAny;
             if (interactingAny || mut.camChanged || mut.sliderInteracting) {
                 ctrl.lastInteractTime = now;

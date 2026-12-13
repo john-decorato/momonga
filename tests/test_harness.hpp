@@ -166,6 +166,11 @@ bool TestP41HoldoutCatcherLinkHost();
 bool TestP41LpeLightGroupCryptoHost();
 bool TestP41SppmMathAndCliHost();
 
+// Pure-host color spaces, grading, AgX looks, OpenColorIO, and Image I/O tests
+// (tests/test_p42_color_io_host.cpp)
+bool TestP42ColorSpacesGradingAndOcioHost();
+bool TestP42ImageIoFormatsAndExrHost();
+
 // GPU scene, acceleration, OptiX, volumes, AOV, and denoiser tests (tests/test_gpu_scene_accel.cpp)
 bool TestCWBVHOracleAllScenes();
 bool TestAlphaMaskTraversalAndShadows();
@@ -209,5 +214,7 @@ bool TestP41CropBounceRegVisGpuOracle();
 bool TestP41HoldoutCatcherLinkingGpuOracle();
 bool TestP41LpeLightGroupsCryptomatteGpuOracle();
 bool TestP41SppmSdsCausticsGpuOracle();
+bool TestP42BloomColorMgmtAndAlphaGpuOracle();
+bool TestP42ExportPipelineGpuOracle();
 
 } // namespace pbrt_tests

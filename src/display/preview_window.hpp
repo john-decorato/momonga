@@ -4,6 +4,7 @@
 #include "core/enum_descriptors.hpp"
 #include "core/math.cuh"
 #include "denoise/denoiser.hpp"
+#include "display/image_io.hpp"
 #include "gpu/wavefront_integrator.hpp"
 #include "scene/builtin_scenes.hpp"
 #include "scene/scene_loader.hpp"
@@ -75,6 +76,9 @@ struct LaunchOptions {
     float animTime = 0.0f;
     RenderSettings render;
     RenderDirectiveOverrides directiveOverrides;
+    ExrWriteOptions exrOptions{};
+    bool png16 = false;
+    int jpegQuality = 92;
 };
 
 struct SceneInfo {
@@ -295,6 +299,11 @@ struct ProgressiveRenderSession {
     }
 
     bool AtSampleBoundary() const { return currentDepth == 0 && tilePlan.empty(); }
+
+    bool NeedsFullResPromotionForExport() const {
+        return inInteractiveMode || activeWidth != fullWidth || activeHeight != fullHeight ||
+               completedSpp == 0u;
+    }
 
     int MaxScaleIdxFor(float minInteractiveScale) const {
         int maxIdx = kNumScales - 1;

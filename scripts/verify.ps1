@@ -100,6 +100,10 @@ Run-Step "6. CUDA compute-sanitizer Matrix (memcheck, racecheck, initcheck, sync
         if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer racecheck (cornell/cwbvh sppm) failed" }
         & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene cornell --width 128 --height 128 --spp 4 --denoise 0 --restir 0 --light-groups 1 --cryptomatte 1 --lpe "all=C.*L" --lpe "diff=C<RD>L" --regularize 1 --holdout-mat 4 --shadow-catcher-mat 0 --crop 0.1,0.9,0.1,0.9 --exr $sanExr --exr-multilayer --output $sanTemp
         if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (cornell/optix p4.1 passes) failed" }
+
+        # P4.2 Post-processing, mipmap bloom, OCIO 3D LUT, transparent background, compressed HALF EXR & 16-bit PNG
+        & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene materials --width 128 --height 128 --spp 2 --denoise 0 --bloom 0.35 --bloom-knee 0.5 --bloom-bake-exr 1 --ocio-config "builtin://cg" --transparent-bg 1 --png16 1 --exr $sanExr --exr-multilayer --exr-compression zip --exr-half 1 --output $sanTemp
+        if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (materials p4.2 bloom+ocio+alpha+exr) failed" }
     } finally {
         foreach ($tmp in @($sanTemp, "$Root\build\sanity_verify_passes.exr", "$Root\build\sanity_memcheck.png", "$Root\build\sanity_racecheck.png")) {
             if (Test-Path $tmp) { Remove-Item $tmp -Force }

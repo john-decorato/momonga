@@ -2,6 +2,7 @@
 
 #include "camera/gpu_camera.cuh"
 #include "camera/lens_system.hpp"
+#include "color/color_management.hpp"
 #include "gpu/caustics_sms.cuh"
 #include "gpu/lpe.hpp"
 #include "gpu/pass_resources.cuh"
@@ -14,8 +15,10 @@
 #include "sampling/sampler.cuh"
 #include "scene/scene.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace pbrt {
 
@@ -51,6 +54,47 @@ enum class AOVViewMode : int {
     kVolumeScatter = 15,
     kAlpha = 16,
     kShadowCatcher = 17,
+};
+
+inline constexpr uint32_t kMaxBloomMips = 8u;
+
+struct BloomMipLevel {
+    float* data = nullptr;
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+};
+
+struct GpuColorLut3D {
+    cudaTextureObject_t texObj = 0;
+    uint32_t size = 0u;
+    float domainMin = 0.0f;
+    float domainMax = 1.0f;
+    LutShaperMode shaperMode = LutShaperMode::kLinear;
+    LutStage stage = LutStage::kNone;
+    float intensity = 1.0f;
+};
+
+struct GpuPostProcessParams {
+    TonemapMode tonemap = TonemapMode::kACES;
+    AOVViewMode aovMode = AOVViewMode::kBeauty;
+    ColorSpace outputColorSpace = ColorSpace::kLinearSRGB;
+    AgXLook agxLook = AgXLook::kNone;
+    float exposure = 0.0f;
+    float bloomStrength = 0.0f;
+    bool hasDenoised = false;
+    bool preserveEmptyPixels = false;
+    bool transparentBackground = false;
+    bool hasColorGrade = false;
+    bool applyWhiteBalance = false;
+    Mat3f whiteBalanceMat = IdentityMat3f();
+    Mat3f srgbToOutputMat = IdentityMat3f();
+    float contrast = 1.0f;
+    float saturation = 1.0f;
+    Vec3f lift{0.0f, 0.0f, 0.0f};
+    Vec3f gamma{1.0f, 1.0f, 1.0f};
+    Vec3f gain{1.0f, 1.0f, 1.0f};
+    float hueShiftDeg = 0.0f;
+    GpuColorLut3D lut{};
 };
 
 constexpr float DefaultFilterRadius(PixelFilterType type) {
@@ -102,6 +146,12 @@ struct RenderSettings {
     bool enableSpectral = false;
     float bloomStrength = 0.0f;
     float bloomThreshold = 1.0f;
+    float bloomKnee = 0.5f;
+    float bloomRadius = 1.0f;
+    float bloomScatter = 0.7f;
+    bool bloomBakeExr = false;
+    ColorManagementConfig colorMgmt{};
+    bool transparentBackground = false;
     bool enableLightGroups = false;
     bool enableCryptomatte = false;
     std::vector<LpeSpec> lpeExpressions;
@@ -202,10 +252,15 @@ public:
     void ResolveAOVs();
     void ResolveAOVsAsync();
     void ResolveAOVsTileAsync(const RenderTile& tile);
+    const float* ComputeBloomAsync(const RenderSettings& settings, bool hasDenoised);
+    void BakeBloomToLinearAsync(DeviceBuffer<float>& outLinearRgb, const RenderSettings& settings,
+                                bool hasDenoised);
     void TonemapToRGBA8(uchar4* deviceOutRgba8, const RenderSettings& settings, bool hasDenoised);
     void TonemapToRGBA8Async(uchar4* deviceOutRgba8, uint32_t outWidth, uint32_t outHeight,
                              const RenderSettings& settings, bool hasDenoised,
                              bool preserveEmptyPixels = false);
+    void TonemapToRGBA16Async(ushort4* deviceOutRgba16, uint32_t outWidth, uint32_t outHeight,
+                              const RenderSettings& settings, bool hasDenoised);
     void TonemapTileToRGBA8Async(uchar4* deviceOutRgba8, const RenderTile& tile,
                                  const RenderSettings& settings, bool hasDenoised);
 
@@ -302,7 +357,11 @@ private:
     void EnsureShadowLinkSidecarsAllocated();
     void EnsureRayDiffAllocated(const SceneResource& scene);
     void EnsureProceduralAllocated(const SceneResource& scene, DeviceSceneView* sceneView);
-    void EnsureBloomAllocated(uint32_t pixelCount);
+    void EnsureBloomAllocated(uint32_t width, uint32_t height);
+    GpuColorLut3D EnsureColorLutUploaded(const ColorManagementConfig& cfg);
+    void DestroyColorLut();
+    GpuPostProcessParams BuildPostProcessParams(const RenderSettings& settings, bool hasDenoised,
+                                                bool preserveEmptyPixels);
     DeviceBuffer<float4> dProcScratch_;
     DeviceBuffer<GpuProceduralResources> dProcResOverride_;
     DeviceBuffer<GpuProcRawHit> dProcRawHits_;
@@ -311,9 +370,15 @@ private:
     const GpuProceduralResources* cachedBaseProcRes_ = nullptr;
     uint32_t cachedProcScratchStride_ = 0u;
     uint32_t cachedProcScratchSlots_ = 0u;
-    DeviceBuffer<float> bloomBufA_;
-    DeviceBuffer<float> bloomBufB_;
-    uint32_t bloomAllocatedPixels_ = 0u;
+    DeviceBuffer<float> bloomPyramidBuf_;
+    std::array<BloomMipLevel, kMaxBloomMips> bloomMips_{};
+    uint32_t bloomMipCount_ = 0u;
+    uint32_t bloomWidth_ = 0u;
+    uint32_t bloomHeight_ = 0u;
+    cudaArray_t colorLutArray_ = nullptr;
+    cudaTextureObject_t colorLutTex_ = 0;
+    std::string cachedColorLutKey_;
+    BakedColorLut3D cachedColorLutMeta_{};
 
     const GpuCameraResources* EnsureCameraResources(const CameraParams& cam,
                                                     const GpuCamera& gpuCam);

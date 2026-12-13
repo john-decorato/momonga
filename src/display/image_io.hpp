@@ -1,22 +1,99 @@
 #pragma once
 
+#include "color/color_spaces.cuh"
 #include "core/cuda_check.cuh"
 #include "core/device_buffer.cuh"
+#include "core/enum_descriptors.hpp"
+#include "core/math.cuh"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdint>
+#include <filesystem>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace pbrt {
 
+struct CameraParams;
 struct FilmBuffer;
+
+enum class ExrCompression : uint32_t {
+    kNone = 0u,
+    kRle = 1u,
+    kZips = 2u,
+    kZip = 3u,
+    kPiz = 4u,
+    kDwaa = 5u,
+};
+
+enum class ExrPixelType : uint32_t {
+    kFloat = 0u,
+    kHalf = 1u,
+};
+
+inline constexpr std::array<EnumDescriptor<ExrCompression, 2>, 6> kExrCompressionDescriptors = {{
+    {ExrCompression::kNone, "none", "Uncompressed", {"raw", "uncompressed"}},
+    {ExrCompression::kRle, "rle", "RLE", {}},
+    {ExrCompression::kZips, "zips", "ZIPS (1-line ZIP)", {}},
+    {ExrCompression::kZip, "zip", "ZIP (16-line)", {}},
+    {ExrCompression::kPiz, "piz", "PIZ (Wavelet)", {}},
+    {ExrCompression::kDwaa, "dwaa", "DWAA (Lossy DCT)", {}},
+}};
+
+inline constexpr std::array<EnumDescriptor<ExrPixelType, 2>, 2> kExrPixelTypeDescriptors = {{
+    {ExrPixelType::kFloat, "float", "32-bit Float", {"fp32", "32"}},
+    {ExrPixelType::kHalf, "half", "16-bit Half", {"fp16", "16"}},
+}};
+
+struct ExrWriteOptions {
+    ExrCompression compression = ExrCompression::kZip;
+    ExrPixelType pixelType = ExrPixelType::kFloat;
+    float dwaCompressionLevel = 45.0f;
+    bool multilayer = false;
+    bool bakeBloom = false;
+    bool includeAlpha = false;
+    ColorSpace colorSpace = ColorSpace::kLinearSRGB;
+};
+
+struct ExrMetadata {
+    std::string software = "Momonga Wavefront Path Tracer";
+    std::string sceneName;
+    std::string integrator;
+    std::string backend;
+    std::string denoiser;
+    std::string tonemap;
+    std::string colorSpace;
+    uint32_t spp = 0u;
+    int maxDepth = 0;
+    float renderTimeMs = 0.0f;
+    float exposure = 0.0f;
+    float bloomStrength = 0.0f;
+    bool bloomBaked = false;
+    bool hasCamera = false;
+    Point3f cameraPos{0.0f, 0.0f, 0.0f};
+    Point3f cameraLookAt{0.0f, 0.0f, -1.0f};
+    Vec3f cameraUp{0.0f, 1.0f, 0.0f};
+    float cameraFovDeg = 45.0f;
+    float cameraFocalDistance = 0.0f;
+    float cameraLensRadius = 0.0f;
+    float cameraShutterOpen = 0.0f;
+    float cameraShutterClose = 0.0f;
+    float worldToCamera[16]{};
+    float worldToNDC[16]{};
+    bool hasChromaticities = false;
+    ColorSpaceChromaticities chromaticities{};
+};
 
 struct ExrLayer {
     std::string prefix; // e.g. "" for beauty, "albedo", "normal", "depth"
     const float* data = nullptr;
     uint32_t channels = 3u;
+    bool forceFloat32 = false;
 };
 
 struct ExrStringAttr {
@@ -24,11 +101,57 @@ struct ExrStringAttr {
     std::string value;
 };
 
+struct ExrReadInfo {
+    uint32_t width = 0u;
+    uint32_t height = 0u;
+    ExrCompression compression = ExrCompression::kNone;
+    int rawCompression = 0;
+    std::vector<std::string> channelNames;
+    std::unordered_map<std::string, ExrPixelType> channelPixelTypes;
+    std::unordered_map<std::string, std::vector<float>> channels;
+    std::unordered_map<std::string, std::string> stringAttrs;
+    std::unordered_map<std::string, float> floatAttrs;
+    std::unordered_map<std::string, int32_t> intAttrs;
+    std::unordered_map<std::string, Vec3f> v3fAttrs;
+    std::unordered_map<std::string, std::array<float, 16>> m44fAttrs;
+    bool hasChromaticities = false;
+    ColorSpaceChromaticities chromaticities{};
+};
+
 bool SavePNG(const std::string& path, uint32_t width, uint32_t height, const uint8_t* rgba8);
+bool SavePNG16(const std::string& path, uint32_t width, uint32_t height, const uint16_t* rgba16);
+bool SaveJPEG(const std::string& path, uint32_t width, uint32_t height, const uint8_t* rgba8,
+              int quality = 92);
+bool SavePFM(const std::string& path, uint32_t width, uint32_t height, const float* rgbFloat);
+bool SaveRadianceHDR(const std::string& path, uint32_t width, uint32_t height,
+                     const float* rgbFloat);
+
 bool SaveEXR(const std::string& path, uint32_t width, uint32_t height, const float* rgbFloat);
 bool SaveMultiLayerEXR(const std::string& path, uint32_t width, uint32_t height,
                        const std::vector<ExrLayer>& layers,
+                       const std::vector<ExrStringAttr>& stringAttrs, const ExrWriteOptions& opts,
+                       const ExrMetadata* metadata = nullptr);
+bool SaveMultiLayerEXR(const std::string& path, uint32_t width, uint32_t height,
+                       const std::vector<ExrLayer>& layers,
                        const std::vector<ExrStringAttr>& stringAttrs = {});
+bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* outErr = nullptr);
+
+ExrMetadata BuildExrMetadata(const CameraParams& cam, uint32_t width, uint32_t height,
+                             const std::string& sceneName, const std::string& integrator,
+                             const std::string& backend, const std::string& denoiser,
+                             const std::string& tonemap, ColorSpace outputColorSpace, uint32_t spp,
+                             int maxDepth, float renderTimeMs, float exposure, float bloomStrength,
+                             bool bloomBaked);
+
+void ApplyColorSpaceMatrixInPlace(float* rgbData, size_t pixelCount, ColorSpace targetSpace);
+
+bool ExportFilmExr(const std::string& path, const FilmBuffer& film, uint32_t width, uint32_t height,
+                   bool useDenoised, bool multilayer, cudaStream_t stream = nullptr);
+
+bool ExportFilmExrWithBuffers(const std::string& path, const FilmBuffer& film, uint32_t width,
+                              uint32_t height, const std::vector<float>& beautyRgb,
+                              const std::vector<float>* bloomRgb, const ExrWriteOptions& opts,
+                              const ExrMetadata* metadata = nullptr);
 
 template <typename IntegratorT, typename SettingsT>
 inline bool ExportFilmPng(const std::string& path, IntegratorT& integrator, uint32_t width,
@@ -43,7 +166,145 @@ inline bool ExportFilmPng(const std::string& path, IntegratorT& integrator, uint
     return SavePNG(path, width, height, reinterpret_cast<const uint8_t*>(hostRgba.data()));
 }
 
-bool ExportFilmExr(const std::string& path, const FilmBuffer& film, uint32_t width, uint32_t height,
-                   bool useDenoised, bool multilayer, cudaStream_t stream = nullptr);
+template <typename IntegratorT, typename SettingsT>
+inline bool ExportFilmPng16(const std::string& path, IntegratorT& integrator, uint32_t width,
+                            uint32_t height, const SettingsT& settings, bool hasDenoised) {
+    if (width == 0u || height == 0u) return false;
+    const size_t pixelCount = static_cast<size_t>(width) * height;
+    DeviceBuffer<ushort4> deviceRgba16(pixelCount);
+    integrator.TonemapToRGBA16Async(deviceRgba16.Data(), width, height, settings, hasDenoised);
+    CUDA_CHECK(cudaStreamSynchronize(integrator.Stream()));
+    std::vector<ushort4> hostRgba16(pixelCount);
+    deviceRgba16.Download(hostRgba16.data(), pixelCount);
+    return SavePNG16(path, width, height, reinterpret_cast<const uint16_t*>(hostRgba16.data()));
+}
+
+template <typename IntegratorT, typename SettingsT>
+inline bool ExportFilmJpeg(const std::string& path, IntegratorT& integrator, uint32_t width,
+                           uint32_t height, const SettingsT& settings, bool hasDenoised,
+                           int quality = 92) {
+    if (width == 0u || height == 0u) return false;
+    const size_t pixelCount = static_cast<size_t>(width) * height;
+    DeviceBuffer<uchar4> deviceRgba(pixelCount);
+    integrator.TonemapToRGBA8Async(deviceRgba.Data(), width, height, settings, hasDenoised, false);
+    CUDA_CHECK(cudaStreamSynchronize(integrator.Stream()));
+    std::vector<uchar4> hostRgba(pixelCount);
+    deviceRgba.Download(hostRgba.data(), pixelCount);
+    return SaveJPEG(path, width, height, reinterpret_cast<const uint8_t*>(hostRgba.data()),
+                    quality);
+}
+
+template <typename IntegratorT, typename SettingsT>
+inline bool ExportFilmExr(const std::string& path, IntegratorT& integrator, uint32_t width,
+                          uint32_t height, const SettingsT& settings, bool hasDenoised,
+                          const ExrWriteOptions& opts, const ExrMetadata* metadata = nullptr) {
+    if (width == 0u || height == 0u) return false;
+    const size_t pixelCount = static_cast<size_t>(width) * height;
+    const size_t rgbCount = pixelCount * 3u;
+    const bool useDenoised = hasDenoised;
+
+    SettingsT bloomSettings = settings;
+    bloomSettings.aovMode =
+        useDenoised ? decltype(settings.aovMode)::kDenoised : decltype(settings.aovMode)::kBeauty;
+
+    std::vector<float> beautyRgb(rgbCount, 0.0f);
+    std::vector<float> bloomRgb;
+    const bool wantBloomLayer = (opts.multilayer && settings.bloomStrength > 0.0f);
+    const bool wantBakeBloom = (opts.bakeBloom && settings.bloomStrength > 0.0f);
+
+    if (wantBakeBloom) {
+        DeviceBuffer<float> dBaked(rgbCount);
+        integrator.BakeBloomToLinearAsync(dBaked, bloomSettings, useDenoised);
+        CUDA_CHECK(cudaStreamSynchronize(integrator.Stream()));
+        dBaked.Download(beautyRgb.data(), rgbCount);
+    } else {
+        CUDA_CHECK(cudaStreamSynchronize(integrator.Stream()));
+        const auto& srcBuf =
+            useDenoised ? integrator.Film().denoisedColor : integrator.Film().linearColor;
+        if (srcBuf.Size() < rgbCount) return false;
+        srcBuf.Download(beautyRgb.data(), rgbCount);
+    }
+
+    if (wantBloomLayer) {
+        const float* dBloom = integrator.ComputeBloomAsync(bloomSettings, useDenoised);
+        CUDA_CHECK(cudaStreamSynchronize(integrator.Stream()));
+        if (dBloom != nullptr) {
+            bloomRgb.resize(rgbCount, 0.0f);
+            CUDA_CHECK(cudaMemcpy(bloomRgb.data(), dBloom, rgbCount * sizeof(float),
+                                  cudaMemcpyDeviceToHost));
+            const float bloomScale = settings.bloomStrength * std::exp2(-settings.exposure);
+            for (float& v : bloomRgb) {
+                v = std::isfinite(v) ? std::max(0.0f, v * bloomScale) : 0.0f;
+            }
+        }
+    }
+
+    ExrWriteOptions effOpts = opts;
+    if (settings.transparentBackground || integrator.Film().passBuffers.HasAlpha()) {
+        effOpts.includeAlpha = true;
+    }
+
+    return ExportFilmExrWithBuffers(path, integrator.Film(), width, height, beautyRgb,
+                                    bloomRgb.empty() ? nullptr : &bloomRgb, effOpts, metadata);
+}
+
+template <typename IntegratorT, typename SettingsT>
+inline bool ExportFilmImage(const std::string& path, IntegratorT& integrator, uint32_t width,
+                            uint32_t height, const SettingsT& settings, bool hasDenoised,
+                            const ExrWriteOptions& exrOpts, const ExrMetadata* metadata = nullptr,
+                            bool png16 = false, int jpegQuality = 92) {
+    if (width == 0u || height == 0u || path.empty()) return false;
+    const std::string ext = ToLowerAscii(std::filesystem::path(path).extension().string());
+
+    if (ext == ".exr") {
+        return ExportFilmExr(path, integrator, width, height, settings, hasDenoised, exrOpts,
+                             metadata);
+    }
+    if (ext == ".jpg" || ext == ".jpeg") {
+        return ExportFilmJpeg(path, integrator, width, height, settings, hasDenoised, jpegQuality);
+    }
+    if (ext == ".pfm" || ext == ".hdr" || ext == ".pic") {
+        const size_t pixelCount = static_cast<size_t>(width) * height;
+        const size_t rgbCount = pixelCount * 3u;
+        const bool useDenoised = hasDenoised;
+        SettingsT bloomSettings = settings;
+        bloomSettings.aovMode = useDenoised ? decltype(settings.aovMode)::kDenoised
+                                            : decltype(settings.aovMode)::kBeauty;
+
+        std::vector<float> linearRgb(rgbCount, 0.0f);
+        if (exrOpts.bakeBloom && settings.bloomStrength > 0.0f) {
+            DeviceBuffer<float> dBaked(rgbCount);
+            integrator.BakeBloomToLinearAsync(dBaked, bloomSettings, useDenoised);
+            CUDA_CHECK(cudaStreamSynchronize(integrator.Stream()));
+            dBaked.Download(linearRgb.data(), rgbCount);
+        } else {
+            CUDA_CHECK(cudaStreamSynchronize(integrator.Stream()));
+            const auto& srcBuf =
+                useDenoised ? integrator.Film().denoisedColor : integrator.Film().linearColor;
+            if (srcBuf.Size() < rgbCount) return false;
+            srcBuf.Download(linearRgb.data(), rgbCount);
+        }
+        if (exrOpts.colorSpace != ColorSpace::kLinearSRGB) {
+            ApplyColorSpaceMatrixInPlace(linearRgb.data(), pixelCount, exrOpts.colorSpace);
+        }
+        if (ext == ".pfm") {
+            return SavePFM(path, width, height, linearRgb.data());
+        }
+        return SaveRadianceHDR(path, width, height, linearRgb.data());
+    }
+
+    if (ext == ".png") {
+        if (png16) {
+            return ExportFilmPng16(path, integrator, width, height, settings, hasDenoised);
+        }
+        return ExportFilmPng(path, integrator, width, height, settings, hasDenoised);
+    }
+
+    std::fprintf(stderr,
+                 "[ImageIO] Unsupported output extension '%s' for '%s' (supported: .png, .jpg, "
+                 ".jpeg, .pfm, .hdr, .pic, .exr)\n",
+                 ext.c_str(), path.c_str());
+    return false;
+}
 
 } // namespace pbrt

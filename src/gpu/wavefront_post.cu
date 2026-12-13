@@ -1,4 +1,5 @@
 #include "camera/gpu_camera.cuh"
+#include "color/color_spaces.cuh"
 #include "gpu/postprocess.cuh"
 #include "gpu/wavefront_common.cuh"
 
@@ -278,57 +279,6 @@ __global__ __launch_bounds__(128, 6) void ResolveCryptomatteKernel(FilmBuffer::V
                             invSpp);
 }
 
-PBRT_D Vec3f ACESFitted(const Vec3f& x) {
-    Vec3f a = x * (x + Vec3f(0.0245786f)) - Vec3f(0.000090537f);
-    Vec3f b = x * (0.983729f * x + Vec3f(0.4329510f)) + Vec3f(0.238081f);
-    return ClampVec(a / b, 0.0f, 1.0f);
-}
-
-PBRT_D Vec3f AgxDefaultContrastApprox(const Vec3f& x) {
-    Vec3f x2 = x * x;
-    Vec3f x4 = x2 * x2;
-    return 15.5f * x4 * x2 - 40.14f * x4 * x + 31.96f * x4 - 6.868f * x2 * x + 0.4298f * x2 +
-           0.1191f * x - Vec3f(0.00232f);
-}
-
-PBRT_D Vec3f AgXTonemap(const Vec3f& c) {
-    Vec3f v = Max(c, Vec3f(0.0f));
-    // AgX inset matrix (column-major -> row dot products)
-    Vec3f inset(0.84247906f * v.x + 0.07843360f * v.y + 0.07922375f * v.z,
-                0.04232824f * v.x + 0.87846864f * v.y + 0.07916613f * v.z,
-                0.04237565f * v.x + 0.07843360f * v.y + 0.87914297f * v.z);
-    constexpr float kMinEv = -12.47393f;
-    constexpr float kMaxEv = 4.026069f;
-    Vec3f logV(Clamp((log2f(fmaxf(1e-10f, inset.x)) - kMinEv) / (kMaxEv - kMinEv), 0.0f, 1.0f),
-               Clamp((log2f(fmaxf(1e-10f, inset.y)) - kMinEv) / (kMaxEv - kMinEv), 0.0f, 1.0f),
-               Clamp((log2f(fmaxf(1e-10f, inset.z)) - kMinEv) / (kMaxEv - kMinEv), 0.0f, 1.0f));
-    Vec3f sig = AgxDefaultContrastApprox(logV);
-    Vec3f outset(1.19687900f * sig.x - 0.09802088f * sig.y - 0.09902974f * sig.z,
-                 -0.05289685f * sig.x + 1.15190313f * sig.y - 0.09896118f * sig.z,
-                 -0.05297164f * sig.x - 0.09804345f * sig.y + 1.15107367f * sig.z);
-    outset = ClampVec(outset, 0.0f, 1.0f);
-    // AgxDefaultContrastApprox outputs gamma-encoded (~2.2) values; linearize before LinearToSRGB
-    return Vec3f(powf(outset.x, 2.2f), powf(outset.y, 2.2f), powf(outset.z, 2.2f));
-}
-
-PBRT_D Vec3f PBRNeutralTonemap(Vec3f col) {
-    col = Max(col, Vec3f(0.0f));
-    constexpr float kStartComp = 0.76f;
-    constexpr float kDesat = 0.15f;
-    float x = fminf(col.x, fminf(col.y, col.z));
-    float offset = (x < 0.08f) ? (x - 6.25f * x * x) : 0.04f;
-    col -= Vec3f(offset);
-    float peak = fmaxf(col.x, fmaxf(col.y, col.z));
-    if (peak >= kStartComp) {
-        constexpr float d = 1.0f - kStartComp;
-        float newPeak = 1.0f - (d * d) / (peak + d - kStartComp);
-        col *= newPeak / fmaxf(1e-6f, peak);
-        float g = 1.0f - 1.0f / (kDesat * (peak - newPeak) + 1.0f);
-        col = Lerp(g, col, Vec3f(newPeak));
-    }
-    return ClampVec(col, 0.0f, 1.0f);
-}
-
 PBRT_D Vec3f ViridisColormap(float t) {
     t = Clamp(t, 0.0f, 1.0f);
     if (t < 0.25f) {
@@ -343,6 +293,18 @@ PBRT_D Vec3f ViridisColormap(float t) {
                     Vec3f(0.369f, 0.788f, 0.384f));
     }
     return Lerp((t - 0.75f) * 4.0f, Vec3f(0.369f, 0.788f, 0.384f), Vec3f(0.992f, 0.906f, 0.145f));
+}
+
+PBRT_D float FetchFilmAlpha(const FilmBuffer::View& film, uint32_t pix) {
+    if (film.passFilm != nullptr && film.passFilm->linearAlpha != nullptr) {
+        return Clamp(film.passFilm->linearAlpha[pix], 0.0f, 1.0f);
+    }
+    if (film.hitSamples != nullptr && film.pixelSamples != nullptr && film.pixelSamples[pix] > 0u) {
+        return Clamp(static_cast<float>(film.hitSamples[pix]) /
+                         static_cast<float>(film.pixelSamples[pix]),
+                     0.0f, 1.0f);
+    }
+    return 0.0f;
 }
 
 PBRT_D Vec3f FetchFilmAOV(const FilmBuffer::View& film, uint32_t pix, AOVViewMode aovMode,
@@ -413,15 +375,7 @@ PBRT_D Vec3f FetchFilmAOV(const FilmBuffer::View& film, uint32_t pix, AOVViewMod
                      film.linearVolumeScatter[base + 2u]);
     }
     if (aovMode == AOVViewMode::kAlpha) {
-        float a = (film.passFilm != nullptr && film.passFilm->linearAlpha != nullptr)
-                      ? film.passFilm->linearAlpha[pix]
-                      : ((film.hitSamples != nullptr && film.pixelSamples != nullptr &&
-                          film.pixelSamples[pix] > 0u)
-                             ? Clamp(static_cast<float>(film.hitSamples[pix]) /
-                                         static_cast<float>(film.pixelSamples[pix]),
-                                     0.0f, 1.0f)
-                             : 0.0f);
-        return Vec3f(a);
+        return Vec3f(FetchFilmAlpha(film, pix));
     }
     if (aovMode == AOVViewMode::kShadowCatcher) {
         if (film.passFilm != nullptr && film.passFilm->linearShadowCatcher != nullptr) {
@@ -438,93 +392,210 @@ PBRT_D Vec3f FetchFilmAOV(const FilmBuffer::View& film, uint32_t pix, AOVViewMod
     return Vec3f(film.linearColor[base], film.linearColor[base + 1u], film.linearColor[base + 2u]);
 }
 
-PBRT_D uchar4 ApplyTonemapRGBA8(Vec3f col, TonemapMode tonemap, AOVViewMode aovMode,
-                                float exposure) {
+PBRT_D Vec3f SampleGpuColorLut3D(const GpuColorLut3D& lut, Vec3f rgb) {
+    float uR = EncodeLutCoordinate(rgb.x, lut.domainMin, lut.domainMax, lut.shaperMode);
+    float uG = EncodeLutCoordinate(rgb.y, lut.domainMin, lut.domainMax, lut.shaperMode);
+    float uB = EncodeLutCoordinate(rgb.z, lut.domainMin, lut.domainMax, lut.shaperMode);
+    float tx = LutCoordToTex3DCoord(uR, lut.size);
+    float ty = LutCoordToTex3DCoord(uG, lut.size);
+    float tz = LutCoordToTex3DCoord(uB, lut.size);
+    float4 s = tex3D<float4>(lut.texObj, tx, ty, tz);
+    return Vec3f(s.x, s.y, s.z);
+}
+
+PBRT_D Vec3f ApplyBuiltinTonemapAndTransfer(Vec3f col, const GpuPostProcessParams& pp) {
+    if (pp.outputColorSpace != ColorSpace::kLinearSRGB) {
+        col = MulMat3f(pp.srgbToOutputMat, col);
+    }
+    col = Max(col, Vec3f(0.0f));
+    if (pp.tonemap == TonemapMode::kACES) {
+        col = EvalACESFitted(col);
+    } else if (pp.tonemap == TonemapMode::kReinhard) {
+        col = col / (Vec3f(1.0f) + col);
+    } else if (pp.tonemap == TonemapMode::kAgX) {
+        col = EvalAgXTonemap(col, pp.agxLook);
+    } else if (pp.tonemap == TonemapMode::kPBRNeutral) {
+        col = EvalPBRNeutralTonemap(col);
+    } else {
+        col = ClampVec(col, 0.0f, 1.0f);
+    }
+    return LinearToDisplayTransfer(col, pp.outputColorSpace);
+}
+
+PBRT_D Vec3f ApplyPostProcessDisplayRGB(Vec3f col, Vec3f bloomAdd, const GpuPostProcessParams& pp) {
+    if (!IsFinite(col)) {
+        col = Vec3f(0.0f);
+    }
+    if (!IsFinite(bloomAdd)) {
+        bloomAdd = Vec3f(0.0f);
+    }
     bool isRadiometricAov =
-        (aovMode == AOVViewMode::kBeauty || aovMode == AOVViewMode::kDenoised ||
-         aovMode == AOVViewMode::kDirect || aovMode == AOVViewMode::kIndirect ||
-         aovMode == AOVViewMode::kVolume || aovMode == AOVViewMode::kVolumeScatter);
-    if (isRadiometricAov) {
-        col *= exp2f(exposure);
-        if (tonemap == TonemapMode::kACES) {
-            col = ACESFitted(col);
-        } else if (tonemap == TonemapMode::kReinhard) {
-            col = col / (Vec3f(1.0f) + col);
-        } else if (tonemap == TonemapMode::kAgX) {
-            col = AgXTonemap(col);
-        } else if (tonemap == TonemapMode::kPBRNeutral) {
-            col = PBRNeutralTonemap(col);
-        } else {
-            col = ClampVec(col, 0.0f, 1.0f);
+        (pp.aovMode == AOVViewMode::kBeauty || pp.aovMode == AOVViewMode::kDenoised ||
+         pp.aovMode == AOVViewMode::kDirect || pp.aovMode == AOVViewMode::kIndirect ||
+         pp.aovMode == AOVViewMode::kVolume || pp.aovMode == AOVViewMode::kVolumeScatter);
+    if (!isRadiometricAov) {
+        return Vec3f(LinearToSRGB(col.x), LinearToSRGB(col.y), LinearToSRGB(col.z));
+    }
+
+    col = col * exp2f(pp.exposure) + bloomAdd;
+    if (pp.hasColorGrade) {
+        col = ApplyColorGrading(col, pp.whiteBalanceMat, pp.applyWhiteBalance, pp.contrast,
+                                pp.saturation, pp.lift, pp.gamma, pp.gain, pp.hueShiftDeg);
+    }
+
+    if (pp.lut.stage == LutStage::kSceneToDisplayOcio && pp.lut.texObj != 0) {
+        Vec3f ocioRgb = ClampVec(SampleGpuColorLut3D(pp.lut, col), 0.0f, 1.0f);
+        float blend = Clamp(pp.lut.intensity, 0.0f, 1.0f);
+        if (blend >= 0.9999f) {
+            return ocioRgb;
+        }
+        Vec3f builtinRgb = ApplyBuiltinTonemapAndTransfer(col, pp);
+        return ClampVec(Lerp(blend, builtinRgb, ocioRgb), 0.0f, 1.0f);
+    }
+
+    Vec3f dispRgb = ApplyBuiltinTonemapAndTransfer(col, pp);
+    if (pp.lut.stage == LutStage::kPostTonemapDisplayLut && pp.lut.texObj != 0) {
+        float blend = Clamp(pp.lut.intensity, 0.0f, 1.0f);
+        if (blend > 0.0f) {
+            Vec3f lutRgb = ClampVec(SampleGpuColorLut3D(pp.lut, dispRgb), 0.0f, 1.0f);
+            dispRgb = Lerp(blend, dispRgb, lutRgb);
+        }
+    }
+    return ClampVec(dispRgb, 0.0f, 1.0f);
+}
+
+PBRT_D uchar4 PackDisplayRGBA8(Vec3f dispRgb, float alpha) {
+    uint8_t r = static_cast<uint8_t>(Clamp(dispRgb.x, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint8_t g = static_cast<uint8_t>(Clamp(dispRgb.y, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint8_t b = static_cast<uint8_t>(Clamp(dispRgb.z, 0.0f, 1.0f) * 255.0f + 0.5f);
+    uint8_t a = static_cast<uint8_t>(Clamp(alpha, 0.0f, 1.0f) * 255.0f + 0.5f);
+    return make_uchar4(r, g, b, a);
+}
+
+PBRT_D ushort4 PackDisplayRGBA16(Vec3f dispRgb, float alpha) {
+    uint16_t r = static_cast<uint16_t>(Clamp(dispRgb.x, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    uint16_t g = static_cast<uint16_t>(Clamp(dispRgb.y, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    uint16_t b = static_cast<uint16_t>(Clamp(dispRgb.z, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    uint16_t a = static_cast<uint16_t>(Clamp(alpha, 0.0f, 1.0f) * 65535.0f + 0.5f);
+    return make_ushort4(r, g, b, a);
+}
+
+PBRT_D Vec3f EvalPixelPostProcess(const FilmBuffer::View& film, uint32_t outIdx, uint32_t outWidth,
+                                  uint32_t outHeight, const GpuPostProcessParams& pp,
+                                  const float* bloomBuf, float* outAlpha) {
+    bool wantBloom = (pp.aovMode == AOVViewMode::kBeauty || pp.aovMode == AOVViewMode::kDenoised) &&
+                     bloomBuf != nullptr && pp.bloomStrength > 0.0f;
+
+    Vec3f col(0.0f);
+    Vec3f bloomAdd(0.0f);
+    float alpha = 1.0f;
+
+    if (film.activeWidth == outWidth && film.activeHeight == outHeight) {
+        col = FetchFilmAOV(film, outIdx, pp.aovMode, pp.hasDenoised);
+        if (wantBloom) {
+            uint32_t base = outIdx * 3u;
+            bloomAdd = Vec3f(bloomBuf[base + 0u], bloomBuf[base + 1u], bloomBuf[base + 2u]) *
+                       pp.bloomStrength;
+        }
+        if (pp.transparentBackground) {
+            alpha = FetchFilmAlpha(film, outIdx);
+        }
+    } else {
+        uint32_t ox = outIdx % outWidth;
+        uint32_t oy = outIdx / outWidth;
+        float fx = (static_cast<float>(ox) + 0.5f) *
+                       (static_cast<float>(film.activeWidth) / static_cast<float>(outWidth)) -
+                   0.5f;
+        float fy = (static_cast<float>(oy) + 0.5f) *
+                       (static_cast<float>(film.activeHeight) / static_cast<float>(outHeight)) -
+                   0.5f;
+        float fxClamped = Clamp(fx, 0.0f, static_cast<float>(film.activeWidth - 1u));
+        float fyClamped = Clamp(fy, 0.0f, static_cast<float>(film.activeHeight - 1u));
+
+        uint32_t x0 = static_cast<uint32_t>(floorf(fxClamped));
+        uint32_t y0 = static_cast<uint32_t>(floorf(fyClamped));
+        uint32_t x1 = (x0 + 1u < film.activeWidth) ? (x0 + 1u) : x0;
+        uint32_t y1 = (y0 + 1u < film.activeHeight) ? (y0 + 1u) : y0;
+        float tx = fxClamped - static_cast<float>(x0);
+        float ty = fyClamped - static_cast<float>(y0);
+
+        uint32_t p00 = y0 * film.activeWidth + x0;
+        uint32_t p10 = y0 * film.activeWidth + x1;
+        uint32_t p01 = y1 * film.activeWidth + x0;
+        uint32_t p11 = y1 * film.activeWidth + x1;
+
+        Vec3f c00 = FetchFilmAOV(film, p00, pp.aovMode, pp.hasDenoised);
+        Vec3f c10 = FetchFilmAOV(film, p10, pp.aovMode, pp.hasDenoised);
+        Vec3f c01 = FetchFilmAOV(film, p01, pp.aovMode, pp.hasDenoised);
+        Vec3f c11 = FetchFilmAOV(film, p11, pp.aovMode, pp.hasDenoised);
+        Vec3f c0 = c00 * (1.0f - tx) + c10 * tx;
+        Vec3f c1 = c01 * (1.0f - tx) + c11 * tx;
+        col = c0 * (1.0f - ty) + c1 * ty;
+
+        if (wantBloom) {
+            Vec3f b00(bloomBuf[p00 * 3u + 0u], bloomBuf[p00 * 3u + 1u], bloomBuf[p00 * 3u + 2u]);
+            Vec3f b10(bloomBuf[p10 * 3u + 0u], bloomBuf[p10 * 3u + 1u], bloomBuf[p10 * 3u + 2u]);
+            Vec3f b01(bloomBuf[p01 * 3u + 0u], bloomBuf[p01 * 3u + 1u], bloomBuf[p01 * 3u + 2u]);
+            Vec3f b11(bloomBuf[p11 * 3u + 0u], bloomBuf[p11 * 3u + 1u], bloomBuf[p11 * 3u + 2u]);
+            Vec3f b0 = b00 * (1.0f - tx) + b10 * tx;
+            Vec3f b1 = b01 * (1.0f - tx) + b11 * tx;
+            bloomAdd = (b0 * (1.0f - ty) + b1 * ty) * pp.bloomStrength;
+        }
+        if (pp.transparentBackground) {
+            float a00 = FetchFilmAlpha(film, p00);
+            float a10 = FetchFilmAlpha(film, p10);
+            float a01 = FetchFilmAlpha(film, p01);
+            float a11 = FetchFilmAlpha(film, p11);
+            float a0 = a00 * (1.0f - tx) + a10 * tx;
+            float a1 = a01 * (1.0f - tx) + a11 * tx;
+            alpha = a0 * (1.0f - ty) + a1 * ty;
         }
     }
 
-    uint8_t r = static_cast<uint8_t>(LinearToSRGB(col.x) * 255.0f + 0.5f);
-    uint8_t g = static_cast<uint8_t>(LinearToSRGB(col.y) * 255.0f + 0.5f);
-    uint8_t b = static_cast<uint8_t>(LinearToSRGB(col.z) * 255.0f + 0.5f);
-    return make_uchar4(r, g, b, 255u);
+    *outAlpha = alpha;
+    if (pp.transparentBackground && alpha <= 0.0f && col.x <= 0.0f && col.y <= 0.0f &&
+        col.z <= 0.0f && bloomAdd.x <= 0.0f && bloomAdd.y <= 0.0f && bloomAdd.z <= 0.0f) {
+        return Vec3f(0.0f);
+    }
+    return ApplyPostProcessDisplayRGB(col, bloomAdd, pp);
 }
 
-__global__ __launch_bounds__(256, 4) void TonemapKernel(
-    FilmBuffer::View film, uchar4* outRgba, uint32_t outWidth, uint32_t outHeight,
-    TonemapMode tonemap, AOVViewMode aovMode, float exposure, bool hasDenoised,
-    bool preserveEmptyPixels, const float* bloomBuf, float bloomStrength) {
+__global__ __launch_bounds__(256, 4) void TonemapKernel(FilmBuffer::View film, uchar4* outRgba,
+                                                        uint32_t outWidth, uint32_t outHeight,
+                                                        GpuPostProcessParams pp,
+                                                        const float* bloomBuf) {
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t total = outWidth * outHeight;
     if (i >= total || film.activeWidth == 0u || film.activeHeight == 0u) return;
 
-    bool isRadiometricAov = (aovMode == AOVViewMode::kBeauty || aovMode == AOVViewMode::kDenoised);
-    if (film.activeWidth == outWidth && film.activeHeight == outHeight) {
-        if (preserveEmptyPixels && film.pixelSamples != nullptr && film.pixelSamples[i] == 0u) {
-            return;
-        }
-        Vec3f col = FetchFilmAOV(film, i, aovMode, hasDenoised);
-        if (isRadiometricAov && bloomBuf != nullptr && bloomStrength > 0.0f) {
-            uint32_t base = i * 3u;
-            col += Vec3f(bloomBuf[base + 0u], bloomBuf[base + 1u], bloomBuf[base + 2u]) *
-                   bloomStrength;
-        }
-        outRgba[i] = ApplyTonemapRGBA8(col, tonemap, aovMode, exposure);
+    if (film.activeWidth == outWidth && film.activeHeight == outHeight && pp.preserveEmptyPixels &&
+        film.pixelSamples != nullptr && film.pixelSamples[i] == 0u) {
         return;
     }
 
-    uint32_t ox = i % outWidth;
-    uint32_t oy = i / outWidth;
-    float fx = (static_cast<float>(ox) + 0.5f) *
-                   (static_cast<float>(film.activeWidth) / static_cast<float>(outWidth)) -
-               0.5f;
-    float fy = (static_cast<float>(oy) + 0.5f) *
-                   (static_cast<float>(film.activeHeight) / static_cast<float>(outHeight)) -
-               0.5f;
-    float fxClamped = Clamp(fx, 0.0f, static_cast<float>(film.activeWidth - 1u));
-    float fyClamped = Clamp(fy, 0.0f, static_cast<float>(film.activeHeight - 1u));
+    float alpha = 1.0f;
+    Vec3f disp = EvalPixelPostProcess(film, i, outWidth, outHeight, pp, bloomBuf, &alpha);
+    outRgba[i] = PackDisplayRGBA8(disp, alpha);
+}
 
-    uint32_t x0 = static_cast<uint32_t>(floorf(fxClamped));
-    uint32_t y0 = static_cast<uint32_t>(floorf(fyClamped));
-    uint32_t x1 = (x0 + 1u < film.activeWidth) ? (x0 + 1u) : x0;
-    uint32_t y1 = (y0 + 1u < film.activeHeight) ? (y0 + 1u) : y0;
-    float tx = fxClamped - static_cast<float>(x0);
-    float ty = fyClamped - static_cast<float>(y0);
+__global__ __launch_bounds__(256, 4) void TonemapRGBA16Kernel(FilmBuffer::View film,
+                                                              ushort4* outRgba16, uint32_t outWidth,
+                                                              uint32_t outHeight,
+                                                              GpuPostProcessParams pp,
+                                                              const float* bloomBuf) {
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = outWidth * outHeight;
+    if (i >= total || film.activeWidth == 0u || film.activeHeight == 0u) return;
 
-    Vec3f c00 = FetchFilmAOV(film, y0 * film.activeWidth + x0, aovMode, hasDenoised);
-    Vec3f c10 = FetchFilmAOV(film, y0 * film.activeWidth + x1, aovMode, hasDenoised);
-    Vec3f c01 = FetchFilmAOV(film, y1 * film.activeWidth + x0, aovMode, hasDenoised);
-    Vec3f c11 = FetchFilmAOV(film, y1 * film.activeWidth + x1, aovMode, hasDenoised);
-
-    Vec3f c0 = c00 * (1.0f - tx) + c10 * tx;
-    Vec3f c1 = c01 * (1.0f - tx) + c11 * tx;
-    Vec3f col = c0 * (1.0f - ty) + c1 * ty;
-    if (isRadiometricAov && bloomBuf != nullptr && bloomStrength > 0.0f) {
-        uint32_t bIdx = (y0 * film.activeWidth + x0) * 3u;
-        col += Vec3f(bloomBuf[bIdx + 0u], bloomBuf[bIdx + 1u], bloomBuf[bIdx + 2u]) * bloomStrength;
-    }
-    outRgba[i] = ApplyTonemapRGBA8(col, tonemap, aovMode, exposure);
+    float alpha = 1.0f;
+    Vec3f disp = EvalPixelPostProcess(film, i, outWidth, outHeight, pp, bloomBuf, &alpha);
+    outRgba16[i] = PackDisplayRGBA16(disp, alpha);
 }
 
 __global__ __launch_bounds__(128, 6) void TonemapTileKernel(FilmBuffer::View film, uchar4* outRgba,
-                                                            RenderTile tile, TonemapMode tonemap,
-                                                            AOVViewMode aovMode, float exposure,
-                                                            bool hasDenoised) {
+                                                            RenderTile tile,
+                                                            GpuPostProcessParams pp,
+                                                            const float* bloomBuf) {
     uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= tile.w || ly >= tile.h) return;
@@ -534,8 +605,10 @@ __global__ __launch_bounds__(128, 6) void TonemapTileKernel(FilmBuffer::View fil
     if (x >= film.activeWidth || y >= film.activeHeight) return;
 
     uint32_t pix = y * film.activeWidth + x;
-    Vec3f col = FetchFilmAOV(film, pix, aovMode, hasDenoised);
-    outRgba[pix] = ApplyTonemapRGBA8(col, tonemap, aovMode, exposure);
+    float alpha = 1.0f;
+    Vec3f disp =
+        EvalPixelPostProcess(film, pix, film.activeWidth, film.activeHeight, pp, bloomBuf, &alpha);
+    outRgba[pix] = PackDisplayRGBA8(disp, alpha);
 }
 
 void LaunchResolveAOVs(FilmBuffer::View film, const GpuCamera& curCam, const GpuCamera& prevCam,
@@ -571,37 +644,74 @@ void LaunchResolveCryptomatte(FilmBuffer::View film, RenderTile tile, cudaStream
     CUDA_CHECK_LAST();
 }
 
-void LaunchBloom(const float* srcCol, float* bufA, float* bufB, uint32_t width, uint32_t height,
-                 float threshold, cudaStream_t stream) {
-    uint32_t activePix = width * height;
-    if (activePix == 0u) return;
-    uint32_t bGrid = (activePix + 255u) / 256u;
-    BloomBrightPassKernel<<<bGrid, 256, 0, stream>>>(srcCol, bufA, activePix, threshold);
-    BloomBlurSeparableKernel<<<bGrid, 256, 0, stream>>>(bufA, bufB, width, height, true, 1);
-    BloomBlurSeparableKernel<<<bGrid, 256, 0, stream>>>(bufB, bufA, width, height, false, 1);
-    BloomBlurSeparableKernel<<<bGrid, 256, 0, stream>>>(bufA, bufB, width, height, true, 2);
-    BloomBlurSeparableKernel<<<bGrid, 256, 0, stream>>>(bufB, bufA, width, height, false, 2);
+void LaunchBloomPyramid(const float* srcCol, const BloomMipLevel* mips, uint32_t mipCount,
+                        float exposureScale, float threshold, float knee, float radius,
+                        float scatter, cudaStream_t stream) {
+    if (srcCol == nullptr || mips == nullptr || mipCount == 0u) return;
+    uint32_t basePix = mips[0].width * mips[0].height;
+    if (basePix == 0u || mips[0].data == nullptr) return;
+
+    uint32_t bGrid = (basePix + 255u) / 256u;
+    BloomBrightPassKernel<<<bGrid, 256, 0, stream>>>(srcCol, mips[0].data, basePix, exposureScale,
+                                                     threshold, knee);
+
+    for (uint32_t lvl = 0u; lvl + 1u < mipCount; ++lvl) {
+        const BloomMipLevel& src = mips[lvl];
+        const BloomMipLevel& dst = mips[lvl + 1u];
+        uint32_t dstPix = dst.width * dst.height;
+        if (dstPix == 0u) break;
+        uint32_t dGrid = (dstPix + 255u) / 256u;
+        BloomDownsample13TapKernel<<<dGrid, 256, 0, stream>>>(
+            src.data, src.width, src.height, dst.data, dst.width, dst.height, lvl == 0u);
+    }
+
+    for (uint32_t lvl = mipCount - 1u; lvl > 0u; --lvl) {
+        const BloomMipLevel& srcLow = mips[lvl];
+        const BloomMipLevel& dstHigh = mips[lvl - 1u];
+        uint32_t highPix = dstHigh.width * dstHigh.height;
+        if (highPix == 0u) continue;
+        uint32_t uGrid = (highPix + 255u) / 256u;
+        BloomUpsampleTent9TapKernel<<<uGrid, 256, 0, stream>>>(
+            srcLow.data, srcLow.width, srcLow.height, dstHigh.data, dstHigh.width, dstHigh.height,
+            radius, scatter);
+    }
+    CUDA_CHECK_LAST();
+}
+
+void LaunchBakeBloomToLinear(const float* srcLinear, const float* bloomMip0, float* outBakedLinear,
+                             uint32_t pixelCount, float bloomStrength, float invExposureScale,
+                             cudaStream_t stream) {
+    if (srcLinear == nullptr || outBakedLinear == nullptr || pixelCount == 0u) return;
+    uint32_t g = (pixelCount + 255u) / 256u;
+    BakeBloomToLinearKernel<<<g, 256, 0, stream>>>(srcLinear, bloomMip0, outBakedLinear, pixelCount,
+                                                   bloomStrength, invExposureScale);
     CUDA_CHECK_LAST();
 }
 
 void LaunchTonemap(FilmBuffer::View film, uchar4* outRgba, uint32_t outW, uint32_t outH,
-                   TonemapMode tonemap, AOVViewMode aovMode, float exposure, bool hasDenoised,
-                   bool preserveEmptyPixels, const float* bloomRgb, float bloomStrength,
-                   cudaStream_t stream) {
+                   const GpuPostProcessParams& pp, const float* bloomRgb, cudaStream_t stream) {
     uint32_t total = outW * outH;
     if (total == 0u) return;
     uint32_t g = (total + 255u) / 256u;
-    TonemapKernel<<<g, 256, 0, stream>>>(film, outRgba, outW, outH, tonemap, aovMode, exposure,
-                                         hasDenoised, preserveEmptyPixels, bloomRgb, bloomStrength);
+    TonemapKernel<<<g, 256, 0, stream>>>(film, outRgba, outW, outH, pp, bloomRgb);
     CUDA_CHECK_LAST();
 }
 
-void LaunchTonemapTile(FilmBuffer::View film, uchar4* outRgba, RenderTile tile, TonemapMode tonemap,
-                       AOVViewMode aovMode, float exposure, bool hasDenoised, cudaStream_t stream) {
+void LaunchTonemapRGBA16(FilmBuffer::View film, ushort4* outRgba16, uint32_t outW, uint32_t outH,
+                         const GpuPostProcessParams& pp, const float* bloomRgb,
+                         cudaStream_t stream) {
+    uint32_t total = outW * outH;
+    if (total == 0u) return;
+    uint32_t g = (total + 255u) / 256u;
+    TonemapRGBA16Kernel<<<g, 256, 0, stream>>>(film, outRgba16, outW, outH, pp, bloomRgb);
+    CUDA_CHECK_LAST();
+}
+
+void LaunchTonemapTile(FilmBuffer::View film, uchar4* outRgba, RenderTile tile,
+                       const GpuPostProcessParams& pp, const float* bloomRgb, cudaStream_t stream) {
     dim3 block2D(16, 8);
     dim3 grid2D((tile.w + block2D.x - 1u) / block2D.x, (tile.h + block2D.y - 1u) / block2D.y);
-    TonemapTileKernel<<<grid2D, block2D, 0, stream>>>(film, outRgba, tile, tonemap, aovMode,
-                                                      exposure, hasDenoised);
+    TonemapTileKernel<<<grid2D, block2D, 0, stream>>>(film, outRgba, tile, pp, bloomRgb);
     CUDA_CHECK_LAST();
 }
 

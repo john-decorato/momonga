@@ -156,6 +156,7 @@ template <typename Fn, typename... Queues> void ForEachQueue(Fn&& fn, Queues&...
 } // namespace
 
 WavefrontIntegrator::~WavefrontIntegrator() {
+    DestroyColorLut();
     if (eventsCreated_) {
         CUDA_CHECK(cudaEventDestroy(evStart_));
         CUDA_CHECK(cudaEventDestroy(evStop_));
@@ -415,11 +416,155 @@ void WavefrontIntegrator::EnsureProceduralAllocated(const SceneResource& scene,
     sceneView->procRes = dProcResOverride_.Data();
 }
 
-void WavefrontIntegrator::EnsureBloomAllocated(uint32_t pixelCount) {
-    if (pixelCount <= bloomAllocatedPixels_) return;
-    bloomAllocatedPixels_ = pixelCount;
-    bloomBufA_.Resize(static_cast<size_t>(pixelCount) * 3u);
-    bloomBufB_.Resize(static_cast<size_t>(pixelCount) * 3u);
+void WavefrontIntegrator::EnsureBloomAllocated(uint32_t width, uint32_t height) {
+    if (width == 0u || height == 0u) return;
+    if (width == bloomWidth_ && height == bloomHeight_ && bloomMipCount_ > 0u) return;
+
+    uint32_t numMips = 0u;
+    size_t totalFloats = 0u;
+    uint32_t mw = width;
+    uint32_t mh = height;
+    std::array<size_t, kMaxBloomMips> offsets{};
+    while (numMips < kMaxBloomMips) {
+        offsets[numMips] = totalFloats;
+        bloomMips_[numMips] = {nullptr, mw, mh};
+        totalFloats += static_cast<size_t>(mw) * mh * 3u;
+        ++numMips;
+        uint32_t nextW = std::max(1u, mw / 2u);
+        uint32_t nextH = std::max(1u, mh / 2u);
+        if (std::min(nextW, nextH) < 4u || (nextW == mw && nextH == mh)) {
+            break;
+        }
+        mw = nextW;
+        mh = nextH;
+    }
+
+    if (bloomPyramidBuf_.Size() < totalFloats) {
+        bloomPyramidBuf_.Resize(totalFloats);
+    }
+    float* basePtr = bloomPyramidBuf_.Data();
+    for (uint32_t i = 0u; i < numMips; ++i) {
+        bloomMips_[i].data = basePtr + offsets[i];
+    }
+    for (uint32_t i = numMips; i < kMaxBloomMips; ++i) {
+        bloomMips_[i] = {nullptr, 0u, 0u};
+    }
+    bloomMipCount_ = numMips;
+    bloomWidth_ = width;
+    bloomHeight_ = height;
+}
+
+void WavefrontIntegrator::DestroyColorLut() {
+    if (colorLutTex_ != 0) {
+        CUDA_CHECK(cudaDestroyTextureObject(colorLutTex_));
+        colorLutTex_ = 0;
+    }
+    if (colorLutArray_ != nullptr) {
+        CUDA_CHECK(cudaFreeArray(colorLutArray_));
+        colorLutArray_ = nullptr;
+    }
+    cachedColorLutKey_.clear();
+    cachedColorLutMeta_ = BakedColorLut3D{};
+}
+
+GpuColorLut3D WavefrontIntegrator::EnsureColorLutUploaded(const ColorManagementConfig& cfg) {
+    if (!cfg.HasOcio() && !cfg.HasLut()) {
+        return GpuColorLut3D{};
+    }
+
+    const std::string key = cfg.CacheKey();
+    if (key != cachedColorLutKey_) {
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        DestroyColorLut();
+        cachedColorLutKey_ = key;
+
+        constexpr uint32_t kGpuColorLutSize = 65u;
+        BakedColorLut3D baked{};
+        std::string err;
+        if (!BakeColorTransformToLut3D(cfg, kGpuColorLutSize, &baked, &err)) {
+            std::fprintf(stderr, "[ColorMgmt] Failed to bake 3D LUT (%s): %s\n", key.c_str(),
+                         err.c_str());
+            return GpuColorLut3D{};
+        }
+
+        const cudaChannelFormatDesc channelDesc = cudaCreateChannelDesc<float4>();
+        const cudaExtent extent = make_cudaExtent(baked.size, baked.size, baked.size);
+        CUDA_CHECK(cudaMalloc3DArray(&colorLutArray_, &channelDesc, extent));
+
+        cudaMemcpy3DParms copyParams{};
+        copyParams.srcPtr = make_cudaPitchedPtr(static_cast<void*>(baked.rgbaData.data()),
+                                                static_cast<size_t>(baked.size) * sizeof(float4),
+                                                baked.size, baked.size);
+        copyParams.dstArray = colorLutArray_;
+        copyParams.extent = extent;
+        copyParams.kind = cudaMemcpyHostToDevice;
+        CUDA_CHECK(cudaMemcpy3D(&copyParams));
+
+        cudaResourceDesc resDesc{};
+        resDesc.resType = cudaResourceTypeArray;
+        resDesc.res.array.array = colorLutArray_;
+
+        cudaTextureDesc texDesc{};
+        texDesc.addressMode[0] = cudaAddressModeClamp;
+        texDesc.addressMode[1] = cudaAddressModeClamp;
+        texDesc.addressMode[2] = cudaAddressModeClamp;
+        texDesc.filterMode = cudaFilterModeLinear;
+        texDesc.readMode = cudaReadModeElementType;
+        texDesc.normalizedCoords = 1;
+
+        CUDA_CHECK(cudaCreateTextureObject(&colorLutTex_, &resDesc, &texDesc, nullptr));
+        cachedColorLutMeta_.size = baked.size;
+        cachedColorLutMeta_.domainMin = baked.domainMin;
+        cachedColorLutMeta_.domainMax = baked.domainMax;
+        cachedColorLutMeta_.shaperMode = baked.shaperMode;
+        cachedColorLutMeta_.stage = baked.stage;
+    }
+
+    if (colorLutTex_ == 0 || cachedColorLutMeta_.size < 2u ||
+        cachedColorLutMeta_.stage == LutStage::kNone) {
+        return GpuColorLut3D{};
+    }
+
+    GpuColorLut3D out{};
+    out.texObj = colorLutTex_;
+    out.size = cachedColorLutMeta_.size;
+    out.domainMin = cachedColorLutMeta_.domainMin;
+    out.domainMax = cachedColorLutMeta_.domainMax;
+    out.shaperMode = cachedColorLutMeta_.shaperMode;
+    out.stage = cachedColorLutMeta_.stage;
+    out.intensity = Clamp(cfg.lutIntensity, 0.0f, 1.0f);
+    return out;
+}
+
+GpuPostProcessParams WavefrontIntegrator::BuildPostProcessParams(const RenderSettings& settings,
+                                                                 bool hasDenoised,
+                                                                 bool preserveEmptyPixels) {
+    GpuPostProcessParams pp{};
+    pp.tonemap = settings.tonemap;
+    pp.aovMode = settings.aovMode;
+    pp.outputColorSpace = settings.colorMgmt.outputColorSpace;
+    pp.agxLook = settings.colorMgmt.agxLook;
+    pp.exposure = settings.exposure;
+    pp.bloomStrength = fmaxf(0.0f, settings.bloomStrength);
+    pp.hasDenoised = hasDenoised;
+    pp.preserveEmptyPixels = preserveEmptyPixels;
+    pp.transparentBackground = settings.transparentBackground;
+    pp.hasColorGrade = settings.colorMgmt.HasColorGrade();
+    pp.applyWhiteBalance = (fabsf(settings.colorMgmt.whiteBalanceTempK - 6500.0f) > 1e-3f) ||
+                           (fabsf(settings.colorMgmt.whiteBalanceTint) > 1e-5f);
+    pp.whiteBalanceMat = pp.applyWhiteBalance
+                             ? BuildWhiteBalanceMatrix(settings.colorMgmt.whiteBalanceTempK,
+                                                       settings.colorMgmt.whiteBalanceTint)
+                             : IdentityMat3f();
+    pp.srgbToOutputMat = GetLinearSRGBToSpaceMatrix(settings.colorMgmt.outputColorSpace);
+    pp.contrast = settings.colorMgmt.contrast;
+    pp.saturation = settings.colorMgmt.saturation;
+    pp.lift = settings.colorMgmt.lift;
+    pp.gamma = settings.colorMgmt.gamma;
+    pp.gain = settings.colorMgmt.gain;
+    pp.hueShiftDeg = settings.colorMgmt.hueShiftDeg;
+    pp.lut = EnsureColorLutUploaded(settings.colorMgmt);
+    return pp;
 }
 
 const GpuCameraResources* WavefrontIntegrator::EnsureCameraResources(const CameraParams& cam,
@@ -1010,7 +1155,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
         if (SceneHasInfiniteOrSunLight(sceneView)) {
             kernels::LaunchHandleMissRays(tileGrid, sceneView, missQueue_.GetView(),
                                           static_cast<uint32_t>(depth), settings.indirectClamp,
-                                          filmView, stream_);
+                                          filmView, stream_, settings.transparentBackground);
         }
 
         if (sceneView.lightCount > 0u || sceneView.hasAnalyticLights != 0u) {
@@ -1607,7 +1752,7 @@ void WavefrontIntegrator::EnqueueSppmIteration(const SceneResource& scene, const
         if (SceneHasInfiniteOrSunLight(sceneView)) {
             kernels::LaunchHandleMissRays(tileGrid, sceneView, missQueue_.GetView(),
                                           static_cast<uint32_t>(depth), settings.indirectClamp,
-                                          eyeFilmView, stream_);
+                                          eyeFilmView, stream_, settings.transparentBackground);
         }
         if (sceneView.lightCount > 0u || sceneView.hasAnalyticLights != 0u) {
             kernels::LaunchHandleAreaLightHits(tileGrid, sceneView, hitLightQueue_.GetView(),
@@ -1885,6 +2030,55 @@ void WavefrontIntegrator::ResolveAOVsTileAsync(const RenderTile& tile) {
     }
 }
 
+const float* WavefrontIntegrator::ComputeBloomAsync(const RenderSettings& settings,
+                                                    bool hasDenoised) {
+    if (settings.bloomStrength <= 0.0f || film_.activeWidth == 0u || film_.activeHeight == 0u) {
+        return nullptr;
+    }
+    if (settings.aovMode != AOVViewMode::kBeauty && settings.aovMode != AOVViewMode::kDenoised) {
+        return nullptr;
+    }
+    EnsureBloomAllocated(film_.activeWidth, film_.activeHeight);
+    if (bloomMipCount_ == 0u || bloomMips_[0].data == nullptr) {
+        return nullptr;
+    }
+    const float* srcCol = (settings.aovMode == AOVViewMode::kDenoised && hasDenoised)
+                              ? film_.denoisedColor.Data()
+                              : film_.linearColor.Data();
+    const float exposureScale = exp2f(settings.exposure);
+    kernels::LaunchBloomPyramid(srcCol, bloomMips_.data(), bloomMipCount_, exposureScale,
+                                settings.bloomThreshold, settings.bloomKnee, settings.bloomRadius,
+                                settings.bloomScatter, stream_);
+    return bloomMips_[0].data;
+}
+
+void WavefrontIntegrator::BakeBloomToLinearAsync(DeviceBuffer<float>& outLinearRgb,
+                                                 const RenderSettings& settings, bool hasDenoised) {
+    const uint32_t activePix = film_.activeWidth * film_.activeHeight;
+    if (activePix == 0u) return;
+    if (outLinearRgb.Size() < static_cast<size_t>(activePix) * 3u) {
+        outLinearRgb.Resize(static_cast<size_t>(activePix) * 3u);
+    }
+    const float* srcCol = (settings.aovMode == AOVViewMode::kDenoised && hasDenoised)
+                              ? film_.denoisedColor.Data()
+                              : film_.linearColor.Data();
+    const float* bloomPtr = nullptr;
+    if (settings.bloomStrength > 0.0f) {
+        EnsureBloomAllocated(film_.activeWidth, film_.activeHeight);
+        if (bloomMipCount_ > 0u && bloomMips_[0].data != nullptr) {
+            const float exposureScale = exp2f(settings.exposure);
+            kernels::LaunchBloomPyramid(srcCol, bloomMips_.data(), bloomMipCount_, exposureScale,
+                                        settings.bloomThreshold, settings.bloomKnee,
+                                        settings.bloomRadius, settings.bloomScatter, stream_);
+            bloomPtr = bloomMips_[0].data;
+        }
+    }
+    const float invExposureScale = exp2f(-settings.exposure);
+    kernels::LaunchBakeBloomToLinear(srcCol, bloomPtr, outLinearRgb.Data(), activePix,
+                                     fmaxf(0.0f, settings.bloomStrength), invExposureScale,
+                                     stream_);
+}
+
 void WavefrontIntegrator::TonemapToRGBA8Async(uchar4* deviceOutRgba8, uint32_t outWidth,
                                               uint32_t outHeight, const RenderSettings& settings,
                                               bool hasDenoised, bool preserveEmptyPixels) {
@@ -1893,21 +2087,11 @@ void WavefrontIntegrator::TonemapToRGBA8Async(uchar4* deviceOutRgba8, uint32_t o
         film_.activeHeight == 0u) {
         return;
     }
-    const float* bloomPtr = nullptr;
-    if (settings.bloomStrength > 0.0f &&
-        (settings.aovMode == AOVViewMode::kBeauty || settings.aovMode == AOVViewMode::kDenoised)) {
-        uint32_t activePix = film_.activeWidth * film_.activeHeight;
-        EnsureBloomAllocated(activePix);
-        const float* srcCol = (settings.aovMode == AOVViewMode::kDenoised && hasDenoised)
-                                  ? film_.denoisedColor.Data()
-                                  : film_.linearColor.Data();
-        kernels::LaunchBloom(srcCol, bloomBufA_.Data(), bloomBufB_.Data(), film_.activeWidth,
-                             film_.activeHeight, settings.bloomThreshold, stream_);
-        bloomPtr = bloomBufA_.Data();
-    }
-    kernels::LaunchTonemap(film_.GetView(), deviceOutRgba8, outWidth, outHeight, settings.tonemap,
-                           settings.aovMode, settings.exposure, hasDenoised, preserveEmptyPixels,
-                           bloomPtr, settings.bloomStrength, stream_);
+    const float* bloomPtr = ComputeBloomAsync(settings, hasDenoised);
+    const GpuPostProcessParams pp =
+        BuildPostProcessParams(settings, hasDenoised, preserveEmptyPixels);
+    kernels::LaunchTonemap(film_.GetView(), deviceOutRgba8, outWidth, outHeight, pp, bloomPtr,
+                           stream_);
 }
 
 void WavefrontIntegrator::TonemapToRGBA8(uchar4* deviceOutRgba8, const RenderSettings& settings,
@@ -1916,14 +2100,29 @@ void WavefrontIntegrator::TonemapToRGBA8(uchar4* deviceOutRgba8, const RenderSet
     CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
+void WavefrontIntegrator::TonemapToRGBA16Async(ushort4* deviceOutRgba16, uint32_t outWidth,
+                                               uint32_t outHeight, const RenderSettings& settings,
+                                               bool hasDenoised) {
+    uint32_t total = outWidth * outHeight;
+    if (total == 0u || deviceOutRgba16 == nullptr || film_.activeWidth == 0u ||
+        film_.activeHeight == 0u) {
+        return;
+    }
+    const float* bloomPtr = ComputeBloomAsync(settings, hasDenoised);
+    const GpuPostProcessParams pp = BuildPostProcessParams(settings, hasDenoised, false);
+    kernels::LaunchTonemapRGBA16(film_.GetView(), deviceOutRgba16, outWidth, outHeight, pp,
+                                 bloomPtr, stream_);
+}
+
 void WavefrontIntegrator::TonemapTileToRGBA8Async(uchar4* deviceOutRgba8, const RenderTile& tile,
                                                   const RenderSettings& settings,
                                                   bool hasDenoised) {
     if (deviceOutRgba8 == nullptr) return;
     RenderTile clamped = ClampTile(tile, film_.activeWidth, film_.activeHeight);
     if (clamped.w == 0u || clamped.h == 0u) return;
-    kernels::LaunchTonemapTile(film_.GetView(), deviceOutRgba8, clamped, settings.tonemap,
-                               settings.aovMode, settings.exposure, hasDenoised, stream_);
+    const float* bloomPtr = ComputeBloomAsync(settings, hasDenoised);
+    const GpuPostProcessParams pp = BuildPostProcessParams(settings, hasDenoised, false);
+    kernels::LaunchTonemapTile(film_.GetView(), deviceOutRgba8, clamped, pp, bloomPtr, stream_);
 }
 
 } // namespace pbrt

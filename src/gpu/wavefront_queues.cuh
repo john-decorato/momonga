@@ -1799,6 +1799,7 @@ struct FilmBuffer {
         objectId.ZeroAsync(stream);
         motionX.ZeroAsync(stream);
         motionY.ZeroAsync(stream);
+        linearColor.ZeroAsync(stream);
         denoisedColor.ZeroAsync(stream);
         pixelSamples.ZeroAsync(stream);
         hitSamples.ZeroAsync(stream);

@@ -1436,7 +1436,8 @@ PBRT_D_NOINLINE void EvalMissInfiniteAndSun(
 __global__ __launch_bounds__(128, 6) void HandleMissRaysKernel(DeviceSceneView scene,
                                                                MissQueue::View missQ,
                                                                uint32_t depth, float indirectClamp,
-                                                               FilmBuffer::View film) {
+                                                               FilmBuffer::View film,
+                                                               bool suppressPrimaryEnv) {
     if (!SceneHasInfiniteOrSunLight(scene)) return;
     uint32_t rawCount = *missQ.count;
     uint32_t count = (rawCount < missQ.capacity) ? rawCount : missQ.capacity;
@@ -1451,6 +1452,7 @@ __global__ __launch_bounds__(128, 6) void HandleMissRaysKernel(DeviceSceneView s
         uint8_t rayVisMask = UnpackHitRayVisMask(flags);
         bool isFromVol = ((flags & kPixelFlagMediumScatter) != 0u) || (volDepth > 0u);
         bool isBounce = (surfDepth > 0u) || isFromVol;
+        if (suppressPrimaryEnv && !isBounce) continue;
         bool isDirect = (surfDepth == 0u && volDepth <= 1u) || (surfDepth == 1u && volDepth == 0u);
         bool isPrimaryVolScatter = (surfDepth == 0u && volDepth == 1u);
         if (surfDepth > 0u && (flags & kPixelFlagRestirHandled) != 0u) continue;
@@ -3549,8 +3551,9 @@ void LaunchTraceSssRays(bool twoLevel, uint32_t grid, DeviceSceneView scene,
 
 void LaunchHandleMissRays(uint32_t grid, DeviceSceneView scene, MissQueue::View missQ,
                           uint32_t depth, float indirectClamp, FilmBuffer::View film,
-                          cudaStream_t stream) {
-    HandleMissRaysKernel<<<grid, kBlockSize, 0, stream>>>(scene, missQ, depth, indirectClamp, film);
+                          cudaStream_t stream, bool suppressPrimaryEnv) {
+    HandleMissRaysKernel<<<grid, kBlockSize, 0, stream>>>(scene, missQ, depth, indirectClamp, film,
+                                                          suppressPrimaryEnv);
     CUDA_CHECK_LAST();
 }
 

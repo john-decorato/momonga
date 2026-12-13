@@ -279,6 +279,132 @@ CliOptions ParseArgs(int argc, char** argv, CliExplicitFlags* cliSet = nullptr) 
             rs.sppmAlpha = std::clamp(std::stof(nextStr("--sppm-alpha")), 0.01f, 1.0f);
             continue;
         }
+        if (a == "--bloom") {
+            rs.bloomStrength = std::stof(nextStr("--bloom"));
+            continue;
+        }
+        if (a == "--bloom-threshold") {
+            rs.bloomThreshold = std::stof(nextStr("--bloom-threshold"));
+            continue;
+        }
+        if (a == "--bloom-knee") {
+            rs.bloomKnee = std::clamp(std::stof(nextStr("--bloom-knee")), 0.0f, 1.0f);
+            continue;
+        }
+        if (a == "--bloom-radius") {
+            rs.bloomRadius = std::clamp(std::stof(nextStr("--bloom-radius")), 0.1f, 8.0f);
+            continue;
+        }
+        if (a == "--bloom-scatter") {
+            rs.bloomScatter = std::clamp(std::stof(nextStr("--bloom-scatter")), 0.0f, 1.0f);
+            continue;
+        }
+        if (a == "--bloom-bake-exr") {
+            rs.bloomBakeExr = (std::stoi(nextStr("--bloom-bake-exr")) != 0);
+            continue;
+        }
+        if (a == "--color-space") {
+            rs.colorMgmt.outputColorSpace = ParseCliEnumStrict(
+                pbrt::kColorSpaceDescriptors, "--color-space", nextStr("--color-space"));
+            continue;
+        }
+        if (a == "--agx-look") {
+            rs.colorMgmt.agxLook =
+                ParseCliEnumStrict(pbrt::kAgXLookDescriptors, "--agx-look", nextStr("--agx-look"));
+            continue;
+        }
+        if (a == "--wb-temp") {
+            rs.colorMgmt.whiteBalanceTempK =
+                std::clamp(std::stof(nextStr("--wb-temp")), 2000.0f, 15000.0f);
+            continue;
+        }
+        if (a == "--wb-tint") {
+            rs.colorMgmt.whiteBalanceTint =
+                std::clamp(std::stof(nextStr("--wb-tint")), -1.0f, 1.0f);
+            continue;
+        }
+        if (a == "--contrast") {
+            rs.colorMgmt.contrast = std::clamp(std::stof(nextStr("--contrast")), 0.05f, 10.0f);
+            continue;
+        }
+        if (a == "--saturation") {
+            rs.colorMgmt.saturation = std::max(0.0f, std::stof(nextStr("--saturation")));
+            continue;
+        }
+        if (a == "--lift") {
+            rs.colorMgmt.lift = ParseVec3Arg(nextStr("--lift"), "--lift");
+            continue;
+        }
+        if (a == "--gamma") {
+            rs.colorMgmt.gamma = ParseVec3Arg(nextStr("--gamma"), "--gamma");
+            continue;
+        }
+        if (a == "--gain") {
+            rs.colorMgmt.gain = ParseVec3Arg(nextStr("--gain"), "--gain");
+            continue;
+        }
+        if (a == "--hue-shift") {
+            rs.colorMgmt.hueShiftDeg = std::stof(nextStr("--hue-shift"));
+            continue;
+        }
+        if (a == "--ocio-config") {
+            rs.colorMgmt.ocioConfig = nextStr("--ocio-config");
+            continue;
+        }
+        if (a == "--ocio-input") {
+            rs.colorMgmt.ocioInputSpace = nextStr("--ocio-input");
+            continue;
+        }
+        if (a == "--ocio-display") {
+            rs.colorMgmt.ocioDisplay = nextStr("--ocio-display");
+            continue;
+        }
+        if (a == "--ocio-view") {
+            rs.colorMgmt.ocioView = nextStr("--ocio-view");
+            continue;
+        }
+        if (a == "--ocio-look") {
+            rs.colorMgmt.ocioLook = nextStr("--ocio-look");
+            continue;
+        }
+        if (a == "--lut") {
+            rs.colorMgmt.lutPath = nextStr("--lut");
+            continue;
+        }
+        if (a == "--lut-intensity") {
+            rs.colorMgmt.lutIntensity =
+                std::clamp(std::stof(nextStr("--lut-intensity")), 0.0f, 1.0f);
+            continue;
+        }
+        if (a == "--transparent-bg") {
+            rs.transparentBackground = (std::stoi(nextStr("--transparent-bg")) != 0);
+            continue;
+        }
+        if (a == "--exr-compression") {
+            lo.exrOptions.compression =
+                ParseCliEnumStrict(pbrt::kExrCompressionDescriptors, "--exr-compression",
+                                   nextStr("--exr-compression"));
+            continue;
+        }
+        if (a == "--exr-half") {
+            lo.exrOptions.pixelType = (std::stoi(nextStr("--exr-half")) != 0)
+                                          ? pbrt::ExrPixelType::kHalf
+                                          : pbrt::ExrPixelType::kFloat;
+            continue;
+        }
+        if (a == "--exr-dwa-level") {
+            lo.exrOptions.dwaCompressionLevel =
+                std::clamp(std::stof(nextStr("--exr-dwa-level")), 0.0f, 1000.0f);
+            continue;
+        }
+        if (a == "--png16") {
+            lo.png16 = (std::stoi(nextStr("--png16")) != 0);
+            continue;
+        }
+        if (a == "--jpeg-quality") {
+            lo.jpegQuality = std::clamp(std::stoi(nextStr("--jpeg-quality")), 1, 100);
+            continue;
+        }
         if (a == "--env") {
             lo.lighting.envMapPath = nextStr("--env");
         } else if (a == "--env-intensity") {
@@ -420,10 +546,6 @@ CliOptions ParseArgs(int argc, char** argv, CliExplicitFlags* cliSet = nullptr) 
             rs.enableSmsCaustics = (std::stoi(nextStr("--sms-caustics")) != 0);
         } else if (a == "--spectral") {
             rs.enableSpectral = (std::stoi(nextStr("--spectral")) != 0);
-        } else if (a == "--bloom") {
-            rs.bloomStrength = std::stof(nextStr("--bloom"));
-        } else if (a == "--bloom-threshold") {
-            rs.bloomThreshold = std::stof(nextStr("--bloom-threshold"));
         } else if (a == "--aperture-blades") {
             lo.camera.apertureBlades = std::stoi(nextStr("--aperture-blades"));
         } else if (a == "--vignette") {
@@ -711,6 +833,22 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
     settings.targetSpp = effSpp;
     settings.aovMode = lo.enableDenoise ? pbrt::AOVViewMode::kDenoised : pbrt::AOVViewMode::kBeauty;
 
+    if (settings.colorMgmt.HasOcio() && settings.colorMgmt.HasLut()) {
+        std::fprintf(stderr,
+                     "[ColorMgmt] Cannot combine --ocio-config and --lut simultaneously; specify "
+                     "one color transform source.\n");
+        return 1;
+    }
+    if (settings.colorMgmt.HasOcio() || settings.colorMgmt.HasLut()) {
+        pbrt::BakedColorLut3D validateLut;
+        std::string colorErr;
+        if (!pbrt::BakeColorTransformToLut3D(settings.colorMgmt, 17u, &validateLut, &colorErr)) {
+            std::fprintf(stderr, "[ColorMgmt] Invalid color transform configuration: %s\n",
+                         colorErr.c_str());
+            return 1;
+        }
+    }
+
     pbrt::SampleStats st = integrator.RenderSamples(sceneRes, cam, settings, effSpp);
     uint64_t totalRays = st.raysTraced;
     double totalGpuMs = st.gpuTimeMs;
@@ -734,14 +872,29 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
         denoiseMs = denoiser.LastDenoiseMs();
     }
 
-    if (!pbrt::ExportFilmPng(effPng, integrator, renderWidth, renderHeight, settings,
-                             hasDenoised)) {
+    pbrt::ExrWriteOptions exrOpts = lo.exrOptions;
+    exrOpts.multilayer = opt.exrMultilayer;
+    exrOpts.bakeBloom = settings.bloomBakeExr;
+    exrOpts.includeAlpha =
+        settings.transparentBackground || integrator.Film().passBuffers.HasAlpha();
+    exrOpts.colorSpace = settings.colorMgmt.outputColorSpace;
+
+    const pbrt::ExrMetadata exrMeta = pbrt::BuildExrMetadata(
+        cam, renderWidth, renderHeight, sceneData.name,
+        pbrt::EnumCliName(pbrt::kIntegratorTypeDescriptors, settings.integrator),
+        sceneRes.BackendName(), denoiseBackend,
+        pbrt::EnumCliName(pbrt::kTonemapModeDescriptors, settings.tonemap),
+        settings.colorMgmt.outputColorSpace, effSpp, settings.maxDepth,
+        static_cast<float>(totalGpuMs), settings.exposure, settings.bloomStrength,
+        exrOpts.bakeBloom && settings.bloomStrength > 0.0f);
+
+    if (!pbrt::ExportFilmImage(effPng, integrator, renderWidth, renderHeight, settings, hasDenoised,
+                               exrOpts, &exrMeta, lo.png16, lo.jpegQuality)) {
         return 1;
     }
 
-    if (!effExr.empty() &&
-        !pbrt::ExportFilmExr(effExr, integrator.Film(), renderWidth, renderHeight, hasDenoised,
-                             opt.exrMultilayer, integrator.Stream())) {
+    if (!effExr.empty() && !pbrt::ExportFilmExr(effExr, integrator, renderWidth, renderHeight,
+                                                settings, hasDenoised, exrOpts, &exrMeta)) {
         return 1;
     }
 
