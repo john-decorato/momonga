@@ -227,10 +227,10 @@ PBRT_HD SssDistanceSample SampleSssDistanceMIS(const float4& sigmaT4, const floa
     return out;
 }
 
-// One-sample unbiased MIS between Dwivedi phase direction (along guideAxis) and HG phase
-PBRT_HD Vec3f SampleSssDirectionMIS(const Vec3f& wo, float g, const Vec3f& guideAxis, float nu0,
-                                    float dwivediWeight, float uStrat, const Vec2f& uDir,
+PBRT_HD Vec3f SampleSssDirectionMIS(const Vec3f& wo, float g, const Normal3f& guideNormal,
+                                    float nu0, float dwivediWeight, float uStrat, const Vec2f& uDir,
                                     float* weightOut) {
+    Vec3f guideAxis(guideNormal);
     float wD = Clamp(dwivediWeight, 0.0f, 1.0f);
     if (nu0 <= 1.0005f || LengthSquared(guideAxis) < 1e-6f) wD = 0.0f;
 

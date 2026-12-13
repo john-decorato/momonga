@@ -41,10 +41,12 @@ SCENE_MERGE_SKIP_VECTORS: set[str] = set()
 
 UNCHECKED_CUDA_CALLS = [
     "cudaMalloc",
+    "cudaMallocAsync",
     "cudaMallocManaged",
     "cudaMallocArray",
     "cudaMallocMipmappedArray",
     "cudaMalloc3DArray",
+    "cudaHostAlloc",
     "cudaMemcpy",
     "cudaMemcpyAsync",
     "cudaMemcpy2DToArray",
@@ -52,6 +54,8 @@ UNCHECKED_CUDA_CALLS = [
     "cudaMemset",
     "cudaMemsetAsync",
     "cudaFree",
+    "cudaFreeAsync",
+    "cudaFreeHost",
     "cudaFreeArray",
     "cudaFreeMipmappedArray",
     "cudaCreateTextureObject",
@@ -101,6 +105,7 @@ AOV_DOWNLOAD_RE = re.compile(
 )
 RESOLVE_AOV_RE = re.compile(r"\bResolveAOVs(?:Async|TileAsync)?\s*\(")
 
+CUOBJ_ARCH_RE = re.compile(r"^\s*arch\s*=\s*(sm_[0-9a-zA-Z]+)\s*$")
 CUOBJ_FN_RE = re.compile(r"^\s*Function\s+(\S+):\s*$")
 CUOBJ_REG_RE = re.compile(r"REG:(\d+)")
 CUOBJ_LOCAL_RE = re.compile(r"LOCAL:(\d+)")
@@ -1672,9 +1677,34 @@ def check_file(path: Path) -> list[str]:
 
 
 def _resolve_cuobjdump() -> str | None:
-    if Path(CUOBJDUMP_CANDIDATE).exists():
-        return CUOBJDUMP_CANDIDATE
-    return shutil.which("cuobjdump")
+    found = shutil.which("cuobjdump")
+    if found:
+        return found
+    if os.name == "nt":
+        if Path(CUOBJDUMP_CANDIDATE).exists():
+            return CUOBJDUMP_CANDIDATE
+        cuda_path = os.environ.get("CUDA_PATH")
+        if cuda_path:
+            cand = Path(cuda_path) / "bin" / "cuobjdump.exe"
+            if cand.exists():
+                return str(cand)
+    else:
+        for prefix in (os.environ.get("CUDA_HOME"), os.environ.get("CUDA_PATH"), "/usr/local/cuda"):
+            if prefix:
+                cand = Path(prefix) / "bin" / "cuobjdump"
+                if cand.exists():
+                    return str(cand)
+    return None
+
+
+def _default_momonga_exe(root: Path) -> Path:
+    exe_name = "momonga.exe" if os.name == "nt" else "momonga"
+    return root / "build" / exe_name
+
+
+def _arch_sort_key(arch: str) -> tuple[int, str]:
+    m = re.search(r"(\d+)", arch)
+    return (int(m.group(1)) if m else 0, arch)
 
 
 def _is_production_kernel(symbol: str) -> bool:
@@ -1690,7 +1720,7 @@ def check_cuobjdump_exe(exe_path: Path, root: Path | None = None) -> tuple[list[
 
     cuobj = _resolve_cuobjdump()
     if not cuobj:
-        return ["cuobjdump.exe not found for incremental --require-ptxas fallback"], []
+        return ["cuobjdump not found for incremental --require-ptxas fallback"], []
 
     proc = subprocess.run(
         [cuobj, "-res-usage", str(exe_path)],
@@ -1702,9 +1732,15 @@ def check_cuobjdump_exe(exe_path: Path, root: Path | None = None) -> tuple[list[
     if proc.returncode != 0:
         return [f"cuobjdump failed (exit {proc.returncode}) on '{exe_path}'"], []
 
-    kernels: list[tuple[str, int, int]] = []
+    kernels: list[tuple[str, str, int, int]] = []
+    cur_arch = "unknown"
     cur_sym: str | None = None
     for line in out.splitlines():
+        m_arch = CUOBJ_ARCH_RE.match(line)
+        if m_arch:
+            cur_arch = m_arch.group(1)
+            cur_sym = None
+            continue
         m_fn = CUOBJ_FN_RE.match(line)
         if m_fn:
             cur_sym = m_fn.group(1)
@@ -1714,47 +1750,77 @@ def check_cuobjdump_exe(exe_path: Path, root: Path | None = None) -> tuple[list[
             m_loc = CUOBJ_LOCAL_RE.search(line)
             regs = int(m_reg.group(1)) if m_reg else 0
             local_b = int(m_loc.group(1)) if m_loc else 0
-            kernels.append((cur_sym, regs, local_b))
+            kernels.append((cur_arch, cur_sym, regs, local_b))
             if local_b > 0:
+                arch_tag = f" [{cur_arch}]" if cur_arch != "unknown" else ""
                 errors.append(
-                    f"cuobjdump register spill in '{cur_sym}': {local_b}B local/spill ({regs} regs)"
+                    f"cuobjdump register spill in '{cur_sym}'{arch_tag}: {local_b}B local/spill ({regs} regs)"
                 )
             cur_sym = None
 
-    prod_kernels = [k for k in kernels if _is_production_kernel(k[0])]
+    prod_kernels = [k for k in kernels if _is_production_kernel(k[1])]
     if not prod_kernels:
         errors.append(
             f"0 production wavefront kernels found in '{exe_path}' via cuobjdump -res-usage"
         )
         return errors, summary
 
-    max_regs = max(k[1] for k in prod_kernels)
-    total_spills = sum(k[2] for k in prod_kernels)
-    summary.append(
-        f"  [cuobjdump fallback: {exe_path.name}] {len(prod_kernels)} production kernels inspected, "
-        f"max {max_regs} regs, {total_spills}B spills"
-    )
-    for sym, regs, local_b in sorted(prod_kernels, key=lambda x: (-x[1], x[0]))[:8]:
-        summary.append(f"    {sym}: {regs} regs, {local_b}B local/spill")
+    arches = sorted({k[0] for k in prod_kernels if k[0] != "unknown"}, key=_arch_sort_key)
+    multi_arch = len(arches) > 1
+
+    per_sym: dict[str, tuple[int, int, str]] = {}
+    for arch, sym, regs, local_b in prod_kernels:
+        prev = per_sym.get(sym)
+        if prev is None:
+            per_sym[sym] = (regs, local_b, arch)
+        else:
+            prev_regs, prev_loc, prev_arch = prev
+            best_loc = max(prev_loc, local_b)
+            if regs > prev_regs:
+                per_sym[sym] = (regs, best_loc, arch)
+            else:
+                per_sym[sym] = (prev_regs, best_loc, prev_arch)
+
+    max_regs = max(k[2] for k in prod_kernels)
+    total_spills = sum(k[3] for k in prod_kernels)
+    if multi_arch:
+        summary.append(
+            f"  [cuobjdump fallback: {exe_path.name}] {len(per_sym)} production kernels across "
+            f"{len(arches)} arches ({', '.join(arches)}; {len(prod_kernels)} entries), "
+            f"max {max_regs} regs, {total_spills}B spills"
+        )
+    else:
+        arch_note = f" ({arches[0]})" if arches else ""
+        summary.append(
+            f"  [cuobjdump fallback: {exe_path.name}] {len(per_sym)} production kernels inspected{arch_note}, "
+            f"max {max_regs} regs, {total_spills}B spills"
+        )
+    for sym, (regs, local_b, peak_arch) in sorted(per_sym.items(), key=lambda kv: (-kv[1][0], kv[0]))[:8]:
+        arch_tag = f" [{peak_arch}]" if multi_arch and peak_arch != "unknown" else ""
+        summary.append(f"    {sym}: {regs} regs{arch_tag}, {local_b}B local/spill")
 
     if root is not None:
         lb_map = _parse_launch_bounds_map(root)
-        tight: list[tuple[int, str, int, int, int, int]] = []
-        for sym, regs, _local_b in prod_kernels:
+        tight: list[tuple[int, str, int, int, int, int, str]] = []
+        for sym, (regs, _local_b, peak_arch) in per_sym.items():
             base = _demangle_kernel_base(sym)
             lb = lb_map.get(base)
             if lb is not None:
                 tpb, min_blks, ceiling = lb
                 headroom = ceiling - regs
                 if headroom <= 6:
-                    tight.append((headroom, base, regs, ceiling, tpb, min_blks))
+                    tight.append((headroom, base, regs, ceiling, tpb, min_blks, peak_arch))
         if tight:
             tight.sort(key=lambda x: (x[0], -x[2], x[1]))
-            summary.append("  [HEADROOM] Tight sm_86 register headroom (<=6 regs to launch_bounds ceiling):")
-            for headroom, base, regs, ceiling, tpb, min_blks in tight:
+            arch_hdr = ", ".join(arches) if arches else "sm_86"
+            summary.append(
+                f"  [HEADROOM] Tight {arch_hdr} register headroom (<=6 regs to launch_bounds ceiling):"
+            )
+            for headroom, base, regs, ceiling, tpb, min_blks, peak_arch in tight:
                 tag = "ZERO HEADROOM" if headroom <= 0 else f"+{headroom} regs"
+                arch_tag = f" [{peak_arch}]" if multi_arch and peak_arch != "unknown" else ""
                 summary.append(
-                    f"    {base}: {regs}/{ceiling} regs for __launch_bounds__({tpb}, {min_blks}) [{tag}]"
+                    f"    {base}{arch_tag}: {regs}/{ceiling} regs for __launch_bounds__({tpb}, {min_blks}) [{tag}]"
                 )
     return errors, summary
 
@@ -1832,9 +1898,10 @@ def check_ptxas_log(
             errors.extend(fb_errors)
             summary.extend(fb_summary)
         elif not has_prod_kernels:
+            default_exe_hint = "build/momonga.exe" if os.name == "nt" else "build/momonga"
             msg = (
                 f"0 production wavefront_*.cu ptxas entries found in '{log_path}' "
-                "(pass --ptxas-exe build/momonga.exe or rebuild wavefront_*.cu)"
+                f"(pass --ptxas-exe {default_exe_hint} or rebuild wavefront_*.cu)"
             )
             errors.append(msg)
     elif not has_prod_kernels and not summary:
@@ -1977,7 +2044,7 @@ def main() -> int:
         "--ptxas-exe",
         type=Path,
         default=None,
-        help="Binary to inspect via cuobjdump -res-usage when --require-ptxas sees an incremental build without wavefront_*.cu (defaults to <root>/build/momonga.exe).",
+        help="Binary to inspect via cuobjdump -res-usage when --require-ptxas sees an incremental build without wavefront_*.cu (defaults to <root>/build/momonga.exe on Windows or <root>/build/momonga on POSIX).",
     )
     parser.add_argument(
         "--check-warnings",
@@ -2013,7 +2080,7 @@ def main() -> int:
     if args.check_ptxas is not None:
         fallback_exe = args.ptxas_exe
         if fallback_exe is None and args.require_ptxas:
-            fallback_exe = args.root / "build" / "momonga.exe"
+            fallback_exe = _default_momonga_exe(args.root)
         ptx_errors, ptx_summary = check_ptxas_log(
             args.check_ptxas,
             require_ptxas=args.require_ptxas,
@@ -2026,7 +2093,7 @@ def main() -> int:
                 print(line)
         all_errors.extend(ptx_errors)
     elif args.require_ptxas:
-        fallback_exe = args.ptxas_exe or (args.root / "build" / "momonga.exe")
+        fallback_exe = args.ptxas_exe or _default_momonga_exe(args.root)
         ptx_errors, ptx_summary = check_cuobjdump_exe(fallback_exe, root=args.root)
         if ptx_summary:
             print("ptxas kernel summary:")

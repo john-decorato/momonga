@@ -256,9 +256,9 @@ Normal3f TransformNormalCofactor3x4(const float m[12], const Normal3f& n) {
     const float det = m[0] * c00 + m[1] * c01 + m[2] * c02;
     const float sign = (det < 0.0f) ? -1.0f : 1.0f;
 
-    Vec3f res((c00 * n.x + c01 * n.y + c02 * n.z) * sign,
-              (c10 * n.x + c11 * n.y + c12 * n.z) * sign,
-              (c20 * n.x + c21 * n.y + c22 * n.z) * sign);
+    Normal3f res((c00 * n.x + c01 * n.y + c02 * n.z) * sign,
+                 (c10 * n.x + c11 * n.y + c12 * n.z) * sign,
+                 (c20 * n.x + c21 * n.y + c22 * n.z) * sign);
     const float l2 = LengthSquared(res);
     if (l2 > 1e-18f) {
         return res / std::sqrt(l2);
@@ -912,7 +912,7 @@ AnimEvalDirtyFlags EvaluateSceneAnimation(SceneData* scene, float timeSec) {
         if (useDqs && !jointMats.empty()) {
             jointDqs.resize(jointMats.size());
             for (size_t j = 0; j < jointMats.size(); ++j) {
-                jointDqs[j] = PackGpuJointDualQuatFrom3x4(jointMats[j].m.data());
+                jointDqs[j] = PackGpuJointDualQuatFrom3x4(jointMats[j].Data());
             }
         }
 
@@ -938,7 +938,7 @@ AnimEvalDirtyFlags EvaluateSceneAnimation(SceneData* scene, float timeSec) {
                 }
             }
             const float nl2 = LengthSquared(nVec);
-            Normal3f n = (nl2 > 1e-12f) ? (nVec / std::sqrt(nl2)) : rv.baseNormal;
+            Normal3f n = (nl2 > 1e-12f) ? Normal3f(nVec / std::sqrt(nl2)) : rv.baseNormal;
 
             Point3f pOut;
             Normal3f nOut;
@@ -1012,7 +1012,7 @@ AnimEvalDirtyFlags EvaluateSceneAnimation(SceneData* scene, float timeSec) {
                             }
                             Vec3f nRot = qR.Rotate(nScaled);
                             float nrl2 = LengthSquared(nRot);
-                            nOut = (nrl2 > 1e-12f) ? (nRot / std::sqrt(nrl2)) : n;
+                            nOut = (nrl2 > 1e-12f) ? Normal3f(nRot / std::sqrt(nrl2)) : n;
 
                             const Vec3f tScaled =
                                 anyScale ? Vec3f(tVec.x * sc.x, tVec.y * sc.y, tVec.z * sc.z)
@@ -1134,7 +1134,7 @@ void CaptureSceneAnimationMotion(SceneData* scene, float animTime, float shutter
             scene->triMotion.clear();
             scene->triNormalMotion.clear();
             if (nTris > 0u) {
-                scene->triKeyVerts.assign(steps, std::vector<Vec3f>(nTris * 3u));
+                scene->triKeyVerts.assign(steps, std::vector<Point3f>(nTris * 3u));
                 scene->triKeyNormals.assign(steps, std::vector<Normal3f>(nTris * 3u));
             } else {
                 scene->triKeyVerts.clear();

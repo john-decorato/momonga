@@ -4,7 +4,11 @@
 #include "accel/bvh_common.cuh"
 #include "accel/cwbvh_traversal.cuh"
 #include "camera/realistic_camera.cuh"
+#include "color/color_spaces.cuh"
+#include "core/arena.hpp"
+#include "core/interval.cuh"
 #include "core/math.cuh"
+#include "core/quaternion.cuh"
 #include "core/ray_differential.cuh"
 #include "display/image_io.hpp"
 #include "gpu/caustics_sms.cuh"
@@ -88,7 +92,7 @@ bool TestFrameAndOffsetOrigin() {
     tri.v2 = Point3f(0.0f, 0.0f, 1.0f);
     Normal3f n(0.0f, 1.0f, 0.0f);
     Point3f hitP(0.12345f, 0.0f, -0.23456f);
-    Vec3f pErr = Gamma(7) * Abs(hitP);
+    Vec3f pErr = Gamma(7) * Vec3f(Abs(hitP));
     Vec3f grazingDir = Normalize(Vec3f(10.0f, 0.01f, 3.0f));
     Point3f offsetO = OffsetRayOrigin(hitP, pErr, n, grazingDir);
     Ray grazingRay(offsetO, grazingDir, kInfinity);
@@ -1406,7 +1410,7 @@ bool TestP23IesGoboAndLoadersHost() {
         const LightBVHNode& leafNode = lbvh.HostNodes()[builtPl.leafNodeIdx];
         TEST_ASSERT(leafNode.cosThetaE > -0.15f &&
                         LightClusterImportance(leafNode, Point3f(0.0f, 4.0f, 0.0f),
-                                               Vec3f(0.0f, -1.0f, 0.0f), true) == 0.0f,
+                                               Normal3f(0.0f, -1.0f, 0.0f), true) == 0.0f,
                     "IES LightBVH leaf cosThetaE did not prune upper hemisphere");
 
         uint32_t downCount = 0u;
@@ -3519,7 +3523,7 @@ bool TestP25SlerpMotionAndStbvhHost() {
     const Mat4f cases[4] = {mRigid, mScale, mShear, mReflect};
     float maxRoundTripErr = 0.0f;
     for (int ci = 0; ci < 4; ++ci) {
-        GpuDecomposedTransform d = DecomposeAffine3x4ToSRT(cases[ci].m.data(), 0.25f);
+        GpuDecomposedTransform d = DecomposeAffine3x4ToSRT(cases[ci].Data(), 0.25f);
         float rot[9];
         Quaternion{d.qx, d.qy, d.qz, d.qw}.ToMat3x3(rot);
         float rotDet = rot[0] * (rot[4] * rot[8] - rot[5] * rot[7]) -
@@ -3533,15 +3537,15 @@ bool TestP25SlerpMotionAndStbvhHost() {
         }
         float recomposed[12];
         ComposeSRTToAffine3x4(d, recomposed);
-        float err = maxMat3x4Err(cases[ci].m.data(), recomposed);
+        float err = maxMat3x4Err(cases[ci].Data(), recomposed);
         maxRoundTripErr = std::max(maxRoundTripErr, err);
         TEST_ASSERT(err < 1e-5f, "SRT decompose/recompose round-trip error exceeded 1e-5");
     }
 
     Mat4f r0 = Mat4f::Identity();
     Mat4f r1 = Mat4f::Rotate(150.0f, Vec3f(0.0f, 0.0f, 1.0f));
-    GpuDecomposedTransform d0 = DecomposeAffine3x4ToSRT(r0.m.data(), 0.0f);
-    GpuDecomposedTransform d1 = DecomposeAffine3x4ToSRT(r1.m.data(), 1.0f);
+    GpuDecomposedTransform d0 = DecomposeAffine3x4ToSRT(r0.Data(), 0.0f);
+    GpuDecomposedTransform d1 = DecomposeAffine3x4ToSRT(r1.Data(), 1.0f);
     float maxDetErr = 0.0f;
     float maxLenErr = 0.0f;
     for (int i = 0; i <= 20; ++i) {
@@ -3572,12 +3576,12 @@ bool TestP25SlerpMotionAndStbvhHost() {
     Mat4f mAfter = curved.Evaluate(1.0f);
     Mat4f mQuarter = curved.Evaluate(0.375f);
     TEST_ASSERT(
-        maxMat3x4Err(mAtStart.m.data(), curvedMats[0].m.data()) < 1e-5f &&
-            maxMat3x4Err(mAtMid.m.data(), curvedMats[1].m.data()) < 1e-5f &&
-            maxMat3x4Err(mAtEnd.m.data(), curvedMats[2].m.data()) < 1e-5f,
+        maxMat3x4Err(mAtStart.Data(), curvedMats[0].Data()) < 1e-5f &&
+            maxMat3x4Err(mAtMid.Data(), curvedMats[1].Data()) < 1e-5f &&
+            maxMat3x4Err(mAtEnd.Data(), curvedMats[2].Data()) < 1e-5f,
         "3-keyframe AnimatedTransform did not hit exact keyframe poses at [0.25,0.50,0.75]");
-    TEST_ASSERT(maxMat3x4Err(mBefore.m.data(), curvedMats[0].m.data()) < 1e-5f &&
-                    maxMat3x4Err(mAfter.m.data(), curvedMats[2].m.data()) < 1e-5f,
+    TEST_ASSERT(maxMat3x4Err(mBefore.Data(), curvedMats[0].Data()) < 1e-5f &&
+                    maxMat3x4Err(mAfter.Data(), curvedMats[2].Data()) < 1e-5f,
                 "AnimatedTransform failed to clamp outside [0.25, 0.75]");
     Point3f pQuarter = mQuarter.TransformPoint(Point3f(0.0f, 0.0f, 0.0f));
     TEST_ASSERT(fabsf(pQuarter.x - 0.5f) < 1e-5f && fabsf(pQuarter.y - 1.0f) < 1e-5f,
@@ -3786,10 +3790,10 @@ bool TestP25RayDifferentialsHost() {
     {
         Point3f camPos(0.3f, 1.2f, 2.0f);
         Point3f pMirror(0.1f, 0.0f, -1.5f);
-        Normal3f ng = Normalize(Vec3f(0.25f, 0.90f, 0.35f));
+        Normal3f ng = Normalize(Normal3f(0.25f, 0.90f, 0.35f));
         Vec3f d = Normalize(pMirror - camPos);
         Vec3f wo = -d;
-        Vec3f wi = Normalize(d - (2.0f * Dot(d, ng)) * ng);
+        Vec3f wi = Normalize(d - (2.0f * Dot(d, ng)) * Vec3f(ng));
 
         Frame cf = Frame::FromZ(d);
         float eps = 1.5e-3f;
@@ -3805,8 +3809,8 @@ bool TestP25RayDifferentialsHost() {
         float ty = Dot(ng, pMirror - camPos) / Dot(ng, ryD);
         Point3f pxRef = camPos + tx * rxD;
         Point3f pyRef = camPos + ty * ryD;
-        Vec3f rxDRef = Normalize(rxD - (2.0f * Dot(rxD, ng)) * ng);
-        Vec3f ryDRef = Normalize(ryD - (2.0f * Dot(ryD, ng)) * ng);
+        Vec3f rxDRef = Normalize(rxD - (2.0f * Dot(rxD, ng)) * Vec3f(ng));
+        Vec3f ryDRef = Normalize(ryD - (2.0f * Dot(ryD, ng)) * Vec3f(ng));
 
         mirrorOrigErr = fmaxf(Length(Point3f(outDiff.rxO.x, outDiff.rxO.y, outDiff.rxO.z) - pxRef),
                               Length(Point3f(outDiff.ryO.x, outDiff.ryO.y, outDiff.ryO.z) - pyRef));
@@ -3822,7 +3826,7 @@ bool TestP25RayDifferentialsHost() {
         auto testRefraction = [](float eta, float* maxDirErrOut) -> bool {
             Point3f camPos(-0.15f, 2.2f, 0.6f);
             Point3f pGlass(0.0f, 0.0f, 0.0f);
-            Normal3f ng = Normalize(Vec3f(-0.15f, 0.98f, 0.12f));
+            Normal3f ng = Normalize(Normal3f(-0.15f, 0.98f, 0.12f));
             Vec3f d = Normalize(pGlass - camPos);
             Vec3f wo = -d;
             Normal3f nFace = FaceForward(ng, wo);
@@ -3832,7 +3836,7 @@ bool TestP25RayDifferentialsHost() {
                 float sin2T = eta * eta * fmaxf(0.0f, 1.0f - cosI * cosI);
                 if (sin2T >= 1.0f) return false;
                 float cosT = sqrtf(1.0f - sin2T);
-                *outDir = Normalize(eta * incDir + (eta * cosI - cosT) * nFace);
+                *outDir = Normalize(eta * incDir + (eta * cosI - cosT) * Vec3f(nFace));
                 return true;
             };
 
@@ -4458,11 +4462,12 @@ bool TestP31ExtraPrimMathAndBvhOracle() {
                 std::fprintf(stderr, "FAIL: %s curve normal invalid\n", label);
                 return false;
             }
+            Vec3f ngVec(hit.ng);
             Vec3f outDirs[4] = {
-                hit.ng,
-                Normalize(hit.ng + Vec3f(0.3f, 0.2f, 0.0f)),
-                Normalize(hit.ng + Vec3f(-0.3f, -0.2f, 0.0f)),
-                Normalize(hit.ng + Vec3f(0.0f, 0.4f, 0.1f)),
+                ngVec,
+                Normalize(ngVec + Vec3f(0.3f, 0.2f, 0.0f)),
+                Normalize(ngVec + Vec3f(-0.3f, -0.2f, 0.0f)),
+                Normalize(ngVec + Vec3f(0.0f, 0.4f, 0.1f)),
             };
             for (const Vec3f& dOut : outDirs) {
                 if (Dot(dOut, hit.ng) <= 0.0f) continue;
@@ -4603,8 +4608,8 @@ bool TestP31ExtraPrimMathAndBvhOracle() {
         Mat4f m1 = Mat4f::Translate(Vec3f(2.0f, 0.0f, 0.0f)) *
                    Mat4f::Rotate(90.0f, Vec3f(0.0f, 1.0f, 0.0f));
         GpuExtraPrimMotion mot{};
-        mot.startSrt = DecomposeAffine3x4ToSRT(m0.m.data(), 0.0f);
-        mot.endSrt = DecomposeAffine3x4ToSRT(m1.m.data(), 1.0f);
+        mot.startSrt = DecomposeAffine3x4ToSRT(m0.Data(), 0.0f);
+        mot.endSrt = DecomposeAffine3x4ToSRT(m1.Data(), 1.0f);
         GpuAnalyticPrim movCyl = cyl;
         movCyl.motionIdx = 0u;
         GpuExtraPrimResources mRes{};
@@ -5098,7 +5103,7 @@ bool TestP31SubdivDisplaceAndLoadersOracle() {
     auto maxCornerRadius = [](const HostPolyMesh& pm) -> float {
         float r = 0.0f;
         for (size_t i = 0u; i < std::min<size_t>(8u, pm.positions.size()); ++i) {
-            r = std::max(r, Length(pm.positions[i]));
+            r = std::max(r, Distance(pm.positions[i], Point3f(0.0f)));
         }
         return r;
     };
@@ -5700,7 +5705,8 @@ bool TestP31SubdivDisplaceAndLoadersOracle() {
         auto maxTriRadius = [](const HostTriangleMesh& m) {
             float r = 0.0f;
             for (const TriGeom& tg : m.geom) {
-                r = std::max({r, Length(tg.v0), Length(tg.v1), Length(tg.v2)});
+                r = std::max({r, Distance(tg.v0, Point3f(0.0f)), Distance(tg.v1, Point3f(0.0f)),
+                              Distance(tg.v2, Point3f(0.0f))});
             }
             return r;
         };
@@ -5768,7 +5774,8 @@ def Mesh "Cube" {
     auto meshMaxR = [](const HostTriangleMesh& m) {
         float mr = 0.0f;
         for (const TriGeom& tg : m.geom) {
-            mr = std::max({mr, Length(tg.v0), Length(tg.v1), Length(tg.v2)});
+            mr = std::max({mr, Distance(tg.v0, Point3f(0.0f)), Distance(tg.v1, Point3f(0.0f)),
+                           Distance(tg.v2, Point3f(0.0f))});
         }
         return mr;
     };
@@ -10161,6 +10168,1135 @@ bool TestP41SppmMathAndCliHost() {
     }
 
     std::printf("[PASS] TestP41SppmMathAndCliHost\n");
+    return true;
+}
+
+bool TestP52CoreMathAndStrongTypesHost() {
+    using namespace pbrt;
+
+    static_assert(sizeof(Vec3f) == 12 && sizeof(Point3f) == 12 && sizeof(Normal3f) == 12);
+    static_assert(sizeof(TriGeom) == 48 && alignof(TriGeom) == 16);
+    static_assert(sizeof(GpuRayDiff) == 64 && alignof(GpuRayDiff) == 16);
+    static_assert(sizeof(Quaternion) == 16 && alignof(Quaternion) == 16);
+    static_assert(std::is_trivially_copyable_v<Vec3f> && std::is_standard_layout_v<Vec3f>);
+    static_assert(std::is_trivially_copyable_v<Point3f> && std::is_standard_layout_v<Point3f>);
+    static_assert(std::is_trivially_copyable_v<Normal3f> && std::is_standard_layout_v<Normal3f>);
+    static_assert(std::is_trivially_copyable_v<Vec2i> && std::is_standard_layout_v<Vec2i>);
+    static_assert(std::is_trivially_copyable_v<Vec3i> && std::is_standard_layout_v<Vec3i>);
+    static_assert(std::is_trivially_copyable_v<Vec2f> && std::is_standard_layout_v<Vec2f>);
+    static_assert(std::is_trivially_copyable_v<Vec4f> && std::is_standard_layout_v<Vec4f>);
+
+    static_assert(!std::is_same_v<Point3f, Vec3f> && !std::is_convertible_v<Point3f, Vec3f>);
+    static_assert(!std::is_same_v<Vec3f, Point3f> && !std::is_convertible_v<Vec3f, Point3f>);
+    static_assert(!std::is_same_v<Point3f, Normal3f> && !std::is_convertible_v<Point3f, Normal3f>);
+    static_assert(!std::is_same_v<Normal3f, Point3f> && !std::is_convertible_v<Normal3f, Point3f>);
+    static_assert(!std::is_same_v<Vec3f, Normal3f> && !std::is_convertible_v<Vec3f, Normal3f>);
+    static_assert(!std::is_same_v<Normal3f, Vec3f> && !std::is_convertible_v<Normal3f, Vec3f>);
+
+    static_assert(std::is_constructible_v<Vec3f, Point3f>);
+    static_assert(std::is_constructible_v<Vec3f, Normal3f>);
+    static_assert(std::is_constructible_v<Point3f, Vec3f>);
+    static_assert(std::is_constructible_v<Normal3f, Vec3f>);
+    static_assert(!std::is_constructible_v<Point3f, Normal3f>);
+    static_assert(!std::is_constructible_v<Normal3f, Point3f>);
+
+    {
+        Point3f p1(1.0f, 2.0f, 3.0f);
+        Point3f p2(4.0f, 6.0f, 3.0f);
+        Vec3f v(0.5f, -1.0f, 2.0f);
+        Normal3f n(0.0f, 3.0f, 4.0f);
+
+        static_assert(std::is_same_v<decltype(p1 + v), Point3f>);
+        static_assert(std::is_same_v<decltype(p1 - v), Point3f>);
+        static_assert(std::is_same_v<decltype(p2 - p1), Vec3f>);
+        static_assert(std::is_same_v<decltype(p1 + p2), Point3f>);
+        static_assert(std::is_same_v<decltype(Normalize(n)), Normal3f>);
+        static_assert(std::is_same_v<decltype(FaceForward(n, v)), Normal3f>);
+        static_assert(std::is_same_v<decltype(FaceForward(n, n)), Normal3f>);
+        static_assert(std::is_same_v<decltype(FaceForward(v, n)), Vec3f>);
+        static_assert(std::is_same_v<decltype(FaceForward(v, v)), Vec3f>);
+        static_assert(std::is_same_v<decltype(Cross(n, v)), Vec3f>);
+        static_assert(std::is_same_v<decltype(Cross(v, n)), Vec3f>);
+        static_assert(std::is_same_v<decltype(Cross(n, n)), Vec3f>);
+
+        TEST_ASSERT(fabsf(DistanceSquared(p1, p2) - 25.0f) < 1e-6f &&
+                        fabsf(Distance(p1, p2) - 5.0f) < 1e-6f,
+                    "Point3f Distance / DistanceSquared mismatch");
+        Point3f mid = Lerp(0.5f, p1, p2);
+        TEST_ASSERT(mid == Point3f(2.5f, 4.0f, 3.0f), "Point3f Lerp mismatch");
+        TEST_ASSERT(Min(p1, p2) == Point3f(1.0f, 2.0f, 3.0f) &&
+                        Max(p1, p2) == Point3f(4.0f, 6.0f, 3.0f),
+                    "Point3f Min / Max mismatch");
+        TEST_ASSERT(Floor(Point3f(1.9f, -1.1f, 0.0f)) == Point3f(1.0f, -2.0f, 0.0f) &&
+                        Ceil(Point3f(1.1f, -1.9f, 0.0f)) == Point3f(2.0f, -1.0f, 0.0f),
+                    "Point3f Floor / Ceil mismatch");
+        TEST_ASSERT(Permute(p1, 2, 0, 1) == Point3f(3.0f, 1.0f, 2.0f) &&
+                        ClampVec(Point3f(-1.0f, 0.5f, 5.0f), 0.0f, 1.0f) ==
+                            Point3f(0.0f, 0.5f, 1.0f),
+                    "Point3f Permute / ClampVec mismatch");
+
+        Normal3f nu = Normalize(n);
+        TEST_ASSERT(fabsf(Length(nu) - 1.0f) < 1e-6f && fabsf(nu.y - 0.6f) < 1e-6f &&
+                        fabsf(nu.z - 0.8f) < 1e-6f,
+                    "Normal3f Normalize mismatch");
+        Normal3f ff = FaceForward(nu, Vec3f(0.0f, -1.0f, -1.0f));
+        TEST_ASSERT(Dot(ff, Vec3f(0.0f, -1.0f, -1.0f)) > 0.0f &&
+                        fabsf(AbsDot(ff, nu) - 1.0f) < 1e-6f,
+                    "Normal3f FaceForward / AbsDot mismatch");
+        TEST_ASSERT(Length(Cross(nu, Vec3f(1.0f, 0.0f, 0.0f)) - Vec3f(0.0f, 0.8f, -0.6f)) < 1e-6f,
+                    "Cross(Normal3f, Vec3f) mismatch");
+
+        Vec3f vDiv(2.0f, 4.0f, 8.0f);
+        vDiv /= 2.0f;
+        TEST_ASSERT(vDiv == Vec3f(1.0f, 2.0f, 4.0f) &&
+                        fabsf(MinComponent(Vec3f(3.0f, -2.0f, 5.0f)) - (-2.0f)) < 1e-6f &&
+                        MinDimension(Vec3f(3.0f, -2.0f, 5.0f)) == 1 &&
+                        Floor(Vec3f(1.7f, -0.2f, 2.0f)) == Vec3f(1.0f, -1.0f, 2.0f) &&
+                        Ceil(Vec3f(1.2f, -0.8f, 2.0f)) == Vec3f(2.0f, 0.0f, 2.0f),
+                    "Vec3f /= / MinComponent / MinDimension / Floor / Ceil mismatch");
+
+        Vec3f gs = GramSchmidt(Vec3f(1.0f, 2.0f, 3.0f), Normalize(Vec3f(0.0f, 0.0f, 1.0f)));
+        TEST_ASSERT(fabsf(Dot(gs, Vec3f(0.0f, 0.0f, 1.0f))) < 1e-6f &&
+                        Length(gs - Vec3f(1.0f, 2.0f, 0.0f)) < 1e-6f,
+                    "GramSchmidt failed");
+
+        Vec3f cs1 = Normalize(Vec3f(0.3f, -0.7f, 0.6f));
+        Vec3f cs2(0.0f);
+        Vec3f cs3(0.0f);
+        CoordinateSystem(cs1, &cs2, &cs3);
+        TEST_ASSERT(fabsf(Length(cs2) - 1.0f) < 1e-5f && fabsf(Length(cs3) - 1.0f) < 1e-5f &&
+                        fabsf(Dot(cs1, cs2)) < 1e-5f && fabsf(Dot(cs1, cs3)) < 1e-5f &&
+                        fabsf(Dot(cs2, cs3)) < 1e-5f &&
+                        fabsf(Dot(Cross(cs2, cs3), cs1) - 1.0f) < 1e-5f,
+                    "CoordinateSystem did not form right-handed orthonormal basis");
+
+        Frame fn = Frame::FromZ(nu);
+        TEST_ASSERT(fabsf(Dot(fn.z, nu) - 1.0f) < 1e-5f && fabsf(Dot(fn.x, fn.y)) < 1e-5f,
+                    "Frame::FromZ(Normal3f) failed");
+        Normal3f octDec = DecodeOctNormal(EncodeOctUnit(nu));
+        TEST_ASSERT(Dot(octDec, nu) > 0.9999f, "EncodeOctUnit(Normal3f) round-trip failed");
+
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        TEST_ASSERT(HasNaN(Point3f(qnan, 0.0f, 0.0f)) && !IsFinite(Point3f(qnan, 0.0f, 0.0f)) &&
+                        HasNaN(Normal3f(0.0f, qnan, 0.0f)) && !IsFinite(Normal3f(0.0f, qnan, 0.0f)),
+                    "HasNaN / IsFinite failed for Point3f / Normal3f");
+    }
+
+    {
+        const float af = 10000.125f;
+        const float bf = 10000.125f;
+        const float cf = 10000.0f;
+        const float df = 10000.25f;
+        const float exactF = 0.015625f;
+        const float naiveF = af * bf - cf * df;
+        const float fmaDiffF = DifferenceOfProducts(af, bf, cf, df);
+        const float fmaSumF = SumOfProducts(af, bf, -cf, df);
+        TEST_ASSERT(fabsf(naiveF - exactF) > 1.0f,
+                    "Cancellation test input did not trigger naive FP32 cancellation");
+        TEST_ASSERT(fabsf(fmaDiffF - exactF) < 1e-7f && fabsf(fmaSumF - exactF) < 1e-7f,
+                    "FP32 DifferenceOfProducts / SumOfProducts lost accuracy under cancellation");
+
+        const double ad = 1e8 + 0.125;
+        const double bd = 1e8 + 0.125;
+        const double cd = 1e8;
+        const double dd = 1e8 + 0.25;
+        const double exactD = 0.015625;
+        const double naiveD = ad * bd - cd * dd;
+        const double fmaDiffD = DifferenceOfProducts(ad, bd, cd, dd);
+        const double fmaSumD = SumOfProducts(ad, bd, -cd, dd);
+        TEST_ASSERT(std::fabs(naiveD - exactD) > 0.01,
+                    "Cancellation test input did not trigger naive FP64 cancellation");
+        TEST_ASSERT(std::fabs(fmaDiffD - exactD) < 1e-12 && std::fabs(fmaSumD - exactD) < 1e-12,
+                    "FP64 DifferenceOfProducts / SumOfProducts lost accuracy under cancellation");
+    }
+
+    {
+        const float x = 1.0f / 3.0f;
+        const float y = 1.0f / 7.0f;
+        const double xd = static_cast<double>(x);
+        const double yd = static_cast<double>(y);
+        TEST_ASSERT(static_cast<double>(AddRoundDown(x, y)) <= xd + yd &&
+                        static_cast<double>(AddRoundUp(x, y)) >= xd + yd,
+                    "AddRoundDown/Up failed containment");
+        TEST_ASSERT(static_cast<double>(SubRoundDown(x, y)) <= xd - yd &&
+                        static_cast<double>(SubRoundUp(x, y)) >= xd - yd,
+                    "SubRoundDown/Up failed containment");
+        TEST_ASSERT(static_cast<double>(MulRoundDown(x, y)) <= xd * yd &&
+                        static_cast<double>(MulRoundUp(x, y)) >= xd * yd,
+                    "MulRoundDown/Up failed containment");
+        TEST_ASSERT(static_cast<double>(DivRoundDown(x, y)) <= xd / yd &&
+                        static_cast<double>(DivRoundUp(x, y)) >= xd / yd,
+                    "DivRoundDown/Up failed containment");
+        TEST_ASSERT(static_cast<double>(SqrtRoundDown(x)) <= std::sqrt(xd) &&
+                        static_cast<double>(SqrtRoundUp(x)) >= std::sqrt(xd),
+                    "SqrtRoundDown/Up failed containment");
+
+        Interval ivA = Interval::FromValueAndError(3.0f, 1e-4f);
+        Interval ivB = Interval::FromValueAndError(-2.0f, 2e-4f);
+        TEST_ASSERT(ivA.InRange(3.0f) && ivA.Width() >= 2e-4f && ivA.AbsoluteError() >= 1e-4f &&
+                        fabsf(ivA.Midpoint() - 3.0f) < 1e-6f,
+                    "Interval::FromValueAndError invariants failed");
+
+        Interval ivChain = FMA(ivA, ivB, Interval(10.0f)) / Interval(3.0f);
+        const float trueChain = static_cast<float>((3.0 * -2.0 + 10.0) / 3.0);
+        TEST_ASSERT(ivChain.InRange(trueChain) && ivChain.Width() < 2e-3f,
+                    "Interval arithmetic chain did not tightly contain true value");
+
+        Interval straddle(-2.0f, 3.0f);
+        Interval sq = Sqr(straddle);
+        TEST_ASSERT(sq.low == 0.0f && sq.high >= 9.0f && sq.high < 9.001f,
+                    "Interval Sqr across zero did not tighten lower bound to 0");
+        Interval ab = Abs(straddle);
+        TEST_ASSERT(ab.low == 0.0f && ab.high == 3.0f, "Interval Abs across zero failed");
+        Interval divZero = Interval(1.0f, 2.0f) / straddle;
+        TEST_ASSERT(
+            divZero.low == -kInfinity && divZero.high == kInfinity,
+            "Interval division by zero-containing interval must span [-kInfinity, kInfinity]");
+
+        const double r0Ref = 5000.0 - std::sqrt(25000000.0 - 1.0);
+        const double r1Ref = 5000.0 + std::sqrt(25000000.0 - 1.0);
+        Interval it0, it1;
+        TEST_ASSERT(Quadratic(Interval(1.0f), Interval(-1e4f), Interval(1.0f), &it0, &it1),
+                    "Interval Quadratic failed to find roots");
+        TEST_ASSERT(
+            static_cast<double>(it0.low) <= r0Ref && static_cast<double>(it0.high) >= r0Ref &&
+                static_cast<double>(it1.low) <= r1Ref && static_cast<double>(it1.high) >= r1Ref &&
+                it0.Width() < 1e-6f && it1.Width() < 1e-2f,
+            "Interval Quadratic did not tightly bracket exact cancellation roots");
+
+        Interval noT0, noT1;
+        TEST_ASSERT(!Quadratic(Interval(1.0f), Interval(2.0f), Interval(5.0f), &noT0, &noT1),
+                    "Interval Quadratic should reject negative discriminant");
+        Interval linT0, linT1;
+        TEST_ASSERT(Quadratic(Interval(0.0f), Interval(2.0f), Interval(-6.0f), &linT0, &linT1) &&
+                        linT0.InRange(3.0f) && linT1.InRange(3.0f),
+                    "Interval Quadratic degenerate linear case failed");
+
+        EFloat efA(1.0f / 3.0f, 1e-6f);
+        EFloat efB(7.0f, 1e-5f);
+        EFloat efC = (efA * efB + EFloat(2.0f)) / EFloat(5.0f);
+        const double efTrue = ((1.0 / 3.0) * 7.0 + 2.0) / 5.0;
+        TEST_ASSERT(efC.LowerBound() <= efC.v && efC.v <= efC.UpperBound() &&
+                        static_cast<double>(efC.LowerBound()) <= efTrue &&
+                        static_cast<double>(efC.UpperBound()) >= efTrue &&
+                        efC.GetAbsoluteError() >= fabsf(efC.v - static_cast<float>(efTrue)) &&
+                        efC.ToInterval() == Interval(efC.LowerBound(), efC.UpperBound()),
+                    "EFloat arithmetic / ToInterval / GetAbsoluteError containment failed");
+
+        EFloat et0, et1;
+        TEST_ASSERT(Quadratic(EFloat(1.0f), EFloat(-1e4f), EFloat(1.0f), &et0, &et1),
+                    "EFloat Quadratic failed to find roots");
+        TEST_ASSERT(et0.LowerBound() <= et0.v && et0.v <= et0.UpperBound() &&
+                        et1.LowerBound() <= et1.v && et1.v <= et1.UpperBound() &&
+                        static_cast<double>(et0.LowerBound()) <= r0Ref &&
+                        static_cast<double>(et0.UpperBound()) >= r0Ref &&
+                        static_cast<double>(et1.LowerBound()) <= r1Ref &&
+                        static_cast<double>(et1.UpperBound()) >= r1Ref &&
+                        fabsf(et0.v - static_cast<float>(r0Ref)) < 1e-9f,
+                    "EFloat Quadratic did not bracket exact cancellation roots");
+        EFloat eno0, eno1;
+        TEST_ASSERT(!Quadratic(EFloat(1.0f), EFloat(2.0f), EFloat(5.0f), &eno0, &eno1),
+                    "EFloat Quadratic should reject negative discriminant");
+    }
+
+    {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        TEST_ASSERT(TanTheta(Vec3f(0.0f, 0.0f, 0.0f)) == 0.0f &&
+                        Tan2Theta(Vec3f(0.0f, 0.0f, 0.0f)) == 0.0f,
+                    "Zero-length TanTheta/Tan2Theta must return 0");
+        TEST_ASSERT(TanTheta(Vec3f(0.0f, 0.0f, 1.0f)) == 0.0f &&
+                        Tan2Theta(Vec3f(0.0f, 0.0f, -1.0f)) == 0.0f,
+                    "Pole TanTheta/Tan2Theta must return 0");
+        TEST_ASSERT(TanTheta(Vec3f(qnan, 0.0f, 0.0f)) == 0.0f &&
+                        Tan2Theta(Vec3f(qnan, 0.0f, 0.0f)) == 0.0f,
+                    "NaN TanTheta/Tan2Theta must return finite 0");
+
+        const float tanPos = TanTheta(Vec3f(1.0f, 0.0f, 1e-15f));
+        const float tanNeg = TanTheta(Vec3f(1.0f, 0.0f, -1e-15f));
+        const float tanZeroZ = TanTheta(Vec3f(1.0f, 0.0f, 0.0f));
+        const float tan2ZeroZ = Tan2Theta(Vec3f(1.0f, 0.0f, 0.0f));
+        TEST_ASSERT(std::isfinite(tanPos) && std::isfinite(tanNeg) && std::isfinite(tanZeroZ) &&
+                        std::isfinite(tan2ZeroZ) && tanPos > 0.0f && tanNeg < 0.0f &&
+                        fabsf(tanPos + tanNeg) < 1e-3f && fabsf(tanZeroZ - 1e12f) < 1e6f &&
+                        fabsf(tan2ZeroZ - 1e24f) < 1e18f,
+                    "Grazing TanTheta/Tan2Theta did not clamp finitely with preserved sign");
+
+        TEST_ASSERT(fabsf(TanTheta(Vec3f(0.6f, 0.0f, 0.8f)) - 0.75f) < 1e-6f &&
+                        fabsf(TanTheta(Vec3f(0.6f, 0.0f, -0.8f)) + 0.75f) < 1e-6f &&
+                        fabsf(Tan2Theta(Vec3f(0.6f, 0.0f, 0.8f)) - 0.5625f) < 1e-6f,
+                    "Regular-angle TanTheta/Tan2Theta inaccurate");
+    }
+
+    {
+        Vec2i i2a(3, -4);
+        Vec2i i2b(1, 2);
+        TEST_ASSERT((i2a + i2b) == Vec2i(4, -2) && (i2a - i2b) == Vec2i(2, -6) &&
+                        (i2a * 2) == Vec2i(6, -8) && (2 * i2b) == Vec2i(2, 4) &&
+                        (-i2a) == Vec2i(-3, 4) && Abs(i2a) == Vec2i(3, 4) &&
+                        Min(i2a, i2b) == Vec2i(1, -4) && Max(i2a, i2b) == Vec2i(3, 2) &&
+                        Dot(i2a, i2b) == -5 && LengthSquared(i2a) == 25,
+                    "Vec2i operations failed");
+
+        Vec3i i3a(2, -3, 6);
+        Vec3i i3b(1, 4, -2);
+        TEST_ASSERT((i3a + i3b) == Vec3i(3, 1, 4) && (i3a - i3b) == Vec3i(1, -7, 8) &&
+                        Abs(i3a) == Vec3i(2, 3, 6) && Min(i3a, i3b) == Vec3i(1, -3, -2) &&
+                        Max(i3a, i3b) == Vec3i(2, 4, 6) && Dot(i3a, i3b) == -22 &&
+                        LengthSquared(i3a) == 49,
+                    "Vec3i operations failed");
+
+        Vec2f f2a(3.0f, -4.0f);
+        Vec2f f2b(1.0f, 2.0f);
+        TEST_ASSERT(fabsf(Length(f2a) - 5.0f) < 1e-6f && fabsf(Dot(f2a, f2b) + 5.0f) < 1e-6f &&
+                        fabsf(Length(Normalize(f2a)) - 1.0f) < 1e-6f &&
+                        MinComponent(f2a) == -4.0f && MaxComponent(f2a) == 3.0f &&
+                        MaxDimension(f2a) == 0 && Floor(Vec2f(1.9f, -1.1f)) == Vec2f(1.0f, -2.0f) &&
+                        Ceil(Vec2f(1.1f, -1.9f)) == Vec2f(2.0f, -1.0f) &&
+                        ClampVec(f2a, -1.0f, 1.0f) == Vec2f(1.0f, -1.0f) &&
+                        Lerp(0.5f, f2a, f2b) == Vec2f(2.0f, -1.0f),
+                    "Vec2f operations failed");
+
+        Vec4f f4a(1.0f, 2.0f, 3.0f, 4.0f);
+        Vec4f f4b(2.0f, 0.0f, -1.0f, 2.0f);
+        TEST_ASSERT(f4a.XYZ() == Vec3f(1.0f, 2.0f, 3.0f) && fabsf(Dot(f4a, f4b) - 7.0f) < 1e-6f &&
+                        fabsf(LengthSquared(f4a) - 30.0f) < 1e-6f &&
+                        fabsf(Length(Normalize(f4a)) - 1.0f) < 1e-6f &&
+                        (f4a + f4b) == Vec4f(3.0f, 2.0f, 2.0f, 6.0f) &&
+                        Min(f4a, f4b) == Vec4f(1.0f, 0.0f, -1.0f, 2.0f) &&
+                        Max(f4a, f4b) == Vec4f(2.0f, 2.0f, 3.0f, 4.0f),
+                    "Vec4f operations failed");
+
+        Bounds2i b2iEmpty;
+        TEST_ASSERT(b2iEmpty.Empty() && b2iEmpty.Degenerate() && b2iEmpty.Area() == 0,
+                    "Default Bounds2i should be empty/degenerate");
+        Bounds2i b2iA(Vec2i(0, 0), Vec2i(10, 20));
+        Bounds2i b2iB(Vec2i(5, 10), Vec2i(15, 30));
+        TEST_ASSERT(b2iA.Area() == 200 && b2iA.Corner(3) == Vec2i(10, 20) &&
+                        Inside(Vec2i(10, 20), b2iA) && !InsideExclusive(Vec2i(10, 20), b2iA) &&
+                        InsideExclusive(Vec2i(9, 19), b2iA) && Overlaps(b2iA, b2iB) &&
+                        Intersect(b2iA, b2iB) == Bounds2i(Vec2i(5, 10), Vec2i(10, 20)) &&
+                        Union(b2iA, b2iB) == Bounds2i(Vec2i(0, 0), Vec2i(15, 30)) &&
+                        Expand(b2iA, 2) == Bounds2i(Vec2i(-2, -2), Vec2i(12, 22)),
+                    "Bounds2i operations failed");
+        Bounds2i b2iDisjoint = Intersect(b2iA, Bounds2i(Vec2i(20, 0), Vec2i(30, 10)));
+        TEST_ASSERT(b2iDisjoint.Empty() && b2iDisjoint.Degenerate() && b2iDisjoint.Area() == 0,
+                    "Disjoint Bounds2i Intersect must be degenerate");
+
+        Bounds2f b2f(Vec2f(1.0f, 2.0f), Vec2f(5.0f, 10.0f));
+        TEST_ASSERT(fabsf(b2f.Area() - 32.0f) < 1e-5f &&
+                        Length(b2f.Lerp(Vec2f(0.25f, 0.5f)) - Vec2f(2.0f, 6.0f)) < 1e-6f &&
+                        Length(b2f.Offset(Vec2f(2.0f, 6.0f)) - Vec2f(0.25f, 0.5f)) < 1e-6f,
+                    "Bounds2f Area / Lerp / Offset failed");
+
+        Bounds3f b3Empty;
+        TEST_ASSERT(b3Empty.Empty() && b3Empty.Degenerate() && b3Empty.Volume() == 0.0f &&
+                        !b3Empty.IntersectP(Ray(Point3f(0.0f), Vec3f(1.0f, 0.0f, 0.0f))),
+                    "Default Bounds3f empty/degenerate checks failed");
+        Bounds3f b3A(Point3f(0.0f, 0.0f, 0.0f), Point3f(2.0f, 6.0f, 4.0f));
+        Bounds3f b3B(Point3f(1.0f, 3.0f, 2.0f), Point3f(5.0f, 7.0f, 6.0f));
+        Point3f sphC;
+        float sphR = 0.0f;
+        b3A.BoundingSphere(&sphC, &sphR);
+        TEST_ASSERT(fabsf(b3A.Volume() - 48.0f) < 1e-5f && b3A.MaximumExtent() == 1 &&
+                        b3A.Corner(7) == Point3f(2.0f, 6.0f, 4.0f) &&
+                        b3A.Lerp(Vec3f(0.5f, 0.5f, 0.5f)) == Point3f(1.0f, 3.0f, 2.0f) &&
+                        Length(b3A.Offset(Point3f(1.0f, 3.0f, 2.0f)) - Vec3f(0.5f)) < 1e-6f &&
+                        Inside(Point3f(2.0f, 6.0f, 4.0f), b3A) &&
+                        !InsideExclusive(Point3f(2.0f, 6.0f, 4.0f), b3A) && Overlaps(b3A, b3B) &&
+                        Intersect(b3A, b3B) ==
+                            Bounds3f(Point3f(1.0f, 3.0f, 2.0f), Point3f(2.0f, 6.0f, 4.0f)) &&
+                        Expand(b3A, 1.0f) ==
+                            Bounds3f(Point3f(-1.0f, -1.0f, -1.0f), Point3f(3.0f, 7.0f, 5.0f)) &&
+                        sphC == Point3f(1.0f, 3.0f, 2.0f) &&
+                        fabsf(sphR - sqrtf(1.0f + 9.0f + 4.0f)) < 1e-5f &&
+                        DistanceSquared(Point3f(1.0f, 1.0f, 1.0f), b3A) == 0.0f &&
+                        fabsf(DistanceSquared(Point3f(5.0f, 10.0f, 4.0f), b3A) - 25.0f) < 1e-5f,
+                    "Bounds3f API checks failed");
+        float ht0 = 0.0f;
+        float ht1 = 0.0f;
+        TEST_ASSERT(
+            b3A.IntersectP(Ray(Point3f(-2.0f, 3.0f, 2.0f), Vec3f(1.0f, 0.0f, 0.0f)), &ht0, &ht1) &&
+                fabsf(ht0 - 2.0f) < 1e-5f && fabsf(ht1 - 4.0f) < 1e-4f,
+            "Bounds3f::IntersectP hit mismatch");
+        TEST_ASSERT(!b3A.IntersectP(Ray(Point3f(-2.0f, 9.0f, 2.0f), Vec3f(1.0f, 0.0f, 0.0f))),
+                    "Bounds3f::IntersectP should miss ray outside Y slab");
+    }
+
+    {
+        Quaternion q1 = Quaternion::FromAxisAngle(Vec3f(0.0f, 1.0f, 0.0f), kPiOver2);
+        Quaternion q2 = Quaternion::FromAxisAngle(Vec3f(1.0f, 0.0f, 0.0f), kPiOver4);
+        Quaternion qProd = q2 * q1;
+        Vec3f v(1.0f, 2.0f, 3.0f);
+        TEST_ASSERT(Length(qProd.Rotate(v) - q2.Rotate(q1.Rotate(v))) < 1e-5f,
+                    "Quaternion Hamilton product * did not compose rotations");
+        Quaternion qScaled = 2.5f * q1;
+        Quaternion qInv = qScaled.Inverse();
+        Quaternion qId = qScaled * qInv;
+        TEST_ASSERT(fabsf(qId.x) < 1e-5f && fabsf(qId.y) < 1e-5f && fabsf(qId.z) < 1e-5f &&
+                        fabsf(qId.w - 1.0f) < 1e-5f,
+                    "Quaternion * Inverse did not produce identity for non-unit quaternion");
+        Quaternion qSum = q1 + q2;
+        Quaternion qDiff = qSum - q2;
+        Quaternion qDiv = (q1 * 4.0f) / 4.0f;
+        TEST_ASSERT(fabsf(qDiff.x - q1.x) < 1e-6f && fabsf(qDiff.w - q1.w) < 1e-6f &&
+                        fabsf(qDiv.y - q1.y) < 1e-6f && (-q1) == (q1 * -1.0f) && q1 != q2,
+                    "Quaternion arithmetic / equality operators failed");
+    }
+
+    {
+        Ray primary(Point3f(1.0f, 2.0f, 3.0f), Normalize(Vec3f(0.0f, -0.2f, -1.0f)), 50.0f);
+        RayDifferential rdInvalid(primary);
+        TEST_ASSERT(!rdInvalid.hasDifferentials && !rdInvalid.ToGpuRayDiff().IsValid() &&
+                        !RayDifferential::FromRayAndGpuDiff(primary, GpuRayDiff::Invalid())
+                             .hasDifferentials,
+                    "Invalid RayDifferential round-trip failed");
+
+        RayDifferential rd(primary);
+        rd.hasDifferentials = true;
+        rd.rxOrigin = primary.o + Vec3f(0.02f, 0.0f, 0.0f);
+        rd.ryOrigin = primary.o + Vec3f(0.0f, 0.04f, 0.0f);
+        rd.rxDirection = primary.d + Vec3f(0.01f, 0.0f, 0.0f);
+        rd.ryDirection = primary.d + Vec3f(0.0f, 0.02f, 0.0f);
+
+        GpuRayDiff gpuDiff = rd.ToGpuRayDiff();
+        RayDifferential rt = RayDifferential::FromRayAndGpuDiff(primary, gpuDiff);
+        TEST_ASSERT(gpuDiff.IsValid() && rt.hasDifferentials && rt.rxOrigin == rd.rxOrigin &&
+                        rt.ryOrigin == rd.ryOrigin && rt.rxDirection == rd.rxDirection &&
+                        rt.ryDirection == rd.ryDirection && rt.o == primary.o &&
+                        rt.d == primary.d && rt.tMax == primary.tMax,
+                    "RayDifferential <-> GpuRayDiff round-trip mismatch");
+
+        rt.ScaleDifferentials(0.5f);
+        TEST_ASSERT(Length((rt.rxOrigin - rt.o) - Vec3f(0.01f, 0.0f, 0.0f)) < 1e-6f &&
+                        Length((rt.ryOrigin - rt.o) - Vec3f(0.0f, 0.02f, 0.0f)) < 1e-6f &&
+                        Length((rt.rxDirection - rt.d) - Vec3f(0.005f, 0.0f, 0.0f)) < 1e-6f &&
+                        Length((rt.ryDirection - rt.d) - Vec3f(0.0f, 0.01f, 0.0f)) < 1e-6f,
+                    "RayDifferential::ScaleDifferentials(0.5) mismatch");
+    }
+
+    {
+        const RGBColorSpace srgb = RGBColorSpace::sRGB();
+        const RGBColorSpace spaces[4] = {
+            RGBColorSpace::sRGB(),
+            RGBColorSpace::ACEScg(),
+            RGBColorSpace::Rec2020(),
+            RGBColorSpace::DisplayP3(),
+        };
+        const ColorSpace enums[4] = {
+            ColorSpace::kLinearSRGB,
+            ColorSpace::kACEScg,
+            ColorSpace::kRec2020,
+            ColorSpace::kDisplayP3,
+        };
+        const Vec3f testColors[4] = {
+            Vec3f(1.0f, 1.0f, 1.0f),
+            Vec3f(0.8f, 0.25f, 0.1f),
+            Vec3f(0.15f, 0.7f, 0.35f),
+            Vec3f(0.2f, 0.3f, 0.9f),
+        };
+
+        float maxForwardErr = 0.0f;
+        float maxReverseErr = 0.0f;
+        for (int si = 0; si < 4; ++si) {
+            const RGBColorSpace& cs = spaces[si];
+            const RGBColorSpace fromE = RGBColorSpace::FromEnum(enums[si]);
+            TEST_ASSERT(cs.r == fromE.r && cs.g == fromE.g && cs.b == fromE.b && cs.w == fromE.w,
+                        "RGBColorSpace factory / FromEnum chromaticity mismatch");
+
+            Vec3f whiteXYZ = cs.ToXYZ(Vec3f(1.0f, 1.0f, 1.0f));
+            Vec3f expWhiteXYZ = color_detail::CieXYToXYZ(cs.w);
+            TEST_ASSERT(Length(whiteXYZ - expWhiteXYZ) < 1e-5f && fabsf(whiteXYZ.y - 1.0f) < 1e-5f,
+                        "RGBColorSpace whitepoint ToXYZ mismatch");
+
+            const Mat3f refFwd = GetLinearSRGBToSpaceMatrix(enums[si]);
+            const Mat3f refRev = GetSpaceToLinearSRGBMatrix(enums[si]);
+            for (const Vec3f& rgb : testColors) {
+                Vec3f xyz = cs.ToXYZ(rgb);
+                Vec3f rt = cs.FromXYZ(xyz);
+                TEST_ASSERT(Length(rt - rgb) < 1e-5f && fabsf(cs.Luminance(rgb) - xyz.y) < 1e-6f,
+                            "RGBColorSpace ToXYZ / FromXYZ / Luminance mismatch");
+
+                Vec3f conv = srgb.ConvertRGBTo(rgb, cs);
+                Vec3f refConv = MulMat3f(refFwd, rgb);
+                float fwdErr = Length(conv - refConv);
+                maxForwardErr = fmaxf(maxForwardErr, fwdErr);
+
+                Vec3f back = cs.ConvertRGBTo(conv, srgb);
+                Vec3f refBack = MulMat3f(refRev, conv);
+                float revErr = fmaxf(Length(back - rgb), Length(back - refBack));
+                maxReverseErr = fmaxf(maxReverseErr, revErr);
+            }
+        }
+        TEST_ASSERT(
+            maxForwardErr < 1e-4f && maxReverseErr < 1e-4f,
+            "RGBColorSpace::ConvertRGBTo deviated from canonical GetLinearSRGBToSpaceMatrix");
+
+        Vec3f acesWhite = srgb.ConvertRGBTo(Vec3f(1.0f, 1.0f, 1.0f), RGBColorSpace::ACEScg());
+        TEST_ASSERT(
+            Length(acesWhite - Vec3f(1.0f, 1.0f, 1.0f)) < 1e-4f,
+            "Bradford chromatic adaptation did not preserve achromatic white sRGB -> ACEScg");
+
+        const float qNan = std::numeric_limits<float>::quiet_NaN();
+        TEST_ASSERT(isnan(NextFloatUp(qNan)) && isnan(NextFloatDown(qNan)),
+                    "NextFloatUp/NextFloatDown must preserve NaN");
+        Bounds3f unitBox(Point3f(0.0f, 0.0f, 0.0f), Point3f(1.0f, 1.0f, 1.0f));
+        TEST_ASSERT(
+            !unitBox.IntersectP(Ray(Point3f(qNan, 0.5f, 0.5f), Vec3f(1.0f, 0.0f, 0.0f))) &&
+                !unitBox.IntersectP(Ray(Point3f(-1.0f, 0.5f, 0.5f), Vec3f(1.0f, qNan, 0.0f))) &&
+                !unitBox.IntersectP(Ray(Point3f(-1.0f, 0.5f, 0.5f), Vec3f(1.0f, 0.0f, 0.0f), qNan)),
+            "Bounds3f::IntersectP must reject NaN rays");
+        TEST_ASSERT(
+            unitBox.IntersectP(Ray(Point3f(0.0f, 0.5f, -1.0f), Vec3f(-0.0f, 0.0f, 1.0f))) &&
+                unitBox.IntersectP(Ray(Point3f(1.0f, 0.5f, -1.0f), Vec3f(-0.0f, 0.0f, 1.0f))),
+            "Bounds3f::IntersectP must handle -0.0f ray directions on box faces");
+        Interval nanIv(qNan, 1.0f);
+        TEST_ASSERT(isnan(nanIv.low) || isnan(nanIv.high), "Interval(NaN, x) must preserve NaN");
+        TEST_ASSERT(isnan(Sqrt(Interval(qNan)).low) && isnan(Sqrt(EFloat(qNan)).v),
+                    "Sqrt(Interval/EFloat NaN) must propagate NaN");
+        Interval qIv0, qIv1;
+        EFloat qEf0, qEf1;
+        TEST_ASSERT(!Quadratic(Interval(0.0f), Interval(qNan), Interval(1.0f), &qIv0, &qIv1) &&
+                        !Quadratic(Interval(1.0f), Interval(qNan), Interval(1.0f), &qIv0, &qIv1) &&
+                        !Quadratic(EFloat(0.0f), EFloat(qNan), EFloat(1.0f), &qEf0, &qEf1) &&
+                        !Quadratic(EFloat(1.0f), EFloat(qNan), EFloat(1.0f), &qEf0, &qEf1),
+                    "Interval/EFloat Quadratic must reject NaN coefficients");
+
+        std::printf(
+            "[PASS] TestP52CoreMathAndStrongTypesHost (colorFwdErr=%.2e, colorRevErr=%.2e)\n",
+            maxForwardErr, maxReverseErr);
+    }
+
+    return true;
+}
+
+bool TestP52TransformAndAnimatedTransformHost() {
+    using namespace pbrt;
+
+    auto maxMat4IdentityErr = [](const Mat4f& a) -> float {
+        float maxErr = 0.0f;
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                float target = (r == c) ? 1.0f : 0.0f;
+                maxErr = fmaxf(maxErr, fabsf(a(r, c) - target));
+            }
+        }
+        return maxErr;
+    };
+
+    auto maxMat4Diff = [](const Mat4f& a, const Mat4f& b) -> float {
+        float maxErr = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            maxErr = fmaxf(maxErr, fabsf(a.m[i] - b.m[i]));
+        }
+        return maxErr;
+    };
+
+    float illCondMaxErr = 0.0f;
+    float zeroPivotTinyDetMaxErr = 0.0f;
+    {
+        Mat4f shear;
+        shear(0, 1) = 0.5f;
+        shear(0, 2) = -0.25f;
+        shear(1, 2) = 0.3f;
+
+        Mat4f mIll = Mat4f::Scale(1e-3f, 2e-3f, 5e-4f) *
+                     Mat4f::Rotate(37.0f, Vec3f(1.0f, 2.0f, 3.0f)) * shear *
+                     Mat4f::Translate(Vec3f(1e5f, -5e4f, 2e5f));
+        bool invOk = false;
+        Mat4f mIllInv = mIll.Inverse(&invOk);
+        illCondMaxErr = maxMat4IdentityErr(mIll * mIllInv);
+        TEST_ASSERT(invOk && illCondMaxErr < 1e-5f,
+                    "FP64 pivoted Mat4f::Inverse failed accuracy bar on ill-conditioned matrix");
+
+        Mat4f perm;
+        for (int i = 0; i < 16; ++i)
+            perm.m[i] = 0.0f;
+        perm(0, 1) = 1.0f;
+        perm(1, 2) = 1.0f;
+        perm(2, 0) = 1.0f;
+        perm(3, 3) = 1.0f;
+        Mat4f mTiny = perm * Mat4f::Scale(1e-4f, 2e-4f, 5e-5f) * shear *
+                      Mat4f::Translate(Vec3f(1e5f, -5e4f, 2e5f));
+        bool tinyOk = false;
+        Mat4f mTinyInv = mTiny.Inverse(&tinyOk);
+        zeroPivotTinyDetMaxErr = maxMat4IdentityErr(mTiny * mTinyInv);
+        TEST_ASSERT(tinyOk && zeroPivotTinyDetMaxErr < 1e-5f,
+                    "FP64 pivoted Mat4f::Inverse failed on zero-diagonal tiny-det matrix");
+
+        {
+            bool bigTransOk = false;
+            Mat4f bigTrans = Mat4f::Translate(Vec3f(1e14f, 0.0f, 0.0f));
+            Mat4f bigTransInv = bigTrans.Inverse(&bigTransOk);
+            TEST_ASSERT(bigTransOk && fabsf(bigTransInv(0, 3) + 1e14f) < 1e8f,
+                        "Mat4f::Inverse falsely rejected Translate(1e14)");
+
+            bool mixedOk = false;
+            Mat4f mixed =
+                Mat4f::Translate(Vec3f(1e8f, 0.0f, 0.0f)) * Mat4f::Scale(1e-6f, 1.0f, 1.0f);
+            Mat4f mixedInv = mixed.Inverse(&mixedOk);
+            TEST_ASSERT(mixedOk && maxMat4IdentityErr(mixed * mixedInv) < 1e-4f,
+                        "Mat4f::Inverse falsely rejected Translate(1e8)*Scale(1e-6)");
+
+            bool subScaleOk = false;
+            Mat4f subScale = Mat4f::Scale(1e-31f, 1e-31f, 1e-31f);
+            Mat4f subScaleInv = subScale.Inverse(&subScaleOk);
+            TEST_ASSERT(subScaleOk && maxMat4IdentityErr(subScale * subScaleInv) < 1e-5f,
+                        "Mat4f::Inverse falsely rejected Scale(1e-31)");
+        }
+
+        Mat4f singZeroRow = Mat4f::Scale(1.0f, 0.0f, 1.0f);
+        bool singOk = true;
+        Mat4f singInv = singZeroRow.Inverse(&singOk);
+        TEST_ASSERT(!singOk && singInv == Mat4f::Identity(),
+                    "Singular zero-scale matrix must set invertible=false and return Identity");
+
+        Mat4f singDep;
+        singDep(0, 0) = 1.0f;
+        singDep(0, 1) = 2.0f;
+        singDep(0, 2) = 3.0f;
+        singDep(1, 0) = 4.0f;
+        singDep(1, 1) = 5.0f;
+        singDep(1, 2) = 6.0f;
+        singDep(2, 0) = 5.0f;
+        singDep(2, 1) = 7.0f;
+        singDep(2, 2) = 9.0f;
+        bool depOk = true;
+        Mat4f depInv = singDep.Inverse(&depOk);
+        TEST_ASSERT(!depOk && depInv == Mat4f::Identity(),
+                    "Rank-deficient matrix must set invertible=false and return Identity");
+
+        Mat4f nanMat;
+        nanMat(1, 2) = std::numeric_limits<float>::quiet_NaN();
+        bool nanOk = true;
+        Mat4f nanInv = nanMat.Inverse(&nanOk);
+        TEST_ASSERT(!nanOk && nanInv == Mat4f::Identity(),
+                    "NaN matrix must set invertible=false and return Identity");
+
+        TEST_ASSERT(maxMat4Diff(Mat4f::RotateX(35.0f),
+                                Mat4f::Rotate(35.0f, Vec3f(1.0f, 0.0f, 0.0f))) < 1e-6f &&
+                        maxMat4Diff(Mat4f::RotateY(-42.0f),
+                                    Mat4f::Rotate(-42.0f, Vec3f(0.0f, 1.0f, 0.0f))) < 1e-6f &&
+                        maxMat4Diff(Mat4f::RotateZ(117.0f),
+                                    Mat4f::Rotate(117.0f, Vec3f(0.0f, 0.0f, 1.0f))) < 1e-6f,
+                    "Mat4f::RotateX/Y/Z mismatch vs Mat4f::Rotate");
+
+        Mat4f mDet =
+            Mat4f::Scale(2.0f, -3.0f, 5.0f) * Mat4f::Rotate(40.0f, Vec3f(1.0f, 1.0f, 0.0f));
+        TEST_ASSERT(fabsf(mDet.Determinant3x3() + 30.0f) < 1e-4f &&
+                        fabsf(mDet.Determinant() + 30.0f) < 1e-4f,
+                    "Mat4f::Determinant / Determinant3x3 mismatch");
+        TEST_ASSERT(mDet.Transpose().Transpose() == mDet && mDet != Mat4f::Identity(),
+                    "Mat4f::Transpose / equality mismatch");
+    }
+
+    {
+        Transform id = Transform::Identity();
+        TEST_ASSERT(id.IsIdentity() && !id.HasScale() && !id.SwapsHandedness(),
+                    "Transform::Identity flags mismatch");
+
+        Transform tTrans = Transform::Translate(Vec3f(3.0f, -5.0f, 7.0f));
+        Transform tRot = Transform::Rotate(33.0f, Vec3f(1.0f, 2.0f, 3.0f));
+        Transform tScale = Transform::Scale(2.0f, 0.5f, 4.0f);
+        Transform tComp = tTrans * tRot * tScale;
+
+        TEST_ASSERT(!tComp.IsIdentity() && tComp.HasScale() && !tComp.SwapsHandedness(),
+                    "Composed TRS Transform flags mismatch");
+        TEST_ASSERT(!(tTrans * tRot).HasScale(),
+                    "Rigid Translate*Rotate Transform must not report HasScale");
+        TEST_ASSERT(Transform::Scale(-1.0f, 1.0f, 1.0f).SwapsHandedness() &&
+                        !Transform::Scale(-1.0f, -1.0f, 1.0f).SwapsHandedness(),
+                    "Transform::SwapsHandedness reflection check failed");
+
+        Transform tInv = tComp.Inverse();
+        TEST_ASSERT(tInv.m == tComp.mInv && tInv.mInv == tComp.m && tInv.Inverse() == tComp &&
+                        maxMat4IdentityErr(tComp.m * tComp.mInv) < 1e-5f,
+                    "Transform O(1) Inverse or cached mInv parity failed");
+
+        Transform tT = tComp.Transpose();
+        TEST_ASSERT(tT.m == tComp.m.Transpose() && tT.mInv == tComp.mInv.Transpose(),
+                    "Transform::Transpose failed");
+
+        Quaternion q = Quaternion::FromAxisAngle(Vec3f(1.0f, -2.0f, 0.5f), Radians(57.0f));
+        Transform tTrs = Transform::FromTRS(Vec3f(3.0f, -5.0f, 7.0f), q, Vec3f(2.0f, 0.5f, 4.0f));
+        Mat4f mTrsRef = Mat4f::FromTRS(Vec3f(3.0f, -5.0f, 7.0f), q, Vec3f(2.0f, 0.5f, 4.0f));
+        TEST_ASSERT(maxMat4Diff(tTrs.m, mTrsRef) < 1e-5f &&
+                        maxMat4IdentityErr(tTrs.m * tTrs.mInv) < 1e-5f,
+                    "Transform::FromTRS matrix or cached inverse mismatch");
+
+        Point3f p(1.25f, -2.5f, 0.75f);
+        Vec3f v(0.4f, -0.8f, 1.2f);
+        Point3f tp = tComp(p);
+        Point3f tpv = tComp(p + v);
+        Vec3f tv = tComp(v);
+        TEST_ASSERT(Length((tpv - tp) - tv) < 1e-5f && Length(tInv(tp) - p) < 1e-5f &&
+                        Length(tInv(tv) - v) < 1e-5f,
+                    "Transform Point3f / Vec3f affinity or round-trip failed");
+
+        Normal3f n = Normalize(Normal3f(1.0f, 2.0f, -1.5f));
+        Vec3f t1 = Normalize(Vec3f(2.0f, -1.0f, 0.0f));
+        Vec3f t2 = Normalize(Cross(Vec3f(n), t1));
+        TEST_ASSERT(fabsf(Dot(n, t1)) < 1e-6f && fabsf(Dot(n, t2)) < 1e-6f,
+                    "Input normal/tangent frame not orthogonal");
+
+        Normal3f nt = tComp(n);
+        Vec3f t1t = tComp(t1);
+        Vec3f t2t = tComp(t2);
+        Vec3f wrongNormalAsVec = tComp(Vec3f(n));
+        TEST_ASSERT(fabsf(Dot(nt, t1t)) < 1e-5f && fabsf(Dot(nt, t2t)) < 1e-5f &&
+                        fabsf(Dot(wrongNormalAsVec, t1t)) > 0.25f,
+                    "Transform(Normal3f) failed inverse-transpose orthogonality under non-uniform "
+                    "scale");
+        TEST_ASSERT(tComp(Normal3f(0.0f, 0.0f, 0.0f)) == Normal3f(0.0f, 0.0f, 0.0f),
+                    "Transform(Normal3f(0)) must return finite zero normal");
+    }
+
+    {
+        Point3f eye(3.0f, 4.0f, 5.0f);
+        Point3f target(0.0f, 1.0f, -2.0f);
+        Vec3f up(0.0f, 1.0f, 0.0f);
+        Transform look = Transform::LookAt(eye, target, up);
+        TEST_ASSERT(!look.HasScale() && !look.SwapsHandedness() &&
+                        maxMat4IdentityErr(look.m * look.mInv) < 1e-5f,
+                    "Transform::LookAt must be right-handed orthonormal");
+        Point3f camEye = look(eye);
+        Point3f camTarget = look(target);
+        float dist = Distance(eye, target);
+        TEST_ASSERT(Length(Vec3f(camEye)) < 1e-5f &&
+                        Length(camTarget - Point3f(0.0f, 0.0f, dist)) < 1e-5f &&
+                        Length(look.Inverse()(Point3f(0.0f, 0.0f, 0.0f)) - eye) < 1e-5f,
+                    "Transform::LookAt eye/target mapping mismatch");
+
+        Transform lookCollinear = Transform::LookAt(
+            Point3f(0.0f, 0.0f, 0.0f), Point3f(0.0f, 5.0f, 0.0f), Vec3f(0.0f, 1.0f, 0.0f));
+        TEST_ASSERT(!lookCollinear.SwapsHandedness() &&
+                        maxMat4IdentityErr(lookCollinear.m * lookCollinear.mInv) < 1e-5f,
+                    "Transform::LookAt collinear up/dir fallback failed");
+
+        Transform ortho = Transform::Orthographic(2.0f, 102.0f);
+        Point3f oNear = ortho(Point3f(3.0f, -4.0f, 2.0f));
+        Point3f oFar = ortho(Point3f(3.0f, -4.0f, 102.0f));
+        Point3f oMid = ortho(Point3f(3.0f, -4.0f, 52.0f));
+        TEST_ASSERT(Length(oNear - Point3f(3.0f, -4.0f, 0.0f)) < 1e-5f &&
+                        Length(oFar - Point3f(3.0f, -4.0f, 1.0f)) < 1e-5f &&
+                        Length(oMid - Point3f(3.0f, -4.0f, 0.5f)) < 1e-5f &&
+                        Length(ortho.Inverse()(oMid) - Point3f(3.0f, -4.0f, 52.0f)) < 1e-4f,
+                    "Transform::Orthographic mapping or inverse mismatch");
+
+        Transform persp = Transform::Perspective(90.0f, 1.0f, 101.0f);
+        Point3f pNear = persp(Point3f(0.0f, 0.0f, 1.0f));
+        Point3f pFar = persp(Point3f(0.0f, 0.0f, 101.0f));
+        Point3f pEdge = persp(Point3f(5.0f, -5.0f, 5.0f));
+        Point3f pSample(1.5f, -0.8f, 10.0f);
+        Point3f pRoundTrip = persp.Inverse()(persp(pSample));
+        TEST_ASSERT(Length(pNear - Point3f(0.0f, 0.0f, 0.0f)) < 1e-5f &&
+                        Length(pFar - Point3f(0.0f, 0.0f, 1.0f)) < 1e-5f &&
+                        fabsf(pEdge.x - 1.0f) < 1e-5f && fabsf(pEdge.y + 1.0f) < 1e-5f &&
+                        Length(pRoundTrip - pSample) < 1e-4f,
+                    "Transform::Perspective projection or inverse round-trip mismatch");
+
+        Transform viewProj = persp * look;
+        Vec3f viewDir = Normalize(target - eye);
+        Point3f ndcNear = viewProj(eye + viewDir * 1.0f);
+        Point3f ndcFar = viewProj(eye + viewDir * 101.0f);
+        TEST_ASSERT(Length(ndcNear - Point3f(0.0f, 0.0f, 0.0f)) < 1e-4f &&
+                        Length(ndcFar - Point3f(0.0f, 0.0f, 1.0f)) < 1e-4f,
+                    "Perspective * LookAt composition near/far mapping mismatch");
+    }
+
+    {
+        Transform xf = Transform::Translate(Vec3f(123.456f, -78.901f, 45.678f)) *
+                       Transform::Rotate(61.0f, Vec3f(1.0f, -1.0f, 2.0f)) *
+                       Transform::Scale(1.75f, 0.65f, 2.35f);
+        Point3f p(17.3f, -29.7f, 11.1f);
+        Vec3f pErr;
+        Point3f pt = xf.ApplyPoint(p, &pErr);
+
+        double ex = static_cast<double>(xf.m(0, 0)) * p.x + static_cast<double>(xf.m(0, 1)) * p.y +
+                    static_cast<double>(xf.m(0, 2)) * p.z + static_cast<double>(xf.m(0, 3));
+        double ey = static_cast<double>(xf.m(1, 0)) * p.x + static_cast<double>(xf.m(1, 1)) * p.y +
+                    static_cast<double>(xf.m(1, 2)) * p.z + static_cast<double>(xf.m(1, 3));
+        double ez = static_cast<double>(xf.m(2, 0)) * p.x + static_cast<double>(xf.m(2, 1)) * p.y +
+                    static_cast<double>(xf.m(2, 2)) * p.z + static_cast<double>(xf.m(2, 3));
+        TEST_ASSERT(std::fabs(static_cast<double>(pt.x) - ex) <= static_cast<double>(pErr.x) &&
+                        std::fabs(static_cast<double>(pt.y) - ey) <= static_cast<double>(pErr.y) &&
+                        std::fabs(static_cast<double>(pt.z) - ez) <= static_cast<double>(pErr.z) &&
+                        MaxComponent(pErr) > 0.0f && MaxComponent(pErr) < 1e-3f,
+                    "Transform::ApplyPoint error bound did not tightly contain FP64 exact result");
+
+        Vec3f errIn(1e-3f, 2e-3f, 1.5e-3f);
+        Vec3f errOut;
+        Point3f ptProp = xf.ApplyPoint(p, errIn, &errOut);
+        for (int mask = 0; mask < 8; ++mask) {
+            double px = static_cast<double>(p.x) + ((mask & 1) ? errIn.x : -errIn.x);
+            double py = static_cast<double>(p.y) + ((mask & 2) ? errIn.y : -errIn.y);
+            double pz = static_cast<double>(p.z) + ((mask & 4) ? errIn.z : -errIn.z);
+            double tx = static_cast<double>(xf.m(0, 0)) * px +
+                        static_cast<double>(xf.m(0, 1)) * py +
+                        static_cast<double>(xf.m(0, 2)) * pz + static_cast<double>(xf.m(0, 3));
+            double ty = static_cast<double>(xf.m(1, 0)) * px +
+                        static_cast<double>(xf.m(1, 1)) * py +
+                        static_cast<double>(xf.m(1, 2)) * pz + static_cast<double>(xf.m(1, 3));
+            double tz = static_cast<double>(xf.m(2, 0)) * px +
+                        static_cast<double>(xf.m(2, 1)) * py +
+                        static_cast<double>(xf.m(2, 2)) * pz + static_cast<double>(xf.m(2, 3));
+            TEST_ASSERT(
+                std::fabs(static_cast<double>(ptProp.x) - tx) <= static_cast<double>(errOut.x) &&
+                    std::fabs(static_cast<double>(ptProp.y) - ty) <=
+                        static_cast<double>(errOut.y) &&
+                    std::fabs(static_cast<double>(ptProp.z) - tz) <= static_cast<double>(errOut.z),
+                "Transform::ApplyPoint(p, pErrorIn, &pErrorOut) missed perturbed FP64 corner");
+        }
+
+        Ray r(Point3f(1.0f, 2.0f, 3.0f), Normalize(Vec3f(0.3f, -0.4f, 0.8f)), 25.0f);
+        RayDifferential rd(r);
+        rd.hasDifferentials = true;
+        rd.rxOrigin = r.o + Vec3f(0.05f, 0.0f, 0.0f);
+        rd.ryOrigin = r.o + Vec3f(0.0f, 0.05f, 0.0f);
+        rd.rxDirection = Normalize(r.d + Vec3f(0.02f, 0.0f, 0.0f));
+        rd.ryDirection = Normalize(r.d + Vec3f(0.0f, 0.02f, 0.0f));
+
+        RayDifferential rdT = xf(rd);
+        TEST_ASSERT(rdT.hasDifferentials && Length(rdT.d - xf(r.d)) < 1e-5f &&
+                        Length(rdT.At(rdT.tMax) - xf(r.At(r.tMax))) < 1e-3f &&
+                        Length(rdT.rxOrigin - xf(rd.rxOrigin)) < 1e-5f &&
+                        Length(rdT.ryOrigin - xf(rd.ryOrigin)) < 1e-5f &&
+                        Length(rdT.rxDirection - xf(rd.rxDirection)) < 1e-5f &&
+                        Length(rdT.ryDirection - xf(rd.ryDirection)) < 1e-5f,
+                    "Transform(RayDifferential) mismatch");
+
+        RayDifferential rdNoDiff(r);
+        TEST_ASSERT(!xf(rdNoDiff).hasDifferentials,
+                    "Transform(RayDifferential) must preserve hasDifferentials=false");
+
+        Bounds3f localB(Point3f(-1.0f, -2.0f, -0.5f), Point3f(2.0f, 1.0f, 3.0f));
+        Bounds3f worldB = xf(localB);
+        for (int mask = 0; mask < 8; ++mask) {
+            Point3f wc = xf(localB.Corner(mask));
+            TEST_ASSERT(Inside(wc, worldB),
+                        "Transform(Bounds3f) did not contain transformed box corner");
+        }
+        TEST_ASSERT(xf(Bounds3f{}).Degenerate(),
+                    "Transform(empty Bounds3f) must remain degenerate");
+    }
+
+    {
+        Transform startXf = Transform::Translate(Vec3f(-1.0f, 0.5f, 0.0f)) *
+                            Transform::Rotate(10.0f, Vec3f(0.0f, 1.0f, 0.0f)) *
+                            Transform::Scale(1.0f, 1.5f, 0.75f);
+        Transform endXf = Transform::Translate(Vec3f(3.0f, -1.5f, 2.0f)) *
+                          Transform::Rotate(130.0f, Vec3f(0.0f, 1.0f, 0.0f)) *
+                          Transform::Scale(2.0f, 0.5f, 1.25f);
+
+        FixedAnimatedTransform fixed(startXf, 0.2f, endXf, 0.8f);
+        AnimatedTransform hostAnim =
+            AnimatedTransform::FromTransforms({startXf, endXf}, 0.2f, 0.8f);
+        AnimatedTransformView view = hostAnim.View();
+
+        FixedAnimatedTransform staticFixed(startXf, 0.0f, startXf, 1.0f);
+        TEST_ASSERT(fixed.HasMotion() && hostAnim.HasMotion() && view.HasMotion() &&
+                        !staticFixed.HasMotion(),
+                    "Animated transform HasMotion detection mismatch");
+
+        const float sampleTimes[7] = {0.0f, 0.2f, 0.35f, 0.5f, 0.65f, 0.8f, 1.0f};
+        Point3f p(0.5f, -0.25f, 1.0f);
+        Vec3f v(1.0f, 0.0f, 0.0f);
+        Normal3f n(0.0f, 1.0f, 0.0f);
+        Ray r(p, Normalize(Vec3f(0.2f, -0.5f, 0.8f)), 10.0f);
+
+        for (float t : sampleTimes) {
+            Transform tfFixed = fixed.Evaluate(t);
+            Transform tfAnim = hostAnim.EvaluateTransform(t);
+            Transform tfView = view.EvaluateTransform(t);
+            TEST_ASSERT(maxMat4Diff(tfFixed.m, tfAnim.m) < 1e-6f &&
+                            maxMat4Diff(tfFixed.mInv, tfAnim.mInv) < 1e-5f &&
+                            maxMat4Diff(tfFixed.m, tfView.m) < 1e-6f &&
+                            maxMat4IdentityErr(tfFixed.m * tfFixed.mInv) < 1e-5f,
+                        "FixedAnimatedTransform / AnimatedTransformView / AnimatedTransform matrix "
+                        "parity failed");
+
+            Point3f pf = fixed(t, p);
+            Point3f pv = view(t, p);
+            Point3f pa = hostAnim(t, p);
+            Vec3f vf = fixed(t, v);
+            Normal3f nf = fixed(t, n);
+            Ray rf = fixed(t, r);
+            TEST_ASSERT(Length(pf - pv) < 1e-6f && Length(pf - pa) < 1e-6f &&
+                            Length(vf - view(t, v)) < 1e-6f &&
+                            Length(Vec3f(nf - view(t, n))) < 1e-5f && fabsf(Dot(nf, vf)) < 1e-5f &&
+                            Length(rf.o - view(t, r).o) < 1e-6f &&
+                            Length(rf.d - view(t, r).d) < 1e-6f,
+                        "Animated transform application or normal orthogonality parity failed");
+        }
+
+        Bounds3f localBox(Point3f(-0.5f, -0.25f, -0.5f), Point3f(1.5f, 0.75f, 0.5f));
+        Bounds3f mbFixed = fixed.MotionBounds(localBox, 0.2f, 0.8f);
+        Bounds3f mbView = view.MotionBounds(localBox, 0.2f, 0.8f);
+        Bounds3f mbHost = hostAnim.MotionBounds(localBox, 0.2f, 0.8f);
+        TEST_ASSERT(Length(mbFixed.pMin - mbView.pMin) < 1e-6f &&
+                        Length(mbFixed.pMax - mbView.pMax) < 1e-6f &&
+                        Length(mbFixed.pMin - mbHost.pMin) < 1e-6f &&
+                        Length(mbFixed.pMax - mbHost.pMax) < 1e-6f,
+                    "MotionBounds parity across Fixed / View / AnimatedTransform failed");
+
+        for (int s = 0; s <= 100; ++s) {
+            float t = 0.2f + 0.6f * (static_cast<float>(s) / 100.0f);
+            for (int mask = 0; mask < 8; ++mask) {
+                Point3f wp = fixed(t, localBox.Corner(mask));
+                TEST_ASSERT(Inside(wp, mbFixed),
+                            "MotionBounds failed to contain swept corner along rotating arc");
+            }
+        }
+    }
+
+    std::printf("[PASS] TestP52TransformAndAnimatedTransformHost "
+                "(illCondErr=%.2e, zeroPivotTinyDetErr=%.2e)\n",
+                illCondMaxErr, zeroPivotTinyDetMaxErr);
+    return true;
+}
+
+bool TestP52MemoryArenaHardeningHost() {
+    struct alignas(32) Aligned32 {
+        uint32_t data[8]{};
+    };
+    struct alignas(64) Aligned64 {
+        uint64_t data[8]{};
+    };
+    struct alignas(128) Aligned128 {
+        uint64_t data[16]{};
+    };
+    struct alignas(256) Aligned256 {
+        uint64_t data[32]{};
+    };
+
+    {
+        MemoryArena arena(512);
+        auto isAligned = [](const void* p, std::size_t align) {
+            return p != nullptr && (reinterpret_cast<std::uintptr_t>(p) % align) == 0u;
+        };
+
+        uint8_t* odd1 = static_cast<uint8_t*>(arena.Alloc(1, 1));
+        *odd1 = 0xA1u;
+        Aligned32* p32 = arena.AllocNew<Aligned32>();
+        for (uint32_t i = 0; i < 8u; ++i)
+            p32->data[i] = 0x32000000u + i;
+
+        uint8_t* odd3 = static_cast<uint8_t*>(arena.Alloc(3, 1));
+        for (int i = 0; i < 3; ++i)
+            odd3[i] = static_cast<uint8_t>(0xB0 + i);
+        Aligned64* p64 = arena.AllocNew<Aligned64>();
+        for (uint64_t i = 0; i < 8u; ++i)
+            p64->data[i] = 0x6400000000000000ull + i;
+
+        uint8_t* odd7 = static_cast<uint8_t*>(arena.Alloc(7, 1));
+        for (int i = 0; i < 7; ++i)
+            odd7[i] = static_cast<uint8_t>(0xC0 + i);
+        Aligned128* p128 = arena.AllocNew<Aligned128>();
+        for (uint64_t i = 0; i < 16u; ++i)
+            p128->data[i] = 0x1280000000000000ull + i;
+
+        uint8_t* odd13 = static_cast<uint8_t*>(arena.Alloc(13, 1));
+        for (int i = 0; i < 13; ++i)
+            odd13[i] = static_cast<uint8_t>(0xD0 + i);
+        Aligned256* p256 = arena.AllocNew<Aligned256>();
+        for (uint64_t i = 0; i < 32u; ++i)
+            p256->data[i] = 0x2560000000000000ull + i;
+
+        void* def16 = arena.Alloc(5);
+        Aligned64* arr64 = arena.AllocArray<Aligned64>(3, true);
+        uint32_t* emptyArr = arena.AllocArray<uint32_t>(0);
+
+        TEST_ASSERT(isAligned(p32, 32), "Aligned32 pointer not 32-byte aligned");
+        TEST_ASSERT(isAligned(p64, 64), "Aligned64 pointer not 64-byte aligned");
+        TEST_ASSERT(isAligned(p128, 128), "Aligned128 pointer not 128-byte aligned");
+        TEST_ASSERT(isAligned(p256, 256), "Aligned256 pointer not 256-byte aligned");
+        TEST_ASSERT(isAligned(def16, 16), "Default Alloc pointer not 16-byte aligned");
+        TEST_ASSERT(isAligned(arr64, 64) && isAligned(arr64 + 1, 64) && isAligned(arr64 + 2, 64),
+                    "AllocArray<Aligned64> elements not 64-byte aligned");
+        TEST_ASSERT(emptyArr == nullptr, "AllocArray(0) should return nullptr");
+
+        TEST_ASSERT(*odd1 == 0xA1u, "odd1 corrupted");
+        for (uint32_t i = 0; i < 8u; ++i) {
+            TEST_ASSERT(p32->data[i] == 0x32000000u + i, "Aligned32 contents corrupted");
+        }
+        for (int i = 0; i < 3; ++i) {
+            TEST_ASSERT(odd3[i] == static_cast<uint8_t>(0xB0 + i), "odd3 corrupted");
+        }
+        for (uint64_t i = 0; i < 8u; ++i) {
+            TEST_ASSERT(p64->data[i] == 0x6400000000000000ull + i, "Aligned64 contents corrupted");
+        }
+        for (int i = 0; i < 7; ++i) {
+            TEST_ASSERT(odd7[i] == static_cast<uint8_t>(0xC0 + i), "odd7 corrupted");
+        }
+        for (uint64_t i = 0; i < 16u; ++i) {
+            TEST_ASSERT(p128->data[i] == 0x1280000000000000ull + i,
+                        "Aligned128 contents corrupted");
+        }
+        for (int i = 0; i < 13; ++i) {
+            TEST_ASSERT(odd13[i] == static_cast<uint8_t>(0xD0 + i), "odd13 corrupted");
+        }
+        for (uint64_t i = 0; i < 32u; ++i) {
+            TEST_ASSERT(p256->data[i] == 0x2560000000000000ull + i,
+                        "Aligned256 contents corrupted");
+        }
+        for (int k = 0; k < 3; ++k) {
+            for (int j = 0; j < 8; ++j) {
+                TEST_ASSERT(arr64[k].data[j] == 0ull, "AllocArray<Aligned64> zero-init failed");
+            }
+        }
+    }
+
+    {
+        static std::vector<int>* sLog = nullptr;
+        static int sNextId = 0;
+
+        struct TrackedObj {
+            int id = 0;
+            std::string label;
+            TrackedObj() : id(sNextId++), label("arr") {}
+            explicit TrackedObj(int customId) : id(customId), label("single") {}
+            ~TrackedObj() {
+                if (sLog != nullptr) {
+                    sLog->push_back(id);
+                }
+            }
+        };
+
+        std::vector<int> dtorLog;
+        sLog = &dtorLog;
+        sNextId = 100;
+
+        {
+            MemoryArena arena(512);
+            TrackedObj* o1 = arena.AllocNew<TrackedObj>(10);
+            TrackedObj* arr = arena.AllocArray<TrackedObj>(4);
+            TrackedObj* o2 = arena.AllocNew<TrackedObj>(20);
+            void* b256 = arena.Alloc(256, 256);
+            void* b64 = arena.Alloc(256, 64);
+
+            TEST_ASSERT(o1->id == 10 && o2->id == 20, "TrackedObj AllocNew ids mismatch");
+            TEST_ASSERT(arr[0].id == 100 && arr[1].id == 101 && arr[2].id == 102 &&
+                            arr[3].id == 103 && arr[0].label == "arr",
+                        "TrackedObj AllocArray default construction mismatch");
+            TEST_ASSERT((reinterpret_cast<std::uintptr_t>(b256) % 256u) == 0u &&
+                            (reinterpret_cast<std::uintptr_t>(b64) % 64u) == 0u,
+                        "Over-aligned block allocations misaligned");
+            TEST_ASSERT(dtorLog.empty(), "Destructors ran prematurely before Reset");
+
+            const std::size_t allocatedBeforeReset = arena.TotalAllocated();
+            TEST_ASSERT(allocatedBeforeReset >= 512u, "Unexpected TotalAllocated before Reset");
+
+            arena.Reset();
+            const std::vector<int> expectedResetOrder = {20, 103, 102, 101, 100, 10};
+            TEST_ASSERT(dtorLog == expectedResetOrder,
+                        "Reset() did not invoke destructors in strict reverse LIFO order");
+            dtorLog.clear();
+
+            TrackedObj* o3 = arena.AllocNew<TrackedObj>(30);
+            TrackedObj* arr2 = arena.AllocArray<TrackedObj>(2);
+            void* reused256 = arena.Alloc(256, 256);
+            void* reused64 = arena.Alloc(256, 64);
+            TEST_ASSERT(o3->id == 30 && arr2[0].id == 104 && arr2[1].id == 105,
+                        "Post-Reset TrackedObj ids mismatch");
+            TEST_ASSERT((reinterpret_cast<std::uintptr_t>(reused256) % 256u) == 0u &&
+                            (reinterpret_cast<std::uintptr_t>(reused64) % 64u) == 0u,
+                        "Post-Reset reused blocks misaligned");
+            TEST_ASSERT(arena.TotalAllocated() == allocatedBeforeReset,
+                        "MemoryArena failed to reuse blocks after Reset()");
+            TEST_ASSERT(dtorLog.empty(), "Destructors ran prematurely before ~MemoryArena");
+        }
+
+        const std::vector<int> expectedDtorOrder = {105, 104, 30};
+        TEST_ASSERT(dtorLog == expectedDtorOrder,
+                    "~MemoryArena() did not invoke destructors in strict reverse LIFO order");
+        sLog = nullptr;
+    }
+
+    {
+        static std::vector<int>* sRollbackLog = nullptr;
+        static int sConstructCount = 0;
+
+        struct ThrowOnThird {
+            int id = 0;
+            ThrowOnThird() {
+                if (sConstructCount == 2) {
+                    throw std::runtime_error("intentional ctor failure");
+                }
+                id = sConstructCount++;
+            }
+            ~ThrowOnThird() {
+                if (sRollbackLog != nullptr) {
+                    sRollbackLog->push_back(id);
+                }
+            }
+        };
+
+        std::vector<int> rollbackLog;
+        sRollbackLog = &rollbackLog;
+        sConstructCount = 0;
+
+        MemoryArena arena(512);
+        bool caughtCtorError = false;
+        try {
+            (void)arena.AllocArray<ThrowOnThird>(5);
+        } catch (const std::runtime_error&) {
+            caughtCtorError = true;
+        }
+        TEST_ASSERT(caughtCtorError, "AllocArray did not propagate constructor exception");
+        const std::vector<int> expectedRollback = {1, 0};
+        TEST_ASSERT(rollbackLog == expectedRollback,
+                    "AllocArray exception rollback did not destroy elements in LIFO order");
+        rollbackLog.clear();
+        arena.Reset();
+        TEST_ASSERT(rollbackLog.empty(),
+                    "Reset() double-destroyed elements after failed AllocArray");
+        sRollbackLog = nullptr;
+    }
+
+    {
+        MemoryArena arena(512);
+        uint64_t* sentinel = arena.AllocNew<uint64_t>(0xCAFEBABE12345678ull);
+        TEST_ASSERT(sentinel != nullptr && *sentinel == 0xCAFEBABE12345678ull,
+                    "Initial sentinel allocation failed");
+
+        auto expectBadAlloc = [](auto&& fn) -> bool {
+            try {
+                (void)fn();
+                return false;
+            } catch (const std::bad_alloc&) {
+                return true;
+            }
+        };
+
+        constexpr std::size_t kMaxSz = std::numeric_limits<std::size_t>::max();
+        TEST_ASSERT(expectBadAlloc([&]() { return arena.Alloc(kMaxSz, 16); }),
+                    "Alloc(SIZE_MAX) did not throw std::bad_alloc");
+        TEST_ASSERT(expectBadAlloc([&]() { return arena.Alloc(kMaxSz - 3u, 64); }),
+                    "Alloc(SIZE_MAX - 3, 64) did not throw std::bad_alloc");
+        TEST_ASSERT(expectBadAlloc([&]() { return arena.AllocArray<uint64_t>(kMaxSz / 4u); }),
+                    "AllocArray overflow did not throw std::bad_alloc");
+        TEST_ASSERT(
+            expectBadAlloc([&]() { return arena.Alloc(static_cast<std::size_t>(1) << 60, 64); }),
+            "Huge OOM Alloc(1<<60) did not throw std::bad_alloc");
+        TEST_ASSERT(expectBadAlloc([&]() { return arena.Alloc(64, 24); }),
+                    "Non-power-of-2 alignment did not throw std::bad_alloc");
+
+        TEST_ASSERT(*sentinel == 0xCAFEBABE12345678ull,
+                    "Sentinel corrupted after failed OOM/overflow allocations");
+
+        Aligned128* postOom = arena.AllocNew<Aligned128>();
+        TEST_ASSERT(postOom != nullptr && (reinterpret_cast<std::uintptr_t>(postOom) % 128u) == 0u,
+                    "Post-OOM Aligned128 allocation failed or misaligned");
+        postOom->data[0] = 0x1122334455667788ull;
+        postOom->data[15] = 0x8877665544332211ull;
+        TEST_ASSERT(postOom->data[0] == 0x1122334455667788ull &&
+                        postOom->data[15] == 0x8877665544332211ull,
+                    "Post-OOM memory write/read failed");
+        PBRT_ASSERT(postOom != nullptr);
+        PBRT_DASSERT(*sentinel == 0xCAFEBABE12345678ull);
+    }
+
+    std::printf("[PASS] TestP52MemoryArenaHardeningHost "
+                "(aligns=32/64/128/256, LIFO=ok, rollback=ok, OOM=5/5 bad_alloc)\n");
     return true;
 }
 

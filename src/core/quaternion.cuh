@@ -31,6 +31,68 @@ struct alignas(16) Quaternion {
 
     PBRT_HD Quaternion Conjugate() const { return {-x, -y, -z, w}; }
 
+    PBRT_HD Quaternion Inverse() const {
+        float len2 = x * x + y * y + z * z + w * w;
+        if (len2 > 1e-20f) {
+            float inv = 1.0f / len2;
+            return {-x * inv, -y * inv, -z * inv, w * inv};
+        }
+        return Identity();
+    }
+
+    PBRT_HD Quaternion operator-() const { return {-x, -y, -z, -w}; }
+    PBRT_HD Quaternion operator+(const Quaternion& o) const {
+        return {x + o.x, y + o.y, z + o.z, w + o.w};
+    }
+    PBRT_HD Quaternion operator-(const Quaternion& o) const {
+        return {x - o.x, y - o.y, z - o.z, w - o.w};
+    }
+    PBRT_HD Quaternion operator*(float s) const { return {x * s, y * s, z * s, w * s}; }
+    PBRT_HD Quaternion operator*(const Quaternion& o) const { return Mul(*this, o); }
+    PBRT_HD Quaternion operator/(float s) const {
+        float inv = 1.0f / s;
+        return {x * inv, y * inv, z * inv, w * inv};
+    }
+
+    PBRT_HD Quaternion& operator+=(const Quaternion& o) {
+        x += o.x;
+        y += o.y;
+        z += o.z;
+        w += o.w;
+        return *this;
+    }
+    PBRT_HD Quaternion& operator-=(const Quaternion& o) {
+        x -= o.x;
+        y -= o.y;
+        z -= o.z;
+        w -= o.w;
+        return *this;
+    }
+    PBRT_HD Quaternion& operator*=(float s) {
+        x *= s;
+        y *= s;
+        z *= s;
+        w *= s;
+        return *this;
+    }
+    PBRT_HD Quaternion& operator*=(const Quaternion& o) {
+        *this = Mul(*this, o);
+        return *this;
+    }
+    PBRT_HD Quaternion& operator/=(float s) {
+        float inv = 1.0f / s;
+        x *= inv;
+        y *= inv;
+        z *= inv;
+        w *= inv;
+        return *this;
+    }
+
+    PBRT_HD constexpr bool operator==(const Quaternion& o) const {
+        return x == o.x && y == o.y && z == o.z && w == o.w;
+    }
+    PBRT_HD constexpr bool operator!=(const Quaternion& o) const { return !(*this == o); }
+
     PBRT_HD static Quaternion Mul(const Quaternion& a, const Quaternion& b) {
         return {a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
                 a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
@@ -138,6 +200,10 @@ struct alignas(16) Quaternion {
 };
 static_assert(sizeof(Quaternion) == 16, "Quaternion must be 16 bytes");
 static_assert(alignof(Quaternion) == 16, "Quaternion must be 16-byte aligned");
+
+PBRT_HD Quaternion operator*(float s, const Quaternion& q) {
+    return q * s;
+}
 
 PBRT_HD Quaternion CameraBasisToQuaternion(const Vec3f& rightUnflipped, const Vec3f& up,
                                            const Vec3f& forward) {

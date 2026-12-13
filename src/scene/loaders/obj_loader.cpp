@@ -226,7 +226,7 @@ void ApplyObjMaterialDisplacement(SceneData* out, const ObjMatDispInfo& disp,
             al.v0 = slice.geom[k].v0;
             al.v1 = slice.geom[k].v1;
             al.v2 = slice.geom[k].v2;
-            Vec3f gn;
+            Normal3f gn;
             float a2 = 0.0f;
             if (ComputeTriangleGeomNormal(al.v0, al.v1, al.v2, &gn, &a2)) {
                 al.normal = gn;
@@ -551,8 +551,8 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
                             ok = false;
                             break;
                         }
-                        v[c] =
-                            O::V(&attrib.vertices[3u * static_cast<size_t>(idx[c].vertex_index)]);
+                        v[c] = Point3f(
+                            O::V(&attrib.vertices[3u * static_cast<size_t>(idx[c].vertex_index)]));
                     }
                     if (ok) {
                         const uint32_t sg = (f < shape.mesh.smoothing_group_ids.size())
@@ -605,13 +605,13 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
                 vcol[c] = PackVertexColorRGBA8(col.x, col.y, col.z, 1.0f);
             }
             if (idx[c].normal_index >= 0 && static_cast<size_t>(idx[c].normal_index) < numN) {
-                const Vec3f rn =
-                    O::V(&attrib.normals[3u * static_cast<size_t>(idx[c].normal_index)]);
+                const Normal3f rn(
+                    O::V(&attrib.normals[3u * static_cast<size_t>(idx[c].normal_index)]));
                 n[c] = (LengthSquared(rn) > 1e-12f) ? Normalize(rn) : flatN;
             } else if (sg > 0u) {
                 auto sit = smoothAccum.find(O::SmoothKey(idx[c].vertex_index, sg));
                 n[c] = (sit != smoothAccum.end() && LengthSquared(sit->second) > 1e-16f)
-                           ? Normalize(sit->second)
+                           ? Normal3f(Normalize(sit->second))
                            : flatN;
             } else {
                 n[c] = flatN;

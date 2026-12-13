@@ -119,8 +119,8 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredNeeKernel(
         Point3f p(q.px[i], q.py[i], q.pz[i]);
         float errDist = q.errDist[i];
         Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        Normal3f ng = DecodeOctUnit(q.ngOct[i]);
-        Normal3f ns = DecodeOctUnit(q.nsOct[i]);
+        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
+        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
         Vec2f uv(q.uvX[i], q.uvY[i]);
         float4 uvGrad = LoadMaterialUvGrad(q, i);
         bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
@@ -279,8 +279,8 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredStackedNeeKernel(
         Point3f p(q.px[i], q.py[i], q.pz[i]);
         float errDist = q.errDist[i];
         Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        Normal3f ng = DecodeOctUnit(q.ngOct[i]);
-        Normal3f ns = DecodeOctUnit(q.nsOct[i]);
+        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
+        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
         Vec2f uv(q.uvX[i], q.uvY[i]);
         uint32_t dpduOct = ((matIdFlags & kMatFlagHasTangent) != 0u) ? q.dpduOct[i] : 0u;
         float4 uvGrad = LoadMaterialUvGrad(q, i);
@@ -371,8 +371,8 @@ __global__ __launch_bounds__(128, 2) void SampleLayeredBounceKernel(
         Point3f p(q.px[i], q.py[i], q.pz[i]);
         float errDist = q.errDist[i];
         Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        Normal3f ng = DecodeOctUnit(q.ngOct[i]);
-        Normal3f ns = DecodeOctUnit(q.nsOct[i]);
+        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
+        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
         Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
         Vec2f uv(q.uvX[i], q.uvY[i]);
         GpuMaterial mat = scene.materials[matId];
@@ -620,8 +620,8 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
         Point3f p(q.px[i], q.py[i], q.pz[i]);
         float errDist = q.errDist[i];
         Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        Normal3f ng = DecodeOctUnit(q.ngOct[i]);
-        Normal3f ns = DecodeOctUnit(q.nsOct[i]);
+        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
+        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
         Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
         Vec2f uv(q.uvX[i], q.uvY[i]);
         GpuMaterial mat = scene.materials[matId];
@@ -1100,11 +1100,11 @@ __global__ __launch_bounds__(128, 2) void StepSubsurfaceKernel(
         float hitT = sq.hitDist[i];
         float errDist = sq.errDist[i];
         Vec3f wo = DecodeOctUnit(sq.woOct[i]);
-        Normal3f ng = DecodeOctUnit(sq.ngOct[i]);
-        Normal3f ns = DecodeOctUnit(sq.nsOct[i]);
+        Normal3f ng = DecodeOctNormal(sq.ngOct[i]);
+        Normal3f ns = DecodeOctNormal(sq.nsOct[i]);
         Point3f entryP(sq.entryPx[i], sq.entryPy[i], sq.entryPz[i]);
         uint32_t entryNOct = sq.sssEntryNOct[i];
-        Normal3f entryN = DecodeOctUnit(entryNOct);
+        Normal3f entryN = DecodeOctNormal(entryNOct);
         Vec3f albEntry(sq.sssAlbR[i], sq.sssAlbG[i], sq.sssAlbB[i]);
         Vec3f mfpEntry(sq.sssMfpR[i], sq.sssMfpG[i], sq.sssMfpB[i]);
         Vec3f beta(sq.betaR[i], sq.betaG[i], sq.betaB[i]);

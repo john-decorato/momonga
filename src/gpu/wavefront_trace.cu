@@ -1470,7 +1470,7 @@ __global__ __launch_bounds__(128, 6) void HandleMissRaysKernel(DeviceSceneView s
             prevO = Point3f(missQ.prevOx[i], missQ.prevOy[i], missQ.prevOz[i]);
             hasPrevNormal = (flags & (kPixelFlagMediumScatter | kPixelFlagTwoSided)) == 0u;
             if (hasPrevNormal) {
-                prevN = DecodeOctUnit(missQ.prevNOct[i]);
+                prevN = DecodeOctNormal(missQ.prevNOct[i]);
             }
         }
         uint32_t linkObjId = (surfDepth > 0u && missQ.prevObjectId != nullptr)
@@ -1547,8 +1547,9 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
             auto type = static_cast<PunctualLightType>(pl.type);
             Vec3f wi(lightQ.dirX[i], lightQ.dirY[i], lightQ.dirZ[i]);
             if (type == PunctualLightType::kDisk || type == PunctualLightType::kQuad) {
-                Normal3f ln = (type == PunctualLightType::kQuad) ? QuadLightNormal(pl)
-                                                                 : Normalize(pl.direction);
+                Normal3f ln = (type == PunctualLightType::kQuad)
+                                  ? QuadLightNormal(pl)
+                                  : Normal3f(Normalize(pl.direction));
                 bool doubleSided = (pl.flags & kPunctualFlagDoubleSided) != 0u;
                 float dotL = Dot(ln, -wi);
                 if (!doubleSided && dotL <= 0.0f) continue;
@@ -1578,7 +1579,7 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
 
             if (isBounce && (flags & kPixelFlagSpecular) == 0u && scene.lightNodeCount > 0u) {
                 Point3f prevO(lightQ.prevOx[i], lightQ.prevOy[i], lightQ.prevOz[i]);
-                Normal3f prevN = DecodeOctUnit(lightQ.prevNOct[i]);
+                Normal3f prevN = DecodeOctNormal(lightQ.prevNOct[i]);
                 bool hasPrevNormal = (flags & (kPixelFlagMediumScatter | kPixelFlagTwoSided)) == 0u;
                 float pmf =
                     LightBVHPmfPunctual(scene.lightNodes, scene.punctualLights,
@@ -1615,7 +1616,7 @@ __global__ __launch_bounds__(128, 6) void HandleAreaLightHitsKernel(DeviceSceneV
 
             if (isBounce && (flags & kPixelFlagSpecular) == 0u && scene.lightNodeCount > 0u) {
                 Point3f prevO(lightQ.prevOx[i], lightQ.prevOy[i], lightQ.prevOz[i]);
-                Normal3f prevN = DecodeOctUnit(lightQ.prevNOct[i]);
+                Normal3f prevN = DecodeOctNormal(lightQ.prevNOct[i]);
                 bool hasPrevNormal = (flags & (kPixelFlagMediumScatter | kPixelFlagTwoSided)) == 0u;
                 float pmf = LightBVHPmf(scene.lightNodes, scene.lights, scene.lightNodeCount, prevO,
                                         prevN, hasPrevNormal, lid);

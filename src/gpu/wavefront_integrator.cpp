@@ -161,30 +161,18 @@ WavefrontIntegrator::~WavefrontIntegrator() {
         CUDA_CHECK(cudaEventDestroy(evStart_));
         CUDA_CHECK(cudaEventDestroy(evStop_));
     }
-    if (hPinnedRays_ != nullptr) {
-        CUDA_CHECK(cudaFreeHost(hPinnedRays_));
-        hPinnedRays_ = nullptr;
-    }
-    if (hPinnedConverged_ != nullptr) {
-        CUDA_CHECK(cudaFreeHost(hPinnedConverged_));
-        hPinnedConverged_ = nullptr;
-    }
-    if (hPinnedSssCount_ != nullptr) {
-        CUDA_CHECK(cudaFreeHost(hPinnedSssCount_));
-        hPinnedSssCount_ = nullptr;
-    }
 }
 
 void WavefrontIntegrator::Initialize(uint32_t width, uint32_t height) {
     if (!eventsCreated_) {
         CUDA_CHECK(cudaEventCreate(&evStart_));
         CUDA_CHECK(cudaEventCreateWithFlags(&evStop_, cudaEventBlockingSync));
-        CUDA_CHECK(cudaHostAlloc(&hPinnedRays_, sizeof(unsigned long long), cudaHostAllocDefault));
-        *hPinnedRays_ = 0ull;
-        CUDA_CHECK(cudaHostAlloc(&hPinnedConverged_, sizeof(uint32_t), cudaHostAllocDefault));
-        *hPinnedConverged_ = 0u;
-        CUDA_CHECK(cudaHostAlloc(&hPinnedSssCount_, sizeof(uint32_t), cudaHostAllocDefault));
-        *hPinnedSssCount_ = 0u;
+        hPinnedRays_.Resize(1);
+        hPinnedRays_.Zero();
+        hPinnedConverged_.Resize(1);
+        hPinnedConverged_.Zero();
+        hPinnedSssCount_.Resize(1);
+        hPinnedSssCount_.Zero();
         eventsCreated_ = true;
 
         cudaDeviceProp prop{};
@@ -1066,10 +1054,10 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
         int next = 1 - cur;
         if (depth >= clampedEnd) {
             const uint32_t* cntPtr = rayQueues_[cur].count.Data();
-            CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_, cntPtr, sizeof(uint32_t),
+            CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_.Data(), cntPtr, sizeof(uint32_t),
                                        cudaMemcpyDeviceToHost, stream_));
             CUDA_CHECK(cudaStreamSynchronize(stream_));
-            if (*hPinnedSssCount_ == 0u) break;
+            if (hPinnedSssCount_[0] == 0u) break;
         }
         bool restirDiThisBounce = restirActive && (depth == 0);
         bool restirGbThisBounce = (restirActive || restirGiActive) && (depth == 0);
@@ -1287,10 +1275,10 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                 for (int sssStep = 0; sssStep < settings.sssMaxSteps; ++sssStep) {
                     if (sssStep == 0 || sssStep == 1 || (sssStep & 3) == 0) {
                         const uint32_t* cntPtr = sssRayQueues_[curSss].count.Data();
-                        CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_, cntPtr, 4u,
+                        CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_.Data(), cntPtr, 4u,
                                                    cudaMemcpyDeviceToHost, stream_));
                         CUDA_CHECK(cudaStreamSynchronize(stream_));
-                        activeBound = std::min(tilePixels, *hPinnedSssCount_);
+                        activeBound = std::min(tilePixels, hPinnedSssCount_[0]);
                         if (activeBound == 0u) break;
                     }
                     int nextSss = 1 - curSss;
@@ -1705,10 +1693,10 @@ void WavefrontIntegrator::EnqueueSppmIteration(const SceneResource& scene, const
         int next = 1 - cur;
         if (depth >= settings.maxDepth) {
             const uint32_t* cntPtr = rayQueues_[cur].count.Data();
-            CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_, cntPtr, sizeof(uint32_t),
+            CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_.Data(), cntPtr, sizeof(uint32_t),
                                        cudaMemcpyDeviceToHost, stream_));
             CUDA_CHECK(cudaStreamSynchronize(stream_));
-            if (*hPinnedSssCount_ == 0u) break;
+            if (hPinnedSssCount_[0] == 0u) break;
         }
 
         BounceQueueCounters bounceCounters{};
@@ -1938,9 +1926,9 @@ SampleStats WavefrontIntegrator::RenderTileWork(const SceneResource& scene, cons
         uint32_t curSampleIdx = startSampleIdx + s;
         if (allowAdaptiveEarlyOut && adaptiveActive && curSampleIdx >= settings.adaptiveMinSpp &&
             (s == 0u || (s % 4u) == 0u)) {
-            film_.dConvergedCount.DownloadAsync(hPinnedConverged_, 1, stream_);
+            film_.dConvergedCount.DownloadAsync(hPinnedConverged_.Data(), 1, stream_);
             CUDA_CHECK(cudaStreamSynchronize(stream_));
-            if (*hPinnedConverged_ >= targetPixels) {
+            if (hPinnedConverged_[0] >= targetPixels) {
                 break;
             }
         }
@@ -1957,23 +1945,23 @@ SampleStats WavefrontIntegrator::RenderTileWork(const SceneResource& scene, cons
         }
     }
     if (adaptiveActive && completesSample) {
-        film_.dConvergedCount.DownloadAsync(hPinnedConverged_, 1, stream_);
+        film_.dConvergedCount.DownloadAsync(hPinnedConverged_.Data(), 1, stream_);
     } else if (!adaptiveActive) {
-        *hPinnedConverged_ = 0u;
+        hPinnedConverged_[0] = 0u;
     }
-    dTotalRaysTraced_.DownloadAsync(hPinnedRays_, 1, stream_);
+    dTotalRaysTraced_.DownloadAsync(hPinnedRays_.Data(), 1, stream_);
     CUDA_CHECK(cudaEventRecord(evStop_, stream_));
     CUDA_CHECK(cudaEventSynchronize(evStop_));
     CUDA_CHECK(cudaEventElapsedTime(&stats.gpuTimeMs, evStart_, evStop_));
 
-    stats.raysTraced = static_cast<uint64_t>(*hPinnedRays_);
+    stats.raysTraced = static_cast<uint64_t>(hPinnedRays_[0]);
     if (stats.gpuTimeMs > 0.0f) {
         stats.mraysPerSec = static_cast<float>(stats.raysTraced) / (stats.gpuTimeMs * 1000.0f);
     }
     stats.completedSamples = completedSpp;
     const uint32_t reportPixels = allowAdaptiveEarlyOut ? targetPixels : framePixels;
     stats.totalPixels = reportPixels;
-    stats.convergedPixels = adaptiveActive ? std::min(*hPinnedConverged_, reportPixels) : 0u;
+    stats.convergedPixels = adaptiveActive ? std::min(hPinnedConverged_[0], reportPixels) : 0u;
     stats.allConverged =
         (adaptiveActive && reportPixels > 0u && stats.convergedPixels >= reportPixels);
     return stats;

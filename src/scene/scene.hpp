@@ -157,7 +157,7 @@ struct SceneData {
     float motionTimeEnd = 1.0f;
     std::vector<TriGeomMotion> triMotion;
     std::vector<TriNormalMotion> triNormalMotion;
-    std::vector<std::vector<Vec3f>> triKeyVerts;
+    std::vector<std::vector<Point3f>> triKeyVerts;
     std::vector<std::vector<Normal3f>> triKeyNormals;
     InstanceKeyframesByTime instanceKeyTransforms;
     std::vector<std::vector<TriGeomMotion>> blasTriMotion;
@@ -804,7 +804,7 @@ private:
     bool hasGeomMotionBlur_ = false;
     DeviceBuffer<GpuDecomposedTransform> dMotionInstKeys_;
     DeviceBuffer<GpuMotionKeyRange> dMotionInstKeyRanges_;
-    DeviceBuffer<Vec3f> dMotionTriKeyVerts_;
+    DeviceBuffer<Point3f> dMotionTriKeyVerts_;
     DeviceBuffer<Normal3f> dMotionTriKeyNormals_;
     DeviceBuffer<GpuMotionResources> dMotionResources_;
     void UploadMotionResources(const SceneData& scene,

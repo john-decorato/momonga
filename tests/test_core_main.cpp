@@ -57,6 +57,8 @@ int main(int argc, char** argv) {
     runner.Run("TestP32ProceduralGraphGpuOracle", TestP32ProceduralGraphGpuOracle);
     runner.Run("TestP32LoaderProceduralRenderGpuOracle", TestP32LoaderProceduralRenderGpuOracle);
     runner.Run("TestP33SceneLoadersRenderGpuOracle", TestP33SceneLoadersRenderGpuOracle);
+    runner.Run("TestP52DeviceMathAndTransformKernel", TestP52DeviceMathAndTransformKernel);
+    runner.Run("TestP52AsyncDeviceBufferAndPinnedGpu", TestP52AsyncDeviceBufferAndPinnedGpu);
     runner.Run("TestP41CropBounceRegVisGpuOracle", TestP41CropBounceRegVisGpuOracle);
     runner.Run("TestP41HoldoutCatcherLinkingGpuOracle", TestP41HoldoutCatcherLinkingGpuOracle);
     runner.Run("TestP41LpeLightGroupsCryptomatteGpuOracle",

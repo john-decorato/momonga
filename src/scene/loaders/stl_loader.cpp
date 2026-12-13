@@ -77,16 +77,15 @@ bool AppendStlTriangle(SceneData& scene, const Point3f& v0, const Point3f& v1, c
         !IsFiniteVec3(Vec3f(v2.x, v2.y, v2.z))) {
         return false;
     }
-    Vec3f geomN(0.0f);
+    Normal3f geomN(0.0f);
     if (!ComputeTriangleGeomNormal(v0, v1, v2, &geomN)) return false;
 
-    Vec3f n = geomN;
+    Normal3f n = geomN;
     if (IsFiniteVec3(storedNormal) && LengthSquared(storedNormal) > 1e-8f) {
-        n = Normalize(storedNormal);
+        n = Normal3f(Normalize(storedNormal));
     }
 
-    AddTriangle(scene, v0, v1, v2, Normal3f(n), Normal3f(n), Normal3f(n), Vec2f(0.0f), Vec2f(0.0f),
-                Vec2f(0.0f), matId);
+    AddTriangle(scene, v0, v1, v2, n, n, n, Vec2f(0.0f), Vec2f(0.0f), Vec2f(0.0f), matId);
     return true;
 }
 

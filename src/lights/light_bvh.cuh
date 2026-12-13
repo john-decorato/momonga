@@ -33,7 +33,7 @@ struct alignas(16) GpuAreaLight {
     float power = 0.0f; // gpu-lint: allow-host-only
     Point3f v2;
     uint32_t trailLen = 0u; // bit 31 = kLightFlagDoubleSided, bits [0..30] = tree depth
-    Vec3f normal;
+    Normal3f normal;
     uint32_t leafNodeIdx = 0xFFFFFFFFu;
     Vec3f radiance;
     int32_t distId = -1; // 2D textured area-light alias distribution index, -1 = uniform
@@ -104,14 +104,14 @@ static_assert(alignof(GpuPunctualLight) == 16, "GpuPunctualLight must be 16-byte
 
 // Emission normal of an analytic quad light: uses Cross(edgeU, edgeV), aligned with
 // light.direction when direction is explicitly provided (e.g. USD RectLight -Z).
-PBRT_HD Vec3f QuadLightNormal(const GpuPunctualLight& light) {
+PBRT_HD Normal3f QuadLightNormal(const GpuPunctualLight& light) {
     Vec3f c = Cross(light.edgeU, light.edgeV);
     float len2 = LengthSquared(c);
     if (len2 <= 1e-12f) {
-        return (LengthSquared(light.direction) > 1e-12f) ? Normalize(light.direction)
-                                                         : Vec3f(0.0f, 1.0f, 0.0f);
+        return (LengthSquared(light.direction) > 1e-12f) ? Normal3f(Normalize(light.direction))
+                                                         : Normal3f(0.0f, 1.0f, 0.0f);
     }
-    Vec3f n = c / sqrtf(len2);
+    Normal3f n = Normal3f(c / sqrtf(len2));
     if (LengthSquared(light.direction) > 1e-12f && Dot(n, light.direction) < 0.0f) {
         n = -n;
     }

@@ -32,11 +32,11 @@ enum TriGeomFlags : uint32_t {
 
 // Hot intersection triangle geometry (48 bytes = 3 x float4)
 struct alignas(16) TriGeom {
-    Vec3f v0;
+    Point3f v0;
     uint32_t origTriIdx;
-    Vec3f v1;
+    Point3f v1;
     uint32_t flags; // TriGeomFlags
-    Vec3f v2;
+    Point3f v2;
     uint32_t pad2 = 0u;
 };
 static_assert(sizeof(TriGeom) == 48, "TriGeom must be 48 bytes");
@@ -50,7 +50,7 @@ struct alignas(16) TriShading {
     int32_t lightId; // -1 if not emissive
     Normal3f n2;
     uint32_t objectId;
-    Vec3f geomNormal;
+    Normal3f geomNormal;
     uint32_t pad1 = 0u;
     Vec2f uv0;
     Vec2f uv1;
@@ -194,11 +194,11 @@ static_assert(sizeof(TriGeomMotion) == 48, "TriGeomMotion must be 48 bytes");
 static_assert(alignof(TriGeomMotion) == 16, "TriGeomMotion must be 16-byte aligned");
 
 struct alignas(16) TriNormalMotion {
-    Vec3f dn0;
+    Normal3f dn0;
     uint32_t pad0 = 0u;
-    Vec3f dn1;
+    Normal3f dn1;
     uint32_t pad1 = 0u;
-    Vec3f dn2;
+    Normal3f dn2;
     uint32_t pad2 = 0u;
 };
 static_assert(sizeof(TriNormalMotion) == 48, "TriNormalMotion must be 48 bytes");
@@ -220,7 +220,7 @@ enum class TriMotionMode : uint32_t {
 struct alignas(16) GpuMotionResources {
     const GpuDecomposedTransform* instKeys;
     const GpuMotionKeyRange* instKeyRanges;
-    const Vec3f* triKeyVerts;
+    const Point3f* triKeyVerts;
     const Normal3f* triKeyNormals;
     const TriNormalMotion* triNormalMotion;
     uint32_t instCount;
@@ -317,9 +317,9 @@ PBRT_HD Vec3f TransformVector3x4(const float m[12], const Vec3f& v) {
 }
 
 PBRT_HD Normal3f TransformNormalInvT3x4(const float invM[12], const Normal3f& n) {
-    Vec3f r(invM[0] * n.x + invM[4] * n.y + invM[8] * n.z,
-            invM[1] * n.x + invM[5] * n.y + invM[9] * n.z,
-            invM[2] * n.x + invM[6] * n.y + invM[10] * n.z);
+    Normal3f r(invM[0] * n.x + invM[4] * n.y + invM[8] * n.z,
+               invM[1] * n.x + invM[5] * n.y + invM[9] * n.z,
+               invM[2] * n.x + invM[6] * n.y + invM[10] * n.z);
     float len2 = LengthSquared(r);
     return (len2 > 1e-18f) ? (r / sqrtf(len2)) : n;
 }
@@ -355,9 +355,9 @@ PBRT_HD uint32_t SelectTemporalRoot(const GpuMotionResources* motionRes, float r
 }
 
 struct TriVerts {
-    Vec3f v0;
-    Vec3f v1;
-    Vec3f v2;
+    Point3f v0;
+    Point3f v1;
+    Point3f v2;
 };
 
 struct TriNormals {
@@ -461,15 +461,15 @@ PBRT_HD TriNormals EvalMotionTriNormalsWithVertsInline(
     TriNormals out{ts.n0, ts.n1, ts.n2, ts.geomNormal};
     if (kl.hasKeyTable && motionRes->triKeyNormals != nullptr &&
         tg0.origTriIdx < motionRes->triCount) {
-        Vec3f a0 =
+        Normal3f a0 =
             Lerp(kl.frac,
                  motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k0, tg0.origTriIdx, 0u)],
                  motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k1, tg0.origTriIdx, 0u)]);
-        Vec3f a1 =
+        Normal3f a1 =
             Lerp(kl.frac,
                  motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k0, tg0.origTriIdx, 1u)],
                  motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k1, tg0.origTriIdx, 1u)]);
-        Vec3f a2 =
+        Normal3f a2 =
             Lerp(kl.frac,
                  motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k0, tg0.origTriIdx, 2u)],
                  motionRes->triKeyNormals[motionRes->TriKeyCornerIndex(kl.k1, tg0.origTriIdx, 2u)]);
@@ -478,9 +478,9 @@ PBRT_HD TriNormals EvalMotionTriNormalsWithVertsInline(
         if (LengthSquared(a2) > 1e-12f) out.n2 = Normalize(a2);
     } else if (motionRes->triNormalMotion != nullptr && kl.uNorm > 0.0f) {
         const TriNormalMotion& tnm = motionRes->triNormalMotion[tIdx];
-        Vec3f a0 = ts.n0 + tnm.dn0 * kl.uNorm;
-        Vec3f a1 = ts.n1 + tnm.dn1 * kl.uNorm;
-        Vec3f a2 = ts.n2 + tnm.dn2 * kl.uNorm;
+        Normal3f a0 = ts.n0 + tnm.dn0 * kl.uNorm;
+        Normal3f a1 = ts.n1 + tnm.dn1 * kl.uNorm;
+        Normal3f a2 = ts.n2 + tnm.dn2 * kl.uNorm;
         if (LengthSquared(a0) > 1e-12f) out.n0 = Normalize(a0);
         if (LengthSquared(a1) > 1e-12f) out.n1 = Normalize(a1);
         if (LengthSquared(a2) > 1e-12f) out.n2 = Normalize(a2);
@@ -494,7 +494,7 @@ PBRT_HD TriNormals EvalMotionTriNormalsWithVertsInline(
         if (gnLen2 > 1e-14f) {
             Vec3f gnOrig = Cross(tg0.v1 - tg0.v0, tg0.v2 - tg0.v0);
             float flipSign = (Dot(gnOrig, ts.geomNormal) < 0.0f) ? -1.0f : 1.0f;
-            out.ng = (gnDef / sqrtf(gnLen2)) * flipSign;
+            out.ng = Normal3f((gnDef / sqrtf(gnLen2)) * flipSign);
         }
     }
     return out;

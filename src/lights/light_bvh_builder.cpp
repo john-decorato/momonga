@@ -82,7 +82,8 @@ LightInfo MakeAreaLightInfo(uint32_t idx, GpuAreaLight& l) {
     info.bounds.Expand(l.v1);
     info.bounds.Expand(l.v2);
     info.centroid = (l.v0 + l.v1 + l.v2) * (1.0f / 3.0f);
-    Vec3f n = (LengthSquared(l.normal) > 1e-12f) ? Normalize(l.normal) : Vec3f(0.0f, 1.0f, 0.0f);
+    Vec3f n =
+        (LengthSquared(l.normal) > 1e-12f) ? Vec3f(Normalize(l.normal)) : Vec3f(0.0f, 1.0f, 0.0f);
     info.cone = l.IsDoubleSided() ? LightCone{n, -1.0f, -1.0f} : LightCone{n, 1.0f, 0.0f};
     if (!(std::isfinite(l.power) && l.power >= 0.0f) ||
         (l.power == 0.0f && l.emissiveTexId < 0 && Luminance(l.radiance) > 0.0f)) {
@@ -288,7 +289,7 @@ LightInfo MakePunctualLightInfo(uint32_t idx, GpuPunctualLight& pl, const Profil
         info.bounds.Expand(pl.position + pl.edgeV);
         info.bounds.Expand(pl.position + pl.edgeU + pl.edgeV);
         info.centroid = pl.position + 0.5f * pl.edgeU + 0.5f * pl.edgeV;
-        Vec3f n = QuadLightNormal(pl);
+        Vec3f n = Vec3f(QuadLightNormal(pl));
         bool ds = (pl.flags & kPunctualFlagDoubleSided) != 0u;
         info.cone = ds ? LightCone{n, -1.0f, -1.0f} : LightCone{n, 1.0f, 0.0f};
         info.power = basePower * pm.fluxScale;

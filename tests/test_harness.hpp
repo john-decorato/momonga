@@ -165,6 +165,9 @@ bool TestP41RenderControlsHost();
 bool TestP41HoldoutCatcherLinkHost();
 bool TestP41LpeLightGroupCryptoHost();
 bool TestP41SppmMathAndCliHost();
+bool TestP52CoreMathAndStrongTypesHost();
+bool TestP52TransformAndAnimatedTransformHost();
+bool TestP52MemoryArenaHardeningHost();
 
 // Pure-host color spaces, grading, AgX looks, OpenColorIO, and Image I/O tests
 // (tests/test_p42_color_io_host.cpp)
@@ -196,6 +199,8 @@ bool TestP32TextureFilteringToksvigUdimOracle();
 bool TestP32ProceduralGraphGpuOracle();
 bool TestP32LoaderProceduralRenderGpuOracle();
 bool TestP33SceneLoadersRenderGpuOracle();
+bool TestP52DeviceMathAndTransformKernel();
+bool TestP52AsyncDeviceBufferAndPinnedGpu();
 
 // GPU integrator, ReSTIR, spectral, guiding/SMS, QMC, and BSDF/SSS oracles
 // (tests/test_gpu_integrators.cpp)

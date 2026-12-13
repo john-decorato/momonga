@@ -7,6 +7,8 @@ import json
 import os
 import shutil
 import subprocess
+import sys
+import tarfile
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -15,9 +17,15 @@ ROOT = Path(__file__).resolve().parent.parent
 THIRD_PARTY = ROOT / "third_party"
 CACHE_DIR = THIRD_PARTY / "_downloads"
 
-OIDN_URL = "https://github.com/RenderKit/oidn/releases/download/v2.3.3/oidn-2.3.3.x64.windows.zip"
-EMBREE_FALLBACK_URL = (
+IS_LINUX = sys.platform.startswith("linux")
+
+OIDN_URL_WINDOWS = "https://github.com/RenderKit/oidn/releases/download/v2.3.3/oidn-2.3.3.x64.windows.zip"
+OIDN_URL_LINUX = "https://github.com/RenderKit/oidn/releases/download/v2.3.3/oidn-2.3.3.x86_64.linux.tar.gz"
+EMBREE_FALLBACK_URL_WINDOWS = (
     "https://github.com/RenderKit/embree/releases/download/v4.3.3/embree-4.3.3.x64.windows.zip"
+)
+EMBREE_FALLBACK_URL_LINUX = (
+    "https://github.com/RenderKit/embree/releases/download/v4.3.3/embree-4.3.3.x86_64.linux.tar.gz"
 )
 GLFW_URL = "https://github.com/glfw/glfw/archive/refs/tags/3.4.zip"
 IMGUI_URL = "https://github.com/ocornut/imgui/archive/refs/tags/v1.91.8.zip"
@@ -73,6 +81,8 @@ def download_file(url: str, dst: Path, force: bool = False) -> Path:
 
 
 def resolve_embree_url() -> str:
+    suffix = ".x86_64.linux.tar.gz" if IS_LINUX else ".x64.windows.zip"
+    fallback_url = EMBREE_FALLBACK_URL_LINUX if IS_LINUX else EMBREE_FALLBACK_URL_WINDOWS
     api_url = "https://api.github.com/repos/RenderKit/embree/releases/latest"
     try:
         req = urllib.request.Request(api_url, headers={"User-Agent": "pbrt-wavefront-fetch/1.0"})
@@ -80,11 +90,11 @@ def resolve_embree_url() -> str:
             data = json.loads(resp.read().decode("utf-8"))
         for asset in data.get("assets", []):
             name = asset.get("name", "")
-            if name.startswith("embree-4.") and name.endswith(".x64.windows.zip"):
+            if name.startswith("embree-4.") and name.endswith(suffix):
                 return asset["browser_download_url"]
     except Exception as exc:
-        print(f"[warn] GitHub API embree lookup failed ({exc}); using fallback {EMBREE_FALLBACK_URL}")
-    return EMBREE_FALLBACK_URL
+        print(f"[warn] GitHub API embree lookup failed ({exc}); using fallback {fallback_url}")
+    return fallback_url
 
 
 def resolve_optix_url() -> str:
@@ -119,7 +129,7 @@ def resolve_optix_url() -> str:
     return OPTIX_DEV_FALLBACK_URL
 
 
-def extract_zip(zip_path: Path, target_dir: Path, flatten_single_root: bool = True) -> None:
+def extract_archive(archive_path: Path, target_dir: Path, flatten_single_root: bool = True) -> None:
     if target_dir.exists() and any(target_dir.iterdir()):
         print(f"[exists] {target_dir.relative_to(ROOT)}")
         return
@@ -128,9 +138,19 @@ def extract_zip(zip_path: Path, target_dir: Path, flatten_single_root: bool = Tr
         shutil.rmtree(tmp_dir)
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    print(f"[extract] {zip_path.name} -> {target_dir.relative_to(ROOT)}")
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        zf.extractall(tmp_dir)
+    print(f"[extract] {archive_path.name} -> {target_dir.relative_to(ROOT)}")
+    lower_name = archive_path.name.lower()
+    if lower_name.endswith(".zip"):
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            zf.extractall(tmp_dir)
+    elif lower_name.endswith((".tar.gz", ".tgz", ".tar.bz2", ".tar.xz", ".tar")):
+        with tarfile.open(archive_path, "r:*") as tf:
+            if hasattr(tarfile, "tar_filter"):
+                tf.extractall(tmp_dir, filter="tar")
+            else:
+                tf.extractall(tmp_dir)
+    else:
+        raise ValueError(f"Unsupported archive format: {archive_path.name}")
 
     entries = list(tmp_dir.iterdir())
     if flatten_single_root and len(entries) == 1 and entries[0].is_dir():
@@ -138,6 +158,63 @@ def extract_zip(zip_path: Path, target_dir: Path, flatten_single_root: bool = Tr
         shutil.rmtree(tmp_dir, ignore_errors=True)
     else:
         shutil.move(str(tmp_dir), str(target_dir))
+
+
+def extract_zip(zip_path: Path, target_dir: Path, flatten_single_root: bool = True) -> None:
+    extract_archive(zip_path, target_dir, flatten_single_root=flatten_single_root)
+
+
+def find_vcvars64() -> Path | None:
+    if os.name != "nt":
+        return None
+    vswhere_candidates: list[Path] = []
+    which_vswhere = shutil.which("vswhere")
+    if which_vswhere:
+        vswhere_candidates.append(Path(which_vswhere))
+    for env_var in ("ProgramFiles(x86)", "ProgramFiles"):
+        base = os.environ.get(env_var)
+        if base:
+            vswhere_candidates.append(
+                Path(base) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+            )
+    for vswhere in vswhere_candidates:
+        if not vswhere.exists():
+            continue
+        proc = subprocess.run(
+            [
+                str(vswhere),
+                "-latest",
+                "-products",
+                "*",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                inst = line.strip()
+                if inst:
+                    cand = Path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+                    if cand.exists():
+                        return cand
+
+    discovered: list[Path] = []
+    for env_var in ("ProgramFiles", "ProgramFiles(x86)"):
+        base = os.environ.get(env_var)
+        if not base:
+            continue
+        vs_root = Path(base) / "Microsoft Visual Studio"
+        if vs_root.exists():
+            discovered.extend(vs_root.glob("*/*/VC/Auxiliary/Build/vcvars64.bat"))
+    if discovered:
+        discovered.sort(reverse=True)
+        return discovered[0]
+    return None
 
 
 def main() -> int:
@@ -148,16 +225,17 @@ def main() -> int:
     embree_dir = THIRD_PARTY / "embree"
     if not (embree_dir / "include").exists():
         embree_url = resolve_embree_url()
-        embree_zip = download_file(embree_url, CACHE_DIR / Path(embree_url).name)
-        extract_zip(embree_zip, embree_dir, flatten_single_root=True)
+        embree_archive = download_file(embree_url, CACHE_DIR / Path(embree_url).name)
+        extract_archive(embree_archive, embree_dir, flatten_single_root=True)
     else:
         print("[exists] third_party/embree")
 
     # 2. OIDN 2.3.3
     oidn_dir = THIRD_PARTY / "oidn"
     if not (oidn_dir / "include").exists():
-        oidn_zip = download_file(OIDN_URL, CACHE_DIR / "oidn-2.3.3.x64.windows.zip")
-        extract_zip(oidn_zip, oidn_dir, flatten_single_root=True)
+        oidn_url = OIDN_URL_LINUX if IS_LINUX else OIDN_URL_WINDOWS
+        oidn_archive = download_file(oidn_url, CACHE_DIR / Path(oidn_url).name)
+        extract_archive(oidn_archive, oidn_dir, flatten_single_root=True)
     else:
         print("[exists] third_party/oidn")
 
@@ -316,31 +394,42 @@ def main() -> int:
         ocio_build_dir = THIRD_PARTY / "_build_ocio"
         if ocio_build_dir.exists():
             shutil.rmtree(ocio_build_dir, ignore_errors=True)
-        vcvars = r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-        cmake_args = (
-            f'cmake -G Ninja -S "{ocio_src_dir}" -B "{ocio_build_dir}" '
-            f'-DCMAKE_BUILD_TYPE=Release '
-            f'-DCMAKE_POLICY_VERSION_MINIMUM=3.5 '
-            f'-DCMAKE_INSTALL_PREFIX="{ocio_install_dir}" '
-            f'-DBUILD_SHARED_LIBS=ON '
-            f'-DOCIO_INSTALL_EXT_PACKAGES=ALL '
-            f'-DOCIO_BUILD_APPS=OFF '
-            f'-DOCIO_BUILD_TESTS=OFF '
-            f'-DOCIO_BUILD_GPU_TESTS=OFF '
-            f'-DOCIO_BUILD_PYTHON=OFF '
-            f'-DOCIO_BUILD_DOCS=OFF '
-            f'-DOCIO_BUILD_JAVA=OFF '
-            f'-DOCIO_WARNING_AS_ERROR=OFF '
-            f'&& cmake --build "{ocio_build_dir}" --target install'
-        )
+        cmake_configure = [
+            "cmake",
+            "-G",
+            "Ninja",
+            "-S",
+            str(ocio_src_dir),
+            "-B",
+            str(ocio_build_dir),
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+            f"-DCMAKE_INSTALL_PREFIX={ocio_install_dir}",
+            "-DBUILD_SHARED_LIBS=ON",
+            "-DOCIO_INSTALL_EXT_PACKAGES=ALL",
+            "-DOCIO_BUILD_APPS=OFF",
+            "-DOCIO_BUILD_TESTS=OFF",
+            "-DOCIO_BUILD_GPU_TESTS=OFF",
+            "-DOCIO_BUILD_PYTHON=OFF",
+            "-DOCIO_BUILD_DOCS=OFF",
+            "-DOCIO_BUILD_JAVA=OFF",
+            "-DOCIO_WARNING_AS_ERROR=OFF",
+        ]
+        cmake_build = ["cmake", "--build", str(ocio_build_dir), "--target", "install"]
         print("[build] Building OpenColorIO v2.4.2 into third_party/ocio ...")
         ocio_env = os.environ.copy()
         ocio_env["CMAKE_POLICY_VERSION_MINIMUM"] = "3.5"
-        if os.name == "nt" and Path(vcvars).exists():
-            cmd = f'call "{vcvars}" > nul && {cmake_args}'
+        vcvars = find_vcvars64()
+        if os.name == "nt" and vcvars is not None:
+            cmd = (
+                f'call "{vcvars}" > nul && '
+                f"{subprocess.list2cmdline(cmake_configure)} && "
+                f"{subprocess.list2cmdline(cmake_build)}"
+            )
             subprocess.run(cmd, shell=True, check=True, env=ocio_env)
         else:
-            subprocess.run(cmake_args, shell=True, check=True, env=ocio_env)
+            subprocess.run(cmake_configure, check=True, env=ocio_env)
+            subprocess.run(cmake_build, check=True, env=ocio_env)
         shutil.rmtree(ocio_build_dir, ignore_errors=True)
     else:
         print("[exists] third_party/ocio")

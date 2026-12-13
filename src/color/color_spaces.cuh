@@ -67,6 +67,28 @@ PBRT_HD Mat3f MulMat3f(const Mat3f& a, const Mat3f& b) {
     return out;
 }
 
+PBRT_HD Mat3f InvertMat3f(const Mat3f& a) {
+    float c00 = a.m[4] * a.m[8] - a.m[5] * a.m[7];
+    float c01 = a.m[5] * a.m[6] - a.m[3] * a.m[8];
+    float c02 = a.m[3] * a.m[7] - a.m[4] * a.m[6];
+    float det = a.m[0] * c00 + a.m[1] * c01 + a.m[2] * c02;
+    if (fabsf(det) < 1e-12f || !isfinite(det)) {
+        return IdentityMat3f();
+    }
+    float invDet = 1.0f / det;
+    Mat3f inv{};
+    inv.m[0] = c00 * invDet;
+    inv.m[1] = (a.m[2] * a.m[7] - a.m[1] * a.m[8]) * invDet;
+    inv.m[2] = (a.m[1] * a.m[5] - a.m[2] * a.m[4]) * invDet;
+    inv.m[3] = c01 * invDet;
+    inv.m[4] = (a.m[0] * a.m[8] - a.m[2] * a.m[6]) * invDet;
+    inv.m[5] = (a.m[2] * a.m[3] - a.m[0] * a.m[5]) * invDet;
+    inv.m[6] = c02 * invDet;
+    inv.m[7] = (a.m[1] * a.m[6] - a.m[0] * a.m[7]) * invDet;
+    inv.m[8] = (a.m[0] * a.m[4] - a.m[1] * a.m[3]) * invDet;
+    return inv;
+}
+
 PBRT_HD constexpr ColorSpaceChromaticities GetColorSpaceChromaticities(ColorSpace space) {
     switch (space) {
     case ColorSpace::kACEScg:
@@ -290,6 +312,75 @@ PBRT_HD Vec2f TempTintToCieXY(float tempK, float tint) {
 }
 
 } // namespace color_detail
+
+struct RGBColorSpace {
+    Vec2f r;
+    Vec2f g;
+    Vec2f b;
+    Vec2f w;
+    Mat3f toXYZ;
+    Mat3f fromXYZ;
+
+    PBRT_HD static RGBColorSpace FromChromaticities(Vec2f rXY, Vec2f gXY, Vec2f bXY, Vec2f wXY) {
+        RGBColorSpace cs{};
+        cs.r = rXY;
+        cs.g = gXY;
+        cs.b = bXY;
+        cs.w = wXY;
+
+        Vec3f rXYZ = color_detail::CieXYToXYZ(rXY);
+        Vec3f gXYZ = color_detail::CieXYToXYZ(gXY);
+        Vec3f bXYZ = color_detail::CieXYToXYZ(bXY);
+        Vec3f wXYZ = color_detail::CieXYToXYZ(wXY);
+
+        Mat3f primaries{{rXYZ.x, gXYZ.x, bXYZ.x, rXYZ.y, gXYZ.y, bXYZ.y, rXYZ.z, gXYZ.z, bXYZ.z}};
+        Mat3f invPrimaries = InvertMat3f(primaries);
+        Vec3f s = MulMat3f(invPrimaries, wXYZ);
+
+        cs.toXYZ = Mat3f{{s.x * rXYZ.x, s.y * gXYZ.x, s.z * bXYZ.x, s.x * rXYZ.y, s.y * gXYZ.y,
+                          s.z * bXYZ.y, s.x * rXYZ.z, s.y * gXYZ.z, s.z * bXYZ.z}};
+        cs.fromXYZ = InvertMat3f(cs.toXYZ);
+        return cs;
+    }
+
+    PBRT_HD static RGBColorSpace FromEnum(ColorSpace space) {
+        ColorSpaceChromaticities c = GetColorSpaceChromaticities(space);
+        return FromChromaticities(Vec2f(c.rX, c.rY), Vec2f(c.gX, c.gY), Vec2f(c.bX, c.bY),
+                                  Vec2f(c.wX, c.wY));
+    }
+
+    PBRT_HD static RGBColorSpace sRGB() { return FromEnum(ColorSpace::kLinearSRGB); }
+    PBRT_HD static RGBColorSpace ACEScg() { return FromEnum(ColorSpace::kACEScg); }
+    PBRT_HD static RGBColorSpace Rec2020() { return FromEnum(ColorSpace::kRec2020); }
+    PBRT_HD static RGBColorSpace DisplayP3() { return FromEnum(ColorSpace::kDisplayP3); }
+
+    PBRT_HD Vec3f ToXYZ(Vec3f rgb) const { return MulMat3f(toXYZ, rgb); }
+    PBRT_HD Vec3f FromXYZ(Vec3f xyz) const { return MulMat3f(fromXYZ, xyz); }
+
+    PBRT_HD float Luminance(Vec3f rgb) const {
+        return toXYZ.m[3] * rgb.x + toXYZ.m[4] * rgb.y + toXYZ.m[5] * rgb.z;
+    }
+
+    PBRT_HD Vec3f ConvertRGBTo(Vec3f rgb, const RGBColorSpace& dst) const {
+        Vec3f xyz = ToXYZ(rgb);
+        if (fabsf(w.x - dst.w.x) > 1e-6f || fabsf(w.y - dst.w.y) > 1e-6f) {
+            constexpr Mat3f kBradford{{0.89510000f, 0.26640000f, -0.16140000f, -0.75020000f,
+                                       1.71350000f, 0.03670000f, 0.03890000f, -0.06850000f,
+                                       1.02960000f}};
+            constexpr Mat3f kBradfordInv{{0.98699291f, -0.14705426f, 0.15996265f, 0.43230527f,
+                                          0.51836027f, 0.04929123f, -0.00852866f, 0.04004282f,
+                                          0.96848670f}};
+            Vec3f lmsSrc = MulMat3f(kBradford, color_detail::CieXYToXYZ(w));
+            Vec3f lmsDst = MulMat3f(kBradford, color_detail::CieXYToXYZ(dst.w));
+            Vec3f lms = MulMat3f(kBradford, xyz);
+            lms.x *= lmsDst.x / fmaxf(1e-6f, lmsSrc.x);
+            lms.y *= lmsDst.y / fmaxf(1e-6f, lmsSrc.y);
+            lms.z *= lmsDst.z / fmaxf(1e-6f, lmsSrc.z);
+            xyz = MulMat3f(kBradfordInv, lms);
+        }
+        return dst.FromXYZ(xyz);
+    }
+};
 
 // Photography camera white-balance matrix in linear sRGB using Bradford von Kries adaptation.
 // Setting tempK > 6500K assumes a cooler illuminant and warms the image (higher R/B);

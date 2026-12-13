@@ -1731,7 +1731,7 @@ PBRT_D float EvalProceduralOpacityDev(const GpuProceduralResources* procRes, uin
     ProcRegBank8 bank;
     Vec4f v = EvalProceduralSubgraphRange(procRes, desc.opacityOpStart, desc.opacityOpCount,
                                           desc.liveRegCount, desc.opacityOutReg, threadSlot, pref,
-                                          worldPos, ng, objNg, instW2o, ng, ng, uv, uv1,
+                                          worldPos, ng, objNg, instW2o, ng, Vec3f(ng), uv, uv1,
                                           make_float4(0.0f, 0.0f, 0.0f, 0.0f), 0.0f, 0.0f, 1.0f,
                                           gpuTextures, gpuTextureCount, gpuTexExtRes, &bank);
     float alpha = ((desc.flags & kProcGraphFlagOpacityAlphaW) != 0u) ? v.w : v.x;
@@ -1937,7 +1937,7 @@ PBRT_D_NOINLINE void EvalProceduralMaterialToResolvedDev(const GpuProceduralReso
             if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
                                     desc.channelReg[4], &v)) {
                 if ((desc.flags & kProcGraphFlagNormalWorldSpace) != 0u) {
-                    Vec3f nw(v.x, v.y, v.z);
+                    Normal3f nw(v.x, v.y, v.z);
                     if (LengthSquared(nw) > 1e-8f) {
                         Normal3f nsWorld = Normalize(nw);
                         if (nScale < 1.0f) {
@@ -1952,8 +1952,8 @@ PBRT_D_NOINLINE void EvalProceduralMaterialToResolvedDev(const GpuProceduralReso
                     if (LengthSquared(nTS) > 1e-8f) {
                         nTS = Normalize(nTS);
                         Frame nf = Frame::FromZAndTangent(ns, dpdu);
-                        Normal3f nsMap =
-                            Normalize(nf.x * nTS.x + (nf.y * bitangentSign) * nTS.y + nf.z * nTS.z);
+                        Normal3f nsMap = Normal3f(Normalize(
+                            nf.x * nTS.x + (nf.y * bitangentSign) * nTS.y + nf.z * nTS.z));
                         if (Dot(nsMap, ng) * Dot(ns, ng) > 0.0f) {
                             ns = nsMap;
                         }
@@ -1993,7 +1993,7 @@ PBRT_D_NOINLINE void EvalProceduralMaterialToResolvedDev(const GpuProceduralReso
     if (hasBump) {
         float dhT = (hT - h0) / eps;
         float dhB = (hB - h0) / eps;
-        Normal3f nsBump = Normalize(ns - desc.bumpStrength * (dhT * T + dhB * B));
+        Normal3f nsBump = Normalize(ns - Normal3f(desc.bumpStrength * (dhT * T + dhB * B)));
         if (Dot(nsBump, ng) * Dot(ns, ng) > 0.0f) {
             ns = nsBump;
         }

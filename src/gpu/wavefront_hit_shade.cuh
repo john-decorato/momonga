@@ -922,8 +922,9 @@ PBRT_D void ProcessClosestHitSurface(
             ng = ts.geomNormal;
         }
         p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
-        float triScale = fmaxf(MaxComponent(Abs(tg.v0)),
-                               fmaxf(MaxComponent(Abs(tg.v1)), MaxComponent(Abs(tg.v2))));
+        float triScale =
+            fmaxf(MaxComponent(Vec3f(Abs(tg.v0))),
+                  fmaxf(MaxComponent(Vec3f(Abs(tg.v1))), MaxComponent(Vec3f(Abs(tg.v2)))));
         float minErr = Gamma(7) * triScale;
         Vec3f pErr(fmaxf(objPError.x, minErr), fmaxf(objPError.y, minErr),
                    fmaxf(objPError.z, minErr));
@@ -1305,9 +1306,10 @@ PBRT_D_NOINLINE float4 ComputeInterfaceTriCrossing(const DeviceSceneView& scene,
     }
     float b0 = 1.0f - b1 - b2;
     Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
-    float triScale =
-        fmaxf(MaxComponent(Abs(tg.v0)), fmaxf(MaxComponent(Abs(tg.v1)), MaxComponent(Abs(tg.v2))));
-    Vec3f objPError = Gamma(7) * (Abs(b0 * tg.v0) + Abs(b1 * tg.v1) + Abs(b2 * tg.v2));
+    float triScale = fmaxf(MaxComponent(Vec3f(Abs(tg.v0))),
+                           fmaxf(MaxComponent(Vec3f(Abs(tg.v1))), MaxComponent(Vec3f(Abs(tg.v2)))));
+    Vec3f objPError =
+        Gamma(7) * (Vec3f(Abs(b0 * tg.v0)) + Vec3f(Abs(b1 * tg.v1)) + Vec3f(Abs(b2 * tg.v2)));
     float minErr = Gamma(7) * triScale;
     Vec3f pErr(fmaxf(objPError.x, minErr), fmaxf(objPError.y, minErr), fmaxf(objPError.z, minErr));
     if constexpr (kTwoLevel) {
@@ -1328,7 +1330,7 @@ PBRT_D_NOINLINE float4 ComputeInterfaceTriCrossing(const DeviceSceneView& scene,
             p = TransformPoint3x4(o2w, p);
             if (instHasMotion) {
                 Point3f pRay = curO + hitT * dir;
-                pErr += Abs(p - pRay) + Gamma(7) * Abs(pRay);
+                pErr += Abs(p - pRay) + Gamma(7) * Vec3f(Abs(pRay));
             }
             ng = TransformNormalInvT3x4(w2o, ng);
         }
@@ -1447,9 +1449,10 @@ PBRT_D void ResolveSssTriangleHitGeomBase(const DeviceSceneView& scene, uint32_t
         ng = ts.geomNormal;
     }
     Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
-    float triScale =
-        fmaxf(MaxComponent(Abs(tg.v0)), fmaxf(MaxComponent(Abs(tg.v1)), MaxComponent(Abs(tg.v2))));
-    Vec3f objPError = Gamma(7) * (Abs(b0 * tg.v0) + Abs(b1 * tg.v1) + Abs(b2 * tg.v2));
+    float triScale = fmaxf(MaxComponent(Vec3f(Abs(tg.v0))),
+                           fmaxf(MaxComponent(Vec3f(Abs(tg.v1))), MaxComponent(Vec3f(Abs(tg.v2)))));
+    Vec3f objPError =
+        Gamma(7) * (Vec3f(Abs(b0 * tg.v0)) + Vec3f(Abs(b1 * tg.v1)) + Vec3f(Abs(b2 * tg.v2)));
     float minErr = Gamma(7) * triScale;
     Vec3f pErr(fmaxf(objPError.x, minErr), fmaxf(objPError.y, minErr), fmaxf(objPError.z, minErr));
     Vec2f uv = b0 * ts.uv0 + b1 * ts.uv1 + b2 * ts.uv2;

@@ -1479,8 +1479,8 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
         }
         targetScene->blasTriNormalMotion.resize(targetScene->blasMeshes.size());
     }
-    auto resampleVec3Keys = [](const std::vector<std::vector<Vec3f>>& src, size_t dstKeys) {
-        std::vector<std::vector<Vec3f>> out(dstKeys);
+    auto resamplePointKeys = [](const std::vector<std::vector<Point3f>>& src, size_t dstKeys) {
+        std::vector<std::vector<Point3f>> out(dstKeys);
         if (src.size() < 2u || dstKeys < 2u) return out;
         const size_t n = src[0].size();
         for (size_t k = 0; k < dstKeys; ++k) {
@@ -1539,8 +1539,8 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
     const size_t prevVerts = static_cast<size_t>(triOffset) * 3u;
     const size_t partVerts = partTriCount * 3u;
     MergeKeyframedTrack(
-        &targetScene->triKeyVerts, part.triKeyVerts, prevVerts, partVerts, 0u, resampleVec3Keys,
-        [&](size_t numKeys, std::vector<std::vector<Vec3f>>* dst) {
+        &targetScene->triKeyVerts, part.triKeyVerts, prevVerts, partVerts, 0u, resamplePointKeys,
+        [&](size_t numKeys, std::vector<std::vector<Point3f>>* dst) {
             const bool hasTgtDelta = (targetScene->triMotion.size() >= triOffset);
             for (size_t k = 0; k < numKeys; ++k) {
                 const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
@@ -1556,7 +1556,7 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
                 }
             }
         },
-        [&](size_t numKeys, std::vector<std::vector<Vec3f>>* dst) {
+        [&](size_t numKeys, std::vector<std::vector<Point3f>>* dst) {
             const bool partHasDelta = (part.triMotion.size() == partTriCount);
             for (size_t k = 0; k < numKeys; ++k) {
                 const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
@@ -1574,7 +1574,7 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
         });
 
     auto interpNormal = [](const Normal3f& n, const Normal3f& dn, float u) -> Normal3f {
-        Vec3f v = n + u * dn;
+        Normal3f v = n + u * dn;
         float l2 = LengthSquared(v);
         return (l2 > 1e-12f) ? (v / std::sqrt(l2)) : n;
     };

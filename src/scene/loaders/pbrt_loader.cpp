@@ -1559,7 +1559,7 @@ uint32_t PushExtraPrimTransform(SceneData* out, const Mat4f& o2w) {
 
 uint32_t PushExtraPrimMotion(SceneData* out, const Mat4f& s, const Mat4f& e, float t0, float t1) {
     out->extraPrimMotion.push_back(
-        {DecomposeAffine3x4ToSRT(s.m.data(), t0), DecomposeAffine3x4ToSRT(e.m.data(), t1)});
+        {DecomposeAffine3x4ToSRT(s.Data(), t0), DecomposeAffine3x4ToSRT(e.Data(), t1)});
     return static_cast<uint32_t>(out->extraPrimMotion.size() - 1u);
 }
 
@@ -1643,8 +1643,8 @@ void EmitTriTarget(SceneData* out, PbrtObjectTemplate* activeObj, uint32_t emitO
 }
 
 void PushTriMotionSample(SceneData* out, PbrtObjectTemplate* activeObj, size_t beforeTri,
-                         const Vec3f& dv0, const Vec3f& dv1, const Vec3f& dv2, const Vec3f& dn0,
-                         const Vec3f& dn1, const Vec3f& dn2) {
+                         const Vec3f& dv0, const Vec3f& dv1, const Vec3f& dv2, const Normal3f& dn0,
+                         const Normal3f& dn1, const Normal3f& dn2) {
     auto& gMot = activeObj ? activeObj->triMotion : out->triMotion;
     auto& nMot = activeObj ? activeObj->triNormalMotion : out->triNormalMotion;
     if (gMot.size() < beforeTri) gMot.resize(beforeTri, TriGeomMotion{});
@@ -1731,27 +1731,27 @@ void TessellatePbrtSurface(const Mat4f& xf, bool flipW, bool revO, AnalyticPrimT
     auto eval = [&](float u, float v) -> std::pair<Point3f, Normal3f> {
         const float phi = u * phiMax, cp = std::cos(phi), sp = std::sin(phi);
         Point3f pL(0.0f);
-        Vec3f nL(0, 0, 1);
+        Normal3f nL(0, 0, 1);
         if (isSph) {
             const float th = Lerp(v, thMin, thMax), st = std::sin(th);
             nL = {st * cp, st * sp, std::cos(th)};
-            pL = nL * r;
+            pL = Point3f(Vec3f(nL) * r);
         } else if (type == AnalyticPrimType::kCylinder) {
             pL = {r * cp, r * sp, Lerp(v, z0, z1)};
             nL = {cp, sp, 0.0f};
         } else if (type == AnalyticPrimType::kCone) {
             const float rv = r * (1.0f - v), rvT = fmaxf(rv, r * 1e-3f);
             pL = {rv * cp, rv * sp, v * z0};
-            nL = SafeNormalize(
-                Cross({-phiMax * rvT * sp, phiMax * rvT * cp, 0.0f}, {-r * cp, -r * sp, z0}),
-                {cp, sp, 0.0f});
+            nL = Normal3f(SafeNormalize(Cross(Vec3f(-phiMax * rvT * sp, phiMax * rvT * cp, 0.0f),
+                                              Vec3f(-r * cp, -r * sp, z0)),
+                                        Vec3f(cp, sp, 0.0f)));
         } else {
             const float z = Lerp(v, z0, z1), zM = (std::fabs(z1) > 1e-6f) ? z1 : 1.0f;
             const float rv = r * std::sqrt(fmaxf(0.0f, z / zM));
             pL = {rv * cp, rv * sp, z};
-            nL = SafeNormalize({cp, sp, -rv / (2.0f * zM)}, {0, 0, 1});
+            nL = SafeNormalize(Normal3f(cp, sp, -rv / (2.0f * zM)), Normal3f(0, 0, 1));
         }
-        Normal3f nW = SafeNormalize(xf.TransformNormal(nL, inv), {0, 0, 1});
+        Normal3f nW = SafeNormalize(xf.TransformNormal(nL, inv), Normal3f(0, 0, 1));
         return {xf.TransformPoint(pL), revO ? -nW : nW};
     };
 
@@ -1886,7 +1886,7 @@ struct PbrtLoaderState {
             activeObj->curves.push_back({{cv, ext}, s, e, hasMot, false});
             return;
         }
-        const bool needXf = !IsIdentityAffine3x4(s.m.data()) || hasMot;
+        const bool needXf = !IsIdentityAffine3x4(s.Data()) || hasMot;
         if (needXf) cv.flags |= kCurveFlagHasTransform;
         ext.transformIdx = needXf ? PushExtraPrimTransform(out, s) : kInvalidExtraIndex;
         ext.motionIdx = PushMotionIf(hasMot, s, e);
@@ -2923,9 +2923,9 @@ void HandlePbrtShape(PbrtLoaderState& st, const fs::path& curDir, const std::vec
                     poly.faceVertexIndices.push_back(static_cast<uint32_t>(vi));
                     if (hasN)
                         poly.fvNormals.push_back(
-                            SafeNormalize({nPv->floats[vu * 3u], nPv->floats[vu * 3u + 1u],
-                                           nPv->floats[vu * 3u + 2u]},
-                                          {0, 1, 0}));
+                            SafeNormalize(Normal3f(nPv->floats[vu * 3u], nPv->floats[vu * 3u + 1u],
+                                                   nPv->floats[vu * 3u + 2u]),
+                                          Normal3f(0, 1, 0)));
                     if (hasUv)
                         poly.fvUvs.emplace_back(uvPv->floats[vu * 2u], uvPv->floats[vu * 2u + 1u]);
                 }
@@ -3055,8 +3055,8 @@ void HandlePbrtShape(PbrtLoaderState& st, const fs::path& curDir, const std::vec
                         i0 = seg * 2u;
                         i1 = seg * 2u + 1u;
                     }
-                    ext.n0 = SafeNormalize({N[i0 * 3u], N[i0 * 3u + 1u], N[i0 * 3u + 2u]});
-                    ext.n1 = SafeNormalize({N[i1 * 3u], N[i1 * 3u + 1u], N[i1 * 3u + 2u]});
+                    ext.n0 = SafeNormalize(Normal3f(N[i0 * 3u], N[i0 * 3u + 1u], N[i0 * 3u + 2u]));
+                    ext.n1 = SafeNormalize(Normal3f(N[i1 * 3u], N[i1 * 3u + 1u], N[i1 * 3u + 2u]));
                 }
                 st.EmitExtraCurve(cv, ext, ctmS, ctmE, hasMot);
             }

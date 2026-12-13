@@ -3,7 +3,7 @@
 ## Session pickup
 
 - Read this file (`docs/ROADMAP.md`) for the current milestone order and acceptance targets, and read [`../decisions.tsv`](../decisions.tsv) for recorded choices and measurements.
-- Pick up at milestone **P5.2** (`Core Math, Memory & Cross-Platform Portability`), which is the next pending item after **P4.3**.
+- All prioritized roadmap milestones (**P0.1** through **P5.2**) are complete.
 - Run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` after any code change to `src/` or `tests/`, and append one row per milestone or architectural change to `decisions.tsv`.
 
 ## Milestone status
@@ -31,7 +31,7 @@
 | P4.2 | Post-Processing, Color Management & Image I/O | Done | `main` | Jimenez post-exposure mipmap bloom (Tier 3 tiled + EXR bake + `bloom` layer), OpenColorIO v2.4.2 + 65^3 GPU `tex3D` LUTs, wide-gamut ACEScg/Rec.2020/Display P3, AgX Punchy/Golden looks, Bradford WB & grading, transparent background alpha, OpenEXRCore v3.3.3 (`NONE`/`RLE`/`ZIPS`/`ZIP`/`PIZ`/`DWAA`, 16-bit HALF + float32 Cryptomatte/depth protection, camera/render/chromaticities metadata), full-res interactive EXR/Multi-EXR, 16-bit PNG/JPEG/PFM/HDR |
 | P4.3 | Interactive Viewport & CLI Polish | Done | `main` | `--help`/`-h` + strict CLI validation, multi-trial `--benchmark` (warmup/mean/median/p95/CSV/JSON), `--rr-start-depth`/`--restir-candidates`/`--restir-spatial`/`--aov`/`--max-time`/`--aperture-rotation`/`--focal-length`, single-source AOV descriptors, live sky/fog/material/light GPU updates (`SyncTriShading` + `UpdateEnvironmentAndSky` + `UpdateMedia`), GPU `ProbeFilmPixel` autofocus & pixel inspector HUD, crop marquee, target SPP/time auto-stop, drag-and-drop & Win32 file dialogs, film aspect-ratio lock, GL shader compile/link checks |
 | P5.1 | Test Suite & Verification Rigor | Done | `a8c607b` | Strict-oracles and extended sanitizer verification gate |
-| P5.2 | Core Math, Memory & Cross-Platform Portability | Pending | Pending | Linux portability and configurable CUDA targets |
+| P5.2 | Core Math, Memory & Cross-Platform Portability | Done | `main` | Strong `Point3f`/`Vec3f`/`Normal3f`, `Interval`/`EFloat`, `DifferenceOfProducts`, `Bounds2*`/`Vec2i`/`Vec3i`/`RayDifferential`/`RGBColorSpace`, guarded `TanTheta`/`Tan2Theta`, `PBRT_HD` `Transform`/`AnimatedTransform` + FP64 pivoted `Mat4f::Inverse`, `DeviceBuffer::UploadAsync` + stream-ordered `cudaMallocAsync` + `PinnedBuffer`, portable LIFO/over-aligned/OOM `MemoryArena`, `CUDA_SYNC_CHECK`/`PBRT_ASSERT`, Linux CMake/presets + multi-arch `sm_75`/`sm_86`/`sm_89`/`sm_90`/`sm_100` |
 
 ## Priority Overview
 
@@ -296,7 +296,7 @@
    - Auto-discover `.cpp` files for `clang-tidy` in `verify.ps1`, enforce 0 compiler warnings in `build.log`, and run `compute-sanitizer` (`memcheck`, `racecheck`, `initcheck`, `synccheck`) across `test_core.exe` and feature scenes (OptiX, TLAS, ReSTIR DI/GI, Path Guiding, SMS, Spectral, Volumes).
    - Pin all dependency commits/tags with SHA-256 checksums in `fetch_deps.py`; expand `gen_sample_assets.py` to generate `.usda`, `.mtlx`, `.dds`, animated `.glb`, `.vol`, and `.ies` test assets.
 
-### [ ] P5.2 Core Math, Memory & Cross-Platform Portability
+### [x] P5.2 Core Math, Memory & Cross-Platform Portability
 3. **Core Library Hardening** ([math.cuh](../src/core/math.cuh), [transform.hpp](../src/core/transform.hpp), [arena.hpp](../src/core/arena.hpp), [device_buffer.cuh](../src/core/device_buffer.cuh), [cuda_check.cuh](../src/core/cuda_check.cuh)):
    - Strong types for `Point3f`/`Vec3f`/`Normal3f`; add `Quaternion`, `RayDifferential`, `Bounds2*`, `Vec2i`/`Vec3i`, `EFloat`/`Interval`, `DifferenceOfProducts`, `RGBColorSpace`, guarded `TanTheta`/`Tan2Theta`, and complete `Bounds3f`/`Vec2f`/`Vec4f` APIs.
    - Make `Transform`/`AnimatedTransform` `PBRT_HD` with cached `{m, mInv}` and pivoted FP64 matrix inversion.

@@ -1043,7 +1043,7 @@ void ConvertGltfAnimations(GltfLoadContext* ctx) {
             const Mat4f lm = Mat4f::FromColMajor(gn.matrix);
             an.hasBaseMatrix = true;
             an.baseMatrix = Affine3x4::FromMat4f(lm);
-            const GpuDecomposedTransform d = DecomposeAffine3x4ToSRT(lm.m.data(), 0.0f);
+            const GpuDecomposedTransform d = DecomposeAffine3x4ToSRT(lm.Data(), 0.0f);
             an.baseT = Vec3f(d.tx, d.ty, d.tz);
             const float q[4] = {d.qx, d.qy, d.qz, d.qw};
             std::memcpy(an.baseR, q, sizeof(q));
@@ -1178,7 +1178,7 @@ DeformableMeshBinding BuildDeformableBinding(const cgltf_primitive& prim,
         rv.baseNormal = (decoded.hasNormals && LengthSquared(decoded.rawNormals[v]) > 1e-12f)
                             ? decoded.rawNormals[v]
                             : ((v < fbNorms.size() && LengthSquared(fbNorms[v]) > 1e-12f)
-                                   ? Normalize(fbNorms[v])
+                                   ? Normal3f(Normalize(fbNorms[v]))
                                    : Normal3f(0.0f, 1.0f, 0.0f));
         rv.baseTangent = decoded.rawTangents[v];
         if (!decoded.hasSkinWeights) continue;

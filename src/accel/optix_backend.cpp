@@ -158,36 +158,6 @@ private:
     bool recorded_ = false;
 };
 
-template <typename T> class ScopedPinnedBuffer {
-public:
-    ScopedPinnedBuffer() = default;
-    ~ScopedPinnedBuffer() noexcept { Free(); }
-    ScopedPinnedBuffer(const ScopedPinnedBuffer&) = delete;
-    ScopedPinnedBuffer& operator=(const ScopedPinnedBuffer&) = delete;
-
-    void AllocateZeroed(size_t count) {
-        Free();
-        if (count == 0u) return;
-        CUDA_CHECK(cudaHostAlloc(&ptr_, count * sizeof(T), cudaHostAllocDefault));
-        std::memset(ptr_, 0, count * sizeof(T));
-    }
-
-    void Free() noexcept {
-        if (ptr_ != nullptr) {
-            cudaError_t err = cudaFreeHost(ptr_); // gpu-lint: allow-unchecked-cuda (no-exit dtor)
-            if (err != cudaSuccess && err != cudaErrorCudartUnloading) {
-                std::fprintf(stderr, "[OptiX] cudaFreeHost warning: %s\n", cudaGetErrorString(err));
-            }
-            ptr_ = nullptr;
-        }
-    }
-
-    T* Data() noexcept { return ptr_; }
-
-private:
-    T* ptr_ = nullptr;
-};
-
 struct SharedOptixPipeline {
     CUcontext cudaCtx = nullptr;
     SharedOptixContext context;
@@ -592,7 +562,7 @@ struct OptixBackend::Impl {
     OptixShaderBindingTable sbtPhoton{};
 
     DeviceBuffer<OptixLaunchParams> dParamsRing;
-    ScopedPinnedBuffer<OptixLaunchParams> hParamsRing;
+    PinnedBuffer<OptixLaunchParams> hParamsRing;
     std::array<ScopedCudaEvent, kParamRingSize> ringEvents;
 
     std::vector<DeviceBuffer<uint8_t>> gasBuffers;
@@ -606,7 +576,7 @@ struct OptixBackend::Impl {
     uint32_t iasInstanceCount = 0u;
     DeviceBuffer<uint8_t> dFlatSbtOffsets;
     DeviceBuffer<TriGeom> dTriGeomEnd;
-    DeviceBuffer<Vec3f> dFlatVertKeys;
+    DeviceBuffer<Point3f> dFlatVertKeys;
     std::vector<DeviceBuffer<TriGeom>> blasEndGeomBuffers;
     OptixTraversableHandle flatTriGasHandle = 0ull;
     bool flatTriAllowUpdate = false;
@@ -736,7 +706,8 @@ bool OptixBackend::Initialize() {
     impl_->sbtPhoton = impl_->sharedPipeline->sbtPhoton;
 
     impl_->dParamsRing.Resize(kParamRingSize);
-    impl_->hParamsRing.AllocateZeroed(kParamRingSize);
+    impl_->hParamsRing.Resize(kParamRingSize);
+    impl_->hParamsRing.Zero();
     for (ScopedCudaEvent& ev : impl_->ringEvents) {
         ev.Create(cudaEventDisableTiming);
     }
@@ -1224,10 +1195,10 @@ bool OptixBackend::BuildFlat(const AccelBuildDesc& desc) {
             const uint32_t numKeys = static_cast<uint32_t>(keys.size());
             gasMotionKeys = numKeys;
             const size_t vertsPerKey = static_cast<size_t>(triCount) * 3u;
-            std::vector<Vec3f> packedVerts(static_cast<size_t>(numKeys) * vertsPerKey);
+            std::vector<Point3f> packedVerts(static_cast<size_t>(numKeys) * vertsPerKey);
             for (uint32_t k = 0u; k < numKeys; ++k) {
                 for (size_t v = 0u; v < vertsPerKey; ++v) {
-                    const Vec3f& p = keys[k][v];
+                    const Point3f& p = keys[k][v];
                     packedVerts[static_cast<size_t>(k) * vertsPerKey + v] = p;
                     wb.Expand(p);
                 }
@@ -1238,7 +1209,7 @@ bool OptixBackend::BuildFlat(const AccelBuildDesc& desc) {
                 vertPtrs[k] = reinterpret_cast<CUdeviceptr>(impl_->dFlatVertKeys.Data() +
                                                             static_cast<size_t>(k) * vertsPerKey);
             }
-            vertexStride = sizeof(Vec3f);
+            vertexStride = sizeof(Point3f);
         } else if (hasTriMotion2) {
             gasMotionKeys = 2u;
             std::vector<TriGeom> endGeom = geomWithOrig;
@@ -1600,7 +1571,7 @@ bool OptixBackend::BuildTwoLevel(const AccelBuildDesc& desc) {
             srtByteOffsets.push_back(byteOff);
         } else {
             wb.Expand(TransformBounds(instDesc.objToWorld, lb));
-            std::memcpy(oi.transform, instDesc.objToWorld.m.data(), 12u * sizeof(float));
+            std::memcpy(oi.transform, instDesc.objToWorld.Data(), 12u * sizeof(float));
             oi.traversableHandle = blasHandles[instDesc.blasIdx];
         }
 
@@ -1691,7 +1662,7 @@ bool OptixBackend::RefitTLAS(const std::vector<HostInstanceDesc>& instances, cud
                                             static_cast<uint32_t>(ii)));
 
         OptixInstance oi{};
-        std::memcpy(oi.transform, desc.objToWorld.m.data(), 12u * sizeof(float));
+        std::memcpy(oi.transform, desc.objToWorld.Data(), 12u * sizeof(float));
         oi.instanceId = instId;
         oi.sbtOffset = desc.forceAlphaTest ? kSbtTriAlpha : kSbtTriOpaque;
         oi.visibilityMask = desc.visibilityMask;

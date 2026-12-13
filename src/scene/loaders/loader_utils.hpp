@@ -452,7 +452,7 @@ inline void DisplaceSceneMeshSliceWith(SceneData* scene, size_t startTri, Displa
             al.v0 = slice.geom[k].v0;
             al.v1 = slice.geom[k].v1;
             al.v2 = slice.geom[k].v2;
-            Vec3f gn;
+            Normal3f gn;
             float a2 = 0.0f;
             if (ComputeTriangleGeomNormal(al.v0, al.v1, al.v2, &gn, &a2)) {
                 al.normal = gn;
@@ -517,6 +517,15 @@ inline Vec3f SafeNormalize(const Vec3f& v, const Vec3f& fallback = Vec3f(0.0f, 1
     const float l2 = LengthSquared(v);
     if (l2 > 1e-16f && std::isfinite(l2)) {
         return v / std::sqrt(l2);
+    }
+    return fallback;
+}
+
+inline Normal3f SafeNormalize(const Normal3f& n,
+                              const Normal3f& fallback = Normal3f(0.0f, 1.0f, 0.0f)) {
+    const float l2 = LengthSquared(n);
+    if (l2 > 1e-16f && std::isfinite(l2)) {
+        return n / std::sqrt(l2);
     }
     return fallback;
 }
@@ -609,7 +618,7 @@ inline void TransformTriangleMeshInPlace(HostTriangleMesh* mesh, const Mat4f& xf
 inline void AttachMediumTransformIfNonIdentity(SceneData* scene, GpuMedium* med,
                                                const Mat4f& localToWorld) {
     if (scene == nullptr || med == nullptr) return;
-    if (IsIdentityAffine3x4(localToWorld.m.data())) return;
+    if (IsIdentityAffine3x4(localToWorld.Data())) return;
     med->transformIdx = static_cast<int32_t>(scene->mediumTransforms.size());
     scene->mediumTransforms.push_back(
         MakeGpuMediumTransformFrom3x4(Affine3x4::FromMat4f(localToWorld)));

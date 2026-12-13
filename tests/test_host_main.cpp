@@ -41,6 +41,10 @@ int main(int argc, char** argv) {
     runner.Run("TestP41HoldoutCatcherLinkHost", TestP41HoldoutCatcherLinkHost);
     runner.Run("TestP41LpeLightGroupCryptoHost", TestP41LpeLightGroupCryptoHost);
     runner.Run("TestP41SppmMathAndCliHost", TestP41SppmMathAndCliHost);
+    runner.Run("TestP52CoreMathAndStrongTypesHost", TestP52CoreMathAndStrongTypesHost);
+    runner.Run("TestP52TransformAndAnimatedTransformHost",
+               TestP52TransformAndAnimatedTransformHost);
+    runner.Run("TestP52MemoryArenaHardeningHost", TestP52MemoryArenaHardeningHost);
     runner.Run("TestP42ColorSpacesGradingAndOcioHost", TestP42ColorSpacesGradingAndOcioHost);
     runner.Run("TestP42ImageIoFormatsAndExrHost", TestP42ImageIoFormatsAndExrHost);
     runner.Run("TestP43BenchmarkAndCliOverridesHost", TestP43BenchmarkAndCliOverridesHost);

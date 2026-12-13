@@ -119,13 +119,13 @@ PBRT_D_NOINLINE float4 SampleRestirEnvOrSunCandidate(const DeviceSceneView& scen
         uPick < pEnv) {
         Point3f p(pe.x, pe.y, pe.z);
         float errDist = pe.w;
-        Normal3f ng = DecodeOctUnit(of.x);
-        Normal3f ns = DecodeOctUnit(of.y);
+        Normal3f ng = DecodeOctNormal(of.x);
+        Normal3f ns = DecodeOctNormal(of.y);
         Vec3f wo = DecodeOctUnit(of.z);
         if (Dot(ng, wo) < 0.0f) ng = -ng;
         if (Dot(ns, wo) < 0.0f) ns = -ns;
         float uEnv = Clamp(uPick / fmaxf(pEnv, 1e-6f), 0.0f, 0.999999f);
-        Point3f infOrig = OffsetRayOriginDist(p, errDist, ng, ns);
+        Point3f infOrig = OffsetRayOriginDist(p, errDist, ng, Vec3f(ns));
         Vec3f wi(0.0f);
         float envPdf = 0.0f;
         if (SampleInfiniteLightsWithPortalsList(scene.infiniteLights, scene.infiniteLightCount,
@@ -152,12 +152,12 @@ PBRT_D_NOINLINE float4 SampleRestirBvhCandidate(const DeviceSceneView& scene, fl
                                                 float pBvh, float uBvh, Vec2f u2) {
     Point3f p(pe.x, pe.y, pe.z);
     float errDist = pe.w;
-    Normal3f ng = DecodeOctUnit(of.x);
-    Normal3f ns = DecodeOctUnit(of.y);
+    Normal3f ng = DecodeOctNormal(of.x);
+    Normal3f ns = DecodeOctNormal(of.y);
     Vec3f wo = DecodeOctUnit(of.z);
     if (Dot(ng, wo) < 0.0f) ng = -ng;
     if (Dot(ns, wo) < 0.0f) ns = -ns;
-    Point3f bvhOrig = OffsetRayOriginDist(p, errDist, ng, ns);
+    Point3f bvhOrig = OffsetRayOriginDist(p, errDist, ng, Vec3f(ns));
     LightSampleResult ls = SampleLightBVH(scene.lightNodes, scene.lights, scene.punctualLights,
                                           scene.lightAliasEntries, scene.lightAliasDescs,
                                           scene.textures, scene.textureCount, scene.lightNodeCount,
@@ -334,7 +334,7 @@ __global__ __launch_bounds__(128, 3) void ReSTIRTemporalPrepKernel(
 
     float4 pe = gb.posErr[pix];
     Point3f p(pe.x, pe.y, pe.z);
-    Normal3f curNg = DecodeOctUnit(gb.octFrames[pix].x);
+    Normal3f curNg = DecodeOctNormal(gb.octFrames[pix].x);
 
     uint32_t prevPix = 0u;
     bool usedDynMotion = false;
@@ -346,7 +346,7 @@ __global__ __launch_bounds__(128, 3) void ReSTIRTemporalPrepKernel(
             gb.matId[pix] != prevGb.matId[prevPix]) {
             prevValid = false;
         } else {
-            Normal3f prevNg = DecodeOctUnit(prevGb.octFrames[prevPix].x);
+            Normal3f prevNg = DecodeOctNormal(prevGb.octFrames[prevPix].x);
             float4 prevPe = prevGb.posErr[prevPix];
             Point3f prevP(prevPe.x, prevPe.y, prevPe.z);
             float depthCur = Length(p - curCam.pos);
@@ -520,7 +520,7 @@ __global__ __launch_bounds__(128, 3) void ReSTIRSpatialPrepKernel(
     uint32_t cy = pix / width;
     float4 cPe = gb.posErr[pix];
     Point3f cP(cPe.x, cPe.y, cPe.z);
-    Normal3f cNg = DecodeOctUnit(gb.octFrames[pix].x);
+    Normal3f cNg = DecodeOctNormal(gb.octFrames[pix].x);
     uint32_t cMat = gb.matId[pix];
     float cDist = Length(cP - curCam.pos);
     float cRayTime = gb.metalCoatTime[pix].w;
@@ -558,7 +558,7 @@ __global__ __launch_bounds__(128, 3) void ReSTIRSpatialPrepKernel(
         bool accept =
             (nPix != pix) && ((gb.valid[nPix] & kGbFlagDiValid) != 0u) && (gb.matId[nPix] == cMat);
         if (accept) {
-            Normal3f nNg = DecodeOctUnit(gb.octFrames[nPix].x);
+            Normal3f nNg = DecodeOctNormal(gb.octFrames[nPix].x);
             float4 nPe = gb.posErr[nPix];
             Point3f nP(nPe.x, nPe.y, nPe.z);
             float nDist = Length(nP - curCam.pos);
@@ -895,7 +895,7 @@ __global__ __launch_bounds__(128, 4) void CaptureRestirGiSecondaryKernel(DeviceS
             }
         }
         float sampleLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
-        Normal3f ns = FaceForward(DecodeOctUnit(q.nsOct[i]), DecodeOctUnit(q.woOct[i]));
+        Normal3f ns = FaceForward(DecodeOctNormal(q.nsOct[i]), DecodeOctUnit(q.woOct[i]));
         gi.xsPad[pix] = make_float4(q.px[i], q.py[i], q.pz[i], sampleLambda);
         gi.nsOct[pix] = EncodeOctUnit(ns);
         gi.valid[pix] = GiReservoirState::kHasSample;
@@ -1019,7 +1019,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
 
     float4 pe = gb.posErr[pix];
     Point3f xv(pe.x, pe.y, pe.z);
-    Normal3f curNg = DecodeOctUnit(gb.octFrames[pix].x);
+    Normal3f curNg = DecodeOctNormal(gb.octFrames[pix].x);
     float curRough = gb.albedoRoughU[pix].w;
     float curMetal = gb.metalCoatTime[pix].x;
 
@@ -1033,7 +1033,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
             prevRes.valid[prevPix] == GiReservoirState::kInvalid) {
             prevValid = false;
         } else {
-            Normal3f prevNg = DecodeOctUnit(prevGb.octFrames[prevPix].x);
+            Normal3f prevNg = DecodeOctNormal(prevGb.octFrames[prevPix].x);
             float prevRough = prevGb.albedoRoughU[prevPix].w;
             float prevMetal = prevGb.metalCoatTime[prevPix].x;
             float4 prevPe = prevGb.posErr[prevPix];
@@ -1078,7 +1078,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
         curRes.targetPdf[pix] > 0.0f) {
         float4 xpC = curRes.xsPad[pix];
         Point3f xsC(xpC.x, xpC.y, xpC.z);
-        Normal3f nsC = DecodeOctUnit(curRes.nsOct[pix]);
+        Normal3f nsC = DecodeOctNormal(curRes.nsOct[pix]);
         float jCurToPrev = ComputeGiShiftJacobian(xvPrev, xv, xsC, nsC);
         if (jCurToPrev > 0.0f) {
             float4 lwC = curRes.loW[pix];
@@ -1097,7 +1097,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
         prevRes.targetPdf[prevPix] > 0.0f) {
         float4 xpP = prevRes.xsPad[prevPix];
         Point3f xsP(xpP.x, xpP.y, xpP.z);
-        Normal3f nsP = DecodeOctUnit(prevRes.nsOct[prevPix]);
+        Normal3f nsP = DecodeOctNormal(prevRes.nsOct[prevPix]);
         float jPrevToCur = ComputeGiShiftJacobian(xv, xvPrev, xsP, nsP);
         if (jPrevToCur > 0.0f) {
             float4 lwP = prevRes.loW[prevPix];
@@ -1180,7 +1180,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
     if (curW > 0.0f && curTarget > 0.0f && (mask & 1u) != 0u && occluded[lIdx * 2u + 0u] == 0u) {
         float4 xpC = curRes.xsPad[pix];
         Point3f xsC(xpC.x, xpC.y, xpC.z);
-        Normal3f nsC = DecodeOctUnit(curRes.nsOct[pix]);
+        Normal3f nsC = DecodeOctNormal(curRes.nsOct[pix]);
         jCurToPrev = ComputeGiShiftJacobian(xvPrev, xv, xsC, nsC);
         if (jCurToPrev > 0.0f) {
             float4 lwC = curRes.loW[pix];
@@ -1194,7 +1194,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
     if (prevW > 0.0f && prevTarget > 0.0f && (mask & 2u) != 0u && occluded[lIdx * 2u + 1u] == 0u) {
         float4 xpP = prevRes.xsPad[qPix];
         Point3f xsP(xpP.x, xpP.y, xpP.z);
-        Normal3f nsP = DecodeOctUnit(prevRes.nsOct[qPix]);
+        Normal3f nsP = DecodeOctNormal(prevRes.nsOct[qPix]);
         jPrevToCur = ComputeGiShiftJacobian(xv, xvPrev, xsP, nsP);
         if (jPrevToCur > 0.0f) {
             float4 lwP = prevRes.loW[qPix];
@@ -1267,7 +1267,7 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
 
     float4 cPe = gb.posErr[pix];
     Point3f xv(cPe.x, cPe.y, cPe.z);
-    Normal3f cNg = DecodeOctUnit(gb.octFrames[pix].x);
+    Normal3f cNg = DecodeOctNormal(gb.octFrames[pix].x);
     float cRough = gb.albedoRoughU[pix].w;
     float4 cMc = gb.metalCoatTime[pix];
     float cMetal = cMc.x;
@@ -1284,7 +1284,7 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
                             inRes.loW[pix].w > 0.0f && inRes.targetPdf[pix] > 0.0f);
     float4 xpC = inRes.xsPad[pix];
     Point3f xsC(xpC.x, xpC.y, xpC.z);
-    Normal3f nsC = DecodeOctUnit(inRes.nsOct[pix]);
+    Normal3f nsC = DecodeOctNormal(inRes.nsOct[pix]);
     float4 lwC = inRes.loW[pix];
     Vec3f loC(lwC.x, lwC.y, lwC.z);
 
@@ -1316,7 +1316,7 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
         if (accept) {
             float4 nPe = gb.posErr[qPix];
             xvQ = Point3f(nPe.x, nPe.y, nPe.z);
-            Normal3f nNg = DecodeOctUnit(gb.octFrames[qPix].x);
+            Normal3f nNg = DecodeOctNormal(gb.octFrames[qPix].x);
             float nRough = gb.albedoRoughU[qPix].w;
             float nMetal = gb.metalCoatTime[qPix].x;
             float minDot = (cRough < 0.15f) ? 0.95f : 0.85f;
@@ -1350,7 +1350,7 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
             inRes.targetPdf[qPix] > 0.0f && inRes.M[qPix] > 0u) {
             float4 xpQ = inRes.xsPad[qPix];
             Point3f xsQ(xpQ.x, xpQ.y, xpQ.z);
-            Normal3f nsQ = DecodeOctUnit(inRes.nsOct[qPix]);
+            Normal3f nsQ = DecodeOctNormal(inRes.nsOct[qPix]);
             float jQToCur = ComputeGiShiftJacobian(xv, xvQ, xsQ, nsQ);
             if (jQToCur > 0.0f) {
                 float4 lwQ = inRes.loW[qPix];
@@ -1422,7 +1422,7 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialCombineKernel(
     Point3f xv(cPe.x, cPe.y, cPe.z);
     float4 xpC = inRes.xsPad[pix];
     Point3f xsC(xpC.x, xpC.y, xpC.z);
-    Normal3f nsC = DecodeOctUnit(inRes.nsOct[pix]);
+    Normal3f nsC = DecodeOctNormal(inRes.nsOct[pix]);
     float4 lwC = inRes.loW[pix];
     Vec3f loC(lwC.x, lwC.y, lwC.z);
 
@@ -1474,7 +1474,7 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialCombineKernel(
         Point3f xvQ(nPe.x, nPe.y, nPe.z);
         float4 xpQ = inRes.xsPad[qPix];
         Point3f xsQ(xpQ.x, xpQ.y, xpQ.z);
-        Normal3f nsQ = DecodeOctUnit(inRes.nsOct[qPix]);
+        Normal3f nsQ = DecodeOctNormal(inRes.nsOct[qPix]);
         float jQToCur = ComputeGiShiftJacobian(xv, xvQ, xsQ, nsQ);
         if (jQToCur <= 0.0f) continue;
 

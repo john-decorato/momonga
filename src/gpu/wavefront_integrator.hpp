@@ -3,6 +3,7 @@
 #include "camera/gpu_camera.cuh"
 #include "camera/lens_system.hpp"
 #include "color/color_management.hpp"
+#include "core/device_buffer.cuh"
 #include "gpu/caustics_sms.cuh"
 #include "gpu/lpe.hpp"
 #include "gpu/pass_resources.cuh"
@@ -426,9 +427,9 @@ private:
     cudaEvent_t evStop_ = nullptr;
     bool eventsCreated_ = false;
     cudaStream_t stream_ = nullptr;
-    unsigned long long* hPinnedRays_ = nullptr;
-    uint32_t* hPinnedConverged_ = nullptr;
-    uint32_t* hPinnedSssCount_ = nullptr;
+    PinnedBuffer<unsigned long long> hPinnedRays_;
+    PinnedBuffer<uint32_t> hPinnedConverged_;
+    PinnedBuffer<uint32_t> hPinnedSssCount_;
 };
 
 } // namespace pbrt

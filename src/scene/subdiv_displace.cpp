@@ -56,7 +56,7 @@ EdgeKey MakeEdgeKey(uint32_t u, uint32_t v) {
     return (u < v) ? EdgeKey{u, v} : EdgeKey{v, u};
 }
 
-Normal3f SafeNormalize(const Vec3f& v, const Normal3f& fallback = Normal3f(0.0f, 1.0f, 0.0f)) {
+Vec3f SafeNormalize(const Vec3f& v, const Vec3f& fallback = Vec3f(0.0f, 1.0f, 0.0f)) {
     float l2 = LengthSquared(v);
     if (l2 > 1e-16f && std::isfinite(l2)) {
         return v / std::sqrt(l2);
@@ -64,9 +64,17 @@ Normal3f SafeNormalize(const Vec3f& v, const Normal3f& fallback = Normal3f(0.0f,
     return fallback;
 }
 
+Normal3f SafeNormalize(const Normal3f& n, const Normal3f& fallback = Normal3f(0.0f, 1.0f, 0.0f)) {
+    float l2 = LengthSquared(n);
+    if (l2 > 1e-16f && std::isfinite(l2)) {
+        return n / std::sqrt(l2);
+    }
+    return fallback;
+}
+
 Vec4f InterpTangent(const Vec4f& a, const Vec4f& b) {
     Vec3f t(a.x + b.x, a.y + b.y, a.z + b.z);
-    Normal3f nt = SafeNormalize(t, Vec3f(1.0f, 0.0f, 0.0f));
+    Vec3f nt = SafeNormalize(t, Vec3f(1.0f, 0.0f, 0.0f));
     float sign = (a.w < 0.0f) ? -1.0f : 1.0f;
     return {nt.x, nt.y, nt.z, sign};
 }
@@ -77,7 +85,7 @@ Vec4f AverageTangents(const std::vector<Vec4f>& stream, size_t off, uint32_t cou
         const Vec4f& t = stream[off + k];
         sum += Vec3f(t.x, t.y, t.z);
     }
-    Normal3f nt = SafeNormalize(sum, Vec3f(1.0f, 0.0f, 0.0f));
+    Vec3f nt = SafeNormalize(sum, Vec3f(1.0f, 0.0f, 0.0f));
     float sign = (count > 0u && stream[off].w < 0.0f) ? -1.0f : 1.0f;
     return {nt.x, nt.y, nt.z, sign};
 }
@@ -332,7 +340,7 @@ CornerAttr ComputeFaceCenterAttr(const HostPolyMesh& m, const StreamFlags& sf, s
         fAttr.uv1 = s * invFc;
     }
     if (sf.hasNormal) {
-        Vec3f s(0.0f);
+        Normal3f s(0.0f);
         for (uint32_t k = 0u; k < fc; ++k)
             s += m.fvNormals[off + k];
         fAttr.normal = SafeNormalize(s, m.fvNormals[off]);
@@ -404,8 +412,8 @@ void ComputeSmoothedContinuousUvs(const HostPolyMesh& cur, const std::vector<siz
 
 Vec4f OrthonormalizeTangent(const Vec4f& rawT, const Normal3f& n) {
     Vec3f t(rawT.x, rawT.y, rawT.z);
-    t = t - Dot(t, n) * n;
-    Normal3f nt = SafeNormalize(t, Frame::FromZ(n).x);
+    t = t - Dot(t, n) * Vec3f(n);
+    Vec3f nt = SafeNormalize(t, Frame::FromZ(n).x);
     float w = (rawT.w < 0.0f) ? -1.0f : 1.0f;
     return {nt.x, nt.y, nt.z, w};
 }
@@ -574,7 +582,7 @@ HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivO
         for (size_t f = 0u; f < nF; ++f) {
             uint32_t fc = cur.faceVertexCounts[f];
             if (fc == 0u || faceOff[f] + fc > cur.faceVertexIndices.size()) continue;
-            Vec3f sum(0.0f);
+            Point3f sum(0.0f);
             for (uint32_t k = 0u; k < fc; ++k) {
                 sum += cur.positions[cur.faceVertexIndices[faceOff[f] + k]];
             }
@@ -636,7 +644,7 @@ HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivO
             }
 
             Point3f vSmooth = pv;
-            Vec3f nbAvg(0.0f);
+            Point3f nbAvg(0.0f);
             for (uint32_t nb : nbrs) {
                 nbAvg += cur.positions[nb];
             }
@@ -644,13 +652,13 @@ HostPolyMesh SubdivideCatmullClarkPolyMesh(const HostPolyMesh& in, const SubdivO
             const Point3f vBndNone = 0.5f * pv + 0.5f * nbAvg;
 
             if (nIncFaces >= 2u && nEdges >= 2u) {
-                Vec3f fAvg(0.0f);
+                Point3f fAvg(0.0f);
                 for (uint32_t fi : vertFaces[vi]) {
                     fAvg += next.positions[nV + fi];
                 }
                 fAvg = fAvg / static_cast<float>(nIncFaces);
 
-                const Vec3f rAvg = 0.5f * (pv + nbAvg);
+                const Point3f rAvg = 0.5f * (pv + nbAvg);
                 float fn = static_cast<float>(nEdges);
                 if (nEdges >= 3u) {
                     vSmooth = (fAvg + 2.0f * rAvg + (fn - 3.0f) * pv) / fn;
@@ -811,7 +819,7 @@ HostPolyMesh SubdivideLoopPolyMesh(const HostPolyMesh& in, const SubdivOptions& 
             }
 
             float beta = (k == 3u) ? (3.0f / 16.0f) : (3.0f / (8.0f * static_cast<float>(k)));
-            Vec3f sumP(0.0f);
+            Point3f sumP(0.0f);
             for (uint32_t nb : nbrs)
                 sumP += cur.positions[nb];
             Point3f vSmooth = (1.0f - static_cast<float>(k) * beta) * pv + beta * sumP;
@@ -931,7 +939,7 @@ HostTriangleMesh TriangulatePolyMesh(const HostPolyMesh& poly, bool preserveHard
     for (size_t f = 0u; f < nF; ++f) {
         uint32_t fc = poly.faceVertexCounts[f];
         if (fc < 3u || faceOff[f] + fc > poly.faceVertexIndices.size()) continue;
-        Vec3f nSum(0.0f);
+        Normal3f nSum(0.0f);
         float aSum = 0.0f;
         const Point3f& p0 = poly.positions[poly.faceVertexIndices[faceOff[f]]];
         for (uint32_t t = 1u; t + 1u < fc; ++t) {
@@ -1007,7 +1015,7 @@ HostTriangleMesh TriangulatePolyMesh(const HostPolyMesh& poly, bool preserveHard
 
     std::vector<Normal3f> smoothNorm(nV, Normal3f(0.0f, 1.0f, 0.0f));
     for (size_t vi = 0u; vi < nV; ++vi) {
-        Vec3f acc(0.0f);
+        Normal3f acc(0.0f);
         for (const VertexCornerRef& ref : vertCorners[vi]) {
             acc += faceNormal[ref.faceIdx] * std::max(faceArea[ref.faceIdx], 1e-10f);
         }
@@ -1027,7 +1035,7 @@ HostTriangleMesh TriangulatePolyMesh(const HostPolyMesh& poly, bool preserveHard
             } else if (vertHasHard[vi] == 0u) {
                 cornerNormals[ci] = smoothNorm[vi];
             } else {
-                Vec3f acc(0.0f);
+                Normal3f acc(0.0f);
                 const Normal3f refN = sf.hasNormal ? poly.fvNormals[ci] : faceNormal[f];
                 for (const VertexCornerRef& other : vertCorners[vi]) {
                     uint32_t of = other.faceIdx;
@@ -1190,7 +1198,7 @@ HostTriangleMesh SubdivideCatmullClarkAdaptive(const HostPolyMesh& in, const Sub
         for (size_t f = 0u; f < nF; ++f) {
             uint32_t fc = cur.faceVertexCounts[f];
             if (fc < 3u || faceOff[f] + fc > cur.faceVertexIndices.size()) continue;
-            Vec3f sum(0.0f);
+            Point3f sum(0.0f);
             bool anyEdgeSplit = false;
             for (uint32_t k = 0u; k < fc; ++k) {
                 uint32_t va = cur.faceVertexIndices[faceOff[f] + k];
@@ -1256,7 +1264,7 @@ HostTriangleMesh SubdivideCatmullClarkAdaptive(const HostPolyMesh& in, const Sub
             vertAllSplit[vi] = 1u;
 
             const Point3f pv = cur.positions[vi];
-            Vec3f nbAvg(0.0f);
+            Point3f nbAvg(0.0f);
             for (uint32_t nb : nbrs)
                 nbAvg += cur.positions[nb];
             nbAvg = nbAvg / static_cast<float>(nEdges);
@@ -1264,12 +1272,12 @@ HostTriangleMesh SubdivideCatmullClarkAdaptive(const HostPolyMesh& in, const Sub
 
             Point3f vSmooth = pv;
             if (nIncFaces >= 2u && nEdges >= 2u) {
-                Vec3f fAvg(0.0f);
+                Point3f fAvg(0.0f);
                 for (uint32_t fi : vertFaces[vi]) {
                     fAvg += faceCenters[fi];
                 }
                 fAvg = fAvg / static_cast<float>(nIncFaces);
-                const Vec3f rAvg = 0.5f * (pv + nbAvg);
+                const Point3f rAvg = 0.5f * (pv + nbAvg);
                 float fn = static_cast<float>(nEdges);
                 if (nEdges >= 3u) {
                     vSmooth = (fAvg + 2.0f * rAvg + (fn - 3.0f) * pv) / fn;
@@ -1530,7 +1538,7 @@ HostTriangleMesh SubdivideLoopAdaptive(const HostPolyMesh& in, const SubdivOptio
             if (allSplit) {
                 const Point3f pv = cur.positions[vi];
                 float beta = (k == 3u) ? (3.0f / 16.0f) : (3.0f / (8.0f * static_cast<float>(k)));
-                Vec3f sumP(0.0f);
+                Point3f sumP(0.0f);
                 for (uint32_t nb : nbrs)
                     sumP += cur.positions[nb];
                 Point3f vSmooth = (1.0f - static_cast<float>(k) * beta) * pv + beta * sumP;
@@ -1705,7 +1713,7 @@ void DisplaceMeshImpl(HostTriangleMesh* mesh, const DisplacementOptions& opts,
     }
 
     const size_t nV = weldedPos.size();
-    std::vector<Vec3f> nAccum(nV, Vec3f(0.0f));
+    std::vector<Normal3f> nAccum(nV, Normal3f(0.0f));
     std::vector<Vec3f> tAccum(nV, Vec3f(0.0f));
     std::vector<Vec3f> bAccum(nV, Vec3f(0.0f));
 
@@ -1737,7 +1745,7 @@ void DisplaceMeshImpl(HostTriangleMesh* mesh, const DisplacementOptions& opts,
                 float invDet = 1.0f / det;
                 Vec3f rawT = (e1 * duv2.y - e2 * duv1.y) * invDet;
                 Vec3f rawB = (e2 * duv1.x - e1 * duv2.x) * invDet;
-                triT = SafeNormalize(rawT - Dot(rawT, gn) * gn, triT);
+                triT = SafeNormalize(rawT - Dot(rawT, gn) * Vec3f(gn), triT);
                 triSign = (Dot(Cross(gn, triT), rawB) < 0.0f) ? -1.0f : 1.0f;
             }
         }
@@ -1764,7 +1772,7 @@ void DisplaceMeshImpl(HostTriangleMesh* mesh, const DisplacementOptions& opts,
                     tDir = SafeNormalize(Vec3f(vt.x, vt.y, vt.z), triT);
                     tSign = (vt.w < 0.0f) ? -1.0f : 1.0f;
                 }
-                tDir = SafeNormalize(tDir - Dot(tDir, cn[c]) * cn[c], Frame::FromZ(cn[c]).x);
+                tDir = SafeNormalize(tDir - Dot(tDir, cn[c]) * Vec3f(cn[c]), Frame::FromZ(cn[c]).x);
                 Vec3f bDir = tSign * Cross(cn[c], tDir);
                 tAccum[vi] += tDir;
                 bAccum[vi] += bDir;
@@ -1778,7 +1786,7 @@ void DisplaceMeshImpl(HostTriangleMesh* mesh, const DisplacementOptions& opts,
     for (size_t vi = 0u; vi < nV; ++vi) {
         weldN[vi] = SafeNormalize(nAccum[vi], Normal3f(0.0f, 1.0f, 0.0f));
         if (opts.isVector && !opts.vectorObjectSpace) {
-            Vec3f tOrtho = tAccum[vi] - Dot(tAccum[vi], weldN[vi]) * weldN[vi];
+            Vec3f tOrtho = tAccum[vi] - Dot(tAccum[vi], weldN[vi]) * Vec3f(weldN[vi]);
             weldT[vi] = SafeNormalize(tOrtho, Frame::FromZ(weldN[vi]).x);
             Vec3f bRef = Cross(weldN[vi], weldT[vi]);
             float sign = (Dot(bRef, bAccum[vi]) < 0.0f) ? -1.0f : 1.0f;
@@ -1800,7 +1808,7 @@ void DisplaceMeshImpl(HostTriangleMesh* mesh, const DisplacementOptions& opts,
             Vec4f s = sampleCorner(ts.matId, verts[c], ts.geomNormal, cNorms[c], uvs[c]);
             Vec3f d(0.0f);
             if (!opts.isVector) {
-                d = weldN[vi] * ((s.x - opts.midlevel) * opts.scale);
+                d = Vec3f(weldN[vi]) * ((s.x - opts.midlevel) * opts.scale);
             } else if (opts.vectorObjectSpace) {
                 d = Vec3f(s.x - opts.midlevel, s.y - opts.midlevel, s.z - opts.midlevel) *
                     opts.scale;
@@ -1808,7 +1816,7 @@ void DisplaceMeshImpl(HostTriangleMesh* mesh, const DisplacementOptions& opts,
                 float rx = (s.x - opts.midlevel) * opts.scale;
                 float ry = (s.y - opts.midlevel) * opts.scale;
                 float rz = (s.z - opts.midlevel) * opts.scale;
-                d = weldT[vi] * rx + weldB[vi] * ry + weldN[vi] * rz;
+                d = weldT[vi] * rx + weldB[vi] * ry + Vec3f(weldN[vi]) * rz;
             }
             dispAccum[vi] += d;
             ++dispCount[vi];
@@ -1830,7 +1838,7 @@ void DisplaceMeshImpl(HostTriangleMesh* mesh, const DisplacementOptions& opts,
     if (opts.recomputeNormals) {
         std::vector<Normal3f> faceNormals(nTris, Normal3f(0.0f, 1.0f, 0.0f));
         std::vector<float> faceArea2(nTris, 0.0f);
-        std::vector<Vec3f> smoothAcc(nV, Vec3f(0.0f));
+        std::vector<Normal3f> smoothAcc(nV, Normal3f(0.0f));
         std::vector<std::vector<std::pair<uint32_t, uint32_t>>> vertInc(nV);
 
         for (size_t i = 0u; i < nTris; ++i) {
@@ -1863,7 +1871,7 @@ void DisplaceMeshImpl(HostTriangleMesh* mesh, const DisplacementOptions& opts,
                 if (vertHadHardEdge[vi] == 0u) {
                     outN[c] = newSmoothN[vi];
                 } else {
-                    Vec3f acc(0.0f);
+                    Normal3f acc(0.0f);
                     const Normal3f& refOrig = origNormals[i][c];
                     for (const auto& pair : vertInc[vi]) {
                         if (Dot(origNormals[pair.first][pair.second], refOrig) >= 0.95f) {

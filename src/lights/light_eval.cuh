@@ -210,7 +210,7 @@ PBRT_HD bool IntersectAnalyticLight(const Ray& ray, const GpuPunctualLight& pl,
         float t = (t0 > 1e-4f && t0 < ray.tMax) ? t0 : ((t1 > 1e-4f && t1 < ray.tMax) ? t1 : -1.0f);
         if (t <= 1e-4f || t >= ray.tMax) return false;
         Point3f pHit = ray.o + t * ray.d;
-        Normal3f n = Normalize(pHit - pl.position);
+        Normal3f n = Normal3f(Normalize(pHit - pl.position));
         float phi = atan2f(n.z, n.x);
         if (phi < 0.0f) phi += 2.0f * kPi;
         float theta = acosf(Clamp(n.y, -1.0f, 1.0f));
@@ -226,7 +226,7 @@ PBRT_HD bool IntersectAnalyticLight(const Ray& ray, const GpuPunctualLight& pl,
     if (type == PunctualLightType::kDisk) {
         float r = pl.radius;
         if (r <= 1e-5f) return false;
-        Normal3f n = (LengthSquared(pl.direction) > 1e-12f) ? Normalize(pl.direction)
+        Normal3f n = (LengthSquared(pl.direction) > 1e-12f) ? Normal3f(Normalize(pl.direction))
                                                             : Normal3f(0.0f, 1.0f, 0.0f);
         float denom = Dot(ray.d, n);
         if (fabsf(denom) <= 1e-7f) return false;
@@ -234,7 +234,7 @@ PBRT_HD bool IntersectAnalyticLight(const Ray& ray, const GpuPunctualLight& pl,
         if (t <= 1e-4f || t >= ray.tMax) return false;
         Point3f pHit = ray.o + t * ray.d;
         Vec3f off = pHit - pl.position;
-        off -= n * Dot(off, n);
+        off -= Vec3f(n) * Dot(off, n);
         if (LengthSquared(off) > r * r) return false;
         Frame f = Frame::FromZ(n);
         if (outHit != nullptr) {
@@ -584,7 +584,7 @@ PBRT_HD RectQuadSolidAngleSetup SetupRectQuadSolidAngle(const GpuPunctualLight& 
     Point3f origin = light.position;
     Vec3f eU = light.edgeU;
     Vec3f eV = light.edgeV;
-    Vec3f az = QuadLightNormal(light);
+    Vec3f az = Vec3f(QuadLightNormal(light));
     float z0Signed = Dot(origin - p, az);
     if (fabsf(z0Signed) <= 1e-5f) return s;
     if (z0Signed > 0.0f) {
@@ -682,7 +682,7 @@ PBRT_HD float AnalyticLightSolidAnglePdf(const GpuPunctualLight& light, const Po
         float eyLen = Length(light.edgeV);
         if (exLen <= 1e-5f || eyLen <= 1e-5f) return 0.0f;
 
-        Vec3f az = QuadLightNormal(light);
+        Vec3f az = Vec3f(QuadLightNormal(light));
         float z0Signed = Dot(light.position - p, az);
         if (fabsf(z0Signed) <= 1e-5f) return 0.0f;
         if (z0Signed > 0.0f && (light.flags & kPunctualFlagDoubleSided) == 0u) return 0.0f;
@@ -982,7 +982,7 @@ PBRT_HD_NOINLINE PunctualSampleResult SampleAnalyticAreaLightDist(
         }
 
         // Sheared parallelogram: exact 2-triangle Arvo spherical-triangle solid-angle sampling
-        Vec3f az = QuadLightNormal(light);
+        Vec3f az = Vec3f(QuadLightNormal(light));
         float z0Signed = Dot(light.position - p, az);
         if (fabsf(z0Signed) <= 1e-5f) return res;
         if (z0Signed > 0.0f) {
@@ -1127,7 +1127,7 @@ PBRT_HD LightSampleResult SampleLightBVH(
     LightSampleResult res;
     if (nodes == nullptr || nodeCount == 0u) return res;
 
-    Point3f bvhOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, n) : p;
+    Point3f bvhOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, Vec3f(n)) : p;
     uint32_t nodeIdx = 0u;
     float pmf = 1.0f;
     float u = Clamp(uSelect, 0.0f, 0.999999f);
@@ -1165,7 +1165,7 @@ PBRT_HD LightSampleResult SampleLightBVH(
         res.lightPoint = ps.hitPoint;
         res.lightNormal = (static_cast<PunctualLightType>(pl.type) == PunctualLightType::kQuad)
                               ? QuadLightNormal(pl)
-                              : Normalize(pl.direction);
+                              : Normal3f(Normalize(pl.direction));
         res.radiance = ps.radiance;
         res.texScale = ps.profileScale;
         res.spdId = pl.spdId;

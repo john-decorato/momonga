@@ -77,7 +77,7 @@ PBRT_D_NOINLINE void StoreBounceRayDiffDev(GpuRayDiff* __restrict__ outRayDiffs,
         return;
     }
     if ((diffFlags & kRayDiffFlagDelta) != 0u && srcRayDiffs != nullptr) {
-        Normal3f ng = DecodeOctUnit(ngOct);
+        Normal3f ng = DecodeOctNormal(ngOct);
         Vec3f wo = DecodeOctUnit(woOct);
         bool isTransmission = (diffFlags & kRayDiffFlagTransmission) != 0u;
         outRayDiffs[dstIdx] =
@@ -942,8 +942,8 @@ PBRT_D_NOINLINE float ApplySurfaceNormalAndBump(const DeviceSceneView& scene,
         bool signedNorm = (texMetaFlags & kTexMetaFlagSignedNormal) != 0u;
         Vec3f nTS = DecodeTangentNormalTexel(nTex, (mat.flags & kMatFlagNormalTwoChannel) != 0u,
                                              signedNorm, mat.normalScale);
-        Normal3f nsMapped =
-            Normalize(nFrame.x * nTS.x + (nFrame.y * bitangentSign) * nTS.y + nFrame.z * nTS.z);
+        Normal3f nsMapped = Normal3f(
+            Normalize(nFrame.x * nTS.x + (nFrame.y * bitangentSign) * nTS.y + nFrame.z * nTS.z));
         if (Dot(nsMapped, ng) * Dot(ns, ng) > 0.0f) {
             ns = nsMapped;
         }
@@ -963,8 +963,8 @@ PBRT_D_NOINLINE float ApplySurfaceNormalAndBump(const DeviceSceneView& scene,
         bool signedCoat = (coatMetaFlags & kTexMetaFlagSignedNormal) != 0u;
         Vec3f nTS = DecodeTangentNormalTexel(cTex, (mat.flags & kMatFlagNormalTwoChannel) != 0u,
                                              signedCoat, matExt->coatNormalScale);
-        Normal3f nsCoat =
-            Normalize(nFrame.x * nTS.x + (nFrame.y * bitangentSign) * nTS.y + nFrame.z * nTS.z);
+        Normal3f nsCoat = Normal3f(
+            Normalize(nFrame.x * nTS.x + (nFrame.y * bitangentSign) * nTS.y + nFrame.z * nTS.z));
         if (Dot(nsCoat, ng) * Dot(ns, ng) > 0.0f) {
             ns = Normalize(Lerp(Clamp(mat.clearcoat, 0.0f, 1.0f) * 0.5f, ns, nsCoat));
         }
@@ -981,7 +981,7 @@ PBRT_D_NOINLINE float ApplySurfaceNormalAndBump(const DeviceSceneView& scene,
         float dHdU = Clamp((hU - h0) * scale / bumpEps, -8.0f, 8.0f);
         float dHdV = Clamp((hV - h0) * scale / bumpEps, -8.0f, 8.0f);
         Normal3f nsBumped =
-            Normalize(ns - dHdU * bumpFrame.x - (dHdV * bitangentSign) * bumpFrame.y);
+            Normalize(ns - Normal3f(dHdU * bumpFrame.x + (dHdV * bitangentSign) * bumpFrame.y));
         if (Dot(nsBumped, ng) * Dot(ns, ng) > 0.0f) {
             ns = nsBumped;
         }
@@ -1383,8 +1383,8 @@ PBRT_D void ShadePrimaryShadowCatcherDev(const DeviceSceneView& scene,
     Point3f p(q.px[i], q.py[i], q.pz[i]);
     float errDist = q.errDist[i];
     Vec3f wo = DecodeOctUnit(q.woOct[i]);
-    Normal3f ng = DecodeOctUnit(q.ngOct[i]);
-    Normal3f ns = DecodeOctUnit(q.nsOct[i]);
+    Normal3f ng = DecodeOctNormal(q.ngOct[i]);
+    Normal3f ns = DecodeOctNormal(q.nsOct[i]);
     if (Dot(ng, wo) < 0.0f) ng = -ng;
     if (Dot(ns, wo) < 0.0f) ns = -ns;
 

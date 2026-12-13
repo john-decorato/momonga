@@ -239,9 +239,10 @@ PBRT_D_NOINLINE SppmResolvedHit ResolveSppmPhotonHitDev(const DeviceSceneView& s
         ng = ts.geomNormal;
     }
     Point3f p = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
-    float triScale =
-        fmaxf(MaxComponent(Abs(tg.v0)), fmaxf(MaxComponent(Abs(tg.v1)), MaxComponent(Abs(tg.v2))));
-    Vec3f pErr = Gamma(7) * (Abs(b0 * tg.v0) + Abs(b1 * tg.v1) + Abs(b2 * tg.v2));
+    float triScale = fmaxf(MaxComponent(Vec3f(Abs(tg.v0))),
+                           fmaxf(MaxComponent(Vec3f(Abs(tg.v1))), MaxComponent(Vec3f(Abs(tg.v2)))));
+    Vec3f pErr =
+        Gamma(7) * (Vec3f(Abs(b0 * tg.v0)) + Vec3f(Abs(b1 * tg.v1)) + Vec3f(Abs(b2 * tg.v2)));
     float minErr = Gamma(7) * triScale;
     pErr = Vec3f(fmaxf(pErr.x, minErr), fmaxf(pErr.y, minErr), fmaxf(pErr.z, minErr));
     Vec2f uv = b0 * ts.uv0 + b1 * ts.uv1 + b2 * ts.uv2;
@@ -309,11 +310,11 @@ PBRT_D_NOINLINE void SplatPhotonToGridDev(const DeviceSceneView& scene,
         Vec3f diff = p - vpP;
         if (LengthSquared(diff) > r * r) continue;
 
-        Normal3f vpNg = DecodeOctUnit(vp.ngOct[vpPix]);
+        Normal3f vpNg = DecodeOctNormal(vp.ngOct[vpPix]);
         if (Dot(vpNg, woPhoton) <= 0.0f) continue;
         if (Dot(vpNg, ng) <= 0.1f) continue;
 
-        Normal3f vpNs = DecodeOctUnit(vp.nsOct[vpPix]);
+        Normal3f vpNs = DecodeOctNormal(vp.nsOct[vpPix]);
         Vec3f vpWo = DecodeOctUnit(vp.woOct[vpPix]);
         uint32_t matIdFlags = vp.matIdFlags[vpPix];
         uint32_t vpMatId = matIdFlags & kMatIdMask;
@@ -457,7 +458,8 @@ PBRT_D_NOINLINE void EmitSppmLightPhotonDev(const DeviceSceneView& scene, uint32
             float b1 = bary.y;
             float b2 = 1.0f - b0 - b1;
             Point3f lp = b0 * light.v0 + b1 * light.v1 + b2 * light.v2;
-            Vec3f pErr = Gamma(7) * (Abs(b0 * light.v0) + Abs(b1 * light.v1) + Abs(b2 * light.v2));
+            Vec3f pErr = Gamma(7) * (Vec3f(Abs(b0 * light.v0)) + Vec3f(Abs(b1 * light.v1)) +
+                                     Vec3f(Abs(b2 * light.v2)));
 
             Normal3f nEmit = (LengthSquared(light.normal) > 1e-12f) ? Normalize(light.normal)
                                                                     : Normal3f(0.0f, -1.0f, 0.0f);
@@ -529,10 +531,10 @@ PBRT_D_NOINLINE void EmitSppmLightPhotonDev(const DeviceSceneView& scene, uint32
             } else if (pType == PunctualLightType::kSphere) {
                 float r = pl.radius;
                 if (r <= 1e-5f) return;
-                Normal3f nEmit = SampleUniformSphere(uPos);
+                Normal3f nEmit = Normal3f(SampleUniformSphere(uPos));
                 Frame f = Frame::FromZ(nEmit);
                 dir = Normalize(f.ToWorld(SampleCosineHemisphere(uDir)));
-                orig = pl.position + nEmit * (r * (1.0f + 1e-4f));
+                orig = pl.position + Vec3f(nEmit) * (r * (1.0f + 1e-4f));
                 if (pl.ProfileTexId() >= 0) {
                     texScale = EvalPhotometricProfile(pl, dir, scene.textures, scene.textureCount);
                 }
@@ -541,7 +543,7 @@ PBRT_D_NOINLINE void EmitSppmLightPhotonDev(const DeviceSceneView& scene, uint32
                 float r = pl.radius;
                 if (r <= 1e-5f) return;
                 Normal3f nEmit = (LengthSquared(pl.direction) > 1e-12f)
-                                     ? Normalize(pl.direction)
+                                     ? Normal3f(Normalize(pl.direction))
                                      : Normal3f(0.0f, -1.0f, 0.0f);
                 float sideScale = 1.0f;
                 if ((pl.flags & kPunctualFlagDoubleSided) != 0u) {
@@ -552,7 +554,7 @@ PBRT_D_NOINLINE void EmitSppmLightPhotonDev(const DeviceSceneView& scene, uint32
                 Vec2f diskP = SampleConcentricDisk(uPos) * r;
                 Point3f lp = pl.position + f.x * diskP.x + f.y * diskP.y;
                 dir = Normalize(f.ToWorld(SampleCosineHemisphere(uDir)));
-                orig = lp + nEmit * fmaxf(1e-4f, r * 1e-4f);
+                orig = lp + Vec3f(nEmit) * fmaxf(1e-4f, r * 1e-4f);
                 if (pl.ProfileTexId() >= 0) {
                     texScale = EvalPhotometricProfile(pl, dir, scene.textures, scene.textureCount);
                 }
@@ -569,7 +571,7 @@ PBRT_D_NOINLINE void EmitSppmLightPhotonDev(const DeviceSceneView& scene, uint32
                 Point3f lp = pl.position + uPos.x * pl.edgeU + uPos.y * pl.edgeV;
                 Frame f = Frame::FromZ(nEmit);
                 dir = Normalize(f.ToWorld(SampleCosineHemisphere(uDir)));
-                orig = lp + nEmit * fmaxf(1e-4f, sqrtf(area) * 1e-4f);
+                orig = lp + Vec3f(nEmit) * fmaxf(1e-4f, sqrtf(area) * 1e-4f);
                 if (pl.ProfileTexId() >= 0) {
                     texScale = EvalQuadProfileTex(pl, lp, scene.textures, scene.textureCount);
                 }
@@ -707,8 +709,8 @@ __global__ __launch_bounds__(128, 2) void EvalSppmEyePassKernel(
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         uint32_t pix = q.pixelIdx[i];
         Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        Normal3f ng = DecodeOctUnit(q.ngOct[i]);
-        Normal3f ns = DecodeOctUnit(q.nsOct[i]);
+        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
+        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
         uint32_t matIdFlags = q.matIdFlags[i];
         uint32_t matId = matIdFlags & kMatIdMask;
         bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;

@@ -60,9 +60,9 @@ PBRT_D_NOINLINE float EvalAlphaTestProceduralDev(
     const GpuMotionResources* motionRes, float rayTime, uint32_t instIdx, uint32_t tIdx,
     uint32_t matId, float b1, float b2, uint32_t threadSlot, float fallbackOpacity) {
     const TriShading& ts = triShading[tIdx];
-    const Vec3f v0 = triGeom[tIdx].v0;
-    const Vec3f v1 = triGeom[tIdx].v1;
-    const Vec3f v2 = triGeom[tIdx].v2;
+    const Point3f v0 = triGeom[tIdx].v0;
+    const Point3f v1 = triGeom[tIdx].v1;
+    const Point3f v2 = triGeom[tIdx].v2;
     const Normal3f objNg = ts.geomNormal;
     float b0 = 1.0f - b1 - b2;
     Point3f pref = b0 * v0 + b1 * v1 + b2 * v2;
@@ -192,15 +192,15 @@ PBRT_D bool PassesAlphaMaskTest(uint32_t tIdx, float b1, float b2, const AlphaTe
 }
 
 #if defined(__CUDA_ARCH__)
-PBRT_D void LoadTriGeomLdg(const TriGeom* __restrict__ triGeom, uint32_t triIdx, Vec3f& v0,
-                           Vec3f& v1, Vec3f& v2, uint32_t& triFlags) {
+PBRT_D void LoadTriGeomLdg(const TriGeom* __restrict__ triGeom, uint32_t triIdx, Point3f& v0,
+                           Point3f& v1, Point3f& v2, uint32_t& triFlags) {
     const float4* ptr = reinterpret_cast<const float4*>(triGeom + triIdx);
     float4 f0 = __ldg(ptr + 0);
     float4 f1 = __ldg(ptr + 1);
     float4 f2 = __ldg(ptr + 2);
-    v0 = Vec3f(f0.x, f0.y, f0.z);
-    v1 = Vec3f(f1.x, f1.y, f1.z);
-    v2 = Vec3f(f2.x, f2.y, f2.z);
+    v0 = Point3f(f0.x, f0.y, f0.z);
+    v1 = Point3f(f1.x, f1.y, f1.z);
+    v2 = Point3f(f2.x, f2.y, f2.z);
     triFlags = __float_as_uint(f1.w);
 }
 
@@ -246,8 +246,9 @@ PBRT_HD_NOINLINE void WatertightEdgeTieDouble(const Vec3f& p0t, const Vec3f& p1t
 }
 
 PBRT_HD bool IntersectTriangleWatertightPrecomputed(const Ray& ray, const WatertightRay& wray,
-                                                    const Vec3f& v0, const Vec3f& v1,
-                                                    const Vec3f& v2, uint32_t triIdx, RayHit* hit) {
+                                                    const Point3f& v0, const Point3f& v1,
+                                                    const Point3f& v2, uint32_t triIdx,
+                                                    RayHit* hit) {
     Vec3f p0t = Permute(v0 - ray.o, wray.kx, wray.ky, wray.kz);
     Vec3f p1t = Permute(v1 - ray.o, wray.kx, wray.ky, wray.kz);
     Vec3f p2t = Permute(v2 - ray.o, wray.kx, wray.ky, wray.kz);
@@ -309,7 +310,7 @@ PBRT_HD bool IntersectTriangleWatertightPrecomputed(const Ray& ray, const Watert
     }
 
     if (hit != nullptr) {
-        Vec3f xAbsSum = Abs(b0 * v0) + Abs(b1 * v1) + Abs(b2 * v2);
+        Vec3f xAbsSum = Vec3f(Abs(b0 * v0)) + Vec3f(Abs(b1 * v1)) + Vec3f(Abs(b2 * v2));
         hit->t = t;
         hit->u = b1;
         hit->v = b2;
@@ -586,7 +587,7 @@ template <bool kTwoLevel>
 PBRT_D void LoadTriVertsWithMotion(const TriGeom* __restrict__ triGeom,
                                    const TriGeomMotion* __restrict__ triMotion,
                                    const GpuMotionResources* __restrict__ motionRes, uint32_t tIdx,
-                                   float rayTime, Vec3f& v0, Vec3f& v1, Vec3f& v2,
+                                   float rayTime, Point3f& v0, Point3f& v1, Point3f& v2,
                                    uint32_t& triFlags) {
 #if defined(__CUDA_ARCH__)
     LoadTriGeomLdg(triGeom, tIdx, v0, v1, v2, triFlags);
@@ -784,9 +785,9 @@ PBRT_D std::conditional_t<kAnyHit, bool, RayHit> TraverseCWBVHCore(
                             if (hitObjId != filterObjId) continue;
                         }
                     }
-                    Vec3f v0;
-                    Vec3f v1;
-                    Vec3f v2;
+                    Point3f v0;
+                    Point3f v1;
+                    Point3f v2;
                     uint32_t triFlags = kTriFlagNone;
                     LoadTriVertsWithMotion<kTwoLevel>(triGeom, triMotion, motionRes, tIdx, rayTime,
                                                       v0, v1, v2, triFlags);

@@ -117,7 +117,7 @@ PBRT_HD Vec3f EvalManifoldRawResidual(const Point3f& xDiff, const Point3f& xLigh
                                       bool isMirror) {
     Vec3f h = ComputeManifoldHalfVecRaw(xDiff, xLight, isDirectional, lightDir, xSpec, nSpec,
                                         etaGlass, isMirror);
-    return h - Dot(nSpec, h) * nSpec;
+    return h - Dot(nSpec, h) * Vec3f(nSpec);
 }
 
 // Half-vector residual in tangent plane (Zeltner et al. 2020)
@@ -235,7 +235,7 @@ inline
                                 isMirror, &hU, nullptr, nullptr, nullptr)) {
         return false;
     }
-    Vec3f dU = hU - nU;
+    Vec3f dU = hU - Vec3f(nU);
 
     float wV = 1.0f - u - (v + kEps);
     Point3f pV = wV * tg.v0 + u * tg.v1 + (v + kEps) * tg.v2;
@@ -245,7 +245,7 @@ inline
                                 isMirror, &hV, nullptr, nullptr, nullptr)) {
         return false;
     }
-    Vec3f dV = hV - nV;
+    Vec3f dV = hV - Vec3f(nV);
 
     float j00 = (Dot(f0.x, dU) - c.x) * (1.0f / kEps);
     float j10 = (Dot(f0.y, dU) - c.y) * (1.0f / kEps);
@@ -293,16 +293,16 @@ inline
         Normal3f n(0.0f, 1.0f, 0.0f);
         if (isMirror) {
             Vec3f sum = dirDiff + dirLight;
-            n = (LengthSquared(sum) > 1e-10f) ? Normalize(sum) : dirDiff;
+            n = Normal3f((LengthSquared(sum) > 1e-10f) ? Normalize(sum) : dirDiff);
         } else {
-            n = (seedIdx == 0) ? dirDiff : dirLight;
+            n = Normal3f((seedIdx == 0) ? dirDiff : dirLight);
         }
 
         bool converged = false;
         Vec2f lastC(10.0f);
 
         for (int it = 0; it < kMaxIters; ++it) {
-            Point3f p = sp.center + r * n;
+            Point3f p = sp.center + r * Vec3f(n);
             Vec3f r0 = EvalManifoldRawResidual(xDiff, xLight, isDirectional, lightDir, p, n,
                                                specMat.eta, isMirror);
             Frame f = Frame::FromZ(n);
@@ -313,13 +313,13 @@ inline
                 break;
             }
 
-            Normal3f nU = Normalize(n + kEps * f.x);
-            Point3f pU = sp.center + r * nU;
+            Normal3f nU = Normalize(n + Normal3f(kEps * f.x));
+            Point3f pU = sp.center + r * Vec3f(nU);
             Vec3f rU = EvalManifoldRawResidual(xDiff, xLight, isDirectional, lightDir, pU, nU,
                                                specMat.eta, isMirror);
 
-            Normal3f nV = Normalize(n + kEps * f.y);
-            Point3f pV = sp.center + r * nV;
+            Normal3f nV = Normalize(n + Normal3f(kEps * f.y));
+            Point3f pV = sp.center + r * Vec3f(nV);
             Vec3f rV = EvalManifoldRawResidual(xDiff, xLight, isDirectional, lightDir, pV, nV,
                                                specMat.eta, isMirror);
 
@@ -337,12 +337,12 @@ inline
             float damp = (stepAng > 0.35f) ? (0.35f / stepAng) : 1.0f;
             float angU = (duM / r) * damp;
             float angV = (dvM / r) * damp;
-            n = Normalize(n + angU * f.x + angV * f.y);
+            n = Normalize(n + Normal3f(angU * f.x + angV * f.y));
         }
 
         if (!converged && (fabsf(lastC.x) >= 2e-3f || fabsf(lastC.y) >= 2e-3f)) continue;
 
-        Point3f p = sp.center + r * n;
+        Point3f p = sp.center + r * Vec3f(n);
         Vec3f wo = Normalize(xDiff - p);
         Vec3f wi = isDirectional ? lightDir : Normalize(xLight - p);
         float cosSide = Dot(n, wo) * Dot(n, wi);
@@ -357,23 +357,23 @@ inline
         Vec2f c(Dot(f.x, hUnit), Dot(f.y, hUnit));
         if (fabsf(c.x) >= 2e-3f || fabsf(c.y) >= 2e-3f) continue;
 
-        Normal3f nU = Normalize(n + kEps * f.x);
-        Point3f pU = sp.center + r * nU;
+        Normal3f nU = Normalize(n + Normal3f(kEps * f.x));
+        Point3f pU = sp.center + r * Vec3f(nU);
         Vec3f hU(0.0f);
         if (!EvalManifoldHalfVector(xDiff, xLight, isDirectional, lightDir, pU, nU, specMat.eta,
                                     isMirror, &hU, nullptr, nullptr, nullptr)) {
             continue;
         }
-        Vec3f dU = hU - nU;
+        Vec3f dU = hU - Vec3f(nU);
 
-        Normal3f nV = Normalize(n + kEps * f.y);
-        Point3f pV = sp.center + r * nV;
+        Normal3f nV = Normalize(n + Normal3f(kEps * f.y));
+        Point3f pV = sp.center + r * Vec3f(nV);
         Vec3f hV(0.0f);
         if (!EvalManifoldHalfVector(xDiff, xLight, isDirectional, lightDir, pV, nV, specMat.eta,
                                     isMirror, &hV, nullptr, nullptr, nullptr)) {
             continue;
         }
-        Vec3f dV = hV - nV;
+        Vec3f dV = hV - Vec3f(nV);
 
         float ds = r * kEps;
         float j00 = (Dot(f.x, dU) - c.x) / ds;
@@ -558,14 +558,15 @@ inline
                 xLight = pl.position;
             } else if (chosenPunctType == PunctualLightType::kSphere) {
                 if (pl.radius <= 1e-5f) return false;
-                analyticNormal = Normalize(SampleUniformSphere(uL));
-                xLight = pl.position + pl.radius * analyticNormal;
+                Vec3f sphDir = Normalize(SampleUniformSphere(uL));
+                analyticNormal = Normal3f(sphDir);
+                xLight = pl.position + pl.radius * sphDir;
                 analyticArea = 4.0f * kPi * pl.radius * pl.radius;
                 analyticDoubleSided = false;
             } else if (chosenPunctType == PunctualLightType::kDisk) {
                 if (pl.radius <= 1e-5f) return false;
                 analyticNormal = (LengthSquared(pl.direction) > 1e-12f)
-                                     ? Normalize(pl.direction)
+                                     ? Normal3f(Normalize(pl.direction))
                                      : Normal3f(0.0f, 1.0f, 0.0f);
                 Frame df = Frame::FromZ(analyticNormal);
                 Vec2f d = SampleConcentricDisk(uL) * pl.radius;
@@ -729,7 +730,7 @@ inline
     if (!isfinite(scalarScale) || scalarScale <= 0.0f) return false;
 
     // 6. Build BOTH visibility segments (pDiff -> xSpec and xSpec -> xLight)
-    Vec3f pErrSpec = Gamma(7) * Max(Abs(xSpec), Vec3f(1.0f));
+    Vec3f pErrSpec = Gamma(7) * Max(Vec3f(Abs(xSpec)), Vec3f(1.0f));
     Point3f orig1 = OffsetRayOriginDist(pDiff, errDistDiff, ngDiff, wiDiff);
     Point3f target1 = OffsetRayOrigin(xSpec, pErrSpec, nSpec, -wiDiff);
     Vec3f seg1Vec = target1 - orig1;

@@ -687,7 +687,8 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
     NormalizeMotionTimeRange(motionDesc.timeStart, motionDesc.timeEnd, &tStart, &tEnd);
     const float tSpan = std::max(1e-8f, tEnd - tStart);
 
-    auto evalKeyTriAtTime = [&](uint32_t triIdx, float t, Vec3f* out0, Vec3f* out1, Vec3f* out2) {
+    auto evalKeyTriAtTime = [&](uint32_t triIdx, float t, Point3f* out0, Point3f* out1,
+                                Point3f* out2) {
         const auto& keys = *motionDesc.triKeyVerts;
         const uint32_t numKeys = static_cast<uint32_t>(keys.size());
         float uNorm = Clamp((t - tStart) / tSpan, 0.0f, 1.0f);
@@ -707,7 +708,7 @@ CWBVHData BuildMeshCWBVH8WithDevice(RTCDevice device, const HostTriangleMesh& me
         if (hasKeyVerts) {
             const auto& keys = *motionDesc.triKeyVerts;
             const uint32_t numKeys = static_cast<uint32_t>(keys.size());
-            Vec3f a0, a1, a2, b0, b1, b2;
+            Point3f a0, a1, a2, b0, b1, b2;
             evalKeyTriAtTime(i, tA, &a0, &a1, &a2);
             evalKeyTriAtTime(i, tB, &b0, &b1, &b2);
             b.Expand(a0);

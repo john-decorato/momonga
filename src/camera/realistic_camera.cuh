@@ -65,7 +65,7 @@ PBRT_HD bool IntersectLensInterface(const Point3f& ro, const Vec3f& rd, float zV
     if (t <= 1e-5f) return false;
 
     Point3f ph = ro + t * rd;
-    Normal3f n = Normalize((ph - center) * (1.0f / R));
+    Normal3f n = Normal3f(Normalize((ph - center) * (1.0f / R)));
     if (Dot(n, rd) > 0.0f) n = -n;
     *tHit = t;
     *nOut = n;

@@ -32,9 +32,9 @@ PBRT_D Normal3f TransformNormalCofactorDev(float m0, float m1, float m2, float m
     float det = m0 * c00 + m1 * c01 + m2 * c02;
     float sign = (det < 0.0f) ? -1.0f : 1.0f;
 
-    Vec3f res((c00 * n.x + c01 * n.y + c02 * n.z) * sign,
-              (c10 * n.x + c11 * n.y + c12 * n.z) * sign,
-              (c20 * n.x + c21 * n.y + c22 * n.z) * sign);
+    Normal3f res((c00 * n.x + c01 * n.y + c02 * n.z) * sign,
+                 (c10 * n.x + c11 * n.y + c12 * n.z) * sign,
+                 (c20 * n.x + c21 * n.y + c22 * n.z) * sign);
     float l2 = LengthSquared(res);
     return (l2 > 1e-18f) ? (res / sqrtf(l2)) : n;
 }
@@ -129,7 +129,7 @@ PBRT_D void EvalMorphTargetsDev(const GpuSkinVertex& rv, uint32_t vi, uint32_t v
         }
     }
     float nl2 = LengthSquared(nVec);
-    outNorm = (nl2 > 1e-12f) ? (nVec / sqrtf(nl2)) : rv.baseNormal;
+    outNorm = (nl2 > 1e-12f) ? Normal3f(nVec / sqrtf(nl2)) : rv.baseNormal;
 }
 
 PBRT_D void EvalNodeWorldFallbackDev(const GpuJointMatrix& nodeWorld,
@@ -358,7 +358,7 @@ __global__ __launch_bounds__(128, 4) void SkinVerticesDqsGpuKernel(
                 }
                 Vec3f nRot = qR.Rotate(nScaled);
                 float nrl2 = LengthSquared(nRot);
-                nOut = (nrl2 > 1e-12f) ? (nRot / sqrtf(nrl2)) : n;
+                nOut = (nrl2 > 1e-12f) ? Normal3f(nRot / sqrtf(nrl2)) : n;
 
                 Vec3f tScaled =
                     anyScale ? Vec3f(tVec.x * sc.x, tVec.y * sc.y, tVec.z * sc.z) : tVec;
@@ -415,7 +415,7 @@ __global__ __launch_bounds__(256, 4) void ScatterSkinnedTrianglesGpuKernel(
         Vec3f gn = Cross(p1 - p0, p2 - p0);
         float gl2 = LengthSquared(gn);
         if (gl2 > 1e-24f) {
-            ts.geomNormal = gn / sqrtf(gl2);
+            ts.geomNormal = Normal3f(gn / sqrtf(gl2));
         }
         dTriShading[permTri] = ts;
     }

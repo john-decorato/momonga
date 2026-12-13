@@ -4501,7 +4501,7 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
                               const Point3f& p2, const Point3f& p3, const Vec2f& uv0,
                               const Vec2f& uv1, const Vec2f& uv2, const Vec2f& uv3,
                               uint32_t matId) {
-        Normal3f gn = Normalize(Cross(p1 - p0, p2 - p0));
+        Normal3f gn = Normal3f(Normalize(Cross(p1 - p0, p2 - p0)));
         auto pushTri = [&](const Point3f& a, const Point3f& b, const Point3f& c, const Vec2f& ua,
                            const Vec2f& ub, const Vec2f& uc) {
             TriGeom tg{};
@@ -4865,7 +4865,7 @@ bool TestP41CropBounceRegVisGpuOracle() {
 
     auto addQuadWithObj = [](SceneData& sc, Point3f p0, Point3f p1, Point3f p2, Point3f p3,
                              uint32_t matId, uint32_t objId, int32_t lightId = -1) {
-        Normal3f n = Normalize(Cross(p1 - p0, p2 - p0));
+        Normal3f n = Normal3f(Normalize(Cross(p1 - p0, p2 - p0)));
         auto pushTri = [&](Point3f a, Point3f b, Point3f c, Vec2f uva, Vec2f uvb, Vec2f uvc) {
             TriGeom g{};
             g.v0 = a;
@@ -5014,7 +5014,7 @@ bool TestP41CropBounceRegVisGpuOracle() {
             al.v2 = tg.v2;
             Vec3f cr = Cross(tg.v1 - tg.v0, tg.v2 - tg.v0);
             al.area = 0.5f * Length(cr);
-            al.normal = Normalize(cr);
+            al.normal = Normal3f(Normalize(cr));
             al.radiance = Vec3f(4.0f, 4.0f, 4.0f);
             scGlass.areaLights.push_back(al);
         }
@@ -5234,7 +5234,7 @@ bool TestP41CropBounceRegVisGpuOracle() {
             al.v2 = tg.v2;
             Vec3f cr = Cross(tg.v1 - tg.v0, tg.v2 - tg.v0);
             al.area = 0.5f * Length(cr);
-            al.normal = Normalize(cr);
+            al.normal = Normal3f(Normalize(cr));
             al.radiance = Vec3f(5.0f, 5.0f, 5.0f);
             scArea.areaLights.push_back(al);
         }
@@ -5637,7 +5637,7 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
             al.v2 = tg.v2;
             Vec3f cr = Cross(tg.v1 - tg.v0, tg.v2 - tg.v0);
             al.area = 0.5f * Length(cr);
-            al.normal = Normalize(cr);
+            al.normal = Normal3f(Normalize(cr));
             al.radiance = Vec3f(0.0f, 0.0f, 12.0f);
             sc.areaLights.push_back(al);
         }

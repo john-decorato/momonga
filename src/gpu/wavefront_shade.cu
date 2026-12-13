@@ -44,7 +44,7 @@ PopulateRestirGBuffer(PrimaryGBuffer::View restirGb, uint32_t pix, Point3f p, fl
 }
 
 __device__ __noinline__ void RecordGuidingPathVertex(GuidingPathBuffer::View guidingPaths,
-                                                     Point3f p, Vec3f worldBoundsMin,
+                                                     Point3f p, Point3f worldBoundsMin,
                                                      Vec3f worldBoundsInvDiag, Vec3f wiWorld,
                                                      float bEnterLum, uint32_t pix,
                                                      uint32_t depth) {
@@ -107,8 +107,8 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                   GuidingPathBuffer::View guidingPaths = {}, bool enableSmsCaustics = false) {
     uint32_t pix = q.pixelIdx[i];
     Vec3f wo = DecodeOctUnit(q.woOct[i]);
-    Normal3f ng = DecodeOctUnit(q.ngOct[i]);
-    Normal3f ns = DecodeOctUnit(q.nsOct[i]);
+    Normal3f ng = DecodeOctNormal(q.ngOct[i]);
+    Normal3f ns = DecodeOctNormal(q.nsOct[i]);
     uint32_t matIdFlags = q.matIdFlags[i];
     uint32_t matId = matIdFlags & kMatIdMask;
     bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
@@ -746,8 +746,8 @@ __global__ __launch_bounds__(128, 3) void EvalSmsCausticsKernel(
         Point3f p(q.px[i], q.py[i], q.pz[i]);
         float errDist = q.errDist[i];
         Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        Normal3f ng = DecodeOctUnit(q.ngOct[i]);
-        Normal3f ns = DecodeOctUnit(q.nsOct[i]);
+        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
+        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
         if (Dot(ng, wo) < 0.0f) ng = -ng;
         if (Dot(ns, wo) < 0.0f) ns = -ns;
 
@@ -953,9 +953,9 @@ __global__ __launch_bounds__(128, 2) void EvalProceduralShadersKernel(DeviceScen
             ProcShaderHitCtx ctx{};
             ctx.p = Point3f(q.px[i], q.py[i], q.pz[i]);
             ctx.pref = ctx.p;
-            ctx.ng = DecodeOctUnit(q.ngOct[i]);
+            ctx.ng = DecodeOctNormal(q.ngOct[i]);
             ctx.objNg = ctx.ng;
-            ctx.ns = DecodeOctUnit(q.nsOct[i]);
+            ctx.ns = DecodeOctNormal(q.nsOct[i]);
             ctx.wo = DecodeOctUnit(q.woOct[i]);
             ctx.uv = Vec2f(q.uvX[i], q.uvY[i]);
             ctx.uv1 = ctx.uv;

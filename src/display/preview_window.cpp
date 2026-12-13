@@ -12,9 +12,15 @@
 #include "lights/env_map.hpp"
 #include "scene/scene_loader.hpp"
 
+#ifdef _WIN32
 #include <windows.h>
+#endif
 
 #include <GLFW/glfw3.h>
+#ifndef APIENTRY
+#define APIENTRY
+#endif
+
 #include <cuda_gl_interop.h>
 #include <cuda_runtime.h>
 #include <imgui.h>
@@ -25,6 +31,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdio>
 #include <deque>
 #include <mutex>
@@ -674,7 +681,7 @@ struct SubdivSourceGeometry {
     std::vector<GpuMaterialSpectral> materialSpectral;
     std::vector<TriGeomMotion> triMotion;
     std::vector<TriNormalMotion> triNormalMotion;
-    std::vector<std::vector<Vec3f>> triKeyVerts;
+    std::vector<std::vector<Point3f>> triKeyVerts;
     std::vector<std::vector<Normal3f>> triKeyNormals;
     std::vector<std::vector<TriGeomMotion>> blasTriMotion;
     std::vector<std::vector<TriNormalMotion>> blasTriNormalMotion;

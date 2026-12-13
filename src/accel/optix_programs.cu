@@ -181,7 +181,8 @@ extern "C" __global__ void __raygen__closest_hit() {
             tg.v1 = mv.v1;
             tg.v2 = mv.v2;
         }
-        objPError = Gamma(7) * (Abs(b0 * tg.v0) + Abs(b1 * tg.v1) + Abs(b2 * tg.v2));
+        objPError =
+            Gamma(7) * (Vec3f(Abs(b0 * tg.v0)) + Vec3f(Abs(b1 * tg.v1)) + Vec3f(Abs(b2 * tg.v2)));
         if (params.twoLevel != 0u && instIdx != 0xFFFFFFFFu && params.scene.instances != nullptr) {
             uint32_t canonicalInstId = params.scene.instances[instIdx].instanceId;
             if (InstanceHasMotionKeys(params.scene.motionRes, canonicalInstId)) {
@@ -191,7 +192,7 @@ extern "C" __global__ void __raygen__closest_hit() {
                 Point3f pObj = b0 * tg.v0 + b1 * tg.v1 + b2 * tg.v2;
                 Point3f pRay = ray.o + hitT * ray.d;
                 Point3f pRayObj = TransformPoint3x4(w2o, pRay);
-                objPError += Abs(pRayObj - pObj) + Gamma(7) * Abs(pRayObj);
+                objPError += Abs(pRayObj - pObj) + Gamma(7) * Vec3f(Abs(pRayObj));
             }
         }
     }

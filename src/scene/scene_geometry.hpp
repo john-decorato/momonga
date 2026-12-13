@@ -14,7 +14,7 @@ inline constexpr float kMinTriangleArea2Sq = 1e-30f;
 inline constexpr double kMinTriangleArea2 = 1e-15;
 
 inline bool ComputeTriangleGeomNormal(const Point3f& v0, const Point3f& v1, const Point3f& v2,
-                                      Vec3f* outUnitNormal, float* outArea2 = nullptr) {
+                                      Normal3f* outUnitNormal, float* outArea2 = nullptr) {
     Vec3f e1 = v1 - v0;
     Vec3f e2 = v2 - v0;
     Vec3f cross32 = Cross(e1, e2);
@@ -22,7 +22,7 @@ inline bool ComputeTriangleGeomNormal(const Point3f& v0, const Point3f& v1, cons
     if (len2 >= 1e-12f && std::isfinite(len2)) {
         float area2 = std::sqrt(len2);
         if (outUnitNormal != nullptr) {
-            *outUnitNormal = cross32 / area2;
+            *outUnitNormal = Normal3f(cross32 / area2);
         }
         if (outArea2 != nullptr) {
             *outArea2 = area2;
@@ -48,8 +48,8 @@ inline bool ComputeTriangleGeomNormal(const Point3f& v0, const Point3f& v1, cons
         return false;
     }
     double inv = 1.0 / area2d;
-    Vec3f unitN(static_cast<float>(cx * inv), static_cast<float>(cy * inv),
-                static_cast<float>(cz * inv));
+    Normal3f unitN(static_cast<float>(cx * inv), static_cast<float>(cy * inv),
+                   static_cast<float>(cz * inv));
     if (!std::isfinite(unitN.x) || !std::isfinite(unitN.y) || !std::isfinite(unitN.z)) {
         return false;
     }

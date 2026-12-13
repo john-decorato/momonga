@@ -130,7 +130,7 @@ void SceneResource::UploadMotionResources(const SceneData& scene,
     if (hasFlatKeyVerts) {
         const uint32_t numKeys = static_cast<uint32_t>(scene.triKeyVerts.size());
         const size_t vertsPerKey = static_cast<size_t>(origTriCount) * 3u;
-        std::vector<Vec3f> packedVerts(static_cast<size_t>(numKeys) * vertsPerKey);
+        std::vector<Point3f> packedVerts(static_cast<size_t>(numKeys) * vertsPerKey);
         for (uint32_t k = 0u; k < numKeys; ++k) {
             std::copy(scene.triKeyVerts[k].begin(), scene.triKeyVerts[k].end(),
                       packedVerts.begin() +
@@ -885,7 +885,7 @@ AnimEvalDirtyFlags SceneResource::SkinAndRefitMeshGPU(SceneData& scene, float ti
                 if (jointCount > 0u) {
                     bc.hJointDqs.resize(jointCount);
                     for (uint32_t j = 0u; j < jointCount; ++j) {
-                        bc.hJointDqs[j] = PackGpuJointDualQuatFrom3x4(eb.jointMats[j].m.data());
+                        bc.hJointDqs[j] = PackGpuJointDualQuatFrom3x4(eb.jointMats[j].Data());
                     }
                     if (bc.dJointDqs.Size() < jointCount) {
                         bc.dJointDqs.Resize(jointCount);
@@ -1016,12 +1016,12 @@ void SceneResource::ExpandSceneAreaLights(const SceneData& scene,
         Point3f wv0 = xf.TransformPoint(tg.v0);
         Point3f wv1 = xf.TransformPoint(tg.v1);
         Point3f wv2 = xf.TransformPoint(tg.v2);
-        Vec3f geomN;
+        Normal3f geomN;
         float area2 = 0.0f;
         const bool validGeom = ComputeTriangleGeomNormal(wv0, wv1, wv2, &geomN, &area2);
         float area = validGeom ? (0.5f * area2) : 0.0f;
         Normal3f wNorm =
-            validGeom ? geomN : Normalize(TransformNormalInvT3x4(inv.m.data(), ts.geomNormal));
+            validGeom ? geomN : Normalize(TransformNormalInvT3x4(inv.Data(), ts.geomNormal));
         if (flipDet && validGeom) {
             wNorm = -wNorm;
         }

@@ -8,13 +8,37 @@ import re
 from pathlib import Path
 
 
+def _min_ptx_version_for_target(ptx_text: str) -> tuple[int, int]:
+    m = re.search(r"^\.target\s+sm_(\d+)([af]?)\b", ptx_text, flags=re.MULTILINE)
+    if not m:
+        return (0, 0)
+    sm = int(m.group(1))
+    suffix = m.group(2)
+    if sm >= 120:
+        return (8, 7)
+    if sm >= 100:
+        return (8, 6)
+    if sm >= 90:
+        return (8, 0) if suffix == "a" else (7, 8)
+    if sm >= 89:
+        return (7, 8)
+    if sm >= 86:
+        return (7, 1)
+    if sm >= 80:
+        return (7, 0)
+    if sm >= 75:
+        return (6, 3)
+    return (0, 0)
+
+
 def clamp_ptx_version(ptx_text: str, max_ver: str) -> bytes:
     max_maj, max_min = (int(part) for part in max_ver.split("."))
+    eff_maj, eff_min = max((max_maj, max_min), _min_ptx_version_for_target(ptx_text))
 
     def _replace(match: re.Match[str]) -> str:
         maj, min_ = int(match.group(2)), int(match.group(3))
-        if (maj, min_) > (max_maj, max_min):
-            return f"{match.group(1)}{max_maj}.{max_min}"
+        if (maj, min_) > (eff_maj, eff_min):
+            return f"{match.group(1)}{eff_maj}.{eff_min}"
         return match.group(0)
 
     clamped = re.sub(r"^(\.version\s+)(\d+)\.(\d+)", _replace, ptx_text, count=1, flags=re.MULTILINE)

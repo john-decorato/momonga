@@ -124,7 +124,7 @@ uint64_t ComputeSceneAccelFingerprint(const SceneAccelBuildInputs& inputs) {
     const std::vector<GpuPunctualLight>* punctualLights = inputs.punctualLights;
     const std::vector<TriGeomMotion>* triMotion = accel.flatMotion.triMotion;
     const std::vector<TriNormalMotion>* triNormalMotion = accel.flatMotion.triNormalMotion;
-    const std::vector<std::vector<Vec3f>>* triKeyVerts = accel.flatMotion.triKeyVerts;
+    const std::vector<std::vector<Point3f>>* triKeyVerts = accel.flatMotion.triKeyVerts;
     const std::vector<std::vector<Normal3f>>* triKeyNormals = inputs.triKeyNormals;
     const float motionTimeStart =
         accel.IsTwoLevel() ? accel.twoLevelMotion.timeStart : accel.flatMotion.timeStart;

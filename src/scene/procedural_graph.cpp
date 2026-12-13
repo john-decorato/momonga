@@ -206,7 +206,7 @@ float TraceVertexAoEmbree(RTCScene rtcScene, const Point3f& vCorner, const Point
         nShade = -nShade;
     }
     const float eps = std::max(1e-4f, aoRadius * 5e-4f);
-    const Point3f origin = Lerp(0.015f, vCorner, centroid) + nFace * eps;
+    const Point3f origin = Lerp(0.015f, vCorner, centroid) + Vec3f(nFace) * eps;
     const Frame frame = Frame::FromZ(nShade);
 
     constexpr uint32_t kAoSamples = 32u;
@@ -221,7 +221,7 @@ float TraceVertexAoEmbree(RTCScene rtcScene, const Point3f& vCorner, const Point
         Vec3f dirLocal = SampleCosineHemisphere(Vec2f(u0, u1));
         Vec3f dirWorld = Normalize(frame.ToWorld(dirLocal));
         if (Dot(dirWorld, nFace) <= 1e-4f) {
-            dirWorld = Normalize(dirWorld - nFace * (2.0f * Dot(dirWorld, nFace)));
+            dirWorld = Normalize(dirWorld - Vec3f(nFace) * (2.0f * Dot(dirWorld, nFace)));
         }
         RTCRay ray{};
         ray.org_x = origin.x;
@@ -293,7 +293,7 @@ void BakeMeshTriangleAoList(RTCScene rtcScene, const HostTriangleMesh& mesh,
         if (LengthSquared(rawCross) <= 1e-16f) {
             continue;
         }
-        Normal3f faceN = Normalize(rawCross);
+        Normal3f faceN = Normal3f(Normalize(rawCross));
         if (flipWinding) {
             faceN = -faceN;
         }

@@ -1298,7 +1298,7 @@ bool ExtractMeshPolyAndMat(const lusd::UsdPrim& prim, double t, UsdMaterialResol
             if (nPv.valid) {
                 const size_t ni = nPv.Lookup(f, rc, vi) * 3u;
                 poly.fvNormals.push_back(
-                    SafeNormalize(Vec3f(nPv.raw[ni], nPv.raw[ni + 1u], nPv.raw[ni + 2u])));
+                    SafeNormalize(Normal3f(nPv.raw[ni], nPv.raw[ni + 1u], nPv.raw[ni + 2u])));
             }
             if (uv0Pv.valid) {
                 const size_t ui = uv0Pv.Lookup(f, rc, vi) * 2u;
@@ -1414,9 +1414,11 @@ HostPolyMesh BuildPrimGeometryPoly(const lusd::UsdPrim& prim, const std::string&
                                    {{1, 0, 0}, {0, 0, -1}}, {{-1, 0, 0}, {0, 0, 1}},
                                    {{0, 1, 0}, {1, 0, 0}},  {{0, -1, 0}, {1, 0, 0}}};
         for (const auto& f : faces) {
-            const Vec3f n = f[0], u = f[1], v = Cross(n, u), c = n * h;
+            const Vec3f n = f[0], u = f[1], v = Cross(n, u);
+            const Point3f c(n * h);
+            const Normal3f nn(n);
             addPoly({c - u * h - v * h, c + u * h - v * h, c + u * h + v * h, c - u * h + v * h},
-                    {n, n, n, n}, {{0, 0}, {1, 0}, {1, 1}, {0, 1}});
+                    {nn, nn, nn, nn}, {{0, 0}, {1, 0}, {1, 1}, {0, 1}});
         }
     } else if (pType == "Sphere") {
         float r = 1.0f;
@@ -1431,7 +1433,10 @@ HostPolyMesh BuildPrimGeometryPoly(const lusd::UsdPrim& prim, const std::string&
             }
         }
         const uint32_t st = static_cast<uint32_t>(kSl + 1);
-        auto nAt = [&](uint32_t i) { return Normalize(poly.positions[i]); };
+        auto nAt = [&](uint32_t i) -> Normal3f {
+            const Point3f& p = poly.positions[i];
+            return Normalize(Normal3f(p.x, p.y, p.z));
+        };
         for (int iy = 0; iy < kSt; ++iy) {
             const float v0 = 1.0f - static_cast<float>(iy) / kSt,
                         v1 = 1.0f - static_cast<float>(iy + 1) / kSt;
@@ -1454,25 +1459,25 @@ HostPolyMesh BuildPrimGeometryPoly(const lusd::UsdPrim& prim, const std::string&
         ReadAttr(prim, {"axis"}, &ax);
         const float hh = 0.5f * h;
         constexpr int kSegs = 24;
-        const Point3f botC = AxisMap(ax, 0, 0, -hh), topC = AxisMap(ax, 0, 0, hh);
-        const Normal3f botN = AxisMap(ax, 0, 0, -1), topN = AxisMap(ax, 0, 0, 1);
+        const Point3f botC(AxisMap(ax, 0, 0, -hh)), topC(AxisMap(ax, 0, 0, hh));
+        const Normal3f botN(AxisMap(ax, 0, 0, -1)), topN(AxisMap(ax, 0, 0, 1));
         for (int i = 0; i < kSegs; ++i) {
             const float u0 = static_cast<float>(i) / kSegs, u1 = static_cast<float>(i + 1) / kSegs;
             const float c0 = std::cos(u0 * 2.0f * kPi), s0 = std::sin(u0 * 2.0f * kPi),
                         c1 = std::cos(u1 * 2.0f * kPi), s1 = std::sin(u1 * 2.0f * kPi);
-            const Point3f b0 = AxisMap(ax, r * c0, r * s0, -hh),
-                          b1 = AxisMap(ax, r * c1, r * s1, -hh);
+            const Point3f b0(AxisMap(ax, r * c0, r * s0, -hh)),
+                b1(AxisMap(ax, r * c1, r * s1, -hh));
             addPoly({botC, b1, b0}, {botN, botN, botN}, {{0.5f, 0.5f}, {0.5f, 0.5f}, {0.5f, 0.5f}});
             if (pType == "Cylinder") {
-                const Point3f t0 = AxisMap(ax, r * c0, r * s0, hh),
-                              t1 = AxisMap(ax, r * c1, r * s1, hh);
+                const Point3f t0(AxisMap(ax, r * c0, r * s0, hh)),
+                    t1(AxisMap(ax, r * c1, r * s1, hh));
                 addPoly({topC, t0, t1}, {topN, topN, topN},
                         {{0.5f, 0.5f}, {0.5f, 0.5f}, {0.5f, 0.5f}});
-                const Normal3f n0 = AxisMap(ax, c0, s0, 0), n1 = AxisMap(ax, c1, s1, 0);
+                const Normal3f n0(AxisMap(ax, c0, s0, 0)), n1(AxisMap(ax, c1, s1, 0));
                 addPoly({b0, b1, t1, t0}, {n0, n1, n1, n0}, {{u0, 0}, {u1, 0}, {u1, 1}, {u0, 1}});
             } else {
-                const Normal3f n0 = Normalize(AxisMap(ax, c0 * h, s0 * h, r)),
-                               n1 = Normalize(AxisMap(ax, c1 * h, s1 * h, r));
+                const Normal3f n0 = Normalize(Normal3f(AxisMap(ax, c0 * h, s0 * h, r))),
+                               n1 = Normalize(Normal3f(AxisMap(ax, c1 * h, s1 * h, r)));
                 addPoly({b0, b1, topC}, {n0, n1, Normalize(n0 + n1)}, {{0, 0}, {1, 0}, {0.5f, 1}});
             }
         }
@@ -1742,7 +1747,7 @@ private:
         }
         if (!stable || keys.size() < 2u) return;
 
-        AnimMeshRec rec{triStart, keys.size(), std::vector<std::vector<Vec3f>>(keys.size()),
+        AnimMeshRec rec{triStart, keys.size(), std::vector<std::vector<Point3f>>(keys.size()),
                         std::vector<std::vector<Normal3f>>(keys.size())};
         for (size_t k = 0u; k < keys.size(); ++k) {
             rec.keyV[k].reserve(emitted * 3u);
@@ -2115,7 +2120,8 @@ private:
             size_t maxK = 2u;
             for (const AnimMeshRec& r : animMeshRecs_)
                 maxK = std::max(maxK, r.keyCount);
-            std::vector<Vec3f> baseV, baseN;
+            std::vector<Point3f> baseV;
+            std::vector<Normal3f> baseN;
             baseV.reserve(nTris * 3u);
             baseN.reserve(nTris * 3u);
             for (size_t i = 0u; i < nTris; ++i) {
@@ -2172,7 +2178,7 @@ private:
 
     struct AnimMeshRec {
         size_t triStart = 0u, keyCount = 0u;
-        std::vector<std::vector<Vec3f>> keyV;
+        std::vector<std::vector<Point3f>> keyV;
         std::vector<std::vector<Normal3f>> keyN;
     };
     struct AnimInstRec {

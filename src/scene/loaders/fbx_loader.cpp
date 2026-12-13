@@ -403,7 +403,7 @@ void EmitUfbxMeshGeometry(const ufbx_mesh* mesh, const ufbx_node* matNode, const
                                         triIdx[base + (detNeg ? 1u : 2u)]};
                 Point3f v[3];
                 for (int c = 0; c < 3; ++c) {
-                    const Point3f lp = U::Vert3(mesh->vertex_position, ci[c]);
+                    const Point3f lp(U::Vert3(mesh->vertex_position, ci[c]));
                     v[c] = xform ? xform->TransformPoint(lp) : lp;
                 }
                 Normal3f geomN;
@@ -424,7 +424,7 @@ void EmitUfbxMeshGeometry(const ufbx_mesh* mesh, const ufbx_node* matNode, const
                                                      U::F(col.w));
                     }
                     if (hasN) {
-                        const Vec3f rn = U::Vert3(mesh->vertex_normal, idx);
+                        const Normal3f rn(U::Vert3(mesh->vertex_normal, idx));
                         if (LengthSquared(rn) > 1e-12f)
                             n[c] =
                                 xform ? xform->TransformNormal(Normalize(rn), invW) : Normalize(rn);

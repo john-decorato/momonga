@@ -38,7 +38,7 @@ struct HostInstanceDesc {
 struct FlatMotionBuildDesc {
     const std::vector<TriGeomMotion>* triMotion = nullptr;
     const std::vector<TriNormalMotion>* triNormalMotion = nullptr;
-    const std::vector<std::vector<Vec3f>>* triKeyVerts = nullptr;
+    const std::vector<std::vector<Point3f>>* triKeyVerts = nullptr;
     float timeStart = 0.0f;
     float timeEnd = 1.0f;
     bool allowTemporalSplits = true;

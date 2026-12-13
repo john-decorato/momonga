@@ -240,7 +240,7 @@ bool LoadPlyMesh(const std::string& path, const Mat4f& xform, uint32_t matId, co
                              norm[static_cast<size_t>(i) * 3u + 1u],
                              norm[static_cast<size_t>(i) * 3u + 2u]);
             if (LengthSquared(rawN) > 1e-12f) {
-                const Vec3f tn(
+                const Normal3f tn(
                     invXform(0, 0) * rawN.x + invXform(1, 0) * rawN.y + invXform(2, 0) * rawN.z,
                     invXform(0, 1) * rawN.x + invXform(1, 1) * rawN.y + invXform(2, 1) * rawN.z,
                     invXform(0, 2) * rawN.x + invXform(1, 2) * rawN.y + invXform(2, 2) * rawN.z);
@@ -444,7 +444,7 @@ bool LoadPlyMesh(const std::string& path, const Mat4f& xform, uint32_t matId, co
         smoothValid.assign(numVerts, 0u);
         for (uint32_t i = 0u; i < numVerts; ++i) {
             if (LengthSquared(smoothAcc[i]) > 1e-16f) {
-                smoothNorm[i] = Normalize(smoothAcc[i]);
+                smoothNorm[i] = Normal3f(Normalize(smoothAcc[i]));
                 smoothValid[i] = 1u;
             }
         }

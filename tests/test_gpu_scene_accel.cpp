@@ -2174,7 +2174,7 @@ bool TestP25MotionBlurSlerpMultiKeyAndParityOracle() {
         SceneData nrmStaticSc = nrmSc;
         nrmSc.triMotion.resize(nrmSc.mesh.geom.size());
         nrmSc.triNormalMotion.resize(nrmSc.mesh.geom.size());
-        Vec3f dn = nEnd - nStart;
+        Normal3f dn = nEnd - nStart;
         for (size_t i = 0; i < nrmSc.triNormalMotion.size(); ++i) {
             nrmSc.triNormalMotion[i].dn0 = dn;
             nrmSc.triNormalMotion[i].dn1 = dn;
@@ -2704,8 +2704,8 @@ bool TestP31ExtraPrimsAndVolScatterOracle() {
             Mat4f mEnd = Mat4f::Translate(Vec3f(-0.10f, 1.30f, 0.35f)) *
                          Mat4f::Rotate(20.0f, Vec3f(0.0f, 0.0f, 1.0f));
             GpuExtraPrimMotion mot{};
-            mot.startSrt = DecomposeAffine3x4ToSRT(mStart.m.data(), 0.0f);
-            mot.endSrt = DecomposeAffine3x4ToSRT(mEnd.m.data(), 1.0f);
+            mot.startSrt = DecomposeAffine3x4ToSRT(mStart.Data(), 0.0f);
+            mot.endSrt = DecomposeAffine3x4ToSRT(mEnd.Data(), 1.0f);
             sc.extraPrimMotion.push_back(mot);
 
             GpuAnalyticPrim ap{};
@@ -3525,7 +3525,7 @@ bool TestP31InstancingMasksOverridesAndGpuBvhOracle() {
                     Vec3f crossN = Cross(tg.v1 - tg.v0, tg.v2 - tg.v0);
                     float nLen = Length(crossN);
                     if (nLen > 1e-8f) {
-                        sc.mesh.shading[i].geomNormal = crossN / nLen;
+                        sc.mesh.shading[i].geomNormal = Normal3f(crossN / nLen);
                     }
                 }
             }
@@ -7005,6 +7005,470 @@ def Camera "OrthoCam" {
                 fbxRmse, stlRmse);
     return true;
 #endif
+}
+
+bool TestP52DeviceMathAndTransformKernel() {
+    using namespace pbrt;
+    using namespace pbrt_test_kernels;
+
+    auto maxMat4Diff = [](const Mat4f& a, const Mat4f& b) -> float {
+        float maxErr = 0.0f;
+        for (int i = 0; i < 16; ++i) {
+            maxErr = fmaxf(maxErr, fabsf(a.m[i] - b.m[i]));
+        }
+        return maxErr;
+    };
+    auto maxMat4IdentityErr = [](const Mat4f& a) -> float {
+        float maxErr = 0.0f;
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                maxErr = fmaxf(maxErr, fabsf(a(r, c) - ((r == c) ? 1.0f : 0.0f)));
+            }
+        }
+        return maxErr;
+    };
+
+    Mat4f shear;
+    shear(0, 1) = 0.5f;
+    shear(0, 2) = -0.25f;
+    shear(1, 2) = 0.3f;
+
+    Mat4f perm;
+    for (int i = 0; i < 16; ++i)
+        perm.m[i] = 0.0f;
+    perm(0, 1) = 1.0f;
+    perm(1, 2) = 1.0f;
+    perm(2, 0) = 1.0f;
+    perm(3, 3) = 1.0f;
+
+    Mat4f singDep;
+    singDep(0, 0) = 1.0f;
+    singDep(0, 1) = 2.0f;
+    singDep(0, 2) = 3.0f;
+    singDep(1, 0) = 4.0f;
+    singDep(1, 1) = 5.0f;
+    singDep(1, 2) = 6.0f;
+    singDep(2, 0) = 5.0f;
+    singDep(2, 1) = 7.0f;
+    singDep(2, 2) = 9.0f;
+
+    P52DeviceMathInputs hIn{};
+    hIn.illCondMat = Mat4f::Scale(1e-3f, 2e-3f, 5e-4f) *
+                     Mat4f::Rotate(37.0f, Vec3f(1.0f, 2.0f, 3.0f)) * shear *
+                     Mat4f::Translate(Vec3f(1e5f, -5e4f, 2e5f));
+    hIn.tinyDetMat = perm * Mat4f::Scale(1e-4f, 2e-4f, 5e-5f) * shear *
+                     Mat4f::Translate(Vec3f(1e5f, -5e4f, 2e5f));
+    hIn.singularMat = singDep;
+
+    hIn.testPoint = Point3f(17.3f, -29.7f, 11.1f);
+    hIn.testPointErrIn = Vec3f(1e-3f, 2e-3f, 1.5e-3f);
+    hIn.testVec = Vec3f(0.4f, -0.8f, 1.2f);
+    hIn.testNormal = Normalize(Normal3f(1.0f, 2.0f, -1.5f));
+    hIn.testTangent = Normalize(Vec3f(2.0f, -1.0f, 0.0f));
+
+    Ray baseRay(Point3f(1.0f, 2.0f, 3.0f), Normalize(Vec3f(0.3f, -0.4f, 0.8f)), 25.0f);
+    hIn.testRayDiff = RayDifferential(baseRay);
+    hIn.testRayDiff.hasDifferentials = true;
+    hIn.testRayDiff.rxOrigin = baseRay.o + Vec3f(0.05f, 0.0f, 0.0f);
+    hIn.testRayDiff.ryOrigin = baseRay.o + Vec3f(0.0f, 0.05f, 0.0f);
+    hIn.testRayDiff.rxDirection = Normalize(baseRay.d + Vec3f(0.02f, 0.0f, 0.0f));
+    hIn.testRayDiff.ryDirection = Normalize(baseRay.d + Vec3f(0.0f, 0.02f, 0.0f));
+    hIn.testBounds = Bounds3f(Point3f(-1.0f, -2.0f, -0.5f), Point3f(2.0f, 1.0f, 3.0f));
+
+    hIn.animStart = Transform::Translate(Vec3f(-1.0f, 0.5f, 0.0f)) *
+                    Transform::Rotate(10.0f, Vec3f(0.0f, 1.0f, 0.0f)) *
+                    Transform::Scale(1.0f, 1.5f, 0.75f);
+    hIn.animEnd = Transform::Translate(Vec3f(3.0f, -1.5f, 2.0f)) *
+                  Transform::Rotate(130.0f, Vec3f(0.0f, 1.0f, 0.0f)) *
+                  Transform::Scale(2.0f, 0.5f, 1.25f);
+    hIn.animStartTime = 0.2f;
+    hIn.animEndTime = 0.8f;
+    hIn.animEvalTime = 0.5f;
+    hIn.viewEvalTime = 0.4f;
+    hIn.viewT0 = 0.25f;
+    hIn.viewT1 = 0.75f;
+
+    std::vector<Transform> viewXforms = {
+        Transform::Translate(Vec3f(0.0f, 0.0f, 0.0f)),
+        Transform::Translate(Vec3f(1.0f, 2.0f, -1.0f)) *
+            Transform::Rotate(60.0f, Vec3f(0.0f, 0.0f, 1.0f)) *
+            Transform::Scale(1.5f, 0.75f, 1.25f),
+        Transform::Translate(Vec3f(2.0f, 0.0f, 1.5f)) *
+            Transform::Rotate(120.0f, Vec3f(0.0f, 0.0f, 1.0f)) * Transform::Scale(0.8f, 1.2f, 1.0f),
+    };
+    AnimatedTransform hostViewAnim =
+        AnimatedTransform::FromTransforms(viewXforms, hIn.viewT0, hIn.viewT1);
+
+    DeviceBuffer<P52DeviceMathInputs> dIn;
+    dIn.Upload(std::vector<P52DeviceMathInputs>{hIn});
+    DeviceBuffer<GpuDecomposedTransform> dViewKeys;
+    dViewKeys.Upload(hostViewAnim.keys);
+    DeviceBuffer<P52DeviceMathOutputs> dOut;
+    dOut.Resize(1u);
+
+    LaunchP52DeviceMathVerification(dIn.Data(), dViewKeys.Data(),
+                                    static_cast<uint32_t>(hostViewAnim.keys.size()), dOut.Data());
+    const P52DeviceMathOutputs gpu = dOut.DownloadVector()[0];
+
+    bool hostIllOk = false;
+    Mat4f hostIllInv = hIn.illCondMat.Inverse(&hostIllOk);
+    bool hostTinyOk = false;
+    Mat4f hostTinyInv = hIn.tinyDetMat.Inverse(&hostTinyOk);
+    bool hostSingOk = true;
+    Mat4f hostSingInv = hIn.singularMat.Inverse(&hostSingOk);
+
+    float gpuIllMatDiff = maxMat4Diff(gpu.illCondInv, hostIllInv);
+    float gpuIllIdErr = maxMat4IdentityErr(hIn.illCondMat * gpu.illCondInv);
+    float gpuTinyMatDiff = maxMat4Diff(gpu.tinyDetInv, hostTinyInv);
+    float gpuTinyIdErr = maxMat4IdentityErr(hIn.tinyDetMat * gpu.tinyDetInv);
+    TEST_ASSERT(hostIllOk && gpu.illCondInvertible == 1u && gpuIllMatDiff < 1e-5f &&
+                    gpuIllIdErr < 1e-5f,
+                "GPU FP64 pivoted Mat4f::Inverse ill-conditioned parity failed");
+    TEST_ASSERT(hostTinyOk && gpu.tinyDetInvertible == 1u && gpuTinyMatDiff < 1e-5f &&
+                    gpuTinyIdErr < 1e-5f,
+                "GPU FP64 pivoted Mat4f::Inverse zero-pivot tiny-det parity failed");
+    TEST_ASSERT(!hostSingOk && gpu.singularInvertible == 0u &&
+                    gpu.singularInv == Mat4f::Identity() && hostSingInv == Mat4f::Identity(),
+                "GPU Mat4f::Inverse failed singular matrix detection");
+
+    Transform hostXf = Transform::Translate(Vec3f(3.0f, -5.0f, 7.0f)) *
+                       Transform::Rotate(33.0f, Vec3f(1.0f, 2.0f, 3.0f)) *
+                       Transform::Scale(2.0f, 0.5f, 4.0f);
+    Vec3f hostPtErr;
+    Point3f hostPt = hostXf.ApplyPoint(hIn.testPoint, &hostPtErr);
+    Vec3f hostPropErr;
+    Point3f hostPropPt = hostXf.ApplyPoint(hIn.testPoint, hIn.testPointErrIn, &hostPropErr);
+    Vec3f hostVec = hostXf(hIn.testVec);
+    Normal3f hostNorm = hostXf(hIn.testNormal);
+    RayDifferential hostRd = hostXf(hIn.testRayDiff);
+    Bounds3f hostBounds = hostXf(hIn.testBounds);
+    Transform hostLook = Transform::LookAt(Point3f(3.0f, 4.0f, 5.0f), Point3f(0.0f, 1.0f, -2.0f),
+                                           Vec3f(0.0f, 1.0f, 0.0f));
+    Transform hostOrtho = Transform::Orthographic(2.0f, 102.0f);
+    Transform hostPersp = Transform::Perspective(90.0f, 1.0f, 101.0f);
+    Point3f hostLookT = hostLook(Point3f(0.0f, 1.0f, -2.0f));
+    Point3f hostOrthoMid = hostOrtho(Point3f(3.0f, -4.0f, 52.0f));
+    Point3f hostPerspRt = hostPersp.Inverse()(hostPersp(Point3f(1.5f, -0.8f, 10.0f)));
+
+    float xfMatParityErr = fmaxf(maxMat4Diff(gpu.composedXf.m, hostXf.m),
+                                 maxMat4Diff(gpu.composedXf.mInv, hostXf.mInv));
+    TEST_ASSERT(xfMatParityErr < 1e-5f && gpu.transformFlagsMask == 63u,
+                "GPU Transform matrix/inverse or flags parity mismatch");
+    TEST_ASSERT(Length(gpu.ptOut - hostPt) < 1e-5f && Length(gpu.ptErrOut - hostPtErr) < 1e-6f &&
+                    Length(gpu.ptPropOut - hostPropPt) < 1e-5f &&
+                    Length(gpu.ptPropErrOut - hostPropErr) < 1e-6f &&
+                    Length(gpu.vecOut - hostVec) < 1e-5f &&
+                    Length(Vec3f(gpu.normOut - hostNorm)) < 1e-5f &&
+                    fabsf(gpu.normTangentDot) < 1e-5f,
+                "GPU Transform Point/Error/Vec/Normal parity failed");
+    TEST_ASSERT(gpu.rayDiffOut.hasDifferentials == hostRd.hasDifferentials &&
+                    Length(gpu.rayDiffOut.o - hostRd.o) < 1e-5f &&
+                    Length(gpu.rayDiffOut.d - hostRd.d) < 1e-5f &&
+                    fabsf(gpu.rayDiffOut.tMax - hostRd.tMax) < 1e-5f &&
+                    Length(gpu.rayDiffOut.rxOrigin - hostRd.rxOrigin) < 1e-5f &&
+                    Length(gpu.rayDiffOut.ryOrigin - hostRd.ryOrigin) < 1e-5f &&
+                    Length(gpu.rayDiffOut.rxDirection - hostRd.rxDirection) < 1e-5f &&
+                    Length(gpu.rayDiffOut.ryDirection - hostRd.ryDirection) < 1e-5f &&
+                    Length(gpu.boundsOut.pMin - hostBounds.pMin) < 1e-5f &&
+                    Length(gpu.boundsOut.pMax - hostBounds.pMax) < 1e-5f,
+                "GPU Transform RayDifferential or Bounds3f parity failed");
+    TEST_ASSERT(Length(gpu.lookAtTargetOut - hostLookT) < 1e-5f &&
+                    Length(gpu.orthoMidOut - hostOrthoMid) < 1e-5f &&
+                    Length(gpu.perspRoundTripOut - hostPerspRt) < 1e-4f &&
+                    Length(gpu.perspRoundTripOut - Point3f(1.5f, -0.8f, 10.0f)) < 1e-4f,
+                "GPU LookAt / Orthographic / Perspective parity failed");
+
+    FixedAnimatedTransform hostFixed(hIn.animStart, hIn.animStartTime, hIn.animEnd,
+                                     hIn.animEndTime);
+    Point3f hostFixedPt = hostFixed(hIn.animEvalTime, hIn.testPoint);
+    Vec3f hostFixedVec = hostFixed(hIn.animEvalTime, hIn.testVec);
+    Normal3f hostFixedNorm = hostFixed(hIn.animEvalTime, hIn.testNormal);
+    Ray hostFixedRay = hostFixed(hIn.animEvalTime, static_cast<const Ray&>(hIn.testRayDiff));
+    Bounds3f hostFixedMb =
+        hostFixed.MotionBounds(hIn.testBounds, hIn.animStartTime, hIn.animEndTime);
+
+    float animParityErr = fmaxf(Length(gpu.fixedAnimPt - hostFixedPt),
+                                Length(Vec3f(gpu.fixedAnimNorm - hostFixedNorm)));
+    TEST_ASSERT(gpu.fixedHasMotion == 1u && gpu.fixedStaticHasMotion == 0u &&
+                    Length(gpu.fixedAnimPt - hostFixedPt) < 1e-5f &&
+                    Length(gpu.fixedAnimVec - hostFixedVec) < 1e-5f &&
+                    Length(Vec3f(gpu.fixedAnimNorm - hostFixedNorm)) < 1e-5f &&
+                    Length(gpu.fixedAnimRay.o - hostFixedRay.o) < 1e-5f &&
+                    Length(gpu.fixedAnimRay.d - hostFixedRay.d) < 1e-5f &&
+                    Length(gpu.fixedMotionBounds.pMin - hostFixedMb.pMin) < 1e-5f &&
+                    Length(gpu.fixedMotionBounds.pMax - hostFixedMb.pMax) < 1e-5f,
+                "GPU FixedAnimatedTransform parity failed");
+
+    Point3f hostViewPt = hostViewAnim(hIn.viewEvalTime, hIn.testPoint);
+    Vec3f hostViewVec = hostViewAnim(hIn.viewEvalTime, hIn.testVec);
+    Normal3f hostViewNorm = hostViewAnim(hIn.viewEvalTime, hIn.testNormal);
+    Ray hostViewRay = hostViewAnim(hIn.viewEvalTime, static_cast<const Ray&>(hIn.testRayDiff));
+    Bounds3f hostViewMb = hostViewAnim.MotionBounds(hIn.testBounds, hIn.viewT0, hIn.viewT1);
+    animParityErr = fmaxf(animParityErr, Length(gpu.viewAnimPt - hostViewPt));
+    TEST_ASSERT(gpu.viewHasMotion == 1u && Length(gpu.viewAnimPt - hostViewPt) < 1e-5f &&
+                    Length(gpu.viewAnimVec - hostViewVec) < 1e-5f &&
+                    Length(Vec3f(gpu.viewAnimNorm - hostViewNorm)) < 1e-5f &&
+                    Length(gpu.viewAnimRay.o - hostViewRay.o) < 1e-5f &&
+                    Length(gpu.viewAnimRay.d - hostViewRay.d) < 1e-5f &&
+                    Length(gpu.viewMotionBounds.pMin - hostViewMb.pMin) < 1e-5f &&
+                    Length(gpu.viewMotionBounds.pMax - hostViewMb.pMax) < 1e-5f,
+                "GPU AnimatedTransformView parity failed");
+
+    const float exactF32 = 0.015625f;
+    const double exactF64 = 0.015625;
+    TEST_ASSERT(fabsf(gpu.dopF32 - exactF32) < 1e-7f && fabsf(gpu.sopF32 - exactF32) < 1e-7f &&
+                    std::fabs(gpu.dopF64 - exactF64) < 1e-12 &&
+                    std::fabs(gpu.sopF64 - exactF64) < 1e-12,
+                "GPU DifferenceOfProducts / SumOfProducts cancellation accuracy failed");
+
+    const float trueChain = static_cast<float>((3.0 * -2.0 + 10.0) / 3.0);
+    const double r0Ref = 5000.0 - std::sqrt(25000000.0 - 1.0);
+    const double r1Ref = 5000.0 + std::sqrt(25000000.0 - 1.0);
+    EFloat hostEt0, hostEt1;
+    TEST_ASSERT(Quadratic(EFloat(1.0f), EFloat(-1e4f), EFloat(1.0f), &hostEt0, &hostEt1),
+                "Host EFloat Quadratic reference failed");
+    TEST_ASSERT(gpu.ivChain.InRange(trueChain) && gpu.ivChain.Width() < 2e-3f &&
+                    gpu.ivQuadOk == 1u && static_cast<double>(gpu.ivRoot0.low) <= r0Ref &&
+                    static_cast<double>(gpu.ivRoot0.high) >= r0Ref &&
+                    static_cast<double>(gpu.ivRoot1.low) <= r1Ref &&
+                    static_cast<double>(gpu.ivRoot1.high) >= r1Ref && gpu.ivRoot0.Width() < 1e-6f &&
+                    gpu.ivRoot1.Width() < 1e-2f,
+                "GPU hardware-rounded Interval arithmetic / Quadratic bracketing failed");
+    TEST_ASSERT(gpu.efQuadOk == 1u && gpu.efRoot0.LowerBound() <= gpu.efRoot0.v &&
+                    gpu.efRoot0.v <= gpu.efRoot0.UpperBound() &&
+                    static_cast<double>(gpu.efRoot0.LowerBound()) <= r0Ref &&
+                    static_cast<double>(gpu.efRoot0.UpperBound()) >= r0Ref &&
+                    static_cast<double>(gpu.efRoot1.LowerBound()) <= r1Ref &&
+                    static_cast<double>(gpu.efRoot1.UpperBound()) >= r1Ref &&
+                    fabsf(gpu.efRoot0.v - hostEt0.v) < 1e-9f &&
+                    fabsf(gpu.efRoot1.v - hostEt1.v) < 1e-5f,
+                "GPU EFloat Quadratic parity or bracketing failed");
+
+    RayDifferential hostScaledRd =
+        RayDifferential::FromRayAndGpuDiff(hIn.testRayDiff, hIn.testRayDiff.ToGpuRayDiff());
+    hostScaledRd.ScaleDifferentials(0.5f);
+    TEST_ASSERT(gpu.scaledRayDiffOut.hasDifferentials &&
+                    Length(gpu.scaledRayDiffOut.rxOrigin - hostScaledRd.rxOrigin) < 1e-6f &&
+                    Length(gpu.scaledRayDiffOut.ryOrigin - hostScaledRd.ryOrigin) < 1e-6f &&
+                    Length(gpu.scaledRayDiffOut.rxDirection - hostScaledRd.rxDirection) < 1e-6f &&
+                    Length(gpu.scaledRayDiffOut.ryDirection - hostScaledRd.ryDirection) < 1e-6f,
+                "GPU RayDifferential round-trip / ScaleDifferentials parity failed");
+
+    std::printf("[PASS] TestP52DeviceMathAndTransformKernel "
+                "(gpuIllIdErr=%.2e, gpuTinyIdErr=%.2e, xfParity=%.2e, animParity=%.2e, "
+                "ivWidth0=%.2e)\n",
+                gpuIllIdErr, gpuTinyIdErr, xfMatParityErr, animParityErr, gpu.ivRoot0.Width());
+    return true;
+}
+
+bool TestP52AsyncDeviceBufferAndPinnedGpu() {
+    struct ScopedTestStream {
+        cudaStream_t handle = nullptr;
+        ScopedTestStream() {
+            CUDA_CHECK(cudaStreamCreateWithFlags(&handle, cudaStreamNonBlocking));
+        }
+        ~ScopedTestStream() {
+            if (handle != nullptr) {
+                cudaError_t err =
+                    cudaStreamDestroy(handle); // gpu-lint: allow-unchecked-cuda (test RAII dtor)
+                (void)err;
+                handle = nullptr;
+            }
+        }
+        ScopedTestStream(const ScopedTestStream&) = delete;
+        ScopedTestStream& operator=(const ScopedTestStream&) = delete;
+    };
+
+    {
+        PinnedBuffer<float> pinned;
+        TEST_ASSERT(pinned.Empty() && pinned.Size() == 0u && pinned.Capacity() == 0u &&
+                        pinned.Data() == nullptr,
+                    "Default PinnedBuffer not empty");
+
+        pinned.Resize(256u);
+        pinned.Zero();
+        TEST_ASSERT(!pinned.Empty() && pinned.Size() == 256u && pinned.Capacity() == 256u &&
+                        pinned.Data() != nullptr,
+                    "PinnedBuffer Resize(256) metadata mismatch");
+        for (std::size_t i = 0; i < 256u; ++i) {
+            TEST_ASSERT(pinned[i] == 0.0f, "PinnedBuffer Zero() failed");
+            pinned[i] = static_cast<float>(i) * 1.25f - 3.5f;
+        }
+
+        const PinnedBuffer<float>& constRef = pinned;
+        for (std::size_t i = 0; i < 256u; ++i) {
+            const float expected = static_cast<float>(i) * 1.25f - 3.5f;
+            TEST_ASSERT(fabsf(constRef[i] - expected) < 1e-6f,
+                        "PinnedBuffer operator[] readback mismatch");
+        }
+
+        float* origPtr = pinned.Data();
+        pinned.Resize(128u);
+        TEST_ASSERT(pinned.Size() == 128u && pinned.Capacity() == 256u && pinned.Data() == origPtr,
+                    "PinnedBuffer shrink reallocated unexpectedly");
+
+        PinnedBuffer<float> movedCtor(std::move(pinned));
+        TEST_ASSERT(pinned.Empty() && pinned.Size() == 0u && pinned.Capacity() == 0u &&
+                        pinned.Data() == nullptr,
+                    "PinnedBuffer move constructor did not clear source");
+        TEST_ASSERT(movedCtor.Size() == 128u && movedCtor.Capacity() == 256u &&
+                        movedCtor.Data() == origPtr &&
+                        fabsf(movedCtor[127] - (127.0f * 1.25f - 3.5f)) < 1e-6f,
+                    "PinnedBuffer move constructor did not preserve buffer");
+
+        PinnedBuffer<float> movedAssign(16u);
+        movedAssign.Zero();
+        movedAssign = std::move(movedCtor);
+        TEST_ASSERT(movedCtor.Empty() && movedCtor.Data() == nullptr,
+                    "PinnedBuffer move assignment did not clear source");
+        TEST_ASSERT(movedAssign.Size() == 128u && movedAssign.Capacity() == 256u &&
+                        movedAssign.Data() == origPtr,
+                    "PinnedBuffer move assignment did not transfer buffer");
+
+        movedAssign.Resize(512u);
+        TEST_ASSERT(movedAssign.Size() == 512u && movedAssign.Capacity() == 512u &&
+                        movedAssign.Data() != nullptr,
+                    "PinnedBuffer grow to 512 failed");
+
+        movedAssign.Free();
+        TEST_ASSERT(movedAssign.Empty() && movedAssign.Size() == 0u &&
+                        movedAssign.Capacity() == 0u && movedAssign.Data() == nullptr,
+                    "PinnedBuffer Free() did not reset state");
+    }
+
+    const bool poolsSupported = SupportsStreamOrderedAlloc();
+    TEST_ASSERT(poolsSupported == SupportsStreamOrderedAlloc(),
+                "SupportsStreamOrderedAlloc() cache inconsistent");
+
+    float maxRoundTripErr = 0.0f;
+    {
+        ScopedTestStream stream;
+        DeviceBuffer<float> dBuf;
+        dBuf.ResizeAsync(256u, stream.handle);
+        TEST_ASSERT(dBuf.Size() == 256u && dBuf.Capacity() == 256u && dBuf.Data() != nullptr &&
+                        dBuf.IsStreamOrdered() == poolsSupported,
+                    "DeviceBuffer ResizeAsync(256) state mismatch");
+
+        PinnedBuffer<float> hIn(256u);
+        PinnedBuffer<float> hOut(256u);
+        hOut.Zero();
+        for (std::size_t i = 0; i < 256u; ++i) {
+            hIn[i] = static_cast<float>(i) * 0.5f + 1.0f;
+        }
+        dBuf.UploadAsync(hIn, stream.handle);
+        dBuf.DownloadAsync(hOut.Data(), 256u, stream.handle);
+        CUDA_CHECK(cudaStreamSynchronize(stream.handle));
+        for (std::size_t i = 0; i < 256u; ++i) {
+            const float err = fabsf(hOut[i] - hIn[i]);
+            maxRoundTripErr = fmaxf(maxRoundTripErr, err);
+            TEST_ASSERT(err < 1e-6f, "UploadAsync(PinnedBuffer) round-trip mismatch");
+        }
+
+        for (std::size_t i = 0; i < 256u; ++i) {
+            hIn[i] = static_cast<float>(i) * -2.0f + 100.0f;
+        }
+        hOut.Zero();
+        dBuf.UploadAsync(hIn, 96u, stream.handle);
+        TEST_ASSERT(dBuf.Size() == 96u && dBuf.Capacity() == 256u,
+                    "Partial UploadAsync(PinnedBuffer, count) metadata mismatch");
+        dBuf.DownloadAsync(hOut.Data(), 96u, stream.handle);
+        CUDA_CHECK(cudaStreamSynchronize(stream.handle));
+        for (std::size_t i = 0; i < 96u; ++i) {
+            const float err = fabsf(hOut[i] - hIn[i]);
+            maxRoundTripErr = fmaxf(maxRoundTripErr, err);
+            TEST_ASSERT(err < 1e-6f, "Partial UploadAsync(PinnedBuffer, count) mismatch");
+        }
+
+        dBuf.ResizeAsync(1024u, stream.handle);
+        TEST_ASSERT(dBuf.Size() == 1024u && dBuf.Capacity() == 1024u &&
+                        dBuf.IsStreamOrdered() == poolsSupported,
+                    "DeviceBuffer ResizeAsync growth to 1024 failed");
+        std::vector<float> rawHost(1024u);
+        for (std::size_t i = 0; i < 1024u; ++i) {
+            rawHost[i] = static_cast<float>(i) * 0.25f - 50.0f;
+        }
+        hOut.Resize(1024u);
+        hOut.Zero();
+        dBuf.UploadAsync(rawHost.data(), rawHost.size(), stream.handle);
+        dBuf.DownloadAsync(hOut.Data(), 1024u, stream.handle);
+        CUDA_CHECK(cudaStreamSynchronize(stream.handle));
+        for (std::size_t i = 0; i < 1024u; ++i) {
+            const float err = fabsf(hOut[i] - rawHost[i]);
+            maxRoundTripErr = fmaxf(maxRoundTripErr, err);
+            TEST_ASSERT(err < 1e-6f, "UploadAsync(raw ptr) after ResizeAsync growth mismatch");
+        }
+
+        std::vector<float> vecHost(1536u);
+        for (std::size_t i = 0; i < 1536u; ++i) {
+            vecHost[i] = static_cast<float>(i) * 0.125f + 7.5f;
+        }
+        dBuf.UploadAsync(vecHost, stream.handle);
+        TEST_ASSERT(dBuf.Size() == 1536u && dBuf.Capacity() == 1536u &&
+                        dBuf.IsStreamOrdered() == poolsSupported,
+                    "Implicit growth via UploadAsync(vector) failed");
+
+        DeviceBuffer<float> dMoved(std::move(dBuf));
+        TEST_ASSERT(dBuf.Empty() && dBuf.Data() == nullptr && !dBuf.IsStreamOrdered(),
+                    "DeviceBuffer move constructor did not reset source streamOrdered_");
+        TEST_ASSERT(dMoved.Size() == 1536u && dMoved.IsStreamOrdered() == poolsSupported,
+                    "DeviceBuffer move constructor did not preserve streamOrdered_");
+
+        hOut.Resize(1536u);
+        hOut.Zero();
+        dMoved.DownloadAsync(hOut.Data(), 1536u, stream.handle);
+        CUDA_CHECK(cudaStreamSynchronize(stream.handle));
+        for (std::size_t i = 0; i < 1536u; ++i) {
+            const float err = fabsf(hOut[i] - vecHost[i]);
+            maxRoundTripErr = fmaxf(maxRoundTripErr, err);
+            TEST_ASSERT(err < 1e-6f, "Moved stream-ordered DeviceBuffer readback mismatch");
+        }
+
+        dMoved.FreeAsync(stream.handle);
+        TEST_ASSERT(dMoved.Empty() && dMoved.Size() == 0u && dMoved.Capacity() == 0u &&
+                        dMoved.Data() == nullptr && !dMoved.IsStreamOrdered(),
+                    "DeviceBuffer FreeAsync() did not reset state");
+
+        DeviceBuffer<float> dLifetimeTest;
+        {
+            ScopedTestStream streamA;
+            ScopedTestStream streamB;
+            PinnedBuffer<float> hA(64u);
+            PinnedBuffer<float> hB(64u);
+            hB.Zero();
+            for (std::size_t i = 0; i < 64u; ++i)
+                hA[i] = static_cast<float>(i) * 3.0f + 0.5f;
+            dLifetimeTest.UploadAsync(hA, streamA.handle);
+
+            DeviceBuffer<float> dCopyDst;
+            dCopyDst.CopyFromAsync(dLifetimeTest, 64u, streamB.handle);
+            TEST_ASSERT(dCopyDst.IsStreamOrdered() == poolsSupported,
+                        "CopyFromAsync did not preserve stream-ordered allocation on empty dst");
+            dCopyDst.DownloadAsync(hB.Data(), 64u, streamB.handle);
+            CUDA_CHECK(cudaStreamSynchronize(streamB.handle));
+            for (std::size_t i = 0; i < 64u; ++i) {
+                TEST_ASSERT(fabsf(hB[i] - hA[i]) < 1e-6f,
+                            "Cross-stream CopyFromAsync readback mismatch");
+            }
+            dCopyDst.FreeAsync(streamB.handle);
+            CUDA_CHECK(cudaStreamSynchronize(streamA.handle));
+            CUDA_CHECK(cudaStreamSynchronize(streamB.handle));
+        }
+        std::vector<float> hostAfterDestroy = dLifetimeTest.DownloadVector();
+        TEST_ASSERT(hostAfterDestroy.size() == 64u && fabsf(hostAfterDestroy[17] - 51.5f) < 1e-6f,
+                    "DownloadVector after allocation stream destruction failed");
+        TEST_ASSERT(dLifetimeTest.Size() == 64u &&
+                        dLifetimeTest.IsStreamOrdered() == poolsSupported,
+                    "dLifetimeTest state unexpected before RAII teardown");
+    }
+
+    CUDA_SYNC_CHECK();
+    PBRT_ASSERT(maxRoundTripErr < 1e-6f);
+    PBRT_DASSERT(maxRoundTripErr == 0.0f);
+
+    std::printf("[PASS] TestP52AsyncDeviceBufferAndPinnedGpu "
+                "(streamOrderedPools=%s, maxErr=%.2e)\n",
+                poolsSupported ? "true" : "false", maxRoundTripErr);
+    return true;
 }
 
 } // namespace pbrt_tests

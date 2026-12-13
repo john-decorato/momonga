@@ -375,7 +375,7 @@ bool RunObjDissolveGlassSmoothingGroupsAndVertexColors() {
         const TriGeom& g = sgScene.mesh.geom[i];
         const TriShading& s = sgScene.mesh.shading[i];
         const Normal3f* ns[3] = {&s.n0, &s.n1, &s.n2};
-        const Vec3f* vs[3] = {&g.v0, &g.v1, &g.v2};
+        const Point3f* vs[3] = {&g.v0, &g.v1, &g.v2};
         if (s.matId == static_cast<uint32_t>(blendIdx)) {
             for (int k = 0; k < 3; ++k) {
                 if (std::fabs(vs[k]->x) < 1e-4f && std::fabs(vs[k]->y) < 1e-4f) {
@@ -455,7 +455,7 @@ bool RunPlyParityFormats() {
                     plyScene.mesh.shading[2].matId == 2u,
                 "per-face material_index mismatch across triangulated quad and tri");
 
-    auto expectedUvForCornerPos = [](const Vec3f& p, Vec2f* outUv) -> bool {
+    auto expectedUvForCornerPos = [](const Point3f& p, Vec2f* outUv) -> bool {
         if (std::fabs(p.x - 0.0f) < 1e-4f && std::fabs(p.y - 0.0f) < 1e-4f) {
             *outUv = Vec2f(0.0f, 0.0f);
             return true;

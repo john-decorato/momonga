@@ -302,8 +302,8 @@ PBRT_D void LoadGBufferMaterial(const DeviceSceneView& scene, const PrimaryGBuff
     *outP = Point3f(pe.x, pe.y, pe.z);
     *outErr = pe.w;
     Vec3f wo = DecodeOctUnit(of.z);
-    Normal3f ng = DecodeOctUnit(of.x);
-    Normal3f ns = DecodeOctUnit(of.y);
+    Normal3f ng = DecodeOctNormal(of.x);
+    Normal3f ns = DecodeOctNormal(of.y);
     if (Dot(ng, wo) < 0.0f) ng = -ng;
     if (Dot(ns, wo) < 0.0f) ns = -ns;
     *outNg = ng;

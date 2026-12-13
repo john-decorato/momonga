@@ -277,7 +277,7 @@ void AddTriangle(SceneData& scene, const Point3f& v0, const Point3f& v1, const P
                  const Normal3f& n0, const Normal3f& n1, const Normal3f& n2, const Vec2f& uv0,
                  const Vec2f& uv1, const Vec2f& uv2, uint32_t matId, const Vec3f& emission,
                  float emissionFluxScale) {
-    Vec3f geomN;
+    Normal3f geomN;
     float area2 = 0.0f;
     if (!ComputeTriangleGeomNormal(v0, v1, v2, &geomN, &area2)) return;
     float area = 0.5f * area2;
@@ -325,7 +325,7 @@ void AddTriangle(SceneData& scene, const Point3f& v0, const Point3f& v1, const P
 
 void AddQuad(SceneData& scene, const Point3f& v0, const Point3f& v1, const Point3f& v2,
              const Point3f& v3, uint32_t matId, const Vec3f& emission) {
-    Vec3f n(0.0f, 1.0f, 0.0f);
+    Normal3f n(0.0f, 1.0f, 0.0f);
     if (!ComputeTriangleGeomNormal(v0, v1, v2, &n)) {
         ComputeTriangleGeomNormal(v0, v2, v3, &n);
     }
@@ -388,10 +388,10 @@ void AddSphere(SceneData& scene, const Point3f& center, float radius, uint32_t m
             Point3f p11 = evalPos(iu + 1, iv + 1);
             Point3f p01 = evalPos(iu, iv + 1);
 
-            Normal3f n00 = Normalize(p00 - center);
-            Normal3f n10 = Normalize(p10 - center);
-            Normal3f n11 = Normalize(p11 - center);
-            Normal3f n01 = Normalize(p01 - center);
+            Normal3f n00 = Normal3f(Normalize(p00 - center));
+            Normal3f n10 = Normal3f(Normalize(p10 - center));
+            Normal3f n11 = Normal3f(Normalize(p11 - center));
+            Normal3f n01 = Normal3f(Normalize(p01 - center));
 
             Vec2f t00(u0, v0);
             Vec2f t10(u1, v0);
@@ -401,7 +401,7 @@ void AddSphere(SceneData& scene, const Point3f& center, float radius, uint32_t m
             auto addOutward = [&](const Point3f& a, const Point3f& b, const Point3f& c,
                                   const Normal3f& na, const Normal3f& nb, const Normal3f& nc,
                                   const Vec2f& ta, const Vec2f& tb, const Vec2f& tc) {
-                Vec3f gn;
+                Normal3f gn;
                 if (!ComputeTriangleGeomNormal(a, b, c, &gn)) return;
                 if (Dot(gn, na + nb + nc) < 0.0f) {
                     AddTriangle(scene, a, c, b, na, nc, nb, ta, tc, tb, matId, emission);
@@ -514,7 +514,7 @@ void RefreshSceneAreaLights(SceneData* scene) {
             continue;
         }
 
-        Vec3f geomN;
+        Normal3f geomN;
         float area2 = 0.0f;
         if (!ComputeTriangleGeomNormal(tg.v0, tg.v1, tg.v2, &geomN, &area2)) {
             ts.lightId = -1;
