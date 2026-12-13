@@ -749,6 +749,10 @@ void ApplyPbrtNormalAndBump(const PbrtParams& p, PbrtTexMap& texMap, SceneTextur
                             SceneData* out, int32_t* bumpTex, int32_t* normTex, int32_t* procBump,
                             int32_t* procNorm) {
     ResolveNormalOrBumpSlot(p, "bumpmap", texMap, texCache, out, false, bumpTex, procBump);
+    if ((!bumpTex || *bumpTex < 0) && (!procBump || *procBump < 0) && !p.Has("displacementscale") &&
+        !p.Has("displacementmidlevel")) {
+        ResolveNormalOrBumpSlot(p, "displacement", texMap, texCache, out, false, bumpTex, procBump);
+    }
     ResolveNormalOrBumpSlot(p, "normalmap", texMap, texCache, out, true, normTex, procNorm);
 }
 
@@ -1026,6 +1030,7 @@ void BuildCoatedPbrtMaterial(PbrtMatCtx& c, bool isDiffuse) {
         cpb.channelNode[static_cast<size_t>(ProceduralChannel::kRoughness)] = botPRough;
         c.out->proceduralBindings.push_back(cpb);
     }
+    if (botPAlb >= 0) c.Proc(ProceduralChannel::kAlbedo) = botPAlb;
 
     float cRU = 0.02f, cRV = 0.02f;
     c.RoughPair("interface.", true, 0.02f, 0.02f,
@@ -1318,8 +1323,9 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const PbrtParams& p, Pbrt
         c.gm = MakeMirrorMaterial(c.Color("kr", Vec3f(0.9f), &c.specTex));
         c.albTex = c.specTex;
         if (c.specTex < 0) c.spec.albedoSpdId = p.Spd("kr", out);
-    } else if (lower == "glass" || lower == "dielectric") {
+    } else if (lower == "glass" || lower == "dielectric" || lower == "thindielectric") {
         BuildGlassPbrtMaterial(c);
+        if (lower == "thindielectric") c.gm.flags |= kMatFlagThinWalled;
     } else if (lower == "metal" || lower == "conductor") {
         const Vec3f refl = c.Color("reflectance", Vec3f(-1.0f), &c.albTex);
         float rU = 0.01f, rV = 0.01f;
@@ -1376,6 +1382,13 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const PbrtParams& p, Pbrt
         const Vec3f kd = c.Color("kd", Vec3f(0.25f), &c.albTex);
         c.gm = MakeTranslucentMaterial(kd * p.Spec("reflect", Vec3f(0.5f)),
                                        kd * p.Spec("transmit", Vec3f(0.5f)));
+    } else if (lower == "diffusetransmission") {
+        int32_t transTex = -1;
+        const Vec3f refl = c.Color("reflectance", Vec3f(0.25f), &c.albTex);
+        const Vec3f trans = c.Color("transmittance", Vec3f(0.25f), &transTex);
+        if (c.albTex < 0 && transTex >= 0) c.albTex = transTex;
+        const float sc = fmaxf(0.0f, p.Flt("scale", 1.0f));
+        c.gm = MakeTranslucentMaterial(refl * sc, trans * sc);
     } else if (lower == "uber") {
         BuildUberPbrtMaterial(c);
     } else if (lower == "disney" || lower == "principled") {
@@ -1494,8 +1507,9 @@ struct PbrtMatDisplacement {
     MaterialDisplacementDesc desc{};
 };
 
-PbrtMatDisplacement ExtractPbrtDisplacement(const PbrtParams& p) {
+PbrtMatDisplacement ExtractPbrtDisplacement(const PbrtParams& p, bool isMaterial = false) {
     PbrtMatDisplacement d{};
+    if (isMaterial && !p.Has("displacementscale") && !p.Has("displacementmidlevel")) return d;
     d.texRef = p.Tex("displacement");
     if (d.texRef.empty()) d.desc.mapPath = p.Str("displacement");
     if (!d.texRef.empty() || !d.desc.mapPath.empty()) {
@@ -3297,7 +3311,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
                 st.namedMaterials[first] = mid;
             else
                 st.state.currentMatId = mid;
-            if (PbrtMatDisplacement md = ExtractPbrtDisplacement(p); md.desc.valid)
+            if (PbrtMatDisplacement md = ExtractPbrtDisplacement(p, true); md.desc.valid)
                 st.matDisplacements[mid] = std::move(md);
         } else if (cmd == "NamedMaterial") {
             if (const std::string n = (pos < tokens.size()) ? tokens[pos++].text : ""; !n.empty()) {

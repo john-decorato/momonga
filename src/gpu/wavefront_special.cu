@@ -138,6 +138,12 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredNeeKernel(
         bool botHasExt = false;
         ResolveLayeredBottomMaterial(scene, mat, uv, uvGrad, ns, &botId, &botMat, &botExt,
                                      &botHasExt);
+        if (q.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
+            const GpuResolvedProcMat& rp = q.procResolved[i];
+            if ((rp.channelMask & (1u << 0u)) != 0u) {
+                botMat.albedo = (rp.albedoReplace != 0u) ? rp.albedo : (botMat.albedo * rp.albedo);
+            }
+        }
         bool botIsTranslucent =
             (static_cast<MaterialType>(botMat.type) == MaterialType::kTranslucent);
         bool botThinTrans =
@@ -403,6 +409,12 @@ __global__ __launch_bounds__(128, 2) void SampleLayeredBounceKernel(
         bool botHasExt = false;
         ResolveLayeredBottomMaterial(scene, mat, uv, uvGrad, ns, &botId, &botMat, &botExt,
                                      &botHasExt);
+        if (q.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
+            const GpuResolvedProcMat& rp = q.procResolved[i];
+            if ((rp.channelMask & (1u << 0u)) != 0u) {
+                botMat.albedo = (rp.albedoReplace != 0u) ? rp.albedo : (botMat.albedo * rp.albedo);
+            }
+        }
         ApplyVertexColorModulation(
             q, i, &botMat, static_cast<MaterialType>(botMat.type) == MaterialType::kTranslucent);
         if (q.pathState != nullptr && IsPathRegularizationEnabled(bounceCtrl)) {
