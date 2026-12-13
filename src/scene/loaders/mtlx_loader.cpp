@@ -1245,19 +1245,16 @@ private:
     static void BindProc(const MtlxCompiledRef& r, ProceduralChannel ch, CompiledSurfaceMat* sm) {
         if (r.valid && !r.isConstant) BindCh(sm, ch, r.procNodeId);
     }
-    static void BindTex(const MtlxCompiledRef& r, int32_t* f, uint32_t* fl = nullptr,
-                        uint32_t b = 0u) {
+    static void BindTex(const MtlxCompiledRef& r, int32_t* f) {
         if (r.valid && !r.isConstant && r.plainTexId >= 0) {
             *f = r.plainTexId;
-            if (fl != nullptr) *fl |= b;
         }
     }
     static void BindTexOrProc(const MtlxCompiledRef& r, int32_t* f, ProceduralChannel ch,
-                              CompiledSurfaceMat* sm, uint32_t fl = 0u) {
+                              CompiledSurfaceMat* sm) {
         if (!r.valid || r.isConstant) return;
         if (r.isPlainImage && r.plainTexId >= 0) {
             *f = r.plainTexId;
-            sm->mat.flags |= fl;
         } else {
             BindCh(sm, ch, r.procNodeId);
         }
@@ -1303,7 +1300,6 @@ private:
         const char* p;
         MtlxImageUsageHint h;
         int32_t* f;
-        uint32_t fl;
     };
 
     const MtlxElemRef* ResolveChild(const MtlxNodeInfo& ni, Names ports) const {
@@ -1361,7 +1357,7 @@ private:
 
     void BindWeightedColor(const MtlxCompiledRef& rCol, const Vec3f& rawCol,
                            const MtlxCompiledRef& rW, float weight, int32_t* texF, Vec3f* colF,
-                           Ch ch, uint32_t flag, CompiledSurfaceMat* sm) {
+                           Ch ch, CompiledSurfaceMat* sm) {
         if (rCol.valid && rCol.isConstant && !rW.valid) {
             *colF = rCol.constVec * weight;
             return;
@@ -1370,7 +1366,6 @@ private:
         if (rCol.valid && !rCol.isConstant) {
             if (rCol.isPlainImage && rCol.plainTexId >= 0 && !dynW) {
                 *texF = rCol.plainTexId;
-                sm->mat.flags |= flag;
                 *colF = Vec3f(weight);
             } else if (rCol.procNodeId >= 0) {
                 int32_t n = rCol.procNodeId;
@@ -1523,7 +1518,7 @@ private:
                     m.specular = Vec3f(w);
                 } else if (sm != "R") {
                     BindWeightedColor(rT, Vec3f(1.0f), {}, w, &m.albedoTexId, &m.albedo,
-                                      Ch::kAlbedo, 0u, outSm);
+                                      Ch::kAlbedo, outSm);
                 }
             }
             BindProc(r.port("roughness", kHDat), Ch::kRoughness, outSm);
@@ -1551,12 +1546,12 @@ private:
             m = MakeMatteMaterial(r.c({"color"}, Vec3f(0.18f)) * w,
                                   r.f({"roughness"}, 0.0f, 0.0f, 1.0f));
             BindWeightedColor(r.port("color", kHCol), Vec3f(1.0f), {}, w, &m.albedoTexId, &m.albedo,
-                              Ch::kAlbedo, 0u, outSm);
+                              Ch::kAlbedo, outSm);
             BindProc(r.port("roughness", kHDat), Ch::kRoughness, outSm);
         } else if (t == "translucent_bsdf") {
             m = MakeTranslucentMaterial(Vec3f(0.0f), r.c({"color"}, Vec3f(1.0f)) * w);
             BindWeightedColor(r.port("color", kHCol), Vec3f(1.0f), {}, w, &m.albedoTexId, &m.k,
-                              Ch::kAlbedo, 0u, outSm);
+                              Ch::kAlbedo, outSm);
         } else if (t == "sheen_bsdf") {
             m = MakePrincipledMaterial(Vec3f(0.0f), 0.0f, 1.0f, 1.0f);
             m.specularFactor = 0.0f;
@@ -1564,8 +1559,7 @@ private:
             m.sheenRoughness = r.f({"roughness"}, 0.3f, 0.02f, 1.0f);
             if (w > 0.0f)
                 BindWeightedColor(r.port("color", kHCol), Vec3f(1.0f), {}, w,
-                                  &outSm->ext.sheenColorTexId, &m.sheenColor, Ch::kSheen,
-                                  kMatFlagSheenTex, outSm);
+                                  &outSm->ext.sheenColorTexId, &m.sheenColor, Ch::kSheen, outSm);
         } else if (t == "generalized_schlick_bsdf") {
             const Vec3f f0 = ClampVec(r.c({"color0"}, Vec3f(1.0f)) * w, 0.0f, 1.0f);
             const Vec3f f90 = ClampVec(r.c({"color90"}, Vec3f(1.0f)) * w, 0.0f, 1.0f);
@@ -1588,7 +1582,7 @@ private:
                                        Max(r.c({"radius"}, Vec3f(1.0f)) * w, Vec3f(1e-4f)), 1.35f,
                                        r.f({"anisotropy"}, 0.0f, -0.99f, 0.99f));
             BindWeightedColor(r.port("color", kHCol), Vec3f(1.0f), {}, w, &m.albedoTexId, &m.albedo,
-                              Ch::kAlbedo, 0u, outSm);
+                              Ch::kAlbedo, outSm);
             BindTexOrProc(r.port("radius", kHCol), &outSm->ext.sssMfpTexId, Ch::kSss, outSm);
         } else {
             const MtlxNodeDef* nd = FindNodeDef(doc_, ref);
@@ -1855,12 +1849,12 @@ private:
             if (rShR.valid && rShR.isPlainImage && !r.lit({"sheen_roughness", "fuzz_roughness"}))
                 m.sheenRoughness = 1.0f;
             BindWeightedColor(rShC, shCol, rShW, sheenW, &ext.sheenColorTexId, &m.sheenColor,
-                              Ch::kSheen, kMatFlagSheenTex, outSm);
+                              Ch::kSheen, outSm);
             BindTexOrProc(rShR, &ext.sheenRoughTexId, Ch::kSheenRough, outSm);
         }
         ApplyThinFilm(tfThick, tfW, r.f({"thin_film_ior"}, 1.4f, 1.05f), outSm);
 
-        BindWeightedColor(rBase, rawBase, rBaseW, baseW, &m.albedoTexId, &m.albedo, Ch::kAlbedo, 0u,
+        BindWeightedColor(rBase, rawBase, rBaseW, baseW, &m.albedoTexId, &m.albedo, Ch::kAlbedo,
                           outSm);
         BindProc(rMet, Ch::kMetallic, outSm);
         BindProc(rRgh, Ch::kRoughness, outSm);
@@ -1868,8 +1862,6 @@ private:
         BindTex(rSpW, &ext.specularFactorTexId);
         if (rTrW.valid && !rTrW.isConstant && rTrW.plainTexId >= 0) {
             ext.transmissionTexId = rTrW.plainTexId;
-            m.flags |= kMatFlagTransmissionTex;
-            if (m.extraTexId < 0) m.extraTexId = rTrW.plainTexId;
         }
         BindNormal(r.fport({"geometry_normal", "normal"}, kHNrm), outSm);
         if (const MtlxCompiledRef rCN = r.fport({"geometry_coat_normal", "coat_normal"}, kHNrm);
@@ -1877,7 +1869,7 @@ private:
             ext.coatNormalTexId = rCN.plainTexId;
             ext.coatNormalScale = rCN.normalScale;
         }
-        BindTexOrProc(rCoat, &ext.coatTexId, Ch::kClearcoat, outSm, kMatFlagClearcoatTex);
+        BindTexOrProc(rCoat, &ext.coatTexId, Ch::kClearcoat, outSm);
         if (rCoat.valid && !rCoat.isConstant && rCoat.isPlainImage && rCoat.plainTexId >= 0 &&
             coatW <= 0.0f)
             coatW = 1.0f;
@@ -1886,7 +1878,7 @@ private:
         if (rTfT.valid && !rTfT.isConstant && !rTfT.isPlainImage && rTfT.procNodeId >= 0 &&
             !rTfW.valid && m.iridescence <= 0.0f)
             m.iridescence = 1.0f;
-        BindTexOrProc(rTfW, &ext.iridescenceTexId, Ch::kIridescence, outSm, kMatFlagIridescenceTex);
+        BindTexOrProc(rTfW, &ext.iridescenceTexId, Ch::kIridescence, outSm);
         BindTexOrProc(r.port("subsurface_radius", kHCol), &ext.sssMfpTexId, Ch::kSss, outSm);
 
         const Vec3f emCol = r.c({"emission_color"}, Vec3f(1.0f), &rEmC);
@@ -1954,21 +1946,20 @@ private:
                       outSm);
         ext.anisotropyRotation = r.f({"anisotropy_rotation"}, 0.0f);
 
-        BindWeightedColor(rBase, Vec3f(1.0f), {}, 1.0f, &m.albedoTexId, &m.albedo, Ch::kAlbedo, 0u,
+        BindWeightedColor(rBase, Vec3f(1.0f), {}, 1.0f, &m.albedoTexId, &m.albedo, Ch::kAlbedo,
                           outSm);
         BindProc(r.port("metallic", kHDat), Ch::kMetallic, outSm);
         BindProc(r.port("roughness", kHDat), Ch::kRoughness, outSm);
         BindNormal(r.port("normal", kHNrm), outSm);
-        const TexBind kTM[] = {
-            {"occlusion", kHDat, &ext.occlusionTexId, 0u},
-            {"clearcoat", kHDat, &ext.coatTexId, kMatFlagClearcoatTex},
-            {"clearcoat_roughness", kHDat, &ext.coatRoughTexId, 0u},
-            {"clearcoat_normal", kHNrm, &ext.coatNormalTexId, 0u},
-            {"specular_color", kHCol, &m.specularTexId, 0u},
-            {"specular", kHDat, &ext.specularFactorTexId, 0u},
-            {"transmission", kHDat, &ext.transmissionTexId, kMatFlagTransmissionTex}};
+        const TexBind kTM[] = {{"occlusion", kHDat, &ext.occlusionTexId},
+                               {"clearcoat", kHDat, &ext.coatTexId},
+                               {"clearcoat_roughness", kHDat, &ext.coatRoughTexId},
+                               {"clearcoat_normal", kHNrm, &ext.coatNormalTexId},
+                               {"specular_color", kHCol, &m.specularTexId},
+                               {"specular", kHDat, &ext.specularFactorTexId},
+                               {"transmission", kHDat, &ext.transmissionTexId}};
         for (const auto& e : kTM)
-            BindTex(r.port(e.p, e.h), e.f, &m.flags, e.fl);
+            BindTex(r.port(e.p, e.h), e.f);
 
         const Vec3f emCol = r.c({"emissive"}, Vec3f(0.0f), &rEm);
         BindEmission(rEm, emCol, {}, r.f({"emissive_strength"}, 1.0f, 0.0f), outSm);
@@ -2007,7 +1998,7 @@ private:
         m.alphaCutoff = (opT > 0.0f) ? opT : 0.5f;
 
         BindWeightedColor(r.port("diffusecolor", kHCol), Vec3f(1.0f), {}, 1.0f, &m.albedoTexId,
-                          &m.albedo, Ch::kAlbedo, 0u, outSm);
+                          &m.albedo, Ch::kAlbedo, outSm);
         BindProc(r.port("metallic", kHDat), Ch::kMetallic, outSm);
         BindProc(r.port("roughness", kHDat), Ch::kRoughness, outSm);
         BindTex(r.port("specularcolor", kHCol), &m.specularTexId);

@@ -2412,10 +2412,9 @@ void ProcessDroppedFiles(std::vector<std::string>& droppedFiles, GLFWwindow* win
 }
 
 void HandleViewportInput(GLFWwindow* window, const ImGuiIO& io, OrbitCameraController& camCtrl,
-                         PreviewUiState& ui, SharedPixelProbe& pixelProbe, bool* postedProbe,
-                         float dt, uint32_t fbW, uint32_t fbH, const ViewportRect& glRect,
-                         uint32_t filmW, uint32_t filmH, UiFrameMutations& mut,
-                         bool* isInteractingNow) {
+                         PreviewUiState& ui, SharedPixelProbe& pixelProbe, float dt, uint32_t fbW,
+                         uint32_t fbH, const ViewportRect& glRect, uint32_t filmW, uint32_t filmH,
+                         UiFrameMutations& mut, bool* isInteractingNow) {
     double mx = 0.0;
     double my = 0.0;
     glfwGetCursorPos(window, &mx, &my);
@@ -2465,7 +2464,6 @@ void HandleViewportInput(GLFWwindow* window, const ImGuiIO& io, OrbitCameraContr
 
         if ((ui.pickFocusMode || io.KeyAlt) && leftClicked && mouseInFilm) {
             pixelProbe.PostRequest(hoverPx, hoverPy, true);
-            *postedProbe = true;
             toolConsumedLeftMouse = true;
             autofocusClickThisFrame = true;
         } else if (ui.pickFocusMode || io.KeyAlt) {
@@ -2514,7 +2512,6 @@ void HandleViewportInput(GLFWwindow* window, const ImGuiIO& io, OrbitCameraContr
                 ui.lastInspectReqPy = hoverPy;
                 ui.lastInspectReqTime = ProgressiveRenderSession::Clock::now();
                 ui.lastPinnedRefreshTime = ui.lastInspectReqTime;
-                *postedProbe = true;
             }
             if (io.KeyShift && leftClicked) {
                 toolConsumedLeftMouse = true;
@@ -2566,7 +2563,6 @@ void HandleViewportInput(GLFWwindow* window, const ImGuiIO& io, OrbitCameraContr
             if ((now - ui.lastPinnedRefreshTime) >= std::chrono::milliseconds(250)) {
                 pixelProbe.PostRequest(ui.pinnedPx, ui.pinnedPy, false);
                 ui.lastPinnedRefreshTime = now;
-                *postedProbe = true;
             }
         } else if (!io.WantCaptureMouse && mouseInFilm && !*isInteractingNow &&
                    ui.cropMarquee.phase == CropMarqueePhase::kIdle) {
@@ -2577,7 +2573,6 @@ void HandleViewportInput(GLFWwindow* window, const ImGuiIO& io, OrbitCameraContr
                 ui.lastInspectReqPx = hoverPx;
                 ui.lastInspectReqPy = hoverPy;
                 ui.lastInspectReqTime = now;
-                *postedProbe = true;
             }
         }
     }
@@ -4260,7 +4255,6 @@ int RunInteractivePreview(const LaunchOptions& opts) {
         ImGuiIO& io = ImGui::GetIO();
         UiFrameMutations mut;
         bool isInteractingNow = false;
-        bool postedProbe = false;
 
         ProcessDroppedFiles(droppedFiles, window, camCtrl, ui, mut);
 
@@ -4302,8 +4296,8 @@ int RunInteractivePreview(const LaunchOptions& opts) {
             ui.inspectedProbe = inspectReply.probe;
         }
 
-        HandleViewportInput(window, io, camCtrl, ui, pixelProbe, &postedProbe, dt, fbW, fbH, glRect,
-                            filmW, filmH, mut, &isInteractingNow);
+        HandleViewportInput(window, io, camCtrl, ui, pixelProbe, dt, fbW, fbH, glRect, filmW, filmH,
+                            mut, &isInteractingNow);
 
         DrawControlPanels(devProp, io, fbW, fbH, filmW, filmH, rep, cachedScene, camCtrl, ui, mut);
         DrawViewportOverlays(fbW, fbH, glRect, filmW, filmH, io, ui);
@@ -4351,7 +4345,6 @@ int RunInteractivePreview(const LaunchOptions& opts) {
                 PushCoalescedCommand(&ctrl.commands, std::move(c));
             }
         }
-        (void)postedProbe;
         ctrl.cv.notify_all();
 
         ImGui::Render();

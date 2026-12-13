@@ -83,6 +83,8 @@ struct ExrContextGuard {
 
 struct ExrErrorCapture {
     std::string lastError;
+    const uint8_t* memData = nullptr;
+    size_t memSize = 0u;
 };
 
 void CaptureExrErrorCb(exr_const_context_t ctxt, exr_result_t, const char* msg) {
@@ -93,6 +95,25 @@ void CaptureExrErrorCb(exr_const_context_t ctxt, exr_result_t, const char* msg) 
             cap->lastError = msg;
         }
     }
+}
+
+int64_t ExrMemSizeCb(exr_const_context_t, void* userdata) {
+    const auto* cap = static_cast<const ExrErrorCapture*>(userdata);
+    return (cap != nullptr && cap->memData != nullptr) ? static_cast<int64_t>(cap->memSize) : -1;
+}
+
+int64_t ExrMemReadCb(exr_const_context_t, void* userdata, void* buffer, uint64_t sz,
+                     uint64_t offset, exr_stream_error_func_ptr_t) {
+    const auto* cap = static_cast<const ExrErrorCapture*>(userdata);
+    if (cap == nullptr || cap->memData == nullptr || buffer == nullptr) return -1;
+    if (offset >= cap->memSize) return 0;
+    const uint64_t avail = static_cast<uint64_t>(cap->memSize) - offset;
+    const uint64_t toCopy = std::min(sz, avail);
+    if (toCopy > 0u) {
+        std::memcpy(buffer, cap->memData + static_cast<size_t>(offset),
+                    static_cast<size_t>(toCopy));
+    }
+    return static_cast<int64_t>(toCopy);
 }
 
 exr_compression_t MapCompressionToCore(ExrCompression c) {
@@ -590,39 +611,24 @@ bool SaveMultiLayerEXR(const std::string& path, uint32_t width, uint32_t height,
     return true;
 }
 
-bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* outErr) {
-    if (outInfo == nullptr || path.empty()) return false;
-    *outInfo = ExrReadInfo{};
-
-    ExrErrorCapture errCap;
-    exr_context_initializer_t cinit = EXR_DEFAULT_CONTEXT_INITIALIZER;
-    cinit.error_handler_fn = &CaptureExrErrorCb;
-    cinit.user_data = &errCap;
-
-    ExrContextGuard guard;
-    if (exr_start_read(&guard.ctxt, path.c_str(), &cinit) != EXR_ERR_SUCCESS) {
-        if (outErr != nullptr) {
-            *outErr = errCap.lastError.empty() ? ("Failed to open EXR: " + path) : errCap.lastError;
-        }
-        return false;
-    }
-
+bool ReadExrContext(exr_context_t ctxt, const char* label, const ExrErrorCapture& errCap,
+                    ExrReadInfo* outInfo, std::string* outErr) {
     int partCount = 0;
-    if (exr_get_count(guard.ctxt, &partCount) != EXR_ERR_SUCCESS || partCount <= 0) {
+    if (exr_get_count(ctxt, &partCount) != EXR_ERR_SUCCESS || partCount <= 0) {
         if (outErr != nullptr) *outErr = "EXR contains no parts";
         return false;
     }
 
     const int partIdx = 0;
     exr_storage_t storage = EXR_STORAGE_UNKNOWN;
-    if (exr_get_storage(guard.ctxt, partIdx, &storage) != EXR_ERR_SUCCESS ||
+    if (exr_get_storage(ctxt, partIdx, &storage) != EXR_ERR_SUCCESS ||
         (storage != EXR_STORAGE_SCANLINE && storage != EXR_STORAGE_TILED)) {
         if (outErr != nullptr) *outErr = "Unsupported EXR storage mode (deep images unsupported)";
         return false;
     }
 
     exr_attr_box2i_t dataWin{};
-    if (exr_get_data_window(guard.ctxt, partIdx, &dataWin) != EXR_ERR_SUCCESS) {
+    if (exr_get_data_window(ctxt, partIdx, &dataWin) != EXR_ERR_SUCCESS) {
         if (outErr != nullptr) *outErr = "Failed to query EXR dataWindow";
         return false;
     }
@@ -637,13 +643,13 @@ bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* out
     outInfo->height = static_cast<uint32_t>(h);
 
     exr_compression_t coreComp = EXR_COMPRESSION_NONE;
-    if (exr_get_compression(guard.ctxt, partIdx, &coreComp) == EXR_ERR_SUCCESS) {
+    if (exr_get_compression(ctxt, partIdx, &coreComp) == EXR_ERR_SUCCESS) {
         outInfo->rawCompression = static_cast<int>(coreComp);
         outInfo->compression = MapCompressionFromCore(coreComp);
     }
 
     const exr_attr_chlist_t* chlist = nullptr;
-    if (exr_get_channels(guard.ctxt, partIdx, &chlist) != EXR_ERR_SUCCESS || chlist == nullptr ||
+    if (exr_get_channels(ctxt, partIdx, &chlist) != EXR_ERR_SUCCESS || chlist == nullptr ||
         chlist->num_channels <= 0) {
         if (outErr != nullptr) *outErr = "EXR has no channels";
         return false;
@@ -661,11 +667,11 @@ bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* out
     }
 
     int32_t attrCount = 0;
-    if (exr_get_attribute_count(guard.ctxt, partIdx, &attrCount) == EXR_ERR_SUCCESS) {
+    if (exr_get_attribute_count(ctxt, partIdx, &attrCount) == EXR_ERR_SUCCESS) {
         for (int32_t ai = 0; ai < attrCount; ++ai) {
             const exr_attribute_t* attr = nullptr;
-            if (exr_get_attribute_by_index(guard.ctxt, partIdx, EXR_ATTR_LIST_FILE_ORDER, ai,
-                                           &attr) != EXR_ERR_SUCCESS ||
+            if (exr_get_attribute_by_index(ctxt, partIdx, EXR_ATTR_LIST_FILE_ORDER, ai, &attr) !=
+                    EXR_ERR_SUCCESS ||
                 attr == nullptr || attr->name == nullptr) {
                 continue;
             }
@@ -707,7 +713,7 @@ bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* out
 
     auto initOrUpdateDecoder = [&](const exr_chunk_info_t& cinfo, int32_t dstX, int32_t dstY) {
         if (!decoderInit) {
-            if (exr_decoding_initialize(guard.ctxt, partIdx, &cinfo, &decoder) != EXR_ERR_SUCCESS) {
+            if (exr_decoding_initialize(ctxt, partIdx, &cinfo, &decoder) != EXR_ERR_SUCCESS) {
                 return false;
             }
             decoderInit = true;
@@ -734,12 +740,11 @@ bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* out
                 decoder.channels[ci].user_line_stride =
                     static_cast<int32_t>(static_cast<size_t>(w) * sizeof(float));
             }
-            if (exr_decoding_choose_default_routines(guard.ctxt, partIdx, &decoder) !=
-                EXR_ERR_SUCCESS) {
+            if (exr_decoding_choose_default_routines(ctxt, partIdx, &decoder) != EXR_ERR_SUCCESS) {
                 return false;
             }
         } else {
-            if (exr_decoding_update(guard.ctxt, partIdx, &cinfo, &decoder) != EXR_ERR_SUCCESS) {
+            if (exr_decoding_update(ctxt, partIdx, &cinfo, &decoder) != EXR_ERR_SUCCESS) {
                 return false;
             }
         }
@@ -758,18 +763,18 @@ bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* out
             }
         }
 
-        return exr_decoding_run(guard.ctxt, partIdx, &decoder) == EXR_ERR_SUCCESS;
+        return exr_decoding_run(ctxt, partIdx, &decoder) == EXR_ERR_SUCCESS;
     };
 
     if (storage == EXR_STORAGE_SCANLINE) {
         int32_t linesPerChunk = 1;
-        if (exr_get_scanlines_per_chunk(guard.ctxt, partIdx, &linesPerChunk) != EXR_ERR_SUCCESS ||
+        if (exr_get_scanlines_per_chunk(ctxt, partIdx, &linesPerChunk) != EXR_ERR_SUCCESS ||
             linesPerChunk <= 0) {
             readOk = false;
         }
         for (int32_t y = dataWin.min.y; readOk && y <= dataWin.max.y; y += linesPerChunk) {
             exr_chunk_info_t cinfo{};
-            if (exr_read_scanline_chunk_info(guard.ctxt, partIdx, y, &cinfo) != EXR_ERR_SUCCESS) {
+            if (exr_read_scanline_chunk_info(ctxt, partIdx, y, &cinfo) != EXR_ERR_SUCCESS) {
                 readOk = false;
                 break;
             }
@@ -783,15 +788,15 @@ bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* out
         int32_t tyCount = 0;
         int32_t tileW = 0;
         int32_t tileH = 0;
-        if (exr_get_tile_counts(guard.ctxt, partIdx, 0, 0, &txCount, &tyCount) != EXR_ERR_SUCCESS ||
-            exr_get_tile_sizes(guard.ctxt, partIdx, 0, 0, &tileW, &tileH) != EXR_ERR_SUCCESS ||
+        if (exr_get_tile_counts(ctxt, partIdx, 0, 0, &txCount, &tyCount) != EXR_ERR_SUCCESS ||
+            exr_get_tile_sizes(ctxt, partIdx, 0, 0, &tileW, &tileH) != EXR_ERR_SUCCESS ||
             tileW <= 0 || tileH <= 0) {
             readOk = false;
         }
         for (int32_t ty = 0; readOk && ty < tyCount; ++ty) {
             for (int32_t tx = 0; readOk && tx < txCount; ++tx) {
                 exr_chunk_info_t cinfo{};
-                if (exr_read_tile_chunk_info(guard.ctxt, partIdx, tx, ty, 0, 0, &cinfo) !=
+                if (exr_read_tile_chunk_info(ctxt, partIdx, tx, ty, 0, 0, &cinfo) !=
                     EXR_ERR_SUCCESS) {
                     readOk = false;
                     break;
@@ -805,13 +810,14 @@ bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* out
     }
 
     if (decoderInit) {
-        exr_decoding_destroy(guard.ctxt, &decoder);
+        exr_decoding_destroy(ctxt, &decoder);
     }
 
     if (!readOk) {
         if (outErr != nullptr) {
-            *outErr = errCap.lastError.empty() ? ("Failed to decode EXR pixel data: " + path)
-                                               : errCap.lastError;
+            *outErr = errCap.lastError.empty()
+                          ? (std::string("Failed to decode EXR pixel data: ") + label)
+                          : errCap.lastError;
         }
         return false;
     }
@@ -827,6 +833,51 @@ bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* out
     }
 
     return true;
+}
+
+bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* outErr) {
+    if (outInfo == nullptr || path.empty()) return false;
+    *outInfo = ExrReadInfo{};
+
+    ExrErrorCapture errCap;
+    exr_context_initializer_t cinit = EXR_DEFAULT_CONTEXT_INITIALIZER;
+    cinit.error_handler_fn = &CaptureExrErrorCb;
+    cinit.user_data = &errCap;
+
+    ExrContextGuard guard;
+    if (exr_start_read(&guard.ctxt, path.c_str(), &cinit) != EXR_ERR_SUCCESS) {
+        if (outErr != nullptr) {
+            *outErr = errCap.lastError.empty() ? ("Failed to open EXR: " + path) : errCap.lastError;
+        }
+        return false;
+    }
+    return ReadExrContext(guard.ctxt, path.c_str(), errCap, outInfo, outErr);
+}
+
+bool ReadExrFromMemory(const uint8_t* bytes, size_t byteLen, ExrReadInfo* outInfo,
+                       std::string* outErr) {
+    if (outInfo == nullptr || bytes == nullptr || byteLen == 0u) return false;
+    *outInfo = ExrReadInfo{};
+
+    ExrErrorCapture errCap;
+    errCap.memData = bytes;
+    errCap.memSize = byteLen;
+
+    exr_context_initializer_t cinit = EXR_DEFAULT_CONTEXT_INITIALIZER;
+    cinit.error_handler_fn = &CaptureExrErrorCb;
+    cinit.user_data = &errCap;
+    cinit.read_fn = &ExrMemReadCb;
+    cinit.size_fn = &ExrMemSizeCb;
+
+    ExrContextGuard guard;
+    if (exr_start_read(&guard.ctxt, "<memory>", &cinit) != EXR_ERR_SUCCESS) {
+        if (outErr != nullptr) {
+            *outErr =
+                errCap.lastError.empty() ? "Failed to open EXR from memory" : errCap.lastError;
+        }
+        return false;
+    }
+    return ReadExrContext(guard.ctxt, "<memory>", errCap, outInfo, outErr);
 }
 
 ExrMetadata BuildExrMetadata(const CameraParams& cam, uint32_t width, uint32_t height,

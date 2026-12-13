@@ -41,7 +41,7 @@ ResolveLayeredBottomMaterial(const DeviceSceneView& scene, const GpuMaterial& to
             bm.specular *= Vec3f(t.x, t.y, t.z);
         }
         ApplyRoughMetalTexture(scene, uv, uvGrad, &bm);
-        if (bExtPtr != nullptr || bm.extraTexId >= 0) {
+        if (bExtPtr != nullptr) {
             ApplyMaterialExtTextures(scene, bExtPtr, uv, uvGrad, ns, &bm, nullptr, botExtOut);
         }
     }
@@ -66,7 +66,7 @@ __device__ __noinline__ void ResolveLayeredTopTextures(const DeviceSceneView& sc
                                                    ng, *dpduOctInOut, nsInOut);
         }
         ApplyRoughMetalTexture(scene, uv, uvGrad, &mat, false, false);
-        if (matExtPtr != nullptr || mat.extraTexId >= 0) {
+        if (matExtPtr != nullptr) {
             ApplyMaterialExtTextures(scene, matExtPtr, uv, uvGrad, *nsInOut, &mat,
                                      hasTangent ? dpduOctInOut : nullptr, nullptr);
         }
@@ -697,7 +697,7 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialMaterialsKernel(
                 mat.specular *= Vec3f(t.x, t.y, t.z);
             }
             ApplyRoughMetalTexture(scene, uv, uvGrad, &mat);
-            if (matExtPtr != nullptr || mat.extraTexId >= 0) {
+            if (matExtPtr != nullptr) {
                 ApplyMaterialExtTextures(scene, matExtPtr, uv, uvGrad, ns, &mat,
                                          hasTangent ? &dpduOct : nullptr, &matExtLoc);
             }

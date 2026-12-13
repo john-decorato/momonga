@@ -50,8 +50,6 @@
 #include "spectral/spectrum.cuh"
 
 #include <miniz.h>
-#define TINYEXR_USE_MINIZ 1
-#include <tinyexr.h>
 
 #include <algorithm>
 
@@ -9629,39 +9627,26 @@ bool TestP41HoldoutCatcherLinkHost() {
         TEST_ASSERT(SaveMultiLayerEXR(tmpExr.string(), w, h, {ExrLayer{"", rgba.data(), 4u}}),
                     "SaveMultiLayerEXR failed writing 4-channel RGBA EXR");
 
-        EXRVersion exrVer{};
-        TEST_ASSERT(ParseEXRVersionFromFile(&exrVer, tmpExr.string().c_str()) == TINYEXR_SUCCESS,
-                    "tinyexr ParseEXRVersionFromFile failed on 4-channel EXR");
-        EXRHeader exrHdr{};
-        InitEXRHeader(&exrHdr);
-        const char* err = nullptr;
-        TEST_ASSERT(ParseEXRHeaderFromFile(&exrHdr, &exrVer, tmpExr.string().c_str(), &err) ==
-                        TINYEXR_SUCCESS,
-                    "tinyexr ParseEXRHeaderFromFile failed on 4-channel EXR");
-        bool hasR = false, hasG = false, hasB = false, hasA = false;
-        for (int c = 0; c < exrHdr.num_channels; ++c) {
-            std::string cname(exrHdr.channels[c].name);
-            if (cname == "R") hasR = true;
-            if (cname == "G") hasG = true;
-            if (cname == "B") hasB = true;
-            if (cname == "A") hasA = true;
-        }
-        TEST_ASSERT(exrHdr.num_channels == 4 && hasR && hasG && hasB && hasA,
+        ExrReadInfo exrInfo;
+        std::string exrErr;
+        TEST_ASSERT(ReadExrFile(tmpExr.string(), &exrInfo, &exrErr) && exrInfo.width == w &&
+                        exrInfo.height == h,
+                    "ReadExrFile failed reading back 4-channel RGBA EXR");
+        const auto itR = exrInfo.channels.find("R");
+        const auto itG = exrInfo.channels.find("G");
+        const auto itB = exrInfo.channels.find("B");
+        const auto itA = exrInfo.channels.find("A");
+        TEST_ASSERT(exrInfo.channelNames.size() == 4u && itR != exrInfo.channels.end() &&
+                        itG != exrInfo.channels.end() && itB != exrInfo.channels.end() &&
+                        itA != exrInfo.channels.end(),
                     "4-channel EXR header missing R/G/B/A channels");
-        FreeEXRHeader(&exrHdr);
-
-        float* outRgba = nullptr;
-        int outW = 0, outH = 0;
-        int loadRet = LoadEXR(&outRgba, &outW, &outH, tmpExr.string().c_str(), &err);
-        if (err != nullptr) FreeEXRErrorMessage(err);
-        TEST_ASSERT(loadRet == TINYEXR_SUCCESS && outRgba != nullptr &&
-                        outW == static_cast<int>(w) && outH == static_cast<int>(h),
-                    "tinyexr LoadEXR failed reading back 4-channel RGBA EXR");
         float maxDiff = 0.0f;
-        for (size_t k = 0; k < rgba.size(); ++k) {
-            maxDiff = std::max(maxDiff, fabsf(outRgba[k] - rgba[k]));
+        for (size_t i = 0u; i < static_cast<size_t>(w) * h; ++i) {
+            maxDiff = std::max(maxDiff, fabsf(itR->second[i] - rgba[i * 4u + 0u]));
+            maxDiff = std::max(maxDiff, fabsf(itG->second[i] - rgba[i * 4u + 1u]));
+            maxDiff = std::max(maxDiff, fabsf(itB->second[i] - rgba[i * 4u + 2u]));
+            maxDiff = std::max(maxDiff, fabsf(itA->second[i] - rgba[i * 4u + 3u]));
         }
-        free(outRgba);
         TEST_ASSERT(maxDiff < 1e-6f, "4-channel RGBA EXR pixel readback mismatch");
 
         std::error_code ec;
@@ -9941,52 +9926,26 @@ bool TestP41LpeLightGroupCryptoHost() {
         TEST_ASSERT(SaveMultiLayerEXR(tmpExr.string(), w, h, layers, attrs),
                     "SaveMultiLayerEXR with stringAttrs failed");
 
-        EXRVersion ver{};
-        TEST_ASSERT(ParseEXRVersionFromFile(&ver, tmpExr.string().c_str()) == TINYEXR_SUCCESS,
-                    "tinyexr ParseEXRVersionFromFile failed");
-        EXRHeader hdr{};
-        InitEXRHeader(&hdr);
-        const char* err = nullptr;
-        TEST_ASSERT(ParseEXRHeaderFromFile(&hdr, &ver, tmpExr.string().c_str(), &err) ==
-                        TINYEXR_SUCCESS,
-                    "tinyexr ParseEXRHeaderFromFile failed on Cryptomatte EXR");
+        ExrReadInfo exrInfo;
+        std::string exrErr;
+        TEST_ASSERT(ReadExrFile(tmpExr.string(), &exrInfo, &exrErr),
+                    "ReadExrFile failed on Cryptomatte EXR");
 
         int matchedAttrs = 0;
         for (const ExrStringAttr& expected : attrs) {
-            bool found = false;
-            for (int a = 0; a < hdr.num_custom_attributes; ++a) {
-                if (expected.name == hdr.custom_attributes[a].name) {
-                    TEST_ASSERT(std::string(hdr.custom_attributes[a].type) == "string",
-                                "Cryptomatte header attribute must have type 'string'");
-                    std::string val(reinterpret_cast<const char*>(hdr.custom_attributes[a].value),
-                                    static_cast<size_t>(hdr.custom_attributes[a].size));
-                    TEST_ASSERT(val == expected.value,
-                                "Cryptomatte header attribute value mismatch");
-                    found = true;
-                    break;
-                }
+            const auto it = exrInfo.stringAttrs.find(expected.name);
+            if (it != exrInfo.stringAttrs.end()) {
+                TEST_ASSERT(it->second == expected.value,
+                            "Cryptomatte header attribute value mismatch");
+                ++matchedAttrs;
             }
-            if (found) ++matchedAttrs;
         }
         TEST_ASSERT(matchedAttrs == static_cast<int>(attrs.size()),
                     "Missing Cryptomatte custom string attributes in EXR header");
 
-        for (int c = 0; c < hdr.num_channels; ++c) {
-            hdr.requested_pixel_types[c] = TINYEXR_PIXELTYPE_FLOAT;
-        }
-        EXRImage img{};
-        InitEXRImage(&img);
-        TEST_ASSERT(LoadEXRImageFromFile(&img, &hdr, tmpExr.string().c_str(), &err) ==
-                        TINYEXR_SUCCESS,
-                    "tinyexr LoadEXRImageFromFile failed on Cryptomatte EXR");
-
         auto findCh = [&](const char* cname) -> const float* {
-            for (int c = 0; c < hdr.num_channels; ++c) {
-                if (std::string(hdr.channels[c].name) == cname) {
-                    return reinterpret_cast<const float*>(img.images[c]);
-                }
-            }
-            return nullptr;
+            const auto it = exrInfo.channels.find(cname);
+            return (it != exrInfo.channels.end()) ? it->second.data() : nullptr;
         };
         const float* chR = findCh("crypto_object00.R");
         const float* chG = findCh("crypto_object00.G");
@@ -9998,9 +9957,6 @@ bool TestP41LpeLightGroupCryptoHost() {
                         FloatToBits(chB[0]) == hObj2 && fabsf(chA[0] - 0.25f) < 1e-6f,
                     "Cryptomatte float-bit ID or coverage mismatch on EXR readback");
 
-        FreeEXRImage(&img);
-        FreeEXRHeader(&hdr);
-        if (err != nullptr) FreeEXRErrorMessage(err);
         std::error_code ec;
         std::filesystem::remove(tmpExr, ec);
     }

@@ -46,12 +46,6 @@ PBRT_HD float InvertSssAlbedoChiang(float a) {
     return Clamp(raw * kNorm, 0.0f, 1.0f);
 }
 
-PBRT_HD float4 InvertSssAlbedoChiang4(float4 a4, bool heroOnly) {
-    return make_float4(InvertSssAlbedoChiang(a4.x), heroOnly ? 0.0f : InvertSssAlbedoChiang(a4.y),
-                       heroOnly ? 0.0f : InvertSssAlbedoChiang(a4.z),
-                       heroOnly ? 0.0f : InvertSssAlbedoChiang(a4.w));
-}
-
 // ---------------------------------------------------------------------------
 // Dwivedi Guiding (Meng et al. 2016 / Krivanek & d'Eon 2014)
 // Asymptotic diffusion eigenvalue nu0 > 1 solving 0.5 * alpha * nu0 * ln((nu0+1)/(nu0-1)) = 1

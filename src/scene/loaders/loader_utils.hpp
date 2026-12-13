@@ -82,7 +82,6 @@ inline void RemapMaterialTextureIds(GpuMaterial* m, int32_t texOffset, int32_t p
     RemapIdOffset(&m->bumpTexId, texOffset);
     RemapIdOffset(&m->normalTexId, texOffset);
     RemapIdOffset(&m->emissiveTexId, texOffset);
-    RemapIdOffset(&m->extraTexId, texOffset);
     RemapIdOffset(&m->proceduralNodeIdx, procOffset);
 }
 
@@ -565,12 +564,6 @@ inline void AppendTriangleVertexExtra(HostTriangleMesh* mesh, bool writeTangents
         ve.extraFlags |= kTriExtraVcol;
     }
     mesh->vertexExtra.push_back(ve);
-}
-
-inline void AppendTriangleTangents(HostTriangleMesh* mesh, bool writeTangents, const Vec4f& t0,
-                                   const Vec4f& t1, const Vec4f& t2) {
-    AppendTriangleVertexExtra(mesh, writeTangents, t0, t1, t2, false, Vec2f(0.0f), Vec2f(0.0f),
-                              Vec2f(0.0f), false, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
 }
 
 inline void TransformTriangleMeshInPlace(HostTriangleMesh* mesh, const Mat4f& xform,

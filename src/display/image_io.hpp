@@ -136,6 +136,8 @@ bool SaveMultiLayerEXR(const std::string& path, uint32_t width, uint32_t height,
                        const std::vector<ExrLayer>& layers,
                        const std::vector<ExrStringAttr>& stringAttrs = {});
 bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* outErr = nullptr);
+bool ReadExrFromMemory(const uint8_t* bytes, size_t byteLen, ExrReadInfo* outInfo,
+                       std::string* outErr = nullptr);
 
 ExrMetadata BuildExrMetadata(const CameraParams& cam, uint32_t width, uint32_t height,
                              const std::string& sceneName, const std::string& integrator,

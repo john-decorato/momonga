@@ -504,8 +504,6 @@ PBRT_D_NOINLINE void EmitSppmLightPhotonDev(const DeviceSceneView& scene, uint32
                 texScale = EvalPhotometricProfile(pl, dir, scene.textures, scene.textureCount);
                 fluxGeomScale = 1.0f / (pmf * fmaxf(1e-8f, dirPdf));
             } else if (pType == PunctualLightType::kSpot) {
-                Vec3f spotFwd = (LengthSquared(pl.direction) > 1e-12f) ? Normalize(pl.direction)
-                                                                       : Vec3f(0.0f, -1.0f, 0.0f);
                 Frame f = BuildPunctualLightFrame(pl);
                 float cosO = Clamp(pl.cosOuter, -0.9999f, 0.9999f);
                 if ((pl.flags & kPunctualFlagGobo) != 0u) {
@@ -527,7 +525,6 @@ PBRT_D_NOINLINE void EmitSppmLightPhotonDev(const DeviceSceneView& scene, uint32
                 Vec3f prof = EvalPhotometricProfile(pl, dir, scene.textures, scene.textureCount);
                 texScale = prof * falloff;
                 fluxGeomScale = 1.0f / (pmf * fmaxf(1e-8f, dirPdf));
-                (void)spotFwd;
             } else if (pType == PunctualLightType::kSphere) {
                 float r = pl.radius;
                 if (r <= 1e-5f) return;
@@ -754,7 +751,7 @@ __global__ __launch_bounds__(128, 2) void EvalSppmEyePassKernel(
                 mat.specular *= specCol;
                 if (mType == MaterialType::kMirror) mat.albedo *= specCol;
             }
-            if (extTex != nullptr || mat.extraTexId >= 0) {
+            if (extTex != nullptr) {
                 ApplyMaterialExtTextures(scene, extTex, uv, uvGrad, ns, &mat,
                                          hasTangent ? &dpduOct : nullptr, nullptr);
             }

@@ -162,7 +162,7 @@ ShadeMaterialItem(uint32_t i, DeviceSceneView scene, MaterialEvalQueue::View q, 
                 }
             }
         }
-        if (extTex != nullptr || mat.extraTexId >= 0) {
+        if (extTex != nullptr) {
             ApplyMaterialExtTextures(scene, extTex, uv, uvGrad, ns, &mat,
                                      hasTangent ? &dpduOct : nullptr, nullptr);
         }

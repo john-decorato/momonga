@@ -8,44 +8,6 @@
 
 namespace pbrt {
 
-// Conty Estevez & Kulla (2017) Charlie Microfiber Sheen NDF & Shadowing
-PBRT_HD float CharlieL(float x, float r) {
-    float rClamp = Clamp(r, 0.01f, 1.0f);
-    float invR2 = (1.0f - rClamp) * (1.0f - rClamp);
-    float a = Lerp(invR2, 21.5473f, 25.3245f);
-    float b = Lerp(invR2, 3.82987f, 3.32435f);
-    float c = Lerp(invR2, 0.19823f, 0.16801f);
-    float d = Lerp(invR2, -1.97760f, -1.27393f);
-    float e = Lerp(invR2, -4.32054f, -4.85967f);
-    return a / (1.0f + b * powf(fmaxf(1e-4f, x), c)) + d * x + e;
-}
-
-PBRT_HD float CharlieLambda(float cosTheta, float r) {
-    float c = Clamp(cosTheta, 1e-4f, 1.0f);
-    return (c < 0.5f) ? expf(CharlieL(c, r))
-                      : expf(2.0f * CharlieL(0.5f, r) - CharlieL(1.0f - c, r));
-}
-
-PBRT_HD float CharlieG(float cosO, float cosI, float r) {
-    return 1.0f / (1.0f + CharlieLambda(cosO, r) + CharlieLambda(cosI, r));
-}
-
-PBRT_HD_NOINLINE Vec3f EvalCharlieSheen(const Vec3f& sheenColor, float sheenRough, const Vec3f& wo,
-                                        const Vec3f& wi) {
-    if (wo.z <= 1e-4f || wi.z <= 1e-4f) return Vec3f(0.0f);
-    Vec3f wh = wo + wi;
-    float len2 = LengthSquared(wh);
-    if (len2 <= 1e-12f) return Vec3f(0.0f);
-    wh = wh / sqrtf(len2);
-
-    float r = Clamp(sheenRough, 0.02f, 1.0f);
-    float invR = 1.0f / r;
-    float sin2 = fmaxf(0.0f, 1.0f - wh.z * wh.z);
-    float ndf = (2.0f + invR) * powf(fmaxf(1e-6f, sin2), 0.5f * invR) / (2.0f * kPi);
-    float G = CharlieG(wo.z, wi.z, r);
-    return sheenColor * (ndf * G / (4.0f * wo.z * wi.z));
-}
-
 PBRT_HD_NOINLINE float SheenDirectionalAlbedo(float cosTheta, float r) {
     // Smooth analytical fit for Charlie hemispherical directional albedo
     float c = 1.0f - Clamp(cosTheta, 0.0f, 1.0f);

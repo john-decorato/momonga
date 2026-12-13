@@ -36,8 +36,6 @@ struct MaterialXResult {
     std::vector<HostProceduralMaterialBinding> proceduralBindings;
 };
 
-using MaterialXLoadResult = MaterialXResult;
-
 enum class MtlxImageUsageHint : uint8_t {
     kColor = 0,
     kData = 1,

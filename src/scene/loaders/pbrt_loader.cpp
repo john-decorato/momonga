@@ -903,23 +903,20 @@ struct PbrtMatCtx {
     }
 
     void BindScalarExt(const std::string& k, float* dst, float lo, float hi, ProceduralChannel ch,
-                       int32_t* extTex, uint32_t flags = 0u) {
+                       int32_t* extTex) {
         int32_t tex = -1;
         *dst = Clamp(Scalar(k, *dst, &Proc(ch), &tex), lo, hi);
         if (tex >= 0) {
             *extTex = tex;
-            gm.flags |= flags;
             hasMatExt = true;
         }
     }
 
-    void BindColorExt(const std::string& k, Vec3f* dst, ProceduralChannel ch, int32_t* extTex,
-                      uint32_t flags) {
+    void BindColorExt(const std::string& k, Vec3f* dst, ProceduralChannel ch, int32_t* extTex) {
         int32_t tex = -1;
         *dst = ColorSlot(k, *dst, &tex, &Proc(ch), false, true);
         if (tex >= 0) {
             *extTex = tex;
-            gm.flags |= flags;
             hasMatExt = true;
         }
     }
@@ -1133,7 +1130,6 @@ void BuildUberPbrtMaterial(PbrtMatCtx& c) {
         c.specTex = (krT >= 0) ? krT : ksT;
         if (ktT >= 0) {
             c.ext.transmissionTexId = ktT;
-            c.gm.flags |= kMatFlagTransmissionTex;
             c.hasMatExt = true;
         }
         if (pKt >= 0) c.Proc(ProceduralChannel::kAlbedo) = pKt;
@@ -1206,7 +1202,6 @@ void BuildDisneyPbrtMaterial(PbrtMatCtx& c) {
         c.ext.transmissionWeight = (stTex >= 0) ? 1.0f : stW;
         if (stTex >= 0) {
             c.ext.transmissionTexId = stTex;
-            c.gm.flags |= kMatFlagTransmissionTex;
         }
         c.hasMatExt = true;
     }
@@ -1231,7 +1226,7 @@ void BuildDisneyPbrtMaterial(PbrtMatCtx& c) {
     if (c.p.First({"sheen", "sheencolor", "sheentint"})) {
         if (c.p.Has("sheencolor"))
             c.BindColorExt("sheencolor", &c.gm.sheenColor, ProceduralChannel::kSheen,
-                           &c.ext.sheenColorTexId, kMatFlagSheenTex);
+                           &c.ext.sheenColorTexId);
         else
             c.gm.sheenColor =
                 Lerp(Clamp(c.p.Flt("sheentint", 0.5f), 0.0f, 1.0f), Vec3f(1.0f),
@@ -1241,7 +1236,7 @@ void BuildDisneyPbrtMaterial(PbrtMatCtx& c) {
     }
     if (const char* ck = c.p.FirstKey({"clearcoat", "coat"})) {
         c.BindScalarExt(ck, &c.gm.clearcoat, 0.0f, 1.0f, ProceduralChannel::kClearcoat,
-                        &c.ext.coatTexId, kMatFlagClearcoatTex);
+                        &c.ext.coatTexId);
         if (c.p.Has("clearcoatgloss")) {
             const float g = Clamp(c.p.Flt("clearcoatgloss", 1.0f), 0.0f, 1.0f);
             c.gm.clearcoatRoughness = Clamp(std::sqrt(Lerp(g, 0.1f, 0.001f)), 0.01f, 1.0f);
@@ -1413,13 +1408,12 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const PbrtParams& p, Pbrt
     if (!c.skipGenSheenCoat && lower != "mix") {
         if (const char* k = p.FirstKey({"clearcoat", "coat"}))
             c.BindScalarExt(k, &c.gm.clearcoat, 0.0f, 1.0f, ProceduralChannel::kClearcoat,
-                            &c.ext.coatTexId, kMatFlagClearcoatTex);
+                            &c.ext.coatTexId);
         if (const char* k = p.FirstKey({"clearcoatroughness", "coatroughness"}))
             c.BindScalarExt(k, &c.gm.clearcoatRoughness, 0.01f, 1.0f,
                             ProceduralChannel::kClearcoatRough, &c.ext.coatRoughTexId);
         if (const char* k = p.FirstKey({"sheencolor", "sheen"}))
-            c.BindColorExt(k, &c.gm.sheenColor, ProceduralChannel::kSheen, &c.ext.sheenColorTexId,
-                           kMatFlagSheenTex);
+            c.BindColorExt(k, &c.gm.sheenColor, ProceduralChannel::kSheen, &c.ext.sheenColorTexId);
         if (p.Has("sheenroughness"))
             c.BindScalarExt("sheenroughness", &c.gm.sheenRoughness, 0.02f, 1.0f,
                             ProceduralChannel::kSheenRough, &c.ext.sheenRoughTexId);

@@ -110,7 +110,7 @@ endforeach()
 
 add_library(third_party_parsers STATIC
     "${THIRD_PARTY_DIR}/miniply/miniply.cpp"
-    "${THIRD_PARTY_DIR}/tinyexr/miniz.c"
+    "${THIRD_PARTY_DIR}/miniz/miniz.c"
     "${THIRD_PARTY_DIR}/basisu/transcoder/basisu_transcoder.cpp"
     "${THIRD_PARTY_DIR}/basisu/zstd/zstddeclib.c"
     "${THIRD_PARTY_DIR}/pugixml/src/pugixml.cpp"
@@ -121,7 +121,7 @@ add_library(third_party_parsers STATIC
 )
 target_include_directories(third_party_parsers SYSTEM PUBLIC
     "${THIRD_PARTY_DIR}/miniply"
-    "${THIRD_PARTY_DIR}/tinyexr"
+    "${THIRD_PARTY_DIR}/miniz"
     "${THIRD_PARTY_DIR}/basisu/transcoder"
     "${THIRD_PARTY_DIR}/basisu/zstd"
     "${THIRD_PARTY_DIR}/pugixml/src"
@@ -375,7 +375,7 @@ target_include_directories(pbrt_host SYSTEM PUBLIC
     "${THIRD_PARTY_DIR}/openexr/src/lib/OpenEXRCore"
     "${THIRD_PARTY_DIR}/imath/src/Imath"
     "${THIRD_PARTY_DIR}/stb"
-    "${THIRD_PARTY_DIR}/tinyexr"
+    "${THIRD_PARTY_DIR}/miniz"
     "${THIRD_PARTY_DIR}/tinyobjloader"
     "${THIRD_PARTY_DIR}/cgltf"
     "${THIRD_PARTY_DIR}/miniply"

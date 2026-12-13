@@ -39,14 +39,6 @@ PBRT_HD MediumStack MakeSingleRawMediumStack(uint32_t medId) {
     return st;
 }
 
-PBRT_HD MediumStack MakeSingleDielectricMediumStack(uint32_t matId) {
-    MediumStack st{};
-    if (matId == kAirMediumEntry) return st;
-    st.ids[0] = matId;
-    st.meta = 1ull;
-    return st;
-}
-
 PBRT_HD bool MediumStackIsEmpty(const MediumStack& st) {
     return st.meta == 0ull;
 }
@@ -61,14 +53,6 @@ PBRT_HD uint8_t MediumStackSlotRefCount(const MediumStack& st, int s) {
 
 PBRT_HD bool MediumStackSlotIsRaw(const MediumStack& st, int s) {
     return (MediumStackSlotMeta(st, s) & kMediumMetaRawBit) != 0u;
-}
-
-PBRT_HD uint32_t MediumStackTopId(const MediumStack& st) {
-    return (MediumStackSlotRefCount(st, 0) > 0u) ? st.ids[0] : kAirMediumEntry;
-}
-
-PBRT_HD bool MediumStackTopIsRaw(const MediumStack& st) {
-    return (MediumStackSlotRefCount(st, 0) > 0u) && MediumStackSlotIsRaw(st, 0);
 }
 
 PBRT_HD bool MediumStackHasEntry(const MediumStack& st, uint32_t id, bool isRaw) {
@@ -391,16 +375,6 @@ PBRT_HD float ResolveIncidentEtaSpectralFromTopMatId(uint32_t topDielectricMatId
     return fmaxf(1.0f, EvalDielectricEtaAtLambda(materials[topDielectricMatId], curves, curveCount,
                                                  spdSamples, matSpectral, matSpectralCount,
                                                  topDielectricMatId, lambdaNm));
-}
-
-PBRT_HD float ResolveIncidentEtaSpectral(const MediumStack& stack, const GpuMaterial* materials,
-                                         const GpuSpectralCurve* curves, uint32_t curveCount,
-                                         const float2* spdSamples,
-                                         const GpuMaterialSpectral* matSpectral,
-                                         uint32_t matSpectralCount, float lambdaNm) {
-    uint32_t topId = ResolveTopDielectricMatId(stack, materials);
-    return ResolveIncidentEtaSpectralFromTopMatId(topId, materials, curves, curveCount, spdSamples,
-                                                  matSpectral, matSpectralCount, lambdaNm);
 }
 
 struct DielectricInterfaceInfo {

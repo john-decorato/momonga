@@ -119,15 +119,6 @@ PBRT_HD_NOINLINE float4 EvalLayeredTopInterfacePacked(const GpuMaterial* topMat,
     return make_float4(f.x, f.y, f.z, pdf);
 }
 
-PBRT_HD Vec3f EvalLayeredTopInterface(const GpuMaterial& topMat, float eta1, float eta2,
-                                      const Vec3f& wo, const Vec3f& wi, float* pdfOut,
-                                      const float* dielectricELut, const float* dielectricEAvgLut) {
-    float4 r = EvalLayeredTopInterfacePacked(&topMat, eta1, eta2, wo, wi, dielectricELut,
-                                             dielectricEAvgLut);
-    if (pdfOut != nullptr) *pdfOut = r.w;
-    return Vec3f(r.x, r.y, r.z);
-}
-
 PBRT_HD_NOINLINE BSDFSample SampleLayeredTopInterface(const GpuMaterial* topMat, float eta1,
                                                       float eta2, Vec3f wo, Vec2f u, float uChoice,
                                                       const float* dielectricELut,
@@ -283,18 +274,6 @@ PBRT_HD BSDFSample SampleLeafBottomBSDF(const GpuMaterial& botMat, const Vec3f& 
     ctx.dielectricEAvgLut = dielectricEAvgLut;
     ctx.sheenLtcLut = sheenLtcLut;
     return SampleLeafBottomBSDFCtx(&ctx, wo, u, uChoice, eta2);
-}
-
-PBRT_HD GpuMaterial ResolveLayeredInnerBottom(const GpuMaterial& botMat,
-                                              const GpuMaterial* allMaterials) {
-    if (allMaterials != nullptr && botMat.layerBottomMatId != 0xFFFFFFFFu) {
-        GpuMaterial inner = allMaterials[botMat.layerBottomMatId];
-        if (static_cast<MaterialType>(inner.type) != MaterialType::kLayered) {
-            return inner;
-        }
-        return MakeMatteMaterial(inner.albedo);
-    }
-    return MakeMatteMaterial(botMat.albedo);
 }
 
 PBRT_HD const GpuMaterial* ResolveLayeredInnerBottomPtr(const GpuMaterial& botMat,

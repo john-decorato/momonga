@@ -120,20 +120,6 @@ PBRT_HD Vec3f EvalManifoldRawResidual(const Point3f& xDiff, const Point3f& xLigh
     return h - Dot(nSpec, h) * Vec3f(nSpec);
 }
 
-// Half-vector residual in tangent plane (Zeltner et al. 2020)
-PBRT_HD Vec2f EvalManifoldConstraint(const Point3f& xDiff, const Point3f& xLight,
-                                     const Point3f& xSpec, const Normal3f& nSpec, float etaGlass,
-                                     bool isMirror) {
-    Vec3f hUnit(0.0f);
-    if (!EvalManifoldHalfVector(xDiff, xLight, false, Vec3f(0.0f, 1.0f, 0.0f), xSpec, nSpec,
-                                etaGlass, isMirror, &hUnit, nullptr, nullptr, nullptr)) {
-        return Vec2f(10.0f, 10.0f);
-    }
-    Frame f = Frame::FromZ(nSpec);
-    Vec3f hLoc = f.ToLocal(hUnit);
-    return Vec2f(hLoc.x, hLoc.y);
-}
-
 #if defined(__CUDA_ARCH__)
 __device__ __noinline__
 #else

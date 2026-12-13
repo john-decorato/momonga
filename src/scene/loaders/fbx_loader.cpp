@@ -279,7 +279,6 @@ FbxMatRecord ConvertUfbxMaterial(const FbxTexLoader& tl, const ufbx_material* m,
             U::Real(pbr.sheen_factor, 1.0f);
         gm.sheenRoughness = U::Real(pbr.sheen_roughness, 0.5f, 0.02f, 1.0f);
         if (bindExt(&ext.sheenColorTexId, pbr.sheen_color, true)) {
-            gm.flags |= kMatFlagSheenTex;
             if (Luminance(gm.sheenColor) < 1e-4f) gm.sheenColor = Vec3f(1.0f);
         }
         bindExt(&ext.sheenRoughTexId, pbr.sheen_roughness);

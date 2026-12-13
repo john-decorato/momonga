@@ -1018,25 +1018,24 @@ PBRT_D_NOINLINE void ApplyMaterialExtTextures(const DeviceSceneView& scene,
                                               float4 uvGrad, const Normal3f& ns,
                                               GpuMaterial* matOut, uint32_t* dpduOctOut,
                                               GpuMaterialExt* extOut = nullptr) {
-    if (scene.textureCount == 0u) return;
-    int32_t coatTexId = ResolveCoatTexId(*matOut, matExt);
-    if (coatTexId >= 0 && static_cast<uint32_t>(coatTexId) < scene.textureCount) {
-        float4 t = SampleTexGradDev(scene, coatTexId, uv.x, uv.y, uvGrad);
+    if (scene.textureCount == 0u || matExt == nullptr) return;
+    if (matExt->coatTexId >= 0 && static_cast<uint32_t>(matExt->coatTexId) < scene.textureCount) {
+        float4 t = SampleTexGradDev(scene, matExt->coatTexId, uv.x, uv.y, uvGrad);
         matOut->clearcoat = Clamp(matOut->clearcoat * t.x, 0.0f, 1.0f);
     }
-    int32_t sheenColorTexId = ResolveSheenColorTexId(*matOut, matExt);
-    if (sheenColorTexId >= 0 && static_cast<uint32_t>(sheenColorTexId) < scene.textureCount) {
-        float4 t = SampleTexGradDev(scene, sheenColorTexId, uv.x, uv.y, uvGrad);
+    if (matExt->sheenColorTexId >= 0 &&
+        static_cast<uint32_t>(matExt->sheenColorTexId) < scene.textureCount) {
+        float4 t = SampleTexGradDev(scene, matExt->sheenColorTexId, uv.x, uv.y, uvGrad);
         matOut->sheenColor *= Vec3f(t.x, t.y, t.z);
     }
-    int32_t iridescenceTexId = ResolveIridescenceTexId(*matOut, matExt);
-    if (iridescenceTexId >= 0 && static_cast<uint32_t>(iridescenceTexId) < scene.textureCount) {
-        float4 t = SampleTexGradDev(scene, iridescenceTexId, uv.x, uv.y, uvGrad);
+    if (matExt->iridescenceTexId >= 0 &&
+        static_cast<uint32_t>(matExt->iridescenceTexId) < scene.textureCount) {
+        float4 t = SampleTexGradDev(scene, matExt->iridescenceTexId, uv.x, uv.y, uvGrad);
         matOut->iridescence = Clamp(matOut->iridescence * t.x, 0.0f, 1.0f);
     }
-    int32_t transmissionTexId = ResolveTransmissionTexId(*matOut, matExt);
-    if (transmissionTexId >= 0 && static_cast<uint32_t>(transmissionTexId) < scene.textureCount) {
-        float trTex = SampleTexGradDev(scene, transmissionTexId, uv.x, uv.y, uvGrad).x;
+    if (matExt->transmissionTexId >= 0 &&
+        static_cast<uint32_t>(matExt->transmissionTexId) < scene.textureCount) {
+        float trTex = SampleTexGradDev(scene, matExt->transmissionTexId, uv.x, uv.y, uvGrad).x;
         if (static_cast<MaterialType>(matOut->type) == MaterialType::kPrincipled) {
             if (extOut != nullptr) {
                 extOut->transmissionWeight = Clamp(extOut->transmissionWeight * trTex, 0.0f, 1.0f);
@@ -1045,7 +1044,6 @@ PBRT_D_NOINLINE void ApplyMaterialExtTextures(const DeviceSceneView& scene,
             matOut->albedo *= trTex;
         }
     }
-    if (matExt == nullptr) return;
     if (matExt->coatRoughTexId >= 0 &&
         static_cast<uint32_t>(matExt->coatRoughTexId) < scene.textureCount) {
         float4 t = SampleTexGradDev(scene, matExt->coatRoughTexId, uv.x, uv.y, uvGrad);

@@ -159,14 +159,6 @@ PBRT_HD Vec3f EvalEonDiffuse(const Vec3f& kd, float roughness, const Vec3f& wo, 
     return EvalEonDiffuseT<Vec3f>(kd, roughness, wo, wi);
 }
 
-PBRT_HD float EvalEonDiffuseScalar(float kd, float roughness, const Vec3f& wo, const Vec3f& wi) {
-    return EvalEonDiffuseT<float>(kd, roughness, wo, wi);
-}
-
-PBRT_HD Vec3f EvalOrenNayar(const Vec3f& kd, float roughness, const Vec3f& wo, const Vec3f& wi) {
-    return EvalEonDiffuse(kd, roughness, wo, wi);
-}
-
 PBRT_HD float SchlickPow5(float cosTheta) {
     float u = Clamp(1.0f - cosTheta, 0.0f, 1.0f);
     float u2 = u * u;
@@ -192,10 +184,6 @@ PBRT_HD Vec3f FresnelF82(float cosTheta, const Vec3f& f0, const Vec3f& f82Tint) 
     return FresnelF82T<Vec3f>(cosTheta, f0, f82Tint);
 }
 
-PBRT_HD float FresnelF82Scalar(float cosTheta, float f0, float f82Tint) {
-    return FresnelF82T<float>(cosTheta, f0, f82Tint);
-}
-
 template <typename ColorT>
 PBRT_HD ColorT ComputeConductorFAvgT(const ColorT& eta, const ColorT& k, float eta1 = 1.0f) {
     using CT = BsdfColorTraits<ColorT>;
@@ -208,18 +196,10 @@ PBRT_HD ColorT ComputeConductorFAvgT(const ColorT& eta, const ColorT& k, float e
     return CT::ClampVal(sum, 0.0f, 1.0f);
 }
 
-PBRT_HD Vec3f ComputeConductorFAvg(const Vec3f& eta, const Vec3f& k, float eta1 = 1.0f) {
-    return ComputeConductorFAvgT<Vec3f>(eta, k, eta1);
-}
-
 template <typename ColorT> PBRT_HD ColorT KullaContyFmsFactorT(const ColorT& fAvg, float eAvg) {
     using CT = BsdfColorTraits<ColorT>;
     ColorT denom = CT::MaxVal(CT::Splat(1e-4f), CT::Sub(CT::One(), CT::Scale(fAvg, 1.0f - eAvg)));
     return CT::Div(CT::Scale(CT::Mul(fAvg, fAvg), eAvg), denom);
-}
-
-PBRT_HD Vec3f KullaContyFmsFactor(const Vec3f& fAvg, float eAvg) {
-    return KullaContyFmsFactorT<Vec3f>(fAvg, eAvg);
 }
 
 template <typename ColorT>
@@ -234,10 +214,6 @@ PBRT_HD ColorT EvalKullaContyMultiScatterT(const ColorT& fAvg, float cosO, float
     ColorT fMs = KullaContyFmsFactorT<ColorT>(fAvg, eAvg);
     float geom = (1.0f - eo) * (1.0f - ei) / (kPi * oneMinusEAvg);
     return CT::Scale(fMs, geom);
-}
-
-PBRT_HD Vec3f EvalKullaContyMultiScatter(const Vec3f& fAvg, float cosO, float cosI, float rough) {
-    return EvalKullaContyMultiScatterT<Vec3f>(fAvg, cosO, cosI, rough);
 }
 
 PBRT_HD float TranslucentSpecProb(const GpuMaterial& mat) {
@@ -296,11 +272,6 @@ PBRT_HD ColorT ComputeReciprocalDiffAttenT(float cosO, float cosI, float rMean,
     ColorT num = CT::Mul(CT::Sub(CT::One(), specEO), CT::Sub(CT::One(), specEI));
     ColorT den = CT::MaxVal(CT::Splat(1e-4f), CT::Sub(CT::One(), specEAvg));
     return CT::MaxVal(CT::Zero(), CT::Div(num, den));
-}
-
-PBRT_HD Vec3f ComputeReciprocalDiffAtten(float cosO, float cosI, float rMean, const Vec3f& fMacroO,
-                                         const Vec3f& fMacroI, const Vec3f& fAvg) {
-    return ComputeReciprocalDiffAttenT<Vec3f>(cosO, cosI, rMean, fMacroO, fMacroI, fAvg);
 }
 
 template <typename ColorT>
@@ -422,7 +393,6 @@ struct RgbMattePolicy {
     PBRT_HD Vec3f Specular() const { return mat.specular; }
     PBRT_HD float Eta1() const { return eta1; }
     PBRT_HD Vec3f Finalize(const Vec3f& c) const { return c; }
-    PBRT_HD bool SecondaryTerminated() const { return false; }
 };
 
 PBRT_HD Vec3f EvalMatteBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi,
@@ -460,7 +430,7 @@ PBRT_HD BSDFSample SampleMatteBSDF(const GpuMaterial& mat, const Vec3f& wo, cons
         return s;
     }
     s.wiLocal = SampleCosineHemisphere(u);
-    s.f = EvalOrenNayar(mat.albedo, mat.roughness, wo, s.wiLocal);
+    s.f = EvalEonDiffuse(mat.albedo, mat.roughness, wo, s.wiLocal);
     s.pdf = CosineHemispherePdf(s.wiLocal.z);
     s.isDiffuse = true;
     s.valid = (s.pdf > 1e-6f);
@@ -548,7 +518,6 @@ struct RgbSheenCoatPolicy {
     PBRT_HD Vec3f SheenColor(const Vec3f& c) const { return c; }
     PBRT_HD Vec3f CoatColor(const Vec3f& c) const { return c; }
     PBRT_HD Vec3f Finalize(const Vec3f& c) const { return c; }
-    PBRT_HD bool SecondaryTerminated() const { return false; }
 };
 
 PBRT_HD_NOINLINE float4 ApplyPrincipledSheenAndCoat(float coatAlbLum, Vec3f sheenColor,
@@ -1546,7 +1515,6 @@ struct RgbPrincipledUberPolicy {
                                                  mat.specular, eta1Eff);
     }
     PBRT_HD Vec3f Finalize(const Vec3f& c) const { return c; }
-    PBRT_HD bool SecondaryTerminated() const { return false; }
 };
 
 PBRT_HD_NOINLINE Vec3f EvalPrincipledUberBSDF(

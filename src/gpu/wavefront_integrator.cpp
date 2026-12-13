@@ -1635,7 +1635,6 @@ void WavefrontIntegrator::EnqueueSppmIteration(const SceneResource& scene, const
         sppmState_.ResetAsync(stream_);
         kernels::LaunchInitSppmPixelState(sppmState_.GetView(), framePixels, initRadius, stream_);
         sppmStateInitialized_ = true;
-        sppmLastInitRadius_ = initRadius;
     }
 
     FilmBuffer::View filmView = film_.GetView();

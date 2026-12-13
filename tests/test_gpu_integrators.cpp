@@ -43,9 +43,6 @@
 #include <string>
 #include <vector>
 
-#define TINYEXR_USE_MINIZ 1
-#include <tinyexr.h>
-
 namespace pbrt_tests {
 
 using namespace pbrt;
@@ -5557,40 +5554,22 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
         TEST_ASSERT(sphMinA > 0.99f && sphSc.x > 0.99f && sphSc.y > 0.99f && sphSc.z > 0.99f,
                     "CG sphere pixels must have alpha == 1 and neutral shadowCatcher == (1,1,1)");
 
-        EXRVersion exrVer{};
-        TEST_ASSERT(ParseEXRVersionFromFile(&exrVer, tmpExr.string().c_str()) == TINYEXR_SUCCESS,
-                    "tinyexr ParseEXRVersionFromFile failed on shadow-catcher EXR");
-        EXRHeader exrHdr{};
-        InitEXRHeader(&exrHdr);
-        const char* err = nullptr;
-        TEST_ASSERT(ParseEXRHeaderFromFile(&exrHdr, &exrVer, tmpExr.string().c_str(), &err) ==
-                        TINYEXR_SUCCESS,
-                    "tinyexr ParseEXRHeaderFromFile failed on shadow-catcher EXR");
-        int chAlpha = -1, chScR = -1, chScG = -1, chScB = -1;
-        for (int c = 0; c < exrHdr.num_channels; ++c) {
-            std::string cn(exrHdr.channels[c].name);
-            if (cn == "alpha.Y") chAlpha = c;
-            if (cn == "shadowCatcher.R") chScR = c;
-            if (cn == "shadowCatcher.G") chScG = c;
-            if (cn == "shadowCatcher.B") chScB = c;
-        }
-        TEST_ASSERT(chAlpha >= 0 && chScR >= 0 && chScG >= 0 && chScB >= 0,
+        ExrReadInfo exrInfo;
+        std::string exrErr;
+        TEST_ASSERT(ReadExrFile(tmpExr.string(), &exrInfo, &exrErr),
+                    "ReadExrFile failed on shadow-catcher EXR");
+        const auto itAlpha = exrInfo.channels.find("alpha.Y");
+        const auto itScR = exrInfo.channels.find("shadowCatcher.R");
+        const auto itScG = exrInfo.channels.find("shadowCatcher.G");
+        const auto itScB = exrInfo.channels.find("shadowCatcher.B");
+        TEST_ASSERT(itAlpha != exrInfo.channels.end() && itScR != exrInfo.channels.end() &&
+                        itScG != exrInfo.channels.end() && itScB != exrInfo.channels.end(),
                     "Multilayer EXR missing alpha.Y or shadowCatcher.R/G/B channels");
-        EXRImage exrImg{};
-        InitEXRImage(&exrImg);
-        int loadRet = LoadEXRImageFromFile(&exrImg, &exrHdr, tmpExr.string().c_str(), &err);
-        if (err != nullptr) FreeEXRErrorMessage(err);
-        TEST_ASSERT(loadRet == TINYEXR_SUCCESS && exrImg.images != nullptr,
-                    "tinyexr LoadEXRImageFromFile failed on shadow-catcher EXR");
-        const auto* exrAlphaPtr = reinterpret_cast<const float*>(exrImg.images[chAlpha]);
-        const auto* exrScRPtr = reinterpret_cast<const float*>(exrImg.images[chScR]);
         float maxExrDiff = 0.0f;
         for (size_t pi = 0; pi < static_cast<size_t>(w) * h; ++pi) {
-            maxExrDiff = std::max(maxExrDiff, fabsf(exrAlphaPtr[pi] - cw.alpha[pi]));
-            maxExrDiff = std::max(maxExrDiff, fabsf(exrScRPtr[pi] - cw.shadowCatcher[pi * 3u]));
+            maxExrDiff = std::max(maxExrDiff, fabsf(itAlpha->second[pi] - cw.alpha[pi]));
+            maxExrDiff = std::max(maxExrDiff, fabsf(itScR->second[pi] - cw.shadowCatcher[pi * 3u]));
         }
-        FreeEXRImage(&exrImg);
-        FreeEXRHeader(&exrHdr);
         TEST_ASSERT(maxExrDiff < 1e-5f, "Multilayer EXR alpha/shadowCatcher values mismatch GPU");
         std::error_code ec;
         std::filesystem::remove(tmpExr, ec);
@@ -6247,21 +6226,13 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
             ExportFilmExr(tmpExr.string(), integCw.Film(), w, h, false, true, integCw.Stream()),
             "ExportFilmExr multilayer failed for Cryptomatte/LightGroups/LPE");
 
-        EXRVersion ver{};
-        TEST_ASSERT(ParseEXRVersionFromFile(&ver, tmpExr.string().c_str()) == TINYEXR_SUCCESS,
-                    "tinyexr ParseEXRVersionFromFile failed on exported EXR");
-        EXRHeader hdr{};
-        InitEXRHeader(&hdr);
-        const char* err = nullptr;
-        TEST_ASSERT(ParseEXRHeaderFromFile(&hdr, &ver, tmpExr.string().c_str(), &err) ==
-                        TINYEXR_SUCCESS,
-                    "tinyexr ParseEXRHeaderFromFile failed on exported EXR");
+        ExrReadInfo exrInfo;
+        std::string exrErr;
+        TEST_ASSERT(ReadExrFile(tmpExr.string(), &exrInfo, &exrErr),
+                    "ReadExrFile failed on exported EXR");
 
         auto hasChannel = [&](const char* cname) -> bool {
-            for (int c = 0; c < hdr.num_channels; ++c) {
-                if (std::string(hdr.channels[c].name) == cname) return true;
-            }
-            return false;
+            return exrInfo.channels.find(cname) != exrInfo.channels.end();
         };
         TEST_ASSERT(hasChannel("crypto_object00.R") && hasChannel("crypto_object01.A") &&
                         hasChannel("crypto_object02.R") && hasChannel("crypto_material00.R") &&
@@ -6270,14 +6241,8 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
                     "Exported multilayer EXR missing Cryptomatte, LightGroup, or LPE channels");
 
         auto getAttr = [&](const std::string& aname) -> std::string {
-            for (int a = 0; a < hdr.num_custom_attributes; ++a) {
-                if (aname == hdr.custom_attributes[a].name) {
-                    return std::string(
-                        reinterpret_cast<const char*>(hdr.custom_attributes[a].value),
-                        static_cast<size_t>(hdr.custom_attributes[a].size));
-                }
-            }
-            return {};
+            const auto it = exrInfo.stringAttrs.find(aname);
+            return (it != exrInfo.stringAttrs.end()) ? it->second : std::string{};
         };
         const std::string objPfx = "cryptomatte/" + CryptoLayerPrefixId("crypto_object") + "/";
         const std::string matPfx = "cryptomatte/" + CryptoLayerPrefixId("crypto_material") + "/";
@@ -6291,22 +6256,9 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
         TEST_ASSERT(getAttr(matPfx + "name") == "crypto_material" && !matManifest.empty(),
                     "Missing crypto_material Cryptomatte 1.2.0 header attributes");
 
-        for (int c = 0; c < hdr.num_channels; ++c) {
-            hdr.requested_pixel_types[c] = TINYEXR_PIXELTYPE_FLOAT;
-        }
-        EXRImage img{};
-        InitEXRImage(&img);
-        TEST_ASSERT(LoadEXRImageFromFile(&img, &hdr, tmpExr.string().c_str(), &err) ==
-                        TINYEXR_SUCCESS,
-                    "tinyexr LoadEXRImageFromFile failed on exported EXR");
-
         auto findCh = [&](const char* cname) -> const float* {
-            for (int c = 0; c < hdr.num_channels; ++c) {
-                if (std::string(hdr.channels[c].name) == cname) {
-                    return reinterpret_cast<const float*>(img.images[c]);
-                }
-            }
-            return nullptr;
+            const auto it = exrInfo.channels.find(cname);
+            return (it != exrInfo.channels.end()) ? it->second.data() : nullptr;
         };
         const float* exrObjR = findCh("crypto_object00.R");
         const float* exrMatR = findCh("crypto_material00.R");
@@ -6337,9 +6289,6 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
         TEST_ASSERT(decodeManifestEntry(matManifest, FloatToBits(exrMatR[idxR])) == "mat_blue",
                     "EXR manifest decode failed for mat_blue");
 
-        FreeEXRImage(&img);
-        FreeEXRHeader(&hdr);
-        if (err != nullptr) FreeEXRErrorMessage(err);
         std::error_code ec;
         std::filesystem::remove(tmpExr, ec);
 

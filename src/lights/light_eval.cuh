@@ -1112,11 +1112,6 @@ PBRT_HD PunctualSampleResult SamplePunctualLightDist(const GpuPunctualLight& lig
     return SamplePunctualLightDist(light, p, errDist, ng, Vec2f(0.5f, 0.5f), nullptr, 0u);
 }
 
-PBRT_HD PunctualSampleResult SamplePunctualLight(const GpuPunctualLight& light, const Point3f& p,
-                                                 const Vec3f& pErr, const Normal3f& ng) {
-    return SamplePunctualLightDist(light, p, Dot(Abs(ng), pErr), ng);
-}
-
 PBRT_HD LightSampleResult SampleLightBVH(
     const LightBVHNode* __restrict__ nodes, const GpuAreaLight* __restrict__ lights,
     const GpuPunctualLight* __restrict__ punctualLights,

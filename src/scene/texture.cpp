@@ -9,17 +9,6 @@
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
 
-#define TINYEXR_USE_MINIZ 1
-#define TINYEXR_IMPLEMENTATION
-#if defined(_MSC_VER)
-#pragma warning(push)
-#pragma warning(disable : 4702)
-#endif
-#include <tinyexr.h>
-#if defined(_MSC_VER)
-#pragma warning(pop)
-#endif
-
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -323,69 +312,59 @@ void SanitizeFloatRgba(std::vector<float>& rgba, bool clampNegative) {
     }
 }
 
+bool ExtractExrInfoToRgba(const ExrReadInfo& info, bool clampNegative, uint32_t* outW,
+                          uint32_t* outH, std::vector<float>* outRgba) {
+    if (info.width == 0u || info.height == 0u) return false;
+    auto findPlane = [&](const char* exact, const char* alt) -> const std::vector<float>* {
+        auto it = info.channels.find(exact);
+        if (it != info.channels.end()) return &it->second;
+        if (alt != nullptr) {
+            it = info.channels.find(alt);
+            if (it != info.channels.end()) return &it->second;
+        }
+        return nullptr;
+    };
+    const std::vector<float>* chR = findPlane("R", "r");
+    const std::vector<float>* chG = findPlane("G", "g");
+    const std::vector<float>* chB = findPlane("B", "b");
+    const std::vector<float>* chA = findPlane("A", "a");
+    const std::vector<float>* chY = findPlane("Y", "y");
+    if (chR == nullptr && chG == nullptr && chB == nullptr && chY != nullptr) {
+        chR = chG = chB = chY;
+    }
+    if (chR == nullptr && chG == nullptr && chB == nullptr && !info.channelNames.empty()) {
+        const auto it = info.channels.find(info.channelNames.front());
+        if (it != info.channels.end()) {
+            chR = chG = chB = &it->second;
+        }
+    }
+    if (chR == nullptr && chG == nullptr && chB == nullptr) return false;
+
+    const size_t pixels = static_cast<size_t>(info.width) * static_cast<size_t>(info.height);
+    outRgba->resize(pixels * 4u);
+    for (size_t i = 0u; i < pixels; ++i) {
+        (*outRgba)[i * 4u + 0u] = (chR != nullptr) ? (*chR)[i] : 0.0f;
+        (*outRgba)[i * 4u + 1u] = (chG != nullptr) ? (*chG)[i] : 0.0f;
+        (*outRgba)[i * 4u + 2u] = (chB != nullptr) ? (*chB)[i] : 0.0f;
+        (*outRgba)[i * 4u + 3u] = (chA != nullptr) ? (*chA)[i] : 1.0f;
+    }
+    SanitizeFloatRgba(*outRgba, clampNegative);
+    *outW = info.width;
+    *outH = info.height;
+    return true;
+}
+
 bool DecodeExrRgba(const std::string& path, bool clampNegative, uint32_t* outW, uint32_t* outH,
                    std::vector<float>* outRgba) {
     ExrReadInfo info;
     std::string exrErr;
-    if (ReadExrFile(path, &info, &exrErr) && info.width > 0u && info.height > 0u) {
-        auto findPlane = [&](const char* exact, const char* alt) -> const std::vector<float>* {
-            auto it = info.channels.find(exact);
-            if (it != info.channels.end()) return &it->second;
-            if (alt != nullptr) {
-                it = info.channels.find(alt);
-                if (it != info.channels.end()) return &it->second;
-            }
-            return nullptr;
-        };
-        const std::vector<float>* chR = findPlane("R", "r");
-        const std::vector<float>* chG = findPlane("G", "g");
-        const std::vector<float>* chB = findPlane("B", "b");
-        const std::vector<float>* chA = findPlane("A", "a");
-        const std::vector<float>* chY = findPlane("Y", "y");
-        if (chR == nullptr && chG == nullptr && chB == nullptr && chY != nullptr) {
-            chR = chG = chB = chY;
-        }
-        if (chR == nullptr && chG == nullptr && chB == nullptr && !info.channelNames.empty()) {
-            const auto it = info.channels.find(info.channelNames.front());
-            if (it != info.channels.end()) {
-                chR = chG = chB = &it->second;
-            }
-        }
-        if (chR != nullptr || chG != nullptr || chB != nullptr) {
-            const size_t pixels =
-                static_cast<size_t>(info.width) * static_cast<size_t>(info.height);
-            outRgba->resize(pixels * 4u);
-            for (size_t i = 0u; i < pixels; ++i) {
-                (*outRgba)[i * 4u + 0u] = (chR != nullptr) ? (*chR)[i] : 0.0f;
-                (*outRgba)[i * 4u + 1u] = (chG != nullptr) ? (*chG)[i] : 0.0f;
-                (*outRgba)[i * 4u + 2u] = (chB != nullptr) ? (*chB)[i] : 0.0f;
-                (*outRgba)[i * 4u + 3u] = (chA != nullptr) ? (*chA)[i] : 1.0f;
-            }
-            SanitizeFloatRgba(*outRgba, clampNegative);
-            *outW = info.width;
-            *outH = info.height;
-            return true;
-        }
+    if (ReadExrFile(path, &info, &exrErr) &&
+        ExtractExrInfoToRgba(info, clampNegative, outW, outH, outRgba)) {
+        return true;
     }
-
-    float* rgba = nullptr;
-    int w = 0;
-    int h = 0;
-    const char* err = nullptr;
-    int ret = LoadEXR(&rgba, &w, &h, path.c_str(), &err);
-    if (ret != TINYEXR_SUCCESS || rgba == nullptr || w <= 0 || h <= 0) {
-        std::fprintf(stderr, "[Image] Failed to load EXR %s: %s\n", path.c_str(),
-                     err != nullptr ? err : (!exrErr.empty() ? exrErr.c_str() : "unknown"));
-        if (err != nullptr) FreeEXRErrorMessage(err);
-        return false;
-    }
-    const size_t count = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
-    outRgba->assign(rgba, rgba + count);
-    std::free(rgba);
-    SanitizeFloatRgba(*outRgba, clampNegative);
-    *outW = static_cast<uint32_t>(w);
-    *outH = static_cast<uint32_t>(h);
-    return true;
+    std::fprintf(stderr, "[Image] Failed to load EXR %s: %s\n", path.c_str(),
+                 !exrErr.empty() ? exrErr.c_str() : "no readable color channels");
+    return false;
 }
 
 bool DecodePfmRgba(const std::string& path, bool clampNegative, uint32_t* outW, uint32_t* outH,
@@ -959,25 +938,17 @@ bool LoadTextureFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB, Ho
     }
     if (byteLen >= 4u && bytes[0] == 0x76u && bytes[1] == 0x2Fu && bytes[2] == 0x31u &&
         bytes[3] == 0x01u) {
-        float* rgba = nullptr;
-        int w = 0;
-        int h = 0;
-        const char* err = nullptr;
-        const int ret = LoadEXRFromMemory(&rgba, &w, &h, bytes, byteLen, &err);
-        if (ret != TINYEXR_SUCCESS || rgba == nullptr || w <= 0 || h <= 0) {
+        ExrReadInfo info;
+        std::string exrErr;
+        *out = HostTexture{};
+        if (!ReadExrFromMemory(bytes, byteLen, &info, &exrErr) ||
+            !ExtractExrInfoToRgba(info, false, &out->width, &out->height, &out->rgbaLinear)) {
             std::fprintf(stderr, "[Image] Failed to load EXR from memory: %s\n",
-                         err != nullptr ? err : "unknown");
-            if (err != nullptr) FreeEXRErrorMessage(err);
+                         !exrErr.empty() ? exrErr.c_str() : "no readable color channels");
             return false;
         }
-        *out = HostTexture{};
-        out->width = static_cast<uint32_t>(w);
-        out->height = static_cast<uint32_t>(h);
         out->isSRGB = false;
         out->isHDR = true;
-        out->rgbaLinear.assign(rgba, rgba + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
-        std::free(rgba);
-        SanitizeFloatRgba(out->rgbaLinear, false);
         return true;
     }
     if (byteLen > static_cast<size_t>(std::numeric_limits<int>::max())) {

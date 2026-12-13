@@ -144,15 +144,6 @@ PBRT_HD float EvalPixelFilter(PixelFilterType type, const Vec2f& offset, float r
     return EvalBlackmanHarris1D(offset.x, effR) * EvalBlackmanHarris1D(offset.y, effR);
 }
 
-PBRT_HD float LookupFilterIcdf(const float* table, float u) {
-    float fu = Clamp(u, 0.0f, 1.0f) * 63.0f;
-    int i0 = static_cast<int>(floorf(fu));
-    if (i0 >= 63) i0 = 62;
-    int i1 = i0 + 1;
-    float t = fu - static_cast<float>(i0);
-    return table[i0] + (table[i1] - table[i0]) * t;
-}
-
 PBRT_HD float LookupFilterIcdfWithPdf(const float* table, float radius, float u, float* outPdf) {
     float fu = Clamp(u, 0.0f, 1.0f) * 63.0f;
     int i0 = static_cast<int>(floorf(fu));

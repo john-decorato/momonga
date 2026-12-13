@@ -45,11 +45,7 @@ enum MaterialFlags : uint32_t {
     kMatFlagDoubleSided = 1u << 2,
     kMatFlagAlphaBlend = 1u << 3,
     kMatFlagNormalTwoChannel = 1u << 4,
-    kMatFlagClearcoatTex = 1u << 5,
-    kMatFlagTransmissionTex = 1u << 6,
     kMatFlagThinWalled = 1u << 7,
-    kMatFlagSheenTex = 1u << 8,
-    kMatFlagIridescenceTex = 1u << 9,
     kMatFlagProcedural = 1u << 10,
     kMatFlagHasExt = 1u << 11,
     kMatFlagSingleSided = 1u << 12,
@@ -82,7 +78,7 @@ struct alignas(16) GpuMaterial {
     float clearcoat;          // 4B (KHR_materials_clearcoat factor [0..1])
     float clearcoatRoughness; // 4B (KHR_materials_clearcoat roughness [0..1])
     float specularFactor;     // 4B (KHR_materials_specular scalar factor [0..1], 1.0f default)
-    int32_t extraTexId;       // 4B (-1 if untextured; clearcoat or transmission texture)
+    uint32_t pad0 = 0u;       // 4B alignment padding
 
     // Phase 2 extensions (80 bytes -> total 208 bytes)
     Vec3f sheenColor;             // 12B (KHR_materials_sheen)
@@ -107,19 +103,19 @@ static_assert(alignof(GpuMaterial) == 16, "GpuMaterial must be 16-byte aligned")
 
 // Cold extended material sidecar for P2.1+ Uber-material, Hair, SSS, & Mix/Interface lobes (176B)
 struct alignas(16) GpuMaterialExt {
-    Vec3f coatColor;           // 12B (OpenPBR / glTF coat tint, default 1,1,1)
-    float coatIor;             // 4B (Coat dielectric IOR, default 1.5f)
-    float coatAnisotropy;      // 4B (Coat GGX anisotropy [0..1), default 0.0f)
-    float coatDarkening;       // 4B (OpenPBR coat darkening weight [0..1], default 1.0f)
-    int32_t coatTexId;         // 4B (-1 if unset; fallback to extraTexId if kMatFlagClearcoatTex)
-    int32_t coatRoughTexId;    // 4B (-1 if unset; G channel)
-    int32_t coatNormalTexId;   // 4B (-1 if unset)
-    float coatNormalScale;     // 4B (1.0f default)
-    int32_t transmissionTexId; // 4B (-1 if unset; R channel)
-    int32_t sheenColorTexId;   // 4B (-1 if unset; RGB)
-    int32_t sheenRoughTexId;   // 4B (-1 if unset; A or G channel)
-    int32_t thicknessTexId;    // 4B (-1 if unset; G channel for Beer-Lambert / thin film)
-    int32_t iridescenceTexId;  // 4B (-1 if unset; R channel)
+    Vec3f coatColor;               // 12B (OpenPBR / glTF coat tint, default 1,1,1)
+    float coatIor;                 // 4B (Coat dielectric IOR, default 1.5f)
+    float coatAnisotropy;          // 4B (Coat GGX anisotropy [0..1), default 0.0f)
+    float coatDarkening;           // 4B (OpenPBR coat darkening weight [0..1], default 1.0f)
+    int32_t coatTexId;             // 4B (-1 if unset)
+    int32_t coatRoughTexId;        // 4B (-1 if unset; G channel)
+    int32_t coatNormalTexId;       // 4B (-1 if unset)
+    float coatNormalScale;         // 4B (1.0f default)
+    int32_t transmissionTexId;     // 4B (-1 if unset; R channel)
+    int32_t sheenColorTexId;       // 4B (-1 if unset; RGB)
+    int32_t sheenRoughTexId;       // 4B (-1 if unset; A or G channel)
+    int32_t thicknessTexId;        // 4B (-1 if unset; G channel for Beer-Lambert / thin film)
+    int32_t iridescenceTexId;      // 4B (-1 if unset; R channel)
     int32_t iridescenceThickTexId; // 4B (-1 if unset; G channel)
     int32_t anisotropyTexId;       // 4B (-1 if unset; KHR_materials_anisotropy RG=dir, B=strength)
     int32_t roughnessUTexId;       // 4B (-1 if unset; explicit U roughness map)
@@ -248,31 +244,10 @@ PBRT_HD const GpuMaterialExt* LookupMaterialExtPtr(const GpuMaterialExt* materia
                                                                          : nullptr;
 }
 
-PBRT_HD int32_t ResolveCoatTexId(const GpuMaterial& mat, const GpuMaterialExt* ext) {
-    if (ext != nullptr && ext->coatTexId >= 0) return ext->coatTexId;
-    return ((mat.flags & kMatFlagClearcoatTex) != 0u) ? mat.extraTexId : -1;
-}
-
-PBRT_HD int32_t ResolveSheenColorTexId(const GpuMaterial& mat, const GpuMaterialExt* ext) {
-    if (ext != nullptr && ext->sheenColorTexId >= 0) return ext->sheenColorTexId;
-    return ((mat.flags & kMatFlagSheenTex) != 0u) ? mat.extraTexId : -1;
-}
-
-PBRT_HD int32_t ResolveTransmissionTexId(const GpuMaterial& mat, const GpuMaterialExt* ext) {
-    if (ext != nullptr && ext->transmissionTexId >= 0) return ext->transmissionTexId;
-    return ((mat.flags & kMatFlagTransmissionTex) != 0u) ? mat.extraTexId : -1;
-}
-
-PBRT_HD int32_t ResolveIridescenceTexId(const GpuMaterial& mat, const GpuMaterialExt* ext) {
-    if (ext != nullptr && ext->iridescenceTexId >= 0) return ext->iridescenceTexId;
-    return ((mat.flags & kMatFlagIridescenceTex) != 0u) ? mat.extraTexId : -1;
-}
-
 PBRT_HD bool MaterialHasAnySurfaceTexture(const GpuMaterial& mat) {
     return (mat.albedoTexId >= 0) || (mat.normalTexId >= 0) || (mat.bumpTexId >= 0) ||
-           (mat.roughMetalTexId >= 0) || (mat.specularTexId >= 0) || (mat.extraTexId >= 0) ||
-           (mat.emissiveTexId >= 0) || ((mat.flags & kMatFlagHasExt) != 0u) ||
-           ((mat.flags & kMatFlagProcedural) != 0u);
+           (mat.roughMetalTexId >= 0) || (mat.specularTexId >= 0) || (mat.emissiveTexId >= 0) ||
+           ((mat.flags & kMatFlagHasExt) != 0u) || ((mat.flags & kMatFlagProcedural) != 0u);
 }
 
 struct BSDFSample {
@@ -323,7 +298,7 @@ PBRT_HD void InitDefaultMaterialFields(GpuMaterial* m) {
     m->clearcoat = 0.0f;
     m->clearcoatRoughness = 0.0f;
     m->specularFactor = 1.0f;
-    m->extraTexId = -1;
+    m->pad0 = 0u;
     m->sheenColor = Vec3f(0.0f);
     m->sheenRoughness = 0.5f;
     m->iridescence = 0.0f;

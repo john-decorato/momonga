@@ -32,8 +32,7 @@ IMGUI_URL = "https://github.com/ocornut/imgui/archive/refs/tags/v1.91.8.zip"
 STB_IMAGE_URL = "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h"
 STB_IMAGE_WRITE_URL = "https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h"
 
-# Pinned standalone tinyexr v1.0.8 + miniz
-TINYEXR_URL = "https://raw.githubusercontent.com/syoyo/tinyexr/v1.0.8/tinyexr.h"
+# Pinned standalone miniz (used by SavePNG16, vdb_reader, and TIFF/KTX2 ZLIB)
 MINIZ_H_URL = "https://raw.githubusercontent.com/syoyo/tinyexr/v1.0.8/deps/miniz/miniz.h"
 MINIZ_C_URL = "https://raw.githubusercontent.com/syoyo/tinyexr/v1.0.8/deps/miniz/miniz.c"
 
@@ -260,16 +259,10 @@ def main() -> int:
     download_file(STB_IMAGE_URL, stb_dir / "stb_image.h")
     download_file(STB_IMAGE_WRITE_URL, stb_dir / "stb_image_write.h")
 
-    # 6. tinyexr v1.0.8 + miniz (force refresh tinyexr.h if it was the newer multi-file release)
-    tinyexr_dir = THIRD_PARTY / "tinyexr"
-    tinyexr_h = tinyexr_dir / "tinyexr.h"
-    need_refresh = True
-    if tinyexr_h.exists():
-        content = tinyexr_h.read_text(encoding="utf-8", errors="ignore")
-        need_refresh = "exr_reader.hh" in content
-    download_file(TINYEXR_URL, tinyexr_h, force=need_refresh)
-    download_file(MINIZ_H_URL, tinyexr_dir / "miniz.h")
-    download_file(MINIZ_C_URL, tinyexr_dir / "miniz.c")
+    # 6. Standalone miniz
+    miniz_dir = THIRD_PARTY / "miniz"
+    download_file(MINIZ_H_URL, miniz_dir / "miniz.h")
+    download_file(MINIZ_C_URL, miniz_dir / "miniz.c")
 
     # 7. tinyobjloader, cgltf, miniply
     download_file(TINYOBJ_URL, THIRD_PARTY / "tinyobjloader" / "tiny_obj_loader.h")

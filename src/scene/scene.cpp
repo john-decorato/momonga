@@ -1441,11 +1441,10 @@ void SceneResource::UpdateMaterials(const SceneData& scene) {
                 mats[i].flags |= kMatFlagHasExt;
             }
             if (mats[i].type == static_cast<uint32_t>(MaterialType::kPrincipled)) {
-                const bool hasTrans = (exts[i].transmissionWeight > 0.0f) ||
-                                      (exts[i].subsurfaceWeight > 0.0f) ||
-                                      (exts[i].diffuseTransmissionWeight > 0.0f) ||
-                                      (exts[i].diffuseTransmissionTexId >= 0) ||
-                                      (ResolveTransmissionTexId(mats[i], &exts[i]) >= 0);
+                const bool hasTrans =
+                    (exts[i].transmissionWeight > 0.0f) || (exts[i].subsurfaceWeight > 0.0f) ||
+                    (exts[i].diffuseTransmissionWeight > 0.0f) ||
+                    (exts[i].diffuseTransmissionTexId >= 0) || (exts[i].transmissionTexId >= 0);
                 if (hasTrans) {
                     mats[i].category = static_cast<uint32_t>(MaterialCategory::kSpecial);
                 }

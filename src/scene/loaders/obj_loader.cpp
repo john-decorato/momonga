@@ -458,7 +458,6 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
 
         if (sheenTex >= 0) {
             ext.sheenColorTexId = sheenTex;
-            gm.flags |= kMatFlagSheenTex;
             hasExt = true;
             if (Luminance(gm.sheenColor) < 1e-4f) gm.sheenColor = Vec3f(1.0f);
             if (O::Uv(m.sheen_texopt) || O::Mm(m.sheen_texopt)) {

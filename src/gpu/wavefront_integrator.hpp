@@ -367,7 +367,6 @@ private:
     SppmPhotonQueue sppmPhotons_[2];
     DeviceBuffer<SppmPhotonHit> sppmPhotonHits_;
     bool sppmStateInitialized_ = false;
-    float sppmLastInitRadius_ = 0.0f;
 
     // Phase 6: Spectral sidecar allocation + GPU Bloom ping-pong buffers
     void EnsureSssAllocated(uint32_t capacity, bool spectral);

@@ -129,14 +129,6 @@ PBRT_HD void HashGuidingKeyAndSlot(const Point3f& p, const Point3f& bMin, const 
     *outSlot = h & (kGuidingGridCells - 1u);
 }
 
-PBRT_HD uint32_t HashGuidingCell(const Point3f& p, const Point3f& bMin, const Vec3f& invDiag) {
-    uint32_t key = 0u;
-    uint32_t slot = 0u;
-    HashGuidingKeyAndSlot(p, bMin, invDiag, &key, &slot);
-    (void)key;
-    return slot;
-}
-
 PBRT_HD uint32_t FindGuidingCell(const GuidingCell* cells, const Point3f& p, const Point3f& bMin,
                                  const Vec3f& invDiag) {
     if (cells == nullptr) return kGuidingInvalidCell;
@@ -217,42 +209,6 @@ PBRT_HD float ComputeGuidingAlpha(const GuidingCell& cell, const Normal3f& ns, b
     if (!isGlossy) return 0.5f;
     if (roughness < 0.08f) return 0.0f;
     return 0.5f * Clamp((roughness - 0.08f) / 0.35f, 0.0f, 1.0f);
-}
-
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    float
-    EvalGuidingCellPdf(const GuidingCell& cell, const Vec3f& wi) {
-    if (cell.totalWeight < 1e-4f || (cell.kappa0 <= 1e-3f && cell.kappa1 <= 1e-3f)) {
-        return 0.25f * kInvPi;
-    }
-    float w = Clamp(cell.mixWeight, 0.05f, 0.95f);
-    return w * EvalVMF(cell.dir0, cell.kappa0, wi) +
-           (1.0f - w) * EvalVMF(cell.dir1, cell.kappa1, wi);
-}
-
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    Vec3f
-    SampleGuidingMixture(const GuidingCell* cells, uint32_t cellIdx, const Vec2f& u, float uPick,
-                         float* pdfOut) {
-    const GuidingCell& cell = cells[cellIdx];
-    if (cell.totalWeight < 1e-4f || (cell.kappa0 <= 1e-3f && cell.kappa1 <= 1e-3f)) {
-        return SampleVMF(Vec3f(0.0f, 1.0f, 0.0f), 0.0f, u, pdfOut);
-    }
-    float w = Clamp(cell.mixWeight, 0.05f, 0.95f);
-    Vec3f wi = (uPick < w) ? SampleVMF(cell.dir0, cell.kappa0, u, nullptr)
-                           : SampleVMF(cell.dir1, cell.kappa1, u, nullptr);
-    if (pdfOut != nullptr) {
-        *pdfOut = EvalGuidingCellPdf(cell, wi);
-    }
-    return wi;
 }
 
 #if defined(__CUDA_ARCH__)

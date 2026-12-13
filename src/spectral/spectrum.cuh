@@ -552,10 +552,4 @@ inline
     return EvalThinFilmAirySpectralImpl(cosTheta1, eta1, eta2, eta3, k3, thicknessNm, lambdaNm);
 }
 
-// Single-wavelength dielectric Airy thin-film reflectance at lambdaNm
-PBRT_HD float EvalThinFilmSpectral(float cosThetaI, float eta1, float eta2, float eta3,
-                                   float thicknessNm, float lambdaNm) {
-    return EvalThinFilmAirySpectral(cosThetaI, eta1, eta2, eta3, 0.0f, thicknessNm, lambdaNm);
-}
-
 } // namespace pbrt

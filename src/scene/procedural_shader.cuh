@@ -536,21 +536,6 @@ PBRT_HD float EvalSimplexNoise3D(Point3f p, float freq, float footprint) {
     return Clamp(Lerp(fade, 0.5f, raw01), 0.0f, 1.0f);
 }
 
-PBRT_HD float FbmNoise3D(const Point3f& p, uint32_t octaves, float lacunarity, float gain) {
-    uint32_t oct = (octaves < 1u) ? 1u : ((octaves > 8u) ? 8u : octaves);
-    float amp = 0.5f;
-    float sum = 0.0f;
-    float norm = 0.0f;
-    Point3f q = p;
-    for (uint32_t o = 0u; o < oct; ++o) {
-        sum += amp * PerlinNoise3D(q);
-        norm += amp;
-        q = Point3f(q.x * lacunarity, q.y * lacunarity, q.z * lacunarity);
-        amp *= gain;
-    }
-    return Clamp(sum / fmaxf(1e-6f, norm), 0.0f, 1.0f);
-}
-
 PBRT_HD float EvalFbmMode3D(Point3f q, float baseFreq, uint32_t octaves, float lacunarity,
                             float gain, uint32_t mode, float footprint) {
     uint32_t oct = (octaves < 1u) ? 1u : ((octaves > 8u) ? 8u : octaves);
@@ -648,38 +633,6 @@ PBRT_HD float EvalGaborNoise3D(Point3f q, Vec3f orientDir, float freq, float ani
     return Clamp(Lerp(fade, 0.5f, raw01), 0.0f, 1.0f);
 }
 
-PBRT_HD float Voronoi3D(const Point3f& p) {
-    float fx = floorf(p.x);
-    float fy = floorf(p.y);
-    float fz = floorf(p.z);
-    int ix = static_cast<int>(fx);
-    int iy = static_cast<int>(fy);
-    int iz = static_cast<int>(fz);
-    float fxLocal = p.x - fx;
-    float fyLocal = p.y - fy;
-    float fzLocal = p.z - fz;
-
-    float minD2 = 10.0f;
-#if defined(__CUDA_ARCH__)
-#pragma unroll 1
-#endif
-    for (int dz = -1; dz <= 1; ++dz) {
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
-                uint32_t h = HashGrid3(ix + dx, iy + dy, iz + dz);
-                float jx = static_cast<float>(h & 0xFFu) * (1.0f / 255.0f);
-                float jy = static_cast<float>((h >> 8u) & 0xFFu) * (1.0f / 255.0f);
-                float jz = static_cast<float>((h >> 16u) & 0xFFu) * (1.0f / 255.0f);
-                float rx = static_cast<float>(dx) + jx - fxLocal;
-                float ry = static_cast<float>(dy) + jy - fyLocal;
-                float rz = static_cast<float>(dz) + jz - fzLocal;
-                minD2 = fminf(minD2, rx * rx + ry * ry + rz * rz);
-            }
-        }
-    }
-    return Clamp(sqrtf(minD2), 0.0f, 1.0f);
-}
-
 PBRT_HD Vec4f EvalVoronoiNode3D(Point3f p, uint32_t mode, float param0, float param1, Vec3f colorA,
                                 Vec3f colorB) {
     float fx = floorf(p.x);
@@ -754,13 +707,6 @@ PBRT_HD Vec4f EvalVoronoiNode3D(Point3f p, uint32_t mode, float param0, float pa
     }
     Vec3f c = Lerp(t, colorA, colorB);
     return Vec4f(c.x, c.y, c.z, t);
-}
-
-PBRT_HD float Checker3D(const Point3f& p) {
-    int ix = static_cast<int>(floorf(p.x + 1e-4f));
-    int iy = static_cast<int>(floorf(p.y + 1e-4f));
-    int iz = static_cast<int>(floorf(p.z + 1e-4f));
-    return (((ix + iy + iz) & 1) == 0) ? 1.0f : 0.0f;
 }
 
 PBRT_HD float EvalCheckerAnalyticAA(const Point3f& q, uint32_t mode, float footprint, float scale) {
