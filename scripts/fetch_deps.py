@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -66,16 +67,48 @@ LIBDEFLATE_URL = "https://github.com/ebiggers/libdeflate/archive/refs/tags/v1.18
 OPENEXR_URL = "https://github.com/AcademySoftwareFoundation/openexr/archive/refs/tags/v3.3.3.zip"
 OCIO_URL = "https://github.com/AcademySoftwareFoundation/OpenColorIO/archive/refs/tags/v2.4.2.zip"
 
+CBLOSC_VERSION = "v1.21.7"
+CBLOSC_URL = f"https://github.com/Blosc/c-blosc/archive/refs/tags/{CBLOSC_VERSION}.zip"
+CBLOSC_SHA256 = "6f4432f5b577ccdf9da27f673b9483ec75bebd6562db1306582a15ba5589ed35"
 
-def download_file(url: str, dst: Path, force: bool = False) -> Path:
+OPENVDB_VERSION = "v14.0.0"
+OPENVDB_URL = (
+    f"https://github.com/AcademySoftwareFoundation/openvdb/archive/refs/tags/{OPENVDB_VERSION}.zip"
+)
+OPENVDB_SHA256 = "d53508b64e50eabd8c01fb62310f2d55a2ef00475972a6b14e69ec0a6d6d05d1"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_sha256(path: Path, expected: str) -> None:
+    actual = sha256_file(path)
+    if actual.lower() != expected.lower():
+        raise RuntimeError(
+            f"SHA256 mismatch for {path.name}: expected {expected}, got {actual}"
+        )
+
+
+def download_file(
+    url: str, dst: Path, force: bool = False, expected_sha256: str | None = None
+) -> Path:
     dst.parent.mkdir(parents=True, exist_ok=True)
     if not force and dst.exists() and dst.stat().st_size > 0:
-        print(f"[cache] {dst.name}")
-        return dst
+        if expected_sha256 is None or sha256_file(dst).lower() == expected_sha256.lower():
+            print(f"[cache] {dst.name}")
+            return dst
+        print(f"[warn] SHA256 mismatch on cached {dst.name}; re-downloading")
     print(f"[download] {url} -> {dst.name}")
     req = urllib.request.Request(url, headers={"User-Agent": "pbrt-wavefront-fetch/1.0"})
     with urllib.request.urlopen(req, timeout=120) as resp, open(dst, "wb") as out:
         shutil.copyfileobj(resp, out)
+    if expected_sha256 is not None:
+        verify_sha256(dst, expected_sha256)
     return dst
 
 
@@ -161,6 +194,43 @@ def extract_archive(archive_path: Path, target_dir: Path, flatten_single_root: b
 
 def extract_zip(zip_path: Path, target_dir: Path, flatten_single_root: bool = True) -> None:
     extract_archive(zip_path, target_dir, flatten_single_root=flatten_single_root)
+
+
+def extract_zip_subtree(
+    zip_path: Path,
+    src_prefix: str,
+    target_dir: Path,
+    dst_subpath: str = "",
+    extra_files: tuple[tuple[str, str], ...] = (),
+) -> None:
+    tmp_dir = THIRD_PARTY / f"_tmp_{target_dir.name}"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"[extract] {zip_path.name} ({src_prefix}) -> {target_dir.relative_to(ROOT)}")
+    dst_root = tmp_dir / dst_subpath if dst_subpath else tmp_dir
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            name = info.filename
+            if name.startswith(src_prefix):
+                rel = name[len(src_prefix) :]
+                if not rel or rel.endswith("/"):
+                    continue
+                out_path = dst_root / rel
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src_f, open(out_path, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f)
+        for member, out_rel in extra_files:
+            if member in zf.namelist():
+                out_path = tmp_dir / out_rel
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src_f, open(out_path, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f)
+
+    if target_dir.exists():
+        shutil.rmtree(target_dir)
+    shutil.move(str(tmp_dir), str(target_dir))
 
 
 def find_vcvars64() -> Path | None:
@@ -426,6 +496,35 @@ def main() -> int:
         shutil.rmtree(ocio_build_dir, ignore_errors=True)
     else:
         print("[exists] third_party/ocio")
+
+    cblosc_dir = THIRD_PARTY / "c-blosc"
+    if not (cblosc_dir / "CMakeLists.txt").exists():
+        cblosc_zip = download_file(
+            CBLOSC_URL,
+            CACHE_DIR / f"c-blosc-{CBLOSC_VERSION}.zip",
+            expected_sha256=CBLOSC_SHA256,
+        )
+        extract_zip(cblosc_zip, cblosc_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/c-blosc")
+
+    nanovdb_dir = THIRD_PARTY / "nanovdb"
+    if not (nanovdb_dir / "nanovdb" / "NanoVDB.h").exists():
+        openvdb_zip = download_file(
+            OPENVDB_URL,
+            CACHE_DIR / f"openvdb-{OPENVDB_VERSION}.zip",
+            expected_sha256=OPENVDB_SHA256,
+        )
+        root_name = f"openvdb-{OPENVDB_VERSION.lstrip('v')}"
+        extract_zip_subtree(
+            openvdb_zip,
+            src_prefix=f"{root_name}/nanovdb/nanovdb/",
+            target_dir=nanovdb_dir,
+            dst_subpath="nanovdb",
+            extra_files=((f"{root_name}/LICENSE", "LICENSE"),),
+        )
+    else:
+        print("[exists] third_party/nanovdb")
 
     print("All dependencies ready.")
     return 0
