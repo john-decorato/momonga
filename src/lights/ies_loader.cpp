@@ -14,45 +14,6 @@ namespace pbrt {
 
 namespace {
 
-bool ParseTiltStream(std::istream& in, float tiltDeg, float* outMultiplier) {
-    float lampToLuminaireGeom = 0.0f;
-    float numTiltRaw = 0.0f;
-    if (!(in >> lampToLuminaireGeom >> numTiltRaw)) return false;
-    (void)lampToLuminaireGeom;
-    int numTilt = static_cast<int>(std::lround(numTiltRaw));
-    if (numTilt < 0 || numTilt > 10000) return false;
-    if (numTilt == 0) {
-        *outMultiplier = 1.0f;
-        return true;
-    }
-
-    std::vector<float> angles(static_cast<size_t>(numTilt));
-    std::vector<float> factors(static_cast<size_t>(numTilt));
-    for (int i = 0; i < numTilt; ++i) {
-        if (!(in >> angles[static_cast<size_t>(i)])) return false;
-    }
-    for (int i = 0; i < numTilt; ++i) {
-        if (!(in >> factors[static_cast<size_t>(i)])) return false;
-        factors[static_cast<size_t>(i)] = std::max(0.0f, factors[static_cast<size_t>(i)]);
-    }
-
-    if (numTilt == 1 || tiltDeg <= angles.front()) {
-        *outMultiplier = factors.front();
-        return true;
-    }
-    if (tiltDeg >= angles.back()) {
-        *outMultiplier = factors.back();
-        return true;
-    }
-    auto it = std::upper_bound(angles.begin(), angles.end(), tiltDeg);
-    size_t i1 = static_cast<size_t>(it - angles.begin());
-    size_t i0 = (i1 > 0u) ? (i1 - 1u) : 0u;
-    float span = angles[i1] - angles[i0];
-    float t = (span > 1e-6f) ? Clamp((tiltDeg - angles[i0]) / span, 0.0f, 1.0f) : 0.0f;
-    *outMultiplier = factors[i0] + (factors[i1] - factors[i0]) * t;
-    return true;
-}
-
 void FindBracket(const std::vector<float>& arr, float val, size_t& i0, size_t& i1, float& t) {
     if (arr.size() == 1 || val <= arr.front()) {
         i0 = i1 = 0;
@@ -69,6 +30,72 @@ void FindBracket(const std::vector<float>& arr, float val, size_t& i0, size_t& i
     i0 = i1 - 1;
     float span = arr[i1] - arr[i0];
     t = (span > 1e-6f) ? Clamp((val - arr[i0]) / span, 0.0f, 1.0f) : 0.0f;
+}
+
+bool ReadFloatList(std::istream& in, size_t count, std::vector<float>* out,
+                   bool clampNonNeg = false) {
+    out->resize(count);
+    for (float& v : *out) {
+        if (!(in >> v)) return false;
+        if (clampNonNeg) v = std::max(0.0f, v);
+    }
+    return true;
+}
+
+bool ParseTiltStream(std::istream& in, float tiltDeg, float* outMultiplier) {
+    float lampToLuminaireGeom = 0.0f;
+    float numTiltRaw = 0.0f;
+    if (!(in >> lampToLuminaireGeom >> numTiltRaw)) return false;
+    (void)lampToLuminaireGeom;
+    int numTilt = static_cast<int>(std::lround(numTiltRaw));
+    if (numTilt < 0 || numTilt > 10000) return false;
+    if (numTilt == 0) {
+        *outMultiplier = 1.0f;
+        return true;
+    }
+
+    std::vector<float> angles;
+    std::vector<float> factors;
+    if (!ReadFloatList(in, static_cast<size_t>(numTilt), &angles) ||
+        !ReadFloatList(in, static_cast<size_t>(numTilt), &factors, true)) {
+        return false;
+    }
+
+    size_t i0 = 0, i1 = 0;
+    float t = 0.0f;
+    FindBracket(angles, tiltDeg, i0, i1, t);
+    *outMultiplier = factors[i0] + (factors[i1] - factors[i0]) * t;
+    return true;
+}
+
+bool OpenExternalTiltFile(const std::string& rawPath, const std::string& primaryBaseDir,
+                          const std::string& fallbackBaseDir, std::ifstream* outFile,
+                          std::filesystem::path* outTriedPath) {
+    std::string tiltVal = rawPath;
+    if (tiltVal.size() >= 2u && ((tiltVal.front() == '"' && tiltVal.back() == '"') ||
+                                 (tiltVal.front() == '\'' && tiltVal.back() == '\''))) {
+        tiltVal = tiltVal.substr(1, tiltVal.size() - 2);
+    }
+    std::filesystem::path tiltPath(tiltVal);
+    *outTriedPath = tiltPath;
+    auto tryOpen = [&](const std::filesystem::path& p) -> bool {
+        if (p.empty()) return false;
+        *outTriedPath = p;
+        outFile->clear();
+        outFile->open(p);
+        return outFile->is_open();
+    };
+    if (!tiltPath.is_relative()) {
+        return tryOpen(tiltPath);
+    }
+    if (!primaryBaseDir.empty() && tryOpen(std::filesystem::path(primaryBaseDir) / tiltPath)) {
+        return true;
+    }
+    if (!fallbackBaseDir.empty() && fallbackBaseDir != primaryBaseDir &&
+        tryOpen(std::filesystem::path(fallbackBaseDir) / tiltPath)) {
+        return true;
+    }
+    return tryOpen(tiltPath);
 }
 
 float SampleGridBilinear(const std::vector<float>& vals, const std::vector<float>& vAngles,
@@ -90,29 +117,18 @@ float SampleGridBilinear(const std::vector<float>& vals, const std::vector<float
     size_t v0 = 0, v1 = 0, h0 = 0, h1 = 0;
     float tv = 0.0f, th = 0.0f;
 
-    if (photometricType == 2) {
-        // Type B: vDeg = asin(y) in [-90, 90], hDeg = atan2(x, z) in [-90, 90]
-        if (lz <= 0.0f && hAngles.front() >= -90.001f && hAngles.back() <= 90.001f) {
+    if (photometricType == 2 || photometricType == 3) {
+        const auto& atanAngles = (photometricType == 2) ? hAngles : vAngles;
+        if (lz <= 0.0f && atanAngles.front() >= -90.001f && atanAngles.back() <= 90.001f) {
             return 0.0f;
         }
-        vQuery = std::asin(Clamp(ly, -1.0f, 1.0f)) * kRadToDeg;
-        hQuery = std::atan2(lx, lz) * kRadToDeg;
-        if (nH > 1u && hAngles.front() >= -1e-3f) {
-            hQuery = std::fabs(hQuery);
+        if (photometricType == 2) {
+            vQuery = std::asin(Clamp(ly, -1.0f, 1.0f)) * kRadToDeg;
+            hQuery = std::atan2(lx, lz) * kRadToDeg;
+        } else {
+            hQuery = std::asin(Clamp(lx, -1.0f, 1.0f)) * kRadToDeg;
+            vQuery = std::atan2(ly, lz) * kRadToDeg;
         }
-        if (vQuery < vAngles.front() - 1e-3f || vQuery > vAngles.back() + 1e-3f) return 0.0f;
-        if (nH > 1u && (hQuery < hAngles.front() - 1e-3f || hQuery > hAngles.back() + 1e-3f)) {
-            return 0.0f;
-        }
-        FindBracket(vAngles, vQuery, v0, v1, tv);
-        FindBracket(hAngles, hQuery, h0, h1, th);
-    } else if (photometricType == 3) {
-        // Type A: hDeg = asin(x) in [-90, 90], vDeg = atan2(y, z) in [-90, 90]
-        if (lz <= 0.0f && vAngles.front() >= -90.001f && vAngles.back() <= 90.001f) {
-            return 0.0f;
-        }
-        hQuery = std::asin(Clamp(lx, -1.0f, 1.0f)) * kRadToDeg;
-        vQuery = std::atan2(ly, lz) * kRadToDeg;
         if (nH > 1u && hAngles.front() >= -1e-3f) {
             hQuery = std::fabs(hQuery);
         }
@@ -192,36 +208,11 @@ bool LoadIESProfileFromMemoryImpl(const std::string& text, HostTexture* outTex,
     } else if (tiltUpper == "INCLUDE") {
         if (!ParseTiltStream(iss, tiltDeg, &tiltMultiplier)) return false;
     } else {
-        if (tiltVal.size() >= 2u && ((tiltVal.front() == '"' && tiltVal.back() == '"') ||
-                                     (tiltVal.front() == '\'' && tiltVal.back() == '\''))) {
-            tiltVal = tiltVal.substr(1, tiltVal.size() - 2);
-        }
-        std::filesystem::path tiltPath(tiltVal);
         std::ifstream tiltFile;
-        std::filesystem::path triedPath = tiltPath;
-        auto tryOpen = [&](const std::filesystem::path& p) -> bool {
-            if (p.empty()) return false;
-            triedPath = p;
-            tiltFile.clear();
-            tiltFile.open(p);
-            return tiltFile.is_open();
-        };
-        if (tiltPath.is_relative()) {
-            bool opened = false;
-            if (!primaryBaseDir.empty()) {
-                opened = tryOpen(std::filesystem::path(primaryBaseDir) / tiltPath);
-            }
-            if (!opened && !fallbackBaseDir.empty() && fallbackBaseDir != primaryBaseDir) {
-                opened = tryOpen(std::filesystem::path(fallbackBaseDir) / tiltPath);
-            }
-            if (!opened) {
-                opened = tryOpen(tiltPath);
-            }
-            (void)opened;
-        } else {
-            tryOpen(tiltPath);
-        }
-        if (!tiltFile.is_open() || !ParseTiltStream(tiltFile, tiltDeg, &tiltMultiplier)) {
+        std::filesystem::path triedPath;
+        if (!OpenExternalTiltFile(tiltVal, primaryBaseDir, fallbackBaseDir, &tiltFile,
+                                  &triedPath) ||
+            !ParseTiltStream(tiltFile, tiltDeg, &tiltMultiplier)) {
             std::fprintf(stderr, "[IES] Failed to load external tilt file '%s'\n",
                          triedPath.string().c_str());
             return false;
@@ -234,7 +225,6 @@ bool LoadIESProfileFromMemoryImpl(const std::string& text, HostTexture* outTex,
         nums.push_back(val);
     }
 
-    // Header has 13 numeric tokens before angles
     if (nums.size() < 15) return false;
     float candelaMult = nums[2] * tiltMultiplier;
     int nV = static_cast<int>(std::lround(nums[3]));
@@ -248,14 +238,12 @@ bool LoadIESProfileFromMemoryImpl(const std::string& text, HostTexture* outTex,
     if (nums.size() < needed) return false;
 
     size_t cur = 13u;
-    std::vector<float> vAngles(static_cast<size_t>(nV));
-    for (int i = 0; i < nV; ++i) {
-        vAngles[static_cast<size_t>(i)] = nums[cur++];
-    }
-    std::vector<float> hAngles(static_cast<size_t>(nH));
-    for (int i = 0; i < nH; ++i) {
-        hAngles[static_cast<size_t>(i)] = nums[cur++];
-    }
+    std::vector<float> vAngles(nums.begin() + static_cast<ptrdiff_t>(cur),
+                               nums.begin() + static_cast<ptrdiff_t>(cur + nV));
+    cur += static_cast<size_t>(nV);
+    std::vector<float> hAngles(nums.begin() + static_cast<ptrdiff_t>(cur),
+                               nums.begin() + static_cast<ptrdiff_t>(cur + nH));
+    cur += static_cast<size_t>(nH);
     std::vector<float> candela(static_cast<size_t>(nV) * static_cast<size_t>(nH));
     float maxC = 0.0f;
     for (float& c : candela) {

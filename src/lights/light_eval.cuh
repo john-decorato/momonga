@@ -295,13 +295,13 @@ PBRT_HD Vec3f SafeInvDir(const Vec3f& d) {
             1.0f / ((fabsf(d.z) > 1e-20f) ? d.z : ((d.z >= 0.0f) ? 1e-20f : -1e-20f))};
 }
 
-PBRT_HD_NOINLINE bool IntersectAnalyticLightsBVHImpl(const LightBVHNode* __restrict__ nodes,
-                                                     uint32_t nodeCount,
-                                                     const GpuPunctualLight* __restrict__ lights,
-                                                     uint32_t punctualCount, const Ray& ray,
-                                                     AnalyticLightHit* outHit,
-                                                     const GpuPassResources* passRes = nullptr,
-                                                     uint8_t rayVisMask = kVisAll) {
+template <bool kAnyHit>
+PBRT_HD_NOINLINE bool
+TraverseAnalyticLightsBVHImpl(const LightBVHNode* __restrict__ nodes, uint32_t nodeCount,
+                              const GpuPunctualLight* __restrict__ lights, uint32_t punctualCount,
+                              const Ray& ray, AnalyticLightHit* outHit,
+                              const GpuPassResources* passRes = nullptr,
+                              uint8_t rayVisMask = kAnyHit ? kVisShadow : kVisAll) {
     if (nodes == nullptr || nodeCount == 0u || lights == nullptr || punctualCount == 0u) {
         return false;
     }
@@ -323,11 +323,18 @@ PBRT_HD_NOINLINE bool IntersectAnalyticLightsBVHImpl(const LightBVHNode* __restr
         if (node.isLeaf == 2u) {
             uint32_t pIdx = node.leftOrLight;
             if (pIdx < punctualCount && IsPunctualLightVisible(passRes, pIdx, rayVisMask)) {
-                AnalyticLightHit cand{};
-                if (IntersectAnalyticLight(curRay, lights[pIdx], &cand) && cand.t < curRay.tMax) {
-                    curRay.tMax = cand.t;
-                    best = cand;
-                    best.punctualIdx = pIdx;
+                if constexpr (kAnyHit) {
+                    if (IntersectAnalyticLight(curRay, lights[pIdx], nullptr)) {
+                        return true;
+                    }
+                } else {
+                    AnalyticLightHit cand{};
+                    if (IntersectAnalyticLight(curRay, lights[pIdx], &cand) &&
+                        cand.t < curRay.tMax) {
+                        curRay.tMax = cand.t;
+                        best = cand;
+                        best.punctualIdx = pIdx;
+                    }
                 }
             }
         } else if (node.isLeaf == 0u) {
@@ -342,50 +349,11 @@ PBRT_HD_NOINLINE bool IntersectAnalyticLightsBVHImpl(const LightBVHNode* __restr
         }
     }
 
-    if (best.hit && outHit != nullptr) {
-        *outHit = best;
-    }
-    return best.hit;
-}
-
-PBRT_HD_NOINLINE bool OccludedAnalyticLightsBVHImpl(const LightBVHNode* __restrict__ nodes,
-                                                    uint32_t nodeCount,
-                                                    const GpuPunctualLight* __restrict__ lights,
-                                                    uint32_t punctualCount, const Ray& ray,
-                                                    const GpuPassResources* passRes = nullptr,
-                                                    uint8_t rayVisMask = kVisShadow) {
-    if (nodes == nullptr || nodeCount == 0u || lights == nullptr || punctualCount == 0u) {
-        return false;
-    }
-    if ((nodes[0].flags & kLightNodeHasAnalytic) == 0u) return false;
-
-    Vec3f invD = SafeInvDir(ray.d);
-    uint32_t stack[64];
-    int sp = 0;
-    stack[sp++] = 0u;
-
-    while (sp > 0) {
-        uint32_t nodeIdx = stack[--sp];
-        const LightBVHNode node = nodes[nodeIdx];
-        if ((node.flags & kLightNodeHasAnalytic) == 0u) continue;
-        if (!IntersectLightNodeAABB(node.bounds, ray.o, invD, ray.tMax)) continue;
-
-        if (node.isLeaf == 2u) {
-            uint32_t pIdx = node.leftOrLight;
-            if (pIdx < punctualCount && IsPunctualLightVisible(passRes, pIdx, rayVisMask) &&
-                IntersectAnalyticLight(ray, lights[pIdx], nullptr)) {
-                return true;
-            }
-        } else if (node.isLeaf == 0u) {
-            uint32_t leftIdx = nodeIdx + 1u;
-            uint32_t rightIdx = node.leftOrLight;
-            if ((nodes[leftIdx].flags & kLightNodeHasAnalytic) != 0u && sp < 64) {
-                stack[sp++] = leftIdx;
-            }
-            if ((nodes[rightIdx].flags & kLightNodeHasAnalytic) != 0u && sp < 64) {
-                stack[sp++] = rightIdx;
-            }
+    if constexpr (!kAnyHit) {
+        if (best.hit && outHit != nullptr) {
+            *outHit = best;
         }
+        return best.hit;
     }
     return false;
 }
@@ -394,18 +362,18 @@ template <typename SceneT>
 PBRT_HD bool IntersectAnalyticLightsBVH(const SceneT& scene, const Ray& ray,
                                         AnalyticLightHit* outHit, uint8_t rayVisMask = kVisAll) {
     if (scene.hasAnalyticLights == 0u) return false;
-    return IntersectAnalyticLightsBVHImpl(scene.lightNodes, scene.lightNodeCount,
-                                          scene.punctualLights, scene.punctualLightCount, ray,
-                                          outHit, scene.passRes, rayVisMask);
+    return TraverseAnalyticLightsBVHImpl<false>(scene.lightNodes, scene.lightNodeCount,
+                                                scene.punctualLights, scene.punctualLightCount, ray,
+                                                outHit, scene.passRes, rayVisMask);
 }
 
 template <typename SceneT>
 PBRT_HD bool OccludedAnalyticLightsBVH(const SceneT& scene, const Ray& ray,
                                        uint8_t rayVisMask = kVisShadow) {
     if (scene.hasAnalyticLights == 0u) return false;
-    return OccludedAnalyticLightsBVHImpl(scene.lightNodes, scene.lightNodeCount,
-                                         scene.punctualLights, scene.punctualLightCount, ray,
-                                         scene.passRes, rayVisMask);
+    return TraverseAnalyticLightsBVHImpl<true>(scene.lightNodes, scene.lightNodeCount,
+                                               scene.punctualLights, scene.punctualLightCount, ray,
+                                               nullptr, scene.passRes, rayVisMask);
 }
 
 struct DiskConeParams {
@@ -479,31 +447,9 @@ PBRT_HD DiskConeParams ComputeDiskConeParams(const GpuPunctualLight& light, cons
     return dc;
 }
 
-PBRT_HD float SphericalTriangleSolidAngle(const Point3f& p, const Point3f& v0, const Point3f& v1,
-                                          const Point3f& v2) {
-    Vec3f a = Normalize(v0 - p);
-    Vec3f b = Normalize(v1 - p);
-    Vec3f c = Normalize(v2 - p);
-    Vec3f ab = Cross(a, b);
-    Vec3f bc = Cross(b, c);
-    Vec3f ca = Cross(c, a);
-    float lAb = LengthSquared(ab);
-    float lBc = LengthSquared(bc);
-    float lCa = LengthSquared(ca);
-    if (lAb <= 1e-16f || lBc <= 1e-16f || lCa <= 1e-16f) return 0.0f;
-    ab = ab / sqrtf(lAb);
-    bc = bc / sqrtf(lBc);
-    ca = ca / sqrtf(lCa);
-
-    float alpha = acosf(Clamp(-Dot(ab, ca), -1.0f, 1.0f));
-    float beta = acosf(Clamp(-Dot(bc, ab), -1.0f, 1.0f));
-    float gamma = acosf(Clamp(-Dot(ca, bc), -1.0f, 1.0f));
-    return fmaxf(0.0f, alpha + beta + gamma - kPi);
-}
-
-PBRT_HD bool SampleSphericalTriangle(const Point3f& p, const Point3f& v0, const Point3f& v1,
-                                     const Point3f& v2, const Vec2f& u, Vec3f* outWi,
-                                     float* outOmega) {
+PBRT_HD bool ComputeSphericalTriangleAngles(const Point3f& p, const Point3f& v0, const Point3f& v1,
+                                            const Point3f& v2, Vec3f* outA, Vec3f* outB,
+                                            Vec3f* outC, float* outAlpha, float* outOmega) {
     Vec3f a = Normalize(v0 - p);
     Vec3f b = Normalize(v1 - p);
     Vec3f c = Normalize(v2 - p);
@@ -521,8 +467,32 @@ PBRT_HD bool SampleSphericalTriangle(const Point3f& p, const Point3f& v0, const 
     float alpha = acosf(Clamp(-Dot(ab, ca), -1.0f, 1.0f));
     float beta = acosf(Clamp(-Dot(bc, ab), -1.0f, 1.0f));
     float gamma = acosf(Clamp(-Dot(ca, bc), -1.0f, 1.0f));
-    float omega = alpha + beta + gamma - kPi;
-    if (omega <= 1e-7f) return false;
+    if (outA != nullptr) *outA = a;
+    if (outB != nullptr) *outB = b;
+    if (outC != nullptr) *outC = c;
+    if (outAlpha != nullptr) *outAlpha = alpha;
+    *outOmega = alpha + beta + gamma - kPi;
+    return true;
+}
+
+PBRT_HD float SphericalTriangleSolidAngle(const Point3f& p, const Point3f& v0, const Point3f& v1,
+                                          const Point3f& v2) {
+    float omega = 0.0f;
+    return ComputeSphericalTriangleAngles(p, v0, v1, v2, nullptr, nullptr, nullptr, nullptr, &omega)
+               ? fmaxf(0.0f, omega)
+               : 0.0f;
+}
+
+PBRT_HD bool SampleSphericalTriangle(const Point3f& p, const Point3f& v0, const Point3f& v1,
+                                     const Point3f& v2, const Vec2f& u, Vec3f* outWi,
+                                     float* outOmega) {
+    Vec3f a, b, c;
+    float alpha = 0.0f;
+    float omega = 0.0f;
+    if (!ComputeSphericalTriangleAngles(p, v0, v1, v2, &a, &b, &c, &alpha, &omega) ||
+        omega <= 1e-7f) {
+        return false;
+    }
 
     float hatA = Clamp(u.x, 0.0f, 1.0f) * omega;
     float phi = hatA - alpha;
@@ -554,6 +524,41 @@ PBRT_HD bool SampleSphericalTriangle(const Point3f& p, const Point3f& v0, const 
 
     *outWi = Normalize(cosThetaB * b + sinThetaB * pPerpDir);
     *outOmega = omega;
+    return true;
+}
+
+PBRT_HD float QuadSolidAngle(const Point3f& p, const Point3f& v0, const Vec3f& edgeU,
+                             const Vec3f& edgeV) {
+    Point3f v1 = v0 + edgeU;
+    Point3f v2 = v1 + edgeV;
+    Point3f v3 = v0 + edgeV;
+    return SphericalTriangleSolidAngle(p, v0, v1, v2) + SphericalTriangleSolidAngle(p, v0, v2, v3);
+}
+
+template <bool kRescaleUSelect>
+PBRT_HD bool SampleQuadSolidAngleTriangles(const Point3f& p, const Point3f& v0, const Vec3f& edgeU,
+                                           const Vec3f& edgeV, float uSelect, const Vec2f& u2,
+                                           Vec3f* outWi, float* outOmega) {
+    Point3f v1 = v0 + edgeU;
+    Point3f v2 = v1 + edgeV;
+    Point3f v3 = v0 + edgeV;
+    float om0 = SphericalTriangleSolidAngle(p, v0, v1, v2);
+    float om1 = SphericalTriangleSolidAngle(p, v0, v2, v3);
+    float omega = om0 + om1;
+    if (omega <= 1e-7f) return false;
+
+    float p0 = om0 / omega;
+    bool pickFirst = kRescaleUSelect ? (uSelect < p0) : (uSelect < p0 || om1 <= 1e-7f);
+    Vec2f uTri = u2;
+    if constexpr (kRescaleUSelect) {
+        uTri.x = pickFirst ? Clamp(uSelect / fmaxf(p0, 1e-7f), 0.0f, 1.0f)
+                           : Clamp((uSelect - p0) / fmaxf(1.0f - p0, 1e-7f), 0.0f, 1.0f);
+    }
+    Point3f tv1 = pickFirst ? v1 : v2;
+    Point3f tv2 = pickFirst ? v2 : v3;
+    float unusedOm = 0.0f;
+    if (!SampleSphericalTriangle(p, v0, tv1, tv2, uTri, outWi, &unusedOm)) return false;
+    if (outOmega != nullptr) *outOmega = omega;
     return true;
 }
 
@@ -696,12 +701,7 @@ PBRT_HD float AnalyticLightSolidAnglePdf(const GpuPunctualLight& light, const Po
             RectQuadSolidAngleSetup sq = SetupRectQuadSolidAngle(light, p);
             return sq.valid ? (1.0f / sq.solidAngle) : 0.0f;
         }
-        Point3f v0 = light.position;
-        Point3f v1 = v0 + light.edgeU;
-        Point3f v2 = v1 + light.edgeV;
-        Point3f v3 = v0 + light.edgeV;
-        float omega =
-            SphericalTriangleSolidAngle(p, v0, v1, v2) + SphericalTriangleSolidAngle(p, v0, v2, v3);
+        float omega = QuadSolidAngle(p, light.position, light.edgeU, light.edgeV);
         return (omega > 1e-7f) ? (1.0f / omega) : 0.0f;
     }
 
@@ -771,6 +771,28 @@ PBRT_HD float IESDirectionPdf(const GpuPunctualLight& light, const AliasEntry* a
     return pdf2D / (2.0f * kPi * kPi * fmaxf(sinTheta, 1e-6f));
 }
 
+PBRT_HD Vec3f SamplePunctualProfileTex2D(const GpuPunctualLight& light, Vec2f uv,
+                                         const cudaTextureObject_t* textures,
+                                         uint32_t textureCount) {
+#if defined(__CUDA_ARCH__)
+    int32_t texId = light.ProfileTexId();
+    if (texId < 0 || textures == nullptr || static_cast<uint32_t>(texId) >= textureCount) {
+        return Vec3f(1.0f);
+    }
+    if ((light.flags & kPunctualFlagScalarProfile) != 0u) {
+        return Vec3f(tex2D<float>(textures[texId], uv.x, uv.y));
+    }
+    float4 c = tex2D<float4>(textures[texId], uv.x, uv.y);
+    return Vec3f(c.x, c.y, c.z);
+#else
+    (void)light;
+    (void)uv;
+    (void)textures;
+    (void)textureCount;
+    return Vec3f(1.0f);
+#endif
+}
+
 PBRT_HD_NOINLINE Vec3f EvalPhotometricProfile(const GpuPunctualLight& light,
                                               const Vec3f& dirFromLight,
                                               const cudaTextureObject_t* textures,
@@ -789,12 +811,7 @@ PBRT_HD_NOINLINE Vec3f EvalPhotometricProfile(const GpuPunctualLight& light,
     if ((light.flags & kPunctualFlagGobo) == 0u && !EvalPhotometricUV(light, dirFromLight, &uv)) {
         return Vec3f(0.0f);
     }
-    if ((light.flags & kPunctualFlagScalarProfile) != 0u) {
-        float s = tex2D<float>(textures[texId], uv.x, uv.y);
-        return Vec3f(s);
-    }
-    float4 c = tex2D<float4>(textures[texId], uv.x, uv.y);
-    return Vec3f(c.x, c.y, c.z);
+    return SamplePunctualProfileTex2D(light, uv, textures, textureCount);
 #else
     (void)textures;
     (void)textureCount;
@@ -814,13 +831,9 @@ PBRT_HD_NOINLINE Vec3f EvalQuadProfileTex(const GpuPunctualLight& light, const P
     if (!ComputeQuadLocalUV(light.position, light.edgeU, light.edgeV, lp, &quadUv)) {
         return Vec3f(1.0f);
     }
-    float u = Clamp(quadUv.x, 0.0f, 1.0f);
-    float v = Clamp(quadUv.y, 0.0f, 1.0f);
-    if ((light.flags & kPunctualFlagScalarProfile) != 0u) {
-        return Vec3f(tex2D<float>(textures[texId], u, v));
-    }
-    float4 c = tex2D<float4>(textures[texId], u, v);
-    return Vec3f(c.x, c.y, c.z);
+    return SamplePunctualProfileTex2D(
+        light, Vec2f(Clamp(quadUv.x, 0.0f, 1.0f), Clamp(quadUv.y, 0.0f, 1.0f)), textures,
+        textureCount);
 #else
     (void)light;
     (void)lp;
@@ -830,51 +843,70 @@ PBRT_HD_NOINLINE Vec3f EvalQuadProfileTex(const GpuPunctualLight& light, const P
 #endif
 }
 
+template <bool kQuadProfile>
+PBRT_HD PunctualSampleResult FinalizeAnalyticLightSample(const GpuPunctualLight& light,
+                                                         const Point3f& p, float errDist,
+                                                         const Normal3f& ng, const Point3f& lp,
+                                                         const Vec3f& dirEst, float pdf,
+                                                         const cudaTextureObject_t* textures,
+                                                         uint32_t textureCount) {
+    PunctualSampleResult res;
+    Point3f sOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, dirEst) : p;
+    Vec3f seg = lp - sOrig;
+    float segLen = Length(seg);
+    if (segLen <= 1e-4f) return res;
+
+    Vec3f wi = seg / segLen;
+    Vec3f profile(1.0f);
+    if (light.ProfileTexId() >= 0) {
+        if constexpr (kQuadProfile) {
+            profile = EvalQuadProfileTex(light, lp, textures, textureCount);
+        } else {
+            profile = EvalPhotometricProfile(light, -wi, textures, textureCount);
+        }
+    }
+    res.wi = wi;
+    res.profileScale = profile;
+    res.radiance = light.colorIntensity * profile;
+    res.hitPoint = lp;
+    res.tMax = segLen * 0.999f;
+    res.pdf = pdf;
+    res.shadowOrig = sOrig;
+    res.isDelta = false;
+    res.valid = (pdf > 1e-8f && (Luminance(res.radiance) > 0.0f ||
+                                 (light.spdId >= 0 && Luminance(profile) > 0.0f)));
+    return res;
+}
+
 PBRT_HD_NOINLINE PunctualSampleResult SampleAnalyticAreaLightDist(
     const GpuPunctualLight& light, const Point3f& p, float errDist, const Normal3f& ng,
     const Vec2f& uShape, const cudaTextureObject_t* textures = nullptr,
     uint32_t textureCount = 0u) {
     PunctualSampleResult res;
     auto type = static_cast<PunctualLightType>(light.type);
+
     if (type == PunctualLightType::kSphere) {
         float r = light.radius;
-        if (r > 1e-5f) {
-            Vec3f toCenter = light.position - p;
-            float d2 = LengthSquared(toCenter);
-            float r2 = r * r;
-            if (d2 <= r2 + 1e-6f) return res;
-            float d = sqrtf(d2);
-            Vec3f wc = toCenter / d;
-            float sinThetaMax2 = Clamp(r2 / d2, 0.0f, 1.0f);
-            float cosThetaMax = sqrtf(fmaxf(0.0f, 1.0f - sinThetaMax2));
-            float solidAngle = 2.0f * kPi * fmaxf(1e-7f, 1.0f - cosThetaMax);
-            float cosTheta = (1.0f - uShape.x) + uShape.x * cosThetaMax;
-            float sinTheta = sqrtf(fmaxf(0.0f, 1.0f - cosTheta * cosTheta));
-            float phi = 2.0f * kPi * uShape.y;
-            Frame f = Frame::FromZ(wc);
-            Vec3f wi =
-                Normalize(f.ToWorld(Vec3f(sinTheta * cosf(phi), sinTheta * sinf(phi), cosTheta)));
-            float disc = fmaxf(0.0f, r2 - d2 * sinTheta * sinTheta);
-            float hitDist = fmaxf(1e-4f, d * cosTheta - sqrtf(disc));
-            Point3f lp = p + wi * hitDist;
-            Point3f sOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, wi) : p;
-            float segLen = Length(lp - sOrig);
-            if (segLen <= 1e-4f) return res;
-            res.wi = Normalize(lp - sOrig);
-            Vec3f profile = (light.ProfileTexId() >= 0)
-                                ? EvalPhotometricProfile(light, -res.wi, textures, textureCount)
-                                : Vec3f(1.0f);
-            res.profileScale = profile;
-            res.radiance = light.colorIntensity * profile;
-            res.hitPoint = lp;
-            res.tMax = segLen * 0.999f;
-            res.pdf = 1.0f / solidAngle;
-            res.shadowOrig = sOrig;
-            res.isDelta = false;
-            res.valid =
-                (Luminance(res.radiance) > 0.0f || (light.spdId >= 0 && Luminance(profile) > 0.0f));
-            return res;
-        }
+        if (r <= 1e-5f) return res;
+        Vec3f toCenter = light.position - p;
+        float d2 = LengthSquared(toCenter);
+        float r2 = r * r;
+        if (d2 <= r2 + 1e-6f) return res;
+        float d = sqrtf(d2);
+        Vec3f wc = toCenter / d;
+        float sinThetaMax2 = Clamp(r2 / d2, 0.0f, 1.0f);
+        float cosThetaMax = sqrtf(fmaxf(0.0f, 1.0f - sinThetaMax2));
+        float solidAngle = 2.0f * kPi * fmaxf(1e-7f, 1.0f - cosThetaMax);
+        float cosTheta = (1.0f - uShape.x) + uShape.x * cosThetaMax;
+        float sinTheta = sqrtf(fmaxf(0.0f, 1.0f - cosTheta * cosTheta));
+        float phi = 2.0f * kPi * uShape.y;
+        Frame f = Frame::FromZ(wc);
+        Vec3f wi =
+            Normalize(f.ToWorld(Vec3f(sinTheta * cosf(phi), sinTheta * sinf(phi), cosTheta)));
+        float disc = fmaxf(0.0f, r2 - d2 * sinTheta * sinTheta);
+        float hitDist = fmaxf(1e-4f, d * cosTheta - sqrtf(disc));
+        return FinalizeAnalyticLightSample<false>(light, p, errDist, ng, p + wi * hitDist, wi,
+                                                  1.0f / solidAngle, textures, textureCount);
     }
 
     if (type == PunctualLightType::kDisk) {
@@ -908,27 +940,9 @@ PBRT_HD_NOINLINE PunctualSampleResult SampleAnalyticAreaLightDist(
         if (offLen2 > light.radius * light.radius) {
             lp = light.position + off * (light.radius / sqrtf(offLen2));
         }
-
-        Point3f sOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, wiCone) : p;
-        Vec3f seg = lp - sOrig;
-        float segLen = Length(seg);
-        if (segLen <= 1e-4f) return res;
-
         float pdf = (s * (1.0f + s)) / (2.0f * kPi * dc.a * dc.b);
-        res.wi = seg / segLen;
-        Vec3f profile = (light.ProfileTexId() >= 0)
-                            ? EvalPhotometricProfile(light, -res.wi, textures, textureCount)
-                            : Vec3f(1.0f);
-        res.profileScale = profile;
-        res.radiance = light.colorIntensity * profile;
-        res.hitPoint = lp;
-        res.tMax = segLen * 0.999f;
-        res.pdf = pdf;
-        res.shadowOrig = sOrig;
-        res.isDelta = false;
-        res.valid = (pdf > 1e-8f && (Luminance(res.radiance) > 0.0f ||
-                                     (light.spdId >= 0 && Luminance(profile) > 0.0f)));
-        return res;
+        return FinalizeAnalyticLightSample<false>(light, p, errDist, ng, lp, wiCone, pdf, textures,
+                                                  textureCount);
     }
 
     if (type == PunctualLightType::kQuad) {
@@ -959,29 +973,10 @@ PBRT_HD_NOINLINE PunctualSampleResult SampleAnalyticAreaLightDist(
             yv = Clamp(yv, sq.y0, sq.y1);
 
             Point3f lp = p + sq.ax * xu + sq.ay * yv + sq.az * sq.z;
-            Vec3f dirEst = Normalize(lp - p);
-            Point3f sOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, dirEst) : p;
-            Vec3f seg = lp - sOrig;
-            float segLen = Length(seg);
-            if (segLen <= 1e-4f) return res;
-
-            Vec3f profile = (light.ProfileTexId() >= 0)
-                                ? EvalQuadProfileTex(light, lp, textures, textureCount)
-                                : Vec3f(1.0f);
-            res.wi = seg / segLen;
-            res.profileScale = profile;
-            res.radiance = light.colorIntensity * profile;
-            res.hitPoint = lp;
-            res.tMax = segLen * 0.999f;
-            res.pdf = 1.0f / sq.solidAngle;
-            res.shadowOrig = sOrig;
-            res.isDelta = false;
-            res.valid =
-                (Luminance(res.radiance) > 0.0f || (light.spdId >= 0 && Luminance(profile) > 0.0f));
-            return res;
+            return FinalizeAnalyticLightSample<true>(light, p, errDist, ng, lp, Normalize(lp - p),
+                                                     1.0f / sq.solidAngle, textures, textureCount);
         }
 
-        // Sheared parallelogram: exact 2-triangle Arvo spherical-triangle solid-angle sampling
         Vec3f az = Vec3f(QuadLightNormal(light));
         float z0Signed = Dot(light.position - p, az);
         if (fabsf(z0Signed) <= 1e-5f) return res;
@@ -990,53 +985,18 @@ PBRT_HD_NOINLINE PunctualSampleResult SampleAnalyticAreaLightDist(
             az = -az;
         }
 
-        Point3f v0 = light.position;
-        Point3f v1 = v0 + light.edgeU;
-        Point3f v2 = v1 + light.edgeV;
-        Point3f v3 = v0 + light.edgeV;
-        float om0 = SphericalTriangleSolidAngle(p, v0, v1, v2);
-        float om1 = SphericalTriangleSolidAngle(p, v0, v2, v3);
-        float omega = om0 + om1;
-        if (omega <= 1e-7f) return res;
-
-        float p0 = om0 / omega;
         Vec3f wi(0.0f);
-        float unusedOm = 0.0f;
-        bool ok = false;
-        if (uShape.x < p0) {
-            float u1 = Clamp(uShape.x / fmaxf(p0, 1e-7f), 0.0f, 1.0f);
-            ok = SampleSphericalTriangle(p, v0, v1, v2, {u1, uShape.y}, &wi, &unusedOm);
-        } else {
-            float u1 = Clamp((uShape.x - p0) / fmaxf(1.0f - p0, 1e-7f), 0.0f, 1.0f);
-            ok = SampleSphericalTriangle(p, v0, v2, v3, {u1, uShape.y}, &wi, &unusedOm);
+        float omega = 0.0f;
+        if (!SampleQuadSolidAngleTriangles<true>(p, light.position, light.edgeU, light.edgeV,
+                                                 uShape.x, uShape, &wi, &omega)) {
+            return res;
         }
-        if (!ok) return res;
-
         float denom = Dot(wi, az);
         if (fabsf(denom) <= 1e-7f) return res;
-        float hitT = Dot(v0 - p, az) / denom;
+        float hitT = Dot(light.position - p, az) / denom;
         if (hitT <= 1e-4f) return res;
-        Point3f lp = p + hitT * wi;
-
-        Point3f sOrig = (errDist > 0.0f) ? OffsetRayOriginDist(p, errDist, ng, wi) : p;
-        Vec3f seg = lp - sOrig;
-        float segLen = Length(seg);
-        if (segLen <= 1e-4f) return res;
-
-        Vec3f profile = (light.ProfileTexId() >= 0)
-                            ? EvalQuadProfileTex(light, lp, textures, textureCount)
-                            : Vec3f(1.0f);
-        res.wi = seg / segLen;
-        res.profileScale = profile;
-        res.radiance = light.colorIntensity * profile;
-        res.hitPoint = lp;
-        res.tMax = segLen * 0.999f;
-        res.pdf = 1.0f / omega;
-        res.shadowOrig = sOrig;
-        res.isDelta = false;
-        res.valid =
-            (Luminance(res.radiance) > 0.0f || (light.spdId >= 0 && Luminance(profile) > 0.0f));
-        return res;
+        return FinalizeAnalyticLightSample<true>(light, p, errDist, ng, p + hitT * wi, wi,
+                                                 1.0f / omega, textures, textureCount);
     }
     return res;
 }
@@ -1254,11 +1214,7 @@ PBRT_HD bool PortalVisibleFrom(const GpuPortalLight& portal, const Point3f& p, c
 }
 
 PBRT_HD float PortalSolidAngle(const GpuPortalLight& portal, const Point3f& p) {
-    Point3f v0 = portal.p0;
-    Point3f v1 = v0 + portal.edgeU;
-    Point3f v2 = v1 + portal.edgeV;
-    Point3f v3 = v0 + portal.edgeV;
-    return SphericalTriangleSolidAngle(p, v0, v1, v2) + SphericalTriangleSolidAngle(p, v0, v2, v3);
+    return QuadSolidAngle(p, portal.p0, portal.edgeU, portal.edgeV);
 }
 
 PBRT_HD bool RayHitsPortal(const GpuPortalLight& portal, const Point3f& p, const Vec3f& wi) {
@@ -1356,25 +1312,13 @@ PBRT_HD bool SampleInfiniteLightsWithPortalsList(const GpuInfiniteLight* __restr
                     acc += om;
                 }
                 const GpuPortalLight portal = portals[chosen];
-                Point3f v0 = portal.p0;
-                Point3f v1 = v0 + portal.edgeU;
-                Point3f v2 = v1 + portal.edgeV;
-                Point3f v3 = v0 + portal.edgeV;
-                float om0 = SphericalTriangleSolidAngle(p, v0, v1, v2);
-                float om1 = SphericalTriangleSolidAngle(p, v0, v2, v3);
-                float omTot = fmaxf(1e-7f, om0 + om1);
                 float uTri =
                     Clamp((target - chosenStart) / fmaxf(chosenOm, 1e-7f), 0.0f, 0.999999f);
-                float pTri0 = om0 / omTot;
                 Vec3f wi(0.0f);
-                float unusedOm = 0.0f;
-                bool ok = false;
-                if (uTri < pTri0 || om1 <= 1e-7f) {
-                    ok = SampleSphericalTriangle(p, v0, v1, v2, u2, &wi, &unusedOm);
-                } else {
-                    ok = SampleSphericalTriangle(p, v0, v2, v3, u2, &wi, &unusedOm);
+                if (!SampleQuadSolidAngleTriangles<false>(p, portal.p0, portal.edgeU, portal.edgeV,
+                                                          uTri, u2, &wi, nullptr)) {
+                    return false;
                 }
-                if (!ok) return false;
 
                 float portalPdf = (portalCount == 1u)
                                       ? (1.0f / omegaSum)

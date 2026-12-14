@@ -63,8 +63,68 @@ float OrientationMeasure(const LightCone& cone) {
     return std::max(1e-4f, mCos + excess);
 }
 
+Vec3f SafeNormalizeOr(const Vec3f& v, const Vec3f& fallback) {
+    return (LengthSquared(v) > 1e-12f) ? Normalize(v) : fallback;
+}
+
+Vec2f GoboHalfExtents(const GpuPunctualLight& pl) {
+    float cosO = Clamp(pl.cosOuter, 0.01f, 0.9999f);
+    float tanO = sqrtf(fmaxf(1e-6f, 1.0f - cosO * cosO)) / cosO;
+    float aspect = (pl.goboAspect > 1e-4f) ? pl.goboAspect : 1.0f;
+    return {aspect * tanO, tanO};
+}
+
+int32_t AppendAliasTable2D(const std::vector<float>& weights, uint32_t width, uint32_t height,
+                           float totalWeight, std::vector<AliasEntry>* outEntries,
+                           std::vector<AliasTable2DDesc>* outDescs) {
+    std::vector<AliasEntry> entries;
+    BuildAliasTable(weights, &entries);
+    uint32_t offset = static_cast<uint32_t>(outEntries->size());
+    uint32_t descId = static_cast<uint32_t>(outDescs->size());
+    outEntries->insert(outEntries->end(), entries.begin(), entries.end());
+    outDescs->push_back(AliasTable2DDesc{offset, width, height, totalWeight});
+    return static_cast<int32_t>(descId);
+}
+
+LightCone NodeCone(const LightBVHNode& node) {
+    return {node.axis, node.cosThetaO, node.cosThetaE};
+}
+
+void SetNodeCluster(LightBVHNode& node, const Bounds3f& bounds, const LightCone& cone, float phi,
+                    uint32_t flags) {
+    node.bounds = bounds;
+    node.axis = cone.axis;
+    node.cosThetaO = cone.cosThetaO;
+    node.cosThetaE = cone.cosThetaE;
+    node.phi = phi;
+    node.flags = flags;
+}
+
+struct LightCluster {
+    uint32_t count = 0u;
+    Bounds3f bounds;
+    LightCone cone;
+    float phi = 0.0f;
+
+    void Add(const Bounds3f& b, const LightCone& c, float power, uint32_t n = 1u) {
+        cone = (count == 0u) ? c : UnionCones(cone, c);
+        bounds.Expand(b);
+        phi += power;
+        count += n;
+    }
+
+    void Merge(const LightCluster& other) {
+        if (other.count == 0u) return;
+        Add(other.bounds, other.cone, other.phi, other.count);
+    }
+
+    float SaohCost() const {
+        return phi * std::max(1e-6f, bounds.SurfaceArea()) * OrientationMeasure(cone);
+    }
+};
+
 struct LightInfo {
-    uint32_t isLeaf = 1u; // 1 = GpuAreaLight, 2 = finite GpuPunctualLight
+    uint32_t isLeaf = 1u;
     uint32_t index = 0u;
     uint32_t flags = 0u;
     Bounds3f bounds;
@@ -82,8 +142,7 @@ LightInfo MakeAreaLightInfo(uint32_t idx, GpuAreaLight& l) {
     info.bounds.Expand(l.v1);
     info.bounds.Expand(l.v2);
     info.centroid = (l.v0 + l.v1 + l.v2) * (1.0f / 3.0f);
-    Vec3f n =
-        (LengthSquared(l.normal) > 1e-12f) ? Vec3f(Normalize(l.normal)) : Vec3f(0.0f, 1.0f, 0.0f);
+    Vec3f n = SafeNormalizeOr(Vec3f(l.normal), Vec3f(0.0f, 1.0f, 0.0f));
     info.cone = l.IsDoubleSided() ? LightCone{n, -1.0f, -1.0f} : LightCone{n, 1.0f, 0.0f};
     if (!(std::isfinite(l.power) && l.power >= 0.0f) ||
         (l.power == 0.0f && l.emissiveTexId < 0 && Luminance(l.radiance) > 0.0f)) {
@@ -110,13 +169,11 @@ float ComputeBasePunctualPower(const GpuPunctualLight& pl) {
         float cosO = Clamp(pl.cosOuter, -1.0f, 1.0f);
         float cosI = Clamp(pl.cosInner, cosO, 1.0f);
         if ((pl.flags & kPunctualFlagGobo) != 0u) {
-            float cosClamp = Clamp(pl.cosOuter, 0.01f, 0.9999f);
-            float tanO = sqrtf(fmaxf(1e-6f, 1.0f - cosClamp * cosClamp)) / cosClamp;
-            float aspect = (pl.goboAspect > 1e-4f) ? pl.goboAspect : 1.0f;
-            float a = aspect * tanO;
-            float b = tanO;
+            Vec2f ab = GoboHalfExtents(pl);
             float solidAngle =
-                4.0f * asinf(Clamp((a * b) / sqrtf((1.0f + a * a) * (1.0f + b * b)), 0.0f, 1.0f));
+                4.0f *
+                asinf(Clamp((ab.x * ab.y) / sqrtf((1.0f + ab.x * ab.x) * (1.0f + ab.y * ab.y)),
+                            0.0f, 1.0f));
             return solidAngle * lum;
         }
         return 2.0f * kPi * lum *
@@ -195,13 +252,8 @@ ProfileMetrics BuildPunctualProfileMetrics(const std::vector<HostTexture>& textu
     }
 
     if (outEntries != nullptr && outDescs != nullptr && totalWeight > 0.0) {
-        std::vector<AliasEntry> entries;
-        BuildAliasTable(weights, &entries);
-        uint32_t offset = static_cast<uint32_t>(outEntries->size());
-        uint32_t descId = static_cast<uint32_t>(outDescs->size());
-        outEntries->insert(outEntries->end(), entries.begin(), entries.end());
-        outDescs->push_back(AliasTable2DDesc{offset, w, h, static_cast<float>(totalWeight)});
-        pl->profileDistId = static_cast<int32_t>(descId);
+        pl->profileDistId = AppendAliasTable2D(weights, w, h, static_cast<float>(totalWeight),
+                                               outEntries, outDescs);
     }
 
     pm.fluxScale =
@@ -223,26 +275,20 @@ LightInfo MakePunctualLightInfo(uint32_t idx, GpuPunctualLight& pl, const Profil
         info.bounds = Bounds3f(pl.position, pl.position);
         info.centroid = pl.position;
         if (pm.hasCosThetaE) {
-            Vec3f dir = (LengthSquared(pl.direction) > 1e-12f) ? Normalize(pl.direction)
-                                                               : Vec3f(0.0f, -1.0f, 0.0f);
-            info.cone = {dir, 1.0f, pm.cosThetaE};
+            info.cone = {SafeNormalizeOr(pl.direction, Vec3f(0.0f, -1.0f, 0.0f)), 1.0f,
+                         pm.cosThetaE};
         } else {
             info.cone = {Vec3f(0.0f, 1.0f, 0.0f), -1.0f, -1.0f};
         }
         info.power = basePower * pm.fluxScale;
         info.flags = 0u;
     } else if (type == PunctualLightType::kSpot) {
-        Vec3f dir = (LengthSquared(pl.direction) > 1e-12f) ? Normalize(pl.direction)
-                                                           : Vec3f(0.0f, -1.0f, 0.0f);
+        Vec3f dir = SafeNormalizeOr(pl.direction, Vec3f(0.0f, -1.0f, 0.0f));
         info.bounds = Bounds3f(pl.position, pl.position);
         info.centroid = pl.position;
         if ((pl.flags & kPunctualFlagGobo) != 0u) {
-            float cosO = Clamp(pl.cosOuter, 0.01f, 0.9999f);
-            float tanO = sqrtf(fmaxf(1e-6f, 1.0f - cosO * cosO)) / cosO;
-            float aspect = (pl.goboAspect > 1e-4f) ? pl.goboAspect : 1.0f;
-            float a = aspect * tanO;
-            float b = tanO;
-            float cosCone = 1.0f / sqrtf(1.0f + a * a + b * b);
+            Vec2f ab = GoboHalfExtents(pl);
+            float cosCone = 1.0f / sqrtf(1.0f + ab.x * ab.x + ab.y * ab.y);
             info.cone = {dir, 1.0f, Clamp(cosCone - 1e-3f, -1.0f, 1.0f)};
         } else {
             float cosO = Clamp(pl.cosOuter, -1.0f, 1.0f);
@@ -257,9 +303,8 @@ LightInfo MakePunctualLightInfo(uint32_t idx, GpuPunctualLight& pl, const Profil
         info.bounds = Bounds3f(pl.position - Vec3f(r), pl.position + Vec3f(r));
         info.centroid = pl.position;
         if (pm.hasCosThetaE) {
-            Vec3f dir = (LengthSquared(pl.direction) > 1e-12f) ? Normalize(pl.direction)
-                                                               : Vec3f(0.0f, -1.0f, 0.0f);
-            info.cone = {dir, 1.0f, pm.cosThetaE};
+            info.cone = {SafeNormalizeOr(pl.direction, Vec3f(0.0f, -1.0f, 0.0f)), 1.0f,
+                         pm.cosThetaE};
         } else {
             info.cone = {Vec3f(0.0f, 1.0f, 0.0f), -1.0f, -1.0f};
         }
@@ -267,8 +312,7 @@ LightInfo MakePunctualLightInfo(uint32_t idx, GpuPunctualLight& pl, const Profil
         info.flags = kLightNodeHasAnalytic;
     } else if (type == PunctualLightType::kDisk) {
         float r = std::max(0.0f, pl.radius);
-        Vec3f n = (LengthSquared(pl.direction) > 1e-12f) ? Normalize(pl.direction)
-                                                         : Vec3f(0.0f, 1.0f, 0.0f);
+        Vec3f n = SafeNormalizeOr(pl.direction, Vec3f(0.0f, 1.0f, 0.0f));
         Vec3f ext(r * sqrtf(fmaxf(0.0f, 1.0f - n.x * n.x)),
                   r * sqrtf(fmaxf(0.0f, 1.0f - n.y * n.y)),
                   r * sqrtf(fmaxf(0.0f, 1.0f - n.z * n.z)));
@@ -307,14 +351,10 @@ uint32_t BuildRecursive(std::vector<LightInfo>& infos, uint32_t start, uint32_t 
     uint32_t nodeIdx = static_cast<uint32_t>(nodes.size());
     nodes.emplace_back();
 
-    Bounds3f bounds;
-    LightCone cone = infos[start].cone;
-    float totalPhi = 0.0f;
+    LightCluster nodeCluster;
     uint32_t nodeFlags = 0u;
     for (uint32_t i = start; i < end; ++i) {
-        bounds.Expand(infos[i].bounds);
-        cone = UnionCones(cone, infos[i].cone);
-        totalPhi += infos[i].power;
+        nodeCluster.Add(infos[i].bounds, infos[i].cone, infos[i].power);
         nodeFlags |= infos[i].flags;
     }
 
@@ -330,15 +370,11 @@ uint32_t BuildRecursive(std::vector<LightInfo>& infos, uint32_t start, uint32_t 
         }
 
         LightBVHNode leaf{};
-        leaf.bounds = bounds;
-        leaf.axis = cone.axis;
-        leaf.cosThetaO = cone.cosThetaO;
-        leaf.cosThetaE = cone.cosThetaE;
-        leaf.phi = totalPhi;
+        SetNodeCluster(leaf, nodeCluster.bounds, nodeCluster.cone, nodeCluster.phi,
+                       infos[start].flags);
         leaf.leftOrLight = lightIdx;
         leaf.isLeaf = infos[start].isLeaf;
         leaf.parentIdx = parentIdx;
-        leaf.flags = infos[start].flags;
         nodes[nodeIdx] = leaf;
         return nodeIdx;
     }
@@ -353,58 +389,31 @@ uint32_t BuildRecursive(std::vector<LightInfo>& infos, uint32_t start, uint32_t 
     int bestBucket = -1;
     float bestCost = kInfinity;
     constexpr int kBuckets = 8;
+    auto bucketIdx = [&](const LightInfo& info, int axis) -> int {
+        float t = (info.centroid[axis] - centroidBounds.pMin[axis]) / diag[axis];
+        return std::clamp(static_cast<int>(t * kBuckets), 0, kBuckets - 1);
+    };
 
     if (depth < 32u) {
         for (int axis = 0; axis < 3; ++axis) {
             if (diag[axis] <= 1e-6f) continue;
 
-            struct Bucket {
-                uint32_t count = 0;
-                Bounds3f bounds;
-                LightCone cone;
-                float phi = 0.0f;
-            };
-            Bucket buckets[kBuckets];
-
+            LightCluster buckets[kBuckets];
             for (uint32_t i = start; i < end; ++i) {
-                float t = (infos[i].centroid[axis] - centroidBounds.pMin[axis]) / diag[axis];
-                int b = std::clamp(static_cast<int>(t * kBuckets), 0, kBuckets - 1);
-                if (buckets[b].count == 0) {
-                    buckets[b].cone = infos[i].cone;
-                } else {
-                    buckets[b].cone = UnionCones(buckets[b].cone, infos[i].cone);
-                }
-                buckets[b].bounds.Expand(infos[i].bounds);
-                buckets[b].phi += infos[i].power;
-                buckets[b].count++;
+                buckets[bucketIdx(infos[i], axis)].Add(infos[i].bounds, infos[i].cone,
+                                                       infos[i].power);
             }
 
             for (int split = 1; split < kBuckets; ++split) {
-                Bounds3f bL, bR;
-                LightCone cL, cR;
-                float phiL = 0.0f;
-                float phiR = 0.0f;
-                uint32_t nL = 0;
-                uint32_t nR = 0;
-                for (int i = 0; i < split; ++i) {
-                    if (buckets[i].count == 0) continue;
-                    cL = (nL == 0) ? buckets[i].cone : UnionCones(cL, buckets[i].cone);
-                    bL.Expand(buckets[i].bounds);
-                    phiL += buckets[i].phi;
-                    nL += buckets[i].count;
-                }
-                for (int i = split; i < kBuckets; ++i) {
-                    if (buckets[i].count == 0) continue;
-                    cR = (nR == 0) ? buckets[i].cone : UnionCones(cR, buckets[i].cone);
-                    bR.Expand(buckets[i].bounds);
-                    phiR += buckets[i].phi;
-                    nR += buckets[i].count;
-                }
-                if (nL == 0 || nR == 0) continue;
+                LightCluster left;
+                LightCluster right;
+                for (int i = 0; i < split; ++i)
+                    left.Merge(buckets[i]);
+                for (int i = split; i < kBuckets; ++i)
+                    right.Merge(buckets[i]);
+                if (left.count == 0u || right.count == 0u) continue;
 
-                float mL = phiL * std::max(1e-6f, bL.SurfaceArea()) * OrientationMeasure(cL);
-                float mR = phiR * std::max(1e-6f, bR.SurfaceArea()) * OrientationMeasure(cR);
-                float cost = mL + mR;
+                float cost = left.SaohCost() + right.SaohCost();
                 if (cost < bestCost) {
                     bestCost = cost;
                     bestAxis = axis;
@@ -419,10 +428,7 @@ uint32_t BuildRecursive(std::vector<LightInfo>& infos, uint32_t start, uint32_t 
     if (!useMedianSplit) {
         auto it =
             std::partition(infos.begin() + start, infos.begin() + end, [&](const LightInfo& info) {
-                float t =
-                    (info.centroid[bestAxis] - centroidBounds.pMin[bestAxis]) / diag[bestAxis];
-                int b = std::clamp(static_cast<int>(t * kBuckets), 0, kBuckets - 1);
-                return b < bestBucket;
+                return bucketIdx(info, bestAxis) < bestBucket;
             });
         mid = static_cast<uint32_t>(it - infos.begin());
         useMedianSplit = (mid == start || mid == end) ||
@@ -439,22 +445,16 @@ uint32_t BuildRecursive(std::vector<LightInfo>& infos, uint32_t start, uint32_t 
                          });
     }
 
-    // Left child is placed immediately at nodeIdx + 1
     BuildRecursive(infos, start, mid, nodeIdx, depth + 1u, maxDepth, nodes, areaLights,
                    punctualLights);
     uint32_t rightIdx = BuildRecursive(infos, mid, end, nodeIdx, depth + 1u, maxDepth, nodes,
                                        areaLights, punctualLights);
 
     LightBVHNode internal{};
-    internal.bounds = bounds;
-    internal.axis = cone.axis;
-    internal.cosThetaO = cone.cosThetaO;
-    internal.cosThetaE = cone.cosThetaE;
-    internal.phi = totalPhi;
+    SetNodeCluster(internal, nodeCluster.bounds, nodeCluster.cone, nodeCluster.phi, nodeFlags);
     internal.leftOrLight = rightIdx;
     internal.isLeaf = 0u;
     internal.parentIdx = parentIdx;
-    internal.flags = nodeFlags;
     nodes[nodeIdx] = internal;
     return nodeIdx;
 }
@@ -676,13 +676,8 @@ void BuildTexturedAreaLightDists(const std::vector<HostTexture>& textures,
             if (w < floorWeight) w = floorWeight;
         }
 
-        std::vector<AliasEntry> entries;
-        BuildAliasTable(cellWeights, &entries);
-        uint32_t offset = static_cast<uint32_t>(outEntries->size());
-        uint32_t descId = static_cast<uint32_t>(outDescs->size());
-        outEntries->insert(outEntries->end(), entries.begin(), entries.end());
-        outDescs->push_back(AliasTable2DDesc{offset, kRes, kRes, static_cast<float>(totalLum)});
-        l.distId = static_cast<int32_t>(descId);
+        l.distId = AppendAliasTable2D(cellWeights, kRes, kRes, static_cast<float>(totalLum),
+                                      outEntries, outDescs);
     }
 }
 
@@ -817,44 +812,22 @@ void LightBVHResource::Refit(const std::vector<GpuAreaLight>& updatedArea,
     hasAnalyticLights_ = false;
     for (int idx = static_cast<int>(hostNodes_.size()) - 1; idx >= 0; --idx) {
         LightBVHNode& node = hostNodes_[idx];
-        if (node.isLeaf == 1u) {
-            uint32_t lid = node.leftOrLight;
-            LightInfo info = MakeAreaLightInfo(lid, hostLights_[lid]);
-            node.bounds = info.bounds;
-            node.axis = info.cone.axis;
-            node.cosThetaO = info.cone.cosThetaO;
-            node.cosThetaE = info.cone.cosThetaE;
-            node.phi = info.power;
-            node.flags = info.flags;
+        if (node.isLeaf == 1u || node.isLeaf == 2u) {
+            uint32_t id = node.leftOrLight;
+            LightInfo info = (node.isLeaf == 1u)
+                                 ? MakeAreaLightInfo(id, hostLights_[id])
+                                 : MakePunctualLightInfo(id, hostPunctualLights_[id], refitPm[id]);
+            SetNodeCluster(node, info.bounds, info.cone, info.power, info.flags);
             totalPower_ += info.power;
-        } else if (node.isLeaf == 2u) {
-            uint32_t pid = node.leftOrLight;
-            LightInfo info = MakePunctualLightInfo(pid, hostPunctualLights_[pid], refitPm[pid]);
-            node.bounds = info.bounds;
-            node.axis = info.cone.axis;
-            node.cosThetaO = info.cone.cosThetaO;
-            node.cosThetaE = info.cone.cosThetaE;
-            node.phi = info.power;
-            node.flags = info.flags;
-            totalPower_ += info.power;
-            if ((info.flags & kLightNodeHasAnalytic) != 0u) hasAnalyticLights_ = true;
         } else {
-            uint32_t leftIdx = static_cast<uint32_t>(idx) + 1u;
-            uint32_t rightIdx = node.leftOrLight;
-            const LightBVHNode& L = hostNodes_[leftIdx];
-            const LightBVHNode& R = hostNodes_[rightIdx];
-            node.bounds = L.bounds;
-            node.bounds.Expand(R.bounds);
-            LightCone cL{L.axis, L.cosThetaO, L.cosThetaE};
-            LightCone cR{R.axis, R.cosThetaO, R.cosThetaE};
-            LightCone merged = UnionCones(cL, cR);
-            node.axis = merged.axis;
-            node.cosThetaO = merged.cosThetaO;
-            node.cosThetaE = merged.cosThetaE;
-            node.phi = L.phi + R.phi;
-            node.flags = L.flags | R.flags;
-            if ((node.flags & kLightNodeHasAnalytic) != 0u) hasAnalyticLights_ = true;
+            const LightBVHNode& L = hostNodes_[static_cast<uint32_t>(idx) + 1u];
+            const LightBVHNode& R = hostNodes_[node.leftOrLight];
+            Bounds3f mergedBounds = L.bounds;
+            mergedBounds.Expand(R.bounds);
+            SetNodeCluster(node, mergedBounds, UnionCones(NodeCone(L), NodeCone(R)), L.phi + R.phi,
+                           L.flags | R.flags);
         }
+        if ((node.flags & kLightNodeHasAnalytic) != 0u) hasAnalyticLights_ = true;
     }
 
     dNodes_.Upload(hostNodes_);
