@@ -147,6 +147,32 @@ struct alignas(16) GpuTextureExtResources {
 static_assert(sizeof(GpuTextureExtResources) == 48u && alignof(GpuTextureExtResources) == 16u,
               "GpuTextureExtResources must be 48 bytes and 16-byte aligned");
 
+PBRT_HD bool ResolveUdimGridCoords(int32_t uMin, int32_t vMin, uint32_t uCount, uint32_t vCount,
+                                   float u, float v, uint32_t* outLocalIdx, float* outLocalU,
+                                   float* outLocalV) {
+    if (!isfinite(u) || !isfinite(v) || uCount == 0u || vCount == 0u) {
+        return false;
+    }
+    int32_t uTile = static_cast<int32_t>(floorf(u));
+    int32_t vTile = static_cast<int32_t>(floorf(v));
+    if (uTile == uMin + static_cast<int32_t>(uCount) && u == static_cast<float>(uTile)) {
+        --uTile;
+    }
+    if (vTile == vMin + static_cast<int32_t>(vCount) && v == static_cast<float>(vTile)) {
+        --vTile;
+    }
+    const int32_t du = uTile - uMin;
+    const int32_t dv = vTile - vMin;
+    if (du < 0 || dv < 0 || static_cast<uint32_t>(du) >= uCount ||
+        static_cast<uint32_t>(dv) >= vCount) {
+        return false;
+    }
+    *outLocalIdx = static_cast<uint32_t>(dv) * uCount + static_cast<uint32_t>(du);
+    *outLocalU = u - static_cast<float>(uTile);
+    *outLocalV = v - static_cast<float>(vTile);
+    return true;
+}
+
 bool IsUdimTexturePattern(const std::string& path);
 int32_t LoadUdimTextureFromPattern(const std::string& patternPath, bool isSRGB,
                                    std::vector<HostTexture>* outTextures,

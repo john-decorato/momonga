@@ -33,24 +33,13 @@ PBRT_D UdimSampleCoord ResolveUdimTexIdDev(const GpuTextureExtResources* texExtR
         return UdimSampleCoord{texId, u, v};
     }
     const GpuUdimSet us = texExtRes->udimSets[setIdx];
-    if (!isfinite(u) || !isfinite(v)) {
+    uint32_t localIdx = 0u;
+    float localU = 0.0f;
+    float localV = 0.0f;
+    if (!ResolveUdimGridCoords(us.uMin, us.vMin, us.uCount, us.vCount, u, v, &localIdx, &localU,
+                               &localV)) {
         return UdimSampleCoord{-1, u, v};
     }
-    int32_t uTile = static_cast<int32_t>(floorf(u));
-    int32_t vTile = static_cast<int32_t>(floorf(v));
-    if (uTile == us.uMin + static_cast<int32_t>(us.uCount) && u == static_cast<float>(uTile)) {
-        --uTile;
-    }
-    if (vTile == us.vMin + static_cast<int32_t>(us.vCount) && v == static_cast<float>(vTile)) {
-        --vTile;
-    }
-    int32_t du = uTile - us.uMin;
-    int32_t dv = vTile - us.vMin;
-    if (du < 0 || dv < 0 || static_cast<uint32_t>(du) >= us.uCount ||
-        static_cast<uint32_t>(dv) >= us.vCount) {
-        return UdimSampleCoord{-1, u, v};
-    }
-    uint32_t localIdx = static_cast<uint32_t>(dv) * us.uCount + static_cast<uint32_t>(du);
     uint32_t flatIdx = us.tileOffset + localIdx;
     if (flatIdx >= texExtRes->udimTileCount) {
         return UdimSampleCoord{-1, u, v};
@@ -59,7 +48,7 @@ PBRT_D UdimSampleCoord ResolveUdimTexIdDev(const GpuTextureExtResources* texExtR
     if (resolved < 0) {
         return UdimSampleCoord{-1, u, v};
     }
-    return UdimSampleCoord{resolved, u - static_cast<float>(uTile), v - static_cast<float>(vTile)};
+    return UdimSampleCoord{resolved, localU, localV};
 }
 #endif
 
@@ -263,44 +252,51 @@ struct alignas(16) GpuResolvedProcMat {
 static_assert(sizeof(GpuResolvedProcMat) == 96u, "GpuResolvedProcMat must be 96 bytes");
 static_assert(alignof(GpuResolvedProcMat) == 16u, "GpuResolvedProcMat must be 16-byte aligned");
 
+PBRT_HD uint32_t ProcChannelBit(ProceduralChannel ch) {
+    return 1u << static_cast<uint32_t>(ch);
+}
+
 PBRT_HD void ApplyResolvedProcMatDev(const GpuResolvedProcMat& rp, GpuMaterial* mat,
                                      Vec3f* outEmit) {
     if (mat == nullptr || rp.channelMask == 0u) return;
-    if ((rp.channelMask & (1u << 0u)) != 0u) {
+    auto has = [&](ProceduralChannel ch) -> bool {
+        return (rp.channelMask & ProcChannelBit(ch)) != 0u;
+    };
+    if (has(ProceduralChannel::kAlbedo)) {
         mat->albedo = (rp.albedoReplace != 0u) ? rp.albedo : (mat->albedo * rp.albedo);
     }
-    if ((rp.channelMask & (1u << 1u)) != 0u) {
+    if (has(ProceduralChannel::kRoughness)) {
         mat->roughness = rp.roughness;
         mat->roughnessV = rp.roughness;
     }
-    if ((rp.channelMask & (1u << 2u)) != 0u) {
+    if (has(ProceduralChannel::kMetallic)) {
         mat->metallic = rp.metallic;
     }
-    if ((rp.channelMask & (1u << 6u)) != 0u) {
+    if (has(ProceduralChannel::kOpacity)) {
         mat->opacity = rp.opacity;
     }
-    if (outEmit != nullptr && (rp.channelMask & (1u << 7u)) != 0u) {
+    if (outEmit != nullptr && has(ProceduralChannel::kEmission)) {
         *outEmit = rp.procEmit;
     }
-    if ((rp.channelMask & (1u << 8u)) != 0u) {
+    if (has(ProceduralChannel::kClearcoat)) {
         mat->clearcoat = rp.clearcoat;
     }
-    if ((rp.channelMask & (1u << 9u)) != 0u) {
+    if (has(ProceduralChannel::kClearcoatRough)) {
         mat->clearcoatRoughness = rp.clearcoatRoughness;
     }
-    if ((rp.channelMask & (1u << 10u)) != 0u) {
+    if (has(ProceduralChannel::kSheen)) {
         mat->sheenColor = rp.sheenColor;
     }
-    if ((rp.channelMask & (1u << 11u)) != 0u) {
+    if (has(ProceduralChannel::kSheenRough)) {
         mat->sheenRoughness = rp.sheenRoughness;
     }
-    if ((rp.channelMask & (1u << 12u)) != 0u) {
+    if (has(ProceduralChannel::kIridescence)) {
         mat->iridescence = rp.iridescence;
     }
-    if ((rp.channelMask & (1u << 13u)) != 0u) {
+    if (has(ProceduralChannel::kIridescenceThick)) {
         mat->iridescenceThicknessNm = rp.iridescenceThicknessNm;
     }
-    if ((rp.channelMask & (1u << 14u)) != 0u) {
+    if (has(ProceduralChannel::kSss)) {
         mat->sssMeanFreePath = rp.sssMeanFreePath;
     }
 }
@@ -362,6 +358,11 @@ PBRT_HD float GradDot3(uint32_t hash, float x, float y, float z) {
     float u = (h < 8u) ? x : y;
     float v = (h < 4u) ? y : ((h == 12u || h == 14u) ? x : z);
     return (((h & 1u) == 0u) ? u : -u) + (((h & 2u) == 0u) ? v : -v);
+}
+
+PBRT_HD Vec4f LerpColorAlpha(float t, const Vec3f& a, const Vec3f& b) {
+    Vec3f rgb = Lerp(t, a, b);
+    return Vec4f(rgb.x, rgb.y, rgb.z, t);
 }
 
 PBRT_HD float FadeCurve(float t) {
@@ -705,8 +706,7 @@ PBRT_HD Vec4f EvalVoronoiNode3D(Point3f p, uint32_t mode, float param0, float pa
     } else if (mode == 4u) {
         t = Clamp(-logf(fmaxf(1e-20f, smoothSum)) / smoothK, 0.0f, 1.0f);
     }
-    Vec3f c = Lerp(t, colorA, colorB);
-    return Vec4f(c.x, c.y, c.z, t);
+    return LerpColorAlpha(t, colorA, colorB);
 }
 
 PBRT_HD float EvalCheckerAnalyticAA(const Point3f& q, uint32_t mode, float footprint, float scale) {
@@ -741,60 +741,65 @@ PBRT_HD float EvalCheckerAnalyticAA(const Point3f& q, uint32_t mode, float footp
     return 1.0f - oddProb;
 }
 
-PBRT_HD Vec4f SampleProcTexture2D(int32_t texId, Vec2f uv, float4 uvGrad, const Vec4f& fallback,
-                                  const cudaTextureObject_t* gpuTextures, uint32_t gpuTextureCount,
-                                  const GpuTextureExtResources* gpuTexExtRes,
-                                  bool* outSignedNormal = nullptr
+struct ProcTexContext {
+    const cudaTextureObject_t* gpuTextures = nullptr;
+    uint32_t gpuTextureCount = 0u;
+    const GpuTextureExtResources* gpuTexExtRes = nullptr;
 #if !defined(__CUDA_ARCH__)
-                                  ,
-                                  const std::vector<HostTexture>* hostTextures = nullptr
+    const std::vector<HostTexture>* hostTextures = nullptr;
 #endif
-) {
+
+    PBRT_HD bool HasTextures() const {
+#if defined(__CUDA_ARCH__)
+        return gpuTextures != nullptr && gpuTextureCount > 0u;
+#else
+        return hostTextures != nullptr && !hostTextures->empty();
+#endif
+    }
+};
+
+PBRT_HD Vec4f SampleProcTexture2D(int32_t texId, Vec2f uv, float4 uvGrad, const Vec4f& fallback,
+                                  ProcTexContext texCtx, bool* outSignedNormal = nullptr) {
     if (outSignedNormal != nullptr) *outSignedNormal = false;
     if (texId < 0) return fallback;
 #if defined(__CUDA_ARCH__)
-    if (gpuTextures == nullptr || gpuTextureCount == 0u) return fallback;
+    if (!texCtx.HasTextures()) return fallback;
     UdimSampleCoord uc{texId, uv.x, uv.y};
-    if (gpuTexExtRes != nullptr && gpuTexExtRes->hasUdim != 0u) {
-        uc = ResolveUdimTexIdDev(gpuTexExtRes, texId, uv.x, uv.y);
+    if (texCtx.gpuTexExtRes != nullptr && texCtx.gpuTexExtRes->hasUdim != 0u) {
+        uc = ResolveUdimTexIdDev(texCtx.gpuTexExtRes, texId, uv.x, uv.y);
     }
-    if (uc.texId < 0 || static_cast<uint32_t>(uc.texId) >= gpuTextureCount) {
+    if (uc.texId < 0 || static_cast<uint32_t>(uc.texId) >= texCtx.gpuTextureCount) {
         return Vec4f();
     }
-    if (outSignedNormal != nullptr && gpuTexExtRes != nullptr && gpuTexExtRes->texMeta != nullptr &&
-        static_cast<uint32_t>(uc.texId) < gpuTexExtRes->texMetaCount) {
-        *outSignedNormal = (gpuTexExtRes->texMeta[uc.texId].flags & kTexMetaFlagSignedNormal) != 0u;
+    if (outSignedNormal != nullptr && texCtx.gpuTexExtRes != nullptr &&
+        texCtx.gpuTexExtRes->texMeta != nullptr &&
+        static_cast<uint32_t>(uc.texId) < texCtx.gpuTexExtRes->texMetaCount) {
+        *outSignedNormal =
+            (texCtx.gpuTexExtRes->texMeta[uc.texId].flags & kTexMetaFlagSignedNormal) != 0u;
     }
-    float4 s = tex2DGrad<float4>(gpuTextures[uc.texId], uc.u, uc.v, make_float2(uvGrad.x, uvGrad.y),
-                                 make_float2(uvGrad.z, uvGrad.w));
+    float4 s = tex2DGrad<float4>(texCtx.gpuTextures[uc.texId], uc.u, uc.v,
+                                 make_float2(uvGrad.x, uvGrad.y), make_float2(uvGrad.z, uvGrad.w));
     return Vec4f(s.x, s.y, s.z, s.w);
 #else
     (void)uvGrad;
-    (void)gpuTextures;
-    (void)gpuTextureCount;
-    (void)gpuTexExtRes;
-    if (hostTextures == nullptr || static_cast<size_t>(texId) >= hostTextures->size()) {
+    if (texCtx.hostTextures == nullptr ||
+        static_cast<size_t>(texId) >= texCtx.hostTextures->size()) {
         return fallback;
     }
-    const HostTexture& baseTex = (*hostTextures)[static_cast<size_t>(texId)];
-    if (baseTex.udim.Active()) {
-        Vec2f localUv = uv;
-        const int32_t tileId = ResolveUdimTile(baseTex.udim, &localUv);
-        if (tileId < 0 || static_cast<size_t>(tileId) >= hostTextures->size()) {
+    const HostTexture* sampleTex = &(*texCtx.hostTextures)[static_cast<size_t>(texId)];
+    Vec2f sampleUv = uv;
+    if (sampleTex->udim.Active()) {
+        const int32_t tileId = ResolveUdimTile(sampleTex->udim, &sampleUv);
+        if (tileId < 0 || static_cast<size_t>(tileId) >= texCtx.hostTextures->size()) {
             return Vec4f();
         }
-        const HostTexture& tileTex = (*hostTextures)[static_cast<size_t>(tileId)];
-        if (outSignedNormal != nullptr) {
-            *outSignedNormal =
-                tileTex.HasCompressed() && tileTex.bcFormat == CompressedTexFormat::kBC5S;
-        }
-        return tileTex.SampleBilinear(localUv, fallback);
+        sampleTex = &(*texCtx.hostTextures)[static_cast<size_t>(tileId)];
     }
     if (outSignedNormal != nullptr) {
         *outSignedNormal =
-            baseTex.HasCompressed() && baseTex.bcFormat == CompressedTexFormat::kBC5S;
+            sampleTex->HasCompressed() && sampleTex->bcFormat == CompressedTexFormat::kBC5S;
     }
-    return baseTex.SampleBilinear(uv, fallback);
+    return sampleTex->SampleBilinear(sampleUv, fallback);
 #endif
 }
 
@@ -810,13 +815,7 @@ PBRT_HD Vec3f RnmBlendLocal(const Vec3f& n1, const Vec3f& n2) {
 
 PBRT_HD Vec4f EvalTriplanarOp(Point3f q, Normal3f ng, float sharpnessParam, uint32_t mode,
                               int32_t texId, float scale, float footprint, Vec3f colorA,
-                              Vec3f colorB, const cudaTextureObject_t* gpuTextures,
-                              uint32_t gpuTextureCount, const GpuTextureExtResources* gpuTexExtRes
-#if !defined(__CUDA_ARCH__)
-                              ,
-                              const std::vector<HostTexture>* hostTextures
-#endif
-) {
+                              Vec3f colorB, ProcTexContext texCtx) {
     Vec3f nDir =
         (LengthSquared(Vec3f(ng)) > 1e-8f) ? Normalize(Vec3f(ng)) : Vec3f(0.0f, 1.0f, 0.0f);
     float sharp = fmaxf(1.0f, sharpnessParam);
@@ -824,64 +823,37 @@ PBRT_HD Vec4f EvalTriplanarOp(Point3f q, Normal3f ng, float sharpnessParam, uint
     float wSum = fmaxf(1e-6f, w.x + w.y + w.z);
     w = w * (1.0f / wSum);
 
-    bool hasTex = (texId >= 0);
-#if defined(__CUDA_ARCH__)
-    hasTex = hasTex && (gpuTextures != nullptr && gpuTextureCount > 0u);
-#else
-    hasTex = hasTex && (hostTextures != nullptr && !hostTextures->empty());
-#endif
-    if (hasTex) {
+    if (texId >= 0 && texCtx.HasTextures()) {
         float duv = fmaxf(0.0f, footprint * fabsf(scale));
         float4 grad = make_float4(duv, 0.0f, 0.0f, duv);
         Vec4f fb(colorA.x, colorA.y, colorA.z, 1.0f);
         bool signedX = false;
         bool signedY = false;
         bool signedZ = false;
-        Vec4f sx = SampleProcTexture2D(texId, Vec2f(q.y, q.z), grad, fb, gpuTextures,
-                                       gpuTextureCount, gpuTexExtRes, &signedX
-#if !defined(__CUDA_ARCH__)
-                                       ,
-                                       hostTextures
-#endif
-        );
-        Vec4f sy = SampleProcTexture2D(texId, Vec2f(q.x, q.z), grad, fb, gpuTextures,
-                                       gpuTextureCount, gpuTexExtRes, &signedY
-#if !defined(__CUDA_ARCH__)
-                                       ,
-                                       hostTextures
-#endif
-        );
-        Vec4f sz = SampleProcTexture2D(texId, Vec2f(q.x, q.y), grad, fb, gpuTextures,
-                                       gpuTextureCount, gpuTexExtRes, &signedZ
-#if !defined(__CUDA_ARCH__)
-                                       ,
-                                       hostTextures
-#endif
-        );
-        if (mode == 1u) {
+        Vec4f sx = SampleProcTexture2D(texId, Vec2f(q.y, q.z), grad, fb, texCtx, &signedX);
+        Vec4f sy = SampleProcTexture2D(texId, Vec2f(q.x, q.z), grad, fb, texCtx, &signedY);
+        Vec4f sz = SampleProcTexture2D(texId, Vec2f(q.x, q.y), grad, fb, texCtx, &signedZ);
+        if (mode == 1u || mode == 2u) {
             Vec3f tX = DecodeTangentNormalVec(sx, signedX);
             Vec3f tY = DecodeTangentNormalVec(sy, signedY);
             Vec3f tZ = DecodeTangentNormalVec(sz, signedZ);
-            Vec3f udn = nDir + Vec3f(0.0f, tX.x, tX.y) * w.x + Vec3f(tY.x, 0.0f, tY.y) * w.y +
-                        Vec3f(tZ.x, tZ.y, 0.0f) * w.z;
-            Vec3f res = (LengthSquared(udn) > 1e-8f) ? Normalize(udn) : nDir;
-            return Vec4f(res.x, res.y, res.z, 1.0f);
-        }
-        if (mode == 2u) {
-            Vec3f tX = DecodeTangentNormalVec(sx, signedX);
-            Vec3f tY = DecodeTangentNormalVec(sy, signedY);
-            Vec3f tZ = DecodeTangentNormalVec(sz, signedZ);
-            float sgnX = (nDir.x >= 0.0f) ? 1.0f : -1.0f;
-            float sgnY = (nDir.y >= 0.0f) ? 1.0f : -1.0f;
-            float sgnZ = (nDir.z >= 0.0f) ? 1.0f : -1.0f;
-            Vec3f rX = RnmBlendLocal(Vec3f(nDir.y, nDir.z, fabsf(nDir.x)), tX);
-            Vec3f rY = RnmBlendLocal(Vec3f(nDir.x, nDir.z, fabsf(nDir.y)), tY);
-            Vec3f rZ = RnmBlendLocal(Vec3f(nDir.x, nDir.y, fabsf(nDir.z)), tZ);
-            Vec3f wX(rX.z * sgnX, rX.x, rX.y);
-            Vec3f wY(rY.x, rY.z * sgnY, rY.y);
-            Vec3f wZ(rZ.x, rZ.y, rZ.z * sgnZ);
-            Vec3f rnm = wX * w.x + wY * w.y + wZ * w.z;
-            Vec3f res = (LengthSquared(rnm) > 1e-8f) ? Normalize(rnm) : nDir;
+            Vec3f blended(0.0f);
+            if (mode == 1u) {
+                blended = nDir + Vec3f(0.0f, tX.x, tX.y) * w.x + Vec3f(tY.x, 0.0f, tY.y) * w.y +
+                          Vec3f(tZ.x, tZ.y, 0.0f) * w.z;
+            } else {
+                float sgnX = (nDir.x >= 0.0f) ? 1.0f : -1.0f;
+                float sgnY = (nDir.y >= 0.0f) ? 1.0f : -1.0f;
+                float sgnZ = (nDir.z >= 0.0f) ? 1.0f : -1.0f;
+                Vec3f rX = RnmBlendLocal(Vec3f(nDir.y, nDir.z, fabsf(nDir.x)), tX);
+                Vec3f rY = RnmBlendLocal(Vec3f(nDir.x, nDir.z, fabsf(nDir.y)), tY);
+                Vec3f rZ = RnmBlendLocal(Vec3f(nDir.x, nDir.y, fabsf(nDir.z)), tZ);
+                Vec3f wX(rX.z * sgnX, rX.x, rX.y);
+                Vec3f wY(rY.x, rY.z * sgnY, rY.y);
+                Vec3f wZ(rZ.x, rZ.y, rZ.z * sgnZ);
+                blended = wX * w.x + wY * w.y + wZ * w.z;
+            }
+            Vec3f res = (LengthSquared(blended) > 1e-8f) ? Normalize(blended) : nDir;
             return Vec4f(res.x, res.y, res.z, 1.0f);
         }
         return Vec4f(sx.x * w.x + sy.x * w.y + sz.x * w.z, sx.y * w.x + sy.y * w.y + sz.y * w.z,
@@ -1204,24 +1176,20 @@ PBRT_HD Vec4f EvalProcNoiseClusterInline(const GpuProceduralOp& op, Point3f q, P
     case ProceduralNodeType::kPerlin3D: {
         float fade = BandLimitFade(worldFootprint, fabsf(op.scale));
         float t = Clamp(Lerp(fade, 0.5f, PerlinNoise3D(q)), 0.0f, 1.0f);
-        Vec3f rgb = Lerp(t, op.colorA, op.colorB);
-        return Vec4f(rgb.x, rgb.y, rgb.z, t);
+        return LerpColorAlpha(t, op.colorA, op.colorB);
     }
     case ProceduralNodeType::kFbm3D: {
         float t =
             EvalFbmMode3D(q, op.scale, op.octaves, op.lacunarity, op.gain, op.mode, worldFootprint);
-        Vec3f rgb = Lerp(t, op.colorA, op.colorB);
-        return Vec4f(rgb.x, rgb.y, rgb.z, t);
+        return LerpColorAlpha(t, op.colorA, op.colorB);
     }
     case ProceduralNodeType::kSimplex3D: {
         float t = EvalSimplexNoise3D(q, fabsf(op.scale), worldFootprint);
-        Vec3f rgb = Lerp(t, op.colorA, op.colorB);
-        return Vec4f(rgb.x, rgb.y, rgb.z, t);
+        return LerpColorAlpha(t, op.colorA, op.colorB);
     }
     case ProceduralNodeType::kValue3D: {
         float t = EvalValueNoise3D(q, fabsf(op.scale), worldFootprint);
-        Vec3f rgb = Lerp(t, op.colorA, op.colorB);
-        return Vec4f(rgb.x, rgb.y, rgb.z, t);
+        return LerpColorAlpha(t, op.colorA, op.colorB);
     }
     case ProceduralNodeType::kDomainWarp: {
         float strength = (op.param0 != 0.0f) ? op.param0 : 1.0f;
@@ -1239,8 +1207,7 @@ PBRT_HD Vec4f EvalProcNoiseClusterInline(const GpuProceduralOp& op, Point3f q, P
         if (op.mode == 1u) {
             float t = EvalFbmMode3D(warped * op.scale + op.offset, op.scale, op.octaves,
                                     op.lacunarity, op.gain, 0u, worldFootprint);
-            Vec3f rgb = Lerp(t, op.colorA, op.colorB);
-            return Vec4f(rgb.x, rgb.y, rgb.z, t);
+            return LerpColorAlpha(t, op.colorA, op.colorB);
         }
         return Vec4f(warped.x, warped.y, warped.z, 1.0f);
     }
@@ -1256,20 +1223,12 @@ PBRT_HD Vec4f EvalProcVoronoiGaborInline(const GpuProceduralOp& op, Point3f q, P
     }
     Point3f gq = baseCoord * op.scale;
     float t = EvalGaborNoise3D(gq, op.offset, op.param0, op.param1, op.scale, worldFootprint);
-    Vec3f rgb = Lerp(t, op.colorA, op.colorB);
-    return Vec4f(rgb.x, rgb.y, rgb.z, t);
+    return LerpColorAlpha(t, op.colorA, op.colorB);
 }
 
 PBRT_HD Vec4f EvalProcImageAndUvTransformInline(const GpuProceduralOp& op, bool hasA,
                                                 const Vec4f& srcA, Vec2f uv, float4 uvGrad,
-                                                const cudaTextureObject_t* gpuTextures,
-                                                uint32_t gpuTextureCount,
-                                                const GpuTextureExtResources* gpuTexExtRes
-#if !defined(__CUDA_ARCH__)
-                                                ,
-                                                const std::vector<HostTexture>* hostTextures
-#endif
-) {
+                                                ProcTexContext texCtx) {
     if (static_cast<ProceduralNodeType>(op.type) == ProceduralNodeType::kUvTransform) {
         Vec2f inUv = hasA ? Vec2f(srcA.x, srcA.y) : uv;
         float sx = (op.colorA.x != 0.0f || op.colorA.y != 0.0f) ? op.colorA.x : 1.0f;
@@ -1292,13 +1251,7 @@ PBRT_HD Vec4f EvalProcImageAndUvTransformInline(const GpuProceduralOp& op, bool 
                                uvGrad.w * op.scale);
     Vec4f fb(op.colorA.x, op.colorA.y, op.colorA.z, op.param0);
     bool signedNorm = false;
-    Vec4f s = SampleProcTexture2D(op.texId, iUv, sGrad, fb, gpuTextures, gpuTextureCount,
-                                  gpuTexExtRes, &signedNorm
-#if !defined(__CUDA_ARCH__)
-                                  ,
-                                  hostTextures
-#endif
-    );
+    Vec4f s = SampleProcTexture2D(op.texId, iUv, sGrad, fb, texCtx, &signedNorm);
     if (op.mode == 1u) return Vec4f(s.x, s.x, s.x, s.x);
     if (op.mode == 2u) return Vec4f(s.y, s.y, s.y, s.y);
     if (op.mode == 3u) return Vec4f(s.z, s.z, s.z, s.z);
@@ -1366,12 +1319,9 @@ PBRT_D_NOINLINE Vec4f EvalProcVoronoiGaborDev(const GpuProceduralOp& op, Point3f
     return EvalProcVoronoiGaborInline(op, q, baseCoord, worldFootprint);
 }
 PBRT_D_NOINLINE Vec4f EvalProcTriplanarDev(const GpuProceduralOp& op, Point3f q, Normal3f ng,
-                                           float worldFootprint,
-                                           const cudaTextureObject_t* gpuTextures,
-                                           uint32_t gpuTextureCount,
-                                           const GpuTextureExtResources* gpuTexExtRes) {
+                                           float worldFootprint, ProcTexContext texCtx) {
     return EvalTriplanarOp(q, ng, op.param0, op.mode, op.texId, op.scale, worldFootprint, op.colorA,
-                           op.colorB, gpuTextures, gpuTextureCount, gpuTexExtRes);
+                           op.colorB, texCtx);
 }
 PBRT_D_NOINLINE Vec4f EvalProcColorMathDev(const GpuProceduralOp& op,
                                            const GpuProceduralResources* procRes, Point3f q,
@@ -1381,26 +1331,18 @@ PBRT_D_NOINLINE Vec4f EvalProcColorMathDev(const GpuProceduralOp& op,
 }
 
 PBRT_D_NOINLINE Vec4f EvalProcImageUvDev(const GpuProceduralOp& op, bool hasA, Vec4f srcA, Vec2f uv,
-                                         float4 uvGrad, const cudaTextureObject_t* gpuTextures,
-                                         uint32_t gpuTextureCount,
-                                         const GpuTextureExtResources* gpuTexExtRes) {
-    return EvalProcImageAndUvTransformInline(op, hasA, srcA, uv, uvGrad, gpuTextures,
-                                             gpuTextureCount, gpuTexExtRes);
+                                         float4 uvGrad, ProcTexContext texCtx) {
+    return EvalProcImageAndUvTransformInline(op, hasA, srcA, uv, uvGrad, texCtx);
 }
 #endif
 
-PBRT_HD Vec4f EvalProceduralOpSingle(
-    const GpuProceduralOp& op, bool hasA, const Vec4f& srcA, bool hasB, const Vec4f& srcB,
-    bool hasC, const Vec4f& srcC, const GpuProceduralResources* procRes, Point3f pref,
-    Point3f worldPos, Normal3f ng, Normal3f objNg, const float* instW2o, Normal3f ns, Vec3f wo,
-    Vec2f uv, Vec2f uv1, float4 uvGrad, float worldFootprint, float curvature, float ao,
-    const cudaTextureObject_t* gpuTextures, uint32_t gpuTextureCount,
-    const GpuTextureExtResources* gpuTexExtRes
-#if !defined(__CUDA_ARCH__)
-    ,
-    const std::vector<HostTexture>* hostTextures
-#endif
-) {
+PBRT_HD Vec4f EvalProceduralOpSingle(const GpuProceduralOp& op, bool hasA, const Vec4f& srcA,
+                                     bool hasB, const Vec4f& srcB, bool hasC, const Vec4f& srcC,
+                                     const GpuProceduralResources* procRes, Point3f pref,
+                                     Point3f worldPos, Normal3f ng, Normal3f objNg,
+                                     const float* instW2o, Normal3f ns, Vec3f wo, Vec2f uv,
+                                     Vec2f uv1, float4 uvGrad, float worldFootprint,
+                                     float curvature, float ao, ProcTexContext texCtx) {
     auto type = static_cast<ProceduralNodeType>(op.type);
     const auto nodeSpace = static_cast<ProceduralCoordSpace>(op.coordSpace);
     const ProceduralCoordSpace effSpace =
@@ -1416,8 +1358,7 @@ PBRT_HD Vec4f EvalProceduralOpSingle(
     switch (type) {
     case ProceduralNodeType::kChecker3D: {
         float c = EvalCheckerAnalyticAA(q, op.mode, worldFootprint, op.scale);
-        Vec3f rgb = Lerp(c, op.colorA, op.colorB);
-        return Vec4f(rgb.x, rgb.y, rgb.z, c);
+        return LerpColorAlpha(c, op.colorA, op.colorB);
     }
     case ProceduralNodeType::kPerlin3D:
     case ProceduralNodeType::kFbm3D:
@@ -1439,12 +1380,10 @@ PBRT_HD Vec4f EvalProceduralOpSingle(
     case ProceduralNodeType::kTriplanar: {
         Normal3f triNg = (nodeSpace == ProceduralCoordSpace::kObjectPref) ? objNg : ng;
 #if defined(__CUDA_ARCH__)
-        Vec4f res = EvalProcTriplanarDev(op, q, triNg, worldFootprint, gpuTextures, gpuTextureCount,
-                                         gpuTexExtRes);
+        Vec4f res = EvalProcTriplanarDev(op, q, triNg, worldFootprint, texCtx);
 #else
         Vec4f res = EvalTriplanarOp(q, triNg, op.param0, op.mode, op.texId, op.scale,
-                                    worldFootprint, op.colorA, op.colorB, gpuTextures,
-                                    gpuTextureCount, gpuTexExtRes, hostTextures);
+                                    worldFootprint, op.colorA, op.colorB, texCtx);
 #endif
         if (nodeSpace == ProceduralCoordSpace::kObjectPref && instW2o != nullptr &&
             (op.mode == 1u || op.mode == 2u)) {
@@ -1454,16 +1393,14 @@ PBRT_HD Vec4f EvalProceduralOpSingle(
         return res;
     }
     case ProceduralNodeType::kImage:
-    case ProceduralNodeType::kUvTransform:
+    case ProceduralNodeType::kUvTransform: {
+        Vec2f imgUv = (effSpace == ProceduralCoordSpace::kUv1) ? uv1 : uv;
 #if defined(__CUDA_ARCH__)
-        return EvalProcImageUvDev(op, hasA, srcA,
-                                  (effSpace == ProceduralCoordSpace::kUv1) ? uv1 : uv, uvGrad,
-                                  gpuTextures, gpuTextureCount, gpuTexExtRes);
+        return EvalProcImageUvDev(op, hasA, srcA, imgUv, uvGrad, texCtx);
 #else
-        return EvalProcImageAndUvTransformInline(
-            op, hasA, srcA, (effSpace == ProceduralCoordSpace::kUv1) ? uv1 : uv, uvGrad,
-            gpuTextures, gpuTextureCount, gpuTexExtRes, hostTextures);
+        return EvalProcImageAndUvTransformInline(op, hasA, srcA, imgUv, uvGrad, texCtx);
 #endif
+    }
     case ProceduralNodeType::kColorRamp:
     case ProceduralNodeType::kMix:
     case ProceduralNodeType::kMath:
@@ -1487,8 +1424,7 @@ PBRT_HD Vec4f EvalProceduralOpSingle(
     }
     case ProceduralNodeType::kAmbientOcclusion: {
         float aoFactor = powf(Clamp(ao, 0.0f, 1.0f), fmaxf(0.01f, op.param1));
-        Vec3f c = Lerp(aoFactor, op.colorA, op.colorB);
-        return Vec4f(c.x, c.y, c.z, aoFactor);
+        return LerpColorAlpha(aoFactor, op.colorA, op.colorB);
     }
     case ProceduralNodeType::kConstant:
         return Vec4f(op.colorA.x, op.colorA.y, op.colorA.z, op.param0);
@@ -1508,6 +1444,33 @@ PBRT_HD Vec4f EvalProceduralOpSingle(
     }
 }
 
+#if defined(__CUDA_ARCH__)
+PBRT_D float4* ResolveProcScratchSlotDev(const GpuProceduralResources* procRes,
+                                         uint32_t threadSlot) {
+    if (procRes == nullptr || procRes->scratchSlots == nullptr || procRes->maxLiveRegs == 0u ||
+        procRes->scratchStride == 0u || procRes->scratchSlotCount == 0u) {
+        return nullptr;
+    }
+    uint32_t clampedSlot = (threadSlot < procRes->scratchSlotCount)
+                               ? threadSlot
+                               : (threadSlot % procRes->scratchSlotCount);
+    return procRes->scratchSlots + static_cast<size_t>(clampedSlot) * procRes->scratchStride;
+}
+#endif
+
+PBRT_HD const GpuProceduralGraphDesc* FindProceduralGraph(const GpuProceduralResources* procRes,
+                                                          uint32_t matId) {
+    if (procRes == nullptr || procRes->graphs == nullptr || procRes->matToGraph == nullptr ||
+        matId >= procRes->matToGraphCount) {
+        return nullptr;
+    }
+    int32_t gIdx = procRes->matToGraph[matId];
+    if (gIdx < 0 || static_cast<uint32_t>(gIdx) >= procRes->graphCount) {
+        return nullptr;
+    }
+    return &procRes->graphs[gIdx];
+}
+
 PBRT_HD Vec4f EvalProceduralSubgraphRange(
     const GpuProceduralResources* procRes, uint32_t opStart, uint32_t opCount,
     uint32_t liveRegCount, int32_t outReg, uint32_t threadSlot, Point3f pref, Point3f worldPos,
@@ -1525,20 +1488,22 @@ PBRT_HD Vec4f EvalProceduralSubgraphRange(
         return Vec4f(1.0f, 1.0f, 1.0f, 1.0f);
     }
 
+    ProcTexContext texCtx{};
+    texCtx.gpuTextures = gpuTextures;
+    texCtx.gpuTextureCount = gpuTextureCount;
+    texCtx.gpuTexExtRes = gpuTexExtRes;
+#if !defined(__CUDA_ARCH__)
+    texCtx.hostTextures = hostTextures;
+#endif
+
     const bool useScratch = (liveRegCount > 8u);
 #if defined(__CUDA_ARCH__)
-    float4* slotPtr = nullptr;
-    uint32_t stride = procRes->scratchStride;
-    if (useScratch && procRes->scratchSlots != nullptr && procRes->maxLiveRegs > 0u &&
-        stride > 0u && procRes->scratchSlotCount > 0u) {
-        uint32_t clampedSlot = (threadSlot < procRes->scratchSlotCount)
-                                   ? threadSlot
-                                   : (threadSlot % procRes->scratchSlotCount);
-        slotPtr = procRes->scratchSlots + static_cast<size_t>(clampedSlot) * stride;
-    }
+    float4* slotPtr = useScratch ? ResolveProcScratchSlotDev(procRes, threadSlot) : nullptr;
+    uint32_t scratchLim = (procRes->maxLiveRegs < procRes->scratchStride) ? procRes->maxLiveRegs
+                                                                          : procRes->scratchStride;
     auto readReg = [&](uint32_t r) -> Vec4f {
         if (!useScratch) return ReadProcReg8(*outSmallBank, r);
-        if (slotPtr != nullptr && r < procRes->maxLiveRegs && r < stride) {
+        if (slotPtr != nullptr && r < scratchLim) {
             float4 f = slotPtr[r];
             return Vec4f(f.x, f.y, f.z, f.w);
         }
@@ -1549,7 +1514,7 @@ PBRT_HD Vec4f EvalProceduralSubgraphRange(
             WriteProcReg8(outSmallBank, r, v);
             return;
         }
-        if (slotPtr != nullptr && r < procRes->maxLiveRegs && r < stride) {
+        if (slotPtr != nullptr && r < scratchLim) {
             slotPtr[r] = make_float4(v.x, v.y, v.z, v.w);
         }
     };
@@ -1583,15 +1548,9 @@ PBRT_HD Vec4f EvalProceduralSubgraphRange(
         Vec4f vB = hasB ? readReg(rB) : Vec4f();
         Vec4f vC = hasC ? readReg(rC) : Vec4f();
 
-        Vec4f res =
-            EvalProceduralOpSingle(op, hasA, vA, hasB, vB, hasC, vC, procRes, pref, worldPos, ng,
-                                   objNg, instW2o, ns, wo, uv, uv1, uvGrad, worldFootprint,
-                                   curvature, ao, gpuTextures, gpuTextureCount, gpuTexExtRes
-#if !defined(__CUDA_ARCH__)
-                                   ,
-                                   hostTextures
-#endif
-            );
+        Vec4f res = EvalProceduralOpSingle(op, hasA, vA, hasB, vB, hasC, vC, procRes, pref,
+                                           worldPos, ng, objNg, instW2o, ns, wo, uv, uv1, uvGrad,
+                                           worldFootprint, curvature, ao, texCtx);
         if (dst != 0xFFu) {
             writeReg(dst, res);
         }
@@ -1614,13 +1573,9 @@ PBRT_HD bool ReadGraphRegChecked(const GpuProceduralResources* procRes, uint32_t
         return true;
     }
 #if defined(__CUDA_ARCH__)
-    if (procRes != nullptr && procRes->scratchSlots != nullptr && r < procRes->maxLiveRegs &&
-        r < procRes->scratchStride && procRes->scratchSlotCount > 0u) {
-        uint32_t clampedSlot = (threadSlot < procRes->scratchSlotCount)
-                                   ? threadSlot
-                                   : (threadSlot % procRes->scratchSlotCount);
-        float4 f =
-            procRes->scratchSlots[static_cast<size_t>(clampedSlot) * procRes->scratchStride + r];
+    float4* slotPtr = ResolveProcScratchSlotDev(procRes, threadSlot);
+    if (slotPtr != nullptr && r < procRes->maxLiveRegs && r < procRes->scratchStride) {
+        float4 f = slotPtr[r];
         *outVal = Vec4f(f.x, f.y, f.z, f.w);
         return true;
     }
@@ -1661,15 +1616,11 @@ PBRT_D float EvalProceduralOpacityDev(const GpuProceduralResources* procRes, uin
                                       const GpuTextureExtResources* gpuTexExtRes,
                                       uint32_t threadSlot, float fallbackOpacity) {
 #if defined(__CUDA_ARCH__)
-    if (procRes == nullptr || procRes->graphs == nullptr || procRes->matToGraph == nullptr ||
-        matId >= procRes->matToGraphCount) {
+    const GpuProceduralGraphDesc* descPtr = FindProceduralGraph(procRes, matId);
+    if (descPtr == nullptr) {
         return fallbackOpacity;
     }
-    int32_t gIdx = procRes->matToGraph[matId];
-    if (gIdx < 0 || static_cast<uint32_t>(gIdx) >= procRes->graphCount) {
-        return fallbackOpacity;
-    }
-    const GpuProceduralGraphDesc& desc = procRes->graphs[gIdx];
+    const GpuProceduralGraphDesc& desc = *descPtr;
     if ((desc.flags & kProcGraphFlagHasOpacity) == 0u || desc.opacityOpCount == 0u ||
         desc.opacityOutReg < 0) {
         return fallbackOpacity;
@@ -1738,16 +1689,14 @@ PBRT_D_NOINLINE void EvalProceduralMaterialToResolvedDev(const GpuProceduralReso
                                                          ProcShaderHitCtx* ctx,
                                                          GpuResolvedProcMat* outResolved) {
 #if defined(__CUDA_ARCH__)
-    if (outResolved == nullptr || ctx == nullptr || procRes == nullptr ||
-        procRes->graphs == nullptr || procRes->matToGraph == nullptr ||
-        ctx->matId >= procRes->matToGraphCount) {
+    if (outResolved == nullptr || ctx == nullptr) {
         return;
     }
-    int32_t gIdx = procRes->matToGraph[ctx->matId];
-    if (gIdx < 0 || static_cast<uint32_t>(gIdx) >= procRes->graphCount) {
+    const GpuProceduralGraphDesc* descPtr = FindProceduralGraph(procRes, ctx->matId);
+    if (descPtr == nullptr) {
         return;
     }
-    const GpuProceduralGraphDesc& desc = procRes->graphs[gIdx];
+    const GpuProceduralGraphDesc& desc = *descPtr;
     if (desc.opCount == 0u || desc.opStart + desc.opCount > procRes->opCount) {
         return;
     }
@@ -1817,71 +1766,54 @@ PBRT_D_NOINLINE void EvalProceduralMaterialToResolvedDev(const GpuProceduralReso
             gpuTextureCount, gpuTexExtRes, &bank);
 
         if (pass == 0) {
-            Vec4f v{};
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[0], &v)) {
+            auto readChan = [&](ProceduralChannel ch, Vec4f* out) -> bool {
+                return ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
+                                           desc.channelReg[static_cast<uint32_t>(ch)], out);
+            };
+            auto applyChan = [&](ProceduralChannel ch, auto&& fn) {
+                Vec4f v{};
+                if (readChan(ch, &v)) {
+                    fn(v);
+                    outResolved->channelMask |= ProcChannelBit(ch);
+                }
+            };
+            applyChan(ProceduralChannel::kAlbedo, [&](const Vec4f& v) {
                 outResolved->albedo = Max(Vec3f(v.x, v.y, v.z), Vec3f(0.0f));
-                outResolved->channelMask |= (1u << 0u);
-            }
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[1], &v)) {
-                outResolved->roughness = Clamp(v.x, 0.02f, 1.0f);
-                outResolved->channelMask |= (1u << 1u);
-            }
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[2], &v)) {
-                outResolved->metallic = Clamp(v.x, 0.0f, 1.0f);
-                outResolved->channelMask |= (1u << 2u);
-            }
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[6], &v)) {
+            });
+            applyChan(ProceduralChannel::kRoughness,
+                      [&](const Vec4f& v) { outResolved->roughness = Clamp(v.x, 0.02f, 1.0f); });
+            applyChan(ProceduralChannel::kMetallic,
+                      [&](const Vec4f& v) { outResolved->metallic = Clamp(v.x, 0.0f, 1.0f); });
+            applyChan(ProceduralChannel::kOpacity, [&](const Vec4f& v) {
                 float alpha = ((desc.flags & kProcGraphFlagOpacityAlphaW) != 0u) ? v.w : v.x;
                 outResolved->opacity = Clamp(alpha, 0.0f, 1.0f);
-                outResolved->channelMask |= (1u << 6u);
-            }
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[7], &v)) {
+            });
+            applyChan(ProceduralChannel::kEmission, [&](const Vec4f& v) {
                 outResolved->procEmit = Max(Vec3f(v.x, v.y, v.z), Vec3f(0.0f));
-                outResolved->channelMask |= (1u << 7u);
-            }
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[8], &v)) {
-                outResolved->clearcoat = Clamp(v.x, 0.0f, 1.0f);
-                outResolved->channelMask |= (1u << 8u);
-            }
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[9], &v)) {
+            });
+            applyChan(ProceduralChannel::kClearcoat,
+                      [&](const Vec4f& v) { outResolved->clearcoat = Clamp(v.x, 0.0f, 1.0f); });
+            applyChan(ProceduralChannel::kClearcoatRough, [&](const Vec4f& v) {
                 outResolved->clearcoatRoughness = Clamp(v.x, 0.02f, 1.0f);
-                outResolved->channelMask |= (1u << 9u);
-            }
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[10], &v)) {
+            });
+            applyChan(ProceduralChannel::kSheen, [&](const Vec4f& v) {
                 outResolved->sheenColor = Max(Vec3f(v.x, v.y, v.z), Vec3f(0.0f));
-                outResolved->channelMask |= (1u << 10u);
-            }
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[11], &v)) {
+            });
+            applyChan(ProceduralChannel::kSheenRough, [&](const Vec4f& v) {
                 outResolved->sheenRoughness = Clamp(v.x, 0.02f, 1.0f);
-                outResolved->channelMask |= (1u << 11u);
-            }
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[12], &v)) {
-                outResolved->iridescence = Clamp(v.x, 0.0f, 1.0f);
-                outResolved->channelMask |= (1u << 12u);
-            }
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[13], &v)) {
+            });
+            applyChan(ProceduralChannel::kIridescence,
+                      [&](const Vec4f& v) { outResolved->iridescence = Clamp(v.x, 0.0f, 1.0f); });
+            applyChan(ProceduralChannel::kIridescenceThick, [&](const Vec4f& v) {
                 outResolved->iridescenceThicknessNm = fmaxf(0.0f, v.x);
-                outResolved->channelMask |= (1u << 13u);
-            }
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[14], &v)) {
+            });
+            applyChan(ProceduralChannel::kSss, [&](const Vec4f& v) {
                 outResolved->sssMeanFreePath = Max(Vec3f(v.x, v.y, v.z), Vec3f(1e-4f));
-                outResolved->channelMask |= (1u << 14u);
-            }
+            });
+
             float nScale = (matNormalScale > 0.0f) ? matNormalScale : 1.0f;
-            if (ReadGraphRegChecked(procRes, desc.liveRegCount, threadSlot, bank,
-                                    desc.channelReg[4], &v)) {
+            Vec4f v{};
+            if (readChan(ProceduralChannel::kNormal, &v)) {
                 if ((desc.flags & kProcGraphFlagNormalWorldSpace) != 0u) {
                     Normal3f nw(v.x, v.y, v.z);
                     if (LengthSquared(nw) > 1e-8f) {
