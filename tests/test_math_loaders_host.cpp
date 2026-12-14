@@ -685,10 +685,11 @@ bool TestSpectralLightsGuidingAndSmsHost() {
         sv.punctualLights = lb.punctualLights.data();
         sv.punctualLightCount = static_cast<uint32_t>(lb.punctualLights.size());
         sv.probLightBvh = 1.0f;
+        SurfaceClosure cDiff = BuildClosureFromMaterial(mats[0]);
         SmsCausticResult res{};
-        bool ok = TrySolveSmsCaustic<BsdfCategoryMode::kMatte>(
-            sv, Point3f(-0.6f, 0.0f, 0.0f), 1e-4f, up, up, mats[0], 0u,
-            Normalize(Vec3f(0.0f, 1.0f, 0.3f)), 0u, 123u, 0.0f, 0.0f, kAirSpectralMediumIds, &res);
+        bool ok = TrySolveSmsCausticClosure<false>(
+            sv, Point3f(-0.6f, 0.0f, 0.0f), 1e-4f, up, up, false, 0u, cDiff,
+            Normalize(Vec3f(0.0f, 1.0f, 0.3f)), 0u, 123u, 0.0f, 0.0f, kAirMediumEntry, &res);
         float d0 = sqrtf(0.6f * 0.6f + 1.0f);
         float refVal = (0.8f * kInvPi) * 10.0f * (1.0f / d0) / ((2.0f * d0) * (2.0f * d0));
         TEST_ASSERT(ok && fabsf(res.ld4.x - refVal) / refVal < 0.015f,

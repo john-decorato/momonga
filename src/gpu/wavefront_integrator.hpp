@@ -11,6 +11,7 @@
 #include "gpu/restir_di.cuh"
 #include "gpu/restir_gi.cuh"
 #include "gpu/sppm.cuh"
+#include "gpu/wavefront_closure.cuh"
 #include "gpu/wavefront_queues.cuh"
 #include "sampling/pixel_filter.cuh"
 #include "sampling/sampler.cuh"
@@ -341,6 +342,7 @@ private:
     MaterialEvalQueue glossyQueue_;
     MaterialEvalQueue glassMirrorQueue_;
     MaterialEvalQueue specialMatQueue_;
+    ClosureQueues closureQueues_;
     SssRayQueue sssRayQueues_[2];
     SubsurfaceWalkQueue sssWalkQueue_;
     MediumRayQueue mediumRayQueue_;
@@ -460,6 +462,9 @@ private:
     PinnedBuffer<unsigned long long> hPinnedRays_;
     PinnedBuffer<uint32_t> hPinnedConverged_;
     PinnedBuffer<uint32_t> hPinnedSssCount_;
+    DeviceBuffer<kernels::StandardShadeViews> dStdShadeViews_;
+    kernels::StandardShadeViews cachedStdShadeViews_[2]{};
+    bool stdShadeViewsUploaded_ = false;
 };
 
 } // namespace pbrt

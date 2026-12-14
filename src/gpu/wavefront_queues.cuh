@@ -1607,6 +1607,7 @@ struct BounceQueueCounters {
     uint32_t* shadowCount = nullptr;
     uint32_t* nextRayCount = nullptr;
     uint32_t* rayCursors = nullptr;
+    uint32_t* closureStdCount = nullptr;
 };
 
 } // namespace pbrt

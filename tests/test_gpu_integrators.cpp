@@ -8515,7 +8515,8 @@ bool TestWaveA2ClosureStage1GpuOracle() {
         const auto dConeW = downloadCount(q.coneWidth);
         const auto dConeS = downloadCount(q.coneSpread);
         const auto dRayTime = downloadCount(q.rayTime);
-        const auto dClosures = downloadCount(q.closures);
+        std::vector<SurfaceClosure> dClosures;
+        q.DownloadClosures(&dClosures, count);
         const auto dMedIds = q.mediumStack.ids.DownloadVector();
         const auto dMedMeta = downloadCount(q.mediumStack.meta);
         const auto dHeroLam = downloadCount(q.spectral.heroLambda);
@@ -8964,9 +8965,9 @@ bool TestWaveA2ClosureStage1GpuOracle() {
 
     {
         std::vector<uint32_t> dStdPix(pass3StdMatched);
-        std::vector<SurfaceClosure> dStdCl(pass3StdMatched);
+        std::vector<SurfaceClosure> dStdCl;
         closureQ.standard.pixelIdx.Download(dStdPix.data(), pass3StdMatched);
-        closureQ.standard.closures.Download(dStdCl.data(), pass3StdMatched);
+        closureQ.standard.DownloadClosures(&dStdCl, pass3StdMatched);
         for (uint32_t s = 0u; s < pass3StdMatched; ++s) {
             if (dStdPix[s] == 200u) {
                 TEST_ASSERT(static_cast<ClosureLobeKind>(dStdCl[s].lobes[0].kind) ==
@@ -8995,10 +8996,10 @@ bool TestWaveA2ClosureStage1GpuOracle() {
             }
         }
         std::vector<uint32_t> dSpecPix(pass3SpecMatched);
-        std::vector<SurfaceClosure> dSpecCl(pass3SpecMatched);
+        std::vector<SurfaceClosure> dSpecCl;
         std::vector<GpuMaterial> dSpecBot(pass3SpecMatched);
         closureQ.special.pixelIdx.Download(dSpecPix.data(), pass3SpecMatched);
-        closureQ.special.closures.Download(dSpecCl.data(), pass3SpecMatched);
+        closureQ.special.DownloadClosures(&dSpecCl, pass3SpecMatched);
         closureQ.layeredBottom.botMat.Download(dSpecBot.data(), pass3SpecMatched);
         for (uint32_t s = 0u; s < pass3SpecMatched; ++s) {
             if (dSpecPix[s] == 205u) {
