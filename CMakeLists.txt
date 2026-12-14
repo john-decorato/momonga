@@ -261,6 +261,60 @@ if(TARGET blosc_static)
     )
 endif()
 
+# ---------------------------------------------------------------------------
+# libtiff v4.7.2 (static; reuse c-blosc's bundled zlib-1.3.1 for Deflate)
+# ---------------------------------------------------------------------------
+if(NOT TARGET ZLIB::ZLIB)
+    add_library(pbrt_bundled_zlib INTERFACE)
+    target_include_directories(pbrt_bundled_zlib SYSTEM INTERFACE
+        "${THIRD_PARTY_DIR}/c-blosc/internal-complibs/zlib-1.3.1"
+    )
+    target_link_libraries(pbrt_bundled_zlib INTERFACE blosc_static)
+    add_library(ZLIB::ZLIB ALIAS pbrt_bundled_zlib)
+endif()
+set(ZLIB_INCLUDE_DIR "${THIRD_PARTY_DIR}/c-blosc/internal-complibs/zlib-1.3.1" CACHE PATH "" FORCE)
+set(ZLIB_LIBRARY "blosc_static" CACHE STRING "" FORCE)
+set(tiff-static ON CACHE BOOL "" FORCE)
+set(tiff-tools OFF CACHE BOOL "" FORCE)
+set(tiff-tests OFF CACHE BOOL "" FORCE)
+set(tiff-contrib OFF CACHE BOOL "" FORCE)
+set(tiff-docs OFF CACHE BOOL "" FORCE)
+set(tiff-install OFF CACHE BOOL "" FORCE)
+set(tiff-cxx OFF CACHE BOOL "" FORCE)
+set(tiff-opengl OFF CACHE BOOL "" FORCE)
+set(zlib ON CACHE BOOL "" FORCE)
+set(libdeflate OFF CACHE BOOL "" FORCE)
+set(pixarlog OFF CACHE BOOL "" FORCE)
+set(jpeg OFF CACHE BOOL "" FORCE)
+set(old-jpeg OFF CACHE BOOL "" FORCE)
+set(jpeg12 OFF CACHE BOOL "" FORCE)
+set(jbig OFF CACHE BOOL "" FORCE)
+set(lerc OFF CACHE BOOL "" FORCE)
+set(lzma OFF CACHE BOOL "" FORCE)
+set(zstd OFF CACHE BOOL "" FORCE)
+set(webp OFF CACHE BOOL "" FORCE)
+if(MSVC)
+    set(C_FLAG_W3 FALSE CACHE INTERNAL "" FORCE)
+endif()
+add_subdirectory("${THIRD_PARTY_DIR}/libtiff" "${CMAKE_BINARY_DIR}/_deps/libtiff" EXCLUDE_FROM_ALL)
+foreach(_tiff_tgt IN ITEMS tiff tiff_port)
+    if(TARGET ${_tiff_tgt})
+        get_target_property(_tiff_type ${_tiff_tgt} TYPE)
+        if(NOT _tiff_type STREQUAL "INTERFACE_LIBRARY")
+            if(MSVC)
+                target_compile_options(${_tiff_tgt} PRIVATE /w)
+            else()
+                target_compile_options(${_tiff_tgt} PRIVATE -w)
+            endif()
+        endif()
+    endif()
+endforeach()
+if(TARGET tiff)
+    set_target_properties(tiff PROPERTIES
+        INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:tiff,INTERFACE_INCLUDE_DIRECTORIES>"
+    )
+endif()
+
 set(_unix_rpath_dirs "")
 if(WIN32)
     add_library(ocio SHARED IMPORTED)
@@ -411,6 +465,8 @@ target_include_directories(pbrt_host SYSTEM PUBLIC
     "${THIRD_PARTY_DIR}/lightusd/src"
     "${THIRD_PARTY_DIR}/c-blosc/blosc"
     "${THIRD_PARTY_DIR}/nanovdb"
+    "${THIRD_PARTY_DIR}/libtiff/libtiff"
+    "${CMAKE_BINARY_DIR}/_deps/libtiff/libtiff"
 )
 if(WIN32)
     target_compile_definitions(pbrt_host PRIVATE
@@ -431,6 +487,7 @@ target_link_libraries(pbrt_host
         CUDA::cudart
     PRIVATE
         webpdecoder
+        tiff
 )
 if(UNIX)
     target_link_libraries(pbrt_host PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
