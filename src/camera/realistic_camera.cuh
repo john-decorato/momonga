@@ -87,15 +87,81 @@ PBRT_HD bool RefractLensRay(const Vec3f& rd, const Normal3f& n, float curIor, fl
     return true;
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    RealisticRaySample
-    GenerateRealisticCameraRay(const GpuCameraResources* resPtr, int apertureBlades,
-                               float apertureRotation, float filmXMm, float filmYMm, Vec2f uLens,
-                               float heroLambda = 0.0f) {
+PBRT_HD float EvalLensElementIor(float baseIorIn, float abbeVd, float lamNm) {
+    float baseIor = (baseIorIn > 0.0f) ? baseIorIn : 1.0f;
+    if (lamNm > 0.0f && abbeVd > 0.0f && baseIor > 1.0f) {
+        return CauchyIOR(baseIor, abbeVd, lamNm);
+    }
+    return baseIor;
+}
+
+template <bool FrontToRear, typename StopFilter>
+PBRT_HD bool TraceLensElements(const GpuLensElement* elems, uint32_t count, float startZMm,
+                               Point3f& ro, Vec3f& rd, float stopSemiDiamMm, bool enforceApertures,
+                               float lamNm, StopFilter&& stopFilter, bool* outDispersed = nullptr) {
+    if (elems == nullptr || count == 0u) return false;
+    float zVertex = FrontToRear ? 0.0f : startZMm;
+    float curIor = FrontToRear
+                       ? 1.0f
+                       : EvalLensElementIor(elems[count - 1u].ior, elems[count - 1u].abbeVd, lamNm);
+    bool dispersed = false;
+
+    for (uint32_t step = 0u; step < count; ++step) {
+        uint32_t idx = FrontToRear ? step : (count - 1u - step);
+        const GpuLensElement elem = elems[idx];
+        float tHit = 0.0f;
+        Normal3f n(0.0f, 0.0f, FrontToRear ? 1.0f : -1.0f);
+        if (!IntersectLensInterface(ro, rd, zVertex, elem.curvatureRadiusMm, &tHit, &n,
+                                    elem.IsFlat())) {
+            return false;
+        }
+        Point3f pHit = ro + tHit * rd;
+        bool isStop = (elem.flags & kLensElemFlagStop) != 0u;
+        float maxR = (isStop && stopSemiDiamMm > 0.0f) ? stopSemiDiamMm : elem.semiDiameterMm;
+        if (enforceApertures && (pHit.x * pHit.x + pHit.y * pHit.y > maxR * maxR)) {
+            return false;
+        }
+        if (isStop && !stopFilter(pHit, maxR)) {
+            return false;
+        }
+
+        ro = pHit;
+        float nextIor = 1.0f;
+        float nextAbbe = 0.0f;
+        float stepThick = 0.0f;
+        if constexpr (FrontToRear) {
+            nextIor = EvalLensElementIor(elem.ior, elem.abbeVd, lamNm);
+            nextAbbe = elem.abbeVd;
+            if (idx + 1u < count) stepThick = elem.thicknessMm;
+        } else {
+            if (idx > 0u) {
+                const GpuLensElement prevE = elems[idx - 1u];
+                nextIor = EvalLensElementIor(prevE.ior, prevE.abbeVd, lamNm);
+                nextAbbe = prevE.abbeVd;
+                stepThick = prevE.thicknessMm;
+            }
+        }
+        if (lamNm > 0.0f && (elem.abbeVd > 0.0f || nextAbbe > 0.0f)) {
+            dispersed = true;
+        }
+        if (!RefractLensRay(rd, n, curIor, nextIor, &rd)) {
+            return false;
+        }
+        curIor = nextIor;
+        if constexpr (FrontToRear) {
+            zVertex -= stepThick;
+        } else {
+            zVertex += stepThick;
+        }
+    }
+
+    if (outDispersed != nullptr) *outDispersed = dispersed;
+    return true;
+}
+
+PBRT_HD_NOINLINE RealisticRaySample GenerateRealisticCameraRay(
+    const GpuCameraResources* resPtr, int apertureBlades, float apertureRotation, float filmXMm,
+    float filmYMm, Vec2f uLens, float heroLambda = 0.0f) {
     RealisticRaySample out{Point3f(0.0f), Vec3f(0.0f, 0.0f, 1.0f), 0.0f, false, false};
     if (resPtr == nullptr || resPtr->lensElements == nullptr || resPtr->lensElementCount == 0u) {
         return out;
@@ -106,16 +172,7 @@ inline
     if (rearZ <= 1e-4f) return out;
 
     float lamNm = fabsf(heroLambda);
-    auto lensElemIor = [&](float baseIorIn, float abbeVd) -> float {
-        float baseIor = (baseIorIn > 0.0f) ? baseIorIn : 1.0f;
-        if (lamNm > 0.0f && abbeVd > 0.0f && baseIor > 1.0f) {
-            return CauchyIOR(baseIor, abbeVd, lamNm);
-        }
-        return baseIor;
-    };
-
     float rearSemiDiam = elems[count - 1u].semiDiameterMm;
-    float curIor = lensElemIor(elems[count - 1u].ior, elems[count - 1u].abbeVd);
 
     Point3f pFilm(filmXMm, filmYMm, 0.0f);
     float rFilm = sqrtf(filmXMm * filmXMm + filmYMm * filmYMm);
@@ -154,74 +211,41 @@ inline
     float areaRatio = (resPtr->exitPupilArea0 > 1e-6f) ? (aExit / resPtr->exitPupilArea0) : 1.0f;
     float weight = cos4 * areaRatio;
 
-    float zVertex = rearZ;
-    bool dispersed = false;
-    for (int idx = static_cast<int>(count) - 1; idx >= 0; --idx) {
-        const GpuLensElement elem = elems[idx];
-        float tHit = 0.0f;
-        Normal3f n(0.0f, 0.0f, -1.0f);
-        if (!IntersectLensInterface(ro, rd, zVertex, elem.curvatureRadiusMm, &tHit, &n,
-                                    elem.IsFlat())) {
-            return out;
-        }
-        Point3f pHit = ro + tHit * rd;
-        float r2 = pHit.x * pHit.x + pHit.y * pHit.y;
-
-        bool isStop = (elem.flags & kLensElemFlagStop) != 0u;
-        float stopLimit = resPtr->lensStopSemiDiamMm;
-        float maxR = (isStop && stopLimit > 0.0f) ? stopLimit : elem.semiDiameterMm;
-        if (r2 > maxR * maxR) {
-            return out;
-        }
-
-        if (isStop) {
-            if (apertureBlades >= 3) {
-                int nBlades = (apertureBlades > 16) ? 16 : apertureBlades;
-                float stepAng = 2.0f * kPi / static_cast<float>(nBlades);
-                float maxProj = maxR * cosf(0.5f * stepAng);
-                for (int b = 0; b < nBlades; ++b) {
-                    float ang = apertureRotation + (static_cast<float>(b) + 0.5f) * stepAng;
-                    if (pHit.x * cosf(ang) + pHit.y * sinf(ang) > maxProj) {
-                        return out;
-                    }
+    auto stopFilter = [&](const Point3f& pHit, float maxR) -> bool {
+        if (apertureBlades >= 3) {
+            int nBlades = (apertureBlades > 16) ? 16 : apertureBlades;
+            float stepAng = 2.0f * kPi / static_cast<float>(nBlades);
+            float maxProj = maxR * cosf(0.5f * stepAng);
+            for (int b = 0; b < nBlades; ++b) {
+                float ang = apertureRotation + (static_cast<float>(b) + 0.5f) * stepAng;
+                if (pHit.x * cosf(ang) + pHit.y * sinf(ang) > maxProj) {
+                    return false;
                 }
             }
-            const float* mask = resPtr->bokehMask;
-            if (mask != nullptr && resPtr->bokehW > 0u && resPtr->bokehH > 0u) {
-                float invMaxR = 1.0f / fmaxf(1e-5f, maxR);
-                float bu = 0.5f + 0.5f * (pHit.x * invMaxR);
-                float bv = 0.5f - 0.5f * (pHit.y * invMaxR);
-                if (bu < 0.0f || bu >= 1.0f || bv < 0.0f || bv >= 1.0f) return out;
-                uint32_t bw = resPtr->bokehW;
-                uint32_t bh = resPtr->bokehH;
-                uint32_t bx = static_cast<uint32_t>(bu * static_cast<float>(bw));
-                uint32_t by = static_cast<uint32_t>(bv * static_cast<float>(bh));
-                if (bx >= bw) bx = bw - 1u;
-                if (by >= bh) by = bh - 1u;
-                float maskVal = mask[by * bw + bx];
-                if (maskVal <= 0.01f) return out;
-                weight *= maskVal;
-            }
         }
+        const float* mask = resPtr->bokehMask;
+        if (mask != nullptr && resPtr->bokehW > 0u && resPtr->bokehH > 0u) {
+            float invMaxR = 1.0f / fmaxf(1e-5f, maxR);
+            float bu = 0.5f + 0.5f * (pHit.x * invMaxR);
+            float bv = 0.5f - 0.5f * (pHit.y * invMaxR);
+            if (bu < 0.0f || bu >= 1.0f || bv < 0.0f || bv >= 1.0f) return false;
+            uint32_t bw = resPtr->bokehW;
+            uint32_t bh = resPtr->bokehH;
+            uint32_t bx = static_cast<uint32_t>(bu * static_cast<float>(bw));
+            uint32_t by = static_cast<uint32_t>(bv * static_cast<float>(bh));
+            if (bx >= bw) bx = bw - 1u;
+            if (by >= bh) by = bh - 1u;
+            float maskVal = mask[by * bw + bx];
+            if (maskVal <= 0.01f) return false;
+            weight *= maskVal;
+        }
+        return true;
+    };
 
-        ro = pHit;
-        float nextIor = 1.0f;
-        float nextAbbe = 0.0f;
-        float prevThick = 0.0f;
-        if (idx > 0) {
-            GpuLensElement prevE = elems[idx - 1];
-            nextIor = lensElemIor(prevE.ior, prevE.abbeVd);
-            nextAbbe = prevE.abbeVd;
-            prevThick = prevE.thicknessMm;
-        }
-        if (lamNm > 0.0f && (elem.abbeVd > 0.0f || nextAbbe > 0.0f)) {
-            dispersed = true;
-        }
-        if (!RefractLensRay(rd, n, curIor, nextIor, &rd)) {
-            return out;
-        }
-        curIor = nextIor;
-        zVertex += prevThick;
+    bool dispersed = false;
+    if (!TraceLensElements<false>(elems, count, rearZ, ro, rd, resPtr->lensStopSemiDiamMm, true,
+                                  lamNm, stopFilter, &dispersed)) {
+        return out;
     }
 
     if (rd.z <= 0.05f || !(weight > 0.0f)) return out;

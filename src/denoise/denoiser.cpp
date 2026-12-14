@@ -111,11 +111,6 @@ bool Denoiser::Denoise(uint32_t width, uint32_t height, float* dColor, float* dA
         lastDenoiseMs_ = optix_->LastDenoiseMs();
         return ok;
     }
-#else
-    (void)dMotion;
-    (void)resetTemporal;
-    (void)blendFactor;
-    (void)async;
 #endif
     (void)dMotion;
     (void)resetTemporal;

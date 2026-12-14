@@ -53,6 +53,22 @@ OptixImage2D MakeFloat2Image(float* ptr, uint32_t w, uint32_t h) {
                        OPTIX_PIXEL_FORMAT_FLOAT2);
 }
 
+bool CreateOptixAovDenoiser(OptixDeviceContext ctx, OptixDenoiserModelKind modelKind,
+                            OptixDenoiser* outDenoiser) {
+    OptixDenoiserOptions opts{};
+    opts.guideAlbedo = 1u;
+    opts.guideNormal = 1u;
+    opts.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
+    return OPTIX_DN_OK(optixDenoiserCreate(ctx, modelKind, &opts, outDenoiser));
+}
+
+void DestroyOptixDenoiser(OptixDenoiser& denoiser) {
+    if (denoiser != nullptr) {
+        optixDenoiserDestroy(denoiser);
+        denoiser = nullptr;
+    }
+}
+
 } // namespace
 
 struct OptixDenoiserWrapper::Impl {
@@ -81,14 +97,8 @@ OptixDenoiserWrapper::~OptixDenoiserWrapper() {
 
 void OptixDenoiserWrapper::Shutdown() {
     if (impl_ != nullptr) {
-        if (impl_->spatialDenoiser != nullptr) {
-            optixDenoiserDestroy(impl_->spatialDenoiser);
-            impl_->spatialDenoiser = nullptr;
-        }
-        if (impl_->temporalDenoiser != nullptr) {
-            optixDenoiserDestroy(impl_->temporalDenoiser);
-            impl_->temporalDenoiser = nullptr;
-        }
+        DestroyOptixDenoiser(impl_->spatialDenoiser);
+        DestroyOptixDenoiser(impl_->temporalDenoiser);
         impl_->dState.Free();
         impl_->dScratch.Free();
         impl_->dAvgColor.Free();
@@ -129,12 +139,8 @@ bool OptixDenoiserWrapper::Initialize(SharedOptixContext sharedContext) {
     impl_ = new Impl();
     impl_->context = std::move(sharedContext);
 
-    OptixDenoiserOptions opts{};
-    opts.guideAlbedo = 1u;
-    opts.guideNormal = 1u;
-    opts.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
-    if (!OPTIX_DN_OK(optixDenoiserCreate(impl_->context.get(), OPTIX_DENOISER_MODEL_KIND_AOV, &opts,
-                                         &impl_->spatialDenoiser))) {
+    if (!CreateOptixAovDenoiser(impl_->context.get(), OPTIX_DENOISER_MODEL_KIND_AOV,
+                                &impl_->spatialDenoiser)) {
         Shutdown();
         return false;
     }
@@ -147,17 +153,8 @@ bool OptixDenoiserWrapper::Initialize(SharedOptixContext sharedContext) {
 bool OptixDenoiserWrapper::EnsureTemporalCreated() {
     if (impl_ == nullptr || !impl_->context) return false;
     if (impl_->temporalDenoiser != nullptr) return true;
-
-    OptixDenoiserOptions opts{};
-    opts.guideAlbedo = 1u;
-    opts.guideNormal = 1u;
-    opts.denoiseAlpha = OPTIX_DENOISER_ALPHA_MODE_COPY;
-    if (!OPTIX_DN_OK(optixDenoiserCreate(impl_->context.get(),
-                                         OPTIX_DENOISER_MODEL_KIND_TEMPORAL_AOV, &opts,
-                                         &impl_->temporalDenoiser))) {
-        return false;
-    }
-    return true;
+    return CreateOptixAovDenoiser(impl_->context.get(), OPTIX_DENOISER_MODEL_KIND_TEMPORAL_AOV,
+                                  &impl_->temporalDenoiser);
 }
 
 bool OptixDenoiserWrapper::EnsureSize(uint32_t width, uint32_t height, bool temporal,
@@ -312,12 +309,9 @@ bool OptixDenoiserWrapper::Denoise(uint32_t width, uint32_t height, float* dColo
 
     if (!async) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        auto t1 = std::chrono::high_resolution_clock::now();
-        lastDenoiseMs_ = std::chrono::duration<float, std::milli>(t1 - t0).count();
-    } else {
-        auto t1 = std::chrono::high_resolution_clock::now();
-        lastDenoiseMs_ = std::chrono::duration<float, std::milli>(t1 - t0).count();
     }
+    auto t1 = std::chrono::high_resolution_clock::now();
+    lastDenoiseMs_ = std::chrono::duration<float, std::milli>(t1 - t0).count();
     return true;
 }
 

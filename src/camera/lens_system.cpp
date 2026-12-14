@@ -25,36 +25,10 @@ bool TryParseFloat(const std::string& tok, float* out) {
 
 bool TraceFrontToRear(const std::vector<GpuLensElement>& elements, Point3f ro, Vec3f rd,
                       float stopSemiDiamMm, bool enforceApertures, Point3f* outO, Vec3f* outD) {
-    if (elements.empty()) return false;
-    float zVertex = 0.0f;
-    float curIor = 1.0f;
-    for (size_t i = 0u; i < elements.size(); ++i) {
-        const GpuLensElement& e = elements[i];
-        float tHit = 0.0f;
-        Normal3f n(0.0f, 0.0f, 1.0f);
-        if (!IntersectLensInterface(ro, rd, zVertex, e.curvatureRadiusMm, &tHit, &n, e.IsFlat())) {
-            return false;
-        }
-        Point3f pHit = ro + tHit * rd;
-        if (enforceApertures) {
-            float maxR = ((e.flags & kLensElemFlagStop) != 0u && stopSemiDiamMm > 0.0f)
-                             ? stopSemiDiamMm
-                             : e.semiDiameterMm;
-            if (pHit.x * pHit.x + pHit.y * pHit.y > maxR * maxR) {
-                return false;
-            }
-        }
-        float nextIor = (e.ior > 0.0f) ? e.ior : 1.0f;
-        Vec3f refrRd = rd;
-        if (!RefractLensRay(rd, n, curIor, nextIor, &refrRd)) {
-            return false;
-        }
-        ro = pHit;
-        rd = refrRd;
-        curIor = nextIor;
-        if (i + 1u < elements.size()) {
-            zVertex -= e.thicknessMm;
-        }
+    auto noStopFilter = [](const Point3f&, float) { return true; };
+    if (!TraceLensElements<true>(elements.data(), static_cast<uint32_t>(elements.size()), 0.0f, ro,
+                                 rd, stopSemiDiamMm, enforceApertures, 0.0f, noStopFilter)) {
+        return false;
     }
     *outO = ro;
     *outD = rd;
@@ -64,40 +38,10 @@ bool TraceFrontToRear(const std::vector<GpuLensElement>& elements, Point3f ro, V
 bool TraceRearToFront(const std::vector<GpuLensElement>& elements, float filmZMm, Point3f ro,
                       Vec3f rd, float stopSemiDiamMm, bool enforceApertures, Point3f* outO,
                       Vec3f* outD) {
-    if (elements.empty()) return false;
-    float zVertex = filmZMm;
-    float curIor = (elements.back().ior > 0.0f) ? elements.back().ior : 1.0f;
-    for (int idx = static_cast<int>(elements.size()) - 1; idx >= 0; --idx) {
-        const GpuLensElement& e = elements[static_cast<size_t>(idx)];
-        float tHit = 0.0f;
-        Normal3f n(0.0f, 0.0f, -1.0f);
-        if (!IntersectLensInterface(ro, rd, zVertex, e.curvatureRadiusMm, &tHit, &n, e.IsFlat())) {
-            return false;
-        }
-        Point3f pHit = ro + tHit * rd;
-        if (enforceApertures) {
-            float maxR = ((e.flags & kLensElemFlagStop) != 0u && stopSemiDiamMm > 0.0f)
-                             ? stopSemiDiamMm
-                             : e.semiDiameterMm;
-            if (pHit.x * pHit.x + pHit.y * pHit.y > maxR * maxR) {
-                return false;
-            }
-        }
-        float nextIor = 1.0f;
-        if (idx > 0) {
-            float prevIor = elements[static_cast<size_t>(idx - 1)].ior;
-            nextIor = (prevIor > 0.0f) ? prevIor : 1.0f;
-        }
-        Vec3f refrRd = rd;
-        if (!RefractLensRay(rd, n, curIor, nextIor, &refrRd)) {
-            return false;
-        }
-        ro = pHit;
-        rd = refrRd;
-        curIor = nextIor;
-        if (idx > 0) {
-            zVertex += elements[static_cast<size_t>(idx - 1)].thicknessMm;
-        }
+    auto noStopFilter = [](const Point3f&, float) { return true; };
+    if (!TraceLensElements<false>(elements.data(), static_cast<uint32_t>(elements.size()), filmZMm,
+                                  ro, rd, stopSemiDiamMm, enforceApertures, 0.0f, noStopFilter)) {
+        return false;
     }
     if (rd.z <= 1e-4f) return false;
     *outO = ro;

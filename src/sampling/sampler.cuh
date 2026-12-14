@@ -134,13 +134,7 @@ PBRT_HD uint32_t ZSobolSampleIndex(uint32_t x, uint32_t y, uint32_t sampleIdx,
     return s;
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    uint32_t
-    SobolRaw(uint32_t index, uint32_t dim) {
+PBRT_HD_NOINLINE uint32_t SobolRaw(uint32_t index, uint32_t dim) {
     uint32_t d = dim & 255u;
     if (d == 0u) {
         return ReverseBits32(index);
@@ -165,26 +159,14 @@ inline
     return result;
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    float
-    SobolSample1D(uint32_t sampleIdx, uint32_t dim, uint32_t pixelSeed) {
+PBRT_HD_NOINLINE float SobolSample1D(uint32_t sampleIdx, uint32_t dim, uint32_t pixelSeed) {
     uint32_t idx = OwenScramble(sampleIdx, HashCombine(pixelSeed, 0xA511E9B3u));
     uint32_t raw = SobolRaw(idx, dim & 255u);
     uint32_t scrambled = OwenScramble(raw, HashCombine(pixelSeed, dim + 1u));
     return fminf(static_cast<float>(scrambled) * 2.3283064365386963e-10f, 0.99999994f);
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    Vec2f
-    SobolSample2D(uint32_t sampleIdx, uint32_t dimPair, uint32_t pixelSeed) {
+PBRT_HD_NOINLINE Vec2f SobolSample2D(uint32_t sampleIdx, uint32_t dimPair, uint32_t pixelSeed) {
     uint32_t d0 = (dimPair * 2u) & 255u;
     uint32_t d1 = (dimPair * 2u + 1u) & 255u;
     uint32_t pairSeed = HashCombine(pixelSeed, dimPair + 17u);
@@ -199,26 +181,16 @@ inline
 // qmcIdx is already Owen-permuted across Morton pixel + sample hierarchy via ZSobolSampleIndex.
 // Using globalSeed for output Owen scrambling preserves (0, m, 2)-net blue-noise correlation
 // across neighboring pixels while decorrelating dimensions.
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    float
-    ZSobolSample1D(uint32_t qmcIdx, uint32_t dim, uint32_t globalSeed = kZSobolGlobalSeed) {
+PBRT_HD_NOINLINE float ZSobolSample1D(uint32_t qmcIdx, uint32_t dim,
+                                      uint32_t globalSeed = kZSobolGlobalSeed) {
     uint32_t epochSeed = HashCombine(globalSeed, (dim >> 8u) + 1u);
     uint32_t raw = SobolRaw(qmcIdx, dim & 255u);
     uint32_t scrambled = OwenScramble(raw, HashCombine(epochSeed, (dim & 255u) + 1u));
     return fminf(static_cast<float>(scrambled) * 2.3283064365386963e-10f, 0.99999994f);
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    Vec2f
-    ZSobolSample2D(uint32_t qmcIdx, uint32_t dimPair, uint32_t globalSeed = kZSobolGlobalSeed) {
+PBRT_HD_NOINLINE Vec2f ZSobolSample2D(uint32_t qmcIdx, uint32_t dimPair,
+                                      uint32_t globalSeed = kZSobolGlobalSeed) {
     uint32_t d0 = (dimPair * 2u) & 255u;
     uint32_t d1 = (dimPair * 2u + 1u) & 255u;
     uint32_t epochSeed = HashCombine(globalSeed, ((dimPair * 2u) >> 8u) + 1u);
@@ -228,13 +200,8 @@ inline
             fminf(static_cast<float>(r1) * 2.3283064365386963e-10f, 0.99999994f)};
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    uint32_t
-    ComputeSampleKey(uint32_t pix, uint32_t width, uint32_t sampleIdx, uint32_t samplerCfg) {
+PBRT_HD_NOINLINE uint32_t ComputeSampleKey(uint32_t pix, uint32_t width, uint32_t sampleIdx,
+                                           uint32_t samplerCfg) {
     if (UnpackSamplerType(samplerCfg) == SamplerType::kZSobol) {
         uint32_t w = (width > 0u) ? width : 1u;
         return ZSobolSampleIndex(pix % w, pix / w, sampleIdx, UnpackSamplerLog2Spp(samplerCfg),
@@ -243,13 +210,8 @@ inline
     return sampleIdx;
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    float
-    SampleQmc1D(uint32_t sampleKey, uint32_t dim, uint32_t pixelSeed, uint32_t samplerCfg) {
+PBRT_HD_NOINLINE float SampleQmc1D(uint32_t sampleKey, uint32_t dim, uint32_t pixelSeed,
+                                   uint32_t samplerCfg) {
     SamplerType st = UnpackSamplerType(samplerCfg);
     if (st == SamplerType::kZSobol) {
         return ZSobolSample1D(sampleKey, dim, kZSobolGlobalSeed);
@@ -261,13 +223,8 @@ inline
     return fminf(static_cast<float>(h) * 2.3283064365386963e-10f, 0.99999994f);
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    Vec2f
-    SampleQmc2D(uint32_t sampleKey, uint32_t dimPair, uint32_t pixelSeed, uint32_t samplerCfg) {
+PBRT_HD_NOINLINE Vec2f SampleQmc2D(uint32_t sampleKey, uint32_t dimPair, uint32_t pixelSeed,
+                                   uint32_t samplerCfg) {
     SamplerType st = UnpackSamplerType(samplerCfg);
     if (st == SamplerType::kZSobol) {
         return ZSobolSample2D(sampleKey, dimPair, kZSobolGlobalSeed);

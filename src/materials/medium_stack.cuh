@@ -43,8 +43,17 @@ PBRT_HD bool MediumStackIsEmpty(const MediumStack& st) {
     return st.meta == 0ull;
 }
 
+PBRT_HD uint8_t ExtractMediumSlotMeta(uint64_t meta, int s) {
+    return static_cast<uint8_t>((meta >> (static_cast<uint32_t>(s) * 8u)) & 0xFFull);
+}
+
+PBRT_HD uint64_t SetMediumSlotMeta(uint64_t meta, int s, uint8_t val) {
+    uint32_t shift = static_cast<uint32_t>(s) * 8u;
+    return (meta & ~(0xFFull << shift)) | (static_cast<uint64_t>(val) << shift);
+}
+
 PBRT_HD uint8_t MediumStackSlotMeta(const MediumStack& st, int s) {
-    return static_cast<uint8_t>((st.meta >> (static_cast<uint32_t>(s) * 8u)) & 0xFFull);
+    return ExtractMediumSlotMeta(st.meta, s);
 }
 
 PBRT_HD uint8_t MediumStackSlotRefCount(const MediumStack& st, int s) {
@@ -105,8 +114,7 @@ PBRT_HD MediumStack PushMediumEntry(MediumStack st, uint32_t id, bool isRaw,
             foundSlot = k;
             if (ref < kMaxMediumRefCount) {
                 uint8_t newM = static_cast<uint8_t>((ref + 1u) | (m & kMediumMetaRawBit));
-                uint32_t shift = static_cast<uint32_t>(k) * 8u;
-                st.meta = (st.meta & ~(0xFFull << shift)) | (static_cast<uint64_t>(newM) << shift);
+                st.meta = SetMediumSlotMeta(st.meta, k, newM);
             }
         }
     }
@@ -169,9 +177,7 @@ PBRT_HD MediumStack RemoveMediumEntry(MediumStack st, uint32_t id, bool isRaw) {
             if (ref > 0u && st.ids[k] == id && slotRaw == isRaw) {
                 if (ref > 1u) {
                     uint8_t newM = static_cast<uint8_t>((ref - 1u) | (m & kMediumMetaRawBit));
-                    uint32_t shift = static_cast<uint32_t>(k) * 8u;
-                    st.meta =
-                        (st.meta & ~(0xFFull << shift)) | (static_cast<uint64_t>(newM) << shift);
+                    st.meta = SetMediumSlotMeta(st.meta, k, newM);
                     return st;
                 }
                 removePos = k;
@@ -253,20 +259,26 @@ PBRT_HD void CopyMediumStackSlot(uint32_t* dstIds, uint64_t* dstMeta, uint32_t d
     }
 }
 
-// Fast dielectric inspection helper (skips raw media & kInterface slots; ZERO ids reads for air)
-PBRT_HD uint32_t LoadTopDielectricMatId(const uint32_t* ids, const uint64_t* meta, uint32_t cap,
-                                        uint32_t slot, const GpuMaterial* materials = nullptr) {
-    if (meta == nullptr || ids == nullptr) return kAirMediumEntry;
-    uint64_t m = meta[slot];
-    if (m == 0ull) return kAirMediumEntry;
+PBRT_HD const GpuMaterialExt* ResolveMaterialExt(uint32_t matId, const GpuMaterial* materials,
+                                                 const GpuMaterialExt* matExt,
+                                                 uint32_t matExtCount) {
+    if (matExt == nullptr || matId >= matExtCount) return nullptr;
+    if (materials != nullptr && (materials[matId].flags & kMatFlagHasExt) == 0u) return nullptr;
+    return &matExt[matId];
+}
+
+template <typename GetIdFn>
+PBRT_HD uint32_t ResolveTopDielectricMatIdImpl(uint64_t meta, GetIdFn&& getId,
+                                               const GpuMaterial* materials) {
+    if (meta == 0ull) return kAirMediumEntry;
 #if defined(__CUDA_ARCH__)
 #pragma unroll
 #endif
     for (int k = 0; k < kMaxMediumStackDepth; ++k) {
-        uint8_t mk = static_cast<uint8_t>((m >> (static_cast<uint32_t>(k) * 8u)) & 0xFFull);
+        uint8_t mk = ExtractMediumSlotMeta(meta, k);
         if ((mk & kMediumMetaRefMask) == 0u) break;
         if ((mk & kMediumMetaRawBit) != 0u) continue;
-        uint32_t id = ids[static_cast<size_t>(k) * cap + slot];
+        uint32_t id = getId(k);
         if (materials != nullptr &&
             static_cast<MaterialType>(materials[id].type) == MaterialType::kInterface) {
             continue;
@@ -276,20 +288,31 @@ PBRT_HD uint32_t LoadTopDielectricMatId(const uint32_t* ids, const uint64_t* met
     return kAirMediumEntry;
 }
 
+PBRT_HD int32_t ResolveTopMediumFromSlot0(uint64_t meta, uint32_t topId,
+                                          const GpuMaterial* materials,
+                                          const GpuMaterialExt* matExt, uint32_t matExtCount) {
+    uint8_t m0 = ExtractMediumSlotMeta(meta, 0);
+    if ((m0 & kMediumMetaRefMask) == 0u) return -1;
+    if ((m0 & kMediumMetaRawBit) != 0u) return static_cast<int32_t>(topId);
+    const GpuMaterialExt* ext = ResolveMaterialExt(topId, materials, matExt, matExtCount);
+    return (ext != nullptr) ? ext->insideMediumId : -1;
+}
+
+// Fast dielectric inspection helper (skips raw media & kInterface slots; ZERO ids reads for air)
+PBRT_HD uint32_t LoadTopDielectricMatId(const uint32_t* ids, const uint64_t* meta, uint32_t cap,
+                                        uint32_t slot, const GpuMaterial* materials = nullptr) {
+    if (meta == nullptr || ids == nullptr) return kAirMediumEntry;
+    return ResolveTopDielectricMatIdImpl(
+        meta[slot], [&](int k) { return ids[static_cast<size_t>(k) * cap + slot]; }, materials);
+}
+
 PBRT_HD int32_t LoadTopMediumId(const uint32_t* ids, const uint64_t* meta, uint32_t slot,
                                 const GpuMaterial* materials, const GpuMaterialExt* matExt,
                                 uint32_t matExtCount = 0xFFFFFFFFu) {
     if (meta == nullptr || ids == nullptr) return -1;
     uint64_t m = meta[slot];
-    uint8_t m0 = static_cast<uint8_t>(m & 0xFFull);
-    if ((m0 & kMediumMetaRefMask) == 0u) return -1;
-    uint32_t topId = ids[slot];
-    if ((m0 & kMediumMetaRawBit) != 0u) return static_cast<int32_t>(topId);
-    if (matExt != nullptr && topId < matExtCount &&
-        (materials == nullptr || (materials[topId].flags & kMatFlagHasExt) != 0u)) {
-        return matExt[topId].insideMediumId;
-    }
-    return -1;
+    if (m == 0ull) return -1;
+    return ResolveTopMediumFromSlot0(m, ids[slot], materials, matExt, matExtCount);
 }
 
 // ---------------------------------------------------------------------------
@@ -299,35 +322,12 @@ PBRT_HD int32_t ResolveTopMediumId(const MediumStack& st, const GpuMaterial* mat
                                    const GpuMaterialExt* matExt,
                                    uint32_t matExtCount = 0xFFFFFFFFu) {
     if (st.meta == 0ull) return -1;
-    uint8_t m0 = MediumStackSlotMeta(st, 0);
-    if ((m0 & kMediumMetaRefMask) == 0u) return -1;
-    uint32_t topId = st.ids[0];
-    if ((m0 & kMediumMetaRawBit) != 0u) return static_cast<int32_t>(topId);
-    if (matExt != nullptr && topId < matExtCount &&
-        (materials == nullptr || (materials[topId].flags & kMatFlagHasExt) != 0u)) {
-        return matExt[topId].insideMediumId;
-    }
-    return -1;
+    return ResolveTopMediumFromSlot0(st.meta, st.ids[0], materials, matExt, matExtCount);
 }
 
 PBRT_HD uint32_t ResolveTopDielectricMatId(const MediumStack& st,
                                            const GpuMaterial* materials = nullptr) {
-    if (st.meta == 0ull) return kAirMediumEntry;
-#if defined(__CUDA_ARCH__)
-#pragma unroll
-#endif
-    for (int k = 0; k < kMaxMediumStackDepth; ++k) {
-        uint8_t mk = MediumStackSlotMeta(st, k);
-        if ((mk & kMediumMetaRefMask) == 0u) break;
-        if ((mk & kMediumMetaRawBit) != 0u) continue;
-        uint32_t id = st.ids[k];
-        if (materials != nullptr &&
-            static_cast<MaterialType>(materials[id].type) == MaterialType::kInterface) {
-            continue;
-        }
-        return id;
-    }
-    return kAirMediumEntry;
+    return ResolveTopDielectricMatIdImpl(st.meta, [&](int k) { return st.ids[k]; }, materials);
 }
 
 PBRT_HD float EvalDielectricEtaAtLambda(const GpuMaterial& mat, const GpuSpectralCurve* curves,
@@ -490,11 +490,8 @@ PBRT_HD MediumStack TransitionDielectricMediumStack(MediumStack stack, uint32_t 
                                                     bool entering, const GpuMaterial* materials,
                                                     const GpuMaterialExt* matExt,
                                                     uint32_t matExtCount, const GpuMedium* media) {
-    int32_t outMed = -1;
-    if (matExt != nullptr && matId < matExtCount &&
-        (materials == nullptr || (materials[matId].flags & kMatFlagHasExt) != 0u)) {
-        outMed = matExt[matId].outsideMediumId;
-    }
+    const GpuMaterialExt* ext = ResolveMaterialExt(matId, materials, matExt, matExtCount);
+    int32_t outMed = (ext != nullptr) ? ext->outsideMediumId : -1;
     if (entering) {
         if (outMed >= 0 && MediumStackHasEntry(stack, static_cast<uint32_t>(outMed), true)) {
             stack = RemoveMediumEntry(stack, static_cast<uint32_t>(outMed), true);
@@ -514,8 +511,9 @@ PBRT_HD MediumStack ResolveMediumInterfaceTransition(MediumStack stack, uint32_t
                                                      bool entering, const GpuMaterial* materials,
                                                      const GpuMaterialExt* matExt,
                                                      uint32_t matExtCount, const GpuMedium* media) {
-    int32_t inMed = -1;
-    int32_t outMed = -1;
+    const GpuMaterialExt* ext = ResolveMaterialExt(hitMatId, materials, matExt, matExtCount);
+    int32_t inMed = (ext != nullptr) ? ext->insideMediumId : -1;
+    int32_t outMed = (ext != nullptr) ? ext->outsideMediumId : -1;
     bool hasMatAtten = false;
     bool isInterfaceMat = false;
     if (materials != nullptr) {
@@ -523,14 +521,6 @@ PBRT_HD MediumStack ResolveMediumInterfaceTransition(MediumStack stack, uint32_t
             (static_cast<MaterialType>(materials[hitMatId].type) == MaterialType::kInterface);
         const Vec3f& sig = materials[hitMatId].attenuationSigma;
         hasMatAtten = (sig.x > 0.0f || sig.y > 0.0f || sig.z > 0.0f);
-        if (matExt != nullptr && hitMatId < matExtCount &&
-            (materials[hitMatId].flags & kMatFlagHasExt) != 0u) {
-            inMed = matExt[hitMatId].insideMediumId;
-            outMed = matExt[hitMatId].outsideMediumId;
-        }
-    } else if (matExt != nullptr && hitMatId < matExtCount) {
-        inMed = matExt[hitMatId].insideMediumId;
-        outMed = matExt[hitMatId].outsideMediumId;
     }
 
     if (entering) {

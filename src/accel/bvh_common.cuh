@@ -25,6 +25,75 @@ struct alignas(16) CWBVHNode {
 static_assert(sizeof(CWBVHNode) == 80, "CWBVHNode must be 80 bytes");
 static_assert(alignof(CWBVHNode) == 16, "CWBVHNode must be 16-byte aligned");
 
+PBRT_HD float DecodeCWBVHQuantScale(uint8_t biasedExp) {
+    uint32_t bits = static_cast<uint32_t>(biasedExp) << 23u;
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(bits);
+#else
+    return BitsToFloat(bits);
+#endif
+}
+
+PBRT_HD uint8_t ComputeAxisQuantExponent(float pMin, float pMax) {
+    float extent = pMax - pMin;
+    if (!(extent > 0.0f)) return 0u;
+    if (!isfinite(extent)) return 254u;
+    int exp = static_cast<int>(ceilf(log2f(extent * (1.0f / 255.0f))));
+    if (exp < -126) exp = -126;
+    if (exp > 127) exp = 127;
+    while (exp < 127) {
+        float scale = DecodeCWBVHQuantScale(static_cast<uint8_t>(exp + 127));
+        if (pMin + 255.0f * scale >= pMax) break;
+        ++exp;
+    }
+    return static_cast<uint8_t>(exp + 127);
+}
+
+PBRT_HD void QuantizeChildBounds(float parentMin, uint8_t biasedExp, float childMin, float childMax,
+                                 uint8_t& qloOut, uint8_t& qhiOut) {
+    if (biasedExp == 0u) {
+        qloOut = 0u;
+        qhiOut = 0u;
+        return;
+    }
+    float scale = DecodeCWBVHQuantScale(biasedExp);
+    float invScale = 1.0f / scale;
+    int qlo = static_cast<int>(Clamp(floorf((childMin - parentMin) * invScale), 0.0f, 255.0f));
+    int qhi = static_cast<int>(Clamp(ceilf((childMax - parentMin) * invScale), 0.0f, 255.0f));
+    while (qlo > 0 && parentMin + static_cast<float>(qlo) * scale > childMin) {
+        --qlo;
+    }
+    while (qhi < 255 && parentMin + static_cast<float>(qhi) * scale < childMax) {
+        ++qhi;
+    }
+    qloOut = static_cast<uint8_t>(qlo);
+    qhiOut = static_cast<uint8_t>(qhi);
+}
+
+PBRT_HD void SetCWBVHNodeHeaderBounds(CWBVHNode& node, const Point3f& pMin, const Point3f& pMax) {
+    node.pMin[0] = pMin.x;
+    node.pMin[1] = pMin.y;
+    node.pMin[2] = pMin.z;
+    node.e[0] = ComputeAxisQuantExponent(pMin.x, pMax.x);
+    node.e[1] = ComputeAxisQuantExponent(pMin.y, pMax.y);
+    node.e[2] = ComputeAxisQuantExponent(pMin.z, pMax.z);
+}
+
+PBRT_HD void SetCWBVHNodeHeaderBounds(CWBVHNode& node, const Bounds3f& bounds) {
+    SetCWBVHNodeHeaderBounds(node, bounds.pMin, bounds.pMax);
+}
+
+PBRT_HD void QuantizeCWBVHSlotBounds(CWBVHNode& node, int s, const Point3f& cMin,
+                                     const Point3f& cMax) {
+    QuantizeChildBounds(node.pMin[0], node.e[0], cMin.x, cMax.x, node.qloX[s], node.qhiX[s]);
+    QuantizeChildBounds(node.pMin[1], node.e[1], cMin.y, cMax.y, node.qloY[s], node.qhiY[s]);
+    QuantizeChildBounds(node.pMin[2], node.e[2], cMin.z, cMax.z, node.qloZ[s], node.qhiZ[s]);
+}
+
+PBRT_HD void QuantizeCWBVHSlotBounds(CWBVHNode& node, int s, const Bounds3f& cb) {
+    QuantizeCWBVHSlotBounds(node, s, cb.pMin, cb.pMax);
+}
+
 enum TriGeomFlags : uint32_t {
     kTriFlagNone = 0u,
     kTriFlagAlphaMask = 1u << 0,

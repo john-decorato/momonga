@@ -20,46 +20,6 @@ constexpr uint32_t kGpuBvhBlockSize = kBoundsReduceBlockSize;
 constexpr uint32_t kCollapseBlockSize = 128u;
 constexpr int kPlocSearchRadius = 8;
 
-PBRT_D uint8_t ComputeAxisQuantExponentDev(float pMin, float pMax) {
-    float extent = pMax - pMin;
-    if (!(extent > 0.0f)) return 0u;
-    int exp = static_cast<int>(ceilf(log2f(extent * (1.0f / 255.0f))));
-    if (exp < -126) exp = -126;
-    if (exp > 127) exp = 127;
-    while (exp < 127) {
-        uint32_t bits = static_cast<uint32_t>(exp + 127) << 23u;
-        float scale = __uint_as_float(bits);
-        if (pMin + 255.0f * scale >= pMax) break;
-        ++exp;
-    }
-    return static_cast<uint8_t>(exp + 127);
-}
-
-PBRT_D void QuantizeChildBoundsDev(float parentMin, uint8_t biasedExp, float childMin,
-                                   float childMax, uint8_t* qloOut, uint8_t* qhiOut) {
-    if (biasedExp == 0u) {
-        *qloOut = 0u;
-        *qhiOut = 0u;
-        return;
-    }
-    float scale = __uint_as_float(static_cast<uint32_t>(biasedExp) << 23u);
-    float invScale = 1.0f / scale;
-    int qlo = static_cast<int>(floorf((childMin - parentMin) * invScale));
-    int qhi = static_cast<int>(ceilf((childMax - parentMin) * invScale));
-    if (qlo < 0) qlo = 0;
-    if (qlo > 255) qlo = 255;
-    if (qhi < 0) qhi = 0;
-    if (qhi > 255) qhi = 255;
-    while (qlo > 0 && parentMin + static_cast<float>(qlo) * scale > childMin) {
-        --qlo;
-    }
-    while (qhi < 255 && parentMin + static_cast<float>(qhi) * scale < childMax) {
-        ++qhi;
-    }
-    *qloOut = static_cast<uint8_t>(qlo);
-    *qhiOut = static_cast<uint8_t>(qhi);
-}
-
 PBRT_D uint32_t ExpandBits10Dev(uint32_t v) {
     v = (v * 0x00010001u) & 0xFF0000FFu;
     v = (v * 0x00000101u) & 0x0F00F00Fu;
@@ -183,12 +143,8 @@ __global__ __launch_bounds__(256, 2) void RefitCWBVHBottomUpKernel(
             pMax = Max4Dev(pMax, sMax);
         }
 
-        node.pMin[0] = pMin.x;
-        node.pMin[1] = pMin.y;
-        node.pMin[2] = pMin.z;
-        node.e[0] = ComputeAxisQuantExponentDev(pMin.x, pMax.x);
-        node.e[1] = ComputeAxisQuantExponentDev(pMin.y, pMax.y);
-        node.e[2] = ComputeAxisQuantExponentDev(pMin.z, pMax.z);
+        SetCWBVHNodeHeaderBounds(node, Point3f(pMin.x, pMin.y, pMin.z),
+                                 Point3f(pMax.x, pMax.y, pMax.z));
 
         intRank = 0u;
 #pragma unroll
@@ -207,12 +163,8 @@ __global__ __launch_bounds__(256, 2) void RefitCWBVHBottomUpKernel(
                 sMin = slotBMin[slotIdx];
                 sMax = slotBMax[slotIdx];
             }
-            QuantizeChildBoundsDev(node.pMin[0], node.e[0], sMin.x, sMax.x, &node.qloX[s],
-                                   &node.qhiX[s]);
-            QuantizeChildBoundsDev(node.pMin[1], node.e[1], sMin.y, sMax.y, &node.qloY[s],
-                                   &node.qhiY[s]);
-            QuantizeChildBoundsDev(node.pMin[2], node.e[2], sMin.z, sMax.z, &node.qloZ[s],
-                                   &node.qhiZ[s]);
+            QuantizeCWBVHSlotBounds(node, s, Point3f(sMin.x, sMin.y, sMin.z),
+                                    Point3f(sMax.x, sMax.y, sMax.z));
         }
 
         nodes[cur] = node;
@@ -643,12 +595,8 @@ __global__ __launch_bounds__(128, 4) void CollapseCWBVH8LevelKernel(
     }
 
     CWBVHNode node{};
-    node.pMin[0] = nodeMin.x;
-    node.pMin[1] = nodeMin.y;
-    node.pMin[2] = nodeMin.z;
-    node.e[0] = ComputeAxisQuantExponentDev(nodeMin.x, nodeMax.x);
-    node.e[1] = ComputeAxisQuantExponentDev(nodeMin.y, nodeMax.y);
-    node.e[2] = ComputeAxisQuantExponentDev(nodeMin.z, nodeMax.z);
+    SetCWBVHNodeHeaderBounds(node, Point3f(nodeMin.x, nodeMin.y, nodeMin.z),
+                             Point3f(nodeMax.x, nodeMax.y, nodeMax.z));
     node.imask = imask;
     node.childBaseIdx = childBase;
     node.triBaseIdx = triBase;
@@ -672,12 +620,8 @@ __global__ __launch_bounds__(128, 4) void CollapseCWBVH8LevelKernel(
         uint32_t cn = chBin[c];
         float4 cMin = binBMin[cn];
         float4 cMax = binBMax[cn];
-        QuantizeChildBoundsDev(node.pMin[0], node.e[0], cMin.x, cMax.x, &node.qloX[s],
-                               &node.qhiX[s]);
-        QuantizeChildBoundsDev(node.pMin[1], node.e[1], cMin.y, cMax.y, &node.qloY[s],
-                               &node.qhiY[s]);
-        QuantizeChildBoundsDev(node.pMin[2], node.e[2], cMin.z, cMax.z, &node.qloZ[s],
-                               &node.qhiZ[s]);
+        QuantizeCWBVHSlotBounds(node, s, Point3f(cMin.x, cMin.y, cMin.z),
+                                Point3f(cMax.x, cMax.y, cMax.z));
 
         if (binSubtreeTris[cn] <= 3u) {
             uint32_t slotOff = primOff;

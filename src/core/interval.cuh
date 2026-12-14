@@ -279,16 +279,10 @@ struct EFloat {
     float high = 0.0f;
 
     EFloat() = default;
-    PBRT_HD EFloat(float val, float err = 0.0f) : v(val) {
-        if (err == 0.0f) {
-            low = val;
-            high = val;
-        } else {
-            float e = fabsf(err);
-            low = SubRoundDown(val, e);
-            high = AddRoundUp(val, e);
-        }
-    }
+    PBRT_HD EFloat(float val, const Interval& iv)
+        : v(val), low(fminf(iv.low, val)), high(fmaxf(iv.high, val)) {}
+    PBRT_HD EFloat(float val, float err = 0.0f)
+        : EFloat(val, Interval::FromValueAndError(val, err)) {}
     PBRT_HD EFloat(float val, float lo, float hi)
         : v(val), low(fminf(lo, val)), high(fmaxf(hi, val)) {}
 
@@ -300,7 +294,7 @@ struct EFloat {
     PBRT_HD float UpperBound() const { return high; }
     PBRT_HD Interval ToInterval() const { return Interval(low, high); }
 
-    PBRT_HD EFloat operator-() const { return EFloat(-v, -high, -low); }
+    PBRT_HD EFloat operator-() const { return EFloat(-v, -ToInterval()); }
 
     PBRT_HD EFloat& operator+=(const EFloat& o);
     PBRT_HD EFloat& operator-=(const EFloat& o);
@@ -314,40 +308,20 @@ struct EFloat {
 };
 
 PBRT_HD EFloat operator+(const EFloat& a, const EFloat& b) {
-    return EFloat(a.v + b.v, AddRoundDown(a.low, b.low), AddRoundUp(a.high, b.high));
+    return EFloat(a.v + b.v, a.ToInterval() + b.ToInterval());
 }
 
 PBRT_HD EFloat operator-(const EFloat& a, const EFloat& b) {
-    return EFloat(a.v - b.v, SubRoundDown(a.low, b.high), SubRoundUp(a.high, b.low));
+    return EFloat(a.v - b.v, a.ToInterval() - b.ToInterval());
 }
 
 PBRT_HD EFloat operator*(const EFloat& a, const EFloat& b) {
-    float lp0 = MulRoundDown(a.low, b.low);
-    float lp1 = MulRoundDown(a.high, b.low);
-    float lp2 = MulRoundDown(a.low, b.high);
-    float lp3 = MulRoundDown(a.high, b.high);
-    float hp0 = MulRoundUp(a.low, b.low);
-    float hp1 = MulRoundUp(a.high, b.low);
-    float hp2 = MulRoundUp(a.low, b.high);
-    float hp3 = MulRoundUp(a.high, b.high);
-    return EFloat(a.v * b.v, fminf(fminf(lp0, lp1), fminf(lp2, lp3)),
-                  fmaxf(fmaxf(hp0, hp1), fmaxf(hp2, hp3)));
+    return EFloat(a.v * b.v, a.ToInterval() * b.ToInterval());
 }
 
 PBRT_HD EFloat operator/(const EFloat& a, const EFloat& b) {
-    if (b.low <= 0.0f && b.high >= 0.0f) {
-        return EFloat((b.v != 0.0f) ? (a.v / b.v) : 0.0f, -kInfinity, kInfinity);
-    }
-    float lq0 = DivRoundDown(a.low, b.low);
-    float lq1 = DivRoundDown(a.high, b.low);
-    float lq2 = DivRoundDown(a.low, b.high);
-    float lq3 = DivRoundDown(a.high, b.high);
-    float hq0 = DivRoundUp(a.low, b.low);
-    float hq1 = DivRoundUp(a.high, b.low);
-    float hq2 = DivRoundUp(a.low, b.high);
-    float hq3 = DivRoundUp(a.high, b.high);
-    return EFloat(a.v / b.v, fminf(fminf(lq0, lq1), fminf(lq2, lq3)),
-                  fmaxf(fmaxf(hq0, hq1), fmaxf(hq2, hq3)));
+    float q = (b.v != 0.0f) ? (a.v / b.v) : 0.0f;
+    return EFloat(q, a.ToInterval() / b.ToInterval());
 }
 
 PBRT_HD EFloat& EFloat::operator+=(const EFloat& o) {
@@ -371,16 +345,12 @@ PBRT_HD EFloat& EFloat::operator/=(const EFloat& o) {
 }
 
 PBRT_HD EFloat Abs(const EFloat& ef) {
-    if (ef.low >= 0.0f) return ef;
-    if (ef.high <= 0.0f) return EFloat(-ef.v, -ef.high, -ef.low);
-    return EFloat(fabsf(ef.v), 0.0f, fmaxf(-ef.low, ef.high));
+    return EFloat(fabsf(ef.v), Abs(ef.ToInterval()));
 }
 
 PBRT_HD EFloat Sqrt(const EFloat& ef) {
     float v = isnan(ef.v) ? ef.v : sqrtf(fmaxf(0.0f, ef.v));
-    float lo = isnan(ef.low) ? ef.low : SqrtRoundDown(fmaxf(0.0f, ef.low));
-    float hi = isnan(ef.high) ? ef.high : SqrtRoundUp(fmaxf(0.0f, ef.high));
-    return EFloat(v, lo, hi);
+    return EFloat(v, Sqrt(ef.ToInterval()));
 }
 
 PBRT_HD bool Quadratic(const EFloat& a, const EFloat& b, const EFloat& c, EFloat* t0, EFloat* t1) {
@@ -388,8 +358,8 @@ PBRT_HD bool Quadratic(const EFloat& a, const EFloat& b, const EFloat& c, EFloat
         isnan(b.high) || isnan(c.v) || isnan(c.low) || isnan(c.high)) {
         return false;
     }
-    if (a.v == 0.0f && a.low == 0.0f && a.high == 0.0f) {
-        if (b.low <= 0.0f && b.high >= 0.0f) return false;
+    if (a.v == 0.0f && a.ToInterval().Exactly(0.0f)) {
+        if (b.ToInterval().InRange(0.0f)) return false;
         EFloat t = -c / b;
         *t0 = t;
         *t1 = t;
@@ -403,15 +373,15 @@ PBRT_HD bool Quadratic(const EFloat& a, const EFloat& b, const EFloat& c, EFloat
     if (!(discrimD >= 0.0)) return false;                         // gpu-lint: allow-fp64
     double rootDiscrimD = sqrt(discrimD);                         // gpu-lint: allow-fp64
     float rootVal = static_cast<float>(rootDiscrimD);
-    float rootErr = kMachineEpsilon * rootVal;
-    float rootLo = fminf(SqrtRoundDown(fmaxf(0.0f, discrimEf.low)), SubRoundDown(rootVal, rootErr));
-    float rootHi = fmaxf(SqrtRoundUp(fmaxf(0.0f, discrimEf.high)), AddRoundUp(rootVal, rootErr));
-    EFloat rootDiscrim(rootVal, fmaxf(0.0f, rootLo), rootHi);
+    Interval rootIv = Sqrt(discrimEf.ToInterval());
+    Interval errIv = Interval::FromValueAndError(rootVal, kMachineEpsilon * rootVal);
+    EFloat rootDiscrim(rootVal, fmaxf(0.0f, fminf(rootIv.low, errIv.low)),
+                       fmaxf(rootIv.high, errIv.high));
     EFloat q =
         (b.v < 0.0f) ? (EFloat(-0.5f) * (b - rootDiscrim)) : (EFloat(-0.5f) * (b + rootDiscrim));
     EFloat r0;
     EFloat r1;
-    if (q.low <= 0.0f && q.high >= 0.0f) {
+    if (q.ToInterval().InRange(0.0f)) {
         EFloat twoA = EFloat(2.0f) * a;
         r0 = (-b - rootDiscrim) / twoA;
         r1 = (-b + rootDiscrim) / twoA;

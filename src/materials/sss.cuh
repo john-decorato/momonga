@@ -167,57 +167,38 @@ PBRT_HD SssDistanceSample SampleSssDistanceMIS(const float4& sigmaT4, const floa
     float sigSamp = useGuided ? pickComp(sigG4, ch) : pickComp(sigmaT4, ch);
     float ts = -logf(fmaxf(1e-7f, 1.0f - Clamp(uDist, 0.0f, 0.999999f))) / fmaxf(1e-5f, sigSamp);
 
-    if (ts < hitT) {
-        out.t = ts;
-        out.scattered = true;
+    bool scattered = (ts < hitT);
+    float tEval = scattered ? ts : hitT;
+    out.t = tEval;
+    out.scattered = scattered;
 
-        float tr0 = expf(-sigmaT4.x * ts);
-        float tr1 = (activeChannels > 1) ? expf(-sigmaT4.y * ts) : 0.0f;
-        float tr2 = (activeChannels > 2) ? expf(-sigmaT4.z * ts) : 0.0f;
-        float tr3 = (activeChannels > 3) ? expf(-sigmaT4.w * ts) : 0.0f;
+    float tr0 = expf(-sigmaT4.x * tEval);
+    float tr1 = (activeChannels > 1) ? expf(-sigmaT4.y * tEval) : 0.0f;
+    float tr2 = (activeChannels > 2) ? expf(-sigmaT4.z * tEval) : 0.0f;
+    float tr3 = (activeChannels > 3) ? expf(-sigmaT4.w * tEval) : 0.0f;
 
-        float pStd = p0 * sigmaT4.x * tr0 + p1 * sigmaT4.y * tr1 + p2 * sigmaT4.z * tr2 +
-                     p3 * sigmaT4.w * tr3;
+    float stdMix = scattered ? (p0 * sigmaT4.x * tr0 + p1 * sigmaT4.y * tr1 + p2 * sigmaT4.z * tr2 +
+                                p3 * sigmaT4.w * tr3)
+                             : (p0 * tr0 + p1 * tr1 + p2 * tr2 + p3 * tr3);
 
-        float pMix = pStd;
-        if (wD > 0.0f) {
-            float g0 = expf(-sigG4.x * ts);
-            float g1 = (activeChannels > 1) ? expf(-sigG4.y * ts) : 0.0f;
-            float g2 = (activeChannels > 2) ? expf(-sigG4.z * ts) : 0.0f;
-            float g3 = (activeChannels > 3) ? expf(-sigG4.w * ts) : 0.0f;
-            float pDw =
-                p0 * sigG4.x * g0 + p1 * sigG4.y * g1 + p2 * sigG4.z * g2 + p3 * sigG4.w * g3;
-            pMix = wD * pDw + (1.0f - wD) * pStd;
-        }
-        float invPdf = (pMix > 1e-18f) ? (1.0f / pMix) : 0.0f;
-        out.weight4 = Vec4f(sigmaS4.x * tr0 * invPdf,
-                            (activeChannels > 1) ? (sigmaS4.y * tr1 * invPdf) : 0.0f,
-                            (activeChannels > 2) ? (sigmaS4.z * tr2 * invPdf) : 0.0f,
-                            (activeChannels > 3) ? (sigmaS4.w * tr3 * invPdf) : 0.0f);
-    } else {
-        out.t = hitT;
-        out.scattered = false;
-
-        float tr0 = expf(-sigmaT4.x * hitT);
-        float tr1 = (activeChannels > 1) ? expf(-sigmaT4.y * hitT) : 0.0f;
-        float tr2 = (activeChannels > 2) ? expf(-sigmaT4.z * hitT) : 0.0f;
-        float tr3 = (activeChannels > 3) ? expf(-sigmaT4.w * hitT) : 0.0f;
-
-        float sStd = p0 * tr0 + p1 * tr1 + p2 * tr2 + p3 * tr3;
-        float sMix = sStd;
-        if (wD > 0.0f) {
-            float g0 = expf(-sigG4.x * hitT);
-            float g1 = (activeChannels > 1) ? expf(-sigG4.y * hitT) : 0.0f;
-            float g2 = (activeChannels > 2) ? expf(-sigG4.z * hitT) : 0.0f;
-            float g3 = (activeChannels > 3) ? expf(-sigG4.w * hitT) : 0.0f;
-            float sDw = p0 * g0 + p1 * g1 + p2 * g2 + p3 * g3;
-            sMix = wD * sDw + (1.0f - wD) * sStd;
-        }
-        float invSurv = (sMix > 1e-18f) ? (1.0f / sMix) : 0.0f;
-        out.weight4 = Vec4f(tr0 * invSurv, (activeChannels > 1) ? (tr1 * invSurv) : 0.0f,
-                            (activeChannels > 2) ? (tr2 * invSurv) : 0.0f,
-                            (activeChannels > 3) ? (tr3 * invSurv) : 0.0f);
+    float mix = stdMix;
+    if (wD > 0.0f) {
+        float g0 = expf(-sigG4.x * tEval);
+        float g1 = (activeChannels > 1) ? expf(-sigG4.y * tEval) : 0.0f;
+        float g2 = (activeChannels > 2) ? expf(-sigG4.z * tEval) : 0.0f;
+        float g3 = (activeChannels > 3) ? expf(-sigG4.w * tEval) : 0.0f;
+        float dwMix =
+            scattered
+                ? (p0 * sigG4.x * g0 + p1 * sigG4.y * g1 + p2 * sigG4.z * g2 + p3 * sigG4.w * g3)
+                : (p0 * g0 + p1 * g1 + p2 * g2 + p3 * g3);
+        mix = wD * dwMix + (1.0f - wD) * stdMix;
     }
+    float invNorm = (mix > 1e-18f) ? (1.0f / mix) : 0.0f;
+    out.weight4 =
+        Vec4f((scattered ? sigmaS4.x : 1.0f) * tr0 * invNorm,
+              (activeChannels > 1) ? ((scattered ? sigmaS4.y : 1.0f) * tr1 * invNorm) : 0.0f,
+              (activeChannels > 2) ? ((scattered ? sigmaS4.z : 1.0f) * tr2 * invNorm) : 0.0f,
+              (activeChannels > 3) ? ((scattered ? sigmaS4.w : 1.0f) * tr3 * invNorm) : 0.0f);
     return out;
 }
 
@@ -346,29 +327,17 @@ PBRT_HD SssBoundarySample SampleSssBoundary(const Vec3f& woLocal, float roughU, 
     bool isSmooth = (roughU < 0.005f && roughV < 0.005f);
     if (isSmooth) {
         float F = FresnelDielectric(woLocal.z, etaI, etaT);
-        if (uChoice < F) {
-            s.wiLocal = Vec3f(-woLocal.x, -woLocal.y, woLocal.z);
-            s.weight = 1.0f;
-            s.pdf = 1.0f;
-            s.isTransmission = false;
-            s.isDelta = true;
-            s.valid = true;
-            return s;
-        }
         Vec3f wt;
-        if (!Refract(woLocal, Normal3f(0.0f, 0.0f, 1.0f), etaI / etaT, &wt)) {
+        if (uChoice < F || !Refract(woLocal, Normal3f(0.0f, 0.0f, 1.0f), etaI / etaT, &wt)) {
             s.wiLocal = Vec3f(-woLocal.x, -woLocal.y, woLocal.z);
             s.weight = 1.0f;
-            s.pdf = 1.0f;
             s.isTransmission = false;
-            s.isDelta = true;
-            s.valid = true;
-            return s;
+        } else {
+            s.wiLocal = Normalize(wt);
+            s.weight = (etaI * etaI) / fmaxf(1e-6f, etaT * etaT);
+            s.isTransmission = true;
         }
-        s.wiLocal = Normalize(wt);
-        s.weight = (etaI * etaI) / fmaxf(1e-6f, etaT * etaT);
         s.pdf = 1.0f;
-        s.isTransmission = true;
         s.isDelta = true;
         s.valid = true;
         return s;

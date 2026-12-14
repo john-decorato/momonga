@@ -178,6 +178,27 @@ PBRT_HD Vec3f AgxDefaultContrastApprox(Vec3f x) {
            0.1191f * x - Vec3f(0.00232f);
 }
 
+namespace color_detail {
+
+inline constexpr Mat3f kBradford{{0.89510000f, 0.26640000f, -0.16140000f, -0.75020000f, 1.71350000f,
+                                  0.03670000f, 0.03890000f, -0.06850000f, 1.02960000f}};
+inline constexpr Mat3f kBradfordInv{{0.98699291f, -0.14705426f, 0.15996265f, 0.43230527f,
+                                     0.51836027f, 0.04929123f, -0.00852866f, 0.04004282f,
+                                     0.96848670f}};
+
+PBRT_HD Vec3f ApplyRec709Saturation(Vec3f c, float sat) {
+    float luma = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+    return Vec3f(luma) + sat * (c - Vec3f(luma));
+}
+
+PBRT_HD Vec3f SanitizeFiniteVec3(Vec3f c) {
+    if (IsFinite(c)) return c;
+    return Vec3f(isfinite(c.x) ? c.x : 0.0f, isfinite(c.y) ? c.y : 0.0f,
+                 isfinite(c.z) ? c.z : 0.0f);
+}
+
+} // namespace color_detail
+
 PBRT_HD Vec3f ApplyAgXLook(Vec3f sig, AgXLook look) {
     if (look == AgXLook::kNone) {
         return sig;
@@ -195,26 +216,31 @@ PBRT_HD Vec3f ApplyAgXLook(Vec3f sig, AgXLook look) {
     }
     Vec3f v = Max(sig * slope, Vec3f(0.0f));
     v = Vec3f(powf(v.x, power.x), powf(v.y, power.y), powf(v.z, power.z));
-    float luma = 0.2126f * v.x + 0.7152f * v.y + 0.0722f * v.z;
-    return Vec3f(luma) + sat * (v - Vec3f(luma));
+    return color_detail::ApplyRec709Saturation(v, sat);
+}
+
+PBRT_HD float EncodeLutCoordinate(float v, float domainMin, float domainMax, LutShaperMode mode) {
+    float invSpan = 1.0f / fmaxf(1e-6f, domainMax - domainMin);
+    if (mode == LutShaperMode::kLog2Ev) {
+        float ev = log2f(fmaxf(v, 1e-10f));
+        return Clamp((ev - domainMin) * invSpan, 0.0f, 1.0f);
+    }
+    return Clamp((v - domainMin) * invSpan, 0.0f, 1.0f);
 }
 
 PBRT_HD Vec3f EvalAgXTonemap(Vec3f c, AgXLook look = AgXLook::kNone) {
-    Vec3f v = Max(c, Vec3f(0.0f));
-    Vec3f inset(0.84247906f * v.x + 0.07843360f * v.y + 0.07922375f * v.z,
-                0.04232824f * v.x + 0.87846864f * v.y + 0.07916613f * v.z,
-                0.04237565f * v.x + 0.07843360f * v.y + 0.87914297f * v.z);
+    constexpr Mat3f kAgXInset{{0.84247906f, 0.07843360f, 0.07922375f, 0.04232824f, 0.87846864f,
+                               0.07916613f, 0.04237565f, 0.07843360f, 0.87914297f}};
+    constexpr Mat3f kAgXOutset{{1.19687900f, -0.09802088f, -0.09902974f, -0.05289685f, 1.15190313f,
+                                -0.09896118f, -0.05297164f, -0.09804345f, 1.15107367f}};
+    Vec3f inset = MulMat3f(kAgXInset, Max(c, Vec3f(0.0f)));
     constexpr float kMinEv = -12.47393f;
     constexpr float kMaxEv = 4.026069f;
-    Vec3f logV(Clamp((log2f(fmaxf(1e-10f, inset.x)) - kMinEv) / (kMaxEv - kMinEv), 0.0f, 1.0f),
-               Clamp((log2f(fmaxf(1e-10f, inset.y)) - kMinEv) / (kMaxEv - kMinEv), 0.0f, 1.0f),
-               Clamp((log2f(fmaxf(1e-10f, inset.z)) - kMinEv) / (kMaxEv - kMinEv), 0.0f, 1.0f));
-    Vec3f sig = AgxDefaultContrastApprox(logV);
-    sig = ApplyAgXLook(sig, look);
-    Vec3f outset(1.19687900f * sig.x - 0.09802088f * sig.y - 0.09902974f * sig.z,
-                 -0.05289685f * sig.x + 1.15190313f * sig.y - 0.09896118f * sig.z,
-                 -0.05297164f * sig.x - 0.09804345f * sig.y + 1.15107367f * sig.z);
-    outset = ClampVec(outset, 0.0f, 1.0f);
+    Vec3f logV(EncodeLutCoordinate(inset.x, kMinEv, kMaxEv, LutShaperMode::kLog2Ev),
+               EncodeLutCoordinate(inset.y, kMinEv, kMaxEv, LutShaperMode::kLog2Ev),
+               EncodeLutCoordinate(inset.z, kMinEv, kMaxEv, LutShaperMode::kLog2Ev));
+    Vec3f sig = ApplyAgXLook(AgxDefaultContrastApprox(logV), look);
+    Vec3f outset = ClampVec(MulMat3f(kAgXOutset, sig), 0.0f, 1.0f);
     return Vec3f(powf(outset.x, 2.2f), powf(outset.y, 2.2f), powf(outset.z, 2.2f));
 }
 
@@ -364,19 +390,13 @@ struct RGBColorSpace {
     PBRT_HD Vec3f ConvertRGBTo(Vec3f rgb, const RGBColorSpace& dst) const {
         Vec3f xyz = ToXYZ(rgb);
         if (fabsf(w.x - dst.w.x) > 1e-6f || fabsf(w.y - dst.w.y) > 1e-6f) {
-            constexpr Mat3f kBradford{{0.89510000f, 0.26640000f, -0.16140000f, -0.75020000f,
-                                       1.71350000f, 0.03670000f, 0.03890000f, -0.06850000f,
-                                       1.02960000f}};
-            constexpr Mat3f kBradfordInv{{0.98699291f, -0.14705426f, 0.15996265f, 0.43230527f,
-                                          0.51836027f, 0.04929123f, -0.00852866f, 0.04004282f,
-                                          0.96848670f}};
-            Vec3f lmsSrc = MulMat3f(kBradford, color_detail::CieXYToXYZ(w));
-            Vec3f lmsDst = MulMat3f(kBradford, color_detail::CieXYToXYZ(dst.w));
-            Vec3f lms = MulMat3f(kBradford, xyz);
+            Vec3f lmsSrc = MulMat3f(color_detail::kBradford, color_detail::CieXYToXYZ(w));
+            Vec3f lmsDst = MulMat3f(color_detail::kBradford, color_detail::CieXYToXYZ(dst.w));
+            Vec3f lms = MulMat3f(color_detail::kBradford, xyz);
             lms.x *= lmsDst.x / fmaxf(1e-6f, lmsSrc.x);
             lms.y *= lmsDst.y / fmaxf(1e-6f, lmsSrc.y);
             lms.z *= lmsDst.z / fmaxf(1e-6f, lmsSrc.z);
-            xyz = MulMat3f(kBradfordInv, lms);
+            xyz = MulMat3f(color_detail::kBradfordInv, lms);
         }
         return dst.FromXYZ(xyz);
     }
@@ -395,32 +415,25 @@ PBRT_HD Mat3f BuildWhiteBalanceMatrix(float tempK, float tint) {
                                 0.07219232f, 0.01933082f, 0.11919478f, 0.95053215f}};
     constexpr Mat3f kXYZToSRGB{{3.24096994f, -1.53738318f, -0.49861076f, -0.96924364f, 1.87596750f,
                                 0.04155506f, 0.05563008f, -0.20397696f, 1.05697151f}};
-    constexpr Mat3f kBradford{{0.89510000f, 0.26640000f, -0.16140000f, -0.75020000f, 1.71350000f,
-                               0.03670000f, 0.03890000f, -0.06850000f, 1.02960000f}};
-    constexpr Mat3f kBradfordInv{{0.98699291f, -0.14705426f, 0.15996265f, 0.43230527f, 0.51836027f,
-                                  0.04929123f, -0.00852866f, 0.04004282f, 0.96848670f}};
 
     Vec3f refXYZ = color_detail::CieXYToXYZ(color_detail::PlanckianTempToCieXY(6500.0f));
     Vec3f srcXYZ = color_detail::CieXYToXYZ(color_detail::TempTintToCieXY(tempK, tint));
-    Vec3f lmsRef = MulMat3f(kBradford, refXYZ);
-    Vec3f lmsSrc = MulMat3f(kBradford, srcXYZ);
+    Vec3f lmsRef = MulMat3f(color_detail::kBradford, refXYZ);
+    Vec3f lmsSrc = MulMat3f(color_detail::kBradford, srcXYZ);
 
     float sx = Clamp(lmsRef.x / fmaxf(0.05f, lmsSrc.x), 0.1f, 10.0f);
     float sy = Clamp(lmsRef.y / fmaxf(0.05f, lmsSrc.y), 0.1f, 10.0f);
     float sz = Clamp(lmsRef.z / fmaxf(0.05f, lmsSrc.z), 0.1f, 10.0f);
     Mat3f diag{{sx, 0.0f, 0.0f, 0.0f, sy, 0.0f, 0.0f, 0.0f, sz}};
 
-    Mat3f adaptXYZ = MulMat3f(kBradfordInv, MulMat3f(diag, kBradford));
+    Mat3f adaptXYZ = MulMat3f(color_detail::kBradfordInv, MulMat3f(diag, color_detail::kBradford));
     return MulMat3f(kXYZToSRGB, MulMat3f(adaptXYZ, kSRGBToXYZ));
 }
 
 PBRT_HD Vec3f ApplyColorGrading(Vec3f c, const Mat3f& wbMat, bool applyWb, float contrast,
                                 float saturation, Vec3f lift, Vec3f gamma, Vec3f gain,
                                 float hueShiftDeg) {
-    if (!IsFinite(c)) {
-        c = Vec3f(isfinite(c.x) ? c.x : 0.0f, isfinite(c.y) ? c.y : 0.0f,
-                  isfinite(c.z) ? c.z : 0.0f);
-    }
+    c = color_detail::SanitizeFiniteVec3(c);
     if (applyWb) {
         c = MulMat3f(wbMat, c);
     }
@@ -456,24 +469,10 @@ PBRT_HD Vec3f ApplyColorGrading(Vec3f c, const Mat3f& wbMat, bool applyWb, float
     }
 
     if (fabsf(saturation - 1.0f) > 1e-5f) {
-        float luma = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
-        c = Vec3f(luma) + saturation * (c - Vec3f(luma));
+        c = color_detail::ApplyRec709Saturation(c, saturation);
     }
 
-    if (!IsFinite(c)) {
-        c = Vec3f(isfinite(c.x) ? c.x : 0.0f, isfinite(c.y) ? c.y : 0.0f,
-                  isfinite(c.z) ? c.z : 0.0f);
-    }
-    return Max(c, Vec3f(0.0f));
-}
-
-PBRT_HD float EncodeLutCoordinate(float v, float domainMin, float domainMax, LutShaperMode mode) {
-    float invSpan = 1.0f / fmaxf(1e-6f, domainMax - domainMin);
-    if (mode == LutShaperMode::kLog2Ev) {
-        float ev = log2f(fmaxf(v, 1e-10f));
-        return Clamp((ev - domainMin) * invSpan, 0.0f, 1.0f);
-    }
-    return Clamp((v - domainMin) * invSpan, 0.0f, 1.0f);
+    return Max(color_detail::SanitizeFiniteVec3(c), Vec3f(0.0f));
 }
 
 PBRT_HD float DecodeLutCoordinate(float u, float domainMin, float domainMax, LutShaperMode mode) {

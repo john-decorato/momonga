@@ -251,13 +251,8 @@ PBRT_HD bool LookupRgb2SpecCoeffs(const float* lut, const Vec3f& rgbIn, Vec3f* o
     return true;
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    float
-    EvalRgbSpectrum(const Vec3f& rgb, float lambdaNm, const float* lut = nullptr) {
+PBRT_HD_NOINLINE float EvalRgbSpectrum(const Vec3f& rgb, float lambdaNm,
+                                       const float* lut = nullptr) {
     Vec3f coeffs(0.0f);
     float scale = 0.0f;
     if (LookupRgb2SpecCoeffs(lut, rgb, &coeffs, &scale)) {
@@ -267,13 +262,8 @@ inline
     return EvalFallbackGaussianRgbSpectrum(rgb, lambdaNm);
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    float4
-    EvalRgbSpectrum4(const float* lut, const Vec3f& rgb, const float lambda[4]) {
+PBRT_HD_NOINLINE float4 EvalRgbSpectrum4(const float* lut, const Vec3f& rgb,
+                                         const float lambda[4]) {
     Vec3f coeffs(0.0f);
     float scale = 0.0f;
     if (LookupRgb2SpecCoeffs(lut, rgb, &coeffs, &scale)) {
@@ -316,14 +306,8 @@ PBRT_HD float SellmeierIOR(float B0, float C0, float B1, float C1, float B2, flo
     return sqrtf(fmaxf(1.02f, 1.0f + sum));
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    float
-    EvalSpectralCurve(const GpuSpectralCurve* curves, uint32_t curveCount, const float2* samples,
-                      int32_t curveId, float lambdaNm) {
+PBRT_HD_NOINLINE float EvalSpectralCurve(const GpuSpectralCurve* curves, uint32_t curveCount,
+                                         const float2* samples, int32_t curveId, float lambdaNm) {
     if (curves == nullptr || curveId < 0 || static_cast<uint32_t>(curveId) >= curveCount) {
         return 0.0f;
     }
@@ -362,13 +346,7 @@ inline
     return Lerp(t, p0.y, p1.y);
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    Vec3f
-    SpectralSampleToLinearRGB(float val, float lambdaNm) {
+PBRT_HD_NOINLINE Vec3f SpectralSampleToLinearRGB(float val, float lambdaNm) {
     if (val <= 0.0f || lambdaNm < kLambdaMin || lambdaNm > kLambdaMax) return Vec3f(0.0f);
     Vec3f cie = EvalCieXYZ(lambdaNm);
     Vec3f xyz(cie.x * (kCieNormX * val), cie.y * (kCieNormY * val), cie.z * (kCieNormZ * val));
@@ -541,14 +519,8 @@ PBRT_HD float EvalThinFilmAirySpectralImpl(float cosTheta1, float eta1, float et
 }
 
 // Exact monochromatic polarized Airy thin-film reflectance at lambdaNm (noinline boundary)
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    float
-    EvalThinFilmAirySpectral(float cosTheta1, float eta1, float eta2, float eta3, float k3,
-                             float thicknessNm, float lambdaNm) {
+PBRT_HD_NOINLINE float EvalThinFilmAirySpectral(float cosTheta1, float eta1, float eta2, float eta3,
+                                                float k3, float thicknessNm, float lambdaNm) {
     return EvalThinFilmAirySpectralImpl(cosTheta1, eta1, eta2, eta3, k3, thicknessNm, lambdaNm);
 }
 
