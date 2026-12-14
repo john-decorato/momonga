@@ -167,6 +167,22 @@ PBRT_HD bool IsLeafBottomPureDelta(const GpuMaterial& botMat) {
     return false;
 }
 
+struct LayeredBottomGlassEtas {
+    float etaI;
+    float etaT;
+    bool entering;
+    bool matched;
+};
+
+PBRT_HD LayeredBottomGlassEtas ResolveLayeredBottomGlassEtas(const GpuMaterial& botMat, float woZ,
+                                                             float etaIn) {
+    bool entering = (woZ > 0.0f);
+    float bEta = fmaxf(1.0f, botMat.eta);
+    float bEtaI = entering ? etaIn : bEta;
+    float bEtaT = entering ? bEta : etaIn;
+    return LayeredBottomGlassEtas{bEtaI, bEtaT, entering, fabsf(bEtaI - bEtaT) <= 1e-4f};
+}
+
 PBRT_HD_NOINLINE float4 EvalLeafBottomBSDFPacked(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
                                                  float eta2) {
     const GpuMaterial& botMat = *ctx->botMat;
@@ -177,35 +193,26 @@ PBRT_HD_NOINLINE float4 EvalLeafBottomBSDFPacked(const LayeredEvalCtx* ctx, Vec3
     float pdf = 0.0f;
     Vec3f f(0.0f);
     if (bType == MaterialType::kGlass) {
-        bool entering = (wo.z > 0.0f);
-        float bEta = fmaxf(1.0f, botMat.eta);
-        float bEtaI = entering ? eta2 : bEta;
-        float bEtaT = entering ? bEta : eta2;
-        bool matched = (fabsf(bEtaI - bEtaT) <= 1e-4f);
-        if (matched && botMat.iridescence <= 1e-4f) {
+        LayeredBottomGlassEtas be = ResolveLayeredBottomGlassEtas(botMat, wo.z, eta2);
+        if (be.matched && botMat.iridescence <= 1e-4f) {
             return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
         GpuMaterial gMat = botMat;
-        if (matched) gMat.flags |= kMatFlagThinWalled;
-        f = EvalGlassMirrorBSDF(gMat, wo, wi, &pdf, bEtaI, bEtaT, ctx->dielectricELut,
+        if (be.matched) gMat.flags |= kMatFlagThinWalled;
+        f = EvalGlassMirrorBSDF(gMat, wo, wi, &pdf, be.etaI, be.etaT, ctx->dielectricELut,
                                 ctx->dielectricEAvgLut);
-    } else if (bType == MaterialType::kMatte || bType == MaterialType::kTranslucent) {
-        f = EvalMatteBSDF(botMat, wo, wi, &pdf);
     } else if (bType == MaterialType::kPrincipled && ctx->botExt != nullptr &&
                (ctx->botExt->transmissionWeight > 1e-5f || ctx->botExt->subsurfaceWeight > 1e-5f ||
                 ctx->botExt->diffuseTransmissionWeight > 1e-5f)) {
-        bool entering = (wo.z > 0.0f);
-        float bEta = fmaxf(1.0f, botMat.eta);
-        float bEtaI = entering ? eta2 : bEta;
-        float bEtaT = entering ? bEta : eta2;
-        f = EvalPrincipledUberBSDF(botMat, *ctx->botExt, wo, wi, &pdf, bEtaI, bEtaT,
+        LayeredBottomGlassEtas be = ResolveLayeredBottomGlassEtas(botMat, wo.z, eta2);
+        f = EvalPrincipledUberBSDF(botMat, *ctx->botExt, wo, wi, &pdf, be.etaI, be.etaT,
                                    ctx->dielectricELut, ctx->dielectricEAvgLut, ctx->sheenLtcLut,
                                    eta2);
     } else if (bType == MaterialType::kMetal || bType == MaterialType::kPlastic ||
                bType == MaterialType::kSubstrate || bType == MaterialType::kPrincipled) {
         f = EvalGlossyBSDF(botMat, wo, wi, &pdf, ctx->botExt, ctx->sheenLtcLut, 1.0f, eta2);
     } else {
-        f = EvalMatteBSDF(botMat, wo, wi, &pdf);
+        f = EvalMatteBSDF(botMat, wo, wi, &pdf, eta2);
     }
     return make_float4(f.x, f.y, f.z, pdf);
 }
@@ -221,12 +228,8 @@ PBRT_HD_NOINLINE BSDFSample SampleLeafBottomBSDFCtx(const LayeredEvalCtx* ctx, V
         return SampleInterfaceBSDF(wo);
     }
     if (bType == MaterialType::kGlass) {
-        bool entering = (wo.z > 0.0f);
-        float bEta = fmaxf(1.0f, botMat.eta);
-        float bEtaI = entering ? eta2 : bEta;
-        float bEtaT = entering ? bEta : eta2;
-        bool matched = (fabsf(bEtaI - bEtaT) <= 1e-4f);
-        if (matched && botMat.iridescence <= 1e-4f) {
+        LayeredBottomGlassEtas be = ResolveLayeredBottomGlassEtas(botMat, wo.z, eta2);
+        if (be.matched && botMat.iridescence <= 1e-4f) {
             BSDFSample s;
             if (fabsf(wo.z) < 1e-6f) return s;
             s.wiLocal = -wo;
@@ -238,21 +241,15 @@ PBRT_HD_NOINLINE BSDFSample SampleLeafBottomBSDFCtx(const LayeredEvalCtx* ctx, V
             return s;
         }
         GpuMaterial gMat = botMat;
-        if (matched) gMat.flags |= kMatFlagThinWalled;
-        return SampleGlassMirrorBSDF(gMat, wo, u, uChoice, bEtaI, bEtaT, ctx->dielectricELut,
+        if (be.matched) gMat.flags |= kMatFlagThinWalled;
+        return SampleGlassMirrorBSDF(gMat, wo, u, uChoice, be.etaI, be.etaT, ctx->dielectricELut,
                                      ctx->dielectricEAvgLut);
-    }
-    if (bType == MaterialType::kMatte || bType == MaterialType::kTranslucent) {
-        return SampleMatteBSDF(botMat, wo, u, uChoice);
     }
     if (bType == MaterialType::kPrincipled && ctx->botExt != nullptr &&
         (ctx->botExt->transmissionWeight > 1e-5f || ctx->botExt->subsurfaceWeight > 1e-5f ||
          ctx->botExt->diffuseTransmissionWeight > 1e-5f)) {
-        bool entering = (wo.z > 0.0f);
-        float bEta = fmaxf(1.0f, botMat.eta);
-        float bEtaI = entering ? eta2 : bEta;
-        float bEtaT = entering ? bEta : eta2;
-        return SamplePrincipledUberBSDF(botMat, *ctx->botExt, wo, u, uChoice, bEtaI, bEtaT,
+        LayeredBottomGlassEtas be = ResolveLayeredBottomGlassEtas(botMat, wo.z, eta2);
+        return SamplePrincipledUberBSDF(botMat, *ctx->botExt, wo, u, uChoice, be.etaI, be.etaT,
                                         ctx->dielectricELut, ctx->dielectricEAvgLut,
                                         ctx->sheenLtcLut, eta2);
     }
@@ -260,7 +257,7 @@ PBRT_HD_NOINLINE BSDFSample SampleLeafBottomBSDFCtx(const LayeredEvalCtx* ctx, V
         bType == MaterialType::kSubstrate || bType == MaterialType::kPrincipled) {
         return SampleGlossyBSDF(botMat, wo, u, uChoice, ctx->botExt, ctx->sheenLtcLut, eta2);
     }
-    return SampleMatteBSDF(botMat, wo, u, uChoice);
+    return SampleMatteBSDF(botMat, wo, u, uChoice, eta2);
 }
 
 PBRT_HD BSDFSample SampleLeafBottomBSDF(const GpuMaterial& botMat, const Vec3f& wo, const Vec2f& u,

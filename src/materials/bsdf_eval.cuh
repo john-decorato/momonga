@@ -972,16 +972,27 @@ PBRT_HD float ThinDielectricRoughness(float r, float eta) {
     return Clamp((0.65f * fmaxf(1.0f, eta) - 0.35f) * r, 0.005f, 1.0f);
 }
 
-template <typename FresnelT, typename FresnelFn>
-PBRT_HD FresnelT EvalGlassMirrorRoughCore(float roughness, float roughnessV, float etaMat,
-                                          uint32_t flags, const Vec3f& wo, const Vec3f& wi,
-                                          float* pdfOut, float etaIOverride, float etaTOverride,
-                                          const float* dielectricELut,
-                                          const float* dielectricEAvgLut, FresnelFn&& evalFresnel) {
-    using CT = BsdfColorTraits<FresnelT>;
-    if (pdfOut != nullptr) *pdfOut = 0.0f;
+struct GlassMicrofacetTerms {
+    float cosH = -1.0f;
+    float ssScale = 0.0f;
+    float msTerm = 0.0f;
+    float ssPdfScale = 0.0f;
+    float msPdfTerm = 0.0f;
+    float etaI = 1.0f;
+    float etaT = 1.5f;
+    bool reflect = true;
+    bool thinWalled = false;
+};
+
+PBRT_HD GlassMicrofacetTerms EvalGlassMirrorMicrofacet(float roughness, float roughnessV,
+                                                       float etaMat, uint32_t flags,
+                                                       const Vec3f& wo, const Vec3f& wi,
+                                                       float etaIOverride, float etaTOverride,
+                                                       const float* dielectricELut,
+                                                       const float* dielectricEAvgLut) {
+    GlassMicrofacetTerms t{};
     if (roughness < 0.005f && roughnessV < 0.005f) {
-        return CT::Zero();
+        return t;
     }
 
     bool thinWalled = (flags & kMatFlagThinWalled) != 0u;
@@ -991,7 +1002,7 @@ PBRT_HD FresnelT EvalGlassMirrorRoughCore(float roughness, float roughnessV, flo
     float ay = RoughnessToAlpha(rEffV);
     float cosO = CosTheta(wo);
     float cosI = CosTheta(wi);
-    if (fabsf(cosO) < 1e-6f || fabsf(cosI) < 1e-6f) return CT::Zero();
+    if (fabsf(cosO) < 1e-6f || fabsf(cosI) < 1e-6f) return t;
 
     bool reflect = SameHemisphere(wo, wi);
     bool entering = (cosO > 0.0f);
@@ -1001,6 +1012,11 @@ PBRT_HD FresnelT EvalGlassMirrorRoughCore(float roughness, float roughnessV, flo
         (etaTOverride > 0.0f) ? etaTOverride : (thinWalled ? etaMat : (entering ? etaMat : 1.0f));
     Vec3f woPos = entering ? wo : -wo;
     Vec3f wiPos = (cosI > 0.0f) ? wi : -wi;
+
+    t.etaI = etaI;
+    t.etaT = etaT;
+    t.reflect = reflect;
+    t.thinWalled = thinWalled;
 
     float rMeanGlass = 0.5f * (rEffU + rEffV);
     float etaRel = thinWalled ? etaMat : (etaT / fmaxf(1e-4f, etaI));
@@ -1021,11 +1037,10 @@ PBRT_HD FresnelT EvalGlassMirrorRoughCore(float roughness, float roughnessV, flo
                         : LookupDielectricE(dielectricELut, fabsf(cosO), rMeanGlass, etaRel);
     }
     float msProb = (rMeanGlass > 0.02f) ? Clamp(1.0f - eO, 0.0f, 0.5f) : 0.0f;
+    float oneMinusMsProb = 1.0f - msProb;
 
     if (thinWalled && !reflect) {
         Vec3f wiMirroredPos = entering ? Vec3f(wi.x, wi.y, -wi.z) : Vec3f(-wi.x, -wi.y, wi.z);
-        FresnelT ssTerm = CT::Zero();
-        float ssPdf = 0.0f;
         Vec3f whThin = woPos + wiMirroredPos;
         float whThinLen2 = LengthSquared(whThin);
         if (whThinLen2 > 1e-12f) {
@@ -1033,30 +1048,24 @@ PBRT_HD FresnelT EvalGlassMirrorRoughCore(float roughness, float roughnessV, flo
             if (whThin.z <= 0.0f) whThin = -whThin;
             float woDotWhThin = Dot(woPos, whThin);
             if (woDotWhThin > 1e-6f) {
-                float pFthin = 0.0f;
-                FresnelT Fthin = evalFresnel(woDotWhThin, etaI, etaT, true, &pFthin);
                 float D = GGX_D(whThin, ax, ay);
                 float G = GGX_G(woPos, wiMirroredPos, ax, ay);
                 float thinPdf = PdfGGXVNDF(woPos, whThin, ax, ay);
-                ssTerm = CT::Scale(CT::OneMinus(Fthin), D * G / (4.0f * fabsf(cosO) * fabsf(cosI)));
-                ssPdf = (1.0f - pFthin) * thinPdf / fmaxf(1e-6f, 4.0f * woDotWhThin);
+                t.cosH = woDotWhThin;
+                t.ssScale = D * G / (4.0f * fabsf(cosO) * fabsf(cosI));
+                t.ssPdfScale = oneMinusMsProb * thinPdf / fmaxf(1e-6f, 4.0f * woDotWhThin);
             }
         }
-        float msThin = 0.0f;
         if (rMeanGlass > 0.02f) {
             float eI = LookupGgxE(fabsf(cosI), rMeanGlass);
             float eAvg = LookupGgxEAvg(rMeanGlass);
-            msThin =
+            t.msTerm =
                 (1.0f - ratioR) * (1.0f - eO) * (1.0f - eI) / (kPi * fmaxf(1e-4f, 1.0f - eAvg));
         }
-        if (pdfOut != nullptr) {
-            *pdfOut = Lerp(msProb, ssPdf, (1.0f - ratioR) * CosineHemispherePdf(fabsf(cosI)));
-        }
-        return CT::Add(ssTerm, CT::Splat(msThin));
+        t.msPdfTerm = msProb * (1.0f - ratioR) * CosineHemispherePdf(fabsf(cosI));
+        return t;
     }
 
-    FresnelT ssTerm = CT::Zero();
-    float ssPdf = 0.0f;
     Vec3f whRaw = reflect ? (wo + wi) : (wo * etaI + wi * etaT);
     float whLen2 = LengthSquared(whRaw);
     if (whLen2 > 1e-12f) {
@@ -1066,15 +1075,14 @@ PBRT_HD FresnelT EvalGlassMirrorRoughCore(float roughness, float roughnessV, flo
         float woDotWhVis = Dot(wo, whVis);
         float wiDotWhVis = Dot(wi, whVis);
         if (woDotWhVis > 1e-6f) {
-            float pF = 0.0f;
-            FresnelT F = evalFresnel(woDotWhVis, etaI, etaT, thinWalled, &pF);
             float vndfPdf = PdfGGXVNDF(woPos, wh, ax, ay);
             if (reflect) {
                 if (wiDotWhVis > 1e-6f) {
                     float D = GGX_D(wh, ax, ay);
                     float G = GGX_G(woPos, wiPos, ax, ay);
-                    ssTerm = CT::Scale(F, D * G / (4.0f * fabsf(cosO) * fabsf(cosI)));
-                    ssPdf = pF * vndfPdf / fmaxf(1e-6f, 4.0f * woDotWhVis);
+                    t.cosH = woDotWhVis;
+                    t.ssScale = D * G / (4.0f * fabsf(cosO) * fabsf(cosI));
+                    t.ssPdfScale = oneMinusMsProb * vndfPdf / fmaxf(1e-6f, 4.0f * woDotWhVis);
                 }
             } else if (wiDotWhVis < -1e-6f) {
                 float denom = woDotWhVis * etaI + wiDotWhVis * etaT;
@@ -1082,17 +1090,15 @@ PBRT_HD FresnelT EvalGlassMirrorRoughCore(float roughness, float roughnessV, flo
                     float D = GGX_D(wh, ax, ay);
                     float G = GGX_G(woPos, wiPos, ax, ay);
                     float dwhDwi = (etaT * etaT * fabsf(wiDotWhVis)) / (denom * denom);
-                    ssTerm =
-                        CT::Scale(CT::OneMinus(F), D * G * fabsf(woDotWhVis) * fabsf(wiDotWhVis) *
-                                                       (etaI * etaI) /
-                                                       (fabsf(cosO) * fabsf(cosI) * denom * denom));
-                    ssPdf = (1.0f - pF) * vndfPdf * dwhDwi;
+                    t.cosH = woDotWhVis;
+                    t.ssScale = D * G * fabsf(woDotWhVis) * fabsf(wiDotWhVis) * (etaI * etaI) /
+                                (fabsf(cosO) * fabsf(cosI) * denom * denom);
+                    t.ssPdfScale = oneMinusMsProb * vndfPdf * dwhDwi;
                 }
             }
         }
     }
 
-    float msTerm = 0.0f;
     float msBranchProb = reflect ? ratioR : (1.0f - ratioR);
     if (rMeanGlass > 0.02f) {
         float etaRelI = (thinWalled || reflect) ? etaRel : (etaI / fmaxf(1e-4f, etaT));
@@ -1101,53 +1107,41 @@ PBRT_HD FresnelT EvalGlassMirrorRoughCore(float roughness, float roughnessV, flo
         float eAvg = thinWalled ? LookupGgxEAvg(rMeanGlass)
                                 : LookupDielectricEAvg(dielectricEAvgLut, rMeanGlass, etaRelI);
         float radScale = reflect ? 1.0f : ((etaI * etaI) / (etaT * etaT));
-        msTerm =
+        t.msTerm =
             msBranchProb * (1.0f - eO) * (1.0f - eI) * radScale / (kPi * fmaxf(1e-4f, 1.0f - eAvg));
     }
+    t.msPdfTerm = msProb * msBranchProb * CosineHemispherePdf(fabsf(cosI));
+    return t;
+}
+
+template <typename ColorT>
+PBRT_HD ColorT CombineGlassMicrofacet(const GlassMicrofacetTerms& t, const ColorT& F, float pF,
+                                      float* pdfOut) {
+    using CT = BsdfColorTraits<ColorT>;
+    ColorT ssTerm =
+        (t.ssScale > 0.0f) ? CT::Scale(t.reflect ? F : CT::OneMinus(F), t.ssScale) : CT::Zero();
     if (pdfOut != nullptr) {
-        *pdfOut = Lerp(msProb, ssPdf, msBranchProb * CosineHemispherePdf(fabsf(cosI)));
+        float ssPdf =
+            (t.ssPdfScale > 0.0f) ? ((t.reflect ? pF : (1.0f - pF)) * t.ssPdfScale) : 0.0f;
+        *pdfOut = ssPdf + t.msPdfTerm;
     }
-    return CT::Add(ssTerm, CT::Splat(msTerm));
+    return CT::Add(ssTerm, CT::Splat(t.msTerm));
 }
 
 PBRT_HD float EvalGlassMirrorGeom(float roughness, float roughnessV, float etaMat, uint32_t flags,
                                   const Vec3f& wo, const Vec3f& wi, float* pdfOut = nullptr,
                                   float etaIOverride = -1.0f, float etaTOverride = -1.0f,
                                   const float* dielectricELut = nullptr,
-                                  const float* dielectricEAvgLut = nullptr, float fOverride = -1.0f,
-                                  float pFOverride = -1.0f) {
-    return EvalGlassMirrorRoughCore<float>(
-        roughness, roughnessV, etaMat, flags, wo, wi, pdfOut, etaIOverride, etaTOverride,
-        dielectricELut, dielectricEAvgLut,
-        [&](float cosH, float etaI, float etaT, bool thinWalled, float* pFOut) -> float {
-            float F = (fOverride >= 0.0f) ? fOverride : FresnelDielectric(cosH, etaI, etaT);
-            if (fOverride < 0.0f && thinWalled && F < 1.0f) F = (2.0f * F) / (1.0f + F);
-            *pFOut = (pFOverride >= 0.0f) ? pFOverride : F;
-            return F;
-        });
-}
-
-PBRT_HD float ComputeGlassHalfAngleCos(Vec3f wo, Vec3f wi, float etaI, float etaT,
-                                       bool thinWalled) {
-    bool reflect = SameHemisphere(wo, wi);
-    bool entering = (wo.z > 0.0f);
-    if (thinWalled && !reflect) {
-        Vec3f woPos = entering ? wo : -wo;
-        Vec3f wiMir = entering ? Vec3f(wi.x, wi.y, -wi.z) : Vec3f(-wi.x, -wi.y, wi.z);
-        Vec3f wh = woPos + wiMir;
-        float len2 = LengthSquared(wh);
-        if (len2 <= 1e-12f) return -1.0f;
-        wh = wh / sqrtf(len2);
-        if (wh.z <= 0.0f) wh = -wh;
-        return Dot(woPos, wh);
+                                  const float* dielectricEAvgLut = nullptr) {
+    GlassMicrofacetTerms t =
+        EvalGlassMirrorMicrofacet(roughness, roughnessV, etaMat, flags, wo, wi, etaIOverride,
+                                  etaTOverride, dielectricELut, dielectricEAvgLut);
+    float F = 0.0f;
+    if (t.cosH > 1e-6f) {
+        F = FresnelDielectric(t.cosH, t.etaI, t.etaT);
+        if (t.thinWalled && F < 1.0f) F = (2.0f * F) / (1.0f + F);
     }
-    Vec3f whRaw = reflect ? (wo + wi) : (wo * etaI + wi * etaT);
-    float len2 = LengthSquared(whRaw);
-    if (len2 <= 1e-12f) return -1.0f;
-    Vec3f wh = whRaw / sqrtf(len2);
-    if (wh.z < 0.0f) wh = -wh;
-    Vec3f whVis = entering ? wh : -wh;
-    return Dot(wo, whVis);
+    return CombineGlassMicrofacet<float>(t, F, F, pdfOut);
 }
 
 PBRT_HD Vec3f EvalGlassThinFilmFresnel(float cosTheta, float etaI, float etaT, bool thinWalled,
@@ -1175,35 +1169,45 @@ PBRT_HD_NOINLINE float4 EvalGlassMirrorThinFilmBSDF(const GpuMaterial& mat, Vec3
                                                     float etaIOverride, float etaTOverride,
                                                     const float* dielectricELut,
                                                     const float* dielectricEAvgLut) {
+    GlassMicrofacetTerms t =
+        EvalGlassMirrorMicrofacet(mat.roughness, mat.roughnessV, mat.eta, mat.flags, wo, wi,
+                                  etaIOverride, etaTOverride, dielectricELut, dielectricEAvgLut);
+    Vec3f Fv(0.0f);
+    float pF = 0.0f;
+    if (t.cosH > 1e-6f) {
+        Fv = EvalGlassThinFilmFresnel(t.cosH, t.etaI, t.etaT, t.thinWalled, mat.iridescence,
+                                      mat.iridescenceIor, mat.iridescenceThicknessNm);
+        pF = GlassThinFilmSampleProb(Fv);
+    }
     float pdf = 0.0f;
-    Vec3f g = EvalGlassMirrorRoughCore<Vec3f>(
-        mat.roughness, mat.roughnessV, mat.eta, mat.flags, wo, wi, &pdf, etaIOverride, etaTOverride,
-        dielectricELut, dielectricEAvgLut,
-        [&](float cosH, float etaI, float etaT, bool thinWalled, float* pFOut) -> Vec3f {
-            Vec3f Fv = EvalGlassThinFilmFresnel(cosH, etaI, etaT, thinWalled, mat.iridescence,
-                                                mat.iridescenceIor, mat.iridescenceThicknessNm);
-            *pFOut = GlassThinFilmSampleProb(Fv);
-            return Fv;
-        });
-    Vec3f out = (SameHemisphere(wo, wi) ? mat.specular : mat.albedo) * g;
+    Vec3f g = CombineGlassMicrofacet<Vec3f>(t, Fv, pF, &pdf);
+    Vec3f out = (t.reflect ? mat.specular : mat.albedo) * g;
     return make_float4(out.x, out.y, out.z, pdf);
 }
 
-PBRT_HD_NOINLINE float4 EvalRoughMirrorBSDFImpl(const GpuMaterial& mat, Vec3f wo, Vec3f wi) {
+PBRT_HD float EvalRoughMirrorGeom(float roughness, float roughnessV, const Vec3f& wo,
+                                  const Vec3f& wi, float* pdfOut) {
+    if (pdfOut != nullptr) *pdfOut = 0.0f;
     if (!SameHemisphere(wo, wi) || wo.z <= 1e-6f || wi.z <= 1e-6f) {
-        return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        return 0.0f;
     }
     Vec3f wh = wo + wi;
     float len2 = LengthSquared(wh);
-    if (len2 < 1e-12f) return make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (len2 < 1e-12f) return 0.0f;
     wh = wh * (1.0f / sqrtf(len2));
-    float ax = RoughnessToAlpha(mat.roughness);
-    float ay = RoughnessToAlpha(mat.roughnessV);
+    float ax = RoughnessToAlpha(roughness);
+    float ay = RoughnessToAlpha(roughnessV);
     float D = GGX_D(wh, ax, ay);
     float G = GGX_G(wo, wi, ax, ay);
-    float specScalar = (D * G) / fmaxf(1e-7f, 4.0f * wo.z * wi.z);
     float woDotWh = Dot(wo, wh);
     float pdf = (woDotWh > 1e-6f) ? (PdfGGXVNDF(wo, wh, ax, ay) / (4.0f * woDotWh)) : 0.0f;
+    if (pdfOut != nullptr) *pdfOut = pdf;
+    return (D * G) / fmaxf(1e-7f, 4.0f * wo.z * wi.z);
+}
+
+PBRT_HD_NOINLINE float4 EvalRoughMirrorBSDFImpl(const GpuMaterial& mat, Vec3f wo, Vec3f wi) {
+    float pdf = 0.0f;
+    float specScalar = EvalRoughMirrorGeom(mat.roughness, mat.roughnessV, wo, wi, &pdf);
     Vec3f out = mat.specular * specScalar;
     return make_float4(out.x, out.y, out.z, pdf);
 }

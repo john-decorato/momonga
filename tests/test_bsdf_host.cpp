@@ -805,6 +805,73 @@ bool TestP22Slice1PolarizedThinFilmOracle() {
         }
     }
 
+    {
+        Vec3f wiTrans = Normalize(Vec3f(-0.20f, 0.05f, -0.9785f));
+        GpuMaterial tfGlassThin = tfGlassRough;
+        tfGlassThin.flags |= kMatFlagThinWalled;
+        struct GlassSpecCase {
+            const char* name;
+            const GpuMaterial* mat;
+            Vec3f wi;
+        };
+        const GlassSpecCase gCases[] = {
+            {"kGlass-trans", &tfGlassRough, wiTrans},
+            {"kGlass-thin-refl", &tfGlassThin, wiSpec},
+            {"kGlass-thin-trans", &tfGlassThin, wiTrans},
+        };
+        for (const auto& gc : gCases) {
+            float pdfRgb = 0.0f;
+            Vec3f rgbRef = EvalGlassMirrorBSDF(*gc.mat, wo, gc.wi, &pdfRgb, 1.0f, 1.5f,
+                                               kDielectricELutHost, kDielectricEAvgHost);
+            Vec3f specInt = evalSpectralIntegratedRgb(*gc.mat, 2, gc.wi, 1.0f, 1.5f);
+            SampledWavelengths swCheck = SampleHeroWavelengths(0.42f);
+            float pdfSpec = 0.0f;
+            (void)EvalGlassMirrorBsdfSpectral4(hostScene, *gc.mat, 0u, wo, gc.wi, swCheck, 1.0f,
+                                               1.5f, kAirSpectralMediumIds, true, &pdfSpec);
+            TEST_ASSERT(fabsf(pdfSpec - pdfRgb) < 1e-5f,
+                        "Spectral thin-film kGlass PDF diverged from RGB");
+            float relErr = Length(specInt - rgbRef) / fmaxf(1e-3f, Length(rgbRef));
+            if (relErr > 0.12f) {
+                std::fprintf(stderr,
+                             "FAIL: Spectral vs RGB parity on thin-film %s: rgb=(%.4f,%.4f,%.4f) "
+                             "spec=(%.4f,%.4f,%.4f) relErr=%.4f\n",
+                             gc.name, rgbRef.x, rgbRef.y, rgbRef.z, specInt.x, specInt.y, specInt.z,
+                             relErr);
+                return false;
+            }
+        }
+
+        GpuMaterial dispIridGlass = tfGlassRough;
+        dispIridGlass.dispersionAbbe = 35.0f;
+        GpuMaterial dispIridThin = dispIridGlass;
+        dispIridThin.flags |= kMatFlagThinWalled;
+        SampledWavelengths swDisp = SampleHeroWavelengths(0.37f);
+        for (const GpuMaterial* dm : {&dispIridGlass, &dispIridThin}) {
+            for (const Vec3f& dWi : {wiSpec, wiTrans}) {
+                float pdfDisp = 0.0f;
+                float4 f4Disp =
+                    EvalGlassMirrorBsdfSpectral4(hostScene, *dm, 0u, wo, dWi, swDisp, -1.0f, -1.0f,
+                                                 kAirSpectralMediumIds, true, &pdfDisp);
+                TEST_ASSERT(
+                    IsFinite4(f4Disp) && f4Disp.x > 0.0f && std::isfinite(pdfDisp) &&
+                        pdfDisp > 0.0f,
+                    "Dispersive iridescent glass spectral eval must be finite and positive");
+            }
+        }
+        GpuMaterial roughMirror = MakeMirrorMaterial(Vec3f(0.85f, 0.72f, 0.60f));
+        roughMirror.roughness = 0.25f;
+        roughMirror.roughnessV = 0.25f;
+        float pdfMirRgb = 0.0f;
+        Vec3f mirRgb = EvalGlassMirrorBSDF(roughMirror, wo, wiSpec, &pdfMirRgb);
+        Vec3f mirSpec = evalSpectralIntegratedRgb(roughMirror, 2, wiSpec, 1.0f, 1.0f);
+        float pdfMirSpec = 0.0f;
+        (void)EvalGlassMirrorBsdfSpectral4(hostScene, roughMirror, 0u, wo, wiSpec, swDisp, 1.0f,
+                                           1.0f, kAirSpectralMediumIds, true, &pdfMirSpec);
+        float mirRelErr = Length(mirSpec - mirRgb) / fmaxf(1e-3f, Length(mirRgb));
+        TEST_ASSERT(fabsf(pdfMirSpec - pdfMirRgb) < 1e-5f && mirRelErr < 0.08f,
+                    "Rough mirror spectral eval diverged from RGB");
+    }
+
     // Delta spectral weight parity on smooth thin-film kMetal and kGlass
     {
         GpuMaterial tfMetalSmoothNeutral = MakeMetalMaterial(Vec3f(0.18f), Vec3f(3.0f), 0.0f);
@@ -1304,6 +1371,31 @@ bool TestP22Slice2HairBsdfOracle() {
                 return false;
             }
         }
+
+        {
+            DeviceSceneView nullLutScene{};
+            nullLutScene.rgb2specLut = nullptr;
+            SampledWavelengths sw = SampleHeroWavelengths(0.31f);
+            float pdfNull = 0.0f;
+            float4 f4Null = EvalMaterialBsdfSpectral4<BsdfCategoryMode::kSpecial>(
+                nullLutScene, darkHair, 0u, woSp, wiSp, sw.lambda[0], 0u, 1.0f, 1.55f,
+                kAirSpectralMediumIds, true, &pdfNull, &darkExt, hSpec);
+            float lumSig = Luminance(darkExt.hairSigmaA);
+            Vec3f refLum = EvalHairBSDFWithSigmaA(darkHair, Vec3f(lumSig), woSp, wiSp, nullptr,
+                                                  hSpec, &darkExt);
+            TEST_ASSERT(IsFinite4(f4Null) && fabsf(f4Null.x - refLum.x) < 1e-4f &&
+                            fabsf(f4Null.x - f4Null.y) < 1e-5f &&
+                            fabsf(f4Null.x - f4Null.z) < 1e-5f &&
+                            fabsf(f4Null.x - f4Null.w) < 1e-5f,
+                        "Spectral Hair null-LUT fallback must match uniform Luminance(sigmaA)");
+
+            float4 f4Term = EvalMaterialBsdfSpectral4<BsdfCategoryMode::kSpecial>(
+                nullLutScene, darkHair, 0u, woSp, wiSp, -sw.lambda[0], 0u, 1.0f, 1.55f,
+                kAirSpectralMediumIds, true, nullptr, &darkExt, hSpec);
+            TEST_ASSERT(fabsf(f4Term.x - f4Null.x) < 1e-5f && f4Term.y == 0.0f &&
+                            f4Term.z == 0.0f && f4Term.w == 0.0f,
+                        "Spectral Hair null-LUT terminated secondary lanes must be zero");
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1694,6 +1786,91 @@ bool TestP22Slice3LayeredBsdfOracle() {
     if (!checkSpectralParity("coated-gold", specCoatPlain, goldMetal, 0.08f)) return false;
     if (!checkSpectralParity("coated-diffuse-thinfilm", specCoatIrid, redDiffuse, 0.10f))
         return false;
+
+    {
+        GpuMaterial highCoat = MakeLayeredMaterial(0u, 1.8f, 0.0f, 0.0f, Vec3f(0.0f));
+        GpuMaterial darkPlastic = MakePlasticMaterial(Vec3f(0.0f), Vec3f(1.0f), 0.25f, 1.5f);
+        GpuMaterial darkPrincipled = MakePrincipledMaterial(Vec3f(0.0f), 0.0f, 0.25f, 1.5f);
+        if (!checkSpectralParity("coated-plastic-etaIn", highCoat, darkPlastic, 0.08f))
+            return false;
+        if (!checkSpectralParity("coated-principled-etaIn", highCoat, darkPrincipled, 0.08f))
+            return false;
+
+        GpuMaterial uberBot = MakePrincipledMaterial(Vec3f(0.0f), 0.0f, 0.25f, 1.5f);
+        GpuMaterialExt uberExt{};
+        InitDefaultMaterialExt(&uberExt);
+        uberExt.transmissionWeight = 0.25f;
+        GpuMaterial mats[2] = {uberBot, highCoat};
+        mats[1].layerBottomMatId = 0u;
+        hostScene.materials = mats;
+        Vec3f rgbRef(0.0f);
+        Vec3f specRgb(0.0f);
+        constexpr uint32_t kUberSamples = 512u;
+        for (uint32_t i = 0u; i < kUberSamples; ++i) {
+            uint32_t seed = 8801u + i * 17u;
+            rgbRef += EvalLayeredBSDFWithBottom(mats[1], mats[0], woRecip, wiRecip, seed, nullptr,
+                                                1.0f, &uberExt, kDielectricELutHost,
+                                                kDielectricEAvgHost, kSheenLtcLutHost, mats, 2, 10);
+            float uLam = (static_cast<float>(i) + 0.5f) / static_cast<float>(kUberSamples);
+            SampledWavelengths sw = SampleHeroWavelengths(uLam);
+            float4 f4 = EvalLayeredBsdfSpectral4(hostScene, mats[1], 1u, woRecip, wiRecip, sw, seed,
+                                                 nullptr, kAirSpectralMediumIds, &mats[0], 0u,
+                                                 &uberExt, 2, 10);
+            const float vals[4] = {f4.x, f4.y, f4.z, f4.w};
+            specRgb += SpectralToLinearRGB(vals, sw.lambda, sw.pdf);
+        }
+        rgbRef = rgbRef / static_cast<float>(kUberSamples);
+        specRgb = specRgb / static_cast<float>(kUberSamples);
+        float uberRelErr = Length(specRgb - rgbRef) / fmaxf(1e-4f, Length(rgbRef));
+        if (uberRelErr > 0.10f) {
+            std::fprintf(stderr,
+                         "FAIL: Layered spectral parity 'coated-uber-etaIn' rgb=(%.4f,%.4f,%.4f) "
+                         "spec=(%.4f,%.4f,%.4f) relErr=%.4f\n",
+                         rgbRef.x, rgbRef.y, rgbRef.z, specRgb.x, specRgb.y, specRgb.z, uberRelErr);
+            return false;
+        }
+
+        GpuMaterial smoothIridMetal = MakeMetalMaterial(Vec3f(0.25f), Vec3f(2.6f), 0.0f);
+        smoothIridMetal.iridescence = 1.0f;
+        smoothIridMetal.iridescenceIor = 1.45f;
+        smoothIridMetal.iridescenceThicknessNm = 360.0f;
+        GpuMaterial smMats[2] = {smoothIridMetal, highCoat};
+        smMats[1].layerBottomMatId = 0u;
+        hostScene.materials = smMats;
+        Vec3f smRgb(0.0f);
+        Vec3f smSpec(0.0f);
+        constexpr uint32_t kSmSamples = 512u;
+        for (uint32_t i = 0u; i < kSmSamples; ++i) {
+            uint32_t seed = 9401u + i * 29u;
+            Vec2f u = SobolSample2D(i, 0u, seed);
+            float uc = SobolSample1D(i, 2u, seed);
+            BSDFSample bsRgb = SampleLayeredBSDFWithBottom(
+                smMats[1], smMats[0], woRecip, u, uc, seed, 1.0f, nullptr, kDielectricELutHost,
+                kDielectricEAvgHost, kSheenLtcLutHost, smMats, 10);
+            if (bsRgb.valid && bsRgb.pdf > 0.0f) {
+                smRgb += bsRgb.f * (fabsf(bsRgb.wiLocal.z) / bsRgb.pdf);
+            }
+            float uLam = (static_cast<float>(i) + 0.5f) / static_cast<float>(kSmSamples);
+            SampledWavelengths sw = SampleHeroWavelengths(uLam);
+            SpectralLayeredSample bsSp = SampleLayeredBsdfSpectral4(
+                hostScene, smMats[1], 1u, woRecip, u, uc, sw.lambda[0], seed, kAirSpectralMediumIds,
+                &smMats[0], 0u, nullptr, 10);
+            if (bsSp.bs.valid && bsSp.bs.pdf > 0.0f) {
+                const float vals[4] = {bsSp.w4.x, bsSp.w4.y, bsSp.w4.z, bsSp.w4.w};
+                smSpec += SpectralToLinearRGB(vals, sw.lambda, sw.pdf);
+            }
+        }
+        smRgb = smRgb / static_cast<float>(kSmSamples);
+        smSpec = smSpec / static_cast<float>(kSmSamples);
+        float smRelErr = Length(smSpec - smRgb) / fmaxf(1e-4f, Length(smRgb));
+        if (smRelErr > 0.12f) {
+            std::fprintf(stderr,
+                         "FAIL: Layered spectral sample parity 'coated-smooth-irid-metal' "
+                         "rgb=(%.4f,%.4f,%.4f) spec=(%.4f,%.4f,%.4f) relErr=%.4f\n",
+                         smRgb.x, smRgb.y, smRgb.z, smSpec.x, smSpec.y, smSpec.z, smRelErr);
+            return false;
+        }
+    }
 
     // -----------------------------------------------------------------------
     // (f) PBRT coateddiffuse / coatedconductor & MaterialX layer loader tests
