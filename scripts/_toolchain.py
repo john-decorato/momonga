@@ -3,12 +3,15 @@
 
 from __future__ import annotations
 
+import csv
 import functools
+import io
 import os
 import re
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
@@ -555,3 +558,101 @@ def parse_launch_bounds_map(
             max_regs = min(255, ((regs_per_warp // 32) // 8) * 8)
             out[kname] = (tpb, min_blks, max_regs)
     return out
+
+
+def _sample_ptxas_windows() -> list[tuple[int, float]]:
+    """Return list of (pid, working_set_mb) for active ptxas.exe processes on Windows."""
+    proc = subprocess.run(
+        ["tasklist", "/FI", "IMAGENAME eq ptxas.exe", "/FO", "CSV", "/NH"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return []
+    hits: list[tuple[int, float]] = []
+    for row in csv.reader(io.StringIO(proc.stdout)):
+        if len(row) < 5 or row[0].strip().lower() != "ptxas.exe":
+            continue
+        try:
+            pid = int(row[1].strip())
+            mem_digits = re.sub(r"[^0-9]", "", row[4])
+            mem_mb = int(mem_digits) / 1024.0 if mem_digits else 0.0
+            hits.append((pid, mem_mb))
+        except ValueError:
+            continue
+    return hits
+
+
+def _ptxas_cmdline_windows(pid: int) -> str:
+    proc = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-Command",
+            f"(Get-CimInstance Win32_Process -Filter 'ProcessId = {pid}').CommandLine",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def run_build_with_ptxas_watchdog(
+    cmd: str,
+    cwd: Path,
+    max_ptxas_ram_mb: float = 12288.0,
+    max_ptxas_wall_s: float = 300.0,
+    poll_interval_s: float = 3.0,
+) -> tuple[int, str, str, str | None]:
+    """Run a shell build command while aborting runaway ptxas compilations."""
+    proc = subprocess.Popen(
+        cmd,
+        shell=True,
+        cwd=str(cwd),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    first_seen: dict[int, float] = {}
+    watchdog_err: str | None = None
+
+    while proc.poll() is None:
+        if os.name == "nt":
+            now = time.monotonic()
+            active = _sample_ptxas_windows()
+            active_pids = {pid for pid, _ in active}
+            for stale in list(first_seen):
+                if stale not in active_pids:
+                    del first_seen[stale]
+            for pid, mem_mb in active:
+                first_seen.setdefault(pid, now)
+                elapsed = now - first_seen[pid]
+                if mem_mb > max_ptxas_ram_mb or elapsed > max_ptxas_wall_s:
+                    cmdline = _ptxas_cmdline_windows(pid)
+                    subprocess.run(
+                        ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        check=False,
+                    )
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(pid)],
+                        capture_output=True,
+                        check=False,
+                    )
+                    watchdog_err = (
+                        f"ptxas watchdog aborted runaway compile (pid={pid}, "
+                        f"ram={mem_mb:.0f}MB/{max_ptxas_ram_mb:.0f}MB, "
+                        f"elapsed={elapsed:.0f}s/{max_ptxas_wall_s:.0f}s"
+                        + (f", cmd={cmdline}" if cmdline else "")
+                        + ")"
+                    )
+                    break
+            if watchdog_err is not None:
+                break
+        time.sleep(poll_interval_s)
+
+    stdout, stderr = proc.communicate()
+    rc = 1 if watchdog_err is not None else int(proc.returncode or 0)
+    return rc, stdout, stderr, watchdog_err

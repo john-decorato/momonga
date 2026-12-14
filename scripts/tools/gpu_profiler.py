@@ -44,13 +44,23 @@ def cmd_ptxas(args: argparse.Namespace) -> dict[str, Any]:
     note = None
 
     if not kernels:
-        exe_path = Path(args.exe)
-        kernels = parse_cuobjdump_fallback(exe_path)
+        exe_list = [Path(e) for e in (args.exe or [str(DEFAULT_RENDERER)])]
+        seen_keys: set[tuple[str, str]] = set()
+        used_names: list[str] = []
+        for exe_path in exe_list:
+            parsed_exe = parse_cuobjdump_fallback(exe_path)
+            if parsed_exe:
+                used_names.append(exe_path.name)
+                for k in parsed_exe:
+                    key = (k["symbol"], k.get("arch", "unknown"))
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        kernels.append(k)
         if kernels:
             source = "cuobjdump_fallback"
             note = (
                 f"No ptxas compilation lines in {log_path} (likely incremental C++ link); "
-                f"extracted live resource usage directly from {exe_path.name} via cuobjdump."
+                f"extracted live resource usage directly from {', '.join(used_names)} via cuobjdump."
             )
         else:
             source = "none"
@@ -505,7 +515,7 @@ def main() -> int:
 
     p_ptx = sub.add_parser("ptxas", help="Parse ptxas / cuobjdump registers, spills & sm_86 occupancy.")
     p_ptx.add_argument("--log", default=str(DEFAULT_BUILD_LOG))
-    p_ptx.add_argument("--exe", default=str(DEFAULT_RENDERER))
+    p_ptx.add_argument("--exe", action="append", default=None, help="Binary for cuobjdump fallback (repeatable; defaults to build/momonga.exe).")
     p_ptx.add_argument("--save-baseline", default=None)
     p_ptx.add_argument("--compare", default=None)
     p_ptx.add_argument("--out", default=None, help="Write BOM-free UTF-8 JSON output directly to path.")

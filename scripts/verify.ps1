@@ -23,12 +23,70 @@ function Run-Step {
     Write-Host ("[STEP TIME] {0}: {1:F2}s" -f $Title, $sw.Elapsed.TotalSeconds)
 }
 
+function Invoke-BuildWithPtxasWatchdog {
+    param(
+        [string]$BuildCmd,
+        [int]$MaxPtxasRamMB = 12288,
+        [int]$MaxPtxasCpuSec = 300
+    )
+    $proc = Start-Process -FilePath "cmd.exe" -ArgumentList @("/c", $BuildCmd) -NoNewWindow -PassThru
+    $null = $proc.Handle
+    $maxBytes = [int64]$MaxPtxasRamMB * 1MB
+    while (-not $proc.HasExited) {
+        $ptxProcs = Get-Process -Name ptxas -ErrorAction SilentlyContinue
+        foreach ($p in $ptxProcs) {
+            $ramBytes = $p.WorkingSet64
+            $cpuSec = if ($null -ne $p.CPU) { [double]$p.CPU } else { 0.0 }
+            if ($ramBytes -gt $maxBytes -or $cpuSec -gt $MaxPtxasCpuSec) {
+                $cmdLine = ""
+                try {
+                    $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $($p.Id)" -ErrorAction SilentlyContinue
+                    if ($null -ne $cim) { $cmdLine = $cim.CommandLine }
+                } catch {}
+                & taskkill /T /F /PID $proc.Id 2>$null | Out-Null
+                Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+                if (Test-Path "$Root\build\build.log") {
+                    Get-Content "$Root\build\build.log" -Tail 60
+                }
+                $ramMB = [math]::Round($ramBytes / 1MB, 0)
+                throw ("ptxas watchdog aborted runaway compile (PID={0}, RAM={1}MB/{2}MB, CPU={3:F1}s/{4}s, cmd={5}). Mark loop-body PBRT_HD callees PBRT_HD_NOINLINE or split special-tier kernels." -f $p.Id, $ramMB, $MaxPtxasRamMB, $cpuSec, $MaxPtxasCpuSec, $cmdLine)
+            }
+        }
+        Start-Sleep -Seconds 3
+    }
+    $proc.WaitForExit()
+    return $proc.ExitCode
+}
+
+function Invoke-SanitizedTestCore {
+    param(
+        [string]$Tool,
+        [string]$Filter
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $Sanitizer --tool $Tool --error-exitcode 11 "$Root\build\test_core.exe" --filter $Filter 2>&1
+        $exitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    $text = ($output | Out-String)
+    if ($exitCode -eq 11 -or ($exitCode -ne 0 -and $exitCode -ne 2) -or
+        $text -notmatch "Summary:\s+passed=[1-9]\d*,\s+failed=0" -or
+        $text -notmatch "ERROR SUMMARY:\s+0 errors") {
+        Write-Host $text
+        throw "compute-sanitizer $Tool (test_core --filter $Filter) failed (exit=$exitCode)"
+    }
+    Write-Host ("  [OK] compute-sanitizer {0} (test_core --filter {1})" -f $Tool, $Filter)
+}
+
 Run-Step "1. Configure & Build (momonga + test_host + test_core)" {
     $buildCmd = "set `"PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin;%PATH%`" && call `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat`" > nul && cd /d `"$Root`" && cmake --preset windows-release && cmake --build build > build\build.log 2>&1"
-    cmd /c $buildCmd
-    if ($LASTEXITCODE -ne 0) {
+    $buildExit = Invoke-BuildWithPtxasWatchdog -BuildCmd $buildCmd
+    if ($buildExit -ne 0) {
         Get-Content "$Root\build\build.log" -Tail 60
-        throw "Build failed"
+        throw "Build failed (exit=$buildExit)"
     }
 }
 
@@ -38,7 +96,8 @@ Run-Step "2. GPU Lint, Test Integrity, Zero-Warning & Full-Binary ptxas Gate" {
         --check-ptxas "$Root\build\build.log" `
         --check-warnings "$Root\build\build.log" `
         --require-ptxas `
-        --ptxas-exe "$Root\build\momonga.exe"
+        --ptxas-exe "$Root\build\momonga.exe" `
+        --ptxas-exe "$Root\build\test_core.exe"
     if ($LASTEXITCODE -ne 0) { throw "GPU lint, warning, test integrity, or ptxas spill check failed" }
 
     & $Python "$Root\scripts\audit_test_signal.py" --root $Root --fail-on-hazards
@@ -112,6 +171,12 @@ Run-Step "6. CUDA compute-sanitizer Matrix (memcheck, racecheck, initcheck, sync
         # P4.2 Post-processing, mipmap bloom, OCIO 3D LUT, transparent background, compressed HALF EXR & 16-bit PNG
         & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene materials --width 128 --height 128 --spp 2 --denoise 0 --bloom 0.35 --bloom-knee 0.5 --bloom-bake-exr 1 --ocio-config "builtin://cg" --transparent-bg 1 --png16 1 --exr $sanExr --exr-multilayer --exr-compression zip --exr-half 1 --output $sanTemp
         if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (materials p4.2 bloom+ocio+alpha+exr) failed" }
+
+        # Standalone GPU unit/oracle kernels in test_core.exe (unwired kernels + test_kernels.cu)
+        foreach ($tcFilter in @("TestWaveA2ClosureStage1GpuOracle", "TestP52DeviceMathAndTransformKernel", "TestCWBVHOracleAllScenes", "TestAlphaMaskTraversalAndShadows")) {
+            Invoke-SanitizedTestCore -Tool "memcheck" -Filter $tcFilter
+            Invoke-SanitizedTestCore -Tool "initcheck" -Filter $tcFilter
+        }
     } finally {
         foreach ($tmp in @($sanTemp, "$Root\build\sanity_verify_passes.exr", "$Root\build\sanity_memcheck.png", "$Root\build\sanity_racecheck.png")) {
             if (Test-Path $tmp) { Remove-Item $tmp -Force }
