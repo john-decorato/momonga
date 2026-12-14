@@ -1393,14 +1393,10 @@ void HandleRenderCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
                                  : cmd.path;
             bool saved = false;
             if (!cmd.path.empty()) {
-                const ExrMetadata meta = BuildExrMetadata(
+                const ExrMetadata meta = BuildFilmExrMetadata(
                     snap.camera, ctx.session.fullWidth, ctx.session.fullHeight, ctx.sceneData.name,
-                    EnumCliName(kIntegratorTypeDescriptors, snap.settings.integrator),
-                    ctx.sceneRes.BackendName(), ctx.denoiser.BackendName(),
-                    EnumCliName(kTonemapModeDescriptors, snap.settings.tonemap),
-                    snap.settings.colorMgmt.outputColorSpace, ctx.session.completedSpp,
-                    snap.settings.maxDepth, ctx.session.emaFullResMs, snap.settings.exposure,
-                    snap.settings.bloomStrength, false);
+                    ctx.sceneRes.BackendName(), ctx.denoiser.BackendName(), snap.settings,
+                    ctx.session.completedSpp, ctx.session.emaFullResMs, false);
                 saved =
                     ExportFilmImage(fname, ctx.integrator, ctx.session.fullWidth,
                                     ctx.session.fullHeight, snap.settings, ctx.session.hasDenoised,
@@ -1423,22 +1419,13 @@ void HandleRenderCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
                cmd.type == RenderCommandType::kSaveMultiLayerExr) {
         if (EnsureFullResForExport(ctx, snap)) {
             const bool multi = (cmd.type == RenderCommandType::kSaveMultiLayerExr);
-            ExrWriteOptions exrOpts = snap.exrOptions;
-            exrOpts.multilayer = multi;
-            exrOpts.bakeBloom = snap.settings.bloomBakeExr;
-            exrOpts.includeAlpha =
-                snap.settings.transparentBackground || ctx.integrator.Film().passBuffers.HasAlpha();
-            exrOpts.colorSpace = snap.settings.colorMgmt.outputColorSpace;
-
-            const ExrMetadata meta = BuildExrMetadata(
+            const ExrWriteOptions exrOpts =
+                ResolveFilmExrOptions(snap.exrOptions, snap.settings, multi,
+                                      ctx.integrator.Film().passBuffers.HasAlpha());
+            const ExrMetadata meta = BuildFilmExrMetadata(
                 snap.camera, ctx.session.fullWidth, ctx.session.fullHeight, ctx.sceneData.name,
-                EnumCliName(kIntegratorTypeDescriptors, snap.settings.integrator),
-                ctx.sceneRes.BackendName(), ctx.denoiser.BackendName(),
-                EnumCliName(kTonemapModeDescriptors, snap.settings.tonemap),
-                snap.settings.colorMgmt.outputColorSpace, ctx.session.completedSpp,
-                snap.settings.maxDepth, ctx.session.emaFullResMs, snap.settings.exposure,
-                snap.settings.bloomStrength,
-                exrOpts.bakeBloom && snap.settings.bloomStrength > 0.0f);
+                ctx.sceneRes.BackendName(), ctx.denoiser.BackendName(), snap.settings,
+                ctx.session.completedSpp, ctx.session.emaFullResMs, exrOpts.bakeBloom);
 
             const std::string fname =
                 cmd.path.empty() ? (SanitizeOutputStem(ctx.sceneData.name, ctx.currentBuiltinId) +
@@ -1770,18 +1757,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Share
     CUDA_CHECK(cudaStreamCreateWithFlags(&renderStream, cudaStreamNonBlocking));
 
     BuiltinSceneId currentBuiltinId = opts.initialScene;
-    SceneSessionLoadParams loadParams;
-    loadParams.builtinScene = currentBuiltinId;
-    loadParams.sceneFiles = opts.sceneFiles;
-    loadParams.lighting = opts.lighting;
-    loadParams.camera = opts.camera;
-    loadParams.geometry = opts.geometryOverrides;
-    loadParams.loader = opts.loader;
-    loadParams.animTime = opts.animTime;
-    loadParams.width = opts.width;
-    loadParams.height = opts.height;
-    loadParams.bvhCachePath = opts.bvhCachePath;
-    loadParams.fallbackToBuiltinOnError = true;
+    const SceneSessionLoadParams loadParams = ToSceneSessionLoadParams(opts, true);
 
     PreparedSceneSession prepared;
     SubdivSourceGeometry subdivSource;
@@ -1804,15 +1780,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Share
     sceneRes.Build(sceneData, opts.maxTexRes, prepared.resolvedBvhCachePath, activeBackend,
                    useGpuLbvh);
 
-    RenderSettings resolvedSettings = opts.render;
-    ApplySceneRenderDirectives(sceneData.renderDirectives, opts.directiveOverrides,
-                               &resolvedSettings);
-    resolvedSettings.maxDepth = std::clamp(resolvedSettings.maxDepth, 1, 64);
-    resolvedSettings.volumeMaxDepth = std::clamp(resolvedSettings.volumeMaxDepth, 0, 64);
-    resolvedSettings.sssMaxSteps = std::max(0, resolvedSettings.sssMaxSteps);
-    if (opts.enableDenoise && !opts.aovExplicit) {
-        resolvedSettings.aovMode = AOVViewMode::kDenoised;
-    }
+    const RenderSettings resolvedSettings =
+        ResolveInitialRenderSettings(opts, &sceneData.renderDirectives);
 
     {
         std::lock_guard<std::mutex> lock(ctrl.mtx);
@@ -3747,88 +3716,6 @@ void DrawControlPanels(const cudaDeviceProp& devProp, const ImGuiIO& io, uint32_
 
 } // namespace
 
-namespace {
-
-std::optional<SamplerType> MapDirectiveSampler(const std::string& raw) {
-    if (auto parsed = TryParseEnumDescriptor(kSamplerTypeDescriptors, raw)) {
-        return parsed;
-    }
-    const std::string s = ToLowerAscii(raw);
-    if (s == "halton" || s == "pmj02bn" || s == "stratified") return SamplerType::kZSobol;
-    if (s == "random") return SamplerType::kIndependent;
-    return std::nullopt;
-}
-
-std::optional<PixelFilterType> MapDirectiveFilter(const std::string& raw) {
-    if (auto parsed = TryParseEnumDescriptor(kPixelFilterTypeDescriptors, raw)) {
-        return parsed;
-    }
-    const std::string s = ToLowerAscii(raw);
-    if (s == "triangle") return PixelFilterType::kBox;
-    if (s == "sinc" || s == "lanczos") return PixelFilterType::kBlackmanHarris;
-    return std::nullopt;
-}
-
-} // namespace
-
-void ApplySceneRenderDirectives(const SceneRenderDirectives& dir,
-                                const RenderDirectiveOverrides& overrides,
-                                RenderSettings* settings) {
-    if (settings == nullptr) return;
-    if (!overrides.maxDepth && dir.maxDepth.has_value() && *dir.maxDepth > 0) {
-        settings->maxDepth = *dir.maxDepth;
-    }
-    if (!overrides.sampler && dir.samplerName.has_value()) {
-        if (auto mapped = MapDirectiveSampler(*dir.samplerName)) {
-            settings->samplerType = *mapped;
-        }
-    }
-    if (!overrides.filter && dir.pixelFilterName.has_value()) {
-        if (auto mapped = MapDirectiveFilter(*dir.pixelFilterName)) {
-            settings->pixelFilter = *mapped;
-            if (!overrides.filterRadius && !dir.filterRadius.has_value()) {
-                settings->filterRadius = DefaultFilterRadius(settings->pixelFilter);
-            }
-        }
-    }
-    if (!overrides.filterRadius && dir.filterRadius.has_value() && *dir.filterRadius > 0.0f) {
-        settings->filterRadius = std::max(0.1f, *dir.filterRadius);
-    }
-    if (!overrides.filterSigma && dir.filterSigma.has_value() && *dir.filterSigma > 0.0f) {
-        settings->filterSigma = std::max(0.05f, *dir.filterSigma);
-    }
-    if (!overrides.filterB && dir.filterB.has_value()) {
-        settings->filterB = *dir.filterB;
-    }
-    if (!overrides.filterC && dir.filterC.has_value()) {
-        settings->filterC = *dir.filterC;
-    }
-    if (dir.integratorName.has_value()) {
-        const std::string iname = ToLowerAscii(*dir.integratorName);
-        if (iname == "restir" && !overrides.restir) {
-            settings->enableRestirDI = true;
-        }
-        if (!overrides.integrator) {
-            if (auto mapped = TryParseEnumDescriptor(kIntegratorTypeDescriptors, iname)) {
-                settings->integrator = *mapped;
-            }
-        }
-    }
-    if (!overrides.exposure && dir.filmScale.has_value() && *dir.filmScale > 0.0f) {
-        settings->exposure += std::log2(*dir.filmScale);
-    }
-    if (!overrides.cropWindow && dir.cropWindow.has_value()) {
-        const auto& cw = *dir.cropWindow;
-        RenderCropWindow rcw{cw[0], cw[1], cw[2], cw[3]};
-        if (rcw.xMax > rcw.xMin && rcw.yMax > rcw.yMin) {
-            settings->cropWindow = rcw;
-        }
-    }
-    if (!overrides.regularize && dir.regularize.has_value()) {
-        settings->enablePathRegularization = *dir.regularize;
-    }
-}
-
 int RunInteractivePreview(const LaunchOptions& opts) {
     uint32_t width = opts.width.value_or(1280u);
     uint32_t height = opts.height.value_or(720u);
@@ -3894,14 +3781,8 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     SharedControlState ctrl;
     ctrl.width = width;
     ctrl.height = height;
-    ctrl.settings = opts.render;
-    ctrl.settings.maxDepth = std::clamp(ctrl.settings.maxDepth, 1, 64);
-    ctrl.settings.volumeMaxDepth = std::clamp(ctrl.settings.volumeMaxDepth, 0, 64);
-    ctrl.settings.sssMaxSteps = std::max(0, ctrl.settings.sssMaxSteps);
+    ctrl.settings = ResolveInitialRenderSettings(opts);
     ctrl.enableDenoise = opts.enableDenoise;
-    if (opts.enableDenoise && !opts.aovExplicit) {
-        ctrl.settings.aovMode = AOVViewMode::kDenoised;
-    }
     ctrl.envIntensity = opts.lighting.envIntensity.value_or(1.0f);
     ctrl.envRotDeg = opts.lighting.envRotDeg.value_or(0.0f);
     ctrl.exrOptions = opts.exrOptions;

@@ -37,13 +37,16 @@ bool SavePNG(const std::string& path, uint32_t width, uint32_t height, const uin
 
 namespace {
 
+void StoreBeU32(uint8_t dst[4], uint32_t v) {
+    dst[0] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    dst[1] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+    dst[2] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+    dst[3] = static_cast<uint8_t>(v & 0xFFu);
+}
+
 void WriteBeU32(std::ofstream& os, uint32_t v) {
-    const uint8_t b[4] = {
-        static_cast<uint8_t>((v >> 24u) & 0xFFu),
-        static_cast<uint8_t>((v >> 16u) & 0xFFu),
-        static_cast<uint8_t>((v >> 8u) & 0xFFu),
-        static_cast<uint8_t>(v & 0xFFu),
-    };
+    uint8_t b[4]{};
+    StoreBeU32(b, v);
     os.write(reinterpret_cast<const char*>(b), 4);
 }
 
@@ -154,11 +157,117 @@ ExrCompression MapCompressionFromCore(exr_compression_t c) {
     }
 }
 
+exr_context_initializer_t MakeExrContextInit(ExrErrorCapture* errCap, bool fromMemory = false) {
+    exr_context_initializer_t cinit = EXR_DEFAULT_CONTEXT_INITIALIZER;
+    cinit.error_handler_fn = &CaptureExrErrorCb;
+    cinit.user_data = errCap;
+    if (fromMemory) {
+        cinit.read_fn = &ExrMemReadCb;
+        cinit.size_fn = &ExrMemSizeCb;
+    }
+    return cinit;
+}
+
+void WriteExrMetadataAttrs(exr_context_t ctxt, int partIdx, const ExrMetadata& meta) {
+    auto setStr = [&](const char* name, const std::string& val) {
+        if (!val.empty()) {
+            exr_attr_set_string(ctxt, partIdx, name, val.c_str());
+        }
+    };
+    setStr("software", meta.software);
+    setStr("momonga.scene", meta.sceneName);
+    setStr("momonga.integrator", meta.integrator);
+    setStr("momonga.backend", meta.backend);
+    setStr("momonga.denoiser", meta.denoiser);
+    setStr("momonga.tonemap", meta.tonemap);
+    setStr("momonga.colorSpace", meta.colorSpace);
+
+    if (meta.spp > 0u) {
+        exr_attr_set_int(ctxt, partIdx, "momonga.spp", static_cast<int32_t>(meta.spp));
+    }
+    if (meta.maxDepth > 0) {
+        exr_attr_set_int(ctxt, partIdx, "momonga.maxDepth", static_cast<int32_t>(meta.maxDepth));
+    }
+    exr_attr_set_int(ctxt, partIdx, "momonga.bloomBaked", meta.bloomBaked ? 1 : 0);
+    exr_attr_set_float(ctxt, partIdx, "momonga.renderTimeMs", meta.renderTimeMs);
+    exr_attr_set_float(ctxt, partIdx, "momonga.exposure", meta.exposure);
+    exr_attr_set_float(ctxt, partIdx, "momonga.bloomStrength", meta.bloomStrength);
+
+    if (meta.hasCamera) {
+        const exr_attr_v3f_t pos{meta.cameraPos.x, meta.cameraPos.y, meta.cameraPos.z};
+        const exr_attr_v3f_t look{meta.cameraLookAt.x, meta.cameraLookAt.y, meta.cameraLookAt.z};
+        const exr_attr_v3f_t up{meta.cameraUp.x, meta.cameraUp.y, meta.cameraUp.z};
+        exr_attr_set_v3f(ctxt, partIdx, "momonga.cameraPos", &pos);
+        exr_attr_set_v3f(ctxt, partIdx, "momonga.cameraLookAt", &look);
+        exr_attr_set_v3f(ctxt, partIdx, "momonga.cameraUp", &up);
+        exr_attr_set_float(ctxt, partIdx, "momonga.cameraFovDeg", meta.cameraFovDeg);
+        exr_attr_set_float(ctxt, partIdx, "momonga.cameraFocalDistance", meta.cameraFocalDistance);
+        exr_attr_set_float(ctxt, partIdx, "momonga.cameraLensRadius", meta.cameraLensRadius);
+        exr_attr_set_float(ctxt, partIdx, "momonga.cameraShutterOpen", meta.cameraShutterOpen);
+        exr_attr_set_float(ctxt, partIdx, "momonga.cameraShutterClose", meta.cameraShutterClose);
+
+        exr_attr_m44f_t w2c{};
+        exr_attr_m44f_t w2n{};
+        std::memcpy(w2c.m, meta.worldToCamera, sizeof(w2c.m));
+        std::memcpy(w2n.m, meta.worldToNDC, sizeof(w2n.m));
+        exr_attr_set_m44f(ctxt, partIdx, "worldToCamera", &w2c);
+        exr_attr_set_m44f(ctxt, partIdx, "worldToNDC", &w2n);
+    }
+
+    if (meta.hasChromaticities) {
+        const exr_attr_chromaticities_t chr{
+            meta.chromaticities.rX, meta.chromaticities.rY, meta.chromaticities.gX,
+            meta.chromaticities.gY, meta.chromaticities.bX, meta.chromaticities.bY,
+            meta.chromaticities.wX, meta.chromaticities.wY,
+        };
+        exr_attr_set_chromaticities(ctxt, partIdx, "chromaticities", &chr);
+    }
+}
+
 bool DownloadFilmFloatBuf(const DeviceBuffer<float>& src, size_t count, std::vector<float>* dst) {
     if (src.Size() < count) return false;
     dst->resize(count);
     src.Download(dst->data(), count);
     return true;
+}
+
+void AppendPlanarRgbLayers(const DeviceBuffer<float>& srcBuf, uint32_t count,
+                           const std::vector<std::string>& names, const char* layerPrefix,
+                           const char* fallbackPrefix, size_t pixels, size_t planePixels,
+                           ColorSpace colorSpace, std::vector<float>* storage,
+                           std::vector<ExrLayer>* layers) {
+    if (count == 0u) return;
+    const size_t totalFloats = static_cast<size_t>(count) * planePixels * 3u;
+    if (!DownloadFilmFloatBuf(srcBuf, totalFloats, storage)) return;
+    for (uint32_t i = 0u; i < count; ++i) {
+        float* ptr = storage->data() + static_cast<size_t>(i) * planePixels * 3u;
+        if (colorSpace != ColorSpace::kLinearSRGB) {
+            ApplyColorSpaceMatrixInPlace(ptr, pixels, colorSpace);
+        }
+        const std::string name = (i < names.size() && !names[i].empty())
+                                     ? names[i]
+                                     : (std::string(fallbackPrefix) + std::to_string(i));
+        layers->push_back({std::string(layerPrefix) + name, ptr, 3u, false});
+    }
+}
+
+void AppendCryptomatteLayers(const DeviceBuffer<float>& srcBuf, const char* layerBase,
+                             const std::string& manifest, size_t planePixels,
+                             std::vector<float>* storage, std::vector<ExrLayer>* layers,
+                             std::vector<ExrStringAttr>* stringAttrs) {
+    const size_t totalFloats = static_cast<size_t>(kCryptoLayerCount) * planePixels * 4u;
+    if (!DownloadFilmFloatBuf(srcBuf, totalFloats, storage)) return;
+    for (uint32_t l = 0u; l < kCryptoLayerCount; ++l) {
+        char buf[32]{};
+        std::snprintf(buf, sizeof(buf), "%s%02u", layerBase, l);
+        layers->push_back(
+            {buf, storage->data() + static_cast<size_t>(l) * planePixels * 4u, 4u, true});
+    }
+    const std::string pfx = "cryptomatte/" + CryptoLayerPrefixId(layerBase) + "/";
+    stringAttrs->push_back({pfx + "name", layerBase});
+    stringAttrs->push_back({pfx + "hash", "MurmurHash3_32"});
+    stringAttrs->push_back({pfx + "conversion", "uint32_to_float32"});
+    stringAttrs->push_back({pfx + "manifest", manifest.empty() ? "{}" : manifest});
 }
 
 void MulMat4x4RowVec(const float a[16], const float b[16], float out[16]) {
@@ -222,14 +331,8 @@ bool SavePNG16(const std::string& path, uint32_t width, uint32_t height, const u
     os.write(reinterpret_cast<const char*>(kPngSig), 8);
 
     uint8_t ihdr[13]{};
-    ihdr[0] = static_cast<uint8_t>((width >> 24u) & 0xFFu);
-    ihdr[1] = static_cast<uint8_t>((width >> 16u) & 0xFFu);
-    ihdr[2] = static_cast<uint8_t>((width >> 8u) & 0xFFu);
-    ihdr[3] = static_cast<uint8_t>(width & 0xFFu);
-    ihdr[4] = static_cast<uint8_t>((height >> 24u) & 0xFFu);
-    ihdr[5] = static_cast<uint8_t>((height >> 16u) & 0xFFu);
-    ihdr[6] = static_cast<uint8_t>((height >> 8u) & 0xFFu);
-    ihdr[7] = static_cast<uint8_t>(height & 0xFFu);
+    StoreBeU32(ihdr + 0, width);
+    StoreBeU32(ihdr + 4, height);
     ihdr[8] = kPngBitDepth16;
     ihdr[9] = kPngColorTypeRgba;
     ihdr[10] = kPngCompressionDeflate;
@@ -372,9 +475,7 @@ bool SaveMultiLayerEXR(const std::string& path, uint32_t width, uint32_t height,
     }
 
     ExrErrorCapture errCap;
-    exr_context_initializer_t cinit = EXR_DEFAULT_CONTEXT_INITIALIZER;
-    cinit.error_handler_fn = &CaptureExrErrorCb;
-    cinit.user_data = &errCap;
+    exr_context_initializer_t cinit = MakeExrContextInit(&errCap);
 
     ExrContextGuard guard;
     if (exr_start_write(&guard.ctxt, path.c_str(), EXR_WRITE_FILE_DIRECTLY, &cinit) !=
@@ -442,69 +543,7 @@ bool SaveMultiLayerEXR(const std::string& path, uint32_t width, uint32_t height,
     }
 
     if (metadata != nullptr) {
-        auto setStr = [&](const char* name, const std::string& val) {
-            if (!val.empty()) {
-                exr_attr_set_string(guard.ctxt, partIdx, name, val.c_str());
-            }
-        };
-        setStr("software", metadata->software);
-        setStr("momonga.scene", metadata->sceneName);
-        setStr("momonga.integrator", metadata->integrator);
-        setStr("momonga.backend", metadata->backend);
-        setStr("momonga.denoiser", metadata->denoiser);
-        setStr("momonga.tonemap", metadata->tonemap);
-        setStr("momonga.colorSpace", metadata->colorSpace);
-
-        if (metadata->spp > 0u) {
-            exr_attr_set_int(guard.ctxt, partIdx, "momonga.spp",
-                             static_cast<int32_t>(metadata->spp));
-        }
-        if (metadata->maxDepth > 0) {
-            exr_attr_set_int(guard.ctxt, partIdx, "momonga.maxDepth",
-                             static_cast<int32_t>(metadata->maxDepth));
-        }
-        exr_attr_set_int(guard.ctxt, partIdx, "momonga.bloomBaked", metadata->bloomBaked ? 1 : 0);
-        exr_attr_set_float(guard.ctxt, partIdx, "momonga.renderTimeMs", metadata->renderTimeMs);
-        exr_attr_set_float(guard.ctxt, partIdx, "momonga.exposure", metadata->exposure);
-        exr_attr_set_float(guard.ctxt, partIdx, "momonga.bloomStrength", metadata->bloomStrength);
-
-        if (metadata->hasCamera) {
-            const exr_attr_v3f_t pos{metadata->cameraPos.x, metadata->cameraPos.y,
-                                     metadata->cameraPos.z};
-            const exr_attr_v3f_t look{metadata->cameraLookAt.x, metadata->cameraLookAt.y,
-                                      metadata->cameraLookAt.z};
-            const exr_attr_v3f_t up{metadata->cameraUp.x, metadata->cameraUp.y,
-                                    metadata->cameraUp.z};
-            exr_attr_set_v3f(guard.ctxt, partIdx, "momonga.cameraPos", &pos);
-            exr_attr_set_v3f(guard.ctxt, partIdx, "momonga.cameraLookAt", &look);
-            exr_attr_set_v3f(guard.ctxt, partIdx, "momonga.cameraUp", &up);
-            exr_attr_set_float(guard.ctxt, partIdx, "momonga.cameraFovDeg", metadata->cameraFovDeg);
-            exr_attr_set_float(guard.ctxt, partIdx, "momonga.cameraFocalDistance",
-                               metadata->cameraFocalDistance);
-            exr_attr_set_float(guard.ctxt, partIdx, "momonga.cameraLensRadius",
-                               metadata->cameraLensRadius);
-            exr_attr_set_float(guard.ctxt, partIdx, "momonga.cameraShutterOpen",
-                               metadata->cameraShutterOpen);
-            exr_attr_set_float(guard.ctxt, partIdx, "momonga.cameraShutterClose",
-                               metadata->cameraShutterClose);
-
-            exr_attr_m44f_t w2c{};
-            exr_attr_m44f_t w2n{};
-            std::memcpy(w2c.m, metadata->worldToCamera, sizeof(w2c.m));
-            std::memcpy(w2n.m, metadata->worldToNDC, sizeof(w2n.m));
-            exr_attr_set_m44f(guard.ctxt, partIdx, "worldToCamera", &w2c);
-            exr_attr_set_m44f(guard.ctxt, partIdx, "worldToNDC", &w2n);
-        }
-
-        if (metadata->hasChromaticities) {
-            const exr_attr_chromaticities_t chr{
-                metadata->chromaticities.rX, metadata->chromaticities.rY,
-                metadata->chromaticities.gX, metadata->chromaticities.gY,
-                metadata->chromaticities.bX, metadata->chromaticities.bY,
-                metadata->chromaticities.wX, metadata->chromaticities.wY,
-            };
-            exr_attr_set_chromaticities(guard.ctxt, partIdx, "chromaticities", &chr);
-        }
+        WriteExrMetadataAttrs(guard.ctxt, partIdx, *metadata);
     }
 
     for (const ExrStringAttr& attr : stringAttrs) {
@@ -835,49 +874,40 @@ bool ReadExrContext(exr_context_t ctxt, const char* label, const ExrErrorCapture
     return true;
 }
 
-bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* outErr) {
-    if (outInfo == nullptr || path.empty()) return false;
+namespace {
+
+bool ReadExrWithInit(const char* nameOrLabel, ExrErrorCapture* errCap, bool fromMemory,
+                     const std::string& openFallbackErr, ExrReadInfo* outInfo,
+                     std::string* outErr) {
     *outInfo = ExrReadInfo{};
-
-    ExrErrorCapture errCap;
-    exr_context_initializer_t cinit = EXR_DEFAULT_CONTEXT_INITIALIZER;
-    cinit.error_handler_fn = &CaptureExrErrorCb;
-    cinit.user_data = &errCap;
-
+    exr_context_initializer_t cinit = MakeExrContextInit(errCap, fromMemory);
     ExrContextGuard guard;
-    if (exr_start_read(&guard.ctxt, path.c_str(), &cinit) != EXR_ERR_SUCCESS) {
+    if (exr_start_read(&guard.ctxt, nameOrLabel, &cinit) != EXR_ERR_SUCCESS) {
         if (outErr != nullptr) {
-            *outErr = errCap.lastError.empty() ? ("Failed to open EXR: " + path) : errCap.lastError;
+            *outErr = errCap->lastError.empty() ? openFallbackErr : errCap->lastError;
         }
         return false;
     }
-    return ReadExrContext(guard.ctxt, path.c_str(), errCap, outInfo, outErr);
+    return ReadExrContext(guard.ctxt, nameOrLabel, *errCap, outInfo, outErr);
+}
+
+} // namespace
+
+bool ReadExrFile(const std::string& path, ExrReadInfo* outInfo, std::string* outErr) {
+    if (outInfo == nullptr || path.empty()) return false;
+    ExrErrorCapture errCap;
+    return ReadExrWithInit(path.c_str(), &errCap, false, "Failed to open EXR: " + path, outInfo,
+                           outErr);
 }
 
 bool ReadExrFromMemory(const uint8_t* bytes, size_t byteLen, ExrReadInfo* outInfo,
                        std::string* outErr) {
     if (outInfo == nullptr || bytes == nullptr || byteLen == 0u) return false;
-    *outInfo = ExrReadInfo{};
-
     ExrErrorCapture errCap;
     errCap.memData = bytes;
     errCap.memSize = byteLen;
-
-    exr_context_initializer_t cinit = EXR_DEFAULT_CONTEXT_INITIALIZER;
-    cinit.error_handler_fn = &CaptureExrErrorCb;
-    cinit.user_data = &errCap;
-    cinit.read_fn = &ExrMemReadCb;
-    cinit.size_fn = &ExrMemSizeCb;
-
-    ExrContextGuard guard;
-    if (exr_start_read(&guard.ctxt, "<memory>", &cinit) != EXR_ERR_SUCCESS) {
-        if (outErr != nullptr) {
-            *outErr =
-                errCap.lastError.empty() ? "Failed to open EXR from memory" : errCap.lastError;
-        }
-        return false;
-    }
-    return ReadExrContext(guard.ctxt, "<memory>", errCap, outInfo, outErr);
+    return ReadExrWithInit("<memory>", &errCap, true, "Failed to open EXR from memory", outInfo,
+                           outErr);
 }
 
 ExrMetadata BuildExrMetadata(const CameraParams& cam, uint32_t width, uint32_t height,
@@ -992,6 +1022,46 @@ void ApplyColorSpaceMatrixInPlace(float* rgbData, size_t pixelCount, ColorSpace 
     }
 }
 
+namespace detail {
+
+bool DownloadFilmAlphaPlane(const FilmBuffer& film, size_t pixels, bool fallbackHitRatio,
+                            std::vector<float>* outAlpha) {
+    if (outAlpha == nullptr) return false;
+    if (film.passBuffers.HasAlpha() &&
+        DownloadFilmFloatBuf(film.passBuffers.linearAlpha, pixels, outAlpha)) {
+        return true;
+    }
+    if (!fallbackHitRatio || film.hitSamples.Size() < pixels || film.pixelSamples.Size() < pixels) {
+        return false;
+    }
+    std::vector<uint32_t> hHits(pixels);
+    std::vector<uint32_t> hSmp(pixels);
+    film.hitSamples.Download(hHits.data(), pixels);
+    film.pixelSamples.Download(hSmp.data(), pixels);
+    outAlpha->resize(pixels);
+    for (size_t i = 0u; i < pixels; ++i) {
+        (*outAlpha)[i] =
+            (hSmp[i] > 0u)
+                ? Clamp(static_cast<float>(hHits[i]) / static_cast<float>(hSmp[i]), 0.0f, 1.0f)
+                : 0.0f;
+    }
+    return true;
+}
+
+bool DownloadFilmSamplesAsFloat(const FilmBuffer& film, size_t pixels,
+                                std::vector<float>* outSamples) {
+    if (outSamples == nullptr || film.pixelSamples.Size() < pixels) return false;
+    std::vector<uint32_t> hSmpU32(pixels);
+    film.pixelSamples.Download(hSmpU32.data(), pixels);
+    outSamples->resize(pixels);
+    for (size_t i = 0u; i < pixels; ++i) {
+        (*outSamples)[i] = static_cast<float>(hSmpU32[i]);
+    }
+    return true;
+}
+
+} // namespace detail
+
 bool ExportFilmExrWithBuffers(const std::string& path, const FilmBuffer& film, uint32_t width,
                               uint32_t height, const std::vector<float>& beautyRgb,
                               const std::vector<float>* bloomRgb, const ExrWriteOptions& opts,
@@ -1019,25 +1089,8 @@ bool ExportFilmExrWithBuffers(const std::string& path, const FilmBuffer& film, u
     }
 
     std::vector<float> hAlpha;
-    bool hasAlphaPlane = false;
-    if (film.passBuffers.HasAlpha() &&
-        DownloadFilmFloatBuf(film.passBuffers.linearAlpha, pixels, &hAlpha)) {
-        hasAlphaPlane = true;
-    } else if (opts.includeAlpha && film.hitSamples.Size() >= pixels &&
-               film.pixelSamples.Size() >= pixels) {
-        std::vector<uint32_t> hHits(pixels);
-        std::vector<uint32_t> hSmp(pixels);
-        film.hitSamples.Download(hHits.data(), pixels);
-        film.pixelSamples.Download(hSmp.data(), pixels);
-        hAlpha.resize(pixels);
-        for (size_t i = 0u; i < pixels; ++i) {
-            hAlpha[i] =
-                (hSmp[i] > 0u)
-                    ? Clamp(static_cast<float>(hHits[i]) / static_cast<float>(hSmp[i]), 0.0f, 1.0f)
-                    : 0.0f;
-        }
-        hasAlphaPlane = true;
-    }
+    const bool hasAlphaPlane =
+        detail::DownloadFilmAlphaPlane(film, pixels, opts.includeAlpha, &hAlpha);
 
     std::vector<float> hBeautyRgba;
     const bool beautyHasAlpha = opts.includeAlpha && hasAlphaPlane;
@@ -1051,90 +1104,60 @@ bool ExportFilmExrWithBuffers(const std::string& path, const FilmBuffer& film, u
         }
     }
 
+    std::vector<ExrLayer> layers;
+    layers.push_back({"", beautyHasAlpha ? hBeautyRgba.data() : hBeautyRgb.data(),
+                      beautyHasAlpha ? 4u : 3u, false});
+
     if (!opts.multilayer) {
-        std::vector<ExrLayer> layers;
-        if (beautyHasAlpha) {
-            layers.push_back({"", hBeautyRgba.data(), 4u, false});
-        } else {
-            layers.push_back({"", hBeautyRgb.data(), 3u, false});
-        }
         return SaveMultiLayerEXR(path, width, height, layers, {}, opts, effMeta);
     }
 
-    std::vector<float> hAlb;
-    std::vector<float> hNrm;
-    std::vector<float> hPos;
-    std::vector<float> hDep;
-    std::vector<float> hDir;
-    std::vector<float> hInd;
-    std::vector<float> hVol;
-    std::vector<float> hVolScat;
-    std::vector<float> hRgh;
-    std::vector<float> hMet;
-    std::vector<float> hOid;
-    std::vector<float> hMot;
-    std::vector<float> hErr;
-    if (!DownloadFilmFloatBuf(film.linearAlbedo, rgbCount, &hAlb) ||
-        !DownloadFilmFloatBuf(film.linearNormal, rgbCount, &hNrm) ||
-        !DownloadFilmFloatBuf(film.linearPos, rgbCount, &hPos) ||
-        !DownloadFilmFloatBuf(film.linearDepth, pixels, &hDep) ||
-        !DownloadFilmFloatBuf(film.linearDirect, rgbCount, &hDir) ||
-        !DownloadFilmFloatBuf(film.linearIndirect, rgbCount, &hInd) ||
-        !DownloadFilmFloatBuf(film.linearVolume, rgbCount, &hVol) ||
-        !DownloadFilmFloatBuf(film.linearVolumeScatter, rgbCount, &hVolScat) ||
-        !DownloadFilmFloatBuf(film.linearRoughness, pixels, &hRgh) ||
-        !DownloadFilmFloatBuf(film.linearMetallic, pixels, &hMet) ||
-        !DownloadFilmFloatBuf(film.linearObjectId, pixels, &hOid) ||
-        !DownloadFilmFloatBuf(film.linearMotion, pixels * 2u, &hMot) ||
-        !DownloadFilmFloatBuf(film.linearError, pixels, &hErr) ||
-        film.pixelSamples.Size() < pixels) {
-        return false;
+    struct StandardAovSpec {
+        const char* prefix;
+        const DeviceBuffer<float>* src;
+        uint32_t channels;
+        bool forceFloat32;
+        bool isRadiometric;
+    };
+    const std::array<StandardAovSpec, 13> aovSpecs = {{
+        {"albedo", &film.linearAlbedo, 3u, false, false},
+        {"normal", &film.linearNormal, 3u, false, false},
+        {"position", &film.linearPos, 3u, true, false},
+        {"depth", &film.linearDepth, 1u, true, false},
+        {"direct", &film.linearDirect, 3u, false, true},
+        {"indirect", &film.linearIndirect, 3u, false, true},
+        {"volume", &film.linearVolume, 3u, false, true},
+        {"volumeScatter", &film.linearVolumeScatter, 3u, false, true},
+        {"roughness", &film.linearRoughness, 1u, false, false},
+        {"metallic", &film.linearMetallic, 1u, false, false},
+        {"objectId", &film.linearObjectId, 1u, true, false},
+        {"motion", &film.linearMotion, 2u, false, false},
+        {"error", &film.linearError, 1u, true, false},
+    }};
+    std::array<std::vector<float>, aovSpecs.size()> aovBufs;
+    for (size_t i = 0u; i < aovSpecs.size(); ++i) {
+        const StandardAovSpec& spec = aovSpecs[i];
+        if (!DownloadFilmFloatBuf(*spec.src, pixels * spec.channels, &aovBufs[i])) {
+            return false;
+        }
+        if (spec.isRadiometric && opts.colorSpace != ColorSpace::kLinearSRGB) {
+            ApplyColorSpaceMatrixInPlace(aovBufs[i].data(), pixels, opts.colorSpace);
+        }
+        layers.push_back({spec.prefix, aovBufs[i].data(), spec.channels, spec.forceFloat32});
     }
 
-    std::vector<uint32_t> hSmpU32(pixels);
-    film.pixelSamples.Download(hSmpU32.data(), pixels);
-    std::vector<float> hSmp(pixels);
-    for (size_t si = 0u; si < pixels; ++si) {
-        hSmp[si] = static_cast<float>(hSmpU32[si]);
+    std::vector<float> hSmp;
+    if (!detail::DownloadFilmSamplesAsFloat(film, pixels, &hSmp)) {
+        return false;
     }
+    layers.push_back({"samples", hSmp.data(), 1u, true});
 
     std::vector<float> hBloom;
     if (bloomRgb != nullptr && bloomRgb->size() >= rgbCount) {
         hBloom = *bloomRgb;
-    }
-
-    if (opts.colorSpace != ColorSpace::kLinearSRGB) {
-        ApplyColorSpaceMatrixInPlace(hDir.data(), pixels, opts.colorSpace);
-        ApplyColorSpaceMatrixInPlace(hInd.data(), pixels, opts.colorSpace);
-        ApplyColorSpaceMatrixInPlace(hVol.data(), pixels, opts.colorSpace);
-        ApplyColorSpaceMatrixInPlace(hVolScat.data(), pixels, opts.colorSpace);
-        if (!hBloom.empty()) {
+        if (opts.colorSpace != ColorSpace::kLinearSRGB) {
             ApplyColorSpaceMatrixInPlace(hBloom.data(), pixels, opts.colorSpace);
         }
-    }
-
-    std::vector<ExrLayer> layers;
-    if (beautyHasAlpha) {
-        layers.push_back({"", hBeautyRgba.data(), 4u, false});
-    } else {
-        layers.push_back({"", hBeautyRgb.data(), 3u, false});
-    }
-    layers.push_back({"albedo", hAlb.data(), 3u, false});
-    layers.push_back({"normal", hNrm.data(), 3u, false});
-    layers.push_back({"position", hPos.data(), 3u, true});
-    layers.push_back({"depth", hDep.data(), 1u, true});
-    layers.push_back({"direct", hDir.data(), 3u, false});
-    layers.push_back({"indirect", hInd.data(), 3u, false});
-    layers.push_back({"volume", hVol.data(), 3u, false});
-    layers.push_back({"volumeScatter", hVolScat.data(), 3u, false});
-    layers.push_back({"roughness", hRgh.data(), 1u, false});
-    layers.push_back({"metallic", hMet.data(), 1u, false});
-    layers.push_back({"objectId", hOid.data(), 1u, true});
-    layers.push_back({"motion", hMot.data(), 2u, false});
-    layers.push_back({"samples", hSmp.data(), 1u, true});
-    layers.push_back({"error", hErr.data(), 1u, true});
-
-    if (!hBloom.empty()) {
         layers.push_back({"bloom", hBloom.data(), 3u, false});
     }
     if (hasAlphaPlane) {
@@ -1149,103 +1172,32 @@ bool ExportFilmExrWithBuffers(const std::string& path, const FilmBuffer& film, u
 
     const size_t planePixels = std::max<size_t>(pixels, film.passBuffers.hostView.filmPixelCount);
     std::vector<float> hLightGroups;
-    if (film.passBuffers.HasLightGroups() && film.passBuffers.lightGroupCount > 0u) {
-        const size_t totalFloats =
-            static_cast<size_t>(film.passBuffers.lightGroupCount) * planePixels * 3u;
-        if (DownloadFilmFloatBuf(film.passBuffers.linearLightGroups, totalFloats, &hLightGroups)) {
-            for (uint32_t g = 0u; g < film.passBuffers.lightGroupCount; ++g) {
-                float* grpPtr = hLightGroups.data() + static_cast<size_t>(g) * planePixels * 3u;
-                if (opts.colorSpace != ColorSpace::kLinearSRGB) {
-                    ApplyColorSpaceMatrixInPlace(grpPtr, pixels, opts.colorSpace);
-                }
-                const std::string gName = (g < film.passBuffers.lightGroupNames.size() &&
-                                           !film.passBuffers.lightGroupNames[g].empty())
-                                              ? film.passBuffers.lightGroupNames[g]
-                                              : ("group_" + std::to_string(g));
-                layers.push_back({"lightgroup_" + gName, grpPtr, 3u, false});
-            }
-        }
+    if (film.passBuffers.HasLightGroups()) {
+        AppendPlanarRgbLayers(film.passBuffers.linearLightGroups, film.passBuffers.lightGroupCount,
+                              film.passBuffers.lightGroupNames, "lightgroup_", "group_", pixels,
+                              planePixels, opts.colorSpace, &hLightGroups, &layers);
     }
 
     std::vector<float> hLpe;
-    if (film.passBuffers.HasLpe() && film.passBuffers.lpeCount > 0u) {
-        const size_t totalFloats =
-            static_cast<size_t>(film.passBuffers.lpeCount) * planePixels * 3u;
-        if (DownloadFilmFloatBuf(film.passBuffers.linearLpe, totalFloats, &hLpe)) {
-            for (uint32_t k = 0u; k < film.passBuffers.lpeCount; ++k) {
-                float* lpePtr = hLpe.data() + static_cast<size_t>(k) * planePixels * 3u;
-                if (opts.colorSpace != ColorSpace::kLinearSRGB) {
-                    ApplyColorSpaceMatrixInPlace(lpePtr, pixels, opts.colorSpace);
-                }
-                const std::string lName =
-                    (k < film.passBuffers.lpeNames.size() && !film.passBuffers.lpeNames[k].empty())
-                        ? film.passBuffers.lpeNames[k]
-                        : ("lpe_" + std::to_string(k));
-                layers.push_back({"lpe_" + lName, lpePtr, 3u, false});
-            }
-        }
+    if (film.passBuffers.HasLpe()) {
+        AppendPlanarRgbLayers(film.passBuffers.linearLpe, film.passBuffers.lpeCount,
+                              film.passBuffers.lpeNames, "lpe_", "lpe_", pixels, planePixels,
+                              opts.colorSpace, &hLpe, &layers);
     }
 
     std::vector<float> hCryptoObj;
     std::vector<float> hCryptoMat;
     std::vector<ExrStringAttr> stringAttrs;
     if (film.passBuffers.HasCryptomatte()) {
-        const size_t totalFloats = static_cast<size_t>(kCryptoLayerCount) * planePixels * 4u;
-        if (DownloadFilmFloatBuf(film.passBuffers.linearCryptoObj, totalFloats, &hCryptoObj)) {
-            for (uint32_t l = 0u; l < kCryptoLayerCount; ++l) {
-                char buf[32]{};
-                std::snprintf(buf, sizeof(buf), "crypto_object%02u", l);
-                layers.push_back(
-                    {buf, hCryptoObj.data() + static_cast<size_t>(l) * planePixels * 4u, 4u, true});
-            }
-            const std::string pfx = "cryptomatte/" + CryptoLayerPrefixId("crypto_object") + "/";
-            stringAttrs.push_back({pfx + "name", "crypto_object"});
-            stringAttrs.push_back({pfx + "hash", "MurmurHash3_32"});
-            stringAttrs.push_back({pfx + "conversion", "uint32_to_float32"});
-            stringAttrs.push_back({pfx + "manifest", film.passBuffers.cryptoObjManifest.empty()
-                                                         ? "{}"
-                                                         : film.passBuffers.cryptoObjManifest});
-        }
-        if (DownloadFilmFloatBuf(film.passBuffers.linearCryptoMat, totalFloats, &hCryptoMat)) {
-            for (uint32_t l = 0u; l < kCryptoLayerCount; ++l) {
-                char buf[32]{};
-                std::snprintf(buf, sizeof(buf), "crypto_material%02u", l);
-                layers.push_back(
-                    {buf, hCryptoMat.data() + static_cast<size_t>(l) * planePixels * 4u, 4u, true});
-            }
-            const std::string pfx = "cryptomatte/" + CryptoLayerPrefixId("crypto_material") + "/";
-            stringAttrs.push_back({pfx + "name", "crypto_material"});
-            stringAttrs.push_back({pfx + "hash", "MurmurHash3_32"});
-            stringAttrs.push_back({pfx + "conversion", "uint32_to_float32"});
-            stringAttrs.push_back({pfx + "manifest", film.passBuffers.cryptoMatManifest.empty()
-                                                         ? "{}"
-                                                         : film.passBuffers.cryptoMatManifest});
-        }
+        AppendCryptomatteLayers(film.passBuffers.linearCryptoObj, "crypto_object",
+                                film.passBuffers.cryptoObjManifest, planePixels, &hCryptoObj,
+                                &layers, &stringAttrs);
+        AppendCryptomatteLayers(film.passBuffers.linearCryptoMat, "crypto_material",
+                                film.passBuffers.cryptoMatManifest, planePixels, &hCryptoMat,
+                                &layers, &stringAttrs);
     }
 
     return SaveMultiLayerEXR(path, width, height, layers, stringAttrs, opts, effMeta);
-}
-
-bool ExportFilmExr(const std::string& path, const FilmBuffer& film, uint32_t width, uint32_t height,
-                   bool useDenoised, bool multilayer, cudaStream_t stream) {
-    if (width == 0u || height == 0u) return false;
-    if (stream != nullptr) {
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-    }
-
-    const size_t pixels = static_cast<size_t>(width) * height;
-    const size_t rgbCount = pixels * 3u;
-    const auto& srcBuf = useDenoised ? film.denoisedColor : film.linearColor;
-    std::vector<float> hExr;
-    if (!DownloadFilmFloatBuf(srcBuf, rgbCount, &hExr)) {
-        return false;
-    }
-
-    ExrWriteOptions legacyOpts;
-    legacyOpts.compression = ExrCompression::kNone;
-    legacyOpts.pixelType = ExrPixelType::kFloat;
-    legacyOpts.multilayer = multilayer;
-    return ExportFilmExrWithBuffers(path, film, width, height, hExr, nullptr, legacyOpts, nullptr);
 }
 
 } // namespace pbrt

@@ -602,7 +602,11 @@ bool TestP1AovHitSampleNormalization() {
     const std::string pngPath = (tmpDir / "test_e2e_aov_export.png").string();
     TempFileGuard exrGuard(exrPath);
     TempFileGuard pngGuard(pngPath);
-    TEST_ASSERT(ExportFilmExr(exrPath, integ.Film(), 32u, 32u, false, true, integ.Stream()),
+    ExrWriteOptions exrOpts;
+    exrOpts.compression = ExrCompression::kNone;
+    exrOpts.pixelType = ExrPixelType::kFloat;
+    exrOpts.multilayer = true;
+    TEST_ASSERT(ExportFilmExr(exrPath, integ, 32u, 32u, settings, false, exrOpts),
                 "ExportFilmExr failed on non-blocking stream after ResolveAOVsAsync");
     TEST_ASSERT(ExportFilmPng(pngPath, integ, 32u, 32u, settings, false),
                 "ExportFilmPng failed on non-blocking stream");

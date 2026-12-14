@@ -4792,7 +4792,9 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
             }
         }
         if (!exrOutPath.empty()) {
-            if (!ExportFilmExr(exrOutPath, integ.Film(), w, h, false, true, integ.Stream())) {
+            ExrWriteOptions exrOpts;
+            exrOpts.multilayer = true;
+            if (!ExportFilmExr(exrOutPath, integ, w, h, settings, false, exrOpts)) {
                 return out;
             }
         }
@@ -5591,9 +5593,10 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
 
         const std::filesystem::path tmpExr =
             std::filesystem::temp_directory_path() / "momonga_test_p41_gpu_multilayer.exr";
-        TEST_ASSERT(
-            ExportFilmExr(tmpExr.string(), integCw.Film(), w, h, false, true, integCw.Stream()),
-            "ExportFilmExr multilayer failed for Cryptomatte/LightGroups/LPE");
+        ExrWriteOptions exrOpts;
+        exrOpts.multilayer = true;
+        TEST_ASSERT(ExportFilmExr(tmpExr.string(), integCw, w, h, settings, false, exrOpts),
+                    "ExportFilmExr multilayer failed for Cryptomatte/LightGroups/LPE");
 
         ExrReadInfo exrInfo;
         std::string exrErr;
