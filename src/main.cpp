@@ -16,18 +16,19 @@
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
-#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -48,18 +49,8 @@ struct CliOptions {
 
 struct CliExplicitFlags {
     bool spp = false;
-    bool maxDepth = false;
-    bool sampler = false;
-    bool filter = false;
-    bool filterSigma = false;
-    bool filterB = false;
-    bool filterC = false;
     bool outputPng = false;
     bool outputExr = false;
-    bool exposure = false;
-    bool cropWindow = false;
-    bool regularize = false;
-    bool integrator = false;
 };
 
 int ParseIntArg(const std::string& val, const char* flag) {
@@ -161,1265 +152,869 @@ EnumT ParseCliEnumStrict(const std::array<pbrt::EnumDescriptor<EnumT, MaxAliases
     return *parsed;
 }
 
-void PrintHelp(const char* exeName) {
-    const std::string scenes = pbrt::FormatEnumCliChoices(pbrt::kBuiltinSceneDescriptors);
-    const std::string subdivSchemes = pbrt::FormatEnumCliChoices(pbrt::kSubdivSchemeDescriptors);
-    const std::string skinModes = pbrt::FormatEnumCliChoices(pbrt::kSkinningModeDescriptors);
-    const std::string camTypes = pbrt::FormatEnumCliChoices(pbrt::kCameraTypeDescriptors);
-    const std::string lensPresets = pbrt::FormatEnumCliChoices(pbrt::kLensPresetDescriptors);
-    const std::string integrators = pbrt::FormatEnumCliChoices(pbrt::kIntegratorTypeDescriptors);
-    const std::string samplers = pbrt::FormatEnumCliChoices(pbrt::kSamplerTypeDescriptors);
-    const std::string filters = pbrt::FormatEnumCliChoices(pbrt::kPixelFilterTypeDescriptors);
-    const std::string tonemaps = pbrt::FormatEnumCliChoices(pbrt::kTonemapModeDescriptors);
-    const std::string aovs = pbrt::FormatEnumCliChoices(pbrt::kAovViewModeDescriptors);
-    const std::string denoisers = pbrt::FormatEnumCliChoices(pbrt::kDenoiserBackendPrefDescriptors);
-    const std::string phases = pbrt::FormatEnumCliChoices(pbrt::kPhaseFunctionTypeDescriptors);
-    const std::string colorSpaces = pbrt::FormatEnumCliChoices(pbrt::kColorSpaceDescriptors);
-    const std::string agxLooks = pbrt::FormatEnumCliChoices(pbrt::kAgXLookDescriptors);
-    const std::string exrComps = pbrt::FormatEnumCliChoices(pbrt::kExrCompressionDescriptors);
+enum class CliSection : uint8_t {
+    kMode = 0,
+    kScene,
+    kCamera,
+    kIntegrator,
+    kLighting,
+    kPost,
+};
 
+constexpr std::array<const char*, 6> kCliSectionNames = {
+    "Mode & Output",
+    "Scene, Acceleration & Geometry",
+    "Camera & Optics",
+    "Integrator, Sampling & Guiding",
+    "Lighting, Atmosphere & Overrides",
+    "Denoise, AOVs & Post-Processing",
+};
+
+struct CliParseContext {
+    CliOptions& opt;
+    CliExplicitFlags& explicitFlags;
+    int argc;
+    char** argv;
+    int& index;
+    const char* flag;
+
+    std::string NextStr() {
+        if (index + 1 >= argc) {
+            std::fprintf(stderr, "Missing value for %s\n", flag);
+            std::exit(EXIT_FAILURE);
+        }
+        return argv[++index];
+    }
+
+    bool TryConsumeOptBool01() {
+        if (index + 1 < argc) {
+            const std::string_view next(argv[index + 1]);
+            if (next == "0" || next == "1") {
+                ++index;
+                return next == "1";
+            }
+        }
+        return true;
+    }
+};
+
+template <typename T> T& Target(CliOptions& o) {
+    if constexpr (std::is_same_v<T, CliOptions>)
+        return o;
+    else if constexpr (std::is_same_v<T, pbrt::LaunchOptions>)
+        return o.launch;
+    else if constexpr (std::is_same_v<T, pbrt::RenderSettings>)
+        return o.launch.render;
+    else if constexpr (std::is_same_v<T, pbrt::ColorManagementConfig>)
+        return o.launch.render.colorMgmt;
+    else if constexpr (std::is_same_v<T, pbrt::SceneLightingCliOverrides>)
+        return o.launch.lighting;
+    else if constexpr (std::is_same_v<T, pbrt::CameraCliOverrides>)
+        return o.launch.camera;
+    else if constexpr (std::is_same_v<T, pbrt::SceneGeometryCliOverrides>)
+        return o.launch.geometryOverrides;
+    else if constexpr (std::is_same_v<T, pbrt::SceneLoaderOptions>)
+        return o.launch.loader;
+    else if constexpr (std::is_same_v<T, pbrt::ExrWriteOptions>)
+        return o.launch.exrOptions;
+    else if constexpr (std::is_same_v<T, pbrt::BenchmarkConfig>)
+        return o.bench;
+}
+
+struct CliBinder {
+    std::function<void(CliParseContext&)> parse;
+    std::function<std::string()> choices{};
+
+    template <typename Fn, typename = std::enable_if_t<std::is_invocable_v<Fn&, CliParseContext&>>>
+    CliBinder(Fn&& p) : parse(std::forward<Fn>(p)) {}
+
+    CliBinder(std::function<void(CliParseContext&)> p, std::function<std::string()> c)
+        : parse(std::move(p)), choices(std::move(c)) {}
+};
+
+struct CliFlagSpec {
+    CliSection section;
+    const char* name;
+    const char* argSpec;
+    const char* help;
+    CliBinder binder;
+    const char* alias = nullptr;
+    const char* helpLabelOverride = nullptr;
+};
+
+template <typename StructT> CliBinder BindFlag(bool StructT::* member) {
+    return [member](CliParseContext& ctx) { Target<StructT>(ctx.opt).*member = true; };
+}
+
+template <typename StructT>
+CliBinder BindString(std::string StructT::* member, bool CliExplicitFlags::* expFlag = nullptr) {
+    return [member, expFlag](CliParseContext& ctx) {
+        Target<StructT>(ctx.opt).*member = ctx.NextStr();
+        if (expFlag != nullptr) {
+            ctx.explicitFlags.*expFlag = true;
+        }
+    };
+}
+
+template <typename StructT, typename FieldT>
+CliBinder BindFloat(FieldT StructT::* member,
+                    bool pbrt::RenderDirectiveOverrides::* dirFlag = nullptr) {
+    return [member, dirFlag](CliParseContext& ctx) {
+        Target<StructT>(ctx.opt).*member = ParseFloatArg(ctx.NextStr(), ctx.flag);
+        if (dirFlag != nullptr) {
+            ctx.opt.launch.directiveOverrides.*dirFlag = true;
+        }
+    };
+}
+
+template <typename StructT, typename FieldT>
+CliBinder BindClampedFloat(FieldT StructT::* member, float lo, float hi) {
+    return [member, lo, hi](CliParseContext& ctx) {
+        Target<StructT>(ctx.opt).*member =
+            std::clamp(ParseFloatArg(ctx.NextStr(), ctx.flag), lo, hi);
+    };
+}
+
+template <typename StructT, typename FieldT>
+CliBinder BindMinFloat(FieldT StructT::* member, float minVal,
+                       bool pbrt::RenderDirectiveOverrides::* dirFlag = nullptr) {
+    return [member, minVal, dirFlag](CliParseContext& ctx) {
+        Target<StructT>(ctx.opt).*member = std::max(minVal, ParseFloatArg(ctx.NextStr(), ctx.flag));
+        if (dirFlag != nullptr) {
+            ctx.opt.launch.directiveOverrides.*dirFlag = true;
+        }
+    };
+}
+
+template <typename StructT, typename FieldT> CliBinder BindInt(FieldT StructT::* member) {
+    return [member](CliParseContext& ctx) {
+        Target<StructT>(ctx.opt).*member = ParseIntArg(ctx.NextStr(), ctx.flag);
+    };
+}
+
+template <typename StructT, typename FieldT>
+CliBinder BindMinInt(FieldT StructT::* member, int minVal) {
+    return [member, minVal](CliParseContext& ctx) {
+        Target<StructT>(ctx.opt).*member =
+            static_cast<FieldT>(std::max(minVal, ParseIntArg(ctx.NextStr(), ctx.flag)));
+    };
+}
+
+template <typename StructT, typename FieldT>
+CliBinder BindClampedInt(FieldT StructT::* member, int lo, int hi) {
+    return [member, lo, hi](CliParseContext& ctx) {
+        Target<StructT>(ctx.opt).*member =
+            static_cast<FieldT>(std::clamp(ParseIntArg(ctx.NextStr(), ctx.flag), lo, hi));
+    };
+}
+
+template <typename StructT, typename FieldT>
+CliBinder BindCheckedMinInt(FieldT StructT::* member, int minVal,
+                            bool pbrt::RenderDirectiveOverrides::* dirFlag = nullptr) {
+    return [member, minVal, dirFlag](CliParseContext& ctx) {
+        const int val = ParseIntArg(ctx.NextStr(), ctx.flag);
+        if (val < minVal) {
+            std::fprintf(stderr, "Invalid %s %d (must be >= %d)\n", ctx.flag, val, minVal);
+            std::exit(EXIT_FAILURE);
+        }
+        Target<StructT>(ctx.opt).*member = static_cast<FieldT>(val);
+        if (dirFlag != nullptr) {
+            ctx.opt.launch.directiveOverrides.*dirFlag = true;
+        }
+    };
+}
+
+template <typename StructT, typename FieldT>
+CliBinder BindUint(FieldT StructT::* member, bool CliExplicitFlags::* expFlag = nullptr) {
+    return [member, expFlag](CliParseContext& ctx) {
+        Target<StructT>(ctx.opt).*member = ParseUintArg(ctx.NextStr(), ctx.flag);
+        if (expFlag != nullptr) {
+            ctx.explicitFlags.*expFlag = true;
+        }
+    };
+}
+
+template <typename StructT, typename FieldT>
+CliBinder BindBool01(FieldT StructT::* member,
+                     bool pbrt::RenderDirectiveOverrides::* dirFlag = nullptr) {
+    return [member, dirFlag](CliParseContext& ctx) {
+        Target<StructT>(ctx.opt).*member = (ParseIntArg(ctx.NextStr(), ctx.flag) != 0);
+        if (dirFlag != nullptr) {
+            ctx.opt.launch.directiveOverrides.*dirFlag = true;
+        }
+    };
+}
+
+template <typename StructT> CliBinder BindOptBool01(bool StructT::* member) {
+    return [member](CliParseContext& ctx) {
+        Target<StructT>(ctx.opt).*member = ctx.TryConsumeOptBool01();
+    };
+}
+
+template <typename StructT, typename FieldT> CliBinder BindVec3(FieldT StructT::* member) {
+    return [member](CliParseContext& ctx) {
+        Target<StructT>(ctx.opt).*member = ParseVec3Arg(ctx.NextStr(), ctx.flag);
+    };
+}
+
+template <typename StructT>
+CliBinder BindVec2Pair(float StructT::* memberX, float StructT::* memberY) {
+    return [memberX, memberY](CliParseContext& ctx) {
+        const std::vector<float> v = ParseFloatListArg(ctx.NextStr(), 2, ctx.flag);
+        Target<StructT>(ctx.opt).*memberX = v[0];
+        Target<StructT>(ctx.opt).*memberY = v[1];
+    };
+}
+
+template <typename EnumT, size_t MaxAliases, size_t N, typename StructT, typename FieldT>
+CliBinder BindEnum(const std::array<pbrt::EnumDescriptor<EnumT, MaxAliases>, N>& table,
+                   FieldT StructT::* member,
+                   bool pbrt::RenderDirectiveOverrides::* dirFlag = nullptr) {
+    return {[&table, member, dirFlag](CliParseContext& ctx) {
+                Target<StructT>(ctx.opt).*member =
+                    ParseCliEnumStrict(table, ctx.flag, ctx.NextStr());
+                if (dirFlag != nullptr) {
+                    ctx.opt.launch.directiveOverrides.*dirFlag = true;
+                }
+            },
+            [&table]() { return pbrt::FormatEnumCliChoices(table); }};
+}
+
+template <typename EnumT, size_t MaxAliases, size_t N, typename StructT>
+CliBinder BindEnumString(const std::array<pbrt::EnumDescriptor<EnumT, MaxAliases>, N>& table,
+                         std::string StructT::* member) {
+    return {[&table, member](CliParseContext& ctx) {
+                const std::string raw = ctx.NextStr();
+                (void)ParseCliEnumStrict(table, ctx.flag, raw);
+                Target<StructT>(ctx.opt).*member = raw;
+            },
+            [&table]() { return pbrt::FormatEnumCliChoices(table); }};
+}
+
+template <typename FieldT>
+CliBinder BindSkyFloat(FieldT pbrt::SceneLightingCliOverrides::* member) {
+    return [member](CliParseContext& ctx) {
+        ctx.opt.launch.lighting.*member = ParseFloatArg(ctx.NextStr(), ctx.flag);
+        ctx.opt.launch.lighting.physicalSky = true;
+    };
+}
+
+CliBinder BindMaterialIdList(std::vector<uint32_t> pbrt::SceneLightingCliOverrides::* member) {
+    return [member](CliParseContext& ctx) {
+        const int mid = ParseIntArg(ctx.NextStr(), ctx.flag);
+        if (mid < 0) {
+            std::fprintf(stderr, "Invalid %s %d (must be >= 0)\n", ctx.flag, mid);
+            std::exit(EXIT_FAILURE);
+        }
+        (ctx.opt.launch.lighting.*member).push_back(static_cast<uint32_t>(mid));
+    };
+}
+
+void PrintHelp(const char* exeName);
+
+const std::vector<CliFlagSpec>& GetCliFlagTable() {
+    using S = CliSection;
+    using L = pbrt::LaunchOptions;
+    using R = pbrt::RenderSettings;
+    using CM = pbrt::ColorManagementConfig;
+    using Light = pbrt::SceneLightingCliOverrides;
+    using Cam = pbrt::CameraCliOverrides;
+    using Geom = pbrt::SceneGeometryCliOverrides;
+    using Load = pbrt::SceneLoaderOptions;
+    using Exr = pbrt::ExrWriteOptions;
+    using Bench = pbrt::BenchmarkConfig;
+    using Dir = pbrt::RenderDirectiveOverrides;
+
+    static const std::vector<CliFlagSpec>
+        kSpecs =
+            {{S::kMode, "--help", "", "Show this help message and exit",
+              [](CliParseContext& ctx) {
+                  PrintHelp(ctx.argc > 0 ? ctx.argv[0] : "momonga");
+                  std::exit(EXIT_SUCCESS);
+              },
+              "-h", "-h, --help"},
+             {S::kMode, "--headless", "", "Render headlessly to image file(s) without opening UI",
+              BindFlag(&CliOptions::headless)},
+             {S::kMode, "--benchmark", "", "Run multi-trial headless GPU benchmark",
+              BindFlag(&CliOptions::benchmark)},
+             {S::kMode, "--bench-warmup", "<N>",
+              "Warmup passes before measured trials (default: 1)", BindUint(&Bench::warmupTrials)},
+             {S::kMode, "--bench-trials", "<N>", "Measured benchmark trials >= 1 (default: 3)",
+              [](CliParseContext& ctx) {
+                  const uint32_t trials = ParseUintArg(ctx.NextStr(), ctx.flag);
+                  if (trials == 0u) {
+                      std::fprintf(stderr, "Invalid --bench-trials 0 (must be >= 1)\n");
+                      std::exit(EXIT_FAILURE);
+                  }
+                  ctx.opt.bench.measureTrials = trials;
+              }},
+             {S::kMode, "--bench-csv", "<path>", "Write benchmark trials & summary to CSV",
+              BindString(&Bench::csvPath)},
+             {S::kMode, "--bench-json", "<path>", "Write benchmark trials & summary to JSON",
+              BindString(&Bench::jsonPath)},
+             {S::kMode, "--width", "<W>", "Film width in pixels", BindUint(&L::width)},
+             {S::kMode, "--height", "<H>", "Film height in pixels", BindUint(&L::height)},
+             {S::kMode, "--spp", "<N>",
+              "Samples per pixel (headless/benchmark default: 64; interactive default: 0 = "
+              "unlimited)",
+              BindUint(&CliOptions::spp, &CliExplicitFlags::spp)},
+             {S::kMode, "--max-time", "<sec>",
+              "Max render time limit in seconds (headless and interactive)",
+              [](CliParseContext& ctx) {
+                  const float maxTime = ParseFloatArg(ctx.NextStr(), ctx.flag);
+                  if (maxTime < 0.0f) {
+                      std::fprintf(stderr, "Invalid --max-time %.3f (must be >= 0)\n", maxTime);
+                      std::exit(EXIT_FAILURE);
+                  }
+                  ctx.opt.launch.render.maxRenderTimeSec = maxTime;
+              }},
+             {S::kMode, "--output", "<path>",
+              "Primary output image (.png/.jpg/.hdr/.pfm/.exr, default: render.png)",
+              BindString(&CliOptions::outputPng, &CliExplicitFlags::outputPng)},
+             {S::kMode, "--exr", "<path>", "Additional EXR output path",
+              BindString(&CliOptions::outputExr, &CliExplicitFlags::outputExr)},
+             {S::kMode, "--exr-multilayer", "", "Include AOV/LPE/Cryptomatte layers in EXR output",
+              BindFlag(&CliOptions::exrMultilayer)},
+             {S::kMode, "--exr-compression", "<mode>", "EXR compression",
+              BindEnum(pbrt::kExrCompressionDescriptors, &Exr::compression)},
+             {S::kMode, "--exr-half", "<0|1>", "Write 16-bit half-float EXR channels",
+              [](CliParseContext& ctx) {
+                  ctx.opt.launch.exrOptions.pixelType = (ParseIntArg(ctx.NextStr(), ctx.flag) != 0)
+                                                            ? pbrt::ExrPixelType::kHalf
+                                                            : pbrt::ExrPixelType::kFloat;
+              }},
+             {S::kMode, "--exr-dwa-level", "<lvl>", "DWAA lossy compression level (0-1000)",
+              BindClampedFloat(&Exr::dwaCompressionLevel, 0.0f, 1000.0f)},
+             {S::kMode, "--png16", "<0|1>", "Write 16-bit PNG output", BindBool01(&L::png16)},
+             {S::kMode, "--jpeg-quality", "<1-100>", "JPEG quality factor (default: 92)",
+              BindClampedInt(&L::jpegQuality, 1, 100)},
+
+        {S::kScene, "--scene", "<name>", "Builtin scene",
+         CliBinder(
+             [](CliParseContext& ctx) {
+                 const std::string raw = ctx.NextStr();
+                 const std::optional<pbrt::BuiltinSceneId> parsed = pbrt::TryParseSceneName(raw);
+                 if (!parsed.has_value()) {
+                     const std::string choices =
+                         pbrt::FormatEnumCliChoices(pbrt::kBuiltinSceneDescriptors);
+                     if (raw.find('/') != std::string::npos ||
+                         raw.find('\\') != std::string::npos ||
+                         raw.find('.') != std::string::npos) {
+                         std::fprintf(
+                             stderr,
+                             "Invalid --scene '%s' (expected: %s) -- use --file '%s' to load "
+                             "an external scene file\n",
+                             raw.c_str(), choices.c_str(), raw.c_str());
+                     } else {
+                         std::fprintf(stderr, "Invalid --scene '%s' (expected: %s)\n", raw.c_str(),
+                                      choices.c_str());
+                     }
+                     std::exit(EXIT_FAILURE);
+                 }
+                 ctx.opt.launch.initialScene = *parsed;
+             },
+             []() { return pbrt::FormatEnumCliChoices(pbrt::kBuiltinSceneDescriptors); })},
+        {S::kScene, "--file", "<path>",
+         "Load external scene (.pbrt/.gltf/.glb/.obj/.ply/.stl/.fbx/.usd*)",
+         [](CliParseContext& ctx) { ctx.opt.launch.sceneFiles.push_back(ctx.NextStr()); }},
+        {S::kScene, "--gltf-scene", "<idx>", "Select glTF scene index",
+         BindInt(&Load::gltfSceneIndex)},
+        {S::kScene, "--gltf-variant", "<name>", "Select glTF material variant",
+         BindString(&Load::gltfVariant)},
+        {S::kScene, "--ply-smooth-normals", "[0|1]",
+         "Recompute smooth vertex normals on PLY meshes", BindOptBool01(&Load::plySmoothNormals)},
+        {S::kScene, "--point-radius", "<r>", "Default sphere radius for point-cloud primitives",
+         BindMinFloat(&Load::pointRadius, 1e-5f)},
+        {S::kScene, "--backend", "<name>", "Ray-tracing backend (auto, optix, cwbvh, cwbvh8)",
+         [](CliParseContext& ctx) {
+             const std::string raw = ctx.NextStr();
+             const std::optional<pbrt::RayTraceBackend> parsed = pbrt::TryParseBackendName(raw);
+             if (!parsed.has_value()) {
+                 std::fprintf(stderr,
+                              "Invalid --backend '%s' (expected: auto, optix, cwbvh, cwbvh8)\n",
+                              raw.c_str());
+                 std::exit(EXIT_FAILURE);
+             }
+             ctx.opt.launch.backend = *parsed;
+         }},
+        {S::kScene, "--bvh-builder", "<name>", "BVH builder (embree, lbvh)",
+         [](CliParseContext& ctx) {
+             std::string bb = pbrt::ToLowerAscii(ctx.NextStr());
+             if (bb != "embree" && bb != "lbvh") {
+                 std::fprintf(stderr, "Invalid --bvh-builder '%s' (expected 'embree' or 'lbvh')\n",
+                              bb.c_str());
+                 std::exit(EXIT_FAILURE);
+             }
+             ctx.opt.launch.geometryOverrides.bvhBuilder = std::move(bb);
+         }},
+        {S::kScene, "--bvh-cache", "<path|auto>", "BVH binary cache file path",
+         BindString(&L::bvhCachePath)},
+        {S::kScene, "--max-tex-res", "<px>", "Clamp loaded texture resolution (0 = unlimited)",
+         BindUint(&L::maxTexRes)},
+        {S::kScene, "--subdiv-levels", "<N>", "Subdivision surface levels",
+         BindMinInt(&Geom::subdivLevels, 0)},
+        {S::kScene, "--subdiv-scheme", "<name>", "Subdivision scheme",
+         BindEnum(pbrt::kSubdivSchemeDescriptors, &Geom::subdivScheme)},
+        {S::kScene, "--adaptive-subdiv", "[0|1]", "Enable screen-space adaptive subdivision",
+         BindOptBool01(&Geom::adaptiveSubdiv)},
+        {S::kScene, "--adaptive-target-px", "<px>",
+         "Target edge length in pixels for adaptive subdiv",
+         BindMinFloat(&Geom::adaptiveTargetPx, 0.25f)},
+        {S::kScene, "--displacement-map", "<path>", "Displacement texture path",
+         BindString(&Geom::displacementMap)},
+        {S::kScene, "--displacement-scale", "<s>", "Displacement scale",
+         BindFloat(&Geom::displacementScale)},
+        {S::kScene, "--displacement-midlevel", "<m>", "Displacement zero-offset midlevel",
+         BindFloat(&Geom::displacementMidlevel)},
+        {S::kScene, "--displacement-vector", "[0|1]",
+         "Treat displacement map as tangent-space vector map",
+         BindOptBool01(&Geom::displacementVector)},
+        {S::kScene, "--anim-time", "<sec>", "Animation evaluation timestamp",
+         BindFloat(&L::animTime)},
+        {S::kScene, "--anim-clip", "<name>", "Animation clip name", BindString(&Geom::animClip)},
+        {S::kScene, "--skinning-mode", "<name>", "Skinning mode",
+         BindEnum(pbrt::kSkinningModeDescriptors, &Geom::skinningMode)},
+
+        {S::kCamera, "--camera", "<idx>", "Select scene camera index", BindInt(&Cam::cameraIdx)},
+        {S::kCamera, "--camera-type", "<type>", "Camera projection",
+         BindEnum(pbrt::kCameraTypeDescriptors, &Cam::cameraType)},
+        {S::kCamera, "--cam-pos", "<x,y,z>", "Override camera position", BindVec3(&Cam::camPos)},
+        {S::kCamera, "--cam-lookat", "<x,y,z>", "Override camera look-at target",
+         BindVec3(&Cam::camLookAt)},
+        {S::kCamera, "--cam-up", "<x,y,z>", "Override camera up vector", BindVec3(&Cam::camUp)},
+        {S::kCamera, "--cam-fov", "<deg>", "Override vertical field of view in degrees",
+         BindFloat(&Cam::camFov)},
+        {S::kCamera, "--focal-length", "<mm>",
+         "Set focal length in mm (computes vFOV unless --cam-fov)",
+         [](CliParseContext& ctx) {
+             const float focalMm = ParseFloatArg(ctx.NextStr(), ctx.flag);
+             if (focalMm < 1.0f) {
+                 std::fprintf(stderr, "Invalid --focal-length %.3f (must be >= 1.0 mm)\n", focalMm);
+                 std::exit(EXIT_FAILURE);
+             }
+             ctx.opt.launch.camera.focalLengthMm = focalMm;
+         }},
+        {S::kCamera, "--sensor-width", "<mm>", "Sensor width in mm (default: 36)",
+         BindFloat(&Cam::sensorWidthMm)},
+        {S::kCamera, "--lens-radius", "<r>", "Thin-lens aperture radius",
+         BindFloat(&Cam::lensRadius)},
+        {S::kCamera, "--aperture-diameter", "<mm>", "Aperture diameter in mm (sets lens radius)",
+         [](CliParseContext& ctx) {
+             const float diamMm = ParseFloatArg(ctx.NextStr(), ctx.flag);
+             ctx.opt.launch.camera.lensRadius = 0.5f * std::max(0.0f, diamMm) * 0.001f;
+         }},
+        {S::kCamera, "--focal-distance", "<d>", "Focus distance", BindFloat(&Cam::focalDistance)},
+        {S::kCamera, "--aperture-blades", "<N>", "Polygonal diaphragm blade count (0 = circle)",
+         BindInt(&Cam::apertureBlades)},
+        {S::kCamera, "--aperture-rotation", "<deg>", "Polygonal diaphragm rotation in degrees",
+         BindFloat(&Cam::apertureRotationDeg)},
+        {S::kCamera, "--aperture-map", "<path>", "Custom bokeh aperture mask image",
+         BindString(&Cam::apertureMapPath)},
+        {S::kCamera, "--vignette", "<v>", "Optical cos^4 vignetting strength",
+         BindFloat(&Cam::vignetteStrength)},
+        {S::kCamera, "--cats-eye", "<c>", "Cat's-eye optical vignetting strength",
+         BindFloat(&Cam::catsEyeStrength)},
+        {S::kCamera, "--lens-preset", "<name>", "Realistic lens preset",
+         CliBinder(
+             [](CliParseContext& ctx) {
+                 const std::string raw = ctx.NextStr();
+                 const std::optional<uint32_t> parsed = pbrt::TryParseLensPresetName(raw);
+                 if (!parsed.has_value()) {
+                     const std::string choices =
+                         pbrt::FormatEnumCliChoices(pbrt::kLensPresetDescriptors);
+                     std::fprintf(stderr, "Invalid %s '%s' (expected: %s)\n", ctx.flag, raw.c_str(),
+                                  choices.c_str());
+                     std::exit(EXIT_FAILURE);
+                 }
+                 ctx.opt.launch.camera.lensPresetId = *parsed;
+             },
+             []() { return pbrt::FormatEnumCliChoices(pbrt::kLensPresetDescriptors); }),
+         "--lens", "--lens-preset <name>, --lens"},
+    {S::kCamera, "--lens-file", "<path>", "PBRT/Zemax lens file for realistic camera",
+     BindString(&Cam::lensFile)},
+    {S::kCamera, "--shift", "<x,y>", "Lens shift offset", BindVec2Pair(&Cam::shiftX, &Cam::shiftY)},
+    {S::kCamera, "--tilt", "<xDeg,yDeg>", "Scheimpflug lens tilt in degrees",
+     BindVec2Pair(&Cam::tiltXDeg, &Cam::tiltYDeg)},
+    {S::kCamera, "--radial-distortion", "<k1,k2>", "Brown-Conrady radial distortion coefficients",
+     BindVec2Pair(&Cam::radialK1, &Cam::radialK2)},
+    {S::kCamera, "--fisheye-fov", "<deg>", "Fisheye field of view in degrees",
+     BindFloat(&Cam::fisheyeFovDeg)},
+    {S::kCamera, "--ipd", "<m>", "Spherical stereo interocular distance in meters",
+     BindFloat(&Cam::interocularDist)},
+    {S::kCamera, "--shutter-time", "<t>", "Shutter duration [0, t]", BindFloat(&Cam::shutterTime)},
+    {S::kCamera, "--shutter-open", "<t>", "Shutter open timestamp", BindFloat(&Cam::shutterOpen)},
+    {S::kCamera, "--shutter-close", "<t>", "Shutter close timestamp",
+     BindFloat(&Cam::shutterClose)},
+    {S::kCamera, "--motion-steps", "<N>", "Camera motion keyframe count >= 2",
+     BindMinInt(&Cam::motionSteps, 2)},
+
+    {S::kIntegrator, "--integrator", "<type>", "Integrator",
+     BindEnum(pbrt::kIntegratorTypeDescriptors, &R::integrator, &Dir::integrator)},
+    {S::kIntegrator, "--max-depth", "<N>", "Maximum path bounce depth (default: 8)",
+     BindCheckedMinInt(&R::maxDepth, 1, &Dir::maxDepth)},
+    {S::kIntegrator, "--max-diffuse-depth", "<N>", "Diffuse bounce limit (-1 = unlimited)",
+     BindMinInt(&R::maxDiffuseDepth, -1)},
+    {S::kIntegrator, "--max-glossy-depth", "<N>", "Glossy bounce limit (-1 = unlimited)",
+     BindMinInt(&R::maxGlossyDepth, -1)},
+    {S::kIntegrator, "--max-transmission-depth", "<N>",
+     "Transmission bounce limit (-1 = unlimited)", BindMinInt(&R::maxTransmissionDepth, -1)},
+    {S::kIntegrator, "--max-sss-depth", "<N>", "Subsurface bounce limit (-1 = unlimited)",
+     BindMinInt(&R::maxSssDepth, -1)},
+    {S::kIntegrator, "--rr-start-depth", "<N>",
+     "Russian roulette start bounce depth >= 1 (default: 3)",
+     BindCheckedMinInt(&R::rrStartDepth, 1)},
+    {S::kIntegrator, "--regularize", "<0|1>", "Enable path regularization",
+     BindBool01(&R::enablePathRegularization, &Dir::regularize)},
+    {S::kIntegrator, "--clamp-indirect", "<v>", "Indirect radiance clamp (0 = disabled)",
+     BindFloat(&R::indirectClamp)},
+    {S::kIntegrator, "--crop", "<x0,x1,y0,y1>", "Normalized crop window (0 <= x0 < x1 <= 1)",
+     [](CliParseContext& ctx) {
+         const std::vector<float> cw = ParseFloatListArg(ctx.NextStr(), 4, ctx.flag);
+         if (!std::isfinite(cw[0]) || !std::isfinite(cw[1]) || !std::isfinite(cw[2]) ||
+             !std::isfinite(cw[3]) || cw[0] < 0.0f || cw[1] > 1.0f || cw[2] < 0.0f ||
+             cw[3] > 1.0f || !(cw[0] < cw[1]) || !(cw[2] < cw[3])) {
+             std::fprintf(stderr,
+                          "Invalid --crop values (require 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 "
+                          "<= 1)\n");
+             std::exit(EXIT_FAILURE);
+         }
+         ctx.opt.launch.render.cropWindow = pbrt::RenderCropWindow{cw[0], cw[1], cw[2], cw[3]};
+         ctx.opt.launch.directiveOverrides.cropWindow = true;
+     }},
+     {S::kIntegrator, "--sampler", "<type>", "Pixel sampler",
+      BindEnum(pbrt::kSamplerTypeDescriptors, &R::samplerType, &Dir::sampler)},
+     {S::kIntegrator, "--sort-rays", "<0|1>", "Sort wavefront rays by material/direction",
+      BindBool01(&R::sortRays)},
+     {S::kIntegrator, "--spectral", "<0|1>", "Enable hero-wavelength spectral transport",
+      BindBool01(&R::enableSpectral)},
+     {S::kIntegrator, "--adaptive", "<thresh>", "Adaptive sampling relative error threshold",
+      BindFloat(&R::adaptiveThreshold)},
+     {S::kIntegrator, "--adaptive-min-spp", "<N>",
+      "Minimum samples before adaptive convergence check",
+      BindCheckedMinInt(&R::adaptiveMinSpp, 2)},
+        {S::kIntegrator, "--filter", "<type>", "Pixel reconstruction filter",
+         CliBinder(
+             [](CliParseContext& ctx) {
+                 auto& rs = ctx.opt.launch.render;
+                 rs.pixelFilter =
+                     ParseCliEnumStrict(pbrt::kPixelFilterTypeDescriptors, ctx.flag, ctx.NextStr());
+                 ctx.opt.launch.directiveOverrides.filter = true;
+                 if (!ctx.opt.filterRadiusSpecified) {
+                     rs.filterRadius = pbrt::DefaultFilterRadius(rs.pixelFilter);
+                 }
+             },
+             []() { return pbrt::FormatEnumCliChoices(pbrt::kPixelFilterTypeDescriptors); })},
+        {S::kIntegrator, "--filter-radius", "<r>", "Pixel filter radius",
+         [](CliParseContext& ctx) {
+             const float radius = ParseFloatArg(ctx.NextStr(), ctx.flag);
+             if (radius <= 0.0f) {
+                 std::fprintf(stderr, "Invalid --filter-radius %.3f (must be > 0)\n", radius);
+                 std::exit(EXIT_FAILURE);
+             }
+             ctx.opt.launch.render.filterRadius = radius;
+             ctx.opt.filterRadiusSpecified = true;
+             ctx.opt.launch.directiveOverrides.filterRadius = true;
+         }},
+     {S::kIntegrator, "--filter-sigma", "<s>", "Gaussian filter sigma",
+      BindMinFloat(&R::filterSigma, 0.05f, &Dir::filterSigma)},
+     {S::kIntegrator, "--filter-b", "<b>", "Mitchell filter B parameter",
+      BindFloat(&R::filterB, &Dir::filterB)},
+     {S::kIntegrator, "--filter-c", "<c>", "Mitchell filter C parameter",
+      BindFloat(&R::filterC, &Dir::filterC)},
+     {S::kIntegrator, "--restir", "<0|1>", "Enable ReSTIR DI",
+      [](CliParseContext& ctx) {
+          ctx.opt.launch.render.enableRestirDI = (ParseIntArg(ctx.NextStr(), ctx.flag) != 0);
+          ctx.opt.hasRestirFlag = true;
+          ctx.opt.launch.directiveOverrides.restir = true;
+      }},
+     {S::kIntegrator, "--restir-gi", "<0|1>", "Enable ReSTIR GI", BindBool01(&R::enableRestirGI)},
+     {S::kIntegrator, "--restir-candidates", "<N>", "ReSTIR DI initial light candidates [1, 64]",
+      BindClampedInt(&R::restirCandidates, 1, 64)},
+     {S::kIntegrator, "--restir-spatial", "<N>",
+      "ReSTIR spatial neighbor count [0, 8] (alias: --restir-spatial-samples)",
+      BindClampedInt(&R::restirSpatialSamples, 0, 8), "--restir-spatial-samples"},
+     {S::kIntegrator, "--restir-spatial-passes", "<N>", "ReSTIR spatial reuse passes [1, 4]",
+      BindClampedInt(&R::restirSpatialPasses, 1, 4)},
+     {S::kIntegrator, "--path-guiding", "<0|1>", "Enable online vMF path guiding",
+      BindBool01(&R::enablePathGuiding)},
+     {S::kIntegrator, "--sms-caustics", "<0|1>", "Enable specular manifold sampling caustics",
+      BindBool01(&R::enableSmsCaustics)},
+     {S::kIntegrator, "--sppm-photons", "<N>", "SPPM photons emitted per iteration",
+      BindMinInt(&R::sppmPhotonsPerIter, 0)},
+     {S::kIntegrator, "--sppm-radius", "<r>", "SPPM initial gather radius",
+      BindMinFloat(&R::sppmInitialRadius, 0.0f)},
+     {S::kIntegrator, "--sppm-alpha", "<a>", "SPPM progressive radius reduction alpha",
+      BindClampedFloat(&R::sppmAlpha, 0.01f, 1.0f)},
+
+     {S::kLighting, "--env", "<path>", "Environment map (.exr/.hdr)",
+      BindString(&Light::envMapPath)},
+     {S::kLighting, "--env-intensity", "<v>", "Environment intensity multiplier",
+      BindFloat(&Light::envIntensity)},
+     {S::kLighting, "--env-rot", "<deg>", "Environment azimuth rotation in degrees",
+      BindFloat(&Light::envRotDeg)},
+     {S::kLighting, "--env-tint", "<r,g,b>", "Environment color tint", BindVec3(&Light::envTint)},
+     {S::kLighting, "--env-rot3d", "<rx,ry,rz>", "Environment 3D Euler rotation in degrees",
+      BindVec3(&Light::envRotEulerDeg)},
+     {S::kLighting, "--portal", "<12 floats>", "Portal light quad (4 x xyz vertices)",
+      [](CliParseContext& ctx) {
+          const std::vector<float> f = ParseFloatListArg(ctx.NextStr(), 12, ctx.flag);
+          const pbrt::GpuPortalLight portal = pbrt::MakePortalLight(
+              pbrt::Point3f(f[0], f[1], f[2]), pbrt::Point3f(f[3], f[4], f[5]),
+              pbrt::Point3f(f[6], f[7], f[8]), pbrt::Point3f(f[9], f[10], f[11]));
+          if (portal.area > 1e-8f) {
+              ctx.opt.launch.lighting.portals.push_back(portal);
+          }
+      }},
+     {S::kLighting, "--sky-intensity", "<v>", "Uniform sky intensity",
+      BindFloat(&Light::skyIntensity)},
+     {S::kLighting, "--sun-dir", "<x,y,z>", "Directional sun vector", BindVec3(&Light::sunDir)},
+     {S::kLighting, "--sun-intensity", "<v>", "Directional sun intensity",
+      BindFloat(&Light::sunIntensity)},
+     {S::kLighting, "--sun-color", "<r,g,b>", "Directional sun color", BindVec3(&Light::sunColor)},
+     {S::kLighting, "--physical-sky", "", "Enable Hillaire physical sky",
+      BindFlag(&Light::physicalSky)},
+     {S::kLighting, "--sun-elevation", "<deg>", "Physical sky sun elevation in degrees",
+      BindSkyFloat(&Light::sunElevationDeg)},
+     {S::kLighting, "--sun-azimuth", "<deg>", "Physical sky sun azimuth in degrees",
+      BindSkyFloat(&Light::sunAzimuthDeg)},
+     {S::kLighting, "--sky-turbidity", "<v>", "Physical sky atmospheric turbidity",
+      BindSkyFloat(&Light::skyTurbidity)},
+     {S::kLighting, "--sky-ground-albedo", "<r,g,b>", "Physical sky ground albedo",
+      [](CliParseContext& ctx) {
+          ctx.opt.launch.lighting.skyGroundAlbedo = ParseVec3Arg(ctx.NextStr(), ctx.flag);
+          ctx.opt.launch.lighting.physicalSky = true;
+      }},
+     {S::kLighting, "--sky-ozone", "<v>", "Physical sky ozone multiplier",
+      BindSkyFloat(&Light::skyOzone)},
+     {S::kLighting, "--sky-aerosol", "<v>", "Physical sky aerosol multiplier",
+      BindSkyFloat(&Light::skyAerosol)},
+     {S::kLighting, "--sky-altitude", "<m>", "Physical sky observer altitude in meters",
+      BindSkyFloat(&Light::skyAltitude)},
+     {S::kLighting, "--sky-sun-radius", "<deg>", "Physical sky sun angular radius",
+      BindSkyFloat(&Light::skySunRadius)},
+     {S::kLighting, "--sky-sun-intensity", "<v>", "Physical sky sun disk intensity",
+      BindSkyFloat(&Light::skySunIntensity)},
+     {S::kLighting, "--sky-aerial-perspective", "<0|1>", "Enable aerial perspective",
+      [](CliParseContext& ctx) {
+          ctx.opt.launch.lighting.skyAerial = (ParseIntArg(ctx.NextStr(), ctx.flag) != 0);
+          ctx.opt.launch.lighting.physicalSky = true;
+      }},
+     {S::kLighting, "--sky-aerial-scale", "<v>", "Aerial perspective distance scale",
+      BindSkyFloat(&Light::skyAerialScale)},
+     {S::kLighting, "--ies", "<path>", "Add IES photometric light profile",
+      BindString(&Light::iesFile)},
+     {S::kLighting, "--ies-pos", "<x,y,z>", "IES light position", BindVec3(&Light::iesPos)},
+     {S::kLighting, "--ies-dir", "<x,y,z>", "IES light direction", BindVec3(&Light::iesDir)},
+     {S::kLighting, "--ies-intensity", "<v>", "IES light intensity",
+      BindFloat(&Light::iesIntensity)},
+     {S::kLighting, "--ies-color", "<r,g,b>", "IES light color", BindVec3(&Light::iesColor)},
+     {S::kLighting, "--ies-tilt", "<deg>", "IES profile tilt in degrees",
+      BindFloat(&Light::iesTiltDeg)},
+     {S::kLighting, "--gobo", "<path>", "Add gobo projected spotlight texture",
+      BindString(&Light::goboFile)},
+     {S::kLighting, "--gobo-pos", "<x,y,z>", "Gobo spotlight position", BindVec3(&Light::goboPos)},
+     {S::kLighting, "--gobo-dir", "<x,y,z>", "Gobo spotlight direction", BindVec3(&Light::goboDir)},
+     {S::kLighting, "--gobo-fov", "<deg>", "Gobo cone FOV in degrees",
+      BindFloat(&Light::goboFovDeg)},
+     {S::kLighting, "--gobo-aspect", "<a>", "Gobo aspect ratio", BindFloat(&Light::goboAspect)},
+     {S::kLighting, "--gobo-roll", "<deg>", "Gobo roll in degrees", BindFloat(&Light::goboRollDeg)},
+     {S::kLighting, "--gobo-intensity", "<v>", "Gobo intensity", BindFloat(&Light::goboIntensity)},
+     {S::kLighting, "--gobo-color", "<r,g,b>", "Gobo color", BindVec3(&Light::goboColor)},
+     {S::kLighting, "--fog-density", "<v>", "Global homogeneous fog density",
+      BindFloat(&Light::fogDensity)},
+     {S::kLighting, "--fog-g", "<g>", "Global fog phase anisotropy g", BindFloat(&Light::fogG)},
+     {S::kLighting, "--fog-phase", "<phase>", "Global fog phase function",
+      BindEnumString(pbrt::kPhaseFunctionTypeDescriptors, &Light::fogPhase)},
+     {S::kLighting, "--volume", "<path>", "Heterogeneous volume (.vol/.vdb/.nvdb)",
+      BindString(&Light::volumePath)},
+     {S::kLighting, "--volume-density", "<v>", "Volume density multiplier",
+      BindFloat(&Light::volumeDensityScale)},
+     {S::kLighting, "--volume-g", "<g>", "Volume phase anisotropy g", BindFloat(&Light::volumeG)},
+     {S::kLighting, "--volume-phase", "<phase>", "Volume phase function",
+      BindEnumString(pbrt::kPhaseFunctionTypeDescriptors, &Light::volumePhase)},
+     {S::kLighting, "--volume-phase-g2", "<g>", "Dual-HG secondary lobe g2",
+      BindFloat(&Light::volumePhaseG2)},
+     {S::kLighting, "--volume-phase-blend", "<b>", "Dual-HG blend weight",
+      BindFloat(&Light::volumePhaseBlend)},
+     {S::kLighting, "--volume-phase-alpha", "<a>", "HG-Draine alpha parameter",
+      BindFloat(&Light::volumePhaseAlpha)},
+     {S::kLighting, "--volume-pos", "<x,y,z>", "Volume world translation",
+      BindVec3(&Light::volumePos)},
+     {S::kLighting, "--volume-scale", "<s|x,y,z>", "Volume uniform or per-axis scale",
+      [](CliParseContext& ctx) {
+          const std::string scStr = ctx.NextStr();
+          if (scStr.find(',') != std::string::npos) {
+              ctx.opt.launch.lighting.volumeScale = ParseVec3Arg(scStr, ctx.flag);
+          } else {
+              const float u = ParseFloatArg(scStr, ctx.flag);
+              ctx.opt.launch.lighting.volumeScale = pbrt::Vec3f(u, u, u);
+          }
+      }},
+     {S::kLighting, "--volume-rot", "<rx,ry,rz>", "Volume Euler rotation in degrees",
+      BindVec3(&Light::volumeRotDeg)},
+     {S::kLighting, "--volume-temp-scale", "<K>", "Blackbody emission temperature scale",
+      BindFloat(&Light::volumeTempScale)},
+     {S::kLighting, "--volume-bb-intensity", "<v>", "Blackbody emission intensity",
+      BindFloat(&Light::volumeBlackbodyIntensity)},
+     {S::kLighting, "--volume-max-depth", "<N>", "Maximum volume scattering depth",
+      BindMinInt(&R::volumeMaxDepth, 0)},
+     {S::kLighting, "--equiangular", "<0|1>", "Enable equiangular volume sampling",
+      BindBool01(&R::enableEquiangular)},
+     {S::kLighting, "--sss-max-steps", "<N>", "Maximum random-walk SSS steps",
+      BindMinInt(&R::sssMaxSteps, 0)},
+     {S::kLighting, "--hide-env-camera", "<0|1>", "Hide environment map from primary camera rays",
+      BindBool01(&Light::hideEnvCamera)},
+     {S::kLighting, "--holdout-mat", "<id>", "Mark material ID as holdout matte",
+      BindMaterialIdList(&Light::holdoutMaterials)},
+     {S::kLighting, "--shadow-catcher-mat", "<id>", "Mark material ID as shadow catcher",
+      BindMaterialIdList(&Light::shadowCatcherMaterials)},
+
+     {S::kPost, "--denoise", "<0|1>", "Enable AI denoiser",
+      [](CliParseContext& ctx) {
+          ctx.opt.launch.enableDenoise = (ParseIntArg(ctx.NextStr(), ctx.flag) != 0);
+          ctx.opt.hasDenoiseFlag = true;
+      }},
+     {S::kPost, "--denoiser", "<pref>", "Denoiser backend",
+      BindEnum(pbrt::kDenoiserBackendPrefDescriptors, &L::denoiserPref)},
+        {S::kPost, "--aov", "<mode>", "Display/output AOV channel",
+         CliBinder(
+             [](CliParseContext& ctx) {
+                 ctx.opt.launch.render.aovMode =
+                     ParseCliEnumStrict(pbrt::kAovViewModeDescriptors, ctx.flag, ctx.NextStr());
+                 ctx.opt.launch.aovExplicit = true;
+             },
+             []() { return pbrt::FormatEnumCliChoices(pbrt::kAovViewModeDescriptors); })},
+        {S::kPost, "--light-groups", "<0|1>", "Enable per-light-group AOV outputs",
+         BindBool01(&R::enableLightGroups)},
+        {S::kPost, "--cryptomatte", "<0|1>", "Enable Cryptomatte object/material IDs",
+         BindBool01(&R::enableCryptomatte)},
+        {S::kPost, "--lpe", "<name=expr>", "Add Light Path Expression AOV output",
+         [](CliParseContext& ctx) {
+             const std::string raw = ctx.NextStr();
+             const size_t eq = raw.find('=');
+             if (eq == std::string::npos || eq == 0u || eq + 1u >= raw.size()) {
+                 std::fprintf(stderr, "Invalid --lpe '%s' (expected <name>=<expr>)\n", raw.c_str());
+                 std::exit(EXIT_FAILURE);
+             }
+             auto& exprs = ctx.opt.launch.render.lpeExpressions;
+             exprs.push_back(pbrt::LpeSpec{raw.substr(0u, eq), raw.substr(eq + 1u)});
+             pbrt::GpuLpeDfa testDfa{};
+             std::string lpeErr;
+             if (!pbrt::CompileLpeSet(exprs, {}, &testDfa, &lpeErr)) {
+                 std::fprintf(stderr, "Invalid --lpe '%s': %s\n", raw.c_str(), lpeErr.c_str());
+                 std::exit(EXIT_FAILURE);
+             }
+         }},
+        {S::kPost, "--transparent-bg", "<0|1>", "Transparent background alpha",
+         BindBool01(&R::transparentBackground)},
+        {S::kPost, "--tonemap", "<mode>", "Display tonemapper",
+         BindEnum(pbrt::kTonemapModeDescriptors, &R::tonemap)},
+        {S::kPost, "--exposure", "<ev>", "Exposure compensation in EV",
+         BindFloat(&R::exposure, &Dir::exposure)},
+        {S::kPost, "--bloom", "<strength>", "Bloom strength", BindFloat(&R::bloomStrength)},
+        {S::kPost, "--bloom-threshold", "<v>", "Bloom luminance threshold",
+         BindFloat(&R::bloomThreshold)},
+        {S::kPost, "--bloom-knee", "<v>", "Bloom soft-knee [0, 1]",
+         BindClampedFloat(&R::bloomKnee, 0.0f, 1.0f)},
+        {S::kPost, "--bloom-radius", "<r>", "Bloom radius [0.1, 8]",
+         BindClampedFloat(&R::bloomRadius, 0.1f, 8.0f)},
+        {S::kPost, "--bloom-scatter", "<s>", "Bloom mip scatter [0, 1]",
+         BindClampedFloat(&R::bloomScatter, 0.0f, 1.0f)},
+        {S::kPost, "--bloom-bake-exr", "<0|1>", "Bake bloom into exported EXR/HDR beauty",
+         BindBool01(&R::bloomBakeExr)},
+        {S::kPost, "--color-space", "<cs>", "Output color space",
+         BindEnum(pbrt::kColorSpaceDescriptors, &CM::outputColorSpace)},
+        {S::kPost, "--agx-look", "<look>", "AgX look",
+         BindEnum(pbrt::kAgXLookDescriptors, &CM::agxLook)},
+        {S::kPost, "--wb-temp", "<K>", "White balance color temperature [2000, 15000]",
+         BindClampedFloat(&CM::whiteBalanceTempK, 2000.0f, 15000.0f)},
+        {S::kPost, "--wb-tint", "<t>", "White balance green-magenta tint [-1, 1]",
+         BindClampedFloat(&CM::whiteBalanceTint, -1.0f, 1.0f)},
+        {S::kPost, "--contrast", "<v>", "Color grading contrast [0.05, 10]",
+         BindClampedFloat(&CM::contrast, 0.05f, 10.0f)},
+        {S::kPost, "--saturation", "<v>", "Color grading saturation >= 0",
+         BindMinFloat(&CM::saturation, 0.0f)},
+        {S::kPost, "--lift", "<r,g,b>", "Color grading lift", BindVec3(&CM::lift)},
+        {S::kPost, "--gamma", "<r,g,b>", "Color grading gamma", BindVec3(&CM::gamma)},
+        {S::kPost, "--gain", "<r,g,b>", "Color grading gain", BindVec3(&CM::gain)},
+        {S::kPost, "--hue-shift", "<deg>", "Color grading hue shift in degrees",
+         BindFloat(&CM::hueShiftDeg)},
+        {S::kPost, "--ocio-config", "<path>", "OpenColorIO config file path",
+         BindString(&CM::ocioConfig)},
+        {S::kPost, "--ocio-input", "<cs>", "OpenColorIO input color space",
+         BindString(&CM::ocioInputSpace)},
+        {S::kPost, "--ocio-display", "<disp>", "OpenColorIO display", BindString(&CM::ocioDisplay)},
+        {S::kPost, "--ocio-view", "<view>", "OpenColorIO view", BindString(&CM::ocioView)},
+        {S::kPost, "--ocio-look", "<look>", "OpenColorIO look", BindString(&CM::ocioLook)},
+        {S::kPost, "--lut", "<path>", "3D .cube LUT file path", BindString(&CM::lutPath)},
+        {S::kPost, "--lut-intensity", "<v>", "3D LUT blend intensity [0, 1]",
+         BindClampedFloat(&CM::lutIntensity, 0.0f, 1.0f)},
+    };
+    return kSpecs;
+}
+
+void PrintHelp(const char* exeName) {
     std::printf("Momonga - CUDA/OptiX Wavefront GPU Path Tracer\n"
-                "Usage: %s [options]\n\n",
+                "Usage: %s [options]\n",
                 (exeName != nullptr && exeName[0] != '\0') ? exeName : "momonga");
 
-    std::printf(
-        "Mode & Output:\n"
-        "  -h, --help                     Show this help message and exit\n"
-        "  --headless                     Render headlessly to image file(s) without opening UI\n"
-        "  --benchmark                    Run multi-trial headless GPU benchmark\n"
-        "  --bench-warmup <N>             Warmup passes before measured trials (default: 1)\n"
-        "  --bench-trials <N>             Measured benchmark trials >= 1 (default: 3)\n"
-        "  --bench-csv <path>             Write benchmark trials & summary to CSV\n"
-        "  --bench-json <path>            Write benchmark trials & summary to JSON\n"
-        "  --width <W>                    Film width in pixels\n"
-        "  --height <H>                   Film height in pixels\n"
-        "  --spp <N>                      Samples per pixel (headless/benchmark default: 64; "
-        "interactive default: 0 = unlimited)\n"
-        "  --max-time <sec>               Max render time limit in seconds (headless and "
-        "interactive)\n"
-        "  --output <path>                Primary output image (.png/.jpg/.hdr/.pfm/.exr, default: "
-        "render.png)\n"
-        "  --exr <path>                   Additional EXR output path\n"
-        "  --exr-multilayer               Include AOV/LPE/Cryptomatte layers in EXR output\n"
-        "  --exr-compression <mode>       EXR compression (%s)\n"
-        "  --exr-half <0|1>               Write 16-bit half-float EXR channels\n"
-        "  --exr-dwa-level <lvl>          DWAA lossy compression level (0-1000)\n"
-        "  --png16 <0|1>                  Write 16-bit PNG output\n"
-        "  --jpeg-quality <1-100>         JPEG quality factor (default: 92)\n\n",
-        exrComps.c_str());
+    std::optional<CliSection> currentSection;
+    for (const CliFlagSpec& spec : GetCliFlagTable()) {
+        if (!currentSection.has_value() || *currentSection != spec.section) {
+            currentSection = spec.section;
+            std::printf("\n%s:\n", kCliSectionNames[static_cast<size_t>(spec.section)]);
+        }
+        std::string label;
+        if (spec.helpLabelOverride != nullptr) {
+            label = spec.helpLabelOverride;
+        } else {
+            label = spec.name;
+            if (spec.argSpec != nullptr && spec.argSpec[0] != '\0') {
+                label.push_back(' ');
+                label += spec.argSpec;
+            }
+        }
+        std::string desc = spec.help;
+        if (spec.binder.choices) {
+            desc += " (";
+            desc += spec.binder.choices();
+            desc.push_back(')');
+        }
+        std::printf("  %-30s %s\n", label.c_str(), desc.c_str());
+    }
+}
 
-    std::printf(
-        "Scene, Acceleration & Geometry:\n"
-        "  --scene <name>                 Builtin scene (%s)\n"
-        "  --file <path>                  Load external scene "
-        "(.pbrt/.gltf/.glb/.obj/.ply/.stl/.fbx/"
-        ".usd*)\n"
-        "  --gltf-scene <idx>             Select glTF scene index\n"
-        "  --gltf-variant <name>          Select glTF material variant\n"
-        "  --ply-smooth-normals [0|1]     Recompute smooth vertex normals on PLY meshes\n"
-        "  --point-radius <r>             Default sphere radius for point-cloud primitives\n"
-        "  --backend <name>               Ray-tracing backend (auto, optix, cwbvh, cwbvh8)\n"
-        "  --bvh-builder <name>           BVH builder (embree, lbvh)\n"
-        "  --bvh-cache <path|auto>        BVH binary cache file path\n"
-        "  --max-tex-res <px>             Clamp loaded texture resolution (0 = unlimited)\n"
-        "  --subdiv-levels <N>            Subdivision surface levels\n"
-        "  --subdiv-scheme <name>         Subdivision scheme (%s)\n"
-        "  --adaptive-subdiv [0|1]        Enable screen-space adaptive subdivision\n"
-        "  --adaptive-target-px <px>      Target edge length in pixels for adaptive subdiv\n"
-        "  --displacement-map <path>      Displacement texture path\n"
-        "  --displacement-scale <s>       Displacement scale\n"
-        "  --displacement-midlevel <m>    Displacement zero-offset midlevel\n"
-        "  --displacement-vector [0|1]    Treat displacement map as tangent-space vector map\n"
-        "  --anim-time <sec>              Animation evaluation timestamp\n"
-        "  --anim-clip <name>             Animation clip name\n"
-        "  --skinning-mode <name>         Skinning mode (%s)\n\n",
-        scenes.c_str(), subdivSchemes.c_str(), skinModes.c_str());
-
-    std::printf(
-        "Camera & Optics:\n"
-        "  --camera <idx>                 Select scene camera index\n"
-        "  --camera-type <type>           Camera projection (%s)\n"
-        "  --cam-pos <x,y,z>              Override camera position\n"
-        "  --cam-lookat <x,y,z>           Override camera look-at target\n"
-        "  --cam-up <x,y,z>               Override camera up vector\n"
-        "  --cam-fov <deg>                Override vertical field of view in degrees\n"
-        "  --focal-length <mm>            Set focal length in mm (computes vFOV unless --cam-fov)\n"
-        "  --sensor-width <mm>            Sensor width in mm (default: 36)\n"
-        "  --lens-radius <r>              Thin-lens aperture radius\n"
-        "  --aperture-diameter <mm>       Aperture diameter in mm (sets lens radius)\n"
-        "  --focal-distance <d>           Focus distance\n"
-        "  --aperture-blades <N>          Polygonal diaphragm blade count (0 = circle)\n"
-        "  --aperture-rotation <deg>      Polygonal diaphragm rotation in degrees\n"
-        "  --aperture-map <path>          Custom bokeh aperture mask image\n"
-        "  --vignette <v>                 Optical cos^4 vignetting strength\n"
-        "  --cats-eye <c>                 Cat's-eye optical vignetting strength\n"
-        "  --lens-preset <name>, --lens   Realistic lens preset (%s)\n"
-        "  --lens-file <path>             PBRT/Zemax lens file for realistic camera\n"
-        "  --shift <x,y>                  Lens shift offset\n"
-        "  --tilt <xDeg,yDeg>             Scheimpflug lens tilt in degrees\n"
-        "  --radial-distortion <k1,k2>    Brown-Conrady radial distortion coefficients\n"
-        "  --fisheye-fov <deg>            Fisheye field of view in degrees\n"
-        "  --ipd <m>                      Spherical stereo interocular distance in meters\n"
-        "  --shutter-time <t>             Shutter duration [0, t]\n"
-        "  --shutter-open <t>             Shutter open timestamp\n"
-        "  --shutter-close <t>            Shutter close timestamp\n"
-        "  --motion-steps <N>             Camera motion keyframe count >= 2\n\n",
-        camTypes.c_str(), lensPresets.c_str());
-
-    std::printf(
-        "Integrator, Sampling & Guiding:\n"
-        "  --integrator <type>            Integrator (%s)\n"
-        "  --max-depth <N>                Maximum path bounce depth (default: 8)\n"
-        "  --max-diffuse-depth <N>        Diffuse bounce limit (-1 = unlimited)\n"
-        "  --max-glossy-depth <N>         Glossy bounce limit (-1 = unlimited)\n"
-        "  --max-transmission-depth <N>   Transmission bounce limit (-1 = unlimited)\n"
-        "  --max-sss-depth <N>            Subsurface bounce limit (-1 = unlimited)\n"
-        "  --rr-start-depth <N>           Russian roulette start bounce depth >= 1 (default: 3)\n"
-        "  --regularize <0|1>             Enable path regularization\n"
-        "  --clamp-indirect <v>           Indirect radiance clamp (0 = disabled)\n"
-        "  --crop <x0,x1,y0,y1>           Normalized crop window (0 <= x0 < x1 <= 1)\n"
-        "  --sampler <type>               Pixel sampler (%s)\n"
-        "  --sort-rays <0|1>              Sort wavefront rays by material/direction\n"
-        "  --spectral <0|1>               Enable hero-wavelength spectral transport\n"
-        "  --adaptive <thresh>            Adaptive sampling relative error threshold\n"
-        "  --adaptive-min-spp <N>         Minimum samples before adaptive convergence check\n"
-        "  --filter <type>                Pixel reconstruction filter (%s)\n"
-        "  --filter-radius <r>            Pixel filter radius\n"
-        "  --filter-sigma <s>             Gaussian filter sigma\n"
-        "  --filter-b <b>                 Mitchell filter B parameter\n"
-        "  --filter-c <c>                 Mitchell filter C parameter\n"
-        "  --restir <0|1>                 Enable ReSTIR DI\n"
-        "  --restir-gi <0|1>              Enable ReSTIR GI\n"
-        "  --restir-candidates <N>        ReSTIR DI initial light candidates [1, 64]\n"
-        "  --restir-spatial <N>           ReSTIR spatial neighbor count [0, 8] (alias: "
-        "--restir-spatial-samples)\n"
-        "  --restir-spatial-passes <N>    ReSTIR spatial reuse passes [1, 4]\n"
-        "  --path-guiding <0|1>           Enable online vMF path guiding\n"
-        "  --sms-caustics <0|1>           Enable specular manifold sampling caustics\n"
-        "  --sppm-photons <N>             SPPM photons emitted per iteration\n"
-        "  --sppm-radius <r>              SPPM initial gather radius\n"
-        "  --sppm-alpha <a>               SPPM progressive radius reduction alpha\n\n",
-        integrators.c_str(), samplers.c_str(), filters.c_str());
-
-    std::printf("Lighting, Atmosphere & Overrides:\n"
-                "  --env <path>                   Environment map (.exr/.hdr)\n"
-                "  --env-intensity <v>            Environment intensity multiplier\n"
-                "  --env-rot <deg>                Environment azimuth rotation in degrees\n"
-                "  --env-tint <r,g,b>             Environment color tint\n"
-                "  --env-rot3d <rx,ry,rz>         Environment 3D Euler rotation in degrees\n"
-                "  --portal <12 floats>           Portal light quad (4 x xyz vertices)\n"
-                "  --sky-intensity <v>            Uniform sky intensity\n"
-                "  --sun-dir <x,y,z>              Directional sun vector\n"
-                "  --sun-intensity <v>            Directional sun intensity\n"
-                "  --sun-color <r,g,b>            Directional sun color\n"
-                "  --physical-sky                 Enable Hillaire physical sky\n"
-                "  --sun-elevation <deg>          Physical sky sun elevation in degrees\n"
-                "  --sun-azimuth <deg>            Physical sky sun azimuth in degrees\n"
-                "  --sky-turbidity <v>            Physical sky atmospheric turbidity\n"
-                "  --sky-ground-albedo <r,g,b>    Physical sky ground albedo\n"
-                "  --sky-ozone <v>                Physical sky ozone multiplier\n"
-                "  --sky-aerosol <v>              Physical sky aerosol multiplier\n"
-                "  --sky-altitude <m>             Physical sky observer altitude in meters\n"
-                "  --sky-sun-radius <deg>         Physical sky sun angular radius\n"
-                "  --sky-sun-intensity <v>        Physical sky sun disk intensity\n"
-                "  --sky-aerial-perspective <0|1> Enable aerial perspective\n"
-                "  --sky-aerial-scale <v>         Aerial perspective distance scale\n"
-                "  --ies <path>                   Add IES photometric light profile\n"
-                "  --ies-pos <x,y,z>              IES light position\n"
-                "  --ies-dir <x,y,z>              IES light direction\n"
-                "  --ies-intensity <v>            IES light intensity\n"
-                "  --ies-color <r,g,b>            IES light color\n"
-                "  --ies-tilt <deg>               IES profile tilt in degrees\n"
-                "  --gobo <path>                  Add gobo projected spotlight texture\n"
-                "  --gobo-pos <x,y,z>             Gobo spotlight position\n"
-                "  --gobo-dir <x,y,z>             Gobo spotlight direction\n"
-                "  --gobo-fov <deg>               Gobo cone FOV in degrees\n"
-                "  --gobo-aspect <a>              Gobo aspect ratio\n"
-                "  --gobo-roll <deg>              Gobo roll in degrees\n"
-                "  --gobo-intensity <v>           Gobo intensity\n"
-                "  --gobo-color <r,g,b>           Gobo color\n"
-                "  --fog-density <v>              Global homogeneous fog density\n"
-                "  --fog-g <g>                    Global fog phase anisotropy g\n"
-                "  --fog-phase <phase>            Global fog phase function (%s)\n"
-                "  --volume <path>                Heterogeneous volume (.vol/.vdb/.nvdb)\n"
-                "  --volume-density <v>           Volume density multiplier\n"
-                "  --volume-g <g>                 Volume phase anisotropy g\n"
-                "  --volume-phase <phase>         Volume phase function (%s)\n"
-                "  --volume-phase-g2 <g>          Dual-HG secondary lobe g2\n"
-                "  --volume-phase-blend <b>       Dual-HG blend weight\n"
-                "  --volume-phase-alpha <a>       HG-Draine alpha parameter\n"
-                "  --volume-pos <x,y,z>           Volume world translation\n"
-                "  --volume-scale <s|x,y,z>       Volume uniform or per-axis scale\n"
-                "  --volume-rot <rx,ry,rz>        Volume Euler rotation in degrees\n"
-                "  --volume-temp-scale <K>        Blackbody emission temperature scale\n"
-                "  --volume-bb-intensity <v>      Blackbody emission intensity\n"
-                "  --volume-max-depth <N>         Maximum volume scattering depth\n"
-                "  --equiangular <0|1>            Enable equiangular volume sampling\n"
-                "  --sss-max-steps <N>            Maximum random-walk SSS steps\n"
-                "  --hide-env-camera <0|1>        Hide environment map from primary camera rays\n"
-                "  --holdout-mat <id>             Mark material ID as holdout matte\n"
-                "  --shadow-catcher-mat <id>      Mark material ID as shadow catcher\n\n",
-                phases.c_str(), phases.c_str());
-
-    std::printf("Denoise, AOVs & Post-Processing:\n"
-                "  --denoise <0|1>                Enable AI denoiser\n"
-                "  --denoiser <pref>              Denoiser backend (%s)\n"
-                "  --aov <mode>                   Display/output AOV channel (%s)\n"
-                "  --light-groups <0|1>           Enable per-light-group AOV outputs\n"
-                "  --cryptomatte <0|1>            Enable Cryptomatte object/material IDs\n"
-                "  --lpe <name=expr>              Add Light Path Expression AOV output\n"
-                "  --transparent-bg <0|1>         Transparent background alpha\n"
-                "  --tonemap <mode>               Display tonemapper (%s)\n"
-                "  --exposure <ev>                Exposure compensation in EV\n"
-                "  --bloom <strength>             Bloom strength\n"
-                "  --bloom-threshold <v>          Bloom luminance threshold\n"
-                "  --bloom-knee <v>               Bloom soft-knee [0, 1]\n"
-                "  --bloom-radius <r>             Bloom radius [0.1, 8]\n"
-                "  --bloom-scatter <s>            Bloom mip scatter [0, 1]\n"
-                "  --bloom-bake-exr <0|1>         Bake bloom into exported EXR/HDR beauty\n"
-                "  --color-space <cs>             Output color space (%s)\n"
-                "  --agx-look <look>              AgX look (%s)\n"
-                "  --wb-temp <K>                  White balance color temperature [2000, 15000]\n"
-                "  --wb-tint <t>                  White balance green-magenta tint [-1, 1]\n"
-                "  --contrast <v>                 Color grading contrast [0.05, 10]\n"
-                "  --saturation <v>               Color grading saturation >= 0\n"
-                "  --lift <r,g,b>                 Color grading lift\n"
-                "  --gamma <r,g,b>                Color grading gamma\n"
-                "  --gain <r,g,b>                 Color grading gain\n"
-                "  --hue-shift <deg>              Color grading hue shift in degrees\n"
-                "  --ocio-config <path>           OpenColorIO config file path\n"
-                "  --ocio-input <cs>              OpenColorIO input color space\n"
-                "  --ocio-display <disp>          OpenColorIO display\n"
-                "  --ocio-view <view>             OpenColorIO view\n"
-                "  --ocio-look <look>             OpenColorIO look\n"
-                "  --lut <path>                   3D .cube LUT file path\n"
-                "  --lut-intensity <v>            3D LUT blend intensity [0, 1]\n",
-                denoisers.c_str(), aovs.c_str(), tonemaps.c_str(), colorSpaces.c_str(),
-                agxLooks.c_str());
+const CliFlagSpec* FindCliFlag(std::string_view arg) {
+    for (const CliFlagSpec& spec : GetCliFlagTable()) {
+        if (arg == spec.name || (spec.alias != nullptr && arg == spec.alias)) {
+            return &spec;
+        }
+    }
+    return nullptr;
 }
 
 CliOptions ParseArgs(int argc, char** argv, CliExplicitFlags* cliSet = nullptr) {
     CliOptions opt;
     CliExplicitFlags explicitFlags;
-    pbrt::LaunchOptions& lo = opt.launch;
-    pbrt::RenderSettings& rs = lo.render;
     for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        auto nextStr = [&](const char* flag) -> std::string {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "Missing value for %s\n", flag);
-                std::exit(EXIT_FAILURE);
-            }
-            return argv[++i];
-        };
-        if (a == "--help" || a == "-h") {
-            PrintHelp(argc > 0 ? argv[0] : "momonga");
-            std::exit(EXIT_SUCCESS);
-        }
-        if (a == "--subdiv-levels") {
-            lo.geometryOverrides.subdivLevels = static_cast<uint32_t>(
-                std::max(0, ParseIntArg(nextStr("--subdiv-levels"), "--subdiv-levels")));
-            continue;
-        }
-        if (a == "--subdiv-scheme") {
-            lo.geometryOverrides.subdivScheme = ParseCliEnumStrict(
-                pbrt::kSubdivSchemeDescriptors, "--subdiv-scheme", nextStr("--subdiv-scheme"));
-            continue;
-        }
-        if (a == "--adaptive-subdiv") {
-            if (i + 1 < argc &&
-                (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) {
-                lo.geometryOverrides.adaptiveSubdiv = (std::string(argv[++i]) == "1");
-            } else {
-                lo.geometryOverrides.adaptiveSubdiv = true;
-            }
-            continue;
-        }
-        if (a == "--adaptive-target-px") {
-            lo.geometryOverrides.adaptiveTargetPx = std::max(
-                0.25f, ParseFloatArg(nextStr("--adaptive-target-px"), "--adaptive-target-px"));
-            continue;
-        }
-        if (a == "--displacement-map") {
-            lo.geometryOverrides.displacementMap = nextStr("--displacement-map");
-            continue;
-        }
-        if (a == "--displacement-scale") {
-            lo.geometryOverrides.displacementScale =
-                ParseFloatArg(nextStr("--displacement-scale"), "--displacement-scale");
-            continue;
-        }
-        if (a == "--displacement-midlevel") {
-            lo.geometryOverrides.displacementMidlevel =
-                ParseFloatArg(nextStr("--displacement-midlevel"), "--displacement-midlevel");
-            continue;
-        }
-        if (a == "--displacement-vector") {
-            if (i + 1 < argc &&
-                (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) {
-                lo.geometryOverrides.displacementVector = (std::string(argv[++i]) == "1");
-            } else {
-                lo.geometryOverrides.displacementVector = true;
-            }
-            continue;
-        }
-        if (a == "--headless") {
-            opt.headless = true;
-            continue;
-        }
-        if (a == "--benchmark") {
-            opt.benchmark = true;
-            continue;
-        }
-        if (a == "--bench-warmup") {
-            opt.bench.warmupTrials = ParseUintArg(nextStr("--bench-warmup"), "--bench-warmup");
-            continue;
-        }
-        if (a == "--bench-trials") {
-            const uint32_t trials = ParseUintArg(nextStr("--bench-trials"), "--bench-trials");
-            if (trials == 0u) {
-                std::fprintf(stderr, "Invalid --bench-trials 0 (must be >= 1)\n");
-                std::exit(EXIT_FAILURE);
-            }
-            opt.bench.measureTrials = trials;
-            continue;
-        }
-        if (a == "--bench-csv") {
-            opt.bench.csvPath = nextStr("--bench-csv");
-            continue;
-        }
-        if (a == "--bench-json") {
-            opt.bench.jsonPath = nextStr("--bench-json");
-            continue;
-        }
-        if (a == "--light-groups") {
-            rs.enableLightGroups = (ParseIntArg(nextStr("--light-groups"), "--light-groups") != 0);
-            continue;
-        }
-        if (a == "--cryptomatte") {
-            rs.enableCryptomatte = (ParseIntArg(nextStr("--cryptomatte"), "--cryptomatte") != 0);
-            continue;
-        }
-        if (a == "--lpe") {
-            std::string raw = nextStr("--lpe");
-            size_t eq = raw.find('=');
-            if (eq == std::string::npos || eq == 0u || eq + 1u >= raw.size()) {
-                std::fprintf(stderr, "Invalid --lpe '%s' (expected <name>=<expr>)\n", raw.c_str());
-                std::exit(EXIT_FAILURE);
-            }
-            pbrt::LpeSpec spec{raw.substr(0u, eq), raw.substr(eq + 1u)};
-            rs.lpeExpressions.push_back(std::move(spec));
-            pbrt::GpuLpeDfa testDfa{};
-            std::string lpeErr;
-            if (!pbrt::CompileLpeSet(rs.lpeExpressions, {}, &testDfa, &lpeErr)) {
-                std::fprintf(stderr, "Invalid --lpe '%s': %s\n", raw.c_str(), lpeErr.c_str());
-                std::exit(EXIT_FAILURE);
-            }
-            continue;
-        }
-        if (a == "--scene") {
-            const std::string raw = nextStr("--scene");
-            const std::optional<pbrt::BuiltinSceneId> parsed = pbrt::TryParseSceneName(raw);
-            if (!parsed.has_value()) {
-                const std::string choices =
-                    pbrt::FormatEnumCliChoices(pbrt::kBuiltinSceneDescriptors);
-                if (raw.find('/') != std::string::npos || raw.find('\\') != std::string::npos ||
-                    raw.find('.') != std::string::npos) {
-                    std::fprintf(stderr,
-                                 "Invalid --scene '%s' (expected: %s) -- use --file '%s' to load "
-                                 "an external scene file\n",
-                                 raw.c_str(), choices.c_str(), raw.c_str());
-                } else {
-                    std::fprintf(stderr, "Invalid --scene '%s' (expected: %s)\n", raw.c_str(),
-                                 choices.c_str());
-                }
-                std::exit(EXIT_FAILURE);
-            }
-            lo.initialScene = *parsed;
-            continue;
-        }
-        if (a == "--file") {
-            lo.sceneFiles.push_back(nextStr("--file"));
-            continue;
-        }
-        if (a == "--gltf-scene") {
-            lo.loader.gltfSceneIndex = ParseIntArg(nextStr("--gltf-scene"), "--gltf-scene");
-            continue;
-        }
-        if (a == "--gltf-variant") {
-            lo.loader.gltfVariant = nextStr("--gltf-variant");
-            continue;
-        }
-        if (a == "--ply-smooth-normals") {
-            if (i + 1 < argc &&
-                (std::string(argv[i + 1]) == "0" || std::string(argv[i + 1]) == "1")) {
-                lo.loader.plySmoothNormals = (std::string(argv[++i]) == "1");
-            } else {
-                lo.loader.plySmoothNormals = true;
-            }
-            continue;
-        }
-        if (a == "--point-radius") {
-            lo.loader.pointRadius =
-                std::max(1e-5f, ParseFloatArg(nextStr("--point-radius"), "--point-radius"));
-            continue;
-        }
-        if (a == "--camera") {
-            lo.camera.cameraIdx = ParseIntArg(nextStr("--camera"), "--camera");
-            continue;
-        }
-        if (a == "--cam-pos") {
-            lo.camera.camPos = ParseVec3Arg(nextStr("--cam-pos"), "--cam-pos");
-            continue;
-        }
-        if (a == "--cam-lookat") {
-            lo.camera.camLookAt = ParseVec3Arg(nextStr("--cam-lookat"), "--cam-lookat");
-            continue;
-        }
-        if (a == "--cam-up") {
-            lo.camera.camUp = ParseVec3Arg(nextStr("--cam-up"), "--cam-up");
-            continue;
-        }
-        if (a == "--cam-fov") {
-            lo.camera.camFov = ParseFloatArg(nextStr("--cam-fov"), "--cam-fov");
-            continue;
-        }
-        if (a == "--integrator") {
-            rs.integrator = ParseCliEnumStrict(pbrt::kIntegratorTypeDescriptors, "--integrator",
-                                               nextStr("--integrator"));
-            explicitFlags.integrator = true;
-            continue;
-        }
-        if (a == "--sppm-photons") {
-            rs.sppmPhotonsPerIter = static_cast<uint32_t>(
-                std::max(0, ParseIntArg(nextStr("--sppm-photons"), "--sppm-photons")));
-            continue;
-        }
-        if (a == "--sppm-radius") {
-            rs.sppmInitialRadius =
-                std::max(0.0f, ParseFloatArg(nextStr("--sppm-radius"), "--sppm-radius"));
-            continue;
-        }
-        if (a == "--sppm-alpha") {
-            rs.sppmAlpha =
-                std::clamp(ParseFloatArg(nextStr("--sppm-alpha"), "--sppm-alpha"), 0.01f, 1.0f);
-            continue;
-        }
-        if (a == "--bloom") {
-            rs.bloomStrength = ParseFloatArg(nextStr("--bloom"), "--bloom");
-            continue;
-        }
-        if (a == "--bloom-threshold") {
-            rs.bloomThreshold = ParseFloatArg(nextStr("--bloom-threshold"), "--bloom-threshold");
-            continue;
-        }
-        if (a == "--bloom-knee") {
-            rs.bloomKnee =
-                std::clamp(ParseFloatArg(nextStr("--bloom-knee"), "--bloom-knee"), 0.0f, 1.0f);
-            continue;
-        }
-        if (a == "--bloom-radius") {
-            rs.bloomRadius =
-                std::clamp(ParseFloatArg(nextStr("--bloom-radius"), "--bloom-radius"), 0.1f, 8.0f);
-            continue;
-        }
-        if (a == "--bloom-scatter") {
-            rs.bloomScatter = std::clamp(
-                ParseFloatArg(nextStr("--bloom-scatter"), "--bloom-scatter"), 0.0f, 1.0f);
-            continue;
-        }
-        if (a == "--bloom-bake-exr") {
-            rs.bloomBakeExr = (ParseIntArg(nextStr("--bloom-bake-exr"), "--bloom-bake-exr") != 0);
-            continue;
-        }
-        if (a == "--color-space") {
-            rs.colorMgmt.outputColorSpace = ParseCliEnumStrict(
-                pbrt::kColorSpaceDescriptors, "--color-space", nextStr("--color-space"));
-            continue;
-        }
-        if (a == "--agx-look") {
-            rs.colorMgmt.agxLook =
-                ParseCliEnumStrict(pbrt::kAgXLookDescriptors, "--agx-look", nextStr("--agx-look"));
-            continue;
-        }
-        if (a == "--wb-temp") {
-            rs.colorMgmt.whiteBalanceTempK =
-                std::clamp(ParseFloatArg(nextStr("--wb-temp"), "--wb-temp"), 2000.0f, 15000.0f);
-            continue;
-        }
-        if (a == "--wb-tint") {
-            rs.colorMgmt.whiteBalanceTint =
-                std::clamp(ParseFloatArg(nextStr("--wb-tint"), "--wb-tint"), -1.0f, 1.0f);
-            continue;
-        }
-        if (a == "--contrast") {
-            rs.colorMgmt.contrast =
-                std::clamp(ParseFloatArg(nextStr("--contrast"), "--contrast"), 0.05f, 10.0f);
-            continue;
-        }
-        if (a == "--saturation") {
-            rs.colorMgmt.saturation =
-                std::max(0.0f, ParseFloatArg(nextStr("--saturation"), "--saturation"));
-            continue;
-        }
-        if (a == "--lift") {
-            rs.colorMgmt.lift = ParseVec3Arg(nextStr("--lift"), "--lift");
-            continue;
-        }
-        if (a == "--gamma") {
-            rs.colorMgmt.gamma = ParseVec3Arg(nextStr("--gamma"), "--gamma");
-            continue;
-        }
-        if (a == "--gain") {
-            rs.colorMgmt.gain = ParseVec3Arg(nextStr("--gain"), "--gain");
-            continue;
-        }
-        if (a == "--hue-shift") {
-            rs.colorMgmt.hueShiftDeg = ParseFloatArg(nextStr("--hue-shift"), "--hue-shift");
-            continue;
-        }
-        if (a == "--ocio-config") {
-            rs.colorMgmt.ocioConfig = nextStr("--ocio-config");
-            continue;
-        }
-        if (a == "--ocio-input") {
-            rs.colorMgmt.ocioInputSpace = nextStr("--ocio-input");
-            continue;
-        }
-        if (a == "--ocio-display") {
-            rs.colorMgmt.ocioDisplay = nextStr("--ocio-display");
-            continue;
-        }
-        if (a == "--ocio-view") {
-            rs.colorMgmt.ocioView = nextStr("--ocio-view");
-            continue;
-        }
-        if (a == "--ocio-look") {
-            rs.colorMgmt.ocioLook = nextStr("--ocio-look");
-            continue;
-        }
-        if (a == "--lut") {
-            rs.colorMgmt.lutPath = nextStr("--lut");
-            continue;
-        }
-        if (a == "--lut-intensity") {
-            rs.colorMgmt.lutIntensity = std::clamp(
-                ParseFloatArg(nextStr("--lut-intensity"), "--lut-intensity"), 0.0f, 1.0f);
-            continue;
-        }
-        if (a == "--transparent-bg") {
-            rs.transparentBackground =
-                (ParseIntArg(nextStr("--transparent-bg"), "--transparent-bg") != 0);
-            continue;
-        }
-        if (a == "--exr-compression") {
-            lo.exrOptions.compression =
-                ParseCliEnumStrict(pbrt::kExrCompressionDescriptors, "--exr-compression",
-                                   nextStr("--exr-compression"));
-            continue;
-        }
-        if (a == "--exr-half") {
-            lo.exrOptions.pixelType = (ParseIntArg(nextStr("--exr-half"), "--exr-half") != 0)
-                                          ? pbrt::ExrPixelType::kHalf
-                                          : pbrt::ExrPixelType::kFloat;
-            continue;
-        }
-        if (a == "--exr-dwa-level") {
-            lo.exrOptions.dwaCompressionLevel = std::clamp(
-                ParseFloatArg(nextStr("--exr-dwa-level"), "--exr-dwa-level"), 0.0f, 1000.0f);
-            continue;
-        }
-        if (a == "--png16") {
-            lo.png16 = (ParseIntArg(nextStr("--png16"), "--png16") != 0);
-            continue;
-        }
-        if (a == "--jpeg-quality") {
-            lo.jpegQuality =
-                std::clamp(ParseIntArg(nextStr("--jpeg-quality"), "--jpeg-quality"), 1, 100);
-            continue;
-        }
-        if (a == "--aov") {
-            rs.aovMode =
-                ParseCliEnumStrict(pbrt::kAovViewModeDescriptors, "--aov", nextStr("--aov"));
-            lo.aovExplicit = true;
-            continue;
-        }
-        if (a == "--env") {
-            lo.lighting.envMapPath = nextStr("--env");
-            continue;
-        }
-        if (a == "--env-intensity") {
-            lo.lighting.envIntensity = ParseFloatArg(nextStr("--env-intensity"), "--env-intensity");
-            continue;
-        }
-        if (a == "--env-rot") {
-            lo.lighting.envRotDeg = ParseFloatArg(nextStr("--env-rot"), "--env-rot");
-            continue;
-        }
-        if (a == "--env-tint") {
-            lo.lighting.envTint = ParseVec3Arg(nextStr("--env-tint"), "--env-tint");
-            continue;
-        }
-        if (a == "--env-rot3d") {
-            lo.lighting.envRotEulerDeg = ParseVec3Arg(nextStr("--env-rot3d"), "--env-rot3d");
-            continue;
-        }
-        if (a == "--portal") {
-            std::vector<float> f = ParseFloatListArg(nextStr("--portal"), 12, "--portal");
-            pbrt::GpuPortalLight portal = pbrt::MakePortalLight(
-                pbrt::Point3f(f[0], f[1], f[2]), pbrt::Point3f(f[3], f[4], f[5]),
-                pbrt::Point3f(f[6], f[7], f[8]), pbrt::Point3f(f[9], f[10], f[11]));
-            if (portal.area > 1e-8f) {
-                lo.lighting.portals.push_back(portal);
-            }
-            continue;
-        }
-        if (a == "--exposure") {
-            rs.exposure = ParseFloatArg(nextStr("--exposure"), "--exposure");
-            explicitFlags.exposure = true;
-            continue;
-        }
-        if (a == "--sky-intensity") {
-            lo.lighting.skyIntensity = ParseFloatArg(nextStr("--sky-intensity"), "--sky-intensity");
-            continue;
-        }
-        if (a == "--sun-dir") {
-            lo.lighting.sunDir = ParseVec3Arg(nextStr("--sun-dir"), "--sun-dir");
-            continue;
-        }
-        if (a == "--sun-intensity") {
-            lo.lighting.sunIntensity = ParseFloatArg(nextStr("--sun-intensity"), "--sun-intensity");
-            continue;
-        }
-        if (a == "--sun-color") {
-            lo.lighting.sunColor = ParseVec3Arg(nextStr("--sun-color"), "--sun-color");
-            continue;
-        }
-        if (a == "--ies") {
-            lo.lighting.iesFile = nextStr("--ies");
-            continue;
-        }
-        if (a == "--ies-pos") {
-            lo.lighting.iesPos = ParseVec3Arg(nextStr("--ies-pos"), "--ies-pos");
-            continue;
-        }
-        if (a == "--ies-dir") {
-            lo.lighting.iesDir = ParseVec3Arg(nextStr("--ies-dir"), "--ies-dir");
-            continue;
-        }
-        if (a == "--ies-intensity") {
-            lo.lighting.iesIntensity = ParseFloatArg(nextStr("--ies-intensity"), "--ies-intensity");
-            continue;
-        }
-        if (a == "--ies-color") {
-            lo.lighting.iesColor = ParseVec3Arg(nextStr("--ies-color"), "--ies-color");
-            continue;
-        }
-        if (a == "--ies-tilt") {
-            lo.lighting.iesTiltDeg = ParseFloatArg(nextStr("--ies-tilt"), "--ies-tilt");
-            continue;
-        }
-        if (a == "--gobo") {
-            lo.lighting.goboFile = nextStr("--gobo");
-            continue;
-        }
-        if (a == "--gobo-pos") {
-            lo.lighting.goboPos = ParseVec3Arg(nextStr("--gobo-pos"), "--gobo-pos");
-            continue;
-        }
-        if (a == "--gobo-dir") {
-            lo.lighting.goboDir = ParseVec3Arg(nextStr("--gobo-dir"), "--gobo-dir");
-            continue;
-        }
-        if (a == "--gobo-fov") {
-            lo.lighting.goboFovDeg = ParseFloatArg(nextStr("--gobo-fov"), "--gobo-fov");
-            continue;
-        }
-        if (a == "--gobo-aspect") {
-            lo.lighting.goboAspect = ParseFloatArg(nextStr("--gobo-aspect"), "--gobo-aspect");
-            continue;
-        }
-        if (a == "--gobo-roll") {
-            lo.lighting.goboRollDeg = ParseFloatArg(nextStr("--gobo-roll"), "--gobo-roll");
-            continue;
-        }
-        if (a == "--gobo-intensity") {
-            lo.lighting.goboIntensity =
-                ParseFloatArg(nextStr("--gobo-intensity"), "--gobo-intensity");
-            continue;
-        }
-        if (a == "--gobo-color") {
-            lo.lighting.goboColor = ParseVec3Arg(nextStr("--gobo-color"), "--gobo-color");
-            continue;
-        }
-        if (a == "--width") {
-            lo.width = ParseUintArg(nextStr("--width"), "--width");
-            continue;
-        }
-        if (a == "--height") {
-            lo.height = ParseUintArg(nextStr("--height"), "--height");
-            continue;
-        }
-        if (a == "--max-tex-res") {
-            lo.maxTexRes = ParseUintArg(nextStr("--max-tex-res"), "--max-tex-res");
-            continue;
-        }
-        if (a == "--lens-radius") {
-            lo.camera.lensRadius = ParseFloatArg(nextStr("--lens-radius"), "--lens-radius");
-            continue;
-        }
-        if (a == "--focal-distance") {
-            lo.camera.focalDistance =
-                ParseFloatArg(nextStr("--focal-distance"), "--focal-distance");
-            continue;
-        }
-        if (a == "--focal-length") {
-            const float focalMm = ParseFloatArg(nextStr("--focal-length"), "--focal-length");
-            if (focalMm < 1.0f) {
-                std::fprintf(stderr, "Invalid --focal-length %.3f (must be >= 1.0 mm)\n", focalMm);
-                std::exit(EXIT_FAILURE);
-            }
-            lo.camera.focalLengthMm = focalMm;
-            continue;
-        }
-        if (a == "--spp") {
-            opt.spp = ParseUintArg(nextStr("--spp"), "--spp");
-            explicitFlags.spp = true;
-            continue;
-        }
-        if (a == "--max-time") {
-            const float maxTime = ParseFloatArg(nextStr("--max-time"), "--max-time");
-            if (maxTime < 0.0f) {
-                std::fprintf(stderr, "Invalid --max-time %.3f (must be >= 0)\n", maxTime);
-                std::exit(EXIT_FAILURE);
-            }
-            rs.maxRenderTimeSec = maxTime;
-            continue;
-        }
-        if (a == "--max-depth") {
-            const int depth = ParseIntArg(nextStr("--max-depth"), "--max-depth");
-            if (depth <= 0) {
-                std::fprintf(stderr, "Invalid --max-depth %d (must be >= 1)\n", depth);
-                std::exit(EXIT_FAILURE);
-            }
-            rs.maxDepth = depth;
-            explicitFlags.maxDepth = true;
-            continue;
-        }
-        if (a == "--max-diffuse-depth") {
-            rs.maxDiffuseDepth =
-                std::max(-1, ParseIntArg(nextStr("--max-diffuse-depth"), "--max-diffuse-depth"));
-            continue;
-        }
-        if (a == "--max-glossy-depth") {
-            rs.maxGlossyDepth =
-                std::max(-1, ParseIntArg(nextStr("--max-glossy-depth"), "--max-glossy-depth"));
-            continue;
-        }
-        if (a == "--max-transmission-depth") {
-            rs.maxTransmissionDepth = std::max(
-                -1, ParseIntArg(nextStr("--max-transmission-depth"), "--max-transmission-depth"));
-            continue;
-        }
-        if (a == "--max-sss-depth") {
-            rs.maxSssDepth =
-                std::max(-1, ParseIntArg(nextStr("--max-sss-depth"), "--max-sss-depth"));
-            continue;
-        }
-        if (a == "--rr-start-depth") {
-            const int rrDepth = ParseIntArg(nextStr("--rr-start-depth"), "--rr-start-depth");
-            if (rrDepth <= 0) {
-                std::fprintf(stderr, "Invalid --rr-start-depth %d (must be >= 1)\n", rrDepth);
-                std::exit(EXIT_FAILURE);
-            }
-            rs.rrStartDepth = rrDepth;
-            continue;
-        }
-        if (a == "--regularize") {
-            rs.enablePathRegularization =
-                (ParseIntArg(nextStr("--regularize"), "--regularize") != 0);
-            explicitFlags.regularize = true;
-            continue;
-        }
-        if (a == "--crop") {
-            std::vector<float> cw = ParseFloatListArg(nextStr("--crop"), 4, "--crop");
-            if (!std::isfinite(cw[0]) || !std::isfinite(cw[1]) || !std::isfinite(cw[2]) ||
-                !std::isfinite(cw[3]) || cw[0] < 0.0f || cw[1] > 1.0f || cw[2] < 0.0f ||
-                cw[3] > 1.0f || !(cw[0] < cw[1]) || !(cw[2] < cw[3])) {
-                std::fprintf(stderr,
-                             "Invalid --crop values (require 0 <= x0 < x1 <= 1 and 0 <= y0 < y1 <= "
-                             "1)\n");
-                std::exit(EXIT_FAILURE);
-            }
-            rs.cropWindow = pbrt::RenderCropWindow{cw[0], cw[1], cw[2], cw[3]};
-            explicitFlags.cropWindow = true;
-            continue;
-        }
-        if (a == "--hide-env-camera") {
-            lo.lighting.hideEnvCamera =
-                (ParseIntArg(nextStr("--hide-env-camera"), "--hide-env-camera") != 0);
-            continue;
-        }
-        if (a == "--holdout-mat") {
-            int mid = ParseIntArg(nextStr("--holdout-mat"), "--holdout-mat");
-            if (mid < 0) {
-                std::fprintf(stderr, "Invalid --holdout-mat %d (must be >= 0)\n", mid);
-                std::exit(EXIT_FAILURE);
-            }
-            lo.lighting.holdoutMaterials.push_back(static_cast<uint32_t>(mid));
-            continue;
-        }
-        if (a == "--shadow-catcher-mat") {
-            int mid = ParseIntArg(nextStr("--shadow-catcher-mat"), "--shadow-catcher-mat");
-            if (mid < 0) {
-                std::fprintf(stderr, "Invalid --shadow-catcher-mat %d (must be >= 0)\n", mid);
-                std::exit(EXIT_FAILURE);
-            }
-            lo.lighting.shadowCatcherMaterials.push_back(static_cast<uint32_t>(mid));
-            continue;
-        }
-        if (a == "--volume-max-depth") {
-            rs.volumeMaxDepth =
-                std::max(0, ParseIntArg(nextStr("--volume-max-depth"), "--volume-max-depth"));
-            continue;
-        }
-        if (a == "--equiangular") {
-            rs.enableEquiangular = (ParseIntArg(nextStr("--equiangular"), "--equiangular") != 0);
-            continue;
-        }
-        if (a == "--sss-max-steps") {
-            rs.sssMaxSteps =
-                std::max(0, ParseIntArg(nextStr("--sss-max-steps"), "--sss-max-steps"));
-            continue;
-        }
-        if (a == "--denoise") {
-            lo.enableDenoise = (ParseIntArg(nextStr("--denoise"), "--denoise") != 0);
-            opt.hasDenoiseFlag = true;
-            continue;
-        }
-        if (a == "--denoiser") {
-            lo.denoiserPref = ParseCliEnumStrict(pbrt::kDenoiserBackendPrefDescriptors,
-                                                 "--denoiser", nextStr("--denoiser"));
-            continue;
-        }
-        if (a == "--restir") {
-            rs.enableRestirDI = (ParseIntArg(nextStr("--restir"), "--restir") != 0);
-            opt.hasRestirFlag = true;
-            continue;
-        }
-        if (a == "--restir-gi") {
-            rs.enableRestirGI = (ParseIntArg(nextStr("--restir-gi"), "--restir-gi") != 0);
-            continue;
-        }
-        if (a == "--restir-candidates") {
-            int c = ParseIntArg(nextStr("--restir-candidates"), "--restir-candidates");
-            rs.restirCandidates = static_cast<uint32_t>(std::clamp(c, 1, 64));
-            continue;
-        }
-        if (a == "--restir-spatial" || a == "--restir-spatial-samples") {
-            int k = ParseIntArg(nextStr(a.c_str()), a.c_str());
-            rs.restirSpatialSamples = static_cast<uint32_t>(std::clamp(k, 0, 8));
-            continue;
-        }
-        if (a == "--restir-spatial-passes") {
-            int p = ParseIntArg(nextStr("--restir-spatial-passes"), "--restir-spatial-passes");
-            rs.restirSpatialPasses = static_cast<uint32_t>(std::clamp(p, 1, 4));
-            continue;
-        }
-        if (a == "--path-guiding") {
-            rs.enablePathGuiding = (ParseIntArg(nextStr("--path-guiding"), "--path-guiding") != 0);
-            continue;
-        }
-        if (a == "--sms-caustics") {
-            rs.enableSmsCaustics = (ParseIntArg(nextStr("--sms-caustics"), "--sms-caustics") != 0);
-            continue;
-        }
-        if (a == "--spectral") {
-            rs.enableSpectral = (ParseIntArg(nextStr("--spectral"), "--spectral") != 0);
-            continue;
-        }
-        if (a == "--aperture-blades") {
-            lo.camera.apertureBlades =
-                ParseIntArg(nextStr("--aperture-blades"), "--aperture-blades");
-            continue;
-        }
-        if (a == "--aperture-rotation") {
-            lo.camera.apertureRotationDeg =
-                ParseFloatArg(nextStr("--aperture-rotation"), "--aperture-rotation");
-            continue;
-        }
-        if (a == "--vignette") {
-            lo.camera.vignetteStrength = ParseFloatArg(nextStr("--vignette"), "--vignette");
-            continue;
-        }
-        if (a == "--lens-preset" || a == "--lens") {
-            const std::string raw = nextStr(a.c_str());
-            const std::optional<uint32_t> parsed = pbrt::TryParseLensPresetName(raw);
-            if (!parsed.has_value()) {
-                const std::string choices =
-                    pbrt::FormatEnumCliChoices(pbrt::kLensPresetDescriptors);
-                std::fprintf(stderr, "Invalid %s '%s' (expected: %s)\n", a.c_str(), raw.c_str(),
-                             choices.c_str());
-                std::exit(EXIT_FAILURE);
-            }
-            lo.camera.lensPresetId = *parsed;
-            continue;
-        }
-        if (a == "--camera-type") {
-            lo.camera.cameraType = ParseCliEnumStrict(pbrt::kCameraTypeDescriptors, "--camera-type",
-                                                      nextStr("--camera-type"));
-            continue;
-        }
-        if (a == "--lens-file") {
-            lo.camera.lensFile = nextStr("--lens-file");
-            continue;
-        }
-        if (a == "--sensor-width") {
-            lo.camera.sensorWidthMm = ParseFloatArg(nextStr("--sensor-width"), "--sensor-width");
-            continue;
-        }
-        if (a == "--aperture-diameter") {
-            float diamMm = ParseFloatArg(nextStr("--aperture-diameter"), "--aperture-diameter");
-            lo.camera.lensRadius = 0.5f * std::max(0.0f, diamMm) * 0.001f;
-            continue;
-        }
-        if (a == "--aperture-map") {
-            lo.camera.apertureMapPath = nextStr("--aperture-map");
-            continue;
-        }
-        if (a == "--shift") {
-            std::vector<float> v = ParseFloatListArg(nextStr("--shift"), 2, "--shift");
-            lo.camera.shiftX = v[0];
-            lo.camera.shiftY = v[1];
-            continue;
-        }
-        if (a == "--tilt") {
-            std::vector<float> v = ParseFloatListArg(nextStr("--tilt"), 2, "--tilt");
-            lo.camera.tiltXDeg = v[0];
-            lo.camera.tiltYDeg = v[1];
-            continue;
-        }
-        if (a == "--radial-distortion") {
-            std::vector<float> v =
-                ParseFloatListArg(nextStr("--radial-distortion"), 2, "--radial-distortion");
-            lo.camera.radialK1 = v[0];
-            lo.camera.radialK2 = v[1];
-            continue;
-        }
-        if (a == "--cats-eye") {
-            lo.camera.catsEyeStrength = ParseFloatArg(nextStr("--cats-eye"), "--cats-eye");
-            continue;
-        }
-        if (a == "--fisheye-fov") {
-            lo.camera.fisheyeFovDeg = ParseFloatArg(nextStr("--fisheye-fov"), "--fisheye-fov");
-            continue;
-        }
-        if (a == "--ipd") {
-            lo.camera.interocularDist = ParseFloatArg(nextStr("--ipd"), "--ipd");
-            continue;
-        }
-        if (a == "--adaptive") {
-            rs.adaptiveThreshold = ParseFloatArg(nextStr("--adaptive"), "--adaptive");
-            continue;
-        }
-        if (a == "--adaptive-min-spp") {
-            const int minSpp = ParseIntArg(nextStr("--adaptive-min-spp"), "--adaptive-min-spp");
-            if (minSpp < 2) {
-                std::fprintf(stderr, "Invalid --adaptive-min-spp %d (must be >= 2)\n", minSpp);
-                std::exit(EXIT_FAILURE);
-            }
-            rs.adaptiveMinSpp = static_cast<uint32_t>(minSpp);
-            continue;
-        }
-        if (a == "--sampler") {
-            rs.samplerType = ParseCliEnumStrict(pbrt::kSamplerTypeDescriptors, "--sampler",
-                                                nextStr("--sampler"));
-            explicitFlags.sampler = true;
-            continue;
-        }
-        if (a == "--sort-rays") {
-            rs.sortRays = (ParseIntArg(nextStr("--sort-rays"), "--sort-rays") != 0);
-            continue;
-        }
-        if (a == "--backend") {
-            const std::string raw = nextStr("--backend");
-            const std::optional<pbrt::RayTraceBackend> parsed = pbrt::TryParseBackendName(raw);
-            if (!parsed.has_value()) {
-                std::fprintf(stderr,
-                             "Invalid --backend '%s' (expected: auto, optix, cwbvh, cwbvh8)\n",
-                             raw.c_str());
-                std::exit(EXIT_FAILURE);
-            }
-            lo.backend = *parsed;
-            continue;
-        }
-        if (a == "--bvh-builder") {
-            std::string bb = pbrt::ToLowerAscii(nextStr("--bvh-builder"));
-            if (bb != "embree" && bb != "lbvh") {
-                std::fprintf(stderr, "Invalid --bvh-builder '%s' (expected 'embree' or 'lbvh')\n",
-                             bb.c_str());
-                std::exit(EXIT_FAILURE);
-            }
-            lo.geometryOverrides.bvhBuilder = std::move(bb);
-            continue;
-        }
-        if (a == "--bvh-cache") {
-            lo.bvhCachePath = nextStr("--bvh-cache");
-            continue;
-        }
-        if (a == "--physical-sky") {
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--sun-elevation") {
-            lo.lighting.sunElevationDeg =
-                ParseFloatArg(nextStr("--sun-elevation"), "--sun-elevation");
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--sun-azimuth") {
-            lo.lighting.sunAzimuthDeg = ParseFloatArg(nextStr("--sun-azimuth"), "--sun-azimuth");
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--sky-turbidity") {
-            lo.lighting.skyTurbidity = ParseFloatArg(nextStr("--sky-turbidity"), "--sky-turbidity");
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--sky-ground-albedo") {
-            lo.lighting.skyGroundAlbedo =
-                ParseVec3Arg(nextStr("--sky-ground-albedo"), "--sky-ground-albedo");
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--sky-ozone") {
-            lo.lighting.skyOzone = ParseFloatArg(nextStr("--sky-ozone"), "--sky-ozone");
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--sky-aerosol") {
-            lo.lighting.skyAerosol = ParseFloatArg(nextStr("--sky-aerosol"), "--sky-aerosol");
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--sky-altitude") {
-            lo.lighting.skyAltitude = ParseFloatArg(nextStr("--sky-altitude"), "--sky-altitude");
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--sky-sun-radius") {
-            lo.lighting.skySunRadius =
-                ParseFloatArg(nextStr("--sky-sun-radius"), "--sky-sun-radius");
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--sky-sun-intensity") {
-            lo.lighting.skySunIntensity =
-                ParseFloatArg(nextStr("--sky-sun-intensity"), "--sky-sun-intensity");
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--sky-aerial-perspective") {
-            lo.lighting.skyAerial =
-                (ParseIntArg(nextStr("--sky-aerial-perspective"), "--sky-aerial-perspective") != 0);
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--sky-aerial-scale") {
-            lo.lighting.skyAerialScale =
-                ParseFloatArg(nextStr("--sky-aerial-scale"), "--sky-aerial-scale");
-            lo.lighting.physicalSky = true;
-            continue;
-        }
-        if (a == "--filter") {
-            rs.pixelFilter = ParseCliEnumStrict(pbrt::kPixelFilterTypeDescriptors, "--filter",
-                                                nextStr("--filter"));
-            explicitFlags.filter = true;
-            if (!opt.filterRadiusSpecified) {
-                rs.filterRadius = pbrt::DefaultFilterRadius(rs.pixelFilter);
-            }
-            continue;
-        }
-        if (a == "--filter-radius") {
-            const float radius = ParseFloatArg(nextStr("--filter-radius"), "--filter-radius");
-            if (radius <= 0.0f) {
-                std::fprintf(stderr, "Invalid --filter-radius %.3f (must be > 0)\n", radius);
-                std::exit(EXIT_FAILURE);
-            }
-            rs.filterRadius = radius;
-            opt.filterRadiusSpecified = true;
-            continue;
-        }
-        if (a == "--filter-sigma") {
-            rs.filterSigma =
-                std::max(0.05f, ParseFloatArg(nextStr("--filter-sigma"), "--filter-sigma"));
-            explicitFlags.filterSigma = true;
-            continue;
-        }
-        if (a == "--filter-b") {
-            rs.filterB = ParseFloatArg(nextStr("--filter-b"), "--filter-b");
-            explicitFlags.filterB = true;
-            continue;
-        }
-        if (a == "--filter-c") {
-            rs.filterC = ParseFloatArg(nextStr("--filter-c"), "--filter-c");
-            explicitFlags.filterC = true;
-            continue;
-        }
-        if (a == "--clamp-indirect") {
-            rs.indirectClamp = ParseFloatArg(nextStr("--clamp-indirect"), "--clamp-indirect");
-            continue;
-        }
-        if (a == "--tonemap") {
-            rs.tonemap = ParseCliEnumStrict(pbrt::kTonemapModeDescriptors, "--tonemap",
-                                            nextStr("--tonemap"));
-            continue;
-        }
-        if (a == "--exr-multilayer") {
-            opt.exrMultilayer = true;
-            continue;
-        }
-        if (a == "--fog-density") {
-            lo.lighting.fogDensity = ParseFloatArg(nextStr("--fog-density"), "--fog-density");
-            continue;
-        }
-        if (a == "--fog-g") {
-            lo.lighting.fogG = ParseFloatArg(nextStr("--fog-g"), "--fog-g");
-            continue;
-        }
-        if (a == "--fog-phase") {
-            const std::string raw = nextStr("--fog-phase");
-            (void)ParseCliEnumStrict(pbrt::kPhaseFunctionTypeDescriptors, "--fog-phase", raw);
-            lo.lighting.fogPhase = raw;
-            continue;
-        }
-        if (a == "--volume") {
-            lo.lighting.volumePath = nextStr("--volume");
-            continue;
-        }
-        if (a == "--volume-density") {
-            lo.lighting.volumeDensityScale =
-                ParseFloatArg(nextStr("--volume-density"), "--volume-density");
-            continue;
-        }
-        if (a == "--volume-g") {
-            lo.lighting.volumeG = ParseFloatArg(nextStr("--volume-g"), "--volume-g");
-            continue;
-        }
-        if (a == "--volume-phase") {
-            const std::string raw = nextStr("--volume-phase");
-            (void)ParseCliEnumStrict(pbrt::kPhaseFunctionTypeDescriptors, "--volume-phase", raw);
-            lo.lighting.volumePhase = raw;
-            continue;
-        }
-        if (a == "--volume-phase-g2") {
-            lo.lighting.volumePhaseG2 =
-                ParseFloatArg(nextStr("--volume-phase-g2"), "--volume-phase-g2");
-            continue;
-        }
-        if (a == "--volume-phase-blend") {
-            lo.lighting.volumePhaseBlend =
-                ParseFloatArg(nextStr("--volume-phase-blend"), "--volume-phase-blend");
-            continue;
-        }
-        if (a == "--volume-phase-alpha") {
-            lo.lighting.volumePhaseAlpha =
-                ParseFloatArg(nextStr("--volume-phase-alpha"), "--volume-phase-alpha");
-            continue;
-        }
-        if (a == "--volume-pos") {
-            lo.lighting.volumePos = ParseVec3Arg(nextStr("--volume-pos"), "--volume-pos");
-            continue;
-        }
-        if (a == "--volume-scale") {
-            std::string scStr = nextStr("--volume-scale");
-            if (scStr.find(',') != std::string::npos) {
-                lo.lighting.volumeScale = ParseVec3Arg(scStr, "--volume-scale");
-            } else {
-                float u = ParseFloatArg(scStr, "--volume-scale");
-                lo.lighting.volumeScale = pbrt::Vec3f(u, u, u);
-            }
-            continue;
-        }
-        if (a == "--volume-rot") {
-            lo.lighting.volumeRotDeg = ParseVec3Arg(nextStr("--volume-rot"), "--volume-rot");
-            continue;
-        }
-        if (a == "--volume-temp-scale") {
-            lo.lighting.volumeTempScale =
-                ParseFloatArg(nextStr("--volume-temp-scale"), "--volume-temp-scale");
-            continue;
-        }
-        if (a == "--volume-bb-intensity") {
-            lo.lighting.volumeBlackbodyIntensity =
-                ParseFloatArg(nextStr("--volume-bb-intensity"), "--volume-bb-intensity");
-            continue;
-        }
-        if (a == "--anim-time") {
-            lo.animTime = ParseFloatArg(nextStr("--anim-time"), "--anim-time");
-            continue;
-        }
-        if (a == "--anim-clip") {
-            lo.geometryOverrides.animClip = nextStr("--anim-clip");
-            continue;
-        }
-        if (a == "--skinning-mode") {
-            lo.geometryOverrides.skinningMode = ParseCliEnumStrict(
-                pbrt::kSkinningModeDescriptors, "--skinning-mode", nextStr("--skinning-mode"));
-            continue;
-        }
-        if (a == "--shutter-time") {
-            lo.camera.shutterTime = ParseFloatArg(nextStr("--shutter-time"), "--shutter-time");
-            continue;
-        }
-        if (a == "--shutter-open") {
-            lo.camera.shutterOpen = ParseFloatArg(nextStr("--shutter-open"), "--shutter-open");
-            continue;
-        }
-        if (a == "--shutter-close") {
-            lo.camera.shutterClose = ParseFloatArg(nextStr("--shutter-close"), "--shutter-close");
-            continue;
-        }
-        if (a == "--motion-steps") {
-            lo.camera.motionSteps = static_cast<uint32_t>(
-                std::max(2, ParseIntArg(nextStr("--motion-steps"), "--motion-steps")));
-            continue;
-        }
-        if (a == "--output") {
-            opt.outputPng = nextStr("--output");
-            explicitFlags.outputPng = true;
-            continue;
-        }
-        if (a == "--exr") {
-            opt.outputExr = nextStr("--exr");
-            explicitFlags.outputExr = true;
+        const std::string_view arg(argv[i]);
+        if (const CliFlagSpec* spec = FindCliFlag(arg); spec != nullptr) {
+            CliParseContext ctx{opt, explicitFlags, argc, argv, i, argv[i]};
+            spec->binder.parse(ctx);
             continue;
         }
-        if (a.size() >= 4u && a.compare(a.size() - 4u, 4u, ".exr") == 0) {
+        if (arg.size() >= 4u && arg.substr(arg.size() - 4u) == ".exr") {
             std::fprintf(stderr,
                          "Unknown or unexpected CLI argument '%s' (note: --exr-multilayer is "
                          "a boolean flag; pass --exr <path.exr> --exr-multilayer)\n",
-                         a.c_str());
+                         argv[i]);
         } else {
             std::fprintf(stderr,
                          "Unknown or unexpected CLI argument '%s' (run with --help for usage)\n",
-                         a.c_str());
+                         argv[i]);
         }
         std::exit(EXIT_FAILURE);
     }
-    lo.directiveOverrides.maxDepth = explicitFlags.maxDepth;
-    lo.directiveOverrides.sampler = explicitFlags.sampler;
-    lo.directiveOverrides.filter = explicitFlags.filter;
-    lo.directiveOverrides.filterRadius = opt.filterRadiusSpecified;
-    lo.directiveOverrides.filterSigma = explicitFlags.filterSigma;
-    lo.directiveOverrides.filterB = explicitFlags.filterB;
-    lo.directiveOverrides.filterC = explicitFlags.filterC;
-    lo.directiveOverrides.exposure = explicitFlags.exposure;
-    lo.directiveOverrides.restir = opt.hasRestirFlag;
-    lo.directiveOverrides.cropWindow = explicitFlags.cropWindow;
-    lo.directiveOverrides.regularize = explicitFlags.regularize;
-    lo.directiveOverrides.integrator = explicitFlags.integrator;
     if (cliSet != nullptr) {
         *cliSet = explicitFlags;
     }
