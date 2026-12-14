@@ -467,6 +467,7 @@ set(PBRT_CORE_SOURCES
     src/display/preview_window.cpp
     src/gpu/wavefront_integrator.cpp
     src/gpu/wavefront_trace.cu
+    src/gpu/wavefront_closure.cu
     src/gpu/wavefront_shade.cu
     src/gpu/wavefront_special.cu
     src/gpu/wavefront_restir.cu
