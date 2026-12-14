@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/math.cuh"
+#include "gpu/pass_resources.cuh"
 #include "materials/bsdf_eval.cuh"
 #include "materials/hair_bsdf.cuh"
 #include "materials/layered_bsdf.cuh"
@@ -2741,7 +2742,9 @@ PBRT_HD SurfaceClosure BuildClosureFromMaterialImpl(const GpuMaterial& matIn,
     c.aovRoughness = Clamp(0.5f * (curMat.roughness + curMat.roughnessV), 0.0f, 1.0f);
     c.aovMetallic = 0.0f;
     c.emission =
-        (curExt != nullptr) ? (curExt->emissionColor * curExt->emissionScale) : Vec3f(0.0f);
+        ((curMat.flags & kMatFlagUnlit) != 0u)
+            ? curMat.albedo
+            : ((curExt != nullptr) ? (curExt->emissionColor * curExt->emissionScale) : Vec3f(0.0f));
     c.tier = ClosureTier::kStandard;
     c.lobeCount = 0u;
 
@@ -3701,6 +3704,103 @@ PBRT_HD bool ClosureSampleIsDiffuseDominant(const SurfaceClosure& c, const Vec3f
     float diffLum = Luminance(fDiff);
     float glossLum = Luminance(fGloss);
     return (diffLum > 0.0f && diffLum >= glossLum);
+}
+
+PBRT_HD uint8_t ClosureFindGlassLobe(const SurfaceClosure& c) {
+    for (uint8_t i = 0u; i < c.lobeCount && i < kMaxClosureLobes; ++i) {
+        const ClosureLobe& l = c.lobes[i];
+        auto kind = static_cast<ClosureLobeKind>(l.kind);
+        if ((kind == ClosureLobeKind::kDeltaGlass || kind == ClosureLobeKind::kMicrofacetGlass) &&
+            (l.weight > 0.0f || l.sampleWeight > 0.0f)) {
+            return i;
+        }
+    }
+    return 0xFFu;
+}
+
+PBRT_HD bool ClosureHasDielectricTransmission(const SurfaceClosure& c) {
+    return ClosureFindGlassLobe(c) != 0xFFu;
+}
+
+PBRT_HD bool ClosureIsAnisotropic(const SurfaceClosure& c) {
+    if (ClosureHasFlag(c, kClosureFlagHair)) return true;
+    for (uint8_t i = 0u; i < c.lobeCount && i < kMaxClosureLobes; ++i) {
+        const ClosureLobe& l = c.lobes[i];
+        auto kind = static_cast<ClosureLobeKind>(l.kind);
+        if (kind == ClosureLobeKind::kNone || kind == ClosureLobeKind::kDiffuseEon ||
+            kind == ClosureLobeKind::kDiffuseTransmission ||
+            kind == ClosureLobeKind::kSubstrateDiffuse || kind == ClosureLobeKind::kDeltaReflect ||
+            kind == ClosureLobeKind::kDeltaGlass || kind == ClosureLobeKind::kInterface ||
+            kind == ClosureLobeKind::kSheenLtc) {
+            continue;
+        }
+        if (kind == ClosureLobeKind::kHair) return true;
+        if (fabsf(l.roughnessU - l.roughnessV) > 1e-4f) return true;
+    }
+    return false;
+}
+
+PBRT_HD uint8_t ClosureNeeVisMask(const SurfaceClosure& c) {
+    if (ClosureHasFlag(c, kClosureFlagSubsurface)) {
+        return static_cast<uint8_t>(kVisGlossy | kVisSss);
+    }
+    uint8_t mask = 0u;
+    if (ClosureHasFlag(c, kClosureFlagHasDiffuse)) {
+        mask |= kVisDiffuse;
+    }
+    if (ClosureHasFlag(c, kClosureFlagHasGlossy | kClosureFlagHasCoat | kClosureFlagHasSheen)) {
+        mask |= kVisGlossy;
+    }
+    if (ClosureHasFlag(c, kClosureFlagHasTransmission)) {
+        mask |= kVisTransmission;
+    }
+    if (ClosureHasFlag(c, kClosureFlagLayered) && !ClosureHasFlag(c, kClosureFlagHasTransmission)) {
+        mask |= kVisDiffuse;
+    }
+    return (mask != 0u) ? mask : kVisAll;
+}
+
+PBRT_HD_NOINLINE uint8_t
+ClassifyClosureNeeLpeSymbol(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
+                            const ClosureEvalContext& ctx = ClosureEvalContext{}) {
+    if (ClosureHasFlag(c, kClosureFlagSubsurface)) {
+        return kLpeReflectGlossy;
+    }
+    if (wi.z * wo.z < 0.0f) {
+        bool hasDiffTrans = false;
+        bool hasGlossTrans = false;
+        for (uint8_t i = 0u; i < c.lobeCount && i < kMaxClosureLobes; ++i) {
+            const ClosureLobe& l = c.lobes[i];
+            if (static_cast<ClosureLobeKind>(l.kind) == ClosureLobeKind::kNone) continue;
+            if (l.weight <= 0.0f || (l.flags & kLobeFlagTransmission) == 0u) continue;
+            if ((l.flags & kLobeFlagDiffuse) != 0u) {
+                hasDiffTrans = true;
+            } else if ((l.flags & (kLobeFlagGlossy | kLobeFlagCoat | kLobeFlagSheen)) != 0u) {
+                hasGlossTrans = true;
+            }
+        }
+        if (hasDiffTrans && !hasGlossTrans) return kLpeTransmitDiffuse;
+        if (!hasDiffTrans) return kLpeTransmitGlossy;
+        float diffLum = Luminance(
+            EvalClosureStandard(c, wo, wi, ctx, kLobeMaskDiffuse | kLobeMaskTransmission).f);
+        float glossLum = Luminance(
+            EvalClosureStandard(c, wo, wi, ctx, kLobeMaskGlossy | kLobeMaskTransmission).f);
+        return (diffLum > 0.0f && diffLum >= glossLum) ? kLpeTransmitDiffuse : kLpeTransmitGlossy;
+    }
+    return ClosureSampleIsDiffuseDominant(c, wo, wi, ctx) ? kLpeReflectDiffuse : kLpeReflectGlossy;
+}
+
+PBRT_HD bool ClosureIsSmsSpecularLobe(const SurfaceClosure& c, const ClosureSample& cs) {
+    if (!cs.isDelta) return false;
+    if (cs.lobeKind == ClosureLobeKind::kDeltaGlass) {
+        return true;
+    }
+    if (cs.lobeKind == ClosureLobeKind::kDeltaReflect && cs.lobeIdx < c.lobeCount &&
+        cs.lobeIdx < kMaxClosureLobes) {
+        return static_cast<LobeFresnelKind>(c.lobes[cs.lobeIdx].fresnelKind) ==
+               LobeFresnelKind::kPerfect;
+    }
+    return false;
 }
 
 } // namespace pbrt

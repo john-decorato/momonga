@@ -8325,7 +8325,7 @@ bool TestWaveA2ClosureStage1GpuOracle() {
                 if (topMat.emissiveTexId == texEmissive) em *= Vec3f(0.80f, 0.40f, 0.20f);
                 c.emission = em;
             } else {
-                c.emission = Vec3f(0.0f);
+                c.emission = ((botMat.flags & kMatFlagUnlit) != 0u) ? botMat.albedo : Vec3f(0.0f);
             }
 
             exp.expectedTier = c.tier;
@@ -8423,20 +8423,24 @@ bool TestWaveA2ClosureStage1GpuOracle() {
         bp.materialCount = static_cast<uint32_t>(sc.materials.size());
         SurfaceClosure c = BuildClosureFromMaterial(mat, extPtr, bp);
 
-        Vec3f em(0.0f);
-        if (procEmit.x >= 0.0f) {
-            if (extPtr != nullptr) {
-                em = (Luminance(extPtr->emissionColor) > 0.0f)
-                         ? (extPtr->emissionColor * procEmit * extPtr->emissionScale)
-                         : (procEmit * extPtr->emissionScale);
-            } else {
-                em = procEmit;
+        if ((mat.flags & kMatFlagUnlit) != 0u) {
+            c.emission = mat.albedo;
+        } else {
+            Vec3f em(0.0f);
+            if (procEmit.x >= 0.0f) {
+                if (extPtr != nullptr) {
+                    em = (Luminance(extPtr->emissionColor) > 0.0f)
+                             ? (extPtr->emissionColor * procEmit * extPtr->emissionScale)
+                             : (procEmit * extPtr->emissionScale);
+                } else {
+                    em = procEmit;
+                }
+            } else if (extPtr != nullptr) {
+                em = extPtr->emissionColor * extPtr->emissionScale;
             }
-        } else if (extPtr != nullptr) {
-            em = extPtr->emissionColor * extPtr->emissionScale;
+            if (mat.emissiveTexId == texEmissive) em *= Vec3f(0.80f, 0.40f, 0.20f);
+            c.emission = em;
         }
-        if (mat.emissiveTexId == texEmissive) em *= Vec3f(0.80f, 0.40f, 0.20f);
-        c.emission = em;
 
         if (regularize) ApplyClosureRegularization(&c, kPathRegularizeMinRoughness);
 

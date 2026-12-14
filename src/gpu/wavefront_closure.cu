@@ -159,8 +159,10 @@ PBRT_D_NOINLINE void EvalLayeredClosureDev(const DeviceSceneView& scene,
                             : Clamp(botMat.metallic, 0.0f, 1.0f);
         c.emission = ComputeSurfaceEmissionColorDev(scene, topMat, topExtPtr, procEmit, uv, uvGrad);
     } else {
-        c.emission = ComputeSurfaceEmissionColorDev(scene, botMat, botHasExt ? &botExt : nullptr,
-                                                    procEmit, uv, uvGrad);
+        c.emission = ((botMat.flags & kMatFlagUnlit) != 0u)
+                         ? botMat.albedo
+                         : ComputeSurfaceEmissionColorDev(
+                               scene, botMat, botHasExt ? &botExt : nullptr, procEmit, uv, uvGrad);
     }
 
     uint32_t nsOct = EncodeOctUnit(ns);
@@ -256,9 +258,14 @@ __global__ __launch_bounds__(128, 2) void EvalSurfaceClosureKernel(
         bp.materialCount = 0xFFFFFFFFu;
 
         SurfaceClosure c = BuildClosureFromMaterial(mat, matExtMut, bp);
-        float4 emitGrad = (mat.emissiveTexId >= 0) ? LoadMaterialUvGrad(q, i)
-                                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        c.emission = ComputeSurfaceEmissionColorDev(scene, mat, matExtMut, procEmit, uv, emitGrad);
+        if ((mat.flags & kMatFlagUnlit) != 0u) {
+            c.emission = mat.albedo;
+        } else {
+            float4 emitGrad = (mat.emissiveTexId >= 0) ? LoadMaterialUvGrad(q, i)
+                                                       : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            c.emission =
+                ComputeSurfaceEmissionColorDev(scene, mat, matExtMut, procEmit, uv, emitGrad);
+        }
 
         if (q.pathState != nullptr && IsPathRegularizationEnabled(bounceCtrl) &&
             PathHasNonSpecular(q.pathState[i])) {
