@@ -5,11 +5,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import _toolchain
 
 TEST_FN_RE = re.compile(r"^(?:static\s+)?bool\s+((?:Test|Oracle)[A-Za-z0-9_]+)\s*\(")
 RUNNER_REG_RE = re.compile(r'\brunner\.Run\s*\(\s*"([^"]+)"\s*,')
@@ -149,10 +155,8 @@ def audit_tests(root: Path, timings: dict[str, float]) -> list[dict[str, Any]]:
 
 
 def run_mutations(root: Path, only_suite: str | None) -> dict[str, Any]:
-    vcvars = r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-    cuda_bin = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin"
-    ninja = r"C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
     specs = [m for m in MUTATIONS if only_suite is None or m[5] == only_suite]
+    exe_suffix = ".exe" if os.name == "nt" else ""
     results: list[dict[str, Any]] = []
     for mid, subsys, rel, target, repl, suite, btarget in specs:
         fp = root / rel
@@ -168,12 +172,19 @@ def run_mutations(root: Path, only_suite: str | None) -> dict[str, Any]:
             continue
         try:
             fp.write_bytes(orig.replace(tn, rn, 1).encode("utf-8"))
-            cmd = f'set "PATH={cuda_bin};{ninja};%PATH%" && call "{vcvars}" > nul && cd /d "{root}" && cmake --build build --target {btarget}'
+            cmd = _toolchain.msvc_shell_command(root, f"cmake --build build --target {btarget}")
             bp = subprocess.run(cmd, shell=True, capture_output=True, text=True, check=False)
             if bp.returncode != 0:
                 results.append({"id": mid, "subsystem": subsys, "status": "BUILD_FAILED"})
                 continue
-            tp = subprocess.run([str(root / "build" / f"{btarget}.exe")], cwd=str(root), capture_output=True, text=True, check=False, timeout=180)
+            tp = subprocess.run(
+                [str(root / "build" / f"{btarget}{exe_suffix}")],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=180,
+            )
             out = tp.stdout + "\n" + tp.stderr
             sigs = re.findall(r"FAIL(?:\s*\[[^\]]+\])?:\s*([^\n]+)", out)
             results.append({"id": mid, "subsystem": subsys, "suite": suite, "killed": tp.returncode != 0, "signals": sigs[:4]})
@@ -182,7 +193,7 @@ def run_mutations(root: Path, only_suite: str | None) -> dict[str, Any]:
 
     targets = " ".join(sorted({s[6] for s in specs}))
     if targets:
-        cmd = f'set "PATH={cuda_bin};{ninja};%PATH%" && call "{vcvars}" > nul && cd /d "{root}" && cmake --build build --target {targets}'
+        cmd = _toolchain.msvc_shell_command(root, f"cmake --build build --target {targets}")
         subprocess.run(cmd, shell=True, capture_output=True, text=True, check=False)
 
     killed = sum(1 for r in results if r.get("killed"))

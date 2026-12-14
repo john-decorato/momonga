@@ -14,6 +14,11 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from _toolchain import find_vcvars64
+
 ROOT = Path(__file__).resolve().parent.parent
 THIRD_PARTY = ROOT / "third_party"
 CACHE_DIR = THIRD_PARTY / "_downloads"
@@ -235,59 +240,6 @@ def extract_zip_subtree(
     if target_dir.exists():
         shutil.rmtree(target_dir)
     shutil.move(str(tmp_dir), str(target_dir))
-
-
-def find_vcvars64() -> Path | None:
-    if os.name != "nt":
-        return None
-    vswhere_candidates: list[Path] = []
-    which_vswhere = shutil.which("vswhere")
-    if which_vswhere:
-        vswhere_candidates.append(Path(which_vswhere))
-    for env_var in ("ProgramFiles(x86)", "ProgramFiles"):
-        base = os.environ.get(env_var)
-        if base:
-            vswhere_candidates.append(
-                Path(base) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
-            )
-    for vswhere in vswhere_candidates:
-        if not vswhere.exists():
-            continue
-        proc = subprocess.run(
-            [
-                str(vswhere),
-                "-latest",
-                "-products",
-                "*",
-                "-requires",
-                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                "-property",
-                "installationPath",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                inst = line.strip()
-                if inst:
-                    cand = Path(inst) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
-                    if cand.exists():
-                        return cand
-
-    discovered: list[Path] = []
-    for env_var in ("ProgramFiles", "ProgramFiles(x86)"):
-        base = os.environ.get(env_var)
-        if not base:
-            continue
-        vs_root = Path(base) / "Microsoft Visual Studio"
-        if vs_root.exists():
-            discovered.extend(vs_root.glob("*/*/VC/Auxiliary/Build/vcvars64.bat"))
-    if discovered:
-        discovered.sort(reverse=True)
-        return discovered[0]
-    return None
 
 
 def main() -> int:
