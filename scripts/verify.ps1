@@ -4,6 +4,14 @@ $Python = "C:\Users\jd537\AppData\Local\Python\bin\python.exe"
 $ClangFormat = "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang-format.exe"
 $Sanitizer = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\compute-sanitizer\compute-sanitizer.exe"
 
+if ((Test-Path -LiteralPath (Join-Path $Root ".git") -PathType Leaf) -and
+    -not (Test-Path -LiteralPath (Join-Path $Root "third_party") -PathType Container)) {
+    $setupScript = Join-Path $Root "scripts\worktree_setup.ps1"
+    if (Test-Path -LiteralPath $setupScript -PathType Leaf) {
+        & $setupScript -WorktreeRoot $Root
+    }
+}
+
 $totalSw = [System.Diagnostics.Stopwatch]::StartNew()
 
 function Run-Step {
