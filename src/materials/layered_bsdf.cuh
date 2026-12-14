@@ -44,7 +44,11 @@ struct LayeredRng {
 
     PBRT_HD float NextFloat() { return static_cast<float>(NextU32() >> 8u) * (1.0f / 16777216.0f); }
 
-    PBRT_HD Vec2f Next2D() { return Vec2f(NextFloat(), NextFloat()); }
+    PBRT_HD Vec2f Next2D() {
+        float u0 = NextFloat();
+        float u1 = NextFloat();
+        return Vec2f(u0, u1);
+    }
 };
 
 PBRT_HD bool LayeredShouldCollapse(const GpuMaterial& topMat, float eta1) {
@@ -438,7 +442,9 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
                     beta = CT::Scale(ops.OneMinus(fO), (etaI * etaI) / (eta2 * eta2));
                 }
             } else {
-                LayeredSampleResult<ColorT> st = ops.SampleTop(wo, rng.Next2D(), rng.NextFloat());
+                Vec2f uTop = rng.Next2D();
+                float uTopChoice = rng.NextFloat();
+                LayeredSampleResult<ColorT> st = ops.SampleTop(wo, uTop, uTopChoice);
                 if (!st.bs.valid || !st.bs.isTransmission || st.bs.wiLocal.z >= -1e-6f) continue;
                 w = st.bs.wiLocal;
                 beta = st.weight;
@@ -461,8 +467,10 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
                         CT::Scale(CT::Mul(bAlb, ops.OneMinus(fB)), (bEta * bEta) / (eta2 * eta2));
                 }
             } else {
-                LayeredSampleResult<ColorT> sb =
-                    ops.SampleBot(wo, rng.Next2D(), rng.NextFloat(), rng.NextU32(), eta2);
+                Vec2f uBot = rng.Next2D();
+                float uBotChoice = rng.NextFloat();
+                uint32_t botSeed = rng.NextU32();
+                LayeredSampleResult<ColorT> sb = ops.SampleBot(wo, uBot, uBotChoice, botSeed, eta2);
                 if (!sb.bs.valid || !sb.bs.isTransmission || sb.bs.wiLocal.z <= 1e-6f) continue;
                 w = sb.bs.wiLocal;
                 beta = sb.weight;
@@ -506,8 +514,9 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
                     fWalk =
                         CT::Add(fWalk, CT::Mul(CT::Mul(CT::Mul(beta, fB), trOut), smoothExitTrans));
                 } else if (exitTop && !topSmooth && !botDelta) {
-                    LayeredSampleResult<ColorT> stExit =
-                        ops.SampleTop(wi, rng.Next2D(), rng.NextFloat());
+                    Vec2f uExit = rng.Next2D();
+                    float uExitChoice = rng.NextFloat();
+                    LayeredSampleResult<ColorT> stExit = ops.SampleTop(wi, uExit, uExitChoice);
                     if (stExit.bs.valid && stExit.bs.isTransmission &&
                         stExit.bs.wiLocal.z < -1e-6f && stExit.bs.pdf > 1e-7f) {
                         Vec3f wUpExit = -stExit.bs.wiLocal;
@@ -531,8 +540,11 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
                     fWalk = CT::Add(fWalk, CT::Mul(beta, fB));
                 }
 
+                Vec2f uBot = rng.Next2D();
+                float uBotChoice = rng.NextFloat();
+                uint32_t botSeed = rng.NextU32();
                 LayeredSampleResult<ColorT> sb =
-                    ops.SampleBot(wBotO, rng.Next2D(), rng.NextFloat(), rng.NextU32(), eta2);
+                    ops.SampleBot(wBotO, uBot, uBotChoice, botSeed, eta2);
                 if (!sb.bs.valid || sb.bs.isTransmission || sb.bs.wiLocal.z <= 1e-6f) break;
                 w = sb.bs.wiLocal;
                 prevBotPdf = sb.bs.pdf;
@@ -575,8 +587,9 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
                 w = Vec3f(-wTopO.x, -wTopO.y, wTopO.z);
                 beta = CT::Mul(beta, fInt);
             } else {
-                LayeredSampleResult<ColorT> st =
-                    ops.SampleTop(wTopO, rng.Next2D(), rng.NextFloat());
+                Vec2f uTop = rng.Next2D();
+                float uTopChoice = rng.NextFloat();
+                LayeredSampleResult<ColorT> st = ops.SampleTop(wTopO, uTop, uTopChoice);
                 if (!st.bs.valid || st.bs.isTransmission || st.bs.wiLocal.z >= -1e-6f) break;
                 w = st.bs.wiLocal;
                 beta = CT::Mul(beta, st.weight);
@@ -675,8 +688,10 @@ SampleLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, floa
         if (CT::MaxComp(beta) <= 1e-7f) return ops.EmptySample();
 
         if (!atTop) {
-            LayeredSampleResult<ColorT> sb =
-                ops.SampleBot(-w, rng.Next2D(), rng.NextFloat(), rng.NextU32(), eta2);
+            Vec2f uBot = rng.Next2D();
+            float uBotChoice = rng.NextFloat();
+            uint32_t botSeed = rng.NextU32();
+            LayeredSampleResult<ColorT> sb = ops.SampleBot(-w, uBot, uBotChoice, botSeed, eta2);
             if (!sb.bs.valid) return ops.EmptySample();
             allDelta = allDelta && sb.bs.isDelta;
             beta = CT::Mul(beta, sb.weight);
@@ -692,7 +707,9 @@ SampleLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, floa
             atTop = true;
         }
 
-        LayeredSampleResult<ColorT> st = ops.SampleTop(-w, rng.Next2D(), rng.NextFloat());
+        Vec2f uTop = rng.Next2D();
+        float uTopChoice = rng.NextFloat();
+        LayeredSampleResult<ColorT> st = ops.SampleTop(-w, uTop, uTopChoice);
         if (!st.bs.valid) return ops.EmptySample();
         allDelta = allDelta && st.bs.isDelta;
         beta = CT::Mul(beta, st.weight);

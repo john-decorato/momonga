@@ -376,10 +376,7 @@ PBRT_HD bool LobeActiveForWo(const ClosureLobe& lobe, const Vec3f& wo) {
     case ClosureLobeKind::kMicrofacetGlass:
     case ClosureLobeKind::kDeltaGlass:
     case ClosureLobeKind::kInterface:
-    case ClosureLobeKind::kLayered:
         return fabsf(wo.z) >= 1e-6f;
-    case ClosureLobeKind::kHair:
-        return true;
     default:
         return wo.z > 1e-6f;
     }
@@ -1604,15 +1601,6 @@ PBRT_HD typename Policy::Color EvalStandardLobesT(const SurfaceClosure& c, const
         case ClosureLobeKind::kMicrofacetGlass:
             lobeF = policy.EvalMicrofacetGlass(lobe, wo, wi, lobeMask, &lobePdfFwd, &lobePdfRev);
             break;
-        case ClosureLobeKind::kSubsurface:
-            if (wo.z > 1e-6f && wi.z > 1e-6f) {
-                ColorT alb = policy.LobeColorA(lobe);
-                lobeF =
-                    CT::Scale(EvalEonDiffuseT<ColorT>(alb, lobe.roughnessU, wo, wi), lobe.weight);
-                lobePdfFwd = CosineHemispherePdf(wi.z);
-                lobePdfRev = CosineHemispherePdf(wo.z);
-            }
-            break;
         default:
             break;
         }
@@ -1691,8 +1679,7 @@ PBRT_HD Vec3f SampleLobeDirection(const SurfaceClosure& c, const ClosureLobe& lo
     *outValid = false;
 
     auto kind = static_cast<ClosureLobeKind>(lobe.kind);
-    if (kind == ClosureLobeKind::kDiffuseEon || kind == ClosureLobeKind::kSubstrateDiffuse ||
-        kind == ClosureLobeKind::kSubsurface) {
+    if (kind == ClosureLobeKind::kDiffuseEon || kind == ClosureLobeKind::kSubstrateDiffuse) {
         if (wo.z <= 1e-6f) return Vec3f(0.0f);
         Vec3f wi = SampleCosineHemisphere(u);
         *outValid = (wi.z > 1e-6f);
@@ -1932,6 +1919,320 @@ PBRT_HD SurfaceClosure
 BuildClosureFromMaterial(const GpuMaterial& mat, const GpuMaterialExt* ext = nullptr,
                          const ClosureBuildParams& params = ClosureBuildParams{});
 
+PBRT_HD_NOINLINE ClosureEvalResult EvalClosureStandard(
+    const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
+    const ClosureEvalContext& ctx = ClosureEvalContext{}, uint16_t lobeMask = kLobeMaskAll) {
+    ClosureEvalResult res{};
+    if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return res;
+    if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return res;
+
+    float eta1 = fmaxf(1e-4f, (c.etaIOverride > 0.0f) ? c.etaIOverride : c.mediumEta1);
+    closure_detail::ClosureRgbPolicy policy{c, ctx, eta1};
+    Vec3f fSum = closure_detail::EvalStandardLobesT(c, wo, wi, ctx.sheenLtcLut, lobeMask, policy,
+                                                    &res.pdfFwd, &res.pdfRev);
+    res.f = IsFinite(fSum) ? Max(fSum, Vec3f(0.0f)) : Vec3f(0.0f);
+    return res;
+}
+
+PBRT_HD ClosureSample SampleClosureStandard(const SurfaceClosure& c, const Vec3f& wo,
+                                            const Vec2f& u, float uChoice,
+                                            const ClosureEvalContext& ctx = ClosureEvalContext{},
+                                            uint16_t lobeMask = kLobeMaskAll) {
+    ClosureSample s{};
+    if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return s;
+    if (fabsf(wo.z) < 1e-6f) return s;
+
+    uint8_t chosenIdx = 0xFFu;
+    float chosenProb = 0.0f;
+    float uInner = 0.0f;
+    if (!closure_detail::SelectActiveClosureLobe(c, wo, lobeMask, uChoice, &chosenIdx, &chosenProb,
+                                                 &uInner)) {
+        return s;
+    }
+
+    const ClosureLobe& chosen = c.lobes[chosenIdx];
+
+    bool isDelta = false;
+    bool isTrans = false;
+    Vec3f deltaF(0.0f);
+    float deltaPdfFwd = 0.0f;
+    float deltaPdfRev = 0.0f;
+    bool dirValid = false;
+    Vec3f wi = closure_detail::SampleLobeDirection(c, chosen, wo, u, uInner, ctx, c.etaIOverride,
+                                                   c.etaTOverride, &isDelta, &isTrans, &deltaF,
+                                                   &deltaPdfFwd, &deltaPdfRev, &dirValid);
+    if (!dirValid) return s;
+    if (!closure_detail::DirectionMatchesMask(wo, wi, lobeMask)) return s;
+
+    s.wiLocal = wi;
+    s.lobeFlags = chosen.flags;
+    s.lobeKind = static_cast<ClosureLobeKind>(chosen.kind);
+    s.lobeIdx = chosenIdx;
+    s.isDelta = isDelta;
+    s.isTransmission = !SameHemisphere(wo, wi);
+    s.isDiffuse = ((chosen.flags & kLobeFlagDiffuse) != 0u) && !s.isTransmission;
+    s.sampledRoughness = closure_detail::LobeEffectiveRoughness(chosen);
+
+    if (isDelta) {
+        uint32_t activeRevCount = 0u;
+        float activeRevSum = closure_detail::ActiveWeightSumForWo(c, wi, lobeMask, &activeRevCount);
+        float pRev = closure_detail::NormalizedLobeProb(chosen, activeRevSum, activeRevCount);
+        s.f = deltaF;
+        s.pdfFwd = deltaPdfFwd * chosenProb;
+        s.pdfRev = deltaPdfRev * pRev;
+        s.valid = (s.pdfFwd > 1e-6f && IsFinite(s.f));
+        return s;
+    }
+
+    ClosureEvalResult ev = EvalClosureStandard(c, wo, wi, ctx, lobeMask);
+    s.f = ev.f;
+    s.pdfFwd = ev.pdfFwd;
+    s.pdfRev = ev.pdfRev;
+    s.valid = (s.pdfFwd > 1e-6f && IsFinite(s.f));
+    return s;
+}
+
+PBRT_HD_NOINLINE ClosureSpectralEvalResult EvalClosureStandardSpectral4(
+    const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi, const SampledWavelengths& sw,
+    const ClosureSpectralContext& sctx, uint16_t lobeMask = kLobeMaskAll) {
+    ClosureSpectralEvalResult res{};
+    if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return res;
+    if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return res;
+
+    float fallbackEta1 = fmaxf(1e-4f, c.mediumEta1);
+    float eta1Over = (sctx.topMedMatId == closure_detail::kAirMatSentinel && c.etaIOverride > 0.0f)
+                         ? c.etaIOverride
+                         : -1.0f;
+    float eta1 = (eta1Over > 0.0f) ? eta1Over
+                                   : closure_detail::ResolveIncidentEtaSpectralCtx(
+                                         sctx, sctx.topMedMatId, sw.lambda[0], fallbackEta1);
+    GpuMaterialSpectral ms = closure_detail::LookupSpectralEntry(sctx, c.sourceMatId);
+    closure_detail::ClosureSpectralPolicy policy{c, sctx, ms, sw, eta1, eta1Over, fallbackEta1};
+    float4 fSum = closure_detail::EvalStandardLobesT(c, wo, wi, sctx.sheenLtcLut, lobeMask, policy,
+                                                     &res.pdfFwd, &res.pdfRev);
+    if (sw.secondaryTerminated) {
+        fSum = closure_detail::TermSec4(fSum);
+    }
+    res.f4 = closure_detail::IsFiniteF4(fSum)
+                 ? closure_detail::MakeF4(fmaxf(0.0f, fSum.x), fmaxf(0.0f, fSum.y),
+                                          fmaxf(0.0f, fSum.z), fmaxf(0.0f, fSum.w))
+                 : closure_detail::ZeroF4();
+    return res;
+}
+
+PBRT_HD ClosureSpectralSample SampleClosureStandardSpectral4(const SurfaceClosure& c,
+                                                             const Vec3f& wo, const Vec2f& u,
+                                                             float uChoice,
+                                                             const SampledWavelengths& sw,
+                                                             const ClosureSpectralContext& sctx,
+                                                             uint16_t lobeMask = kLobeMaskAll) {
+    ClosureSpectralSample out{};
+    if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return out;
+    if (fabsf(wo.z) < 1e-6f) return out;
+
+    uint8_t chosenIdx = 0xFFu;
+    float chosenProb = 0.0f;
+    float uInner = 0.0f;
+    if (!closure_detail::SelectActiveClosureLobe(c, wo, lobeMask, uChoice, &chosenIdx, &chosenProb,
+                                                 &uInner)) {
+        return out;
+    }
+
+    const ClosureLobe& chosen = c.lobes[chosenIdx];
+    auto chosenKind = static_cast<ClosureLobeKind>(chosen.kind);
+    bool isDispersive = closure_detail::IsClosureDispersiveCtx(c, sctx);
+
+    float heroEtaI = c.etaIOverride;
+    float heroEtaT = c.etaTOverride;
+    if ((chosenKind == ClosureLobeKind::kDeltaGlass ||
+         chosenKind == ClosureLobeKind::kMicrofacetGlass) &&
+        (heroEtaI <= 0.0f || heroEtaT <= 0.0f)) {
+        bool thinW = (chosen.flags & kLobeFlagThinWalled) != 0u;
+        float ek0 = chosen.eta;
+        closure_detail::ResolveClosureGlassEtasSpectral(c, chosen, sctx, sw.lambda[0], thinW,
+                                                        wo.z > 0.0f, &ek0, &heroEtaI, &heroEtaT);
+    }
+
+    ClosureEvalContext evalCtx = ToClosureEvalContext(sctx);
+    bool isDelta = false;
+    bool isTrans = false;
+    Vec3f deltaF(0.0f);
+    float deltaPdfFwd = 0.0f;
+    float deltaPdfRev = 0.0f;
+    bool dirValid = false;
+    Vec3f wi = closure_detail::SampleLobeDirection(c, chosen, wo, u, uInner, evalCtx, heroEtaI,
+                                                   heroEtaT, &isDelta, &isTrans, &deltaF,
+                                                   &deltaPdfFwd, &deltaPdfRev, &dirValid);
+    if (!dirValid || !closure_detail::DirectionMatchesMask(wo, wi, lobeMask)) return out;
+
+    out.sample.wiLocal = wi;
+    out.sample.lobeFlags = chosen.flags;
+    out.sample.lobeKind = chosenKind;
+    out.sample.lobeIdx = chosenIdx;
+    out.sample.isDelta = isDelta;
+    out.sample.isTransmission = !SameHemisphere(wo, wi);
+    out.sample.isDiffuse = ((chosen.flags & kLobeFlagDiffuse) != 0u) && !out.sample.isTransmission;
+    out.sample.sampledRoughness = closure_detail::LobeEffectiveRoughness(chosen);
+
+    if (isDelta) {
+        uint32_t activeRevCount = 0u;
+        float activeRevSum = closure_detail::ActiveWeightSumForWo(c, wi, lobeMask, &activeRevCount);
+        float pRev = closure_detail::NormalizedLobeProb(chosen, activeRevSum, activeRevCount);
+        out.sample.pdfFwd = deltaPdfFwd * chosenProb;
+        out.sample.pdfRev = deltaPdfRev * pRev;
+        if (out.sample.pdfFwd <= 1e-6f) return out;
+
+        float weightScale = chosen.weight / fmaxf(1e-6f, chosenProb);
+        GpuMaterialSpectral ms = closure_detail::LookupSpectralEntry(sctx, c.sourceMatId);
+
+        if (chosenKind == ClosureLobeKind::kInterface) {
+            out.w4 = closure_detail::ScaleF4(closure_detail::OnesF4(sw.secondaryTerminated),
+                                             weightScale);
+        } else if (chosenKind == ClosureLobeKind::kDeltaReflect) {
+            if (static_cast<LobeFresnelKind>(chosen.fresnelKind) == LobeFresnelKind::kConductor) {
+                float4 eta4 =
+                    closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorA, ms.etaSpdId, sw);
+                float4 k4 = closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorB, ms.kSpdId, sw);
+                float cosO = fmaxf(1e-6f, fabsf(wo.z));
+                float fallbackEta1 = fmaxf(1e-4f, c.mediumEta1);
+                float eta1Over =
+                    (sctx.topMedMatId == closure_detail::kAirMatSentinel && c.etaIOverride > 0.0f)
+                        ? c.etaIOverride
+                        : -1.0f;
+                float eta1 = (eta1Over > 0.0f)
+                                 ? eta1Over
+                                 : closure_detail::ResolveIncidentEtaSpectralCtx(
+                                       sctx, sctx.topMedMatId, sw.lambda[0], fallbackEta1);
+                Vec3f f012 = FresnelConductor(cosO, Vec3f(eta1), Vec3f(eta4.x, eta4.y, eta4.z),
+                                              Vec3f(k4.x, k4.y, k4.z));
+                float f3 = sw.secondaryTerminated
+                               ? 0.0f
+                               : FresnelConductorScalar(cosO, eta1, eta4.w, k4.w);
+                if ((chosen.flags & kLobeFlagIridescent) != 0u && c.iridescence > 1e-4f) {
+                    float irid = Clamp(c.iridescence, 0.0f, 1.0f);
+                    float4 fIrid4 = closure_detail::EvalThinFilmMetalCtx4(
+                        sctx, cosO, c.iridescenceIor, c.iridescenceThicknessNm, eta4, k4, sw,
+                        eta1Over, fallbackEta1);
+                    f012 = Lerp(irid, f012, Vec3f(fIrid4.x, fIrid4.y, fIrid4.z));
+                    if (!sw.secondaryTerminated) f3 = Lerp(irid, f3, fIrid4.w);
+                }
+                out.w4 = closure_detail::ScaleF4(closure_detail::MakeF4(f012.x, f012.y, f012.z, f3),
+                                                 weightScale);
+            } else {
+                float4 spec4 = closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorA, -1, sw);
+                out.w4 = closure_detail::ScaleF4(spec4, weightScale);
+            }
+        } else if (chosenKind == ClosureLobeKind::kDeltaGlass) {
+            bool thinWalled = (chosen.flags & kLobeFlagThinWalled) != 0u;
+            bool entering = (wo.z > 0.0f);
+            bool hasIrid = ((chosen.flags & kLobeFlagIridescent) != 0u) && (c.iridescence > 1e-4f);
+            bool importanceMode = (sctx.mode == TransportMode::kImportance);
+            float cosO = fabsf(wo.z);
+            int32_t ktSpd = (static_cast<LobeSpdSlot>(chosen.spdSlot) == LobeSpdSlot::kGlassKt)
+                                ? ms.albedoSpdId
+                                : -1;
+
+            if (hasIrid) {
+                float irid = Clamp(c.iridescence, 0.0f, 1.0f);
+                Vec3f FvRgb =
+                    EvalGlassThinFilmFresnel(cosO, heroEtaI, heroEtaT, thinWalled, c.iridescence,
+                                             c.iridescenceIor, c.iridescenceThicknessNm);
+                float pRefl = GlassThinFilmSampleProb(FvRgb);
+                float sampleProb = out.sample.isTransmission ? (1.0f - pRefl) : pRefl;
+                float invProb = 1.0f / fmaxf(1e-6f, sampleProb);
+                if (out.sample.isTransmission && isDispersive) {
+                    out.terminateSecondary = true;
+                }
+                bool termSec =
+                    sw.secondaryTerminated || (out.sample.isTransmission && isDispersive);
+                float4 col4 = out.sample.isTransmission
+                                  ? closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorB, ktSpd, sw)
+                                  : closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorA, -1, sw);
+                auto evalLane = [&](int k, float lam, float colVal) -> float {
+                    float eI = heroEtaI;
+                    float eT = heroEtaT;
+                    if (k > 0 && isDispersive) {
+                        float ek = chosen.eta;
+                        closure_detail::ResolveClosureGlassEtasSpectral(
+                            c, chosen, sctx, lam, thinWalled, entering, &ek, &eI, &eT);
+                    }
+                    float Fk = closure_detail::EvalThinFilmGlassLane(cosO, eI, eT, thinWalled, irid,
+                                                                     c.iridescenceIor,
+                                                                     c.iridescenceThicknessNm, lam);
+                    if (out.sample.isTransmission) {
+                        float etaRatio = (thinWalled || importanceMode)
+                                             ? 1.0f
+                                             : ((eI * eI) / fmaxf(1e-6f, eT * eT));
+                        return colVal * etaRatio * (1.0f - Fk) * invProb;
+                    }
+                    return colVal * Fk * invProb;
+                };
+                float w0 = evalLane(0, sw.lambda[0], col4.x);
+                float4 w4 = termSec ? closure_detail::MakeF4(w0, 0.0f, 0.0f, 0.0f)
+                                    : closure_detail::MakeF4(w0, evalLane(1, sw.lambda[1], col4.y),
+                                                             evalLane(2, sw.lambda[2], col4.z),
+                                                             evalLane(3, sw.lambda[3], col4.w));
+                out.w4 = closure_detail::ScaleF4(w4, weightScale);
+            } else if (out.sample.isTransmission) {
+                if (isDispersive) out.terminateSecondary = true;
+                float etaRatio = (thinWalled || importanceMode)
+                                     ? 1.0f
+                                     : ((heroEtaI * heroEtaI) / fmaxf(1e-6f, heroEtaT * heroEtaT));
+                float4 alb4 = closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorB, ktSpd, sw);
+                float4 w4 = closure_detail::ScaleF4(alb4, etaRatio * weightScale);
+                out.w4 =
+                    (isDispersive || sw.secondaryTerminated) ? closure_detail::TermSec4(w4) : w4;
+            } else {
+                float4 spec4 = closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorA, -1, sw);
+                if (!isDispersive || sw.secondaryTerminated) {
+                    float4 w4 = closure_detail::ScaleF4(spec4, weightScale);
+                    out.w4 = sw.secondaryTerminated ? closure_detail::TermSec4(w4) : w4;
+                } else {
+                    float f0 = FresnelDielectric(cosO, heroEtaI, heroEtaT);
+                    if (thinWalled && f0 < 1.0f) f0 = (2.0f * f0) / (1.0f + f0);
+                    f0 = fmaxf(1e-6f, f0);
+                    auto scaleRefl = [&](float lam, float sVal) -> float {
+                        float ek = chosen.eta;
+                        float eI = 1.0f;
+                        float eT = ek;
+                        closure_detail::ResolveClosureGlassEtasSpectral(
+                            c, chosen, sctx, lam, thinWalled, entering, &ek, &eI, &eT);
+                        float fk = FresnelDielectric(cosO, eI, eT);
+                        if (thinWalled && fk < 1.0f) fk = (2.0f * fk) / (1.0f + fk);
+                        return sVal * Clamp(fk / f0, 0.0f, 4.0f);
+                    };
+                    float4 w4 = closure_detail::MakeF4(spec4.x, scaleRefl(sw.lambda[1], spec4.y),
+                                                       scaleRefl(sw.lambda[2], spec4.z),
+                                                       scaleRefl(sw.lambda[3], spec4.w));
+                    out.w4 = closure_detail::ScaleF4(w4, weightScale);
+                }
+            }
+        }
+        if (sw.secondaryTerminated) out.w4 = closure_detail::TermSec4(out.w4);
+        out.sample.f = Vec3f(out.w4.x * (out.sample.pdfFwd / fmaxf(1e-6f, fabsf(wi.z))));
+        out.sample.valid = closure_detail::IsFiniteF4(out.w4);
+        return out;
+    }
+
+    ClosureSpectralEvalResult ev = EvalClosureStandardSpectral4(c, wo, wi, sw, sctx, lobeMask);
+    if (ev.pdfFwd <= 1e-6f) return out;
+    bool termHere = (chosenKind == ClosureLobeKind::kMicrofacetGlass && isDispersive &&
+                     out.sample.isTransmission);
+    if (termHere) out.terminateSecondary = true;
+
+    float fac = fabsf(wi.z) / fmaxf(1e-7f, ev.pdfFwd);
+    float4 w4 = closure_detail::ScaleF4(ev.f4, fac);
+    if (termHere || sw.secondaryTerminated) {
+        w4 = closure_detail::TermSec4(w4);
+    }
+    out.w4 = w4;
+    out.sample.f = Vec3f(ev.f4.x, ev.f4.y, ev.f4.z);
+    out.sample.pdfFwd = ev.pdfFwd;
+    out.sample.pdfRev = ev.pdfRev;
+    out.sample.valid = closure_detail::IsFiniteF4(out.w4);
+    return out;
+}
+
 PBRT_HD ClosureEvalResult EvalClosure(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
                                       const ClosureEvalContext& ctx = ClosureEvalContext{},
                                       uint16_t lobeMask = kLobeMaskAll);
@@ -1958,7 +2259,8 @@ PBRT_HD ClosureSpectralEvalResult EvalNonLayeredClosureSpectral4(const SurfaceCl
     ClosureSpectralEvalResult res{};
     if (c.lobeCount == 0u || lobeMask == 0u) return res;
 
-    if (c.tier == ClosureTier::kSpecial && c.lobeCount == 1u) {
+    if (c.tier == ClosureTier::kSpecial) {
+        if (c.lobeCount != 1u) return res;
         const ClosureLobe& lobe = c.lobes[0];
         if (!LobeMatchesMask(lobe.flags, lobeMask)) return res;
         auto kind = static_cast<ClosureLobeKind>(lobe.kind);
@@ -2006,30 +2308,10 @@ PBRT_HD ClosureSpectralEvalResult EvalNonLayeredClosureSpectral4(const SurfaceCl
             res.pdfRev = CosineHemispherePdf(wo.z);
             return res;
         }
-        if (kind == ClosureLobeKind::kLayered) {
-            return res;
-        }
+        return res;
     }
 
-    if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return res;
-
-    float fallbackEta1 = fmaxf(1e-4f, c.mediumEta1);
-    float eta1Over =
-        (sctx.topMedMatId == kAirMatSentinel && c.etaIOverride > 0.0f) ? c.etaIOverride : -1.0f;
-    float eta1 = (eta1Over > 0.0f) ? eta1Over
-                                   : ResolveIncidentEtaSpectralCtx(sctx, sctx.topMedMatId,
-                                                                   sw.lambda[0], fallbackEta1);
-    GpuMaterialSpectral ms = LookupSpectralEntry(sctx, c.sourceMatId);
-    ClosureSpectralPolicy policy{c, sctx, ms, sw, eta1, eta1Over, fallbackEta1};
-    float4 fSum =
-        EvalStandardLobesT(c, wo, wi, sctx.sheenLtcLut, lobeMask, policy, &res.pdfFwd, &res.pdfRev);
-    if (sw.secondaryTerminated) {
-        fSum = TermSec4(fSum);
-    }
-    res.f4 = IsFiniteF4(fSum) ? MakeF4(fmaxf(0.0f, fSum.x), fmaxf(0.0f, fSum.y),
-                                       fmaxf(0.0f, fSum.z), fmaxf(0.0f, fSum.w))
-                              : ZeroF4();
-    return res;
+    return EvalClosureStandardSpectral4(c, wo, wi, sw, sctx, lobeMask);
 }
 
 struct ClosureSpectralLayeredOps {
@@ -2065,7 +2347,7 @@ struct ClosureSpectralLayeredOps {
     }
     PBRT_HD bool IsBotTransmissive() const { return IsLeafBottomTransmissive(*botMat, botExt); }
     PBRT_HD bool IsBotPureDelta(float) const { return IsLeafBottomPureDelta(*botMat); }
-    PBRT_HD float PdfLayered(const Vec3f& wo, const Vec3f& wi) const {
+    PBRT_HD_NOINLINE float PdfLayered(const Vec3f& wo, const Vec3f& wi) const {
         LayeredEvalCtx pdfCtx{topMat,
                               botMat,
                               botExt,
@@ -2078,7 +2360,7 @@ struct ClosureSpectralLayeredOps {
                               1};
         return PdfLayeredLevel0(&pdfCtx, wo, wi);
     }
-    PBRT_HD float4 EvalTop(const Vec3f& wo, const Vec3f& wi, float* pdfOut) const {
+    PBRT_HD_NOINLINE float4 EvalTop(const Vec3f& wo, const Vec3f& wi, float* pdfOut) const {
         *pdfOut = 0.0f;
         if (IsLayeredTopSmooth(*topMat, eta1, eta2)) return ZeroF4();
         bool entering = (wo.z > 0.0f);
@@ -2109,8 +2391,8 @@ struct ClosureSpectralLayeredOps {
                                              sctx->dielectricEAvgLut)
             .w;
     }
-    PBRT_HD LayeredSampleResult<float4> SampleTop(const Vec3f& wo, const Vec2f& u,
-                                                  float uChoice) const {
+    PBRT_HD_NOINLINE LayeredSampleResult<float4> SampleTop(const Vec3f& wo, const Vec2f& u,
+                                                           float uChoice) const {
         LayeredSampleResult<float4> out{};
         out.weight = ZeroF4();
         out.bs = SampleLayeredTopInterface(topMat, eta1, eta2, wo, u, uChoice, sctx->dielectricELut,
@@ -2179,8 +2461,8 @@ struct ClosureSpectralLayeredOps {
         }
         return BuildClosureFromMaterial(gMat, botExt, bp);
     }
-    PBRT_HD float4 EvalBot(const Vec3f& wo, const Vec3f& wi, uint32_t, float etaIn,
-                           float* pdfOut) const {
+    PBRT_HD_NOINLINE float4 EvalBot(const Vec3f& wo, const Vec3f& wi, uint32_t, float etaIn,
+                                    float* pdfOut) const {
         *pdfOut = 0.0f;
         auto bType = static_cast<MaterialType>(botMat->type);
         if (bType == MaterialType::kMirror || bType == MaterialType::kInterface) {
@@ -2197,8 +2479,8 @@ struct ClosureSpectralLayeredOps {
         *pdfOut = ev.pdfFwd;
         return ev.f4;
     }
-    PBRT_HD LayeredSampleResult<float4> SampleBot(const Vec3f& wo, const Vec2f& u, float uChoice,
-                                                  uint32_t, float etaIn) const {
+    PBRT_HD_NOINLINE LayeredSampleResult<float4>
+    SampleBot(const Vec3f& wo, const Vec2f& u, float uChoice, uint32_t, float etaIn) const {
         LayeredSampleResult<float4> out{};
         out.weight = ZeroF4();
         out.bs = SampleLeafBottomBSDF(*botMat, wo, u, uChoice, etaIn, botExt, sctx->dielectricELut,
@@ -3096,7 +3378,8 @@ PBRT_HD ClosureEvalResult EvalClosure(const SurfaceClosure& c, const Vec3f& wo, 
     ClosureEvalResult res{};
     if (c.lobeCount == 0u || lobeMask == 0u) return res;
 
-    if (c.tier == ClosureTier::kSpecial && c.lobeCount == 1u) {
+    if (c.tier == ClosureTier::kSpecial) {
+        if (c.lobeCount != 1u) return res;
         const ClosureLobe& lobe = c.lobes[0];
         if (!closure_detail::LobeMatchesMask(lobe.flags, lobeMask)) return res;
         auto kind = static_cast<ClosureLobeKind>(lobe.kind);
@@ -3134,16 +3417,10 @@ PBRT_HD ClosureEvalResult EvalClosure(const SurfaceClosure& c, const Vec3f& wo, 
             res.pdfRev = CosineHemispherePdf(wo.z);
             return res;
         }
+        return res;
     }
 
-    if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return res;
-
-    float eta1 = fmaxf(1e-4f, (c.etaIOverride > 0.0f) ? c.etaIOverride : c.mediumEta1);
-    closure_detail::ClosureRgbPolicy policy{c, ctx, eta1};
-    Vec3f fSum = closure_detail::EvalStandardLobesT(c, wo, wi, ctx.sheenLtcLut, lobeMask, policy,
-                                                    &res.pdfFwd, &res.pdfRev);
-    res.f = IsFinite(fSum) ? Max(fSum, Vec3f(0.0f)) : Vec3f(0.0f);
-    return res;
+    return EvalClosureStandard(c, wo, wi, ctx, lobeMask);
 }
 
 PBRT_HD Vec2f EvalClosurePdf(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
@@ -3160,7 +3437,8 @@ PBRT_HD ClosureSample SampleClosure(const SurfaceClosure& c, const Vec3f& wo, co
     ClosureSample s{};
     if (c.lobeCount == 0u || lobeMask == 0u) return s;
 
-    if (c.tier == ClosureTier::kSpecial && c.lobeCount == 1u) {
+    if (c.tier == ClosureTier::kSpecial) {
+        if (c.lobeCount != 1u) return s;
         const ClosureLobe& lobe = c.lobes[0];
         if (!closure_detail::LobeMatchesMask(lobe.flags, lobeMask)) return s;
         auto kind = static_cast<ClosureLobeKind>(lobe.kind);
@@ -3221,58 +3499,31 @@ PBRT_HD ClosureSample SampleClosure(const SurfaceClosure& c, const Vec3f& wo, co
             s.valid = true;
             return s;
         }
-    }
-
-    if (fabsf(wo.z) < 1e-6f) return s;
-
-    uint8_t chosenIdx = 0xFFu;
-    float chosenProb = 0.0f;
-    float uInner = 0.0f;
-    if (!closure_detail::SelectActiveClosureLobe(c, wo, lobeMask, uChoice, &chosenIdx, &chosenProb,
-                                                 &uInner)) {
+        if (kind == ClosureLobeKind::kSubsurface) {
+            if (wo.z <= 1e-6f) return s;
+            Vec3f wi = SampleCosineHemisphere(u);
+            if (wi.z <= 1e-6f || !closure_detail::DirectionMatchesMask(wo, wi, lobeMask)) {
+                return s;
+            }
+            ClosureEvalResult ev = EvalClosure(c, wo, wi, ctx, lobeMask);
+            s.wiLocal = wi;
+            s.f = ev.f;
+            s.pdfFwd = ev.pdfFwd;
+            s.pdfRev = ev.pdfRev;
+            s.sampledRoughness = closure_detail::LobeEffectiveRoughness(lobe);
+            s.lobeFlags = lobe.flags;
+            s.lobeKind = kind;
+            s.lobeIdx = 0u;
+            s.isDelta = false;
+            s.isTransmission = false;
+            s.isDiffuse = (lobe.flags & kLobeFlagDiffuse) != 0u;
+            s.valid = (s.pdfFwd > 1e-6f && IsFinite(s.f));
+            return s;
+        }
         return s;
     }
 
-    const ClosureLobe& chosen = c.lobes[chosenIdx];
-
-    bool isDelta = false;
-    bool isTrans = false;
-    Vec3f deltaF(0.0f);
-    float deltaPdfFwd = 0.0f;
-    float deltaPdfRev = 0.0f;
-    bool dirValid = false;
-    Vec3f wi = closure_detail::SampleLobeDirection(c, chosen, wo, u, uInner, ctx, c.etaIOverride,
-                                                   c.etaTOverride, &isDelta, &isTrans, &deltaF,
-                                                   &deltaPdfFwd, &deltaPdfRev, &dirValid);
-    if (!dirValid) return s;
-    if (!closure_detail::DirectionMatchesMask(wo, wi, lobeMask)) return s;
-
-    s.wiLocal = wi;
-    s.lobeFlags = chosen.flags;
-    s.lobeKind = static_cast<ClosureLobeKind>(chosen.kind);
-    s.lobeIdx = chosenIdx;
-    s.isDelta = isDelta;
-    s.isTransmission = !SameHemisphere(wo, wi);
-    s.isDiffuse = ((chosen.flags & kLobeFlagDiffuse) != 0u) && !s.isTransmission;
-    s.sampledRoughness = closure_detail::LobeEffectiveRoughness(chosen);
-
-    if (isDelta) {
-        uint32_t activeRevCount = 0u;
-        float activeRevSum = closure_detail::ActiveWeightSumForWo(c, wi, lobeMask, &activeRevCount);
-        float pRev = closure_detail::NormalizedLobeProb(chosen, activeRevSum, activeRevCount);
-        s.f = deltaF;
-        s.pdfFwd = deltaPdfFwd * chosenProb;
-        s.pdfRev = deltaPdfRev * pRev;
-        s.valid = (s.pdfFwd > 1e-6f && IsFinite(s.f));
-        return s;
-    }
-
-    ClosureEvalResult ev = EvalClosure(c, wo, wi, ctx, lobeMask);
-    s.f = ev.f;
-    s.pdfFwd = ev.pdfFwd;
-    s.pdfRev = ev.pdfRev;
-    s.valid = (s.pdfFwd > 1e-6f && IsFinite(s.f));
-    return s;
+    return SampleClosureStandard(c, wo, u, uChoice, ctx, lobeMask);
 }
 
 PBRT_HD ClosureSpectralEvalResult EvalClosureSpectral4(const SurfaceClosure& c, const Vec3f& wo,
@@ -3283,9 +3534,10 @@ PBRT_HD ClosureSpectralEvalResult EvalClosureSpectral4(const SurfaceClosure& c, 
     ClosureSpectralEvalResult res{};
     if (c.lobeCount == 0u || lobeMask == 0u) return res;
 
-    if (c.tier == ClosureTier::kSpecial && c.lobeCount == 1u) {
-        const ClosureLobe& lobe = c.lobes[0];
-        if (static_cast<ClosureLobeKind>(lobe.kind) == ClosureLobeKind::kLayered) {
+    if (c.tier == ClosureTier::kSpecial) {
+        if (c.lobeCount == 1u &&
+            static_cast<ClosureLobeKind>(c.lobes[0].kind) == ClosureLobeKind::kLayered) {
+            const ClosureLobe& lobe = c.lobes[0];
             if (!closure_detail::LobeMatchesMask(lobe.flags, lobeMask)) return res;
             if (!closure_detail::DirectionMatchesMask(wo, wi, lobeMask)) return res;
             if (fabsf(wo.z) <= 1e-6f || fabsf(wi.z) <= 1e-6f) return res;
@@ -3312,9 +3564,10 @@ PBRT_HD ClosureSpectralEvalResult EvalClosureSpectral4(const SurfaceClosure& c, 
             res.pdfRev = ops.PdfLayered(wi, wo);
             return res;
         }
+        return closure_detail::EvalNonLayeredClosureSpectral4(c, wo, wi, sw, sctx, lobeMask);
     }
 
-    return closure_detail::EvalNonLayeredClosureSpectral4(c, wo, wi, sw, sctx, lobeMask);
+    return EvalClosureStandardSpectral4(c, wo, wi, sw, sctx, lobeMask);
 }
 
 PBRT_HD ClosureSpectralSample SampleClosureSpectral4(const SurfaceClosure& c, const Vec3f& wo,
@@ -3325,7 +3578,8 @@ PBRT_HD ClosureSpectralSample SampleClosureSpectral4(const SurfaceClosure& c, co
     ClosureSpectralSample out{};
     if (c.lobeCount == 0u || lobeMask == 0u) return out;
 
-    if (c.tier == ClosureTier::kSpecial && c.lobeCount == 1u) {
+    if (c.tier == ClosureTier::kSpecial) {
+        if (c.lobeCount != 1u) return out;
         const ClosureLobe& lobe = c.lobes[0];
         if (!closure_detail::LobeMatchesMask(lobe.flags, lobeMask)) return out;
         auto kind = static_cast<ClosureLobeKind>(lobe.kind);
@@ -3398,211 +3652,36 @@ PBRT_HD ClosureSpectralSample SampleClosureSpectral4(const SurfaceClosure& c, co
             out.sample.valid = closure_detail::IsFiniteF4(out.w4);
             return out;
         }
-    }
-
-    if (fabsf(wo.z) < 1e-6f) return out;
-
-    uint8_t chosenIdx = 0xFFu;
-    float chosenProb = 0.0f;
-    float uInner = 0.0f;
-    if (!closure_detail::SelectActiveClosureLobe(c, wo, lobeMask, uChoice, &chosenIdx, &chosenProb,
-                                                 &uInner)) {
-        return out;
-    }
-
-    const ClosureLobe& chosen = c.lobes[chosenIdx];
-    auto chosenKind = static_cast<ClosureLobeKind>(chosen.kind);
-    bool isDispersive = closure_detail::IsClosureDispersiveCtx(c, sctx);
-
-    float heroEtaI = c.etaIOverride;
-    float heroEtaT = c.etaTOverride;
-    if ((chosenKind == ClosureLobeKind::kDeltaGlass ||
-         chosenKind == ClosureLobeKind::kMicrofacetGlass) &&
-        (heroEtaI <= 0.0f || heroEtaT <= 0.0f)) {
-        bool thinW = (chosen.flags & kLobeFlagThinWalled) != 0u;
-        float ek0 = chosen.eta;
-        closure_detail::ResolveClosureGlassEtasSpectral(c, chosen, sctx, sw.lambda[0], thinW,
-                                                        wo.z > 0.0f, &ek0, &heroEtaI, &heroEtaT);
-    }
-
-    ClosureEvalContext evalCtx = ToClosureEvalContext(sctx);
-    bool isDelta = false;
-    bool isTrans = false;
-    Vec3f deltaF(0.0f);
-    float deltaPdfFwd = 0.0f;
-    float deltaPdfRev = 0.0f;
-    bool dirValid = false;
-    Vec3f wi = closure_detail::SampleLobeDirection(c, chosen, wo, u, uInner, evalCtx, heroEtaI,
-                                                   heroEtaT, &isDelta, &isTrans, &deltaF,
-                                                   &deltaPdfFwd, &deltaPdfRev, &dirValid);
-    if (!dirValid || !closure_detail::DirectionMatchesMask(wo, wi, lobeMask)) return out;
-
-    out.sample.wiLocal = wi;
-    out.sample.lobeFlags = chosen.flags;
-    out.sample.lobeKind = chosenKind;
-    out.sample.lobeIdx = chosenIdx;
-    out.sample.isDelta = isDelta;
-    out.sample.isTransmission = !SameHemisphere(wo, wi);
-    out.sample.isDiffuse = ((chosen.flags & kLobeFlagDiffuse) != 0u) && !out.sample.isTransmission;
-    out.sample.sampledRoughness = closure_detail::LobeEffectiveRoughness(chosen);
-
-    if (isDelta) {
-        uint32_t activeRevCount = 0u;
-        float activeRevSum = closure_detail::ActiveWeightSumForWo(c, wi, lobeMask, &activeRevCount);
-        float pRev = closure_detail::NormalizedLobeProb(chosen, activeRevSum, activeRevCount);
-        out.sample.pdfFwd = deltaPdfFwd * chosenProb;
-        out.sample.pdfRev = deltaPdfRev * pRev;
-        if (out.sample.pdfFwd <= 1e-6f) return out;
-
-        float weightScale = chosen.weight / fmaxf(1e-6f, chosenProb);
-        GpuMaterialSpectral ms = closure_detail::LookupSpectralEntry(sctx, c.sourceMatId);
-
-        if (chosenKind == ClosureLobeKind::kInterface) {
-            out.w4 = closure_detail::ScaleF4(closure_detail::OnesF4(sw.secondaryTerminated),
-                                             weightScale);
-        } else if (chosenKind == ClosureLobeKind::kDeltaReflect) {
-            if (static_cast<LobeFresnelKind>(chosen.fresnelKind) == LobeFresnelKind::kConductor) {
-                float4 eta4 =
-                    closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorA, ms.etaSpdId, sw);
-                float4 k4 = closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorB, ms.kSpdId, sw);
-                float cosO = fmaxf(1e-6f, fabsf(wo.z));
-                float fallbackEta1 = fmaxf(1e-4f, c.mediumEta1);
-                float eta1Over =
-                    (sctx.topMedMatId == closure_detail::kAirMatSentinel && c.etaIOverride > 0.0f)
-                        ? c.etaIOverride
-                        : -1.0f;
-                float eta1 = (eta1Over > 0.0f)
-                                 ? eta1Over
-                                 : closure_detail::ResolveIncidentEtaSpectralCtx(
-                                       sctx, sctx.topMedMatId, sw.lambda[0], fallbackEta1);
-                Vec3f f012 = FresnelConductor(cosO, Vec3f(eta1), Vec3f(eta4.x, eta4.y, eta4.z),
-                                              Vec3f(k4.x, k4.y, k4.z));
-                float f3 = sw.secondaryTerminated
-                               ? 0.0f
-                               : FresnelConductorScalar(cosO, eta1, eta4.w, k4.w);
-                if ((chosen.flags & kLobeFlagIridescent) != 0u && c.iridescence > 1e-4f) {
-                    float irid = Clamp(c.iridescence, 0.0f, 1.0f);
-                    float4 fIrid4 = closure_detail::EvalThinFilmMetalCtx4(
-                        sctx, cosO, c.iridescenceIor, c.iridescenceThicknessNm, eta4, k4, sw,
-                        eta1Over, fallbackEta1);
-                    f012 = Lerp(irid, f012, Vec3f(fIrid4.x, fIrid4.y, fIrid4.z));
-                    if (!sw.secondaryTerminated) f3 = Lerp(irid, f3, fIrid4.w);
-                }
-                out.w4 = closure_detail::ScaleF4(closure_detail::MakeF4(f012.x, f012.y, f012.z, f3),
-                                                 weightScale);
-            } else {
-                float4 spec4 = closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorA, -1, sw);
-                out.w4 = closure_detail::ScaleF4(spec4, weightScale);
+        if (kind == ClosureLobeKind::kSubsurface) {
+            if (wo.z <= 1e-6f) return out;
+            Vec3f wi = SampleCosineHemisphere(u);
+            if (wi.z <= 1e-6f || !closure_detail::DirectionMatchesMask(wo, wi, lobeMask)) {
+                return out;
             }
-        } else if (chosenKind == ClosureLobeKind::kDeltaGlass) {
-            bool thinWalled = (chosen.flags & kLobeFlagThinWalled) != 0u;
-            bool entering = (wo.z > 0.0f);
-            bool hasIrid = ((chosen.flags & kLobeFlagIridescent) != 0u) && (c.iridescence > 1e-4f);
-            bool importanceMode = (sctx.mode == TransportMode::kImportance);
-            float cosO = fabsf(wo.z);
-            int32_t ktSpd = (static_cast<LobeSpdSlot>(chosen.spdSlot) == LobeSpdSlot::kGlassKt)
-                                ? ms.albedoSpdId
-                                : -1;
-
-            if (hasIrid) {
-                float irid = Clamp(c.iridescence, 0.0f, 1.0f);
-                Vec3f FvRgb =
-                    EvalGlassThinFilmFresnel(cosO, heroEtaI, heroEtaT, thinWalled, c.iridescence,
-                                             c.iridescenceIor, c.iridescenceThicknessNm);
-                float pRefl = GlassThinFilmSampleProb(FvRgb);
-                float sampleProb = out.sample.isTransmission ? (1.0f - pRefl) : pRefl;
-                float invProb = 1.0f / fmaxf(1e-6f, sampleProb);
-                if (out.sample.isTransmission && isDispersive) {
-                    out.terminateSecondary = true;
-                }
-                bool termSec =
-                    sw.secondaryTerminated || (out.sample.isTransmission && isDispersive);
-                float4 col4 = out.sample.isTransmission
-                                  ? closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorB, ktSpd, sw)
-                                  : closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorA, -1, sw);
-                auto evalLane = [&](int k, float lam, float colVal) -> float {
-                    float eI = heroEtaI;
-                    float eT = heroEtaT;
-                    if (k > 0 && isDispersive) {
-                        float ek = chosen.eta;
-                        closure_detail::ResolveClosureGlassEtasSpectral(
-                            c, chosen, sctx, lam, thinWalled, entering, &ek, &eI, &eT);
-                    }
-                    float Fk = closure_detail::EvalThinFilmGlassLane(cosO, eI, eT, thinWalled, irid,
-                                                                     c.iridescenceIor,
-                                                                     c.iridescenceThicknessNm, lam);
-                    if (out.sample.isTransmission) {
-                        float etaRatio = (thinWalled || importanceMode)
-                                             ? 1.0f
-                                             : ((eI * eI) / fmaxf(1e-6f, eT * eT));
-                        return colVal * etaRatio * (1.0f - Fk) * invProb;
-                    }
-                    return colVal * Fk * invProb;
-                };
-                float w0 = evalLane(0, sw.lambda[0], col4.x);
-                float4 w4 = termSec ? closure_detail::MakeF4(w0, 0.0f, 0.0f, 0.0f)
-                                    : closure_detail::MakeF4(w0, evalLane(1, sw.lambda[1], col4.y),
-                                                             evalLane(2, sw.lambda[2], col4.z),
-                                                             evalLane(3, sw.lambda[3], col4.w));
-                out.w4 = closure_detail::ScaleF4(w4, weightScale);
-            } else if (out.sample.isTransmission) {
-                if (isDispersive) out.terminateSecondary = true;
-                float etaRatio = (thinWalled || importanceMode)
-                                     ? 1.0f
-                                     : ((heroEtaI * heroEtaI) / fmaxf(1e-6f, heroEtaT * heroEtaT));
-                float4 alb4 = closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorB, ktSpd, sw);
-                float4 w4 = closure_detail::ScaleF4(alb4, etaRatio * weightScale);
-                out.w4 =
-                    (isDispersive || sw.secondaryTerminated) ? closure_detail::TermSec4(w4) : w4;
-            } else {
-                float4 spec4 = closure_detail::EvalRgbOrSpd4Ctx(sctx, chosen.colorA, -1, sw);
-                if (!isDispersive || sw.secondaryTerminated) {
-                    float4 w4 = closure_detail::ScaleF4(spec4, weightScale);
-                    out.w4 = sw.secondaryTerminated ? closure_detail::TermSec4(w4) : w4;
-                } else {
-                    float f0 = FresnelDielectric(cosO, heroEtaI, heroEtaT);
-                    if (thinWalled && f0 < 1.0f) f0 = (2.0f * f0) / (1.0f + f0);
-                    f0 = fmaxf(1e-6f, f0);
-                    auto scaleRefl = [&](float lam, float sVal) -> float {
-                        float ek = chosen.eta;
-                        float eI = 1.0f;
-                        float eT = ek;
-                        closure_detail::ResolveClosureGlassEtasSpectral(
-                            c, chosen, sctx, lam, thinWalled, entering, &ek, &eI, &eT);
-                        float fk = FresnelDielectric(cosO, eI, eT);
-                        if (thinWalled && fk < 1.0f) fk = (2.0f * fk) / (1.0f + fk);
-                        return sVal * Clamp(fk / f0, 0.0f, 4.0f);
-                    };
-                    float4 w4 = closure_detail::MakeF4(spec4.x, scaleRefl(sw.lambda[1], spec4.y),
-                                                       scaleRefl(sw.lambda[2], spec4.z),
-                                                       scaleRefl(sw.lambda[3], spec4.w));
-                    out.w4 = closure_detail::ScaleF4(w4, weightScale);
-                }
-            }
+            ClosureSpectralEvalResult ev = EvalClosureSpectral4(c, wo, wi, sw, sctx, lobeMask);
+            if (ev.pdfFwd <= 1e-6f) return out;
+            float fac = fabsf(wi.z) / fmaxf(1e-7f, ev.pdfFwd);
+            float4 w4 = closure_detail::ScaleF4(ev.f4, fac);
+            if (sw.secondaryTerminated) w4 = closure_detail::TermSec4(w4);
+            out.w4 = w4;
+            out.sample.wiLocal = wi;
+            out.sample.f = Vec3f(ev.f4.x, ev.f4.y, ev.f4.z);
+            out.sample.pdfFwd = ev.pdfFwd;
+            out.sample.pdfRev = ev.pdfRev;
+            out.sample.sampledRoughness = closure_detail::LobeEffectiveRoughness(lobe);
+            out.sample.lobeFlags = lobe.flags;
+            out.sample.lobeKind = kind;
+            out.sample.lobeIdx = 0u;
+            out.sample.isDelta = false;
+            out.sample.isTransmission = false;
+            out.sample.isDiffuse = (lobe.flags & kLobeFlagDiffuse) != 0u;
+            out.sample.valid = closure_detail::IsFiniteF4(out.w4);
+            return out;
         }
-        if (sw.secondaryTerminated) out.w4 = closure_detail::TermSec4(out.w4);
-        out.sample.f = Vec3f(out.w4.x * (out.sample.pdfFwd / fmaxf(1e-6f, fabsf(wi.z))));
-        out.sample.valid = closure_detail::IsFiniteF4(out.w4);
         return out;
     }
 
-    ClosureSpectralEvalResult ev = EvalClosureSpectral4(c, wo, wi, sw, sctx, lobeMask);
-    if (ev.pdfFwd <= 1e-6f) return out;
-    bool termHere = (chosenKind == ClosureLobeKind::kMicrofacetGlass && isDispersive &&
-                     out.sample.isTransmission);
-    if (termHere) out.terminateSecondary = true;
-
-    float fac = fabsf(wi.z) / fmaxf(1e-7f, ev.pdfFwd);
-    float4 w4 = closure_detail::ScaleF4(ev.f4, fac);
-    if (termHere || sw.secondaryTerminated) {
-        w4 = closure_detail::TermSec4(w4);
-    }
-    out.w4 = w4;
-    out.sample.f = Vec3f(ev.f4.x, ev.f4.y, ev.f4.z);
-    out.sample.pdfFwd = ev.pdfFwd;
-    out.sample.pdfRev = ev.pdfRev;
-    out.sample.valid = closure_detail::IsFiniteF4(out.w4);
-    return out;
+    return SampleClosureStandardSpectral4(c, wo, u, uChoice, sw, sctx, lobeMask);
 }
 
 PBRT_HD bool ClosureSampleIsDiffuseDominant(const SurfaceClosure& c, const Vec3f& wo,
@@ -3617,8 +3696,8 @@ PBRT_HD bool ClosureSampleIsDiffuseDominant(const SurfaceClosure& c, const Vec3f
         if (wi.z > 1e-6f) return true;
         return ClosureHasFlag(c, kClosureFlagHasTransmission) && wi.z < -1e-6f;
     }
-    Vec3f fDiff = EvalClosure(c, wo, wi, ctx, kLobeMaskDiffuse).f;
-    Vec3f fGloss = EvalClosure(c, wo, wi, ctx, kLobeMaskGlossy).f;
+    Vec3f fDiff = EvalClosureStandard(c, wo, wi, ctx, kLobeMaskDiffuse).f;
+    Vec3f fGloss = EvalClosureStandard(c, wo, wi, ctx, kLobeMaskGlossy).f;
     float diffLum = Luminance(fDiff);
     float glossLum = Luminance(fGloss);
     return (diffLum > 0.0f && diffLum >= glossLum);

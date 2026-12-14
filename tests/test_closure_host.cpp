@@ -39,6 +39,56 @@ bool NearF4Rel(float4 a, float4 b, float tol = 1e-4f) {
            NearRel(a.w, b.w, tol);
 }
 
+bool Vec3ExactEqual(const Vec3f& a, const Vec3f& b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z;
+}
+
+bool Float4ExactEqual(float4 a, float4 b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+}
+
+bool ClosureEvalExactEqual(const ClosureEvalResult& a, const ClosureEvalResult& b) {
+    return Vec3ExactEqual(a.f, b.f) && a.pdfFwd == b.pdfFwd && a.pdfRev == b.pdfRev;
+}
+
+bool ClosureEvalIsZero(const ClosureEvalResult& r) {
+    return Vec3ExactEqual(r.f, Vec3f(0.0f)) && r.pdfFwd == 0.0f && r.pdfRev == 0.0f;
+}
+
+bool ClosureSampleExactEqual(const ClosureSample& a, const ClosureSample& b) {
+    return Vec3ExactEqual(a.wiLocal, b.wiLocal) && Vec3ExactEqual(a.f, b.f) &&
+           a.pdfFwd == b.pdfFwd && a.pdfRev == b.pdfRev &&
+           a.sampledRoughness == b.sampledRoughness && a.lobeFlags == b.lobeFlags &&
+           a.lobeKind == b.lobeKind && a.lobeIdx == b.lobeIdx && a.isDelta == b.isDelta &&
+           a.isTransmission == b.isTransmission && a.isDiffuse == b.isDiffuse && a.valid == b.valid;
+}
+
+bool ClosureSampleIsEmpty(const ClosureSample& s) {
+    return !s.valid && Vec3ExactEqual(s.wiLocal, Vec3f(0.0f)) && Vec3ExactEqual(s.f, Vec3f(0.0f)) &&
+           s.pdfFwd == 0.0f && s.pdfRev == 0.0f;
+}
+
+bool ClosureSpectralEvalExactEqual(const ClosureSpectralEvalResult& a,
+                                   const ClosureSpectralEvalResult& b) {
+    return Float4ExactEqual(a.f4, b.f4) && a.pdfFwd == b.pdfFwd && a.pdfRev == b.pdfRev;
+}
+
+bool ClosureSpectralEvalIsZero(const ClosureSpectralEvalResult& r) {
+    return Float4ExactEqual(r.f4, make_float4(0.0f, 0.0f, 0.0f, 0.0f)) && r.pdfFwd == 0.0f &&
+           r.pdfRev == 0.0f;
+}
+
+bool ClosureSpectralSampleExactEqual(const ClosureSpectralSample& a,
+                                     const ClosureSpectralSample& b) {
+    return Float4ExactEqual(a.w4, b.w4) && ClosureSampleExactEqual(a.sample, b.sample) &&
+           a.terminateSecondary == b.terminateSecondary;
+}
+
+bool ClosureSpectralSampleIsEmpty(const ClosureSpectralSample& s) {
+    return !s.terminateSecondary && Float4ExactEqual(s.w4, make_float4(0.0f, 0.0f, 0.0f, 0.0f)) &&
+           ClosureSampleIsEmpty(s.sample);
+}
+
 ClosureEvalContext MakeHostEvalCtx(const GpuMaterial* mats = nullptr,
                                    const GpuMaterialExt* exts = nullptr, uint32_t matCount = 0u,
                                    const GpuMaterial* botMat = nullptr,
@@ -326,6 +376,14 @@ bool TestSurfaceClosureParityOracle() {
             for (size_t ii = 0u; ii < dirs.size(); ++ii) {
                 const Vec3f& wi = dirs[ii];
                 ClosureEvalResult cr = EvalClosure(c, wo, wi, ctx);
+                ClosureEvalResult crStd = EvalClosureStandard(c, wo, wi, ctx);
+                if (c.tier == ClosureTier::kStandard) {
+                    TEST_ASSERT(ClosureEvalExactEqual(crStd, cr),
+                                "EvalClosureStandard must match EvalClosure on kStandard");
+                } else {
+                    TEST_ASSERT(ClosureEvalIsZero(crStd),
+                                "EvalClosureStandard must return zero on kSpecial");
+                }
                 float refPdf = 0.0f;
                 Vec3f refF(0.0f);
                 if (useUber && ext != nullptr) {
@@ -474,6 +532,9 @@ bool TestSurfaceClosureParityOracle() {
                          layeredOverGlass, nullptr, false, false, 0.0f, true, &mixTable[2], nullptr,
                          1.0f, -1.0f, -1.0f))
         return false;
+    if (!checkEvalParity("kLayered(collapsed->plastic)", collapsedC, plasticStd, nullptr, false,
+                         false, 0.0f, false, nullptr, nullptr, 1.0f, -1.0f, -1.0f))
+        return false;
 
     constexpr uint32_t kMcSamples = 2048u;
     Vec3f woOblique = Normalize(Vec3f(0.45f, 0.20f, 0.8703f));
@@ -494,6 +555,16 @@ bool TestSurfaceClosureParityOracle() {
             Vec2f u = SobolSample2D(s, 0u, seed);
             float uc = SobolSample1D(s, 2u, seed);
             ClosureSample cs = SampleClosure(c, wo, u, uc, ctx);
+            if (s < 64u) {
+                ClosureSample csStd = SampleClosureStandard(c, wo, u, uc, ctx);
+                if (c.tier == ClosureTier::kStandard) {
+                    TEST_ASSERT(ClosureSampleExactEqual(csStd, cs),
+                                "SampleClosureStandard must match SampleClosure on kStandard");
+                } else {
+                    TEST_ASSERT(ClosureSampleIsEmpty(csStd),
+                                "SampleClosureStandard must return empty on kSpecial");
+                }
+            }
             if (!cs.valid) continue;
             ++validCount;
             TEST_ASSERT(IsFinite(cs.f) && IsFinite(cs.wiLocal) && std::isfinite(cs.pdfFwd) &&
@@ -630,6 +701,20 @@ bool TestSurfaceClosureParityOracle() {
     if (!runMcEnergy("kInterface", BuildClosureFromMaterial(ifaceMat), woOblique, 1.0f, 0.0f,
                      0.001f, 0.99f, 1.01f, 0.99f, 1.01f, 119u))
         return false;
+    {
+        uint32_t collapsedValid = 0u;
+        for (uint32_t s = 0u; s < 64u; ++s) {
+            Vec2f u = SobolSample2D(s, 0u, 202u);
+            float uc = SobolSample1D(s, 2u, 202u);
+            ClosureSample cs = SampleClosure(collapsedC, woOblique, u, uc, hostCtx);
+            ClosureSample csStd = SampleClosureStandard(collapsedC, woOblique, u, uc, hostCtx);
+            TEST_ASSERT(ClosureSampleExactEqual(csStd, cs),
+                        "SampleClosureStandard must match SampleClosure on collapsed layered");
+            if (cs.valid) ++collapsedValid;
+        }
+        TEST_ASSERT(collapsedValid >= 32u,
+                    "Collapsed layered closure must produce valid standard samples");
+    }
 
     Vec3f woA = Normalize(Vec3f(0.55f, 0.15f, 0.8216f));
     Vec3f wiRefl = Normalize(Vec3f(-0.35f, 0.45f, 0.8216f));
@@ -864,6 +949,11 @@ bool TestSurfaceClosureParityOracle() {
         TEST_ASSERT(!ClosureSampleIsDiffuseDominant(BuildClosureFromMaterial(metalRough), woD,
                                                     wiFarOff, hostCtx),
                     "Pure metal must NOT be diffuse-dominant");
+        TEST_ASSERT(ClosureSampleIsDiffuseDominant(sssC, woD, wiFarOff, hostCtx),
+                    "Subsurface upper-hemisphere reflection must be diffuse-dominant");
+        TEST_ASSERT(!ClosureSampleIsDiffuseDominant(hairC0, woD, wiFarOff, hostCtx) &&
+                        !ClosureSampleIsDiffuseDominant(layC, woD, wiFarOff, hostCtx),
+                    "Hair and layered closures must NOT be diffuse-dominant");
 
         ClosureSample cs = SampleClosure(plC, woD, Vec2f(0.3f, 0.7f), 0.2f, hostCtx);
         BSDFSample bs = ClosureToBSDFSample(cs);
@@ -1119,6 +1209,16 @@ bool TestSurfaceClosureSpectralOracle() {
             for (const Vec3f& wo : woCases) {
                 for (const Vec3f& wi : wiCases) {
                     ClosureSpectralEvalResult ce = EvalClosureSpectral4(c, wo, wi, sw, sctx);
+                    ClosureSpectralEvalResult ceStd =
+                        EvalClosureStandardSpectral4(c, wo, wi, sw, sctx);
+                    if (c.tier == ClosureTier::kStandard) {
+                        TEST_ASSERT(ClosureSpectralEvalExactEqual(ceStd, ce),
+                                    "EvalClosureStandardSpectral4 must match EvalClosureSpectral4 "
+                                    "on kStandard");
+                    } else {
+                        TEST_ASSERT(ClosureSpectralEvalIsZero(ceStd),
+                                    "EvalClosureStandardSpectral4 must return zero on kSpecial");
+                    }
                     float refPdf = 0.0f;
                     float4 refF4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     if (static_cast<MaterialType>(mat.type) == MaterialType::kLayered) {
@@ -1142,6 +1242,25 @@ bool TestSurfaceClosureSpectralOracle() {
                     if (sw.secondaryTerminated) {
                         TEST_ASSERT(ce.f4.y == 0.0f && ce.f4.z == 0.0f && ce.f4.w == 0.0f,
                                     "Secondary lanes must be zero when secondaryTerminated");
+                    }
+                }
+                for (uint32_t s = 0u; s < 4u; ++s) {
+                    Vec2f u = SobolSample2D(s, 0u, 303u + matId);
+                    float uc = SobolSample1D(s, 2u, 303u + matId);
+                    ClosureSpectralSample cs = SampleClosureSpectral4(c, wo, u, uc, sw, sctx);
+                    ClosureSpectralSample csStd =
+                        SampleClosureStandardSpectral4(c, wo, u, uc, sw, sctx);
+                    if (c.tier == ClosureTier::kStandard) {
+                        TEST_ASSERT(ClosureSpectralSampleExactEqual(csStd, cs),
+                                    "SampleClosureStandardSpectral4 must match "
+                                    "SampleClosureSpectral4 on kStandard");
+                    } else {
+                        TEST_ASSERT(ClosureSpectralSampleIsEmpty(csStd),
+                                    "SampleClosureStandardSpectral4 must return empty on kSpecial");
+                    }
+                    if (matId == idSss && wo.z > 0.0f) {
+                        TEST_ASSERT(cs.sample.valid && cs.w4.x > 0.0f,
+                                    "Spectral kSubsurface SampleClosureSpectral4 must succeed");
                     }
                 }
             }
@@ -1181,6 +1300,11 @@ bool TestSurfaceClosureSpectralOracle() {
 
             ClosureSpectralSample cs =
                 SampleClosureSpectral4(c, wo, Vec2f(0.35f, 0.65f), uChoice, swFull, sctx);
+            ClosureSpectralSample csStd =
+                SampleClosureStandardSpectral4(c, wo, Vec2f(0.35f, 0.65f), uChoice, swFull, sctx);
+            TEST_ASSERT(ClosureSpectralSampleExactEqual(csStd, cs),
+                        "SampleClosureStandardSpectral4 delta sample must match "
+                        "SampleClosureSpectral4");
             TEST_ASSERT(cs.sample.valid, "SampleClosureSpectral4 delta sample must be valid");
             TEST_ASSERT(cs.terminateSecondary == expectTermSec,
                         "SampleClosureSpectral4 terminateSecondary mismatch");
@@ -1234,6 +1358,11 @@ bool TestSurfaceClosureSpectralOracle() {
                 Vec2f u = SobolSample2D(s, 0u, 909u);
                 float uc = SobolSample1D(s, 2u, 909u);
                 ClosureSpectralSample cs = SampleClosureSpectral4(cSell, woF, u, uc, swFull, sctx);
+                ClosureSpectralSample csStd =
+                    SampleClosureStandardSpectral4(cSell, woF, u, uc, swFull, sctx);
+                TEST_ASSERT(ClosureSpectralSampleExactEqual(csStd, cs),
+                            "SampleClosureStandardSpectral4 must match SampleClosureSpectral4 "
+                            "on rough Sellmeier glass");
                 if (!cs.sample.valid) continue;
                 if (cs.sample.isTransmission) {
                     sawTrans = true;
