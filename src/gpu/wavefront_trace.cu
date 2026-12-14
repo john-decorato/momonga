@@ -30,10 +30,10 @@ __global__ __launch_bounds__(1, 1) void ResetBounceQueuesKernel(BounceQueueCount
     counters.rayCursors[1] = 0u;
     counters.rayCursors[2] = 0u;
     if (counters.closureStdCount != nullptr) {
-        counters.closureStdCount[0] = 0u;
-        counters.closureStdCount[1] = 0u;
-        counters.closureStdCount[2] = 0u;
-        counters.closureStdCount[3] = 0u;
+        counters.closureStdCount[kClosureCounterTotal] = 0u;
+        counters.closureStdCount[kClosureCounterBucketMask] = 0u;
+        counters.closureStdCount[kClosureCounterMatteEnd] = 0u;
+        counters.closureStdCount[kClosureCounterGlossyEnd] = 0u;
     }
 }
 

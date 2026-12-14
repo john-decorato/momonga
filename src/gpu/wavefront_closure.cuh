@@ -74,6 +74,7 @@ struct ClosureQueue {
     DeviceBuffer<uint4> closureVecs;
     MediumStackSidecar mediumStack;
     SpectralSidecar spectral;
+    DeviceBuffer<uint2> spectralGlassMeta;
     ObjectIdSidecar objectId;
     RayDiffSidecar rayDiff;
     PathStateSidecar pathState;
@@ -88,7 +89,8 @@ struct ClosureQueue {
         closureVecs.Resize(static_cast<size_t>(kClosureUint4Count) * cap);
         closureVecs.ZeroAsync(nullptr);
         ResizeIfAllocatedAll(cap, mediumStack, spectral, objectId, rayDiff, pathState);
-        count.Resize(4u);
+        if (spectral.IsAllocated()) EnsureBuffersElems(cap, nullptr, true, spectralGlassMeta);
+        count.Resize(kClosureCounterCount);
         count.ZeroAsync(nullptr);
     }
 
@@ -130,11 +132,14 @@ struct ClosureQueue {
         uint64_t* medStackMeta = nullptr;
         float* heroLambda = nullptr;
         float* betaW = nullptr;
+        uint2* spectralGlassMeta = nullptr;
         uint32_t* objectId = nullptr;
         GpuRayDiff* rayDiff = nullptr;
         uint32_t* pathState = nullptr;
         uint32_t* count = nullptr;
         uint32_t capacity = 0u;
+
+        bool operator==(const View&) const = default;
     };
 
     View GetView() {
@@ -160,6 +165,7 @@ struct ClosureQueue {
                 mediumStack.meta.Data(),
                 spectral.heroLambda.Data(),
                 spectral.weightW.Data(),
+                spectralGlassMeta.Data(),
                 objectId.Data(),
                 rayDiff.Data(),
                 pathState.Data(),
@@ -211,10 +217,6 @@ PBRT_HD uint8_t UnpackClosureLobeCount(uint4 h7) {
     return static_cast<uint8_t>((h7.w >> 8u) & 0xFFu);
 }
 
-PBRT_HD ClosureTier UnpackClosureTier(uint4 h7) {
-    return static_cast<ClosureTier>(h7.w & 0xFFu);
-}
-
 PBRT_D Vec3f UnpackVec3FromUint4(uint4 v) {
 #if defined(__CUDA_ARCH__)
     return Vec3f(__uint_as_float(v.x), __uint_as_float(v.y), __uint_as_float(v.z));
@@ -254,18 +256,18 @@ PBRT_D void StoreClosureEtaOverridesSoA(const ClosureQueue::View& q, uint32_t sl
 
 PBRT_D void StoreClosureSpectralGlassMetaSoA(const ClosureQueue::View& q, uint32_t slot,
                                              uint32_t etaIMatId, uint32_t etaTMatId) {
-    uint4 h0 = LoadClosureHeader0(q, slot);
-    h0.w = etaTMatId;
-    StoreClosureVecSoADev(q, slot, 0u, h0);
-    uint4 h8 = LoadClosureHeader8(q, slot);
-    h8.w = etaIMatId;
-    StoreClosureVecSoADev(q, slot, 8u, h8);
+    if (q.spectralGlassMeta != nullptr) {
+        q.spectralGlassMeta[slot] = make_uint2(etaIMatId, etaTMatId);
+    }
 }
 
-PBRT_D void MarkClosureDeadSoA(const ClosureQueue::View& q, uint32_t slot) {
-    uint4 h7 = LoadClosureHeader7(q, slot);
-    h7.w &= ~0xFF00u;
-    StoreClosureVecSoADev(q, slot, 7u, h7);
+PBRT_D void LoadClosureSpectralGlassMetaSoA(const ClosureQueue::View& q, uint32_t slot,
+                                            uint32_t* etaIMatIdOut, uint32_t* etaTMatIdOut) {
+    if (q.spectralGlassMeta != nullptr) {
+        uint2 m = q.spectralGlassMeta[slot];
+        *etaIMatIdOut = m.x;
+        *etaTMatIdOut = m.y;
+    }
 }
 
 PBRT_D_NOINLINE void StoreClosureSoARawDev(uint4* __restrict__ closureVecs, uint32_t capacity,
@@ -422,7 +424,10 @@ struct ClosureQueues {
         if (cap == 0u) return;
         special.Resize(cap);
         if (standard.mediumStack.IsAllocated()) special.mediumStack.Allocate(special.capacity);
-        if (standard.spectral.IsAllocated()) special.spectral.Allocate(special.capacity);
+        if (standard.spectral.IsAllocated()) {
+            special.spectral.Allocate(special.capacity);
+            EnsureBuffersElems(special.capacity, nullptr, true, special.spectralGlassMeta);
+        }
         if (standard.objectId.IsAllocated()) special.objectId.Allocate(special.capacity);
         if (standard.rayDiff.IsAllocated()) special.rayDiff.Allocate(special.capacity);
         if (standard.pathState.IsAllocated()) special.pathState.Allocate(special.capacity);
@@ -441,8 +446,14 @@ struct ClosureQueues {
     }
 
     void EnsureSpectralAllocated() {
-        if (standard.capacity > 0u) standard.spectral.Allocate(standard.capacity);
-        if (special.capacity > 0u) special.spectral.Allocate(special.capacity);
+        if (standard.capacity > 0u) {
+            standard.spectral.Allocate(standard.capacity);
+            EnsureBuffersElems(standard.capacity, nullptr, true, standard.spectralGlassMeta);
+        }
+        if (special.capacity > 0u) {
+            special.spectral.Allocate(special.capacity);
+            EnsureBuffersElems(special.capacity, nullptr, true, special.spectralGlassMeta);
+        }
     }
 
     void EnsureObjectIdAllocated() {
@@ -485,6 +496,8 @@ struct StandardShadeViews {
     RayQueue::View nextRays;
     ShadowRayQueue::View shadowQ;
     FilmBuffer::View film;
+
+    bool operator==(const StandardShadeViews&) const = default;
 };
 
 void LaunchEvalSurfaceClosure(bool allowSpecial, uint32_t grid, DeviceSceneView scene,

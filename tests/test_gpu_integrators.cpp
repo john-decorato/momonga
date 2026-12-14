@@ -9059,11 +9059,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         return lin;
     };
 
-    // -------------------------------------------------------------------------
-    // 1. Combined Standard + Special Closure Scene (14 material/flag types)
-    //    Primary AOVs (albedo, normal, roughness, metallic, alpha) +
-    //    OptiX vs CWBVH8 parity + RGB vs Spectral parity.
-    // -------------------------------------------------------------------------
     float oxColorRmse = 1.0f;
     float oxAovRmse = 1.0f;
     float specRelLum = 1.0f;
@@ -9123,12 +9118,9 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         mHoldout.flags |= kMatFlagHoldout;
         uint32_t idHoldout = sc.AddMaterial(mHoldout);
 
-        // Floor (kMatFlagShadowCatcher)
         AddQuadWithObjectId(sc, Point3f(-5.0f, 0.0f, 4.0f), Point3f(5.0f, 0.0f, 4.0f),
                             Point3f(5.0f, 0.0f, -4.0f), Point3f(-5.0f, 0.0f, -4.0f), idFloorSc, 1u);
 
-        // Row 1 (y = 1.45, z = 0.0): Matte behind Interface, Translucent, Principled, Glass,
-        // Mirror, Metal
         const Point3f pMatte(-2.5f, 1.45f, 0.0f);
         const Point3f pTrans(-1.5f, 1.45f, 0.0f);
         const Point3f pPrin(-0.5f, 1.45f, 0.0f);
@@ -9137,11 +9129,9 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         const Point3f pMetal(2.5f, 1.45f, 0.0f);
 
         AddSphereWithObjectId(sc, pMatte, 0.34f, idMatte, 2u, 20, 12);
-        // kInterface quad floating directly in front of the kMatte sphere
         AddQuadWithObjectId(sc, Point3f(-2.92f, 1.03f, 0.50f), Point3f(-2.08f, 1.03f, 0.50f),
                             Point3f(-2.08f, 1.87f, 0.50f), Point3f(-2.92f, 1.87f, 0.50f),
                             idInterface, 3u);
-        // Thin backlit kTranslucent quad
         AddQuadWithObjectId(sc, Point3f(-1.84f, 1.11f, 0.0f), Point3f(-1.16f, 1.11f, 0.0f),
                             Point3f(-1.16f, 1.79f, 0.0f), Point3f(-1.84f, 1.79f, 0.0f),
                             idTranslucent, 4u);
@@ -9150,7 +9140,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         AddSphereWithObjectId(sc, pMirror, 0.34f, idMirror, 7u, 20, 12);
         AddSphereWithObjectId(sc, pMetal, 0.34f, idMetal, 8u, 20, 12);
 
-        // Row 2 (y = 0.52, z = 0.35): Hair, Layered, Subsurface, Mix, Unlit, Holdout
         const Point3f pHair(-2.5f, 0.52f, 0.35f);
         const Point3f pLayered(-1.5f, 0.52f, 0.35f);
         const Point3f pSss(-0.5f, 0.52f, 0.35f);
@@ -9246,8 +9235,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         TEST_ASSERT(cwRgb.valid && oxRgb.valid && cwSpec.valid,
                     "Combined 14-material closure renders produced non-finite values");
 
-        // Primary AOV verification on CWBVH8 RGB
-        // Matte sphere seen THROUGH kInterface quad: AOVs must pass through kInterface intact.
         Vec3f matteAlb = SampleProjectedWorldRgb(cwRgb.albedo, w, h, cam, pMatte, 1);
         Vec3f matteNrm = SampleProjectedWorldRgb(cwRgb.normal, w, h, cam, pMatte, 0);
         float matteRough = sampleScalarWorld(cwRgb.roughness, w, h, cam, pMatte, 1);
@@ -9258,7 +9245,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
                         Length(matteNrm) > 0.90f && Length(matteNrm) < 1.10f,
                     "kMatte behind kInterface primary AOV pass-through mismatch");
 
-        // Metal, Principled uber, Glass, Mirror roughness & metallic AOVs
         float metalVal = sampleScalarWorld(cwRgb.metallic, w, h, cam, pMetal, 1);
         float metalRough = sampleScalarWorld(cwRgb.roughness, w, h, cam, pMetal, 1);
         float prinMetal = sampleScalarWorld(cwRgb.metallic, w, h, cam, pPrin, 1);
@@ -9272,7 +9258,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         TEST_ASSERT(glassRough < 0.05f && mirrorRough < 0.05f,
                     "kGlass / kMirror primary roughness AOV must be near 0");
 
-        // Unlit exact beauty & opaque alpha; Holdout zero beauty & zero alpha
         Vec3f unlitRgb = SampleProjectedWorldRgb(cwRgb.color, w, h, cam, pUnlit, 0);
         float unlitAlpha = sampleScalarWorld(cwRgb.alpha, w, h, cam, pUnlit, 0);
         Vec3f holdRgb = SampleProjectedWorldRgb(cwRgb.color, w, h, cam, pHoldout, 0);
@@ -9283,7 +9268,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         TEST_ASSERT(MaxComponent(Abs(holdRgb)) < 1e-5f && holdAlpha < 1e-5f,
                     "kMatFlagHoldout must have exact zero beauty and alpha");
 
-        // Spectral unlit & holdout parity
         Vec3f unlitSpecRgb = SampleProjectedWorldRgb(cwSpec.color, w, h, cam, pUnlit, 1);
         Vec3f holdSpecRgb = SampleProjectedWorldRgb(cwSpec.color, w, h, cam, pHoldout, 0);
         float holdSpecAlpha = sampleScalarWorld(cwSpec.alpha, w, h, cam, pHoldout, 0);
@@ -9298,7 +9282,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
                         MaxComponent(Abs(holdSpecRgb)) < 1e-5f && holdSpecAlpha < 1e-5f,
                     "Spectral kMatFlagUnlit / kMatFlagHoldout mismatch");
 
-        // Shadow catcher floor: unoccluded vs shadowed directly in front of pMix
         const Point3f pFloorUnocc(-1.8f, 0.0f, 1.8f);
         const Point3f pFloorShadow(0.60f, 0.0f, 0.58f);
         Vec3f scUnocc = SampleProjectedWorldRgb(cwRgb.shadowCatcher, w, h, cam, pFloorUnocc, 1);
@@ -9314,7 +9297,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
                         aShad > 0.35f,
                     "kMatFlagShadowCatcher floor unoccluded/shadowed ratio or alpha mismatch");
 
-        // Active radiance sanity on translucent, hair, layered, subsurface, mix
         float lTrans = Luminance(SampleProjectedWorldRgb(cwRgb.color, w, h, cam, pTrans, 1));
         float lHair = Luminance(SampleProjectedWorldRgb(cwRgb.color, w, h, cam, pHair, 1));
         float lLay = Luminance(SampleProjectedWorldRgb(cwRgb.color, w, h, cam, pLayered, 1));
@@ -9327,7 +9309,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         TEST_ASSERT(lTrans > 0.05f && lHair > 0.02f && lLay > 0.05f && lSss > 0.05f && lMix > 0.05f,
                     "Special/mix/translucent closure objects unexpectedly dark");
 
-        // OptiX vs CWBVH8 parity across beauty + primary AOVs
         oxColorRmse = ComputeClampedRmse(cwRgb.color, oxRgb.color, 4.0f);
         oxAovRmse = std::max({ComputeImageRmse(cwRgb.albedo, oxRgb.albedo),
                               ComputeImageRmse(cwRgb.roughness, oxRgb.roughness),
@@ -9339,7 +9320,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         TEST_ASSERT(oxColorRmse < 0.03f && oxAovRmse < 0.02f,
                     "Combined 14-material closure OptiX vs CWBVH8 parity failed");
 
-        // RGB vs Spectral parity across combined standard + special scene
         float lumRgb = MeanImageLuminance(cwRgb.color);
         float lumSpec = MeanImageLuminance(cwSpec.color);
         specRelLum = fabsf(lumSpec - lumRgb) / fmaxf(1e-4f, lumRgb);
@@ -9352,9 +9332,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
                     "Combined 14-material closure RGB vs Spectral parity failed");
     }
 
-    // -------------------------------------------------------------------------
-    // 2. LPE AOV Separation (C.*L, C<RD>L, C<TD>L, C<RG>L, C<TS>.*L)
-    // -------------------------------------------------------------------------
     float lpeAllRmse = 1.0f;
     {
         const uint32_t w = 48u;
@@ -9385,14 +9362,12 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
                 Point3f(0.95f, 1.20f, 0.0f), Point3f(0.15f, 1.20f, 0.0f), idGlossy);
         AddSphere(sc, pTs, 0.40f, idGlass, 24, 14);
 
-        // Front point light illuminating matte (<RD>) and glossy (<RG>) panels
         GpuPunctualLight frontPt{};
         frontPt.type = static_cast<uint32_t>(PunctualLightType::kPoint);
         frontPt.position = Point3f(0.0f, 1.2f, 2.8f);
         frontPt.colorIntensity = Vec3f(32.0f, 32.0f, 32.0f);
         sc.punctualLights.push_back(frontPt);
 
-        // Back emissive quad behind translucent (<TD>) and glass (<TS>)
         AddQuad(sc, Point3f(-1.2f, 0.0f, -1.6f), Point3f(2.4f, 0.0f, -1.6f),
                 Point3f(2.4f, 1.8f, -1.6f), Point3f(-1.2f, 1.8f, -1.6f), idEmit,
                 Vec3f(6.0f, 6.0f, 6.0f));
@@ -9438,35 +9413,26 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         auto lpeLum = [&](uint32_t idx, const Point3f& pt) -> float {
             return Luminance(SampleProjectedWorldRgb(lpes[idx], w, h, cam, pt, 1));
         };
-        // Matte panel -> C<RD>L only
         TEST_ASSERT(lpeLum(1u, pRd) > 0.15f && lpeLum(2u, pRd) < 1e-4f && lpeLum(3u, pRd) < 1e-4f &&
                         lpeLum(4u, pRd) < 1e-4f,
                     "LPE C<RD>L isolation failed on matte closure");
-        // Pure diffuse-transmissive panel -> C<TD>L only
         TEST_ASSERT(lpeLum(2u, pTd) > 0.15f && lpeLum(1u, pTd) < 1e-4f && lpeLum(3u, pTd) < 1e-4f &&
                         lpeLum(4u, pTd) < 1e-4f,
                     "LPE C<TD>L isolation failed on kTranslucent closure");
-        // Rough metal panel -> C<RG>L only
         TEST_ASSERT(lpeLum(3u, pRg) > 0.15f && lpeLum(1u, pRg) < 1e-4f && lpeLum(2u, pRg) < 1e-4f &&
                         lpeLum(4u, pRg) < 1e-4f,
                     "LPE C<RG>L isolation failed on glossy metal closure");
-        // Glass sphere -> C<TS>.*L bright and zero diffuse/glossy direct
         TEST_ASSERT(lpeLum(4u, pTs) > 0.30f && lpeLum(1u, pTs) < 1e-4f && lpeLum(2u, pTs) < 1e-4f &&
                         lpeLum(3u, pTs) < 1e-4f,
                     "LPE C<TS>.*L isolation failed on glass closure");
     }
 
-    // -------------------------------------------------------------------------
-    // 3. Per-Type Bounce Limits (maxDiffuseDepth, maxGlossyDepth,
-    //    maxTransmissionDepth) + Path Regularization Variance Reduction
-    // -------------------------------------------------------------------------
     float regVarUnreg = 0.0f;
     float regVarReg = 0.0f;
     {
         const uint32_t w = 48u;
         const uint32_t h = 48u;
 
-        // 3a. maxDiffuseDepth (0 vs 4) on Cornell
         SceneData cornellSc = CreateBuiltinScene(BuiltinSceneId::kCornell);
         SceneResource cornellRes;
         cornellRes.Build(cornellSc, 0u, "", RayTraceBackend::kCWBVH8);
@@ -9485,7 +9451,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         TEST_ASSERT(d0Lum > 0.05f && d4Lum > d0Lum * 1.25f,
                     "maxDiffuseDepth=0 must keep direct light while dropping indirect diffuse");
 
-        // 3b. maxGlossyDepth (0 vs 4) via rough metal reflecting an unlit wall behind camera
         SceneData glossSc;
         uint32_t idGloss = glossSc.AddMaterial(
             MakeMetalMaterial(Vec3f(0.2f, 0.2f, 0.2f), Vec3f(3.8f, 3.8f, 3.8f), 0.12f));
@@ -9517,7 +9482,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         TEST_ASSERT(g0Lum < 1e-4f && g4Lum > 0.50f,
                     "maxGlossyDepth=0 must block glossy reflection bounce while depth=4 passes it");
 
-        // 3c. maxTransmissionDepth (0 vs 6) through smooth glass sphere
         SceneData transSc;
         uint32_t idGlass = transSc.AddMaterial(MakeGlassMaterial(Vec3f(1.0f), 1.5f, 0.0f));
         GpuMaterial mUnlitBg = MakeMatteMaterial(Vec3f(3.0f, 3.0f, 3.0f));
@@ -9544,23 +9508,16 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         TEST_ASSERT(t6Lum > 0.80f && t0Lum < t6Lum * 0.20f,
                     "maxTransmissionDepth=0 must block glass transmission");
 
-        // 3d. Path regularization variance reduction on small area-light -> mirror -> diffuse floor
-        // Unregularized paths cannot connect NEE at the delta mirror and hit the small emitter
-        // sporadically with severe firefly variance; regularized closures widen the secondary
-        // mirror lobe so NEE connects smoothly with far lower variance.
         SceneData regSc;
         uint32_t idFlr = regSc.AddMaterial(MakeMatteMaterial(Vec3f(0.85f, 0.85f, 0.85f)));
         uint32_t idMir = regSc.AddMaterial(MakeMirrorMaterial(Vec3f(0.98f, 0.98f, 0.98f)));
         uint32_t idBlk = regSc.AddMaterial(MakeMatteMaterial(Vec3f(0.0f, 0.0f, 0.0f)));
         AddQuad(regSc, Point3f(-1.0f, 0.0f, 1.0f), Point3f(0.15f, 0.0f, 1.0f),
                 Point3f(0.15f, 0.0f, -1.0f), Point3f(-1.0f, 0.0f, -1.0f), idFlr);
-        // Overhead mirror ceiling at y=0.85 reflecting the small shielded emitter onto the floor
         AddQuad(regSc, Point3f(-1.0f, 0.85f, -1.0f), Point3f(1.0f, 0.85f, -1.0f),
                 Point3f(1.0f, 0.85f, 1.0f), Point3f(-1.0f, 0.85f, 1.0f), idMir);
-        // Opaque shield at x=0.15 blocking direct floor-to-emitter light while leaving mirror clear
         AddQuad(regSc, Point3f(0.15f, 0.0f, -1.0f), Point3f(0.15f, 0.0f, 1.0f),
                 Point3f(0.15f, 0.45f, 1.0f), Point3f(0.15f, 0.45f, -1.0f), idBlk);
-        // Small intense upward-facing area emitter behind shield
         AddQuad(regSc, Point3f(0.47f, 0.20f, 0.03f), Point3f(0.53f, 0.20f, 0.03f),
                 Point3f(0.53f, 0.20f, -0.03f), Point3f(0.47f, 0.20f, -0.03f), idBlk,
                 Vec3f(1800.0f, 1800.0f, 1800.0f));
@@ -9599,9 +9556,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
             "Closure path regularization failed to reduce diffuse->mirror caustic variance");
     }
 
-    // -------------------------------------------------------------------------
-    // 4. Path Guiding on Closure Scene (matte + principled baffle box)
-    // -------------------------------------------------------------------------
     float guideRmseOff = 1.0f;
     float guideRmseOn = 1.0f;
     float guideRelLum = 1.0f;
@@ -9673,9 +9627,6 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
                     "Closure path guiding unbiasedness or RMSE reduction failed");
     }
 
-    // -------------------------------------------------------------------------
-    // 5. SMS Caustics on Textured Glossy Closure Receiver (RGB + Spectral)
-    // -------------------------------------------------------------------------
     float smsGainRgb = 0.0f;
     float smsGainSpec = 0.0f;
     {
@@ -9697,11 +9648,9 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
         mDispGlass.dispersionAbbe = 25.0f;
         uint32_t idDispGlass = sSc.AddMaterial(mDispGlass);
 
-        // Textured glossy receiver floor
         AddTexturedQuad(sSc, Point3f(-2.2f, 0.0f, 2.2f), Point3f(2.2f, 0.0f, 2.2f),
                         Point3f(2.2f, 0.0f, -2.2f), Point3f(-2.2f, 0.0f, -2.2f), Vec2f(0.0f, 0.0f),
                         Vec2f(2.0f, 0.0f), Vec2f(2.0f, 2.0f), Vec2f(0.0f, 2.0f), idRecv);
-        // Overhead tilted mirror + dispersive analytic glass sphere
         AddQuad(sSc, Point3f(-1.2f, 0.2f, -1.0f), Point3f(0.2f, 0.2f, -1.0f),
                 Point3f(0.2f, 1.4f, -1.2f), Point3f(-1.2f, 1.4f, -1.2f), idMir);
         sSc.spherePrims.push_back(

@@ -19,16 +19,16 @@ static_assert(alignof(SurfaceClosure) == 16u, "SurfaceClosure must be 16-byte al
 __global__ __launch_bounds__(1, 1) void ResetClosureQueuesKernel(uint32_t* standardCount,
                                                                  uint32_t* specialCount) {
     if (standardCount != nullptr) {
-        standardCount[0] = 0u;
-        standardCount[1] = 0u;
-        standardCount[2] = 0u;
-        standardCount[3] = 0u;
+        standardCount[kClosureCounterTotal] = 0u;
+        standardCount[kClosureCounterBucketMask] = 0u;
+        standardCount[kClosureCounterMatteEnd] = 0u;
+        standardCount[kClosureCounterGlossyEnd] = 0u;
     }
     if (specialCount != nullptr) {
-        specialCount[0] = 0u;
-        specialCount[1] = 0u;
-        specialCount[2] = 0u;
-        specialCount[3] = 0u;
+        specialCount[kClosureCounterTotal] = 0u;
+        specialCount[kClosureCounterBucketMask] = 0u;
+        specialCount[kClosureCounterMatteEnd] = 0u;
+        specialCount[kClosureCounterGlossyEnd] = 0u;
     }
 }
 
@@ -440,9 +440,9 @@ __global__ __launch_bounds__(128, 3) void EvalStandardClosuresBatchKernel(
 
     if (blockIdx.x == 0u && threadIdx.x == 0u) {
         if (outStandard.count != nullptr) {
-            outStandard.count[0] = outCount;
-            outStandard.count[2] = (n0 < outCount) ? n0 : outCount;
-            outStandard.count[3] = (n01 < outCount) ? n01 : outCount;
+            outStandard.count[kClosureCounterTotal] = outCount;
+            outStandard.count[kClosureCounterMatteEnd] = (n0 < outCount) ? n0 : outCount;
+            outStandard.count[kClosureCounterGlossyEnd] = (n01 < outCount) ? n01 : outCount;
         }
         if (outSpecialCount != nullptr) *outSpecialCount = 0u;
     }
@@ -471,7 +471,7 @@ __global__ __launch_bounds__(128, 3) void EvalStandardClosuresBatchKernel(
     }
     __syncthreads();
     if (threadIdx.x == 0u && sBucketMask != 0u && outStandard.count != nullptr) {
-        atomicOr(&outStandard.count[1], sBucketMask);
+        atomicOr(&outStandard.count[kClosureCounterBucketMask], sBucketMask);
     }
 }
 
@@ -523,8 +523,8 @@ __global__ __launch_bounds__(128, kAllowSpecial ? 2 : 3) void EvalSurfaceClosure
         }
         if (wroteStd) {
             uint32_t fullBits = kClosureBucketAll | kClosureBucketUnpartitioned;
-            if ((out.standard.count[1] & fullBits) != fullBits) {
-                atomicOr(&out.standard.count[1], fullBits);
+            if ((out.standard.count[kClosureCounterBucketMask] & fullBits) != fullBits) {
+                atomicOr(&out.standard.count[kClosureCounterBucketMask], fullBits);
             }
         }
     } else {
@@ -602,8 +602,8 @@ __global__ __launch_bounds__(128, kAllowSpecial ? 2 : 3) void EvalSurfaceClosure
         }
         if (wroteStd && out.standard.count != nullptr) {
             uint32_t fullBits = kClosureBucketAll | kClosureBucketUnpartitioned;
-            if ((out.standard.count[1] & fullBits) != fullBits) {
-                atomicOr(&out.standard.count[1], fullBits);
+            if ((out.standard.count[kClosureCounterBucketMask] & fullBits) != fullBits) {
+                atomicOr(&out.standard.count[kClosureCounterBucketMask], fullBits);
             }
         }
     }

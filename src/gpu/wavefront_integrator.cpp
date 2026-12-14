@@ -1209,8 +1209,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                             : clampedEnd;
 
     {
-        kernels::StandardShadeViews hostStdViews[2];
-        std::memset(hostStdViews, 0, sizeof(hostStdViews));
+        kernels::StandardShadeViews hostStdViews[2]{};
         ClosureQueue::View stdClosureV = closureQueues_.standard.GetView();
         ShadowRayQueue::View shadowV = shadowQueue_.GetView();
         for (int b = 0; b < 2; ++b) {
@@ -1221,13 +1220,15 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             hostStdViews[b].film = filmView;
         }
         if (!stdShadeViewsUploaded_ || dStdShadeViews_.Size() < 2u ||
-            std::memcmp(cachedStdShadeViews_, hostStdViews, sizeof(hostStdViews)) != 0) {
+            cachedStdShadeViews_[0] != hostStdViews[0] ||
+            cachedStdShadeViews_[1] != hostStdViews[1]) {
             if (dStdShadeViews_.Size() < 2u) {
                 dStdShadeViews_.Resize(2u);
             }
             CUDA_CHECK(cudaStreamSynchronize(stream_));
             dStdShadeViews_.Upload(hostStdViews, 2u);
-            std::memcpy(cachedStdShadeViews_, hostStdViews, sizeof(hostStdViews));
+            cachedStdShadeViews_[0] = hostStdViews[0];
+            cachedStdShadeViews_[1] = hostStdViews[1];
             stdShadeViewsUploaded_ = true;
         }
     }

@@ -693,94 +693,6 @@ PBRT_HD void RefreshClosureFlags(SurfaceClosure* c) {
     c->flags = f;
 }
 
-PBRT_HD bool PushLobe(SurfaceClosure* c, const ClosureLobe& lobe) {
-    if (c->lobeCount >= kMaxClosureLobes) return false;
-    c->lobes[c->lobeCount++] = lobe;
-    return true;
-}
-
-struct ClosureGlobalUint4Sink {
-    SurfaceClosure* __restrict__ ptr;
-
-    PBRT_HD void StoreLobe(uint8_t idx, const ClosureLobe& lobe) const {
-#if defined(__CUDA_ARCH__)
-        const uint4* src = reinterpret_cast<const uint4*>(&lobe);
-        uint4* dst = reinterpret_cast<uint4*>(&ptr->lobes[idx]);
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-        dst[3] = src[3];
-#else
-        ptr->lobes[idx] = lobe;
-#endif
-    }
-
-    PBRT_HD void StoreHeader(uint32_t cFlags, uint32_t curMatId, uint32_t dielectricPriority,
-                             uint32_t specialSubMatId, float etaIOverride, float etaTOverride,
-                             float mediumEta1, float dispersionAbbe, float iridClamped,
-                             float iridescenceIor, float iridescenceThicknessNm, float opaqueScale,
-                             const Vec3f& coatColor, float coatWeight, const Vec3f& sheenColor,
-                             float sheenRoughness, float coatIor, float coatDarkening,
-                             float coatBaseAlbLum, float hairDualScatter, float hairH,
-                             uint32_t sssMode, float aovRough, float aovMetal, const Vec3f& aovAlb,
-                             ClosureTier tier, uint8_t lobeCount, const Vec3f& emission) const {
-#if defined(__CUDA_ARCH__)
-        uint4* dstH = reinterpret_cast<uint4*>(ptr);
-        dstH[0] = make_uint4(cFlags, curMatId, dielectricPriority, specialSubMatId);
-        dstH[1] = make_uint4(__float_as_uint(etaIOverride), __float_as_uint(etaTOverride),
-                             __float_as_uint(mediumEta1), __float_as_uint(dispersionAbbe));
-        dstH[2] = make_uint4(__float_as_uint(iridClamped), __float_as_uint(iridescenceIor),
-                             __float_as_uint(iridescenceThicknessNm), __float_as_uint(opaqueScale));
-        dstH[3] = make_uint4(__float_as_uint(coatColor.x), __float_as_uint(coatColor.y),
-                             __float_as_uint(coatColor.z), __float_as_uint(coatWeight));
-        dstH[4] = make_uint4(__float_as_uint(sheenColor.x), __float_as_uint(sheenColor.y),
-                             __float_as_uint(sheenColor.z), __float_as_uint(sheenRoughness));
-        dstH[5] = make_uint4(__float_as_uint(coatIor), __float_as_uint(coatDarkening),
-                             __float_as_uint(coatBaseAlbLum), __float_as_uint(hairDualScatter));
-        dstH[6] = make_uint4(__float_as_uint(hairH), sssMode, __float_as_uint(aovRough),
-                             __float_as_uint(aovMetal));
-        uint32_t packedTierLobes =
-            static_cast<uint32_t>(tier) | (static_cast<uint32_t>(lobeCount) << 8u);
-        dstH[7] = make_uint4(__float_as_uint(aovAlb.x), __float_as_uint(aovAlb.y),
-                             __float_as_uint(aovAlb.z), packedTierLobes);
-        dstH[8] = make_uint4(__float_as_uint(emission.x), __float_as_uint(emission.y),
-                             __float_as_uint(emission.z), 0u);
-#else
-        SurfaceClosure& c = *ptr;
-        c.flags = cFlags;
-        c.sourceMatId = curMatId;
-        c.dielectricPriority = dielectricPriority;
-        c.specialSubMatId = specialSubMatId;
-        c.etaIOverride = etaIOverride;
-        c.etaTOverride = etaTOverride;
-        c.mediumEta1 = mediumEta1;
-        c.dispersionAbbe = dispersionAbbe;
-        c.iridescence = iridClamped;
-        c.iridescenceIor = iridescenceIor;
-        c.iridescenceThicknessNm = iridescenceThicknessNm;
-        c.opaqueScale = opaqueScale;
-        c.coatColor = coatColor;
-        c.coatWeight = coatWeight;
-        c.sheenColor = sheenColor;
-        c.sheenRoughness = sheenRoughness;
-        c.coatIor = coatIor;
-        c.coatDarkening = coatDarkening;
-        c.coatBaseAlbLum = coatBaseAlbLum;
-        c.hairDualScatter = hairDualScatter;
-        c.hairH = hairH;
-        c.sssMode = sssMode;
-        c.aovRoughness = aovRough;
-        c.aovMetallic = aovMetal;
-        c.aovAlbedo = aovAlb;
-        c.tier = tier;
-        c.lobeCount = lobeCount;
-        c.pad0 = 0u;
-        c.emission = emission;
-        c.pad1 = 0u;
-#endif
-    }
-};
-
 struct ClosureSoASink {
     uint4* __restrict__ base;
     size_t stride;
@@ -3698,14 +3610,6 @@ PBRT_HD void BuildClosureIntoSink(const Sink& sink, const GpuMaterial& matIn,
 }
 
 } // namespace closure_detail
-
-template <bool kAllowSpecial = true>
-PBRT_HD void BuildClosureInto(SurfaceClosure* __restrict__ outC, const GpuMaterial& mat,
-                              const GpuMaterialExt* ext = nullptr,
-                              const ClosureBuildParams& params = ClosureBuildParams{}) {
-    closure_detail::ClosureGlobalUint4Sink sink{outC};
-    closure_detail::BuildClosureIntoSink<kAllowSpecial>(sink, mat, ext, params);
-}
 
 template <bool kAllowSpecial = true>
 PBRT_D void BuildClosureIntoSoA(uint4* __restrict__ closureVecs, uint32_t capacity, uint32_t slot,

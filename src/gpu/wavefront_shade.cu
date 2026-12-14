@@ -665,14 +665,15 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardDiffuseRgbKernel(
     if (views == nullptr) return;
     const ClosureQueue::View& q = views->closures;
     if (q.count == nullptr || q.closureVecs == nullptr) return;
-    uint32_t rawCount = q.count[0];
+    uint32_t rawCount = q.count[kClosureCounterTotal];
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
-    uint32_t bucketMask = q.count[1];
+    uint32_t bucketMask = q.count[kClosureCounterBucketMask];
     if (bucketMask == 0u) bucketMask = kClosureBucketAll | kClosureBucketUnpartitioned;
     if ((bucketMask & kClosureBucketDiffuse) == 0u) return;
-    uint32_t loopEnd = ((bucketMask & kClosureBucketUnpartitioned) == 0u && q.count[2] <= count)
-                           ? q.count[2]
+    uint32_t loopEnd = ((bucketMask & kClosureBucketUnpartitioned) == 0u &&
+                        q.count[kClosureCounterMatteEnd] <= count)
+                           ? q.count[kClosureCounterMatteEnd]
                            : count;
     if (loopEnd == 0u) return;
 
@@ -821,14 +822,16 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
     if (views == nullptr) return;
     const ClosureQueue::View& q = views->closures;
     if (q.count == nullptr || q.closureVecs == nullptr) return;
-    uint32_t rawCount = q.count[0];
+    uint32_t rawCount = q.count[kClosureCounterTotal];
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
-    uint32_t bucketMask = q.count[1];
+    uint32_t bucketMask = q.count[kClosureCounterBucketMask];
     if (bucketMask == 0u) bucketMask = kClosureBucketAll | kClosureBucketUnpartitioned;
     if ((bucketMask & kClosureBucketGlossy) == 0u) return;
-    uint32_t loopStart =
-        ((bucketMask & kClosureBucketUnpartitioned) == 0u && q.count[2] <= count) ? q.count[2] : 0u;
+    uint32_t loopStart = ((bucketMask & kClosureBucketUnpartitioned) == 0u &&
+                          q.count[kClosureCounterMatteEnd] <= count)
+                             ? q.count[kClosureCounterMatteEnd]
+                             : 0u;
     if (loopStart >= count) return;
 
     const DeviceSceneView& scene = views->scene;
@@ -1171,14 +1174,16 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlassRgbKernel(
     if (views == nullptr) return;
     const ClosureQueue::View& q = views->closures;
     if (q.count == nullptr || q.closureVecs == nullptr) return;
-    uint32_t rawCount = q.count[0];
+    uint32_t rawCount = q.count[kClosureCounterTotal];
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
-    uint32_t bucketMask = q.count[1];
+    uint32_t bucketMask = q.count[kClosureCounterBucketMask];
     if (bucketMask == 0u) bucketMask = kClosureBucketAll | kClosureBucketUnpartitioned;
     if ((bucketMask & kClosureBucketGlass) == 0u) return;
-    uint32_t loopStart =
-        ((bucketMask & kClosureBucketUnpartitioned) == 0u && q.count[3] <= count) ? q.count[3] : 0u;
+    uint32_t loopStart = ((bucketMask & kClosureBucketUnpartitioned) == 0u &&
+                          q.count[kClosureCounterGlossyEnd] <= count)
+                             ? q.count[kClosureCounterGlossyEnd]
+                             : 0u;
     if (loopStart >= count) return;
 
     const DeviceSceneView& scene = views->scene;
@@ -1436,11 +1441,11 @@ __global__ __launch_bounds__(128, 2) void ShadeStandardGeneralRgbKernel(
     if (views == nullptr) return;
     const ClosureQueue::View& q = views->closures;
     if (q.count == nullptr || q.closureVecs == nullptr) return;
-    uint32_t rawCount = q.count[0];
+    uint32_t rawCount = q.count[kClosureCounterTotal];
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
     if (skipFastPaths) {
-        uint32_t bucketMask = q.count[1];
+        uint32_t bucketMask = q.count[kClosureCounterBucketMask];
         if (bucketMask != 0u && (bucketMask & kClosureBucketGeneral) == 0u) return;
     }
 
@@ -1807,7 +1812,7 @@ __global__ __launch_bounds__(128, 2) void EvalStandardClosuresNeeSpectralKernel(
     if (views == nullptr) return;
     const ClosureQueue::View& q = views->closures;
     if (q.count == nullptr || q.closureVecs == nullptr) return;
-    uint32_t rawCount = q.count[0];
+    uint32_t rawCount = q.count[kClosureCounterTotal];
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
 
@@ -1989,7 +1994,7 @@ __global__ __launch_bounds__(128, 2) void SampleStandardClosuresBounceSpectralKe
     if (views == nullptr) return;
     const ClosureQueue::View& q = views->closures;
     if (q.count == nullptr || q.closureVecs == nullptr) return;
-    uint32_t rawCount = q.count[0];
+    uint32_t rawCount = q.count[kClosureCounterTotal];
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
 
@@ -2029,8 +2034,7 @@ __global__ __launch_bounds__(128, 2) void SampleStandardClosuresBounceSpectralKe
         uint8_t glassIdx = 0xFFu;
         if (hasGlass) {
             if (Dot(ng, ns) < 0.0f) ns = -ns;
-            etaTMatId = h0.w;
-            etaIMatId = LoadClosureHeader8(q, i).w;
+            LoadClosureSpectralGlassMetaSoA(q, i, &etaIMatId, &etaTMatId);
             glassIdx = ClosureFindGlassLobeSoADev(q, i, cLobeCount);
             if (glassIdx == 0xFFu) hasGlass = false;
         } else {

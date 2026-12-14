@@ -723,7 +723,6 @@ inline
         seg2Dist = rawD2 * 0.999f;
     }
 
-    // 7. Receiver closure BSDF evaluation + spectral 4-lambda support
     Frame fDiff = (hasTangent && ClosureIsAnisotropic(cDiff))
                       ? Frame::FromZAndTangent(nsDiff, DecodeOctUnit(dpduOct))
                       : Frame::FromZ(nsDiff);

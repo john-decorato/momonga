@@ -905,14 +905,6 @@ __device__ inline float4 LoadMaterialUvGrad(const MaterialEvalQueue::View& q, ui
     return MakeIsoUvGrad(fp);
 }
 
-__device__ inline uint32_t LookupTexMetaFlagsDev(const DeviceSceneView& scene, int32_t texId) {
-    if (scene.texExtRes == nullptr || scene.texExtRes->texMeta == nullptr || texId < 0 ||
-        static_cast<uint32_t>(texId) >= scene.texExtRes->texMetaCount) {
-        return 0u;
-    }
-    return scene.texExtRes->texMeta[texId].flags;
-}
-
 __device__ inline float ApplyToksvigVarianceToRoughness(float r, float toksvigVar) {
     float a2 = r * r;
     float a2New = fminf(1.0f, a2 * a2 + toksvigVar);
@@ -1489,16 +1481,6 @@ EmitProceduralOrMaterialRadianceImpl(const DeviceSceneView& scene, const GpuMate
                                      uint32_t depth, uint32_t pix, FilmEmitView film) {
     Vec3f emitCol = ComputeSurfaceEmissionColorDev(scene, mat, matExtPtr, procEmit, uv, uvGrad);
     EmitEvaluatedColorRadiance(scene, emitCol, beta, betaW, heroLambda, depth, pix, film);
-}
-
-__device__ inline void
-EmitMaterialSurfaceRadiance(const DeviceSceneView& scene, const GpuMaterial& mat,
-                            const GpuMaterialExt* matExtPtr, Vec2f uv, float4 uvGrad, Vec3f beta,
-                            float betaW, float heroLambda, uint32_t depth, uint32_t pix,
-                            const FilmBuffer::View& film, uint32_t curPathState = 0u) {
-    EmitProceduralOrMaterialRadianceImpl(scene, mat, matExtPtr, Vec3f(-1.0f, -1.0f, -1.0f), uv,
-                                         uvGrad, beta, betaW, heroLambda, depth, pix,
-                                         MakeFilmEmitView(film, curPathState));
 }
 
 __device__ inline void EmitProceduralOrMaterialRadiance(

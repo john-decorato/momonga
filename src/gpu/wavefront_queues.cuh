@@ -289,6 +289,8 @@ struct RayQueue {
         uint32_t* prevObjectId;
         uint32_t* count;
         uint32_t capacity;
+
+        bool operator==(const View&) const = default;
     };
 
     View GetView() {
@@ -361,6 +363,8 @@ struct MissQueue {
         uint32_t* prevObjectId;
         uint32_t* count;
         uint32_t capacity;
+
+        bool operator==(const View&) const = default;
     };
 
     View GetView() {
@@ -436,6 +440,8 @@ struct HitAreaLightQueue {
         uint32_t* prevObjectId;
         uint32_t* count;
         uint32_t capacity;
+
+        bool operator==(const View&) const = default;
     };
 
     View GetView() {
@@ -879,6 +885,8 @@ struct MediumRayQueue {
         uint32_t* prevObjectId;
         uint32_t* count;
         uint32_t capacity;
+
+        bool operator==(const View&) const = default;
     };
 
     View GetView() {
@@ -1060,6 +1068,8 @@ struct ShadowRayQueue {
         uint32_t* shadowPassTag;
         uint32_t* count;
         uint32_t capacity;
+
+        bool operator==(const View&) const = default;
     };
 
     View GetView() {
@@ -1523,6 +1533,8 @@ struct FilmBuffer {
         uint32_t samplerCfg;
         uint32_t bounceCtrl;
         const GpuPassFilmView* passFilm;
+
+        bool operator==(const View&) const = default;
     };
 
     View GetView() {
@@ -1592,6 +1604,14 @@ struct FilmBuffer {
                 bounceCtrl,
                 passBuffers.DeviceView()};
     }
+};
+
+enum ClosureQueueCounterIdx : uint32_t {
+    kClosureCounterTotal = 0u,
+    kClosureCounterBucketMask = 1u,
+    kClosureCounterMatteEnd = 2u,
+    kClosureCounterGlossyEnd = 3u,
+    kClosureCounterCount = 4u,
 };
 
 struct BounceQueueCounters {
