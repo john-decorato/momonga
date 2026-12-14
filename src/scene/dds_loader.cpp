@@ -1,10 +1,12 @@
 #include "scene/dds_loader.hpp"
+
 #include "core/io_utils.hpp"
+#include "scene/texture_format_utils.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <vector>
 
 namespace pbrt {
@@ -23,33 +25,9 @@ constexpr uint32_t kDx10MiscTextureCube = 0x00000004u;
 
 constexpr uint32_t MakeFourCC(char a, char b, char c, char d) {
     return static_cast<uint32_t>(static_cast<uint8_t>(a)) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
-}
-
-uint32_t ReadU32(const uint8_t* p) {
-    uint32_t v = 0;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-uint16_t ReadU16(const uint8_t* p) {
-    uint16_t v = 0;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-int16_t ReadI16(const uint8_t* p) {
-    int16_t v = 0;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
-}
-
-float ReadF32(const uint8_t* p) {
-    float v = 0.0f;
-    std::memcpy(&v, p, sizeof(v));
-    return v;
+           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8u) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16u) |
+           (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24u);
 }
 
 float DecodeUnsignedSmallFloat(uint32_t val, uint32_t mantBits) {
@@ -134,270 +112,149 @@ enum class DxgiFormat : uint8_t {
     kBC7UnormSrgb = 99u,
 };
 
-enum class UncompressedPixelKind : uint8_t {
-    kNone = 0,
-    kRgba8 = 1,
-    kBgra8 = 2,
-    kRgb24 = 3,
-    kBgr24 = 4,
-    kRg8 = 5,
-    kR8 = 6,
-    kA8 = 7,
-    kL8A8 = 8,
-    kRgba8Snorm = 9,
-    kR16Unorm = 10,
-    kRg16Unorm = 11,
-    kRgba16Unorm = 12,
-    kRgba16Snorm = 13,
-    kR10G10B10A2Unorm = 14,
-    kR11G11B10Float = 15,
-    kR9G9B9E5SharedExp = 16,
-    kR16F = 17,
-    kRg16F = 18,
-    kRgba16F = 19,
-    kR32F = 20,
-    kRg32F = 21,
-    kRgb32F = 22,
-    kRgba32F = 23,
-};
+constexpr std::array<FormatTableEntry, 45u> kDxgiFormatTable = {{
+    {static_cast<uint32_t>(DxgiFormat::kBC1Typeless), CompressedTexFormat::kBC1,
+     CompressedTexFormat::kBC1SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC1Unorm), CompressedTexFormat::kBC1,
+     CompressedTexFormat::kBC1SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC1UnormSrgb), CompressedTexFormat::kBC1SRGB,
+     CompressedTexFormat::kBC1SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kForceSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC2Typeless), CompressedTexFormat::kBC2,
+     CompressedTexFormat::kBC2SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC2Unorm), CompressedTexFormat::kBC2,
+     CompressedTexFormat::kBC2SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC2UnormSrgb), CompressedTexFormat::kBC2SRGB,
+     CompressedTexFormat::kBC2SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kForceSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC3Typeless), CompressedTexFormat::kBC3,
+     CompressedTexFormat::kBC3SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC3Unorm), CompressedTexFormat::kBC3,
+     CompressedTexFormat::kBC3SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC3UnormSrgb), CompressedTexFormat::kBC3SRGB,
+     CompressedTexFormat::kBC3SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kForceSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC4Typeless), CompressedTexFormat::kBC4,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC4Unorm), CompressedTexFormat::kBC4,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC4Snorm), CompressedTexFormat::kBC4S,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC5Typeless), CompressedTexFormat::kBC5,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC5Unorm), CompressedTexFormat::kBC5,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC5Snorm), CompressedTexFormat::kBC5S,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC6HTypeless), CompressedTexFormat::kBC6H_UF16,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC6HUF16), CompressedTexFormat::kBC6H_UF16,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC6HSF16), CompressedTexFormat::kBC6H_SF16,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC7Typeless), CompressedTexFormat::kBC7,
+     CompressedTexFormat::kBC7SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC7Unorm), CompressedTexFormat::kBC7,
+     CompressedTexFormat::kBC7SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kBC7UnormSrgb), CompressedTexFormat::kBC7SRGB,
+     CompressedTexFormat::kBC7SRGB, UncompressedPixelKind::kNone, SrgbPolicy::kForceSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kR8G8B8A8Unorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRgba8, SrgbPolicy::kCallerSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kR8G8B8A8UnormSrgb), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRgba8, SrgbPolicy::kForceSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kR8G8B8A8Snorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRgba8Snorm, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kB8G8R8A8Unorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kBgra8, SrgbPolicy::kCallerSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kB8G8R8X8Unorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kBgra8, SrgbPolicy::kCallerSRGB, true},
+    {static_cast<uint32_t>(DxgiFormat::kB8G8R8A8UnormSrgb), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kBgra8, SrgbPolicy::kForceSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kB8G8R8X8UnormSrgb), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kBgra8, SrgbPolicy::kForceSRGB, true},
+    {static_cast<uint32_t>(DxgiFormat::kR8G8Unorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRg8, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR8Unorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kR8, SrgbPolicy::kCallerSRGB, false},
+    {static_cast<uint32_t>(DxgiFormat::kA8Unorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kA8, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR10G10B10A2Unorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kR10G10B10A2Unorm, SrgbPolicy::kCallerSRGB,
+     false},
+    {static_cast<uint32_t>(DxgiFormat::kR11G11B10Float), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kR11G11B10Float, SrgbPolicy::kLinear,
+     false},
+    {static_cast<uint32_t>(DxgiFormat::kR9G9B9E5SharedExp), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kR9G9B9E5SharedExp, SrgbPolicy::kLinear,
+     false},
+    {static_cast<uint32_t>(DxgiFormat::kR16Unorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kR16Unorm, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR16G16Unorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRg16Unorm, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR16G16B16A16Unorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRgba16Unorm, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR16G16B16A16Snorm), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRgba16Snorm, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR16Float), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kR16F, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR16G16Float), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRg16F, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR16G16B16A16Float), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRgba16F, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR32Float), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kR32F, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR32G32Float), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRg32F, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR32G32B32Float), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRgb32F, SrgbPolicy::kLinear, false},
+    {static_cast<uint32_t>(DxgiFormat::kR32G32B32A32Float), CompressedTexFormat::kNone,
+     CompressedTexFormat::kNone, UncompressedPixelKind::kRgba32F, SrgbPolicy::kLinear, false},
+}};
 
-struct DdsFormatMapping {
-    CompressedTexFormat bcFormat = CompressedTexFormat::kNone;
-    uint32_t blockBytes = 0;
-    uint32_t bytesPerPixel = 0;
-    bool isSRGB = false;
-    bool isHDR = false;
-    UncompressedPixelKind uncompressed = UncompressedPixelKind::kNone;
-};
-
-DdsFormatMapping MapDxgiFormat(uint32_t dxgi, bool callerSRGB, bool* outForceOpaqueAlpha) {
-    DdsFormatMapping m{};
-    *outForceOpaqueAlpha = false;
-    if (dxgi > 255u) {
-        return m;
-    }
-    switch (static_cast<DxgiFormat>(dxgi)) {
-    case DxgiFormat::kBC1Typeless:
-    case DxgiFormat::kBC1Unorm:
-        m.bcFormat = callerSRGB ? CompressedTexFormat::kBC1SRGB : CompressedTexFormat::kBC1;
-        m.blockBytes = 8;
-        m.isSRGB = callerSRGB;
-        break;
-    case DxgiFormat::kBC1UnormSrgb:
-        m.bcFormat = CompressedTexFormat::kBC1SRGB;
-        m.blockBytes = 8;
-        m.isSRGB = true;
-        break;
-    case DxgiFormat::kBC2Typeless:
-    case DxgiFormat::kBC2Unorm:
-        m.bcFormat = callerSRGB ? CompressedTexFormat::kBC2SRGB : CompressedTexFormat::kBC2;
-        m.blockBytes = 16;
-        m.isSRGB = callerSRGB;
-        break;
-    case DxgiFormat::kBC2UnormSrgb:
-        m.bcFormat = CompressedTexFormat::kBC2SRGB;
-        m.blockBytes = 16;
-        m.isSRGB = true;
-        break;
-    case DxgiFormat::kBC3Typeless:
-    case DxgiFormat::kBC3Unorm:
-        m.bcFormat = callerSRGB ? CompressedTexFormat::kBC3SRGB : CompressedTexFormat::kBC3;
-        m.blockBytes = 16;
-        m.isSRGB = callerSRGB;
-        break;
-    case DxgiFormat::kBC3UnormSrgb:
-        m.bcFormat = CompressedTexFormat::kBC3SRGB;
-        m.blockBytes = 16;
-        m.isSRGB = true;
-        break;
-    case DxgiFormat::kBC4Typeless:
-    case DxgiFormat::kBC4Unorm:
-        m.bcFormat = CompressedTexFormat::kBC4;
-        m.blockBytes = 8;
-        break;
-    case DxgiFormat::kBC4Snorm:
-        m.bcFormat = CompressedTexFormat::kBC4S;
-        m.blockBytes = 8;
-        break;
-    case DxgiFormat::kBC5Typeless:
-    case DxgiFormat::kBC5Unorm:
-        m.bcFormat = CompressedTexFormat::kBC5;
-        m.blockBytes = 16;
-        break;
-    case DxgiFormat::kBC5Snorm:
-        m.bcFormat = CompressedTexFormat::kBC5S;
-        m.blockBytes = 16;
-        break;
-    case DxgiFormat::kBC6HTypeless:
-    case DxgiFormat::kBC6HUF16:
-        m.bcFormat = CompressedTexFormat::kBC6H_UF16;
-        m.blockBytes = 16;
-        m.isHDR = true;
-        break;
-    case DxgiFormat::kBC6HSF16:
-        m.bcFormat = CompressedTexFormat::kBC6H_SF16;
-        m.blockBytes = 16;
-        m.isHDR = true;
-        break;
-    case DxgiFormat::kBC7Typeless:
-    case DxgiFormat::kBC7Unorm:
-        m.bcFormat = callerSRGB ? CompressedTexFormat::kBC7SRGB : CompressedTexFormat::kBC7;
-        m.blockBytes = 16;
-        m.isSRGB = callerSRGB;
-        break;
-    case DxgiFormat::kBC7UnormSrgb:
-        m.bcFormat = CompressedTexFormat::kBC7SRGB;
-        m.blockBytes = 16;
-        m.isSRGB = true;
-        break;
-    case DxgiFormat::kR8G8B8A8Unorm:
-        m.uncompressed = UncompressedPixelKind::kRgba8;
-        m.bytesPerPixel = 4;
-        m.isSRGB = callerSRGB;
-        break;
-    case DxgiFormat::kR8G8B8A8UnormSrgb:
-        m.uncompressed = UncompressedPixelKind::kRgba8;
-        m.bytesPerPixel = 4;
-        m.isSRGB = true;
-        break;
-    case DxgiFormat::kR8G8B8A8Snorm:
-        m.uncompressed = UncompressedPixelKind::kRgba8Snorm;
-        m.bytesPerPixel = 4;
-        break;
-    case DxgiFormat::kB8G8R8A8Unorm:
-        m.uncompressed = UncompressedPixelKind::kBgra8;
-        m.bytesPerPixel = 4;
-        m.isSRGB = callerSRGB;
-        break;
-    case DxgiFormat::kB8G8R8X8Unorm:
-        m.uncompressed = UncompressedPixelKind::kBgra8;
-        m.bytesPerPixel = 4;
-        m.isSRGB = callerSRGB;
-        *outForceOpaqueAlpha = true;
-        break;
-    case DxgiFormat::kB8G8R8A8UnormSrgb:
-        m.uncompressed = UncompressedPixelKind::kBgra8;
-        m.bytesPerPixel = 4;
-        m.isSRGB = true;
-        break;
-    case DxgiFormat::kB8G8R8X8UnormSrgb:
-        m.uncompressed = UncompressedPixelKind::kBgra8;
-        m.bytesPerPixel = 4;
-        m.isSRGB = true;
-        *outForceOpaqueAlpha = true;
-        break;
-    case DxgiFormat::kR8G8Unorm:
-        m.uncompressed = UncompressedPixelKind::kRg8;
-        m.bytesPerPixel = 2;
-        break;
-    case DxgiFormat::kR8Unorm:
-        m.uncompressed = UncompressedPixelKind::kR8;
-        m.bytesPerPixel = 1;
-        m.isSRGB = callerSRGB;
-        break;
-    case DxgiFormat::kA8Unorm:
-        m.uncompressed = UncompressedPixelKind::kA8;
-        m.bytesPerPixel = 1;
-        break;
-    case DxgiFormat::kR10G10B10A2Unorm:
-        m.uncompressed = UncompressedPixelKind::kR10G10B10A2Unorm;
-        m.bytesPerPixel = 4;
-        m.isSRGB = callerSRGB;
-        break;
-    case DxgiFormat::kR11G11B10Float:
-        m.uncompressed = UncompressedPixelKind::kR11G11B10Float;
-        m.bytesPerPixel = 4;
-        m.isHDR = true;
-        break;
-    case DxgiFormat::kR9G9B9E5SharedExp:
-        m.uncompressed = UncompressedPixelKind::kR9G9B9E5SharedExp;
-        m.bytesPerPixel = 4;
-        m.isHDR = true;
-        break;
-    case DxgiFormat::kR16Unorm:
-        m.uncompressed = UncompressedPixelKind::kR16Unorm;
-        m.bytesPerPixel = 2;
-        break;
-    case DxgiFormat::kR16G16Unorm:
-        m.uncompressed = UncompressedPixelKind::kRg16Unorm;
-        m.bytesPerPixel = 4;
-        break;
-    case DxgiFormat::kR16G16B16A16Unorm:
-        m.uncompressed = UncompressedPixelKind::kRgba16Unorm;
-        m.bytesPerPixel = 8;
-        break;
-    case DxgiFormat::kR16G16B16A16Snorm:
-        m.uncompressed = UncompressedPixelKind::kRgba16Snorm;
-        m.bytesPerPixel = 8;
-        break;
-    case DxgiFormat::kR16Float:
-        m.uncompressed = UncompressedPixelKind::kR16F;
-        m.bytesPerPixel = 2;
-        m.isHDR = true;
-        break;
-    case DxgiFormat::kR16G16Float:
-        m.uncompressed = UncompressedPixelKind::kRg16F;
-        m.bytesPerPixel = 4;
-        m.isHDR = true;
-        break;
-    case DxgiFormat::kR16G16B16A16Float:
-        m.uncompressed = UncompressedPixelKind::kRgba16F;
-        m.bytesPerPixel = 8;
-        m.isHDR = true;
-        break;
-    case DxgiFormat::kR32Float:
-        m.uncompressed = UncompressedPixelKind::kR32F;
-        m.bytesPerPixel = 4;
-        m.isHDR = true;
-        break;
-    case DxgiFormat::kR32G32Float:
-        m.uncompressed = UncompressedPixelKind::kRg32F;
-        m.bytesPerPixel = 8;
-        m.isHDR = true;
-        break;
-    case DxgiFormat::kR32G32B32Float:
-        m.uncompressed = UncompressedPixelKind::kRgb32F;
-        m.bytesPerPixel = 12;
-        m.isHDR = true;
-        break;
-    case DxgiFormat::kR32G32B32A32Float:
-        m.uncompressed = UncompressedPixelKind::kRgba32F;
-        m.bytesPerPixel = 16;
-        m.isHDR = true;
-        break;
-    default:
-        break;
-    }
-    return m;
-}
-
-bool UsesRgba8Storage(UncompressedPixelKind kind) {
-    switch (kind) {
-    case UncompressedPixelKind::kRgba8:
-    case UncompressedPixelKind::kBgra8:
-    case UncompressedPixelKind::kRgb24:
-    case UncompressedPixelKind::kBgr24:
-    case UncompressedPixelKind::kRg8:
-    case UncompressedPixelKind::kR8:
-    case UncompressedPixelKind::kA8:
-    case UncompressedPixelKind::kL8A8:
-        return true;
-    default:
-        return false;
-    }
-}
+constexpr std::array<FormatTableEntry, 19u> kLegacyFourCcTable = {{
+    {MakeFourCC('D', 'X', 'T', '1'), CompressedTexFormat::kBC1, CompressedTexFormat::kBC1SRGB,
+     UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {MakeFourCC('D', 'X', 'T', '2'), CompressedTexFormat::kBC2, CompressedTexFormat::kBC2SRGB,
+     UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {MakeFourCC('D', 'X', 'T', '3'), CompressedTexFormat::kBC2, CompressedTexFormat::kBC2SRGB,
+     UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {MakeFourCC('D', 'X', 'T', '4'), CompressedTexFormat::kBC3, CompressedTexFormat::kBC3SRGB,
+     UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {MakeFourCC('D', 'X', 'T', '5'), CompressedTexFormat::kBC3, CompressedTexFormat::kBC3SRGB,
+     UncompressedPixelKind::kNone, SrgbPolicy::kCallerSRGB, false},
+    {MakeFourCC('A', 'T', 'I', '1'), CompressedTexFormat::kBC4, CompressedTexFormat::kNone,
+     UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {MakeFourCC('B', 'C', '4', 'U'), CompressedTexFormat::kBC4, CompressedTexFormat::kNone,
+     UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {MakeFourCC('B', 'C', '4', 'S'), CompressedTexFormat::kBC4S, CompressedTexFormat::kNone,
+     UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {MakeFourCC('A', 'T', 'I', '2'), CompressedTexFormat::kBC5, CompressedTexFormat::kNone,
+     UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {MakeFourCC('B', 'C', '5', 'U'), CompressedTexFormat::kBC5, CompressedTexFormat::kNone,
+     UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {MakeFourCC('B', 'C', '5', 'S'), CompressedTexFormat::kBC5S, CompressedTexFormat::kNone,
+     UncompressedPixelKind::kNone, SrgbPolicy::kLinear, false},
+    {36u, CompressedTexFormat::kNone, CompressedTexFormat::kNone,
+     UncompressedPixelKind::kRgba16Unorm, SrgbPolicy::kLinear, false},
+    {110u, CompressedTexFormat::kNone, CompressedTexFormat::kNone,
+     UncompressedPixelKind::kRgba16Snorm, SrgbPolicy::kLinear, false},
+    {111u, CompressedTexFormat::kNone, CompressedTexFormat::kNone, UncompressedPixelKind::kR16F,
+     SrgbPolicy::kLinear, false},
+    {112u, CompressedTexFormat::kNone, CompressedTexFormat::kNone, UncompressedPixelKind::kRg16F,
+     SrgbPolicy::kLinear, false},
+    {113u, CompressedTexFormat::kNone, CompressedTexFormat::kNone, UncompressedPixelKind::kRgba16F,
+     SrgbPolicy::kLinear, false},
+    {114u, CompressedTexFormat::kNone, CompressedTexFormat::kNone, UncompressedPixelKind::kR32F,
+     SrgbPolicy::kLinear, false},
+    {115u, CompressedTexFormat::kNone, CompressedTexFormat::kNone, UncompressedPixelKind::kRg32F,
+     SrgbPolicy::kLinear, false},
+    {116u, CompressedTexFormat::kNone, CompressedTexFormat::kNone, UncompressedPixelKind::kRgba32F,
+     SrgbPolicy::kLinear, false},
+}};
 
 void DecodeUncompressedSliceToRgba8(const uint8_t* src, size_t pixelCount,
                                     UncompressedPixelKind kind, bool forceOpaqueAlpha,
                                     uint8_t* dst) {
-    for (size_t i = 0; i < pixelCount; ++i) {
-        const uint8_t* p =
-            src +
-            i * (kind == UncompressedPixelKind::kRgb24 || kind == UncompressedPixelKind::kBgr24 ? 3u
-                 : (kind == UncompressedPixelKind::kRg8 || kind == UncompressedPixelKind::kL8A8)
-                     ? 2u
-                 : (kind == UncompressedPixelKind::kR8 || kind == UncompressedPixelKind::kA8) ? 1u
-                                                                                              : 4u);
+    const uint32_t stride = GetUncompressedPixelMeta(kind).bytesPerPixel;
+    for (size_t i = 0u; i < pixelCount; ++i) {
+        const uint8_t* p = src + i * stride;
         uint8_t r = 0u;
         uint8_t g = 0u;
         uint8_t b = 0u;
@@ -455,63 +312,61 @@ void DecodeUncompressedSliceToRgba8(const uint8_t* src, size_t pixelCount,
 }
 
 void DecodeUncompressedSliceToLinear(const uint8_t* src, size_t pixelCount,
-                                     const DdsFormatMapping& fmt, float* dst) {
-    for (size_t i = 0; i < pixelCount; ++i) {
+                                     const TextureFormatMapping& fmt, float* dst) {
+    for (size_t i = 0u; i < pixelCount; ++i) {
         const uint8_t* p = src + i * fmt.bytesPerPixel;
         float r = 0.0f;
         float g = 0.0f;
         float b = 0.0f;
         float a = 1.0f;
-        switch (fmt.uncompressed) {
+        switch (fmt.pixelKind) {
         case UncompressedPixelKind::kRgba8Snorm:
-            r = std::max(-1.0f, static_cast<float>(static_cast<int8_t>(p[0])) / 127.0f);
-            g = std::max(-1.0f, static_cast<float>(static_cast<int8_t>(p[1])) / 127.0f);
-            b = std::max(-1.0f, static_cast<float>(static_cast<int8_t>(p[2])) / 127.0f);
-            a = std::max(-1.0f, static_cast<float>(static_cast<int8_t>(p[3])) / 127.0f);
+            r = Snorm8ToFloat(static_cast<int8_t>(p[0]));
+            g = Snorm8ToFloat(static_cast<int8_t>(p[1]));
+            b = Snorm8ToFloat(static_cast<int8_t>(p[2]));
+            a = Snorm8ToFloat(static_cast<int8_t>(p[3]));
             break;
         case UncompressedPixelKind::kR16Unorm:
-            r = static_cast<float>(ReadU16(p)) / 65535.0f;
+            r = Unorm16ToFloat(ReadU16Le(p));
             g = r;
             b = r;
             break;
         case UncompressedPixelKind::kRg16Unorm:
-            r = static_cast<float>(ReadU16(p + 0u)) / 65535.0f;
-            g = static_cast<float>(ReadU16(p + 2u)) / 65535.0f;
+            r = Unorm16ToFloat(ReadU16Le(p + 0u));
+            g = Unorm16ToFloat(ReadU16Le(p + 2u));
             break;
         case UncompressedPixelKind::kRgba16Unorm:
-            r = static_cast<float>(ReadU16(p + 0u)) / 65535.0f;
-            g = static_cast<float>(ReadU16(p + 2u)) / 65535.0f;
-            b = static_cast<float>(ReadU16(p + 4u)) / 65535.0f;
-            a = static_cast<float>(ReadU16(p + 6u)) / 65535.0f;
+            r = Unorm16ToFloat(ReadU16Le(p + 0u));
+            g = Unorm16ToFloat(ReadU16Le(p + 2u));
+            b = Unorm16ToFloat(ReadU16Le(p + 4u));
+            a = Unorm16ToFloat(ReadU16Le(p + 6u));
             break;
         case UncompressedPixelKind::kRgba16Snorm:
-            r = std::max(-1.0f, static_cast<float>(ReadI16(p + 0u)) / 32767.0f);
-            g = std::max(-1.0f, static_cast<float>(ReadI16(p + 2u)) / 32767.0f);
-            b = std::max(-1.0f, static_cast<float>(ReadI16(p + 4u)) / 32767.0f);
-            a = std::max(-1.0f, static_cast<float>(ReadI16(p + 6u)) / 32767.0f);
+            r = Snorm16ToFloat(ReadI16Le(p + 0u));
+            g = Snorm16ToFloat(ReadI16Le(p + 2u));
+            b = Snorm16ToFloat(ReadI16Le(p + 4u));
+            a = Snorm16ToFloat(ReadI16Le(p + 6u));
             break;
         case UncompressedPixelKind::kR10G10B10A2Unorm: {
-            const uint32_t w = ReadU32(p);
+            const uint32_t w = ReadU32Le(p);
             r = static_cast<float>(w & 0x3FFu) / 1023.0f;
             g = static_cast<float>((w >> 10u) & 0x3FFu) / 1023.0f;
             b = static_cast<float>((w >> 20u) & 0x3FFu) / 1023.0f;
             a = static_cast<float>((w >> 30u) & 0x3u) / 3.0f;
             if (fmt.isSRGB) {
-                r = SRGBToLinear(r);
-                g = SRGBToLinear(g);
-                b = SRGBToLinear(b);
+                ApplySrgbToLinearRgb(r, g, b);
             }
             break;
         }
         case UncompressedPixelKind::kR11G11B10Float: {
-            const uint32_t w = ReadU32(p);
+            const uint32_t w = ReadU32Le(p);
             r = DecodeUnsignedSmallFloat(w & 0x7FFu, 6u);
             g = DecodeUnsignedSmallFloat((w >> 11u) & 0x7FFu, 6u);
             b = DecodeUnsignedSmallFloat((w >> 22u) & 0x3FFu, 5u);
             break;
         }
         case UncompressedPixelKind::kR9G9B9E5SharedExp: {
-            const uint32_t w = ReadU32(p);
+            const uint32_t w = ReadU32Le(p);
             const uint32_t exp = (w >> 27u) & 0x1Fu;
             r = DecodeSharedExpChannel(w & 0x1FFu, exp);
             g = DecodeSharedExpChannel((w >> 9u) & 0x1FFu, exp);
@@ -519,39 +374,39 @@ void DecodeUncompressedSliceToLinear(const uint8_t* src, size_t pixelCount,
             break;
         }
         case UncompressedPixelKind::kR16F:
-            r = HalfToFloat(ReadU16(p));
+            r = HalfToFloat(ReadU16Le(p));
             g = r;
             b = r;
             break;
         case UncompressedPixelKind::kRg16F:
-            r = HalfToFloat(ReadU16(p + 0u));
-            g = HalfToFloat(ReadU16(p + 2u));
+            r = HalfToFloat(ReadU16Le(p + 0u));
+            g = HalfToFloat(ReadU16Le(p + 2u));
             break;
         case UncompressedPixelKind::kRgba16F:
-            r = HalfToFloat(ReadU16(p + 0u));
-            g = HalfToFloat(ReadU16(p + 2u));
-            b = HalfToFloat(ReadU16(p + 4u));
-            a = HalfToFloat(ReadU16(p + 6u));
+            r = HalfToFloat(ReadU16Le(p + 0u));
+            g = HalfToFloat(ReadU16Le(p + 2u));
+            b = HalfToFloat(ReadU16Le(p + 4u));
+            a = HalfToFloat(ReadU16Le(p + 6u));
             break;
         case UncompressedPixelKind::kR32F:
-            r = ReadF32(p);
+            r = ReadF32Le(p);
             g = r;
             b = r;
             break;
         case UncompressedPixelKind::kRg32F:
-            r = ReadF32(p + 0u);
-            g = ReadF32(p + 4u);
+            r = ReadF32Le(p + 0u);
+            g = ReadF32Le(p + 4u);
             break;
         case UncompressedPixelKind::kRgb32F:
-            r = ReadF32(p + 0u);
-            g = ReadF32(p + 4u);
-            b = ReadF32(p + 8u);
+            r = ReadF32Le(p + 0u);
+            g = ReadF32Le(p + 4u);
+            b = ReadF32Le(p + 8u);
             break;
         case UncompressedPixelKind::kRgba32F:
-            r = ReadF32(p + 0u);
-            g = ReadF32(p + 4u);
-            b = ReadF32(p + 8u);
-            a = ReadF32(p + 12u);
+            r = ReadF32Le(p + 0u);
+            g = ReadF32Le(p + 4u);
+            b = ReadF32Le(p + 8u);
+            a = ReadF32Le(p + 12u);
             break;
         default:
             break;
@@ -565,182 +420,112 @@ void DecodeUncompressedSliceToLinear(const uint8_t* src, size_t pixelCount,
 
 } // namespace
 
+void DecodeUncompressedTextureLayers(const uint8_t* src, uint32_t width, uint32_t height,
+                                     uint32_t totalLayers, size_t layerByteStride,
+                                     const TextureFormatMapping& fmt, HostTexture* out) {
+    const size_t pixelCount = static_cast<size_t>(width) * height;
+    if (GetUncompressedPixelMeta(fmt.pixelKind).usesRgba8Storage) {
+        out->rgba8.resize(static_cast<size_t>(totalLayers) * pixelCount * 4u);
+        for (uint32_t layer = 0u; layer < totalLayers; ++layer) {
+            const uint8_t* layerSrc = src + static_cast<size_t>(layer) * layerByteStride;
+            uint8_t* layerDst = out->rgba8.data() + static_cast<size_t>(layer) * pixelCount * 4u;
+            DecodeUncompressedSliceToRgba8(layerSrc, pixelCount, fmt.pixelKind,
+                                           fmt.forceOpaqueAlpha, layerDst);
+        }
+        return;
+    }
+    out->rgbaLinear.resize(static_cast<size_t>(totalLayers) * pixelCount * 4u);
+    if (fmt.pixelKind == UncompressedPixelKind::kR10G10B10A2Unorm && fmt.isSRGB) {
+        out->isSRGB = false;
+    }
+    for (uint32_t layer = 0u; layer < totalLayers; ++layer) {
+        const uint8_t* layerSrc = src + static_cast<size_t>(layer) * layerByteStride;
+        float* layerDst = out->rgbaLinear.data() + static_cast<size_t>(layer) * pixelCount * 4u;
+        DecodeUncompressedSliceToLinear(layerSrc, pixelCount, fmt, layerDst);
+    }
+}
+
 bool IsDdsMemory(const uint8_t* bytes, size_t byteLen) {
-    return bytes != nullptr && byteLen >= 128 && ReadU32(bytes) == kDdsMagic;
+    return bytes != nullptr && byteLen >= 128u && ReadU32Le(bytes) == kDdsMagic;
 }
 
 bool LoadDdsFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB, HostTexture* out) {
     if (out == nullptr || !IsDdsMemory(bytes, byteLen)) return false;
 
-    const uint8_t* hdr = bytes + 4;
-    uint32_t hdrSize = ReadU32(hdr + 0);
-    uint32_t flags = ReadU32(hdr + 4);
-    uint32_t height = ReadU32(hdr + 8);
-    uint32_t width = ReadU32(hdr + 12);
-    uint32_t mipCount = ((flags & kDdsdMipMapCount) != 0u) ? ReadU32(hdr + 24) : 1u;
-    uint32_t dwCaps2 = ReadU32(hdr + 108);
+    const uint8_t* hdr = bytes + 4u;
+    const uint32_t hdrSize = ReadU32Le(hdr + 0u);
+    const uint32_t flags = ReadU32Le(hdr + 4u);
+    const uint32_t height = ReadU32Le(hdr + 8u);
+    const uint32_t width = ReadU32Le(hdr + 12u);
+    uint32_t mipCount = ((flags & kDdsdMipMapCount) != 0u) ? ReadU32Le(hdr + 24u) : 1u;
+    const uint32_t dwCaps2 = ReadU32Le(hdr + 108u);
     if (hdrSize != 124u || width == 0u || height == 0u || width > 65536u || height > 65536u) {
         return false;
     }
-    mipCount = std::max(1u, std::min(mipCount, 32u));
+    mipCount = std::clamp(mipCount, 1u, 32u);
 
-    const uint8_t* ddspf = hdr + 72;
-    uint32_t pfSize = ReadU32(ddspf + 0);
-    uint32_t pfFlags = ReadU32(ddspf + 4);
-    uint32_t pfFourCC = ReadU32(ddspf + 8);
-    uint32_t pfRgbBits = ReadU32(ddspf + 12);
-    uint32_t pfRMask = ReadU32(ddspf + 16);
-    uint32_t pfGMask = ReadU32(ddspf + 20);
-    uint32_t pfBMask = ReadU32(ddspf + 24);
-    uint32_t pfAMask = ReadU32(ddspf + 28);
+    const uint8_t* ddspf = hdr + 72u;
+    const uint32_t pfSize = ReadU32Le(ddspf + 0u);
+    const uint32_t pfFlags = ReadU32Le(ddspf + 4u);
+    const uint32_t pfFourCC = ReadU32Le(ddspf + 8u);
+    const uint32_t pfRgbBits = ReadU32Le(ddspf + 12u);
+    const uint32_t pfRMask = ReadU32Le(ddspf + 16u);
+    const uint32_t pfGMask = ReadU32Le(ddspf + 20u);
+    const uint32_t pfBMask = ReadU32Le(ddspf + 24u);
+    const uint32_t pfAMask = ReadU32Le(ddspf + 28u);
     if (pfSize != 32u) return false;
 
     size_t payloadOffset = 128u;
-    DdsFormatMapping fmt{};
-    bool forceOpaqueAlpha = false;
+    TextureFormatMapping fmt{};
     bool isCubemap = (dwCaps2 & kDdsCaps2Cubemap) != 0u;
     uint32_t totalLayers = isCubemap ? 6u : 1u;
 
     if ((pfFlags & kDdpfFourCC) != 0u) {
         if (pfFourCC == MakeFourCC('D', 'X', '1', '0')) {
             if (byteLen < 148u) return false;
-            const uint8_t* dx10 = bytes + 128;
-            uint32_t dxgiFormat = ReadU32(dx10 + 0);
-            uint32_t resourceDimension = ReadU32(dx10 + 4);
-            uint32_t miscFlag = ReadU32(dx10 + 8);
-            uint32_t arraySize = ReadU32(dx10 + 12);
+            const uint8_t* dx10 = bytes + 128u;
+            const uint32_t dxgiFormat = ReadU32Le(dx10 + 0u);
+            const uint32_t resourceDimension = ReadU32Le(dx10 + 4u);
+            const uint32_t miscFlag = ReadU32Le(dx10 + 8u);
+            const uint32_t arraySize = ReadU32Le(dx10 + 12u);
             if (resourceDimension != 0u && resourceDimension != 3u) {
                 return false;
             }
             payloadOffset = 148u;
-            fmt = MapDxgiFormat(dxgiFormat, isSRGB, &forceOpaqueAlpha);
+            fmt = ResolveFormatTable(kDxgiFormatTable.data(), kDxgiFormatTable.size(), dxgiFormat,
+                                     isSRGB);
             isCubemap = (miscFlag & kDx10MiscTextureCube) != 0u;
             const uint32_t effArray = std::max(1u, arraySize);
             if (effArray > 65536u) return false;
             totalLayers = isCubemap ? (effArray * 6u) : effArray;
-        } else if (pfFourCC == MakeFourCC('D', 'X', 'T', '1')) {
-            fmt.bcFormat = isSRGB ? CompressedTexFormat::kBC1SRGB : CompressedTexFormat::kBC1;
-            fmt.blockBytes = 8;
-            fmt.isSRGB = isSRGB;
-        } else if (pfFourCC == MakeFourCC('D', 'X', 'T', '2') ||
-                   pfFourCC == MakeFourCC('D', 'X', 'T', '3')) {
-            fmt.bcFormat = isSRGB ? CompressedTexFormat::kBC2SRGB : CompressedTexFormat::kBC2;
-            fmt.blockBytes = 16;
-            fmt.isSRGB = isSRGB;
-        } else if (pfFourCC == MakeFourCC('D', 'X', 'T', '4') ||
-                   pfFourCC == MakeFourCC('D', 'X', 'T', '5')) {
-            fmt.bcFormat = isSRGB ? CompressedTexFormat::kBC3SRGB : CompressedTexFormat::kBC3;
-            fmt.blockBytes = 16;
-            fmt.isSRGB = isSRGB;
-        } else if (pfFourCC == MakeFourCC('A', 'T', 'I', '1') ||
-                   pfFourCC == MakeFourCC('B', 'C', '4', 'U')) {
-            fmt.bcFormat = CompressedTexFormat::kBC4;
-            fmt.blockBytes = 8;
-        } else if (pfFourCC == MakeFourCC('B', 'C', '4', 'S')) {
-            fmt.bcFormat = CompressedTexFormat::kBC4S;
-            fmt.blockBytes = 8;
-        } else if (pfFourCC == MakeFourCC('A', 'T', 'I', '2') ||
-                   pfFourCC == MakeFourCC('B', 'C', '5', 'U')) {
-            fmt.bcFormat = CompressedTexFormat::kBC5;
-            fmt.blockBytes = 16;
-        } else if (pfFourCC == MakeFourCC('B', 'C', '5', 'S')) {
-            fmt.bcFormat = CompressedTexFormat::kBC5S;
-            fmt.blockBytes = 16;
-        } else if (pfFourCC <= 255u) {
-            enum class D3dFormat : uint8_t {
-                kA16B16G16R16 = 36u,
-                kQ16W16V16U16 = 110u,
-                kR16F = 111u,
-                kG16R16F = 112u,
-                kA16B16G16R16F = 113u,
-                kR32F = 114u,
-                kG32R32F = 115u,
-                kA32B32G32R32F = 116u,
-            };
-            switch (static_cast<D3dFormat>(pfFourCC)) {
-            case D3dFormat::kA16B16G16R16:
-                fmt.uncompressed = UncompressedPixelKind::kRgba16Unorm;
-                fmt.bytesPerPixel = 8;
-                break;
-            case D3dFormat::kQ16W16V16U16:
-                fmt.uncompressed = UncompressedPixelKind::kRgba16Snorm;
-                fmt.bytesPerPixel = 8;
-                break;
-            case D3dFormat::kR16F:
-                fmt.uncompressed = UncompressedPixelKind::kR16F;
-                fmt.bytesPerPixel = 2;
-                fmt.isHDR = true;
-                break;
-            case D3dFormat::kG16R16F:
-                fmt.uncompressed = UncompressedPixelKind::kRg16F;
-                fmt.bytesPerPixel = 4;
-                fmt.isHDR = true;
-                break;
-            case D3dFormat::kA16B16G16R16F:
-                fmt.uncompressed = UncompressedPixelKind::kRgba16F;
-                fmt.bytesPerPixel = 8;
-                fmt.isHDR = true;
-                break;
-            case D3dFormat::kR32F:
-                fmt.uncompressed = UncompressedPixelKind::kR32F;
-                fmt.bytesPerPixel = 4;
-                fmt.isHDR = true;
-                break;
-            case D3dFormat::kG32R32F:
-                fmt.uncompressed = UncompressedPixelKind::kRg32F;
-                fmt.bytesPerPixel = 8;
-                fmt.isHDR = true;
-                break;
-            case D3dFormat::kA32B32G32R32F:
-                fmt.uncompressed = UncompressedPixelKind::kRgba32F;
-                fmt.bytesPerPixel = 16;
-                fmt.isHDR = true;
-                break;
-            default:
-                break;
-            }
+        } else {
+            fmt = ResolveFormatTable(kLegacyFourCcTable.data(), kLegacyFourCcTable.size(), pfFourCC,
+                                     isSRGB);
         }
     } else if ((pfFlags & kDdpfRgb) != 0u && pfRgbBits == 32u) {
         if (pfRMask == 0x000000FFu && pfGMask == 0x0000FF00u && pfBMask == 0x00FF0000u) {
-            fmt.uncompressed = UncompressedPixelKind::kRgba8;
-            fmt.bytesPerPixel = 4;
-            fmt.isSRGB = isSRGB;
-            forceOpaqueAlpha = (pfAMask == 0u);
+            fmt = MakeUncompressedMapping(UncompressedPixelKind::kRgba8, isSRGB, pfAMask == 0u);
         } else if (pfRMask == 0x00FF0000u && pfGMask == 0x0000FF00u && pfBMask == 0x000000FFu) {
-            fmt.uncompressed = UncompressedPixelKind::kBgra8;
-            fmt.bytesPerPixel = 4;
-            fmt.isSRGB = isSRGB;
-            forceOpaqueAlpha = (pfAMask == 0u);
+            fmt = MakeUncompressedMapping(UncompressedPixelKind::kBgra8, isSRGB, pfAMask == 0u);
         }
     } else if ((pfFlags & kDdpfRgb) != 0u && pfRgbBits == 24u) {
         if (pfRMask == 0x000000FFu && pfGMask == 0x0000FF00u && pfBMask == 0x00FF0000u) {
-            fmt.uncompressed = UncompressedPixelKind::kRgb24;
-            fmt.bytesPerPixel = 3;
-            fmt.isSRGB = isSRGB;
+            fmt = MakeUncompressedMapping(UncompressedPixelKind::kRgb24, isSRGB);
         } else if (pfRMask == 0x00FF0000u && pfGMask == 0x0000FF00u && pfBMask == 0x000000FFu) {
-            fmt.uncompressed = UncompressedPixelKind::kBgr24;
-            fmt.bytesPerPixel = 3;
-            fmt.isSRGB = isSRGB;
+            fmt = MakeUncompressedMapping(UncompressedPixelKind::kBgr24, isSRGB);
         }
     } else if ((pfFlags & kDdpfLuminance) != 0u && pfRgbBits == 8u) {
-        fmt.uncompressed = UncompressedPixelKind::kR8;
-        fmt.bytesPerPixel = 1;
-        fmt.isSRGB = isSRGB;
+        fmt = MakeUncompressedMapping(UncompressedPixelKind::kR8, isSRGB);
     } else if ((pfFlags & kDdpfLuminance) != 0u && (pfFlags & kDdpfAlphaPixels) != 0u &&
                pfRgbBits == 16u) {
-        fmt.uncompressed = UncompressedPixelKind::kL8A8;
-        fmt.bytesPerPixel = 2;
-        fmt.isSRGB = isSRGB;
+        fmt = MakeUncompressedMapping(UncompressedPixelKind::kL8A8, isSRGB);
     } else if ((pfFlags & kDdpfLuminance) != 0u && pfRgbBits == 16u && pfRMask == 0xFFFFu) {
-        fmt.uncompressed = UncompressedPixelKind::kR16Unorm;
-        fmt.bytesPerPixel = 2;
+        fmt = MakeUncompressedMapping(UncompressedPixelKind::kR16Unorm);
     } else if ((pfFlags & kDdpfAlpha) != 0u && pfRgbBits == 8u) {
-        fmt.uncompressed = UncompressedPixelKind::kA8;
-        fmt.bytesPerPixel = 1;
+        fmt = MakeUncompressedMapping(UncompressedPixelKind::kA8);
     }
 
-    if (fmt.bcFormat == CompressedTexFormat::kNone &&
-        fmt.uncompressed == UncompressedPixelKind::kNone) {
+    if (!fmt.Valid()) {
         return false;
     }
 
@@ -754,15 +539,13 @@ bool LoadDdsFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB, HostTe
 
     if (fmt.bcFormat != CompressedTexFormat::kNone) {
         out->bcFormat = fmt.bcFormat;
-        size_t cur = 0;
+        size_t cur = 0u;
         const size_t totalAvailable = byteLen - payloadOffset;
-        for (uint32_t layer = 0; layer < totalLayers; ++layer) {
-            for (uint32_t m = 0; m < mipCount; ++m) {
-                uint32_t mw = std::max(1u, width >> m);
-                uint32_t mh = std::max(1u, height >> m);
-                uint32_t bw = std::max(1u, (mw + 3u) / 4u);
-                uint32_t bh = std::max(1u, (mh + 3u) / 4u);
-                size_t sliceBytes = static_cast<size_t>(bw) * bh * fmt.blockBytes;
+        for (uint32_t layer = 0u; layer < totalLayers; ++layer) {
+            for (uint32_t m = 0u; m < mipCount; ++m) {
+                const uint32_t mw = MipDim(width, m);
+                const uint32_t mh = MipDim(height, m);
+                const size_t sliceBytes = BlockSliceBytes(mw, mh, fmt.blockBytes);
                 if (cur + sliceBytes > totalAvailable) {
                     if (totalLayers == 1u && m > 0u) {
                         break;
@@ -784,10 +567,9 @@ bool LoadDdsFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB, HostTe
     size_t layerByteStride = pixelCount * fmt.bytesPerPixel;
     if (totalLayers > 1u) {
         layerByteStride = 0u;
-        for (uint32_t m = 0; m < mipCount; ++m) {
-            const uint32_t mw = std::max(1u, width >> m);
-            const uint32_t mh = std::max(1u, height >> m);
-            layerByteStride += static_cast<size_t>(mw) * mh * fmt.bytesPerPixel;
+        for (uint32_t m = 0u; m < mipCount; ++m) {
+            layerByteStride +=
+                static_cast<size_t>(MipDim(width, m)) * MipDim(height, m) * fmt.bytesPerPixel;
         }
     }
     if (avail < static_cast<size_t>(totalLayers) * layerByteStride ||
@@ -795,26 +577,7 @@ bool LoadDdsFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB, HostTe
         return false;
     }
 
-    if (UsesRgba8Storage(fmt.uncompressed)) {
-        out->rgba8.resize(static_cast<size_t>(totalLayers) * pixelCount * 4u);
-        for (uint32_t layer = 0; layer < totalLayers; ++layer) {
-            const uint8_t* layerSrc = src + static_cast<size_t>(layer) * layerByteStride;
-            uint8_t* layerDst = out->rgba8.data() + static_cast<size_t>(layer) * pixelCount * 4u;
-            DecodeUncompressedSliceToRgba8(layerSrc, pixelCount, fmt.uncompressed, forceOpaqueAlpha,
-                                           layerDst);
-        }
-        return true;
-    }
-
-    out->rgbaLinear.resize(static_cast<size_t>(totalLayers) * pixelCount * 4u);
-    if (fmt.uncompressed == UncompressedPixelKind::kR10G10B10A2Unorm && fmt.isSRGB) {
-        out->isSRGB = false;
-    }
-    for (uint32_t layer = 0; layer < totalLayers; ++layer) {
-        const uint8_t* layerSrc = src + static_cast<size_t>(layer) * layerByteStride;
-        float* layerDst = out->rgbaLinear.data() + static_cast<size_t>(layer) * pixelCount * 4u;
-        DecodeUncompressedSliceToLinear(layerSrc, pixelCount, fmt, layerDst);
-    }
+    DecodeUncompressedTextureLayers(src, width, height, totalLayers, layerByteStride, fmt, out);
     return true;
 }
 
@@ -838,9 +601,9 @@ void UnpackRgb565(uint16_t c, float outRgb[3]) {
 }
 
 Vec4f DecodeBc1Block(const uint8_t* blk, uint32_t pIdx, bool forceOpaque4Color, bool isSRGB) {
-    uint16_t c0 = ReadU16(blk);
-    uint16_t c1 = ReadU16(blk + 2);
-    uint32_t bits = ReadU32(blk + 4);
+    uint16_t c0 = ReadU16Le(blk);
+    uint16_t c1 = ReadU16Le(blk + 2);
+    uint32_t bits = ReadU32Le(blk + 4);
     uint32_t code = (bits >> (pIdx * 2u)) & 3u;
 
     float rgb0[3]{};
@@ -874,9 +637,7 @@ Vec4f DecodeBc1Block(const uint8_t* blk, uint32_t pIdx, bool forceOpaque4Color, 
         }
     }
     if (isSRGB) {
-        res.x = SRGBToLinear(res.x);
-        res.y = SRGBToLinear(res.y);
-        res.z = SRGBToLinear(res.z);
+        ApplySrgbToLinearRgb(res);
     }
     return res;
 }
@@ -1594,12 +1355,10 @@ Vec4f DecodeBc7Block(const uint8_t* blk, uint32_t pIdx, bool isSRGB) {
         std::swap(b, a);
     }
 
-    Vec4f res{static_cast<float>(r) / 255.0f, static_cast<float>(g) / 255.0f,
-              static_cast<float>(b) / 255.0f, static_cast<float>(a) / 255.0f};
+    Vec4f res{Unorm8ToFloat(static_cast<uint8_t>(r)), Unorm8ToFloat(static_cast<uint8_t>(g)),
+              Unorm8ToFloat(static_cast<uint8_t>(b)), Unorm8ToFloat(static_cast<uint8_t>(a))};
     if (isSRGB) {
-        res.x = SRGBToLinear(res.x);
-        res.y = SRGBToLinear(res.y);
-        res.z = SRGBToLinear(res.z);
+        ApplySrgbToLinearRgb(res);
     }
     return res;
 }
@@ -1607,38 +1366,7 @@ Vec4f DecodeBc7Block(const uint8_t* blk, uint32_t pIdx, bool isSRGB) {
 } // namespace
 
 uint32_t CompressedTexFormatToDxgi(CompressedTexFormat fmt) {
-    switch (fmt) {
-    case CompressedTexFormat::kBC1:
-        return static_cast<uint32_t>(DxgiFormat::kBC1Unorm);
-    case CompressedTexFormat::kBC1SRGB:
-        return static_cast<uint32_t>(DxgiFormat::kBC1UnormSrgb);
-    case CompressedTexFormat::kBC2:
-        return static_cast<uint32_t>(DxgiFormat::kBC2Unorm);
-    case CompressedTexFormat::kBC2SRGB:
-        return static_cast<uint32_t>(DxgiFormat::kBC2UnormSrgb);
-    case CompressedTexFormat::kBC3:
-        return static_cast<uint32_t>(DxgiFormat::kBC3Unorm);
-    case CompressedTexFormat::kBC3SRGB:
-        return static_cast<uint32_t>(DxgiFormat::kBC3UnormSrgb);
-    case CompressedTexFormat::kBC4:
-        return static_cast<uint32_t>(DxgiFormat::kBC4Unorm);
-    case CompressedTexFormat::kBC4S:
-        return static_cast<uint32_t>(DxgiFormat::kBC4Snorm);
-    case CompressedTexFormat::kBC5:
-        return static_cast<uint32_t>(DxgiFormat::kBC5Unorm);
-    case CompressedTexFormat::kBC5S:
-        return static_cast<uint32_t>(DxgiFormat::kBC5Snorm);
-    case CompressedTexFormat::kBC6H_UF16:
-        return static_cast<uint32_t>(DxgiFormat::kBC6HUF16);
-    case CompressedTexFormat::kBC6H_SF16:
-        return static_cast<uint32_t>(DxgiFormat::kBC6HSF16);
-    case CompressedTexFormat::kBC7:
-        return static_cast<uint32_t>(DxgiFormat::kBC7Unorm);
-    case CompressedTexFormat::kBC7SRGB:
-        return static_cast<uint32_t>(DxgiFormat::kBC7UnormSrgb);
-    default:
-        return static_cast<uint32_t>(DxgiFormat::kUnknown);
-    }
+    return GetCompressedFormatInfo(fmt).dxgiFormat;
 }
 
 bool DecodeBCnTexel(uint32_t dxgiFormat, const uint8_t* mipData, uint32_t mipWidth,
@@ -1654,7 +1382,7 @@ bool DecodeBCnTexel(uint32_t dxgiFormat, const uint8_t* mipData, uint32_t mipWid
     uint32_t lx = cx & 3u;
     uint32_t ly = cy & 3u;
     uint32_t pIdx = ly * 4u + lx;
-    uint32_t blocksX = std::max(1u, (mipWidth + 3u) >> 2u);
+    uint32_t blocksX = BlockDim4(mipWidth);
     size_t blockIdx = static_cast<size_t>(by) * blocksX + bx;
 
     const auto fmt = static_cast<DxgiFormat>(dxgiFormat);
@@ -1670,7 +1398,7 @@ bool DecodeBCnTexel(uint32_t dxgiFormat, const uint8_t* mipData, uint32_t mipWid
     case DxgiFormat::kBC2UnormSrgb: {
         const uint8_t* blk = mipData + blockIdx * 16u;
         Vec4f c = DecodeBc1Block(blk + 8u, pIdx, true, fmt == DxgiFormat::kBC2UnormSrgb);
-        uint16_t rowA = ReadU16(blk + static_cast<size_t>(ly) * 2u);
+        uint16_t rowA = ReadU16Le(blk + static_cast<size_t>(ly) * 2u);
         uint32_t a4 = (static_cast<uint32_t>(rowA) >> (lx * 4u)) & 0xFu;
         c.w = static_cast<float>(a4) / 15.0f;
         *outRgba = c;

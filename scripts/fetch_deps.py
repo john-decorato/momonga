@@ -33,7 +33,7 @@ IMGUI_URL = "https://github.com/ocornut/imgui/archive/refs/tags/v1.91.8.zip"
 STB_IMAGE_URL = "https://raw.githubusercontent.com/nothings/stb/master/stb_image.h"
 STB_IMAGE_WRITE_URL = "https://raw.githubusercontent.com/nothings/stb/master/stb_image_write.h"
 
-# Pinned standalone miniz (used by SavePNG16, vdb_reader, and TIFF/KTX2 ZLIB)
+# Pinned standalone miniz (used by SavePNG16, vdb_reader, and KTX2 ZLIB)
 MINIZ_H_URL = "https://raw.githubusercontent.com/syoyo/tinyexr/v1.0.8/deps/miniz/miniz.h"
 MINIZ_C_URL = "https://raw.githubusercontent.com/syoyo/tinyexr/v1.0.8/deps/miniz/miniz.c"
 
@@ -76,6 +76,10 @@ OPENVDB_URL = (
     f"https://github.com/AcademySoftwareFoundation/openvdb/archive/refs/tags/{OPENVDB_VERSION}.zip"
 )
 OPENVDB_SHA256 = "d53508b64e50eabd8c01fb62310f2d55a2ef00475972a6b14e69ec0a6d6d05d1"
+
+LIBTIFF_VERSION = "4.7.2"
+LIBTIFF_URL = f"https://download.osgeo.org/libtiff/tiff-{LIBTIFF_VERSION}.zip"
+LIBTIFF_SHA256 = "964f5556d97301a8ad63e792bac56b0387e3f5e65972d857fec5a059730dd24c"
 
 
 def sha256_file(path: Path) -> str:
@@ -525,6 +529,17 @@ def main() -> int:
         )
     else:
         print("[exists] third_party/nanovdb")
+
+    libtiff_dir = THIRD_PARTY / "libtiff"
+    if not (libtiff_dir / "CMakeLists.txt").exists():
+        libtiff_zip = download_file(
+            LIBTIFF_URL,
+            CACHE_DIR / f"tiff-{LIBTIFF_VERSION}.zip",
+            expected_sha256=LIBTIFF_SHA256,
+        )
+        extract_zip(libtiff_zip, libtiff_dir, flatten_single_root=True)
+    else:
+        print("[exists] third_party/libtiff")
 
     print("All dependencies ready.")
     return 0
