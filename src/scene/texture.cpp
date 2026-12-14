@@ -19,7 +19,6 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <type_traits>
 
 namespace pbrt {
 
@@ -73,6 +72,15 @@ void StoreRGBA8(const uint8_t* pixels, int w, int h, bool isSRGB, HostTexture* o
     out->isHDR = false;
     size_t byteCount = static_cast<size_t>(w) * h * 4;
     out->rgba8.assign(pixels, pixels + byteCount);
+}
+
+void StoreRGBAHdr(uint32_t w, uint32_t h, std::vector<float>&& rgba, HostTexture* out) {
+    *out = HostTexture{};
+    out->width = w;
+    out->height = h;
+    out->isSRGB = false;
+    out->isHDR = true;
+    out->rgbaLinear = std::move(rgba);
 }
 
 template <typename ReadFn, typename WriteFn>
@@ -474,6 +482,221 @@ std::string HashTextureMemoryKey(const uint8_t* bytes, size_t byteLen) {
     return std::string(buf);
 }
 
+int32_t AppendLoadedTexture(HostTexture&& tex, std::vector<HostTexture>* outTextures,
+                            TextureWrap wrapU, TextureWrap effWrapV, TextureFilter filter,
+                            TextureMipMode mipMode) {
+    tex.wrap = wrapU;
+    tex.wrapV = effWrapV;
+    tex.filter = filter;
+    tex.mipMode = mipMode;
+    const int32_t id = static_cast<int32_t>(outTextures->size());
+    outTextures->push_back(std::move(tex));
+    return id;
+}
+
+template <typename ProducerFn>
+int32_t
+LoadOrCacheTextureId(std::unordered_map<SceneTextureKey, int32_t, SceneTextureKeyHash>& cache,
+                     std::string canonicalId, bool isSRGB, TextureWrap wrapU, TextureWrap wrapV,
+                     TextureFilter filter, TextureMipMode mipMode, ProducerFn&& produceId) {
+    const TextureWrap effWrapV = ResolveWrapV(wrapU, wrapV);
+    SceneTextureKey key{std::move(canonicalId), isSRGB, wrapU, effWrapV, filter, mipMode};
+    if (const auto it = cache.find(key); it != cache.end()) {
+        return it->second;
+    }
+    const int32_t id = produceId(effWrapV);
+    cache.emplace(std::move(key), id);
+    return id;
+}
+
+cudaTextureAddressMode ToCudaWrap(TextureWrap w) {
+    if (w == TextureWrap::kClamp) return cudaAddressModeClamp;
+    if (w == TextureWrap::kBlack) return cudaAddressModeBorder;
+    if (w == TextureWrap::kMirror) return cudaAddressModeMirror;
+    return cudaAddressModeWrap;
+}
+
+void ConfigureMipmapTexDesc(cudaTextureDesc* texDesc, TextureFilter filter, uint32_t levels) {
+    texDesc->mipmapFilterMode =
+        (filter == TextureFilter::kPoint) ? cudaFilterModePoint : cudaFilterModeLinear;
+    texDesc->minMipmapLevelClamp = 0.0f;
+    texDesc->maxMipmapLevelClamp = static_cast<float>(levels - 1u);
+    texDesc->maxAnisotropy = (filter == TextureFilter::kPoint) ? 1u : 8u;
+}
+
+size_t Copy2DToCudaArray(cudaArray_t dst, const void* src, size_t pitch, size_t rows) {
+    CUDA_CHECK(cudaMemcpy2DToArray(dst, 0, 0, src, pitch, pitch, rows, cudaMemcpyHostToDevice));
+    return pitch * rows;
+}
+
+cudaArray_t AllocAndUploadArray2D(const cudaChannelFormatDesc& desc, uint32_t allocW,
+                                  uint32_t allocH, const void* src, size_t pitch, size_t rows,
+                                  size_t* totalVramBytes) {
+    cudaArray_t arr = nullptr;
+    CUDA_CHECK(cudaMallocArray(&arr, &desc, allocW, allocH));
+    *totalVramBytes += Copy2DToCudaArray(arr, src, pitch, rows);
+    return arr;
+}
+
+void UploadMipLevel(cudaMipmappedArray_t mipArray, uint32_t level, const void* src, size_t pitch,
+                    size_t rows, size_t* totalVramBytes) {
+    cudaArray_t lvlArr = nullptr;
+    CUDA_CHECK(cudaGetMipmappedArrayLevel(&lvlArr, mipArray, level));
+    *totalVramBytes += Copy2DToCudaArray(lvlArr, src, pitch, rows);
+}
+
+void ComputeClampedTexDims(uint32_t srcW, uint32_t srcH, uint32_t maxTextureDim, uint32_t* outW,
+                           uint32_t* outH) {
+    *outW = srcW;
+    *outH = srcH;
+    if (maxTextureDim > 0u && std::max(srcW, srcH) > maxTextureDim) {
+        const float scale =
+            static_cast<float>(maxTextureDim) / static_cast<float>(std::max(srcW, srcH));
+        *outW = std::clamp(static_cast<uint32_t>(std::lround(static_cast<float>(srcW) * scale)), 1u,
+                           maxTextureDim);
+        *outH = std::clamp(static_cast<uint32_t>(std::lround(static_cast<float>(srcH) * scale)), 1u,
+                           maxTextureDim);
+    }
+}
+
+int32_t PackUdimMetadata(const HostTexture& tex, size_t textureCount,
+                         std::vector<GpuUdimSet>* udimSets, std::vector<int32_t>* udimTileTexIds) {
+    GpuUdimSet us{};
+    us.uMin = tex.udim.uMin;
+    us.vMin = tex.udim.vMin;
+    us.uCount = tex.udim.uCount;
+    us.vCount = tex.udim.vCount;
+    us.tileOffset = static_cast<uint32_t>(udimTileTexIds->size());
+    const size_t tileSpan = static_cast<size_t>(us.uCount) * us.vCount;
+    for (size_t k = 0u; k < tileSpan; ++k) {
+        int32_t tid = (k < tex.udim.tileTexIds.size()) ? tex.udim.tileTexIds[k] : -1;
+        if (tid < 0 || static_cast<size_t>(tid) >= textureCount) {
+            tid = -1;
+        }
+        udimTileTexIds->push_back(tid);
+    }
+    const int32_t setIdx = static_cast<int32_t>(udimSets->size());
+    udimSets->push_back(us);
+    return setIdx;
+}
+
+struct UploadedCudaSurface {
+    cudaArray_t array = nullptr;
+    cudaMipmappedArray_t mipArray = nullptr;
+    uint32_t baseDimMax = 1u;
+    bool uploadedToksvig = false;
+};
+
+template <typename ElemT, typename DownsampleFn>
+UploadedCudaSurface
+UploadRgbaSurface(const std::vector<ElemT>& srcVec, ElemT alphaOne, uint32_t srcW, uint32_t srcH,
+                  uint32_t dstW, uint32_t dstH, TextureMipMode mipMode, TextureFilter filter,
+                  const cudaChannelFormatDesc& chanDesc, size_t texelBytes,
+                  cudaTextureDesc* texDesc, size_t* totalVramBytes, DownsampleFn&& downsampleFn) {
+    UploadedCudaSurface out{};
+    out.baseDimMax = std::max(dstW, dstH);
+
+    std::vector<ElemT> lvlBuf;
+    const std::vector<ElemT>* basePtr = &srcVec;
+    if (mipMode == TextureMipMode::kNormalToksvig) {
+        lvlBuf = srcVec;
+        const size_t pxCount = static_cast<size_t>(srcW) * srcH;
+        for (size_t p = 0u; p < pxCount; ++p) {
+            lvlBuf[p * 4u + 3u] = alphaOne;
+        }
+        basePtr = &lvlBuf;
+        out.uploadedToksvig = true;
+    }
+    if (dstW != srcW || dstH != srcH) {
+        lvlBuf = downsampleFn(basePtr->data(), srcW, srcH, dstW, dstH);
+    } else if (basePtr == &srcVec) {
+        lvlBuf = srcVec;
+    }
+
+    const uint32_t levels = CountMipLevels(dstW, dstH);
+    if (levels > 1u) {
+        CUDA_CHECK(cudaMallocMipmappedArray(&out.mipArray, &chanDesc,
+                                            make_cudaExtent(dstW, dstH, 0), levels));
+        uint32_t cw = dstW;
+        uint32_t ch = dstH;
+        for (uint32_t m = 0u; m < levels; ++m) {
+            const size_t rowBytes = static_cast<size_t>(cw) * texelBytes;
+            UploadMipLevel(out.mipArray, m, lvlBuf.data(), rowBytes, ch, totalVramBytes);
+            if (m + 1u < levels) {
+                const uint32_t nw = MipDim(cw, 1u);
+                const uint32_t nh = MipDim(ch, 1u);
+                lvlBuf = downsampleFn(lvlBuf.data(), cw, ch, nw, nh);
+                cw = nw;
+                ch = nh;
+            }
+        }
+        ConfigureMipmapTexDesc(texDesc, filter, levels);
+    } else {
+        const size_t rowBytes = static_cast<size_t>(dstW) * texelBytes;
+        out.array = AllocAndUploadArray2D(chanDesc, dstW, dstH, lvlBuf.data(), rowBytes, dstH,
+                                          totalVramBytes);
+    }
+    return out;
+}
+
+UploadedCudaSurface UploadCompressedSurface(const HostTexture& effTex, uint32_t maxTextureDim,
+                                            cudaTextureDesc* texDesc, size_t* totalVramBytes) {
+    UploadedCudaSurface out{};
+    const BcUploadInfo bcInfo = GetBcUploadInfo(effTex.bcFormat);
+    const size_t mipsPerLayer =
+        std::max<size_t>(1u, effTex.bcMips.size() / std::max(1u, effTex.arrayLayers));
+    size_t mipIdx = 0u;
+    if (maxTextureDim > 0u) {
+        while (mipIdx + 1u < mipsPerLayer &&
+               std::max(effTex.bcMips[mipIdx].width, effTex.bcMips[mipIdx].height) >
+                   maxTextureDim &&
+               effTex.bcMips[mipIdx + 1u].width >= 4u && effTex.bcMips[mipIdx + 1u].height >= 4u) {
+            ++mipIdx;
+        }
+    }
+    const CompressedMipSlice& mip0 = effTex.bcMips[mipIdx];
+    out.baseDimMax = std::max(mip0.width, mip0.height);
+    uint32_t availMips = static_cast<uint32_t>(mipsPerLayer - mipIdx);
+    bool canMipBC = (availMips > 1u && IsBlockAligned4(mip0.width, mip0.height));
+    if (canMipBC) {
+        uint32_t chkW = mip0.width;
+        uint32_t chkH = mip0.height;
+        for (uint32_t m = 0u; m < availMips; ++m) {
+            const CompressedMipSlice& ms = effTex.bcMips[mipIdx + m];
+            const size_t sliceBytes = BlockSliceBytes(ms.width, ms.height, bcInfo.blockBytes);
+            if (ms.width != chkW || ms.height != chkH || ms.width < 1u || ms.height < 1u ||
+                ms.byteOffset + sliceBytes > effTex.bcData.size()) {
+                availMips = m;
+                break;
+            }
+            chkW = MipDim(chkW, 1u);
+            chkH = MipDim(chkH, 1u);
+        }
+        canMipBC = (availMips > 1u);
+    }
+
+    if (canMipBC) {
+        CUDA_CHECK(cudaMallocMipmappedArray(
+            &out.mipArray, &bcInfo.desc, make_cudaExtent(mip0.width, mip0.height, 0), availMips));
+        for (uint32_t m = 0u; m < availMips; ++m) {
+            const CompressedMipSlice& ms = effTex.bcMips[mipIdx + m];
+            UploadMipLevel(out.mipArray, m, effTex.bcData.data() + ms.byteOffset,
+                           BlockRowPitch(ms.width, bcInfo.blockBytes), BlockDim4(ms.height),
+                           totalVramBytes);
+        }
+        ConfigureMipmapTexDesc(texDesc, effTex.filter, availMips);
+    } else {
+        const uint32_t allocW = std::max(4u, (mip0.width + 3u) & ~3u);
+        const uint32_t allocH = std::max(4u, (mip0.height + 3u) & ~3u);
+        out.array = AllocAndUploadArray2D(
+            bcInfo.desc, allocW, allocH, effTex.bcData.data() + mip0.byteOffset,
+            BlockRowPitch(mip0.width, bcInfo.blockBytes), BlockDim4(mip0.height), totalVramBytes);
+    }
+    texDesc->readMode = bcInfo.isBC6H ? cudaReadModeElementType : cudaReadModeNormalizedFloat;
+    texDesc->sRGB = bcInfo.isSRGB ? 1 : 0;
+    return out;
+}
+
 } // namespace
 
 Vec4f HostTexture::FetchLinearTexel(uint32_t x, uint32_t y) const {
@@ -489,27 +712,23 @@ Vec4f HostTexture::FetchLayerTexel(uint32_t layer, uint32_t x, uint32_t y) const
     x = std::min(x, width - 1u);
     y = std::min(y, height - 1u);
     const size_t layerPixels = static_cast<size_t>(width) * height;
+    auto layerBase = [&](size_t elemCount, size_t elemsPerPixel) -> size_t {
+        return (elemCount >= (static_cast<size_t>(layer) + 1u) * layerPixels * elemsPerPixel)
+                   ? (static_cast<size_t>(layer) * layerPixels)
+                   : 0u;
+    };
     if (HasRgbaLinear()) {
-        const size_t base =
-            (rgbaLinear.size() >= (static_cast<size_t>(layer) + 1u) * layerPixels * 4u)
-                ? (static_cast<size_t>(layer) * layerPixels)
-                : 0u;
-        const size_t idx = (base + static_cast<size_t>(y) * width + x) * 4u;
+        const size_t idx =
+            (layerBase(rgbaLinear.size(), 4u) + static_cast<size_t>(y) * width + x) * 4u;
         return {rgbaLinear[idx + 0u], rgbaLinear[idx + 1u], rgbaLinear[idx + 2u],
                 rgbaLinear[idx + 3u]};
     }
     if (HasRLinear()) {
-        const size_t base = (rLinear.size() >= (static_cast<size_t>(layer) + 1u) * layerPixels)
-                                ? (static_cast<size_t>(layer) * layerPixels)
-                                : 0u;
-        const float r = rLinear[base + static_cast<size_t>(y) * width + x];
+        const float r = rLinear[layerBase(rLinear.size(), 1u) + static_cast<size_t>(y) * width + x];
         return {r, r, r, 1.0f};
     }
     if (HasRgba8()) {
-        const size_t base = (rgba8.size() >= (static_cast<size_t>(layer) + 1u) * layerPixels * 4u)
-                                ? (static_cast<size_t>(layer) * layerPixels)
-                                : 0u;
-        const size_t idx = (base + static_cast<size_t>(y) * width + x) * 4u;
+        const size_t idx = (layerBase(rgba8.size(), 4u) + static_cast<size_t>(y) * width + x) * 4u;
         return DecodeRgba8PixelToLinear(rgba8.data() + idx, isSRGB);
     }
     if (HasCompressed()) {
@@ -530,7 +749,7 @@ Vec4f HostTexture::FetchLayerTexel(uint32_t layer, uint32_t x, uint32_t y) const
 Vec4f HostTexture::SampleBilinear(Vec2f uv, const Vec4f& fallback) const {
     if (!Valid()) return fallback;
     const TextureWrap wrapU = wrap;
-    const TextureWrap wrapEffV = (wrapV == TextureWrap::kSameAsU) ? wrap : wrapV;
+    const TextureWrap wrapEffV = ResolveWrapV(wrap, wrapV);
     const int w = static_cast<int>(width);
     const int h = static_cast<int>(height);
 
@@ -807,14 +1026,6 @@ bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out)
         std::fprintf(stderr, "[Texture] Failed to load WebP %s\n", path.c_str());
         return false;
     }
-    auto storeHdr = [&](uint32_t w, uint32_t h, std::vector<float>&& rgba) {
-        *out = HostTexture{};
-        out->width = w;
-        out->height = h;
-        out->isSRGB = false;
-        out->isHDR = true;
-        out->rgbaLinear = std::move(rgba);
-    };
     if (ext == ".exr" || ext == ".pfm") {
         uint32_t w = 0u;
         uint32_t h = 0u;
@@ -822,7 +1033,7 @@ bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out)
         if (!LoadFloatImageFromFile(path, &w, &h, &rgba, false)) {
             return false;
         }
-        storeHdr(w, h, std::move(rgba));
+        StoreRGBAHdr(w, h, std::move(rgba), out);
         return true;
     }
     int w = 0;
@@ -834,7 +1045,7 @@ bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out)
         uint32_t fh = 0u;
         std::vector<float> rgba;
         if (DecodeStbiFloatRgba(path, false, &fw, &fh, &rgba)) {
-            storeHdr(fw, fh, std::move(rgba));
+            StoreRGBAHdr(fw, fh, std::move(rgba), out);
             return true;
         }
         return false;
@@ -881,15 +1092,16 @@ bool LoadTextureFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB, Ho
         bytes[3] == 0x01u) {
         ExrReadInfo info;
         std::string exrErr;
-        *out = HostTexture{};
+        uint32_t exrW = 0u;
+        uint32_t exrH = 0u;
+        std::vector<float> rgba;
         if (!ReadExrFromMemory(bytes, byteLen, &info, &exrErr) ||
-            !ExtractExrInfoToRgba(info, false, &out->width, &out->height, &out->rgbaLinear)) {
+            !ExtractExrInfoToRgba(info, false, &exrW, &exrH, &rgba)) {
             std::fprintf(stderr, "[Image] Failed to load EXR from memory: %s\n",
                          !exrErr.empty() ? exrErr.c_str() : "no readable color channels");
             return false;
         }
-        out->isSRGB = false;
-        out->isHDR = true;
+        StoreRGBAHdr(exrW, exrH, std::move(rgba), out);
         return true;
     }
     if (byteLen > static_cast<size_t>(std::numeric_limits<int>::max())) {
@@ -906,14 +1118,11 @@ bool LoadTextureFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB, Ho
             if (dataf != nullptr) stbi_image_free(dataf);
             return false;
         }
-        *out = HostTexture{};
-        out->width = static_cast<uint32_t>(w);
-        out->height = static_cast<uint32_t>(h);
-        out->isSRGB = false;
-        out->isHDR = true;
-        out->rgbaLinear.assign(dataf, dataf + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+        std::vector<float> rgba(dataf,
+                                dataf + static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
         stbi_image_free(dataf);
-        SanitizeFloatRgba(out->rgbaLinear, false);
+        SanitizeFloatRgba(rgba, false);
+        StoreRGBAHdr(static_cast<uint32_t>(w), static_cast<uint32_t>(h), std::move(rgba), out);
         return true;
     }
     if (stbi_is_16_bit_from_memory(bytes, memLen) != 0) {
@@ -1039,14 +1248,11 @@ int32_t LoadUdimTextureFromPattern(const std::string& patternPath, bool isSRGB,
         if (!LoadTextureFromFile(tilePath, isSRGB, &tileTex)) {
             continue;
         }
-        tileTex.wrap = TextureWrap::kClamp;
-        tileTex.wrapV = TextureWrap::kClamp;
-        tileTex.filter = filter;
-        tileTex.mipMode = mipMode;
         const int32_t uTile = (code - 1001) % 10;
         const int32_t vTile = (code - 1001) / 10;
-        const int32_t texId = static_cast<int32_t>(outTextures->size());
-        outTextures->push_back(std::move(tileTex));
+        const int32_t texId =
+            AppendLoadedTexture(std::move(tileTex), outTextures, TextureWrap::kClamp,
+                                TextureWrap::kClamp, filter, mipMode);
         tiles.push_back(LoadedUdimTile{uTile, vTile, texId});
         uMin = std::min(uMin, uTile);
         vMin = std::min(vMin, vTile);
@@ -1067,10 +1273,6 @@ int32_t LoadUdimTextureFromPattern(const std::string& patternPath, bool isSRGB,
     }
 
     HostTexture ctrl;
-    ctrl.wrap = wrapU;
-    ctrl.wrapV = ResolveWrapV(wrapU, wrapV);
-    ctrl.filter = filter;
-    ctrl.mipMode = mipMode;
     ctrl.isSRGB = isSRGB;
     ctrl.udim.uMin = uMin;
     ctrl.udim.vMin = vMin;
@@ -1083,36 +1285,24 @@ int32_t LoadUdimTextureFromPattern(const std::string& patternPath, bool isSRGB,
         ctrl.udim.tileTexIds[idx] = t.texId;
     }
 
-    const int32_t ctrlId = static_cast<int32_t>(outTextures->size());
-    outTextures->push_back(std::move(ctrl));
-    return ctrlId;
+    return AppendLoadedTexture(std::move(ctrl), outTextures, wrapU, ResolveWrapV(wrapU, wrapV),
+                               filter, mipMode);
 }
 
 int32_t ResolveUdimTile(const HostUdimGrid& grid, Vec2f* uvInOut) {
     if (!grid.Active() || uvInOut == nullptr) return -1;
-    const float u = uvInOut->x;
-    const float v = uvInOut->y;
-    if (!std::isfinite(u) || !std::isfinite(v)) return -1;
-    int32_t uTile = static_cast<int32_t>(std::floor(u));
-    int32_t vTile = static_cast<int32_t>(std::floor(v));
-    if (uTile == grid.uMin + static_cast<int32_t>(grid.uCount) && u == static_cast<float>(uTile)) {
-        --uTile;
-    }
-    if (vTile == grid.vMin + static_cast<int32_t>(grid.vCount) && v == static_cast<float>(vTile)) {
-        --vTile;
-    }
-    const int32_t du = uTile - grid.uMin;
-    const int32_t dv = vTile - grid.vMin;
-    if (du < 0 || dv < 0 || static_cast<uint32_t>(du) >= grid.uCount ||
-        static_cast<uint32_t>(dv) >= grid.vCount) {
+    uint32_t localIdx = 0u;
+    float localU = 0.0f;
+    float localV = 0.0f;
+    if (!ResolveUdimGridCoords(grid.uMin, grid.vMin, grid.uCount, grid.vCount, uvInOut->x,
+                               uvInOut->y, &localIdx, &localU, &localV)) {
         return -1;
     }
-    const size_t idx = static_cast<size_t>(dv) * grid.uCount + static_cast<size_t>(du);
-    if (idx >= grid.tileTexIds.size()) return -1;
-    const int32_t tileTexId = grid.tileTexIds[idx];
+    if (localIdx >= grid.tileTexIds.size()) return -1;
+    const int32_t tileTexId = grid.tileTexIds[localIdx];
     if (tileTexId < 0) return -1;
-    uvInOut->x = u - static_cast<float>(uTile);
-    uvInOut->y = v - static_cast<float>(vTile);
+    uvInOut->x = localU;
+    uvInOut->y = localV;
     return tileTexId;
 }
 
@@ -1147,31 +1337,18 @@ int32_t SceneTextureCache::LoadFromFile(const std::string& path, bool isSRGB,
                                         TextureWrap wrapV, TextureFilter filter,
                                         TextureMipMode mipMode) {
     if (path.empty() || outTextures == nullptr) return -1;
-    const TextureWrap effWrapV = ResolveWrapV(wrapU, wrapV);
-    SceneTextureKey key{CanonicalizeTexturePath(path), isSRGB, wrapU, effWrapV, filter, mipMode};
-    auto it = cache_.find(key);
-    if (it != cache_.end()) return it->second;
-
-    if (IsUdimTexturePattern(path)) {
-        const int32_t id =
-            LoadUdimTextureFromPattern(path, isSRGB, outTextures, wrapU, effWrapV, filter, mipMode);
-        cache_.emplace(std::move(key), id);
-        return id;
-    }
-
-    HostTexture tex;
-    if (!LoadTextureFromFile(path, isSRGB, &tex)) {
-        cache_.emplace(std::move(key), -1);
-        return -1;
-    }
-    tex.wrap = wrapU;
-    tex.wrapV = effWrapV;
-    tex.filter = filter;
-    tex.mipMode = mipMode;
-    const int32_t id = static_cast<int32_t>(outTextures->size());
-    outTextures->push_back(std::move(tex));
-    cache_.emplace(std::move(key), id);
-    return id;
+    return LoadOrCacheTextureId(cache_, CanonicalizeTexturePath(path), isSRGB, wrapU, wrapV, filter,
+                                mipMode, [&](TextureWrap effWrapV) -> int32_t {
+                                    if (IsUdimTexturePattern(path)) {
+                                        return LoadUdimTextureFromPattern(path, isSRGB, outTextures,
+                                                                          wrapU, effWrapV, filter,
+                                                                          mipMode);
+                                    }
+                                    HostTexture tex;
+                                    if (!LoadTextureFromFile(path, isSRGB, &tex)) return -1;
+                                    return AppendLoadedTexture(std::move(tex), outTextures, wrapU,
+                                                               effWrapV, filter, mipMode);
+                                });
 }
 
 int32_t SceneTextureCache::LoadFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB,
@@ -1179,25 +1356,14 @@ int32_t SceneTextureCache::LoadFromMemory(const uint8_t* bytes, size_t byteLen, 
                                           TextureWrap wrapV, TextureFilter filter,
                                           TextureMipMode mipMode) {
     if (bytes == nullptr || byteLen == 0u || outTextures == nullptr) return -1;
-    const TextureWrap effWrapV = ResolveWrapV(wrapU, wrapV);
-    SceneTextureKey key{
-        HashTextureMemoryKey(bytes, byteLen), isSRGB, wrapU, effWrapV, filter, mipMode};
-    auto it = cache_.find(key);
-    if (it != cache_.end()) return it->second;
-
-    HostTexture tex;
-    if (!LoadTextureFromMemory(bytes, byteLen, isSRGB, &tex)) {
-        cache_.emplace(std::move(key), -1);
-        return -1;
-    }
-    tex.wrap = wrapU;
-    tex.wrapV = effWrapV;
-    tex.filter = filter;
-    tex.mipMode = mipMode;
-    const int32_t id = static_cast<int32_t>(outTextures->size());
-    outTextures->push_back(std::move(tex));
-    cache_.emplace(std::move(key), id);
-    return id;
+    return LoadOrCacheTextureId(cache_, HashTextureMemoryKey(bytes, byteLen), isSRGB, wrapU, wrapV,
+                                filter, mipMode, [&](TextureWrap effWrapV) -> int32_t {
+                                    HostTexture tex;
+                                    if (!LoadTextureFromMemory(bytes, byteLen, isSRGB, &tex))
+                                        return -1;
+                                    return AppendLoadedTexture(std::move(tex), outTextures, wrapU,
+                                                               effWrapV, filter, mipMode);
+                                });
 }
 
 HostTexture MakeCheckerTexture(uint32_t width, uint32_t height, const Vec3f& colorA,
@@ -1277,32 +1443,11 @@ void GpuTextureSet::BuildAndUpload(const std::vector<HostTexture>& textures,
     const cudaChannelFormatDesc f32Desc = cudaCreateChannelDesc<float4>();
     const cudaChannelFormatDesc r32Desc = cudaCreateChannelDesc<float>();
 
-    auto toCudaWrap = [](TextureWrap w) -> cudaTextureAddressMode {
-        if (w == TextureWrap::kClamp) return cudaAddressModeClamp;
-        if (w == TextureWrap::kBlack) return cudaAddressModeBorder;
-        if (w == TextureWrap::kMirror) return cudaAddressModeMirror;
-        return cudaAddressModeWrap;
-    };
-
     for (size_t ti = 0u; ti < textures.size(); ++ti) {
         const HostTexture& tex = textures[ti];
         if (tex.udim.Active()) {
-            GpuUdimSet us{};
-            us.uMin = tex.udim.uMin;
-            us.vMin = tex.udim.vMin;
-            us.uCount = tex.udim.uCount;
-            us.vCount = tex.udim.vCount;
-            us.tileOffset = static_cast<uint32_t>(udimTileTexIds.size());
-            const size_t tileSpan = static_cast<size_t>(us.uCount) * us.vCount;
-            for (size_t k = 0u; k < tileSpan; ++k) {
-                int32_t tid = (k < tex.udim.tileTexIds.size()) ? tex.udim.tileTexIds[k] : -1;
-                if (tid < 0 || static_cast<size_t>(tid) >= textures.size()) {
-                    tid = -1;
-                }
-                udimTileTexIds.push_back(tid);
-            }
-            texMeta[ti].udimSetIdx = static_cast<int32_t>(udimSets.size());
-            udimSets.push_back(us);
+            texMeta[ti].udimSetIdx =
+                PackUdimMetadata(tex, textures.size(), &udimSets, &udimTileTexIds);
             anyUdim = true;
             anyExtMeta = true;
         }
@@ -1321,198 +1466,56 @@ void GpuTextureSet::BuildAndUpload(const std::vector<HostTexture>& textures,
         }
         const HostTexture& effTex = *effPtr;
 
-        uint32_t srcW = std::max(1u, effTex.width);
-        uint32_t srcH = std::max(1u, effTex.height);
+        const uint32_t srcW = std::max(1u, effTex.width);
+        const uint32_t srcH = std::max(1u, effTex.height);
         uint32_t dstW = srcW;
         uint32_t dstH = srcH;
-        if (maxTextureDim > 0 && std::max(srcW, srcH) > maxTextureDim) {
-            float scale =
-                static_cast<float>(maxTextureDim) / static_cast<float>(std::max(srcW, srcH));
-            dstW = std::clamp(static_cast<uint32_t>(std::lround(static_cast<float>(srcW) * scale)),
-                              1u, maxTextureDim);
-            dstH = std::clamp(static_cast<uint32_t>(std::lround(static_cast<float>(srcH) * scale)),
-                              1u, maxTextureDim);
-        }
+        ComputeClampedTexDims(srcW, srcH, maxTextureDim, &dstW, &dstH);
 
-        TextureWrap wrapV = (effTex.wrapV == TextureWrap::kSameAsU) ? effTex.wrap : effTex.wrapV;
-        const cudaTextureFilterMode cudaFilt =
-            (effTex.filter == TextureFilter::kPoint) ? cudaFilterModePoint : cudaFilterModeLinear;
         cudaTextureDesc texDesc{};
-        texDesc.addressMode[0] = toCudaWrap(effTex.wrap);
-        texDesc.addressMode[1] = toCudaWrap(wrapV);
-        texDesc.filterMode = cudaFilt;
+        texDesc.addressMode[0] = ToCudaWrap(effTex.wrap);
+        texDesc.addressMode[1] = ToCudaWrap(ResolveWrapV(effTex.wrap, effTex.wrapV));
+        texDesc.filterMode =
+            (effTex.filter == TextureFilter::kPoint) ? cudaFilterModePoint : cudaFilterModeLinear;
         texDesc.normalizedCoords = 1;
 
-        cudaArray_t cuArray = nullptr;
-        cudaMipmappedArray_t mipArray = nullptr;
-        uint32_t baseDimMax = std::max(dstW, dstH);
-        bool uploadedToksvig = false;
-
-        auto uploadMipChain = [&](auto lvlBuf, const cudaChannelFormatDesc& chanDesc,
-                                  size_t texelBytes, auto&& downsampleLevel) {
-            const uint32_t levels = CountMipLevels(dstW, dstH);
-            if (levels > 1u) {
-                CUDA_CHECK(cudaMallocMipmappedArray(&mipArray, &chanDesc,
-                                                    make_cudaExtent(dstW, dstH, 0), levels));
-                uint32_t cw = dstW;
-                uint32_t ch = dstH;
-                for (uint32_t m = 0u; m < levels; ++m) {
-                    cudaArray_t lvlArr = nullptr;
-                    CUDA_CHECK(cudaGetMipmappedArrayLevel(&lvlArr, mipArray, m));
-                    const size_t rowBytes = static_cast<size_t>(cw) * texelBytes;
-                    CUDA_CHECK(cudaMemcpy2DToArray(lvlArr, 0, 0, lvlBuf.data(), rowBytes, rowBytes,
-                                                   ch, cudaMemcpyHostToDevice));
-                    totalVramBytes_ += rowBytes * static_cast<size_t>(ch);
-                    if (m + 1u < levels) {
-                        const uint32_t nw = MipDim(cw, 1u);
-                        const uint32_t nh = MipDim(ch, 1u);
-                        lvlBuf = downsampleLevel(lvlBuf.data(), cw, ch, nw, nh);
-                        cw = nw;
-                        ch = nh;
-                    }
-                }
-                texDesc.mipmapFilterMode = cudaFilt;
-                texDesc.minMipmapLevelClamp = 0.0f;
-                texDesc.maxMipmapLevelClamp = static_cast<float>(levels - 1u);
-                texDesc.maxAnisotropy = (effTex.filter == TextureFilter::kPoint) ? 1u : 8u;
-            } else {
-                CUDA_CHECK(cudaMallocArray(&cuArray, &chanDesc, dstW, dstH));
-                const size_t rowBytes = static_cast<size_t>(dstW) * texelBytes;
-                CUDA_CHECK(cudaMemcpy2DToArray(cuArray, 0, 0, lvlBuf.data(), rowBytes, rowBytes,
-                                               dstH, cudaMemcpyHostToDevice));
-                totalVramBytes_ += rowBytes * static_cast<size_t>(dstH);
-            }
-        };
-
-        auto uploadRgbaSurface = [&](const auto& srcVec, auto alphaOne,
-                                     const cudaChannelFormatDesc& chanDesc, size_t texelBytes,
-                                     auto&& downsampleFn) {
-            using ElemT = typename std::decay_t<decltype(srcVec)>::value_type;
-            std::vector<ElemT> lvlBuf;
-            if (effTex.mipMode == TextureMipMode::kNormalToksvig) {
-                std::vector<ElemT> baseSrc = srcVec;
-                const size_t pxCount = static_cast<size_t>(srcW) * srcH;
-                for (size_t p = 0u; p < pxCount; ++p) {
-                    baseSrc[p * 4u + 3u] = alphaOne;
-                }
-                lvlBuf = (dstW == srcW && dstH == srcH)
-                             ? std::move(baseSrc)
-                             : downsampleFn(baseSrc.data(), srcW, srcH, dstW, dstH);
-                uploadedToksvig = true;
-            } else {
-                lvlBuf = (dstW == srcW && dstH == srcH)
-                             ? srcVec
-                             : downsampleFn(srcVec.data(), srcW, srcH, dstW, dstH);
-            }
-            uploadMipChain(std::move(lvlBuf), chanDesc, texelBytes, downsampleFn);
-        };
-
+        UploadedCudaSurface surface{};
         if (effTex.HasCompressed()) {
-            BcUploadInfo bcInfo = GetBcUploadInfo(effTex.bcFormat);
-            const size_t mipsPerLayer =
-                std::max<size_t>(1u, effTex.bcMips.size() / std::max(1u, effTex.arrayLayers));
-            size_t mipIdx = 0u;
-            if (maxTextureDim > 0u) {
-                while (mipIdx + 1u < mipsPerLayer &&
-                       std::max(effTex.bcMips[mipIdx].width, effTex.bcMips[mipIdx].height) >
-                           maxTextureDim &&
-                       effTex.bcMips[mipIdx + 1u].width >= 4u &&
-                       effTex.bcMips[mipIdx + 1u].height >= 4u) {
-                    ++mipIdx;
-                }
-            }
-            const CompressedMipSlice& mip0 = effTex.bcMips[mipIdx];
-            baseDimMax = std::max(mip0.width, mip0.height);
-            uint32_t availMips = static_cast<uint32_t>(mipsPerLayer - mipIdx);
-            bool canMipBC = (availMips > 1u && IsBlockAligned4(mip0.width, mip0.height));
-            if (canMipBC) {
-                uint32_t chkW = mip0.width;
-                uint32_t chkH = mip0.height;
-                for (uint32_t m = 0u; m < availMips; ++m) {
-                    const CompressedMipSlice& ms = effTex.bcMips[mipIdx + m];
-                    const size_t sliceBytes =
-                        BlockSliceBytes(ms.width, ms.height, bcInfo.blockBytes);
-                    if (ms.width != chkW || ms.height != chkH || ms.width < 1u || ms.height < 1u ||
-                        ms.byteOffset + sliceBytes > effTex.bcData.size()) {
-                        availMips = m;
-                        break;
-                    }
-                    chkW = MipDim(chkW, 1u);
-                    chkH = MipDim(chkH, 1u);
-                }
-                canMipBC = (availMips > 1u);
-            }
-
-            if (canMipBC) {
-                CUDA_CHECK(cudaMallocMipmappedArray(&mipArray, &bcInfo.desc,
-                                                    make_cudaExtent(mip0.width, mip0.height, 0),
-                                                    availMips));
-                for (uint32_t m = 0u; m < availMips; ++m) {
-                    const CompressedMipSlice& ms = effTex.bcMips[mipIdx + m];
-                    cudaArray_t lvlArr = nullptr;
-                    CUDA_CHECK(cudaGetMipmappedArrayLevel(&lvlArr, mipArray, m));
-                    const uint32_t bh = BlockDim4(ms.height);
-                    const size_t pitch = BlockRowPitch(ms.width, bcInfo.blockBytes);
-                    CUDA_CHECK(cudaMemcpy2DToArray(lvlArr, 0, 0,
-                                                   effTex.bcData.data() + ms.byteOffset, pitch,
-                                                   pitch, bh, cudaMemcpyHostToDevice));
-                    totalVramBytes_ += pitch * static_cast<size_t>(bh);
-                }
-                texDesc.mipmapFilterMode = cudaFilt;
-                texDesc.minMipmapLevelClamp = 0.0f;
-                texDesc.maxMipmapLevelClamp = static_cast<float>(availMips - 1u);
-                texDesc.maxAnisotropy = (effTex.filter == TextureFilter::kPoint) ? 1u : 8u;
-            } else {
-                const uint32_t allocW = std::max(4u, (mip0.width + 3u) & ~3u);
-                const uint32_t allocH = std::max(4u, (mip0.height + 3u) & ~3u);
-                const uint32_t bh = BlockDim4(mip0.height);
-                const size_t pitch = BlockRowPitch(mip0.width, bcInfo.blockBytes);
-                CUDA_CHECK(cudaMallocArray(&cuArray, &bcInfo.desc, allocW, allocH));
-                CUDA_CHECK(cudaMemcpy2DToArray(cuArray, 0, 0,
-                                               effTex.bcData.data() + mip0.byteOffset, pitch, pitch,
-                                               bh, cudaMemcpyHostToDevice));
-                totalVramBytes_ += pitch * static_cast<size_t>(bh);
-            }
-            texDesc.readMode =
-                bcInfo.isBC6H ? cudaReadModeElementType : cudaReadModeNormalizedFloat;
-            texDesc.sRGB = bcInfo.isSRGB ? 1 : 0;
+            surface = UploadCompressedSurface(effTex, maxTextureDim, &texDesc, &totalVramBytes_);
         } else if (effTex.HasRLinear()) {
-            baseDimMax = std::max(srcW, srcH);
-            CUDA_CHECK(cudaMallocArray(&cuArray, &r32Desc, srcW, srcH));
+            surface.baseDimMax = std::max(srcW, srcH);
             const size_t rowBytes = static_cast<size_t>(srcW) * sizeof(float);
-            CUDA_CHECK(cudaMemcpy2DToArray(cuArray, 0, 0, effTex.rLinear.data(), rowBytes, rowBytes,
-                                           srcH, cudaMemcpyHostToDevice));
+            surface.array = AllocAndUploadArray2D(r32Desc, srcW, srcH, effTex.rLinear.data(),
+                                                  rowBytes, srcH, &totalVramBytes_);
             texDesc.readMode = cudaReadModeElementType;
             texDesc.sRGB = 0;
-            totalVramBytes_ += static_cast<size_t>(srcW) * srcH * sizeof(float);
         } else if (effTex.HasRgba8() && !effTex.HasRgbaLinear()) {
-            uploadRgbaSurface(
-                effTex.rgba8, static_cast<uint8_t>(255u), u8Desc, sizeof(uchar4),
+            surface = UploadRgbaSurface(
+                effTex.rgba8, static_cast<uint8_t>(255u), srcW, srcH, dstW, dstH, effTex.mipMode,
+                effTex.filter, u8Desc, sizeof(uchar4), &texDesc, &totalVramBytes_,
                 [&](const uint8_t* src, uint32_t cw, uint32_t ch, uint32_t nw, uint32_t nh) {
                     return DownsampleRgba8(src, cw, ch, nw, nh, effTex.isSRGB, effTex.mipMode);
                 });
             texDesc.readMode = cudaReadModeNormalizedFloat;
             texDesc.sRGB = effTex.isSRGB ? 1 : 0;
         } else if (effTex.HasRgbaLinear()) {
-            uploadRgbaSurface(
-                effTex.rgbaLinear, 1.0f, f32Desc, sizeof(float4),
+            surface = UploadRgbaSurface(
+                effTex.rgbaLinear, 1.0f, srcW, srcH, dstW, dstH, effTex.mipMode, effTex.filter,
+                f32Desc, sizeof(float4), &texDesc, &totalVramBytes_,
                 [&](const float* src, uint32_t cw, uint32_t ch, uint32_t nw, uint32_t nh) {
                     return DownsampleRgbaLinear(src, cw, ch, nw, nh, effTex.mipMode);
                 });
             texDesc.readMode = cudaReadModeElementType;
             texDesc.sRGB = 0;
         } else {
-            baseDimMax = 1u;
-            CUDA_CHECK(cudaMallocArray(&cuArray, &u8Desc, 1, 1));
-            uchar4 white = make_uchar4(255u, 255u, 255u, 255u);
-            CUDA_CHECK(cudaMemcpy2DToArray(cuArray, 0, 0, &white, sizeof(uchar4), sizeof(uchar4), 1,
-                                           cudaMemcpyHostToDevice));
+            const uchar4 white = make_uchar4(255u, 255u, 255u, 255u);
+            surface.array =
+                AllocAndUploadArray2D(u8Desc, 1u, 1u, &white, sizeof(uchar4), 1u, &totalVramBytes_);
             texDesc.readMode = cudaReadModeNormalizedFloat;
             texDesc.sRGB = 0;
-            totalVramBytes_ += sizeof(uchar4);
         }
 
-        if (uploadedToksvig) {
+        if (surface.uploadedToksvig) {
             texMeta[ti].flags |= kTexMetaFlagToksvig;
             anyToksvig = true;
             anyExtMeta = true;
@@ -1523,20 +1526,20 @@ void GpuTextureSet::BuildAndUpload(const std::vector<HostTexture>& textures,
         }
 
         cudaResourceDesc resDesc{};
-        if (mipArray != nullptr) {
+        if (surface.mipArray != nullptr) {
             resDesc.resType = cudaResourceTypeMipmappedArray;
-            resDesc.res.mipmap.mipmap = mipArray;
-            mipArrays_.push_back(mipArray);
+            resDesc.res.mipmap.mipmap = surface.mipArray;
+            mipArrays_.push_back(surface.mipArray);
         } else {
             resDesc.resType = cudaResourceTypeArray;
-            resDesc.res.array.array = cuArray;
-            arrays_.push_back(cuArray);
+            resDesc.res.array.array = surface.array;
+            arrays_.push_back(surface.array);
         }
 
         cudaTextureObject_t texObj = 0;
         CUDA_CHECK(cudaCreateTextureObject(&texObj, &resDesc, &texDesc, nullptr));
         texObjects_.push_back(texObj);
-        texDims.push_back(static_cast<float>(baseDimMax));
+        texDims.push_back(static_cast<float>(surface.baseDimMax));
     }
 
     if (anyUdim) {
