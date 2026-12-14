@@ -774,6 +774,14 @@ PBRT_HD Vec3f Normalize(const Vec3f& v) {
     return len > 0.0f ? (v / len) : Vec3f(0.0f, 0.0f, 0.0f);
 }
 
+PBRT_HD Vec3f SafeNormalize(const Vec3f& v, const Vec3f& fallback = Vec3f(0.0f, 1.0f, 0.0f)) {
+    const float l2 = LengthSquared(v);
+    if (l2 > 1e-16f && isfinite(l2)) {
+        return v / sqrtf(l2);
+    }
+    return fallback;
+}
+
 PBRT_HD Vec3f Abs(const Vec3f& v) {
     return {fabsf(v.x), fabsf(v.y), fabsf(v.z)};
 }
@@ -914,6 +922,14 @@ PBRT_HD float Length(const Normal3f& n) {
 PBRT_HD Normal3f Normalize(const Normal3f& n) {
     float len = Length(n);
     return len > 0.0f ? (n / len) : Normal3f(0.0f, 0.0f, 0.0f);
+}
+PBRT_HD Normal3f SafeNormalize(const Normal3f& n,
+                               const Normal3f& fallback = Normal3f(0.0f, 1.0f, 0.0f)) {
+    const float l2 = LengthSquared(n);
+    if (l2 > 1e-16f && isfinite(l2)) {
+        return n / sqrtf(l2);
+    }
+    return fallback;
 }
 PBRT_HD Normal3f Abs(const Normal3f& n) {
     return {fabsf(n.x), fabsf(n.y), fabsf(n.z)};

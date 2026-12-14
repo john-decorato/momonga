@@ -512,23 +512,6 @@ inline uint32_t PackVertexColorRGBA8(float r, float g, float b, float a = 1.0f) 
     return quant(r) | (quant(g) << 8u) | (quant(b) << 16u) | (quant(a) << 24u);
 }
 
-inline Vec3f SafeNormalize(const Vec3f& v, const Vec3f& fallback = Vec3f(0.0f, 1.0f, 0.0f)) {
-    const float l2 = LengthSquared(v);
-    if (l2 > 1e-16f && std::isfinite(l2)) {
-        return v / std::sqrt(l2);
-    }
-    return fallback;
-}
-
-inline Normal3f SafeNormalize(const Normal3f& n,
-                              const Normal3f& fallback = Normal3f(0.0f, 1.0f, 0.0f)) {
-    const float l2 = LengthSquared(n);
-    if (l2 > 1e-16f && std::isfinite(l2)) {
-        return n / std::sqrt(l2);
-    }
-    return fallback;
-}
-
 inline void AppendTriangleVertexExtra(HostTriangleMesh* mesh, bool writeTangents, const Vec4f& t0,
                                       const Vec4f& t1, const Vec4f& t2, bool writeUv1,
                                       const Vec2f& uv1_0, const Vec2f& uv1_1, const Vec2f& uv1_2,
