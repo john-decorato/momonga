@@ -294,18 +294,42 @@ PBRT_HD void ComputeHairMpNp(const HairScatteringSetup& st, float sinThetaO, flo
     }
 }
 
+struct HairEvalTerms {
+    float mn[4];
+    float invAbsCosI;
+};
+
+PBRT_HD HairEvalTerms ComputeHairEvalTerms(const HairScatteringSetup& st, float sinThetaO,
+                                           float cosThetaO, float phiO, const Vec3f& wi) {
+    float sinThetaI = Clamp(wi.x, -0.9999f, 0.9999f);
+    float cosThetaI = sqrtf(fmaxf(1e-6f, 1.0f - sinThetaI * sinThetaI));
+    float phi = HairWrapAnglePi(atan2f(wi.y, wi.z) - phiO);
+    float mp[4];
+    float np[4];
+    ComputeHairMpNp(st, sinThetaO, cosThetaO, sinThetaI, cosThetaI, phi, mp, np);
+    HairEvalTerms out{};
+    for (int p = 0; p < 4; ++p) {
+        out.mn[p] = mp[p] * np[p];
+    }
+    out.invAbsCosI = 1.0f / fmaxf(1e-5f, fabsf(wi.z));
+    return out;
+}
+
+PBRT_HD float DotHairTermsScalar(const float a[4], const float mn[4]) {
+    return a[0] * mn[0] + a[1] * mn[1] + a[2] * mn[2] + a[3] * mn[3];
+}
+
+PBRT_HD Vec3f DotHairTermsRGB(const Vec3f ap[4], const float mn[4]) {
+    return ap[0] * mn[0] + ap[1] * mn[1] + ap[2] * mn[2] + ap[3] * mn[3];
+}
+
 PBRT_HD_NOINLINE Vec3f EvalHairBSDFWithSigmaA(const GpuMaterial& mat, const Vec3f& sigmaA,
                                               const Vec3f& wo, const Vec3f& wi,
                                               float* pdfOut = nullptr, float h = 0.0f,
                                               const GpuMaterialExt* matExt = nullptr) {
     float sinThetaO = Clamp(wo.x, -0.9999f, 0.9999f);
     float cosThetaO = sqrtf(fmaxf(1e-6f, 1.0f - sinThetaO * sinThetaO));
-    float sinThetaI = Clamp(wi.x, -0.9999f, 0.9999f);
-    float cosThetaI = sqrtf(fmaxf(1e-6f, 1.0f - sinThetaI * sinThetaI));
-
     float phiO = atan2f(wo.y, wo.z);
-    float phiI = atan2f(wi.y, wi.z);
-    float phi = HairWrapAnglePi(phiI - phiO);
 
     HairScatteringSetup st{};
     ComputeHairScatteringSetup(mat, matExt, sinThetaO, cosThetaO, h, &st);
@@ -313,20 +337,13 @@ PBRT_HD_NOINLINE Vec3f EvalHairBSDFWithSigmaA(const GpuMaterial& mat, const Vec3
     Vec3f ap[4];
     ComputeHairApRGB(st, sigmaA, ap);
 
-    float mp[4];
-    float np[4];
-    ComputeHairMpNp(st, sinThetaO, cosThetaO, sinThetaI, cosThetaI, phi, mp, np);
-
-    Vec3f fSum = ap[0] * (mp[0] * np[0]) + ap[1] * (mp[1] * np[1]) + ap[2] * (mp[2] * np[2]) +
-                 ap[3] * (mp[3] * np[3]);
-    float absCosI = fmaxf(1e-5f, fabsf(wi.z));
+    HairEvalTerms terms = ComputeHairEvalTerms(st, sinThetaO, cosThetaO, phiO, wi);
     if (pdfOut != nullptr) {
         float w[4];
         ComputeHairLobeWeights(ap, w);
-        *pdfOut = w[0] * mp[0] * np[0] + w[1] * mp[1] * np[1] + w[2] * mp[2] * np[2] +
-                  w[3] * mp[3] * np[3];
+        *pdfOut = DotHairTermsScalar(w, terms.mn);
     }
-    return fSum / absCosI;
+    return DotHairTermsRGB(ap, terms.mn) * terms.invAbsCosI;
 }
 
 PBRT_HD_NOINLINE Vec3f EvalHairBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3f& wi,
@@ -408,18 +425,9 @@ PBRT_HD_NOINLINE BSDFSample SampleHairBSDF(const GpuMaterial& mat, const Vec3f& 
     float phiI = phiO + dPhi;
     s.wiLocal = Normalize(Vec3f(sinThetaI, cosThetaI * sinf(phiI), cosThetaI * cosf(phiI)));
 
-    // Evaluate directly using the already-computed setup to guarantee exact PDF parity
-    float phi = HairWrapAnglePi(atan2f(s.wiLocal.y, s.wiLocal.z) - phiO);
-    float sinI = Clamp(s.wiLocal.x, -0.9999f, 0.9999f);
-    float cosI = sqrtf(fmaxf(1e-6f, 1.0f - sinI * sinI));
-    float mp[4];
-    float np[4];
-    ComputeHairMpNp(st, sinThetaO, cosThetaO, sinI, cosI, phi, mp, np);
-    Vec3f fSum = ap[0] * (mp[0] * np[0]) + ap[1] * (mp[1] * np[1]) + ap[2] * (mp[2] * np[2]) +
-                 ap[3] * (mp[3] * np[3]);
-    s.pdf =
-        w[0] * mp[0] * np[0] + w[1] * mp[1] * np[1] + w[2] * mp[2] * np[2] + w[3] * mp[3] * np[3];
-    s.f = fSum / fmaxf(1e-5f, fabsf(s.wiLocal.z));
+    HairEvalTerms terms = ComputeHairEvalTerms(st, sinThetaO, cosThetaO, phiO, s.wiLocal);
+    s.pdf = DotHairTermsScalar(w, terms.mn);
+    s.f = DotHairTermsRGB(ap, terms.mn) * terms.invAbsCosI;
     s.valid = (s.pdf > 1e-6f && IsFinite(s.f));
     return s;
 }

@@ -157,14 +157,9 @@ PBRT_HD float LookupFilterIcdfWithPdf(const float* table, float radius, float u,
     return radius * (table[i0] + dx * t);
 }
 
-#if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
-#endif
-    FilterSample
-    SamplePixelFilterWeighted(PixelFilterType type, float radius, float sigma, float B, float C,
-                              const Vec2f& u) {
+PBRT_HD_NOINLINE FilterSample SamplePixelFilterWeighted(PixelFilterType type, float radius,
+                                                        float sigma, float B, float C,
+                                                        const Vec2f& u) {
     if (type == PixelFilterType::kBox) {
         float effR = (radius > 0.0f) ? radius : 0.5f;
         return {{(2.0f * u.x - 1.0f) * effR, (2.0f * u.y - 1.0f) * effR}, 1.0f};

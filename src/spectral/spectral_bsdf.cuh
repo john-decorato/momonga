@@ -546,12 +546,7 @@ PBRT_HD_NOINLINE SpectralBsdfEval EvalHairBsdfSpectral4Impl(const float* rgb2spe
 
     float sinThetaO = Clamp(woLocal.x, -0.9999f, 0.9999f);
     float cosThetaO = sqrtf(fmaxf(1e-6f, 1.0f - sinThetaO * sinThetaO));
-    float sinThetaI = Clamp(wiLocal.x, -0.9999f, 0.9999f);
-    float cosThetaI = sqrtf(fmaxf(1e-6f, 1.0f - sinThetaI * sinThetaI));
-
     float phiO = atan2f(woLocal.y, woLocal.z);
-    float phiI = atan2f(wiLocal.y, wiLocal.z);
-    float phi = HairWrapAnglePi(phiI - phiO);
 
     HairScatteringSetup st{};
     ComputeHairScatteringSetup(mat, matExt, sinThetaO, cosThetaO, hairH, &st);
@@ -560,26 +555,20 @@ PBRT_HD_NOINLINE SpectralBsdfEval EvalHairBsdfSpectral4Impl(const float* rgb2spe
     Vec3f apRgb[4];
     ComputeHairApRGB(st, sigmaA0, apRgb);
 
-    float mp[4];
-    float np[4];
-    ComputeHairMpNp(st, sinThetaO, cosThetaO, sinThetaI, cosThetaI, phi, mp, np);
+    HairEvalTerms terms = ComputeHairEvalTerms(st, sinThetaO, cosThetaO, phiO, wiLocal);
 
     float w[4];
     ComputeHairLobeWeights(apRgb, w);
-    float pdf =
-        w[0] * mp[0] * np[0] + w[1] * mp[1] * np[1] + w[2] * mp[2] * np[2] + w[3] * mp[3] * np[3];
+    float pdf = DotHairTermsScalar(w, terms.mn);
     res.pdf = pdf;
     if (pdf <= 0.0f) return res;
 
     float4 sig4 = LiftSigmaASpectral4(rgb2specLut, sigmaA0, sw);
 
-    float invAbsCosI = 1.0f / fmaxf(1e-5f, fabsf(wiLocal.z));
     auto evalLane = [&](float sig) -> float {
         float ap[4];
         ComputeHairApScalar(st, sig, ap);
-        float fSum = ap[0] * (mp[0] * np[0]) + ap[1] * (mp[1] * np[1]) + ap[2] * (mp[2] * np[2]) +
-                     ap[3] * (mp[3] * np[3]);
-        return fSum * invAbsCosI;
+        return DotHairTermsScalar(ap, terms.mn) * terms.invAbsCosI;
     };
 
     float f0 = evalLane(sig4.x);
@@ -1010,9 +999,7 @@ PBRT_HD_NOINLINE float4 EvalDeltaMetalWeight4Impl(const DeviceSceneView& scene,
                             : ResolveIncidentEtaSpectralDev(scene, topMedMatId, sw.lambda[0]));
     Vec3f f012 =
         FresnelConductor(cosO, Vec3f(eta1), Vec3f(eta4.x, eta4.y, eta4.z), Vec3f(k4.x, k4.y, k4.z));
-    float f3 = sw.secondaryTerminated
-                   ? 0.0f
-                   : FresnelConductor(cosO, Vec3f(eta1), Vec3f(eta4.w), Vec3f(k4.w)).x;
+    float f3 = sw.secondaryTerminated ? 0.0f : FresnelConductorScalar(cosO, eta1, eta4.w, k4.w);
     if (mat.iridescence > 1e-4f) {
         float irid = Clamp(mat.iridescence, 0.0f, 1.0f);
         float4 lam4 = make_float4(sw.lambda[0], sw.lambda[1], sw.lambda[2], sw.lambda[3]);

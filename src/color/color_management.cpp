@@ -97,16 +97,13 @@ std::string ResolveInputColorSpace(const OCIO::ConstConfigRcPtr& config,
             return candidate;
         }
     }
-    if (config->hasRole(OCIO::ROLE_SCENE_LINEAR)) {
-        const char* roleSpace = config->getRoleColorSpace(OCIO::ROLE_SCENE_LINEAR);
-        if (roleSpace != nullptr && roleSpace[0] != '\0') {
-            return roleSpace;
-        }
-    }
-    if (config->hasRole(OCIO::ROLE_RENDERING)) {
-        const char* roleSpace = config->getRoleColorSpace(OCIO::ROLE_RENDERING);
-        if (roleSpace != nullptr && roleSpace[0] != '\0') {
-            return roleSpace;
+    const char* const kFallbackRoles[] = {OCIO::ROLE_SCENE_LINEAR, OCIO::ROLE_RENDERING};
+    for (const char* role : kFallbackRoles) {
+        if (config->hasRole(role)) {
+            const char* roleSpace = config->getRoleColorSpace(role);
+            if (roleSpace != nullptr && roleSpace[0] != '\0') {
+                return roleSpace;
+            }
         }
     }
     if (config->getNumColorSpaces() > 0) {
@@ -185,6 +182,10 @@ bool BuildCpuProcessor(const ColorManagementConfig& cfg, OCIO::ConstCPUProcessor
     }
 
     try {
+        OCIO::ConstProcessorRcPtr processor;
+        LutStage stage = LutStage::kNone;
+        std::string sourceDesc;
+
         if (cfg.HasOcio()) {
             OCIO::ConstConfigRcPtr config = LoadOcioConfig(cfg.ocioConfig, outErr);
             if (!config) {
@@ -213,7 +214,6 @@ bool BuildCpuProcessor(const ColorManagementConfig& cfg, OCIO::ConstCPUProcessor
             dvt->setView(view.c_str());
             dvt->setDirection(OCIO::TRANSFORM_DIR_FORWARD);
 
-            OCIO::ConstProcessorRcPtr processor;
             if (cfg.ocioLook.empty()) {
                 processor = config->getProcessor(dvt);
             } else {
@@ -223,43 +223,33 @@ bool BuildCpuProcessor(const ColorManagementConfig& cfg, OCIO::ConstCPUProcessor
                 vp->setLooksOverride(cfg.ocioLook.c_str());
                 processor = vp->getProcessor(config);
             }
-            if (!processor) {
-                SetError(outErr,
-                         "OCIO returned null processor for config '" + cfg.ocioConfig + "'");
-                return false;
-            }
-            *outCpu = processor->getDefaultCPUProcessor();
-            if (!(*outCpu)) {
-                SetError(outErr, "OCIO returned null CPUProcessor");
-                return false;
-            }
-            *outStage = LutStage::kSceneToDisplayOcio;
-            return true;
-        }
-
-        if (cfg.HasLut()) {
+            stage = LutStage::kSceneToDisplayOcio;
+            sourceDesc = "config '" + cfg.ocioConfig + "'";
+        } else if (cfg.HasLut()) {
             OCIO::ConstConfigRcPtr rawConfig = OCIO::Config::CreateRaw();
             OCIO::FileTransformRcPtr fileTransform = OCIO::FileTransform::Create();
             fileTransform->setSrc(cfg.lutPath.c_str());
             fileTransform->setInterpolation(OCIO::INTERP_BEST);
             fileTransform->setDirection(OCIO::TRANSFORM_DIR_FORWARD);
-
-            OCIO::ConstProcessorRcPtr processor = rawConfig->getProcessor(fileTransform);
-            if (!processor) {
-                SetError(outErr, "OCIO returned null processor for LUT file '" + cfg.lutPath + "'");
-                return false;
-            }
-            *outCpu = processor->getDefaultCPUProcessor();
-            if (!(*outCpu)) {
-                SetError(outErr, "OCIO returned null CPUProcessor for LUT file");
-                return false;
-            }
-            *outStage = LutStage::kPostTonemapDisplayLut;
-            return true;
+            processor = rawConfig->getProcessor(fileTransform);
+            stage = LutStage::kPostTonemapDisplayLut;
+            sourceDesc = "LUT file '" + cfg.lutPath + "'";
+        } else {
+            SetError(outErr, "Neither OCIO config nor 3D LUT path is configured");
+            return false;
         }
 
-        SetError(outErr, "Neither OCIO config nor 3D LUT path is configured");
-        return false;
+        if (!processor) {
+            SetError(outErr, "OCIO returned null processor for " + sourceDesc);
+            return false;
+        }
+        *outCpu = processor->getDefaultCPUProcessor();
+        if (!(*outCpu)) {
+            SetError(outErr, "OCIO returned null CPUProcessor for " + sourceDesc);
+            return false;
+        }
+        *outStage = stage;
+        return true;
     } catch (const OCIO::Exception& ex) {
         SetError(outErr, std::string("OpenColorIO error: ") + ex.what());
         return false;

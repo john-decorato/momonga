@@ -28,35 +28,37 @@ PBRT_HD float FresnelDielectric(float cosThetaI, float etaI, float etaT) {
     return 0.5f * (rParl * rParl + rPerp * rPerp);
 }
 
-// Exact PBRT v3 Conductor Fresnel
-PBRT_HD Vec3f FresnelConductor(float cosThetaI, const Vec3f& etaI, const Vec3f& etaT,
-                               const Vec3f& k) {
+// Exact PBRT v3 Conductor Fresnel (scalar)
+PBRT_HD float FresnelConductorScalar(float cosThetaI, float etaI, float etaT, float k) {
     cosThetaI = Clamp(fabsf(cosThetaI), 0.0f, 1.0f);
-    Vec3f eta = etaT / etaI;
-    Vec3f etak = k / etaI;
+    float eta = etaT / etaI;
+    float etak = k / etaI;
 
     float cosThetaI2 = cosThetaI * cosThetaI;
     float sinThetaI2 = 1.0f - cosThetaI2;
-    Vec3f eta2 = eta * eta;
-    Vec3f etak2 = etak * etak;
+    float eta2 = eta * eta;
+    float etak2 = etak * etak;
 
-    Vec3f t0 = eta2 - etak2 - Vec3f(sinThetaI2);
-    Vec3f a2PlusB2(sqrtf(fmaxf(0.0f, t0.x * t0.x + 4.0f * eta2.x * etak2.x)),
-                   sqrtf(fmaxf(0.0f, t0.y * t0.y + 4.0f * eta2.y * etak2.y)),
-                   sqrtf(fmaxf(0.0f, t0.z * t0.z + 4.0f * eta2.z * etak2.z)));
+    float t0 = eta2 - etak2 - sinThetaI2;
+    float a2PlusB2 = sqrtf(fmaxf(0.0f, t0 * t0 + 4.0f * eta2 * etak2));
+    float t1 = a2PlusB2 + cosThetaI2;
+    float a = sqrtf(fmaxf(0.0f, 0.5f * (a2PlusB2 + t0)));
+    float t2 = 2.0f * cosThetaI * a;
+    float rs = (t1 - t2) / (t1 + t2);
 
-    Vec3f t1 = a2PlusB2 + Vec3f(cosThetaI2);
-    Vec3f a(sqrtf(fmaxf(0.0f, 0.5f * (a2PlusB2.x + t0.x))),
-            sqrtf(fmaxf(0.0f, 0.5f * (a2PlusB2.y + t0.y))),
-            sqrtf(fmaxf(0.0f, 0.5f * (a2PlusB2.z + t0.z))));
-    Vec3f t2 = 2.0f * cosThetaI * a;
-    Vec3f rs = (t1 - t2) / (t1 + t2);
-
-    Vec3f t3 = cosThetaI2 * a2PlusB2 + Vec3f(sinThetaI2 * sinThetaI2);
-    Vec3f t4 = t2 * sinThetaI2;
-    Vec3f rp = rs * (t3 - t4) / (t3 + t4);
+    float t3 = cosThetaI2 * a2PlusB2 + sinThetaI2 * sinThetaI2;
+    float t4 = t2 * sinThetaI2;
+    float rp = rs * (t3 - t4) / (t3 + t4);
 
     return 0.5f * (rp + rs);
+}
+
+// Exact PBRT v3 Conductor Fresnel (RGB)
+PBRT_HD Vec3f FresnelConductor(float cosThetaI, const Vec3f& etaI, const Vec3f& etaT,
+                               const Vec3f& k) {
+    return Vec3f(FresnelConductorScalar(cosThetaI, etaI.x, etaT.x, k.x),
+                 FresnelConductorScalar(cosThetaI, etaI.y, etaT.y, k.y),
+                 FresnelConductorScalar(cosThetaI, etaI.z, etaT.z, k.z));
 }
 
 PBRT_HD float RoughnessToAlpha(float roughness) {

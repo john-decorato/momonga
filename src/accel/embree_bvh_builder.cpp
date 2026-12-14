@@ -333,66 +333,6 @@ void AssignOctantSlots(const Bounds3f& parentBounds, const std::vector<WideChild
     }
 }
 
-uint8_t ComputeAxisQuantExponent(float pMin, float pMax) {
-    float extent = pMax - pMin;
-    if (extent <= 0.0f) {
-        return 0;
-    }
-    double dExtent = static_cast<double>(extent);
-    int exp = static_cast<int>(std::ceil(std::log2(dExtent / 255.0)));
-    exp = std::clamp(exp, -126, 127);
-
-    // Ensure 255 * scale covers pMax conservatively in FP32
-    while (exp < 127) {
-        uint32_t bits = static_cast<uint32_t>(exp + 127) << 23;
-        float scale = BitsToFloat(bits);
-        if (pMin + 255.0f * scale >= pMax) {
-            break;
-        }
-        ++exp;
-    }
-    return static_cast<uint8_t>(exp + 127);
-}
-
-void QuantizeChildBounds(float parentMin, uint8_t biasedExp, float childMin, float childMax,
-                         uint8_t& qloOut, uint8_t& qhiOut) {
-    if (biasedExp == 0) {
-        qloOut = 0;
-        qhiOut = 0;
-        return;
-    }
-    float scale = BitsToFloat(static_cast<uint32_t>(biasedExp) << 23);
-    double invScale = 1.0 / static_cast<double>(scale);
-    int qlo = static_cast<int>(std::floor((static_cast<double>(childMin) - parentMin) * invScale));
-    int qhi = static_cast<int>(std::ceil((static_cast<double>(childMax) - parentMin) * invScale));
-    qlo = std::clamp(qlo, 0, 255);
-    qhi = std::clamp(qhi, 0, 255);
-
-    while (qlo > 0 && parentMin + static_cast<float>(qlo) * scale > childMin) {
-        --qlo;
-    }
-    while (qhi < 255 && parentMin + static_cast<float>(qhi) * scale < childMax) {
-        ++qhi;
-    }
-    qloOut = static_cast<uint8_t>(qlo);
-    qhiOut = static_cast<uint8_t>(qhi);
-}
-
-void SetCWBVHNodeHeaderBounds(CWBVHNode& node, const Bounds3f& bounds) {
-    node.pMin[0] = bounds.pMin.x;
-    node.pMin[1] = bounds.pMin.y;
-    node.pMin[2] = bounds.pMin.z;
-    node.e[0] = ComputeAxisQuantExponent(bounds.pMin.x, bounds.pMax.x);
-    node.e[1] = ComputeAxisQuantExponent(bounds.pMin.y, bounds.pMax.y);
-    node.e[2] = ComputeAxisQuantExponent(bounds.pMin.z, bounds.pMax.z);
-}
-
-void QuantizeCWBVHSlotBounds(CWBVHNode& node, int s, const Bounds3f& cb) {
-    QuantizeChildBounds(node.pMin[0], node.e[0], cb.pMin.x, cb.pMax.x, node.qloX[s], node.qhiX[s]);
-    QuantizeChildBounds(node.pMin[1], node.e[1], cb.pMin.y, cb.pMax.y, node.qloY[s], node.qhiY[s]);
-    QuantizeChildBounds(node.pMin[2], node.e[2], cb.pMin.z, cb.pMax.z, node.qloZ[s], node.qhiZ[s]);
-}
-
 template <typename EmitPrimFn>
 void CollapseAndPackCWBVH8(BinNode* binRoot, const BuildContext& ctx,
                            std::vector<CWBVHNode>& outNodes, uint32_t& outPrimCount,
