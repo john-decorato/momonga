@@ -71,10 +71,7 @@ PBRT_HD Vec3f LayeredTransmittance(const Vec3f& sigmaA, float thickness, float a
 
 PBRT_HD GpuMaterial MakeLayeredTopDielectric(const GpuMaterial& topMat, float eta2,
                                              bool thinWalledOverride) {
-    GpuMaterial g{};
-    InitDefaultMaterialFields(&g);
-    g.type = static_cast<uint32_t>(MaterialType::kGlass);
-    g.category = static_cast<uint32_t>(MaterialCategory::kGlassMirror);
+    GpuMaterial g = MakeBaseMaterial(MaterialType::kGlass);
     g.albedo = Vec3f(1.0f);
     g.specular = Vec3f(1.0f);
     g.roughness = topMat.roughness;

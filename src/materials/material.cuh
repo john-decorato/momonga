@@ -55,94 +55,102 @@ enum MaterialFlags : uint32_t {
 };
 
 struct alignas(16) GpuMaterial {
-    Vec3f albedo;             // 12B (Kd / Kt / baseColor / translucent reflect*Kd)
-    uint32_t type;            // 4B (MaterialType)
-    Vec3f specular;           // 12B (Ks / Kr / conductor eta / specularColor)
-    uint32_t category;        // 4B (MaterialCategory)
-    Vec3f k;                  // 12B (conductor k / translucent transmit*Kd)
-    float roughness;          // 4B (u-roughness)
-    float roughnessV;         // 4B (v-roughness)
-    float eta;                // 4B (dielectric IOR)
-    float metallic;           // 4B (for Principled)
-    uint32_t flags;           // 4B (MaterialFlags)
-    int32_t albedoTexId;      // 4B (-1 if untextured)
-    int32_t roughMetalTexId;  // 4B (-1 if untextured; G=roughness, B=metallic or R=roughV)
-    int32_t specularTexId;    // 4B (-1 if untextured)
-    int32_t bumpTexId;        // 4B (-1 if untextured)
-    int32_t normalTexId;      // 4B (-1 if untextured; tangent-space normal map)
-    float normalScale;        // 4B (1.0f default)
-    int32_t emissiveTexId;    // 4B (-1 if untextured)
-    float alphaCutoff;        // 4B (0.5f default)
-    Vec3f attenuationSigma;   // 12B (Beer-Lambert absorption sigma_a for glass interiors)
-    float opacity;            // 4B (baseColorFactor.a for ALPHA_BLEND/MASK, 1.0f default)
-    float clearcoat;          // 4B (KHR_materials_clearcoat factor [0..1])
-    float clearcoatRoughness; // 4B (KHR_materials_clearcoat roughness [0..1])
-    float specularFactor;     // 4B (KHR_materials_specular scalar factor [0..1], 1.0f default)
-    uint32_t pad0 = 0u;       // 4B alignment padding
+    Vec3f albedo{0.0f};              // 12B (Kd / Kt / baseColor / translucent reflect*Kd)
+    uint32_t type = 0u;              // 4B (MaterialType)
+    Vec3f specular{0.0f};            // 12B (Ks / Kr / conductor eta / specularColor)
+    uint32_t category = 0u;          // 4B (MaterialCategory)
+    Vec3f k{0.0f};                   // 12B (conductor k / translucent transmit*Kd)
+    float roughness = 0.0f;          // 4B (u-roughness)
+    float roughnessV = 0.0f;         // 4B (v-roughness)
+    float eta = 1.5f;                // 4B (dielectric IOR)
+    float metallic = 0.0f;           // 4B (for Principled)
+    uint32_t flags = kMatFlagNone;   // 4B (MaterialFlags)
+    int32_t albedoTexId = -1;        // 4B (-1 if untextured)
+    int32_t roughMetalTexId = -1;    // 4B (-1 if untextured; G=roughness, B=metallic or R=roughV)
+    int32_t specularTexId = -1;      // 4B (-1 if untextured)
+    int32_t bumpTexId = -1;          // 4B (-1 if untextured)
+    int32_t normalTexId = -1;        // 4B (-1 if untextured; tangent-space normal map)
+    float normalScale = 1.0f;        // 4B (1.0f default)
+    int32_t emissiveTexId = -1;      // 4B (-1 if untextured)
+    float alphaCutoff = 0.5f;        // 4B (0.5f default)
+    Vec3f attenuationSigma{0.0f};    // 12B (Beer-Lambert absorption sigma_a for glass interiors)
+    float opacity = 1.0f;            // 4B (baseColorFactor.a for ALPHA_BLEND/MASK, 1.0f default)
+    float clearcoat = 0.0f;          // 4B (KHR_materials_clearcoat factor [0..1])
+    float clearcoatRoughness = 0.0f; // 4B (KHR_materials_clearcoat roughness [0..1])
+    float specularFactor = 1.0f; // 4B (KHR_materials_specular scalar factor [0..1], 1.0f default)
+    uint32_t pad0 = 0u;          // 4B alignment padding
 
     // Phase 2 extensions (80 bytes -> total 208 bytes)
-    Vec3f sheenColor;             // 12B (KHR_materials_sheen)
-    float sheenRoughness;         // 4B
-    float iridescence;            // 4B (KHR_materials_iridescence factor)
-    float iridescenceIor;         // 4B
-    float iridescenceThicknessNm; // 4B
-    float dispersionAbbe;         // 4B (Abbe number Vd for Cauchy spectral dispersion; 0 = off)
-    Vec3f sssMeanFreePath;        // 12B (Random-walk SSS mean free path per channel)
-    float sssAnisotropy;          // 4B (Henyey-Greenstein g inside SSS)
-    float hairMelanin;            // 4B (Chiang 2016 hair melanin concentration)
-    float hairMelaninRedness;     // 4B (pheomelanin/eumelanin balance)
-    float hairLongRough;          // 4B (beta_m longitudinal roughness)
-    float hairAziRough;           // 4B (beta_n azimuthal roughness)
-    uint32_t dielectricPriority;  // 4B (Nested dielectrics priority; higher wins, default 10)
-    uint32_t layerBottomMatId;    // 4B (Bottom material ID for kLayered; 0xFFFFFFFFu = none)
-    float layerThickness;         // 4B (Top dielectric coat thickness for kLayered)
-    int32_t proceduralNodeIdx;    // gpu-lint: allow-host-only
+    Vec3f sheenColor{0.0f};                // 12B (KHR_materials_sheen)
+    float sheenRoughness = 0.5f;           // 4B
+    float iridescence = 0.0f;              // 4B (KHR_materials_iridescence factor)
+    float iridescenceIor = 1.3f;           // 4B
+    float iridescenceThicknessNm = 350.0f; // 4B
+    float dispersionAbbe = 0.0f;     // 4B (Abbe number Vd for Cauchy spectral dispersion; 0 = off)
+    Vec3f sssMeanFreePath{0.05f};    // 12B (Random-walk SSS mean free path per channel)
+    float sssAnisotropy = 0.0f;      // 4B (Henyey-Greenstein g inside SSS)
+    float hairMelanin = 0.3f;        // 4B (Chiang 2016 hair melanin concentration)
+    float hairMelaninRedness = 0.5f; // 4B (pheomelanin/eumelanin balance)
+    float hairLongRough = 0.3f;      // 4B (beta_m longitudinal roughness)
+    float hairAziRough = 0.3f;       // 4B (beta_n azimuthal roughness)
+    uint32_t dielectricPriority = 10u; // 4B (Nested dielectrics priority; higher wins, default 10)
+    uint32_t layerBottomMatId =
+        0xFFFFFFFFu;                // 4B (Bottom material ID for kLayered; 0xFFFFFFFFu = none)
+    float layerThickness = 0.1f;    // 4B (Top dielectric coat thickness for kLayered)
+    int32_t proceduralNodeIdx = -1; // gpu-lint: allow-host-only
 };
 static_assert(sizeof(GpuMaterial) == 208, "GpuMaterial must be 208 bytes");
 static_assert(alignof(GpuMaterial) == 16, "GpuMaterial must be 16-byte aligned");
+static_assert(std::is_trivially_copyable_v<GpuMaterial> && std::is_standard_layout_v<GpuMaterial>,
+              "GpuMaterial must be trivially copyable and standard layout");
 
-// Cold extended material sidecar for P2.1+ Uber-material, Hair, SSS, & Mix/Interface lobes (176B)
+// Cold extended material sidecar for P2.1+ Uber-material, Hair, SSS, & Mix/Interface lobes (240B)
 struct alignas(16) GpuMaterialExt {
-    Vec3f coatColor;               // 12B (OpenPBR / glTF coat tint, default 1,1,1)
-    float coatIor;                 // 4B (Coat dielectric IOR, default 1.5f)
-    float coatAnisotropy;          // 4B (Coat GGX anisotropy [0..1), default 0.0f)
-    float coatDarkening;           // 4B (OpenPBR coat darkening weight [0..1], default 1.0f)
-    int32_t coatTexId;             // 4B (-1 if unset)
-    int32_t coatRoughTexId;        // 4B (-1 if unset; G channel)
-    int32_t coatNormalTexId;       // 4B (-1 if unset)
-    float coatNormalScale;         // 4B (1.0f default)
-    int32_t transmissionTexId;     // 4B (-1 if unset; R channel)
-    int32_t sheenColorTexId;       // 4B (-1 if unset; RGB)
-    int32_t sheenRoughTexId;       // 4B (-1 if unset; A or G channel)
-    int32_t thicknessTexId;        // 4B (-1 if unset; G channel for Beer-Lambert / thin film)
-    int32_t iridescenceTexId;      // 4B (-1 if unset; R channel)
-    int32_t iridescenceThickTexId; // 4B (-1 if unset; G channel)
-    int32_t anisotropyTexId;       // 4B (-1 if unset; KHR_materials_anisotropy RG=dir, B=strength)
-    int32_t roughnessUTexId;       // 4B (-1 if unset; explicit U roughness map)
-    int32_t roughnessVTexId;       // 4B (-1 if unset; explicit V roughness map)
-    float anisotropyRotation;      // 4B (Tangent rotation in radians)
-    float transmissionWeight;      // 4B (Continuous glTF/OpenPBR transmission weight [0..1])
-    float subsurfaceWeight;   // 4B (Continuous subsurface / diffuse transmission weight [0..1])
-    float specularTintFactor; // 4B (OpenPBR specular color tint / F82 weight [0..1], 1.0f default)
-    float mixAmount;          // 4B (Blend weight for MaterialType::kMix [0..1])
-    uint32_t mixMatId0;       // 4B (First child material for MaterialType::kMix)
-    uint32_t mixMatId1;       // 4B (Second child material for MaterialType::kMix)
-    int32_t mixAmountTexId;   // 4B (-1 if unset; R channel blend weight for kMix)
-    uint32_t uvSetMask;       // 4B (Bitmask selecting UV1 per map slot when available)
-    Vec3f emissionColor;      // 12B (Material-level emission color factor)
-    float emissionScale;      // 4B (Scalar emission multiplier, 1.0f default)
-    Vec3f hairSigmaA;         // 12B (Direct sigma_a or target color for kHair)
-    uint32_t hairColorMode;   // 4B (0=Chiang melanin, 1=direct sigma_a, 2=color inv, 3=PBRT eu/ph)
-    float hairCuticleAngle;   // 4B (Cuticle tilt alpha in degrees, default 2.0f)
-    float hairMedullaWeight;  // 4B (Medulla scattering blend weight [0..1], default 0.0f)
-    float hairMedullaRadius;  // 4B (Inner medulla radius fraction [0..0.95], default 0.5f)
-    float hairDualScatter;    // 4B (Dual Scattering multi-fiber lobe weight [0..1], default 0.0f)
-    uint32_t sssMode;         // 4B (0=RW+Dwivedi, 1=RW standard, 2=Burley Normalized Diffusion)
-    int32_t sssMfpTexId;      // 4B (-1 if unset; RGB/scalar texture modulating sssMeanFreePath)
-    float sssScale;           // 4B (Physical multiplier on sssMeanFreePath, default 1.0f)
-    float sssDwivediWeight;   // 4B (Dwivedi MIS blend weight [0..1] when sssMode==0, default 0.5f)
-    int32_t insideMediumId;   // 4B (-1 if unset; mesh-bounded interior medium)
-    int32_t outsideMediumId;  // 4B (-1 if unset; exterior medium on back-face exit)
+    Vec3f coatColor{1.0f};              // 12B (OpenPBR / glTF coat tint, default 1,1,1)
+    float coatIor = 1.5f;               // 4B (Coat dielectric IOR, default 1.5f)
+    float coatAnisotropy = 0.0f;        // 4B (Coat GGX anisotropy [0..1), default 0.0f)
+    float coatDarkening = 1.0f;         // 4B (OpenPBR coat darkening weight [0..1], default 1.0f)
+    int32_t coatTexId = -1;             // 4B (-1 if unset)
+    int32_t coatRoughTexId = -1;        // 4B (-1 if unset; G channel)
+    int32_t coatNormalTexId = -1;       // 4B (-1 if unset)
+    float coatNormalScale = 1.0f;       // 4B (1.0f default)
+    int32_t transmissionTexId = -1;     // 4B (-1 if unset; R channel)
+    int32_t sheenColorTexId = -1;       // 4B (-1 if unset; RGB)
+    int32_t sheenRoughTexId = -1;       // 4B (-1 if unset; A or G channel)
+    int32_t thicknessTexId = -1;        // 4B (-1 if unset; G channel for Beer-Lambert / thin film)
+    int32_t iridescenceTexId = -1;      // 4B (-1 if unset; R channel)
+    int32_t iridescenceThickTexId = -1; // 4B (-1 if unset; G channel)
+    int32_t anisotropyTexId = -1; // 4B (-1 if unset; KHR_materials_anisotropy RG=dir, B=strength)
+    int32_t roughnessUTexId = -1; // 4B (-1 if unset; explicit U roughness map)
+    int32_t roughnessVTexId = -1; // 4B (-1 if unset; explicit V roughness map)
+    float anisotropyRotation = 0.0f; // 4B (Tangent rotation in radians)
+    float transmissionWeight = 0.0f; // 4B (Continuous glTF/OpenPBR transmission weight [0..1])
+    float subsurfaceWeight =
+        0.0f; // 4B (Continuous subsurface / diffuse transmission weight [0..1])
+    float specularTintFactor =
+        1.0f;                // 4B (OpenPBR specular color tint / F82 weight [0..1], 1.0f default)
+    float mixAmount = 0.5f;  // 4B (Blend weight for MaterialType::kMix [0..1])
+    uint32_t mixMatId0 = 0u; // 4B (First child material for MaterialType::kMix)
+    uint32_t mixMatId1 = 0u; // 4B (Second child material for MaterialType::kMix)
+    int32_t mixAmountTexId = -1; // 4B (-1 if unset; R channel blend weight for kMix)
+    uint32_t uvSetMask = 0u;     // 4B (Bitmask selecting UV1 per map slot when available)
+    Vec3f emissionColor{0.0f};   // 12B (Material-level emission color factor)
+    float emissionScale = 1.0f;  // 4B (Scalar emission multiplier, 1.0f default)
+    Vec3f hairSigmaA{0.0f};      // 12B (Direct sigma_a or target color for kHair)
+    uint32_t hairColorMode =
+        0u; // 4B (0=Chiang melanin, 1=direct sigma_a, 2=color inv, 3=PBRT eu/ph)
+    float hairCuticleAngle = 2.0f;  // 4B (Cuticle tilt alpha in degrees, default 2.0f)
+    float hairMedullaWeight = 0.0f; // 4B (Medulla scattering blend weight [0..1], default 0.0f)
+    float hairMedullaRadius = 0.5f; // 4B (Inner medulla radius fraction [0..0.95], default 0.5f)
+    float hairDualScatter =
+        0.0f;                 // 4B (Dual Scattering multi-fiber lobe weight [0..1], default 0.0f)
+    uint32_t sssMode = 0u;    // 4B (0=RW+Dwivedi, 1=RW standard, 2=Burley Normalized Diffusion)
+    int32_t sssMfpTexId = -1; // 4B (-1 if unset; RGB/scalar texture modulating sssMeanFreePath)
+    float sssScale = 1.0f;    // 4B (Physical multiplier on sssMeanFreePath, default 1.0f)
+    float sssDwivediWeight =
+        0.5f; // 4B (Dwivedi MIS blend weight [0..1] when sssMode==0, default 0.5f)
+    int32_t insideMediumId = -1;  // 4B (-1 if unset; mesh-bounded interior medium)
+    int32_t outsideMediumId = -1; // 4B (-1 if unset; exterior medium on back-face exit)
     int32_t occlusionTexId = -1;
     float occlusionStrength = 1.0f;
     int32_t specularFactorTexId = -1;
@@ -158,60 +166,12 @@ struct alignas(16) GpuMaterialExt {
 };
 static_assert(sizeof(GpuMaterialExt) == 240, "GpuMaterialExt must be 240 bytes");
 static_assert(alignof(GpuMaterialExt) == 16, "GpuMaterialExt must be 16-byte aligned");
+static_assert(std::is_trivially_copyable_v<GpuMaterialExt> &&
+                  std::is_standard_layout_v<GpuMaterialExt>,
+              "GpuMaterialExt must be trivially copyable and standard layout");
 
 PBRT_HD void InitDefaultMaterialExt(GpuMaterialExt* ext) {
-    ext->coatColor = Vec3f(1.0f);
-    ext->coatIor = 1.5f;
-    ext->coatAnisotropy = 0.0f;
-    ext->coatDarkening = 1.0f;
-    ext->coatTexId = -1;
-    ext->coatRoughTexId = -1;
-    ext->coatNormalTexId = -1;
-    ext->coatNormalScale = 1.0f;
-    ext->transmissionTexId = -1;
-    ext->sheenColorTexId = -1;
-    ext->sheenRoughTexId = -1;
-    ext->thicknessTexId = -1;
-    ext->iridescenceTexId = -1;
-    ext->iridescenceThickTexId = -1;
-    ext->anisotropyTexId = -1;
-    ext->roughnessUTexId = -1;
-    ext->roughnessVTexId = -1;
-    ext->anisotropyRotation = 0.0f;
-    ext->transmissionWeight = 0.0f;
-    ext->subsurfaceWeight = 0.0f;
-    ext->specularTintFactor = 1.0f;
-    ext->mixAmount = 0.5f;
-    ext->mixMatId0 = 0u;
-    ext->mixMatId1 = 0u;
-    ext->mixAmountTexId = -1;
-    ext->uvSetMask = 0u;
-    ext->emissionColor = Vec3f(0.0f);
-    ext->emissionScale = 1.0f;
-    ext->hairSigmaA = Vec3f(0.0f);
-    ext->hairColorMode = 0u;
-    ext->hairCuticleAngle = 2.0f;
-    ext->hairMedullaWeight = 0.0f;
-    ext->hairMedullaRadius = 0.5f;
-    ext->hairDualScatter = 0.0f;
-    ext->sssMode = 0u;
-    ext->sssMfpTexId = -1;
-    ext->sssScale = 1.0f;
-    ext->sssDwivediWeight = 0.5f;
-    ext->insideMediumId = -1;
-    ext->outsideMediumId = -1;
-    ext->occlusionTexId = -1;
-    ext->occlusionStrength = 1.0f;
-    ext->specularFactorTexId = -1;
-    ext->iridescenceThicknessMinNm = 0.0f;
-    ext->diffuseTransmissionColor = Vec3f(1.0f);
-    ext->diffuseTransmissionWeight = 0.0f;
-    ext->diffuseTransmissionTexId = -1;
-    ext->diffuseTransmissionColorTexId = -1;
-    ext->padExt0 = 0u;
-    ext->padExt1 = 0u;
-    ext->padExt2 = 0u;
-    ext->padExt3 = 0u;
+    *ext = GpuMaterialExt{};
 }
 
 PBRT_HD bool MaterialExtHasNonDefault(const GpuMaterialExt& ext) {
@@ -260,7 +220,7 @@ struct BSDFSample {
     bool valid = false;
 };
 
-inline MaterialCategory CategoryForType(MaterialType t) {
+PBRT_HD MaterialCategory CategoryForType(MaterialType t) {
     switch (t) {
     case MaterialType::kMatte:
     case MaterialType::kTranslucent:
@@ -283,38 +243,11 @@ inline MaterialCategory CategoryForType(MaterialType t) {
     }
 }
 
-PBRT_HD void InitDefaultMaterialFields(GpuMaterial* m) {
-    m->eta = 1.5f;
-    m->albedoTexId = -1;
-    m->roughMetalTexId = -1;
-    m->specularTexId = -1;
-    m->bumpTexId = -1;
-    m->normalTexId = -1;
-    m->normalScale = 1.0f;
-    m->emissiveTexId = -1;
-    m->alphaCutoff = 0.5f;
-    m->attenuationSigma = Vec3f(0.0f);
-    m->opacity = 1.0f;
-    m->clearcoat = 0.0f;
-    m->clearcoatRoughness = 0.0f;
-    m->specularFactor = 1.0f;
-    m->pad0 = 0u;
-    m->sheenColor = Vec3f(0.0f);
-    m->sheenRoughness = 0.5f;
-    m->iridescence = 0.0f;
-    m->iridescenceIor = 1.3f;
-    m->iridescenceThicknessNm = 350.0f;
-    m->dispersionAbbe = 0.0f;
-    m->sssMeanFreePath = Vec3f(0.05f);
-    m->sssAnisotropy = 0.0f;
-    m->hairMelanin = 0.3f;
-    m->hairMelaninRedness = 0.5f;
-    m->hairLongRough = 0.3f;
-    m->hairAziRough = 0.3f;
-    m->dielectricPriority = 10u;
-    m->layerBottomMatId = 0xFFFFFFFFu;
-    m->layerThickness = 0.1f;
-    m->proceduralNodeIdx = -1;
+PBRT_HD GpuMaterial MakeBaseMaterial(MaterialType type) {
+    GpuMaterial m{};
+    m.type = static_cast<uint32_t>(type);
+    m.category = static_cast<uint32_t>(CategoryForType(type));
+    return m;
 }
 
 PBRT_HD Vec3f DecodeTangentNormalTexel(float4 nTex, bool twoChannel, bool signedNormal,
@@ -329,78 +262,52 @@ PBRT_HD Vec3f DecodeTangentNormalTexel(float4 nTex, bool twoChannel, bool signed
 }
 
 PBRT_HD GpuMaterial MakeMatteMaterial(const Vec3f& albedo, float roughness = 0.0f) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kMatte);
     m.albedo = albedo;
-    m.type = static_cast<uint32_t>(MaterialType::kMatte);
-    m.category = static_cast<uint32_t>(MaterialCategory::kMatte);
     m.roughness = roughness;
     m.roughnessV = roughness;
     return m;
 }
 
 inline GpuMaterial MakeTranslucentMaterial(const Vec3f& reflectColor, const Vec3f& transmitColor) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kTranslucent);
     m.albedo = reflectColor;
     m.k = transmitColor;
-    m.type = static_cast<uint32_t>(MaterialType::kTranslucent);
-    m.category = static_cast<uint32_t>(MaterialCategory::kMatte);
     return m;
 }
 
 inline GpuMaterial MakeMirrorMaterial(const Vec3f& reflectance) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kMirror);
     m.albedo = reflectance;
     m.specular = reflectance;
-    m.type = static_cast<uint32_t>(MaterialType::kMirror);
-    m.category = static_cast<uint32_t>(MaterialCategory::kGlassMirror);
-    m.roughness = 0.0f;
-    m.roughnessV = 0.0f;
-    return m;
-}
-
-inline GpuMaterial MakeGlassMaterial(const Vec3f& transmittance, float eta = 1.5f,
-                                     float roughness = 0.0f) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
-    m.albedo = transmittance;
-    m.specular = Vec3f(1.0f);
-    m.type = static_cast<uint32_t>(MaterialType::kGlass);
-    m.category = static_cast<uint32_t>(MaterialCategory::kGlassMirror);
-    m.roughness = roughness;
-    m.roughnessV = roughness;
-    m.eta = eta;
     return m;
 }
 
 inline GpuMaterial MakeGlassMaterial(const Vec3f& kr, const Vec3f& kt, float eta, float roughnessU,
                                      float roughnessV = -1.0f) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kGlass);
     m.albedo = kt;
     m.specular = kr;
-    m.type = static_cast<uint32_t>(MaterialType::kGlass);
-    m.category = static_cast<uint32_t>(MaterialCategory::kGlassMirror);
     m.roughness = roughnessU;
     m.roughnessV = (roughnessV < 0.0f) ? roughnessU : roughnessV;
     m.eta = eta;
     return m;
 }
 
+inline GpuMaterial MakeGlassMaterial(const Vec3f& transmittance, float eta = 1.5f,
+                                     float roughness = 0.0f) {
+    return MakeGlassMaterial(Vec3f(1.0f), transmittance, eta, roughness, roughness);
+}
+
 inline GpuMaterial MakeMetalMaterial(const Vec3f& eta, const Vec3f& k, float roughness,
                                      float roughnessV = -1.0f) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kMetal);
     // Approximate diffuse albedo AOV for OIDN from normal-incidence conductor Fresnel
     Vec3f num = (eta - Vec3f(1.0f)) * (eta - Vec3f(1.0f)) + k * k;
     Vec3f den = (eta + Vec3f(1.0f)) * (eta + Vec3f(1.0f)) + k * k;
     m.albedo = num / den;
     m.specular = eta;
     m.k = k;
-    m.type = static_cast<uint32_t>(MaterialType::kMetal);
-    m.category = static_cast<uint32_t>(MaterialCategory::kGlossy);
     m.roughness = roughness;
     m.roughnessV = (roughnessV < 0.0f) ? roughness : roughnessV;
     return m;
@@ -408,12 +315,9 @@ inline GpuMaterial MakeMetalMaterial(const Vec3f& eta, const Vec3f& k, float rou
 
 inline GpuMaterial MakePlasticMaterial(const Vec3f& kd, const Vec3f& ks, float roughness,
                                        float eta = 1.5f, float roughnessV = -1.0f) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kPlastic);
     m.albedo = kd;
     m.specular = ks;
-    m.type = static_cast<uint32_t>(MaterialType::kPlastic);
-    m.category = static_cast<uint32_t>(MaterialCategory::kGlossy);
     m.roughness = roughness;
     m.roughnessV = (roughnessV < 0.0f) ? roughness : roughnessV;
     m.eta = eta;
@@ -422,12 +326,9 @@ inline GpuMaterial MakePlasticMaterial(const Vec3f& kd, const Vec3f& ks, float r
 
 inline GpuMaterial MakeSubstrateMaterial(const Vec3f& kd, const Vec3f& ks, float roughnessU,
                                          float roughnessV = -1.0f) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kSubstrate);
     m.albedo = kd;
     m.specular = ks;
-    m.type = static_cast<uint32_t>(MaterialType::kSubstrate);
-    m.category = static_cast<uint32_t>(MaterialCategory::kGlossy);
     m.roughness = roughnessU;
     m.roughnessV = (roughnessV < 0.0f) ? roughnessU : roughnessV;
     return m;
@@ -435,12 +336,9 @@ inline GpuMaterial MakeSubstrateMaterial(const Vec3f& kd, const Vec3f& ks, float
 
 inline GpuMaterial MakePrincipledMaterial(const Vec3f& baseColor, float metallic, float roughness,
                                           float eta = 1.5f, float roughnessV = -1.0f) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kPrincipled);
     m.albedo = baseColor;
     m.specular = Vec3f(1.0f);
-    m.type = static_cast<uint32_t>(MaterialType::kPrincipled);
-    m.category = static_cast<uint32_t>(MaterialCategory::kGlossy);
     m.roughness = roughness;
     m.roughnessV = (roughnessV < 0.0f) ? roughness : roughnessV;
     m.metallic = metallic;
@@ -450,22 +348,18 @@ inline GpuMaterial MakePrincipledMaterial(const Vec3f& baseColor, float metallic
 
 inline GpuMaterial MakeSubsurfaceMaterial(const Vec3f& albedo, const Vec3f& meanFreePath,
                                           float eta = 1.35f, float g = 0.0f) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kSubsurface);
     m.albedo = albedo;
     m.sssMeanFreePath = meanFreePath;
     m.sssAnisotropy = g;
     m.eta = eta;
-    m.type = static_cast<uint32_t>(MaterialType::kSubsurface);
-    m.category = static_cast<uint32_t>(MaterialCategory::kSpecial);
     return m;
 }
 
 inline GpuMaterial MakeHairMaterial(float melanin, float melaninRedness = 0.5f,
                                     float longRough = 0.25f, float aziRough = 0.25f,
                                     float eta = 1.55f) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kHair);
     m.hairMelanin = melanin;
     m.hairMelaninRedness = melaninRedness;
     m.hairLongRough = longRough;
@@ -474,16 +368,13 @@ inline GpuMaterial MakeHairMaterial(float melanin, float melaninRedness = 0.5f,
     // Approximate hair base albedo for AOVs
     float e = expf(-melanin * 0.8f);
     m.albedo = Vec3f(e, e * 0.72f, e * 0.48f);
-    m.type = static_cast<uint32_t>(MaterialType::kHair);
-    m.category = static_cast<uint32_t>(MaterialCategory::kSpecial);
     return m;
 }
 
 inline GpuMaterial MakeLayeredMaterial(uint32_t bottomMatId, float coatEta = 1.5f,
                                        float coatRoughness = 0.05f, float thickness = 0.1f,
                                        const Vec3f& coatSigma = Vec3f(0.0f)) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kLayered);
     m.albedo = Vec3f(0.8f);
     m.eta = coatEta;
     m.roughness = coatRoughness;
@@ -491,29 +382,21 @@ inline GpuMaterial MakeLayeredMaterial(uint32_t bottomMatId, float coatEta = 1.5
     m.layerBottomMatId = bottomMatId;
     m.layerThickness = thickness;
     m.attenuationSigma = coatSigma;
-    m.type = static_cast<uint32_t>(MaterialType::kLayered);
-    m.category = static_cast<uint32_t>(MaterialCategory::kSpecial);
     return m;
 }
 
 inline GpuMaterial MakeMixMaterial(const Vec3f& approxAlbedo = Vec3f(0.5f)) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kMix);
     m.albedo = approxAlbedo;
-    m.type = static_cast<uint32_t>(MaterialType::kMix);
-    m.category = static_cast<uint32_t>(MaterialCategory::kSpecial);
     m.flags |= kMatFlagHasExt;
     return m;
 }
 
 inline GpuMaterial MakeInterfaceMaterial(uint32_t priority = 10u) {
-    GpuMaterial m{};
-    InitDefaultMaterialFields(&m);
+    GpuMaterial m = MakeBaseMaterial(MaterialType::kInterface);
     m.albedo = Vec3f(1.0f);
     m.eta = 1.0f;
     m.dielectricPriority = priority;
-    m.type = static_cast<uint32_t>(MaterialType::kInterface);
-    m.category = static_cast<uint32_t>(MaterialCategory::kSpecial);
     return m;
 }
 
