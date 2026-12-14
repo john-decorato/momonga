@@ -94,18 +94,69 @@ struct StlTri {
     Vec3f n = Vec3f(0.0f);
 };
 
+std::vector<StlTri> ParseBinaryStl(const std::vector<uint8_t>& bytes, uint32_t triCount) {
+    std::vector<StlTri> tris;
+    tris.reserve(triCount);
+    for (uint32_t i = 0; i < triCount; ++i) {
+        const uint8_t* rec = bytes.data() + 84 + static_cast<size_t>(i) * 50u;
+        const Vec3f p0 = ReadLeVec3f(rec + 12);
+        const Vec3f p1 = ReadLeVec3f(rec + 24);
+        const Vec3f p2 = ReadLeVec3f(rec + 36);
+        tris.push_back(StlTri{
+            {Point3f(p0.x, p0.y, p0.z), Point3f(p1.x, p1.y, p1.z), Point3f(p2.x, p2.y, p2.z)},
+            ReadLeVec3f(rec)});
+    }
+    return tris;
+}
+
+std::vector<StlTri> ParseAsciiStl(std::string_view text) {
+    std::vector<StlTri> tris;
+    Vec3f curNormal(0.0f);
+    std::vector<Point3f> facetVerts;
+    facetVerts.reserve(4);
+
+    auto flushFacet = [&]() {
+        for (size_t k = 1; k + 1 < facetVerts.size(); ++k) {
+            tris.push_back(StlTri{{facetVerts[0], facetVerts[k], facetVerts[k + 1]}, curNormal});
+        }
+        facetVerts.clear();
+        curNormal = Vec3f(0.0f);
+    };
+
+    for (size_t pos = 0; pos < text.size();) {
+        size_t eol = text.find('\n', pos);
+        if (eol == std::string_view::npos) eol = text.size();
+        const std::string_view line = TrimView(text.substr(pos, eol - pos));
+        pos = (eol < text.size()) ? (eol + 1) : text.size();
+        if (line.empty()) continue;
+
+        if (StartsWithAsciiCI(line, "vertex")) {
+            Vec3f v(0.0f);
+            if (ParseThreeFloats(TrimView(line.substr(6)), &v)) {
+                facetVerts.emplace_back(v.x, v.y, v.z);
+            }
+        } else if (StartsWithAsciiCI(line, "facet")) {
+            flushFacet();
+            const std::string_view rest = TrimView(line.substr(5));
+            if (StartsWithAsciiCI(rest, "normal")) {
+                Vec3f n(0.0f);
+                if (ParseThreeFloats(TrimView(rest.substr(6)), &n)) curNormal = n;
+            }
+        } else if (StartsWithAsciiCI(line, "endfacet") || StartsWithAsciiCI(line, "endsolid")) {
+            flushFacet();
+        }
+    }
+    flushFacet();
+    return tris;
+}
+
 } // namespace
 
 bool LoadStlScene(const std::string& path, SceneData* out) {
     if (!out) return false;
-
     std::vector<uint8_t> bytes;
     if (!ReadBinaryFile(path, &bytes) || bytes.empty()) return false;
 
-    std::vector<StlTri> parsedTris;
-
-    // Distinguish binary STL from ASCII STL using exact file length (84 + 50 * triCount)
-    // first, since valid binary STLs commonly contain "solid ..." in their 80-byte header.
     bool isBinary = false;
     uint32_t binaryTriCount = 0;
     if (bytes.size() >= 84) {
@@ -118,78 +169,16 @@ bool LoadStlScene(const std::string& path, SceneData* out) {
         }
     }
 
-    if (isBinary) {
-        parsedTris.reserve(binaryTriCount);
-        for (uint32_t i = 0; i < binaryTriCount; ++i) {
-            const uint8_t* rec = bytes.data() + 84 + static_cast<size_t>(i) * 50u;
-            StlTri tri;
-            tri.n = ReadLeVec3f(rec + 0);
-            const Vec3f p0 = ReadLeVec3f(rec + 12);
-            const Vec3f p1 = ReadLeVec3f(rec + 24);
-            const Vec3f p2 = ReadLeVec3f(rec + 36);
-            tri.v[0] = Point3f(p0.x, p0.y, p0.z);
-            tri.v[1] = Point3f(p1.x, p1.y, p1.z);
-            tri.v[2] = Point3f(p2.x, p2.y, p2.z);
-            parsedTris.push_back(tri);
-        }
-    } else {
-        std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
-        Vec3f curNormal(0.0f);
-        std::vector<Point3f> facetVerts;
-        facetVerts.reserve(4);
-
-        auto flushFacet = [&]() {
-            if (facetVerts.size() >= 3) {
-                for (size_t k = 1; k + 1 < facetVerts.size(); ++k) {
-                    StlTri tri;
-                    tri.v[0] = facetVerts[0];
-                    tri.v[1] = facetVerts[k];
-                    tri.v[2] = facetVerts[k + 1];
-                    tri.n = curNormal;
-                    parsedTris.push_back(tri);
-                }
-            }
-            facetVerts.clear();
-            curNormal = Vec3f(0.0f);
-        };
-
-        size_t pos = 0;
-        while (pos < text.size()) {
-            size_t eol = text.find('\n', pos);
-            if (eol == std::string_view::npos) eol = text.size();
-            std::string_view line = TrimView(text.substr(pos, eol - pos));
-            pos = (eol < text.size()) ? (eol + 1) : text.size();
-
-            if (line.empty()) continue;
-            if (StartsWithAsciiCI(line, "vertex")) {
-                Vec3f v(0.0f);
-                if (ParseThreeFloats(TrimView(line.substr(6)), &v)) {
-                    facetVerts.emplace_back(v.x, v.y, v.z);
-                }
-            } else if (StartsWithAsciiCI(line, "facet")) {
-                flushFacet();
-                std::string_view rest = TrimView(line.substr(5));
-                if (StartsWithAsciiCI(rest, "normal")) {
-                    Vec3f n(0.0f);
-                    if (ParseThreeFloats(TrimView(rest.substr(6)), &n)) {
-                        curNormal = n;
-                    }
-                }
-            } else if (StartsWithAsciiCI(line, "endfacet") || StartsWithAsciiCI(line, "endsolid")) {
-                flushFacet();
-            }
-        }
-        flushFacet();
-    }
-
+    const std::vector<StlTri> parsedTris =
+        isBinary ? ParseBinaryStl(bytes, binaryTriCount)
+                 : ParseAsciiStl(
+                       std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()));
     if (parsedTris.empty()) return false;
 
     const uint32_t matId = static_cast<uint32_t>(out->materials.size());
     size_t added = 0;
     for (const StlTri& tri : parsedTris) {
-        if (AppendStlTriangle(*out, tri.v[0], tri.v[1], tri.v[2], tri.n, matId)) {
-            ++added;
-        }
+        if (AppendStlTriangle(*out, tri.v[0], tri.v[1], tri.v[2], tri.n, matId)) ++added;
     }
     if (added == 0) return false;
 
