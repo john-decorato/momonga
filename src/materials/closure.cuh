@@ -1919,10 +1919,9 @@ PBRT_HD SurfaceClosure
 BuildClosureFromMaterial(const GpuMaterial& mat, const GpuMaterialExt* ext = nullptr,
                          const ClosureBuildParams& params = ClosureBuildParams{});
 
-PBRT_HD ClosureEvalResult EvalClosureStandard(const SurfaceClosure& c, const Vec3f& wo,
-                                              const Vec3f& wi,
-                                              const ClosureEvalContext& ctx = ClosureEvalContext{},
-                                              uint16_t lobeMask = kLobeMaskAll) {
+PBRT_HD_NOINLINE ClosureEvalResult EvalClosureStandard(
+    const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
+    const ClosureEvalContext& ctx = ClosureEvalContext{}, uint16_t lobeMask = kLobeMaskAll) {
     ClosureEvalResult res{};
     if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return res;
     if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return res;
@@ -1993,11 +1992,9 @@ PBRT_HD ClosureSample SampleClosureStandard(const SurfaceClosure& c, const Vec3f
     return s;
 }
 
-PBRT_HD ClosureSpectralEvalResult EvalClosureStandardSpectral4(const SurfaceClosure& c,
-                                                               const Vec3f& wo, const Vec3f& wi,
-                                                               const SampledWavelengths& sw,
-                                                               const ClosureSpectralContext& sctx,
-                                                               uint16_t lobeMask = kLobeMaskAll) {
+PBRT_HD_NOINLINE ClosureSpectralEvalResult EvalClosureStandardSpectral4(
+    const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi, const SampledWavelengths& sw,
+    const ClosureSpectralContext& sctx, uint16_t lobeMask = kLobeMaskAll) {
     ClosureSpectralEvalResult res{};
     if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return res;
     if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return res;
@@ -2350,7 +2347,7 @@ struct ClosureSpectralLayeredOps {
     }
     PBRT_HD bool IsBotTransmissive() const { return IsLeafBottomTransmissive(*botMat, botExt); }
     PBRT_HD bool IsBotPureDelta(float) const { return IsLeafBottomPureDelta(*botMat); }
-    PBRT_HD float PdfLayered(const Vec3f& wo, const Vec3f& wi) const {
+    PBRT_HD_NOINLINE float PdfLayered(const Vec3f& wo, const Vec3f& wi) const {
         LayeredEvalCtx pdfCtx{topMat,
                               botMat,
                               botExt,
@@ -2363,7 +2360,7 @@ struct ClosureSpectralLayeredOps {
                               1};
         return PdfLayeredLevel0(&pdfCtx, wo, wi);
     }
-    PBRT_HD float4 EvalTop(const Vec3f& wo, const Vec3f& wi, float* pdfOut) const {
+    PBRT_HD_NOINLINE float4 EvalTop(const Vec3f& wo, const Vec3f& wi, float* pdfOut) const {
         *pdfOut = 0.0f;
         if (IsLayeredTopSmooth(*topMat, eta1, eta2)) return ZeroF4();
         bool entering = (wo.z > 0.0f);
@@ -2394,8 +2391,8 @@ struct ClosureSpectralLayeredOps {
                                              sctx->dielectricEAvgLut)
             .w;
     }
-    PBRT_HD LayeredSampleResult<float4> SampleTop(const Vec3f& wo, const Vec2f& u,
-                                                  float uChoice) const {
+    PBRT_HD_NOINLINE LayeredSampleResult<float4> SampleTop(const Vec3f& wo, const Vec2f& u,
+                                                           float uChoice) const {
         LayeredSampleResult<float4> out{};
         out.weight = ZeroF4();
         out.bs = SampleLayeredTopInterface(topMat, eta1, eta2, wo, u, uChoice, sctx->dielectricELut,
@@ -2464,8 +2461,8 @@ struct ClosureSpectralLayeredOps {
         }
         return BuildClosureFromMaterial(gMat, botExt, bp);
     }
-    PBRT_HD float4 EvalBot(const Vec3f& wo, const Vec3f& wi, uint32_t, float etaIn,
-                           float* pdfOut) const {
+    PBRT_HD_NOINLINE float4 EvalBot(const Vec3f& wo, const Vec3f& wi, uint32_t, float etaIn,
+                                    float* pdfOut) const {
         *pdfOut = 0.0f;
         auto bType = static_cast<MaterialType>(botMat->type);
         if (bType == MaterialType::kMirror || bType == MaterialType::kInterface) {
@@ -2482,8 +2479,8 @@ struct ClosureSpectralLayeredOps {
         *pdfOut = ev.pdfFwd;
         return ev.f4;
     }
-    PBRT_HD LayeredSampleResult<float4> SampleBot(const Vec3f& wo, const Vec2f& u, float uChoice,
-                                                  uint32_t, float etaIn) const {
+    PBRT_HD_NOINLINE LayeredSampleResult<float4>
+    SampleBot(const Vec3f& wo, const Vec2f& u, float uChoice, uint32_t, float etaIn) const {
         LayeredSampleResult<float4> out{};
         out.weight = ZeroF4();
         out.bs = SampleLeafBottomBSDF(*botMat, wo, u, uChoice, etaIn, botExt, sctx->dielectricELut,
