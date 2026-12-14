@@ -293,5 +293,6 @@ bool TestP42BloomColorMgmtAndAlphaGpuOracle();
 bool TestP42ExportPipelineGpuOracle();
 bool TestP43CliFlagsAndAovRenderOracle();
 bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle();
+bool TestWaveA2ClosureStage1GpuOracle();
 
 } // namespace pbrt_tests

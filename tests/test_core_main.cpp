@@ -69,6 +69,7 @@ int main(int argc, char** argv) {
     runner.Run("TestP43CliFlagsAndAovRenderOracle", TestP43CliFlagsAndAovRenderOracle);
     runner.Run("TestP43LiveSceneUpdatesAndPixelProbeGpuOracle",
                TestP43LiveSceneUpdatesAndPixelProbeGpuOracle);
+    runner.Run("TestWaveA2ClosureStage1GpuOracle", TestWaveA2ClosureStage1GpuOracle);
 
     return runner.PrintSummaryAndExitCode();
 }

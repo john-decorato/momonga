@@ -3,6 +3,7 @@
 #include "accel/bvh_common.cuh"
 #include "core/math.cuh"
 #include "core/transform.hpp"
+#include "gpu/wavefront_closure.cuh"
 
 #include <cstdint>
 
@@ -87,5 +88,47 @@ void LaunchOracleBVH(const pbrt::CWBVHNode* nodes, const pbrt::TriGeom* tris, ui
 void LaunchP52DeviceMathVerification(const P52DeviceMathInputs* dInputs,
                                      const pbrt::GpuDecomposedTransform* dViewKeys,
                                      uint32_t viewKeyCount, P52DeviceMathOutputs* dOutputs);
+
+struct ClosureStage2Params {
+    pbrt::Vec3f wiLocal{0.25f, -0.30f, 0.9192388f};
+    pbrt::Vec2f uSample{0.37f, 0.61f};
+    float uChoice = 0.43f;
+    float defaultHeroLambda = 540.0f;
+    uint32_t layerSeed = 0x13579BDFu;
+    uint16_t lobeMask = pbrt::kLobeMaskAll;
+};
+
+struct alignas(16) ClosureStage2Result {
+    float4 specEvalF4{0.0f, 0.0f, 0.0f, 0.0f};
+    float4 specSampleW4{0.0f, 0.0f, 0.0f, 0.0f};
+
+    pbrt::Vec3f rgbEvalF{0.0f};
+    float rgbEvalPdfFwd = 0.0f;
+
+    pbrt::Vec3f rgbSampleWi{0.0f};
+    float rgbEvalPdfRev = 0.0f;
+
+    pbrt::Vec3f rgbSampleF{0.0f};
+    float rgbSamplePdfFwd = 0.0f;
+
+    pbrt::Vec3f specSampleWi{0.0f};
+    float rgbSamplePdfRev = 0.0f;
+
+    float specEvalPdfFwd = 0.0f;
+    float specEvalPdfRev = 0.0f;
+    float specSamplePdfFwd = 0.0f;
+    float specSamplePdfRev = 0.0f;
+
+    uint32_t rgbSampleFlags = 0u;
+    uint32_t specSampleFlags = 0u;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
+};
+
+void LaunchTestClosureStage2Standard(pbrt::DeviceSceneView scene, pbrt::ClosureQueue::View q,
+                                     const ClosureStage2Params& params, ClosureStage2Result* dOut);
+
+void LaunchTestClosureStage2Special(pbrt::DeviceSceneView scene, pbrt::ClosureQueues::View queues,
+                                    const ClosureStage2Params& params, ClosureStage2Result* dOut);
 
 } // namespace pbrt_test_kernels
