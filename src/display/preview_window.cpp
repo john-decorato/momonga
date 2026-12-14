@@ -424,6 +424,36 @@ struct GlCudaViewport {
     }
 };
 
+struct PreviewWindowGuard {
+    GLFWwindow* window = nullptr;
+    bool glfwInitialized = false;
+    bool imguiContext = false;
+    bool imguiGlfw = false;
+    bool imguiGl3 = false;
+
+    PreviewWindowGuard() = default;
+    PreviewWindowGuard(const PreviewWindowGuard&) = delete;
+    PreviewWindowGuard& operator=(const PreviewWindowGuard&) = delete;
+
+    ~PreviewWindowGuard() {
+        if (imguiGl3) {
+            ImGui_ImplOpenGL3_Shutdown();
+        }
+        if (imguiGlfw) {
+            ImGui_ImplGlfw_Shutdown();
+        }
+        if (imguiContext) {
+            ImGui::DestroyContext();
+        }
+        if (window != nullptr) {
+            glfwDestroyWindow(window);
+        }
+        if (glfwInitialized) {
+            glfwTerminate();
+        }
+    }
+};
+
 struct DisplayExchange {
     std::mutex mtx;
     std::condition_variable cv;
@@ -548,77 +578,56 @@ struct PixelProbeReply {
 };
 
 struct SharedPixelProbe {
+    struct ProbeChannel {
+        PixelProbeRequest req{};
+        uint64_t servicedGen = 0u;
+        PixelProbeReply reply{};
+    };
+
     std::mutex mtx;
-    PixelProbeRequest afReq{};
-    uint64_t afServicedGen = 0u;
-    PixelProbeReply afReply{};
-    PixelProbeRequest inspReq{};
-    uint64_t inspServicedGen = 0u;
-    PixelProbeReply inspReply{};
+    ProbeChannel channels[2]{};
+
+    static constexpr size_t ChannelIdx(bool forAutofocus) { return forAutofocus ? 0u : 1u; }
 
     uint64_t PostRequest(uint32_t px, uint32_t py, bool forAutofocus) {
         std::lock_guard<std::mutex> lock(mtx);
-        if (forAutofocus) {
-            ++afReq.requestGen;
-            afReq.px = px;
-            afReq.py = py;
-            afReq.forAutofocus = true;
-            return afReq.requestGen;
-        }
-        ++inspReq.requestGen;
-        inspReq.px = px;
-        inspReq.py = py;
-        inspReq.forAutofocus = false;
-        return inspReq.requestGen;
+        ProbeChannel& ch = channels[ChannelIdx(forAutofocus)];
+        ++ch.req.requestGen;
+        ch.req.px = px;
+        ch.req.py = py;
+        ch.req.forAutofocus = forAutofocus;
+        return ch.req.requestGen;
     }
 
     bool HasPending() {
         std::lock_guard<std::mutex> lock(mtx);
-        return (afReq.requestGen > afServicedGen) || (inspReq.requestGen > inspServicedGen);
+        return (channels[0].req.requestGen > channels[0].servicedGen) ||
+               (channels[1].req.requestGen > channels[1].servicedGen);
     }
 
-    bool TakePendingAutofocus(PixelProbeRequest* out) {
+    bool TakePending(bool forAutofocus, PixelProbeRequest* out) {
         std::lock_guard<std::mutex> lock(mtx);
-        if (afReq.requestGen <= afServicedGen) return false;
-        *out = afReq;
-        return true;
-    }
-
-    bool TakePendingInspect(PixelProbeRequest* out) {
-        std::lock_guard<std::mutex> lock(mtx);
-        if (inspReq.requestGen <= inspServicedGen) return false;
-        *out = inspReq;
+        const ProbeChannel& ch = channels[ChannelIdx(forAutofocus)];
+        if (ch.req.requestGen <= ch.servicedGen) return false;
+        *out = ch.req;
         return true;
     }
 
     void PublishReply(const PixelProbeRequest& req, bool isAutofocus, const PixelProbeResult& res) {
         std::lock_guard<std::mutex> lock(mtx);
-        if (isAutofocus) {
-            afServicedGen = std::max(afServicedGen, req.requestGen);
-            afReply.resultGen = req.requestGen;
-            afReply.forAutofocus = true;
-            afReply.probe = res;
-        } else {
-            inspServicedGen = std::max(inspServicedGen, req.requestGen);
-            inspReply.resultGen = req.requestGen;
-            inspReply.forAutofocus = false;
-            inspReply.probe = res;
-        }
+        ProbeChannel& ch = channels[ChannelIdx(isAutofocus)];
+        ch.servicedGen = std::max(ch.servicedGen, req.requestGen);
+        ch.reply.resultGen = req.requestGen;
+        ch.reply.forAutofocus = isAutofocus;
+        ch.reply.probe = res;
     }
 
-    bool PollAutofocusReply(uint64_t* seenGen, PixelProbeReply* out) {
+    bool PollReply(bool forAutofocus, uint64_t* seenGen, PixelProbeReply* out) {
         std::lock_guard<std::mutex> lock(mtx);
-        if (afReply.resultGen <= *seenGen) return false;
-        *seenGen = afReply.resultGen;
-        *out = afReply;
-        return true;
-    }
-
-    bool PollInspectReply(uint64_t* seenGen, PixelProbeReply* out) {
-        std::lock_guard<std::mutex> lock(mtx);
-        if (inspReply.resultGen <= *seenGen) return false;
-        *seenGen = inspReply.resultGen;
-        *out = inspReply;
+        const ProbeChannel& ch = channels[ChannelIdx(forAutofocus)];
+        if (ch.reply.resultGen <= *seenGen) return false;
+        *seenGen = ch.reply.resultGen;
+        *out = ch.reply;
         return true;
     }
 };
@@ -981,6 +990,73 @@ struct RenderWorkerContext {
         }
     }
 
+    void ResetAfterSceneEdit(bool clearInteractiveTiles = true, bool publishInfo = true) {
+        session.ResetProgress(true, clearInteractiveTiles);
+        denoiser.ResetTemporalHistory();
+        integrator.ClearRestirHistoryAsync();
+        integrator.ResetFilmAsync();
+        if (publishInfo) {
+            PublishSceneInfo(sceneInfo, sceneData, sceneRes,
+                             static_cast<int>(sceneData.ActiveCameraIndex()), false);
+        }
+    }
+
+    void SyncLoadedSceneControl(bool syncCamera = true) {
+        std::lock_guard<std::mutex> lock(ctrl.mtx);
+        if (syncCamera) {
+            ctrl.camera = sceneData.ActiveCamera();
+            seenCamGen = ++ctrl.camGen;
+        }
+        ctrl.envIntensity = sceneData.PrimaryEnvIntensity();
+        ctrl.envRotDeg = sceneData.PrimaryEnvRotationDeg();
+        seenEnvGen = ++ctrl.envGen;
+    }
+
+    void PublishResolvedFrame(
+        const RenderSettings& settings, bool resolveAovs, bool useDenoised,
+        bool preserveEmpty = false,
+        std::optional<ProgressiveRenderSession::Clock::time_point> markTime = std::nullopt) {
+        if (resolveAovs) {
+            integrator.ResolveAOVsAsync();
+        }
+        integrator.TonemapToRGBA8Async(resolvedRgba.Data(), session.fullWidth, session.fullHeight,
+                                       settings, useDenoised, preserveEmpty);
+        displayExchange.PublishFrame(resolvedRgba, session.fullWidth, session.fullHeight,
+                                     renderStream);
+        if (markTime.has_value()) {
+            session.MarkPublished(*markTime);
+        }
+    }
+
+    void RunFullResDenoiseAndPublish() {
+        telem.SetModeLabel("Denoising");
+        if (session.filmDirtyForResolve) {
+            integrator.ResolveAOVsAsync();
+            session.filmDirtyForResolve = false;
+        }
+        if (!denoiser.UsingOptiX()) {
+            CUDA_CHECK(cudaStreamSynchronize(renderStream));
+        }
+        const bool ok = denoiser.Denoise(
+            session.fullWidth, session.fullHeight, integrator.Film().linearColor.Data(),
+            integrator.Film().linearAlbedo.Data(), integrator.Film().linearNormal.Data(),
+            integrator.Film().denoisedColor.Data(), renderStream,
+            integrator.Film().linearMotion.Data(), !session.hasTemporalDenoise);
+        const ControlSnapshot postSnap = ReadControlSnapshot(ctrl);
+        const bool stillValid = !postSnap.shutdown && postSnap.camGen == seenCamGen &&
+                                postSnap.renderResetGen == seenResetGen &&
+                                postSnap.resizeGen == seenResizeGen;
+        if (stillValid && ok) {
+            session.RecordDenoiseSuccess(ProgressiveRenderSession::Clock::now());
+            integrator.SyncMotionCamera();
+            PublishResolvedFrame(postSnap.settings, false, true);
+            telem.Update([&](TelemetryData& d) {
+                d.denoiseMs = denoiser.LastDenoiseMs();
+                d.hasDenoised = true;
+            });
+        }
+    }
+
     void PublishStepTelemetry(uint32_t tileIdx, uint32_t tileCount, int activeBounce, int maxBounce,
                               std::string modeLabel, float sliceMs, bool updateEstFull,
                               bool updateMrays, float mraysPerSec, bool denoised,
@@ -1048,13 +1124,11 @@ void ServicePendingPixelProbe(RenderWorkerContext& ctx) {
         ctx.pixelProbe.PublishReply(req, isAutofocus, res);
     };
 
-    PixelProbeRequest afReq{};
-    if (ctx.pixelProbe.TakePendingAutofocus(&afReq)) {
-        serviceOne(afReq, true);
-    }
-    PixelProbeRequest inspReq{};
-    if (ctx.pixelProbe.TakePendingInspect(&inspReq)) {
-        serviceOne(inspReq, false);
+    for (const bool isAutofocus : {true, false}) {
+        PixelProbeRequest req{};
+        if (ctx.pixelProbe.TakePending(isAutofocus, &req)) {
+            serviceOne(req, isAutofocus);
+        }
     }
 }
 
@@ -1103,14 +1177,7 @@ void HandleRenderCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
             ctx.subdivSource = SubdivSourceGeometry{};
             ctx.sceneRes.Build(ctx.sceneData, cmd.maxTexRes, std::string(), ctx.activeBackend,
                                ctx.useGpuLbvh);
-            {
-                std::lock_guard<std::mutex> lock(ctx.ctrl.mtx);
-                ctx.ctrl.camera = ctx.sceneData.ActiveCamera();
-                ctx.seenCamGen = ++ctx.ctrl.camGen;
-                ctx.ctrl.envIntensity = ctx.sceneData.PrimaryEnvIntensity();
-                ctx.ctrl.envRotDeg = ctx.sceneData.PrimaryEnvRotationDeg();
-                ctx.seenEnvGen = ++ctx.ctrl.envGen;
-            }
+            ctx.SyncLoadedSceneControl(true);
             PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
                              static_cast<int>(ctx.sceneData.ActiveCameraIndex()), true);
             ctx.ResetAfterSceneChange(true, true);
@@ -1128,14 +1195,7 @@ void HandleRenderCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
                 std::string cachePath = cmd.useBvhCache ? (cmd.path + ".bvhcache") : std::string();
                 ctx.sceneRes.Build(ctx.sceneData, cmd.maxTexRes, cachePath, ctx.activeBackend,
                                    ctx.useGpuLbvh);
-                {
-                    std::lock_guard<std::mutex> lock(ctx.ctrl.mtx);
-                    ctx.ctrl.camera = ctx.sceneData.ActiveCamera();
-                    ctx.seenCamGen = ++ctx.ctrl.camGen;
-                    ctx.ctrl.envIntensity = ctx.sceneData.PrimaryEnvIntensity();
-                    ctx.ctrl.envRotDeg = ctx.sceneData.PrimaryEnvRotationDeg();
-                    ctx.seenEnvGen = ++ctx.ctrl.envGen;
-                }
+                ctx.SyncLoadedSceneControl(true);
                 PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
                                  static_cast<int>(ctx.sceneData.ActiveCameraIndex()), true);
                 ctx.ResetAfterSceneChange(true, true);
@@ -1243,37 +1303,19 @@ void HandleRenderCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
         }
         ctx.activeAnimFrameGen = cmd.animFrameGen;
         const bool keepInteractive = (snap.dynamicInteractive && snap.interacting);
-        ctx.session.ResetProgress(true, !keepInteractive);
-        ctx.denoiser.ResetTemporalHistory();
-        ctx.integrator.ClearRestirHistoryAsync();
-        ctx.integrator.ResetFilmAsync();
+        ctx.ResetAfterSceneEdit(!keepInteractive, false);
     } else if (cmd.type == RenderCommandType::kUpdatePhysicalSky) {
         CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
         ctx.sceneData.usePhysicalSky = cmd.usePhysicalSky;
         ctx.sceneData.physicalSky = cmd.physicalSky;
         ctx.sceneRes.UpdateEnvironmentAndSky(ctx.sceneData);
-        {
-            std::lock_guard<std::mutex> lock(ctx.ctrl.mtx);
-            ctx.ctrl.envIntensity = ctx.sceneData.PrimaryEnvIntensity();
-            ctx.ctrl.envRotDeg = ctx.sceneData.PrimaryEnvRotationDeg();
-            ctx.seenEnvGen = ++ctx.ctrl.envGen;
-        }
-        ctx.session.ResetProgress(true, true);
-        ctx.denoiser.ResetTemporalHistory();
-        ctx.integrator.ClearRestirHistoryAsync();
-        ctx.integrator.ResetFilmAsync();
-        PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
-                         static_cast<int>(ctx.sceneData.ActiveCameraIndex()), false);
+        ctx.SyncLoadedSceneControl(false);
+        ctx.ResetAfterSceneEdit();
     } else if (cmd.type == RenderCommandType::kUpdateFog) {
         CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
         ApplyGlobalFogEdit(&ctx.sceneData, cmd.fogDensity, cmd.fogG, cmd.fogPhase);
         ctx.sceneRes.UpdateMedia(ctx.sceneData);
-        ctx.session.ResetProgress(true, true);
-        ctx.denoiser.ResetTemporalHistory();
-        ctx.integrator.ClearRestirHistoryAsync();
-        ctx.integrator.ResetFilmAsync();
-        PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
-                         static_cast<int>(ctx.sceneData.ActiveCameraIndex()), false);
+        ctx.ResetAfterSceneEdit();
     } else if (cmd.type == RenderCommandType::kUpdateMaterial) {
         if (cmd.materialId < ctx.sceneData.materials.size()) {
             CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
@@ -1313,12 +1355,7 @@ void HandleRenderCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
                 RefreshSceneAreaLights(&ctx.sceneData);
                 ctx.sceneRes.UpdateLights(ctx.sceneData);
             }
-            ctx.session.ResetProgress(true, true);
-            ctx.denoiser.ResetTemporalHistory();
-            ctx.integrator.ClearRestirHistoryAsync();
-            ctx.integrator.ResetFilmAsync();
-            PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
-                             static_cast<int>(ctx.sceneData.ActiveCameraIndex()), false);
+            ctx.ResetAfterSceneEdit();
         }
     } else if (cmd.type == RenderCommandType::kUpdateLight) {
         CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
@@ -1347,12 +1384,7 @@ void HandleRenderCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
             pl.cosInner = cmd.lightEdit.spotCosInner;
         }
         ctx.sceneRes.UpdateLights(ctx.sceneData);
-        ctx.session.ResetProgress(true, true);
-        ctx.denoiser.ResetTemporalHistory();
-        ctx.integrator.ClearRestirHistoryAsync();
-        ctx.integrator.ResetFilmAsync();
-        PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
-                         static_cast<int>(ctx.sceneData.ActiveCameraIndex()), false);
+        ctx.ResetAfterSceneEdit();
     } else if (cmd.type == RenderCommandType::kSavePng) {
         if (EnsureFullResForExport(ctx, snap)) {
             const std::string fname =
@@ -1452,10 +1484,7 @@ void StepInteractivePass(RenderWorkerContext& ctx, const ControlSnapshot& snap,
         ctx.integrator.SetActiveResolution(sess.activeWidth, sess.activeHeight);
         ctx.integrator.ResetFilmAsync();
     } else if (displayChanged) {
-        ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth, sess.fullHeight,
-                                           interSettings, false, false);
-        ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
-                                         ctx.renderStream);
+        ctx.PublishResolvedFrame(interSettings, false, false);
     }
 
     if (sess.interactiveTileIdx < sess.interactiveTiles.size()) {
@@ -1487,10 +1516,7 @@ void StepInteractivePass(RenderWorkerContext& ctx, const ControlSnapshot& snap,
         if (interDenoised && snap.settings.aovMode == AOVViewMode::kDenoised) {
             dispInterSettings.aovMode = AOVViewMode::kDenoised;
         }
-        ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth, sess.fullHeight,
-                                           dispInterSettings, interDenoised, false);
-        ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
-                                         ctx.renderStream);
+        ctx.PublishResolvedFrame(dispInterSettings, false, interDenoised);
 
         ctx.telem.Update([&](TelemetryData& d) {
             d.completedSpp = sess.completedSpp;
@@ -1527,40 +1553,12 @@ void FinalizeAndIdlePass(RenderWorkerContext& ctx, const ControlSnapshot& snap,
                          ProgressiveRenderSession::Clock::time_point now, const char* stopLabel) {
     ProgressiveRenderSession& sess = ctx.session;
     if (sess.filmDirtyForResolve) {
-        ctx.integrator.ResolveAOVsAsync();
-        ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth, sess.fullHeight,
-                                           snap.settings, sess.hasDenoised, false);
-        ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
-                                         ctx.renderStream);
-        sess.MarkPublished(ProgressiveRenderSession::Clock::now());
+        ctx.PublishResolvedFrame(snap.settings, true, sess.hasDenoised, false,
+                                 ProgressiveRenderSession::Clock::now());
     }
     if (snap.enableDenoise && ctx.denoiser.IsReady() && sess.completedSpp >= 1u &&
         (!sess.hasDenoised || sess.lastDenoisedSpp < sess.completedSpp)) {
-        ctx.telem.SetModeLabel("Denoising");
-        if (!ctx.denoiser.UsingOptiX()) {
-            CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
-        }
-        const bool ok = ctx.denoiser.Denoise(
-            sess.fullWidth, sess.fullHeight, ctx.integrator.Film().linearColor.Data(),
-            ctx.integrator.Film().linearAlbedo.Data(), ctx.integrator.Film().linearNormal.Data(),
-            ctx.integrator.Film().denoisedColor.Data(), ctx.renderStream,
-            ctx.integrator.Film().linearMotion.Data(), !sess.hasTemporalDenoise);
-        const ControlSnapshot postSnap = ReadControlSnapshot(ctx.ctrl);
-        const bool stillValid = !postSnap.shutdown && postSnap.camGen == ctx.seenCamGen &&
-                                postSnap.renderResetGen == ctx.seenResetGen &&
-                                postSnap.resizeGen == ctx.seenResizeGen;
-        if (stillValid && ok) {
-            sess.RecordDenoiseSuccess(ProgressiveRenderSession::Clock::now());
-            ctx.integrator.SyncMotionCamera();
-            ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth,
-                                               sess.fullHeight, postSnap.settings, true, false);
-            ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
-                                             ctx.renderStream);
-            ctx.telem.Update([&](TelemetryData& d) {
-                d.denoiseMs = ctx.denoiser.LastDenoiseMs();
-                d.hasDenoised = true;
-            });
-        }
+        ctx.RunFullResDenoiseAndPublish();
     }
     ctx.prevEnableDenoise = snap.enableDenoise;
     ctx.telem.Update([&](TelemetryData& d) {
@@ -1608,17 +1606,11 @@ void StepFullResProgressive(RenderWorkerContext& ctx, const ControlSnapshot& sna
             d.elapsedPassSec = 0.0f;
         });
     } else if (displayChanged) {
-        if (sess.filmDirtyForResolve && sess.AtSampleBoundary()) {
-            ctx.integrator.ResolveAOVsAsync();
-            sess.filmDirtyForResolve = false;
-        }
         const bool preserveEmpty = (sess.completedSpp == 0u && sess.activeWidth == sess.fullWidth &&
                                     sess.activeHeight == sess.fullHeight);
-        ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth, sess.fullHeight,
-                                           snap.settings, sess.hasDenoised, preserveEmpty);
-        ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
-                                         ctx.renderStream);
-        sess.MarkPublished(ProgressiveRenderSession::Clock::now());
+        ctx.PublishResolvedFrame(snap.settings, sess.filmDirtyForResolve && sess.AtSampleBoundary(),
+                                 sess.hasDenoised, preserveEmpty,
+                                 ProgressiveRenderSession::Clock::now());
     }
 
     const bool hitTargetSpp = sess.HasReachedTargetSpp(snap.settings.targetSpp);
@@ -1638,35 +1630,7 @@ void StepFullResProgressive(RenderWorkerContext& ctx, const ControlSnapshot& sna
     ctx.prevEnableDenoise = snap.enableDenoise;
     if (sess.ShouldDenoiseNow(snap.enableDenoise, ctx.denoiser.IsReady(), ctx.denoiser.UsingOptiX(),
                               denoiseToggledOn, now, snap.lastInteractTime)) {
-        ctx.telem.SetModeLabel("Denoising");
-        if (sess.filmDirtyForResolve) {
-            ctx.integrator.ResolveAOVsAsync();
-            sess.filmDirtyForResolve = false;
-        }
-        if (!ctx.denoiser.UsingOptiX()) {
-            CUDA_CHECK(cudaStreamSynchronize(ctx.renderStream));
-        }
-        const bool ok = ctx.denoiser.Denoise(
-            sess.fullWidth, sess.fullHeight, ctx.integrator.Film().linearColor.Data(),
-            ctx.integrator.Film().linearAlbedo.Data(), ctx.integrator.Film().linearNormal.Data(),
-            ctx.integrator.Film().denoisedColor.Data(), ctx.renderStream,
-            ctx.integrator.Film().linearMotion.Data(), !sess.hasTemporalDenoise);
-        ControlSnapshot postSnap = ReadControlSnapshot(ctx.ctrl);
-        const bool stillValid = !postSnap.shutdown && postSnap.camGen == ctx.seenCamGen &&
-                                postSnap.renderResetGen == ctx.seenResetGen &&
-                                postSnap.resizeGen == ctx.seenResizeGen;
-        if (stillValid && ok) {
-            sess.RecordDenoiseSuccess(ProgressiveRenderSession::Clock::now());
-            ctx.integrator.SyncMotionCamera();
-            ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth,
-                                               sess.fullHeight, postSnap.settings, true, false);
-            ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
-                                             ctx.renderStream);
-            ctx.telem.Update([&](TelemetryData& d) {
-                d.denoiseMs = ctx.denoiser.LastDenoiseMs();
-                d.hasDenoised = true;
-            });
-        }
+        ctx.RunFullResDenoiseAndPublish();
         return;
     }
 
@@ -1682,13 +1646,8 @@ void StepFullResProgressive(RenderWorkerContext& ctx, const ControlSnapshot& sna
         const bool sampleCompleted = sess.RecordColdStartBounce(st, snap.settings.maxDepth);
         if (sampleCompleted) {
             ctx.integrator.SetCompletedSampleCount(sess.completedSpp);
-            ctx.integrator.ResolveAOVsAsync();
-            ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth,
-                                               sess.fullHeight, snap.settings, sess.hasDenoised,
-                                               false);
-            ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
-                                             ctx.renderStream);
-            sess.MarkPublished(ProgressiveRenderSession::Clock::now());
+            ctx.PublishResolvedFrame(snap.settings, true, sess.hasDenoised, false,
+                                     ProgressiveRenderSession::Clock::now());
             ctx.PublishStepTelemetry(1u, 1u, 0, 0, "Full Frame", st.gpuTimeMs, true, true,
                                      st.mraysPerSec, sess.hasDenoised, false);
         } else {
@@ -1708,13 +1667,7 @@ void StepFullResProgressive(RenderWorkerContext& ctx, const ControlSnapshot& sna
 
         const auto publishNowTime = ProgressiveRenderSession::Clock::now();
         if (sess.ShouldPublishFullFrame(publishNowTime, st.allConverged)) {
-            ctx.integrator.ResolveAOVsAsync();
-            ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth,
-                                               sess.fullHeight, snap.settings, sess.hasDenoised,
-                                               false);
-            ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
-                                             ctx.renderStream);
-            sess.MarkPublished(publishNowTime);
+            ctx.PublishResolvedFrame(snap.settings, true, sess.hasDenoised, false, publishNowTime);
         } else {
             sess.filmDirtyForResolve = true;
         }
@@ -1743,13 +1696,8 @@ void StepFullResProgressive(RenderWorkerContext& ctx, const ControlSnapshot& sna
             ctx.integrator.SetCompletedSampleCount(sess.completedSpp);
             const auto publishNowTime = ProgressiveRenderSession::Clock::now();
             if (sess.ShouldPublishFullFrame(publishNowTime)) {
-                ctx.integrator.ResolveAOVsAsync();
-                ctx.integrator.TonemapToRGBA8Async(ctx.resolvedRgba.Data(), sess.fullWidth,
-                                                   sess.fullHeight, snap.settings, sess.hasDenoised,
-                                                   false);
-                ctx.displayExchange.PublishFrame(ctx.resolvedRgba, sess.fullWidth, sess.fullHeight,
-                                                 ctx.renderStream);
-                sess.MarkPublished(publishNowTime);
+                ctx.PublishResolvedFrame(snap.settings, true, sess.hasDenoised, false,
+                                         publishNowTime);
             } else {
                 sess.filmDirtyForResolve = true;
             }
@@ -1993,13 +1941,8 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Share
         if (snap.pauseRender) {
             session.PausePassTimer(now);
             if (session.filmDirtyForResolve && session.AtSampleBoundary()) {
-                integrator.ResolveAOVsAsync();
-                integrator.TonemapToRGBA8Async(resolvedRgba.Data(), session.fullWidth,
-                                               session.fullHeight, snap.settings,
-                                               session.hasDenoised, false);
-                displayExchange.PublishFrame(resolvedRgba, session.fullWidth, session.fullHeight,
-                                             renderStream);
-                session.MarkPublished(ProgressiveRenderSession::Clock::now());
+                ctx.PublishResolvedFrame(snap.settings, true, session.hasDenoised, false,
+                                         ProgressiveRenderSession::Clock::now());
             } else if (session.hasPendingTilePublish) {
                 displayExchange.PublishFrame(resolvedRgba, session.fullWidth, session.fullHeight,
                                              renderStream);
@@ -2017,11 +1960,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Share
                     (!session.inInteractiveMode && session.completedSpp == 0u &&
                      session.activeWidth == session.fullWidth &&
                      session.activeHeight == session.fullHeight);
-                integrator.TonemapToRGBA8Async(resolvedRgba.Data(), session.fullWidth,
-                                               session.fullHeight, dispSettings,
-                                               session.hasDenoised, preserveEmpty);
-                displayExchange.PublishFrame(resolvedRgba, session.fullWidth, session.fullHeight,
-                                             renderStream);
+                ctx.PublishResolvedFrame(dispSettings, false, session.hasDenoised, preserveEmpty);
                 session.lastPublishTime = ProgressiveRenderSession::Clock::now();
             }
             telem.SetModeLabel("Paused");
@@ -2227,6 +2166,125 @@ struct UiFrameMutations {
     bool sliderInteracting = false;
     std::deque<RenderCommand> pendingCmds;
 };
+
+template <typename Enum, size_t AliasN, size_t N>
+bool ComboEnum(const char* label, const std::array<EnumDescriptor<Enum, AliasN>, N>& descriptors,
+               Enum* value) {
+    const auto labels = EnumUiLabels(descriptors);
+    int idx = EnumDescriptorIndex(descriptors, *value);
+    if (!ImGui::Combo(label, &idx, labels.data(), static_cast<int>(labels.size()))) {
+        return false;
+    }
+    *value = descriptors[static_cast<size_t>(idx)].value;
+    return true;
+}
+
+template <typename Enum, size_t AliasN, size_t N>
+bool ComboEnum(const char* label, const std::array<EnumDescriptor<Enum, AliasN>, N>& descriptors,
+               int* idx) {
+    const auto labels = EnumUiLabels(descriptors);
+    return ImGui::Combo(label, idx, labels.data(), static_cast<int>(labels.size()));
+}
+
+bool InteractiveSliderFloat(const char* label, float* v, float vMin, float vMax, const char* fmt,
+                            UiFrameMutations& mut, ImGuiSliderFlags flags = 0) {
+    const bool changed = ImGui::SliderFloat(label, v, vMin, vMax, fmt, flags);
+    if (ImGui::IsItemActive()) {
+        mut.sliderInteracting = true;
+    }
+    return changed;
+}
+
+bool ColorEditVec3(const char* label, Vec3f* v, UiFrameMutations* mut = nullptr) {
+    float arr[3] = {v->x, v->y, v->z};
+    const bool changed = ImGui::ColorEdit3(label, arr);
+    if (changed) {
+        *v = Vec3f(arr[0], arr[1], arr[2]);
+    }
+    if (mut != nullptr && ImGui::IsItemActive()) {
+        mut->sliderInteracting = true;
+    }
+    return changed;
+}
+
+bool SliderVec3(const char* label, Vec3f* v, float vMin, float vMax, const char* fmt,
+                UiFrameMutations* mut = nullptr) {
+    float arr[3] = {v->x, v->y, v->z};
+    const bool changed = ImGui::SliderFloat3(label, arr, vMin, vMax, fmt);
+    if (changed) {
+        *v = Vec3f(arr[0], arr[1], arr[2]);
+    }
+    if (mut != nullptr && ImGui::IsItemActive()) {
+        mut->sliderInteracting = true;
+    }
+    return changed;
+}
+
+template <typename VecT>
+bool DragVec3(const char* label, VecT* v, float speed, UiFrameMutations* mut = nullptr) {
+    float arr[3] = {v->x, v->y, v->z};
+    const bool changed = ImGui::DragFloat3(label, arr, speed);
+    if (changed) {
+        *v = VecT(arr[0], arr[1], arr[2]);
+    }
+    if (mut != nullptr && ImGui::IsItemActive()) {
+        mut->sliderInteracting = true;
+    }
+    return changed;
+}
+
+template <size_t N>
+std::optional<std::string> FileBrowseRow(const char* label, const char* browseButtonLabel,
+                                         char (&buf)[N], FileDialogFilter filter,
+                                         bool writeBufOnPick = true,
+                                         ImGuiInputTextFlags inputFlags = 0) {
+    const bool submitted = ImGui::InputText(label, buf, N, inputFlags);
+    ImGui::SameLine();
+    if (ImGui::Button(browseButtonLabel)) {
+        if (auto chosen = ShowOpenFileDialog(filter, buf)) {
+            if (writeBufOnPick) {
+                std::snprintf(buf, N, "%s", chosen->c_str());
+            }
+            return chosen;
+        }
+    }
+    if ((inputFlags & ImGuiInputTextFlags_EnterReturnsTrue) != 0 && submitted) {
+        return std::string(buf);
+    }
+    return std::nullopt;
+}
+
+void SaveCommandButton(const char* label, RenderCommandType cmdType, UiFrameMutations& mut,
+                       std::optional<FileDialogFilter> dialogFilter = std::nullopt,
+                       const std::string& defaultName = {}) {
+    if (!ImGui::Button(label)) {
+        return;
+    }
+    RenderCommand c;
+    c.type = cmdType;
+    if (dialogFilter.has_value()) {
+        const auto chosen = ShowSaveFileDialog(*dialogFilter, defaultName);
+        if (!chosen.has_value()) {
+            return;
+        }
+        c.path = *chosen;
+    }
+    PushCoalescedCommand(&mut.pendingCmds, std::move(c));
+}
+
+void PushAnimCommand(
+    PreviewUiState& ui, UiFrameMutations& mut,
+    ProgressiveRenderSession::Clock::time_point sentTime = ProgressiveRenderSession::Clock::now()) {
+    RenderCommand c;
+    c.type = RenderCommandType::kSetAnimTime;
+    c.animTime = ui.animPlayback.timeSec;
+    c.animFrameGen = ++ui.nextAnimFrameGen;
+    c.animClipIdx = ui.animClipIdx;
+    c.skinningMode = ui.skinningMode;
+    ui.inflightAnimFrameGen = c.animFrameGen;
+    ui.animCmdSentTime = sentTime;
+    PushCoalescedCommand(&mut.pendingCmds, std::move(c));
+}
 
 uint32_t ComputeLockedFilmHeight(uint32_t filmWidth, AspectLockMode mode, float sceneNativeAspect,
                                  uint32_t customHeight) {
@@ -2702,11 +2760,7 @@ void DrawViewportAndFilmSection(uint32_t filmW, uint32_t filmH, PreviewUiState& 
         return;
     }
 
-    constexpr auto kAspectLabels = EnumUiLabels(kAspectLockModeDescriptors);
-    int aspectIdx = EnumDescriptorIndex(kAspectLockModeDescriptors, ui.aspectLockMode);
-    if (ImGui::Combo("Aspect Lock", &aspectIdx, kAspectLabels.data(),
-                     static_cast<int>(kAspectLabels.size()))) {
-        ui.aspectLockMode = kAspectLockModeDescriptors[static_cast<size_t>(aspectIdx)].value;
+    if (ComboEnum("Aspect Lock", kAspectLockModeDescriptors, &ui.aspectLockMode)) {
         if (ui.aspectLockMode != AspectLockMode::kFree) {
             const uint32_t clampedW =
                 ProgressiveRenderSession::AlignEvenClamp(ui.filmWidth, 64u, 8192u);
@@ -2824,11 +2878,7 @@ void DrawSceneControlsSection(const TelemetryData& rep, const SceneInfo& scene,
         PushCoalescedCommand(&mut.pendingCmds, std::move(c));
     }
 #endif
-    constexpr auto kSceneNames = EnumUiLabels(kBuiltinSceneDescriptors);
-    int scIdx = EnumDescriptorIndex(kBuiltinSceneDescriptors, ui.currentSceneId);
-    if (ImGui::Combo("Builtin Scene", &scIdx, kSceneNames.data(),
-                     static_cast<int>(kSceneNames.size()))) {
-        ui.currentSceneId = kBuiltinSceneDescriptors[static_cast<size_t>(scIdx)].value;
+    if (ComboEnum("Builtin Scene", kBuiltinSceneDescriptors, &ui.currentSceneId)) {
         RenderCommand c;
         c.type = RenderCommandType::kLoadBuiltin;
         c.builtinId = ui.currentSceneId;
@@ -2836,17 +2886,6 @@ void DrawSceneControlsSection(const TelemetryData& rep, const SceneInfo& scene,
         PushCoalescedCommand(&mut.pendingCmds, std::move(c));
     }
     if (scene.hasAnimation) {
-        auto pushAnimCmd = [&]() {
-            RenderCommand c;
-            c.type = RenderCommandType::kSetAnimTime;
-            c.animTime = ui.animPlayback.timeSec;
-            c.animFrameGen = ++ui.nextAnimFrameGen;
-            c.animClipIdx = ui.animClipIdx;
-            c.skinningMode = ui.skinningMode;
-            ui.inflightAnimFrameGen = c.animFrameGen;
-            ui.animCmdSentTime = ProgressiveRenderSession::Clock::now();
-            PushCoalescedCommand(&mut.pendingCmds, std::move(c));
-        };
         if (ImGui::Button(ui.animPlayback.playing ? "Pause Anim" : "Play Anim")) {
             ui.animPlayback.TogglePlay(scene.animDuration);
             if (ui.animPlayback.playing) {
@@ -2864,27 +2903,19 @@ void DrawSceneControlsSection(const TelemetryData& rep, const SceneInfo& scene,
             }
             if (ImGui::Combo("Anim Clip", &ui.animClipIdx, clipCStrs.data(),
                              static_cast<int>(clipCStrs.size()))) {
-                pushAnimCmd();
+                PushAnimCommand(ui, mut);
             }
         }
-        constexpr auto kSkinModes = EnumUiLabels(kSkinningModeDescriptors);
-        if (ImGui::Combo("Skinning", &ui.skinningMode, kSkinModes.data(),
-                         static_cast<int>(kSkinModes.size()))) {
-            pushAnimCmd();
+        if (ComboEnum("Skinning", kSkinningModeDescriptors, &ui.skinningMode)) {
+            PushAnimCommand(ui, mut);
         }
         const float maxT = std::max(0.1f, scene.animDuration);
-        if (ImGui::SliderFloat("Anim Time", &ui.animPlayback.timeSec, 0.0f, maxT, "%.2f s")) {
-            pushAnimCmd();
-        }
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-    }
-    ImGui::InputText("Scene File", ui.scenePathBuf, sizeof(ui.scenePathBuf));
-    ImGui::SameLine();
-    if (ImGui::Button("Browse...##Scene")) {
-        if (const auto chosen = ShowOpenFileDialog(FileDialogFilter::kScene, ui.scenePathBuf)) {
-            std::snprintf(ui.scenePathBuf, sizeof(ui.scenePathBuf), "%s", chosen->c_str());
+        if (InteractiveSliderFloat("Anim Time", &ui.animPlayback.timeSec, 0.0f, maxT, "%.2f s",
+                                   mut)) {
+            PushAnimCommand(ui, mut);
         }
     }
+    FileBrowseRow("Scene File", "Browse...##Scene", ui.scenePathBuf, FileDialogFilter::kScene);
     if (ImGui::Button("Load")) {
         RenderCommand c;
         c.type = RenderCommandType::kLoadFile;
@@ -2921,16 +2952,12 @@ void DrawSceneControlsSection(const TelemetryData& rep, const SceneInfo& scene,
             mut.camChanged = true;
         }
     }
-    ImGui::InputText("Env Map", ui.envPathBuf, sizeof(ui.envPathBuf));
-    ImGui::SameLine();
-    if (ImGui::Button("Browse...##Env")) {
-        if (const auto chosen = ShowOpenFileDialog(FileDialogFilter::kEnvMap, ui.envPathBuf)) {
-            std::snprintf(ui.envPathBuf, sizeof(ui.envPathBuf), "%s", chosen->c_str());
-            RenderCommand c;
-            c.type = RenderCommandType::kLoadEnv;
-            c.path = *chosen;
-            PushCoalescedCommand(&mut.pendingCmds, std::move(c));
-        }
+    if (const auto chosen =
+            FileBrowseRow("Env Map", "Browse...##Env", ui.envPathBuf, FileDialogFilter::kEnvMap)) {
+        RenderCommand c;
+        c.type = RenderCommandType::kLoadEnv;
+        c.path = *chosen;
+        PushCoalescedCommand(&mut.pendingCmds, std::move(c));
     }
     ImGui::SameLine();
     if (ImGui::Button("Set Env")) {
@@ -2942,18 +2969,16 @@ void DrawSceneControlsSection(const TelemetryData& rep, const SceneInfo& scene,
     ImGui::EndDisabled();
 
     if (scene.hasEnvMap || ui.usePhysicalSky) {
-        if (ImGui::SliderFloat("Env Intensity", &ui.envIntensity, 0.0f, 5000.0f, "%.2f",
-                               ImGuiSliderFlags_Logarithmic)) {
+        if (InteractiveSliderFloat("Env Intensity", &ui.envIntensity, 0.0f, 5000.0f, "%.2f", mut,
+                                   ImGuiSliderFlags_Logarithmic)) {
             mut.envChanged = true;
             mut.resetChanged = true;
         }
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-        if (ImGui::SliderFloat("Env Rotation", &ui.envRotDeg, -180.0f, 180.0f, "%.1f deg")) {
+        if (InteractiveSliderFloat("Env Rotation", &ui.envRotDeg, -180.0f, 180.0f, "%.1f deg",
+                                   mut)) {
             mut.envChanged = true;
             mut.resetChanged = true;
         }
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
     }
 }
 
@@ -2964,40 +2989,27 @@ void DrawEnvironmentSkyAndFogSection(PreviewUiState& ui, UiFrameMutations& mut) 
     bool skyDirty = false;
     skyDirty |= ImGui::Checkbox("Physical Sky", &ui.usePhysicalSky);
     if (ui.usePhysicalSky) {
-        skyDirty |= ImGui::SliderFloat("Sun Elevation", &ui.physicalSky.sunElevationDeg, -10.0f,
-                                       90.0f, "%.1f deg");
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-        skyDirty |= ImGui::SliderFloat("Sun Azimuth", &ui.physicalSky.sunAzimuthDeg, -180.0f,
-                                       180.0f, "%.1f deg");
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-        skyDirty |= ImGui::SliderFloat("Turbidity", &ui.physicalSky.turbidity, 1.0f, 10.0f, "%.2f");
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-        skyDirty |=
-            ImGui::SliderFloat("Sky Intensity", &ui.physicalSky.skyIntensity, 0.0f, 10.0f, "%.2f");
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-        skyDirty |=
-            ImGui::SliderFloat("Sun Intensity", &ui.physicalSky.sunIntensity, 0.0f, 10.0f, "%.2f");
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-        skyDirty |= ImGui::SliderFloat("Sun Radius", &ui.physicalSky.sunAngularRadiusDeg, 0.1f,
-                                       5.0f, "%.3f deg");
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-        float gAlb[3] = {ui.physicalSky.groundAlbedo.x, ui.physicalSky.groundAlbedo.y,
-                         ui.physicalSky.groundAlbedo.z};
-        if (ImGui::ColorEdit3("Ground Albedo", gAlb)) {
-            ui.physicalSky.groundAlbedo = Vec3f(gAlb[0], gAlb[1], gAlb[2]);
-            skyDirty = true;
-        }
-        skyDirty |=
-            ImGui::SliderFloat("Ozone Scale", &ui.physicalSky.ozoneScale, 0.0f, 3.0f, "%.2f");
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-        skyDirty |=
-            ImGui::SliderFloat("Aerosol Scale", &ui.physicalSky.aerosolScale, 0.0f, 5.0f, "%.2f");
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+        skyDirty |= InteractiveSliderFloat("Sun Elevation", &ui.physicalSky.sunElevationDeg, -10.0f,
+                                           90.0f, "%.1f deg", mut);
+        skyDirty |= InteractiveSliderFloat("Sun Azimuth", &ui.physicalSky.sunAzimuthDeg, -180.0f,
+                                           180.0f, "%.1f deg", mut);
+        skyDirty |= InteractiveSliderFloat("Turbidity", &ui.physicalSky.turbidity, 1.0f, 10.0f,
+                                           "%.2f", mut);
+        skyDirty |= InteractiveSliderFloat("Sky Intensity", &ui.physicalSky.skyIntensity, 0.0f,
+                                           10.0f, "%.2f", mut);
+        skyDirty |= InteractiveSliderFloat("Sun Intensity", &ui.physicalSky.sunIntensity, 0.0f,
+                                           10.0f, "%.2f", mut);
+        skyDirty |= InteractiveSliderFloat("Sun Radius", &ui.physicalSky.sunAngularRadiusDeg, 0.1f,
+                                           5.0f, "%.3f deg", mut);
+        skyDirty |= ColorEditVec3("Ground Albedo", &ui.physicalSky.groundAlbedo);
+        skyDirty |= InteractiveSliderFloat("Ozone Scale", &ui.physicalSky.ozoneScale, 0.0f, 3.0f,
+                                           "%.2f", mut);
+        skyDirty |= InteractiveSliderFloat("Aerosol Scale", &ui.physicalSky.aerosolScale, 0.0f,
+                                           5.0f, "%.2f", mut);
         skyDirty |= ImGui::Checkbox("Aerial Perspective", &ui.physicalSky.enableAerialPerspective);
         if (ui.physicalSky.enableAerialPerspective) {
-            skyDirty |= ImGui::SliderFloat("Aerial Scale", &ui.physicalSky.aerialPerspectiveScale,
-                                           0.0f, 5.0f, "%.2f");
-            if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+            skyDirty |= InteractiveSliderFloat(
+                "Aerial Scale", &ui.physicalSky.aerialPerspectiveScale, 0.0f, 5.0f, "%.2f", mut);
         }
     }
     if (skyDirty) {
@@ -3012,15 +3024,10 @@ void DrawEnvironmentSkyAndFogSection(PreviewUiState& ui, UiFrameMutations& mut) 
 
     ImGui::Separator();
     bool fogDirty = false;
-    fogDirty |= ImGui::SliderFloat("Fog Density", &ui.fogDensity, 0.0f, 2.0f, "%.3f (0=off)");
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-    fogDirty |= ImGui::SliderFloat("Fog Anisotropy g", &ui.fogG, -0.95f, 0.95f, "%.2f");
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-    constexpr auto kPhaseLabels = EnumUiLabels(kPhaseFunctionTypeDescriptors);
-    if (ImGui::Combo("Fog Phase", &ui.fogPhaseIdx, kPhaseLabels.data(),
-                     static_cast<int>(kPhaseLabels.size()))) {
-        fogDirty = true;
-    }
+    fogDirty |=
+        InteractiveSliderFloat("Fog Density", &ui.fogDensity, 0.0f, 2.0f, "%.3f (0=off)", mut);
+    fogDirty |= InteractiveSliderFloat("Fog Anisotropy g", &ui.fogG, -0.95f, 0.95f, "%.2f", mut);
+    fogDirty |= ComboEnum("Fog Phase", kPhaseFunctionTypeDescriptors, &ui.fogPhaseIdx);
     if (fogDirty) {
         RenderCommand c;
         c.type = RenderCommandType::kUpdateFog;
@@ -3040,50 +3047,34 @@ void DrawCameraAndOpticsSection(uint32_t filmW, uint32_t filmH, OrbitCameraContr
         static_cast<float>(std::max(1u, filmW)) / static_cast<float>(std::max(1u, filmH));
     bool opticsChanged = false;
 
-    constexpr auto kCamTypeLabels = EnumUiLabels(kCameraTypeDescriptors);
-    int camTypeIdx = EnumDescriptorIndex(kCameraTypeDescriptors, camCtrl.base.type);
-    if (ImGui::Combo("Camera Type", &camTypeIdx, kCamTypeLabels.data(),
-                     static_cast<int>(kCamTypeLabels.size()))) {
-        camCtrl.base.type = kCameraTypeDescriptors[static_cast<size_t>(camTypeIdx)].value;
-        opticsChanged = true;
-    }
+    opticsChanged |= ComboEnum("Camera Type", kCameraTypeDescriptors, &camCtrl.base.type);
 
-    if (ImGui::SliderFloat("Camera FOV", &camCtrl.vfovDeg, 10.0f, 120.0f, "%.1f deg")) {
+    if (InteractiveSliderFloat("Camera FOV", &camCtrl.vfovDeg, 10.0f, 120.0f, "%.1f deg", mut)) {
         camCtrl.base.vfovDeg = camCtrl.vfovDeg;
         camCtrl.base.focalLengthMm =
             ComputeFocalLengthMmFromFov(camCtrl.vfovDeg, camCtrl.base.sensorWidthMm, aspect);
         opticsChanged = true;
     }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Focal Length", &camCtrl.base.focalLengthMm, 10.0f, 300.0f, "%.1f mm")) {
+    if (InteractiveSliderFloat("Focal Length", &camCtrl.base.focalLengthMm, 10.0f, 300.0f,
+                               "%.1f mm", mut)) {
         camCtrl.vfovDeg = ComputeFovDegFromFocalLengthMm(camCtrl.base.focalLengthMm,
                                                          camCtrl.base.sensorWidthMm, aspect);
         camCtrl.base.vfovDeg = camCtrl.vfovDeg;
         opticsChanged = true;
     }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Lens Radius", &camCtrl.lensRadius, 0.0f, 0.3f, "%.3f")) {
+    if (InteractiveSliderFloat("Lens Radius", &camCtrl.lensRadius, 0.0f, 0.3f, "%.3f", mut)) {
         camCtrl.base.lensRadius = camCtrl.lensRadius;
         opticsChanged = true;
     }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Focal Distance", &camCtrl.focalDistance, 0.1f, 200.0f, "%.2f",
-                           ImGuiSliderFlags_Logarithmic)) {
+    if (InteractiveSliderFloat("Focal Distance", &camCtrl.focalDistance, 0.1f, 200.0f, "%.2f", mut,
+                               ImGuiSliderFlags_Logarithmic)) {
         camCtrl.base.focalDistance = camCtrl.focalDistance;
         opticsChanged = true;
     }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
 
-    constexpr auto kLensPresetLabels = EnumUiLabels(kLensPresetDescriptors);
-    int presetIdx = EnumDescriptorIndex(kLensPresetDescriptors,
-                                        static_cast<LensPresetId>(camCtrl.base.lensPresetId));
-    if (ImGui::Combo("Realistic Lens Preset", &presetIdx, kLensPresetLabels.data(),
-                     static_cast<int>(kLensPresetLabels.size()))) {
-        camCtrl.base.lensPresetId =
-            static_cast<uint32_t>(kLensPresetDescriptors[static_cast<size_t>(presetIdx)].value);
+    auto lensPreset = static_cast<LensPresetId>(camCtrl.base.lensPresetId);
+    if (ComboEnum("Realistic Lens Preset", kLensPresetDescriptors, &lensPreset)) {
+        camCtrl.base.lensPresetId = static_cast<uint32_t>(lensPreset);
         if (camCtrl.base.lensPresetId != 0u) {
             camCtrl.base.lensFile.clear();
             ui.lensPathBuf[0] = '\0';
@@ -3092,98 +3083,59 @@ void DrawCameraAndOpticsSection(uint32_t filmW, uint32_t filmH, OrbitCameraContr
         opticsChanged = true;
     }
 
-    if (ImGui::InputText("Lens File", ui.lensPathBuf, sizeof(ui.lensPathBuf),
-                         ImGuiInputTextFlags_EnterReturnsTrue)) {
-        ApplyLensFilePath(ui.lensPathBuf, camCtrl, ui, mut);
-    }
-    ImGui::SameLine();
-    if (ImGui::Button("Browse...##Lens")) {
-        if (const auto chosen = ShowOpenFileDialog(FileDialogFilter::kLensFile, ui.lensPathBuf)) {
-            ApplyLensFilePath(*chosen, camCtrl, ui, mut);
-        }
+    if (const auto chosen = FileBrowseRow("Lens File", "Browse...##Lens", ui.lensPathBuf,
+                                          FileDialogFilter::kLensFile, false,
+                                          ImGuiInputTextFlags_EnterReturnsTrue)) {
+        ApplyLensFilePath(*chosen, camCtrl, ui, mut);
     }
 
     if (ImGui::SliderInt("Aperture Blades", &camCtrl.base.apertureBlades, 0, 16)) {
         opticsChanged = true;
     }
     float apRotDeg = camCtrl.base.apertureRotation * (180.0f / kPi);
-    if (ImGui::SliderFloat("Aperture Rotation", &apRotDeg, -180.0f, 180.0f, "%.1f deg")) {
+    if (InteractiveSliderFloat("Aperture Rotation", &apRotDeg, -180.0f, 180.0f, "%.1f deg", mut)) {
         camCtrl.base.apertureRotation = Radians(apRotDeg);
         opticsChanged = true;
     }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Vignette", &camCtrl.base.vignetteStrength, 0.0f, 2.0f, "%.2f")) {
-        opticsChanged = true;
-    }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Cat's-Eye", &camCtrl.base.catsEyeStrength, 0.0f, 2.0f, "%.2f")) {
-        opticsChanged = true;
-    }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Sensor Width", &camCtrl.base.sensorWidthMm, 10.0f, 70.0f, "%.1f mm")) {
+    opticsChanged |=
+        InteractiveSliderFloat("Vignette", &camCtrl.base.vignetteStrength, 0.0f, 2.0f, "%.2f", mut);
+    opticsChanged |=
+        InteractiveSliderFloat("Cat's-Eye", &camCtrl.base.catsEyeStrength, 0.0f, 2.0f, "%.2f", mut);
+    if (InteractiveSliderFloat("Sensor Width", &camCtrl.base.sensorWidthMm, 10.0f, 70.0f, "%.1f mm",
+                               mut)) {
         camCtrl.base.focalLengthMm =
             ComputeFocalLengthMmFromFov(camCtrl.vfovDeg, camCtrl.base.sensorWidthMm, aspect);
         opticsChanged = true;
     }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Shutter Open", &camCtrl.base.shutterOpen, 0.0f, 1.0f, "%.2f")) {
+    if (InteractiveSliderFloat("Shutter Open", &camCtrl.base.shutterOpen, 0.0f, 1.0f, "%.2f",
+                               mut)) {
         camCtrl.base.shutterClose = std::max(camCtrl.base.shutterClose, camCtrl.base.shutterOpen);
         opticsChanged = true;
     }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Shutter Close", &camCtrl.base.shutterClose, 0.0f, 1.0f, "%.2f")) {
+    if (InteractiveSliderFloat("Shutter Close", &camCtrl.base.shutterClose, 0.0f, 1.0f, "%.2f",
+                               mut)) {
         camCtrl.base.shutterOpen = std::min(camCtrl.base.shutterOpen, camCtrl.base.shutterClose);
         opticsChanged = true;
     }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Shift X", &camCtrl.base.shiftX, -1.0f, 1.0f, "%.3f")) {
-        opticsChanged = true;
-    }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Shift Y", &camCtrl.base.shiftY, -1.0f, 1.0f, "%.3f")) {
-        opticsChanged = true;
-    }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Tilt X", &camCtrl.base.tiltXDeg, -45.0f, 45.0f, "%.1f deg")) {
-        opticsChanged = true;
-    }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Tilt Y", &camCtrl.base.tiltYDeg, -45.0f, 45.0f, "%.1f deg")) {
-        opticsChanged = true;
-    }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Radial K1", &camCtrl.base.radialK1, -1.0f, 1.0f, "%.3f")) {
-        opticsChanged = true;
-    }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Radial K2", &camCtrl.base.radialK2, -1.0f, 1.0f, "%.3f")) {
-        opticsChanged = true;
-    }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+    opticsChanged |=
+        InteractiveSliderFloat("Shift X", &camCtrl.base.shiftX, -1.0f, 1.0f, "%.3f", mut);
+    opticsChanged |=
+        InteractiveSliderFloat("Shift Y", &camCtrl.base.shiftY, -1.0f, 1.0f, "%.3f", mut);
+    opticsChanged |=
+        InteractiveSliderFloat("Tilt X", &camCtrl.base.tiltXDeg, -45.0f, 45.0f, "%.1f deg", mut);
+    opticsChanged |=
+        InteractiveSliderFloat("Tilt Y", &camCtrl.base.tiltYDeg, -45.0f, 45.0f, "%.1f deg", mut);
+    opticsChanged |=
+        InteractiveSliderFloat("Radial K1", &camCtrl.base.radialK1, -1.0f, 1.0f, "%.3f", mut);
+    opticsChanged |=
+        InteractiveSliderFloat("Radial K2", &camCtrl.base.radialK2, -1.0f, 1.0f, "%.3f", mut);
 
     if (camCtrl.base.type == CameraType::kFisheye) {
-        if (ImGui::SliderFloat("Fisheye FOV", &camCtrl.base.fisheyeFovDeg, 30.0f, 360.0f,
-                               "%.1f deg")) {
-            opticsChanged = true;
-        }
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+        opticsChanged |= InteractiveSliderFloat("Fisheye FOV", &camCtrl.base.fisheyeFovDeg, 30.0f,
+                                                360.0f, "%.1f deg", mut);
     } else if (camCtrl.base.type == CameraType::kSphericalStereo) {
-        if (ImGui::SliderFloat("Stereo IPD", &camCtrl.base.interocularDist, 0.01f, 0.2f,
-                               "%.3f m")) {
-            opticsChanged = true;
-        }
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+        opticsChanged |= InteractiveSliderFloat("Stereo IPD", &camCtrl.base.interocularDist, 0.01f,
+                                                0.2f, "%.3f m", mut);
     }
 
     if (opticsChanged) {
@@ -3218,19 +3170,13 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
     if (ImGui::Checkbox("VSync (UI)", &ui.vsyncEnabled)) {
         glfwSwapInterval(ui.vsyncEnabled ? 1 : 0);
     }
-    constexpr auto kDenoiserNames = EnumUiLabels(kDenoiserBackendPrefDescriptors);
-    if (ImGui::Combo("Denoiser", &ui.denoiserIdx, kDenoiserNames.data(),
-                     static_cast<int>(kDenoiserNames.size()))) {
+    if (ComboEnum("Denoiser", kDenoiserBackendPrefDescriptors, &ui.denoiserIdx)) {
         RenderCommand c;
         c.type = RenderCommandType::kSwitchDenoiser;
         c.denoiserPref = kDenoiserBackendPrefDescriptors[static_cast<size_t>(ui.denoiserIdx)].value;
         PushCoalescedCommand(&mut.pendingCmds, std::move(c));
     }
-    constexpr auto kIntegratorNames = EnumUiLabels(kIntegratorTypeDescriptors);
-    int integIdx = EnumDescriptorIndex(kIntegratorTypeDescriptors, ui.settings.integrator);
-    if (ImGui::Combo("Integrator", &integIdx, kIntegratorNames.data(),
-                     static_cast<int>(kIntegratorNames.size()))) {
-        ui.settings.integrator = kIntegratorTypeDescriptors[static_cast<size_t>(integIdx)].value;
+    if (ComboEnum("Integrator", kIntegratorTypeDescriptors, &ui.settings.integrator)) {
         mut.resetChanged = true;
     }
     if (ui.settings.integrator == IntegratorType::kSppm) {
@@ -3299,21 +3245,13 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
             mut.resetChanged = true;
         }
     }
-    constexpr auto kSamplerNames = EnumUiLabels(kSamplerTypeDescriptors);
-    int smpIdx = EnumDescriptorIndex(kSamplerTypeDescriptors, ui.settings.samplerType);
-    if (ImGui::Combo("Sampler", &smpIdx, kSamplerNames.data(),
-                     static_cast<int>(kSamplerNames.size()))) {
-        ui.settings.samplerType = kSamplerTypeDescriptors[static_cast<size_t>(smpIdx)].value;
+    if (ComboEnum("Sampler", kSamplerTypeDescriptors, &ui.settings.samplerType)) {
         mut.resetChanged = true;
     }
     if (ImGui::Checkbox("Sort Bounce Rays", &ui.settings.sortRays)) {
         mut.resetChanged = true;
     }
-    constexpr auto kFilterNames = EnumUiLabels(kPixelFilterTypeDescriptors);
-    int fltIdx = EnumDescriptorIndex(kPixelFilterTypeDescriptors, ui.settings.pixelFilter);
-    if (ImGui::Combo("Pixel Filter", &fltIdx, kFilterNames.data(),
-                     static_cast<int>(kFilterNames.size()))) {
-        ui.settings.pixelFilter = kPixelFilterTypeDescriptors[static_cast<size_t>(fltIdx)].value;
+    if (ComboEnum("Pixel Filter", kPixelFilterTypeDescriptors, &ui.settings.pixelFilter)) {
         ui.settings.filterRadius = DefaultFilterRadius(ui.settings.pixelFilter);
         mut.resetChanged = true;
     }
@@ -3373,22 +3311,14 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
     }
 
     if (ImGui::CollapsingHeader("Subdivision & Displacement")) {
-        constexpr auto kSchemeNames = EnumUiLabels(kSubdivSchemeDescriptors);
-        ImGui::Combo("Subdiv Scheme", &ui.subdivSchemeIdx, kSchemeNames.data(),
-                     static_cast<int>(kSchemeNames.size()));
+        ComboEnum("Subdiv Scheme", kSubdivSchemeDescriptors, &ui.subdivSchemeIdx);
         ImGui::SliderInt("Subdiv Levels", &ui.subdivLevels, 0, 4);
         ImGui::Checkbox("Adaptive Screen-Space", &ui.adaptiveSubdiv);
         if (ui.adaptiveSubdiv) {
             ImGui::SliderFloat("Target Edge (px)", &ui.adaptiveTargetPx, 1.0f, 32.0f, "%.1f px");
         }
-        ImGui::InputText("Disp Map", ui.dispMapBuf, sizeof(ui.dispMapBuf));
-        ImGui::SameLine();
-        if (ImGui::Button("Browse...##Disp")) {
-            if (const auto chosen =
-                    ShowOpenFileDialog(FileDialogFilter::kDisplacementMap, ui.dispMapBuf)) {
-                std::snprintf(ui.dispMapBuf, sizeof(ui.dispMapBuf), "%s", chosen->c_str());
-            }
-        }
+        FileBrowseRow("Disp Map", "Browse...##Disp", ui.dispMapBuf,
+                      FileDialogFilter::kDisplacementMap);
         ImGui::SliderFloat("Disp Scale", &ui.dispScale, -1.0f, 2.0f, "%.3f");
         ImGui::SliderFloat("Disp Midlevel", &ui.dispMidlevel, 0.0f, 1.0f, "%.3f");
         ImGui::Checkbox("Vector Displacement", &ui.dispVector);
@@ -3428,22 +3358,12 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
         }
         ImGui::Checkbox("Bake Bloom to EXR", &ui.settings.bloomBakeExr);
 
-        constexpr auto kColorSpaceNames = EnumUiLabels(kColorSpaceDescriptors);
-        int csIdx =
-            EnumDescriptorIndex(kColorSpaceDescriptors, ui.settings.colorMgmt.outputColorSpace);
-        if (ImGui::Combo("Output Color Space", &csIdx, kColorSpaceNames.data(),
-                         static_cast<int>(kColorSpaceNames.size()))) {
-            ui.settings.colorMgmt.outputColorSpace =
-                kColorSpaceDescriptors[static_cast<size_t>(csIdx)].value;
+        if (ComboEnum("Output Color Space", kColorSpaceDescriptors,
+                      &ui.settings.colorMgmt.outputColorSpace)) {
             mut.displayChanged = true;
         }
         if (ui.settings.tonemap == TonemapMode::kAgX) {
-            constexpr auto kAgxLookNames = EnumUiLabels(kAgXLookDescriptors);
-            int lookIdx = EnumDescriptorIndex(kAgXLookDescriptors, ui.settings.colorMgmt.agxLook);
-            if (ImGui::Combo("AgX Look", &lookIdx, kAgxLookNames.data(),
-                             static_cast<int>(kAgxLookNames.size()))) {
-                ui.settings.colorMgmt.agxLook =
-                    kAgXLookDescriptors[static_cast<size_t>(lookIdx)].value;
+            if (ComboEnum("AgX Look", kAgXLookDescriptors, &ui.settings.colorMgmt.agxLook)) {
                 mut.displayChanged = true;
             }
         }
@@ -3466,42 +3386,19 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
                                "%.1f deg")) {
             mut.displayChanged = true;
         }
-        float liftArr[3] = {ui.settings.colorMgmt.lift.x, ui.settings.colorMgmt.lift.y,
-                            ui.settings.colorMgmt.lift.z};
-        if (ImGui::SliderFloat3("Lift", liftArr, -0.5f, 0.5f, "%.2f")) {
-            ui.settings.colorMgmt.lift = Vec3f(liftArr[0], liftArr[1], liftArr[2]);
-            mut.displayChanged = true;
-        }
-        float gammaArr[3] = {ui.settings.colorMgmt.gamma.x, ui.settings.colorMgmt.gamma.y,
-                             ui.settings.colorMgmt.gamma.z};
-        if (ImGui::SliderFloat3("Gamma", gammaArr, 0.2f, 3.0f, "%.2f")) {
-            ui.settings.colorMgmt.gamma = Vec3f(gammaArr[0], gammaArr[1], gammaArr[2]);
-            mut.displayChanged = true;
-        }
-        float gainArr[3] = {ui.settings.colorMgmt.gain.x, ui.settings.colorMgmt.gain.y,
-                            ui.settings.colorMgmt.gain.z};
-        if (ImGui::SliderFloat3("Gain", gainArr, 0.0f, 3.0f, "%.2f")) {
-            ui.settings.colorMgmt.gain = Vec3f(gainArr[0], gainArr[1], gainArr[2]);
-            mut.displayChanged = true;
-        }
+        mut.displayChanged |= SliderVec3("Lift", &ui.settings.colorMgmt.lift, -0.5f, 0.5f, "%.2f");
+        mut.displayChanged |= SliderVec3("Gamma", &ui.settings.colorMgmt.gamma, 0.2f, 3.0f, "%.2f");
+        mut.displayChanged |= SliderVec3("Gain", &ui.settings.colorMgmt.gain, 0.0f, 3.0f, "%.2f");
         if (ImGui::Checkbox("Transparent Background", &ui.settings.transparentBackground)) {
             mut.resetChanged = true;
         }
-        ImGui::InputText("OCIO Config", ui.ocioConfigBuf, sizeof(ui.ocioConfigBuf));
-        ImGui::SameLine();
-        if (ImGui::Button("Browse...##Ocio")) {
-            if (const auto chosen =
-                    ShowOpenFileDialog(FileDialogFilter::kColorLutOrOcio, ui.ocioConfigBuf)) {
-                ApplyColorLutOrOcioPath(*chosen, ui, mut);
-            }
+        if (const auto chosen = FileBrowseRow("OCIO Config", "Browse...##Ocio", ui.ocioConfigBuf,
+                                              FileDialogFilter::kColorLutOrOcio, false)) {
+            ApplyColorLutOrOcioPath(*chosen, ui, mut);
         }
-        ImGui::InputText("3D LUT Path", ui.lutPathBuf, sizeof(ui.lutPathBuf));
-        ImGui::SameLine();
-        if (ImGui::Button("Browse...##Lut")) {
-            if (const auto chosen =
-                    ShowOpenFileDialog(FileDialogFilter::kColorLutOrOcio, ui.lutPathBuf)) {
-                ApplyColorLutOrOcioPath(*chosen, ui, mut);
-            }
+        if (const auto chosen = FileBrowseRow("3D LUT Path", "Browse...##Lut", ui.lutPathBuf,
+                                              FileDialogFilter::kColorLutOrOcio, false)) {
+            ApplyColorLutOrOcioPath(*chosen, ui, mut);
         }
         if (ImGui::Button("Apply OCIO / LUT")) {
             ui.settings.colorMgmt.ocioConfig = ui.ocioConfigBuf;
@@ -3521,31 +3418,17 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
         ImGui::SliderFloat("Min Interactive Scale", &ui.minInteractiveScale, 0.125f, 1.0f, "%.3f");
     }
 
-    constexpr auto kAovNames = EnumUiLabels(kAovViewModeDescriptors);
-    int aovIdx = EnumDescriptorIndex(kAovViewModeDescriptors, ui.settings.aovMode);
-    if (ImGui::Combo("View AOV", &aovIdx, kAovNames.data(), static_cast<int>(kAovNames.size()))) {
-        ui.settings.aovMode = kAovViewModeDescriptors[static_cast<size_t>(aovIdx)].value;
+    if (ComboEnum("View AOV", kAovViewModeDescriptors, &ui.settings.aovMode)) {
         mut.displayChanged = true;
     }
-
-    constexpr auto kTonemapNames = EnumUiLabels(kTonemapModeDescriptors);
-    int tmIdx = EnumDescriptorIndex(kTonemapModeDescriptors, ui.settings.tonemap);
-    if (ImGui::Combo("Tonemap", &tmIdx, kTonemapNames.data(),
-                     static_cast<int>(kTonemapNames.size()))) {
-        ui.settings.tonemap = kTonemapModeDescriptors[static_cast<size_t>(tmIdx)].value;
+    if (ComboEnum("Tonemap", kTonemapModeDescriptors, &ui.settings.tonemap)) {
         mut.displayChanged = true;
     }
     if (ImGui::SliderFloat("Exposure", &ui.settings.exposure, -14.0f, 8.0f, "%.2f EV")) {
         mut.displayChanged = true;
     }
 
-    constexpr auto kExrCompNames = EnumUiLabels(kExrCompressionDescriptors);
-    int exrCompIdx = EnumDescriptorIndex(kExrCompressionDescriptors, ui.exrOptions.compression);
-    if (ImGui::Combo("EXR Compression", &exrCompIdx, kExrCompNames.data(),
-                     static_cast<int>(kExrCompNames.size()))) {
-        ui.exrOptions.compression =
-            kExrCompressionDescriptors[static_cast<size_t>(exrCompIdx)].value;
-    }
+    ComboEnum("EXR Compression", kExrCompressionDescriptors, &ui.exrOptions.compression);
     bool exrHalf = (ui.exrOptions.pixelType == ExrPixelType::kHalf);
     if (ImGui::Checkbox("EXR 16-bit Half", &exrHalf)) {
         ui.exrOptions.pixelType = exrHalf ? ExrPixelType::kHalf : ExrPixelType::kFloat;
@@ -3564,54 +3447,21 @@ void DrawIntegratorAndDisplayControls(const TelemetryData& rep, const SceneInfo&
         mut.camChanged = true;
     }
     ImGui::SameLine();
-    if (ImGui::Button("Save PNG")) {
-        RenderCommand c;
-        c.type = RenderCommandType::kSavePng;
-        PushCoalescedCommand(&mut.pendingCmds, std::move(c));
-    }
+    SaveCommandButton("Save PNG", RenderCommandType::kSavePng, mut);
     ImGui::SameLine();
-    if (ImGui::Button("Save EXR")) {
-        RenderCommand c;
-        c.type = RenderCommandType::kSaveExr;
-        PushCoalescedCommand(&mut.pendingCmds, std::move(c));
-    }
+    SaveCommandButton("Save EXR", RenderCommandType::kSaveExr, mut);
     ImGui::SameLine();
-    if (ImGui::Button("Save Multi-EXR")) {
-        RenderCommand c;
-        c.type = RenderCommandType::kSaveMultiLayerExr;
-        PushCoalescedCommand(&mut.pendingCmds, std::move(c));
-    }
+    SaveCommandButton("Save Multi-EXR", RenderCommandType::kSaveMultiLayerExr, mut);
 
     const std::string stem = SanitizeOutputStem(scene.sceneName, ui.currentSceneId);
-    if (ImGui::Button("Save Image As...")) {
-        if (const auto chosen =
-                ShowSaveFileDialog(FileDialogFilter::kImageSavePng, stem + "_preview.png")) {
-            RenderCommand c;
-            c.type = RenderCommandType::kSavePng;
-            c.path = *chosen;
-            PushCoalescedCommand(&mut.pendingCmds, std::move(c));
-        }
-    }
+    SaveCommandButton("Save Image As...", RenderCommandType::kSavePng, mut,
+                      FileDialogFilter::kImageSavePng, stem + "_preview.png");
     ImGui::SameLine();
-    if (ImGui::Button("Save EXR As...")) {
-        if (const auto chosen =
-                ShowSaveFileDialog(FileDialogFilter::kImageSaveExr, stem + "_preview.exr")) {
-            RenderCommand c;
-            c.type = RenderCommandType::kSaveExr;
-            c.path = *chosen;
-            PushCoalescedCommand(&mut.pendingCmds, std::move(c));
-        }
-    }
+    SaveCommandButton("Save EXR As...", RenderCommandType::kSaveExr, mut,
+                      FileDialogFilter::kImageSaveExr, stem + "_preview.exr");
     ImGui::SameLine();
-    if (ImGui::Button("Save Multi-EXR As...")) {
-        if (const auto chosen =
-                ShowSaveFileDialog(FileDialogFilter::kImageSaveExr, stem + "_multilayer.exr")) {
-            RenderCommand c;
-            c.type = RenderCommandType::kSaveMultiLayerExr;
-            c.path = *chosen;
-            PushCoalescedCommand(&mut.pendingCmds, std::move(c));
-        }
-    }
+    SaveCommandButton("Save Multi-EXR As...", RenderCommandType::kSaveMultiLayerExr, mut,
+                      FileDialogFilter::kImageSaveExr, stem + "_multilayer.exr");
 
     if (!rep.exportMsg.empty()) {
         ImGui::TextColored(ImVec4(0.4f, 1.0f, 0.5f, 1.0f), "%s", rep.exportMsg.c_str());
@@ -3656,48 +3506,28 @@ void DrawMaterialInspectorSection(const SceneInfo& scene, PreviewUiState& ui,
     bool matChanged = false;
     bool emitChanged = false;
 
-    float alb[3] = {ui.editMat.albedo.x, ui.editMat.albedo.y, ui.editMat.albedo.z};
-    if (ImGui::ColorEdit3("Albedo", alb)) {
-        ui.editMat.albedo = Vec3f(alb[0], alb[1], alb[2]);
-        matChanged = true;
-    }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+    matChanged |= ColorEditVec3("Albedo", &ui.editMat.albedo, &mut);
+    matChanged |=
+        InteractiveSliderFloat("Roughness", &ui.editMat.roughness, 0.0f, 1.0f, "%.3f", mut);
+    matChanged |= InteractiveSliderFloat("Metallic", &ui.editMat.metallic, 0.0f, 1.0f, "%.3f", mut);
+    matChanged |= InteractiveSliderFloat("IOR", &ui.editMat.ior, 1.0f, 3.0f, "%.3f", mut);
+    matChanged |=
+        InteractiveSliderFloat("Clearcoat", &ui.editMat.clearcoat, 0.0f, 1.0f, "%.3f", mut);
 
-    matChanged |= ImGui::SliderFloat("Roughness", &ui.editMat.roughness, 0.0f, 1.0f, "%.3f");
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    matChanged |= ImGui::SliderFloat("Metallic", &ui.editMat.metallic, 0.0f, 1.0f, "%.3f");
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    matChanged |= ImGui::SliderFloat("IOR", &ui.editMat.ior, 1.0f, 3.0f, "%.3f");
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    matChanged |= ImGui::SliderFloat("Clearcoat", &ui.editMat.clearcoat, 0.0f, 1.0f, "%.3f");
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    float emCol[3] = {ui.editMat.emissionColor.x, ui.editMat.emissionColor.y,
-                      ui.editMat.emissionColor.z};
-    if (ImGui::ColorEdit3("Emission Color", emCol)) {
-        ui.editMat.emissionColor = Vec3f(emCol[0], emCol[1], emCol[2]);
+    if (ColorEditVec3("Emission Color", &ui.editMat.emissionColor, &mut)) {
         matChanged = true;
         emitChanged = true;
     }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    if (ImGui::SliderFloat("Emission Scale", &ui.editMat.emissionScale, 0.0f, 100.0f, "%.2f",
-                           ImGuiSliderFlags_Logarithmic)) {
+    if (InteractiveSliderFloat("Emission Scale", &ui.editMat.emissionScale, 0.0f, 100.0f, "%.2f",
+                               mut, ImGuiSliderFlags_Logarithmic)) {
         matChanged = true;
         emitChanged = true;
     }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
 
+    matChanged |= InteractiveSliderFloat("Transmission", &ui.editMat.transmissionWeight, 0.0f, 1.0f,
+                                         "%.3f", mut);
     matChanged |=
-        ImGui::SliderFloat("Transmission", &ui.editMat.transmissionWeight, 0.0f, 1.0f, "%.3f");
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    matChanged |=
-        ImGui::SliderFloat("Subsurface", &ui.editMat.subsurfaceWeight, 0.0f, 1.0f, "%.3f");
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+        InteractiveSliderFloat("Subsurface", &ui.editMat.subsurfaceWeight, 0.0f, 1.0f, "%.3f", mut);
 
     if (matChanged) {
         RenderCommand c;
@@ -3761,42 +3591,23 @@ void DrawLightInspectorSection(const SceneInfo& scene, const OrbitCameraControll
     }
 
     bool lightChanged = false;
-    float col[3] = {ui.editLight.color.x, ui.editLight.color.y, ui.editLight.color.z};
-    if (ImGui::ColorEdit3("Light Color", col)) {
-        ui.editLight.color = Vec3f(col[0], col[1], col[2]);
-        lightChanged = true;
-    }
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
-
-    lightChanged |= ImGui::SliderFloat("Light Intensity", &ui.editLight.intensity, 0.0f, 500.0f,
-                                       "%.2f", ImGuiSliderFlags_Logarithmic);
-    if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+    lightChanged |= ColorEditVec3("Light Color", &ui.editLight.color, &mut);
+    lightChanged |= InteractiveSliderFloat("Light Intensity", &ui.editLight.intensity, 0.0f, 500.0f,
+                                           "%.2f", mut, ImGuiSliderFlags_Logarithmic);
 
     if (ui.editLight.type != PunctualLightType::kDirectional) {
-        float pos[3] = {ui.editLight.position.x, ui.editLight.position.y, ui.editLight.position.z};
-        if (ImGui::DragFloat3("Light Position", pos, 0.05f)) {
-            ui.editLight.position = Point3f(pos[0], pos[1], pos[2]);
-            lightChanged = true;
-        }
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+        lightChanged |= DragVec3("Light Position", &ui.editLight.position, 0.05f, &mut);
     }
     if (ui.editLight.type == PunctualLightType::kDirectional ||
         ui.editLight.type == PunctualLightType::kSpot ||
         ui.editLight.type == PunctualLightType::kDisk ||
         ui.editLight.type == PunctualLightType::kQuad) {
-        float dir[3] = {ui.editLight.direction.x, ui.editLight.direction.y,
-                        ui.editLight.direction.z};
-        if (ImGui::DragFloat3("Light Direction", dir, 0.02f)) {
-            ui.editLight.direction = Vec3f(dir[0], dir[1], dir[2]);
-            lightChanged = true;
-        }
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+        lightChanged |= DragVec3("Light Direction", &ui.editLight.direction, 0.02f, &mut);
     }
     if (ui.editLight.type == PunctualLightType::kSphere ||
         ui.editLight.type == PunctualLightType::kDisk) {
         lightChanged |=
-            ImGui::SliderFloat("Light Radius", &ui.editLight.radius, 0.0f, 5.0f, "%.3f");
-        if (ImGui::IsItemActive()) mut.sliderInteracting = true;
+            InteractiveSliderFloat("Light Radius", &ui.editLight.radius, 0.0f, 5.0f, "%.3f", mut);
     }
 
     if (lightChanged) {
@@ -4021,10 +3832,12 @@ void ApplySceneRenderDirectives(const SceneRenderDirectives& dir,
 int RunInteractivePreview(const LaunchOptions& opts) {
     uint32_t width = opts.width.value_or(1280u);
     uint32_t height = opts.height.value_or(720u);
+    PreviewWindowGuard guiGuard;
     if (!glfwInit()) {
         std::fprintf(stderr, "Failed to initialize GLFW\n");
         return 1;
     }
+    guiGuard.glfwInitialized = true;
 
     glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
@@ -4033,28 +3846,26 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     GLFWwindow* window = glfwCreateWindow(static_cast<int>(width), static_cast<int>(height),
                                           "Momonga - CUDA Wavefront Path Tracer", nullptr, nullptr);
     if (window == nullptr) {
-        glfwTerminate();
         std::fprintf(stderr, "Failed to create GLFW window\n");
         return 1;
     }
+    guiGuard.window = window;
     glfwMakeContextCurrent(window);
     glfwSwapInterval(1);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
+    guiGuard.imguiContext = true;
     ImGui::StyleColorsDark();
     ImGui_ImplGlfw_InitForOpenGL(window, true);
+    guiGuard.imguiGlfw = true;
     ImGui_ImplOpenGL3_Init("#version 330 core");
+    guiGuard.imguiGl3 = true;
 
     GlCudaViewport viewport;
     if (!viewport.InitQuad()) {
         std::fprintf(stderr, "Failed to initialize OpenGL viewport quad shaders\n");
         viewport.Destroy();
-        ImGui_ImplOpenGL3_Shutdown();
-        ImGui_ImplGlfw_Shutdown();
-        ImGui::DestroyContext();
-        glfwDestroyWindow(window);
-        glfwTerminate();
         return 1;
     }
     viewport.Resize(width, height);
@@ -4273,26 +4084,18 @@ int RunInteractivePreview(const LaunchOptions& opts) {
                     std::chrono::duration<float>(now - ui.lastAnimStepTime).count(), 0.0f, 0.25f);
                 ui.lastAnimStepTime = now;
                 if (ui.animPlayback.Advance(stepDt, cachedScene.animDuration)) {
-                    RenderCommand c;
-                    c.type = RenderCommandType::kSetAnimTime;
-                    c.animTime = ui.animPlayback.timeSec;
-                    c.animFrameGen = ++ui.nextAnimFrameGen;
-                    c.animClipIdx = ui.animClipIdx;
-                    c.skinningMode = ui.skinningMode;
-                    ui.inflightAnimFrameGen = c.animFrameGen;
-                    ui.animCmdSentTime = now;
-                    PushCoalescedCommand(&mut.pendingCmds, std::move(c));
+                    PushAnimCommand(ui, mut, now);
                 }
             }
         }
 
         PixelProbeReply afReply{};
-        if (pixelProbe.PollAutofocusReply(&seenAfReplyGen, &afReply)) {
+        if (pixelProbe.PollReply(true, &seenAfReplyGen, &afReply)) {
             ui.pickFocusMode = false;
             ApplyAutofocusFromProbe(afReply.probe, camCtrl, ui, mut);
         }
         PixelProbeReply inspectReply{};
-        if (pixelProbe.PollInspectReply(&seenInspectReplyGen, &inspectReply)) {
+        if (pixelProbe.PollReply(false, &seenInspectReplyGen, &inspectReply)) {
             ui.inspectedProbe = inspectReply.probe;
         }
 
@@ -4367,11 +4170,6 @@ int RunInteractivePreview(const LaunchOptions& opts) {
     CUDA_CHECK(cudaStreamDestroy(displayStream));
 
     viewport.Destroy();
-    ImGui_ImplOpenGL3_Shutdown();
-    ImGui_ImplGlfw_Shutdown();
-    ImGui::DestroyContext();
-    glfwDestroyWindow(window);
-    glfwTerminate();
     return 0;
 }
 
