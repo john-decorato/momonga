@@ -70,6 +70,8 @@ int main(int argc, char** argv) {
     runner.Run("TestP43LiveSceneUpdatesAndPixelProbeGpuOracle",
                TestP43LiveSceneUpdatesAndPixelProbeGpuOracle);
     runner.Run("TestWaveA2ClosureStage1GpuOracle", TestWaveA2ClosureStage1GpuOracle);
+    runner.Run("TestWaveA3ClosurePathAndSidecarsGpuOracle",
+               TestWaveA3ClosurePathAndSidecarsGpuOracle);
 
     return runner.PrintSummaryAndExitCode();
 }
