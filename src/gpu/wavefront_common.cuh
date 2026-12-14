@@ -1314,6 +1314,69 @@ __device__ __forceinline__ uint32_t ResolveMixMaterialIdQmcDev(
         });
 }
 
+PBRT_D_NOINLINE void ResolveLayeredBottomMaterial(const DeviceSceneView& scene,
+                                                  const GpuMaterial& topMat, const Vec2f& uv,
+                                                  float4 uvGrad, const Normal3f& ns,
+                                                  uint32_t* botIdOut, GpuMaterial* botMatOut,
+                                                  GpuMaterialExt* botExtOut, bool* botHasExtOut) {
+    uint32_t botId = (scene.materials != nullptr && topMat.layerBottomMatId != 0xFFFFFFFFu)
+                         ? topMat.layerBottomMatId
+                         : 0xFFFFFFFFu;
+    GpuMaterial bm =
+        (botId != 0xFFFFFFFFu) ? scene.materials[botId] : MakeMatteMaterial(topMat.albedo);
+    const GpuMaterialExt* bExtPtr =
+        (botId != 0xFFFFFFFFu) ? LookupMaterialExtPtr(scene.materialExt, bm.flags, botId) : nullptr;
+    if (bExtPtr != nullptr) {
+        *botExtOut = *bExtPtr;
+    }
+    if (scene.textureCount > 0u) {
+        if (bm.albedoTexId >= 0 && static_cast<uint32_t>(bm.albedoTexId) < scene.textureCount) {
+            float4 t = SampleTexGradDev(scene, bm.albedoTexId, uv.x, uv.y, uvGrad);
+            bm.albedo *= Vec3f(t.x, t.y, t.z);
+            if (static_cast<MaterialType>(bm.type) == MaterialType::kTranslucent) {
+                bm.k *= Vec3f(t.x, t.y, t.z);
+            }
+        }
+        if (bm.specularTexId >= 0 && static_cast<uint32_t>(bm.specularTexId) < scene.textureCount) {
+            float4 t = SampleTexGradDev(scene, bm.specularTexId, uv.x, uv.y, uvGrad);
+            bm.specular *= Vec3f(t.x, t.y, t.z);
+        }
+        ApplyRoughMetalTexture(scene, uv, uvGrad, &bm);
+        if (bExtPtr != nullptr) {
+            ApplyMaterialExtTextures(scene, bExtPtr, uv, uvGrad, ns, &bm, nullptr, botExtOut);
+        }
+    }
+    *botIdOut = botId;
+    *botMatOut = bm;
+    *botHasExtOut = (bExtPtr != nullptr);
+}
+
+PBRT_D_NOINLINE void ResolveLayeredTopTextures(const DeviceSceneView& scene, uint32_t matId,
+                                               uint32_t matIdFlags, const Vec2f& uv, float4 uvGrad,
+                                               const Normal3f& ng, GpuMaterial* matOut,
+                                               Normal3f* nsInOut, uint32_t* dpduOctInOut) {
+    GpuMaterial mat = scene.materials[matId];
+    const GpuMaterialExt* matExtPtr = LookupMaterialExtPtr(scene.materialExt, mat.flags, matId);
+    bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
+    if (scene.textureCount > 0u) {
+        float toksvigVar = 0.0f;
+        if (mat.normalTexId >= 0 || mat.bumpTexId >= 0 ||
+            (matExtPtr != nullptr && matExtPtr->coatNormalTexId >= 0)) {
+            toksvigVar = ApplySurfaceNormalAndBump(scene, mat, matExtPtr, matIdFlags, uv, uvGrad,
+                                                   ng, *dpduOctInOut, nsInOut);
+        }
+        ApplyRoughMetalTexture(scene, uv, uvGrad, &mat, false, false);
+        if (matExtPtr != nullptr) {
+            ApplyMaterialExtTextures(scene, matExtPtr, uv, uvGrad, *nsInOut, &mat,
+                                     hasTangent ? dpduOctInOut : nullptr, nullptr);
+        }
+        if (toksvigVar > 0.0f) {
+            ApplyToksvigRoughness(toksvigVar, &mat);
+        }
+    }
+    *matOut = mat;
+}
+
 struct FilmEmitView {
     float* accumR = nullptr;
     float* accumG = nullptr;
@@ -1355,11 +1418,9 @@ __device__ inline FilmEmitView MakeFilmEmitView(const FilmBuffer::View& film,
                         film.curFilterWeight, film.passFilm, UnpackLpeState(curPathState)};
 }
 
-PBRT_D_NOINLINE void
-EmitProceduralOrMaterialRadianceImpl(const DeviceSceneView& scene, const GpuMaterial& mat,
-                                     const GpuMaterialExt* matExtPtr, Vec3f procEmit, Vec2f uv,
-                                     float4 uvGrad, Vec3f beta, float betaW, float heroLambda,
-                                     uint32_t depth, uint32_t pix, FilmEmitView film) {
+PBRT_D Vec3f ComputeSurfaceEmissionColorDev(const DeviceSceneView& scene, const GpuMaterial& mat,
+                                            const GpuMaterialExt* matExtPtr, const Vec3f& procEmit,
+                                            const Vec2f& uv, float4 uvGrad) {
     Vec3f emitCol(0.0f);
     if (procEmit.x >= 0.0f) {
         if (matExtPtr != nullptr) {
@@ -1377,6 +1438,15 @@ EmitProceduralOrMaterialRadianceImpl(const DeviceSceneView& scene, const GpuMate
         float4 t = SampleTexGradDev(scene, mat.emissiveTexId, uv.x, uv.y, uvGrad);
         emitCol *= Vec3f(t.x, t.y, t.z);
     }
+    return emitCol;
+}
+
+PBRT_D_NOINLINE void
+EmitProceduralOrMaterialRadianceImpl(const DeviceSceneView& scene, const GpuMaterial& mat,
+                                     const GpuMaterialExt* matExtPtr, Vec3f procEmit, Vec2f uv,
+                                     float4 uvGrad, Vec3f beta, float betaW, float heroLambda,
+                                     uint32_t depth, uint32_t pix, FilmEmitView film) {
+    Vec3f emitCol = ComputeSurfaceEmissionColorDev(scene, mat, matExtPtr, procEmit, uv, uvGrad);
     EmitEvaluatedColorRadiance(scene, emitCol, beta, betaW, heroLambda, depth, pix, film);
 }
 
