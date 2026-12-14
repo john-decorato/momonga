@@ -169,6 +169,80 @@ def check_stochastic_rng_seeds(path: Path, lines: list[tuple[int, str, str]]) ->
     return errors
 
 
+MUTATING_RNG_CALL_RE = re.compile(
+    r"\b(?:[A-Za-z_][A-Za-z0-9_]*(?:NextRng|NextLcg|Rand01|RandFloat|Rand2D)|"
+    r"NextFloat|Next2D|NextU32|NextUint|Get1D|Get2D)\s*\("
+)
+CALL_OPEN_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^;{}()]*>)?\s*\(")
+UNSEQUENCED_CALL_SKIP = {
+    "if",
+    "while",
+    "for",
+    "switch",
+    "catch",
+    "sizeof",
+    "alignof",
+    "decltype",
+    "static_assert",
+    "return",
+}
+
+
+def check_unsequenced_mutating_rng_calls(entry: IndexedFile) -> list[str]:
+    """Flag multiple mutating RNG calls in unsequenced call argument lists (MSVC vs NVCC order drift)."""
+    parts_low = [part.lower() for part in entry.path.parts]
+    if "src" not in parts_low:
+        return []
+    if not MUTATING_RNG_CALL_RE.search(entry.code):
+        return []
+
+    errors: list[str] = []
+    code = entry.code
+    n = len(code)
+    line_starts = entry.line_starts
+    reported_lines: set[int] = set()
+
+    for m in CALL_OPEN_RE.finditer(code):
+        callee = m.group(1)
+        if callee in UNSEQUENCED_CALL_SKIP:
+            continue
+        open_idx = m.end() - 1
+        depth = 1
+        j = open_idx + 1
+        while j < n and depth > 0:
+            ch = code[j]
+            if ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+            j += 1
+        if depth != 0:
+            continue
+        args_str = code[open_idx + 1 : j - 1]
+        rng_hits = list(MUTATING_RNG_CALL_RE.finditer(args_str))
+        if len(rng_hits) < 2:
+            continue
+        tail = code[j : j + 40].lstrip()
+        if tail.startswith("{") or tail.startswith("const {"):
+            continue
+        if "&&" in args_str or "||" in args_str:
+            continue
+        ln = bisect.bisect_right(line_starts, open_idx)
+        if ln in reported_lines:
+            continue
+        raw_line = entry.lines[ln - 1][2] if 1 <= ln <= len(entry.lines) else ""
+        if "// gpu-lint: allow-unsequenced-rng" in raw_line:
+            continue
+        reported_lines.add(ln)
+        names = ", ".join(h.group(0).rstrip("(").strip() for h in rng_hits)
+        errors.append(
+            f"{entry.rel}:{ln}: unsequenced mutating RNG calls ({names}) inside arguments to "
+            f"'{callee}(...)'; sequence draws into separate statements before the call "
+            "(MSVC host and NVCC device evaluate arguments in opposite order)"
+        )
+    return errors
+
+
 def strip_comments_and_strings(text: str) -> list[tuple[int, str, str]]:
     """Return list of (1-based line_num, stripped_code, raw_line)."""
     raw_lines = text.splitlines()
@@ -1511,6 +1585,9 @@ def check_indexed_file(entry: IndexedFile) -> list[str]:
         errors.extend(check_stochastic_rng_seeds(entry.path, entry.lines))
         errors.extend(check_cuda_device_hygiene(entry))
 
+    if "src" in parts_low:
+        errors.extend(check_unsequenced_mutating_rng_calls(entry))
+
     return errors
 
 
@@ -1537,6 +1614,8 @@ def check_cuobjdump_exe(
     exe_path: Path,
     root: Path | None = None,
     index: SourceIndex | None = None,
+    require_production: bool = True,
+    emit_headroom: bool = True,
 ) -> tuple[list[str], list[str]]:
     """Inspect compiled CUDA kernels inside an executable using cuobjdump -res-usage."""
     errors: list[str] = []
@@ -1551,21 +1630,27 @@ def check_cuobjdump_exe(
             cur_arch = k["arch"]
             arch_tag = f" [{cur_arch}]" if cur_arch != "unknown" else ""
             errors.append(
-                f"cuobjdump register spill in '{k['symbol']}'{arch_tag}: {local_b}B local/spill ({k['registers']} regs)"
+                f"cuobjdump register spill in '{k['symbol']}' ({exe_path.name}){arch_tag}: "
+                f"{local_b}B local/spill ({k['registers']} regs)"
             )
 
     prod_kernels = [k for k in parsed if _is_production_kernel(k["symbol"])]
-    if not prod_kernels:
+    extra_kernels = [k for k in parsed if not _is_production_kernel(k["symbol"])]
+    if require_production and not prod_kernels:
         errors.append(
             f"0 production wavefront kernels found in '{exe_path}' via cuobjdump -res-usage"
         )
         return errors, summary
+    if not parsed:
+        errors.append(f"0 CUDA kernels found in '{exe_path}' via cuobjdump -res-usage")
+        return errors, summary
 
-    arches = sorted({k["arch"] for k in prod_kernels if k["arch"] != "unknown"}, key=_arch_sort_key)
+    inspect_kernels = prod_kernels if (prod_kernels and not extra_kernels) else parsed
+    arches = sorted({k["arch"] for k in inspect_kernels if k["arch"] != "unknown"}, key=_arch_sort_key)
     multi_arch = len(arches) > 1
 
     per_sym: dict[str, tuple[int, int, str]] = {}
-    for k in prod_kernels:
+    for k in inspect_kernels:
         sym = k["symbol"]
         regs = k["registers"]
         local_b = k["local_bytes"]
@@ -1581,25 +1666,32 @@ def check_cuobjdump_exe(
             else:
                 per_sym[sym] = (prev_regs, best_loc, prev_arch)
 
-    max_regs = max(k["registers"] for k in prod_kernels)
-    total_spills = sum(k["local_bytes"] for k in prod_kernels)
+    max_regs = max(k["registers"] for k in inspect_kernels)
+    total_spills = sum(k["local_bytes"] for k in inspect_kernels)
+    prod_unique = len({k["symbol"] for k in prod_kernels})
+    extra_unique = len({k["symbol"] for k in extra_kernels})
+    scope_desc = (
+        f"{prod_unique} production + {extra_unique} extra kernels"
+        if extra_unique > 0
+        else f"{len(per_sym)} production kernels"
+    )
     if multi_arch:
         summary.append(
-            f"  [cuobjdump fallback: {exe_path.name}] {len(per_sym)} production kernels across "
-            f"{len(arches)} arches ({', '.join(arches)}; {len(prod_kernels)} entries), "
+            f"  [cuobjdump fallback: {exe_path.name}] {scope_desc} across "
+            f"{len(arches)} arches ({', '.join(arches)}; {len(inspect_kernels)} entries), "
             f"max {max_regs} regs, {total_spills}B spills"
         )
     else:
         arch_note = f" ({arches[0]})" if arches else ""
         summary.append(
-            f"  [cuobjdump fallback: {exe_path.name}] {len(per_sym)} production kernels inspected{arch_note}, "
+            f"  [cuobjdump fallback: {exe_path.name}] {scope_desc} inspected{arch_note}, "
             f"max {max_regs} regs, {total_spills}B spills"
         )
     for sym, (regs, local_b, peak_arch) in sorted(per_sym.items(), key=lambda kv: (-kv[1][0], kv[0]))[:8]:
         arch_tag = f" [{peak_arch}]" if multi_arch and peak_arch != "unknown" else ""
         summary.append(f"    {sym}: {regs} regs{arch_tag}, {local_b}B local/spill")
 
-    if root is not None:
+    if emit_headroom and root is not None and prod_kernels:
         cu_texts = (
             [f.text for f in index.src_files if f.rel.startswith("src/gpu/") and f.ext == ".cu"]
             if index is not None
@@ -1608,6 +1700,8 @@ def check_cuobjdump_exe(
         lb_map = _toolchain.parse_launch_bounds_map(root, cu_texts=cu_texts)
         tight: list[tuple[int, str, int, int, int, int, str]] = []
         for sym, (regs, _local_b, peak_arch) in per_sym.items():
+            if not _is_production_kernel(sym):
+                continue
             base = _toolchain.demangle_kernel_base(sym)
             lb = lb_map.get(base)
             if lb is not None:
@@ -1630,10 +1724,39 @@ def check_cuobjdump_exe(
     return errors, summary
 
 
+def check_cuobjdump_exes(
+    exe_paths: list[Path],
+    root: Path | None = None,
+    index: SourceIndex | None = None,
+) -> tuple[list[str], list[str]]:
+    """Inspect one or more compiled executables via cuobjdump -res-usage."""
+    errors: list[str] = []
+    summary: list[str] = []
+    unique_exes: list[Path] = []
+    seen_paths: set[str] = set()
+    for p in exe_paths:
+        key = str(p.resolve()) if p.exists() else str(p)
+        if key not in seen_paths:
+            seen_paths.add(key)
+            unique_exes.append(p)
+
+    for idx_i, exe_path in enumerate(unique_exes):
+        e_errs, e_sum = check_cuobjdump_exe(
+            exe_path,
+            root=root,
+            index=index,
+            require_production=(idx_i == 0),
+            emit_headroom=(idx_i == 0),
+        )
+        errors.extend(e_errs)
+        summary.extend(e_sum)
+    return errors, summary
+
+
 def check_ptxas_log(
     log_path: Path,
     require_ptxas: bool = False,
-    ptxas_exe: Path | None = None,
+    ptxas_exes: list[Path] | None = None,
     root: Path | None = None,
     index: SourceIndex | None = None,
 ) -> tuple[list[str], list[str]]:
@@ -1657,8 +1780,8 @@ def check_ptxas_log(
 
     has_prod_kernels = any(_is_production_kernel(e) for e in parsed.compiled_entries)
     if require_ptxas:
-        if ptxas_exe is not None:
-            fb_errors, fb_summary = check_cuobjdump_exe(ptxas_exe, root=root, index=index)
+        if ptxas_exes:
+            fb_errors, fb_summary = check_cuobjdump_exes(ptxas_exes, root=root, index=index)
             errors.extend(fb_errors)
             summary.extend(fb_summary)
         elif not has_prod_kernels:
@@ -1783,8 +1906,9 @@ def main() -> int:
     parser.add_argument(
         "--ptxas-exe",
         type=Path,
+        action="append",
         default=None,
-        help="Binary to inspect via cuobjdump -res-usage when --require-ptxas sees an incremental build without wavefront_*.cu (defaults to <root>/build/momonga.exe on Windows or <root>/build/momonga on POSIX).",
+        help="Binary to inspect via cuobjdump -res-usage (repeatable, e.g. build/momonga.exe and build/test_core.exe; defaults to <root>/build/momonga.exe on Windows or <root>/build/momonga on POSIX).",
     )
     parser.add_argument(
         "--check-warnings",
@@ -1820,13 +1944,13 @@ def main() -> int:
         all_errors.extend(check_no_fast_math(args.root))
 
     if args.check_ptxas is not None:
-        fallback_exe = args.ptxas_exe
-        if fallback_exe is None and args.require_ptxas:
-            fallback_exe = _toolchain.default_momonga_exe(args.root)
+        fallback_exes = list(args.ptxas_exe) if args.ptxas_exe else []
+        if not fallback_exes and args.require_ptxas:
+            fallback_exes = [_toolchain.default_momonga_exe(args.root)]
         ptx_errors, ptx_summary = check_ptxas_log(
             args.check_ptxas,
             require_ptxas=args.require_ptxas,
-            ptxas_exe=fallback_exe,
+            ptxas_exes=fallback_exes or None,
             root=args.root,
             index=source_index,
         )
@@ -1836,9 +1960,9 @@ def main() -> int:
                 print(line)
         all_errors.extend(ptx_errors)
     elif args.require_ptxas:
-        fallback_exe = args.ptxas_exe or _toolchain.default_momonga_exe(args.root)
-        ptx_errors, ptx_summary = check_cuobjdump_exe(
-            fallback_exe, root=args.root, index=source_index
+        fallback_exes = list(args.ptxas_exe) if args.ptxas_exe else [_toolchain.default_momonga_exe(args.root)]
+        ptx_errors, ptx_summary = check_cuobjdump_exes(
+            fallback_exes, root=args.root, index=source_index
         )
         if ptx_summary:
             print("ptxas kernel summary:")

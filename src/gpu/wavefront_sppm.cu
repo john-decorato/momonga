@@ -313,8 +313,12 @@ PBRT_D_NOINLINE void EmitSppmLightPhotonDev(const DeviceSceneView& scene, uint32
     float pDir = wDir * invSum;
 
     float uCat = SppmRand01(rng);
-    Vec2f uPos(SppmRand01(rng), SppmRand01(rng));
-    Vec2f uDir(SppmRand01(rng), SppmRand01(rng));
+    float uPosX = SppmRand01(rng);
+    float uPosY = SppmRand01(rng);
+    Vec2f uPos(uPosX, uPosY);
+    float uDirX = SppmRand01(rng);
+    float uDirY = SppmRand01(rng);
+    Vec2f uDir(uDirX, uDirY);
 
     Point3f orig(0.0f);
     Vec3f dir(0.0f, -1.0f, 0.0f);
@@ -1207,7 +1211,9 @@ __global__ __launch_bounds__(128, 2) void ShadeSppmPhotonsAndSplatKernel(
         Frame frame = Frame::FromZ(ns);
         Vec3f woLocal = frame.ToLocal(wo);
 
-        Vec2f uBsdf(SppmRand01(rng), SppmRand01(rng));
+        float uBsdfX = SppmRand01(rng);
+        float uBsdfY = SppmRand01(rng);
+        Vec2f uBsdf(uBsdfX, uBsdfY);
         float uChoice = SppmRand01(rng);
 
         BSDFSample bs = SampleSppmMaterialBsdfDev(scene, mat, rh.matId, woLocal, uBsdf, uChoice,

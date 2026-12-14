@@ -6492,6 +6492,7 @@ bool TestP52DeviceMathAndTransformKernel() {
     dViewKeys.Upload(hostViewAnim.keys);
     DeviceBuffer<P52DeviceMathOutputs> dOut;
     dOut.Resize(1u);
+    dOut.Zero();
 
     LaunchP52DeviceMathVerification(dIn.Data(), dViewKeys.Data(),
                                     static_cast<uint32_t>(hostViewAnim.keys.size()), dOut.Data());

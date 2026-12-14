@@ -262,31 +262,28 @@ def tool_build_and_test(args: dict[str, Any]) -> dict[str, Any]:
     build_cmd = _toolchain.msvc_shell_command(
         WORKSPACE_ROOT, f"cmake --build build > {log_rel} 2>&1"
     )
-    b_proc = subprocess.run(
-        build_cmd,
-        shell=True,
-        cwd=str(WORKSPACE_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
+    build_rc, b_stdout, b_stderr, watchdog_err = _toolchain.run_build_with_ptxas_watchdog(
+        build_cmd, WORKSPACE_ROOT
     )
-    log_text = build_log.read_text(encoding="utf-8", errors="replace") if build_log.exists() else (b_proc.stdout + b_proc.stderr)
+    log_text = build_log.read_text(encoding="utf-8", errors="replace") if build_log.exists() else (b_stdout + b_stderr)
     err_lines = [l for l in log_text.splitlines() if "error" in l.lower() or "fatal" in l.lower()]
-    if b_proc.returncode != 0 and not err_lines:
+    if watchdog_err:
+        err_lines.insert(0, watchdog_err)
+    if build_rc != 0 and not err_lines:
         err_lines = [
-            l for l in (b_proc.stderr + "\n" + b_proc.stdout).splitlines() if l.strip()
+            l for l in (b_stderr + "\n" + b_stdout).splitlines() if l.strip()
         ]
     warn_lines = [l for l in log_text.splitlines() if "warning" in l.lower()]
 
     res: dict[str, Any] = {
-        "build_ok": b_proc.returncode == 0,
-        "build_exit_code": b_proc.returncode,
+        "build_ok": build_rc == 0,
+        "build_exit_code": build_rc,
         "error_count": len(err_lines),
         "warning_count": len(warn_lines),
         "errors": err_lines[:30],
     }
 
-    if b_proc.returncode == 0 and GPU_PROFILER.exists():
+    if build_rc == 0 and GPU_PROFILER.exists():
         p_prof = subprocess.run(
             [PYTHON_EXE, str(GPU_PROFILER), "ptxas", "--log", str(build_log), "--json"],
             cwd=str(WORKSPACE_ROOT),
@@ -306,23 +303,27 @@ def tool_build_and_test(args: dict[str, Any]) -> dict[str, Any]:
             except json.JSONDecodeError:
                 pass
 
-    if b_proc.returncode == 0:
+    if build_rc == 0:
         lint_script = WORKSPACE_ROOT / "scripts" / "check_gpu_rules.py"
         if lint_script.exists():
+            lint_cmd = [
+                PYTHON_EXE,
+                str(lint_script),
+                "--root",
+                str(WORKSPACE_ROOT),
+                "--check-ptxas",
+                str(build_log),
+                "--check-warnings",
+                str(build_log),
+                "--require-ptxas",
+                "--ptxas-exe",
+                str(_toolchain.default_momonga_exe(WORKSPACE_ROOT)),
+            ]
+            test_core_exe = WORKSPACE_ROOT / "build" / ("test_core.exe" if os.name == "nt" else "test_core")
+            if test_core_exe.exists():
+                lint_cmd.extend(["--ptxas-exe", str(test_core_exe)])
             lp = subprocess.run(
-                [
-                    PYTHON_EXE,
-                    str(lint_script),
-                    "--root",
-                    str(WORKSPACE_ROOT),
-                    "--check-ptxas",
-                    str(build_log),
-                    "--check-warnings",
-                    str(build_log),
-                    "--require-ptxas",
-                    "--ptxas-exe",
-                    str(_toolchain.default_momonga_exe(WORKSPACE_ROOT)),
-                ],
+                lint_cmd,
                 cwd=str(WORKSPACE_ROOT),
                 capture_output=True,
                 text=True,
