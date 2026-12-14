@@ -1,3 +1,4 @@
+#include "test_gpu_helpers.hpp"
 #include "test_harness.hpp"
 #include "test_kernels.hpp"
 
@@ -51,49 +52,6 @@ bool TestP13RestirDiHardeningParity() {
     constexpr uint32_t kW = 64u;
     constexpr uint32_t kH = 64u;
 
-    auto renderToLinear = [&](const SceneResource& res, const CameraParams& cam,
-                              const RenderSettings& set, uint32_t spp, float* lumOut,
-                              std::vector<float>* directOut = nullptr) -> std::vector<float> {
-        WavefrontIntegrator integ;
-        integ.Initialize(kW, kH);
-        integ.RenderSamples(res, cam, set, spp);
-        integ.ResolveAOVs();
-        std::vector<float> col = integ.Film().linearColor.DownloadVector();
-        if (directOut != nullptr) {
-            *directOut = integ.Film().linearDirect.DownloadVector();
-        }
-        float lumSum = 0.0f;
-        for (uint32_t i = 0u; i < kW * kH; ++i) {
-            Vec3f c(col[i * 3u], col[i * 3u + 1u], col[i * 3u + 2u]);
-            if (!IsFinite(c)) return {};
-            lumSum += Luminance(c);
-        }
-        if (lumOut != nullptr) *lumOut = lumSum / static_cast<float>(kW * kH);
-        return col;
-    };
-    auto computeRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
-        if (a.size() != b.size() || a.empty()) return 1e9f;
-        float sq = 0.0f;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            float d = a[i] - b[i];
-            sq += d * d;
-        }
-        return sqrtf(sq / static_cast<float>(a.size()));
-    };
-
-    auto computeReinhardRmse = [](const std::vector<float>& a,
-                                  const std::vector<float>& b) -> float {
-        if (a.size() != b.size() || a.empty()) return 1e9f;
-        float sq = 0.0f;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            float ta = fmaxf(0.0f, a[i]) / (1.0f + fmaxf(0.0f, a[i]));
-            float tb = fmaxf(0.0f, b[i]) / (1.0f + fmaxf(0.0f, b[i]));
-            float d = ta - tb;
-            sq += d * d;
-        }
-        return sqrtf(sq / static_cast<float>(a.size()));
-    };
-
     // 1. Crisp hard shadows + multi-pass spatial ReSTIR DI parity against 64 spp PT reference
     // Clean matte + rough-glossy Cornell box without glass/mirror caustic spheres so direct
     // hard-shadow convergence is isolated from 16 spp caustic fireflies.
@@ -135,8 +93,10 @@ bool TestP13RestirDiHardeningParity() {
     ptSet.enableRestirDI = false;
     float ptHardLum = 0.0f;
     std::vector<float> ptHardDir;
-    std::vector<float> ptHardImg =
-        renderToLinear(hardRes, hardSc.ActiveCamera(), ptSet, 64u, &ptHardLum, &ptHardDir);
+    GpuRenderExtras ptHardExtras{};
+    ptHardExtras.direct = &ptHardDir;
+    std::vector<float> ptHardImg = RenderResourceLinear(hardRes, hardSc.ActiveCamera(), ptSet, kW,
+                                                        kH, 64u, &ptHardLum, &ptHardExtras);
 
     RenderSettings diSet = ptSet;
     diSet.enableRestirDI = true;
@@ -144,10 +104,12 @@ bool TestP13RestirDiHardeningParity() {
     diSet.restirSpatialPasses = 2u;
     float diHardLum = 0.0f;
     std::vector<float> diHardDir;
-    std::vector<float> diHardImg =
-        renderToLinear(hardRes, hardSc.ActiveCamera(), diSet, 64u, &diHardLum, &diHardDir);
-    float hardRmse = computeRmse(ptHardImg, diHardImg);
-    float directRmse = computeRmse(ptHardDir, diHardDir);
+    GpuRenderExtras diHardExtras{};
+    diHardExtras.direct = &diHardDir;
+    std::vector<float> diHardImg = RenderResourceLinear(hardRes, hardSc.ActiveCamera(), diSet, kW,
+                                                        kH, 64u, &diHardLum, &diHardExtras);
+    float hardRmse = ComputeImageRmse(ptHardImg, diHardImg);
+    float directRmse = ComputeImageRmse(ptHardDir, diHardDir);
     TEST_ASSERT(!ptHardImg.empty() && !diHardImg.empty(), "Hard-shadow DI render non-finite");
     TEST_ASSERT(fabsf(ptHardLum - diHardLum) < 0.03f && directRmse < 0.035f && hardRmse < 0.06f,
                 "ReSTIR DI hard-shadow multi-pass parity failed");
@@ -186,15 +148,17 @@ bool TestP13RestirDiHardeningParity() {
     spPtSet.enableSpectral = true;
     spPtSet.enableRestirDI = false;
     float spPtLum = 0.0f;
-    std::vector<float> spPtImg = renderToLinear(interRes, vigCam, spPtSet, 96u, &spPtLum);
+    std::vector<float> spPtImg =
+        RenderResourceLinear(interRes, vigCam, spPtSet, kW, kH, 96u, &spPtLum);
 
     RenderSettings spDiSet = spPtSet;
     spDiSet.enableRestirDI = true;
     spDiSet.restirSpatialSamples = 3u;
     spDiSet.restirSpatialPasses = 1u;
     float spDiLum = 0.0f;
-    std::vector<float> spDiImg = renderToLinear(interRes, vigCam, spDiSet, 96u, &spDiLum);
-    float spRmse = computeReinhardRmse(spPtImg, spDiImg);
+    std::vector<float> spDiImg =
+        RenderResourceLinear(interRes, vigCam, spDiSet, kW, kH, 96u, &spDiLum);
+    float spRmse = ComputeReinhardRmse(spPtImg, spDiImg);
     TEST_ASSERT(!spPtImg.empty() && !spDiImg.empty(), "Spectral/media ReSTIR DI render failed");
     TEST_ASSERT(fabsf(spPtLum - spDiLum) < 0.04f && spRmse < 0.04f,
                 "ReSTIR DI spectral+media+vignetting+motion parity failed");
@@ -243,7 +207,7 @@ bool TestP13RestirDiHardeningParity() {
     smsInteg.RenderSamples(smsRes, smsCam, smsOnSet, 8u);
     smsInteg.ResolveAOVs();
     std::vector<float> yesSmsImg = smsInteg.Film().linearColor.DownloadVector();
-    float smsDiff = computeRmse(noSmsImg, yesSmsImg);
+    float smsDiff = ComputeImageRmse(noSmsImg, yesSmsImg);
     if (smsDiff <= 1e-4f) {
         std::printf("  [DIAG P13 SMS] smsDiff=%.6f specPrims=%u optix=%d\n", smsDiff,
                     smsRes.SpecularPrimCount(), smsRes.UsingOptix() ? 1 : 0);
@@ -527,49 +491,6 @@ bool TestP13RestirGiOverhaulAndTiersE2E() {
 
 bool TestP14SpectralHWSSAndRgb2SpecOracle() {
     // Host RGB2Spec LUT MAE and 4-lambda vs 1-lambda variance are verified in test_host.
-    auto renderResource = [&](const SceneResource& res, const CameraParams& cam, uint32_t w,
-                              uint32_t h, const RenderSettings& set, uint32_t spp,
-                              std::vector<float>* albedoOut = nullptr,
-                              float* meanLumOut = nullptr) -> std::vector<float> {
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        integ.RenderSamples(res, cam, set, spp);
-        integ.ResolveAOVs();
-        std::vector<float> lin = integ.Film().linearColor.DownloadVector();
-        if (albedoOut != nullptr) {
-            *albedoOut = integ.Film().linearAlbedo.DownloadVector();
-        }
-        if (meanLumOut != nullptr) {
-            float sumL = 0.0f;
-            for (uint32_t i = 0u; i < w * h; ++i) {
-                Vec3f c(lin[i * 3u], lin[i * 3u + 1u], lin[i * 3u + 2u]);
-                if (!IsFinite(c)) return {};
-                sumL += Luminance(c);
-            }
-            *meanLumOut = sumL / static_cast<float>(w * h);
-        }
-        return lin;
-    };
-
-    auto renderScene = [&](const SceneData& sc, const CameraParams& cam, uint32_t w, uint32_t h,
-                           const RenderSettings& set, uint32_t spp,
-                           std::vector<float>* albedoOut = nullptr,
-                           float* meanLumOut = nullptr) -> std::vector<float> {
-        SceneResource res;
-        res.Build(sc, 0u, "", RayTraceBackend::kAuto);
-        return renderResource(res, cam, w, h, set, spp, albedoOut, meanLumOut);
-    };
-
-    auto computeRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
-        if (a.size() != b.size() || a.empty()) return 1e9f;
-        float err = 0.0f;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            float d = Clamp(a[i], 0.0f, 4.0f) - Clamp(b[i], 0.0f, 4.0f);
-            err += d * d;
-        }
-        return sqrtf(err / static_cast<float>(a.size()));
-    };
-
     // 1. RGB vs 4-wavelength HWSS Cornell Box parity + Depth-0 Chromatic Albedo AOV
     SceneData cornell = CreateBuiltinScene(BuiltinSceneId::kCornell);
     RenderSettings rgbSet;
@@ -583,14 +504,18 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
     float lumCornellRgb = 0.0f;
     float lumCornellHwss = 0.0f;
     std::vector<float> hwssAlbedo;
-    std::vector<float> cornellRgb = renderScene(cornell, cornell.ActiveCamera(), kCW, kCH, rgbSet,
-                                                32u, nullptr, &lumCornellRgb);
-    std::vector<float> cornellHwss = renderScene(cornell, cornell.ActiveCamera(), kCW, kCH, hwssSet,
-                                                 32u, &hwssAlbedo, &lumCornellHwss);
+    GpuRenderExtras hwssExtras{};
+    hwssExtras.albedo = &hwssAlbedo;
+    std::vector<float> cornellRgb =
+        RenderSceneLinear(cornell, cornell.ActiveCamera(), rgbSet, kCW, kCH, 32u,
+                          RayTraceBackend::kAuto, &lumCornellRgb);
+    std::vector<float> cornellHwss =
+        RenderSceneLinear(cornell, cornell.ActiveCamera(), hwssSet, kCW, kCH, 32u,
+                          RayTraceBackend::kAuto, &lumCornellHwss, &hwssExtras);
     TEST_ASSERT(!cornellRgb.empty() && !cornellHwss.empty(),
                 "Cornell spectral render had non-finite pixels");
     float cornellLumRelDiff = fabsf(lumCornellHwss - lumCornellRgb) / fmaxf(1e-4f, lumCornellRgb);
-    float cornellRmse = computeRmse(cornellRgb, cornellHwss);
+    float cornellRmse = ComputeClampedRmse(cornellRgb, cornellHwss, 4.0f);
     TEST_ASSERT(cornellLumRelDiff < 0.05f && cornellRmse < 0.07f,
                 "RGB vs 4-lambda HWSS Cornell parity drifted beyond tolerance");
 
@@ -658,8 +583,8 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
         }
     }
     float lumDisp = 0.0f;
-    std::vector<float> dispImg =
-        renderScene(dispScene, dispScene.ActiveCamera(), 64u, 64u, hwssSet, 32u, nullptr, &lumDisp);
+    std::vector<float> dispImg = RenderSceneLinear(dispScene, dispScene.ActiveCamera(), hwssSet,
+                                                   64u, 64u, 32u, RayTraceBackend::kAuto, &lumDisp);
     TEST_ASSERT(!dispImg.empty() && lumDisp > 0.1f, "Dispersive Au/blackbody HWSS render failed");
     float meanRDisp = 0.0f;
     float meanBDisp = 0.0f;
@@ -689,11 +614,11 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
     float lumLensAch = 0.0f, lumLensDisp = 0.0f;
     constexpr uint32_t kLW = 32u;
     constexpr uint32_t kLH = 32u;
-    std::vector<float> lensAch = renderResource(lensRes, lensScene.ActiveCamera(), kLW, kLH,
-                                                lensAchSet, 128u, nullptr, &lumLensAch);
-    std::vector<float> lensDisp = renderResource(lensRes, lensScene.ActiveCamera(), kLW, kLH,
-                                                 lensDispSet, 128u, nullptr, &lumLensDisp);
-    float lensDiff = computeRmse(lensAch, lensDisp);
+    std::vector<float> lensAch = RenderResourceLinear(lensRes, lensScene.ActiveCamera(), lensAchSet,
+                                                      kLW, kLH, 128u, &lumLensAch);
+    std::vector<float> lensDisp = RenderResourceLinear(lensRes, lensScene.ActiveCamera(),
+                                                       lensDispSet, kLW, kLH, 128u, &lumLensDisp);
+    float lensDiff = ComputeClampedRmse(lensAch, lensDisp, 4.0f);
     float lensLumRel = fabsf(lumLensDisp - lumLensAch) / fmaxf(1e-4f, lumLensAch);
     float skyHfNoise = 0.0f;
     if (lensAch.empty() || lensDisp.empty() || lumLensDisp <= 0.05f || lensLumRel >= 0.08f ||
@@ -721,11 +646,11 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
     medRes.Build(medScene, 0u, "", RayTraceBackend::kAuto);
     float lumMedRgb = 0.0f, lumMedHwss = 0.0f;
     std::vector<float> medRgb =
-        renderResource(medRes, medScene.ActiveCamera(), 64u, 64u, rgbSet, 24u, nullptr, &lumMedRgb);
-    std::vector<float> medHwss = renderResource(medRes, medScene.ActiveCamera(), 64u, 64u, hwssSet,
-                                                24u, nullptr, &lumMedHwss);
+        RenderResourceLinear(medRes, medScene.ActiveCamera(), rgbSet, 64u, 64u, 24u, &lumMedRgb);
+    std::vector<float> medHwss =
+        RenderResourceLinear(medRes, medScene.ActiveCamera(), hwssSet, 64u, 64u, 24u, &lumMedHwss);
     float medLumRelDiff = fabsf(lumMedHwss - lumMedRgb) / fmaxf(1e-4f, lumMedRgb);
-    float medRmse = computeRmse(medRgb, medHwss);
+    float medRmse = ComputeClampedRmse(medRgb, medHwss, 4.0f);
     TEST_ASSERT(!medRgb.empty() && !medHwss.empty() && medLumRelDiff < 0.06f && medRmse < 0.08f,
                 "Spectral participating media + Beer-Lambert parity failed");
 
@@ -736,36 +661,6 @@ bool TestP14SpectralHWSSAndRgb2SpecOracle() {
 }
 
 bool TestP15PathGuidingAndSmsProductionOracle() {
-    auto computeRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
-        if (a.size() != b.size() || a.empty()) return 1e9f;
-        float err = 0.0f;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            float d = Clamp(a[i], 0.0f, 8.0f) - Clamp(b[i], 0.0f, 8.0f);
-            err += d * d;
-        }
-        return sqrtf(err / static_cast<float>(a.size()));
-    };
-
-    auto renderLinear = [&](const SceneResource& res, const CameraParams& cam, uint32_t w,
-                            uint32_t h, const RenderSettings& set, uint32_t spp,
-                            float* meanLumOut = nullptr) -> std::vector<float> {
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        integ.RenderSamples(res, cam, set, spp);
-        integ.ResolveAOVs();
-        std::vector<float> lin = integ.Film().linearColor.DownloadVector();
-        if (meanLumOut != nullptr) {
-            float sum = 0.0f;
-            for (uint32_t i = 0u; i < w * h; ++i) {
-                Vec3f c(lin[i * 3u], lin[i * 3u + 1u], lin[i * 3u + 2u]);
-                if (!IsFinite(c)) return {};
-                sum += Luminance(c);
-            }
-            *meanLumOut = sum / static_cast<float>(w * h);
-        }
-        return lin;
-    };
-
     auto renderLinearOffset = [&](const SceneResource& res, const CameraParams& cam, uint32_t w,
                                   uint32_t h, const RenderSettings& set, uint32_t startSpp,
                                   uint32_t spp, float* meanLumOut = nullptr) -> std::vector<float> {
@@ -775,14 +670,9 @@ bool TestP15PathGuidingAndSmsProductionOracle() {
         integ.SetCompletedSampleCount(spp);
         integ.ResolveAOVs();
         std::vector<float> lin = integ.Film().linearColor.DownloadVector();
+        if (!AllFiniteBuffer(lin)) return {};
         if (meanLumOut != nullptr) {
-            float sum = 0.0f;
-            for (uint32_t i = 0u; i < w * h; ++i) {
-                Vec3f c(lin[i * 3u], lin[i * 3u + 1u], lin[i * 3u + 2u]);
-                if (!IsFinite(c)) return {};
-                sum += Luminance(c);
-            }
-            *meanLumOut = sum / static_cast<float>(w * h);
+            *meanLumOut = MeanImageLuminance(lin);
         }
         return lin;
     };
@@ -842,14 +732,15 @@ bool TestP15PathGuidingAndSmsProductionOracle() {
         gGuided.enablePathGuiding = true;
 
         float lumGRef = 0.0f;
-        std::vector<float> imgRef = renderLinear(gRes, gCam, 64u, 64u, gBase, 512u, &lumGRef);
+        std::vector<float> imgRef =
+            RenderResourceLinear(gRes, gCam, gBase, 64u, 64u, 512u, &lumGRef);
         std::vector<float> imgOff =
             renderLinearOffset(gRes, gCam, 64u, 64u, gBase, 512u, 64u, &lumGOff);
         std::vector<float> imgOn =
             renderLinearOffset(gRes, gCam, 64u, 64u, gGuided, 512u, 64u, &lumGOn);
 
-        rmseGOff = computeRmse(imgRef, imgOff);
-        rmseGOn = computeRmse(imgRef, imgOn);
+        rmseGOff = ComputeClampedRmse(imgRef, imgOff, 8.0f);
+        rmseGOn = ComputeClampedRmse(imgRef, imgOn, 8.0f);
         float relLumDiff = fabsf(lumGOn - lumGRef) / fmaxf(1e-4f, lumGRef);
         if (lumGRef <= 0.02f || relLumDiff >= 0.08f || rmseGOn >= rmseGOff * 0.92f) {
             std::printf("  [DIAG Guiding] lumRef=%.4f lumOff=%.4f lumOn=%.4f rel=%.4f "
@@ -898,10 +789,12 @@ bool TestP15PathGuidingAndSmsProductionOracle() {
         smsSet.enableSmsCaustics = true;
 
         float lumPt = 0.0f, lumSms = 0.0f;
-        std::vector<float> imgPt = renderLinear(smRes, smCam, 64u, 64u, ptSet, 128u, &lumPt);
-        std::vector<float> imgSms = renderLinear(smRes, smCam, 64u, 64u, smsSet, 64u, &lumSms);
+        std::vector<float> imgPt =
+            RenderResourceLinear(smRes, smCam, ptSet, 64u, 64u, 128u, &lumPt);
+        std::vector<float> imgSms =
+            RenderResourceLinear(smRes, smCam, smsSet, 64u, 64u, 64u, &lumSms);
         mirrorE2ERel = fabsf(lumSms - lumPt) / fmaxf(1e-4f, lumPt);
-        mirrorE2ERmse = computeRmse(imgPt, imgSms);
+        mirrorE2ERmse = ComputeClampedRmse(imgPt, imgSms, 8.0f);
         if (mirrorE2ERel >= 0.06f || mirrorE2ERmse >= 0.06f) {
             std::printf("  [DIAG SMS E2E 1] lumPt=%.5f lumSms=%.5f rel=%.5f rmse=%.5f\n", lumPt,
                         lumSms, mirrorE2ERel, mirrorE2ERmse);
@@ -958,12 +851,12 @@ bool TestP15PathGuidingAndSmsProductionOracle() {
         SceneData unblkSc = buildOcclusionScene(false);
         SceneResource unblkRes;
         unblkRes.Build(unblkSc, 0u, "", RayTraceBackend::kCWBVH8);
-        renderLinear(unblkRes, occCam, 32u, 32u, occSet, 4u, &unblockedLum);
+        RenderResourceLinear(unblkRes, occCam, occSet, 32u, 32u, 4u, &unblockedLum);
 
         SceneData blkSc = buildOcclusionScene(true);
         SceneResource blkRes;
         blkRes.Build(blkSc, 0u, "", RayTraceBackend::kCWBVH8);
-        renderLinear(blkRes, occCam, 32u, 32u, occSet, 4u, &blockedLum);
+        RenderResourceLinear(blkRes, occCam, occSet, 32u, 32u, 4u, &blockedLum);
         if (unblockedLum <= 0.02f || blockedLum >= 1e-4f) {
             std::printf("  [DIAG SMS E2E 2] unblockedLum=%.6f blockedLum=%.6f\n", unblockedLum,
                         blockedLum);
@@ -1038,12 +931,13 @@ bool TestP15PathGuidingAndSmsProductionOracle() {
         RenderSettings specSet = smsSet;
         specSet.enableSpectral = true;
 
-        std::vector<float> imgOff = renderLinear(cwRes, cCam, 64u, 64u, ptSet, 32u, &causticPtLum);
+        std::vector<float> imgOff =
+            RenderResourceLinear(cwRes, cCam, ptSet, 64u, 64u, 32u, &causticPtLum);
         std::vector<float> imgSms =
-            renderLinear(cwRes, cCam, 64u, 64u, smsSet, 32u, &causticSmsLum);
+            RenderResourceLinear(cwRes, cCam, smsSet, 64u, 64u, 32u, &causticSmsLum);
         float causticSpecLum = 0.0f;
         std::vector<float> imgSpec =
-            renderLinear(cwRes, cCam, 64u, 64u, specSet, 32u, &causticSpecLum);
+            RenderResourceLinear(cwRes, cCam, specSet, 64u, 64u, 32u, &causticSpecLum);
 
         if (causticSmsLum <= causticPtLum + 0.02f || causticSpecLum <= 0.05f) {
             std::printf("  [DIAG SMS E2E 3] ptLum=%.5f smsLum=%.5f specLum=%.5f specPrims=%u\n",
@@ -1057,9 +951,9 @@ bool TestP15PathGuidingAndSmsProductionOracle() {
         oxRes.Build(cSc, 0u, "", RayTraceBackend::kOptiX);
         TEST_ASSERT(oxRes.UsingOptix(), "OptiX must be active for SMS parity oracle");
         float lumOx = 0.0f;
-        std::vector<float> imgOx = renderLinear(oxRes, cCam, 64u, 64u, smsSet, 32u, &lumOx);
+        std::vector<float> imgOx = RenderResourceLinear(oxRes, cCam, smsSet, 64u, 64u, 32u, &lumOx);
         optixParityRel = fabsf(lumOx - causticSmsLum) / fmaxf(1e-4f, causticSmsLum);
-        float rmseOx = computeRmse(imgSms, imgOx);
+        float rmseOx = ComputeClampedRmse(imgSms, imgOx, 8.0f);
         TEST_ASSERT(!imgOx.empty() && optixParityRel < 0.05f && rmseOx < 0.05f,
                     "OptiX vs CWBVH8 SMS parity failed");
     }
@@ -1072,16 +966,6 @@ bool TestP15PathGuidingAndSmsProductionOracle() {
 }
 
 bool TestP16QmcFiltersAndAdaptiveOracle() {
-    auto computeRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
-        if (a.size() != b.size() || a.empty()) return 1e9f;
-        float err = 0.0f;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            float d = Clamp(a[i], 0.0f, 8.0f) - Clamp(b[i], 0.0f, 8.0f);
-            err += d * d;
-        }
-        return sqrtf(err / static_cast<float>(a.size()));
-    };
-
     auto computeBox2x2Rmse = [](const std::vector<float>& a, const std::vector<float>& b,
                                 uint32_t w, uint32_t h) -> float {
         uint32_t bw = w / 2u;
@@ -1110,29 +994,6 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         return sqrtf(err / static_cast<float>(cnt));
     };
 
-    auto renderLinear = [&](const SceneResource& res, const CameraParams& cam, uint32_t w,
-                            uint32_t h, RenderSettings set, uint32_t spp,
-                            float* meanLumOut = nullptr,
-                            SampleStats* stOut = nullptr) -> std::vector<float> {
-        set.targetSpp = spp;
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        SampleStats st = integ.RenderSamples(res, cam, set, spp);
-        integ.ResolveAOVs();
-        if (stOut != nullptr) *stOut = st;
-        std::vector<float> lin = integ.Film().linearColor.DownloadVector();
-        if (meanLumOut != nullptr) {
-            float sum = 0.0f;
-            for (uint32_t i = 0u; i < w * h; ++i) {
-                Vec3f c(lin[i * 3u], lin[i * 3u + 1u], lin[i * 3u + 2u]);
-                if (!IsFinite(c)) return {};
-                sum += Luminance(c);
-            }
-            *meanLumOut = sum / static_cast<float>(w * h);
-        }
-        return lin;
-    };
-
     // Host 256D Sobol, blue-noise, and pixel-filter math live in test_host.
     // 1. White-Field Filter Conservation + High-Freq Mitchell vs Gaussian Comparison
     {
@@ -1156,8 +1017,9 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
             fs.filterRadius = (fTypes[fi] == PixelFilterType::kMitchell)
                                   ? 2.0f
                                   : ((fTypes[fi] == PixelFilterType::kBox) ? 0.5f : 1.5f);
+            fs.targetSpp = 16u;
             std::vector<float> img =
-                renderLinear(whiteRes, whiteSc.ActiveCamera(), 32u, 32u, fs, 16u);
+                RenderResourceLinear(whiteRes, whiteSc.ActiveCamera(), fs, 32u, 32u, 16u);
             float maxBias = 0.0f;
             for (float v : img)
                 maxBias = fmaxf(maxBias, fabsf(v - 1.0f));
@@ -1206,9 +1068,12 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         mitchellSet.pixelFilter = PixelFilterType::kMitchell;
         mitchellSet.filterRadius = 2.0f;
 
-        std::vector<float> fGauss = renderLinear(chkRes, chkCam, 64u, 64u, gaussSet, 16u);
-        std::vector<float> fMitchell = renderLinear(chkRes, chkCam, 64u, 64u, mitchellSet, 16u);
-        float filterDiff = computeRmse(fGauss, fMitchell);
+        gaussSet.targetSpp = 16u;
+        mitchellSet.targetSpp = 16u;
+        std::vector<float> fGauss = RenderResourceLinear(chkRes, chkCam, gaussSet, 64u, 64u, 16u);
+        std::vector<float> fMitchell =
+            RenderResourceLinear(chkRes, chkCam, mitchellSet, 64u, 64u, 16u);
+        float filterDiff = ComputeClampedRmse(fGauss, fMitchell, 8.0f);
         TEST_ASSERT(filterDiff > 0.01f,
                     "Mitchell negative lobes produced negligible filter difference");
     }
@@ -1231,15 +1096,21 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         RenderSettings refSet;
         refSet.maxDepth = 5;
         refSet.samplerType = SamplerType::kZSobol;
-        std::vector<float> imgRef = renderLinear(res, sd.ActiveCamera(), kAW, kAH, refSet, kASpp);
+        refSet.targetSpp = kASpp;
+        std::vector<float> imgRef =
+            RenderResourceLinear(res, sd.ActiveCamera(), refSet, kAW, kAH, kASpp);
 
         RenderSettings smpSet = refSet;
+        smpSet.targetSpp = 4u;
         smpSet.samplerType = SamplerType::kIndependent;
-        std::vector<float> imgIndep = renderLinear(res, sd.ActiveCamera(), kAW, kAH, smpSet, 4u);
+        std::vector<float> imgIndep =
+            RenderResourceLinear(res, sd.ActiveCamera(), smpSet, kAW, kAH, 4u);
         smpSet.samplerType = SamplerType::kOwenSobol;
-        std::vector<float> imgSobol = renderLinear(res, sd.ActiveCamera(), kAW, kAH, smpSet, 4u);
+        std::vector<float> imgSobol =
+            RenderResourceLinear(res, sd.ActiveCamera(), smpSet, kAW, kAH, 4u);
         smpSet.samplerType = SamplerType::kZSobol;
-        std::vector<float> imgZSobol = renderLinear(res, sd.ActiveCamera(), kAW, kAH, smpSet, 4u);
+        std::vector<float> imgZSobol =
+            RenderResourceLinear(res, sd.ActiveCamera(), smpSet, kAW, kAH, 4u);
 
         rmseIndepBox = computeBox2x2Rmse(imgRef, imgIndep, kAW, kAH);
         rmseSobolBox = computeBox2x2Rmse(imgRef, imgSobol, kAW, kAH);
@@ -1252,19 +1123,21 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
         adRefSet.indirectClamp = 10.0f;
         adRefSet.enableRestirDI = true;
         SampleStats refSt{};
-        std::vector<float> adRef =
-            renderLinear(res, sd.ActiveCamera(), kAW, kAH, adRefSet, kASpp, nullptr, &refSt);
+        GpuRenderExtras refExtras{};
+        refExtras.stats = &refSt;
+        std::vector<float> adRef = RenderResourceLinear(res, sd.ActiveCamera(), adRefSet, kAW, kAH,
+                                                        kASpp, nullptr, &refExtras);
 
         RenderSettings adSet = adRefSet;
         adSet.adaptiveThreshold = 0.05f;
         adSet.adaptiveMinSpp = 8u;
         adSet.targetSpp = kASpp;
-        WavefrontIntegrator adInteg;
-        adInteg.Initialize(kAW, kAH);
-        SampleStats adaptSt = adInteg.RenderSamples(res, sd.ActiveCamera(), adSet, kASpp);
-        adInteg.ResolveAOVs();
-        std::vector<float> adCol = adInteg.Film().linearColor.DownloadVector();
-        adaptRmse = computeRmse(adRef, adCol);
+        SampleStats adaptSt{};
+        GpuRenderExtras adaptExtras{};
+        adaptExtras.stats = &adaptSt;
+        std::vector<float> adCol = RenderResourceLinear(res, sd.ActiveCamera(), adSet, kAW, kAH,
+                                                        kASpp, nullptr, &adaptExtras);
+        adaptRmse = ComputeClampedRmse(adRef, adCol, 8.0f);
         adaptRayFrac = static_cast<float>(adaptSt.raysTraced) /
                        fmaxf(1.0f, static_cast<float>(refSt.raysTraced));
         for (uint32_t i = 0u; i < kAW * kAH; ++i) {
@@ -1632,32 +1505,10 @@ bool TestP22Slice4SssGpuOracle() {
                               const RenderSettings& settings, RayTraceBackend be, uint32_t spp,
                               uint32_t w = 32u, uint32_t h = 32u,
                               std::vector<float>* outImg = nullptr) -> Vec3f {
-        SceneResource res;
-        res.Build(sc, 0u, "", be);
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        integ.RenderSamples(res, cam, settings, spp);
-        integ.ResolveAOVs();
-        std::vector<float> col = integ.Film().linearColor.DownloadVector();
+        std::vector<float> col = RenderSceneLinear(sc, cam, settings, w, h, spp, be);
+        if (col.empty()) return Vec3f(-1.0f);
         if (outImg != nullptr) *outImg = col;
-        Vec3f acc(0.0f);
-        uint32_t cnt = 0u;
-        uint32_t x0 = w / 3u;
-        uint32_t x1 = (w * 2u) / 3u;
-        uint32_t y0 = h / 3u;
-        uint32_t y1 = (h * 2u) / 3u;
-        for (uint32_t y = 0u; y < h; ++y) {
-            for (uint32_t x = 0u; x < w; ++x) {
-                size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
-                Vec3f c(col[idx], col[idx + 1u], col[idx + 2u]);
-                if (!IsFinite(c)) return Vec3f(-1.0f);
-                if (x >= x0 && x < x1 && y >= y0 && y < y1) {
-                    acc += c;
-                    ++cnt;
-                }
-            }
-        }
-        return (cnt > 0u) ? (acc / static_cast<float>(cnt)) : Vec3f(0.0f);
+        return RoiMeanRgb(col, w, w / 3u, h / 3u, (w * 2u) / 3u, (h * 2u) / 3u);
     };
 
     // -----------------------------------------------------------------------
@@ -1777,20 +1628,8 @@ bool TestP22Slice4SssGpuOracle() {
         TEST_ASSERT(rgbMean.x >= 0.0f, "Textured SSS RGB render non-finite");
 
         // Compare top-left vs top-right quadrants of the front face (different checker cells)
-        auto quadLum = [&](uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1) -> float {
-            float acc = 0.0f;
-            uint32_t n = 0u;
-            for (uint32_t y = y0; y < y1; ++y) {
-                for (uint32_t x = x0; x < x1; ++x) {
-                    size_t idx = (static_cast<size_t>(y) * 32u + x) * 3u;
-                    acc += Luminance(Vec3f(imgRgb[idx], imgRgb[idx + 1u], imgRgb[idx + 2u]));
-                    ++n;
-                }
-            }
-            return acc / static_cast<float>(n);
-        };
-        float lA = quadLum(9u, 14u, 9u, 14u);
-        float lB = quadLum(18u, 23u, 9u, 14u);
+        float lA = RoiMeanLuminance(imgRgb, 32u, 9u, 9u, 14u, 14u);
+        float lB = RoiMeanLuminance(imgRgb, 32u, 18u, 9u, 23u, 14u);
         float hiL = fmaxf(lA, lB);
         float loL = fminf(lA, lB);
         texContrastRatio = hiL / fmaxf(1e-4f, loL);
@@ -2062,73 +1901,6 @@ bool TestP22LayeredMultiSppConvergenceOracle() {
 }
 
 bool TestP23UnifiedLightAndAnalyticOracle() {
-    auto renderToLinear = [](const SceneResource& res, const CameraParams& cam,
-                             const RenderSettings& set, uint32_t w, uint32_t h, uint32_t spp,
-                             float* lumOut) -> std::vector<float> {
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        integ.RenderSamples(res, cam, set, spp);
-        integ.ResolveAOVs();
-        std::vector<float> col = integ.Film().linearColor.DownloadVector();
-        float lumSum = 0.0f;
-        for (uint32_t i = 0u; i < w * h; ++i) {
-            Vec3f c(col[i * 3u], col[i * 3u + 1u], col[i * 3u + 2u]);
-            if (!IsFinite(c)) return {};
-            lumSum += Luminance(c);
-        }
-        if (lumOut != nullptr) *lumOut = lumSum / static_cast<float>(w * h);
-        return col;
-    };
-
-    auto computeReinhardRmse = [](const std::vector<float>& a,
-                                  const std::vector<float>& b) -> float {
-        if (a.size() != b.size() || a.empty()) return 1e9f;
-        float sq = 0.0f;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            float ta = fmaxf(0.0f, a[i]) / (1.0f + fmaxf(0.0f, a[i]));
-            float tb = fmaxf(0.0f, b[i]) / (1.0f + fmaxf(0.0f, b[i]));
-            float d = ta - tb;
-            sq += d * d;
-        }
-        return sqrtf(sq / static_cast<float>(a.size()));
-    };
-
-    auto projectToPixel = [](const CameraParams& cam, uint32_t w, uint32_t h, const Point3f& p,
-                             int* outX, int* outY) -> bool {
-        Vec3f fwd = Normalize(cam.lookAt - cam.position);
-        Vec3f right = Normalize(Cross(fwd, cam.up));
-        Vec3f up = Normalize(Cross(right, fwd));
-        Vec3f d = p - cam.position;
-        float z = Dot(d, fwd);
-        if (z <= 1e-4f) return false;
-        float tanY = tanf(Radians(cam.vfovDeg) * 0.5f);
-        float tanX = tanY * (static_cast<float>(w) / static_cast<float>(h));
-        float ndcX = Dot(d, right) / (z * tanX);
-        float ndcY = Dot(d, up) / (z * tanY);
-        *outX = static_cast<int>((ndcX * 0.5f + 0.5f) * static_cast<float>(w));
-        *outY = static_cast<int>((0.5f - 0.5f * ndcY) * static_cast<float>(h));
-        return (*outX >= 0 && *outX < static_cast<int>(w) && *outY >= 0 &&
-                *outY < static_cast<int>(h));
-    };
-
-    auto samplePixelMean = [](const std::vector<float>& col, uint32_t w, uint32_t h, int cx, int cy,
-                              int rad) -> Vec3f {
-        Vec3f sum(0.0f);
-        int cnt = 0;
-        for (int dy = -rad; dy <= rad; ++dy) {
-            int y = cy + dy;
-            if (y < 0 || y >= static_cast<int>(h)) continue;
-            for (int dx = -rad; dx <= rad; ++dx) {
-                int x = cx + dx;
-                if (x < 0 || x >= static_cast<int>(w)) continue;
-                size_t idx = (static_cast<size_t>(y) * w + static_cast<size_t>(x)) * 3u;
-                sum += Vec3f(col[idx], col[idx + 1u], col[idx + 2u]);
-                ++cnt;
-            }
-        }
-        return (cnt > 0) ? (sum / static_cast<float>(cnt)) : Vec3f(0.0f);
-    };
-
     // Part A: Analytic kSphere, kDisk, sheared kQuad camera visibility, Optix/CWBVH8, Spectral,
     // ReSTIR
     float oxRelA = 0.0f;
@@ -2188,37 +1960,39 @@ bool TestP23UnifiedLightAndAnalyticOracle() {
         float lumOx = 0.0f;
         float lumSpec = 0.0f;
         float lumRestir = 0.0f;
-        std::vector<float> imgCw = renderToLinear(cwRes, cam, ptSet, kW, kH, 16u, &lumCw);
-        std::vector<float> imgOx = renderToLinear(oxRes, cam, ptSet, kW, kH, 16u, &lumOx);
+        std::vector<float> imgCw = RenderResourceLinear(cwRes, cam, ptSet, kW, kH, 16u, &lumCw);
+        std::vector<float> imgOx = RenderResourceLinear(oxRes, cam, ptSet, kW, kH, 16u, &lumOx);
 
         RenderSettings specSet = ptSet;
         specSet.enableSpectral = true;
-        std::vector<float> imgSpec = renderToLinear(cwRes, cam, specSet, kW, kH, 16u, &lumSpec);
+        std::vector<float> imgSpec =
+            RenderResourceLinear(cwRes, cam, specSet, kW, kH, 16u, &lumSpec);
 
         RenderSettings restirSet = ptSet;
         restirSet.enableRestirDI = true;
         restirSet.enableRestirGI = false;
         std::vector<float> imgRestir =
-            renderToLinear(cwRes, cam, restirSet, kW, kH, 32u, &lumRestir);
+            RenderResourceLinear(cwRes, cam, restirSet, kW, kH, 32u, &lumRestir);
 
         TEST_ASSERT(!imgCw.empty() && !imgOx.empty() && !imgSpec.empty() && !imgRestir.empty(),
                     "Analytic lights rendering produced non-finite pixels");
 
         int sx = 0, sy = 0, dx = 0, dy = 0, qx = 0, qy = 0, qOutX = 0, qOutY = 0;
         bool projOk =
-            projectToPixel(cam, kW, kH, sph.position, &sx, &sy) &&
-            projectToPixel(cam, kW, kH, dsk.position, &dx, &dy) &&
-            projectToPixel(cam, kW, kH, qd.position + 0.5f * (qd.edgeU + qd.edgeV), &qx, &qy) &&
-            projectToPixel(cam, kW, kH, qd.position - 0.25f * qd.edgeU + 0.85f * qd.edgeV, &qOutX,
-                           &qOutY);
+            ProjectWorldToPixel(cam, kW, kH, sph.position, &sx, &sy) &&
+            ProjectWorldToPixel(cam, kW, kH, dsk.position, &dx, &dy) &&
+            ProjectWorldToPixel(cam, kW, kH, qd.position + 0.5f * (qd.edgeU + qd.edgeV), &qx,
+                                &qy) &&
+            ProjectWorldToPixel(cam, kW, kH, qd.position - 0.25f * qd.edgeU + 0.85f * qd.edgeV,
+                                &qOutX, &qOutY);
         TEST_ASSERT(projOk, "Projected analytic light targets out of frame");
 
-        Vec3f pixSph = samplePixelMean(imgCw, kW, kH, sx, sy, 0);
-        Vec3f pixDsk = samplePixelMean(imgCw, kW, kH, dx, dy, 0);
-        Vec3f pixQuad = samplePixelMean(imgCw, kW, kH, qx, qy, 0);
-        Vec3f pixQuadOut = samplePixelMean(imgCw, kW, kH, qOutX, qOutY, 0);
-        Vec3f pixFloor =
-            samplePixelMean(imgCw, kW, kH, static_cast<int>(kW / 2u), static_cast<int>(kH) - 8, 2);
+        Vec3f pixSph = SamplePixelNeighborhoodRgb(imgCw, kW, kH, sx, sy, 0);
+        Vec3f pixDsk = SamplePixelNeighborhoodRgb(imgCw, kW, kH, dx, dy, 0);
+        Vec3f pixQuad = SamplePixelNeighborhoodRgb(imgCw, kW, kH, qx, qy, 0);
+        Vec3f pixQuadOut = SamplePixelNeighborhoodRgb(imgCw, kW, kH, qOutX, qOutY, 0);
+        Vec3f pixFloor = SamplePixelNeighborhoodRgb(imgCw, kW, kH, static_cast<int>(kW / 2u),
+                                                    static_cast<int>(kH) - 8, 2);
         TEST_ASSERT(pixSph.x > 3.0f && pixSph.x > pixSph.y * 1.5f && pixSph.x > pixSph.z * 2.0f,
                     "Analytic kSphere primary camera visibility failed");
         TEST_ASSERT(pixDsk.y > 3.0f && pixDsk.y > pixDsk.x * 1.5f && pixDsk.y > pixDsk.z * 1.5f,
@@ -2232,12 +2006,12 @@ bool TestP23UnifiedLightAndAnalyticOracle() {
                     "Floor did not receive NEE illumination from analytic lights");
 
         oxRelA = fabsf(lumOx - lumCw) / fmaxf(1e-4f, lumCw);
-        float rmseOx = computeReinhardRmse(imgCw, imgOx);
+        float rmseOx = ComputeReinhardRmse(imgCw, imgOx);
         TEST_ASSERT(oxRelA < 0.03f && rmseOx < 0.03f,
                     "OptiX vs CWBVH8 analytic light parity failed");
 
         specRelA = fabsf(lumSpec - lumCw) / fmaxf(1e-4f, lumCw);
-        float rmseSpec = computeReinhardRmse(imgCw, imgSpec);
+        float rmseSpec = ComputeReinhardRmse(imgCw, imgSpec);
         TEST_ASSERT(specRelA < 0.08f && rmseSpec < 0.08f,
                     "RGB vs spectral HWSS analytic light parity failed");
 
@@ -2292,14 +2066,17 @@ bool TestP23UnifiedLightAndAnalyticOracle() {
         RenderSettings set;
         set.maxDepth = 3;
         float lumAnCw = 0.0f, lumAnOx = 0.0f, lumTri = 0.0f;
-        std::vector<float> imgAnCw = renderToLinear(resAnCw, cam, set, 64u, 48u, 64u, &lumAnCw);
-        std::vector<float> imgAnOx = renderToLinear(resAnOx, cam, set, 64u, 48u, 64u, &lumAnOx);
-        std::vector<float> imgTri = renderToLinear(resTriCw, cam, set, 64u, 48u, 64u, &lumTri);
+        std::vector<float> imgAnCw =
+            RenderResourceLinear(resAnCw, cam, set, 64u, 48u, 64u, &lumAnCw);
+        std::vector<float> imgAnOx =
+            RenderResourceLinear(resAnOx, cam, set, 64u, 48u, 64u, &lumAnOx);
+        std::vector<float> imgTri =
+            RenderResourceLinear(resTriCw, cam, set, 64u, 48u, 64u, &lumTri);
 
         quadMisRel = fabsf(lumAnCw - lumTri) / fmaxf(1e-4f, lumTri);
         quadMisOxRel = fabsf(lumAnOx - lumTri) / fmaxf(1e-4f, lumTri);
-        float rmseAnTri = computeReinhardRmse(imgAnCw, imgTri);
-        float rmseOxTri = computeReinhardRmse(imgAnOx, imgTri);
+        float rmseAnTri = ComputeReinhardRmse(imgAnCw, imgTri);
+        float rmseOxTri = ComputeReinhardRmse(imgAnOx, imgTri);
         TEST_ASSERT(!imgAnCw.empty() && !imgAnOx.empty() && !imgTri.empty() && lumTri > 0.25f &&
                         quadMisRel < 0.025f && quadMisOxRel < 0.025f && rmseAnTri < 0.04f &&
                         rmseOxTri < 0.04f,
@@ -2377,13 +2154,15 @@ bool TestP23UnifiedLightAndAnalyticOracle() {
         constexpr uint32_t kW = 64u;
         constexpr uint32_t kH = 48u;
         float lumCw = 0.0f, lumOx = 0.0f;
-        std::vector<float> imgCw = renderToLinear(cwRes, cam, set, kW, kH, 16u, &lumCw);
-        std::vector<float> imgOx = renderToLinear(oxRes, cam, set, kW, kH, 16u, &lumOx);
+        std::vector<float> imgCw = RenderResourceLinear(cwRes, cam, set, kW, kH, 16u, &lumCw);
+        std::vector<float> imgOx = RenderResourceLinear(oxRes, cam, set, kW, kH, 16u, &lumOx);
 
-        Vec3f leftFloor = samplePixelMean(imgCw, kW, kH, 16, static_cast<int>(kH) - 6, 2);
-        Vec3f rightFloor = samplePixelMean(imgCw, kW, kH, 48, static_cast<int>(kH) - 6, 2);
+        Vec3f leftFloor =
+            SamplePixelNeighborhoodRgb(imgCw, kW, kH, 16, static_cast<int>(kH) - 6, 2);
+        Vec3f rightFloor =
+            SamplePixelNeighborhoodRgb(imgCw, kW, kH, 48, static_cast<int>(kH) - 6, 2);
         instOxRel = fabsf(lumOx - lumCw) / fmaxf(1e-4f, lumCw);
-        float rmseOx = computeReinhardRmse(imgCw, imgOx);
+        float rmseOx = ComputeReinhardRmse(imgCw, imgOx);
         TEST_ASSERT(!imgCw.empty() && !imgOx.empty() && Luminance(leftFloor) > 0.10f &&
                         Luminance(rightFloor) > 0.10f && instOxRel < 0.03f && rmseOx < 0.03f,
                     "Instanced emissive mesh NEE/parity failed");
@@ -2393,12 +2172,14 @@ bool TestP23UnifiedLightAndAnalyticOracle() {
         cwRes.RefitInstances(instSc);
         oxRes.RefitInstances(instSc);
         float lumRefitCw = 0.0f, lumRefitOx = 0.0f;
-        std::vector<float> imgRefitCw = renderToLinear(cwRes, cam, set, kW, kH, 16u, &lumRefitCw);
-        std::vector<float> imgRefitOx = renderToLinear(oxRes, cam, set, kW, kH, 16u, &lumRefitOx);
+        std::vector<float> imgRefitCw =
+            RenderResourceLinear(cwRes, cam, set, kW, kH, 16u, &lumRefitCw);
+        std::vector<float> imgRefitOx =
+            RenderResourceLinear(oxRes, cam, set, kW, kH, 16u, &lumRefitOx);
         Vec3f rightFloorMoved =
-            samplePixelMean(imgRefitCw, kW, kH, 48, static_cast<int>(kH) - 6, 2);
+            SamplePixelNeighborhoodRgb(imgRefitCw, kW, kH, 48, static_cast<int>(kH) - 6, 2);
         instRefitRatio = Luminance(rightFloorMoved) / fmaxf(1e-4f, Luminance(rightFloor));
-        float rmseRefitOx = computeReinhardRmse(imgRefitCw, imgRefitOx);
+        float rmseRefitOx = ComputeReinhardRmse(imgRefitCw, imgRefitOx);
         TEST_ASSERT(!imgRefitCw.empty() && !imgRefitOx.empty() && instRefitRatio > 1.25f &&
                         rmseRefitOx < 0.03f,
                     "Instanced emissive LightBVH refit did not update right-floor radiance");
@@ -2446,22 +2227,22 @@ bool TestP23UnifiedLightAndAnalyticOracle() {
         RenderSettings dirSet;
         dirSet.maxDepth = 1;
         float lumCw = 0.0f, lumOx = 0.0f, lumRestir = 0.0f;
-        std::vector<float> imgCw = renderToLinear(dirCw, cam, dirSet, kDW, kDH, 64u, &lumCw);
-        std::vector<float> imgOx = renderToLinear(dirOx, cam, dirSet, kDW, kDH, 64u, &lumOx);
+        std::vector<float> imgCw = RenderResourceLinear(dirCw, cam, dirSet, kDW, kDH, 64u, &lumCw);
+        std::vector<float> imgOx = RenderResourceLinear(dirOx, cam, dirSet, kDW, kDH, 64u, &lumOx);
 
         RenderSettings dirRestirSet = dirSet;
         dirRestirSet.enableRestirDI = true;
         dirRestirSet.enableRestirGI = false;
         std::vector<float> imgRestir =
-            renderToLinear(dirCw, cam, dirRestirSet, kDW, kDH, 64u, &lumRestir);
+            RenderResourceLinear(dirCw, cam, dirRestirSet, kDW, kDH, 64u, &lumRestir);
 
         float cos0 = fmaxf(0.0f, -dirRed.direction.y);
         float cos1 = fmaxf(0.0f, -dirBlue.direction.y);
         Vec3f expected((0.8f / kPi) * 4.0f * cos0, 0.0f, (0.8f / kPi) * 16.0f * cos1);
 
-        Vec3f meanCw = samplePixelMean(imgCw, kDW, kDH, 16, 16, 4);
-        Vec3f meanOx = samplePixelMean(imgOx, kDW, kDH, 16, 16, 4);
-        Vec3f meanRestir = samplePixelMean(imgRestir, kDW, kDH, 16, 16, 4);
+        Vec3f meanCw = SamplePixelNeighborhoodRgb(imgCw, kDW, kDH, 16, 16, 4);
+        Vec3f meanOx = SamplePixelNeighborhoodRgb(imgOx, kDW, kDH, 16, 16, 4);
+        Vec3f meanRestir = SamplePixelNeighborhoodRgb(imgRestir, kDW, kDH, 16, 16, 4);
 
         dirCwRedRel = fabsf(meanCw.x - expected.x) / fmaxf(1e-4f, expected.x);
         dirCwBlueRel = fabsf(meanCw.z - expected.z) / fmaxf(1e-4f, expected.z);
@@ -2486,73 +2267,6 @@ bool TestP23UnifiedLightAndAnalyticOracle() {
 }
 
 bool TestP23IesAndGoboGpuOracle() {
-    auto renderToLinear = [](const SceneResource& res, const CameraParams& cam,
-                             const RenderSettings& set, uint32_t w, uint32_t h, uint32_t spp,
-                             float* lumOut) -> std::vector<float> {
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        integ.RenderSamples(res, cam, set, spp);
-        integ.ResolveAOVs();
-        std::vector<float> col = integ.Film().linearColor.DownloadVector();
-        float lumSum = 0.0f;
-        for (uint32_t i = 0u; i < w * h; ++i) {
-            Vec3f c(col[i * 3u], col[i * 3u + 1u], col[i * 3u + 2u]);
-            if (!IsFinite(c)) return {};
-            lumSum += Luminance(c);
-        }
-        if (lumOut != nullptr) *lumOut = lumSum / static_cast<float>(w * h);
-        return col;
-    };
-
-    auto computeReinhardRmse = [](const std::vector<float>& a,
-                                  const std::vector<float>& b) -> float {
-        if (a.size() != b.size() || a.empty()) return 1e9f;
-        float sq = 0.0f;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            float ta = fmaxf(0.0f, a[i]) / (1.0f + fmaxf(0.0f, a[i]));
-            float tb = fmaxf(0.0f, b[i]) / (1.0f + fmaxf(0.0f, b[i]));
-            float d = ta - tb;
-            sq += d * d;
-        }
-        return sqrtf(sq / static_cast<float>(a.size()));
-    };
-
-    auto projectToPixel = [](const CameraParams& cam, uint32_t w, uint32_t h, const Point3f& p,
-                             int* outX, int* outY) -> bool {
-        Vec3f fwd = Normalize(cam.lookAt - cam.position);
-        Vec3f right = Normalize(Cross(fwd, cam.up));
-        Vec3f up = Normalize(Cross(right, fwd));
-        Vec3f d = p - cam.position;
-        float z = Dot(d, fwd);
-        if (z <= 1e-4f) return false;
-        float tanY = tanf(Radians(cam.vfovDeg) * 0.5f);
-        float tanX = tanY * (static_cast<float>(w) / static_cast<float>(h));
-        float ndcX = Dot(d, right) / (z * tanX);
-        float ndcY = Dot(d, up) / (z * tanY);
-        *outX = static_cast<int>((ndcX * 0.5f + 0.5f) * static_cast<float>(w));
-        *outY = static_cast<int>((0.5f - 0.5f * ndcY) * static_cast<float>(h));
-        return (*outX >= 0 && *outX < static_cast<int>(w) && *outY >= 0 &&
-                *outY < static_cast<int>(h));
-    };
-
-    auto samplePixelMean = [](const std::vector<float>& col, uint32_t w, uint32_t h, int cx, int cy,
-                              int rad) -> Vec3f {
-        Vec3f sum(0.0f);
-        int cnt = 0;
-        for (int dy = -rad; dy <= rad; ++dy) {
-            int y = cy + dy;
-            if (y < 0 || y >= static_cast<int>(h)) continue;
-            for (int dx = -rad; dx <= rad; ++dx) {
-                int x = cx + dx;
-                if (x < 0 || x >= static_cast<int>(w)) continue;
-                size_t idx = (static_cast<size_t>(y) * w + static_cast<size_t>(x)) * 3u;
-                sum += Vec3f(col[idx], col[idx + 1u], col[idx + 2u]);
-                ++cnt;
-            }
-        }
-        return (cnt > 0) ? (sum / static_cast<float>(cnt)) : Vec3f(0.0f);
-    };
-
     // Part A: Asymmetric Type-C IES 1-channel float texture, wrap seam, lobe ratio, kSphere IES,
     // OptiX/CWBVH8 parity, and RGB/spectral parity
     float iesOxRel = 0.0f;
@@ -2609,29 +2323,30 @@ bool TestP23IesAndGoboGpuOracle() {
         RenderSettings set;
         set.maxDepth = 2;
         float lumCw = 0.0f, lumOx = 0.0f, lumSpec = 0.0f;
-        std::vector<float> imgCw = renderToLinear(cwRes, cam, set, kW, kH, 8u, &lumCw);
-        std::vector<float> imgOx = renderToLinear(oxRes, cam, set, kW, kH, 8u, &lumOx);
+        std::vector<float> imgCw = RenderResourceLinear(cwRes, cam, set, kW, kH, 8u, &lumCw);
+        std::vector<float> imgOx = RenderResourceLinear(oxRes, cam, set, kW, kH, 8u, &lumOx);
 
         RenderSettings specSet = set;
         specSet.enableSpectral = true;
-        std::vector<float> imgSpec = renderToLinear(cwRes, cam, specSet, kW, kH, 16u, &lumSpec);
+        std::vector<float> imgSpec =
+            RenderResourceLinear(cwRes, cam, specSet, kW, kH, 16u, &lumSpec);
 
         int bx = 0, by = 0, dx = 0, dy = 0, sxP = 0, syP = 0, sxN = 0, syN = 0;
-        TEST_ASSERT(projectToPixel(cam, kW, kH, Point3f(1.25f, 0.0f, 0.0f), &bx, &by) &&
-                        projectToPixel(cam, kW, kH, Point3f(-1.25f, 0.0f, 0.0f), &dx, &dy) &&
-                        projectToPixel(cam, kW, kH, Point3f(1.25f, 0.0f, 0.06f), &sxP, &syP) &&
-                        projectToPixel(cam, kW, kH, Point3f(1.25f, 0.0f, -0.06f), &sxN, &syN),
+        TEST_ASSERT(ProjectWorldToPixel(cam, kW, kH, Point3f(1.25f, 0.0f, 0.0f), &bx, &by) &&
+                        ProjectWorldToPixel(cam, kW, kH, Point3f(-1.25f, 0.0f, 0.0f), &dx, &dy) &&
+                        ProjectWorldToPixel(cam, kW, kH, Point3f(1.25f, 0.0f, 0.06f), &sxP, &syP) &&
+                        ProjectWorldToPixel(cam, kW, kH, Point3f(1.25f, 0.0f, -0.06f), &sxN, &syN),
                     "IES projection points out of frame");
-        float bLum = Luminance(samplePixelMean(imgCw, kW, kH, bx, by, 1));
-        float dLum = Luminance(samplePixelMean(imgCw, kW, kH, dx, dy, 1));
-        float seamPlus = Luminance(samplePixelMean(imgCw, kW, kH, sxP, syP, 1));
-        float seamMinus = Luminance(samplePixelMean(imgCw, kW, kH, sxN, syN, 1));
+        float bLum = Luminance(SamplePixelNeighborhoodRgb(imgCw, kW, kH, bx, by, 1));
+        float dLum = Luminance(SamplePixelNeighborhoodRgb(imgCw, kW, kH, dx, dy, 1));
+        float seamPlus = Luminance(SamplePixelNeighborhoodRgb(imgCw, kW, kH, sxP, syP, 1));
+        float seamMinus = Luminance(SamplePixelNeighborhoodRgb(imgCw, kW, kH, sxN, syN, 1));
         iesContrast = bLum / fmaxf(1e-5f, dLum);
         iesSeamDiff = fabsf(seamPlus - seamMinus) / fmaxf(1e-4f, 0.5f * (seamPlus + seamMinus));
         iesOxRel = fabsf(lumOx - lumCw) / fmaxf(1e-4f, lumCw);
         iesSpecRel = fabsf(lumSpec - lumCw) / fmaxf(1e-4f, lumCw);
-        float rmseOx = computeReinhardRmse(imgCw, imgOx);
-        float rmseSpec = computeReinhardRmse(imgCw, imgSpec);
+        float rmseOx = ComputeReinhardRmse(imgCw, imgOx);
+        float rmseSpec = ComputeReinhardRmse(imgCw, imgSpec);
         TEST_ASSERT(!imgCw.empty() && !imgOx.empty() && !imgSpec.empty() && iesContrast > 8.0f &&
                         iesSeamDiff < 0.08f && iesOxRel < 0.03f && rmseOx < 0.03f &&
                         iesSpecRel < 0.08f && rmseSpec < 0.08f,
@@ -2645,16 +2360,16 @@ bool TestP23IesAndGoboGpuOracle() {
         sphCw.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
         sphOx.Build(sc, 0u, "", RayTraceBackend::kOptiX);
         float sLumCw = 0.0f, sLumOx = 0.0f;
-        std::vector<float> sImgCw = renderToLinear(sphCw, cam, set, 64u, 48u, 16u, &sLumCw);
-        std::vector<float> sImgOx = renderToLinear(sphOx, cam, set, 64u, 48u, 16u, &sLumOx);
+        std::vector<float> sImgCw = RenderResourceLinear(sphCw, cam, set, 64u, 48u, 16u, &sLumCw);
+        std::vector<float> sImgOx = RenderResourceLinear(sphOx, cam, set, 64u, 48u, 16u, &sLumOx);
         int sbx = 0, sby = 0, sdx = 0, sdy = 0;
-        TEST_ASSERT(projectToPixel(cam, 64u, 48u, Point3f(1.25f, 0.0f, 0.0f), &sbx, &sby) &&
-                        projectToPixel(cam, 64u, 48u, Point3f(-1.25f, 0.0f, 0.0f), &sdx, &sdy),
+        TEST_ASSERT(ProjectWorldToPixel(cam, 64u, 48u, Point3f(1.25f, 0.0f, 0.0f), &sbx, &sby) &&
+                        ProjectWorldToPixel(cam, 64u, 48u, Point3f(-1.25f, 0.0f, 0.0f), &sdx, &sdy),
                     "Sphere IES projection out of frame");
-        float sbLum = Luminance(samplePixelMean(sImgCw, 64u, 48u, sbx, sby, 1));
-        float sdLum = Luminance(samplePixelMean(sImgCw, 64u, 48u, sdx, sdy, 1));
+        float sbLum = Luminance(SamplePixelNeighborhoodRgb(sImgCw, 64u, 48u, sbx, sby, 1));
+        float sdLum = Luminance(SamplePixelNeighborhoodRgb(sImgCw, 64u, 48u, sdx, sdy, 1));
         sphereIesOxRel = fabsf(sLumOx - sLumCw) / fmaxf(1e-4f, sLumCw);
-        float sRmseOx = computeReinhardRmse(sImgCw, sImgOx);
+        float sRmseOx = ComputeReinhardRmse(sImgCw, sImgOx);
         TEST_ASSERT(!sImgCw.empty() && !sImgOx.empty() && sbLum > 6.0f * sdLum &&
                         sphereIesOxRel < 0.03f && sRmseOx < 0.03f,
                     "Analytic kSphere IES lobe or OptiX/CWBVH8 parity failed");
@@ -2667,12 +2382,12 @@ bool TestP23IesAndGoboGpuOracle() {
         dskCw.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
         dskOx.Build(sc, 0u, "", RayTraceBackend::kOptiX);
         float dLumCw = 0.0f, dLumOx = 0.0f;
-        std::vector<float> dImgCw = renderToLinear(dskCw, cam, set, 64u, 48u, 16u, &dLumCw);
-        std::vector<float> dImgOx = renderToLinear(dskOx, cam, set, 64u, 48u, 16u, &dLumOx);
-        float dbLum = Luminance(samplePixelMean(dImgCw, 64u, 48u, sbx, sby, 1));
-        float ddLum = Luminance(samplePixelMean(dImgCw, 64u, 48u, sdx, sdy, 1));
+        std::vector<float> dImgCw = RenderResourceLinear(dskCw, cam, set, 64u, 48u, 16u, &dLumCw);
+        std::vector<float> dImgOx = RenderResourceLinear(dskOx, cam, set, 64u, 48u, 16u, &dLumOx);
+        float dbLum = Luminance(SamplePixelNeighborhoodRgb(dImgCw, 64u, 48u, sbx, sby, 1));
+        float ddLum = Luminance(SamplePixelNeighborhoodRgb(dImgCw, 64u, 48u, sdx, sdy, 1));
         float diskIesOxRel = fabsf(dLumOx - dLumCw) / fmaxf(1e-4f, dLumCw);
-        float dRmseOx = computeReinhardRmse(dImgCw, dImgOx);
+        float dRmseOx = ComputeReinhardRmse(dImgCw, dImgOx);
         TEST_ASSERT(!dImgCw.empty() && !dImgOx.empty() && dbLum > 6.0f * ddLum &&
                         diskIesOxRel < 0.03f && dRmseOx < 0.03f,
                     "Analytic kDisk IES lobe or OptiX/CWBVH8 parity failed");
@@ -2737,18 +2452,18 @@ bool TestP23IesAndGoboGpuOracle() {
         set.maxDepth = 2;
         float lumUnrolled = 0.0f;
         std::vector<float> imgUnrolled =
-            renderToLinear(resUnrolled, cam, set, kW, kH, 8u, &lumUnrolled);
+            RenderResourceLinear(resUnrolled, cam, set, kW, kH, 8u, &lumUnrolled);
 
         int wx = 0, wy = 0, vx = 0, vy = 0, ox = 0, oy = 0, dx = 0, dy = 0;
-        TEST_ASSERT(projectToPixel(cam, kW, kH, Point3f(1.35f, 0.0f, 0.0f), &wx, &wy) &&
-                        projectToPixel(cam, kW, kH, Point3f(0.0f, 1.35f, 0.0f), &vx, &vy) &&
-                        projectToPixel(cam, kW, kH, Point3f(1.90f, 0.0f, 0.0f), &ox, &oy) &&
-                        projectToPixel(cam, kW, kH, Point3f(0.65f, -0.65f, 0.0f), &dx, &dy),
+        TEST_ASSERT(ProjectWorldToPixel(cam, kW, kH, Point3f(1.35f, 0.0f, 0.0f), &wx, &wy) &&
+                        ProjectWorldToPixel(cam, kW, kH, Point3f(0.0f, 1.35f, 0.0f), &vx, &vy) &&
+                        ProjectWorldToPixel(cam, kW, kH, Point3f(1.90f, 0.0f, 0.0f), &ox, &oy) &&
+                        ProjectWorldToPixel(cam, kW, kH, Point3f(0.65f, -0.65f, 0.0f), &dx, &dy),
                     "Gobo target projection out of frame");
-        Vec3f pixWide = samplePixelMean(imgUnrolled, kW, kH, wx, wy, 1);
-        Vec3f pixTallOut = samplePixelMean(imgUnrolled, kW, kH, vx, vy, 1);
-        Vec3f pixWideOut = samplePixelMean(imgUnrolled, kW, kH, ox, oy, 1);
-        Vec3f pixDiagUnrolled = samplePixelMean(imgUnrolled, kW, kH, dx, dy, 1);
+        Vec3f pixWide = SamplePixelNeighborhoodRgb(imgUnrolled, kW, kH, wx, wy, 1);
+        Vec3f pixTallOut = SamplePixelNeighborhoodRgb(imgUnrolled, kW, kH, vx, vy, 1);
+        Vec3f pixWideOut = SamplePixelNeighborhoodRgb(imgUnrolled, kW, kH, ox, oy, 1);
+        Vec3f pixDiagUnrolled = SamplePixelNeighborhoodRgb(imgUnrolled, kW, kH, dx, dy, 1);
         TEST_ASSERT(pixWide.x > 0.25f && pixWide.x > 2.0f * pixWide.z &&
                         Luminance(pixTallOut) < 1e-4f && Luminance(pixWideOut) < 1e-4f &&
                         pixDiagUnrolled.z > pixDiagUnrolled.x,
@@ -2760,18 +2475,18 @@ bool TestP23IesAndGoboGpuOracle() {
         resRolledOx.Build(sc, 0u, "", RayTraceBackend::kOptiX);
         float lumRolledCw = 0.0f, lumRolledOx = 0.0f;
         std::vector<float> imgRolledCw =
-            renderToLinear(resRolledCw, cam, set, kW, kH, 8u, &lumRolledCw);
+            RenderResourceLinear(resRolledCw, cam, set, kW, kH, 8u, &lumRolledCw);
         std::vector<float> imgRolledOx =
-            renderToLinear(resRolledOx, cam, set, kW, kH, 8u, &lumRolledOx);
+            RenderResourceLinear(resRolledOx, cam, set, kW, kH, 8u, &lumRolledOx);
 
         int cx = 0, cy = 0;
-        TEST_ASSERT(projectToPixel(cam, kW, kH, Point3f(0.65f, 0.65f, 0.0f), &cx, &cy),
+        TEST_ASSERT(ProjectWorldToPixel(cam, kW, kH, Point3f(0.65f, 0.65f, 0.0f), &cx, &cy),
                     "Gobo clipped diag out of frame");
-        Vec3f pixDiagRolled = samplePixelMean(imgRolledCw, kW, kH, dx, dy, 1);
-        Vec3f pixDiagClipped = samplePixelMean(imgRolledCw, kW, kH, cx, cy, 1);
-        goboRollDiff = computeReinhardRmse(imgUnrolled, imgRolledCw);
+        Vec3f pixDiagRolled = SamplePixelNeighborhoodRgb(imgRolledCw, kW, kH, dx, dy, 1);
+        Vec3f pixDiagClipped = SamplePixelNeighborhoodRgb(imgRolledCw, kW, kH, cx, cy, 1);
+        goboRollDiff = ComputeReinhardRmse(imgUnrolled, imgRolledCw);
         goboOxRel = fabsf(lumRolledOx - lumRolledCw) / fmaxf(1e-4f, lumRolledCw);
-        float rmseGoboOx = computeReinhardRmse(imgRolledCw, imgRolledOx);
+        float rmseGoboOx = ComputeReinhardRmse(imgRolledCw, imgRolledOx);
         TEST_ASSERT(!imgRolledCw.empty() && !imgRolledOx.empty() &&
                         pixDiagRolled.x > 2.0f * pixDiagRolled.z &&
                         Luminance(pixDiagClipped) < 1e-4f && goboRollDiff > 0.05f &&
@@ -2788,62 +2503,6 @@ bool TestP23IesAndGoboGpuOracle() {
 }
 
 bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
-    auto renderToLinear = [](const SceneResource& res, const CameraParams& cam,
-                             const RenderSettings& set, uint32_t w, uint32_t h, uint32_t spp,
-                             float* lumOut) -> std::vector<float> {
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        integ.RenderSamples(res, cam, set, spp);
-        integ.ResolveAOVs();
-        std::vector<float> col = integ.Film().linearColor.DownloadVector();
-        float lumSum = 0.0f;
-        for (uint32_t i = 0u; i < w * h; ++i) {
-            Vec3f c(col[i * 3u], col[i * 3u + 1u], col[i * 3u + 2u]);
-            if (!IsFinite(c)) return {};
-            lumSum += Luminance(c);
-        }
-        if (lumOut != nullptr) *lumOut = lumSum / static_cast<float>(w * h);
-        return col;
-    };
-
-    auto computeReinhardRmse = [](const std::vector<float>& a,
-                                  const std::vector<float>& b) -> float {
-        if (a.size() != b.size() || a.empty()) return 1e9f;
-        float sq = 0.0f;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            float ta = fmaxf(0.0f, a[i]) / (1.0f + fmaxf(0.0f, a[i]));
-            float tb = fmaxf(0.0f, b[i]) / (1.0f + fmaxf(0.0f, b[i]));
-            float d = ta - tb;
-            sq += d * d;
-        }
-        return sqrtf(sq / static_cast<float>(a.size()));
-    };
-
-    auto roiMeanAndVariance = [](const std::vector<float>& col, uint32_t w, uint32_t x0,
-                                 uint32_t y0, uint32_t x1, uint32_t y1, Vec3f* meanOut,
-                                 float* lumVarOut) {
-        double sumLum = 0.0;
-        double sumLum2 = 0.0;
-        Vec3f rgbSum(0.0f);
-        uint32_t count = 0u;
-        for (uint32_t y = y0; y < y1; ++y) {
-            for (uint32_t x = x0; x < x1; ++x) {
-                const size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
-                Vec3f c(col[idx], col[idx + 1u], col[idx + 2u]);
-                float l = Luminance(c);
-                rgbSum += c;
-                sumLum += static_cast<double>(l);
-                sumLum2 += static_cast<double>(l) * static_cast<double>(l);
-                ++count;
-            }
-        }
-        double n = static_cast<double>(std::max(1u, count));
-        double meanL = sumLum / n;
-        double varL = std::max(0.0, sumLum2 / n - meanL * meanL);
-        if (meanOut != nullptr) *meanOut = rgbSum / static_cast<float>(std::max(1u, count));
-        if (lumVarOut != nullptr) *lumVarOut = static_cast<float>(varL);
-    };
-
     // Part A: Portal Light variance reduction (>= 2x lower) & unbiasedness + CWBVH8/OptiX parity.
     float portalUnbiasedRel = 0.0f;
     float portalVarRatio = 0.0f;
@@ -2898,9 +2557,10 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
         SceneResource resOffCw;
         resOffCw.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
         float lumOffLow = 0.0f, lumOffHigh = 0.0f;
-        std::vector<float> imgOffLow = renderToLinear(resOffCw, cam, set, kW, kH, 8u, &lumOffLow);
+        std::vector<float> imgOffLow =
+            RenderResourceLinear(resOffCw, cam, set, kW, kH, 8u, &lumOffLow);
         std::vector<float> imgOffHigh =
-            renderToLinear(resOffCw, cam, set, kW, kH, 512u, &lumOffHigh);
+            RenderResourceLinear(resOffCw, cam, set, kW, kH, 512u, &lumOffHigh);
 
         sc.portals.push_back(
             MakePortalLight(Point3f(-kHWin, 3.0f, -kHWin), Point3f(kHWin, 3.0f, -kHWin),
@@ -2909,17 +2569,19 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
         resOnCw.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
         resOnOx.Build(sc, 0u, "", RayTraceBackend::kOptiX);
         float lumOnLow = 0.0f, lumOnHigh = 0.0f, lumOnOx = 0.0f;
-        std::vector<float> imgOnLow = renderToLinear(resOnCw, cam, set, kW, kH, 8u, &lumOnLow);
-        std::vector<float> imgOnHigh = renderToLinear(resOnCw, cam, set, kW, kH, 64u, &lumOnHigh);
-        std::vector<float> imgOnOx = renderToLinear(resOnOx, cam, set, kW, kH, 64u, &lumOnOx);
+        std::vector<float> imgOnLow =
+            RenderResourceLinear(resOnCw, cam, set, kW, kH, 8u, &lumOnLow);
+        std::vector<float> imgOnHigh =
+            RenderResourceLinear(resOnCw, cam, set, kW, kH, 64u, &lumOnHigh);
+        std::vector<float> imgOnOx = RenderResourceLinear(resOnOx, cam, set, kW, kH, 64u, &lumOnOx);
 
         float varOff = 0.0f, varOn = 0.0f;
-        roiMeanAndVariance(imgOffLow, kW, 18u, 18u, 46u, 46u, nullptr, &varOff);
-        roiMeanAndVariance(imgOnLow, kW, 18u, 18u, 46u, 46u, nullptr, &varOn);
+        RoiMeanAndVariance(imgOffLow, kW, 18u, 18u, 46u, 46u, nullptr, &varOff);
+        RoiMeanAndVariance(imgOnLow, kW, 18u, 18u, 46u, 46u, nullptr, &varOn);
         portalVarRatio = varOff / fmaxf(1e-9f, varOn);
         portalUnbiasedRel = fabsf(lumOnHigh - lumOffHigh) / fmaxf(1e-4f, lumOffHigh);
         portalOxRel = fabsf(lumOnOx - lumOnHigh) / fmaxf(1e-4f, lumOnHigh);
-        float rmseOx = computeReinhardRmse(imgOnHigh, imgOnOx);
+        float rmseOx = ComputeReinhardRmse(imgOnHigh, imgOnOx);
         TEST_ASSERT(lumOffHigh > 0.05f && portalVarRatio >= 2.0f && portalUnbiasedRel < 0.04f &&
                         portalOxRel < 0.03f && rmseOx < 0.03f,
                     "Portal light variance reduction, unbiasedness, or OptiX parity failed");
@@ -2956,16 +2618,16 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
         resSkyCw.Build(scSky, 0u, "", RayTraceBackend::kCWBVH8);
         resSkyOx.Build(scSky, 0u, "", RayTraceBackend::kOptiX);
         float lumCw = 0.0f, lumOx = 0.0f, lumSp = 0.0f;
-        std::vector<float> imgCw = renderToLinear(resSkyCw, cam, set, kW, kH, 16u, &lumCw);
-        std::vector<float> imgOx = renderToLinear(resSkyOx, cam, set, kW, kH, 16u, &lumOx);
+        std::vector<float> imgCw = RenderResourceLinear(resSkyCw, cam, set, kW, kH, 16u, &lumCw);
+        std::vector<float> imgOx = RenderResourceLinear(resSkyOx, cam, set, kW, kH, 16u, &lumOx);
         RenderSettings setSp = set;
         setSp.enableSpectral = true;
-        std::vector<float> imgSp = renderToLinear(resSkyCw, cam, setSp, kW, kH, 16u, &lumSp);
+        std::vector<float> imgSp = RenderResourceLinear(resSkyCw, cam, setSp, kW, kH, 16u, &lumSp);
         procSkyOxRel = fabsf(lumOx - lumCw) / fmaxf(1e-4f, lumCw);
         procSkySpecRel = fabsf(lumSp - lumCw) / fmaxf(1e-4f, lumCw);
         TEST_ASSERT(lumCw > 0.2f && procSkyOxRel < 0.03f && procSkySpecRel < 0.04f &&
-                        computeReinhardRmse(imgCw, imgOx) < 0.03f &&
-                        computeReinhardRmse(imgCw, imgSp) < 0.04f,
+                        ComputeReinhardRmse(imgCw, imgOx) < 0.03f &&
+                        ComputeReinhardRmse(imgCw, imgSp) < 0.04f,
                     "Fallback procedural sky NEE parity failed");
 
         HostEnvMap zenithEnv;
@@ -3004,18 +2666,21 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
         resMultiCw.Build(scMulti, 0u, "", RayTraceBackend::kCWBVH8);
         resMultiOx.Build(scMulti, 0u, "", RayTraceBackend::kOptiX);
         float mCw = 0.0f, mOx = 0.0f, mSp = 0.0f;
-        std::vector<float> imgMCw = renderToLinear(resMultiCw, camSph, set, kW, kH, 16u, &mCw);
-        std::vector<float> imgMOx = renderToLinear(resMultiOx, camSph, set, kW, kH, 16u, &mOx);
-        std::vector<float> imgMSp = renderToLinear(resMultiCw, camSph, setSp, kW, kH, 16u, &mSp);
+        std::vector<float> imgMCw =
+            RenderResourceLinear(resMultiCw, camSph, set, kW, kH, 16u, &mCw);
+        std::vector<float> imgMOx =
+            RenderResourceLinear(resMultiOx, camSph, set, kW, kH, 16u, &mOx);
+        std::vector<float> imgMSp =
+            RenderResourceLinear(resMultiCw, camSph, setSp, kW, kH, 16u, &mSp);
         Vec3f leftSph(0.0f), rightSph(0.0f);
-        roiMeanAndVariance(imgMCw, kW, 18u, 26u, 28u, 38u, &leftSph, nullptr);
-        roiMeanAndVariance(imgMCw, kW, 36u, 26u, 46u, 38u, &rightSph, nullptr);
+        RoiMeanAndVariance(imgMCw, kW, 18u, 26u, 28u, 38u, &leftSph, nullptr);
+        RoiMeanAndVariance(imgMCw, kW, 36u, 26u, 46u, 38u, &rightSph, nullptr);
         multiInfOxRel = fabsf(mOx - mCw) / fmaxf(1e-4f, mCw);
         multiInfSpecRel = fabsf(mSp - mCw) / fmaxf(1e-4f, mCw);
         TEST_ASSERT(leftSph.x > leftSph.z * 2.5f && rightSph.z > rightSph.x * 2.5f &&
                         multiInfOxRel < 0.03f && multiInfSpecRel < 0.04f &&
-                        computeReinhardRmse(imgMCw, imgMOx) < 0.03f &&
-                        computeReinhardRmse(imgMCw, imgMSp) < 0.04f,
+                        ComputeReinhardRmse(imgMCw, imgMOx) < 0.03f &&
+                        ComputeReinhardRmse(imgMCw, imgMSp) < 0.04f,
                     "Multiple infinite lights with 3D rotation and RGB tint failed");
     }
 
@@ -3058,11 +2723,11 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
                     "Physical sky should not have duplicate directional lights");
 
         float lumCw = 0.0f, lumOx = 0.0f, lumSp = 0.0f;
-        std::vector<float> imgCw = renderToLinear(resCw, cam, set, kW, kH, 16u, &lumCw);
-        std::vector<float> imgOx = renderToLinear(resOx, cam, set, kW, kH, 16u, &lumOx);
+        std::vector<float> imgCw = RenderResourceLinear(resCw, cam, set, kW, kH, 16u, &lumCw);
+        std::vector<float> imgOx = RenderResourceLinear(resOx, cam, set, kW, kH, 16u, &lumOx);
         RenderSettings setSp = set;
         setSp.enableSpectral = true;
-        std::vector<float> imgSp = renderToLinear(resCw, cam, setSp, kW, kH, 16u, &lumSp);
+        std::vector<float> imgSp = RenderResourceLinear(resCw, cam, setSp, kW, kH, 16u, &lumSp);
 
         float maxUpperCenter = 0.0f;
         for (uint32_t y = 2u; y < 30u; ++y) {
@@ -3073,13 +2738,13 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
             }
         }
         Vec3f cornerSky(0.0f);
-        roiMeanAndVariance(imgCw, kW, 2u, 2u, 12u, 12u, &cornerSky, nullptr);
+        RoiMeanAndVariance(imgCw, kW, 2u, 2u, 12u, 12u, &cornerSky, nullptr);
         sunPeakRatio = maxUpperCenter / fmaxf(1e-4f, Luminance(cornerSky));
         skyOxRel = fabsf(lumOx - lumCw) / fmaxf(1e-4f, lumCw);
         skySpecRel = fabsf(lumSp - lumCw) / fmaxf(1e-4f, lumCw);
         TEST_ASSERT(sunPeakRatio > 15.0f && skyOxRel < 0.04f && skySpecRel < 0.05f &&
-                        computeReinhardRmse(imgCw, imgOx) < 0.04f &&
-                        computeReinhardRmse(imgCw, imgSp) < 0.05f,
+                        ComputeReinhardRmse(imgCw, imgOx) < 0.04f &&
+                        ComputeReinhardRmse(imgCw, imgSp) < 0.05f,
                     "Hillaire physical sky or analytic sun disk MIS parity failed");
 
         SceneData scSkyBoost = scSky;
@@ -3091,7 +2756,7 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
         SceneResource resBoost;
         resBoost.Build(scSkyBoost, 0u, "", RayTraceBackend::kCWBVH8);
         float lumBoost = 0.0f;
-        (void)renderToLinear(resBoost, cam, set, kW, kH, 8u, &lumBoost);
+        (void)RenderResourceLinear(resBoost, cam, set, kW, kH, 8u, &lumBoost);
         TEST_ASSERT(fabsf((lumBoost / fmaxf(1e-4f, lumCw)) - 2.5f) < 0.15f,
                     "Physical sky CLI envIntensity override did not scale rendered radiance");
 
@@ -3107,9 +2772,10 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
         }
         resBoost.SetEnvMap(greenEnv, 1.0f, 0.0f);
         float lumGreen = 0.0f;
-        std::vector<float> imgGreen = renderToLinear(resBoost, cam, set, kW, kH, 8u, &lumGreen);
+        std::vector<float> imgGreen =
+            RenderResourceLinear(resBoost, cam, set, kW, kH, 8u, &lumGreen);
         Vec3f greenCorner(0.0f);
-        roiMeanAndVariance(imgGreen, kW, 2u, 2u, 12u, 12u, &greenCorner, nullptr);
+        RoiMeanAndVariance(imgGreen, kW, 2u, 2u, 12u, 12u, &greenCorner, nullptr);
         TEST_ASSERT(greenCorner.y > 3.5f && greenCorner.y > 20.0f * greenCorner.x &&
                         greenCorner.y > 20.0f * greenCorner.z,
                     "SetEnvMap did not replace physical sky with HDRI on GPU");
@@ -3141,15 +2807,16 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
         resApOnCw.Build(scApOn, 0u, "", RayTraceBackend::kCWBVH8);
         resApOnOx.Build(scApOn, 0u, "", RayTraceBackend::kOptiX);
         float lumApOff = 0.0f, lumApOnCw = 0.0f, lumApOnOx = 0.0f;
-        std::vector<float> imgApOff = renderToLinear(resApOff, camDist, set, kW, kH, 8u, &lumApOff);
+        std::vector<float> imgApOff =
+            RenderResourceLinear(resApOff, camDist, set, kW, kH, 8u, &lumApOff);
         std::vector<float> imgApOnCw =
-            renderToLinear(resApOnCw, camDist, set, kW, kH, 8u, &lumApOnCw);
+            RenderResourceLinear(resApOnCw, camDist, set, kW, kH, 8u, &lumApOnCw);
         std::vector<float> imgApOnOx =
-            renderToLinear(resApOnOx, camDist, set, kW, kH, 8u, &lumApOnOx);
-        aerialDiffRmse = computeReinhardRmse(imgApOff, imgApOnCw);
+            RenderResourceLinear(resApOnOx, camDist, set, kW, kH, 8u, &lumApOnOx);
+        aerialDiffRmse = ComputeReinhardRmse(imgApOff, imgApOnCw);
         aerialOxRel = fabsf(lumApOnOx - lumApOnCw) / fmaxf(1e-4f, lumApOnCw);
         TEST_ASSERT(aerialDiffRmse > 0.05f && lumApOnCw > lumApOff && aerialOxRel < 0.03f &&
-                        computeReinhardRmse(imgApOnCw, imgApOnOx) < 0.03f,
+                        ComputeReinhardRmse(imgApOnCw, imgApOnOx) < 0.03f,
                     "Aerial perspective haze shift or OptiX parity failed");
     }
 
@@ -3164,53 +2831,6 @@ bool TestP23EnvPortalsAndHillaireSkyGpuOracle() {
 }
 
 bool TestP24VolumetricTransportOracles() {
-    auto renderLinear = [](const SceneResource& res, const CameraParams& cam,
-                           const RenderSettings& set, uint32_t w, uint32_t h, uint32_t spp,
-                           std::vector<float>* volAovOut = nullptr,
-                           std::vector<float>* volScatterAovOut = nullptr) -> std::vector<float> {
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        integ.RenderSamples(res, cam, set, spp);
-        integ.ResolveAOVs();
-        std::vector<float> col = integ.Film().linearColor.DownloadVector();
-        for (uint32_t i = 0u; i < w * h; ++i) {
-            Vec3f c(col[i * 3u], col[i * 3u + 1u], col[i * 3u + 2u]);
-            if (!IsFinite(c)) return {};
-        }
-        if (volAovOut != nullptr) *volAovOut = integ.Film().linearVolume.DownloadVector();
-        if (volScatterAovOut != nullptr) {
-            *volScatterAovOut = integ.Film().linearVolumeScatter.DownloadVector();
-        }
-        return col;
-    };
-
-    auto roiMeanAndVar = [](const std::vector<float>& img, uint32_t w, uint32_t x0, uint32_t y0,
-                            uint32_t x1, uint32_t y1, Vec3f* meanOut, float* lumVarOut) {
-        Vec3f sum(0.0f);
-        double lumSum = 0.0;
-        double lumSq = 0.0;
-        uint32_t n = 0u;
-        for (uint32_t y = y0; y < y1; ++y) {
-            for (uint32_t x = x0; x < x1; ++x) {
-                size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
-                Vec3f c(img[idx], img[idx + 1u], img[idx + 2u]);
-                sum += c;
-                double l = static_cast<double>(Luminance(c));
-                lumSum += l;
-                lumSq += l * l;
-                ++n;
-            }
-        }
-        if (meanOut != nullptr) {
-            *meanOut = (n > 0u) ? (sum / static_cast<float>(n)) : Vec3f(0.0f);
-        }
-        if (lumVarOut != nullptr && n > 1u) {
-            double mu = lumSum / static_cast<double>(n);
-            *lumVarOut =
-                static_cast<float>(std::max(0.0, lumSq / static_cast<double>(n) - mu * mu));
-        }
-    };
-
     // 1. Miller spectral tracking on strongly chromatic medium (sigma_t = (4.0, 0.2, 0.2)):
     //    Beer-Lambert match + RGB vs HWSS Spectral parity + CWBVH8 vs OptiX parity
     float millerBeerErr = 0.0f;
@@ -3244,15 +2864,15 @@ bool TestP24VolumetricTransportOracles() {
         setSpec.enableSpectral = true;
 
         constexpr uint32_t kW = 32u, kH = 32u;
-        std::vector<float> imgCw = renderLinear(cwRes, cam, setRgb, kW, kH, 64u);
-        std::vector<float> imgOx = renderLinear(oxRes, cam, setRgb, kW, kH, 64u);
-        std::vector<float> imgSp = renderLinear(cwRes, cam, setSpec, kW, kH, 64u);
+        std::vector<float> imgCw = RenderResourceLinear(cwRes, cam, setRgb, kW, kH, 64u);
+        std::vector<float> imgOx = RenderResourceLinear(oxRes, cam, setRgb, kW, kH, 64u);
+        std::vector<float> imgSp = RenderResourceLinear(cwRes, cam, setSpec, kW, kH, 64u);
         TEST_ASSERT(!imgCw.empty() && !imgOx.empty() && !imgSp.empty(),
                     "Miller chromatic medium render failed");
         Vec3f mCw(0.0f), mOx(0.0f), mSp(0.0f);
-        roiMeanAndVar(imgCw, kW, 10u, 10u, 22u, 22u, &mCw, nullptr);
-        roiMeanAndVar(imgOx, kW, 10u, 10u, 22u, 22u, &mOx, nullptr);
-        roiMeanAndVar(imgSp, kW, 10u, 10u, 22u, 22u, &mSp, nullptr);
+        RoiMeanAndVariance(imgCw, kW, 10u, 10u, 22u, 22u, &mCw, nullptr);
+        RoiMeanAndVariance(imgOx, kW, 10u, 10u, 22u, 22u, &mOx, nullptr);
+        RoiMeanAndVariance(imgSp, kW, 10u, 10u, 22u, 22u, &mSp, nullptr);
         // Pure Beer-Lambert lower bound (10*exp(-4), 10*exp(-0.2), 10*exp(-0.2)) plus tiny
         // single-scatter in-scattering: red must be heavily attenuated while G/B stay high
         float expectedG = 10.0f * expf(-0.2f);
@@ -3325,12 +2945,12 @@ bool TestP24VolumetricTransportOracles() {
         set.maxDepth = 2;
         set.volumeMaxDepth = 2;
         set.enableEquiangular = false;
-        std::vector<float> imgCw = renderLinear(cwRes, cam, set, 16u, 16u, 128u);
-        std::vector<float> imgOx = renderLinear(oxRes, cam, set, 16u, 16u, 128u);
+        std::vector<float> imgCw = RenderResourceLinear(cwRes, cam, set, 16u, 16u, 128u);
+        std::vector<float> imgOx = RenderResourceLinear(oxRes, cam, set, 16u, 16u, 128u);
         TEST_ASSERT(!imgCw.empty() && !imgOx.empty(), "Thick heterogeneous cloud render failed");
         Vec3f mCw(0.0f), mOx(0.0f);
-        roiMeanAndVar(imgCw, 16u, 6u, 6u, 10u, 10u, &mCw, nullptr);
-        roiMeanAndVar(imgOx, 16u, 6u, 6u, 10u, 10u, &mOx, nullptr);
+        RoiMeanAndVariance(imgCw, 16u, 6u, 6u, 10u, 10u, &mCw, nullptr);
+        RoiMeanAndVariance(imgOx, 16u, 6u, 6u, 10u, 10u, &mOx, nullptr);
         float expectedL = 10.0f * expf(-2.0f);
         thickRelErr = fabsf(Luminance(mCw) - expectedL) / expectedL;
         thickOxRel = fabsf(Luminance(mOx) - Luminance(mCw)) / fmaxf(1e-4f, Luminance(mCw));
@@ -3352,10 +2972,10 @@ bool TestP24VolumetricTransportOracles() {
         camInf.vfovDeg = 8.0f;
         SceneResource infRes;
         infRes.Build(scInf, 0u, "", RayTraceBackend::kCWBVH8);
-        std::vector<float> imgInf = renderLinear(infRes, camInf, set, 16u, 16u, 16u);
+        std::vector<float> imgInf = RenderResourceLinear(infRes, camInf, set, 16u, 16u, 16u);
         TEST_ASSERT(!imgInf.empty(), "Unbounded fog render failed");
         Vec3f mInf(0.0f);
-        roiMeanAndVar(imgInf, 16u, 6u, 6u, 10u, 10u, &mInf, nullptr);
+        RoiMeanAndVariance(imgInf, 16u, 6u, 6u, 10u, 10u, &mInf, nullptr);
         float expectedInf = 20.0f * expf(-0.02f * 120.0f);
         infFogErr = fabsf(Luminance(mInf) - expectedInf) / expectedInf;
         TEST_ASSERT(infFogErr < 0.03f,
@@ -3432,17 +3052,17 @@ bool TestP24VolumetricTransportOracles() {
         setSpec.enableSpectral = true;
 
         constexpr uint32_t kW = 48u, kH = 48u;
-        std::vector<float> imgCw = renderLinear(cwRes, cam, setRgb, kW, kH, 32u);
-        std::vector<float> imgOx = renderLinear(oxRes, cam, setRgb, kW, kH, 32u);
-        std::vector<float> imgSp = renderLinear(cwRes, cam, setSpec, kW, kH, 32u);
+        std::vector<float> imgCw = RenderResourceLinear(cwRes, cam, setRgb, kW, kH, 32u);
+        std::vector<float> imgOx = RenderResourceLinear(oxRes, cam, setRgb, kW, kH, 32u);
+        std::vector<float> imgSp = RenderResourceLinear(cwRes, cam, setSpec, kW, kH, 32u);
         TEST_ASSERT(!imgCw.empty() && !imgOx.empty() && !imgSp.empty(),
                     "Emissive fire plume render failed");
 
         // Bottom-center ROI sees the diffuse white floor lit ONLY by emissive-volume NEE + bounce
         Vec3f flCw(0.0f), flOx(0.0f), flSp(0.0f);
-        roiMeanAndVar(imgCw, kW, 14u, 32u, 34u, 44u, &flCw, nullptr);
-        roiMeanAndVar(imgOx, kW, 14u, 32u, 34u, 44u, &flOx, nullptr);
-        roiMeanAndVar(imgSp, kW, 14u, 32u, 34u, 44u, &flSp, nullptr);
+        RoiMeanAndVariance(imgCw, kW, 14u, 32u, 34u, 44u, &flCw, nullptr);
+        RoiMeanAndVariance(imgOx, kW, 14u, 32u, 34u, 44u, &flOx, nullptr);
+        RoiMeanAndVariance(imgSp, kW, 14u, 32u, 34u, 44u, &flSp, nullptr);
         emVolFloorLum = Luminance(flCw);
         emVolOxRel = fabsf(Luminance(flOx) - emVolFloorLum) / fmaxf(1e-4f, emVolFloorLum);
         emVolSpecRel = fabsf(Luminance(flSp) - emVolFloorLum) / fmaxf(1e-4f, emVolFloorLum);
@@ -3456,9 +3076,9 @@ bool TestP24VolumetricTransportOracles() {
         scEm.media[0].emission = Vec3f(0.1f, 4.0f, 0.2f);
         SceneResource emRes;
         emRes.Build(scEm, 0u, "", RayTraceBackend::kCWBVH8);
-        std::vector<float> imgEm = renderLinear(emRes, cam, setRgb, 32u, 32u, 16u);
+        std::vector<float> imgEm = RenderResourceLinear(emRes, cam, setRgb, 32u, 32u, 16u);
         Vec3f flEm(0.0f);
-        roiMeanAndVar(imgEm, 32u, 10u, 22u, 22u, 30u, &flEm, nullptr);
+        RoiMeanAndVariance(imgEm, 32u, 10u, 22u, 22u, 30u, &flEm, nullptr);
         TEST_ASSERT(flEm.y > 0.05f && flEm.y > 5.0f * flEm.x,
                     "Heterogeneous med.emission was not honored in volume/NEE");
     }
@@ -3494,16 +3114,16 @@ bool TestP24VolumetricTransportOracles() {
         setEqOff.enableEquiangular = false;
 
         constexpr uint32_t kW = 48u, kH = 48u;
-        std::vector<float> imgOnMean = renderLinear(res, cam, setEqOn, kW, kH, 64u);
-        std::vector<float> imgOffMean = renderLinear(res, cam, setEqOff, kW, kH, 64u);
+        std::vector<float> imgOnMean = RenderResourceLinear(res, cam, setEqOn, kW, kH, 64u);
+        std::vector<float> imgOffMean = RenderResourceLinear(res, cam, setEqOff, kW, kH, 64u);
         Vec3f mOn(0.0f), mOff(0.0f);
-        roiMeanAndVar(imgOnMean, kW, 4u, 4u, kW - 4u, kH - 4u, &mOn, nullptr);
-        roiMeanAndVar(imgOffMean, kW, 4u, 4u, kW - 4u, kH - 4u, &mOff, nullptr);
+        RoiMeanAndVariance(imgOnMean, kW, 4u, 4u, kW - 4u, kH - 4u, &mOn, nullptr);
+        RoiMeanAndVariance(imgOffMean, kW, 4u, 4u, kW - 4u, kH - 4u, &mOff, nullptr);
         eqUnbiasedRel = fabsf(Luminance(mOn) - Luminance(mOff)) / fmaxf(1e-4f, Luminance(mOff));
 
         // Compare low-spp pixel-wise MSE against the converged equiangular reference across halo
-        std::vector<float> imgOnLow = renderLinear(res, cam, setEqOn, kW, kH, 2u);
-        std::vector<float> imgOffLow = renderLinear(res, cam, setEqOff, kW, kH, 2u);
+        std::vector<float> imgOnLow = RenderResourceLinear(res, cam, setEqOn, kW, kH, 2u);
+        std::vector<float> imgOffLow = RenderResourceLinear(res, cam, setEqOff, kW, kH, 2u);
         double mseOn = 0.0;
         double mseOff = 0.0;
         uint32_t cnt = 0u;
@@ -3562,9 +3182,9 @@ bool TestP24VolumetricTransportOracles() {
             RenderSettings set;
             set.maxDepth = 2;
             set.volumeMaxDepth = 1;
-            std::vector<float> img = renderLinear(res, cam, set, 24u, 24u, 16u);
+            std::vector<float> img = RenderResourceLinear(res, cam, set, 24u, 24u, 16u);
             Vec3f mean(0.0f);
-            roiMeanAndVar(img, 24u, 6u, 6u, 18u, 18u, &mean, nullptr);
+            RoiMeanAndVariance(img, 24u, 6u, 6u, 18u, 18u, &mean, nullptr);
             return Luminance(mean);
         };
 
@@ -3636,10 +3256,10 @@ bool TestP24VolumetricTransportOracles() {
         RenderSettings setG;
         setG.maxDepth = 2;
         setG.volumeMaxDepth = 1;
-        std::vector<float> imgG = renderLinear(resG, camG, setG, 32u, 24u, 24u);
+        std::vector<float> imgG = RenderResourceLinear(resG, camG, setG, 32u, 24u, 24u);
         Vec3f mLeft(0.0f), mRight(0.0f);
-        roiMeanAndVar(imgG, 32u, 4u, 8u, 12u, 16u, &mLeft, nullptr);
-        roiMeanAndVar(imgG, 32u, 20u, 8u, 28u, 16u, &mRight, nullptr);
+        RoiMeanAndVariance(imgG, 32u, 4u, 8u, 12u, 16u, &mLeft, nullptr);
+        RoiMeanAndVariance(imgG, 32u, 20u, 8u, 28u, 16u, &mRight, nullptr);
         spatialGRatio = Luminance(mLeft) / fmaxf(1e-5f, Luminance(mRight));
         TEST_ASSERT(spatialGRatio > 2.5f, "Spatially varying g channel did not produce asymmetry");
     }
@@ -3677,10 +3297,13 @@ bool TestP24VolumetricTransportOracles() {
         set6.volumeMaxDepth = 6;
 
         constexpr uint32_t kW = 48u, kH = 48u;
-        std::vector<float> img1 = renderLinear(res, cam, set1, kW, kH, 32u);
+        std::vector<float> img1 = RenderResourceLinear(res, cam, set1, kW, kH, 32u);
         std::vector<float> volAov, volScatterAov;
+        GpuRenderExtras volExtras{};
+        volExtras.volume = &volAov;
+        volExtras.volumeScatter = &volScatterAov;
         std::vector<float> img6 =
-            renderLinear(res, cam, set6, kW, kH, 32u, &volAov, &volScatterAov);
+            RenderResourceLinear(res, cam, set6, kW, kH, 32u, nullptr, &volExtras);
         TEST_ASSERT(!img1.empty() && !img6.empty() && volAov.size() == kW * kH * 3u &&
                         volScatterAov.size() == kW * kH * 3u,
                     "volumeMaxDepth / Volume AOV render failed");
@@ -3692,12 +3315,12 @@ bool TestP24VolumetricTransportOracles() {
         }
 
         Vec3f c1(0.0f), c6(0.0f), vC(0.0f), vsC(0.0f), vBg(0.0f), vsBg(0.0f);
-        roiMeanAndVar(img1, kW, 18u, 18u, 30u, 30u, &c1, nullptr);
-        roiMeanAndVar(img6, kW, 18u, 18u, 30u, 30u, &c6, nullptr);
-        roiMeanAndVar(volAov, kW, 18u, 18u, 30u, 30u, &vC, nullptr);
-        roiMeanAndVar(volScatterAov, kW, 18u, 18u, 30u, 30u, &vsC, nullptr);
-        roiMeanAndVar(volAov, kW, 0u, 0u, 5u, 5u, &vBg, nullptr);
-        roiMeanAndVar(volScatterAov, kW, 0u, 0u, 5u, 5u, &vsBg, nullptr);
+        RoiMeanAndVariance(img1, kW, 18u, 18u, 30u, 30u, &c1, nullptr);
+        RoiMeanAndVariance(img6, kW, 18u, 18u, 30u, 30u, &c6, nullptr);
+        RoiMeanAndVariance(volAov, kW, 18u, 18u, 30u, 30u, &vC, nullptr);
+        RoiMeanAndVariance(volScatterAov, kW, 18u, 18u, 30u, 30u, &vsC, nullptr);
+        RoiMeanAndVariance(volAov, kW, 0u, 0u, 5u, 5u, &vBg, nullptr);
+        RoiMeanAndVariance(volScatterAov, kW, 0u, 0u, 5u, 5u, &vsBg, nullptr);
 
         multiScatterGain = Luminance(c6) / fmaxf(1e-5f, Luminance(c1));
         volAovCenter = Luminance(vC);
@@ -3792,11 +3415,11 @@ bool TestP24VolumetricTransportOracles() {
         resAB.Build(scAB, 0u, "", RayTraceBackend::kCWBVH8);
         resBA.Build(scBA, 0u, "", RayTraceBackend::kCWBVH8);
 
-        std::vector<float> imgAB = renderLinear(resAB, cam, set, 32u, 32u, 96u);
-        std::vector<float> imgBA = renderLinear(resBA, cam, set, 32u, 32u, 96u);
+        std::vector<float> imgAB = RenderResourceLinear(resAB, cam, set, 32u, 32u, 96u);
+        std::vector<float> imgBA = RenderResourceLinear(resBA, cam, set, 32u, 32u, 96u);
         Vec3f mAB(0.0f), mBA(0.0f);
-        roiMeanAndVar(imgAB, 32u, 10u, 10u, 22u, 22u, &mAB, nullptr);
-        roiMeanAndVar(imgBA, 32u, 10u, 10u, 22u, 22u, &mBA, nullptr);
+        RoiMeanAndVariance(imgAB, 32u, 10u, 10u, 22u, 22u, &mAB, nullptr);
+        RoiMeanAndVariance(imgBA, 32u, 10u, 10u, 22u, 22u, &mBA, nullptr);
         float lumAB = Luminance(mAB);
         float lumBA = Luminance(mBA);
         multiVolOrderErr = fabsf(lumAB - lumBA) / fmaxf(1e-4f, 0.5f * (lumAB + lumBA));
@@ -3860,12 +3483,12 @@ bool TestP24VolumetricTransportOracles() {
         resNoGlass.Build(scNoGlass, 0u, "", RayTraceBackend::kCWBVH8);
         resGlass.Build(scGlass, 0u, "", RayTraceBackend::kCWBVH8);
 
-        std::vector<float> imgNoGlass = renderLinear(resNoGlass, cam, set, 32u, 32u, 16u);
-        std::vector<float> imgGlass = renderLinear(resGlass, cam, set, 32u, 32u, 16u);
+        std::vector<float> imgNoGlass = RenderResourceLinear(resNoGlass, cam, set, 32u, 32u, 16u);
+        std::vector<float> imgGlass = RenderResourceLinear(resGlass, cam, set, 32u, 32u, 16u);
         // Right half of sphere should refract bright left wall into dark right region
         Vec3f noGlassR(0.0f), glassR(0.0f);
-        roiMeanAndVar(imgNoGlass, 32u, 17u, 12u, 22u, 20u, &noGlassR, nullptr);
-        roiMeanAndVar(imgGlass, 32u, 17u, 12u, 22u, 20u, &glassR, nullptr);
+        RoiMeanAndVariance(imgNoGlass, 32u, 17u, 12u, 22u, 20u, &noGlassR, nullptr);
+        RoiMeanAndVariance(imgGlass, 32u, 17u, 12u, 22u, 20u, &glassR, nullptr);
         glassInIfaceDiff = fabsf(Luminance(glassR) - Luminance(noGlassR));
         TEST_ASSERT(Luminance(glassR) > Luminance(noGlassR) + 0.5f,
                     "Glass sphere inside kInterface medium was erased as a false interface");
@@ -3890,30 +3513,10 @@ bool TestP25RealisticCameraAndModesGpuOracle() {
     auto renderWithStats = [](const SceneResource& res, const CameraParams& cam,
                               const RenderSettings& set, uint32_t w, uint32_t h, uint32_t spp,
                               SampleStats* outStats) -> std::vector<float> {
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        SampleStats st = integ.RenderSamples(res, cam, set, spp);
-        integ.ResolveAOVs();
-        if (outStats != nullptr) *outStats = st;
-        return integ.Film().linearColor.DownloadVector();
-    };
-
-    auto pixelLum = [](const std::vector<float>& img, uint32_t w, uint32_t x, uint32_t y) -> float {
-        size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
-        return 0.2126f * img[idx] + 0.7152f * img[idx + 1u] + 0.0722f * img[idx + 2u];
-    };
-
-    auto roiMeanLum = [&](const std::vector<float>& img, uint32_t w, uint32_t x0, uint32_t y0,
-                          uint32_t x1, uint32_t y1) -> float {
-        double sum = 0.0;
-        uint32_t cnt = 0u;
-        for (uint32_t y = y0; y < y1; ++y) {
-            for (uint32_t x = x0; x < x1; ++x) {
-                sum += static_cast<double>(pixelLum(img, w, x, y));
-                ++cnt;
-            }
-        }
-        return (cnt > 0u) ? static_cast<float>(sum / static_cast<double>(cnt)) : 0.0f;
+        GpuRenderExtras extras{};
+        extras.stats = outStats;
+        extras.checkFinite = false;
+        return RenderResourceLinear(res, cam, set, w, h, spp, nullptr, &extras);
     };
 
     auto roiHorizContrast = [&](const std::vector<float>& img, uint32_t w, uint32_t x0, uint32_t y0,
@@ -3925,7 +3528,7 @@ bool TestP25RealisticCameraAndModesGpuOracle() {
         for (uint32_t x = x0; x < x1; ++x) {
             double s = 0.0;
             for (uint32_t y = y0; y < y1; ++y) {
-                s += static_cast<double>(pixelLum(img, w, x, y));
+                s += static_cast<double>(PixelLuminance(img, w, x, y));
             }
             float cm = static_cast<float>(s) * invRows;
             colMean[x - x0] = cm;
@@ -4017,8 +3620,8 @@ bool TestP25RealisticCameraAndModesGpuOracle() {
         set.targetSpp = kSpp;
         SampleStats st{};
         std::vector<float> img = renderWithStats(res, cam, set, kW, kH, kSpp, &st);
-        float centerLum = roiMeanLum(img, kW, 26u, 18u, 38u, 30u);
-        float cornerLum = roiMeanLum(img, kW, 1u, 1u, 9u, 9u);
+        float centerLum = RoiMeanLuminance(img, kW, 26u, 18u, 38u, 30u);
+        float cornerLum = RoiMeanLuminance(img, kW, 1u, 1u, 9u, 9u);
         natVigRatio = cornerLum / fmaxf(1e-5f, centerLum);
         uint64_t fullBudget = static_cast<uint64_t>(kW) * kH * kSpp;
         realRayFraction = static_cast<double>(st.raysTraced) / static_cast<double>(fullBudget);
@@ -4164,9 +3767,10 @@ bool TestP25RealisticCameraAndModesGpuOracle() {
         SampleStats st{};
         std::vector<float> img = renderWithStats(res, cam, set, kW, kH, kSpp, &st);
 
-        float corner = pixelLum(img, kW, 1u, 1u) + pixelLum(img, kW, kW - 2u, 1u) +
-                       pixelLum(img, kW, 1u, kH - 2u) + pixelLum(img, kW, kW - 2u, kH - 2u);
-        float center = pixelLum(img, kW, kW / 2u, kH / 2u);
+        float corner = PixelLuminance(img, kW, 1u, 1u) + PixelLuminance(img, kW, kW - 2u, 1u) +
+                       PixelLuminance(img, kW, 1u, kH - 2u) +
+                       PixelLuminance(img, kW, kW - 2u, kH - 2u);
+        float center = PixelLuminance(img, kW, kW / 2u, kH / 2u);
         uint64_t fullBudget = static_cast<uint64_t>(kW) * kH * kSpp;
         fishRayFrac = static_cast<double>(st.raysTraced) / static_cast<double>(fullBudget);
         TEST_ASSERT(corner == 0.0f && center > 1.0f && fishRayFrac > 0.70 && fishRayFrac < 0.86,
@@ -4196,8 +3800,8 @@ bool TestP25RealisticCameraAndModesGpuOracle() {
         double diffZero = 0.0;
         for (uint32_t y = 0u; y < kH / 2u; ++y) {
             for (uint32_t x = 0u; x < kW; ++x) {
-                diffZero +=
-                    fabs(pixelLum(imgZero, kW, x, y) - pixelLum(imgZero, kW, x, y + kH / 2u));
+                diffZero += fabs(PixelLuminance(imgZero, kW, x, y) -
+                                 PixelLuminance(imgZero, kW, x, y + kH / 2u));
             }
         }
         diffZero /= static_cast<double>(kW * (kH / 2u));
@@ -4210,7 +3814,7 @@ bool TestP25RealisticCameraAndModesGpuOracle() {
             double sw = 0.0, sxw = 0.0;
             for (uint32_t y = yStart; y < yEnd; ++y) {
                 for (uint32_t x = 0u; x < kW; ++x) {
-                    double l = pixelLum(imgStereo, kW, x, y);
+                    double l = PixelLuminance(imgStereo, kW, x, y);
                     sw += l;
                     sxw += static_cast<double>(x) * l;
                 }
@@ -4253,7 +3857,7 @@ bool TestP25RealisticCameraAndModesGpuOracle() {
             double sw = 0.0, sxw = 0.0;
             for (uint32_t y = 20u; y < 44u; ++y) {
                 for (uint32_t x = x0; x < x1; ++x) {
-                    double l = pixelLum(img, kW, x, y);
+                    double l = PixelLuminance(img, kW, x, y);
                     sw += l;
                     sxw += static_cast<double>(x) * l;
                 }
@@ -4345,8 +3949,8 @@ bool TestP25RealisticCameraAndModesGpuOracle() {
         std::vector<float> imgCat = renderWithStats(resWall, camCat, catSet, 64u, 64u, 8u, &stCat);
         catsEyeRayRatio = static_cast<double>(stCat.raysTraced) /
                           static_cast<double>(std::max<uint64_t>(1ull, stNoCat.raysTraced));
-        float catCorner = roiMeanLum(imgCat, 64u, 0u, 0u, 8u, 8u);
-        float catCenter = roiMeanLum(imgCat, 64u, 28u, 28u, 36u, 36u);
+        float catCorner = RoiMeanLuminance(imgCat, 64u, 0u, 0u, 8u, 8u);
+        float catCenter = RoiMeanLuminance(imgCat, 64u, 28u, 28u, 36u, 36u);
         TEST_ASSERT(catsEyeRayRatio < 0.88 && catCorner < 0.65f * catCenter,
                     "Cat's-eye vignetting did not clip off-axis aperture rays or darken corners");
 
@@ -4390,7 +3994,7 @@ bool TestP25RealisticCameraAndModesGpuOracle() {
             double sw = 0.0, sxw = 0.0, syw = 0.0;
             for (uint32_t y = 0u; y < 64u; ++y) {
                 for (uint32_t x = 0u; x < 64u; ++x) {
-                    double l = pixelLum(img, 64u, x, y);
+                    double l = PixelLuminance(img, 64u, x, y);
                     sw += l;
                     sxw += static_cast<double>(x) * l;
                     syw += static_cast<double>(y) * l;
@@ -4416,25 +4020,6 @@ bool TestP25RealisticCameraAndModesGpuOracle() {
 }
 
 bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
-    auto renderLinear = [](const SceneResource& res, const CameraParams& cam,
-                           const RenderSettings& set, uint32_t w, uint32_t h,
-                           uint32_t spp) -> std::vector<float> {
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        integ.RenderSamples(res, cam, set, spp);
-        integ.ResolveAOVs();
-        std::vector<float> col = integ.Film().linearColor.DownloadVector();
-        for (float v : col) {
-            if (!std::isfinite(v)) return {};
-        }
-        return col;
-    };
-
-    auto pixelLum = [](const std::vector<float>& img, uint32_t w, uint32_t x, uint32_t y) -> float {
-        size_t idx = (static_cast<size_t>(y) * w + x) * 3u;
-        return Luminance(Vec3f(img[idx], img[idx + 1u], img[idx + 2u]));
-    };
-
     auto computeRmseAndSsim = [](const std::vector<float>& a, const std::vector<float>& b,
                                  float* outRmse, float* outSsim) {
         size_t n = a.size();
@@ -4494,51 +4079,13 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
         return tex;
     };
 
-    auto addTexturedQuad = [](SceneData& sc, const Point3f& p0, const Point3f& p1,
-                              const Point3f& p2, const Point3f& p3, const Vec2f& uv0,
-                              const Vec2f& uv1, const Vec2f& uv2, const Vec2f& uv3,
-                              uint32_t matId) {
-        Normal3f gn = Normal3f(Normalize(Cross(p1 - p0, p2 - p0)));
-        auto pushTri = [&](const Point3f& a, const Point3f& b, const Point3f& c, const Vec2f& ua,
-                           const Vec2f& ub, const Vec2f& uc) {
-            TriGeom tg{};
-            tg.v0 = a;
-            tg.v1 = b;
-            tg.v2 = c;
-            tg.origTriIdx = static_cast<uint32_t>(sc.mesh.geom.size());
-            tg.flags = kTriFlagNone;
-            TriShading ts{};
-            ts.n0 = ts.n1 = ts.n2 = ts.geomNormal = gn;
-            ts.uv0 = ua;
-            ts.uv1 = ub;
-            ts.uv2 = uc;
-            ts.matId = matId;
-            ts.lightId = -1;
-            sc.mesh.geom.push_back(tg);
-            sc.mesh.shading.push_back(ts);
-        };
-        pushTri(p0, p1, p2, uv0, uv1, uv2);
-        pushTri(p0, p2, p3, uv0, uv2, uv3);
-    };
-
-    auto roiStdDev = [&](const std::vector<float>& img, uint32_t w, uint32_t x0, uint32_t y0,
-                         uint32_t x1, uint32_t y1, float* meanOut) -> float {
-        double sum = 0.0;
-        double sum2 = 0.0;
-        uint32_t cnt = 0u;
-        for (uint32_t y = y0; y < y1; ++y) {
-            for (uint32_t x = x0; x < x1; ++x) {
-                double l = static_cast<double>(pixelLum(img, w, x, y));
-                sum += l;
-                sum2 += l * l;
-                ++cnt;
-            }
-        }
-        double inv = 1.0 / static_cast<double>(std::max(1u, cnt));
-        double mean = sum * inv;
-        double var = std::max(0.0, sum2 * inv - mean * mean);
-        if (meanOut != nullptr) *meanOut = static_cast<float>(mean);
-        return static_cast<float>(std::sqrt(var));
+    auto roiStdDev = [](const std::vector<float>& img, uint32_t w, uint32_t x0, uint32_t y0,
+                        uint32_t x1, uint32_t y1, float* meanOut) -> float {
+        Vec3f meanRgb(0.0f);
+        float lumVar = 0.0f;
+        RoiMeanAndVariance(img, w, x0, y0, x1, y1, &meanRgb, &lumVar);
+        if (meanOut != nullptr) *meanOut = Luminance(meanRgb);
+        return std::sqrt(lumVar);
     };
 
     float anisoSharpLeft = 0.0f;
@@ -4558,11 +4105,11 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
         mRight.albedoTexId = 1;
         sc.materials.push_back(mRight);
 
-        addTexturedQuad(sc, Point3f(-4.0f, 0.0f, 2.0f), Point3f(0.0f, 0.0f, 2.0f),
+        AddTexturedQuad(sc, Point3f(-4.0f, 0.0f, 2.0f), Point3f(0.0f, 0.0f, 2.0f),
                         Point3f(0.0f, 0.0f, -18.0f), Point3f(-4.0f, 0.0f, -18.0f),
                         Vec2f(0.0f, 0.0f), Vec2f(1.0f, 0.0f), Vec2f(1.0f, 5.0f), Vec2f(0.0f, 5.0f),
                         0u);
-        addTexturedQuad(sc, Point3f(0.0f, 0.0f, 2.0f), Point3f(4.0f, 0.0f, 2.0f),
+        AddTexturedQuad(sc, Point3f(0.0f, 0.0f, 2.0f), Point3f(4.0f, 0.0f, 2.0f),
                         Point3f(4.0f, 0.0f, -18.0f), Point3f(0.0f, 0.0f, -18.0f), Vec2f(0.0f, 0.0f),
                         Vec2f(1.0f, 0.0f), Vec2f(1.0f, 5.0f), Vec2f(0.0f, 5.0f), 1u);
 
@@ -4590,8 +4137,8 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
 
         constexpr uint32_t kW = 128u;
         constexpr uint32_t kH = 96u;
-        std::vector<float> imgCw = renderLinear(resCw, cam, set, kW, kH, 16u);
-        std::vector<float> imgOx = renderLinear(resOx, cam, set, kW, kH, 16u);
+        std::vector<float> imgCw = RenderResourceLinear(resCw, cam, set, kW, kH, 16u);
+        std::vector<float> imgOx = RenderResourceLinear(resOx, cam, set, kW, kH, 16u);
         TEST_ASSERT(!imgCw.empty() && !imgOx.empty(), "Grazing anisotropic render non-finite");
 
         float meanL = 0.0f;
@@ -4626,10 +4173,10 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
 
         sc.materials.push_back(MakeMirrorMaterial(Vec3f(1.0f)));
 
-        addTexturedQuad(sc, Point3f(-4.0f, 0.0f, 18.5f), Point3f(0.0f, 0.0f, 18.5f),
+        AddTexturedQuad(sc, Point3f(-4.0f, 0.0f, 18.5f), Point3f(0.0f, 0.0f, 18.5f),
                         Point3f(0.0f, 0.0f, -1.5f), Point3f(-4.0f, 0.0f, -1.5f), Vec2f(0.0f, 5.0f),
                         Vec2f(1.0f, 5.0f), Vec2f(1.0f, 0.0f), Vec2f(0.0f, 0.0f), 0u);
-        addTexturedQuad(sc, Point3f(0.0f, 0.0f, 18.5f), Point3f(4.0f, 0.0f, 18.5f),
+        AddTexturedQuad(sc, Point3f(0.0f, 0.0f, 18.5f), Point3f(4.0f, 0.0f, 18.5f),
                         Point3f(4.0f, 0.0f, -1.5f), Point3f(0.0f, 0.0f, -1.5f), Vec2f(0.0f, 5.0f),
                         Vec2f(1.0f, 5.0f), Vec2f(1.0f, 0.0f), Vec2f(0.0f, 0.0f), 1u);
 
@@ -4660,8 +4207,8 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
 
         constexpr uint32_t kW = 128u;
         constexpr uint32_t kH = 96u;
-        std::vector<float> imgCw = renderLinear(resCw, cam, set, kW, kH, 16u);
-        std::vector<float> imgOx = renderLinear(resOx, cam, set, kW, kH, 16u);
+        std::vector<float> imgCw = RenderResourceLinear(resCw, cam, set, kW, kH, 16u);
+        std::vector<float> imgOx = RenderResourceLinear(resOx, cam, set, kW, kH, 16u);
         TEST_ASSERT(!imgCw.empty() && !imgOx.empty(), "Mirror-reflected grazing render non-finite");
 
         float meanL = 0.0f;
@@ -4688,7 +4235,7 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
         mChk.albedoTexId = 0;
         sc.materials.push_back(mChk);
 
-        addTexturedQuad(sc, Point3f(-2.0f, -2.0f, 0.0f), Point3f(2.0f, -2.0f, 0.0f),
+        AddTexturedQuad(sc, Point3f(-2.0f, -2.0f, 0.0f), Point3f(2.0f, -2.0f, 0.0f),
                         Point3f(2.0f, 2.0f, 0.0f), Point3f(-2.0f, 2.0f, 0.0f), Vec2f(0.0f, 0.0f),
                         Vec2f(1.0f, 0.0f), Vec2f(1.0f, 1.0f), Vec2f(0.0f, 1.0f), 0u);
 
@@ -4719,8 +4266,8 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
         set.filterRadius = 0.5f;
         set.targetSpp = 1u;
 
-        std::vector<float> imgCw = renderLinear(resCw, cam, set, 64u, 64u, 1u);
-        std::vector<float> imgOx = renderLinear(resOx, cam, set, 64u, 64u, 1u);
+        std::vector<float> imgCw = RenderResourceLinear(resCw, cam, set, 64u, 64u, 1u);
+        std::vector<float> imgOx = RenderResourceLinear(resOx, cam, set, 64u, 64u, 1u);
         TEST_ASSERT(!imgCw.empty() && !imgOx.empty(), "Orthographic mip render non-finite");
 
         orthoStd = roiStdDev(imgCw, 64u, 8u, 8u, 56u, 56u, &orthoMean);
@@ -4742,19 +4289,19 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
         mTex.albedoTexId = 0;
         sc.materials.push_back(mTex);
 
-        addTexturedQuad(sc, Point3f(-4.0f, -2.0f, -4.0f), Point3f(4.0f, -2.0f, -4.0f),
+        AddTexturedQuad(sc, Point3f(-4.0f, -2.0f, -4.0f), Point3f(4.0f, -2.0f, -4.0f),
                         Point3f(4.0f, 4.0f, -4.0f), Point3f(-4.0f, 4.0f, -4.0f), Vec2f(0.0f, 0.0f),
                         Vec2f(2.0f, 0.0f), Vec2f(2.0f, 2.0f), Vec2f(0.0f, 2.0f), 0u);
-        addTexturedQuad(sc, Point3f(4.0f, -2.0f, 4.0f), Point3f(-4.0f, -2.0f, 4.0f),
+        AddTexturedQuad(sc, Point3f(4.0f, -2.0f, 4.0f), Point3f(-4.0f, -2.0f, 4.0f),
                         Point3f(-4.0f, 4.0f, 4.0f), Point3f(4.0f, 4.0f, 4.0f), Vec2f(0.0f, 0.0f),
                         Vec2f(2.0f, 0.0f), Vec2f(2.0f, 2.0f), Vec2f(0.0f, 2.0f), 0u);
-        addTexturedQuad(sc, Point3f(-4.0f, -2.0f, 4.0f), Point3f(-4.0f, -2.0f, -4.0f),
+        AddTexturedQuad(sc, Point3f(-4.0f, -2.0f, 4.0f), Point3f(-4.0f, -2.0f, -4.0f),
                         Point3f(-4.0f, 4.0f, -4.0f), Point3f(-4.0f, 4.0f, 4.0f), Vec2f(0.0f, 0.0f),
                         Vec2f(2.0f, 0.0f), Vec2f(2.0f, 2.0f), Vec2f(0.0f, 2.0f), 0u);
-        addTexturedQuad(sc, Point3f(4.0f, -2.0f, -4.0f), Point3f(4.0f, -2.0f, 4.0f),
+        AddTexturedQuad(sc, Point3f(4.0f, -2.0f, -4.0f), Point3f(4.0f, -2.0f, 4.0f),
                         Point3f(4.0f, 4.0f, 4.0f), Point3f(4.0f, 4.0f, -4.0f), Vec2f(0.0f, 0.0f),
                         Vec2f(2.0f, 0.0f), Vec2f(2.0f, 2.0f), Vec2f(0.0f, 2.0f), 0u);
-        addTexturedQuad(sc, Point3f(-4.0f, -2.0f, 4.0f), Point3f(4.0f, -2.0f, 4.0f),
+        AddTexturedQuad(sc, Point3f(-4.0f, -2.0f, 4.0f), Point3f(4.0f, -2.0f, 4.0f),
                         Point3f(4.0f, -2.0f, -4.0f), Point3f(-4.0f, -2.0f, -4.0f),
                         Vec2f(0.0f, 0.0f), Vec2f(2.0f, 0.0f), Vec2f(2.0f, 2.0f), Vec2f(0.0f, 2.0f),
                         0u);
@@ -4782,8 +4329,8 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
         camReal.focalDistance = 5.5f;
         camReal.lensRadius = 0.008f;
 
-        std::vector<float> realCw = renderLinear(resCw, camReal, set, 64u, 64u, 16u);
-        std::vector<float> realOx = renderLinear(resOx, camReal, set, 64u, 64u, 16u);
+        std::vector<float> realCw = RenderResourceLinear(resCw, camReal, set, 64u, 64u, 16u);
+        std::vector<float> realOx = RenderResourceLinear(resOx, camReal, set, 64u, 64u, 16u);
         TEST_ASSERT(!realCw.empty() && !realOx.empty(), "Realistic camera RayDiff non-finite");
         float realMean = 0.0f;
         roiStdDev(realCw, 64u, 8u, 8u, 56u, 56u, &realMean);
@@ -4797,8 +4344,8 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
         camEnv.lookAt = Point3f(0.0f, 0.5f, -1.0f);
         camEnv.up = Vec3f(0.0f, 1.0f, 0.0f);
 
-        std::vector<float> envCw = renderLinear(resCw, camEnv, set, 64u, 32u, 16u);
-        std::vector<float> envOx = renderLinear(resOx, camEnv, set, 64u, 32u, 16u);
+        std::vector<float> envCw = RenderResourceLinear(resCw, camEnv, set, 64u, 32u, 16u);
+        std::vector<float> envOx = RenderResourceLinear(resOx, camEnv, set, 64u, 32u, 16u);
         TEST_ASSERT(!envCw.empty() && !envOx.empty(), "Environment camera RayDiff non-finite");
         float envMean = 0.0f;
         roiStdDev(envCw, 64u, 4u, 8u, 60u, 28u, &envMean);
@@ -4819,74 +4366,6 @@ bool TestP25RayDiffAndAnisoTex2DGradGpuOracle() {
 bool TestP41CropBounceRegVisGpuOracle() {
     using namespace pbrt;
 
-    auto renderLinearRgb = [](const SceneResource& res, const CameraParams& cam,
-                              const RenderSettings& settings, uint32_t w, uint32_t h, uint32_t spp,
-                              std::vector<uint32_t>* outSamples = nullptr) -> std::vector<float> {
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        integ.RenderSamples(res, cam, settings, spp);
-        integ.ResolveAOVs();
-        std::vector<float> img = integ.Film().linearColor.DownloadVector();
-        for (float v : img) {
-            if (!std::isfinite(v)) return {};
-        }
-        if (outSamples != nullptr) {
-            *outSamples = integ.Film().pixelSamples.DownloadVector();
-        }
-        return img;
-    };
-
-    auto roiMeanLum = [](const std::vector<float>& img, uint32_t w, uint32_t x0, uint32_t y0,
-                         uint32_t x1, uint32_t y1) -> float {
-        double sum = 0.0;
-        size_t cnt = 0;
-        for (uint32_t y = y0; y < y1; ++y) {
-            for (uint32_t x = x0; x < x1; ++x) {
-                size_t b = (static_cast<size_t>(y) * w + x) * 3u;
-                sum += static_cast<double>(Luminance(Vec3f(img[b], img[b + 1], img[b + 2])));
-                ++cnt;
-            }
-        }
-        return (cnt > 0u) ? static_cast<float>(sum / static_cast<double>(cnt)) : 0.0f;
-    };
-
-    auto computeRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
-        if (a.size() != b.size() || a.empty()) return 1e9f;
-        double sq = 0.0;
-        for (size_t i = 0; i < a.size(); ++i) {
-            double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-            sq += d * d;
-        }
-        return static_cast<float>(std::sqrt(sq / static_cast<double>(a.size())));
-    };
-
-    auto addQuadWithObj = [](SceneData& sc, Point3f p0, Point3f p1, Point3f p2, Point3f p3,
-                             uint32_t matId, uint32_t objId, int32_t lightId = -1) {
-        Normal3f n = Normal3f(Normalize(Cross(p1 - p0, p2 - p0)));
-        auto pushTri = [&](Point3f a, Point3f b, Point3f c, Vec2f uva, Vec2f uvb, Vec2f uvc) {
-            TriGeom g{};
-            g.v0 = a;
-            g.v1 = b;
-            g.v2 = c;
-            g.origTriIdx = static_cast<uint32_t>(sc.mesh.geom.size());
-            TriShading s{};
-            s.n0 = n;
-            s.n1 = n;
-            s.n2 = n;
-            s.geomNormal = n;
-            s.uv0 = uva;
-            s.uv1 = uvb;
-            s.uv2 = uvc;
-            s.matId = matId;
-            s.lightId = lightId;
-            s.objectId = objId;
-            sc.mesh.geom.push_back(g);
-            sc.mesh.shading.push_back(s);
-        };
-        pushTri(p0, p1, p2, Vec2f(0.0f, 0.0f), Vec2f(1.0f, 0.0f), Vec2f(1.0f, 1.0f));
-        pushTri(p0, p2, p3, Vec2f(0.0f, 0.0f), Vec2f(1.0f, 1.0f), Vec2f(0.0f, 1.0f));
-    };
-
     const bool hasOptix = OptixBackend::IsAvailable();
 
     float cropInsideRmse = 0.0f;
@@ -4899,14 +4378,17 @@ bool TestP41CropBounceRegVisGpuOracle() {
         RenderSettings fullSet;
         fullSet.maxDepth = 4;
         fullSet.targetSpp = spp;
-        std::vector<float> fullImg = renderLinearRgb(res, sc.ActiveCamera(), fullSet, w, h, spp);
+        std::vector<float> fullImg =
+            RenderResourceLinear(res, sc.ActiveCamera(), fullSet, w, h, spp);
         TEST_ASSERT(!fullImg.empty(), "Crop full-frame render had non-finite pixels");
 
         RenderSettings cropSet = fullSet;
         cropSet.cropWindow = RenderCropWindow{0.25f, 0.75f, 0.25f, 0.75f};
         std::vector<uint32_t> cropSamples;
+        GpuRenderExtras cropExtras{};
+        cropExtras.pixelSamples = &cropSamples;
         std::vector<float> cropImg =
-            renderLinearRgb(res, sc.ActiveCamera(), cropSet, w, h, spp, &cropSamples);
+            RenderResourceLinear(res, sc.ActiveCamera(), cropSet, w, h, spp, nullptr, &cropExtras);
         TEST_ASSERT(!cropImg.empty() && cropSamples.size() == w * h,
                     "Crop window render failed or sample count buffer mismatch");
 
@@ -4935,7 +4417,7 @@ bool TestP41CropBounceRegVisGpuOracle() {
             }
         }
         cropInsideRmse = static_cast<float>(std::sqrt(sqInside / static_cast<double>(insideCh)));
-        float cropCenterLum = roiMeanLum(cropImg, w, 16u, 16u, 48u, 48u);
+        float cropCenterLum = RoiMeanLuminance(cropImg, w, 16u, 16u, 48u, 48u);
         TEST_ASSERT(cropCenterLum > 0.05f && cropInsideRmse < 1e-4f,
                     "Crop window inside-region luminance or full-frame match failed");
 
@@ -4979,15 +4461,15 @@ bool TestP41CropBounceRegVisGpuOracle() {
         setD0.maxDepth = 5;
         setD0.maxDiffuseDepth = 0;
         setD0.targetSpp = spp;
-        std::vector<float> imgD0 = renderLinearRgb(res, sc.ActiveCamera(), setD0, w, h, spp);
+        std::vector<float> imgD0 = RenderResourceLinear(res, sc.ActiveCamera(), setD0, w, h, spp);
 
         RenderSettings setD4 = setD0;
         setD4.maxDiffuseDepth = 4;
-        std::vector<float> imgD4 = renderLinearRgb(res, sc.ActiveCamera(), setD4, w, h, spp);
+        std::vector<float> imgD4 = RenderResourceLinear(res, sc.ActiveCamera(), setD4, w, h, spp);
         TEST_ASSERT(!imgD0.empty() && !imgD4.empty(), "maxDiffuseDepth render non-finite");
 
-        diffD0Mean = roiMeanLum(imgD0, w, 8u, 16u, 56u, 56u);
-        diffD4Mean = roiMeanLum(imgD4, w, 8u, 16u, 56u, 56u);
+        diffD0Mean = RoiMeanLuminance(imgD0, w, 8u, 16u, 56u, 56u);
+        diffD4Mean = RoiMeanLuminance(imgD4, w, 8u, 16u, 56u, 56u);
         TEST_ASSERT(diffD0Mean > 0.05f && diffD4Mean > diffD0Mean * 1.25f,
                     "maxDiffuseDepth=0 must keep direct light while dropping indirect color bleed");
 
@@ -5000,8 +4482,8 @@ bool TestP41CropBounceRegVisGpuOracle() {
         sph.matId = 0u;
         scGlass.spherePrims.push_back(sph);
 
-        addQuadWithObj(scGlass, Point3f(-4.0f, -4.0f, -3.0f), Point3f(4.0f, -4.0f, -3.0f),
-                       Point3f(4.0f, 4.0f, -3.0f), Point3f(-4.0f, 4.0f, -3.0f), 1u, 2u, 0);
+        AddQuadWithObjectId(scGlass, Point3f(-4.0f, -4.0f, -3.0f), Point3f(4.0f, -4.0f, -3.0f),
+                            Point3f(4.0f, 4.0f, -3.0f), Point3f(-4.0f, 4.0f, -3.0f), 1u, 2u, 0);
         scGlass.mesh.shading[1].lightId = 1;
         for (uint32_t ti = 0u; ti < 2u; ++ti) {
             const TriGeom& tg = scGlass.mesh.geom[ti];
@@ -5028,15 +4510,15 @@ bool TestP41CropBounceRegVisGpuOracle() {
         setT0.maxDepth = 6;
         setT0.maxTransmissionDepth = 0;
         setT0.targetSpp = 16u;
-        std::vector<float> imgT0 = renderLinearRgb(resG, camG, setT0, 64u, 64u, 16u);
+        std::vector<float> imgT0 = RenderResourceLinear(resG, camG, setT0, 64u, 64u, 16u);
 
         RenderSettings setT6 = setT0;
         setT6.maxTransmissionDepth = 6;
-        std::vector<float> imgT6 = renderLinearRgb(resG, camG, setT6, 64u, 64u, 16u);
+        std::vector<float> imgT6 = RenderResourceLinear(resG, camG, setT6, 64u, 64u, 16u);
         TEST_ASSERT(!imgT0.empty() && !imgT6.empty(), "maxTransmissionDepth render non-finite");
 
-        transT0Mean = roiMeanLum(imgT0, 64u, 22u, 22u, 42u, 42u);
-        transT6Mean = roiMeanLum(imgT6, 64u, 22u, 22u, 42u, 42u);
+        transT0Mean = RoiMeanLuminance(imgT0, 64u, 22u, 22u, 42u, 42u);
+        transT6Mean = RoiMeanLuminance(imgT6, 64u, 22u, 22u, 42u, 42u);
         TEST_ASSERT(transT6Mean > 0.8f && transT0Mean < transT6Mean * 0.2f,
                     "maxTransmissionDepth=0 must block glass transmission");
     }
@@ -5051,20 +4533,20 @@ bool TestP41CropBounceRegVisGpuOracle() {
         scReg.materials.push_back(MakeMatteMaterial(Vec3f(0.0f, 0.0f, 0.0f)));
         scReg.materials.push_back(MakeMatteMaterial(Vec3f(0.85f, 0.25f, 0.25f)));
 
-        addQuadWithObj(scReg, Point3f(0.0f, -1.0f, -2.5f), Point3f(0.0f, -1.0f, 4.5f),
-                       Point3f(0.0f, 3.0f, 4.5f), Point3f(0.0f, 3.0f, -2.5f), 2u, 6u);
+        AddQuadWithObjectId(scReg, Point3f(0.0f, -1.0f, -2.5f), Point3f(0.0f, -1.0f, 4.5f),
+                            Point3f(0.0f, 3.0f, 4.5f), Point3f(0.0f, 3.0f, -2.5f), 2u, 6u);
 
-        addQuadWithObj(scReg, Point3f(0.0f, 0.0f, 2.0f), Point3f(1.8f, 0.0f, 2.0f),
-                       Point3f(1.8f, 0.0f, -2.0f), Point3f(0.0f, 0.0f, -2.0f), 0u, 1u);
-        addQuadWithObj(scReg, Point3f(0.0f, 1.5f, -2.0f), Point3f(3.0f, 1.5f, -2.0f),
-                       Point3f(3.0f, 1.5f, 2.0f), Point3f(0.0f, 1.5f, 2.0f), 1u, 2u);
-        addQuadWithObj(scReg, Point3f(1.8f, 0.0f, -2.0f), Point3f(1.8f, 0.0f, 2.0f),
-                       Point3f(1.8f, 1.0f, 2.0f), Point3f(1.8f, 1.0f, -2.0f), 2u, 3u);
+        AddQuadWithObjectId(scReg, Point3f(0.0f, 0.0f, 2.0f), Point3f(1.8f, 0.0f, 2.0f),
+                            Point3f(1.8f, 0.0f, -2.0f), Point3f(0.0f, 0.0f, -2.0f), 0u, 1u);
+        AddQuadWithObjectId(scReg, Point3f(0.0f, 1.5f, -2.0f), Point3f(3.0f, 1.5f, -2.0f),
+                            Point3f(3.0f, 1.5f, 2.0f), Point3f(0.0f, 1.5f, 2.0f), 1u, 2u);
+        AddQuadWithObjectId(scReg, Point3f(1.8f, 0.0f, -2.0f), Point3f(1.8f, 0.0f, 2.0f),
+                            Point3f(1.8f, 1.0f, 2.0f), Point3f(1.8f, 1.0f, -2.0f), 2u, 3u);
 
-        addQuadWithObj(scReg, Point3f(-3.0f, 0.0f, -1.5f), Point3f(-0.2f, 0.0f, -1.5f),
-                       Point3f(-0.2f, 2.5f, -1.5f), Point3f(-3.0f, 2.5f, -1.5f), 1u, 4u);
-        addQuadWithObj(scReg, Point3f(-3.5f, -1.0f, 4.0f), Point3f(-0.05f, -1.0f, 4.0f),
-                       Point3f(-0.05f, 3.0f, 4.0f), Point3f(-3.5f, 3.0f, 4.0f), 3u, 5u);
+        AddQuadWithObjectId(scReg, Point3f(-3.0f, 0.0f, -1.5f), Point3f(-0.2f, 0.0f, -1.5f),
+                            Point3f(-0.2f, 2.5f, -1.5f), Point3f(-3.0f, 2.5f, -1.5f), 1u, 4u);
+        AddQuadWithObjectId(scReg, Point3f(-3.5f, -1.0f, 4.0f), Point3f(-0.05f, -1.0f, 4.0f),
+                            Point3f(-0.05f, 3.0f, 4.0f), Point3f(-3.5f, 3.0f, 4.0f), 3u, 5u);
 
         GpuPunctualLight ptRight{};
         ptRight.type = static_cast<uint32_t>(PunctualLightType::kPoint);
@@ -5091,21 +4573,21 @@ bool TestP41CropBounceRegVisGpuOracle() {
         setUnreg.maxDepth = 5;
         setUnreg.targetSpp = 48u;
         setUnreg.enablePathRegularization = false;
-        std::vector<float> imgUnreg = renderLinearRgb(resReg, camR, setUnreg, 64u, 64u, 48u);
+        std::vector<float> imgUnreg = RenderResourceLinear(resReg, camR, setUnreg, 64u, 64u, 48u);
 
         RenderSettings setReg = setUnreg;
         setReg.enablePathRegularization = true;
-        std::vector<float> imgReg = renderLinearRgb(resReg, camR, setReg, 64u, 64u, 48u);
+        std::vector<float> imgReg = RenderResourceLinear(resReg, camR, setReg, 64u, 64u, 48u);
         TEST_ASSERT(!imgUnreg.empty() && !imgReg.empty(), "Path regularization render non-finite");
 
-        float primMirUnreg = roiMeanLum(imgUnreg, 64u, 8u, 16u, 26u, 44u);
-        float primMirReg = roiMeanLum(imgReg, 64u, 8u, 16u, 26u, 44u);
+        float primMirUnreg = RoiMeanLuminance(imgUnreg, 64u, 8u, 16u, 26u, 44u);
+        float primMirReg = RoiMeanLuminance(imgReg, 64u, 8u, 16u, 26u, 44u);
         primMirrorDiff = fabsf(primMirReg - primMirUnreg);
         TEST_ASSERT(primMirUnreg > 0.05f && primMirrorDiff < primMirUnreg * 0.1f + 0.02f,
                     "Path regularization must preserve primary mirror sharpness");
 
-        floorUnregLum = roiMeanLum(imgUnreg, 64u, 36u, 44u, 52u, 58u);
-        floorRegLum = roiMeanLum(imgReg, 64u, 36u, 44u, 52u, 58u);
+        floorUnregLum = RoiMeanLuminance(imgUnreg, 64u, 36u, 44u, 52u, 58u);
+        floorRegLum = RoiMeanLuminance(imgReg, 64u, 36u, 44u, 52u, 58u);
         TEST_ASSERT(
             floorUnregLum < 0.01f && floorRegLum > 0.5f,
             "Path regularization must recover diffuse->mirror->point-light indirect energy");
@@ -5120,10 +4602,10 @@ bool TestP41CropBounceRegVisGpuOracle() {
             SceneData sc;
             sc.materials.push_back(MakeMatteMaterial(Vec3f(0.8f, 0.8f, 0.8f)));
             sc.materials.push_back(MakeMatteMaterial(Vec3f(0.9f, 0.1f, 0.1f)));
-            addQuadWithObj(sc, Point3f(-3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, 3.0f),
-                           Point3f(3.0f, 0.0f, -3.0f), Point3f(-3.0f, 0.0f, -3.0f), 0u, 1u);
-            addQuadWithObj(sc, Point3f(-0.7f, 1.0f, 0.7f), Point3f(0.7f, 1.0f, 0.7f),
-                           Point3f(0.7f, 1.0f, -0.7f), Point3f(-0.7f, 1.0f, -0.7f), 1u, 2u);
+            AddQuadWithObjectId(sc, Point3f(-3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, 3.0f),
+                                Point3f(3.0f, 0.0f, -3.0f), Point3f(-3.0f, 0.0f, -3.0f), 0u, 1u);
+            AddQuadWithObjectId(sc, Point3f(-0.7f, 1.0f, 0.7f), Point3f(0.7f, 1.0f, 0.7f),
+                                Point3f(0.7f, 1.0f, -0.7f), Point3f(-0.7f, 1.0f, -0.7f), 1u, 2u);
             GpuPunctualLight pt{};
             pt.type = static_cast<uint32_t>(PunctualLightType::kPoint);
             pt.position = Point3f(0.0f, 3.0f, 0.0f);
@@ -5146,10 +4628,10 @@ bool TestP41CropBounceRegVisGpuOracle() {
         SceneData scA = buildObjVisScene(static_cast<uint8_t>(kVisAll & ~kVisCamera));
         SceneResource resACw;
         resACw.Build(scA, 0u, "", RayTraceBackend::kCWBVH8);
-        std::vector<float> imgACw = renderLinearRgb(resACw, camObj, visSet, 64u, 64u, 24u);
+        std::vector<float> imgACw = RenderResourceLinear(resACw, camObj, visSet, 64u, 64u, 24u);
         TEST_ASSERT(!imgACw.empty(), "Object vis Case A render non-finite");
-        float shadowLumA = roiMeanLum(imgACw, 64u, 26u, 36u, 38u, 46u);
-        float litFloorLumA = roiMeanLum(imgACw, 64u, 4u, 48u, 16u, 58u);
+        float shadowLumA = RoiMeanLuminance(imgACw, 64u, 26u, 36u, 38u, 46u);
+        float litFloorLumA = RoiMeanLuminance(imgACw, 64u, 4u, 48u, 16u, 58u);
         size_t blkPix = (24u * 64u + 32u) * 3u;
         TEST_ASSERT(litFloorLumA > 0.2f && shadowLumA < litFloorLumA * 0.25f &&
                         fabsf(imgACw[blkPix] - imgACw[blkPix + 2u]) < 0.1f,
@@ -5157,25 +4639,25 @@ bool TestP41CropBounceRegVisGpuOracle() {
         if (hasOptix) {
             SceneResource resAOx;
             resAOx.Build(scA, 0u, "", RayTraceBackend::kOptiX);
-            std::vector<float> imgAOx = renderLinearRgb(resAOx, camObj, visSet, 64u, 64u, 24u);
-            objVisRmseA = computeRmse(imgACw, imgAOx);
+            std::vector<float> imgAOx = RenderResourceLinear(resAOx, camObj, visSet, 64u, 64u, 24u);
+            objVisRmseA = ComputeImageRmse(imgACw, imgAOx);
             TEST_ASSERT(objVisRmseA < 0.01f, "CWBVH8 vs OptiX object-vis Case A RMSE >= 0.01");
         }
 
         SceneData scB = buildObjVisScene(static_cast<uint8_t>(kVisAll & ~kVisShadow));
         SceneResource resBCw;
         resBCw.Build(scB, 0u, "", RayTraceBackend::kCWBVH8);
-        std::vector<float> imgBCw = renderLinearRgb(resBCw, camObj, visSet, 64u, 64u, 24u);
+        std::vector<float> imgBCw = RenderResourceLinear(resBCw, camObj, visSet, 64u, 64u, 24u);
         TEST_ASSERT(!imgBCw.empty(), "Object vis Case B render non-finite");
-        float shadowLumB = roiMeanLum(imgBCw, 64u, 26u, 36u, 38u, 46u);
-        float litFloorLumB = roiMeanLum(imgBCw, 64u, 4u, 48u, 16u, 58u);
+        float shadowLumB = RoiMeanLuminance(imgBCw, 64u, 26u, 36u, 38u, 46u);
+        float litFloorLumB = RoiMeanLuminance(imgBCw, 64u, 4u, 48u, 16u, 58u);
         TEST_ASSERT(imgBCw[blkPix] > imgBCw[blkPix + 2u] * 3.0f && shadowLumB > litFloorLumB * 0.7f,
                     "Shadow-disabled object must remain camera-visible while casting no shadow");
         if (hasOptix) {
             SceneResource resBOx;
             resBOx.Build(scB, 0u, "", RayTraceBackend::kOptiX);
-            std::vector<float> imgBOx = renderLinearRgb(resBOx, camObj, visSet, 64u, 64u, 24u);
-            objVisRmseB = computeRmse(imgBCw, imgBOx);
+            std::vector<float> imgBOx = RenderResourceLinear(resBOx, camObj, visSet, 64u, 64u, 24u);
+            objVisRmseB = ComputeImageRmse(imgBCw, imgBOx);
             TEST_ASSERT(objVisRmseB < 0.01f, "CWBVH8 vs OptiX object-vis Case B RMSE >= 0.01");
         }
 
@@ -5201,27 +4683,28 @@ bool TestP41CropBounceRegVisGpuOracle() {
 
         SceneResource resEnvCw;
         resEnvCw.Build(scEnv, 0u, "", RayTraceBackend::kCWBVH8);
-        std::vector<float> imgEnvCw = renderLinearRgb(resEnvCw, camEnv, visSet, 64u, 64u, 24u);
+        std::vector<float> imgEnvCw = RenderResourceLinear(resEnvCw, camEnv, visSet, 64u, 64u, 24u);
         TEST_ASSERT(!imgEnvCw.empty(), "Env light vis render non-finite");
-        float bgCornerLum = roiMeanLum(imgEnvCw, 64u, 0u, 0u, 10u, 10u);
-        float sphereCenterLum = roiMeanLum(imgEnvCw, 64u, 24u, 24u, 40u, 40u);
+        float bgCornerLum = RoiMeanLuminance(imgEnvCw, 64u, 0u, 0u, 10u, 10u);
+        float sphereCenterLum = RoiMeanLuminance(imgEnvCw, 64u, 24u, 24u, 40u, 40u);
         TEST_ASSERT(bgCornerLum < 1e-5f && sphereCenterLum > 0.5f,
                     "Camera-hidden env light must leave black background while lighting sphere");
         if (hasOptix) {
             SceneResource resEnvOx;
             resEnvOx.Build(scEnv, 0u, "", RayTraceBackend::kOptiX);
-            std::vector<float> imgEnvOx = renderLinearRgb(resEnvOx, camEnv, visSet, 64u, 64u, 24u);
-            envVisRmse = computeRmse(imgEnvCw, imgEnvOx);
+            std::vector<float> imgEnvOx =
+                RenderResourceLinear(resEnvOx, camEnv, visSet, 64u, 64u, 24u);
+            envVisRmse = ComputeImageRmse(imgEnvCw, imgEnvOx);
             TEST_ASSERT(envVisRmse < 0.01f, "CWBVH8 vs OptiX env-vis RMSE >= 0.01");
         }
 
         SceneData scArea;
         scArea.materials.push_back(MakeMatteMaterial(Vec3f(0.8f, 0.8f, 0.8f)));
         scArea.materials.push_back(MakeMatteMaterial(Vec3f(0.0f, 0.0f, 0.0f)));
-        addQuadWithObj(scArea, Point3f(-3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, 3.0f),
-                       Point3f(3.0f, 0.0f, -3.0f), Point3f(-3.0f, 0.0f, -3.0f), 0u, 1u);
-        addQuadWithObj(scArea, Point3f(-1.2f, 1.0f, -1.5f), Point3f(1.2f, 1.0f, -1.5f),
-                       Point3f(1.2f, 2.4f, -1.5f), Point3f(-1.2f, 2.4f, -1.5f), 1u, 2u, 0);
+        AddQuadWithObjectId(scArea, Point3f(-3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, 3.0f),
+                            Point3f(3.0f, 0.0f, -3.0f), Point3f(-3.0f, 0.0f, -3.0f), 0u, 1u);
+        AddQuadWithObjectId(scArea, Point3f(-1.2f, 1.0f, -1.5f), Point3f(1.2f, 1.0f, -1.5f),
+                            Point3f(1.2f, 2.4f, -1.5f), Point3f(-1.2f, 2.4f, -1.5f), 1u, 2u, 0);
         scArea.mesh.shading[3].lightId = 1;
         for (uint32_t ti = 2u; ti < 4u; ++ti) {
             const TriGeom& tg = scArea.mesh.geom[ti];
@@ -5246,18 +4729,19 @@ bool TestP41CropBounceRegVisGpuOracle() {
 
         SceneResource resAreaCw;
         resAreaCw.Build(scArea, 0u, "", RayTraceBackend::kCWBVH8);
-        std::vector<float> imgAreaCw = renderLinearRgb(resAreaCw, camArea, visSet, 64u, 64u, 24u);
+        std::vector<float> imgAreaCw =
+            RenderResourceLinear(resAreaCw, camArea, visSet, 64u, 64u, 24u);
         TEST_ASSERT(!imgAreaCw.empty(), "Area light vis render non-finite");
-        float emitterRoiLum = roiMeanLum(imgAreaCw, 64u, 24u, 8u, 40u, 24u);
-        float floorRoiLum = roiMeanLum(imgAreaCw, 64u, 20u, 46u, 44u, 60u);
+        float emitterRoiLum = RoiMeanLuminance(imgAreaCw, 64u, 24u, 8u, 40u, 24u);
+        float floorRoiLum = RoiMeanLuminance(imgAreaCw, 64u, 20u, 46u, 44u, 60u);
         TEST_ASSERT(emitterRoiLum > 2.0f && floorRoiLum < 1e-4f,
                     "Diffuse-hidden area light must remain camera-visible while dark on floor");
         if (hasOptix) {
             SceneResource resAreaOx;
             resAreaOx.Build(scArea, 0u, "", RayTraceBackend::kOptiX);
             std::vector<float> imgAreaOx =
-                renderLinearRgb(resAreaOx, camArea, visSet, 64u, 64u, 24u);
-            areaVisRmse = computeRmse(imgAreaCw, imgAreaOx);
+                RenderResourceLinear(resAreaOx, camArea, visSet, 64u, 64u, 24u);
+            areaVisRmse = ComputeImageRmse(imgAreaCw, imgAreaOx);
             TEST_ASSERT(areaVisRmse < 0.01f, "CWBVH8 vs OptiX area-vis RMSE >= 0.01");
         }
     }
@@ -5270,24 +4754,6 @@ bool TestP41CropBounceRegVisGpuOracle() {
 }
 
 bool TestP41HoldoutCatcherLinkingGpuOracle() {
-    auto addQuadWithObj = [](SceneData& sc, Point3f p0, Point3f p1, Point3f p2, Point3f p3,
-                             uint32_t matId, uint32_t objId, int32_t lightId = -1) {
-        size_t start = sc.mesh.shading.size();
-        AddQuad(sc, p0, p1, p2, p3, matId);
-        for (size_t i = start; i < sc.mesh.shading.size(); ++i) {
-            sc.mesh.shading[i].objectId = objId;
-            sc.mesh.shading[i].lightId = lightId;
-        }
-    };
-    auto addSphereWithObj = [](SceneData& sc, Point3f center, float radius, uint32_t matId,
-                               uint32_t objId) {
-        size_t start = sc.mesh.shading.size();
-        AddSphere(sc, center, radius, matId, 24, 16);
-        for (size_t i = start; i < sc.mesh.shading.size(); ++i) {
-            sc.mesh.shading[i].objectId = objId;
-        }
-    };
-
     struct PassRenderResult {
         std::vector<float> rgb;
         std::vector<float> alpha;
@@ -5334,24 +4800,6 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
         return out;
     };
 
-    auto roiMeanRgb = [](const std::vector<float>& img, uint32_t w, uint32_t x0, uint32_t y0,
-                         uint32_t x1, uint32_t y1) -> Vec3f {
-        double sr = 0.0, sg = 0.0, sb = 0.0;
-        size_t n = 0;
-        for (uint32_t y = y0; y < y1; ++y) {
-            for (uint32_t x = x0; x < x1; ++x) {
-                size_t p = (static_cast<size_t>(y) * w + x) * 3u;
-                sr += img[p + 0u];
-                sg += img[p + 1u];
-                sb += img[p + 2u];
-                ++n;
-            }
-        }
-        if (n == 0) return Vec3f(0.0f);
-        double inv = 1.0 / static_cast<double>(n);
-        return Vec3f(static_cast<float>(sr * inv), static_cast<float>(sg * inv),
-                     static_cast<float>(sb * inv));
-    };
     auto roiMaxRgb = [](const std::vector<float>& img, uint32_t w, uint32_t x0, uint32_t y0,
                         uint32_t x1, uint32_t y1) -> float {
         float m = 0.0f;
@@ -5382,31 +4830,6 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
         if (outMax != nullptr) *outMax = mx;
         return (n > 0) ? static_cast<float>(s / static_cast<double>(n)) : 0.0f;
     };
-    auto computeRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
-        if (a.size() != b.size() || a.empty()) return 1e9f;
-        double sumSq = 0.0;
-        for (size_t i = 0; i < a.size(); ++i) {
-            double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-            sumSq += d * d;
-        }
-        return static_cast<float>(std::sqrt(sumSq / static_cast<double>(a.size())));
-    };
-    auto computeRoiRmse = [](const std::vector<float>& a, const std::vector<float>& b, uint32_t w,
-                             uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) -> float {
-        double sumSq = 0.0;
-        size_t n = 0;
-        for (uint32_t y = y0; y < y1; ++y) {
-            for (uint32_t x = x0; x < x1; ++x) {
-                size_t p = (static_cast<size_t>(y) * w + x) * 3u;
-                for (size_t c = 0; c < 3u; ++c) {
-                    double d = static_cast<double>(a[p + c]) - static_cast<double>(b[p + c]);
-                    sumSq += d * d;
-                    ++n;
-                }
-            }
-        }
-        return (n > 0) ? static_cast<float>(std::sqrt(sumSq / static_cast<double>(n))) : 1e9f;
-    };
 
     const bool hasOptix = OptixBackend::IsAvailable();
     const uint32_t w = 64u, h = 64u;
@@ -5421,11 +4844,11 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
         holdMat.flags |= kMatFlagHoldout;
         sc.materials.push_back(holdMat);
 
-        addQuadWithObj(sc, Point3f(-3.5f, 0.0f, 3.5f), Point3f(3.5f, 0.0f, 3.5f),
-                       Point3f(3.5f, 0.0f, -3.5f), Point3f(-3.5f, 0.0f, -3.5f), 0u, 1u);
-        addQuadWithObj(sc, Point3f(-3.5f, 0.0f, -2.2f), Point3f(3.5f, 0.0f, -2.2f),
-                       Point3f(3.5f, 3.8f, -2.2f), Point3f(-3.5f, 3.8f, -2.2f), 1u, 2u);
-        addSphereWithObj(sc, Point3f(0.0f, 1.05f, 0.0f), 0.55f, 2u, 3u);
+        AddQuadWithObjectId(sc, Point3f(-3.5f, 0.0f, 3.5f), Point3f(3.5f, 0.0f, 3.5f),
+                            Point3f(3.5f, 0.0f, -3.5f), Point3f(-3.5f, 0.0f, -3.5f), 0u, 1u);
+        AddQuadWithObjectId(sc, Point3f(-3.5f, 0.0f, -2.2f), Point3f(3.5f, 0.0f, -2.2f),
+                            Point3f(3.5f, 3.8f, -2.2f), Point3f(-3.5f, 3.8f, -2.2f), 1u, 2u);
+        AddSphereWithObjectId(sc, Point3f(0.0f, 1.05f, 0.0f), 0.55f, 2u, 3u);
 
         GpuPunctualLight pt{};
         pt.type = static_cast<uint32_t>(PunctualLightType::kPoint);
@@ -5454,14 +4877,14 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
         TEST_ASSERT(holdMaxRgb < 1e-6f && holdMaxA < 1e-6f,
                     "Holdout sphere pixels must have exact (0,0,0) beauty and alpha == 0");
 
-        Vec3f wallRgb = roiMeanRgb(cw.rgb, w, 6u, 18u, 16u, 28u);
+        Vec3f wallRgb = RoiMeanRgb(cw.rgb, w, 6u, 18u, 16u, 28u);
         float wallMinA = 0.0f, wallMaxA = 0.0f;
         roiScalarStats(cw.alpha, w, 6u, 18u, 16u, 28u, &wallMinA, &wallMaxA);
         TEST_ASSERT(wallRgb.x > 0.12f && wallRgb.x > wallRgb.z * 3.0f && wallMinA > 0.99f,
                     "Lit red wall behind holdout must have red beauty and alpha == 1");
 
-        float shFloorLum = Luminance(roiMeanRgb(cw.rgb, w, 27u, 45u, 37u, 52u));
-        float litFloorLum = Luminance(roiMeanRgb(cw.rgb, w, 4u, 46u, 14u, 56u));
+        float shFloorLum = Luminance(RoiMeanRgb(cw.rgb, w, 27u, 45u, 37u, 52u));
+        float litFloorLum = Luminance(RoiMeanRgb(cw.rgb, w, 4u, 46u, 14u, 56u));
         float flrMinA = 0.0f, flrMaxA = 0.0f;
         roiScalarStats(cw.alpha, w, 27u, 45u, 37u, 52u, &flrMinA, &flrMaxA);
         TEST_ASSERT(litFloorLum > 0.15f && shFloorLum < litFloorLum * 0.25f && flrMinA > 0.99f,
@@ -5472,8 +4895,8 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
             resOx.Build(sc, 0u, "", RayTraceBackend::kOptiX);
             PassRenderResult ox = renderPasses(resOx, cam, settings, w, h, 24u);
             TEST_ASSERT(ox.valid && !ox.alpha.empty(), "Holdout OptiX render failed");
-            holdoutBeautyRmse = computeRmse(cw.rgb, ox.rgb);
-            holdoutAlphaRmse = computeRmse(cw.alpha, ox.alpha);
+            holdoutBeautyRmse = ComputeImageRmse(cw.rgb, ox.rgb);
+            holdoutAlphaRmse = ComputeImageRmse(cw.alpha, ox.alpha);
             TEST_ASSERT(holdoutBeautyRmse < 0.01f && holdoutAlphaRmse < 0.01f,
                         "Holdout CWBVH8 vs OptiX parity RMSE >= 0.01");
         }
@@ -5488,9 +4911,9 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
         sc.materials.push_back(scMat);
         sc.materials.push_back(MakeMatteMaterial(Vec3f(0.85f, 0.2f, 0.2f)));
 
-        addQuadWithObj(sc, Point3f(-4.0f, 0.0f, 4.0f), Point3f(4.0f, 0.0f, 4.0f),
-                       Point3f(4.0f, 0.0f, -4.0f), Point3f(-4.0f, 0.0f, -4.0f), 0u, 1u);
-        addSphereWithObj(sc, Point3f(0.0f, 1.1f, 0.0f), 0.55f, 1u, 2u);
+        AddQuadWithObjectId(sc, Point3f(-4.0f, 0.0f, 4.0f), Point3f(4.0f, 0.0f, 4.0f),
+                            Point3f(4.0f, 0.0f, -4.0f), Point3f(-4.0f, 0.0f, -4.0f), 0u, 1u);
+        AddSphereWithObjectId(sc, Point3f(0.0f, 1.1f, 0.0f), 0.55f, 1u, 2u);
 
         HostInfiniteLight env{};
         env.envMap.width = 4u;
@@ -5529,9 +4952,9 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
         TEST_ASSERT(cw.valid && !cw.alpha.empty() && !cw.shadowCatcher.empty(),
                     "Shadow catcher CWBVH8 render or pass buffers missing");
 
-        Vec3f unoccRatio = roiMeanRgb(cw.shadowCatcher, w, 4u, 46u, 14u, 56u);
+        Vec3f unoccRatio = RoiMeanRgb(cw.shadowCatcher, w, 4u, 46u, 14u, 56u);
         float unoccAlpha = roiScalarStats(cw.alpha, w, 4u, 46u, 14u, 56u, nullptr, nullptr);
-        Vec3f unoccBeauty = roiMeanRgb(cw.rgb, w, 4u, 46u, 14u, 56u);
+        Vec3f unoccBeauty = RoiMeanRgb(cw.rgb, w, 4u, 46u, 14u, 56u);
         TEST_ASSERT(unoccRatio.x > 0.92f && unoccRatio.y > 0.92f && unoccRatio.z > 0.92f &&
                         unoccAlpha < 0.05f,
                     "Unshadowed shadow-catcher pixels must have ratio ~ (1,1,1) and alpha < 0.05");
@@ -5539,9 +4962,9 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
                         fabsf(unoccBeauty.z - 0.9f) < 0.06f,
                     "Unshadowed shadow-catcher beauty must match background environment color");
 
-        Vec3f shRatio = roiMeanRgb(cw.shadowCatcher, w, 29u, 39u, 35u, 45u);
+        Vec3f shRatio = RoiMeanRgb(cw.shadowCatcher, w, 29u, 39u, 35u, 45u);
         float shAlpha = roiScalarStats(cw.alpha, w, 29u, 39u, 35u, 45u, nullptr, nullptr);
-        Vec3f shBeauty = roiMeanRgb(cw.rgb, w, 29u, 39u, 35u, 45u);
+        Vec3f shBeauty = RoiMeanRgb(cw.rgb, w, 29u, 39u, 35u, 45u);
         TEST_ASSERT(
             Luminance(shRatio) < 0.35f && shAlpha > 0.65f,
             "Shadowed catcher pixels beneath sphere must have ratio < 0.35 and alpha > 0.65");
@@ -5550,7 +4973,7 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
 
         float sphMinA = 0.0f, sphMaxA = 0.0f;
         roiScalarStats(cw.alpha, w, 28u, 19u, 36u, 27u, &sphMinA, &sphMaxA);
-        Vec3f sphSc = roiMeanRgb(cw.shadowCatcher, w, 28u, 19u, 36u, 27u);
+        Vec3f sphSc = RoiMeanRgb(cw.shadowCatcher, w, 28u, 19u, 36u, 27u);
         TEST_ASSERT(sphMinA > 0.99f && sphSc.x > 0.99f && sphSc.y > 0.99f && sphSc.z > 0.99f,
                     "CG sphere pixels must have alpha == 1 and neutral shadowCatcher == (1,1,1)");
 
@@ -5580,8 +5003,8 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
             PassRenderResult ox = renderPasses(resOx, cam, settings, w, h, 48u);
             TEST_ASSERT(ox.valid && !ox.shadowCatcher.empty(),
                         "Shadow catcher OptiX render failed");
-            scBeautyRmse = computeRmse(cw.rgb, ox.rgb);
-            scPassRmse = computeRmse(cw.shadowCatcher, ox.shadowCatcher);
+            scBeautyRmse = ComputeImageRmse(cw.rgb, ox.rgb);
+            scPassRmse = ComputeImageRmse(cw.shadowCatcher, ox.shadowCatcher);
             TEST_ASSERT(scBeautyRmse < 0.01f && scPassRmse < 0.01f,
                         "Shadow catcher CWBVH8 vs OptiX parity RMSE >= 0.01");
         }
@@ -5593,10 +5016,10 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
         sc.materials.push_back(MakeMatteMaterial(Vec3f(0.85f, 0.85f, 0.85f)));
         sc.materials.push_back(MakeMatteMaterial(Vec3f(0.0f, 0.0f, 0.0f)));
 
-        addSphereWithObj(sc, Point3f(-1.05f, 0.0f, 0.0f), 0.65f, 0u, 1u);
-        addSphereWithObj(sc, Point3f(1.05f, 0.0f, 0.0f), 0.65f, 0u, 2u);
-        addQuadWithObj(sc, Point3f(0.0f, -1.5f, -1.5f), Point3f(0.0f, -1.5f, 1.0f),
-                       Point3f(0.0f, 1.5f, 1.0f), Point3f(0.0f, 1.5f, -1.5f), 1u, 4u);
+        AddSphereWithObjectId(sc, Point3f(-1.05f, 0.0f, 0.0f), 0.65f, 0u, 1u);
+        AddSphereWithObjectId(sc, Point3f(1.05f, 0.0f, 0.0f), 0.65f, 0u, 2u);
+        AddQuadWithObjectId(sc, Point3f(0.0f, -1.5f, -1.5f), Point3f(0.0f, -1.5f, 1.0f),
+                            Point3f(0.0f, 1.5f, 1.0f), Point3f(0.0f, 1.5f, -1.5f), 1u, 4u);
 
         GpuPunctualLight redPt{};
         redPt.type = static_cast<uint32_t>(PunctualLightType::kPoint);
@@ -5605,8 +5028,8 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
         sc.punctualLights.push_back(redPt);
 
         size_t emStart = sc.mesh.geom.size();
-        addQuadWithObj(sc, Point3f(-1.2f, 2.2f, 0.2f), Point3f(1.2f, 2.2f, 0.2f),
-                       Point3f(1.2f, 2.2f, 2.0f), Point3f(-1.2f, 2.2f, 2.0f), 1u, 3u, 0);
+        AddQuadWithObjectId(sc, Point3f(-1.2f, 2.2f, 0.2f), Point3f(1.2f, 2.2f, 0.2f),
+                            Point3f(1.2f, 2.2f, 2.0f), Point3f(-1.2f, 2.2f, 2.0f), 1u, 3u, 0);
         sc.mesh.shading[emStart + 1u].lightId = 1;
         for (size_t ti = emStart; ti < emStart + 2u; ++ti) {
             const TriGeom& tg = sc.mesh.geom[ti];
@@ -5642,8 +5065,8 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
         PassRenderResult cw = renderPasses(resCw, cam, settings, w, h, 32u);
         TEST_ASSERT(cw.valid, "Light linking CWBVH8 render failed");
 
-        Vec3f leftSph = roiMeanRgb(cw.rgb, w, 10u, 26u, 20u, 38u);
-        Vec3f rightSph = roiMeanRgb(cw.rgb, w, 44u, 26u, 54u, 38u);
+        Vec3f leftSph = RoiMeanRgb(cw.rgb, w, 10u, 26u, 20u, 38u);
+        Vec3f rightSph = RoiMeanRgb(cw.rgb, w, 44u, 26u, 54u, 38u);
         TEST_ASSERT(leftSph.x > 0.15f && leftSph.x > 5.0f * leftSph.z && leftSph.z < 1e-3f,
                     "Left sphere (objId=1) must receive ONLY red light");
         TEST_ASSERT(rightSph.z > 0.15f && rightSph.z > 5.0f * rightSph.x && rightSph.x < 1e-3f,
@@ -5654,7 +5077,7 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
             resOx.Build(sc, 0u, "", RayTraceBackend::kOptiX);
             PassRenderResult ox = renderPasses(resOx, cam, settings, w, h, 32u);
             TEST_ASSERT(ox.valid, "Light linking OptiX render failed");
-            lightLinkRmse = computeRmse(cw.rgb, ox.rgb);
+            lightLinkRmse = ComputeImageRmse(cw.rgb, ox.rgb);
             TEST_ASSERT(lightLinkRmse < 0.01f, "Light linking CWBVH8 vs OptiX parity RMSE >= 0.01");
         }
     }
@@ -5668,11 +5091,12 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
             sc.materials.push_back(MakeMatteMaterial(Vec3f(0.8f, 0.8f, 0.8f)));
             sc.materials.push_back(MakeMatteMaterial(Vec3f(0.9f, 0.1f, 0.1f)));
 
-            addQuadWithObj(sc, Point3f(-3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, 3.0f),
-                           Point3f(3.0f, 0.0f, -3.0f), Point3f(-3.0f, 0.0f, -3.0f), 0u, 1u);
+            AddQuadWithObjectId(sc, Point3f(-3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, 3.0f),
+                                Point3f(3.0f, 0.0f, -3.0f), Point3f(-3.0f, 0.0f, -3.0f), 0u, 1u);
             if (includeBlocker) {
-                addQuadWithObj(sc, Point3f(-0.7f, 1.0f, 0.7f), Point3f(0.7f, 1.0f, 0.7f),
-                               Point3f(0.7f, 1.0f, -0.7f), Point3f(-0.7f, 1.0f, -0.7f), 1u, 2u);
+                AddQuadWithObjectId(sc, Point3f(-0.7f, 1.0f, 0.7f), Point3f(0.7f, 1.0f, 0.7f),
+                                    Point3f(0.7f, 1.0f, -0.7f), Point3f(-0.7f, 1.0f, -0.7f), 1u,
+                                    2u);
             }
             GpuPunctualLight pt{};
             pt.type = static_cast<uint32_t>(PunctualLightType::kPoint);
@@ -5710,10 +5134,10 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
         PassRenderResult cw = renderPasses(resCw, cam, settings, w, h, 24u);
         TEST_ASSERT(cw.valid, "Shadow-link CWBVH8 render failed");
 
-        Vec3f blkRgb = roiMeanRgb(cw.rgb, w, 28u, 20u, 36u, 28u);
+        Vec3f blkRgb = RoiMeanRgb(cw.rgb, w, 28u, 20u, 36u, 28u);
         TEST_ASSERT(blkRgb.x > 0.2f && blkRgb.x > 3.0f * blkRgb.z,
                     "Shadow-unlinked blocker must remain visible to camera");
-        shadowLinkRefRmseCw = computeRoiRmse(cw.rgb, refImg.rgb, w, 26u, 36u, 38u, 46u);
+        shadowLinkRefRmseCw = ComputeRoiRmse(cw.rgb, refImg.rgb, w, 26u, 36u, 38u, 46u);
         TEST_ASSERT(shadowLinkRefRmseCw < 0.01f,
                     "CWBVH8 floor beneath shadow-unlinked blocker diverged from blocker-less ref");
 
@@ -5722,8 +5146,8 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
             resOx.Build(scBlk, 0u, "", RayTraceBackend::kOptiX);
             PassRenderResult ox = renderPasses(resOx, cam, settings, w, h, 24u);
             TEST_ASSERT(ox.valid, "Shadow-link OptiX render failed");
-            shadowLinkRefRmseOx = computeRoiRmse(ox.rgb, refImg.rgb, w, 26u, 36u, 38u, 46u);
-            shadowLinkParityRmse = computeRmse(cw.rgb, ox.rgb);
+            shadowLinkRefRmseOx = ComputeRoiRmse(ox.rgb, refImg.rgb, w, 26u, 36u, 38u, 46u);
+            shadowLinkParityRmse = ComputeImageRmse(cw.rgb, ox.rgb);
             TEST_ASSERT(shadowLinkRefRmseOx < 0.01f && shadowLinkParityRmse < 0.01f,
                         "OptiX shadow-linking ref or CWBVH8 parity RMSE >= 0.01");
         }
@@ -5738,61 +5162,6 @@ bool TestP41HoldoutCatcherLinkingGpuOracle() {
 }
 
 bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
-    auto computeRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> float {
-        if (a.size() != b.size() || a.empty()) return 1e9f;
-        double sumSq = 0.0;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-            sumSq += d * d;
-        }
-        return static_cast<float>(std::sqrt(sumSq / static_cast<double>(a.size())));
-    };
-
-    auto roiMeanRgb = [](const std::vector<float>& rgb, uint32_t w, uint32_t x0, uint32_t y0,
-                         uint32_t x1, uint32_t y1) -> Vec3f {
-        double r = 0.0, g = 0.0, b = 0.0;
-        size_t n = 0u;
-        for (uint32_t y = y0; y < y1; ++y) {
-            for (uint32_t x = x0; x < x1; ++x) {
-                size_t p = (static_cast<size_t>(y) * w + x) * 3u;
-                r += rgb[p + 0u];
-                g += rgb[p + 1u];
-                b += rgb[p + 2u];
-                ++n;
-            }
-        }
-        if (n == 0u) return Vec3f(0.0f);
-        return Vec3f(static_cast<float>(r / n), static_cast<float>(g / n),
-                     static_cast<float>(b / n));
-    };
-
-    auto roiRmseRgb = [](const std::vector<float>& a, const std::vector<float>& b, uint32_t w,
-                         uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) -> float {
-        double sumSq = 0.0;
-        size_t n = 0u;
-        for (uint32_t y = y0; y < y1; ++y) {
-            for (uint32_t x = x0; x < x1; ++x) {
-                size_t p = (static_cast<size_t>(y) * w + x) * 3u;
-                for (size_t c = 0u; c < 3u; ++c) {
-                    double d = static_cast<double>(a[p + c]) - static_cast<double>(b[p + c]);
-                    sumSq += d * d;
-                    ++n;
-                }
-            }
-        }
-        return (n > 0u) ? static_cast<float>(std::sqrt(sumSq / static_cast<double>(n))) : 1e9f;
-    };
-
-    auto addQuadWithObj = [](SceneData& sc, const Point3f& v0, const Point3f& v1, const Point3f& v2,
-                             const Point3f& v3, uint32_t matId, uint32_t objId,
-                             const Vec3f& emission = Vec3f(0.0f)) {
-        size_t startTri = sc.mesh.shading.size();
-        AddQuad(sc, v0, v1, v2, v3, matId, emission);
-        for (size_t t = startTri; t < sc.mesh.shading.size(); ++t) {
-            sc.mesh.shading[t].objectId = objId;
-        }
-    };
-
     bool hasOptix = false;
 #if defined(PBRT_HAS_OPTIX)
     hasOptix = true;
@@ -5813,15 +5182,15 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
         uint8_t gCool = sc.GetOrAddLightGroup("cool");
         uint8_t gSky = sc.GetOrAddLightGroup("sky");
 
-        addQuadWithObj(sc, Point3f(-3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, 3.0f),
-                       Point3f(3.0f, 0.0f, -3.0f), Point3f(-3.0f, 0.0f, -3.0f), 0u, 1u);
-        addQuadWithObj(sc, Point3f(-3.0f, 0.0f, -2.0f), Point3f(3.0f, 0.0f, -2.0f),
-                       Point3f(3.0f, 3.0f, -2.0f), Point3f(-3.0f, 3.0f, -2.0f), 0u, 2u);
+        AddQuadWithObjectId(sc, Point3f(-3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, 3.0f),
+                            Point3f(3.0f, 0.0f, -3.0f), Point3f(-3.0f, 0.0f, -3.0f), 0u, 1u);
+        AddQuadWithObjectId(sc, Point3f(-3.0f, 0.0f, -2.0f), Point3f(3.0f, 0.0f, -2.0f),
+                            Point3f(3.0f, 3.0f, -2.0f), Point3f(-3.0f, 3.0f, -2.0f), 0u, 2u);
 
         size_t warmStart = sc.areaLights.size();
-        addQuadWithObj(sc, Point3f(-2.2f, 2.0f, -0.5f), Point3f(-1.2f, 2.0f, -0.5f),
-                       Point3f(-1.2f, 2.0f, 0.5f), Point3f(-2.2f, 2.0f, 0.5f), 1u, 3u,
-                       Vec3f(14.0f, 3.0f, 0.4f));
+        AddQuadWithObjectId(sc, Point3f(-2.2f, 2.0f, -0.5f), Point3f(-1.2f, 2.0f, -0.5f),
+                            Point3f(-1.2f, 2.0f, 0.5f), Point3f(-2.2f, 2.0f, 0.5f), 1u, 3u,
+                            Vec3f(14.0f, 3.0f, 0.4f));
         for (size_t li = warmStart; li < sc.areaLights.size(); ++li) {
             sc.SetAreaLightGroup(static_cast<uint32_t>(li), gWarm);
         }
@@ -5885,9 +5254,9 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
         runLightGroupPass(RayTraceBackend::kCWBVH8, &beautyCw, &groupsCw);
         TEST_ASSERT(groupsCw.size() == 4u, "Expected 4 light groups (default, warm, cool, sky)");
 
-        Vec3f warmMean = roiMeanRgb(groupsCw[gWarm], w, 4u, 20u, 60u, 44u);
-        Vec3f coolMean = roiMeanRgb(groupsCw[gCool], w, 4u, 20u, 60u, 44u);
-        Vec3f skyMean = roiMeanRgb(groupsCw[gSky], w, 4u, 20u, 60u, 44u);
+        Vec3f warmMean = RoiMeanRgb(groupsCw[gWarm], w, 4u, 20u, 60u, 44u);
+        Vec3f coolMean = RoiMeanRgb(groupsCw[gCool], w, 4u, 20u, 60u, 44u);
+        Vec3f skyMean = RoiMeanRgb(groupsCw[gSky], w, 4u, 20u, 60u, 44u);
         TEST_ASSERT(warmMean.x > 0.05f && warmMean.x > 3.0f * warmMean.z,
                     "lightgroup_warm must be strongly warm (R > 3*B)");
         TEST_ASSERT(coolMean.z > 0.05f && coolMean.z > 3.0f * coolMean.x,
@@ -5901,7 +5270,7 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
                 sumCw[i] += groupsCw[g][i];
             }
         }
-        lgSumRmseCw = computeRmse(sumCw, beautyCw);
+        lgSumRmseCw = ComputeImageRmse(sumCw, beautyCw);
         TEST_ASSERT(lgSumRmseCw < 1e-4f,
                     "Light groups additive energy conservation sum(lightGroups) == beauty failed");
 
@@ -5915,11 +5284,11 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
                     sumOx[i] += groupsOx[g][i];
                 }
             }
-            TEST_ASSERT(computeRmse(sumOx, beautyOx) < 1e-4f,
+            TEST_ASSERT(ComputeImageRmse(sumOx, beautyOx) < 1e-4f,
                         "OptiX light groups additive energy conservation failed");
-            lgParityRmse = computeRmse(beautyCw, beautyOx);
+            lgParityRmse = ComputeImageRmse(beautyCw, beautyOx);
             for (size_t g = 0u; g < groupsCw.size(); ++g) {
-                lgParityRmse = std::max(lgParityRmse, computeRmse(groupsCw[g], groupsOx[g]));
+                lgParityRmse = std::max(lgParityRmse, ComputeImageRmse(groupsCw[g], groupsOx[g]));
             }
             TEST_ASSERT(lgParityRmse < 0.01f, "Light groups CWBVH8 <-> OptiX parity RMSE >= 0.01");
         }
@@ -5944,28 +5313,28 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
         uint8_t gWarm = sc.GetOrAddLightGroup("warm");
         uint8_t gCool = sc.GetOrAddLightGroup("cool");
 
-        addQuadWithObj(sc, Point3f(-2, 0, 2), Point3f(2, 0, 2), Point3f(2, 0, -2),
-                       Point3f(-2, 0, -2), 0u, 1u);
-        addQuadWithObj(sc, Point3f(-2, 3, -2), Point3f(2, 3, -2), Point3f(2, 3, 2),
-                       Point3f(-2, 3, 2), 0u, 2u);
-        addQuadWithObj(sc, Point3f(-2, 0, -2), Point3f(2, 0, -2), Point3f(2, 3, -2),
-                       Point3f(-2, 3, -2), 0u, 3u);
-        addQuadWithObj(sc, Point3f(-2, 0, 2), Point3f(-2, 0, -2), Point3f(-2, 3, -2),
-                       Point3f(-2, 3, 2), 1u, 4u);
-        addQuadWithObj(sc, Point3f(2, 0, -2), Point3f(2, 0, 2), Point3f(2, 3, 2), Point3f(2, 3, -2),
-                       2u, 5u);
+        AddQuadWithObjectId(sc, Point3f(-2, 0, 2), Point3f(2, 0, 2), Point3f(2, 0, -2),
+                            Point3f(-2, 0, -2), 0u, 1u);
+        AddQuadWithObjectId(sc, Point3f(-2, 3, -2), Point3f(2, 3, -2), Point3f(2, 3, 2),
+                            Point3f(-2, 3, 2), 0u, 2u);
+        AddQuadWithObjectId(sc, Point3f(-2, 0, -2), Point3f(2, 0, -2), Point3f(2, 3, -2),
+                            Point3f(-2, 3, -2), 0u, 3u);
+        AddQuadWithObjectId(sc, Point3f(-2, 0, 2), Point3f(-2, 0, -2), Point3f(-2, 3, -2),
+                            Point3f(-2, 3, 2), 1u, 4u);
+        AddQuadWithObjectId(sc, Point3f(2, 0, -2), Point3f(2, 0, 2), Point3f(2, 3, 2),
+                            Point3f(2, 3, -2), 2u, 5u);
 
         size_t warmStart = sc.areaLights.size();
-        addQuadWithObj(sc, Point3f(-0.55f, 2.95f, -1.2f), Point3f(0.55f, 2.95f, -1.2f),
-                       Point3f(0.55f, 2.95f, -0.3f), Point3f(-0.55f, 2.95f, -0.3f), 5u, 6u,
-                       Vec3f(12.0f, 7.0f, 3.0f));
+        AddQuadWithObjectId(sc, Point3f(-0.55f, 2.95f, -1.2f), Point3f(0.55f, 2.95f, -1.2f),
+                            Point3f(0.55f, 2.95f, -0.3f), Point3f(-0.55f, 2.95f, -0.3f), 5u, 6u,
+                            Vec3f(12.0f, 7.0f, 3.0f));
         for (size_t li = warmStart; li < sc.areaLights.size(); ++li) {
             sc.SetAreaLightGroup(static_cast<uint32_t>(li), gWarm);
         }
         size_t coolStart = sc.areaLights.size();
-        addQuadWithObj(sc, Point3f(-0.35f, 2.25f, -1.96f), Point3f(0.35f, 2.25f, -1.96f),
-                       Point3f(0.35f, 2.75f, -1.96f), Point3f(-0.35f, 2.75f, -1.96f), 5u, 7u,
-                       Vec3f(2.0f, 5.0f, 10.0f));
+        AddQuadWithObjectId(sc, Point3f(-0.35f, 2.25f, -1.96f), Point3f(0.35f, 2.25f, -1.96f),
+                            Point3f(0.35f, 2.75f, -1.96f), Point3f(-0.35f, 2.75f, -1.96f), 5u, 7u,
+                            Vec3f(2.0f, 5.0f, 10.0f));
         for (size_t li = coolStart; li < sc.areaLights.size(); ++li) {
             sc.SetAreaLightGroup(static_cast<uint32_t>(li), gCool);
         }
@@ -6034,34 +5403,34 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
         LpeRunResult cw = runLpePass(RayTraceBackend::kCWBVH8);
         TEST_ASSERT(cw.lpes.size() == 7u, "Expected 7 LPE AOV layers");
 
-        lpeAllRmseCw = computeRmse(cw.lpes[0], cw.beauty);
+        lpeAllRmseCw = ComputeImageRmse(cw.lpes[0], cw.beauty);
         TEST_ASSERT(lpeAllRmseCw < 1e-4f, "lpe_all (C.*L) must equal beauty (RMSE < 1e-4)");
 
-        lpeWarmRmseCw = computeRmse(cw.lpes[6], cw.lgWarm);
+        lpeWarmRmseCw = ComputeImageRmse(cw.lpes[6], cw.lgWarm);
         TEST_ASSERT(lpeWarmRmseCw < 1e-4f,
                     "lpe_warm_only (C.*<L.'warm'>) must equal lightgroup_warm (RMSE < 1e-4)");
 
-        float diffDirectMatch = roiRmseRgb(cw.lpes[1], cw.direct, w, 29u, 22u, 35u, 30u);
+        float diffDirectMatch = ComputeRoiRmse(cw.lpes[1], cw.direct, w, 29u, 22u, 35u, 30u);
         TEST_ASSERT(diffDirectMatch < 1e-4f,
                     "lpe_direct_diff (C<RD>L) must match linearDirect on matte wall ROI");
-        Vec3f wallIndirect = roiMeanRgb(cw.lpes[2], w, 29u, 22u, 35u, 30u);
+        Vec3f wallIndirect = RoiMeanRgb(cw.lpes[2], w, 29u, 22u, 35u, 30u);
         TEST_ASSERT(
             Luminance(wallIndirect) > 0.01f,
             "lpe_indirect_diff (C<RD>.+L) must capture indirect bounce light on matte wall");
-        Vec3f wallSpec = roiMeanRgb(cw.lpes[3], w, 29u, 22u, 35u, 30u);
-        Vec3f wallTrans = roiMeanRgb(cw.lpes[4], w, 29u, 22u, 35u, 30u);
-        Vec3f wallCl = roiMeanRgb(cw.lpes[5], w, 29u, 22u, 35u, 30u);
+        Vec3f wallSpec = RoiMeanRgb(cw.lpes[3], w, 29u, 22u, 35u, 30u);
+        Vec3f wallTrans = RoiMeanRgb(cw.lpes[4], w, 29u, 22u, 35u, 30u);
+        Vec3f wallCl = RoiMeanRgb(cw.lpes[5], w, 29u, 22u, 35u, 30u);
         TEST_ASSERT(Luminance(wallSpec) < 1e-5f && Luminance(wallTrans) < 1e-5f &&
                         Luminance(wallCl) < 1e-5f,
                     "lpe_specular, lpe_trans, and lpe_direct_light must be 0 on matte wall ROI");
 
-        Vec3f emitCl = roiMeanRgb(cw.lpes[5], w, 30u, 8u, 34u, 11u);
-        Vec3f emitIndirect = roiMeanRgb(cw.lpes[2], w, 30u, 8u, 34u, 11u);
+        Vec3f emitCl = RoiMeanRgb(cw.lpes[5], w, 30u, 8u, 34u, 11u);
+        Vec3f emitIndirect = RoiMeanRgb(cw.lpes[2], w, 30u, 8u, 34u, 11u);
         TEST_ASSERT(Luminance(emitCl) > 1.0f && Luminance(emitIndirect) < 1e-5f,
                     "Directly visible emitter must be bright in CL and 0 in C<RD>.+L");
 
-        Vec3f mirrorSpec = roiMeanRgb(cw.lpes[3], w, 15u, 28u, 23u, 36u);
-        Vec3f glassTrans = roiMeanRgb(cw.lpes[4], w, 41u, 28u, 49u, 36u);
+        Vec3f mirrorSpec = RoiMeanRgb(cw.lpes[3], w, 15u, 28u, 23u, 36u);
+        Vec3f glassTrans = RoiMeanRgb(cw.lpes[4], w, 41u, 28u, 49u, 36u);
         TEST_ASSERT(Luminance(mirrorSpec) > 0.05f,
                     "lpe_specular (C<RS>.*L) must be bright on mirror sphere");
         TEST_ASSERT(Luminance(glassTrans) > 0.05f,
@@ -6069,11 +5438,11 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
 
         if (hasOptix) {
             LpeRunResult ox = runLpePass(RayTraceBackend::kOptiX);
-            TEST_ASSERT(computeRmse(ox.lpes[0], ox.beauty) < 1e-4f,
+            TEST_ASSERT(ComputeImageRmse(ox.lpes[0], ox.beauty) < 1e-4f,
                         "OptiX lpe_all must equal beauty");
-            lpeParityRmse = computeRmse(cw.beauty, ox.beauty);
+            lpeParityRmse = ComputeImageRmse(cw.beauty, ox.beauty);
             for (size_t k = 0u; k < cw.lpes.size(); ++k) {
-                lpeParityRmse = std::max(lpeParityRmse, computeRmse(cw.lpes[k], ox.lpes[k]));
+                lpeParityRmse = std::max(lpeParityRmse, ComputeImageRmse(cw.lpes[k], ox.lpes[k]));
             }
             TEST_ASSERT(lpeParityRmse < 0.01f, "LPE CWBVH8 <-> OptiX parity RMSE >= 0.01");
         }
@@ -6082,8 +5451,8 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
             SceneData pSc;
             GpuMaterial prinMat = MakePrincipledMaterial(Vec3f(0.8f, 0.8f, 0.8f), 0.5f, 0.0f);
             pSc.AddMaterial(prinMat);
-            addQuadWithObj(pSc, Point3f(-3.0f, -3.0f, 0.0f), Point3f(3.0f, -3.0f, 0.0f),
-                           Point3f(3.0f, 3.0f, 0.0f), Point3f(-3.0f, 3.0f, 0.0f), 0u, 1u);
+            AddQuadWithObjectId(pSc, Point3f(-3.0f, -3.0f, 0.0f), Point3f(3.0f, -3.0f, 0.0f),
+                                Point3f(3.0f, 3.0f, 0.0f), Point3f(-3.0f, 3.0f, 0.0f), 0u, 1u);
             GpuPunctualLight pl{};
             pl.type = static_cast<uint32_t>(PunctualLightType::kPoint);
             pl.position = Point3f(2.0f, 2.0f, 2.5f);
@@ -6117,9 +5486,9 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
             std::copy_n(allBuf.data(), 32u * 32u * 3u, pLpeAll.data());
             std::copy_n(allBuf.data() + 32u * 32u * 3u, 32u * 32u * 3u, pLpeDiff.data());
 
-            Vec3f meanBeauty = roiMeanRgb(pBeauty, 32u, 8u, 8u, 24u, 24u);
-            Vec3f meanDiff = roiMeanRgb(pLpeDiff, 32u, 8u, 8u, 24u, 24u);
-            TEST_ASSERT(computeRmse(pLpeAll, pBeauty) < 1e-4f,
+            Vec3f meanBeauty = RoiMeanRgb(pBeauty, 32u, 8u, 8u, 24u, 24u);
+            Vec3f meanDiff = RoiMeanRgb(pLpeDiff, 32u, 8u, 8u, 24u, 24u);
+            TEST_ASSERT(ComputeImageRmse(pLpeAll, pBeauty) < 1e-4f,
                         "LPE all must match beauty even when enableRestirDI=true");
             TEST_ASSERT(Luminance(meanBeauty) > 0.1f &&
                             Luminance(meanDiff) > 0.5f * Luminance(meanBeauty),
@@ -6142,10 +5511,10 @@ bool TestP41LpeLightGroupsCryptomatteGpuOracle() {
         sc.SetObjectName(1u, "hero_left");
         sc.SetObjectName(2u, "hero_right");
 
-        addQuadWithObj(sc, Point3f(-3.0f, -2.0f, 0.0f), Point3f(-0.04f, -2.0f, 0.0f),
-                       Point3f(0.04f, 2.0f, 0.0f), Point3f(-3.0f, 2.0f, 0.0f), 0u, 1u);
-        addQuadWithObj(sc, Point3f(-0.04f, -2.0f, 0.0f), Point3f(3.0f, -2.0f, 0.0f),
-                       Point3f(3.0f, 2.0f, 0.0f), Point3f(0.04f, 2.0f, 0.0f), 1u, 2u);
+        AddQuadWithObjectId(sc, Point3f(-3.0f, -2.0f, 0.0f), Point3f(-0.04f, -2.0f, 0.0f),
+                            Point3f(0.04f, 2.0f, 0.0f), Point3f(-3.0f, 2.0f, 0.0f), 0u, 1u);
+        AddQuadWithObjectId(sc, Point3f(-0.04f, -2.0f, 0.0f), Point3f(3.0f, -2.0f, 0.0f),
+                            Point3f(3.0f, 2.0f, 0.0f), Point3f(0.04f, 2.0f, 0.0f), 1u, 2u);
 
         GpuPunctualLight pt{};
         pt.type = static_cast<uint32_t>(PunctualLightType::kPoint);
@@ -6341,34 +5710,22 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         *outNonFinite = bad;
     };
 
-    auto renderLinear = [](const SceneResource& res, const CameraParams& cam,
-                           const RenderSettings& settings, uint32_t w, uint32_t h, uint32_t spp,
-                           std::vector<uint32_t>* outObjIds = nullptr) {
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        integ.RenderSamples(res, cam, settings, spp);
-        integ.ResolveAOVs();
-        if (outObjIds != nullptr) *outObjIds = integ.Film().objectId.DownloadVector();
-        return integ.Film().linearColor.DownloadVector();
-    };
-
     auto repeatRmse = [&](const SceneResource& res, const CameraParams& cam,
                           const RenderSettings& settings, uint32_t w, uint32_t h, uint32_t spp,
                           double* outMeanLum, uint32_t* outNonFinite) {
-        std::vector<float> a = renderLinear(res, cam, settings, w, h, spp);
-        std::vector<float> b = renderLinear(res, cam, settings, w, h, spp);
+        GpuRenderExtras noFinite{};
+        noFinite.checkFinite = false;
+        std::vector<float> a =
+            RenderResourceLinear(res, cam, settings, w, h, spp, nullptr, &noFinite);
+        std::vector<float> b =
+            RenderResourceLinear(res, cam, settings, w, h, spp, nullptr, &noFinite);
         double lumA = 0.0, lumB = 0.0;
         uint32_t badA = 0u, badB = 0u;
         computeImageStats(a, w, h, &lumA, &badA);
         computeImageStats(b, w, h, &lumB, &badB);
         if (outMeanLum != nullptr) *outMeanLum = lumA;
         if (outNonFinite != nullptr) *outNonFinite = badA + badB;
-        double sq = 0.0;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-            sq += d * d;
-        }
-        return static_cast<float>(std::sqrt(sq / static_cast<double>(a.size())));
+        return ComputeImageRmse(a, b);
     };
 
     struct MaskMetrics {
@@ -6525,7 +5882,8 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         if (hasOptix) {
             SceneResource resOx;
             resOx.Build(cornell, 0u, "", RayTraceBackend::kOptiX);
-            std::vector<float> sppmOxRgb = renderLinear(resOx, cam, sppmSettings, w, h, 32u);
+            std::vector<float> sppmOxRgb =
+                RenderResourceLinear(resOx, cam, sppmSettings, w, h, 32u);
             uint32_t sppmOxBad = 0u;
             computeImageStats(sppmOxRgb, w, h, &meanSppmOx, &sppmOxBad);
             TEST_ASSERT(sppmOxBad == 0u, "Cornell SPPM (OptiX) produced NaN/Inf pixels");
@@ -6969,9 +6327,12 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         SceneResource pmResCw;
         pmResCw.Build(pmSc, 0u, "", RayTraceBackend::kCWBVH8);
         std::vector<uint32_t> pmObjIds;
+        GpuRenderExtras pmExtras{};
+        pmExtras.objectId = &pmObjIds;
         std::vector<float> pmPtRgb =
-            renderLinear(pmResCw, pmCam, pmPtSet, 64u, 64u, 64u, &pmObjIds);
-        std::vector<float> pmSppmCwRgb = renderLinear(pmResCw, pmCam, pmSppmSet, 64u, 64u, 32u);
+            RenderResourceLinear(pmResCw, pmCam, pmPtSet, 64u, 64u, 64u, nullptr, &pmExtras);
+        std::vector<float> pmSppmCwRgb =
+            RenderResourceLinear(pmResCw, pmCam, pmSppmSet, 64u, 64u, 32u);
         double pmLum = 0.0;
         uint32_t pmBad = 0u;
         computeImageStats(pmSppmCwRgb, 64u, 64u, &pmLum, &pmBad);
@@ -6988,7 +6349,8 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         if (hasOptix) {
             SceneResource pmResOx;
             pmResOx.Build(pmSc, 0u, "", RayTraceBackend::kOptiX);
-            std::vector<float> pmSppmOxRgb = renderLinear(pmResOx, pmCam, pmSppmSet, 64u, 64u, 32u);
+            std::vector<float> pmSppmOxRgb =
+                RenderResourceLinear(pmResOx, pmCam, pmSppmSet, 64u, 64u, 32u);
             computeImageStats(pmSppmOxRgb, 64u, 64u, &pmLum, &pmBad);
             TEST_ASSERT(pmBad == 0u, "Punctual-metal SPPM (OptiX) produced NaN/Inf pixels");
             MaskMetrics pmOx = measureMask(pmSppmOxRgb, pmPtRgb, pmObjIds, mMetal + 1u, 64u, 64u);
@@ -7696,34 +7058,6 @@ bool TestP43CliFlagsAndAovRenderOracle() {
     constexpr uint32_t kH = 64u;
     constexpr size_t kPix = static_cast<size_t>(kW) * kH;
 
-    auto renderAndCheckFinite =
-        [&](const SceneResource& res, const CameraParams& cam, const RenderSettings& settings,
-            uint32_t spp, WavefrontIntegrator* outInteg, std::vector<float>* outRgb) -> double {
-        outInteg->ResetFilm();
-        outInteg->ClearRestirHistory();
-        outInteg->RenderSamples(res, cam, settings, spp);
-        outInteg->ResolveAOVs();
-        outRgb->resize(kPix * 3u, 0.0f);
-        outInteg->Film().linearColor.Download(outRgb->data(), kPix * 3u);
-        double lumSum = 0.0;
-        for (size_t i = 0u; i < kPix; ++i) {
-            const Vec3f c((*outRgb)[i * 3u + 0u], (*outRgb)[i * 3u + 1u], (*outRgb)[i * 3u + 2u]);
-            if (!IsFinite(c)) return -1.0;
-            lumSum += static_cast<double>(Luminance(c));
-        }
-        return lumSum / static_cast<double>(kPix);
-    };
-
-    auto computeRgbRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
-        if (a.size() != b.size() || a.empty()) return 1e9;
-        double sq = 0.0;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-            sq += d * d;
-        }
-        return std::sqrt(sq / static_cast<double>(a.size()));
-    };
-
     SceneData cornell = CreateBuiltinScene(BuiltinSceneId::kCornell);
     SceneResource cornellRes;
     cornellRes.Build(cornell, 0u, "", RayTraceBackend::kAuto);
@@ -7741,10 +7075,10 @@ bool TestP43CliFlagsAndAovRenderOracle() {
 
         std::vector<float> rgbLow;
         std::vector<float> rgbHigh;
-        const double meanLow =
-            renderAndCheckFinite(cornellRes, cornell.ActiveCamera(), rrLow, 16u, &integ, &rgbLow);
-        const double meanHigh =
-            renderAndCheckFinite(cornellRes, cornell.ActiveCamera(), rrHigh, 16u, &integ, &rgbHigh);
+        const double meanLow = RenderWithIntegratorCheckFinite(cornellRes, cornell.ActiveCamera(),
+                                                               rrLow, 16u, &integ, &rgbLow);
+        const double meanHigh = RenderWithIntegratorCheckFinite(cornellRes, cornell.ActiveCamera(),
+                                                                rrHigh, 16u, &integ, &rgbHigh);
         const double relDiff = std::fabs(meanLow - meanHigh) / std::max(meanHigh, 1e-4);
         TEST_ASSERT(meanLow > 0.05 && meanHigh > 0.05 && relDiff < 0.25,
                     "rrStartDepth=1 vs rrStartDepth=8 unbiased mean luminance oracle failed");
@@ -7838,10 +7172,10 @@ bool TestP43CliFlagsAndAovRenderOracle() {
         std::vector<float> rgbWide;
         std::vector<float> rgbTele;
         const double meanWide =
-            renderAndCheckFinite(cornellRes, camWide, fovSet, 4u, &integ, &rgbWide);
+            RenderWithIntegratorCheckFinite(cornellRes, camWide, fovSet, 4u, &integ, &rgbWide);
         const double meanTele =
-            renderAndCheckFinite(cornellRes, camTele, fovSet, 4u, &integ, &rgbTele);
-        const double fovRmse = computeRgbRmse(rgbWide, rgbTele);
+            RenderWithIntegratorCheckFinite(cornellRes, camTele, fovSet, 4u, &integ, &rgbTele);
+        const double fovRmse = ComputeImageRmseDouble(rgbWide, rgbTele);
         TEST_ASSERT(meanWide > 0.05 && meanTele > 0.05 && fovRmse > 0.05,
                     "focalLengthMm 24mm vs 85mm failed to produce distinct framing");
     }
@@ -7864,12 +7198,12 @@ bool TestP43CliFlagsAndAovRenderOracle() {
 
         std::vector<float> rgbLow;
         std::vector<float> rgbHigh;
-        const double meanLow =
-            renderAndCheckFinite(mlRes, manyLights.ActiveCamera(), rsLow, 4u, &integ, &rgbLow);
-        const double meanHigh =
-            renderAndCheckFinite(mlRes, manyLights.ActiveCamera(), rsHigh, 4u, &integ, &rgbHigh);
+        const double meanLow = RenderWithIntegratorCheckFinite(mlRes, manyLights.ActiveCamera(),
+                                                               rsLow, 4u, &integ, &rgbLow);
+        const double meanHigh = RenderWithIntegratorCheckFinite(mlRes, manyLights.ActiveCamera(),
+                                                                rsHigh, 4u, &integ, &rgbHigh);
         const double relMeanDiff = std::fabs(meanLow - meanHigh) / std::max(meanHigh, 1e-4);
-        const double diffRmse = computeRgbRmse(rgbLow, rgbHigh);
+        const double diffRmse = ComputeImageRmseDouble(rgbLow, rgbHigh);
         TEST_ASSERT(meanLow > 0.05 && meanHigh > 0.05 && relMeanDiff < 0.35 && diffRmse > 1e-3,
                     "restirCandidates/restirSpatialSamples on many_lights oracle failed");
     }
@@ -7908,10 +7242,10 @@ bool TestP43CliFlagsAndAovRenderOracle() {
         std::vector<float> rgbRot0;
         std::vector<float> rgbRot36;
         const double mean0 =
-            renderAndCheckFinite(bokehRes, camRot0, bokehSet, 32u, &integ, &rgbRot0);
+            RenderWithIntegratorCheckFinite(bokehRes, camRot0, bokehSet, 32u, &integ, &rgbRot0);
         const double mean36 =
-            renderAndCheckFinite(bokehRes, camRot36, bokehSet, 32u, &integ, &rgbRot36);
-        const double bokehRmse = computeRgbRmse(rgbRot0, rgbRot36);
+            RenderWithIntegratorCheckFinite(bokehRes, camRot36, bokehSet, 32u, &integ, &rgbRot36);
+        const double bokehRmse = ComputeImageRmseDouble(rgbRot0, rgbRot36);
         const double relEnergyDiff = std::fabs(mean0 - mean36) / std::max(mean0, 1e-4);
         TEST_ASSERT(mean0 > 0.05 && mean36 > 0.05 && relEnergyDiff < 0.15 && bokehRmse > 0.05,
                     "apertureRotation 0 vs 36 deg failed to rotate 5-blade polygonal bokeh");
@@ -7928,34 +7262,6 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
     constexpr uint32_t kH = 64u;
     constexpr size_t kPix = static_cast<size_t>(kW) * kH;
 
-    auto renderAndCheckFinite =
-        [&](const SceneResource& res, const CameraParams& cam, const RenderSettings& settings,
-            uint32_t spp, WavefrontIntegrator* outInteg, std::vector<float>* outRgb) -> double {
-        outInteg->ResetFilm();
-        outInteg->ClearRestirHistory();
-        outInteg->RenderSamples(res, cam, settings, spp);
-        outInteg->ResolveAOVs();
-        outRgb->resize(kPix * 3u, 0.0f);
-        outInteg->Film().linearColor.Download(outRgb->data(), kPix * 3u);
-        double lumSum = 0.0;
-        for (size_t i = 0u; i < kPix; ++i) {
-            const Vec3f c((*outRgb)[i * 3u + 0u], (*outRgb)[i * 3u + 1u], (*outRgb)[i * 3u + 2u]);
-            if (!IsFinite(c)) return -1.0;
-            lumSum += static_cast<double>(Luminance(c));
-        }
-        return lumSum / static_cast<double>(kPix);
-    };
-
-    auto computeRgbRmse = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
-        if (a.size() != b.size() || a.empty()) return 1e9;
-        double sq = 0.0;
-        for (size_t i = 0u; i < a.size(); ++i) {
-            const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
-            sq += d * d;
-        }
-        return std::sqrt(sq / static_cast<double>(a.size()));
-    };
-
     WavefrontIntegrator integ;
     integ.Initialize(kW, kH);
 
@@ -7968,8 +7274,8 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
     cornellRes.Build(cornell, 0u, "", RayTraceBackend::kAuto);
 
     std::vector<float> rgbBase;
-    const double meanBase =
-        renderAndCheckFinite(cornellRes, cornell.ActiveCamera(), baseSet, 4u, &integ, &rgbBase);
+    const double meanBase = RenderWithIntegratorCheckFinite(cornellRes, cornell.ActiveCamera(),
+                                                            baseSet, 4u, &integ, &rgbBase);
     TEST_ASSERT(meanBase > 0.05, "Cornell baseline render mean luminance too low");
 
     Denoiser denoiser(DenoiserBackendPref::kAuto, cornellRes.Optix().SharedContext());
@@ -8108,13 +7414,13 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
     {
         cornell.materials[0].albedo = Vec3f(0.10f, 0.15f, 0.85f);
         cornellRes.UpdateMaterials(cornell);
-        meanMat =
-            renderAndCheckFinite(cornellRes, cornell.ActiveCamera(), baseSet, 4u, &integ, &rgbMat);
+        meanMat = RenderWithIntegratorCheckFinite(cornellRes, cornell.ActiveCamera(), baseSet, 4u,
+                                                  &integ, &rgbMat);
         PixelProbeResult probeMat;
         TEST_ASSERT(integ.ProbeFilmPixel(kW / 2u, kH / 2u, false, &probeMat) && probeMat.valid &&
                         probeMat.hasHit,
                     "ProbeFilmPixel failed after UpdateMaterials");
-        const double matRmse = computeRgbRmse(rgbBase, rgbMat);
+        const double matRmse = ComputeImageRmseDouble(rgbBase, rgbMat);
         const float albDiff = Length(probeMat.albedo - probeBase.albedo);
         TEST_ASSERT(meanMat > 0.02 && matRmse > 0.05 && albDiff > 0.2f,
                     "UpdateMaterials without Build did not measurably change material shading");
@@ -8128,8 +7434,8 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
         cornellRes.UpdateLights(cornell);
 
         std::vector<float> rgb4x;
-        const double mean4x =
-            renderAndCheckFinite(cornellRes, cornell.ActiveCamera(), baseSet, 4u, &integ, &rgb4x);
+        const double mean4x = RenderWithIntegratorCheckFinite(cornellRes, cornell.ActiveCamera(),
+                                                              baseSet, 4u, &integ, &rgb4x);
         const double scaleRatio = mean4x / std::max(meanMat, 1e-5);
         TEST_ASSERT(std::fabs(scaleRatio - 4.0) < 0.05,
                     "UpdateLights 4x area light scale failed to scale radiance proportionally");
@@ -8144,8 +7450,8 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
                     "UpdateLights did not upload added punctual light");
 
         std::vector<float> rgbPoint;
-        const double meanPoint = renderAndCheckFinite(cornellRes, cornell.ActiveCamera(), baseSet,
-                                                      4u, &integ, &rgbPoint);
+        const double meanPoint = RenderWithIntegratorCheckFinite(cornellRes, cornell.ActiveCamera(),
+                                                                 baseSet, 4u, &integ, &rgbPoint);
         TEST_ASSERT(meanPoint > mean4x * 1.15,
                     "UpdateLights punctual light addition did not increase scene brightness");
 
@@ -8156,8 +7462,8 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
             emitRes.Build(emitSc, 0u, "", be);
 
             std::vector<float> rgbPre;
-            const double meanPre =
-                renderAndCheckFinite(emitRes, emitSc.ActiveCamera(), baseSet, 2u, &integ, &rgbPre);
+            const double meanPre = RenderWithIntegratorCheckFinite(emitRes, emitSc.ActiveCamera(),
+                                                                   baseSet, 2u, &integ, &rgbPre);
             TEST_ASSERT(meanPre > 0.05, "Cornell pre-edit brightness too low");
 
             ClearMaterialAreaLights(&emitSc, 3u);
@@ -8171,8 +7477,8 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
                         "Disabling Cornell ceiling light left stale area lights");
 
             std::vector<float> rgbOff;
-            const double meanOff =
-                renderAndCheckFinite(emitRes, emitSc.ActiveCamera(), baseSet, 2u, &integ, &rgbOff);
+            const double meanOff = RenderWithIntegratorCheckFinite(emitRes, emitSc.ActiveCamera(),
+                                                                   baseSet, 2u, &integ, &rgbOff);
             TEST_ASSERT(meanOff >= 0.0 && meanOff < 1e-4,
                         "Disabling Cornell ceiling light failed to drop brightness to zero");
 
@@ -8187,8 +7493,8 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
                         "Enabling matte emission did not populate areaLights / LightBVH");
 
             std::vector<float> rgbOn;
-            const double meanOn =
-                renderAndCheckFinite(emitRes, emitSc.ActiveCamera(), baseSet, 2u, &integ, &rgbOn);
+            const double meanOn = RenderWithIntegratorCheckFinite(emitRes, emitSc.ActiveCamera(),
+                                                                  baseSet, 2u, &integ, &rgbOn);
             PixelProbeResult probeOn{};
             TEST_ASSERT(integ.ProbeFilmPixel(kW / 2u, kH / 2u, false, &probeOn) && probeOn.valid &&
                             probeOn.hasHit,
@@ -8217,8 +7523,8 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
         skyRes.Build(skySc, 0u, "", RayTraceBackend::kAuto);
 
         std::vector<float> rgbDark;
-        const double meanDark =
-            renderAndCheckFinite(skyRes, skySc.ActiveCamera(), baseSet, 4u, &integ, &rgbDark);
+        const double meanDark = RenderWithIntegratorCheckFinite(skyRes, skySc.ActiveCamera(),
+                                                                baseSet, 4u, &integ, &rgbDark);
         PixelProbeResult probeDark;
         TEST_ASSERT(integ.ProbeFilmPixel(kW / 2u, 4u, false, &probeDark) && probeDark.valid &&
                         !probeDark.hasHit && probeDark.luminance < 1e-5f && meanDark < 1e-5,
@@ -8232,8 +7538,8 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
                     "UpdateEnvironmentAndSky failed to activate physical sky and sun disk");
 
         std::vector<float> rgbSky45;
-        const double meanSky45 =
-            renderAndCheckFinite(skyRes, skySc.ActiveCamera(), baseSet, 4u, &integ, &rgbSky45);
+        const double meanSky45 = RenderWithIntegratorCheckFinite(skyRes, skySc.ActiveCamera(),
+                                                                 baseSet, 4u, &integ, &rgbSky45);
         PixelProbeResult probeSky45;
         TEST_ASSERT(integ.ProbeFilmPixel(kW / 2u, 4u, false, &probeSky45) && probeSky45.valid &&
                         !probeSky45.hasHit && probeSky45.luminance > 0.1f && meanSky45 > 0.1,
@@ -8243,13 +7549,13 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
         skyRes.UpdateEnvironmentAndSky(skySc);
 
         std::vector<float> rgbSky5;
-        const double meanSky5 =
-            renderAndCheckFinite(skyRes, skySc.ActiveCamera(), baseSet, 4u, &integ, &rgbSky5);
+        const double meanSky5 = RenderWithIntegratorCheckFinite(skyRes, skySc.ActiveCamera(),
+                                                                baseSet, 4u, &integ, &rgbSky5);
         PixelProbeResult probeSky5;
         TEST_ASSERT(integ.ProbeFilmPixel(kW / 2u, 4u, false, &probeSky5) && probeSky5.valid &&
                         !probeSky5.hasHit,
                     "ProbeFilmPixel failed on low-elevation sky");
-        const double skyRmse = computeRgbRmse(rgbSky45, rgbSky5);
+        const double skyRmse = ComputeImageRmseDouble(rgbSky45, rgbSky5);
         const float skyPixelDiff = Length(probeSky45.linearRgb - probeSky5.linearRgb);
         TEST_ASSERT(
             meanSky5 > 0.02 && skyRmse > 0.05 && skyPixelDiff > 0.1f,
@@ -8266,8 +7572,8 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
         fogSet.targetSpp = 8u;
 
         std::vector<float> rgbNoFog;
-        const double meanNoFog =
-            renderAndCheckFinite(fogRes, fogSc.ActiveCamera(), fogSet, 8u, &integ, &rgbNoFog);
+        const double meanNoFog = RenderWithIntegratorCheckFinite(fogRes, fogSc.ActiveCamera(),
+                                                                 fogSet, 8u, &integ, &rgbNoFog);
 
         fogSc.media.push_back(MakeHomogeneousMedium(Vec3f(0.12f, 0.12f, 0.12f),
                                                     Vec3f(0.55f, 0.55f, 0.55f), 0.0f, kInfinity));
@@ -8276,9 +7582,9 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
                     "UpdateMedia failed to enable homogeneous fog medium");
 
         std::vector<float> rgbFog;
-        const double meanFog =
-            renderAndCheckFinite(fogRes, fogSc.ActiveCamera(), fogSet, 8u, &integ, &rgbFog);
-        const double fogRmse = computeRgbRmse(rgbNoFog, rgbFog);
+        const double meanFog = RenderWithIntegratorCheckFinite(fogRes, fogSc.ActiveCamera(), fogSet,
+                                                               8u, &integ, &rgbFog);
+        const double fogRmse = ComputeImageRmseDouble(rgbNoFog, rgbFog);
         const double relFogDiff = std::fabs(meanFog - meanNoFog) / std::max(meanNoFog, 1e-4);
         TEST_ASSERT(meanFog > 0.01 && fogRmse > 0.05 && relFogDiff > 0.05,
                     "UpdateMedia homogeneous fog failed to change scene transmittance/radiance");
@@ -8300,8 +7606,8 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
                         volRes.MediumCount() == 4u,
                     "Adding unbounded fog corrupted kVolumes bounded homogeneous medium");
         std::vector<float> rgbVolFog;
-        const double meanVolFog =
-            renderAndCheckFinite(volRes, volSc.ActiveCamera(), baseSet, 2u, &integ, &rgbVolFog);
+        const double meanVolFog = RenderWithIntegratorCheckFinite(volRes, volSc.ActiveCamera(),
+                                                                  baseSet, 2u, &integ, &rgbVolFog);
         TEST_ASSERT(meanVolFog > 0.01, "kVolumes with added global fog failed finite render check");
 
         ApplyGlobalFogEdit(&volSc, 0.0f, 0.2f, PhaseFunctionType::kHenyeyGreenstein);

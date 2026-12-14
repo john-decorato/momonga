@@ -29,13 +29,6 @@ float ChromaSpread(const pbrt::Vec3f& c) {
     return hi - lo;
 }
 
-bool WriteTextFile(const std::string& path, const std::string& content) {
-    std::ofstream ofs(path, std::ios::binary);
-    if (!ofs) return false;
-    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-    return ofs.good();
-}
-
 } // namespace
 
 bool TestP42ColorSpacesGradingAndOcioHost() {

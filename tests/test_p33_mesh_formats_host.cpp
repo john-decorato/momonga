@@ -29,42 +29,12 @@ namespace {
 using namespace pbrt;
 namespace fs = std::filesystem;
 
-struct TempDirGuard {
-    fs::path dir;
-    explicit TempDirGuard(fs::path p) : dir(std::move(p)) {
-        std::error_code ec;
-        fs::remove_all(dir, ec);
-        fs::create_directories(dir, ec);
-    }
-    ~TempDirGuard() {
-        std::error_code ec;
-        fs::remove_all(dir, ec);
-    }
-    TempDirGuard(const TempDirGuard&) = delete;
-    TempDirGuard& operator=(const TempDirGuard&) = delete;
-};
-
 fs::path GetTempTestRoot(const char* suffix) {
 #ifdef PBRT_SOURCE_DIR
     return fs::path(PBRT_SOURCE_DIR) / "build" / (std::string("p33_test_mesh_") + suffix);
 #else
     return fs::path("build") / (std::string("p33_test_mesh_") + suffix);
 #endif
-}
-
-bool WriteTextFile(const fs::path& p, const std::string& content) {
-    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-    if (!ofs) return false;
-    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-    return ofs.good();
-}
-
-bool WriteBinaryBytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
-    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-    if (!ofs) return false;
-    ofs.write(reinterpret_cast<const char*>(bytes.data()),
-              static_cast<std::streamsize>(bytes.size()));
-    return ofs.good();
 }
 
 struct Rgba8 {
@@ -91,13 +61,7 @@ bool WriteTgaRgba(const fs::path& p, uint16_t width, uint16_t height,
         bytes[18u + i * 4u + 2u] = pixels[i].r;
         bytes[18u + i * 4u + 3u] = pixels[i].a;
     }
-    return WriteBinaryBytes(p, bytes);
-}
-
-bool UvNear(const Vec2f& a, const Vec2f& b, float tol = 1e-4f) {
-    const float dx = a.x - b.x;
-    const float dy = a.y - b.y;
-    return (dx * dx + dy * dy) <= tol * tol;
+    return WriteBinaryFile(p, bytes);
 }
 
 bool RunObjMtlAllMapsTexOptsAndDisplacement() {
@@ -478,11 +442,11 @@ bool RunPlyParityFormats() {
         const TriGeom& g = plyScene.mesh.geom[t];
         const TriShading& s = plyScene.mesh.shading[t];
         Vec2f expUv(0.0f);
-        TEST_ASSERT(expectedUvForCornerPos(g.v0, &expUv) && UvNear(s.uv0, expUv),
+        TEST_ASSERT(expectedUvForCornerPos(g.v0, &expUv) && NearVec2(s.uv0, expUv),
                     "quad sub-tri v0 UV mismatch");
-        TEST_ASSERT(expectedUvForCornerPos(g.v1, &expUv) && UvNear(s.uv1, expUv),
+        TEST_ASSERT(expectedUvForCornerPos(g.v1, &expUv) && NearVec2(s.uv1, expUv),
                     "quad sub-tri v1 UV mismatch");
-        TEST_ASSERT(expectedUvForCornerPos(g.v2, &expUv) && UvNear(s.uv2, expUv),
+        TEST_ASSERT(expectedUvForCornerPos(g.v2, &expUv) && NearVec2(s.uv2, expUv),
                     "quad sub-tri v2 UV mismatch");
     }
     TEST_ASSERT(std::fabs(plyScene.mesh.shading[2].uv0.x - 0.1f) < 1e-4f &&
@@ -845,7 +809,7 @@ bool RunStlBinaryWithSolidHeaderAndAscii() {
     pushTri(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
     pushTri(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f, 0.0f);
     TEST_ASSERT(binBytes.size() == 84u + 50u * 2u, "binary STL test payload size check");
-    TEST_ASSERT(WriteBinaryBytes(dir / "solid_bin.stl", binBytes), "write solid_bin.stl");
+    TEST_ASSERT(WriteBinaryFile(dir / "solid_bin.stl", binBytes), "write solid_bin.stl");
 
     SceneData binScene;
     TEST_ASSERT(LoadStlScene((dir / "solid_bin.stl").string(), &binScene),
