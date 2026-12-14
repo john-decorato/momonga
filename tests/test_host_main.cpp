@@ -55,6 +55,8 @@ int main(int argc, char** argv) {
     runner.Run("TestP22Slice2HairBsdfOracle", TestP22Slice2HairBsdfOracle);
     runner.Run("TestP22Slice3LayeredBsdfOracle", TestP22Slice3LayeredBsdfOracle);
     runner.Run("TestP22Slice4SssOracle", TestP22Slice4SssOracle);
+    runner.Run("TestSurfaceClosureParityOracle", TestSurfaceClosureParityOracle);
+    runner.Run("TestSurfaceClosureSpectralOracle", TestSurfaceClosureSpectralOracle);
 
     return runner.PrintSummaryAndExitCode();
 }

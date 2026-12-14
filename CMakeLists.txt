@@ -656,6 +656,7 @@ pbrt_configure_target(momonga)
 # ---------------------------------------------------------------------------
 add_library(test_host_lib STATIC
     tests/test_bsdf_host.cpp
+    tests/test_closure_host.cpp
     tests/test_math_loaders_host.cpp
     tests/test_p33_gltf_host.cpp
     tests/test_p33_pbrt_host.cpp
