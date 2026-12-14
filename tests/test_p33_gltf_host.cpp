@@ -34,19 +34,9 @@ namespace {
 
 using namespace pbrt;
 
-struct TempDirGuard {
-    std::filesystem::path dir;
-    explicit TempDirGuard(std::string name) {
-        dir = std::filesystem::path(PBRT_SOURCE_DIR) / "build" / std::move(name);
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-        std::filesystem::create_directories(dir, ec);
-    }
-    ~TempDirGuard() {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-    }
-};
+std::filesystem::path GltfTempDir(const char* name) {
+    return std::filesystem::path(PBRT_SOURCE_DIR) / "build" / name;
+}
 
 std::string EncodeBase64(const uint8_t* data, size_t size) {
     static constexpr char kAlphabet[] =
@@ -116,17 +106,6 @@ std::vector<uint8_t> BuildMinimalKtx2Rgba8(uint32_t w, uint32_t h, const std::ve
     return ktx;
 }
 
-bool WriteBinaryFile(const std::filesystem::path& p, const uint8_t* data, size_t size) {
-    std::ofstream ofs(p, std::ios::binary);
-    if (!ofs.is_open()) return false;
-    ofs.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
-    return ofs.good();
-}
-
-bool WriteTextFile(const std::filesystem::path& p, const std::string& text) {
-    return WriteBinaryFile(p, reinterpret_cast<const uint8_t*>(text.data()), text.size());
-}
-
 bool WriteGlbFile(const std::filesystem::path& p, const std::string& rawJson,
                   const std::vector<uint8_t>& rawBin) {
     std::string json = rawJson;
@@ -175,12 +154,8 @@ void AppendBytesAligned4(std::vector<uint8_t>* buf, const void* src, size_t size
     buf->insert(buf->end(), p, p + size);
 }
 
-bool NearF(float a, float b, float tol = 1e-3f) {
-    return std::fabs(a - b) <= tol;
-}
-
 bool VerifyDracoGlbParity() {
-    TempDirGuard tmp("p33_test_gltf_draco");
+    TempDirGuard tmp(GltfTempDir("p33_test_gltf_draco"));
     const std::filesystem::path glbPath = tmp.dir / "draco_quad.glb";
 
     const float posData[12] = {
@@ -285,16 +260,16 @@ bool VerifyDracoGlbParity() {
         bounds.Expand(tg.v1);
         bounds.Expand(tg.v2);
     }
-    TEST_ASSERT(NearF(bounds.pMin.x, 0.0f) && NearF(bounds.pMax.x, 2.0f) &&
-                    NearF(bounds.pMin.y, 0.0f) && NearF(bounds.pMax.y, 3.0f),
+    TEST_ASSERT(Near(bounds.pMin.x, 0.0f) && Near(bounds.pMax.x, 2.0f) &&
+                    Near(bounds.pMin.y, 0.0f) && Near(bounds.pMax.y, 3.0f),
                 "Draco GLB decoded bounds mismatch");
-    TEST_ASSERT(NearF(scene.mesh.shading[0].n0.z, 1.0f), "Draco normal mismatch");
+    TEST_ASSERT(Near(scene.mesh.shading[0].n0.z, 1.0f), "Draco normal mismatch");
 
     const TriVertexExtra& ve0 = scene.mesh.vertexExtra[0];
     TEST_ASSERT((ve0.extraFlags & kTriExtraTangents) != 0u &&
                     (ve0.extraFlags & kTriExtraUv1) != 0u && (ve0.extraFlags & kTriExtraVcol) != 0u,
                 "Draco decoded extraFlags missing tangent/uv1/vcol");
-    TEST_ASSERT(NearF(ve0.tangent0.w, -1.0f), "Draco tangent sign mismatch");
+    TEST_ASSERT(Near(ve0.tangent0.w, -1.0f), "Draco tangent sign mismatch");
     bool foundCornerVcol = false;
     for (size_t ti = 0; ti < scene.mesh.geom.size(); ++ti) {
         const TriGeom& g = scene.mesh.geom[ti];
@@ -303,8 +278,8 @@ bool VerifyDracoGlbParity() {
         const Vec2f uv1s[3] = {ve.uv1_0, ve.uv1_1, ve.uv1_2};
         const uint32_t vcols[3] = {ve.vcol0, ve.vcol1, ve.vcol2};
         for (int c = 0; c < 3; ++c) {
-            if (NearF(pts[c].x, 2.0f) && NearF(pts[c].y, 3.0f)) {
-                TEST_ASSERT(NearF(uv1s[c].x, 0.75f) && NearF(uv1s[c].y, 1.0f),
+            if (Near(pts[c].x, 2.0f) && Near(pts[c].y, 3.0f)) {
+                TEST_ASSERT(Near(uv1s[c].x, 0.75f) && Near(uv1s[c].y, 1.0f),
                             "Draco corner UV1 mismatch");
                 const uint32_t r = vcols[c] & 0xFFu;
                 const uint32_t b = (vcols[c] >> 16u) & 0xFFu;
@@ -318,7 +293,7 @@ bool VerifyDracoGlbParity() {
 }
 
 bool VerifyMeshoptGlbParity() {
-    TempDirGuard tmp("p33_test_gltf_meshopt");
+    TempDirGuard tmp(GltfTempDir("p33_test_gltf_meshopt"));
     const std::filesystem::path glbPath = tmp.dir / "meshopt.glb";
 
     const float pos[12] = {
@@ -409,16 +384,16 @@ bool VerifyMeshoptGlbParity() {
         bounds.Expand(tg.v1);
         bounds.Expand(tg.v2);
     }
-    TEST_ASSERT(NearF(bounds.pMin.x, -1.0f) && NearF(bounds.pMax.x, 1.0f) &&
-                    NearF(bounds.pMin.y, 0.0f) && NearF(bounds.pMax.y, 2.0f),
+    TEST_ASSERT(Near(bounds.pMin.x, -1.0f) && Near(bounds.pMax.x, 1.0f) &&
+                    Near(bounds.pMin.y, 0.0f) && Near(bounds.pMax.y, 2.0f),
                 "Meshopt GLB decoded positions mismatch");
-    TEST_ASSERT(NearF(scene.mesh.shading[0].n0.z, 1.0f, 2e-2f),
+    TEST_ASSERT(Near(scene.mesh.shading[0].n0.z, 1.0f, 2e-2f),
                 "Meshopt octahedral normal filter decode mismatch");
     return true;
 }
 
 bool VerifyDataUriWebpKtx2Textures() {
-    TempDirGuard tmp("p33_test_gltf_tex");
+    TempDirGuard tmp(GltfTempDir("p33_test_gltf_tex"));
 
     const std::vector<uint8_t> pngPx = {
         255u, 0u, 0u, 255u, 0u, 255u, 0u, 255u, 0u, 0u, 255u, 255u, 255u, 255u, 0u, 255u,
@@ -507,13 +482,13 @@ bool VerifyDataUriWebpKtx2Textures() {
 
     const HostTexture& tKtx2 = scene.textures[static_cast<size_t>(mKtx2.albedoTexId)];
     TEST_ASSERT(tKtx2.width == 2u && tKtx2.height == 1u &&
-                    NearF(tKtx2.FetchLinearTexel(1u, 0u).x, SRGBToLinear(250.0f / 255.0f), 1e-2f),
+                    Near(tKtx2.FetchLinearTexel(1u, 0u).x, SRGBToLinear(250.0f / 255.0f), 1e-2f),
                 "KHR_texture_basisu decoded texel mismatch");
     return true;
 }
 
 bool VerifyPerTextureUv1AndTransforms() {
-    TempDirGuard tmp("p33_test_gltf_uv1");
+    TempDirGuard tmp(GltfTempDir("p33_test_gltf_uv1"));
     const std::filesystem::path glbPath = tmp.dir / "uv1_transforms.glb";
 
     const std::vector<uint8_t> quadPng = EncodeRgbaPng(2, 2,
@@ -640,12 +615,11 @@ bool VerifyPerTextureUv1AndTransforms() {
     TEST_ASSERT(LoadGltfScene(glbPath.string(), &scene), "LoadGltfScene failed on uv1_transforms");
     TEST_ASSERT(scene.mesh.shading.size() == 1u && scene.mesh.vertexExtra.size() == 1u,
                 "Expected 1 triangle with vertexExtra");
-    TEST_ASSERT(NearF(scene.mesh.shading[0].uv0.x, 0.1f) &&
-                    NearF(scene.mesh.shading[0].uv0.y, 0.1f),
+    TEST_ASSERT(Near(scene.mesh.shading[0].uv0.x, 0.1f) && Near(scene.mesh.shading[0].uv0.y, 0.1f),
                 "Raw TEXCOORD_0 should remain untransformed in TriShading");
     TEST_ASSERT((scene.mesh.vertexExtra[0].extraFlags & kTriExtraUv1) != 0u &&
-                    NearF(scene.mesh.vertexExtra[0].uv1_0.x, 0.8f) &&
-                    NearF(scene.mesh.vertexExtra[0].uv1_0.y, 0.8f),
+                    Near(scene.mesh.vertexExtra[0].uv1_0.x, 0.8f) &&
+                    Near(scene.mesh.vertexExtra[0].uv1_0.y, 0.8f),
                 "Raw TEXCOORD_1 missing or altered in TriVertexExtra");
 
     CompiledProceduralGraphs compiled;
@@ -677,18 +651,18 @@ bool VerifyPerTextureUv1AndTransforms() {
 
     TEST_ASSERT(albVal.y > 0.95f && albVal.x < 0.05f,
                 "kAlbedo with KHR_texture_transform on UV0 sampled wrong quadrant");
-    TEST_ASSERT(NearF(opVal.x, 220.0f / 255.0f, 2e-2f),
+    TEST_ASSERT(Near(opVal.x, 220.0f / 255.0f, 2e-2f),
                 "kOpacity with kProcGraphFlagOpacityAlphaW mismatch");
-    TEST_ASSERT(NearF(roughVal.x, 64.0f / 255.0f, 2e-2f),
+    TEST_ASSERT(Near(roughVal.x, 64.0f / 255.0f, 2e-2f),
                 "kRoughness with KHR_texture_transform on UV1 sampled wrong quadrant");
-    TEST_ASSERT(NearF(metalVal.x, 1.0f, 2e-2f),
+    TEST_ASSERT(Near(metalVal.x, 1.0f, 2e-2f),
                 "kMetallic with KHR_texture_transform on UV1 sampled wrong quadrant");
-    TEST_ASSERT(NearF(ccVal.x, 0.0f, 2e-2f), "kClearcoat on UV1 without transform mismatch");
+    TEST_ASSERT(Near(ccVal.x, 0.0f, 2e-2f), "kClearcoat on UV1 without transform mismatch");
     return true;
 }
 
 bool VerifyColor0AndAlphaMaskBlend() {
-    TempDirGuard tmp("p33_test_gltf_vcol");
+    TempDirGuard tmp(GltfTempDir("p33_test_gltf_vcol"));
     const std::filesystem::path glbPath = tmp.dir / "vcol.glb";
 
     struct VColVert {
@@ -757,13 +731,13 @@ bool VerifyColor0AndAlphaMaskBlend() {
                 "Packed COLOR_0 RGBA8 mismatch on surviving triangle");
 
     const uint32_t blendMatId = scene.mesh.shading[1].matId;
-    TEST_ASSERT(NearF(scene.materials[blendMatId].opacity, 0.4f, 1e-2f),
+    TEST_ASSERT(Near(scene.materials[blendMatId].opacity, 0.4f, 1e-2f),
                 "COLOR_0 alpha not folded into alphaMode BLEND opacity");
     return true;
 }
 
 bool VerifyMaterialsExtensionsPrecedenceVariants() {
-    TempDirGuard tmp("p33_test_gltf_mats");
+    TempDirGuard tmp(GltfTempDir("p33_test_gltf_mats"));
     const std::filesystem::path glbPath = tmp.dir / "mats.glb";
 
     const std::vector<uint8_t> sgPng = EncodeRgbaPng(1, 1, {128u, 64u, 255u, 64u});
@@ -892,18 +866,18 @@ bool VerifyMaterialsExtensionsPrecedenceVariants() {
 
     const uint32_t mSgId = dayScene.mesh.shading[0].matId;
     const GpuMaterial& mSg = dayScene.materials[mSgId];
-    TEST_ASSERT(NearF(mSg.albedo.x, 0.9f) && NearF(mSg.albedo.y, 0.2f) && NearF(mSg.albedo.z, 0.1f),
+    TEST_ASSERT(Near(mSg.albedo.x, 0.9f) && Near(mSg.albedo.y, 0.2f) && Near(mSg.albedo.z, 0.1f),
                 "pbrSpecularGlossiness precedence over pbrMetallicRoughness failed");
     TEST_ASSERT(mSg.specularTexId >= 0 && (mSg.flags & kMatFlagHasExt) != 0u,
                 "SpecGloss missing specularTexId or GpuMaterialExt");
     const GpuMaterialExt& mSgExt = dayScene.materialExt[mSgId];
     TEST_ASSERT(mSgExt.roughnessUTexId >= 0 && mSgExt.roughnessVTexId == mSgExt.roughnessUTexId &&
-                    NearF(mSg.roughness, 1.0f),
+                    Near(mSg.roughness, 1.0f),
                 "SpecGloss did not wire derived roughnessUTexId/roughnessVTexId with factor=1");
     const float expectedRough = 1.0f - 0.8f * (64.0f / 255.0f);
     const Vec4f rTexel =
         dayScene.textures[static_cast<size_t>(mSgExt.roughnessUTexId)].FetchLinearTexel(0u, 0u);
-    TEST_ASSERT(NearF(rTexel.y, expectedRough, 1e-2f),
+    TEST_ASSERT(Near(rTexel.y, expectedRough, 1e-2f),
                 "SpecGloss derived roughness texture value mismatch");
 
     const uint32_t mLayId = dayScene.mesh.shading[1].matId;
@@ -912,25 +886,25 @@ bool VerifyMaterialsExtensionsPrecedenceVariants() {
                 "Layered transmissive material must remain kPrincipled");
     TEST_ASSERT((mLay.flags & kMatFlagHasExt) != 0u, "Layered material missing kMatFlagHasExt");
     const GpuMaterialExt& mLayExt = dayScene.materialExt[mLayId];
-    TEST_ASSERT(NearF(mLayExt.transmissionWeight, 0.6f) && mLayExt.transmissionTexId >= 0,
+    TEST_ASSERT(Near(mLayExt.transmissionWeight, 0.6f) && mLayExt.transmissionTexId >= 0,
                 "Transmission weight/texture missing on layered material");
-    TEST_ASSERT(mLayExt.occlusionTexId >= 0 && NearF(mLayExt.occlusionStrength, 0.65f),
+    TEST_ASSERT(mLayExt.occlusionTexId >= 0 && Near(mLayExt.occlusionStrength, 0.65f),
                 "occlusionTexture/occlusionStrength mismatch");
     TEST_ASSERT(mLayExt.coatTexId >= 0 && mLayExt.coatRoughTexId >= 0 &&
-                    mLayExt.coatNormalTexId >= 0 && NearF(mLayExt.coatNormalScale, 0.4f),
+                    mLayExt.coatNormalTexId >= 0 && Near(mLayExt.coatNormalScale, 0.4f),
                 "Clearcoat extension textures/scale missing");
     TEST_ASSERT(mLayExt.sheenColorTexId >= 0 && mLayExt.sheenRoughTexId >= 0 &&
-                    NearF(mLay.sheenRoughness, 0.55f),
+                    Near(mLay.sheenRoughness, 0.55f),
                 "Sheen extension textures/roughness missing");
     TEST_ASSERT(mLayExt.iridescenceTexId >= 0 && mLayExt.iridescenceThickTexId >= 0 &&
-                    NearF(mLayExt.iridescenceThicknessMinNm, 150.0f) &&
-                    NearF(mLay.iridescenceThicknessNm, 550.0f),
+                    Near(mLayExt.iridescenceThicknessMinNm, 150.0f) &&
+                    Near(mLay.iridescenceThicknessNm, 550.0f),
                 "Iridescence extension textures/thicknessMin/Max missing");
-    TEST_ASSERT(mLayExt.anisotropyTexId >= 0 && NearF(mLayExt.anisotropyRotation, 0.7f),
+    TEST_ASSERT(mLayExt.anisotropyTexId >= 0 && Near(mLayExt.anisotropyRotation, 0.7f),
                 "Anisotropy texture/rotation missing");
     TEST_ASSERT(mLay.specularTexId >= 0 && mLayExt.specularFactorTexId >= 0,
                 "Specular color/factor textures missing");
-    TEST_ASSERT(NearF(mLay.layerThickness, 2.0f) && mLayExt.thicknessTexId >= 0,
+    TEST_ASSERT(Near(mLay.layerThickness, 2.0f) && mLayExt.thicknessTexId >= 0,
                 "Volume thickness/texture missing");
 
     const uint32_t mUnlitId = dayScene.mesh.shading[2].matId;
@@ -945,9 +919,9 @@ bool VerifyMaterialsExtensionsPrecedenceVariants() {
     TEST_ASSERT((dayScene.materials[mDiffTrId].flags & kMatFlagHasExt) != 0u,
                 "Diffuse transmission material missing ext");
     const GpuMaterialExt& mDtExt = dayScene.materialExt[mDiffTrId];
-    TEST_ASSERT(NearF(mDtExt.diffuseTransmissionWeight, 0.45f) &&
-                    NearF(mDtExt.diffuseTransmissionColor.x, 0.3f) &&
-                    NearF(mDtExt.diffuseTransmissionColor.z, 0.9f) &&
+    TEST_ASSERT(Near(mDtExt.diffuseTransmissionWeight, 0.45f) &&
+                    Near(mDtExt.diffuseTransmissionColor.x, 0.3f) &&
+                    Near(mDtExt.diffuseTransmissionColor.z, 0.9f) &&
                     mDtExt.diffuseTransmissionTexId >= 0 &&
                     mDtExt.diffuseTransmissionColorTexId >= 0,
                 "KHR_materials_diffuse_transmission fields/textures mismatch");
@@ -972,7 +946,7 @@ bool VerifyMaterialsExtensionsPrecedenceVariants() {
 }
 
 bool VerifyNonTriangleTopologies() {
-    TempDirGuard tmp("p33_test_gltf_topo");
+    TempDirGuard tmp(GltfTempDir("p33_test_gltf_topo"));
     const std::filesystem::path glbPath = tmp.dir / "topologies.glb";
 
     const float pos[4 * 3] = {
@@ -1049,19 +1023,19 @@ bool VerifyNonTriangleTopologies() {
                 "TRIANGLE_STRIP alternating winding wrong on odd triangle");
 
     TEST_ASSERT(scene.analyticPrims.size() == 3u, "POINTS primitive count mismatch");
-    TEST_ASSERT(
-        static_cast<AnalyticPrimType>(scene.analyticPrims[0].type) == AnalyticPrimType::kPoint &&
-            NearF(scene.analyticPrims[0].p0, 5.0f) && NearF(scene.analyticPrims[0].p3, 0.04f),
-        "POINTS kPoint coordinates or pointRadius mismatch");
+    TEST_ASSERT(static_cast<AnalyticPrimType>(scene.analyticPrims[0].type) ==
+                        AnalyticPrimType::kPoint &&
+                    Near(scene.analyticPrims[0].p0, 5.0f) && Near(scene.analyticPrims[0].p3, 0.04f),
+                "POINTS kPoint coordinates or pointRadius mismatch");
 
     TEST_ASSERT(scene.curves.size() == 9u, "LINES/LINE_STRIP/LINE_LOOP curve count mismatch");
-    TEST_ASSERT(NearF(scene.curves[0].w0, 0.08f) && NearF(scene.curves[0].p3.x, 1.0f),
+    TEST_ASSERT(Near(scene.curves[0].w0, 0.08f) && Near(scene.curves[0].p3.x, 1.0f),
                 "Curve width or endpoints mismatch");
     return true;
 }
 
 bool VerifyMultiSceneCameraAndSkinnedAnim() {
-    TempDirGuard tmp("p33_test_gltf_anim");
+    TempDirGuard tmp(GltfTempDir("p33_test_gltf_anim"));
 
     {
         const std::filesystem::path glbPath = tmp.dir / "multi_scene_cam_shear.glb";
@@ -1136,30 +1110,30 @@ bool VerifyMultiSceneCameraAndSkinnedAnim() {
         SceneLoaderOptions o0;
         o0.gltfSceneIndex = 0;
         TEST_ASSERT(LoadGltfScene(glbPath.string(), &s0, o0), "Load scene 0 failed");
-        TEST_ASSERT(s0.mesh.geom.size() == 1u && NearF(s0.mesh.geom[0].v2.x, 0.5f),
+        TEST_ASSERT(s0.mesh.geom.size() == 1u && Near(s0.mesh.geom[0].v2.x, 0.5f),
                     "Scene 0 sheared matrix triangle mismatch");
         TEST_ASSERT(s0.animation.nodes[0].hasBaseMatrix,
                     "Matrix-authored AnimNode did not set hasBaseMatrix");
         EvaluateSceneAnimation(&s0, 0.5f);
-        TEST_ASSERT(NearF(s0.mesh.geom[0].v2.x, 0.5f),
+        TEST_ASSERT(Near(s0.mesh.geom[0].v2.x, 0.5f),
                     "EvaluateSceneAnimation lost baseMatrix shear on AnimNode 0");
         TEST_ASSERT(s0.cameras.size() == 1u && s0.cameras[0].params.hasScreenWindow &&
-                        NearF(s0.cameras[0].params.screenWindow[0], -1.75f) &&
-                        NearF(s0.cameras[0].params.screenWindow[1], 1.75f) &&
-                        NearF(s0.cameras[0].params.clipNear, 0.25f) &&
-                        NearF(s0.cameras[0].params.clipFar, 500.0f),
+                        Near(s0.cameras[0].params.screenWindow[0], -1.75f) &&
+                        Near(s0.cameras[0].params.screenWindow[1], 1.75f) &&
+                        Near(s0.cameras[0].params.clipNear, 0.25f) &&
+                        Near(s0.cameras[0].params.clipFar, 500.0f),
                     "Perspective camera aspectRatio/znear/zfar mismatch");
 
         SceneData s1;
         SceneLoaderOptions o1;
         o1.gltfSceneIndex = 1;
         TEST_ASSERT(LoadGltfScene(glbPath.string(), &s1, o1), "Load scene 1 failed");
-        TEST_ASSERT(s1.mesh.geom.size() == 1u && NearF(s1.mesh.geom[0].v0.x, 10.0f),
+        TEST_ASSERT(s1.mesh.geom.size() == 1u && Near(s1.mesh.geom[0].v0.x, 10.0f),
                     "gltfSceneIndex=1 did not load scene 1 geometry");
         TEST_ASSERT(s1.cameras.size() == 1u &&
                         s1.cameras[0].params.type == CameraType::kOrthographic &&
-                        NearF(s1.cameras[0].params.clipNear, 0.5f) &&
-                        NearF(s1.cameras[0].params.clipFar, 250.0f),
+                        Near(s1.cameras[0].params.clipNear, 0.5f) &&
+                        Near(s1.cameras[0].params.clipFar, 250.0f),
                     "Orthographic camera znear/zfar mismatch");
     }
 
@@ -1251,14 +1225,12 @@ bool VerifyMultiSceneCameraAndSkinnedAnim() {
                     "Expected 2 independent DeformableMeshBinding entries for instanced skinned "
                     "nodes");
 
-        TEST_ASSERT(NearF(skScene.mesh.geom[0].v0.y, 3.0f) &&
-                        NearF(skScene.mesh.geom[1].v0.x, 5.0f),
+        TEST_ASSERT(Near(skScene.mesh.geom[0].v0.y, 3.0f) && Near(skScene.mesh.geom[1].v0.x, 5.0f),
                     "Non-identity bind pose at t=0 not applied on instanced skinned nodes");
 
         skScene.animation.wrapMode = AnimWrapMode::kClamp;
         EvaluateSceneAnimation(&skScene, 1.0f);
-        TEST_ASSERT(NearF(skScene.mesh.geom[0].v0.y, 7.0f) &&
-                        NearF(skScene.mesh.geom[1].v0.x, 9.0f),
+        TEST_ASSERT(Near(skScene.mesh.geom[0].v0.y, 7.0f) && Near(skScene.mesh.geom[1].v0.x, 9.0f),
                     "Instanced skinned meshes did not deform independently in "
                     "EvaluateSceneAnimation");
     }

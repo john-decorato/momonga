@@ -15,30 +15,6 @@ namespace pbrt_tests {
 
 namespace {
 
-struct TempDirGuard {
-    std::filesystem::path dir;
-    explicit TempDirGuard(std::filesystem::path p) : dir(std::move(p)) {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
-        std::filesystem::create_directories(dir, ec);
-    }
-    ~TempDirGuard() {
-        if (!dir.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(dir, ec);
-        }
-    }
-    TempDirGuard(const TempDirGuard&) = delete;
-    TempDirGuard& operator=(const TempDirGuard&) = delete;
-};
-
-void WriteTextFile(const std::filesystem::path& p, const std::string& text) {
-    std::error_code ec;
-    std::filesystem::create_directories(p.parent_path(), ec);
-    std::ofstream ofs(p, std::ios::binary);
-    ofs << text;
-}
-
 void WriteTinyPpm(const std::filesystem::path& p, uint8_t r, uint8_t g, uint8_t b) {
     std::error_code ec;
     std::filesystem::create_directories(p.parent_path(), ec);

@@ -1262,11 +1262,6 @@ bool TestP23LightBvhAndAnalyticHost() {
 
 bool TestP23IesGoboAndLoadersHost() {
     const std::string buildDir = std::string(PBRT_SOURCE_DIR) + "/build";
-    auto writeTextFile = [](const std::string& path, const std::string& content) {
-        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-        ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-        return ofs.good();
-    };
     auto writePpmFile = [](const std::string& path, uint32_t w, uint32_t h,
                            const std::vector<uint8_t>& rgb) {
         std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
@@ -1298,12 +1293,12 @@ bool TestP23IesGoboAndLoadersHost() {
         const std::string extIesPath = buildDir + "/test_p23_ext_tilt.ies";
         TempFileGuard gTilt(tiltPath);
         TempFileGuard gExtIes(extIesPath);
-        TEST_ASSERT(writeTextFile(tiltPath, "1\n3\n0.0 30.0 60.0\n1.0 0.5 0.1\n"),
+        TEST_ASSERT(WriteTextFile(tiltPath, "1\n3\n0.0 30.0 60.0\n1.0 0.5 0.1\n"),
                     "Failed to write external tilt file");
         const std::string iesExt = "IESNA:LM-63-1995\nTILT=test_p23_tilt.dat\n"
                                    "1 1000 1.0 3 1 1 2 0 0 0\n1.0 1.0 50.0\n"
                                    "0.0 45.0 90.0\n0.0\n1000.0 500.0 0.0\n";
-        TEST_ASSERT(writeTextFile(extIesPath, iesExt), "Failed to write external IES file");
+        TEST_ASSERT(WriteTextFile(extIesPath, iesExt), "Failed to write external IES file");
         HostTexture texExt;
         IESProfileInfo infoExt{};
         TEST_ASSERT(LoadIESProfileFromFile(extIesPath, &texExt, nullptr, &infoExt, 15.0f) &&
@@ -1480,7 +1475,7 @@ bool TestP23IesGoboAndLoadersHost() {
         const std::string iesData = "IESNA:LM-63-1995\nTILT=NONE\n"
                                     "1 1000 1.0 3 1 1 2 0 0 0\n1.0 1.0 50.0\n"
                                     "0.0 45.0 90.0\n0.0\n1000.0 500.0 0.0\n";
-        TEST_ASSERT(writeTextFile(iesFile, iesData), "Failed writing test IES");
+        TEST_ASSERT(WriteTextFile(iesFile, iesData), "Failed writing test IES");
         std::vector<uint8_t> ppmBytes(4u * 2u * 3u, 200u);
         TEST_ASSERT(writePpmFile(goboFile, 4u, 2u, ppmBytes), "Failed writing test PPM");
 
@@ -1499,7 +1494,7 @@ bool TestP23IesGoboAndLoadersHost() {
             "Shape \"trianglemesh\" \"point P\" [-1 0 -1 1 0 -1 1 0 1] \"integer indices\" [0 1 "
             "2]\n"
             "WorldEnd\n";
-        TEST_ASSERT(writeTextFile(pbrtA, pbrtASrc), "Failed writing PBRT A");
+        TEST_ASSERT(WriteTextFile(pbrtA, pbrtASrc), "Failed writing PBRT A");
 
         const std::string pbrtBSrc =
             "WorldBegin\n"
@@ -1508,7 +1503,7 @@ bool TestP23IesGoboAndLoadersHost() {
             "Material \"matte\" \"rgb Kd\" [0.5 0.5 0.5]\n"
             "Shape \"trianglemesh\" \"point P\" [2 0 -1 4 0 -1 4 0 1] \"integer indices\" [0 1 2]\n"
             "WorldEnd\n";
-        TEST_ASSERT(writeTextFile(pbrtB, pbrtBSrc), "Failed writing PBRT B");
+        TEST_ASSERT(WriteTextFile(pbrtB, pbrtBSrc), "Failed writing PBRT B");
 
         SceneData scPbrt;
         TEST_ASSERT(LoadPbrtScene(pbrtA, &scPbrt) && scPbrt.punctualLights.size() == 3u,
@@ -1649,7 +1644,7 @@ bool TestP23IesGoboAndLoadersHost() {
             "  \"scene\": 0,\n"
             "  \"scenes\": [{ \"nodes\": [0, 1, 2] }]\n"
             "}\n";
-        TEST_ASSERT(writeTextFile(gltfFile, gltfSrc), "Failed writing test glTF");
+        TEST_ASSERT(WriteTextFile(gltfFile, gltfSrc), "Failed writing test glTF");
         SceneData scGltf;
         TEST_ASSERT(LoadGltfScene(gltfFile, &scGltf) && scGltf.punctualLights.size() == 2u,
                     "LoadGltfScene failed on KHR_lights_punctual extras");
@@ -1663,21 +1658,7 @@ bool TestP23IesGoboAndLoadersHost() {
                         fabsf(gGobo.goboRollRad - Radians(25.0f)) < 1e-4f,
                     "glTF gobo extras failed");
 
-        // 6. Subdirectory .ies external TILT= resolution + fallback, USD gobo/PortalLight/DiskLight
-        // IES, and FinalizeLoadedScene with instanced-only emissive BLAS
-        struct TempDirGuard {
-            std::filesystem::path dir;
-            explicit TempDirGuard(std::filesystem::path p) : dir(std::move(p)) {}
-            ~TempDirGuard() {
-                std::error_code ec;
-                std::filesystem::remove_all(dir, ec);
-            }
-            TempDirGuard(const TempDirGuard&) = delete;
-            TempDirGuard& operator=(const TempDirGuard&) = delete;
-        };
-
         const std::filesystem::path subDir = std::filesystem::path(buildDir) / "test_p23_ies_sub";
-        std::filesystem::create_directories(subDir);
         TempDirGuard subDirGuard(subDir);
         const std::string fallbackTiltPath = buildDir + "/test_p23_fallback_tilt.dat";
         TempFileGuard gFbTilt(fallbackTiltPath);
@@ -1685,9 +1666,9 @@ bool TestP23IesGoboAndLoadersHost() {
         const std::string subTiltPath = (subDir / "sub_tilt.dat").string();
         const std::string subIesPath = (subDir / "sub_ext.ies").string();
         const std::string subFbIesPath = (subDir / "sub_fallback.ies").string();
-        TEST_ASSERT(writeTextFile(subTiltPath, "1\n3\n0.0 30.0 60.0\n1.0 0.5 0.1\n"),
+        TEST_ASSERT(WriteTextFile(subTiltPath, "1\n3\n0.0 30.0 60.0\n1.0 0.5 0.1\n"),
                     "Failed writing subdir tilt file");
-        TEST_ASSERT(writeTextFile(fallbackTiltPath, "1\n2\n0.0 90.0\n0.4 0.8\n"),
+        TEST_ASSERT(WriteTextFile(fallbackTiltPath, "1\n2\n0.0 90.0\n0.4 0.8\n"),
                     "Failed writing baseDir fallback tilt file");
         const std::string subIesSrc = "IESNA:LM-63-1995\nTILT=sub_tilt.dat\n"
                                       "1 1000 1.0 3 1 1 2 0 0 0\n1.0 1.0 50.0\n"
@@ -1695,8 +1676,8 @@ bool TestP23IesGoboAndLoadersHost() {
         const std::string subFbIesSrc = "IESNA:LM-63-1995\nTILT=test_p23_fallback_tilt.dat\n"
                                         "1 1000 1.0 3 1 1 2 0 0 0\n1.0 1.0 50.0\n"
                                         "0.0 45.0 90.0\n0.0\n1000.0 500.0 0.0\n";
-        TEST_ASSERT(writeTextFile(subIesPath, subIesSrc) &&
-                        writeTextFile(subFbIesPath, subFbIesSrc),
+        TEST_ASSERT(WriteTextFile(subIesPath, subIesSrc) &&
+                        WriteTextFile(subFbIesPath, subFbIesSrc),
                     "Failed writing subdir IES files");
 
         HostTexture texSub, texFb;
@@ -1846,7 +1827,7 @@ bool TestP23IesGoboAndLoadersHost() {
             "  \"scene\": 0,\n"
             "  \"scenes\": [{ \"nodes\": [0, 1, 2, 3, 4, 5, 6, 7] }]\n"
             "}\n";
-        TEST_ASSERT(writeTextFile(gltfInstFile, gltfInstSrc), "Failed writing instanced glTF");
+        TEST_ASSERT(WriteTextFile(gltfInstFile, gltfInstSrc), "Failed writing instanced glTF");
         SceneData scInstLoaded;
         TEST_ASSERT(LoadSceneFromFile(gltfInstFile, &scInstLoaded) &&
                         scInstLoaded.areaLights.empty() && !scInstLoaded.instances.empty() &&
@@ -4152,18 +4133,6 @@ bool TestP31MergeAutoFrameAndMicroTriOracle() {
     std::printf("Running TestP31MergeAutoFrameAndMicroTriOracle...\n");
 
     const std::string tmpDir = std::filesystem::temp_directory_path().string();
-    auto writeText = [](const std::string& p, const std::string& s) {
-        std::ofstream ofs(p, std::ios::binary);
-        if (!ofs) return false;
-        ofs.write(s.data(), static_cast<std::streamsize>(s.size()));
-        return ofs.good();
-    };
-    auto writeBin = [](const std::string& p, const std::vector<uint8_t>& b) {
-        std::ofstream ofs(p, std::ios::binary);
-        if (!ofs) return false;
-        ofs.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
-        return ofs.good();
-    };
 
     auto writeAnimatedGltf = [&](const std::string& gltfPath, const std::string& binPath,
                                  const std::string& binName, float tx0, float tx1, float deformDy0,
@@ -4196,7 +4165,7 @@ bool TestP31MergeAutoFrameAndMicroTriOracle() {
         const size_t offInstTrans = appendBytes(instTrans, sizeof(instTrans));
         const size_t offJointTrans = appendBytes(jointTrans, sizeof(jointTrans));
 
-        if (!writeBin(binPath, bin)) return false;
+        if (!WriteBinaryFile(binPath, bin)) return false;
 
         std::string extraClipJson;
         if (addExtraClip) {
@@ -4272,7 +4241,7 @@ bool TestP31MergeAutoFrameAndMicroTriOracle() {
             sizeof(weights), offIbm, sizeof(ibm), offTimes, sizeof(times), offInstTrans,
             sizeof(instTrans), offJointTrans, sizeof(jointTrans), static_cast<double>(duration),
             extraClipJson.c_str());
-        return writeText(gltfPath, buf);
+        return WriteTextFile(gltfPath, buf);
     };
 
     {
@@ -4405,7 +4374,7 @@ bool TestP31MergeAutoFrameAndMicroTriOracle() {
         const std::string iesData = "IESNA:LM-63-1995\nTILT=NONE\n"
                                     "1 1000 1.0 3 1 1 2 0 0 0\n1.0 1.0 50.0\n"
                                     "0.0 45.0 90.0\n0.0\n1000.0 500.0 0.0\n";
-        TEST_ASSERT(writeText(iesPath, iesData), "Failed writing test IES profile");
+        TEST_ASSERT(WriteTextFile(iesPath, iesData), "Failed writing test IES profile");
         const std::string pbrtSrc =
             "WorldBegin\n"
             "LightSource \"goniometric\" \"string filename\" \"test_p31_profile.ies\" "
@@ -4414,7 +4383,7 @@ bool TestP31MergeAutoFrameAndMicroTriOracle() {
             "Shape \"curve\" \"point3 P\" [0 0 0 0 1 0 0 2 0 0 3 0] \"float width0\" 0.2 \"float "
             "width1\" 0.1\n"
             "WorldEnd\n";
-        TEST_ASSERT(writeText(pbrtMerge, pbrtSrc), "Failed writing test PBRT merge scene");
+        TEST_ASSERT(WriteTextFile(pbrtMerge, pbrtSrc), "Failed writing test PBRT merge scene");
 
         SceneData matMergeBase;
         matMergeBase.materials.push_back(MakeMatteMaterial(Vec3f(0.1f)));
@@ -4551,46 +4520,47 @@ bool TestP31MergeAutoFrameAndMicroTriOracle() {
         const std::string usdPath = tmpDir + "/test_p31_micro.usda";
         TempFileGuard gObj(objPath), gPly(plyPath), gPbrt(pbrtPath), gUsd(usdPath);
 
-        TEST_ASSERT(writeText(objPath, "v 0 0 0\n"
-                                       "v 0.00005 0 0\n"
-                                       "v 0 0.00005 0\n"
-                                       "v 1 0 0\n"
-                                       "v 2 0 0\n"
-                                       "f 1 2 3\n"
-                                       "f 1 4 5\n"),
+        TEST_ASSERT(WriteTextFile(objPath, "v 0 0 0\n"
+                                           "v 0.00005 0 0\n"
+                                           "v 0 0.00005 0\n"
+                                           "v 1 0 0\n"
+                                           "v 2 0 0\n"
+                                           "f 1 2 3\n"
+                                           "f 1 4 5\n"),
                     "Failed writing micro OBJ");
-        TEST_ASSERT(writeText(plyPath, "ply\n"
-                                       "format ascii 1.0\n"
-                                       "element vertex 5\n"
-                                       "property float x\n"
-                                       "property float y\n"
-                                       "property float z\n"
-                                       "element face 2\n"
-                                       "property list uchar int vertex_indices\n"
-                                       "end_header\n"
-                                       "0 0 0\n"
-                                       "0.00005 0 0\n"
-                                       "0 0.00005 0\n"
-                                       "1 0 0\n"
-                                       "2 0 0\n"
-                                       "3 0 1 2\n"
-                                       "3 0 3 4\n"),
+        TEST_ASSERT(WriteTextFile(plyPath, "ply\n"
+                                           "format ascii 1.0\n"
+                                           "element vertex 5\n"
+                                           "property float x\n"
+                                           "property float y\n"
+                                           "property float z\n"
+                                           "element face 2\n"
+                                           "property list uchar int vertex_indices\n"
+                                           "end_header\n"
+                                           "0 0 0\n"
+                                           "0.00005 0 0\n"
+                                           "0 0.00005 0\n"
+                                           "1 0 0\n"
+                                           "2 0 0\n"
+                                           "3 0 1 2\n"
+                                           "3 0 3 4\n"),
                     "Failed writing micro PLY");
-        TEST_ASSERT(writeText(pbrtPath, "WorldBegin\n"
-                                        "Material \"matte\" \"rgb Kd\" [0.7 0.7 0.7]\n"
-                                        "Shape \"trianglemesh\" \"point P\" "
-                                        "[0 0 0 0.00005 0 0 0 0.00005 0 1 0 0 2 0 0] "
-                                        "\"integer indices\" [0 1 2 0 3 4]\n"
-                                        "WorldEnd\n"),
+        TEST_ASSERT(WriteTextFile(pbrtPath, "WorldBegin\n"
+                                            "Material \"matte\" \"rgb Kd\" [0.7 0.7 0.7]\n"
+                                            "Shape \"trianglemesh\" \"point P\" "
+                                            "[0 0 0 0.00005 0 0 0 0.00005 0 1 0 0 2 0 0] "
+                                            "\"integer indices\" [0 1 2 0 3 4]\n"
+                                            "WorldEnd\n"),
                     "Failed writing micro PBRT");
         TEST_ASSERT(
-            writeText(usdPath,
-                      "#usda 1.0\n"
-                      "def Mesh \"MicroTri\" {\n"
-                      "  point3f[] points = [(0,0,0),(0.00005,0,0),(0,0.00005,0),(1,0,0),(2,0,0)]\n"
-                      "  int[] faceVertexCounts = [3, 3]\n"
-                      "  int[] faceVertexIndices = [0, 1, 2, 0, 3, 4]\n"
-                      "}\n"),
+            WriteTextFile(
+                usdPath,
+                "#usda 1.0\n"
+                "def Mesh \"MicroTri\" {\n"
+                "  point3f[] points = [(0,0,0),(0.00005,0,0),(0,0.00005,0),(1,0,0),(2,0,0)]\n"
+                "  int[] faceVertexCounts = [3, 3]\n"
+                "  int[] faceVertexIndices = [0, 1, 2, 0, 3, 4]\n"
+                "}\n"),
             "Failed writing micro USD");
 
         auto checkLoaderMicroTri = [](const SceneData& sc, const char* label) -> bool {
@@ -4992,12 +4962,6 @@ bool TestP31ExtraPrimMathAndBvhOracle() {
         const std::string pA = tmpDir + "/test_p31_extra_a.pbrt";
         const std::string pB = tmpDir + "/test_p31_extra_b.pbrt";
         TempFileGuard gA(pA), gB(pB);
-        auto writeFile = [](const std::string& p, const std::string& s) {
-            std::ofstream ofs(p, std::ios::binary);
-            if (!ofs) return false;
-            ofs << s;
-            return static_cast<bool>(ofs);
-        };
         const std::string srcA =
             "WorldBegin\n"
             "Material \"matte\" \"rgb Kd\" [0.7 0.2 0.2]\n"
@@ -5017,7 +4981,8 @@ bool TestP31ExtraPrimMathAndBvhOracle() {
             "Translate -2 0 0\n"
             "Shape \"cylinder\" \"float radius\" 0.3 \"float zmin\" -0.4 \"float zmax\" 0.4\n"
             "WorldEnd\n";
-        TEST_ASSERT(writeFile(pA, srcA) && writeFile(pB, srcB), "Failed writing test PBRT files");
+        TEST_ASSERT(WriteTextFile(pA, srcA) && WriteTextFile(pB, srcB),
+                    "Failed writing test PBRT files");
 
         SceneData merged;
         TEST_ASSERT(LoadScenesFromFiles({pA, pB}, &merged), "LoadScenesFromFiles failed");
@@ -7053,42 +7018,15 @@ bool TestP32TextureFormatsAndDdsHost() {
     };
 
     {
-        auto appendPngChunk = [&](std::vector<uint8_t>& png, const char type[4],
-                                  const std::vector<uint8_t>& data) {
-            writeU32Be(png, static_cast<uint32_t>(data.size()));
-            png.insert(png.end(), type, type + 4);
-            png.insert(png.end(), data.begin(), data.end());
-            mz_ulong crc = mz_crc32(0u, reinterpret_cast<const unsigned char*>(type), 4u);
-            if (!data.empty()) {
-                crc = mz_crc32(crc, data.data(), data.size());
-            }
-            writeU32Be(png, static_cast<uint32_t>(crc));
-        };
-        std::vector<uint8_t> ihdr;
-        writeU32Be(ihdr, 2u);
-        writeU32Be(ihdr, 1u);
-        ihdr.push_back(16u);
-        ihdr.push_back(6u);
-        ihdr.push_back(0u);
-        ihdr.push_back(0u);
-        ihdr.push_back(0u);
-        std::vector<uint8_t> scan;
-        scan.push_back(0u);
-        writeU16Be(scan, 32768u);
-        writeU16Be(scan, 10000u);
-        writeU16Be(scan, 50000u);
-        writeU16Be(scan, 65535u);
-        writeU16Be(scan, 32800u);
-        writeU16Be(scan, 10032u);
-        writeU16Be(scan, 50032u);
-        writeU16Be(scan, 65535u);
-        std::vector<uint8_t> idat = zlibCompress(scan);
-        TEST_ASSERT(!idat.empty(), "mz_compress failed for 16-bit PNG");
+        const uint16_t px16[8] = {32768u, 10000u, 50000u, 65535u, 32800u, 10032u, 50032u, 65535u};
+        const std::string png16Path = (tmpDir / "test_p32_16bit.png").string();
+        TempFileGuard png16Guard(png16Path);
+        TEST_ASSERT(SavePNG16(png16Path, 2u, 1u, px16), "SavePNG16 failed for 16-bit PNG");
 
-        std::vector<uint8_t> png16 = {0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
-        appendPngChunk(png16, "IHDR", ihdr);
-        appendPngChunk(png16, "IDAT", idat);
-        appendPngChunk(png16, "IEND", {});
+        std::ifstream ifs(png16Path, std::ios::binary);
+        const std::vector<uint8_t> png16((std::istreambuf_iterator<char>(ifs)),
+                                         std::istreambuf_iterator<char>());
+        TEST_ASSERT(!png16.empty(), "Failed to read back 16-bit PNG bytes");
 
         HostTexture pngMemTex;
         TEST_ASSERT(LoadTextureFromMemory(png16.data(), png16.size(), false, &pngMemTex),
@@ -7102,13 +7040,6 @@ bool TestP32TextureFormatsAndDdsHost() {
                         std::fabs(v1 - (32800.0f / 65535.0f)) < 2e-5f && (v1 - v0) > 4e-4f,
                     "16-bit PNG lost >8-bit adjacent value precision");
 
-        const std::string png16Path = (tmpDir / "test_p32_16bit.png").string();
-        TempFileGuard png16Guard(png16Path);
-        {
-            std::ofstream ofs(png16Path, std::ios::binary);
-            ofs.write(reinterpret_cast<const char*>(png16.data()),
-                      static_cast<std::streamsize>(png16.size()));
-        }
         HostTexture pngFileTex;
         TEST_ASSERT(LoadTextureFromFile(png16Path, true, &pngFileTex),
                     "LoadTextureFromFile failed for sRGB 16-bit PNG");

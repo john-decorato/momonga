@@ -20,33 +20,6 @@ namespace pbrt_tests {
 
 namespace {
 
-struct TempDirGuard {
-    std::filesystem::path dir;
-    explicit TempDirGuard(std::filesystem::path d) : dir(std::move(d)) {
-        std::error_code ec;
-        std::filesystem::create_directories(dir, ec);
-    }
-    ~TempDirGuard() {
-        if (!dir.empty()) {
-            std::error_code ec;
-            std::filesystem::remove_all(dir, ec);
-        }
-    }
-    TempDirGuard(const TempDirGuard&) = delete;
-    TempDirGuard& operator=(const TempDirGuard&) = delete;
-};
-
-bool WriteText(const std::filesystem::path& p, const std::string& content) {
-    std::error_code ec;
-    if (p.has_parent_path()) {
-        std::filesystem::create_directories(p.parent_path(), ec);
-    }
-    std::ofstream ofs(p, std::ios::binary);
-    if (!ofs) return false;
-    ofs << content;
-    return ofs.good();
-}
-
 bool WriteSolidRgbaPng(const std::filesystem::path& p, uint32_t w, uint32_t h, uint8_t r, uint8_t g,
                        uint8_t b, uint8_t a) {
     std::error_code ec;
@@ -65,14 +38,6 @@ bool WriteSolidRgbaPng(const std::filesystem::path& p, uint32_t w, uint32_t h, u
 
 uint32_t MatTypeU32(pbrt::MaterialType t) {
     return static_cast<uint32_t>(t);
-}
-
-bool Near(float a, float b, float eps = 1e-3f) {
-    return std::fabs(a - b) <= eps;
-}
-
-bool VecNear(const pbrt::Vec3f& a, const pbrt::Vec3f& b, float eps = 1e-3f) {
-    return Near(a.x, b.x, eps) && Near(a.y, b.y, eps) && Near(a.z, b.z, eps);
 }
 
 bool CompileSingleResult(const pbrt::MaterialXResult& mres, bool includeDisplacement,
@@ -121,7 +86,7 @@ bool CheckXmlIncludesFilePrefixAndLibrary() {
             "</mtlx:materialx>\n";
         MaterialXResult res{};
         TEST_ASSERT(LoadMaterialXString(xml, &res), "pugixml entities/namespaces load failed");
-        TEST_ASSERT(VecNear(res.material.albedo, Vec3f(0.25f, 0.5f, 0.75f)),
+        TEST_ASSERT(NearVec(res.material.albedo, Vec3f(0.25f, 0.5f, 0.75f)),
                     "numeric entity color3 parse mismatch");
         TEST_ASSERT(Near(res.material.roughness, 0.42f), "roughness parse mismatch");
     }
@@ -152,7 +117,7 @@ bool CheckXmlIncludesFilePrefixAndLibrary() {
             "    <output name=\"rough_out\" type=\"float\" nodename=\"rimg\" />\n"
             "  </nodegraph>\n"
             "</materialx>\n";
-        TEST_ASSERT(WriteText(tmpDir / "inc" / "defs.mtlx", incDefsXml), "write defs.mtlx");
+        TEST_ASSERT(WriteTextFile(tmpDir / "inc" / "defs.mtlx", incDefsXml), "write defs.mtlx");
 
         const std::string cycAXml =
             "<?xml version=\"1.0\"?>\n"
@@ -167,8 +132,8 @@ bool CheckXmlIncludesFilePrefixAndLibrary() {
             "<materialx version=\"1.38\" xmlns:xi=\"http://www.w3.org/2001/XInclude\">\n"
             "  <xi:include href=\"cyc_a.mtlx\" />\n"
             "</materialx>\n";
-        TEST_ASSERT(WriteText(tmpDir / "inc" / "cyc_a.mtlx", cycAXml), "write cyc_a.mtlx");
-        TEST_ASSERT(WriteText(tmpDir / "inc" / "cyc_b.mtlx", cycBXml), "write cyc_b.mtlx");
+        TEST_ASSERT(WriteTextFile(tmpDir / "inc" / "cyc_a.mtlx", cycAXml), "write cyc_a.mtlx");
+        TEST_ASSERT(WriteTextFile(tmpDir / "inc" / "cyc_b.mtlx", cycBXml), "write cyc_b.mtlx");
 
         const std::string mainXml =
             "<?xml version=\"1.0\"?>\n"
@@ -213,7 +178,7 @@ bool CheckXmlIncludesFilePrefixAndLibrary() {
             "  </surfacematerial>\n"
             "</materialx>\n";
         const std::filesystem::path mainPath = tmpDir / "main.mtlx";
-        TEST_ASSERT(WriteText(mainPath, mainXml), "write main.mtlx");
+        TEST_ASSERT(WriteTextFile(mainPath, mainXml), "write main.mtlx");
 
         MaterialXResult resMain{};
         TEST_ASSERT(LoadMaterialXFile(mainPath.string(), &resMain, "M_Main"),
@@ -251,7 +216,7 @@ bool CheckXmlIncludesFilePrefixAndLibrary() {
         MaterialXResult resNd{};
         TEST_ASSERT(LoadMaterialXFile(mainPath.string(), &resNd, "M_NodeDef"),
                     "LoadMaterialXFile M_NodeDef failed");
-        TEST_ASSERT(VecNear(resNd.material.albedo, Vec3f(0.7f, 0.1f, 0.2f)),
+        TEST_ASSERT(NearVec(resNd.material.albedo, Vec3f(0.7f, 0.1f, 0.2f)),
                     "M_NodeDef override base_color mismatch");
         TEST_ASSERT(Near(resNd.material.metallic, 0.8f) && Near(resNd.material.roughness, 0.37f),
                     "M_NodeDef should inherit default base_metalness/specular_roughness");
@@ -314,7 +279,7 @@ bool CheckXmlIncludesFilePrefixAndLibrary() {
             "    <input name=\"surfaceshader\" type=\"surfaceshader\" nodename=\"B_Glass\" />\n"
             "  </surfacematerial>\n"
             "</materialx>\n";
-        TEST_ASSERT(WriteText(libPath, libXml), "write lib.mtlx");
+        TEST_ASSERT(WriteTextFile(libPath, libXml), "write lib.mtlx");
 
         MaterialXResult firstRes{};
         TEST_ASSERT(LoadMaterialXFile(libPath.string(), &firstRes),
@@ -416,8 +381,8 @@ bool CheckBsdfEdfAndSurfaceParity() {
         TEST_ASSERT(res.material.layerBottomMatId == 0u,
                     "<layer> local layerBottomMatId should be 0");
         TEST_ASSERT(res.extraMaterials[0].type == MatTypeU32(MaterialType::kMetal) &&
-                        VecNear(res.extraMaterials[0].specular, Vec3f(0.22f, 0.95f, 1.38f)) &&
-                        VecNear(res.extraMaterials[0].k, Vec3f(3.2f, 2.4f, 1.9f)) &&
+                        NearVec(res.extraMaterials[0].specular, Vec3f(0.22f, 0.95f, 1.38f)) &&
+                        NearVec(res.extraMaterials[0].k, Vec3f(3.2f, 2.4f, 1.9f)) &&
                         Near(res.extraMaterials[0].roughness, 0.12f) &&
                         Near(res.extraMaterials[0].roughnessV, 0.28f),
                     "<layer> bottom conductor properties mismatch");
@@ -460,7 +425,7 @@ bool CheckBsdfEdfAndSurfaceParity() {
         TEST_ASSERT(res.material.type == MatTypeU32(MaterialType::kLayered) &&
                         res.extraMaterials.size() == 1u &&
                         res.extraMaterials[0].type == MatTypeU32(MaterialType::kMatte) &&
-                        VecNear(res.extraMaterials[0].albedo, Vec3f(0.8f, 0.2f, 0.1f)) &&
+                        NearVec(res.extraMaterials[0].albedo, Vec3f(0.8f, 0.2f, 0.1f)) &&
                         Near(res.extraMaterials[0].roughness, 0.6f),
                     "<layer> over oren_nayar properties mismatch");
     }
@@ -524,7 +489,7 @@ bool CheckBsdfEdfAndSurfaceParity() {
         MaterialXResult bRes{};
         TEST_ASSERT(LoadMaterialXString(xmlBurley, &bRes) &&
                         bRes.material.type == MatTypeU32(MaterialType::kMatte) &&
-                        VecNear(bRes.material.albedo, Vec3f(0.2f, 0.3f, 0.1f)) &&
+                        NearVec(bRes.material.albedo, Vec3f(0.2f, 0.3f, 0.1f)) &&
                         Near(bRes.material.roughness, 0.35f),
                     "burley_diffuse_bsdf mismatch");
 
@@ -536,7 +501,7 @@ bool CheckBsdfEdfAndSurfaceParity() {
         MaterialXResult trRes{};
         TEST_ASSERT(LoadMaterialXString(xmlTrans, &trRes) &&
                         trRes.material.type == MatTypeU32(MaterialType::kTranslucent) &&
-                        VecNear(trRes.material.k, Vec3f(0.4f, 0.2f, 0.1f)),
+                        NearVec(trRes.material.k, Vec3f(0.4f, 0.2f, 0.1f)),
                     "translucent_bsdf mismatch");
 
         const std::string xmlSheen =
@@ -549,7 +514,7 @@ bool CheckBsdfEdfAndSurfaceParity() {
         TEST_ASSERT(LoadMaterialXString(xmlSheen, &shRes) &&
                         shRes.material.type == MatTypeU32(MaterialType::kPrincipled) &&
                         Near(shRes.material.sheenRoughness, 0.4f) &&
-                        VecNear(shRes.material.sheenColor, Vec3f(0.63f, 0.27f, 0.81f)),
+                        NearVec(shRes.material.sheenColor, Vec3f(0.63f, 0.27f, 0.81f)),
                     "sheen_bsdf mismatch");
 
         const std::string xmlTf = "<materialx version=\"1.38\">"
@@ -581,7 +546,7 @@ bool CheckBsdfEdfAndSurfaceParity() {
         MaterialXResult gsRes{};
         TEST_ASSERT(LoadMaterialXString(xmlSchlick, &gsRes) &&
                         gsRes.material.type == MatTypeU32(MaterialType::kPrincipled) &&
-                        VecNear(gsRes.material.albedo, Vec3f(0.2f, 0.4f, 0.8f)) &&
+                        NearVec(gsRes.material.albedo, Vec3f(0.2f, 0.4f, 0.8f)) &&
                         Near(gsRes.material.metallic, 1.0f) && gsRes.material.specular.x > 0.5f &&
                         Near(gsRes.material.roughness, 0.22f),
                     "generalized_schlick_bsdf mismatch");
@@ -596,7 +561,7 @@ bool CheckBsdfEdfAndSurfaceParity() {
         MaterialXResult sssRes{};
         TEST_ASSERT(LoadMaterialXString(xmlSss, &sssRes) &&
                         sssRes.material.type == MatTypeU32(MaterialType::kSubsurface) &&
-                        VecNear(sssRes.material.sssMeanFreePath, Vec3f(0.3f, 0.15f, 0.08f)) &&
+                        NearVec(sssRes.material.sssMeanFreePath, Vec3f(0.3f, 0.15f, 0.08f)) &&
                         Near(sssRes.material.sssAnisotropy, 0.25f),
                     "subsurface_bsdf mismatch");
     }
@@ -666,8 +631,8 @@ bool CheckBsdfEdfAndSurfaceParity() {
         MaterialXResult sRes{};
         TEST_ASSERT(LoadMaterialXString(xmlSurf, &sRes), "<surface> + <uniform_edf> failed");
         const Vec3f sEmit = sRes.materialExt.emissionColor * sRes.materialExt.emissionScale;
-        TEST_ASSERT(VecNear(sRes.material.albedo, Vec3f(0.2f, 0.4f, 0.6f)) &&
-                        VecNear(sEmit, Vec3f(5.0f, 2.0f, 0.5f)) &&
+        TEST_ASSERT(NearVec(sRes.material.albedo, Vec3f(0.2f, 0.4f, 0.6f)) &&
+                        NearVec(sEmit, Vec3f(5.0f, 2.0f, 0.5f)) &&
                         Near(sRes.material.opacity, 0.75f),
                     "<surface> bsdf+edf+opacity mismatch");
 
@@ -683,7 +648,7 @@ bool CheckBsdfEdfAndSurfaceParity() {
             "</materialx>";
         MaterialXResult cRes{};
         TEST_ASSERT(LoadMaterialXString(xmlConical, &cRes) &&
-                        VecNear(cRes.materialExt.emissionColor * cRes.materialExt.emissionScale,
+                        NearVec(cRes.materialExt.emissionColor * cRes.materialExt.emissionScale,
                                 Vec3f(2.0f, 5.0f, 10.0f)),
                     "<conical_edf> mismatch");
 
@@ -706,7 +671,7 @@ bool CheckBsdfEdfAndSurfaceParity() {
                         Near(gRes.material.metallic, 0.2f) && Near(gRes.material.clearcoat, 0.5f) &&
                         Near(gRes.materialExt.transmissionWeight, 0.35f) &&
                         Near(gRes.material.specularFactor, 0.7f) &&
-                        VecNear(gRes.materialExt.emissionColor * gRes.materialExt.emissionScale,
+                        NearVec(gRes.materialExt.emissionColor * gRes.materialExt.emissionScale,
                                 Vec3f(2.0f, 1.0f, 0.5f)),
                     "<gltf_pbr> inputs mismatch");
 
@@ -724,10 +689,10 @@ bool CheckBsdfEdfAndSurfaceParity() {
         MaterialXResult uRes{};
         TEST_ASSERT(LoadMaterialXString(xmlUsd, &uRes) &&
                         uRes.material.type == MatTypeU32(MaterialType::kSubstrate) &&
-                        VecNear(uRes.material.albedo, Vec3f(0.1f, 0.6f, 0.9f)) &&
-                        VecNear(uRes.material.specular, Vec3f(0.9f, 0.8f, 0.4f)) &&
+                        NearVec(uRes.material.albedo, Vec3f(0.1f, 0.6f, 0.9f)) &&
+                        NearVec(uRes.material.specular, Vec3f(0.9f, 0.8f, 0.4f)) &&
                         Near(uRes.material.clearcoat, 0.4f) && Near(uRes.material.opacity, 0.85f) &&
-                        VecNear(uRes.materialExt.emissionColor * uRes.materialExt.emissionScale,
+                        NearVec(uRes.materialExt.emissionColor * uRes.materialExt.emissionScale,
                                 Vec3f(0.5f, 0.2f, 0.0f)),
                     "<usd_preview_surface> specular workflow mismatch");
 
@@ -814,7 +779,7 @@ bool CheckOpenPbrAndStandardSurfaceParity() {
             "  </open_pbr_surface>\n"
             "</materialx>\n";
         const std::filesystem::path pOpbr = tmpDir / "opbr.mtlx";
-        TEST_ASSERT(WriteText(pOpbr, xmlOpenPbr), "write opbr.mtlx");
+        TEST_ASSERT(WriteTextFile(pOpbr, xmlOpenPbr), "write opbr.mtlx");
 
         MaterialXResult r{};
         TEST_ASSERT(LoadMaterialXFile(pOpbr.string(), &r), "load opbr.mtlx failed");
@@ -826,23 +791,23 @@ bool CheckOpenPbrAndStandardSurfaceParity() {
                         Near(r.material.iridescenceIor, 1.4f),
                     "OpenPBR thin_film_thickness=0.5 um should convert to 500 nm");
         TEST_ASSERT(Near(r.material.specularFactor, 0.65f) &&
-                        VecNear(r.material.specular, Vec3f(0.8f, 0.9f, 1.0f)) &&
+                        NearVec(r.material.specular, Vec3f(0.8f, 0.9f, 1.0f)) &&
                         r.material.roughness > r.material.roughnessV + 0.05f &&
                         Near(r.materialExt.anisotropyRotation, 0.25f * 2.0f * kPi),
                     "OpenPBR specular weight/color/anisotropy/rotation mismatch");
         const Vec3f expectedSigma(-std::log(0.5f) * 0.5f, -std::log(0.8f) * 0.5f,
                                   -std::log(0.9f) * 0.5f);
-        TEST_ASSERT(VecNear(r.material.attenuationSigma, expectedSigma, 1e-3f) &&
+        TEST_ASSERT(NearVec(r.material.attenuationSigma, expectedSigma, 1e-3f) &&
                         Near(r.material.dispersionAbbe, 42.0f),
                     "OpenPBR Beer-Lambert attenuationSigma / dispersionAbbe mismatch");
         TEST_ASSERT(
-            VecNear(r.materialExt.coatColor, Vec3f(0.9f, 0.5f, 0.2f)) &&
+            NearVec(r.materialExt.coatColor, Vec3f(0.9f, 0.5f, 0.2f)) &&
                 Near(r.materialExt.coatIor, 1.65f) && Near(r.materialExt.coatAnisotropy, 0.4f) &&
                 Near(r.materialExt.coatDarkening, 0.75f) && r.materialExt.coatNormalTexId >= 0,
             "OpenPBR coat_color/ior/anisotropy/darkening/geometry_coat_normal mismatch");
-        TEST_ASSERT(VecNear(r.material.sheenColor, Vec3f(0.0f)),
+        TEST_ASSERT(NearVec(r.material.sheenColor, Vec3f(0.0f)),
                     "fuzz_weight=0 must suppress fuzz_color");
-        TEST_ASSERT(VecNear(r.materialExt.emissionColor * r.materialExt.emissionScale,
+        TEST_ASSERT(NearVec(r.materialExt.emissionColor * r.materialExt.emissionScale,
                             Vec3f(3.5f, 3.5f, 3.5f)),
                     "emission_luminance without emission_color should emit white * luminance");
         TEST_ASSERT((r.material.flags & kMatFlagThinWalled) != 0u,
@@ -859,7 +824,7 @@ bool CheckOpenPbrAndStandardSurfaceParity() {
             "</open_pbr_surface></materialx>";
         MaterialXResult deRes{};
         TEST_ASSERT(LoadMaterialXString(xmlDefaultEmit, &deRes) &&
-                        VecNear(deRes.materialExt.emissionColor * deRes.materialExt.emissionScale,
+                        NearVec(deRes.materialExt.emissionColor * deRes.materialExt.emissionScale,
                                 Vec3f(0.0f)) &&
                         Near(deRes.material.roughness, 0.55f),
                     "omitted emission must default to 0, base_diffuse_roughness must apply");
@@ -893,7 +858,7 @@ bool CheckOpenPbrAndStandardSurfaceParity() {
                         Near(csRes.materialExt.subsurfaceWeight, 0.4f) &&
                         Near(csRes.material.metallic, 0.3f) &&
                         Near(csRes.materialExt.sssScale, 2.0f) &&
-                        VecNear(csRes.material.sssMeanFreePath, Vec3f(0.2f, 0.1f, 0.04f)) &&
+                        NearVec(csRes.material.sssMeanFreePath, Vec3f(0.2f, 0.1f, 0.04f)) &&
                         Near(csRes.material.sssAnisotropy, 0.3f),
                     "subsurface + metallic should remain kPrincipled with continuous sssWeight");
 
@@ -909,9 +874,9 @@ bool CheckOpenPbrAndStandardSurfaceParity() {
         MaterialXResult ssRes{};
         TEST_ASSERT(LoadMaterialXString(xmlStdSurf, &ssRes) &&
                         Near(ssRes.material.iridescenceThicknessNm, 420.0f) &&
-                        VecNear(ssRes.materialExt.emissionColor * ssRes.materialExt.emissionScale,
+                        NearVec(ssRes.materialExt.emissionColor * ssRes.materialExt.emissionScale,
                                 Vec3f(2.5f, 2.5f, 2.5f)) &&
-                        VecNear(ssRes.material.sheenColor, Vec3f(0.0f)),
+                        NearVec(ssRes.material.sheenColor, Vec3f(0.0f)),
                     "standard_surface nm thin_film / emission / sheen=0 guard mismatch");
     }
 
@@ -1002,7 +967,7 @@ bool CheckNodeGraphAndProceduralParity() {
             "  </surfacematerial>\n"
             "</materialx>\n";
         const std::filesystem::path mtlxPath = tmpDir / "ng_all.mtlx";
-        TEST_ASSERT(WriteText(mtlxPath, xml), "write ng_all.mtlx");
+        TEST_ASSERT(WriteTextFile(mtlxPath, xml), "write ng_all.mtlx");
 
         MaterialXResult mres{};
         TEST_ASSERT(LoadMaterialXFile(mtlxPath.string(), &mres), "load ng_all.mtlx failed");
@@ -1048,7 +1013,7 @@ bool CheckNodeGraphAndProceduralParity() {
                                     &nrmOut),
                     "eval normalmap over mix failed");
         const Vec3f expectedN = Normalize(Vec3f(0.15f, 0.0f, 0.5f));
-        TEST_ASSERT(VecNear(Vec3f(nrmOut.x, nrmOut.y, nrmOut.z), expectedN, 0.02f),
+        TEST_ASSERT(NearVec(Vec3f(nrmOut.x, nrmOut.y, nrmOut.z), expectedN, 0.02f),
                     "normalmap non-image mix [0,1]->[-1,1] + vec2 scale mismatch");
 
         Vec4f dispA{};
@@ -1268,10 +1233,10 @@ bool CheckNodeGraphAndProceduralParity() {
                         Near(vAlb.z, 0.9f, 1e-3f),
                     "contrast/range/ifequal evaluation mismatch");
         TEST_ASSERT(Near(vRough.x, 0.785398f, 1e-2f), "cos/sin/atan2 evaluation mismatch");
-        TEST_ASSERT(VecNear(Vec3f(vEmit.x, vEmit.y, vEmit.z), Vec3f(0.8f, 0.4f, 0.2f), 2e-2f),
+        TEST_ASSERT(NearVec(Vec3f(vEmit.x, vEmit.y, vEmit.z), Vec3f(0.8f, 0.4f, 0.2f), 2e-2f),
                     "rgbtohsv/hsvtorgb round-trip mismatch");
         TEST_ASSERT(
-            VecNear(Vec3f(vSheen.x, vSheen.y, vSheen.z), Vec3f(0.2126f, 0.2126f, 0.2126f), 1e-3f),
+            NearVec(Vec3f(vSheen.x, vSheen.y, vSheen.z), Vec3f(0.2126f, 0.2126f, 0.2126f), 1e-3f),
             "saturate(amt=0) luminance mismatch");
         TEST_ASSERT(std::isfinite(vCoat.x) && std::isfinite(vMetal.x) &&
                         std::isfinite(vCoatRough.x),
@@ -1299,7 +1264,7 @@ bool CheckNodeGraphAndProceduralParity() {
         TEST_ASSERT(Near(vCond.x, 0.2f, 1e-3f) && Near(vCond.y, 0.77f, 1e-3f) &&
                         Near(vCond.z, 2.0f, 1e-3f),
                     "ifgreater/switch/round evaluation mismatch");
-        TEST_ASSERT(VecNear(Vec3f(vUpm.x, vUpm.y, vUpm.z), Vec3f(0.8f, 0.4f, 0.2f), 1e-3f),
+        TEST_ASSERT(NearVec(Vec3f(vUpm.x, vUpm.y, vUpm.z), Vec3f(0.8f, 0.4f, 0.2f), 1e-3f),
                     "combine4/premult/unpremult round-trip mismatch");
         TEST_ASSERT(Near(vOrtho.x, 0.0f, 1e-3f), "tangent and bitangent should be orthogonal");
     }

@@ -1,9 +1,13 @@
 #pragma once
 
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -28,6 +32,66 @@ struct TempFileGuard {
     TempFileGuard(const TempFileGuard&) = delete;
     TempFileGuard& operator=(const TempFileGuard&) = delete;
 };
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+    explicit TempDirGuard(std::filesystem::path p, bool cleanBeforeCreate = true)
+        : dir(std::move(p)) {
+        std::error_code ec;
+        if (cleanBeforeCreate) {
+            std::filesystem::remove_all(dir, ec);
+        }
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~TempDirGuard() {
+        if (!dir.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    }
+    TempDirGuard(const TempDirGuard&) = delete;
+    TempDirGuard& operator=(const TempDirGuard&) = delete;
+};
+
+inline bool WriteBinaryFile(const std::filesystem::path& path, const void* data, size_t size) {
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs) return false;
+    if (size > 0u) {
+        ofs.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
+    }
+    return ofs.good();
+}
+
+inline bool WriteBinaryFile(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
+    return WriteBinaryFile(path, bytes.data(), bytes.size());
+}
+
+inline bool WriteTextFile(const std::filesystem::path& path, const std::string& content) {
+    return WriteBinaryFile(path, content.data(), content.size());
+}
+
+inline bool Near(float a, float b, float eps = 1e-4f) {
+    return std::fabs(a - b) <= eps;
+}
+
+template <typename T>
+inline bool NearVec(const T& a, const std::type_identity_t<T>& b, float eps = 1e-4f) {
+    return Near(a.x, b.x, eps) && Near(a.y, b.y, eps) && Near(a.z, b.z, eps);
+}
+
+template <typename T>
+inline bool NearPt(const T& a, const std::type_identity_t<T>& b, float eps = 1e-4f) {
+    return Near(a.x, b.x, eps) && Near(a.y, b.y, eps) && Near(a.z, b.z, eps);
+}
+
+template <typename T>
+inline bool NearVec2(const T& a, const std::type_identity_t<T>& b, float eps = 1e-4f) {
+    return Near(a.x, b.x, eps) && Near(a.y, b.y, eps);
+}
 
 struct TestTimingRecord {
     std::string name;

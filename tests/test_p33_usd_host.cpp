@@ -27,42 +27,6 @@ namespace {
 namespace lusd = lightusd::next;
 namespace fs = std::filesystem;
 
-struct TempDirGuard {
-    fs::path dir;
-    explicit TempDirGuard(fs::path d) : dir(std::move(d)) {
-        std::error_code ec;
-        fs::remove_all(dir, ec);
-        fs::create_directories(dir, ec);
-    }
-    ~TempDirGuard() {
-        if (!dir.empty()) {
-            std::error_code ec;
-            fs::remove_all(dir, ec);
-        }
-    }
-    TempDirGuard(const TempDirGuard&) = delete;
-    TempDirGuard& operator=(const TempDirGuard&) = delete;
-};
-
-bool WriteTextFile(const fs::path& p, const std::string& content) {
-    std::error_code ec;
-    fs::create_directories(p.parent_path(), ec);
-    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) return false;
-    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
-    return ofs.good();
-}
-
-bool WriteBinaryFile(const fs::path& p, const std::vector<uint8_t>& bytes) {
-    std::error_code ec;
-    fs::create_directories(p.parent_path(), ec);
-    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) return false;
-    ofs.write(reinterpret_cast<const char*>(bytes.data()),
-              static_cast<std::streamsize>(bytes.size()));
-    return ofs.good();
-}
-
 std::vector<uint8_t> MakeSolidPpmBytes(uint8_t r, uint8_t g, uint8_t b, int w = 2, int h = 2) {
     std::string hdr = "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
     std::vector<uint8_t> out(hdr.begin(), hdr.end());
@@ -83,18 +47,6 @@ std::string MakeSimpleIesText() {
            "0 45 90\n"
            "0\n"
            "1000 400 0\n";
-}
-
-bool Near(float a, float b, float eps = 1e-4f) {
-    return std::fabs(a - b) <= eps;
-}
-
-bool NearVec(const pbrt::Vec3f& a, const pbrt::Vec3f& b, float eps = 1e-4f) {
-    return Near(a.x, b.x, eps) && Near(a.y, b.y, eps) && Near(a.z, b.z, eps);
-}
-
-bool NearPt(const pbrt::Point3f& a, const pbrt::Point3f& b, float eps = 1e-4f) {
-    return Near(a.x, b.x, eps) && Near(a.y, b.y, eps) && Near(a.z, b.z, eps);
 }
 
 bool VerifyUsdcAndUsdzEmbeddedLoading(const fs::path& rootDir) {
