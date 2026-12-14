@@ -144,6 +144,25 @@ void BuildChannelBricks(const std::vector<float>& values, uint32_t nx, uint32_t 
     *outValScale = valScale;
 }
 
+template <typename Fn> void ForEachMacroCellVoxel(uint32_t nx, uint32_t ny, uint32_t nz, Fn&& fn) {
+    const uint32_t safeNx = std::max(1u, nx);
+    const uint32_t safeNy = std::max(1u, ny);
+    const uint32_t safeNz = std::max(1u, nz);
+    for (uint32_t z = 0u; z < nz; ++z) {
+        const uint32_t cz = std::min(kMajorantGridDim - 1u, (z * kMajorantGridDim) / safeNz);
+        for (uint32_t y = 0u; y < ny; ++y) {
+            const uint32_t cy = std::min(kMajorantGridDim - 1u, (y * kMajorantGridDim) / safeNy);
+            const size_t rowBase = (static_cast<size_t>(z) * ny + y) * nx;
+            const uint32_t cellRowBase = (cz * kMajorantGridDim + cy) * kMajorantGridDim;
+            for (uint32_t x = 0u; x < nx; ++x) {
+                const uint32_t cx =
+                    std::min(kMajorantGridDim - 1u, (x * kMajorantGridDim) / safeNx);
+                fn(rowBase + x, cellRowBase + cx);
+            }
+        }
+    }
+}
+
 } // namespace
 
 bool HostVolumeGrid::HasNonIdentityTransform() const {
@@ -376,58 +395,26 @@ bool LoadVolFile(const std::string& path, HostVolumeGrid* outGrid) {
     outGrid->bMax = Point3f(bbox[3], bbox[4], bbox[5]);
     outGrid->density.resize(totalVoxels, 0.0f);
 
-    if (channels == 1) {
-        for (size_t i = 0; i < totalVoxels; ++i) {
-            outGrid->density[i] = raw[i];
+    const int tempOff = (channels == 2 || channels == 5 || channels == 8) ? 1 : -1;
+    const int albedoOff = (channels == 3)   ? 0
+                          : (channels == 4) ? 1
+                                            : ((channels == 5 || channels == 8) ? 2 : -1);
+    const int velOff = (channels == 8) ? 5 : -1;
+
+    if (tempOff >= 0) outGrid->temperature.resize(totalVoxels, 0.0f);
+    if (albedoOff >= 0) outGrid->albedo.resize(totalVoxels * 3u, 0.0f);
+    if (velOff >= 0) outGrid->velocity.resize(totalVoxels * 3u, 0.0f);
+
+    const size_t stride = static_cast<size_t>(channels);
+    for (size_t i = 0u; i < totalVoxels; ++i) {
+        const float* src = raw.data() + i * stride;
+        outGrid->density[i] = (channels == 3) ? std::max(src[0], std::max(src[1], src[2])) : src[0];
+        if (tempOff >= 0) outGrid->temperature[i] = src[tempOff];
+        if (albedoOff >= 0) {
+            std::memcpy(&outGrid->albedo[i * 3u], src + albedoOff, 3u * sizeof(float));
         }
-    } else if (channels == 2) {
-        outGrid->temperature.resize(totalVoxels, 0.0f);
-        for (size_t i = 0; i < totalVoxels; ++i) {
-            outGrid->density[i] = raw[i * 2u + 0u];
-            outGrid->temperature[i] = raw[i * 2u + 1u];
-        }
-    } else if (channels == 3) {
-        outGrid->albedo.resize(totalVoxels * 3u, 0.0f);
-        for (size_t i = 0; i < totalVoxels; ++i) {
-            float r = raw[i * 3u + 0u];
-            float g = raw[i * 3u + 1u];
-            float b = raw[i * 3u + 2u];
-            outGrid->albedo[i * 3u + 0u] = r;
-            outGrid->albedo[i * 3u + 1u] = g;
-            outGrid->albedo[i * 3u + 2u] = b;
-            outGrid->density[i] = std::max(r, std::max(g, b));
-        }
-    } else if (channels == 4) {
-        outGrid->albedo.resize(totalVoxels * 3u, 0.0f);
-        for (size_t i = 0; i < totalVoxels; ++i) {
-            outGrid->density[i] = raw[i * 4u + 0u];
-            outGrid->albedo[i * 3u + 0u] = raw[i * 4u + 1u];
-            outGrid->albedo[i * 3u + 1u] = raw[i * 4u + 2u];
-            outGrid->albedo[i * 3u + 2u] = raw[i * 4u + 3u];
-        }
-    } else if (channels == 5) {
-        outGrid->temperature.resize(totalVoxels, 0.0f);
-        outGrid->albedo.resize(totalVoxels * 3u, 0.0f);
-        for (size_t i = 0; i < totalVoxels; ++i) {
-            outGrid->density[i] = raw[i * 5u + 0u];
-            outGrid->temperature[i] = raw[i * 5u + 1u];
-            outGrid->albedo[i * 3u + 0u] = raw[i * 5u + 2u];
-            outGrid->albedo[i * 3u + 1u] = raw[i * 5u + 3u];
-            outGrid->albedo[i * 3u + 2u] = raw[i * 5u + 4u];
-        }
-    } else if (channels == 8) {
-        outGrid->temperature.resize(totalVoxels, 0.0f);
-        outGrid->albedo.resize(totalVoxels * 3u, 0.0f);
-        outGrid->velocity.resize(totalVoxels * 3u, 0.0f);
-        for (size_t i = 0; i < totalVoxels; ++i) {
-            outGrid->density[i] = raw[i * 8u + 0u];
-            outGrid->temperature[i] = raw[i * 8u + 1u];
-            outGrid->albedo[i * 3u + 0u] = raw[i * 8u + 2u];
-            outGrid->albedo[i * 3u + 1u] = raw[i * 8u + 3u];
-            outGrid->albedo[i * 3u + 2u] = raw[i * 8u + 4u];
-            outGrid->velocity[i * 3u + 0u] = raw[i * 8u + 5u];
-            outGrid->velocity[i * 3u + 1u] = raw[i * 8u + 6u];
-            outGrid->velocity[i * 3u + 2u] = raw[i * 8u + 7u];
+        if (velOff >= 0) {
+            std::memcpy(&outGrid->velocity[i * 3u], src + velOff, 3u * sizeof(float));
         }
     }
     return true;
@@ -505,28 +492,16 @@ void BuildHostSparseVolumes(const std::vector<HostVolumeGrid>& volumes,
 
         const bool hasTemp = (g.temperature.size() == totalVoxels);
         std::vector<float> fineRaw(kMajorantGridVoxels, 0.0f);
-        for (uint32_t z = 0u; z < g.nz; ++z) {
-            uint32_t cz =
-                std::min(kMajorantGridDim - 1u, (z * kMajorantGridDim) / std::max(1u, g.nz));
-            for (uint32_t y = 0u; y < g.ny; ++y) {
-                uint32_t cy =
-                    std::min(kMajorantGridDim - 1u, (y * kMajorantGridDim) / std::max(1u, g.ny));
-                for (uint32_t x = 0u; x < g.nx; ++x) {
-                    uint32_t cx = std::min(kMajorantGridDim - 1u,
-                                           (x * kMajorantGridDim) / std::max(1u, g.nx));
-                    const size_t vIdx = (static_cast<size_t>(z) * g.ny + y) * g.nx + x;
-                    float dVal = std::max(0.0f, g.density[vIdx]);
-                    if (hasTemp) {
-                        float tVal = std::max(0.0f, g.temperature[vIdx]);
-                        if (tVal > 1e-4f) {
-                            dVal = std::max(dVal, std::min(1.0f, tVal) * 0.25f);
-                        }
-                    }
-                    uint32_t cIdx = (cz * kMajorantGridDim + cy) * kMajorantGridDim + cx;
-                    fineRaw[cIdx] = std::max(fineRaw[cIdx], dVal);
+        ForEachMacroCellVoxel(g.nx, g.ny, g.nz, [&](size_t vIdx, uint32_t cIdx) {
+            float dVal = std::max(0.0f, g.density[vIdx]);
+            if (hasTemp) {
+                float tVal = std::max(0.0f, g.temperature[vIdx]);
+                if (tVal > 1e-4f) {
+                    dVal = std::max(dVal, std::min(1.0f, tVal) * 0.25f);
                 }
             }
-        }
+            fineRaw[cIdx] = std::max(fineRaw[cIdx], dVal);
+        });
 
         // 3x3x3 dilation so trilinear filter bleed never enters a zero-majorant macro-cell
         for (uint32_t cz = 0u; cz < kMajorantGridDim; ++cz) {
@@ -683,8 +658,7 @@ void GpuVolumeSet::BuildAndUpload(const std::vector<HostVolumeGrid>& volumes,
         std::vector<double> cellSum(kMajorantGridVoxels, 0.0);
         std::vector<uint32_t> cellCnt(kMajorantGridVoxels, 0u);
 
-        auto evalVoxelLum = [&](uint32_t vx, uint32_t vy, uint32_t vz) -> double {
-            const size_t vIdx = (static_cast<size_t>(vz) * vol.ny + vy) * vol.nx + vx;
+        auto evalVoxelLum = [&](size_t vIdx) -> double {
             float rho = std::max(0.0f, vol.density[vIdx]) * m.densityScale;
             Vec3f le(0.0f);
             if (hasTemp && hasBlackbody) {
@@ -699,21 +673,10 @@ void GpuVolumeSet::BuildAndUpload(const std::vector<HostVolumeGrid>& volumes,
             return static_cast<double>(std::max(0.0f, Luminance(le)));
         };
 
-        for (uint32_t z = 0u; z < vol.nz; ++z) {
-            uint32_t cz =
-                std::min(kMajorantGridDim - 1u, (z * kMajorantGridDim) / std::max(1u, vol.nz));
-            for (uint32_t y = 0u; y < vol.ny; ++y) {
-                uint32_t cy =
-                    std::min(kMajorantGridDim - 1u, (y * kMajorantGridDim) / std::max(1u, vol.ny));
-                for (uint32_t x = 0u; x < vol.nx; ++x) {
-                    uint32_t cx = std::min(kMajorantGridDim - 1u,
-                                           (x * kMajorantGridDim) / std::max(1u, vol.nx));
-                    uint32_t cIdx = (cz * kMajorantGridDim + cy) * kMajorantGridDim + cx;
-                    cellSum[cIdx] += evalVoxelLum(x, y, z);
-                    cellCnt[cIdx] += 1u;
-                }
-            }
-        }
+        ForEachMacroCellVoxel(vol.nx, vol.ny, vol.nz, [&](size_t vIdx, uint32_t cIdx) {
+            cellSum[cIdx] += evalVoxelLum(vIdx);
+            cellCnt[cIdx] += 1u;
+        });
 
         for (uint32_t cz = 0u; cz < kMajorantGridDim; ++cz) {
             for (uint32_t cy = 0u; cy < kMajorantGridDim; ++cy) {
@@ -726,7 +689,8 @@ void GpuVolumeSet::BuildAndUpload(const std::vector<HostVolumeGrid>& volumes,
                         uint32_t vx = std::min(vol.nx - 1u, (cx * vol.nx) / kMajorantGridDim);
                         uint32_t vy = std::min(vol.ny - 1u, (cy * vol.ny) / kMajorantGridDim);
                         uint32_t vz = std::min(vol.nz - 1u, (cz * vol.nz) / kMajorantGridDim);
-                        meanLum = evalVoxelLum(vx, vy, vz);
+                        const size_t vIdx = (static_cast<size_t>(vz) * vol.ny + vy) * vol.nx + vx;
+                        meanLum = evalVoxelLum(vIdx);
                     }
                     double power = 4.0 * static_cast<double>(kPi) * meanLum *
                                    static_cast<double>(cellWorldVol);

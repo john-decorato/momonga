@@ -49,7 +49,9 @@
 #include "spectral/spectral_bsdf.cuh"
 #include "spectral/spectrum.cuh"
 
+#include <blosc.h>
 #include <miniz.h>
+#include <nanovdb/NanoVDB.h>
 
 #include <algorithm>
 
@@ -2326,6 +2328,235 @@ bool TestP24VolumeFormatsAndSparseBricks() {
             }
         }
         TEST_ASSERT(maxNvdbErr < 1e-5f, "NanoVDB round-trip voxel values drifted");
+    }
+
+    // 3b. Upstream NanoVDB ReadAccessor ABI check + Blosc-compressed .nvdb (LZ4 + BloscLZ)
+    {
+        std::string rawPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_abi_raw.nvdb";
+        std::string bloscPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_blosc.nvdb";
+        TempFileGuard rawGuard(rawPath);
+        TempFileGuard bloscGuard(bloscPath);
+        TEST_ASSERT(SaveNanoVdbFile(rawPath, src, false), "SaveNanoVdbFile raw for Blosc failed");
+
+        std::vector<uint8_t> rawBytes;
+        {
+            std::ifstream ifs(rawPath, std::ios::binary | std::ios::ate);
+            TEST_ASSERT(ifs.is_open(), "Failed to read raw NanoVDB buffer");
+            rawBytes.resize(static_cast<size_t>(ifs.tellg()));
+            ifs.seekg(0);
+            ifs.read(reinterpret_cast<char*>(rawBytes.data()),
+                     static_cast<std::streamsize>(rawBytes.size()));
+        }
+
+        // Verify raw buffer directly via upstream nanovdb::NanoGrid + ReadAccessor and re-pack with
+        // Blosc (alternating LZ4+byte-shuffle and BloscLZ+bit-shuffle)
+        struct alignas(NANOVDB_DATA_ALIGNMENT) Block32 {
+            uint8_t b[NANOVDB_DATA_ALIGNMENT]{};
+        };
+        std::vector<nanovdb::io::FileMetaData> metas;
+        std::vector<std::string> names;
+        std::vector<std::vector<uint8_t>> compGrids;
+        size_t cursor = 0u;
+        bool checkedDensityAcc = false;
+        bool checkedAlbedoAcc = false;
+        while (cursor + sizeof(nanovdb::GridData) <= rawBytes.size()) {
+            nanovdb::GridData gd{};
+            std::memcpy(&gd, rawBytes.data() + cursor, sizeof(gd));
+            TEST_ASSERT(gd.isValid() && cursor + gd.mGridSize <= rawBytes.size(),
+                        "Saved NanoVDB GridData failed upstream isValid()");
+            const size_t gSize = static_cast<size_t>(gd.mGridSize);
+            std::vector<Block32> aligned((gSize + NANOVDB_DATA_ALIGNMENT - 1u) /
+                                         NANOVDB_DATA_ALIGNMENT);
+            std::memcpy(aligned.data(), rawBytes.data() + cursor, gSize);
+            const auto* alignedGd = reinterpret_cast<const nanovdb::GridData*>(aligned.data());
+            const std::string gName = alignedGd->gridName();
+            if (gName == "density") {
+                const auto* g = reinterpret_cast<const nanovdb::NanoGrid<float>*>(alignedGd);
+                auto acc = g->getAccessor();
+                const float got = acc.getValue(nanovdb::Coord(10, 12, 14));
+                const float want = src.density[(14u * 32u + 12u) * 32u + 10u];
+                TEST_ASSERT(std::fabs(got - want) < 1e-5f,
+                            "Upstream NanoVDB ReadAccessor<float> value mismatch");
+                checkedDensityAcc = true;
+            } else if (gName == "albedo") {
+                const auto* g =
+                    reinterpret_cast<const nanovdb::NanoGrid<nanovdb::Vec3f>*>(alignedGd);
+                auto acc = g->getAccessor();
+                const nanovdb::Vec3f got = acc.getValue(nanovdb::Coord(10, 12, 14));
+                const size_t idx = (14u * 32u + 12u) * 32u + 10u;
+                TEST_ASSERT(std::fabs(got[0] - src.albedo[idx * 3u + 0u]) < 1e-5f &&
+                                std::fabs(got[1] - src.albedo[idx * 3u + 1u]) < 1e-5f &&
+                                std::fabs(got[2] - src.albedo[idx * 3u + 2u]) < 1e-5f,
+                            "Upstream NanoVDB ReadAccessor<Vec3f> value mismatch");
+                checkedAlbedoAcc = true;
+            }
+
+            const bool useBitShuffle = (metas.size() % 2u) == 1u;
+            std::vector<uint8_t> comp(gSize + BLOSC_MAX_OVERHEAD);
+            const int cBytes = blosc_compress_ctx(
+                5, useBitShuffle ? BLOSC_BITSHUFFLE : BLOSC_SHUFFLE, 4, gSize, aligned.data(),
+                comp.data(), comp.size(),
+                useBitShuffle ? BLOSC_BLOSCLZ_COMPNAME : BLOSC_LZ4_COMPNAME, 0, 1);
+            TEST_ASSERT(cBytes > 0, "blosc_compress_ctx failed for NanoVDB test");
+            comp.resize(static_cast<size_t>(cBytes));
+
+            nanovdb::io::FileMetaData meta{};
+            meta.gridSize = gSize;
+            meta.fileSize = comp.size();
+            meta.gridType = alignedGd->mGridType;
+            meta.gridClass = alignedGd->mGridClass;
+            meta.worldBBox = alignedGd->mWorldBBox;
+            meta.voxelSize = alignedGd->mVoxelSize;
+            meta.nameSize = static_cast<uint32_t>(gName.size());
+            meta.codec = nanovdb::io::Codec::BLOSC;
+            meta.version = alignedGd->mVersion;
+            metas.push_back(meta);
+            names.push_back(gName);
+            compGrids.push_back(std::move(comp));
+            cursor += gSize;
+        }
+        TEST_ASSERT(checkedDensityAcc && checkedAlbedoAcc && metas.size() == 5u,
+                    "Expected upstream NanoVDB ReadAccessor checks on all 5 saved grids");
+
+        {
+            std::ofstream ofs(bloscPath, std::ios::binary | std::ios::trunc);
+            const nanovdb::io::FileHeader head{NANOVDB_MAGIC_FILE, nanovdb::Version(),
+                                               static_cast<uint16_t>(metas.size()),
+                                               nanovdb::io::Codec::BLOSC};
+            ofs.write(reinterpret_cast<const char*>(&head), sizeof(head));
+            for (size_t i = 0u; i < metas.size(); ++i) {
+                ofs.write(reinterpret_cast<const char*>(&metas[i]), sizeof(metas[i]));
+                ofs.write(names[i].data(), static_cast<std::streamsize>(names[i].size()));
+            }
+            for (const auto& cb : compGrids) {
+                ofs.write(reinterpret_cast<const char*>(cb.data()),
+                          static_cast<std::streamsize>(cb.size()));
+            }
+            TEST_ASSERT(ofs.good(), "Failed writing Blosc NanoVDB test file");
+        }
+
+        HostVolumeGrid bloscLoaded;
+        TEST_ASSERT(LoadVolumeFile(bloscPath, &bloscLoaded),
+                    "LoadVolumeFile failed on Blosc-compressed .nvdb");
+        TEST_ASSERT(bloscLoaded.nx == src.nx && bloscLoaded.ny == src.ny &&
+                        bloscLoaded.nz == src.nz && bloscLoaded.HasNonIdentityTransform(),
+                    "Blosc NanoVDB dimensions or transform mismatch");
+        float maxBloscErr = 0.0f;
+        for (size_t i = 0u; i < nVox; ++i) {
+            maxBloscErr = std::max(maxBloscErr, std::fabs(bloscLoaded.density[i] - src.density[i]));
+            maxBloscErr =
+                std::max(maxBloscErr, std::fabs(bloscLoaded.temperature[i] - src.temperature[i]));
+            for (size_t c = 0u; c < 3u; ++c) {
+                maxBloscErr = std::max(maxBloscErr, std::fabs(bloscLoaded.albedo[i * 3u + c] -
+                                                              src.albedo[i * 3u + c]));
+                maxBloscErr = std::max(maxBloscErr, std::fabs(bloscLoaded.velocity[i * 3u + c] -
+                                                              src.velocity[i * 3u + c]));
+            }
+        }
+        TEST_ASSERT(maxBloscErr < 1e-5f, "Blosc NanoVDB decoded voxel values drifted");
+    }
+
+    // 3c. Blosc-compressed OpenVDB (.vdb) leaf decode (LZ4 + byte-shuffle)
+    {
+        HostVolumeGrid smallVol;
+        smallVol.nx = 8u;
+        smallVol.ny = 8u;
+        smallVol.nz = 8u;
+        smallVol.bMin = Point3f(0.0f, 0.0f, 0.0f);
+        smallVol.bMax = Point3f(1.0f, 1.0f, 1.0f);
+        smallVol.density.resize(512u);
+        for (size_t i = 0u; i < 512u; ++i) {
+            smallVol.density[i] = 0.1f + 0.002f * static_cast<float>(i);
+        }
+        std::string vdbBloscPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_blosc.vdb";
+        TempFileGuard vdbBloscGuard(vdbBloscPath);
+        TEST_ASSERT(SaveVdbFile(vdbBloscPath, smallVol, false),
+                    "SaveVdbFile uncompressed for Blosc test failed");
+
+        std::vector<uint8_t> bytes;
+        {
+            std::ifstream ifs(vdbBloscPath, std::ios::binary | std::ios::ate);
+            TEST_ASSERT(ifs.is_open(), "Failed reopening VDB for Blosc patch");
+            bytes.resize(static_cast<size_t>(ifs.tellg()));
+            ifs.seekg(0);
+            ifs.read(reinterpret_cast<char*>(bytes.data()),
+                     static_cast<std::streamsize>(bytes.size()));
+        }
+        size_t pos = 8u + 4u + 4u + 4u + 1u + 36u + 4u + 4u;
+        for (int s = 0; s < 3; ++s) {
+            uint32_t len = 0u;
+            std::memcpy(&len, bytes.data() + pos, 4u);
+            pos += 4u + len;
+        }
+        int64_t gridPos = 0;
+        int64_t blockPos = 0;
+        std::memcpy(&gridPos, bytes.data() + pos + 0u, 8u);
+        std::memcpy(&blockPos, bytes.data() + pos + 8u, 8u);
+
+        // Locate the 3 uncompressed value blobs (upper 32768f, lower 4096f, leaf 512f) and wrap
+        // them in OpenVDB Blosc format (int64_t cLen + Blosc chunk).
+        std::vector<uint8_t> out(bytes.begin(), bytes.begin() + static_cast<size_t>(gridPos));
+        const uint32_t bloscComp = 0x4u;
+        const auto appendBytes = [&](const void* srcPtr, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(srcPtr);
+            out.insert(out.end(), p, p + n);
+        };
+        const auto appendBloscBlob = [&](const uint8_t* rawPtr, size_t rawLen, const char* compName,
+                                         int shuffle) {
+            std::vector<uint8_t> comp(rawLen + BLOSC_MAX_OVERHEAD);
+            const int cBytes = blosc_compress_ctx(5, shuffle, 4, rawLen, rawPtr, comp.data(),
+                                                  comp.size(), compName, 0, 1);
+            TEST_ASSERT(cBytes > 0, "blosc_compress_ctx failed for OpenVDB blob");
+            const int64_t cLen64 = static_cast<int64_t>(cBytes);
+            appendBytes(&cLen64, 8u);
+            appendBytes(comp.data(), static_cast<size_t>(cBytes));
+            return true;
+        };
+
+        appendBytes(&bloscComp, 4u);
+        // Copy grid meta + transform + root header + upper origin + upper masks + metaAll
+        // Upper values start at blockPos - 64 - (4096*4) - 1 - 512 - 512 - (32768*4)
+        const size_t leafValOff = static_cast<size_t>(blockPos) + 64u + 1u;
+        const size_t lowerValOff = static_cast<size_t>(blockPos) - 64u - 4096u * 4u;
+        const size_t upperValOff = lowerValOff - 1u - 512u - 512u - 32768u * 4u;
+        appendBytes(bytes.data() + static_cast<size_t>(gridPos) + 4u,
+                    upperValOff - (static_cast<size_t>(gridPos) + 4u));
+        TEST_ASSERT(appendBloscBlob(bytes.data() + upperValOff, 32768u * 4u, BLOSC_LZ4_COMPNAME,
+                                    BLOSC_SHUFFLE),
+                    "Blosc compress upper failed");
+        appendBytes(bytes.data() + upperValOff + 32768u * 4u,
+                    lowerValOff - (upperValOff + 32768u * 4u));
+        TEST_ASSERT(appendBloscBlob(bytes.data() + lowerValOff, 4096u * 4u, BLOSC_BLOSCLZ_COMPNAME,
+                                    BLOSC_BITSHUFFLE),
+                    "Blosc compress lower failed");
+        appendBytes(bytes.data() + lowerValOff + 4096u * 4u,
+                    static_cast<size_t>(blockPos) - (lowerValOff + 4096u * 4u));
+        const int64_t newBlockPos = static_cast<int64_t>(out.size());
+        appendBytes(bytes.data() + static_cast<size_t>(blockPos), 65u);
+        TEST_ASSERT(appendBloscBlob(bytes.data() + leafValOff, 512u * 4u, BLOSC_LZ4_COMPNAME,
+                                    BLOSC_SHUFFLE),
+                    "Blosc compress leaf failed");
+        const int64_t newEndPos = static_cast<int64_t>(out.size());
+        std::memcpy(out.data() + pos + 8u, &newBlockPos, 8u);
+        std::memcpy(out.data() + pos + 16u, &newEndPos, 8u);
+        {
+            std::ofstream ofs(vdbBloscPath, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(out.data()),
+                      static_cast<std::streamsize>(out.size()));
+            TEST_ASSERT(ofs.good(), "Failed writing Blosc VDB file");
+        }
+
+        HostVolumeGrid vdbBloscLoaded;
+        TEST_ASSERT(LoadVolumeFile(vdbBloscPath, &vdbBloscLoaded),
+                    "LoadVolumeFile failed on Blosc-compressed .vdb");
+        TEST_ASSERT(vdbBloscLoaded.nx == 8u && vdbBloscLoaded.ny == 8u && vdbBloscLoaded.nz == 8u,
+                    "Blosc VDB dimensions mismatch");
+        float maxVdbBloscErr = 0.0f;
+        for (size_t i = 0u; i < 512u; ++i) {
+            maxVdbBloscErr = std::max(maxVdbBloscErr,
+                                      std::fabs(vdbBloscLoaded.density[i] - smallVol.density[i]));
+        }
+        TEST_ASSERT(maxVdbBloscErr < 1e-5f, "Blosc VDB decoded voxel values drifted");
     }
 
     // 4. Multi-channel .vol (float32 + float16, 2/4/5/8 channels) round-trip

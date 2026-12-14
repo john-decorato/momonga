@@ -138,158 +138,98 @@ uint64_t ComputeSceneAccelFingerprint(const SceneAccelBuildInputs& inputs) {
         accel.twoLevelMotion.blasTriNormalMotion;
 
     uint64_t h = 14695981039346656037ull;
-    if (accel.staticMesh != nullptr) {
-        h = HashMesh(h, *accel.staticMesh);
-    } else {
-        h = Fnv1aVal(h, uint64_t{0ull});
-    }
-    const uint64_t nb = (accel.blasMeshes != nullptr) ? accel.blasMeshes->size() : 0ull;
-    h = Fnv1aVal(h, nb);
-    if (accel.blasMeshes != nullptr) {
-        for (const HostTriangleMesh& m : *accel.blasMeshes) {
-            h = HashMesh(h, m);
-        }
-    }
-    const uint64_t ni = (accel.instances != nullptr) ? accel.instances->size() : 0ull;
-    h = Fnv1aVal(h, ni);
-    if (accel.instances != nullptr) {
-        for (size_t i = 0; i < ni; ++i) {
-            const HostInstanceDesc& inst = (*accel.instances)[i];
-            h = Fnv1aVal(h, inst.blasIdx);
-            h = Fnv1aVal(h, inst.objToWorld.m);
-            h = Fnv1aVal(h, inst.materialOverride);
-            h = Fnv1aVal(h, inst.visibilityMask);
-            h = Fnv1aVal(h, inst.objectIdOverride);
-            uint8_t fa = inst.forceAlphaTest ? 1u : 0u;
-            h = Fnv1aVal(h, fa);
-        }
-    }
-    const uint64_t nl = (areaLights != nullptr) ? areaLights->size() : 0ull;
-    h = Fnv1aVal(h, nl);
-    if (areaLights != nullptr) {
-        for (size_t i = 0; i < nl; ++i) {
-            const GpuAreaLight& l = (*areaLights)[i];
-            h = Fnv1aVal(h, l.v0);
-            h = Fnv1aVal(h, l.v1);
-            h = Fnv1aVal(h, l.v2);
-            h = Fnv1aVal(h, l.normal);
-            h = Fnv1aVal(h, l.area);
-            h = Fnv1aVal(h, l.radiance);
-            h = Fnv1aVal(h, l.uv0);
-            h = Fnv1aVal(h, l.uv1);
-            h = Fnv1aVal(h, l.uv2);
-            h = Fnv1aVal(h, l.emissiveTexId);
-            h = Fnv1aVal(h, l.spdId);
-            h = Fnv1aVal(h, l.power);
-            uint32_t ds = l.IsDoubleSided() ? 1u : 0u;
-            h = Fnv1aVal(h, ds);
-        }
-    }
-    const uint64_t np = (punctualLights != nullptr) ? punctualLights->size() : 0ull;
-    h = Fnv1aVal(h, np);
-    if (punctualLights != nullptr) {
-        for (const GpuPunctualLight& pl : *punctualLights) {
-            h = Fnv1aVal(h, pl.position);
-            h = Fnv1aVal(h, pl.type);
-            h = Fnv1aVal(h, pl.direction);
-            h = Fnv1aVal(h, pl.range);
-            h = Fnv1aVal(h, pl.colorIntensity);
-            h = Fnv1aVal(h, pl.cosOuter);
-            h = Fnv1aVal(h, pl.cosInner);
-            h = Fnv1aVal(h, pl.profileTexIdPlusOne);
-            h = Fnv1aVal(h, pl.radius);
-            h = Fnv1aVal(h, pl.flags);
-            h = Fnv1aVal(h, pl.edgeU);
-            h = Fnv1aVal(h, pl.spdId);
-            h = Fnv1aVal(h, pl.edgeV);
-            h = Fnv1aVal(h, pl.goboAspect);
-            h = Fnv1aVal(h, pl.goboRollRad);
-        }
-    }
-    const uint64_t ntm = (triMotion != nullptr) ? triMotion->size() : 0ull;
-    h = Fnv1aVal(h, ntm);
-    if (triMotion != nullptr) {
-        for (const TriGeomMotion& tm : *triMotion) {
-            h = Fnv1aVal(h, tm.dv0);
-            h = Fnv1aVal(h, tm.dv1);
-            h = Fnv1aVal(h, tm.dv2);
-        }
-    }
-    h = Fnv1aVal(h, motionTimeStart);
-    h = Fnv1aVal(h, motionTimeEnd);
-    const uint64_t ntnm = (triNormalMotion != nullptr) ? triNormalMotion->size() : 0ull;
-    h = Fnv1aVal(h, ntnm);
-    if (triNormalMotion != nullptr) {
-        for (const TriNormalMotion& tnm : *triNormalMotion) {
-            h = Fnv1aVal(h, tnm.dn0);
-            h = Fnv1aVal(h, tnm.dn1);
-            h = Fnv1aVal(h, tnm.dn2);
-        }
-    }
-    const uint64_t ntkv = (triKeyVerts != nullptr) ? triKeyVerts->size() : 0ull;
-    h = Fnv1aVal(h, ntkv);
-    if (triKeyVerts != nullptr) {
-        for (const auto& kv : *triKeyVerts) {
-            h = Fnv1aVal(h, static_cast<uint64_t>(kv.size()));
-            if (!kv.empty()) h = Fnv1aBytes(h, kv.data(), kv.size() * sizeof(Vec3f));
-        }
-    }
-    const uint64_t ntkn = (triKeyNormals != nullptr) ? triKeyNormals->size() : 0ull;
-    h = Fnv1aVal(h, ntkn);
-    if (triKeyNormals != nullptr) {
-        for (const auto& kn : *triKeyNormals) {
-            h = Fnv1aVal(h, static_cast<uint64_t>(kn.size()));
-            if (!kn.empty()) h = Fnv1aBytes(h, kn.data(), kn.size() * sizeof(Normal3f));
-        }
-    }
-    const uint64_t nik = (instanceKeyTransforms != nullptr) ? instanceKeyTransforms->size() : 0ull;
-    h = Fnv1aVal(h, nik);
-    if (instanceKeyTransforms != nullptr) {
-        for (const auto& ik : *instanceKeyTransforms) {
-            h = Fnv1aVal(h, static_cast<uint64_t>(ik.size()));
-            for (const Mat4f& m : ik) {
-                h = Fnv1aVal(h, m.m);
+    auto hashVec = [&](const auto* vec, auto&& hashElem) {
+        const uint64_t n = (vec != nullptr) ? static_cast<uint64_t>(vec->size()) : 0ull;
+        h = Fnv1aVal(h, n);
+        if (vec != nullptr) {
+            for (const auto& elem : *vec) {
+                hashElem(elem);
             }
         }
-    }
-    const uint64_t nbm = (blasTriMotion != nullptr) ? blasTriMotion->size() : 0ull;
-    h = Fnv1aVal(h, nbm);
-    if (blasTriMotion != nullptr) {
-        for (const auto& bm : *blasTriMotion) {
-            h = Fnv1aVal(h, static_cast<uint64_t>(bm.size()));
-            for (const TriGeomMotion& tm : bm) {
-                h = Fnv1aVal(h, tm.dv0);
-                h = Fnv1aVal(h, tm.dv1);
-                h = Fnv1aVal(h, tm.dv2);
-            }
-        }
-    }
-    const uint64_t nbnm = (blasTriNormalMotion != nullptr) ? blasTriNormalMotion->size() : 0ull;
-    h = Fnv1aVal(h, nbnm);
-    if (blasTriNormalMotion != nullptr) {
-        for (const auto& bnm : *blasTriNormalMotion) {
-            h = Fnv1aVal(h, static_cast<uint64_t>(bnm.size()));
-            for (const TriNormalMotion& tnm : bnm) {
-                h = Fnv1aVal(h, tnm.dn0);
-                h = Fnv1aVal(h, tnm.dn1);
-                h = Fnv1aVal(h, tnm.dn2);
-            }
-        }
-    }
-    auto hashExtraVec = [&](const auto* vec) {
-        uint64_t n = (vec != nullptr) ? static_cast<uint64_t>(vec->size()) : 0ull;
+    };
+    auto hashRawVec = [&](const auto* vec) {
+        const uint64_t n = (vec != nullptr) ? static_cast<uint64_t>(vec->size()) : 0ull;
         h = Fnv1aVal(h, n);
         if (vec != nullptr && !vec->empty()) {
             h = Fnv1aBytes(h, vec->data(), vec->size() * sizeof((*vec)[0]));
         }
     };
-    hashExtraVec(accel.extraPrims.curves);
-    hashExtraVec(accel.extraPrims.curveExts);
-    hashExtraVec(accel.extraPrims.curveMotion);
-    hashExtraVec(accel.extraPrims.spheres);
-    hashExtraVec(accel.extraPrims.analyticPrims);
-    hashExtraVec(accel.extraPrims.transforms);
-    hashExtraVec(accel.extraPrims.motionTransforms);
+    auto hashTriGeomMotion = [&](const TriGeomMotion& tm) {
+        h = Fnv1aVal(h, tm.dv0);
+        h = Fnv1aVal(h, tm.dv1);
+        h = Fnv1aVal(h, tm.dv2);
+    };
+    auto hashTriNormalMotion = [&](const TriNormalMotion& tnm) {
+        h = Fnv1aVal(h, tnm.dn0);
+        h = Fnv1aVal(h, tnm.dn1);
+        h = Fnv1aVal(h, tnm.dn2);
+    };
+
+    if (accel.staticMesh != nullptr) {
+        h = HashMesh(h, *accel.staticMesh);
+    } else {
+        h = Fnv1aVal(h, uint64_t{0ull});
+    }
+    hashVec(accel.blasMeshes, [&](const HostTriangleMesh& m) { h = HashMesh(h, m); });
+    hashVec(accel.instances, [&](const HostInstanceDesc& inst) {
+        h = Fnv1aVal(h, inst.blasIdx);
+        h = Fnv1aVal(h, inst.objToWorld.m);
+        h = Fnv1aVal(h, inst.materialOverride);
+        h = Fnv1aVal(h, inst.visibilityMask);
+        h = Fnv1aVal(h, inst.objectIdOverride);
+        uint8_t fa = inst.forceAlphaTest ? 1u : 0u;
+        h = Fnv1aVal(h, fa);
+    });
+    hashVec(areaLights, [&](const GpuAreaLight& l) {
+        h = Fnv1aVal(h, l.v0);
+        h = Fnv1aVal(h, l.v1);
+        h = Fnv1aVal(h, l.v2);
+        h = Fnv1aVal(h, l.normal);
+        h = Fnv1aVal(h, l.area);
+        h = Fnv1aVal(h, l.radiance);
+        h = Fnv1aVal(h, l.uv0);
+        h = Fnv1aVal(h, l.uv1);
+        h = Fnv1aVal(h, l.uv2);
+        h = Fnv1aVal(h, l.emissiveTexId);
+        h = Fnv1aVal(h, l.spdId);
+        h = Fnv1aVal(h, l.power);
+        uint32_t ds = l.IsDoubleSided() ? 1u : 0u;
+        h = Fnv1aVal(h, ds);
+    });
+    hashVec(punctualLights, [&](const GpuPunctualLight& pl) {
+        h = Fnv1aVal(h, pl.position);
+        h = Fnv1aVal(h, pl.type);
+        h = Fnv1aVal(h, pl.direction);
+        h = Fnv1aVal(h, pl.range);
+        h = Fnv1aVal(h, pl.colorIntensity);
+        h = Fnv1aVal(h, pl.cosOuter);
+        h = Fnv1aVal(h, pl.cosInner);
+        h = Fnv1aVal(h, pl.profileTexIdPlusOne);
+        h = Fnv1aVal(h, pl.radius);
+        h = Fnv1aVal(h, pl.flags);
+        h = Fnv1aVal(h, pl.edgeU);
+        h = Fnv1aVal(h, pl.spdId);
+        h = Fnv1aVal(h, pl.edgeV);
+        h = Fnv1aVal(h, pl.goboAspect);
+        h = Fnv1aVal(h, pl.goboRollRad);
+    });
+    hashVec(triMotion, hashTriGeomMotion);
+    h = Fnv1aVal(h, motionTimeStart);
+    h = Fnv1aVal(h, motionTimeEnd);
+    hashVec(triNormalMotion, hashTriNormalMotion);
+    hashVec(triKeyVerts, [&](const auto& kv) { hashRawVec(&kv); });
+    hashVec(triKeyNormals, [&](const auto& kn) { hashRawVec(&kn); });
+    hashVec(instanceKeyTransforms,
+            [&](const auto& ik) { hashVec(&ik, [&](const Mat4f& m) { h = Fnv1aVal(h, m.m); }); });
+    hashVec(blasTriMotion, [&](const auto& bm) { hashVec(&bm, hashTriGeomMotion); });
+    hashVec(blasTriNormalMotion, [&](const auto& bnm) { hashVec(&bnm, hashTriNormalMotion); });
+    hashRawVec(accel.extraPrims.curves);
+    hashRawVec(accel.extraPrims.curveExts);
+    hashRawVec(accel.extraPrims.curveMotion);
+    hashRawVec(accel.extraPrims.spheres);
+    hashRawVec(accel.extraPrims.analyticPrims);
+    hashRawVec(accel.extraPrims.transforms);
+    hashRawVec(accel.extraPrims.motionTransforms);
     return h;
 }
 

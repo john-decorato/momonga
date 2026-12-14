@@ -236,6 +236,31 @@ foreach(_exr_tgt IN ITEMS Imath OpenEXRCore OpenEXR OpenEXRUtil IlmThread Iex)
     endif()
 endforeach()
 
+# ---------------------------------------------------------------------------
+# c-blosc v1.21.7 (static; BloscLZ + LZ4 + Zlib, Zstd off to avoid basisu symbol clash)
+# ---------------------------------------------------------------------------
+set(BUILD_STATIC ON CACHE BOOL "" FORCE)
+set(BUILD_SHARED OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(BUILD_FUZZERS OFF CACHE BOOL "" FORCE)
+set(BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
+set(BLOSC_INSTALL OFF CACHE BOOL "" FORCE)
+set(DEACTIVATE_SNAPPY ON CACHE BOOL "" FORCE)
+set(DEACTIVATE_ZSTD ON CACHE BOOL "" FORCE)
+set(PREFER_EXTERNAL_LZ4 OFF CACHE BOOL "" FORCE)
+set(PREFER_EXTERNAL_ZLIB OFF CACHE BOOL "" FORCE)
+add_subdirectory("${THIRD_PARTY_DIR}/c-blosc" "${CMAKE_BINARY_DIR}/_deps/c-blosc" EXCLUDE_FROM_ALL)
+if(TARGET blosc_static)
+    if(MSVC)
+        target_compile_options(blosc_static PRIVATE /w)
+    else()
+        target_compile_options(blosc_static PRIVATE -w)
+    endif()
+    set_target_properties(blosc_static PROPERTIES
+        INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:blosc_static,INTERFACE_INCLUDE_DIRECTORIES>"
+    )
+endif()
+
 set(_unix_rpath_dirs "")
 if(WIN32)
     add_library(ocio SHARED IMPORTED)
@@ -384,6 +409,8 @@ target_include_directories(pbrt_host SYSTEM PUBLIC
     "${CMAKE_BINARY_DIR}"
     "${THIRD_PARTY_DIR}/lightusd/src/next"
     "${THIRD_PARTY_DIR}/lightusd/src"
+    "${THIRD_PARTY_DIR}/c-blosc/blosc"
+    "${THIRD_PARTY_DIR}/nanovdb"
 )
 if(WIN32)
     target_compile_definitions(pbrt_host PRIVATE
@@ -400,6 +427,7 @@ target_link_libraries(pbrt_host
         third_party_parsers
         draco::draco
         lightusd::next
+        blosc_static
         CUDA::cudart
     PRIVATE
         webpdecoder
