@@ -129,38 +129,16 @@ struct FbxTexLoader {
         const HostTexture* rTex = rawR >= 0 ? &(*outTex)[static_cast<size_t>(rawR)] : nullptr;
         const HostTexture* mTex = rawM >= 0 ? &(*outTex)[static_cast<size_t>(rawM)] : nullptr;
         uint32_t w = 0u, h = 0u;
-        for (const HostTexture* t : {rTex, mTex})
-            if (t && !t->udim.Active()) {
-                w = std::max(w, t->width);
-                h = std::max(h, t->height);
-            }
-        if (!w || !h) return -1;
-        HostTexture p;
-        p.width = w;
-        p.height = h;
-        p.wrap = p.wrapV = TextureWrap::kRepeat;
-        p.filter = TextureFilter::kLinear;
-        p.rgbaLinear.resize(static_cast<size_t>(w) * h * 4u);
-        auto sample = [&](const HostTexture& t, uint32_t x, uint32_t y) {
-            return (t.width == w && t.height == h)
-                       ? t.FetchLinearTexel(x, y)
-                       : t.SampleBilinear(
-                             Vec2f((static_cast<float>(x) + 0.5f) / static_cast<float>(w),
-                                   (static_cast<float>(y) + 0.5f) / static_cast<float>(h)),
-                             Vec4f(1, 1, 1, 1));
-        };
-        for (uint32_t y = 0u; y < h; ++y) {
-            for (uint32_t x = 0u; x < w; ++x) {
-                const float g = rTex ? Clamp(sample(*rTex, x, y).y, 0.0f, 1.0f) : 1.0f;
-                float* dst = &p.rgbaLinear[(static_cast<size_t>(y) * w + x) * 4u];
-                dst[0] = 0.0f;
-                dst[1] = (rTex && rIsGloss) ? (1.0f - g) : g;
-                dst[2] = mTex ? Clamp(sample(*mTex, x, y).z, 0.0f, 1.0f) : 1.0f;
-                dst[3] = 1.0f;
-            }
-        }
-        outTex->push_back(std::move(p));
-        return static_cast<int32_t>(outTex->size() - 1u);
+        if (!ComputeMaxTextureDimensions(rTex, mTex, &w, &h)) return -1;
+        return AppendBakedLinearTexture(
+            outTex, w, h, TextureWrap::kRepeat, TextureWrap::kRepeat, TextureFilter::kLinear,
+            [&](uint32_t x, uint32_t y) {
+                const float g =
+                    rTex ? Clamp(SampleTextureAtPixel(*rTex, x, y, w, h).y, 0.0f, 1.0f) : 1.0f;
+                const float m =
+                    mTex ? Clamp(SampleTextureAtPixel(*mTex, x, y, w, h).z, 0.0f, 1.0f) : 1.0f;
+                return Vec4f(0.0f, (rTex && rIsGloss) ? (1.0f - g) : g, m, 1.0f);
+            });
     }
 };
 
@@ -198,7 +176,7 @@ FbxMatRecord ConvertUfbxMaterial(const FbxTexLoader& tl, const ufbx_material* m,
     else if (usePbrR)
         rough = 1.0f;
     else if (!useGloss && fbx.specular_exponent.has_value)
-        rough = std::sqrt(2.0f / (std::max(0.0f, U::F(fbx.specular_exponent.value_real)) + 2.0f));
+        rough = ShininessToRoughness(U::F(fbx.specular_exponent.value_real));
     rough = Clamp(rough, 0.02f, 1.0f);
 
     const float metal = U::Real(pbr.metalness, 0.0f),
@@ -248,10 +226,8 @@ FbxMatRecord ConvertUfbxMaterial(const FbxTexLoader& tl, const ufbx_material* m,
         }
     }
     gm.albedoTexId = albedoTex;
-    gm.normalTexId = normalTex;
+    BindNormalTextureWithFlags(&gm, out->textures, normalTex);
     gm.bumpTexId = bumpTex;
-    if (normalTex >= 0 && IsTwoChannelNormalTexture(out->textures, normalTex))
-        gm.flags |= kMatFlagNormalTwoChannel;
     if (bumpTex >= 0 && fbx.bump_factor.has_value)
         gm.normalScale = std::max(0.0f, U::F(fbx.bump_factor.value_real));
 
@@ -297,9 +273,8 @@ FbxMatRecord ConvertUfbxMaterial(const FbxTexLoader& tl, const ufbx_material* m,
                          fbx.emission_factor, Vec3f(0.0f), true, &emitTex, nullptr, &emFac);
         if (emitTex >= 0 && Luminance(emitCol) < 1e-6f && emFac > 0.0f) emitCol = Vec3f(emFac);
         if (emitTex >= 0 || Luminance(emitCol) > 0.0f) {
-            gm.emissiveTexId = emitTex;
-            setExt(ext.emissionColor, emitCol);
-            ext.emissionScale = 1.0f;
+            ApplyMaterialEmissionExt(&gm, &ext, emitCol, 1.0f, emitTex);
+            hasExt = true;
             rec.emission = emitCol;
             rec.isEmissive = true;
         }
@@ -314,20 +289,16 @@ FbxMatRecord ConvertUfbxMaterial(const FbxTexLoader& tl, const ufbx_material* m,
     const int32_t opTex = tl.Map(pbr.opacity);
     HostProceduralMaterialBinding procBind{};
     procBind.albedoReplace = true;
-    bool hasProc = false;
     if (opTex >= 0) {
-        const HostTexture& ot = out->textures[static_cast<size_t>(opTex)];
-        bool hasA = false;
-        for (uint32_t y = 0u; y < ot.height && !hasA && !ot.udim.Active(); ++y)
-            for (uint32_t x = 0u; x < ot.width && !hasA; ++x)
-                hasA = (ot.FetchLinearTexel(x, y).w < 0.995f);
-        int32_t opNode = pb.AddImage(opTex, -1, hasA ? 4u : 1u, Vec3f(1.0f), 1.0f);
+        const bool hasA =
+            InspectTextureAlpha(out->textures[static_cast<size_t>(opTex)]).alphaVaries;
+        int32_t opNode = pb.EmitImage(opTex, -1, hasA ? 4u : 1u, Vec3f(1.0f), 1.0f);
         if (opacity < 0.999f)
             opNode = pb.EmitMath(1u, opNode, -1, -1, Vec3f(0.0f), Vec3f(opacity), 0.0f, opacity);
-        procBind.channelNode[static_cast<size_t>(ProceduralChannel::kOpacity)] = opNode;
-        hasProc = rec.alphaTested = true;
+        BindProceduralChannel(&procBind, ProceduralChannel::kOpacity, opNode);
+        rec.alphaTested = true;
         gm.opacity = opacity;
-        gm.flags |= kMatFlagProcedural | kMatFlagAlphaBlend;
+        gm.flags |= kMatFlagAlphaBlend;
     } else if (!pureGlass && opacity < 0.999f) {
         gm.opacity = opacity;
         gm.flags |= kMatFlagAlphaBlend;
@@ -335,12 +306,7 @@ FbxMatRecord ConvertUfbxMaterial(const FbxTexLoader& tl, const ufbx_material* m,
     }
     if (m->features.double_sided.enabled) gm.flags |= kMatFlagDoubleSided;
     if (isUnlit) gm.flags |= kMatFlagUnlit;
-    if (hasExt) gm.flags |= kMatFlagHasExt;
-    rec.gpuMatId = out->AddMaterial(gm, hasExt ? &ext : nullptr);
-    if (hasProc) {
-        procBind.matId = rec.gpuMatId;
-        out->proceduralBindings.push_back(procBind);
-    }
+    rec.gpuMatId = FinalizeSceneMaterial(out, gm, &ext, &procBind, nullptr, hasExt);
     return rec;
 }
 
@@ -559,37 +525,8 @@ void EmitUfbxCamera(const ufbx_node* node, const std::string& defCamName, SceneD
     out->cameras.push_back(NamedCamera{name, cp});
 }
 
-} // namespace
-
-bool LoadFbxScene(const std::string& path, SceneData* out) {
-    if (!out) return false;
-    ufbx_load_opts opts{};
-    opts.target_axes = opts.target_camera_axes = opts.target_light_axes =
-        ufbx_axes_right_handed_y_up;
-    opts.target_unit_meters = 1.0f;
-    opts.space_conversion = UFBX_SPACE_CONVERSION_ADJUST_TRANSFORMS;
-    opts.generate_missing_normals = opts.use_blender_pbr_material =
-        opts.ignore_missing_external_files = true;
-    ufbx_error error{};
-    std::unique_ptr<ufbx_scene, decltype(&ufbx_free_scene)> fbx(
-        ufbx_load_file(path.c_str(), &opts, &error), &ufbx_free_scene);
-    if (!fbx) {
-        char errBuf[512]{};
-        ufbx_format_error(errBuf, sizeof(errBuf), &error);
-        std::fprintf(stderr, "[FBX] Failed to load %s: %s\n", path.c_str(), errBuf);
-        return false;
-    }
-    SceneTextureCache texCache;
-    FbxTexLoader tl{fbx.get(), std::filesystem::path(path).parent_path(), &texCache,
-                    &out->textures};
-    ProceduralGraphBuilder pb(&out->proceduralNodes, &out->proceduralRampStops);
-    const uint32_t defMatId = out->AddMaterial(MakePrincipledMaterial(Vec3f(0.73f), 0.0f, 0.4f));
-    FbxMatMap matMap;
-    matMap.reserve(fbx->materials.count);
-    for (size_t i = 0u; i < fbx->materials.count; ++i)
-        if (const ufbx_material* m = fbx->materials.data[i])
-            matMap.emplace(m, ConvertUfbxMaterial(tl, m, pb, out));
-
+void EmitFbxSceneMeshes(const ufbx_scene* fbx, const FbxMatMap& matMap, uint32_t defMatId,
+                        SceneData* out) {
     for (size_t mi = 0u; mi < fbx->meshes.count; ++mi) {
         const ufbx_mesh* mesh = fbx->meshes.data[mi];
         if (!mesh) continue;
@@ -634,6 +571,40 @@ bool LoadFbxScene(const std::string& path, SceneData* out) {
             }
         }
     }
+}
+
+} // namespace
+
+bool LoadFbxScene(const std::string& path, SceneData* out) {
+    if (!out) return false;
+    ufbx_load_opts opts{};
+    opts.target_axes = opts.target_camera_axes = opts.target_light_axes =
+        ufbx_axes_right_handed_y_up;
+    opts.target_unit_meters = 1.0f;
+    opts.space_conversion = UFBX_SPACE_CONVERSION_ADJUST_TRANSFORMS;
+    opts.generate_missing_normals = opts.use_blender_pbr_material =
+        opts.ignore_missing_external_files = true;
+    ufbx_error error{};
+    std::unique_ptr<ufbx_scene, decltype(&ufbx_free_scene)> fbx(
+        ufbx_load_file(path.c_str(), &opts, &error), &ufbx_free_scene);
+    if (!fbx) {
+        char errBuf[512]{};
+        ufbx_format_error(errBuf, sizeof(errBuf), &error);
+        std::fprintf(stderr, "[FBX] Failed to load %s: %s\n", path.c_str(), errBuf);
+        return false;
+    }
+    SceneTextureCache texCache;
+    FbxTexLoader tl{fbx.get(), std::filesystem::path(path).parent_path(), &texCache,
+                    &out->textures};
+    ProceduralGraphBuilder pb(&out->proceduralNodes, &out->proceduralRampStops);
+    const uint32_t defMatId = out->AddMaterial(MakePrincipledMaterial(Vec3f(0.73f), 0.0f, 0.4f));
+    FbxMatMap matMap;
+    matMap.reserve(fbx->materials.count);
+    for (size_t i = 0u; i < fbx->materials.count; ++i)
+        if (const ufbx_material* m = fbx->materials.data[i])
+            matMap.emplace(m, ConvertUfbxMaterial(tl, m, pb, out));
+
+    EmitFbxSceneMeshes(fbx.get(), matMap, defMatId, out);
 
     const std::string defCam = U::Str(fbx->settings.default_camera);
     for (size_t ni = 0u; ni < fbx->nodes.count; ++ni)

@@ -97,10 +97,7 @@ bool TokenizeFileTokens(const fs::path& filePath, uint32_t dirIdx, std::vector<T
 bool ExpandPbrtIncludesRecursive(const fs::path& filePath, std::vector<fs::path>& dirTable,
                                  std::unordered_set<std::string>& activeIncludes,
                                  std::vector<Token>& outTokens, bool* outCycle) {
-    std::error_code ec;
-    fs::path canon = fs::weakly_canonical(filePath, ec);
-    if (ec || canon.empty()) canon = filePath.lexically_normal();
-    const std::string key = canon.generic_string();
+    const std::string key = CanonicalAssetKey(filePath);
     if (activeIncludes.count(key) > 0u) {
         std::fprintf(stderr, "[PBRT] Cyclic Include detected: %s\n", filePath.string().c_str());
         if (outCycle) *outCycle = true;
@@ -347,11 +344,7 @@ struct PbrtParams {
     bool Bool(const std::string& k, bool def = false) const {
         const ParamValue* pv = Find(k);
         if (!pv) return def;
-        if (!pv->strings.empty()) {
-            const std::string s = ToLower(pv->strings[0]);
-            if (s == "true" || s == "1" || s == "yes") return true;
-            if (s == "false" || s == "0" || s == "no") return false;
-        }
+        if (!pv->strings.empty()) return ParseBoolAscii(pv->strings[0], def);
         return !pv->ints.empty() ? (pv->ints[0] != 0)
                                  : (!pv->floats.empty() ? (pv->floats[0] != 0.0f) : def);
     }
@@ -550,29 +543,6 @@ bool TryExtractUniformPositiveSphereScale(const Mat4f& m, float* outScale) {
     return true;
 }
 
-template <typename PixelFn>
-HostTexture BakeTexturePixels(uint32_t w, uint32_t h, TextureWrap wrap, TextureFilter filter,
-                              PixelFn&& fn) {
-    HostTexture tex;
-    tex.width = w;
-    tex.height = h;
-    tex.wrap = wrap;
-    tex.filter = filter;
-    tex.rgbaLinear.resize(static_cast<size_t>(w) * h * 4u);
-    for (uint32_t y = 0u; y < h; ++y) {
-        const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(h);
-        for (uint32_t x = 0u; x < w; ++x) {
-            const Vec4f px = fn((static_cast<float>(x) + 0.5f) / static_cast<float>(w), v);
-            float* dst = &tex.rgbaLinear[(static_cast<size_t>(y) * w + x) * 4u];
-            dst[0] = px.x;
-            dst[1] = px.y;
-            dst[2] = px.z;
-            dst[3] = px.w;
-        }
-    }
-    return tex;
-}
-
 struct PbrtTexture {
     bool isFloat = false, hasImageSpec = false, imageGamma = true, hasImage = false,
          isConstNode = false;
@@ -588,8 +558,7 @@ struct PbrtTexture {
 
     bool HasImage() const { return hasImageSpec || hasImage; }
     bool HasUvTransform() const {
-        return std::fabs(uscale - 1.0f) > 1e-5f || std::fabs(vscale - 1.0f) > 1e-5f ||
-               std::fabs(udelta) > 1e-5f || std::fabs(vdelta) > 1e-5f;
+        return IsNonIdentityUvTransform({uscale, vscale}, {udelta, vdelta});
     }
     bool HasImageTransform() const {
         return std::fabs(scaleVal - 1.0f) > 1e-5f || HasUvTransform();
@@ -681,15 +650,17 @@ int32_t BakeRoughnessTexture(PbrtTexture& uTex, PbrtTexture& vTex, bool remap, c
         return Clamp(sqrtf(fmaxf(remap ? PbrtRoughnessToAlpha(r) : fmaxf(r, 1e-6f), 1e-6f)), 0.02f,
                      1.0f);
     };
-    out->textures.push_back(
-        BakeTexturePixels(std::max(uImg ? uImg->width : 1u, vImg ? vImg->width : 1u),
-                          std::max(uImg ? uImg->height : 1u, vImg ? vImg->height : 1u),
-                          uImg ? uImg->wrap : (vImg ? vImg->wrap : TextureWrap::kRepeat),
-                          TextureFilter::kLinear, [&](float u, float v) {
-                              return Vec4f(toLin(EvalPbrtTexFloat(vTex, *out, u, v)),
-                                           toLin(EvalPbrtTexFloat(uTex, *out, u, v)), 1.0f, 1.0f);
-                          }));
-    return static_cast<int32_t>(out->textures.size() - 1u);
+    const uint32_t w = std::max(uImg ? uImg->width : 1u, vImg ? vImg->width : 1u);
+    const uint32_t h = std::max(uImg ? uImg->height : 1u, vImg ? vImg->height : 1u);
+    const TextureWrap wrap = uImg ? uImg->wrap : (vImg ? vImg->wrap : TextureWrap::kRepeat);
+    return AppendBakedLinearTexture(
+        &out->textures, w, h, wrap, TextureWrap::kSameAsU, TextureFilter::kLinear,
+        [&](uint32_t x, uint32_t y) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(w);
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(h);
+            return Vec4f(toLin(EvalPbrtTexFloat(vTex, *out, u, v)),
+                         toLin(EvalPbrtTexFloat(uTex, *out, u, v)), 1.0f, 1.0f);
+        });
 }
 
 int32_t BakeProcScalarTexture(PbrtTexture& pt, const fs::path& dir, SceneTextureCache& texCache,
@@ -703,21 +674,25 @@ int32_t BakeProcScalarTexture(PbrtTexture& pt, const fs::path& dir, SceneTexture
     tmp.proceduralRampStops = out->proceduralRampStops;
     HostProceduralMaterialBinding pb;
     pb.matId = 0u;
-    pb.channelNode[static_cast<size_t>(ProceduralChannel::kRoughness)] = nodeId;
+    BindProceduralChannel(&pb, ProceduralChannel::kRoughness, nodeId);
     tmp.proceduralBindings.push_back(pb);
     CompiledProceduralGraphs compiled;
     if (!CompileProceduralSceneGraphs(tmp, &compiled)) return -1;
-    out->textures.push_back(BakeTexturePixels(res, res, pt.wrap, pt.filter, [&](float u, float v) {
-        ProceduralEvalHostContext ctx{};
-        ctx.uv = {u, v};
-        ctx.pref = ctx.worldPos = {u, v, 0.0f};
-        Vec4f val(0.5f, 0.5f, 0.5f, 1.0f);
-        (void)EvalHostProceduralChannel(compiled, out->textures, 0u, ProceduralChannel::kRoughness,
-                                        ctx, &val);
-        const float s = Clamp(pt.isFloat ? val.x : Luminance({val.x, val.y, val.z}), 0.0f, 1.0f);
-        return Vec4f(s, s, s, 1.0f);
-    }));
-    return static_cast<int32_t>(out->textures.size() - 1u);
+    return AppendBakedLinearTexture(
+        &out->textures, res, res, pt.wrap, TextureWrap::kSameAsU, pt.filter,
+        [&](uint32_t x, uint32_t y) {
+            const float u = (static_cast<float>(x) + 0.5f) / static_cast<float>(res);
+            const float v = (static_cast<float>(y) + 0.5f) / static_cast<float>(res);
+            ProceduralEvalHostContext ctx{};
+            ctx.uv = {u, v};
+            ctx.pref = ctx.worldPos = {u, v, 0.0f};
+            Vec4f val(0.5f, 0.5f, 0.5f, 1.0f);
+            (void)EvalHostProceduralChannel(compiled, out->textures, 0u,
+                                            ProceduralChannel::kRoughness, ctx, &val);
+            const float s =
+                Clamp(pt.isFloat ? val.x : Luminance({val.x, val.y, val.z}), 0.0f, 1.0f);
+            return Vec4f(s, s, s, 1.0f);
+        });
 }
 
 float ConvertPbrtRoughness(float r, bool remap, bool allowZero) {
@@ -1018,15 +993,11 @@ void BuildCoatedPbrtMaterial(PbrtMatCtx& c, bool isDiffuse) {
         if (botPRough >= 0) bot.flags |= kMatFlagProcedural;
     }
 
-    const uint32_t childId = c.out->AddMaterial(bot, nullptr, &botSpec);
-    if (botPAlb >= 0 || botPRough >= 0) {
-        HostProceduralMaterialBinding cpb;
-        cpb.matId = childId;
-        cpb.albedoReplace = true;
-        cpb.channelNode[static_cast<size_t>(ProceduralChannel::kAlbedo)] = botPAlb;
-        cpb.channelNode[static_cast<size_t>(ProceduralChannel::kRoughness)] = botPRough;
-        c.out->proceduralBindings.push_back(cpb);
-    }
+    HostProceduralMaterialBinding cpb;
+    cpb.albedoReplace = true;
+    BindProceduralChannel(&cpb, ProceduralChannel::kAlbedo, botPAlb);
+    BindProceduralChannel(&cpb, ProceduralChannel::kRoughness, botPRough);
+    const uint32_t childId = FinalizeSceneMaterial(c.out, bot, nullptr, &cpb, &botSpec);
     if (botPAlb >= 0) c.Proc(ProceduralChannel::kAlbedo) = botPAlb;
 
     float cRU = 0.02f, cRV = 0.02f;
@@ -1036,10 +1007,8 @@ void BuildCoatedPbrtMaterial(PbrtMatCtx& c, bool isDiffuse) {
     Vec3f sigA(0.0f);
     if (c.p.Has("sigma_a"))
         sigA = Max(c.p.Spec("sigma_a"), Vec3f(0.0f));
-    else if (c.p.Has("albedo")) {
-        const Vec3f la = ClampVec(c.p.Spec("albedo", Vec3f(1.0f)), 1e-4f, 1.0f);
-        sigA = {-logf(la.x), -logf(la.y), -logf(la.z)};
-    }
+    else if (c.p.Has("albedo"))
+        sigA = ComputeBeerLambertSigma(c.p.Spec("albedo", Vec3f(1.0f)));
     c.gm = MakeLayeredMaterial(childId, fmaxf(1.0f, c.p.Flt({"interface.eta", "eta"}, 1.5f)), cRU,
                                fmaxf(0.0f, c.p.Flt("thickness", 0.01f)), sigA);
     c.gm.roughnessV = cRV;
@@ -1085,10 +1054,7 @@ void BuildSubsurfacePbrtMaterial(PbrtMatCtx& c) {
     c.gm.roughnessV = rV;
     c.ext.sssScale = fmaxf(1e-4f, c.p.Flt("scale", 1.0f));
     c.ext.sssMfpTexId = mfpTex;
-    const std::string mode = ToLower(c.p.Str({"mode", "method"}, "randomwalk"));
-    c.ext.sssMode = (mode == "diffusion" || mode == "burley")
-                        ? 2u
-                        : ((mode == "standard" || mode == "classical") ? 1u : 0u);
+    c.ext.sssMode = ParseSssModeString(c.p.Str({"mode", "method"}, "randomwalk"));
     c.hasMatExt = true;
 }
 
@@ -1285,6 +1251,35 @@ void BuildMixPbrtMaterial(PbrtMatCtx& c) {
     c.hasMatExt = true;
 }
 
+void BuildHairPbrtMaterial(PbrtMatCtx& c) {
+    const float bm = c.p.Flt("beta_m", 0.3f), bn = c.p.Flt("beta_n", 0.3f),
+                eta = c.p.Flt("eta", 1.55f);
+    c.ext.hairCuticleAngle = c.p.Flt("alpha", 2.0f);
+    c.ext.hairMedullaWeight = Clamp(c.p.Flt("medulla"), 0.0f, 1.0f);
+    c.ext.hairMedullaRadius = Clamp(c.p.Flt("medulla_radius", 0.5f), 0.05f, 0.95f);
+    c.ext.hairDualScatter = Clamp(c.p.Flt("dual_scatter"), 0.0f, 1.0f);
+    if (c.p.Has("sigma_a")) {
+        const Vec3f s = Max(c.p.Spec("sigma_a"), Vec3f(0.0f));
+        c.gm = MakeHairMaterial(0.0f, 0.0f, bm, bn, eta);
+        c.ext.hairSigmaA = s;
+        c.ext.hairColorMode = 1u;
+        c.gm.albedo = {expf(-s.x * 2.0f), expf(-s.y * 2.0f), expf(-s.z * 2.0f)};
+    } else if (c.p.Has("color")) {
+        c.gm = MakeHairMaterial(0.0f, 0.0f, bm, bn, eta);
+        c.ext.hairSigmaA = c.gm.albedo = ClampVec(c.p.Spec("color", Vec3f(0.3f)), 1e-4f, 0.9999f);
+        c.ext.hairColorMode = 2u;
+    } else {
+        const bool hm = c.p.First({"eumelanin", "pheomelanin"}) != nullptr;
+        const float eu = hm ? fmaxf(0.0f, c.p.Flt("eumelanin")) : 1.3f,
+                    ph = hm ? fmaxf(0.0f, c.p.Flt("pheomelanin")) : 0.0f;
+        c.gm = MakeHairMaterial(eu, ph, bm, bn, eta);
+        c.ext.hairColorMode = 3u;
+        const Vec3f s = eu * Vec3f(0.419f, 0.697f, 1.37f) + ph * Vec3f(0.187f, 0.400f, 1.05f);
+        c.gm.albedo = {expf(-s.x), expf(-s.y), expf(-s.z)};
+    }
+    c.hasMatExt = true;
+}
+
 uint32_t BuildPbrtMaterial(const std::string& matType, const PbrtParams& p, PbrtTexMap& texMap,
                            SceneTextureCache& texCache,
                            const std::unordered_map<std::string, uint32_t>& namedMaterials,
@@ -1337,32 +1332,7 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const PbrtParams& p, Pbrt
     } else if (lower == "coateddiffuse" || lower == "coatedconductor") {
         BuildCoatedPbrtMaterial(c, lower == "coateddiffuse");
     } else if (lower == "hair") {
-        const float bm = p.Flt("beta_m", 0.3f), bn = p.Flt("beta_n", 0.3f),
-                    eta = p.Flt("eta", 1.55f);
-        c.ext.hairCuticleAngle = p.Flt("alpha", 2.0f);
-        c.ext.hairMedullaWeight = Clamp(p.Flt("medulla"), 0.0f, 1.0f);
-        c.ext.hairMedullaRadius = Clamp(p.Flt("medulla_radius", 0.5f), 0.05f, 0.95f);
-        c.ext.hairDualScatter = Clamp(p.Flt("dual_scatter"), 0.0f, 1.0f);
-        if (p.Has("sigma_a")) {
-            const Vec3f s = Max(p.Spec("sigma_a"), Vec3f(0.0f));
-            c.gm = MakeHairMaterial(0.0f, 0.0f, bm, bn, eta);
-            c.ext.hairSigmaA = s;
-            c.ext.hairColorMode = 1u;
-            c.gm.albedo = {expf(-s.x * 2.0f), expf(-s.y * 2.0f), expf(-s.z * 2.0f)};
-        } else if (p.Has("color")) {
-            c.gm = MakeHairMaterial(0.0f, 0.0f, bm, bn, eta);
-            c.ext.hairSigmaA = c.gm.albedo = ClampVec(p.Spec("color", Vec3f(0.3f)), 1e-4f, 0.9999f);
-            c.ext.hairColorMode = 2u;
-        } else {
-            const bool hm = p.First({"eumelanin", "pheomelanin"}) != nullptr;
-            const float eu = hm ? fmaxf(0.0f, p.Flt("eumelanin")) : 1.3f,
-                        ph = hm ? fmaxf(0.0f, p.Flt("pheomelanin")) : 0.0f;
-            c.gm = MakeHairMaterial(eu, ph, bm, bn, eta);
-            c.ext.hairColorMode = 3u;
-            const Vec3f s = eu * Vec3f(0.419f, 0.697f, 1.37f) + ph * Vec3f(0.187f, 0.400f, 1.05f);
-            c.gm.albedo = {expf(-s.x), expf(-s.y), expf(-s.z)};
-        }
-        c.hasMatExt = true;
+        BuildHairPbrtMaterial(c);
     } else if (lower == "subsurface") {
         BuildSubsurfacePbrtMaterial(c);
     } else if (lower == "plastic" || lower == "substrate") {
@@ -1423,10 +1393,10 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const PbrtParams& p, Pbrt
         const Vec3f em = c.ColorSlot(ek, Vec3f(0.0f), &emTex, &c.Proc(ProceduralChannel::kEmission),
                                      false, true);
         if (emTex >= 0 || c.Proc(ProceduralChannel::kEmission) >= 0 || Luminance(em) > 0.0f) {
-            if (emTex >= 0) c.gm.emissiveTexId = emTex;
-            c.ext.emissionColor =
-                (emTex >= 0 || c.Proc(ProceduralChannel::kEmission) >= 0) ? Vec3f(1.0f) : em;
-            c.ext.emissionScale = p.Flt("emissionscale", 1.0f);
+            ApplyMaterialEmissionExt(
+                &c.gm, &c.ext,
+                (emTex >= 0 || c.Proc(ProceduralChannel::kEmission) >= 0) ? Vec3f(1.0f) : em,
+                p.Flt("emissionscale", 1.0f), emTex);
             c.hasMatExt = true;
         }
     }
@@ -1452,26 +1422,12 @@ uint32_t BuildPbrtMaterial(const std::string& matType, const PbrtParams& p, Pbrt
         }
     }
     if (bumpTex >= 0) c.gm.bumpTexId = bumpTex;
-    if (normTex >= 0) {
-        c.gm.normalTexId = normTex;
-        if (IsTwoChannelNormalTexture(out->textures, normTex))
-            c.gm.flags |= kMatFlagNormalTwoChannel;
-    }
+    if (normTex >= 0) BindNormalTextureWithFlags(&c.gm, out->textures, normTex);
     if (p.First({"normalscale", "bumpscale"}))
         c.gm.normalScale = p.Flt({"normalscale", "bumpscale"}, 1.0f);
 
-    const bool hasProc =
-        std::any_of(std::begin(c.procBind.channelNode), std::end(c.procBind.channelNode),
-                    [](int32_t id) { return id >= 0; });
-    if (hasProc) c.gm.flags |= kMatFlagProcedural;
-    if (c.hasMatExt) c.gm.flags |= kMatFlagHasExt;
-    const uint32_t mid = out->AddMaterial(c.gm, c.hasMatExt ? &c.ext : nullptr, &c.spec);
-    if (hasProc) {
-        c.procBind.matId = mid;
-        c.procBind.bumpStrength = p.Flt("bumpscale", 1.0f);
-        out->proceduralBindings.push_back(c.procBind);
-    }
-    return mid;
+    c.procBind.bumpStrength = p.Flt("bumpscale", 1.0f);
+    return FinalizeSceneMaterial(out, c.gm, &c.ext, &c.procBind, &c.spec, c.hasMatExt);
 }
 enum class ActiveTransformMode : uint8_t { kAll = 0, kStartTime = 1, kEndTime = 2 };
 
@@ -1605,25 +1561,6 @@ uint32_t GetOrCloneEmissiveMaterial(SceneData* out, std::map<EmissiveMatKey, uin
     if (cid < out->materials.size())
         out->materials[cid].flags |= kMatFlagHasExt | (doubleSided ? kMatFlagDoubleSided : 0u);
     return cache[key] = cid;
-}
-
-void SwapTriVertexExtraWinding(TriVertexExtra* ve) {
-    std::swap(ve->tangent1, ve->tangent2);
-    std::swap(ve->uv1_1, ve->uv1_2);
-    std::swap(ve->vcol1, ve->vcol2);
-}
-
-void ForwardTriangleVertexExtra(HostTriangleMesh* dst, const TriVertexExtra* e) {
-    if (e) {
-        AppendTriangleVertexExtra(
-            dst, (e->extraFlags & kTriExtraTangents) != 0u, e->tangent0, e->tangent1, e->tangent2,
-            (e->extraFlags & kTriExtraUv1) != 0u, e->uv1_0, e->uv1_1, e->uv1_2,
-            (e->extraFlags & kTriExtraVcol) != 0u, e->vcol0, e->vcol1, e->vcol2);
-    } else {
-        AppendTriangleVertexExtra(dst, false, Vec4f{}, Vec4f{}, Vec4f{}, false, Vec2f(0.0f),
-                                  Vec2f(0.0f), Vec2f(0.0f), false, 0xFFFFFFFFu, 0xFFFFFFFFu,
-                                  0xFFFFFFFFu);
-    }
 }
 
 void EmitTriTarget(SceneData* out, PbrtObjectTemplate* activeObj, uint32_t emitObjMat,
@@ -2251,8 +2188,7 @@ void HandlePbrtTexture(PbrtLoaderState& st, const fs::path& curDir,
         pt.isConstNode = true;
     } else if (texType == "uv") {
         const int32_t uvBase = b.EmitCoord(2u);
-        pt.procNodeId = (std::fabs(us - 1.0f) > 1e-5f || std::fabs(vs - 1.0f) > 1e-5f ||
-                         std::fabs(ud) > 1e-5f || std::fabs(vd) > 1e-5f)
+        pt.procNodeId = IsNonIdentityUvTransform({us, vs}, {ud, vd})
                             ? b.EmitUvTransform(uvBase, {us, vs}, 0.0f, {ud, vd})
                             : uvBase;
     } else if (texType == "checkerboard") {
@@ -2287,14 +2223,17 @@ void HandlePbrtTexture(PbrtLoaderState& st, const fs::path& curDir,
     } else if (texType == "bilerp") {
         const Vec3f v00 = p.Spec("v00"), v01 = p.Spec("v01", Vec3f(1.0f)), v10 = p.Spec("v10"),
                     v11 = p.Spec("v11", Vec3f(1.0f));
-        pt.image = BakeTexturePixels(
-            64u, 64u, TextureWrap::kRepeat, TextureFilter::kLinear, [&](float u, float v) {
-                float tu = u * us + ud, tv = v * vs + vd;
-                tu -= std::floor(tu);
-                tv -= std::floor(tv);
-                const Vec3f c = Lerp(tv, Lerp(tu, v00, v10), Lerp(tu, v01, v11));
-                return Vec4f(c.x, c.y, c.z, 1.0f);
-            });
+        pt.image = BakeLinearHostTexture(64u, 64u, TextureWrap::kRepeat, TextureWrap::kSameAsU,
+                                         TextureFilter::kLinear, [&](uint32_t x, uint32_t y) {
+                                             const float u = (static_cast<float>(x) + 0.5f) / 64.0f;
+                                             const float v = (static_cast<float>(y) + 0.5f) / 64.0f;
+                                             float tu = u * us + ud, tv = v * vs + vd;
+                                             tu -= std::floor(tu);
+                                             tv -= std::floor(tv);
+                                             const Vec3f c =
+                                                 Lerp(tv, Lerp(tu, v00, v10), Lerp(tu, v01, v11));
+                                             return Vec4f(c.x, c.y, c.z, 1.0f);
+                                         });
         pt.hasImage = true;
     } else if (texType == "scale") {
         int32_t n1 = -1, n2 = -1;
@@ -2342,6 +2281,52 @@ void HandlePbrtTexture(PbrtLoaderState& st, const fs::path& curDir,
     if (!texName.empty()) st.texMap[texName] = std::move(pt);
 }
 
+void HandlePbrtInfiniteLight(PbrtLoaderState& st, const PbrtParams& p, const fs::path& curDir,
+                             const Mat4f& l2w) {
+    const std::string mn = p.Str({"filename", "mapname"});
+    Vec3f tint = p.Spec("l", Vec3f(1.0f)) * p.Spec("scale", Vec3f(1.0f));
+    HostEnvMap env;
+    std::string envPath;
+    bool haveEnv = false;
+    if (!mn.empty()) {
+        envPath = ResolveAssetOrRaw(mn, curDir);
+        haveEnv = LoadEnvMapFromFile(envPath, &env);
+        if (!haveEnv && envPath != mn && LoadEnvMapFromFile(mn, &env)) {
+            envPath = mn;
+            haveEnv = true;
+        }
+        if (!haveEnv)
+            std::fprintf(stderr, "[PBRT] Warning: failed to load infinite map '%s'\n", mn.c_str());
+    } else {
+        env = MakeConstantWhiteEnvMap();
+        haveEnv = true;
+    }
+    if (!haveEnv) return;
+    if (p.Has("illuminance")) {
+        const Vec3f ill = p.Spec("illuminance", Vec3f(1.0f));
+        double sumL = 0.0, sumW = 0.0;
+        const uint32_t w = std::max(1u, env.width), h = std::max(1u, env.height);
+        for (uint32_t y = 0u; y < h; ++y) {
+            const double wt = std::sin(kPi * (static_cast<float>(y) + 0.5f) / h);
+            for (uint32_t x = 0u; x < w; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+                if (idx + 2u < env.rgbaFloat.size()) {
+                    sumL += Luminance({env.rgbaFloat[idx], env.rgbaFloat[idx + 1u],
+                                       env.rgbaFloat[idx + 2u]}) *
+                            wt;
+                    sumW += wt;
+                }
+            }
+        }
+        const float avg = sumW > 0.0 ? std::max(1e-6f, static_cast<float>(sumL / sumW)) : 1.0f;
+        const Vec3f nt = Luminance(tint) > 1e-8f ? (tint / (std::max(1e-6f, Luminance(tint)) * avg))
+                                                 : Vec3f(1.0f);
+        tint = (nt * ill) / kPi;
+    }
+    st.out->infiniteLights.push_back(
+        {std::move(env), envPath, 1.0f, 0.0f, tint, Vec3f(0.0f), l2w, true});
+}
+
 bool HandlePbrtLight(PbrtLoaderState& st, const std::string& cmd, const fs::path& curDir,
                      const std::vector<Token>& tokens, size_t& pos) {
     if (cmd == "AreaLightSource") {
@@ -2370,53 +2355,8 @@ bool HandlePbrtLight(PbrtLoaderState& st, const std::string& cmd, const fs::path
     };
 
     if (ltype == "infinite") {
-        const std::string mn = p.Str({"filename", "mapname"});
-        Vec3f tint = p.Spec("l", Vec3f(1.0f)) * p.Spec("scale", Vec3f(1.0f));
         emitPortal(p.Find("portal"));
-        HostEnvMap env;
-        std::string envPath;
-        bool haveEnv = false;
-        if (!mn.empty()) {
-            envPath = ResolveAssetOrRaw(mn, curDir);
-            haveEnv = LoadEnvMapFromFile(envPath, &env);
-            if (!haveEnv && envPath != mn && LoadEnvMapFromFile(mn, &env)) {
-                envPath = mn;
-                haveEnv = true;
-            }
-            if (!haveEnv)
-                std::fprintf(stderr, "[PBRT] Warning: failed to load infinite map '%s'\n",
-                             mn.c_str());
-        } else {
-            env.width = 4u;
-            env.height = 2u;
-            env.rgbaFloat.assign(32ull, 1.0f);
-            haveEnv = true;
-        }
-        if (haveEnv && p.Has("illuminance")) {
-            const Vec3f ill = p.Spec("illuminance", Vec3f(1.0f));
-            double sumL = 0.0, sumW = 0.0;
-            const uint32_t w = std::max(1u, env.width), h = std::max(1u, env.height);
-            for (uint32_t y = 0u; y < h; ++y) {
-                const double wt = std::sin(kPi * (static_cast<float>(y) + 0.5f) / h);
-                for (uint32_t x = 0u; x < w; ++x) {
-                    const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
-                    if (idx + 2u < env.rgbaFloat.size()) {
-                        sumL += Luminance({env.rgbaFloat[idx], env.rgbaFloat[idx + 1u],
-                                           env.rgbaFloat[idx + 2u]}) *
-                                wt;
-                        sumW += wt;
-                    }
-                }
-            }
-            const float avg = sumW > 0.0 ? std::max(1e-6f, static_cast<float>(sumL / sumW)) : 1.0f;
-            const Vec3f nt = Luminance(tint) > 1e-8f
-                                 ? (tint / (std::max(1e-6f, Luminance(tint)) * avg))
-                                 : Vec3f(1.0f);
-            tint = (nt * ill) / kPi;
-        }
-        if (haveEnv)
-            st.out->infiniteLights.push_back(
-                {std::move(env), envPath, 1.0f, 0.0f, tint, Vec3f(0.0f), l2w, true});
+        HandlePbrtInfiniteLight(st, p, curDir, l2w);
         return true;
     }
     if (ltype == "portal") {
@@ -2513,6 +2453,44 @@ bool HandlePbrtLight(PbrtLoaderState& st, const std::string& cmd, const fs::path
                     ltype != "projection", omega);
     }
     return true;
+}
+
+void EmitHostMeshIntoPbrtTarget(PbrtLoaderState& st, const HostTriangleMesh& tm,
+                                const HostTriangleMesh* endTm, bool flipW, uint32_t matOverride,
+                                uint32_t emitObjMat, const Vec3f& emission, bool doubleSided,
+                                bool forceAlpha) {
+    HostTriangleMesh* dst = st.activeObj ? &st.activeObj->mesh : &st.out->mesh;
+    const bool hasEx = (tm.vertexExtra.size() >= tm.geom.size());
+    const bool hasMot = (endTm != nullptr && endTm->geom.size() == tm.geom.size());
+    for (size_t k = 0u; k < tm.geom.size(); ++k) {
+        const TriGeom& tg = tm.geom[k];
+        const TriShading& ts = tm.shading[k];
+        const size_t prev = dst->geom.size();
+        TriVertexExtra ex{};
+        if (hasEx) {
+            ex = tm.vertexExtra[k];
+            if (flipW) {
+                std::swap(ex.tangent1, ex.tangent2);
+                std::swap(ex.uv1_1, ex.uv1_2);
+                std::swap(ex.vcol1, ex.vcol2);
+            }
+        }
+        const uint32_t effMat = (matOverride != kNoMaterialOverride) ? matOverride : ts.matId;
+        EmitTriTarget(st.out, st.activeObj, emitObjMat, tg.v0, flipW ? tg.v2 : tg.v1,
+                      flipW ? tg.v1 : tg.v2, ts.n0, flipW ? ts.n2 : ts.n1, flipW ? ts.n1 : ts.n2,
+                      ts.uv0, flipW ? ts.uv2 : ts.uv1, flipW ? ts.uv1 : ts.uv2, effMat, emission,
+                      doubleSided, forceAlpha || ((tg.flags & kTriFlagAlphaMask) != 0u),
+                      hasEx ? &ex : nullptr);
+        if (hasMot && dst->geom.size() > prev) {
+            const TriGeom& eg = endTm->geom[k];
+            const TriShading& es = endTm->shading[k];
+            PushTriMotionSample(st.out, st.activeObj, prev, eg.v0 - tg.v0,
+                                flipW ? (eg.v2 - tg.v2) : (eg.v1 - tg.v1),
+                                flipW ? (eg.v1 - tg.v1) : (eg.v2 - tg.v2), es.n0 - ts.n0,
+                                flipW ? (es.n2 - ts.n2) : (es.n1 - ts.n1),
+                                flipW ? (es.n1 - ts.n1) : (es.n2 - ts.n2));
+        }
+    }
 }
 
 bool HandlePbrtObjectInstance(PbrtLoaderState& st, const std::string& cmd,
@@ -2614,38 +2592,12 @@ bool HandlePbrtObjectInstance(PbrtLoaderState& st, const std::string& cmd,
             }
         }
         if (st.activeObj) {
-            const HostTriangleMesh& bm = st.out->blasMeshes[effBlas];
-            const Mat4f xf = st.state.CtmStart(), inv = xf.Inverse();
+            HostTriangleMesh xfMesh = st.out->blasMeshes[effBlas];
+            const Mat4f xf = st.state.CtmStart();
+            TransformTriangleMeshInPlace(&xfMesh, xf, false);
             const bool flip = (xf.Determinant3x3() < 0.0f) ^ st.state.reverseOrientation;
-            const bool hasEx = (bm.vertexExtra.size() >= bm.geom.size());
-            for (size_t ti = 0u; ti < bm.geom.size(); ++ti) {
-                const TriGeom& tg = bm.geom[ti];
-                const TriShading& ts = bm.shading[ti];
-                const uint32_t em = (matOv != kNoMaterialOverride) ? matOv : ts.matId;
-                TriVertexExtra ve{};
-                if (hasEx) {
-                    ve = bm.vertexExtra[ti];
-                    if ((ve.extraFlags & kTriExtraTangents) != 0u) {
-                        for (Vec4f* tp : {&ve.tangent0, &ve.tangent1, &ve.tangent2}) {
-                            const Vec3f tv = SafeNormalize(
-                                xf.TransformVector({tp->x, tp->y, tp->z}), {tp->x, tp->y, tp->z});
-                            tp->x = tv.x;
-                            tp->y = tv.y;
-                            tp->z = tv.z;
-                        }
-                    }
-                    if (flip) SwapTriVertexExtraWinding(&ve);
-                }
-                const Point3f v0 = xf.TransformPoint(tg.v0), v1 = xf.TransformPoint(tg.v1),
-                              v2 = xf.TransformPoint(tg.v2);
-                const Normal3f n0 = xf.TransformNormal(ts.n0, inv),
-                               n1 = xf.TransformNormal(ts.n1, inv),
-                               n2 = xf.TransformNormal(ts.n2, inv);
-                EmitTriTarget(st.out, st.activeObj, kNoMaterialOverride, v0, flip ? v2 : v1,
-                              flip ? v1 : v2, n0, flip ? n2 : n1, flip ? n1 : n2, ts.uv0,
-                              flip ? ts.uv2 : ts.uv1, flip ? ts.uv1 : ts.uv2, em, Vec3f(0.0f),
-                              false, (tg.flags & kTriFlagAlphaMask) != 0u, hasEx ? &ve : nullptr);
-            }
+            EmitHostMeshIntoPbrtTarget(st, xfMesh, nullptr, flip, matOv, kNoMaterialOverride,
+                                       Vec3f(0.0f), false, false);
         } else {
             st.out->instances.push_back({effBlas, st.state.CtmStart(), matOv});
             st.instMotionPairs.emplace_back(st.state.CtmStart(), st.state.CtmEnd());
@@ -2687,8 +2639,9 @@ uint32_t ApplyShapeMaterialOverrides(PbrtLoaderState& st, const PbrtParams& p, u
         int32_t procOp = -1;
         ApplyPbrtAlphaParam(p, st.texMap, st.texCache, st.out, &st.out->materials[nid], &procOp);
         if (procOp >= 0) {
-            EnsureProceduralMaterialBinding(&st.out->proceduralBindings, nid)
-                .channelNode[static_cast<size_t>(ProceduralChannel::kOpacity)] = procOp;
+            BindProceduralChannel(
+                &EnsureProceduralMaterialBinding(&st.out->proceduralBindings, nid),
+                ProceduralChannel::kOpacity, procOp);
             st.out->materials[nid].flags |= kMatFlagProcedural;
         }
         matId = nid;
@@ -2717,36 +2670,402 @@ uint32_t ApplyShapeMaterialOverrides(PbrtLoaderState& st, const PbrtParams& p, u
                 pb->channelNode[static_cast<size_t>(ProceduralChannel::kBump)] = -1;
         }
         if (sN >= 0) {
-            nm.normalTexId = sN;
-            nm.flags = twoCh ? (nm.flags | kMatFlagNormalTwoChannel)
-                             : (nm.flags & ~kMatFlagNormalTwoChannel);
+            BindNormalTextureWithFlags(&nm, st.out->textures, sN);
             if (auto* pb = findB(nid))
                 pb->channelNode[static_cast<size_t>(ProceduralChannel::kNormal)] = -1;
         }
         if (p.First({"normalscale", "bumpscale"})) nm.normalScale = nSc;
         if (sPB >= 0 || sPN >= 0) {
             auto& pb = EnsureProceduralMaterialBinding(&st.out->proceduralBindings, nid);
-            if (sPB >= 0) {
-                pb.channelNode[static_cast<size_t>(ProceduralChannel::kBump)] = sPB;
+            if (BindProceduralChannel(&pb, ProceduralChannel::kBump, sPB)) {
                 pb.bumpStrength = p.Flt("bumpscale", pb.bumpStrength);
                 nm.bumpTexId = -1;
             }
-            if (sPN >= 0) {
-                pb.channelNode[static_cast<size_t>(ProceduralChannel::kNormal)] = sPN;
-                nm.normalTexId = -1;
-                nm.flags &= ~kMatFlagNormalTwoChannel;
+            if (BindProceduralChannel(&pb, ProceduralChannel::kNormal, sPN)) {
+                BindNormalTextureWithFlags(&nm, st.out->textures, -1);
             }
             nm.flags |= kMatFlagProcedural;
         } else if (auto* pb = findB(nid)) {
-            if (std::none_of(std::begin(pb->channelNode), std::end(pb->channelNode),
-                             [](int32_t ch) { return ch >= 0; }))
-                nm.flags &= ~kMatFlagProcedural;
+            if (!HasAnyProceduralChannel(*pb)) nm.flags &= ~kMatFlagProcedural;
         }
         if (auto dit = st.matDisplacements.find(matId); dit != st.matDisplacements.end())
             st.matDisplacements[nid] = dit->second;
         return st.shapeNormalCache[nk] = nid;
     }
     return matId;
+}
+
+struct PbrtShapeCtx {
+    PbrtLoaderState& st;
+    const PbrtParams& p;
+    const fs::path& curDir;
+    const Mat4f &ctmS, &ctmE;
+    bool hasMot = false, flipW = false, alphaT = false, isEmit = false;
+    uint32_t matId = 0u, emitObjMat = kNoMaterialOverride;
+    HostTriangleMesh* dstMesh = nullptr;
+};
+
+void HandlePbrtPlyShape(const PbrtShapeCtx& sc, size_t prevArea, size_t prevTri,
+                        size_t prevObjTri) {
+    const std::string fname = sc.p.Str("filename");
+    if (fname.empty()) return;
+    auto& st = sc.st;
+    const std::string res = ResolveAssetOrRaw(fname, sc.curDir);
+    if (!st.activeObj) {
+        LoadPlyMesh(res, sc.ctmS, sc.matId, st.state.areaLightEmission, st.out,
+                    st.state.reverseOrientation, st.state.reverseOrientation);
+        if (st.state.areaLightDoubleSided)
+            for (size_t li = prevArea; li < st.out->areaLights.size(); ++li)
+                st.out->areaLights[li].SetDoubleSided(true);
+    } else {
+        SceneData tmp;
+        tmp.materials = st.out->materials;
+        tmp.materialExt = st.out->materialExt;
+        if (LoadPlyMesh(res, sc.ctmS, sc.matId, Vec3f(0.0f), &tmp, st.state.reverseOrientation,
+                        st.state.reverseOrientation)) {
+            EmitHostMeshIntoPbrtTarget(st, tmp.mesh, nullptr, false, sc.matId, sc.emitObjMat,
+                                       st.state.areaLightEmission, st.state.areaLightDoubleSided,
+                                       sc.alphaT);
+        }
+    }
+    if (!sc.hasMot) return;
+    const size_t sT = st.activeObj ? prevObjTri : prevTri, eT = sc.dstMesh->geom.size();
+    if (eT <= sT) return;
+    if (std::fabs(sc.ctmS.Determinant3x3()) > 1e-12f) {
+        AppendTriMotionRange(st.out, st.activeObj, sT, eT, sc.ctmE * sc.ctmS.Inverse());
+        return;
+    }
+    SceneData endTmp;
+    endTmp.materials = st.out->materials;
+    if (LoadPlyMesh(res, sc.ctmE, sc.matId, Vec3f(0.0f), &endTmp, st.state.reverseOrientation,
+                    st.state.reverseOrientation) &&
+        endTmp.mesh.geom.size() == (eT - sT)) {
+        for (size_t k = 0u; k < endTmp.mesh.geom.size(); ++k) {
+            const auto &sG = sc.dstMesh->geom[sT + k], &eG = endTmp.mesh.geom[k];
+            const auto &sS = sc.dstMesh->shading[sT + k], &eS = endTmp.mesh.shading[k];
+            PushTriMotionSample(st.out, st.activeObj, sT + k, eG.v0 - sG.v0, eG.v1 - sG.v1,
+                                eG.v2 - sG.v2, eS.n0 - sS.n0, eS.n1 - sS.n1, eS.n2 - sS.n2);
+        }
+    }
+}
+
+void HandlePbrtTriangleMeshShape(const PbrtShapeCtx& sc) {
+    const ParamValue *pPv = sc.p.Find("p"), *iPv = sc.p.Find("indices");
+    if (!pPv || !iPv) return;
+    auto& st = sc.st;
+    const auto& P = pPv->floats;
+    const auto& Idx = iPv->ints;
+    const size_t numV = P.size() / 3u;
+    const ParamValue* nPv = sc.p.Find("n");
+    const bool hasN = nPv && nPv->floats.size() >= numV * 3u;
+    auto xfP = [&](const Mat4f& m) {
+        std::vector<Point3f> v(numV);
+        for (size_t i = 0u; i < numV; ++i)
+            v[i] = m.TransformPoint({P[i * 3u], P[i * 3u + 1u], P[i * 3u + 2u]});
+        return v;
+    };
+    auto xfN = [&](const Mat4f& m) {
+        std::vector<Normal3f> v(hasN ? numV : 0u);
+        if (!hasN) return v;
+        const Mat4f inv = m.Inverse();
+        for (size_t i = 0u; i < numV; ++i) {
+            v[i] = m.TransformNormal(
+                {nPv->floats[i * 3u], nPv->floats[i * 3u + 1u], nPv->floats[i * 3u + 2u]}, inv);
+            if (st.state.reverseOrientation) v[i] = -v[i];
+        }
+        return v;
+    };
+    const auto xPos = xfP(sc.ctmS), xPosE = sc.hasMot ? xfP(sc.ctmE) : std::vector<Point3f>{};
+    const auto xNorm = xfN(sc.ctmS), xNormE = sc.hasMot ? xfN(sc.ctmE) : std::vector<Normal3f>{};
+    std::vector<Vec2f> uvs(numV, Vec2f(0.0f));
+    if (const ParamValue* uv = sc.p.First({"uv", "st"}); uv && uv->floats.size() >= numV * 2u)
+        for (size_t v = 0u; v < numV; ++v)
+            uvs[v] = {uv->floats[v * 2u], uv->floats[v * 2u + 1u]};
+    std::vector<Vec4f> xTang;
+    if (const ParamValue* sPv = sc.p.Find("s"); sPv && sPv->floats.size() >= numV * 3u) {
+        xTang.resize(numV);
+        for (size_t v = 0u; v < numV; ++v) {
+            const Vec3f tv = SafeNormalize(
+                sc.ctmS.TransformVector(
+                    {sPv->floats[v * 3u], sPv->floats[v * 3u + 1u], sPv->floats[v * 3u + 2u]}),
+                {1, 0, 0});
+            xTang[v] = {tv.x, tv.y, tv.z, 1.0f};
+        }
+    }
+    for (size_t t = 0u; t + 2u < Idx.size(); t += 3u) {
+        int i0 = Idx[t], i1 = Idx[t + 1u], i2 = Idx[t + 2u];
+        if (i0 < 0 || i1 < 0 || i2 < 0 || static_cast<size_t>(i0) >= numV ||
+            static_cast<size_t>(i1) >= numV || static_cast<size_t>(i2) >= numV)
+            continue;
+        if (sc.flipW) std::swap(i1, i2);
+        const Point3f &v0 = xPos[i0], &v1 = xPos[i1], &v2 = xPos[i2];
+        Normal3f flatN(0.0f);
+        if (!ComputeTriangleGeomNormal(v0, v1, v2, &flatN)) continue;
+        const Normal3f n0 = hasN ? xNorm[i0] : flatN, n1 = hasN ? xNorm[i1] : flatN,
+                       n2 = hasN ? xNorm[i2] : flatN;
+        const size_t prev = sc.dstMesh->geom.size();
+        TriVertexExtra ve{};
+        if (!xTang.empty()) {
+            ve.tangent0 = xTang[i0];
+            ve.tangent1 = xTang[i1];
+            ve.tangent2 = xTang[i2];
+            ve.extraFlags = kTriExtraTangents;
+        }
+        EmitTriTarget(st.out, st.activeObj, sc.emitObjMat, v0, v1, v2, n0, n1, n2, uvs[i0], uvs[i1],
+                      uvs[i2], sc.matId, st.state.areaLightEmission, st.state.areaLightDoubleSided,
+                      sc.alphaT, !xTang.empty() ? &ve : nullptr);
+        if (sc.hasMot && sc.dstMesh->geom.size() > prev) {
+            const Point3f &e0 = xPosE[i0], &e1 = xPosE[i1], &e2 = xPosE[i2];
+            Normal3f fE = flatN;
+            ComputeTriangleGeomNormal(e0, e1, e2, &fE);
+            PushTriMotionSample(st.out, st.activeObj, prev, e0 - v0, e1 - v1, e2 - v2,
+                                (hasN ? xNormE[i0] : fE) - n0, (hasN ? xNormE[i1] : fE) - n1,
+                                (hasN ? xNormE[i2] : fE) - n2);
+        }
+    }
+}
+
+void HandlePbrtLoopSubdivShape(const PbrtShapeCtx& sc) {
+    const ParamValue *pPv = sc.p.Find("p"), *iPv = sc.p.Find("indices");
+    if (!pPv || !iPv) return;
+    auto& st = sc.st;
+    const auto& P = pPv->floats;
+    const auto& Idx = iPv->ints;
+    const size_t numV = P.size() / 3u;
+    HostPolyMesh poly;
+    poly.positions.resize(numV);
+    for (size_t v = 0u; v < numV; ++v)
+        poly.positions[v] = {P[v * 3u], P[v * 3u + 1u], P[v * 3u + 2u]};
+    const ParamValue *nPv = sc.p.Find("n"), *uvPv = sc.p.First({"uv", "st"});
+    const bool hasN = nPv && nPv->floats.size() >= numV * 3u,
+               hasUv = uvPv && uvPv->floats.size() >= numV * 2u;
+    for (size_t t = 0u; t + 2u < Idx.size(); t += 3u) {
+        const int i0 = Idx[t], i1 = Idx[t + 1u], i2 = Idx[t + 2u];
+        if (i0 < 0 || i1 < 0 || i2 < 0 || static_cast<size_t>(i0) >= numV ||
+            static_cast<size_t>(i1) >= numV || static_cast<size_t>(i2) >= numV)
+            continue;
+        poly.faceVertexCounts.push_back(3u);
+        poly.faceMatIds.push_back(sc.matId);
+        for (int vi : {i0, i1, i2}) {
+            const size_t vu = static_cast<size_t>(vi);
+            poly.faceVertexIndices.push_back(static_cast<uint32_t>(vi));
+            if (hasN)
+                poly.fvNormals.push_back(
+                    SafeNormalize(Normal3f(nPv->floats[vu * 3u], nPv->floats[vu * 3u + 1u],
+                                           nPv->floats[vu * 3u + 2u]),
+                                  Normal3f(0, 1, 0)));
+            if (hasUv) poly.fvUvs.emplace_back(uvPv->floats[vu * 2u], uvPv->floats[vu * 2u + 1u]);
+        }
+    }
+    if (const ParamValue* cr = sc.p.First({"creases", "creaseindices"});
+        cr && cr->ints.size() >= 2u) {
+        const ParamValue* cw = sc.p.First({"creaseweights", "creasessharpness", "sharpness"});
+        for (size_t ei = 0u; ei < cr->ints.size() / 2u; ++ei) {
+            const int a = cr->ints[ei * 2u], b = cr->ints[ei * 2u + 1u];
+            if (a >= 0 && b >= 0 && static_cast<size_t>(a) < numV && static_cast<size_t>(b) < numV)
+                poly.creases.push_back({static_cast<uint32_t>(a), static_cast<uint32_t>(b),
+                                        (cw && ei < cw->floats.size()) ? cw->floats[ei] : 10.0f});
+        }
+    }
+    if (const ParamValue* co = sc.p.First({"corners", "cornerindices"})) {
+        const ParamValue* cow = sc.p.First({"cornerweights", "cornersharpness"});
+        for (size_t ci = 0u; ci < co->ints.size(); ++ci)
+            if (const int vi = co->ints[ci]; vi >= 0 && static_cast<size_t>(vi) < numV)
+                poly.corners.push_back({static_cast<uint32_t>(vi), (cow && ci < cow->floats.size())
+                                                                       ? cow->floats[ci]
+                                                                       : 10.0f});
+    }
+    SubdivOptions opts;
+    opts.scheme = SubdivScheme::kLoop;
+    opts.levels = static_cast<uint32_t>(std::max(0, sc.p.Int({"levels", "nlevels"}, 3)));
+    opts.preserveHardEdges = hasN;
+    if (const std::string bnd = sc.p.Str("boundary"); !bnd.empty())
+        opts.boundaryRule = ParseSubdivBoundaryRule(bnd);
+    if (const std::string fv = sc.p.Str({"fvarlinear", "fvarbound"}); !fv.empty())
+        opts.fvRule = ParseFaceVaryingRule(fv);
+
+    HostTriangleMesh tm =
+        TriangulatePolyMesh(SubdivideLoopPolyMesh(poly, opts), opts.preserveHardEdges);
+    HostTriangleMesh em;
+    if (sc.hasMot) {
+        em = tm;
+        TransformTriangleMeshInPlace(&em, sc.ctmE, st.state.reverseOrientation);
+    }
+    TransformTriangleMeshInPlace(&tm, sc.ctmS, st.state.reverseOrientation);
+    EmitHostMeshIntoPbrtTarget(st, tm, sc.hasMot ? &em : nullptr, sc.flipW, sc.matId, sc.emitObjMat,
+                               st.state.areaLightEmission, st.state.areaLightDoubleSided,
+                               sc.alphaT);
+}
+
+void HandlePbrtCurveShape(const PbrtShapeCtx& sc) {
+    const ParamValue *pPv = sc.p.Find("p"), *wPv = sc.p.Find("width"), *nPv = sc.p.Find("n");
+    if (!pPv || pPv->floats.size() < 12u) return;
+    const float w0 = sc.p.Flt({"width0", "width"}, 0.02f),
+                w1 = sc.p.Flt({"width1", "width"}, 0.005f);
+    const std::string bs = ToLower(sc.p.Str("basis", "bezier")),
+                      ts = ToLower(sc.p.Str("type", "cylinder"));
+    const CurveBasis basis =
+        (bs == "bspline") ? CurveBasis::kBSpline
+                          : ((bs == "catmullrom" || bs == "catmull-rom") ? CurveBasis::kCatmullRom
+                                                                         : CurveBasis::kBezier);
+    const CurveType ctype = (ts == "flat")
+                                ? CurveType::kFlat
+                                : ((ts == "ribbon") ? CurveType::kRibbon : CurveType::kCylinder);
+    const bool hasRN = (ctype == CurveType::kRibbon && nPv && nPv->floats.size() >= 6u);
+    const auto& P = pPv->floats;
+    const size_t numPts = P.size() / 3u, stride = (basis == CurveBasis::kBezier) ? 9u : 3u,
+                 nSegs = (P.size() - 12u) / stride + 1u;
+    for (size_t seg = 0u; seg < nSegs; ++seg) {
+        const size_t k = seg * stride;
+        if (k + 11u >= P.size()) break;
+        GpuCurve cv{};
+        cv.p0 = {P[k], P[k + 1u], P[k + 2u]};
+        cv.p1 = {P[k + 3u], P[k + 4u], P[k + 5u]};
+        cv.p2 = {P[k + 6u], P[k + 7u], P[k + 8u]};
+        cv.p3 = {P[k + 9u], P[k + 10u], P[k + 11u]};
+        if (wPv && wPv->floats.size() >= nSegs + 1u && !sc.p.Has("width0") && !sc.p.Has("width1")) {
+            cv.w0 = wPv->floats[seg];
+            cv.w1 = wPv->floats[seg + 1u];
+        } else {
+            cv.w0 = Lerp(static_cast<float>(seg) / nSegs, w0, w1);
+            cv.w1 = Lerp(static_cast<float>(seg + 1u) / nSegs, w0, w1);
+        }
+        cv.matId = sc.matId;
+        cv.flags = PackCurveFlags(basis, ctype, false, true);
+        GpuCurveExt ext{};
+        ext.n0 = ext.n1 = {0, 1, 0};
+        if (hasRN) {
+            const auto& N = nPv->floats;
+            const size_t nc = N.size() / 3u;
+            size_t i0 = std::min(seg, nc - 1u), i1 = std::min(seg + 1u, nc - 1u);
+            if (nc == numPts && numPts > nSegs + 1u) {
+                i0 = std::min(basis == CurveBasis::kBezier ? seg * 3u : seg + 1u, nc - 1u);
+                i1 = std::min(basis == CurveBasis::kBezier ? seg * 3u + 3u : seg + 2u, nc - 1u);
+            } else if (nc == 2u * nSegs && nSegs > 1u) {
+                i0 = seg * 2u;
+                i1 = seg * 2u + 1u;
+            }
+            ext.n0 = SafeNormalize(Normal3f(N[i0 * 3u], N[i0 * 3u + 1u], N[i0 * 3u + 2u]));
+            ext.n1 = SafeNormalize(Normal3f(N[i1 * 3u], N[i1 * 3u + 1u], N[i1 * 3u + 2u]));
+        }
+        sc.st.EmitExtraCurve(cv, ext, sc.ctmS, sc.ctmE, sc.hasMot);
+    }
+}
+
+void HandlePbrtQuadricShape(const PbrtShapeCtx& sc, const std::string& stype, bool hasDisp,
+                            size_t prevTri, size_t prevObjTri) {
+    auto& st = sc.st;
+    const float r = sc.p.Flt("radius", 1.0f), phiDeg = sc.p.Flt("phimax", 360.0f);
+    AnalyticPrimType apT = AnalyticPrimType::kPartialSphere;
+    float p0 = r, p1 = 0.0f, p2 = 0.0f, p3 = Radians(phiDeg), tA = 0.0f, tB = 0.0f;
+    if (stype == "sphere") {
+        p1 = tA = sc.p.Flt("zmin", -r);
+        p2 = tB = sc.p.Flt("zmax", r);
+    } else if (stype == "cylinder") {
+        apT = AnalyticPrimType::kCylinder;
+        p1 = tA = sc.p.Flt("zmin", -1.0f);
+        p2 = tB = sc.p.Flt("zmax", 1.0f);
+    } else if (stype == "cone") {
+        apT = AnalyticPrimType::kCone;
+        p1 = tA = sc.p.Flt("height", 1.0f);
+        p2 = Radians(phiDeg);
+        p3 = 0.0f;
+    } else if (stype == "paraboloid") {
+        apT = AnalyticPrimType::kParaboloid;
+        p1 = tA = sc.p.Flt("zmin", 0.0f);
+        p2 = tB = sc.p.Flt("zmax", 1.0f);
+    } else {
+        apT = AnalyticPrimType::kDisk;
+        p0 = tA = sc.p.Flt("height", 0.0f);
+        p1 = r;
+        p2 = tB = sc.p.Flt("innerradius", 0.0f);
+    }
+    if (!sc.isEmit && !hasDisp) {
+        float uni = 1.0f;
+        const bool partial =
+            (stype == "sphere") && (p1 > -r + 1e-5f || p2 < r - 1e-5f || phiDeg < 360.0f - 1e-3f);
+        if (stype == "sphere" && !partial && !st.state.reverseOrientation && !sc.hasMot &&
+            TryExtractUniformPositiveSphereScale(sc.ctmS, &uni)) {
+            GpuSpherePrim sp{};
+            sp.radius = r;
+            sp.matId = sc.matId;
+            st.EmitExtraSphereOrAnalytic(true, sp, GpuAnalyticPrim{}, sc.ctmS, sc.ctmE, false,
+                                         false);
+        } else {
+            GpuAnalyticPrim ap{};
+            ap.type = static_cast<uint32_t>(apT);
+            ap.matId = sc.matId;
+            ap.flags = st.state.reverseOrientation ? kAnalyticFlagReverseOrientation : 0u;
+            ap.p0 = p0;
+            ap.p1 = p1;
+            ap.p2 = p2;
+            ap.p3 = p3;
+            st.EmitExtraSphereOrAnalytic(false, GpuSpherePrim{}, ap, sc.ctmS, sc.ctmE,
+                                         st.state.reverseOrientation, sc.hasMot);
+        }
+    } else {
+        TessellatePbrtSurface(sc.ctmS, sc.flipW, st.state.reverseOrientation, apT, r, tA, tB,
+                              phiDeg, sc.matId, st.state.areaLightEmission,
+                              st.state.areaLightDoubleSided, sc.alphaT, st.out, st.activeObj,
+                              sc.emitObjMat);
+        if (sc.hasMot && std::fabs(sc.ctmS.Determinant3x3()) > 1e-12f)
+            AppendTriMotionRange(st.out, st.activeObj, st.activeObj ? prevObjTri : prevTri,
+                                 sc.dstMesh->geom.size(), sc.ctmE * sc.ctmS.Inverse());
+    }
+}
+
+void ApplyPbrtShapeDisplacement(PbrtLoaderState& st, const PbrtMatDisplacement& sDisp,
+                                uint32_t matId, const fs::path& curDir, size_t prevTri,
+                                size_t prevObjTri) {
+    if (!sDisp.desc.valid) return;
+    HostTriangleMesh* dst = st.activeObj ? &st.activeObj->mesh : &st.out->mesh;
+    const size_t startTri = st.activeObj ? prevObjTri : prevTri;
+    SceneData* syncScene = st.activeObj ? nullptr : st.out;
+    const DisplacementOptions dOpts = ToDisplacementOptions(sDisp.desc, true);
+    HostTexture dTex;
+    if (!sDisp.texRef.empty() && st.texMap.count(sDisp.texRef) &&
+        st.texMap.at(sDisp.texRef).NeedsProcNode()) {
+        auto& pb = EnsureProceduralMaterialBinding(&st.out->proceduralBindings, matId);
+        BindProceduralChannel(
+            &pb, ProceduralChannel::kDisplacement,
+            EnsurePbrtProcNode(st.texMap.at(sDisp.texRef), curDir, st.texCache, st.out));
+        if (matId < st.out->materials.size()) st.out->materials[matId].flags |= kMatFlagProcedural;
+        DisplaceMeshSlice(
+            dst, startTri,
+            [&](HostTriangleMesh* sl) { DisplaceMeshProcedural(sl, *st.out, dOpts, matId); },
+            syncScene);
+        MarkProceduralDisplacementApplied(st.out, matId);
+    } else if (ResolvePbrtDisplacementTexture(sDisp, st.texMap, st.texCache, st.out, curDir,
+                                              &dTex)) {
+        DisplaceMeshSlice(
+            dst, startTri,
+            [&](HostTriangleMesh* sl) { DisplaceMesh(sl, dTex, dOpts, &st.out->textures); },
+            syncScene);
+    }
+}
+
+void FinalizePbrtShapeAreaLights(PbrtLoaderState& st, size_t prevArea) {
+    if (st.activeObj || st.out->areaLights.size() <= prevArea) return;
+    if (st.state.hasAreaLightPower) {
+        double totA = 0.0;
+        for (size_t li = prevArea; li < st.out->areaLights.size(); ++li)
+            totA += static_cast<double>(st.out->areaLights[li].area);
+        if (totA > 1e-12) {
+            const float side = st.state.areaLightDoubleSided ? 2.0f : 1.0f;
+            const float sRad = st.state.areaLightPower / (kPi * side * static_cast<float>(totA));
+            const float lum = Luminance(st.state.areaLightEmission);
+            const Vec3f rad =
+                (lum > 1e-8f) ? (st.state.areaLightEmission * (sRad / lum)) : Vec3f(sRad);
+            for (size_t li = prevArea; li < st.out->areaLights.size(); ++li) {
+                st.out->areaLights[li].radiance = rad;
+                st.out->areaLights[li].power =
+                    side * kPi * st.out->areaLights[li].area * Luminance(rad);
+            }
+        }
+    }
+    if (st.state.areaLightSpdId >= 0)
+        for (size_t li = prevArea; li < st.out->areaLights.size(); ++li)
+            st.out->areaLights[li].spdId = st.state.areaLightSpdId;
 }
 
 void HandlePbrtShape(PbrtLoaderState& st, const fs::path& curDir, const std::vector<Token>& tokens,
@@ -2779,417 +3098,61 @@ void HandlePbrtShape(PbrtLoaderState& st, const fs::path& curDir, const std::vec
 
     const size_t prevArea = st.out->areaLights.size(), prevTri = st.out->mesh.geom.size(),
                  prevObjTri = st.activeObj ? st.activeObj->mesh.geom.size() : 0u;
-    HostTriangleMesh* dstMesh = st.activeObj ? &st.activeObj->mesh : &st.out->mesh;
+    const PbrtShapeCtx sc{st,    p,          curDir,
+                          ctmS,  ctmE,       hasMot,
+                          flipW, alphaT,     isEmit,
+                          matId, emitObjMat, st.activeObj ? &st.activeObj->mesh : &st.out->mesh};
 
-    if (stype == "plymesh") {
-        if (const std::string fname = p.Str("filename"); !fname.empty()) {
-            const std::string res = ResolveAssetOrRaw(fname, curDir);
-            if (!st.activeObj) {
-                LoadPlyMesh(res, ctmS, matId, st.state.areaLightEmission, st.out,
-                            st.state.reverseOrientation, st.state.reverseOrientation);
-                if (st.state.areaLightDoubleSided)
-                    for (size_t li = prevArea; li < st.out->areaLights.size(); ++li)
-                        st.out->areaLights[li].SetDoubleSided(true);
-            } else {
-                SceneData tmp;
-                tmp.materials = st.out->materials;
-                tmp.materialExt = st.out->materialExt;
-                if (LoadPlyMesh(res, ctmS, matId, Vec3f(0.0f), &tmp, st.state.reverseOrientation,
-                                st.state.reverseOrientation)) {
-                    const bool hasEx = (tmp.mesh.vertexExtra.size() >= tmp.mesh.geom.size());
-                    for (size_t k = 0u; k < tmp.mesh.geom.size(); ++k) {
-                        const TriGeom& tg = tmp.mesh.geom[k];
-                        const TriShading& ts = tmp.mesh.shading[k];
-                        EmitTriTarget(st.out, st.activeObj, emitObjMat, tg.v0, tg.v1, tg.v2, ts.n0,
-                                      ts.n1, ts.n2, ts.uv0, ts.uv1, ts.uv2, matId,
-                                      st.state.areaLightEmission, st.state.areaLightDoubleSided,
-                                      alphaT || ((tg.flags & kTriFlagAlphaMask) != 0u),
-                                      hasEx ? &tmp.mesh.vertexExtra[k] : nullptr);
-                    }
-                }
-            }
-            if (hasMot) {
-                const size_t sT = st.activeObj ? prevObjTri : prevTri, eT = dstMesh->geom.size();
-                if (eT > sT && std::fabs(ctmS.Determinant3x3()) > 1e-12f) {
-                    AppendTriMotionRange(st.out, st.activeObj, sT, eT, ctmE * ctmS.Inverse());
-                } else if (eT > sT) {
-                    SceneData endTmp;
-                    endTmp.materials = st.out->materials;
-                    if (LoadPlyMesh(res, ctmE, matId, Vec3f(0.0f), &endTmp,
-                                    st.state.reverseOrientation, st.state.reverseOrientation) &&
-                        endTmp.mesh.geom.size() == (eT - sT)) {
-                        for (size_t k = 0u; k < endTmp.mesh.geom.size(); ++k) {
-                            const auto &sG = dstMesh->geom[sT + k], &eG = endTmp.mesh.geom[k];
-                            const auto &sS = dstMesh->shading[sT + k], &eS = endTmp.mesh.shading[k];
-                            PushTriMotionSample(st.out, st.activeObj, sT + k, eG.v0 - sG.v0,
-                                                eG.v1 - sG.v1, eG.v2 - sG.v2, eS.n0 - sS.n0,
-                                                eS.n1 - sS.n1, eS.n2 - sS.n2);
-                        }
-                    }
-                }
-            }
-        }
-    } else if (stype == "trianglemesh") {
-        const ParamValue *pPv = p.Find("p"), *iPv = p.Find("indices");
-        if (pPv && iPv) {
-            const auto& P = pPv->floats;
-            const auto& Idx = iPv->ints;
-            const size_t numV = P.size() / 3u;
-            const ParamValue* nPv = p.Find("n");
-            const bool hasN = nPv && nPv->floats.size() >= numV * 3u;
-            auto xfP = [&](const Mat4f& m) {
-                std::vector<Point3f> v(numV);
-                for (size_t i = 0u; i < numV; ++i)
-                    v[i] = m.TransformPoint({P[i * 3u], P[i * 3u + 1u], P[i * 3u + 2u]});
-                return v;
-            };
-            auto xfN = [&](const Mat4f& m) {
-                std::vector<Normal3f> v(hasN ? numV : 0u);
-                if (!hasN) return v;
-                const Mat4f inv = m.Inverse();
-                for (size_t i = 0u; i < numV; ++i) {
-                    v[i] = m.TransformNormal(
-                        {nPv->floats[i * 3u], nPv->floats[i * 3u + 1u], nPv->floats[i * 3u + 2u]},
-                        inv);
-                    if (st.state.reverseOrientation) v[i] = -v[i];
-                }
-                return v;
-            };
-            const auto xPos = xfP(ctmS), xPosE = hasMot ? xfP(ctmE) : std::vector<Point3f>{};
-            const auto xNorm = xfN(ctmS), xNormE = hasMot ? xfN(ctmE) : std::vector<Normal3f>{};
-            std::vector<Vec2f> uvs(numV, Vec2f(0.0f));
-            if (const ParamValue* uv = p.First({"uv", "st"}); uv && uv->floats.size() >= numV * 2u)
-                for (size_t v = 0u; v < numV; ++v)
-                    uvs[v] = {uv->floats[v * 2u], uv->floats[v * 2u + 1u]};
-            std::vector<Vec4f> xTang;
-            if (const ParamValue* sPv = p.Find("s"); sPv && sPv->floats.size() >= numV * 3u) {
-                xTang.resize(numV);
-                for (size_t v = 0u; v < numV; ++v) {
-                    const Vec3f tv = SafeNormalize(
-                        ctmS.TransformVector({sPv->floats[v * 3u], sPv->floats[v * 3u + 1u],
-                                              sPv->floats[v * 3u + 2u]}),
-                        {1, 0, 0});
-                    xTang[v] = {tv.x, tv.y, tv.z, 1.0f};
-                }
-            }
-            for (size_t t = 0u; t + 2u < Idx.size(); t += 3u) {
-                int i0 = Idx[t], i1 = Idx[t + 1u], i2 = Idx[t + 2u];
-                if (i0 < 0 || i1 < 0 || i2 < 0 || static_cast<size_t>(i0) >= numV ||
-                    static_cast<size_t>(i1) >= numV || static_cast<size_t>(i2) >= numV)
-                    continue;
-                if (flipW) std::swap(i1, i2);
-                const Point3f &v0 = xPos[i0], &v1 = xPos[i1], &v2 = xPos[i2];
-                Normal3f flatN(0.0f);
-                if (!ComputeTriangleGeomNormal(v0, v1, v2, &flatN)) continue;
-                const Normal3f n0 = hasN ? xNorm[i0] : flatN, n1 = hasN ? xNorm[i1] : flatN,
-                               n2 = hasN ? xNorm[i2] : flatN;
-                const size_t prev = dstMesh->geom.size();
-                TriVertexExtra ve{};
-                if (!xTang.empty()) {
-                    ve.tangent0 = xTang[i0];
-                    ve.tangent1 = xTang[i1];
-                    ve.tangent2 = xTang[i2];
-                    ve.extraFlags = kTriExtraTangents;
-                }
-                EmitTriTarget(st.out, st.activeObj, emitObjMat, v0, v1, v2, n0, n1, n2, uvs[i0],
-                              uvs[i1], uvs[i2], matId, st.state.areaLightEmission,
-                              st.state.areaLightDoubleSided, alphaT,
-                              !xTang.empty() ? &ve : nullptr);
-                if (hasMot && dstMesh->geom.size() > prev) {
-                    const Point3f &e0 = xPosE[i0], &e1 = xPosE[i1], &e2 = xPosE[i2];
-                    Normal3f fE = flatN;
-                    ComputeTriangleGeomNormal(e0, e1, e2, &fE);
-                    PushTriMotionSample(st.out, st.activeObj, prev, e0 - v0, e1 - v1, e2 - v2,
-                                        (hasN ? xNormE[i0] : fE) - n0,
-                                        (hasN ? xNormE[i1] : fE) - n1,
-                                        (hasN ? xNormE[i2] : fE) - n2);
-                }
-            }
-        }
-    } else if (stype == "loopsubdiv") {
-        const ParamValue *pPv = p.Find("p"), *iPv = p.Find("indices");
-        if (pPv && iPv) {
-            const auto& P = pPv->floats;
-            const auto& Idx = iPv->ints;
-            const size_t numV = P.size() / 3u;
-            HostPolyMesh poly;
-            poly.positions.resize(numV);
-            for (size_t v = 0u; v < numV; ++v)
-                poly.positions[v] = {P[v * 3u], P[v * 3u + 1u], P[v * 3u + 2u]};
-            const ParamValue *nPv = p.Find("n"), *uvPv = p.First({"uv", "st"});
-            const bool hasN = nPv && nPv->floats.size() >= numV * 3u,
-                       hasUv = uvPv && uvPv->floats.size() >= numV * 2u;
-            for (size_t t = 0u; t + 2u < Idx.size(); t += 3u) {
-                const int i0 = Idx[t], i1 = Idx[t + 1u], i2 = Idx[t + 2u];
-                if (i0 < 0 || i1 < 0 || i2 < 0 || static_cast<size_t>(i0) >= numV ||
-                    static_cast<size_t>(i1) >= numV || static_cast<size_t>(i2) >= numV)
-                    continue;
-                poly.faceVertexCounts.push_back(3u);
-                poly.faceMatIds.push_back(matId);
-                for (int vi : {i0, i1, i2}) {
-                    const size_t vu = static_cast<size_t>(vi);
-                    poly.faceVertexIndices.push_back(static_cast<uint32_t>(vi));
-                    if (hasN)
-                        poly.fvNormals.push_back(
-                            SafeNormalize(Normal3f(nPv->floats[vu * 3u], nPv->floats[vu * 3u + 1u],
-                                                   nPv->floats[vu * 3u + 2u]),
-                                          Normal3f(0, 1, 0)));
-                    if (hasUv)
-                        poly.fvUvs.emplace_back(uvPv->floats[vu * 2u], uvPv->floats[vu * 2u + 1u]);
-                }
-            }
-            if (const ParamValue* cr = p.First({"creases", "creaseindices"});
-                cr && cr->ints.size() >= 2u) {
-                const ParamValue* cw = p.First({"creaseweights", "creasessharpness", "sharpness"});
-                for (size_t ei = 0u; ei < cr->ints.size() / 2u; ++ei) {
-                    const int a = cr->ints[ei * 2u], b = cr->ints[ei * 2u + 1u];
-                    if (a >= 0 && b >= 0 && static_cast<size_t>(a) < numV &&
-                        static_cast<size_t>(b) < numV)
-                        poly.creases.push_back(
-                            {static_cast<uint32_t>(a), static_cast<uint32_t>(b),
-                             (cw && ei < cw->floats.size()) ? cw->floats[ei] : 10.0f});
-                }
-            }
-            if (const ParamValue* co = p.First({"corners", "cornerindices"})) {
-                const ParamValue* cow = p.First({"cornerweights", "cornersharpness"});
-                for (size_t ci = 0u; ci < co->ints.size(); ++ci)
-                    if (const int vi = co->ints[ci]; vi >= 0 && static_cast<size_t>(vi) < numV)
-                        poly.corners.push_back(
-                            {static_cast<uint32_t>(vi),
-                             (cow && ci < cow->floats.size()) ? cow->floats[ci] : 10.0f});
-            }
-            SubdivOptions opts;
-            opts.scheme = SubdivScheme::kLoop;
-            opts.levels = static_cast<uint32_t>(std::max(0, p.Int({"levels", "nlevels"}, 3)));
-            opts.preserveHardEdges = hasN;
-            const std::string bnd = ToLower(p.Str("boundary")),
-                              fv = ToLower(p.Str({"fvarlinear", "fvarbound"}));
-            for (const auto& [k, r] :
-                 std::initializer_list<std::pair<const char*, SubdivBoundaryRule>>{
-                     {"none", SubdivBoundaryRule::kNone},
-                     {"edgeonly", SubdivBoundaryRule::kEdgeOnly},
-                     {"edgeandcorner", SubdivBoundaryRule::kEdgeAndCorner}})
-                if (bnd == k) opts.boundaryRule = r;
-            for (const auto& [k, r] :
-                 std::initializer_list<std::pair<const char*, FaceVaryingRule>>{
-                     {"all", FaceVaryingRule::kAll},
-                     {"corners", FaceVaryingRule::kCornersOnly},
-                     {"cornersonly", FaceVaryingRule::kCornersOnly},
-                     {"boundaries", FaceVaryingRule::kBoundaries},
-                     {"none", FaceVaryingRule::kNone},
-                     {"cornersplus1", FaceVaryingRule::kCornersPlus1}})
-                if (fv == k) opts.fvRule = r;
+    if (stype == "plymesh")
+        HandlePbrtPlyShape(sc, prevArea, prevTri, prevObjTri);
+    else if (stype == "trianglemesh")
+        HandlePbrtTriangleMeshShape(sc);
+    else if (stype == "loopsubdiv")
+        HandlePbrtLoopSubdivShape(sc);
+    else if (stype == "curve")
+        HandlePbrtCurveShape(sc);
+    else if (stype == "sphere" || stype == "cylinder" || stype == "cone" || stype == "paraboloid" ||
+             stype == "disk")
+        HandlePbrtQuadricShape(sc, stype, sDisp.desc.valid, prevTri, prevObjTri);
 
-            HostTriangleMesh tm =
-                TriangulatePolyMesh(SubdivideLoopPolyMesh(poly, opts), opts.preserveHardEdges);
-            HostTriangleMesh em;
-            if (hasMot) {
-                em = tm;
-                TransformTriangleMeshInPlace(&em, ctmE, st.state.reverseOrientation);
-            }
-            TransformTriangleMeshInPlace(&tm, ctmS, st.state.reverseOrientation);
-            const bool hasEx = (tm.vertexExtra.size() >= tm.geom.size());
-            for (size_t k = 0u; k < tm.geom.size(); ++k) {
-                const TriGeom& tg = tm.geom[k];
-                const TriShading& ts = tm.shading[k];
-                const size_t prev = dstMesh->geom.size();
-                TriVertexExtra ex{};
-                if (hasEx) {
-                    ex = tm.vertexExtra[k];
-                    if (flipW) SwapTriVertexExtraWinding(&ex);
-                }
-                EmitTriTarget(st.out, st.activeObj, emitObjMat, tg.v0, flipW ? tg.v2 : tg.v1,
-                              flipW ? tg.v1 : tg.v2, ts.n0, flipW ? ts.n2 : ts.n1,
-                              flipW ? ts.n1 : ts.n2, ts.uv0, flipW ? ts.uv2 : ts.uv1,
-                              flipW ? ts.uv1 : ts.uv2, matId, st.state.areaLightEmission,
-                              st.state.areaLightDoubleSided, alphaT, hasEx ? &ex : nullptr);
-                if (hasMot && dstMesh->geom.size() > prev) {
-                    const TriGeom& eg = em.geom[k];
-                    const TriShading& es = em.shading[k];
-                    PushTriMotionSample(st.out, st.activeObj, prev, eg.v0 - tg.v0,
-                                        flipW ? (eg.v2 - tg.v2) : (eg.v1 - tg.v1),
-                                        flipW ? (eg.v1 - tg.v1) : (eg.v2 - tg.v2), es.n0 - ts.n0,
-                                        flipW ? (es.n2 - ts.n2) : (es.n1 - ts.n1),
-                                        flipW ? (es.n1 - ts.n1) : (es.n2 - ts.n2));
-                }
-            }
-        }
-    } else if (stype == "curve") {
-        const ParamValue *pPv = p.Find("p"), *wPv = p.Find("width"), *nPv = p.Find("n");
-        const float w0 = p.Flt({"width0", "width"}, 0.02f), w1 = p.Flt({"width1", "width"}, 0.005f);
-        const std::string bs = ToLower(p.Str("basis", "bezier")),
-                          ts = ToLower(p.Str("type", "cylinder"));
-        const CurveBasis basis = (bs == "bspline") ? CurveBasis::kBSpline
-                                                   : ((bs == "catmullrom" || bs == "catmull-rom")
-                                                          ? CurveBasis::kCatmullRom
-                                                          : CurveBasis::kBezier);
-        const CurveType ctype =
-            (ts == "flat") ? CurveType::kFlat
-                           : ((ts == "ribbon") ? CurveType::kRibbon : CurveType::kCylinder);
-        const bool hasRN = (ctype == CurveType::kRibbon && nPv && nPv->floats.size() >= 6u);
-        if (pPv && pPv->floats.size() >= 12u) {
-            const auto& P = pPv->floats;
-            const size_t numPts = P.size() / 3u, stride = (basis == CurveBasis::kBezier) ? 9u : 3u,
-                         nSegs = (P.size() - 12u) / stride + 1u;
-            for (size_t seg = 0u; seg < nSegs; ++seg) {
-                const size_t k = seg * stride;
-                if (k + 11u >= P.size()) break;
-                GpuCurve cv{};
-                cv.p0 = {P[k], P[k + 1u], P[k + 2u]};
-                cv.p1 = {P[k + 3u], P[k + 4u], P[k + 5u]};
-                cv.p2 = {P[k + 6u], P[k + 7u], P[k + 8u]};
-                cv.p3 = {P[k + 9u], P[k + 10u], P[k + 11u]};
-                if (wPv && wPv->floats.size() >= nSegs + 1u && !p.Has("width0") &&
-                    !p.Has("width1")) {
-                    cv.w0 = wPv->floats[seg];
-                    cv.w1 = wPv->floats[seg + 1u];
-                } else {
-                    cv.w0 = Lerp(static_cast<float>(seg) / nSegs, w0, w1);
-                    cv.w1 = Lerp(static_cast<float>(seg + 1u) / nSegs, w0, w1);
-                }
-                cv.matId = matId;
-                cv.flags = PackCurveFlags(basis, ctype, false, true);
-                GpuCurveExt ext{};
-                ext.n0 = ext.n1 = {0, 1, 0};
-                if (hasRN) {
-                    const auto& N = nPv->floats;
-                    const size_t nc = N.size() / 3u;
-                    size_t i0 = std::min(seg, nc - 1u), i1 = std::min(seg + 1u, nc - 1u);
-                    if (nc == numPts && numPts > nSegs + 1u) {
-                        i0 = std::min(basis == CurveBasis::kBezier ? seg * 3u : seg + 1u, nc - 1u);
-                        i1 = std::min(basis == CurveBasis::kBezier ? seg * 3u + 3u : seg + 2u,
-                                      nc - 1u);
-                    } else if (nc == 2u * nSegs && nSegs > 1u) {
-                        i0 = seg * 2u;
-                        i1 = seg * 2u + 1u;
-                    }
-                    ext.n0 = SafeNormalize(Normal3f(N[i0 * 3u], N[i0 * 3u + 1u], N[i0 * 3u + 2u]));
-                    ext.n1 = SafeNormalize(Normal3f(N[i1 * 3u], N[i1 * 3u + 1u], N[i1 * 3u + 2u]));
-                }
-                st.EmitExtraCurve(cv, ext, ctmS, ctmE, hasMot);
-            }
-        }
-    } else if (stype == "sphere" || stype == "cylinder" || stype == "cone" ||
-               stype == "paraboloid" || stype == "disk") {
-        const float r = p.Flt("radius", 1.0f), phiDeg = p.Flt("phimax", 360.0f);
-        AnalyticPrimType apT = AnalyticPrimType::kPartialSphere;
-        float p0 = r, p1 = 0.0f, p2 = 0.0f, p3 = Radians(phiDeg), tA = 0.0f, tB = 0.0f;
-        if (stype == "sphere") {
-            p1 = tA = p.Flt("zmin", -r);
-            p2 = tB = p.Flt("zmax", r);
-        } else if (stype == "cylinder") {
-            apT = AnalyticPrimType::kCylinder;
-            p1 = tA = p.Flt("zmin", -1.0f);
-            p2 = tB = p.Flt("zmax", 1.0f);
-        } else if (stype == "cone") {
-            apT = AnalyticPrimType::kCone;
-            p1 = tA = p.Flt("height", 1.0f);
-            p2 = Radians(phiDeg);
-            p3 = 0.0f;
-        } else if (stype == "paraboloid") {
-            apT = AnalyticPrimType::kParaboloid;
-            p1 = tA = p.Flt("zmin", 0.0f);
-            p2 = tB = p.Flt("zmax", 1.0f);
-        } else {
-            apT = AnalyticPrimType::kDisk;
-            p0 = tA = p.Flt("height", 0.0f);
-            p1 = r;
-            p2 = tB = p.Flt("innerradius", 0.0f);
-        }
-        if (!isEmit && !sDisp.desc.valid) {
-            float uni = 1.0f;
-            const bool partial = (stype == "sphere") &&
-                                 (p1 > -r + 1e-5f || p2 < r - 1e-5f || phiDeg < 360.0f - 1e-3f);
-            if (stype == "sphere" && !partial && !st.state.reverseOrientation && !hasMot &&
-                TryExtractUniformPositiveSphereScale(ctmS, &uni)) {
-                GpuSpherePrim sp{};
-                sp.radius = r;
-                sp.matId = matId;
-                st.EmitExtraSphereOrAnalytic(true, sp, GpuAnalyticPrim{}, ctmS, ctmE, false, false);
-            } else {
-                GpuAnalyticPrim ap{};
-                ap.type = static_cast<uint32_t>(apT);
-                ap.matId = matId;
-                ap.flags = st.state.reverseOrientation ? kAnalyticFlagReverseOrientation : 0u;
-                ap.p0 = p0;
-                ap.p1 = p1;
-                ap.p2 = p2;
-                ap.p3 = p3;
-                st.EmitExtraSphereOrAnalytic(false, GpuSpherePrim{}, ap, ctmS, ctmE,
-                                             st.state.reverseOrientation, hasMot);
-            }
-        } else {
-            TessellatePbrtSurface(ctmS, flipW, st.state.reverseOrientation, apT, r, tA, tB, phiDeg,
-                                  matId, st.state.areaLightEmission, st.state.areaLightDoubleSided,
-                                  alphaT, st.out, st.activeObj, emitObjMat);
-            if (hasMot && std::fabs(ctmS.Determinant3x3()) > 1e-12f)
-                AppendTriMotionRange(st.out, st.activeObj, st.activeObj ? prevObjTri : prevTri,
-                                     dstMesh->geom.size(), ctmE * ctmS.Inverse());
+    ApplyPbrtShapeDisplacement(st, sDisp, matId, curDir, prevTri, prevObjTri);
+    FinalizePbrtShapeAreaLights(st, prevArea);
+}
+
+void FinalizePbrtSceneMotion(PbrtLoaderState& st) {
+    SceneData* out = st.out;
+    if (!out->triMotion.empty() || !out->triNormalMotion.empty()) {
+        out->triMotion.resize(out->mesh.geom.size(), TriGeomMotion{});
+        out->triNormalMotion.resize(out->mesh.geom.size(), TriNormalMotion{});
+    }
+    if (!out->blasTriMotion.empty() || !out->blasTriNormalMotion.empty()) {
+        out->blasTriMotion.resize(out->blasMeshes.size());
+        out->blasTriNormalMotion.resize(out->blasMeshes.size());
+        for (size_t bi = 0u; bi < out->blasMeshes.size(); ++bi) {
+            if (!out->blasTriMotion[bi].empty())
+                out->blasTriMotion[bi].resize(out->blasMeshes[bi].geom.size(), TriGeomMotion{});
+            if (!out->blasTriNormalMotion[bi].empty())
+                out->blasTriNormalMotion[bi].resize(out->blasMeshes[bi].geom.size(),
+                                                    TriNormalMotion{});
         }
     }
-
-    if (sDisp.desc.valid) {
-        auto runDisp = [&](auto&& sceneFn, auto&& sliceFn) {
-            if (!st.activeObj && st.out->mesh.geom.size() > prevTri) {
-                sceneFn();
-            } else if (st.activeObj && st.activeObj->mesh.geom.size() > prevObjTri) {
-                HostTriangleMesh& om = st.activeObj->mesh;
-                const size_t n = om.geom.size() - prevObjTri;
-                HostTriangleMesh sl;
-                sl.geom.assign(om.geom.begin() + static_cast<std::ptrdiff_t>(prevObjTri),
-                               om.geom.end());
-                sl.shading.assign(om.shading.begin() + static_cast<std::ptrdiff_t>(prevObjTri),
-                                  om.shading.end());
-                sliceFn(&sl);
-                for (size_t k = 0u; k < n; ++k) {
-                    om.geom[prevObjTri + k] = sl.geom[k];
-                    om.shading[prevObjTri + k] = sl.shading[k];
-                }
-            }
-        };
-        const DisplacementOptions dOpts = ToDisplacementOptions(sDisp.desc, true);
-        HostTexture dTex;
-        if (!sDisp.texRef.empty() && st.texMap.count(sDisp.texRef) &&
-            st.texMap.at(sDisp.texRef).NeedsProcNode()) {
-            auto& pb = EnsureProceduralMaterialBinding(&st.out->proceduralBindings, matId);
-            pb.channelNode[static_cast<size_t>(ProceduralChannel::kDisplacement)] =
-                EnsurePbrtProcNode(st.texMap.at(sDisp.texRef), curDir, st.texCache, st.out);
-            if (matId < st.out->materials.size())
-                st.out->materials[matId].flags |= kMatFlagProcedural;
-            runDisp(
-                [&]() { DisplaceSceneMeshSliceProcedural(st.out, prevTri, matId, dOpts); },
-                [&](HostTriangleMesh* sl) { DisplaceMeshProcedural(sl, *st.out, dOpts, matId); });
-            pb.displacementApplied = true;
-        } else if (ResolvePbrtDisplacementTexture(sDisp, st.texMap, st.texCache, st.out, curDir,
-                                                  &dTex)) {
-            runDisp(
-                [&]() { DisplaceSceneMeshSlice(st.out, prevTri, dTex, dOpts); },
-                [&](HostTriangleMesh* sl) { DisplaceMesh(sl, dTex, dOpts, &st.out->textures); });
+    if (st.anyInstanceHasMotion && !out->instances.empty() &&
+        st.instMotionPairs.size() == out->instances.size()) {
+        const auto [t0, t1] = st.ResolveMotionBounds();
+        out->motionTimeStart = t0;
+        out->motionTimeEnd = t1;
+        out->instanceKeyTransforms.resize(2u);
+        out->instanceKeyTransforms[0].resize(out->instances.size());
+        out->instanceKeyTransforms[1].resize(out->instances.size());
+        for (size_t ii = 0u; ii < out->instances.size(); ++ii) {
+            out->instanceKeyTransforms[0][ii] = st.instMotionPairs[ii].first;
+            out->instanceKeyTransforms[1][ii] = st.instMotionPairs[ii].second;
         }
     }
-
-    if (!st.activeObj && st.out->areaLights.size() > prevArea) {
-        if (st.state.hasAreaLightPower) {
-            double totA = 0.0;
-            for (size_t li = prevArea; li < st.out->areaLights.size(); ++li)
-                totA += static_cast<double>(st.out->areaLights[li].area);
-            if (totA > 1e-12) {
-                const float side = st.state.areaLightDoubleSided ? 2.0f : 1.0f;
-                const float sRad =
-                    st.state.areaLightPower / (kPi * side * static_cast<float>(totA));
-                const float lum = Luminance(st.state.areaLightEmission);
-                const Vec3f rad =
-                    (lum > 1e-8f) ? (st.state.areaLightEmission * (sRad / lum)) : Vec3f(sRad);
-                for (size_t li = prevArea; li < st.out->areaLights.size(); ++li) {
-                    st.out->areaLights[li].radiance = rad;
-                    st.out->areaLights[li].power =
-                        side * kPi * st.out->areaLights[li].area * Luminance(rad);
-                }
-            }
-        }
-        if (st.state.areaLightSpdId >= 0)
-            for (size_t li = prevArea; li < st.out->areaLights.size(); ++li)
-                st.out->areaLights[li].spdId = st.state.areaLightSpdId;
+    if (!out->extraPrimMotion.empty()) {
+        const auto [t0, t1] = st.ResolveMotionBounds();
+        out->motionTimeStart = t0;
+        out->motionTimeEnd = t1;
     }
 }
 
@@ -3317,39 +3280,7 @@ bool LoadPbrtScene(const std::string& path, SceneData* out) {
         }
     }
 
-    if (!out->triMotion.empty() || !out->triNormalMotion.empty()) {
-        out->triMotion.resize(out->mesh.geom.size(), TriGeomMotion{});
-        out->triNormalMotion.resize(out->mesh.geom.size(), TriNormalMotion{});
-    }
-    if (!out->blasTriMotion.empty() || !out->blasTriNormalMotion.empty()) {
-        out->blasTriMotion.resize(out->blasMeshes.size());
-        out->blasTriNormalMotion.resize(out->blasMeshes.size());
-        for (size_t bi = 0u; bi < out->blasMeshes.size(); ++bi) {
-            if (!out->blasTriMotion[bi].empty())
-                out->blasTriMotion[bi].resize(out->blasMeshes[bi].geom.size(), TriGeomMotion{});
-            if (!out->blasTriNormalMotion[bi].empty())
-                out->blasTriNormalMotion[bi].resize(out->blasMeshes[bi].geom.size(),
-                                                    TriNormalMotion{});
-        }
-    }
-    if (st.anyInstanceHasMotion && !out->instances.empty() &&
-        st.instMotionPairs.size() == out->instances.size()) {
-        const auto [t0, t1] = st.ResolveMotionBounds();
-        out->motionTimeStart = t0;
-        out->motionTimeEnd = t1;
-        out->instanceKeyTransforms.resize(2u);
-        out->instanceKeyTransforms[0].resize(out->instances.size());
-        out->instanceKeyTransforms[1].resize(out->instances.size());
-        for (size_t ii = 0u; ii < out->instances.size(); ++ii) {
-            out->instanceKeyTransforms[0][ii] = st.instMotionPairs[ii].first;
-            out->instanceKeyTransforms[1][ii] = st.instMotionPairs[ii].second;
-        }
-    }
-    if (!out->extraPrimMotion.empty()) {
-        const auto [t0, t1] = st.ResolveMotionBounds();
-        out->motionTimeStart = t0;
-        out->motionTimeEnd = t1;
-    }
+    FinalizePbrtSceneMotion(st);
     return out->HasRenderableContent();
 }
 

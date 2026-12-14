@@ -30,56 +30,25 @@ struct ObjOpt {
     static float F(tinyobj::real_t x) { return static_cast<float>(x); }
     static Vec3f V(const tinyobj::real_t v[3]) { return Vec3f(F(v[0]), F(v[1]), F(v[2])); }
     static bool Uv(const tinyobj::texture_option_t& o) {
-        return std::fabs(o.origin_offset[0]) > 1e-5f || std::fabs(o.origin_offset[1]) > 1e-5f ||
-               std::fabs(o.scale[0] - 1.0f) > 1e-5f || std::fabs(o.scale[1] - 1.0f) > 1e-5f;
+        return IsNonIdentityUvTransform(Vec2f(F(o.scale[0]), F(o.scale[1])),
+                                        Vec2f(F(o.origin_offset[0]), F(o.origin_offset[1])));
     }
     static bool Mm(const tinyobj::texture_option_t& o) {
         return std::fabs(o.brightness) > 1e-5f || std::fabs(o.contrast - 1.0f) > 1e-5f;
     }
-    static bool IsSRGB(const tinyobj::texture_option_t& o, bool def) {
-        const std::string cs = ToLowerAscii(TrimAscii(o.colorspace));
-        if (cs == "srgb" || cs == "srgb_texture") return true;
-        if (cs == "linear" || cs == "raw" || cs == "lin_rec709" || cs == "none") return false;
-        return def;
-    }
     static int32_t UvNode(ProceduralGraphBuilder& b, const tinyobj::texture_option_t& o) {
         if (!Uv(o)) return -1;
-        return b.AddUvTransform(b.EmitCoord(2u), Vec2f(F(o.scale[0]), F(o.scale[1])), 0.0f,
-                                Vec2f(F(o.origin_offset[0]), F(o.origin_offset[1])));
+        return b.EmitUvTransform(b.EmitCoord(2u), Vec2f(F(o.scale[0]), F(o.scale[1])), 0.0f,
+                                 Vec2f(F(o.origin_offset[0]), F(o.origin_offset[1])));
     }
     static uint64_t SmoothKey(int vi, uint32_t sg) {
         return (static_cast<uint64_t>(static_cast<uint32_t>(vi)) << 32u) | sg;
     }
 };
 
-struct AlphaScanResult {
-    bool alphaVaries = false;
-    bool hasFractionalOpacity = false;
-};
-
-AlphaScanResult InspectTextureAlpha(const HostTexture& tex, bool useAlpha) {
-    AlphaScanResult res{};
-    if (tex.width == 0u || tex.height == 0u || tex.udim.Active()) return res;
-    for (uint32_t y = 0u; y < tex.height; ++y) {
-        for (uint32_t x = 0u; x < tex.width; ++x) {
-            const Vec4f c = tex.FetchLinearTexel(x, y);
-            if (c.w < 0.995f) res.alphaVaries = true;
-            const float v = useAlpha ? c.w : (0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z);
-            if (v > 0.02f && v < 0.98f) res.hasFractionalOpacity = true;
-            if (res.alphaVaries && res.hasFractionalOpacity) return res;
-        }
-    }
-    return res;
-}
-
 float SampleChannelAtPixel(const HostTexture& tex, uint32_t x, uint32_t y, uint32_t w, uint32_t h,
                            const tinyobj::texture_option_t& opt, bool alphaVaries) {
-    const Vec4f c =
-        (tex.width == w && tex.height == h)
-            ? tex.FetchLinearTexel(x, y)
-            : tex.SampleBilinear(Vec2f((static_cast<float>(x) + 0.5f) / static_cast<float>(w),
-                                       (static_cast<float>(y) + 0.5f) / static_cast<float>(h)),
-                                 Vec4f(1.0f, 1.0f, 1.0f, 1.0f));
+    const Vec4f c = SampleTextureAtPixel(tex, x, y, w, h);
     float raw = 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
     if (opt.imfchan == 'r')
         raw = c.x;
@@ -107,7 +76,7 @@ int32_t BuildObjProcNode(ProceduralGraphBuilder& b, int32_t texId,
     else if (opt.imfchan == 'l')
         mode = 0u;
 
-    int32_t node = b.AddImage(texId, ObjOpt::UvNode(b, opt), mode, Vec3f(1.0f), 1.0f);
+    int32_t node = b.EmitImage(texId, ObjOpt::UvNode(b, opt), mode, Vec3f(1.0f), 1.0f);
     if ((isScalar && mode == 0u) || (!isScalar && opt.imfchan == 'l')) {
         node = b.EmitMath(17u, node, -1, -1, Vec3f(0.0f), Vec3f(0.0f));
     }
@@ -130,31 +99,6 @@ int32_t BuildObjProcNode(ProceduralGraphBuilder& b, int32_t texId,
     return node;
 }
 
-template <typename PixelFn>
-int32_t BakeLinearTexture(uint32_t w, uint32_t h, bool clamp, std::vector<HostTexture>* outTex,
-                          PixelFn&& evalPixel) {
-    if (!outTex || w == 0u || h == 0u) return -1;
-    HostTexture tex;
-    tex.width = w;
-    tex.height = h;
-    tex.wrap = tex.wrapV = clamp ? TextureWrap::kClamp : TextureWrap::kRepeat;
-    tex.filter = TextureFilter::kLinear;
-    tex.rgbaLinear.resize(static_cast<size_t>(w) * h * 4u);
-    for (uint32_t y = 0u; y < h; ++y) {
-        for (uint32_t x = 0u; x < w; ++x) {
-            const Vec4f px = evalPixel(x, y);
-            const size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
-            tex.rgbaLinear[idx] = px.x;
-            tex.rgbaLinear[idx + 1u] = px.y;
-            tex.rgbaLinear[idx + 2u] = px.z;
-            tex.rgbaLinear[idx + 3u] = px.w;
-        }
-    }
-    const int32_t id = static_cast<int32_t>(outTex->size());
-    outTex->push_back(std::move(tex));
-    return id;
-}
-
 int32_t BakeScalarOrMappedTexture(int32_t texId, const tinyobj::texture_option_t& opt,
                                   bool alphaVaries, float nsScalar, bool convertNs,
                                   std::vector<HostTexture>* outTex) {
@@ -169,11 +113,13 @@ int32_t BakeScalarOrMappedTexture(int32_t texId, const tinyobj::texture_option_t
     const HostTexture& src = (*outTex)[static_cast<size_t>(texId)];
     if (src.width == 0u || src.height == 0u || src.udim.Active()) return convertNs ? -1 : texId;
     const float nsBase = std::max(0.0f, nsScalar);
-    return BakeLinearTexture(src.width, src.height, opt.clamp, outTex, [&](uint32_t x, uint32_t y) {
-        float v = SampleChannelAtPixel(src, x, y, src.width, src.height, opt, alphaVaries);
-        if (convertNs) v = Clamp(std::sqrt(2.0f / (nsBase * v + 2.0f)), 0.02f, 1.0f);
-        return Vec4f(v, v, v, 1.0f);
-    });
+    const TextureWrap w = opt.clamp ? TextureWrap::kClamp : TextureWrap::kRepeat;
+    return AppendBakedLinearTexture(
+        outTex, src.width, src.height, w, w, TextureFilter::kLinear, [&](uint32_t x, uint32_t y) {
+            float v = SampleChannelAtPixel(src, x, y, src.width, src.height, opt, alphaVaries);
+            if (convertNs) v = ShininessToRoughness(nsBase * v);
+            return Vec4f(v, v, v, 1.0f);
+        });
 }
 
 struct ObjMatDispInfo {
@@ -183,90 +129,39 @@ struct ObjMatDispInfo {
     bool hasProcedural = false;
 };
 
+struct ObjMaterialTable {
+    uint32_t defaultMatId = 0u;
+    std::vector<uint32_t> objToGpuMat;
+    std::vector<Vec3f> matEmissions;
+    std::vector<ObjMatDispInfo> dispJobs;
+};
+
 void ApplyObjMaterialDisplacement(SceneData* out, const ObjMatDispInfo& disp,
                                   const std::filesystem::path& baseDir) {
     if (!out || out->mesh.geom.empty()) return;
-    DisplacementOptions dOpts{};
-    dOpts.scale =
+    const float scale =
         (std::fabs(disp.opt.bump_multiplier) > 1e-6f) ? ObjOpt::F(disp.opt.bump_multiplier) : 1.0f;
-    dOpts.midlevel = 0.0f;
-    dOpts.recomputeNormals = true;
-
+    const MaterialDisplacementDesc desc{
+        disp.hasProcedural ? std::string{} : disp.rawPath, scale, 0.0f, false, false, true};
     std::vector<size_t> tris;
     tris.reserve(out->mesh.shading.size());
     for (size_t i = 0u; i < out->mesh.shading.size(); ++i) {
         if (out->mesh.shading[i].matId == disp.gpuMatId) tris.push_back(i);
     }
-    if (tris.empty()) return;
-
-    HostTriangleMesh slice;
-    slice.geom.reserve(tris.size());
-    slice.shading.reserve(tris.size());
-    for (size_t idx : tris) {
-        slice.geom.push_back(out->mesh.geom[idx]);
-        slice.shading.push_back(out->mesh.shading[idx]);
-    }
-    if (disp.hasProcedural) {
-        DisplaceMeshProcedural(&slice, *out, dOpts, disp.gpuMatId);
-        for (auto& pb : out->proceduralBindings) {
-            if (pb.matId == disp.gpuMatId) pb.displacementApplied = true;
-        }
-    } else {
-        MaterialDisplacementDesc desc{disp.rawPath, dOpts.scale, dOpts.midlevel,
-                                      false,        false,       true};
-        (void)ApplyDisplacementBinding(&slice, desc, baseDir, true);
-    }
-    for (size_t k = 0u; k < tris.size(); ++k) {
-        const size_t ti = tris[k];
-        out->mesh.geom[ti] = slice.geom[k];
-        out->mesh.shading[ti] = slice.shading[k];
-        const int32_t lid = out->mesh.shading[ti].lightId;
-        if (lid >= 0 && static_cast<size_t>(lid) < out->areaLights.size()) {
-            GpuAreaLight& al = out->areaLights[static_cast<size_t>(lid)];
-            al.v0 = slice.geom[k].v0;
-            al.v1 = slice.geom[k].v1;
-            al.v2 = slice.geom[k].v2;
-            Normal3f gn;
-            float a2 = 0.0f;
-            if (ComputeTriangleGeomNormal(al.v0, al.v1, al.v2, &gn, &a2)) {
-                al.normal = gn;
-                al.area = 0.5f * a2;
-                al.power =
-                    (al.IsDoubleSided() ? 2.0f : 1.0f) * kPi * al.area * Luminance(al.radiance);
-            }
-        }
-    }
+    DisplaceSceneMeshIndices(out, tris, [&](HostTriangleMesh* slice) {
+        (void)ApplyMaterialDisplacementToMesh(slice, desc, baseDir, out, true, disp.gpuMatId);
+    });
 }
 
-} // namespace
-
-bool LoadObjScene(const std::string& path, SceneData* out) {
-    if (!out) return false;
-    const std::filesystem::path baseDir = std::filesystem::path(path).parent_path();
-
-    tinyobj::ObjReaderConfig config;
-    config.mtl_search_path = baseDir.string();
-    config.triangulate = config.vertex_color = true;
-    tinyobj::ObjReader reader;
-    if (!reader.ParseFromFile(path, config)) {
-        std::fprintf(stderr, "[OBJ] Failed to load %s: %s\n", path.c_str(), reader.Error().c_str());
-        return false;
-    }
-    if (!reader.Warning().empty()) {
-        std::fprintf(stderr, "[OBJ] Warning (%s): %s\n", path.c_str(), reader.Warning().c_str());
-    }
-
+ObjMaterialTable ConvertObjMaterials(const std::vector<tinyobj::material_t>& objMats,
+                                     const std::filesystem::path& baseDir, SceneData* out) {
     using O = ObjOpt;
-    const tinyobj::attrib_t& attrib = reader.GetAttrib();
-    const auto& shapes = reader.GetShapes();
-    const auto& objMats = reader.GetMaterials();
-
     SceneTextureCache texCache;
     ProceduralGraphBuilder pb(&out->proceduralNodes, &out->proceduralRampStops);
-    std::vector<Vec3f> matEmissions(objMats.size(), Vec3f(0.0f));
-    std::vector<uint32_t> objToGpuMat(objMats.size(), 0u);
-    std::vector<ObjMatDispInfo> dispJobs;
-    const uint32_t defaultMatId = out->AddMaterial(MakeMatteMaterial(Vec3f(0.73f)));
+    ObjMaterialTable tbl{};
+    tbl.matEmissions.assign(objMats.size(), Vec3f(0.0f));
+    tbl.objToGpuMat.assign(objMats.size(), 0u);
+    tbl.defaultMatId = out->AddMaterial(MakeMatteMaterial(Vec3f(0.73f)));
 
     auto texAt = [&](int32_t id) -> const HostTexture& {
         return out->textures[static_cast<size_t>(id)];
@@ -275,7 +170,8 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
                        TextureMipMode mip = TextureMipMode::kStandard) -> int32_t {
         if (name.empty()) return -1;
         const TextureWrap w = opt.clamp ? TextureWrap::kClamp : TextureWrap::kRepeat;
-        return LoadSceneTextureRelativeOrRaw(texCache, name, baseDir, O::IsSRGB(opt, srgb),
+        return LoadSceneTextureRelativeOrRaw(texCache, name, baseDir,
+                                             ResolveTextureSRGB(opt.colorspace, srgb),
                                              &out->textures, w, w, TextureFilter::kLinear, mip);
     };
     auto alphaVar = [&](int32_t tid) {
@@ -310,10 +206,9 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
         const int32_t alphaTex = loadTex(m.alpha_texname, m.alpha_texopt, false);
         const int32_t dispTex = loadTex(m.displacement_texname, m.displacement_texopt, false);
 
-        const float rough =
-            (m.roughness > 0.0f)
-                ? Clamp(O::F(m.roughness), 0.02f, 1.0f)
-                : Clamp(std::sqrt(2.0f / (std::max(1.0f, O::F(m.shininess)) + 2.0f)), 0.02f, 1.0f);
+        const float rough = (m.roughness > 0.0f)
+                                ? Clamp(O::F(m.roughness), 0.02f, 1.0f)
+                                : ShininessToRoughness(std::max(1.0f, O::F(m.shininess)));
         const float ior = (m.ior > 1.0f) ? O::F(m.ior) : 1.5f;
         const float dissolve = Clamp(O::F(m.dissolve), 0.0f, 1.0f);
         const bool isGlass = (m.illum == 4 || m.illum == 6 || m.illum == 7 || m.illum == 9) ||
@@ -326,7 +221,6 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
         GpuMaterial gm{};
         GpuMaterialExt ext{};
         InitDefaultMaterialExt(&ext);
-        bool hasExt = false;
 
         if (isGlass) {
             gm = MakeGlassMaterial((Luminance(tf) > 0.01f) ? tf : Vec3f(0.96f, 0.99f, 0.99f), ior,
@@ -350,7 +244,6 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
             }
             if (std::fabs(O::F(m.anisotropy_rotation)) > 1e-5f) {
                 ext.anisotropyRotation = O::F(m.anisotropy_rotation) * 2.0f * kPi;
-                hasExt = true;
             }
         } else if (Luminance(ks) > 0.04f && m.shininess > 2.0f) {
             gm = MakePlasticMaterial(kd, ks, rough, ior);
@@ -360,10 +253,7 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
 
         gm.albedoTexId = albedoTex;
         gm.bumpTexId = bumpTex;
-        gm.normalTexId = normalTex;
-        if (normalTex >= 0 && IsTwoChannelNormalTexture(out->textures, normalTex)) {
-            gm.flags |= kMatFlagNormalTwoChannel;
-        }
+        BindNormalTextureWithFlags(&gm, out->textures, normalTex);
         if (normalTex >= 0 &&
             (std::fabs(O::F(m.normal_texopt.bump_multiplier) - 1.0f) > 1e-5f || bumpTex < 0)) {
             gm.normalScale = std::max(0.0f, O::F(m.normal_texopt.bump_multiplier));
@@ -374,23 +264,19 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
         HostProceduralMaterialBinding procBind{};
         procBind.albedoReplace = true;
         procBind.bumpStrength = gm.normalScale;
-        bool hasProc = false;
-        auto bind = [&](ProceduralChannel ch, int32_t node) {
-            procBind.channelNode[static_cast<size_t>(ch)] = node;
-            hasProc = true;
-        };
         auto bindUvImg = [&](ProceduralChannel ch, int32_t tid,
                              const tinyobj::texture_option_t& opt, uint32_t mode, const Vec3f& fb) {
-            bind(ch, pb.AddImage(tid, O::UvNode(pb, opt), mode, fb, 1.0f));
+            BindProceduralChannel(&procBind, ch, pb.EmitImage(tid, O::UvNode(pb, opt), mode, fb));
         };
 
         if (albedoTex >= 0) {
-            const AlphaScanResult scan = InspectTextureAlpha(texAt(albedoTex), true);
+            const TextureAlphaInfo scan = InspectTextureAlpha(texAt(albedoTex), true);
             const char ch = m.diffuse_texopt.imfchan;
             if (O::Uv(m.diffuse_texopt) || O::Mm(m.diffuse_texopt) || ch == 'r' || ch == 'g' ||
                 ch == 'b' || ch == 'l') {
-                bind(ProceduralChannel::kAlbedo, BuildObjProcNode(pb, albedoTex, m.diffuse_texopt,
-                                                                  scan.alphaVaries, false, kd));
+                BindProceduralChannel(
+                    &procBind, ProceduralChannel::kAlbedo,
+                    BuildObjProcNode(pb, albedoTex, m.diffuse_texopt, scan.alphaVaries, false, kd));
             }
             if (!isGlass && alphaTex < 0 && dissolve >= 0.999f && scan.alphaVaries) {
                 gm.flags |= scan.hasFractionalOpacity ? kMatFlagAlphaBlend : kMatFlagAlphaMask;
@@ -404,16 +290,13 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
             const float rMul = (m.roughness > 0.0f) ? Clamp(O::F(m.roughness), 0.02f, 1.0f) : 1.0f;
             const float mMul = (m.metallic > 0.0f) ? Clamp(O::F(m.metallic), 0.0f, 1.0f) : 1.0f;
             uint32_t w = 0u, h = 0u;
-            for (const HostTexture* t : {prP, pmP}) {
-                if (t && !t->udim.Active()) {
-                    w = std::max(w, t->width);
-                    h = std::max(h, t->height);
-                }
-            }
-            const bool rmClamp =
-                (prP && m.roughness_texopt.clamp) || (pmP && m.metallic_texopt.clamp);
-            if (const int32_t rm = BakeLinearTexture(
-                    w, h, rmClamp, &out->textures,
+            if (ComputeMaxTextureDimensions(prP, pmP, &w, &h)) {
+                const TextureWrap rmW =
+                    ((prP && m.roughness_texopt.clamp) || (pmP && m.metallic_texopt.clamp))
+                        ? TextureWrap::kClamp
+                        : TextureWrap::kRepeat;
+                gm.roughMetalTexId = AppendBakedLinearTexture(
+                    &out->textures, w, h, rmW, rmW, TextureFilter::kLinear,
                     [&](uint32_t x, uint32_t y) {
                         const float rv =
                             prP ? SampleChannelAtPixel(*prP, x, y, w, h, m.roughness_texopt, prA)
@@ -423,22 +306,21 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
                                 : 1.0f;
                         return Vec4f(0.0f, rv, mv, 1.0f);
                     });
-                rm >= 0) {
-                gm.roughMetalTexId = rm;
                 if (rawPrTex >= 0) gm.roughness = gm.roughnessV = rMul;
                 if (rawPmTex >= 0) gm.metallic = mMul;
             }
             if (rawPrTex >= 0 && O::Uv(m.roughness_texopt)) {
-                bind(ProceduralChannel::kRoughness,
-                     BuildObjProcNode(pb, rawPrTex, m.roughness_texopt, prA, true, Vec3f(rMul)));
+                BindProceduralChannel(
+                    &procBind, ProceduralChannel::kRoughness,
+                    BuildObjProcNode(pb, rawPrTex, m.roughness_texopt, prA, true, Vec3f(rMul)));
             }
             if (rawPmTex >= 0 && O::Uv(m.metallic_texopt)) {
-                bind(ProceduralChannel::kMetallic,
-                     BuildObjProcNode(pb, rawPmTex, m.metallic_texopt, pmA, true, Vec3f(mMul)));
+                BindProceduralChannel(
+                    &procBind, ProceduralChannel::kMetallic,
+                    BuildObjProcNode(pb, rawPmTex, m.metallic_texopt, pmA, true, Vec3f(mMul)));
             }
         } else if (nsRoughTex >= 0) {
             ext.roughnessUTexId = ext.roughnessVTexId = nsRoughTex;
-            hasExt = true;
             gm.roughness = gm.roughnessV = 1.0f;
             if (O::Uv(m.specular_highlight_texopt)) {
                 bindUvImg(ProceduralChannel::kRoughness, nsRoughTex, m.specular_highlight_texopt,
@@ -452,45 +334,43 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
         }
         if (normalTex >= 0 && O::Uv(m.normal_texopt)) {
             bindUvImg(ProceduralChannel::kNormal, normalTex, m.normal_texopt, 5u, Vec3f(0, 0, 1));
-            gm.normalTexId = -1;
-            gm.flags &= ~kMatFlagNormalTwoChannel;
+            BindNormalTextureWithFlags(&gm, out->textures, -1);
         }
 
         if (sheenTex >= 0) {
             ext.sheenColorTexId = sheenTex;
-            hasExt = true;
             if (Luminance(gm.sheenColor) < 1e-4f) gm.sheenColor = Vec3f(1.0f);
             if (O::Uv(m.sheen_texopt) || O::Mm(m.sheen_texopt)) {
-                bind(ProceduralChannel::kSheen,
-                     BuildObjProcNode(pb, sheenTex, m.sheen_texopt, alphaVar(sheenTex), false,
-                                      gm.sheenColor));
+                BindProceduralChannel(&procBind, ProceduralChannel::kSheen,
+                                      BuildObjProcNode(pb, sheenTex, m.sheen_texopt,
+                                                       alphaVar(sheenTex), false, gm.sheenColor));
             }
         }
 
         bool procEmit = false;
+        int32_t finalEmitTex = emitTex;
         if (emitTex >= 0) {
-            gm.emissiveTexId = emitTex;
             if (Luminance(ke) <= 1e-6f) ke = Vec3f(1.0f);
             if (O::Uv(m.emissive_texopt) || O::Mm(m.emissive_texopt)) {
-                bind(ProceduralChannel::kEmission, BuildObjProcNode(pb, emitTex, m.emissive_texopt,
-                                                                    alphaVar(emitTex), false, ke));
-                gm.emissiveTexId = -1;
+                BindProceduralChannel(
+                    &procBind, ProceduralChannel::kEmission,
+                    BuildObjProcNode(pb, emitTex, m.emissive_texopt, alphaVar(emitTex), false, ke));
+                finalEmitTex = -1;
                 procEmit = true;
             }
         }
         if (emitTex >= 0 || Luminance(ke) > 0.0f) {
-            ext.emissionColor = procEmit ? Vec3f(1.0f) : ke;
-            ext.emissionScale = 1.0f;
-            hasExt = true;
+            ApplyMaterialEmissionExt(&gm, &ext, procEmit ? Vec3f(1.0f) : ke, 1.0f, finalEmitTex);
         }
 
         if (alphaTex >= 0) {
             const HostTexture& aH = texAt(alphaTex);
             const bool useA = (m.alpha_texopt.imfchan == 'm' || m.alpha_texopt.imfchan == '\0') &&
                               InspectTextureAlpha(aH, true).alphaVaries;
-            const AlphaScanResult aScan = InspectTextureAlpha(aH, useA);
-            bind(ProceduralChannel::kOpacity,
-                 BuildObjProcNode(pb, alphaTex, m.alpha_texopt, useA, true, Vec3f(dissolve)));
+            const TextureAlphaInfo aScan = InspectTextureAlpha(aH, useA);
+            BindProceduralChannel(
+                &procBind, ProceduralChannel::kOpacity,
+                BuildObjProcNode(pb, alphaTex, m.alpha_texopt, useA, true, Vec3f(dissolve)));
             gm.opacity = dissolve;
             gm.flags |= (aScan.hasFractionalOpacity || dissolve < 0.999f) ? kMatFlagAlphaBlend
                                                                           : kMatFlagAlphaMask;
@@ -500,28 +380,26 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
         }
 
         if (dispTex >= 0 && !texAt(dispTex).udim.Active()) {
-            bind(ProceduralChannel::kDisplacement,
-                 BuildObjProcNode(pb, dispTex, m.displacement_texopt, alphaVar(dispTex), true,
-                                  Vec3f(1.0f)));
+            BindProceduralChannel(&procBind, ProceduralChannel::kDisplacement,
+                                  BuildObjProcNode(pb, dispTex, m.displacement_texopt,
+                                                   alphaVar(dispTex), true, Vec3f(1.0f)));
         }
 
-        if (hasProc) gm.flags |= kMatFlagProcedural;
-        if (hasExt) gm.flags |= kMatFlagHasExt;
-
-        const uint32_t gpuMatId = out->AddMaterial(gm, hasExt ? &ext : nullptr);
-        objToGpuMat[i] = gpuMatId;
-        matEmissions[i] = ke;
-        if (hasProc) {
-            procBind.matId = gpuMatId;
-            out->proceduralBindings.push_back(procBind);
-        }
+        const uint32_t gpuMatId = FinalizeSceneMaterial(out, gm, &ext, &procBind);
+        tbl.objToGpuMat[i] = gpuMatId;
+        tbl.matEmissions[i] = ke;
         if (dispTex >= 0) {
-            dispJobs.push_back(ObjMatDispInfo{gpuMatId, m.displacement_texname,
-                                              m.displacement_texopt,
-                                              !texAt(dispTex).udim.Active()});
+            tbl.dispJobs.push_back(ObjMatDispInfo{gpuMatId, m.displacement_texname,
+                                                  m.displacement_texopt,
+                                                  !texAt(dispTex).udim.Active()});
         }
     }
+    return tbl;
+}
 
+void EmitObjTriangles(const tinyobj::attrib_t& attrib, const std::vector<tinyobj::shape_t>& shapes,
+                      const ObjMaterialTable& mats, SceneData* out) {
+    using O = ObjOpt;
     const size_t numV = attrib.vertices.size() / 3u, numN = attrib.normals.size() / 3u;
     const size_t numUv = attrib.texcoords.size() / 2u, numCol = attrib.colors.size() / 3u;
     bool hasVcol = false;
@@ -583,9 +461,10 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
         Normal3f flatN;
         if (!ComputeTriangleGeomNormal(v[0], v[1], v[2], &flatN)) return;
         const int mi = (f < shape.mesh.material_ids.size()) ? shape.mesh.material_ids[f] : -1;
-        const bool okMat = (mi >= 0 && static_cast<size_t>(mi) < objToGpuMat.size());
-        const uint32_t matId = okMat ? objToGpuMat[static_cast<size_t>(mi)] : defaultMatId;
-        const Vec3f emit = okMat ? matEmissions[static_cast<size_t>(mi)] : Vec3f(0.0f);
+        const bool okMat = (mi >= 0 && static_cast<size_t>(mi) < mats.objToGpuMat.size());
+        const uint32_t matId =
+            okMat ? mats.objToGpuMat[static_cast<size_t>(mi)] : mats.defaultMatId;
+        const Vec3f emit = okMat ? mats.matEmissions[static_cast<size_t>(mi)] : Vec3f(0.0f);
 
         Normal3f n[3];
         Vec2f uv[3];
@@ -619,12 +498,32 @@ bool LoadObjScene(const std::string& path, SceneData* out) {
         const size_t prev = out->mesh.geom.size();
         AddTriangle(*out, v[0], v[1], v[2], n[0], n[1], n[2], uv[0], uv[1], uv[2], matId, emit);
         if (hasVcol && out->mesh.geom.size() > prev) {
-            AppendTriangleVertexExtra(&out->mesh, false, Vec4f(), Vec4f(), Vec4f(), false, Vec2f(),
-                                      Vec2f(), Vec2f(), true, vcol[0], vcol[1], vcol[2]);
+            AppendTriangleVertexColors(&out->mesh, true, vcol[0], vcol[1], vcol[2]);
         }
     });
+}
 
-    for (const ObjMatDispInfo& disp : dispJobs)
+} // namespace
+
+bool LoadObjScene(const std::string& path, SceneData* out) {
+    if (!out) return false;
+    const std::filesystem::path baseDir = std::filesystem::path(path).parent_path();
+
+    tinyobj::ObjReaderConfig config;
+    config.mtl_search_path = baseDir.string();
+    config.triangulate = config.vertex_color = true;
+    tinyobj::ObjReader reader;
+    if (!reader.ParseFromFile(path, config)) {
+        std::fprintf(stderr, "[OBJ] Failed to load %s: %s\n", path.c_str(), reader.Error().c_str());
+        return false;
+    }
+    if (!reader.Warning().empty()) {
+        std::fprintf(stderr, "[OBJ] Warning (%s): %s\n", path.c_str(), reader.Warning().c_str());
+    }
+
+    const ObjMaterialTable mats = ConvertObjMaterials(reader.GetMaterials(), baseDir, out);
+    EmitObjTriangles(reader.GetAttrib(), reader.GetShapes(), mats, out);
+    for (const ObjMatDispInfo& disp : mats.dispJobs)
         ApplyObjMaterialDisplacement(out, disp, baseDir);
     return !out->mesh.geom.empty();
 }

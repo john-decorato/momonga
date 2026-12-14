@@ -75,12 +75,6 @@ bool HasAttrCI(const Xml& n, const char* key) {
     return bool(FindAttrCI(n, key));
 }
 
-bool ParseBoolStr(const Str& raw, bool defVal = false) {
-    const Str low = ToLowerAscii(TrimAscii(raw));
-    if (low == "true" || low == "1" || low == "yes" || low == "on") return true;
-    return (low == "false" || low == "0" || low == "no" || low == "off") ? false : defVal;
-}
-
 float ParseFloatStr(const Str& s, float defVal) {
     if (s.empty()) return defVal;
     char* end = nullptr;
@@ -251,16 +245,6 @@ Str ResolvePrefixedPath(const Str& rawFile, const Str& pfx, const Path& srcDir,
     return comb;
 }
 
-Str CanonicalKey(const Path& p) {
-    std::error_code ec;
-    const Path c = std::filesystem::weakly_canonical(p, ec);
-    Str s = (ec || c.empty() ? p.lexically_normal() : c).generic_string();
-#ifdef _WIN32
-    s = ToLowerAscii(std::move(s));
-#endif
-    return s;
-}
-
 bool IsSurfaceOrBsdfTag(const Str& tag, const Xml& n) {
     static constexpr SV kTags =
         "|standard_surface|open_pbr_surface|gltf_pbr|usd_preview_surface|usdpreviewsurface|"
@@ -383,7 +367,7 @@ void CollectXml(const Xml& parent, const Str& pfx, const Path& srcDir, const Pat
             if (!hp.is_absolute() && !std::filesystem::exists(res, ec) && !rootDir.empty())
                 res = rootDir / hp;
             Str incXml;
-            if (idx->visitedIncludes.insert(CanonicalKey(res)).second &&
+            if (idx->visitedIncludes.insert(CanonicalAssetKey(res)).second &&
                 ReadTextFile(res.string(), &incXml))
                 LoadXmlIntoIndex(incXml, res.parent_path(), rootDir, idx, depth + 1,
                                  GetAttrCI(ch, "fileprefix"));
@@ -483,22 +467,11 @@ struct MtlxProcCtx {
         bool srgb = tri ? (hint == kHCol)
                         : ((hint == kHCol || hint == kHPrm) &&
                            (valType.empty() || valType == "color3" || valType == "color4"));
-        if (!tri) {
-            const Str cs = ToLowerAscii(P("colorspace", hint).strVal);
-            if (cs == "raw" || cs == "linear" || cs == "lin_rec709" || cs == "none")
-                srgb = false;
-            else if (cs == "srgb_texture" || cs == "srgb")
-                srgb = true;
-        }
-        auto mip = TextureMipMode::kStandard;
-        if (hint == kHNrm)
-            mip = TextureMipMode::kNormalToksvig;
-        else if (hint == kHOpc || hint == kHPrm)
-            mip = TextureMipMode::kPremultipliedAlpha;
+        if (!tri) srgb = ResolveTextureSRGB(P("colorspace", hint).strVal, srgb);
         if (hint == kHNrm || hint == kHOpc || hint == kHDat) srgb = false;
         return LoadSceneTextureRelativeOrRaw(texCache, file, baseDir, srgb, outTextures, wU, wV,
                                              ParseFilterModeString(P("filtertype", hint).strVal),
-                                             mip);
+                                             MipModeFromImageUsageHint(hint));
     }
     int32_t EmitRange(const MtlxPortVal& pIn, bool withGammaClamp) {
         Vec3f cIn(0.0f), cIL(0.0f), cIH(1.0f), cOL(0.0f), cOH(1.0f);
@@ -508,7 +481,7 @@ struct MtlxProcCtx {
         int32_t t =
             M(3u, M(2u, nIn, nIL, cIn, cIL), M(2u, nIH, nIL, cIH, cIL), Vec3f(0.0f), Vec3f(1.0f));
         if (withGammaClamp) {
-            if (ParseBoolStr(D("doclamp").strVal)) t = M(7u, t);
+            if (ParseBoolAscii(D("doclamp").strVal)) t = M(7u, t);
             Vec3f cG(1.0f);
             if (const int32_t nG = In("gamma", Vec3f(1.0f), &cG); nG >= 0)
                 t = M(4u, t, M(3u, -1, nG, Vec3f(1.0f), Vec3f(1.0f)), Vec3f(0.0f), Vec3f(1.0f));
@@ -518,33 +491,42 @@ struct MtlxProcCtx {
         return M(0u, nOL, M(1u, t, M(2u, nOH, nOL, cOH, cOL), Vec3f(0.0f), Vec3f(1.0f)), cOL);
     }
 
-    Ref Compile(const Str& op, const Str& valType, const Str& outName) {
+    bool CompileGeomAndImageOp(const Str& op, const Str& valType, const Str& outName, Ref* outRef) {
         if (op == "texcoord")
-            return MakeNodeRef(b.EmitCoord(std::lround(F("index", 0.0f)) == 1 ? 6u : 2u));
-        if (op == "position") return MakeNodeRef(b.EmitCoord(S("space") == "world" ? 1u : 0u));
-        if (op == "normal") return MakeNodeRef(b.EmitCoord(S("space") == "geometric" ? 4u : 3u));
-        if (op == "viewdirection") return MakeNodeRef(b.EmitCoord(5u));
+            return *outRef = MakeNodeRef(b.EmitCoord(std::lround(F("index", 0.0f)) == 1 ? 6u : 2u)),
+                   true;
+        if (op == "position")
+            return *outRef = MakeNodeRef(b.EmitCoord(S("space") == "world" ? 1u : 0u)), true;
+        if (op == "normal")
+            return *outRef = MakeNodeRef(b.EmitCoord(S("space") == "geometric" ? 4u : 3u)), true;
+        if (op == "viewdirection") return *outRef = MakeNodeRef(b.EmitCoord(5u)), true;
         if (op == "tangent" || op == "bitangent") {
             const int32_t ns = b.EmitCoord(3u);
             const int32_t c1 = M(14u, ns, -1, Vec3f(0.0f), Vec3f(0.0f, 0.0f, 1.0f));
             const int32_t c2 = M(14u, ns, -1, Vec3f(0.0f), Vec3f(0.0f, 1.0f, 0.0f));
             const int32_t w1 = M(7u, M(1u, M(16u, c1), -1, Vec3f(0.0f), Vec3f(1e4f)));
             const int32_t tg = M(15u, b.EmitMix(c2, c1, w1, Vec3f(0.0f), Vec3f(0.0f), 0.5f, 0u));
-            return MakeNodeRef((op == "tangent") ? tg : M(15u, M(14u, ns, tg)));
+            *outRef = MakeNodeRef((op == "tangent") ? tg : M(15u, M(14u, ns, tg)));
+            return true;
         }
         if (op == "geompropvalue") {
             const Str gp = S("geomprop"), gk = "|" + gp + "|";
             if (gp == "p" || gp == "position")
-                return MakeNodeRef(b.EmitCoord(S("space") == "world" ? 1u : 0u));
-            if (SV("|uv|uv0|st|st0|texcoord|").find(gk) != SV::npos)
-                return MakeNodeRef(b.EmitCoord(2u));
-            if (SV("|uv1|st1|texcoord1|").find(gk) != SV::npos) return MakeNodeRef(b.EmitCoord(6u));
-            if (gp == "n" || gp == "normal") return MakeNodeRef(b.EmitCoord(3u));
-            if (gp == "ng" || gp == "geomnormal" || gp == "geometricnormal")
-                return MakeNodeRef(b.EmitCoord(4u));
-            const auto dp = D("default");
-            return MakeConstRef(b, dp.hasNumeric ? dp.vecVal : Vec3f(0.0f),
-                                dp.hasNumeric ? dp.alphaVal : 1.0f);
+                *outRef = MakeNodeRef(b.EmitCoord(S("space") == "world" ? 1u : 0u));
+            else if (SV("|uv|uv0|st|st0|texcoord|").find(gk) != SV::npos)
+                *outRef = MakeNodeRef(b.EmitCoord(2u));
+            else if (SV("|uv1|st1|texcoord1|").find(gk) != SV::npos)
+                *outRef = MakeNodeRef(b.EmitCoord(6u));
+            else if (gp == "n" || gp == "normal")
+                *outRef = MakeNodeRef(b.EmitCoord(3u));
+            else if (gp == "ng" || gp == "geomnormal" || gp == "geometricnormal")
+                *outRef = MakeNodeRef(b.EmitCoord(4u));
+            else {
+                const auto dp = D("default");
+                *outRef = MakeConstRef(b, dp.hasNumeric ? dp.vecVal : Vec3f(0.0f),
+                                       dp.hasNumeric ? dp.alphaVal : 1.0f);
+            }
+            return true;
         }
         if (op == "place2d") {
             const auto tc = D("texcoord");
@@ -552,9 +534,10 @@ struct MtlxProcCtx {
             const int32_t inUv = tc.connected ? tc.ref.procNodeId : b.EmitCoord(uvSet ? 6u : 2u);
             Vec3f rotV(0.0f);
             const float rot = TryGetPortVec(D("rotate"), &rotV) ? rotV.x : 0.0f;
-            return MakeNodeRef(b.EmitUvTransform(inUv, V2("scale", Vec2f(1.0f), true), Radians(rot),
-                                                 V2("offset", Vec2f(0.0f)),
-                                                 V2("pivot", Vec2f(0.0f)), uvSet));
+            *outRef = MakeNodeRef(b.EmitUvTransform(inUv, V2("scale", Vec2f(1.0f), true),
+                                                    Radians(rot), V2("offset", Vec2f(0.0f)),
+                                                    V2("pivot", Vec2f(0.0f)), uvSet));
+            return true;
         }
         if (op == "image" || op == "tiledimage") {
             const int32_t texId = LoadTex(P("file", hint).strVal, valType, false);
@@ -567,9 +550,7 @@ struct MtlxProcCtx {
             }
             const Vec2f uvOff = V2("uvoffset", Vec2f(0.0f));
             const auto tc = D("texcoord");
-            const bool constX = std::fabs(uvSc.x - 1.0f) > 1e-5f ||
-                                std::fabs(uvSc.y - 1.0f) > 1e-5f || std::fabs(uvOff.x) > 1e-5f ||
-                                std::fabs(uvOff.y) > 1e-5f;
+            const bool constX = IsNonIdentityUvTransform(uvSc, uvOff);
             const int uvSet = UvSet(tc), ch = OutputChanIdx(outName);
             const int32_t inUv = tc.connected ? tc.ref.procNodeId : -1;
             const int32_t uvN =
@@ -581,7 +562,8 @@ struct MtlxProcCtx {
                                         dp.hasNumeric ? dp.alphaVal : 1.0f, uvSet));
             out.plainTexId = texId;
             out.isPlainImage = (texId >= 0) && !tc.connected && !constX && (mode == 0u);
-            return out;
+            *outRef = out;
+            return true;
         }
         if (op == "triplanarprojection") {
             Str f = P("file", hint).strVal;
@@ -598,9 +580,13 @@ struct MtlxProcCtx {
             tri.mode = (hint == kHNrm) ? 2u : 0u;
             tri.param0 = (bl > 1.0f) ? bl : (1.0f / std::max(0.05f, bl));
             tri.colorA = Vec3f(1.0f);
-            return MakeNodeRef(b.PushNode(tri));
+            *outRef = MakeNodeRef(b.PushNode(tri));
+            return true;
         }
+        return false;
+    }
 
+    bool CompilePatternAndNoiseOp(const Str& op, Ref* outRef) {
         static constexpr struct {
             const char* n;
             uint8_t k;
@@ -627,9 +613,10 @@ struct MtlxProcCtx {
                 n.colorA = (std::fabs(piv) > 1e-6f) ? Vec3f(piv - 0.5f * amp) : Vec3f(0.0f);
                 n.colorB = (std::fabs(piv) > 1e-6f) ? Vec3f(piv + 0.5f * amp) : Vec3f(amp);
                 const int32_t id = b.PushNode(n);
-                return MakeNodeRef((ampP.connected && ampP.ref.procNodeId >= 0)
-                                       ? M(1u, id, ampP.ref.procNodeId)
-                                       : id);
+                *outRef = MakeNodeRef((ampP.connected && ampP.ref.procNodeId >= 0)
+                                          ? M(1u, id, ampP.ref.procNodeId)
+                                          : id);
+                return true;
             }
             n.type = U32(NT::kVoronoi3D);
             n.param1 = Clamp(F("jitter", 1.0f), 0.0f, 1.0f);
@@ -644,7 +631,8 @@ struct MtlxProcCtx {
                                                   : 0));
                 n.colorB = Vec3f(1.0f);
             }
-            return MakeNodeRef(b.PushNode(n));
+            *outRef = MakeNodeRef(b.PushNode(n));
+            return true;
         }
         if (op == "checkerboard") {
             Vec3f c1(1.0f), c2(0.0f);
@@ -667,7 +655,8 @@ struct MtlxProcCtx {
             chk.colorA = dyn ? Vec3f(0.0f) : c2;
             chk.colorB = dyn ? Vec3f(1.0f) : c1;
             const int32_t id = b.PushNode(chk);
-            return MakeNodeRef(dyn ? b.EmitMix(n2, n1, id, c2, c1, 0.5f, 0u) : id);
+            *outRef = MakeNodeRef(dyn ? b.EmitMix(n2, n1, id, c2, c1, 0.5f, 0u) : id);
+            return true;
         }
         if (op == "ramplr" || op == "ramptb" || op == "ramp4") {
             const auto tc = D("texcoord");
@@ -682,29 +671,40 @@ struct MtlxProcCtx {
                 return b.EmitMix(nA, nB, f, cA, cB, 0.5f, 0u);
             };
             const int32_t uN = b.EmitExtractChannel(cn, 0), vN = b.EmitExtractChannel(cn, 1);
-            if (op == "ramplr") return MakeNodeRef(r1D("valuel", "valuer", uN));
-            if (op == "ramptb") return MakeNodeRef(r1D("valueb", "valuet", vN));
-            return MakeNodeRef(b.EmitMix(r1D("valuebl", "valuebr", uN),
-                                         r1D("valuetl", "valuetr", uN), vN, Vec3f(0.0f),
-                                         Vec3f(1.0f), 0.5f, 0u));
+            if (op == "ramplr")
+                *outRef = MakeNodeRef(r1D("valuel", "valuer", uN));
+            else if (op == "ramptb")
+                *outRef = MakeNodeRef(r1D("valueb", "valuet", vN));
+            else
+                *outRef = MakeNodeRef(b.EmitMix(r1D("valuebl", "valuebr", uN),
+                                                r1D("valuetl", "valuetr", uN), vN, Vec3f(0.0f),
+                                                Vec3f(1.0f), 0.5f, 0u));
+            return true;
         }
         if (op == "constant") {
             const auto pv = P("value", hint);
-            return MakeConstRef(b, pv.hasNumeric ? pv.vecVal : Vec3f(0.0f),
-                                pv.hasNumeric ? pv.alphaVal : 1.0f);
+            *outRef = MakeConstRef(b, pv.hasNumeric ? pv.vecVal : Vec3f(0.0f),
+                                   pv.hasNumeric ? pv.alphaVal : 1.0f);
+            return true;
         }
         if (op == "ambientocclusion") {
             GpuProceduralNode ao{};
             ao.type = U32(NT::kAmbientOcclusion);
             ao.colorB = Vec3f(1.0f);
-            return MakeNodeRef(b.PushNode(ao));
+            *outRef = MakeNodeRef(b.PushNode(ao));
+            return true;
         }
+        return false;
+    }
+
+    bool CompileColorAndChannelOp(const Str& op, const Str& outName, Ref* outRef) {
         if (op == "mix") {
             Vec3f cBg(0.0f), cFg(1.0f), cF(0.0f);
             const int32_t nBg = In("bg", Vec3f(0.0f), &cBg, hint),
                           nFg = In("fg", Vec3f(1.0f), &cFg, hint);
-            return MakeNodeRef(
-                b.EmitMix(nBg, nFg, In("mix", Vec3f(0.0f), &cF), cBg, cFg, cF.x, 0u));
+            *outRef =
+                MakeNodeRef(b.EmitMix(nBg, nFg, In("mix", Vec3f(0.0f), &cF), cBg, cFg, cF.x, 0u));
+            return true;
         }
         if (op == "hsvadjust" || op == "rgbtohsv" || op == "hsvtorgb") {
             const auto inP = P("in", (op == "hsvtorgb") ? kHDat : hint);
@@ -717,41 +717,49 @@ struct MtlxProcCtx {
                 hsv.colorA = cIn;
                 const auto amt = D("amount");
                 hsv.offset = amt.hasNumeric ? amt.vecVal : Vec3f(0.0f, 1.0f, 1.0f);
-                return MakeNodeRef(b.PushNode(hsv));
+                *outRef = MakeNodeRef(b.PushNode(hsv));
+            } else if (TryGetPortVec(inP, &cIn)) {
+                if (op == "rgbtohsv") {
+                    *outRef = MakeConstRef(b, RgbToHsvHost(cIn));
+                } else {
+                    hsv.colorA = Vec3f(1.0f, 0.0f, 0.0f);
+                    hsv.offset = cIn;
+                    *outRef = MakeNodeRef(b.PushNode(hsv));
+                }
+            } else {
+                const int32_t nIn = EnsureNodeId(inP, Vec3f(0.0f));
+                *outRef = MakeNodeRef((nIn >= 0) ? nIn : b.EmitConstant(Vec3f(0.0f)));
             }
-            if (TryGetPortVec(inP, &cIn)) {
-                if (op == "rgbtohsv") return MakeConstRef(b, RgbToHsvHost(cIn));
-                hsv.colorA = Vec3f(1.0f, 0.0f, 0.0f);
-                hsv.offset = cIn;
-                return MakeNodeRef(b.PushNode(hsv));
-            }
-            const int32_t nIn = EnsureNodeId(inP, Vec3f(0.0f));
-            return MakeNodeRef((nIn >= 0) ? nIn : b.EmitConstant(Vec3f(0.0f)));
+            return true;
         }
         if (op == "saturate") {
             Vec3f cIn(0.0f), cAmt(1.0f);
             const int32_t nIn = In("in", Vec3f(0.0f), &cIn, hint),
                           nAmt = In("amount", Vec3f(1.0f), &cAmt);
             const int32_t lum = M(17u, nIn, -1, cIn);
-            return MakeNodeRef(M(0u, lum, M(1u, M(2u, nIn, lum, cIn), nAmt, Vec3f(0.0f), cAmt)));
+            *outRef = MakeNodeRef(M(0u, lum, M(1u, M(2u, nIn, lum, cIn), nAmt, Vec3f(0.0f), cAmt)));
+            return true;
         }
         if (op == "contrast") {
             Vec3f cIn(0.0f), cAmt(1.0f), cPiv(0.5f);
             const int32_t nIn = In("in", Vec3f(0.0f), &cIn, hint),
                           nAmt = In("amount", Vec3f(1.0f), &cAmt),
                           nPiv = In("pivot", Vec3f(0.5f), &cPiv);
-            return MakeNodeRef(M(0u, M(1u, M(2u, nIn, nPiv, cIn, cPiv), nAmt, Vec3f(0.0f), cAmt),
-                                 nPiv, Vec3f(0.0f), cPiv));
+            *outRef = MakeNodeRef(M(0u, M(1u, M(2u, nIn, nPiv, cIn, cPiv), nAmt, Vec3f(0.0f), cAmt),
+                                    nPiv, Vec3f(0.0f), cPiv));
+            return true;
         }
-        if (op == "range") return MakeNodeRef(EmitRange(P("in", hint), true));
+        if (op == "range") return *outRef = MakeNodeRef(EmitRange(P("in", hint), true)), true;
         if (op == "premult" || op == "unpremult") {
             const auto inP = P("in", hint);
-            if (inP.connected && inP.ref.valid && !inP.ref.isConstant && inP.ref.procNodeId >= 0)
-                return MakeNodeRef(inP.ref.procNodeId);
-            Vec3f v(0.0f);
-            if (!TryGetPortVec(inP, &v)) return {};
-            const float a = inP.connected ? inP.ref.constAlpha : inP.alphaVal;
-            return MakeConstRef(b, (op == "unpremult") ? ((a > 1e-6f) ? (v / a) : v) : (v * a), a);
+            if (inP.connected && inP.ref.valid && !inP.ref.isConstant && inP.ref.procNodeId >= 0) {
+                *outRef = MakeNodeRef(inP.ref.procNodeId);
+            } else if (Vec3f v(0.0f); TryGetPortVec(inP, &v)) {
+                const float a = inP.connected ? inP.ref.constAlpha : inP.alphaVal;
+                *outRef =
+                    MakeConstRef(b, (op == "unpremult") ? ((a > 1e-6f) ? (v / a) : v) : (v * a), a);
+            }
+            return true;
         }
         if (op == "normalmap") {
             const auto inP = P("in", kHNrm);
@@ -762,13 +770,13 @@ struct MtlxProcCtx {
             out.isNormalMap = true;
             out.normalIsWorldSpace = isWorld;
             out.normalScale = aniso ? 1.0f : sc.x;
-            if (!inP.connected || !inP.ref.valid) return out;
+            if (!inP.connected || !inP.ref.valid) return *outRef = out, true;
             if (inP.ref.isPlainImage && inP.ref.plainTexId >= 0 && !isWorld && sp != "object" &&
                 !aniso) {
                 out.plainTexId = inP.ref.plainTexId;
                 out.isPlainImage = out.valid = true;
                 out.procNodeId = b.EmitImage(inP.ref.plainTexId, -1, 5u);
-                return out;
+                return *outRef = out, true;
             }
             int32_t nId = inP.ref.procNodeId;
             bool signedN = false;
@@ -786,19 +794,22 @@ struct MtlxProcCtx {
                 nId = M(15u, M(1u, nId, -1, Vec3f(0.0f), Vec3f(sc.x, sc.y, 1.0f)));
             out.procNodeId = nId;
             out.valid = (nId >= 0);
-            return out;
+            return *outRef = out, true;
         }
         if (op == "bump") {
             const auto hP = D("height");
             Ref out = (hP.connected && hP.ref.valid) ? hP.ref : Ref{};
             out.normalScale = F("scale", 1.0f);
             out.isBumpMap = true;
-            return out;
+            return *outRef = out, true;
         }
         if (op == "convert") {
             const auto inP = P("in", hint);
-            if (inP.connected && inP.ref.valid) return inP.ref;
-            return inP.hasNumeric ? MakeConstRef(b, inP.vecVal, inP.alphaVal) : Ref{};
+            if (inP.connected && inP.ref.valid)
+                *outRef = inP.ref;
+            else if (inP.hasNumeric)
+                *outRef = MakeConstRef(b, inP.vecVal, inP.alphaVal);
+            return true;
         }
         if (op == "extract" || op == "separate2" || op == "separate3" || op == "separate4" ||
             op == "swizzle") {
@@ -812,19 +823,23 @@ struct MtlxProcCtx {
                                         : std::max(0, OutputChanIdx(outName));
             if (op == "swizzle") {
                 const Str ch = D("channels").strVal;
-                if (ch.empty()) return MakeNodeRef((nIn >= 0) ? nIn : b.EmitConstant(cIn, aIn));
+                if (ch.empty())
+                    return *outRef = MakeNodeRef((nIn >= 0) ? nIn : b.EmitConstant(cIn, aIn)), true;
                 idx = std::max(0, ChannelIdx(ch[0]));
                 if (ch.size() > 1u) {
                     const int c1 = std::max(0, ChannelIdx(ch[1]));
                     const int c2 = (ch.size() >= 3u) ? std::max(0, ChannelIdx(ch[2])) : idx;
-                    if (nIn < 0) return MakeNodeRef(b.EmitConstant(Vec3f(pk(idx), pk(c1), pk(c2))));
-                    return MakeNodeRef(b.EmitCombine3(b.EmitExtractChannel(nIn, idx),
-                                                      b.EmitExtractChannel(nIn, c1),
-                                                      b.EmitExtractChannel(nIn, c2), Vec3f(0.0f)));
+                    *outRef = MakeNodeRef((nIn < 0) ? b.EmitConstant(Vec3f(pk(idx), pk(c1), pk(c2)))
+                                                    : b.EmitCombine3(b.EmitExtractChannel(nIn, idx),
+                                                                     b.EmitExtractChannel(nIn, c1),
+                                                                     b.EmitExtractChannel(nIn, c2),
+                                                                     Vec3f(0.0f)));
+                    return true;
                 }
             }
-            return MakeNodeRef((nIn >= 0) ? b.EmitExtractChannel(nIn, idx)
-                                          : b.EmitConstant(Vec3f(pk(idx)), pk(idx)));
+            *outRef = MakeNodeRef((nIn >= 0) ? b.EmitExtractChannel(nIn, idx)
+                                             : b.EmitConstant(Vec3f(pk(idx)), pk(idx)));
+            return true;
         }
         if (op == "combine2" || op == "combine3" || op == "combine4") {
             Vec3f c1(0.0f), c2(0.0f), c3(0.0f), c4(1.0f);
@@ -835,7 +850,7 @@ struct MtlxProcCtx {
                 b.EmitCombine3(n1, n2, n3, Vec3f(c1.x, c2.x, (op == "combine2") ? 0.0f : c3.x));
             if (op == "combine4" && n4 < 0 && std::fabs(c4.x - 1.0f) > 1e-6f)
                 comb = M(1u, comb, -1, Vec3f(0.0f), Vec3f(1.0f), 0.0f, c4.x);
-            return MakeNodeRef(comb);
+            return *outRef = MakeNodeRef(comb), true;
         }
         auto fwd = [&](const MtlxPortVal& p) {
             if (p.connected && p.ref.valid) return p.ref;
@@ -848,15 +863,18 @@ struct MtlxProcCtx {
                 (!w.connected && w.hasNumeric) ? std::max(0, int(std::lround(w.vecVal.x))) : 0;
             MtlxPortVal sel = resolve("in" + std::to_string(idx + 1), hint);
             if (!sel.connected && !sel.hasNumeric && idx != 0) sel = P("in1", hint);
-            return fwd(sel);
+            return *outRef = fwd(sel), true;
         }
         if (op == "ifequal" || op == "ifgreater" || op == "ifgreatereq") {
             const float v1 = F("value1", 0.0f), v2 = F("value2", 0.0f);
             const bool first = (op == "ifequal") ? (std::fabs(v1 - v2) <= 1e-6f)
                                                  : ((op == "ifgreater") ? (v1 > v2) : (v1 >= v2));
-            return fwd(P(first ? "in1" : "in2", hint));
+            return *outRef = fwd(P(first ? "in1" : "in2", hint)), true;
         }
+        return false;
+    }
 
+    Ref CompileMathOp(const Str& op) {
         MtlxPortVal pA = P("in1", hint);
         if (!pA.connected && !pA.hasNumeric) pA = P("in", hint);
         const auto pB = P("in2", hint);
@@ -904,6 +922,15 @@ struct MtlxProcCtx {
         const int32_t nB = EnsureNodeId(pB, Vec3f((mm == 1u || mm == 3u || mm == 4u) ? 1.0f : 0.0f),
                                         1.0f, &cB, &aB);
         return MakeNodeRef(M(mm, nA, nB, cA, cB, aA, aB));
+    }
+
+    Ref Compile(const Str& op, const Str& valType, const Str& outName) {
+        Ref out{};
+        if (CompileGeomAndImageOp(op, valType, outName, &out) ||
+            CompilePatternAndNoiseOp(op, &out) || CompileColorAndChannelOp(op, outName, &out)) {
+            return out;
+        }
+        return CompileMathOp(op);
     }
 };
 
@@ -1237,10 +1264,7 @@ private:
         return idx;
     }
     static void BindCh(CompiledSurfaceMat* sm, ProceduralChannel ch, int32_t id) {
-        if (id >= 0) {
-            sm->bind.channelNode[static_cast<size_t>(ch)] = id;
-            sm->hasProcGraph = true;
-        }
+        if (BindProceduralChannel(&sm->bind, ch, id)) sm->hasProcGraph = true;
     }
     static void BindProc(const MtlxCompiledRef& r, ProceduralChannel ch, CompiledSurfaceMat* sm) {
         if (r.valid && !r.isConstant) BindCh(sm, ch, r.procNodeId);
@@ -1268,10 +1292,6 @@ private:
             sm->mat.opacity = op;
             if (op < 0.999f && allowMask) sm->mat.flags |= kMatFlagAlphaMask;
         }
-    }
-    static Vec3f BeerLambert(const Vec3f& col, float dist = 1.0f) {
-        const Vec3f tc = ClampVec(col, 1e-4f, 1.0f);
-        return Vec3f(-std::log(tc.x) / dist, -std::log(tc.y) / dist, -std::log(tc.z) / dist);
     }
     static std::pair<float, float> ApplyAniso(float rough, float aniso) {
         const float a = Clamp(aniso, -0.99f, 0.99f);
@@ -1331,27 +1351,9 @@ private:
     }
 
     void BindNormal(const MtlxCompiledRef& rN, CompiledSurfaceMat* sm) {
-        if (!rN.valid) return;
-        if (rN.isBumpMap) {
-            sm->bind.bumpStrength = rN.normalScale;
-            if (rN.isPlainImage && rN.plainTexId >= 0) {
-                sm->mat.bumpTexId = rN.plainTexId;
-                sm->mat.normalScale = rN.normalScale;
-            } else {
-                BindCh(sm, Ch::kBump, rN.procNodeId);
-            }
-        } else if (rN.isPlainImage && rN.plainTexId >= 0 && !rN.normalIsWorldSpace) {
-            sm->mat.normalTexId = rN.plainTexId;
-            sm->mat.normalScale = rN.normalScale;
-            if (IsTwoChannelNormalTexture(res_->textures, rN.plainTexId))
-                sm->mat.flags |= kMatFlagNormalTwoChannel;
-        } else if (rN.procNodeId >= 0) {
-            BindCh(sm, Ch::kNormal, rN.procNodeId);
-            sm->mat.normalScale = rN.normalScale;
-            const auto* pn = NodeAt(&res_->proceduralNodes, rN.procNodeId);
-            if (rN.normalIsWorldSpace || (pn != nullptr && pn->type == U32(NT::kTriplanar) &&
-                                          (pn->mode == 1u || pn->mode == 2u)))
-                sm->bind.normalIsWorldSpace = true;
+        if (BindCompiledNormalOrBump(rN, res_->textures, res_->proceduralNodes, &sm->mat,
+                                     &sm->bind)) {
+            sm->hasProcGraph = true;
         }
     }
 
@@ -1639,7 +1641,7 @@ private:
                 if (dR.ni.has("tint")) {
                     cCol = ClampVec(dR.c({"tint"}, Vec3f(1.0f)), 0.0f, 1.0f);
                     if (cCol.x < 0.999f || cCol.y < 0.999f || cCol.z < 0.999f)
-                        cSigma = BeerLambert(cCol);
+                        cSigma = ComputeBeerLambertSigma(cCol);
                 }
                 cThick = dR.f({"thickness"}, 0.01f, 0.0f);
                 if (dR.ni.has("thinfilm_thickness")) {
@@ -1703,10 +1705,40 @@ private:
         return true;
     }
 
+    struct OpenPbrSssParams {
+        float weight = 0.0f, scale = 1.0f, aniso = 0.0f;
+        uint32_t mode = 0u;
+        Vec3f albedo{0.8f}, radius{0.05f};
+        MtlxCompiledRef rWeight{};
+    };
+
+    OpenPbrSssParams ReadOpenPbrSss(const Reader& r, bool isOpbr, const Vec3f& baseCol) const {
+        OpenPbrSssParams s{};
+        s.weight = r.f({"subsurface", "subsurface_weight"}, 0.0f, 0.0f, 1.0f, &s.rWeight);
+        s.albedo = r.ni.has("subsurface_color") ? r.c({"subsurface_color"}, baseCol) : baseCol;
+        s.radius = r.c({"subsurface_radius"}, Vec3f(0.05f));
+        s.scale = r.f({"subsurface_radius_scale", "subsurface_scale"}, 1.0f, 1e-4f);
+        if (isOpbr && r.ni.has("subsurface_radius_scale")) {
+            s.radius = r.c({"subsurface_radius_scale"}, Vec3f(1.0f, 0.5f, 0.25f));
+            s.scale = r.f({"subsurface_radius"}, 1.0f, 1e-4f);
+        } else if (isOpbr && !r.ni.has("subsurface_scale")) {
+            Vec3f rv(1.0f);
+            int rc = 0;
+            if (ParseVec(r.ni.attrOrInput("subsurface_radius"), &rv, nullptr, &rc) && rc == 1) {
+                s.radius = Vec3f(1.0f, 0.5f, 0.25f);
+                s.scale = std::max(1e-4f, rv.x);
+            }
+        }
+        s.aniso =
+            r.f({"subsurface_scatter_anisotropy", "subsurface_anisotropy"}, 0.0f, -0.99f, 0.99f);
+        s.mode = ParseSssModeString(r.str({"subsurface_type", "subsurface_mode"}));
+        return s;
+    }
+
     bool CompileOpenPbr(const MtlxElemRef& ref, CompiledSurfaceMat* outSm) {
         const Reader r = R(ref);
         const bool isOpbr = (ref.tag == "open_pbr_surface");
-        MtlxCompiledRef rBaseW{}, rMet{}, rSpW{}, rSpC{}, rRgh{}, rTrW{}, rTrC{}, rSssW{};
+        MtlxCompiledRef rBaseW{}, rMet{}, rSpW{}, rSpC{}, rRgh{}, rTrW{}, rTrC{};
         MtlxCompiledRef rCoat{}, rCoatR{}, rShW{}, rShC{}, rShR{}, rTfT{}, rTfW{}, rEmC{}, rEmL{};
 
         const float baseW = r.f({"base_weight", "base"}, 1.0f, -1e30f, 1e30f, &rBaseW);
@@ -1728,29 +1760,7 @@ private:
         if (rTrW.valid && !rTrW.isConstant && trans <= 0.0f) trans = 1.0f;
         const Vec3f transCol = r.c({"transmission_color"}, Vec3f(1.0f), &rTrC);
         const float transDepth = r.f({"transmission_depth"}, 0.0f, 0.0f);
-
-        const float sssW = r.f({"subsurface", "subsurface_weight"}, 0.0f, 0.0f, 1.0f, &rSssW);
-        const Vec3f sssAlb =
-            r.ni.has("subsurface_color") ? r.c({"subsurface_color"}, baseCol) : baseCol;
-        Vec3f sssRad = r.c({"subsurface_radius"}, Vec3f(0.05f));
-        float sssScale = r.f({"subsurface_radius_scale", "subsurface_scale"}, 1.0f, 1e-4f);
-        if (isOpbr && r.ni.has("subsurface_radius_scale")) {
-            sssRad = r.c({"subsurface_radius_scale"}, Vec3f(1.0f, 0.5f, 0.25f));
-            sssScale = r.f({"subsurface_radius"}, 1.0f, 1e-4f);
-        } else if (isOpbr && !r.ni.has("subsurface_scale")) {
-            Vec3f rv(1.0f);
-            int rc = 0;
-            if (ParseVec(r.ni.attrOrInput("subsurface_radius"), &rv, nullptr, &rc) && rc == 1) {
-                sssRad = Vec3f(1.0f, 0.5f, 0.25f);
-                sssScale = std::max(1e-4f, rv.x);
-            }
-        }
-        const float sssAniso =
-            r.f({"subsurface_scatter_anisotropy", "subsurface_anisotropy"}, 0.0f, -0.99f, 0.99f);
-        const std::string sssT = ToLowerAscii(r.str({"subsurface_type", "subsurface_mode"}));
-        const uint32_t sssMode = (sssT == "diffusion" || sssT == "burley")
-                                     ? 2u
-                                     : ((sssT == "standard" || sssT == "classical") ? 1u : 0u);
+        const OpenPbrSssParams sss = ReadOpenPbrSss(r, isOpbr, baseCol);
 
         float coatW = r.f({"coat", "coat_weight"}, 0.0f, 0.0f, 1.0f, &rCoat);
         float coatR = r.f({"coat_roughness"}, 0.1f, 0.0f, 1.0f, &rCoatR);
@@ -1765,7 +1775,7 @@ private:
             r.ni.has("attenuation_sigma")
                 ? Max(r.c({"attenuation_sigma"}, Vec3f(0.0f)), Vec3f(0.0f))
                 : ((coatCol.x < 0.999f || coatCol.y < 0.999f || coatCol.z < 0.999f)
-                       ? BeerLambert(coatCol)
+                       ? ComputeBeerLambertSigma(coatCol)
                        : Vec3f(0.0f));
 
         float sheenW = r.f({"sheen", "fuzz_weight"}, 0.0f, 0.0f, 1.0f, &rShW);
@@ -1791,17 +1801,17 @@ private:
             sameBaseOp ? rBase : r.fport({"opacity", "geometry_opacity"}, kHOpc);
 
         const bool noDyn =
-            !rMet.valid && !rCoat.valid && !rShW.valid && !rTrW.valid && !rSssW.valid;
+            !rMet.valid && !rCoat.valid && !rShW.valid && !rTrW.valid && !sss.rWeight.valid;
         const bool pureBase = noDyn && metal <= 0.001f && coatW <= 0.001f && sheenW <= 0.001f;
         GpuMaterial& m = outSm->mat;
         GpuMaterialExt& ext = outSm->ext;
-        if (pureBase && sssW >= 0.99f && trans <= 0.001f) {
-            m = MakeSubsurfaceMaterial(sssAlb, sssRad * sssW, ior, sssAniso);
+        if (pureBase && sss.weight >= 0.99f && trans <= 0.001f) {
+            m = MakeSubsurfaceMaterial(sss.albedo, sss.radius * sss.weight, ior, sss.aniso);
             m.roughness = rU;
             m.roughnessV = rV;
-            ext.sssScale = sssScale;
-            ext.sssMode = sssMode;
-        } else if (pureBase && trans >= 0.99f && sssW <= 0.001f) {
+            ext.sssScale = sss.scale;
+            ext.sssMode = sss.mode;
+        } else if (pureBase && trans >= 0.99f && sss.weight <= 0.001f) {
             const Vec3f kt = (transDepth > 1e-6f)
                                  ? Vec3f(1.0f)
                                  : (r.ni.has("transmission_color")
@@ -1817,17 +1827,17 @@ private:
             m.specularFactor = specW;
             m.specular = specCol;
             ext.transmissionWeight = trans;
-            ext.subsurfaceWeight = sssW;
-            if (sssW > 0.0f || rSssW.valid) {
-                m.sssMeanFreePath = sssRad * std::max(sssW, 0.01f);
-                m.sssAnisotropy = sssAniso;
-                ext.sssScale = sssScale;
-                ext.sssMode = sssMode;
+            ext.subsurfaceWeight = sss.weight;
+            if (sss.weight > 0.0f || sss.rWeight.valid) {
+                m.sssMeanFreePath = sss.radius * std::max(sss.weight, 0.01f);
+                m.sssAnisotropy = sss.aniso;
+                ext.sssScale = sss.scale;
+                ext.sssMode = sss.mode;
             }
-            if (trans > 0.0f || sssW > 0.0f || rTrW.valid) m.category = U32(MC::kSpecial);
+            if (trans > 0.0f || sss.weight > 0.0f || rTrW.valid) m.category = U32(MC::kSpecial);
         }
 
-        if (transDepth > 1e-6f) m.attenuationSigma = BeerLambert(transCol, transDepth);
+        if (transDepth > 1e-6f) m.attenuationSigma = ComputeBeerLambertSigma(transCol, transDepth);
         m.dispersionAbbe =
             r.f({"transmission_dispersion_abbe_number", "dispersion_abbe_number"}, 0.0f, 0.0f);
         ext.anisotropyRotation =
@@ -1837,8 +1847,8 @@ private:
         ext.coatIor = coatIor;
         ext.coatAnisotropy = coatAniso;
         ext.coatDarkening = coatDark;
-        if (ParseBoolStr(r.ni.attrOrInput("geometry_thin_walled")) ||
-            ParseBoolStr(r.ni.attrOrInput("thin_walled")))
+        if (ParseBoolAscii(r.ni.attrOrInput("geometry_thin_walled")) ||
+            ParseBoolAscii(r.ni.attrOrInput("thin_walled")))
             m.flags |= kMatFlagThinWalled;
 
         if (sheenW > 0.0f) {
@@ -1860,9 +1870,7 @@ private:
         BindProc(rRgh, Ch::kRoughness, outSm);
         BindTex(rSpC, &m.specularTexId);
         BindTex(rSpW, &ext.specularFactorTexId);
-        if (rTrW.valid && !rTrW.isConstant && rTrW.plainTexId >= 0) {
-            ext.transmissionTexId = rTrW.plainTexId;
-        }
+        BindTex(rTrW, &ext.transmissionTexId);
         BindNormal(r.fport({"geometry_normal", "normal"}, kHNrm), outSm);
         if (const MtlxCompiledRef rCN = r.fport({"geometry_coat_normal", "coat_normal"}, kHNrm);
             rCN.valid && rCN.plainTexId >= 0) {
@@ -1892,7 +1900,7 @@ private:
                     outSm);
 
         if (!outSm->hasProcGraph && (m.flags & kMatFlagProcedural) == 0u && coatW >= 0.99f &&
-            sssW <= 0.01f && trans <= 0.01f && Luminance(ext.emissionColor) <= 0.0f &&
+            sss.weight <= 0.01f && trans <= 0.01f && Luminance(ext.emissionColor) <= 0.0f &&
             m.emissiveTexId < 0 && (m.flags & kMatFlagAlphaBlend) == 0u && !rCoat.valid &&
             !rCoatR.valid && ext.coatNormalTexId < 0 && std::fabs(coatAniso) < 1e-4f &&
             std::fabs(coatDark - 1.0f) < 1e-4f) {
@@ -1934,7 +1942,8 @@ private:
             }
         }
         if (const float d = r.f({"attenuation_distance"}, 0.0f); d > 1e-6f)
-            m.attenuationSigma = BeerLambert(r.c({"attenuation_color"}, Vec3f(1.0f)), d);
+            m.attenuationSigma =
+                ComputeBeerLambertSigma(r.c({"attenuation_color"}, Vec3f(1.0f)), d);
         if (const float disp = r.f({"dispersion"}, 0.0f, 0.0f); disp > 1e-5f)
             m.dispersionAbbe = Clamp(20.0f / disp, 10.0f, 100.0f);
         m.clearcoat = coatW;
@@ -2140,7 +2149,7 @@ bool CompileSelectedMaterial(const MtlxDocIndex& doc, const std::filesystem::pat
 bool ParseMtlxDoc(const std::string& xml, const std::filesystem::path& baseDir,
                   const std::string& rootFile, MtlxDocIndex* outDoc) {
     if (xml.empty() || outDoc == nullptr) return false;
-    if (!rootFile.empty()) outDoc->visitedIncludes.insert(CanonicalKey(rootFile));
+    if (!rootFile.empty()) outDoc->visitedIncludes.insert(CanonicalAssetKey(rootFile));
     return LoadXmlIntoIndex(xml, baseDir, baseDir, outDoc, 0);
 }
 

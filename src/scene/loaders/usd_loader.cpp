@@ -754,22 +754,17 @@ private:
 
         const std::string pl = isUsd ? ToLowerAscii(portName) : std::string();
         const int ch = pl == "r" ? 0 : pl == "g" ? 1 : pl == "b" ? 2 : pl == "a" ? 3 : -1;
-        const std::string csL = ToLowerAscii(cs);
-        const bool isLinear = csL == "raw" || csL == "linear" || csL == "lin_rec709" ||
-                              csL == "none" || hint == Hint::kNormal || hint == Hint::kOpacity ||
-                              hint == Hint::kData;
+        const bool forceLinear =
+            hint == Hint::kNormal || hint == Hint::kOpacity || hint == Hint::kData || ch == 3;
         const bool srgb =
-            !isLinear && ch != 3 &&
-            (csL == "srgb" || hint == Hint::kColor || hint == Hint::kColorPremultAlpha);
-        const TextureMipMode mip = hint == Hint::kNormal ? TextureMipMode::kNormalToksvig
-                                   : (hint == Hint::kOpacity || hint == Hint::kColorPremultAlpha)
-                                       ? TextureMipMode::kPremultipliedAlpha
-                                       : TextureMipMode::kStandard;
-        const int32_t texId = assets_.LoadTexture(
-            tc_, prim, filePath, srgb, &outScene_->textures,
-            ws.empty() ? TextureWrap::kRepeat : ParseWrapModeString(ws),
-            wt.empty() ? TextureWrap::kRepeat : ParseWrapModeString(wt),
-            fl.empty() ? TextureFilter::kLinear : ParseFilterModeString(fl), mip);
+            !forceLinear &&
+            ResolveTextureSRGB(cs, hint == Hint::kColor || hint == Hint::kColorPremultAlpha);
+        const int32_t texId =
+            assets_.LoadTexture(tc_, prim, filePath, srgb, &outScene_->textures,
+                                ws.empty() ? TextureWrap::kRepeat : ParseWrapModeString(ws),
+                                wt.empty() ? TextureWrap::kRepeat : ParseWrapModeString(wt),
+                                fl.empty() ? TextureFilter::kLinear : ParseFilterModeString(fl),
+                                MipModeFromImageUsageHint(hint));
 
         const PortRes uvP = ResolvePort(prim, isUsd ? "inputs:st" : "inputs:texcoord", Hint::kData);
         const int uvSet = uvP.usesUv1 ? 1 : 0;
@@ -921,6 +916,41 @@ public:
     }
 
 private:
+    UsdCompiledRef ResolveDisplacementShader(const lusd::UsdPrim& dispShader,
+                                             const std::vector<lusd::UsdPrim>& sources,
+                                             UsdMatInfo* info, float* outScale, bool* ioHasGraph) {
+        for (const lusd::UsdPrim& s : sources) {
+            if (std::string dp, dpr; GetFirstConn(s, {"inputs:displacement"}, &dp, &dpr)) {
+                UsdCompiledRef r = compiler_.CompileOutput(
+                    dp, dpr, Hint::kData, &info->primaryUvVarname, &info->secondaryUvVarname);
+                *ioHasGraph |= r.ref.valid;
+                return r;
+            }
+        }
+        if (!dispShader.IsValid()) return {};
+        if (ToLowerAscii(lusd::GetShaderId(dispShader)).rfind("nd_displacement", 0) == 0) {
+            ReadAttr(dispShader, {"inputs:scale"}, outScale);
+            if (std::string ip, ipr; GetConn(dispShader, "inputs:displacement", &ip, &ipr)) {
+                UsdCompiledRef r = compiler_.CompileOutput(
+                    ip, ipr, Hint::kData, &info->primaryUvVarname, &info->secondaryUvVarname);
+                *ioHasGraph |= r.ref.valid;
+                return r;
+            }
+            if (float dc = 0.0f; ReadAttr(dispShader, {"inputs:displacement"}, &dc)) {
+                UsdCompiledRef r{};
+                r.ref.procNodeId = compiler_.Builder().EmitConstant(Vec3f(dc), 1.0f);
+                r.ref.valid = *ioHasGraph = true;
+                return r;
+            }
+            return {};
+        }
+        UsdCompiledRef r =
+            compiler_.CompileOutput(dispShader.GetPath().prim_path().str(), "out", Hint::kData,
+                                    &info->primaryUvVarname, &info->secondaryUvVarname);
+        *ioHasGraph |= r.ref.valid;
+        return r;
+    }
+
     UsdMatInfo BuildMaterialInfo(const lusd::UsdPrim& matPrim, bool forceDS) {
         UsdMatInfo info{};
         const lusd::UsdPrim surf = FindTerminalShader(
@@ -965,23 +995,15 @@ private:
             return false;
         };
 
-        bool hasGraph = false, hasProc = false;
+        bool hasGraph = false;
         HostProceduralMaterialBinding procBind{};
-        auto compileConn = [&](const std::string& tp, const std::string& tpr, Hint h) {
+        auto compileFirst = [&](Names names, Hint h) {
+            std::string tp, tpr;
+            if (!findConn(names, &tp, &tpr)) return UsdCompiledRef{};
             UsdCompiledRef r = compiler_.CompileOutput(tp, tpr, h, &info.primaryUvVarname,
                                                        &info.secondaryUvVarname);
             hasGraph |= r.ref.valid;
             return r;
-        };
-        auto compileFirst = [&](Names names, Hint h) {
-            std::string tp, tpr;
-            return findConn(names, &tp, &tpr) ? compileConn(tp, tpr, h) : UsdCompiledRef{};
-        };
-        auto bindProc = [&](Ch ch, int32_t id) {
-            if (id >= 0) {
-                procBind.channelNode[static_cast<size_t>(ch)] = id;
-                hasProc = true;
-            }
         };
         auto isPlain = [](const UsdCompiledRef& r) {
             return r.ref.isPlainImage && r.ref.plainTexId >= 0;
@@ -1034,28 +1056,12 @@ private:
                  {Ch::kClearcoat, kCoat},
                  {Ch::kClearcoatRough, kCoatR}}) {
             if (const UsdCompiledRef r = compileFirst(ns, Hint::kData); r.ref.valid)
-                bindProc(ch, r.ref.procNodeId);
+                BindProceduralChannel(&procBind, ch, r.ref.procNodeId);
         }
 
-        UsdCompiledRef rDisp{};
         float dispScale = getVal({"inputs:displacementScale", "displacementScale"}, 1.0f);
-        if (std::string dp, dpr; findConn({"inputs:displacement"}, &dp, &dpr)) {
-            rDisp = compileConn(dp, dpr, Hint::kData);
-        } else if (dispShader.IsValid()) {
-            if (ToLowerAscii(lusd::GetShaderId(dispShader)).rfind("nd_displacement", 0) == 0) {
-                ReadAttr(dispShader, {"inputs:scale"}, &dispScale);
-                std::string ip, ipr;
-                float dc = 0.0f;
-                if (GetConn(dispShader, "inputs:displacement", &ip, &ipr)) {
-                    rDisp = compileConn(ip, ipr, Hint::kData);
-                } else if (ReadAttr(dispShader, {"inputs:displacement"}, &dc)) {
-                    rDisp.ref.procNodeId = compiler_.Builder().EmitConstant(Vec3f(dc), 1.0f);
-                    rDisp.ref.valid = hasGraph = true;
-                }
-            } else {
-                rDisp = compileConn(dispShader.GetPath().prim_path().str(), "out", Hint::kData);
-            }
-        }
+        const UsdCompiledRef rDisp =
+            ResolveDisplacementShader(dispShader, sources, &info, &dispScale, &hasGraph);
 
         const bool isGlass = !hasGraph && opacity < 0.5f && metallic < 0.2f && !hasOpThresh;
         GpuMaterial gm = isGlass ? MakeGlassMaterial(diffCol, ior, rough)
@@ -1089,39 +1095,19 @@ private:
                 gm.albedoTexId = rAlb.ref.plainTexId;
                 if (rAlb.usesUv1) ext.uvSetMask |= 1u;
             } else {
-                bindProc(Ch::kAlbedo, rAlb.ref.procNodeId);
+                BindProceduralChannel(&procBind, Ch::kAlbedo, rAlb.ref.procNodeId);
             }
         }
         if (rSpec.ref.valid && isPlain(rSpec)) {
             gm.specularTexId = rSpec.ref.plainTexId;
             gm.specular = Vec3f(1.0f);
         }
-        if (rNorm.ref.valid) {
-            gm.normalScale = rNorm.ref.normalScale;
-            if (rNorm.ref.isBumpMap) {
-                procBind.bumpStrength = rNorm.ref.normalScale;
-                isPlain(rNorm) ? (void)(gm.bumpTexId = rNorm.ref.plainTexId)
-                               : bindProc(Ch::kBump, rNorm.ref.procNodeId);
-            } else if (isPlain(rNorm)) {
-                gm.normalTexId = rNorm.ref.plainTexId;
-                if (IsTwoChannelNormalTexture(outScene_->textures, rNorm.ref.plainTexId))
-                    gm.flags |= kMatFlagNormalTwoChannel;
-            } else if (rNorm.ref.procNodeId >= 0) {
-                bindProc(Ch::kNormal, rNorm.ref.procNodeId);
-                const size_t i = static_cast<size_t>(rNorm.ref.procNodeId);
-                if (i < outScene_->proceduralNodes.size() &&
-                    outScene_->proceduralNodes[i].type ==
-                        static_cast<uint32_t>(ProceduralNodeType::kTriplanar) &&
-                    (outScene_->proceduralNodes[i].mode == 1u ||
-                     outScene_->proceduralNodes[i].mode == 2u)) {
-                    procBind.normalIsWorldSpace = true;
-                }
-            }
-        }
+        (void)BindCompiledNormalOrBump(rNorm.ref, outScene_->textures, outScene_->proceduralNodes,
+                                       &gm, &procBind);
         if (rOp.ref.valid) {
             gm.flags |= kMatFlagAlphaMask;
             gm.alphaCutoff = hasOpThresh ? Clamp(opThresh, 0.001f, 0.999f) : 0.5f;
-            if (!sameBaseOp) bindProc(Ch::kOpacity, rOp.ref.procNodeId);
+            if (!sameBaseOp) BindProceduralChannel(&procBind, Ch::kOpacity, rOp.ref.procNodeId);
         }
         if (rOcc.ref.valid && rOcc.ref.plainTexId >= 0) {
             ext.occlusionTexId = rOcc.ref.plainTexId;
@@ -1130,30 +1116,22 @@ private:
             ext.occlusionStrength = Clamp(occScalar, 0.0f, 1.0f);
         }
         if (rEmit.ref.valid && emW > 0.0f) {
-            isPlain(rEmit) ? (void)(gm.emissiveTexId = rEmit.ref.plainTexId)
-                           : bindProc(Ch::kEmission, rEmit.ref.procNodeId);
-            ext.emissionColor = Vec3f(1.0f);
-            ext.emissionScale = emW;
+            if (!isPlain(rEmit))
+                BindProceduralChannel(&procBind, Ch::kEmission, rEmit.ref.procNodeId);
+            ApplyMaterialEmissionExt(&gm, &ext, Vec3f(1.0f), emW,
+                                     isPlain(rEmit) ? rEmit.ref.plainTexId : -1);
         } else if (const Vec3f sc = emW > 0.0f ? emitCol * emW : Vec3f(0); Luminance(sc) > 0.0f) {
-            ext.emissionColor = emitCol;
-            ext.emissionScale = emW;
+            ApplyMaterialEmissionExt(&gm, &ext, emitCol, emW);
             info.emission = sc;
         }
         if (rDisp.ref.valid && rDisp.ref.procNodeId >= 0) {
-            bindProc(Ch::kDisplacement, rDisp.ref.procNodeId);
+            BindProceduralChannel(&procBind, Ch::kDisplacement, rDisp.ref.procNodeId);
             info.disp.valid = true;
             info.disp.scale = dispScale;
         }
 
         if (forceDS) gm.flags |= kMatFlagDoubleSided;
-        if (hasProc) gm.flags |= kMatFlagProcedural;
-        const bool hasExt = MaterialExtHasNonDefault(ext);
-        if (hasExt) gm.flags |= kMatFlagHasExt;
-        info.matId = outScene_->AddMaterial(gm, hasExt ? &ext : nullptr);
-        if (hasProc) {
-            procBind.matId = info.matId;
-            outScene_->proceduralBindings.push_back(procBind);
-        }
+        info.matId = FinalizeSceneMaterial(outScene_, gm, &ext, &procBind);
         return info;
     }
 
@@ -1224,6 +1202,42 @@ template <typename T> void ReverseCorners(std::vector<T>& v, size_t s, size_t n)
     if (n >= 3u && s + n <= v.size()) {
         std::reverse(v.begin() + static_cast<std::ptrdiff_t>(s + 1u),
                      v.begin() + static_cast<std::ptrdiff_t>(s + n));
+    }
+}
+
+void ExtractUsdSubdivCreases(const lusd::UsdPrim& prim, double t, size_t numPts,
+                             HostPolyMesh* poly) {
+    std::vector<int32_t> crIdx, crLen, coIdx;
+    std::vector<float> crShp, coShp;
+    if (ReadIntArray(prim, "creaseIndices", &crIdx, t) &&
+        ReadIntArray(prim, "creaseLengths", &crLen, t) &&
+        ReadFloatArray(prim, "creaseSharpnesses", &crShp, t) && !crShp.empty()) {
+        size_t totE = 0u;
+        for (int32_t cl : crLen)
+            totE += cl >= 2 ? static_cast<size_t>(cl - 1) : 0u;
+        const bool perEdge = (crShp.size() == totE && crShp.size() != crLen.size());
+        for (size_t c = 0u, ci = 0u, ei = 0u; c < crLen.size();
+             ci += static_cast<size_t>(std::max(0, crLen[c++]))) {
+            const int32_t cl = crLen[c];
+            if (cl < 2 || ci + static_cast<size_t>(cl) > crIdx.size()) continue;
+            for (int32_t k = 0; k + 1 < cl; ++k, ++ei) {
+                const int32_t v0 = crIdx[ci + static_cast<size_t>(k)],
+                              v1 = crIdx[ci + static_cast<size_t>(k + 1)];
+                const float sh = crShp[std::min(perEdge ? ei : c, crShp.size() - 1u)];
+                if (v0 >= 0 && v1 >= 0 && static_cast<size_t>(v0) < numPts &&
+                    static_cast<size_t>(v1) < numPts && sh > 0.0f) {
+                    poly->creases.push_back(
+                        {static_cast<uint32_t>(v0), static_cast<uint32_t>(v1), sh});
+                }
+            }
+        }
+    }
+    if (ReadIntArray(prim, "cornerIndices", &coIdx, t) &&
+        ReadFloatArray(prim, "cornerSharpnesses", &coShp, t)) {
+        for (size_t i = 0u; i < std::min(coIdx.size(), coShp.size()); ++i) {
+            if (coIdx[i] >= 0 && static_cast<size_t>(coIdx[i]) < numPts && coShp[i] > 0.0f)
+                poly->corners.push_back({static_cast<uint32_t>(coIdx[i]), coShp[i]});
+        }
     }
 }
 
@@ -1325,38 +1339,7 @@ bool ExtractMeshPolyAndMat(const lusd::UsdPrim& prim, double t, UsdMaterialResol
     }
     if (poly.faceVertexCounts.empty()) return false;
 
-    std::vector<int32_t> crIdx, crLen, coIdx;
-    std::vector<float> crShp, coShp;
-    if (ReadIntArray(prim, "creaseIndices", &crIdx, t) &&
-        ReadIntArray(prim, "creaseLengths", &crLen, t) &&
-        ReadFloatArray(prim, "creaseSharpnesses", &crShp, t) && !crShp.empty()) {
-        size_t totE = 0u;
-        for (int32_t cl : crLen)
-            totE += cl >= 2 ? static_cast<size_t>(cl - 1) : 0u;
-        const bool perEdge = (crShp.size() == totE && crShp.size() != crLen.size());
-        for (size_t c = 0u, ci = 0u, ei = 0u; c < crLen.size();
-             ci += static_cast<size_t>(std::max(0, crLen[c++]))) {
-            const int32_t cl = crLen[c];
-            if (cl < 2 || ci + static_cast<size_t>(cl) > crIdx.size()) continue;
-            for (int32_t k = 0; k + 1 < cl; ++k, ++ei) {
-                const int32_t v0 = crIdx[ci + static_cast<size_t>(k)],
-                              v1 = crIdx[ci + static_cast<size_t>(k + 1)];
-                const float sh = crShp[std::min(perEdge ? ei : c, crShp.size() - 1u)];
-                if (v0 >= 0 && v1 >= 0 && static_cast<size_t>(v0) < numPts &&
-                    static_cast<size_t>(v1) < numPts && sh > 0.0f) {
-                    poly.creases.push_back(
-                        {static_cast<uint32_t>(v0), static_cast<uint32_t>(v1), sh});
-                }
-            }
-        }
-    }
-    if (ReadIntArray(prim, "cornerIndices", &coIdx, t) &&
-        ReadFloatArray(prim, "cornerSharpnesses", &coShp, t)) {
-        for (size_t i = 0u; i < std::min(coIdx.size(), coShp.size()); ++i) {
-            if (coIdx[i] >= 0 && static_cast<size_t>(coIdx[i]) < numPts && coShp[i] > 0.0f)
-                poly.corners.push_back({static_cast<uint32_t>(coIdx[i]), coShp[i]});
-        }
-    }
+    ExtractUsdSubdivCreases(prim, t, numPts, &poly);
     if (outDisp != nullptr) {
         if (std::string dm;
             ReadAttr(prim,
@@ -1495,21 +1478,13 @@ HostTriangleMesh BuildTriMeshFromPoly(const lusd::UsdPrim& prim, HostPolyMesh po
     ReadAttr(prim, {"faceVaryingLinearInterpolation"}, &fv);
     ReadAttr(prim, {"subdivLevels", "inputs:subdivLevels", "primvars:subdivLevels"}, &sl);
     scheme = ToLowerAscii(scheme);
-    bnd = ToLowerAscii(bnd);
-    fv = ToLowerAscii(fv);
     SubdivOptions opts;
     opts.scheme = scheme == "catmullclark" ? SubdivScheme::kCatmullClark
                   : scheme == "loop"       ? SubdivScheme::kLoop
                                            : SubdivScheme::kNone;
     opts.levels = static_cast<uint32_t>(std::max(0, static_cast<int>(std::lround(sl))));
-    opts.boundaryRule = bnd == "none"       ? SubdivBoundaryRule::kNone
-                        : bnd == "edgeonly" ? SubdivBoundaryRule::kEdgeOnly
-                                            : SubdivBoundaryRule::kEdgeAndCorner;
-    opts.fvRule = fv == "all"           ? FaceVaryingRule::kAll
-                  : fv == "cornersonly" ? FaceVaryingRule::kCornersOnly
-                  : fv == "boundaries"  ? FaceVaryingRule::kBoundaries
-                  : fv == "none"        ? FaceVaryingRule::kNone
-                                        : FaceVaryingRule::kCornersPlus1;
+    opts.boundaryRule = ParseSubdivBoundaryRule(bnd);
+    opts.fvRule = ParseFaceVaryingRule(fv);
     opts.preserveHardEdges = true;
     if (opts.levels > 0u && opts.scheme != SubdivScheme::kNone) {
         poly = opts.scheme == SubdivScheme::kCatmullClark
@@ -1517,16 +1492,7 @@ HostTriangleMesh BuildTriMeshFromPoly(const lusd::UsdPrim& prim, HostPolyMesh po
                    : SubdivideLoopPolyMesh(poly, opts);
     }
     HostTriangleMesh mesh = TriangulatePolyMesh(poly, opts.preserveHardEdges);
-    if (!disp.mapPath.empty()) {
-        (void)ApplyDisplacementBinding(&mesh, disp, baseDir);
-    } else if (disp.valid) {
-        const uint32_t matId = mesh.shading.empty() ? 0u : mesh.shading[0].matId;
-        DisplaceMeshProcedural(&mesh, *outScene, ToDisplacementOptions(disp, true), matId);
-        for (auto& pb : outScene->proceduralBindings) {
-            if (pb.matId == matId && pb.channelNode[static_cast<size_t>(Ch::kDisplacement)] >= 0)
-                pb.displacementApplied = true;
-        }
-    }
+    (void)ApplyMaterialDisplacementToMesh(&mesh, disp, baseDir, outScene, true);
     return mesh;
 }
 
@@ -1535,29 +1501,23 @@ void AppendTriMesh(const HostTriangleMesh& src, HostTriangleMesh* dstMesh, Scene
     if (src.geom.empty()) return;
     const size_t n = std::min(src.geom.size(), src.shading.size());
     const bool hasEx = (src.vertexExtra.size() >= n);
-    auto copyEx = [&](size_t k, HostTriangleMesh* dst) {
-        if (!hasEx && dst->vertexExtra.empty()) return;
-        const TriVertexExtra ve = hasEx ? src.vertexExtra[k] : TriVertexExtra{};
-        AppendTriangleVertexExtra(
-            dst, (ve.extraFlags & kTriExtraTangents) != 0u, ve.tangent0, ve.tangent1, ve.tangent2,
-            (ve.extraFlags & kTriExtraUv1) != 0u, ve.uv1_0, ve.uv1_1, ve.uv1_2,
-            (ve.extraFlags & kTriExtraVcol) != 0u, ve.vcol0, ve.vcol1, ve.vcol2);
-    };
     for (size_t k = 0u; k < n; ++k) {
         const TriGeom& tg = src.geom[k];
         const TriShading& ts = src.shading[k];
+        const TriVertexExtra* ex = hasEx ? &src.vertexExtra[k] : nullptr;
         if (dstScene != nullptr && matRes != nullptr) {
             const size_t prev = dstScene->mesh.geom.size();
             AddTriangle(*dstScene, tg.v0, tg.v1, tg.v2, ts.n0, ts.n1, ts.n2, ts.uv0, ts.uv1, ts.uv2,
                         ts.matId, matRes->GetInfoForId(ts.matId).emission);
-            if (dstScene->mesh.geom.size() == prev + 1u) copyEx(k, &dstScene->mesh);
+            if (dstScene->mesh.geom.size() == prev + 1u)
+                ForwardTriangleVertexExtra(&dstScene->mesh, ex);
         } else if (dstMesh != nullptr) {
             Normal3f gn = ts.geomNormal;
             if (!ComputeTriangleGeomNormal(tg.v0, tg.v1, tg.v2, &gn)) continue;
             AppendMeshTriangle(dstMesh, tg.v0, tg.v1, tg.v2, ts.n0, ts.n1, ts.n2, ts.uv0, ts.uv1,
                                ts.uv2, ts.matId, ts.lightId, (tg.flags & kTriFlagAlphaMask) != 0u,
                                gn);
-            copyEx(k, dstMesh);
+            ForwardTriangleVertexExtra(dstMesh, ex);
         }
     }
 }
@@ -1910,9 +1870,7 @@ private:
                     prim, texFile, [&](const std::string& p, const std::string& n) {
                         return LoadEnvMapFromFile(p, &il.envMap) && (il.envMapPath = n, true);
                     })) {
-                il.envMap.width = 4u;
-                il.envMap.height = 2u;
-                il.envMap.rgbaFloat.assign(32ull, 1.0f);
+                il.envMap = MakeConstantWhiteEnvMap();
             }
             outScene_->infiniteLights.push_back(std::move(il));
             return;
