@@ -51,17 +51,155 @@ endif()
 set(THIRD_PARTY_DIR "${CMAKE_SOURCE_DIR}/third_party")
 
 # ---------------------------------------------------------------------------
-# GLFW 3.4
+# Third-Party & Target Helper Functions
 # ---------------------------------------------------------------------------
-set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
-set(GLFW_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(GLFW_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(GLFW_INSTALL OFF CACHE BOOL "" FORCE)
-add_subdirectory("${THIRD_PARTY_DIR}/glfw" "${CMAKE_BINARY_DIR}/_deps/glfw" EXCLUDE_FROM_ALL)
+function(pbrt_silence_third_party_targets)
+    cmake_parse_arguments(ARG
+        "SYSTEM_INCLUDES;STRIP_WARN_FLAGS;STRIP_MSVC_IFACE_FLAGS"
+        ""
+        "TARGETS;MSVC_EXTRA_OPTIONS"
+        ${ARGN}
+    )
+    foreach(_tgt IN LISTS ARG_TARGETS)
+        if(NOT TARGET "${_tgt}")
+            continue()
+        endif()
+        get_target_property(_tgt_type "${_tgt}" TYPE)
+        if(NOT _tgt_type STREQUAL "INTERFACE_LIBRARY")
+            if(ARG_STRIP_WARN_FLAGS)
+                get_target_property(_opts "${_tgt}" COMPILE_OPTIONS)
+                if(_opts)
+                    if(MSVC)
+                        list(REMOVE_ITEM _opts "/W4")
+                    else()
+                        list(REMOVE_ITEM _opts "-Wall" "-Wextra" "-Wpedantic" "-Werror")
+                    endif()
+                    set_target_properties("${_tgt}" PROPERTIES COMPILE_OPTIONS "${_opts}")
+                endif()
+            endif()
+            if(MSVC)
+                target_compile_options("${_tgt}" PRIVATE /w ${ARG_MSVC_EXTRA_OPTIONS})
+            else()
+                target_compile_options("${_tgt}" PRIVATE -w)
+            endif()
+        endif()
+        if(MSVC AND ARG_STRIP_MSVC_IFACE_FLAGS)
+            get_target_property(_iface_opts "${_tgt}" INTERFACE_COMPILE_OPTIONS)
+            if(_iface_opts)
+                list(REMOVE_ITEM _iface_opts "/EHsc" "/MP")
+                set_target_properties("${_tgt}" PROPERTIES INTERFACE_COMPILE_OPTIONS "${_iface_opts}")
+            endif()
+        endif()
+        if(ARG_SYSTEM_INCLUDES)
+            get_target_property(_inc_dirs "${_tgt}" INTERFACE_INCLUDE_DIRECTORIES)
+            if(_inc_dirs)
+                set_target_properties("${_tgt}" PROPERTIES
+                    INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:${_tgt},INTERFACE_INCLUDE_DIRECTORIES>"
+                )
+            endif()
+        endif()
+    endforeach()
+endfunction()
+
+function(pbrt_add_third_party_subdir name)
+    cmake_parse_arguments(ARG
+        "SYSTEM_INCLUDES;STRIP_WARN_FLAGS;STRIP_MSVC_IFACE_FLAGS"
+        ""
+        "OPTIONS_OFF;OPTIONS_ON;SILENCE_TARGETS;MSVC_EXTRA_OPTIONS"
+        ${ARGN}
+    )
+    foreach(_opt IN LISTS ARG_OPTIONS_OFF)
+        set(${_opt} OFF CACHE BOOL "" FORCE)
+    endforeach()
+    foreach(_opt IN LISTS ARG_OPTIONS_ON)
+        set(${_opt} ON CACHE BOOL "" FORCE)
+    endforeach()
+    add_subdirectory("${THIRD_PARTY_DIR}/${name}" "${CMAKE_BINARY_DIR}/_deps/${name}" EXCLUDE_FROM_ALL)
+    if(ARG_SILENCE_TARGETS)
+        set(_silence_flags "")
+        foreach(_flag IN ITEMS SYSTEM_INCLUDES STRIP_WARN_FLAGS STRIP_MSVC_IFACE_FLAGS)
+            if(ARG_${_flag})
+                list(APPEND _silence_flags ${_flag})
+            endif()
+        endforeach()
+        pbrt_silence_third_party_targets(
+            TARGETS ${ARG_SILENCE_TARGETS}
+            MSVC_EXTRA_OPTIONS ${ARG_MSVC_EXTRA_OPTIONS}
+            ${_silence_flags}
+        )
+    endif()
+endfunction()
+
+function(pbrt_import_prebuilt_shared target_name)
+    cmake_parse_arguments(ARG
+        ""
+        "SUBDIR;WIN_LIB;WIN_DLL;UNIX_HEADER;HINT_DESC;RPATH_OUT_VAR"
+        "UNIX_NAMES"
+        ${ARGN}
+    )
+    if(WIN32)
+        add_library(${target_name} SHARED IMPORTED)
+        set_target_properties(${target_name} PROPERTIES
+            IMPORTED_IMPLIB "${THIRD_PARTY_DIR}/${ARG_SUBDIR}/lib/${ARG_WIN_LIB}"
+            IMPORTED_LOCATION "${THIRD_PARTY_DIR}/${ARG_SUBDIR}/bin/${ARG_WIN_DLL}"
+            INTERFACE_INCLUDE_DIRECTORIES "${THIRD_PARTY_DIR}/${ARG_SUBDIR}/include"
+        )
+    else()
+        string(TOUPPER "${target_name}" _upper)
+        find_library(${_upper}_LIBRARY
+            NAMES ${ARG_UNIX_NAMES}
+            HINTS "${THIRD_PARTY_DIR}/${ARG_SUBDIR}/lib" "${THIRD_PARTY_DIR}/${ARG_SUBDIR}/lib64" ${_tp_unix_lib_dirs}
+        )
+        find_path(${_upper}_INCLUDE_DIR
+            NAMES ${ARG_UNIX_HEADER}
+            HINTS "${THIRD_PARTY_DIR}/${ARG_SUBDIR}/include"
+        )
+        if(NOT ${_upper}_LIBRARY)
+            message(FATAL_ERROR "${ARG_HINT_DESC} not found; run scripts/fetch_deps.py or install it")
+        endif()
+        add_library(${target_name} SHARED IMPORTED)
+        set_target_properties(${target_name} PROPERTIES IMPORTED_LOCATION "${${_upper}_LIBRARY}")
+        if(${_upper}_INCLUDE_DIR)
+            set_target_properties(${target_name} PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${${_upper}_INCLUDE_DIR}")
+        endif()
+        if(ARG_RPATH_OUT_VAR)
+            get_filename_component(_lib_dir "${${_upper}_LIBRARY}" DIRECTORY)
+            set(${ARG_RPATH_OUT_VAR} "${_lib_dir}" PARENT_SCOPE)
+        endif()
+    endif()
+endfunction()
+
+function(pbrt_configure_target target_name)
+    cmake_parse_arguments(ARG "CUDA;CRT_NO_WARNINGS;PBRT_SOURCE_DIR" "" "" ${ARGN})
+    if(ARG_PBRT_SOURCE_DIR)
+        target_compile_definitions(${target_name} PRIVATE PBRT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    endif()
+    if(WIN32)
+        set(_win_defs NOMINMAX WIN32_LEAN_AND_MEAN)
+        if(ARG_CRT_NO_WARNINGS)
+            list(APPEND _win_defs _CRT_SECURE_NO_WARNINGS)
+        endif()
+        target_compile_definitions(${target_name} PRIVATE ${_win_defs})
+    endif()
+    if(ARG_CUDA)
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:${PBRT_CXX_COMPILE_OPTIONS}>
+            $<$<COMPILE_LANGUAGE:CUDA>:${PBRT_CUDA_COMPILE_OPTIONS}>
+        )
+    else()
+        target_compile_options(${target_name} PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:${PBRT_CXX_COMPILE_OPTIONS}>
+        )
+    endif()
+endfunction()
 
 # ---------------------------------------------------------------------------
-# Dear ImGui v1.91.8
+# Third-Party Libraries
 # ---------------------------------------------------------------------------
+pbrt_add_third_party_subdir(glfw
+    OPTIONS_OFF GLFW_BUILD_DOCS GLFW_BUILD_TESTS GLFW_BUILD_EXAMPLES GLFW_INSTALL
+)
+
 set(IMGUI_DIR "${THIRD_PARTY_DIR}/imgui")
 add_library(imgui STATIC
     "${IMGUI_DIR}/imgui.cpp"
@@ -71,42 +209,17 @@ add_library(imgui STATIC
     "${IMGUI_DIR}/backends/imgui_impl_glfw.cpp"
     "${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp"
 )
-target_include_directories(imgui SYSTEM PUBLIC
-    "${IMGUI_DIR}"
-    "${IMGUI_DIR}/backends"
-)
+target_include_directories(imgui SYSTEM PUBLIC "${IMGUI_DIR}" "${IMGUI_DIR}/backends")
 target_link_libraries(imgui PUBLIC glfw OpenGL::GL)
-if(MSVC)
-    target_compile_options(imgui PRIVATE /W0)
-else()
-    target_compile_options(imgui PRIVATE -w)
-endif()
+pbrt_silence_third_party_targets(TARGETS imgui)
 
-# ---------------------------------------------------------------------------
-# libwebp v1.5.0 (decoder only)
-# ---------------------------------------------------------------------------
-set(WEBP_BUILD_ANIM_UTILS OFF CACHE BOOL "" FORCE)
-set(WEBP_BUILD_CWEBP OFF CACHE BOOL "" FORCE)
-set(WEBP_BUILD_DWEBP OFF CACHE BOOL "" FORCE)
-set(WEBP_BUILD_GIF2WEBP OFF CACHE BOOL "" FORCE)
-set(WEBP_BUILD_IMG2WEBP OFF CACHE BOOL "" FORCE)
-set(WEBP_BUILD_VWEBP OFF CACHE BOOL "" FORCE)
-set(WEBP_BUILD_WEBPINFO OFF CACHE BOOL "" FORCE)
-set(WEBP_BUILD_WEBPMUX OFF CACHE BOOL "" FORCE)
-set(WEBP_BUILD_EXTRAS OFF CACHE BOOL "" FORCE)
-set(WEBP_BUILD_LIBWEBPMUX OFF CACHE BOOL "" FORCE)
-set(WEBP_BUILD_WEBP_JS OFF CACHE BOOL "" FORCE)
-set(WEBP_BUILD_FUZZTEST OFF CACHE BOOL "" FORCE)
-add_subdirectory("${THIRD_PARTY_DIR}/libwebp" "${CMAKE_BINARY_DIR}/_deps/libwebp" EXCLUDE_FROM_ALL)
-foreach(_webp_tgt IN ITEMS webpdecoder webpdecode webpdspdecode webputilsdecode sharpyuv)
-    if(TARGET ${_webp_tgt})
-        if(MSVC)
-            target_compile_options(${_webp_tgt} PRIVATE /W0)
-        else()
-            target_compile_options(${_webp_tgt} PRIVATE -w)
-        endif()
-    endif()
-endforeach()
+pbrt_add_third_party_subdir(libwebp
+    OPTIONS_OFF
+        WEBP_BUILD_ANIM_UTILS WEBP_BUILD_CWEBP WEBP_BUILD_DWEBP WEBP_BUILD_GIF2WEBP
+        WEBP_BUILD_IMG2WEBP WEBP_BUILD_VWEBP WEBP_BUILD_WEBPINFO WEBP_BUILD_WEBPMUX
+        WEBP_BUILD_EXTRAS WEBP_BUILD_LIBWEBPMUX WEBP_BUILD_WEBP_JS WEBP_BUILD_FUZZTEST
+    SILENCE_TARGETS webpdecoder webpdecode webpdspdecode webputilsdecode sharpyuv
+)
 
 add_library(third_party_parsers STATIC
     "${THIRD_PARTY_DIR}/miniply/miniply.cpp"
@@ -129,28 +242,18 @@ target_include_directories(third_party_parsers SYSTEM PUBLIC
     "${THIRD_PARTY_DIR}/ufbx"
 )
 target_compile_definitions(third_party_parsers
-    PUBLIC
-        BASISD_SUPPORT_KTX2=1
-        BASISD_SUPPORT_KTX2_ZSTD=1
+    PUBLIC BASISD_SUPPORT_KTX2=1 BASISD_SUPPORT_KTX2_ZSTD=1
 )
 if(WIN32)
     target_compile_definitions(third_party_parsers PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
-if(MSVC)
-    target_compile_options(third_party_parsers PRIVATE /W0 /EHsc)
-else()
-    target_compile_options(third_party_parsers PRIVATE -w)
-endif()
+pbrt_silence_third_party_targets(TARGETS third_party_parsers MSVC_EXTRA_OPTIONS /EHsc)
 
-set(DRACO_TESTS OFF CACHE BOOL "" FORCE)
-set(DRACO_UNITY_PLUGIN OFF CACHE BOOL "" FORCE)
-set(DRACO_MAYA_PLUGIN OFF CACHE BOOL "" FORCE)
-set(DRACO_WASM OFF CACHE BOOL "" FORCE)
-set(DRACO_JS_GLUE OFF CACHE BOOL "" FORCE)
-set(DRACO_TRANSCODER_SUPPORTED OFF CACHE BOOL "" FORCE)
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
-add_subdirectory("${THIRD_PARTY_DIR}/draco" "${CMAKE_BINARY_DIR}/_deps/draco" EXCLUDE_FROM_ALL)
-foreach(_draco_tgt IN ITEMS
+pbrt_add_third_party_subdir(draco
+    OPTIONS_OFF
+        DRACO_TESTS DRACO_UNITY_PLUGIN DRACO_MAYA_PLUGIN DRACO_WASM
+        DRACO_JS_GLUE DRACO_TRANSCODER_SUPPORTED BUILD_SHARED_LIBS
+    SILENCE_TARGETS
         draco draco_static draco_attributes draco_compression_attributes_dec
         draco_compression_attributes_enc draco_compression_attributes_pred_schemes_dec
         draco_compression_attributes_pred_schemes_enc draco_compression_bit_coders
@@ -159,111 +262,49 @@ foreach(_draco_tgt IN ITEMS
         draco_compression_point_cloud_dec draco_compression_point_cloud_enc
         draco_core draco_dec_config draco_enc_config draco_io draco_mesh
         draco_metadata draco_metadata_dec draco_metadata_enc draco_point_cloud
-        draco_points_common)
-    if(TARGET ${_draco_tgt})
-        if(MSVC)
-            target_compile_options(${_draco_tgt} PRIVATE /W0)
-        else()
-            target_compile_options(${_draco_tgt} PRIVATE -w)
-        endif()
-    endif()
-endforeach()
+        draco_points_common
+)
 
 set(LIGHTUSD_NATIVE_PRODUCT "next" CACHE STRING "" FORCE)
-set(LIGHTUSD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(LIGHTUSD_NEXT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(LIGHTUSD_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(LIGHTUSD_NEXT_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(LIGHTUSD_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-set(LIGHTUSD_NEXT_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-set(LIGHTUSD_HARDENING OFF CACHE BOOL "" FORCE)
-set(LIGHTUSD_WITH_USDOBJ OFF CACHE BOOL "" FORCE)
-set(LIGHTUSD_NEXT_USE_PCH ON CACHE BOOL "" FORCE)
-set(LIGHTUSD_CXX_EXCEPTIONS ON CACHE BOOL "" FORCE)
-set(LIGHTUSD_CXX_RTTI ON CACHE BOOL "" FORCE)
-add_subdirectory("${THIRD_PARTY_DIR}/lightusd" "${CMAKE_BINARY_DIR}/_deps/lightusd" EXCLUDE_FROM_ALL)
-foreach(_lusd_tgt IN ITEMS lightusd_next lightusd_core_c)
-    if(TARGET ${_lusd_tgt})
-        get_target_property(_lusd_opts ${_lusd_tgt} COMPILE_OPTIONS)
-        if(MSVC)
-            if(_lusd_opts)
-                list(REMOVE_ITEM _lusd_opts "/W4")
-                set_target_properties(${_lusd_tgt} PROPERTIES COMPILE_OPTIONS "${_lusd_opts}")
-            endif()
-            target_compile_options(${_lusd_tgt} PRIVATE /w /bigobj)
-        else()
-            if(_lusd_opts)
-                list(REMOVE_ITEM _lusd_opts "-Wall" "-Wextra" "-Wpedantic" "-Werror")
-                set_target_properties(${_lusd_tgt} PROPERTIES COMPILE_OPTIONS "${_lusd_opts}")
-            endif()
-            target_compile_options(${_lusd_tgt} PRIVATE -w)
-        endif()
-    endif()
-endforeach()
+pbrt_add_third_party_subdir(lightusd
+    OPTIONS_OFF
+        LIGHTUSD_BUILD_TESTS LIGHTUSD_NEXT_BUILD_TESTS LIGHTUSD_BUILD_EXAMPLES
+        LIGHTUSD_NEXT_BUILD_EXAMPLES LIGHTUSD_BUILD_TOOLS LIGHTUSD_NEXT_BUILD_TOOLS
+        LIGHTUSD_HARDENING LIGHTUSD_WITH_USDOBJ
+    OPTIONS_ON
+        LIGHTUSD_NEXT_USE_PCH LIGHTUSD_CXX_EXCEPTIONS LIGHTUSD_CXX_RTTI
+    SILENCE_TARGETS lightusd_next lightusd_core_c
+    STRIP_WARN_FLAGS
+    MSVC_EXTRA_OPTIONS /bigobj
+)
 
-# ---------------------------------------------------------------------------
-# OpenEXR v3.3.3 (OpenEXRCore + Imath + libdeflate) & OpenColorIO v2.4.2
-# ---------------------------------------------------------------------------
-set(IMATH_INSTALL OFF CACHE BOOL "" FORCE)
-set(IMATH_INSTALL_PKG_CONFIG OFF CACHE BOOL "" FORCE)
-set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
-add_subdirectory("${THIRD_PARTY_DIR}/imath" "${CMAKE_BINARY_DIR}/_deps/imath" EXCLUDE_FROM_ALL)
+pbrt_add_third_party_subdir(imath
+    OPTIONS_OFF IMATH_INSTALL IMATH_INSTALL_PKG_CONFIG BUILD_TESTING
+)
 
 set(FETCHCONTENT_SOURCE_DIR_IMATH "${THIRD_PARTY_DIR}/imath" CACHE PATH "" FORCE)
 set(FETCHCONTENT_SOURCE_DIR_DEFLATE "${THIRD_PARTY_DIR}/libdeflate" CACHE PATH "" FORCE)
-set(OPENEXR_FORCE_INTERNAL_DEFLATE ON CACHE BOOL "" FORCE)
-set(OPENEXR_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
-set(OPENEXR_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-set(OPENEXR_INSTALL OFF CACHE BOOL "" FORCE)
-set(OPENEXR_INSTALL_TOOLS OFF CACHE BOOL "" FORCE)
-set(OPENEXR_INSTALL_PKG_CONFIG OFF CACHE BOOL "" FORCE)
-set(OPENEXR_TEST_LIBRARIES OFF CACHE BOOL "" FORCE)
-set(OPENEXR_TEST_TOOLS OFF CACHE BOOL "" FORCE)
-set(OPENEXR_TEST_PYTHON OFF CACHE BOOL "" FORCE)
-add_subdirectory("${THIRD_PARTY_DIR}/openexr" "${CMAKE_BINARY_DIR}/_deps/openexr" EXCLUDE_FROM_ALL)
-foreach(_exr_tgt IN ITEMS Imath OpenEXRCore OpenEXR OpenEXRUtil IlmThread Iex)
-    if(TARGET ${_exr_tgt})
-        if(MSVC)
-            target_compile_options(${_exr_tgt} PRIVATE /w)
-            get_target_property(_exr_iface_opts ${_exr_tgt} INTERFACE_COMPILE_OPTIONS)
-            if(_exr_iface_opts)
-                list(REMOVE_ITEM _exr_iface_opts "/EHsc" "/MP")
-                set_target_properties(${_exr_tgt} PROPERTIES INTERFACE_COMPILE_OPTIONS "${_exr_iface_opts}")
-            endif()
-        else()
-            target_compile_options(${_exr_tgt} PRIVATE -w)
-        endif()
-    endif()
-endforeach()
+pbrt_add_third_party_subdir(openexr
+    OPTIONS_ON OPENEXR_FORCE_INTERNAL_DEFLATE
+    OPTIONS_OFF
+        OPENEXR_BUILD_TOOLS OPENEXR_BUILD_EXAMPLES OPENEXR_INSTALL
+        OPENEXR_INSTALL_TOOLS OPENEXR_INSTALL_PKG_CONFIG
+        OPENEXR_TEST_LIBRARIES OPENEXR_TEST_TOOLS OPENEXR_TEST_PYTHON
+    SILENCE_TARGETS Imath OpenEXRCore OpenEXR OpenEXRUtil IlmThread Iex
+    STRIP_MSVC_IFACE_FLAGS
+)
 
-# ---------------------------------------------------------------------------
-# c-blosc v1.21.7 (static; BloscLZ + LZ4 + Zlib, Zstd off to avoid basisu symbol clash)
-# ---------------------------------------------------------------------------
-set(BUILD_STATIC ON CACHE BOOL "" FORCE)
-set(BUILD_SHARED OFF CACHE BOOL "" FORCE)
-set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
-set(BUILD_FUZZERS OFF CACHE BOOL "" FORCE)
-set(BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
-set(BLOSC_INSTALL OFF CACHE BOOL "" FORCE)
-set(DEACTIVATE_SNAPPY ON CACHE BOOL "" FORCE)
-set(DEACTIVATE_ZSTD ON CACHE BOOL "" FORCE)
-set(PREFER_EXTERNAL_LZ4 OFF CACHE BOOL "" FORCE)
-set(PREFER_EXTERNAL_ZLIB OFF CACHE BOOL "" FORCE)
-add_subdirectory("${THIRD_PARTY_DIR}/c-blosc" "${CMAKE_BINARY_DIR}/_deps/c-blosc" EXCLUDE_FROM_ALL)
-if(TARGET blosc_static)
-    if(MSVC)
-        target_compile_options(blosc_static PRIVATE /w)
-    else()
-        target_compile_options(blosc_static PRIVATE -w)
-    endif()
-    set_target_properties(blosc_static PROPERTIES
-        INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:blosc_static,INTERFACE_INCLUDE_DIRECTORIES>"
-    )
-endif()
+# c-blosc v1.21.7 (Zstd off to avoid basisu symbol clash)
+pbrt_add_third_party_subdir(c-blosc
+    OPTIONS_ON BUILD_STATIC DEACTIVATE_SNAPPY DEACTIVATE_ZSTD
+    OPTIONS_OFF
+        BUILD_SHARED BUILD_TESTS BUILD_FUZZERS BUILD_BENCHMARKS
+        BLOSC_INSTALL PREFER_EXTERNAL_LZ4 PREFER_EXTERNAL_ZLIB
+    SILENCE_TARGETS blosc_static
+    SYSTEM_INCLUDES
+)
 
-# ---------------------------------------------------------------------------
-# libtiff v4.7.2 (static; reuse c-blosc's bundled zlib-1.3.1 for Deflate)
-# ---------------------------------------------------------------------------
+# libtiff v4.7.2 (reuse c-blosc's bundled zlib-1.3.1 for Deflate)
 if(NOT TARGET ZLIB::ZLIB)
     add_library(pbrt_bundled_zlib INTERFACE)
     target_include_directories(pbrt_bundled_zlib SYSTEM INTERFACE
@@ -274,129 +315,55 @@ if(NOT TARGET ZLIB::ZLIB)
 endif()
 set(ZLIB_INCLUDE_DIR "${THIRD_PARTY_DIR}/c-blosc/internal-complibs/zlib-1.3.1" CACHE PATH "" FORCE)
 set(ZLIB_LIBRARY "blosc_static" CACHE STRING "" FORCE)
-set(tiff-static ON CACHE BOOL "" FORCE)
-set(tiff-tools OFF CACHE BOOL "" FORCE)
-set(tiff-tests OFF CACHE BOOL "" FORCE)
-set(tiff-contrib OFF CACHE BOOL "" FORCE)
-set(tiff-docs OFF CACHE BOOL "" FORCE)
-set(tiff-install OFF CACHE BOOL "" FORCE)
-set(tiff-cxx OFF CACHE BOOL "" FORCE)
-set(tiff-opengl OFF CACHE BOOL "" FORCE)
-set(zlib ON CACHE BOOL "" FORCE)
-set(libdeflate OFF CACHE BOOL "" FORCE)
-set(pixarlog OFF CACHE BOOL "" FORCE)
-set(jpeg OFF CACHE BOOL "" FORCE)
-set(old-jpeg OFF CACHE BOOL "" FORCE)
-set(jpeg12 OFF CACHE BOOL "" FORCE)
-set(jbig OFF CACHE BOOL "" FORCE)
-set(lerc OFF CACHE BOOL "" FORCE)
-set(lzma OFF CACHE BOOL "" FORCE)
-set(zstd OFF CACHE BOOL "" FORCE)
-set(webp OFF CACHE BOOL "" FORCE)
 if(MSVC)
     set(C_FLAG_W3 FALSE CACHE INTERNAL "" FORCE)
 endif()
-add_subdirectory("${THIRD_PARTY_DIR}/libtiff" "${CMAKE_BINARY_DIR}/_deps/libtiff" EXCLUDE_FROM_ALL)
-foreach(_tiff_tgt IN ITEMS tiff tiff_port)
-    if(TARGET ${_tiff_tgt})
-        get_target_property(_tiff_type ${_tiff_tgt} TYPE)
-        if(NOT _tiff_type STREQUAL "INTERFACE_LIBRARY")
-            if(MSVC)
-                target_compile_options(${_tiff_tgt} PRIVATE /w)
-            else()
-                target_compile_options(${_tiff_tgt} PRIVATE -w)
-            endif()
-        endif()
-    endif()
-endforeach()
-if(TARGET tiff)
-    set_target_properties(tiff PROPERTIES
-        INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:tiff,INTERFACE_INCLUDE_DIRECTORIES>"
-    )
-endif()
+pbrt_add_third_party_subdir(libtiff
+    OPTIONS_ON tiff-static zlib
+    OPTIONS_OFF
+        tiff-tools tiff-tests tiff-contrib tiff-docs tiff-install tiff-cxx tiff-opengl
+        libdeflate pixarlog jpeg old-jpeg jpeg12 jbig lerc lzma zstd webp
+    SILENCE_TARGETS tiff tiff_port
+    SYSTEM_INCLUDES
+)
 
 set(_unix_rpath_dirs "")
-if(WIN32)
-    add_library(ocio SHARED IMPORTED)
-    set_target_properties(ocio PROPERTIES
-        IMPORTED_IMPLIB "${THIRD_PARTY_DIR}/ocio/lib/OpenColorIO.lib"
-        IMPORTED_LOCATION "${THIRD_PARTY_DIR}/ocio/bin/OpenColorIO_2_4.dll"
-        INTERFACE_INCLUDE_DIRECTORIES "${THIRD_PARTY_DIR}/ocio/include"
-    )
-
-    add_library(embree4 SHARED IMPORTED)
-    set_target_properties(embree4 PROPERTIES
-        IMPORTED_IMPLIB "${THIRD_PARTY_DIR}/embree/lib/embree4.lib"
-        IMPORTED_LOCATION "${THIRD_PARTY_DIR}/embree/bin/embree4.dll"
-        INTERFACE_INCLUDE_DIRECTORIES "${THIRD_PARTY_DIR}/embree/include"
-    )
-
-    add_library(oidn SHARED IMPORTED)
-    set_target_properties(oidn PROPERTIES
-        IMPORTED_IMPLIB "${THIRD_PARTY_DIR}/oidn/lib/OpenImageDenoise.lib"
-        IMPORTED_LOCATION "${THIRD_PARTY_DIR}/oidn/bin/OpenImageDenoise.dll"
-        INTERFACE_INCLUDE_DIRECTORIES "${THIRD_PARTY_DIR}/oidn/include"
-    )
-else()
+if(NOT WIN32)
     file(GLOB _tp_unix_lib_dirs
         "${THIRD_PARTY_DIR}/*/lib"
         "${THIRD_PARTY_DIR}/*/lib64"
     )
+endif()
 
-    find_library(OCIO_LIBRARY
-        NAMES OpenColorIO libOpenColorIO.so libOpenColorIO.so.2.4
-        HINTS "${THIRD_PARTY_DIR}/ocio/lib" "${THIRD_PARTY_DIR}/ocio/lib64" ${_tp_unix_lib_dirs}
-    )
-    find_path(OCIO_INCLUDE_DIR
-        NAMES OpenColorIO/OpenColorIO.h
-        HINTS "${THIRD_PARTY_DIR}/ocio/include"
-    )
-    if(NOT OCIO_LIBRARY)
-        message(FATAL_ERROR "libOpenColorIO.so not found; run scripts/fetch_deps.py or install OpenColorIO")
-    endif()
-    add_library(ocio SHARED IMPORTED)
-    set_target_properties(ocio PROPERTIES IMPORTED_LOCATION "${OCIO_LIBRARY}")
-    if(OCIO_INCLUDE_DIR)
-        set_target_properties(ocio PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${OCIO_INCLUDE_DIR}")
-    endif()
-    get_filename_component(_ocio_lib_dir "${OCIO_LIBRARY}" DIRECTORY)
+pbrt_import_prebuilt_shared(ocio
+    SUBDIR ocio
+    WIN_LIB OpenColorIO.lib
+    WIN_DLL OpenColorIO_2_4.dll
+    UNIX_NAMES OpenColorIO libOpenColorIO.so libOpenColorIO.so.2.4
+    UNIX_HEADER OpenColorIO/OpenColorIO.h
+    HINT_DESC "libOpenColorIO.so"
+    RPATH_OUT_VAR _ocio_lib_dir
+)
+pbrt_import_prebuilt_shared(embree4
+    SUBDIR embree
+    WIN_LIB embree4.lib
+    WIN_DLL embree4.dll
+    UNIX_NAMES embree4 libembree4.so
+    UNIX_HEADER embree4/rtcore.h
+    HINT_DESC "libembree4.so"
+    RPATH_OUT_VAR _embree_lib_dir
+)
+pbrt_import_prebuilt_shared(oidn
+    SUBDIR oidn
+    WIN_LIB OpenImageDenoise.lib
+    WIN_DLL OpenImageDenoise.dll
+    UNIX_NAMES OpenImageDenoise libOpenImageDenoise.so
+    UNIX_HEADER OpenImageDenoise/oidn.hpp
+    HINT_DESC "libOpenImageDenoise.so"
+    RPATH_OUT_VAR _oidn_lib_dir
+)
 
-    find_library(EMBREE4_LIBRARY
-        NAMES embree4 libembree4.so
-        HINTS "${THIRD_PARTY_DIR}/embree/lib" "${THIRD_PARTY_DIR}/embree/lib64" ${_tp_unix_lib_dirs}
-    )
-    find_path(EMBREE4_INCLUDE_DIR
-        NAMES embree4/rtcore.h
-        HINTS "${THIRD_PARTY_DIR}/embree/include"
-    )
-    if(NOT EMBREE4_LIBRARY)
-        message(FATAL_ERROR "libembree4.so not found; run scripts/fetch_deps.py or install Embree 4")
-    endif()
-    add_library(embree4 SHARED IMPORTED)
-    set_target_properties(embree4 PROPERTIES IMPORTED_LOCATION "${EMBREE4_LIBRARY}")
-    if(EMBREE4_INCLUDE_DIR)
-        set_target_properties(embree4 PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${EMBREE4_INCLUDE_DIR}")
-    endif()
-    get_filename_component(_embree_lib_dir "${EMBREE4_LIBRARY}" DIRECTORY)
-
-    find_library(OIDN_LIBRARY
-        NAMES OpenImageDenoise libOpenImageDenoise.so
-        HINTS "${THIRD_PARTY_DIR}/oidn/lib" "${THIRD_PARTY_DIR}/oidn/lib64" ${_tp_unix_lib_dirs}
-    )
-    find_path(OIDN_INCLUDE_DIR
-        NAMES OpenImageDenoise/oidn.hpp
-        HINTS "${THIRD_PARTY_DIR}/oidn/include"
-    )
-    if(NOT OIDN_LIBRARY)
-        message(FATAL_ERROR "libOpenImageDenoise.so not found; run scripts/fetch_deps.py or install OIDN 2.3")
-    endif()
-    add_library(oidn SHARED IMPORTED)
-    set_target_properties(oidn PROPERTIES IMPORTED_LOCATION "${OIDN_LIBRARY}")
-    if(OIDN_INCLUDE_DIR)
-        set_target_properties(oidn PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${OIDN_INCLUDE_DIR}")
-    endif()
-    get_filename_component(_oidn_lib_dir "${OIDN_LIBRARY}" DIRECTORY)
-
+if(NOT WIN32)
     # Order Embree before OIDN in RPATH so Embree's newer oneTBB is resolved first
     list(APPEND _unix_rpath_dirs "${_embree_lib_dir}" "${_oidn_lib_dir}" "${_ocio_lib_dir}")
     list(REMOVE_DUPLICATES _unix_rpath_dirs)
@@ -468,13 +435,6 @@ target_include_directories(pbrt_host SYSTEM PUBLIC
     "${THIRD_PARTY_DIR}/libtiff/libtiff"
     "${CMAKE_BINARY_DIR}/_deps/libtiff/libtiff"
 )
-if(WIN32)
-    target_compile_definitions(pbrt_host PRIVATE
-        NOMINMAX
-        WIN32_LEAN_AND_MEAN
-        _CRT_SECURE_NO_WARNINGS
-    )
-endif()
 target_link_libraries(pbrt_host
     PUBLIC
         embree4
@@ -492,9 +452,7 @@ target_link_libraries(pbrt_host
 if(UNIX)
     target_link_libraries(pbrt_host PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 endif()
-target_compile_options(pbrt_host PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:${PBRT_CXX_COMPILE_OPTIONS}>
-)
+pbrt_configure_target(pbrt_host CRT_NO_WARNINGS)
 
 # ---------------------------------------------------------------------------
 # Core Engine Library (GPU Wavefront Kernels, OptiX, OIDN, Preview)
@@ -663,14 +621,6 @@ endif()
 
 add_library(pbrt_core STATIC ${PBRT_CORE_SOURCES})
 
-if(WIN32)
-    target_compile_definitions(pbrt_core PRIVATE
-        NOMINMAX
-        WIN32_LEAN_AND_MEAN
-        _CRT_SECURE_NO_WARNINGS
-    )
-endif()
-
 target_link_libraries(pbrt_core PUBLIC
     pbrt_host
     oidn
@@ -690,10 +640,7 @@ if(PBRT_OPTIX_AVAILABLE)
     target_link_libraries(pbrt_core PUBLIC CUDA::cuda_driver)
 endif()
 
-target_compile_options(pbrt_core PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:${PBRT_CXX_COMPILE_OPTIONS}>
-    $<$<COMPILE_LANGUAGE:CUDA>:${PBRT_CUDA_COMPILE_OPTIONS}>
-)
+pbrt_configure_target(pbrt_core CUDA CRT_NO_WARNINGS)
 
 # ---------------------------------------------------------------------------
 # Main Executable
@@ -701,13 +648,8 @@ target_compile_options(pbrt_core PRIVATE
 add_executable(momonga
     src/main.cpp
 )
-if(WIN32)
-    target_compile_definitions(momonga PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-endif()
 target_link_libraries(momonga PRIVATE pbrt_core)
-target_compile_options(momonga PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:${PBRT_CXX_COMPILE_OPTIONS}>
-)
+pbrt_configure_target(momonga)
 
 # ---------------------------------------------------------------------------
 # Test Executables (Fast Host C++ Target + Complete CUDA/GPU Suite)
@@ -724,28 +666,14 @@ add_library(test_host_lib STATIC
     tests/test_p43_cli_viewport_host.cpp
 )
 target_include_directories(test_host_lib PUBLIC "${CMAKE_SOURCE_DIR}/tests")
-target_compile_definitions(test_host_lib PRIVATE
-    PBRT_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-)
-if(WIN32)
-    target_compile_definitions(test_host_lib PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-endif()
 target_link_libraries(test_host_lib PUBLIC pbrt_host)
-target_compile_options(test_host_lib PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:${PBRT_CXX_COMPILE_OPTIONS}>
-)
+pbrt_configure_target(test_host_lib PBRT_SOURCE_DIR)
 
 add_executable(test_host
     tests/test_host_main.cpp
 )
-target_compile_definitions(test_host PRIVATE PBRT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-if(WIN32)
-    target_compile_definitions(test_host PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-endif()
 target_link_libraries(test_host PRIVATE test_host_lib pbrt_host)
-target_compile_options(test_host PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:${PBRT_CXX_COMPILE_OPTIONS}>
-)
+pbrt_configure_target(test_host PBRT_SOURCE_DIR)
 
 add_executable(test_core
     tests/test_kernels.cu
@@ -754,15 +682,8 @@ add_executable(test_core
     tests/test_core_main.cpp
 )
 target_include_directories(test_core PRIVATE "${CMAKE_SOURCE_DIR}/tests")
-target_compile_definitions(test_core PRIVATE PBRT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-if(WIN32)
-    target_compile_definitions(test_core PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
-endif()
 target_link_libraries(test_core PRIVATE pbrt_core)
-target_compile_options(test_core PRIVATE
-    $<$<COMPILE_LANGUAGE:CXX>:${PBRT_CXX_COMPILE_OPTIONS}>
-    $<$<COMPILE_LANGUAGE:CUDA>:${PBRT_CUDA_COMPILE_OPTIONS}>
-)
+pbrt_configure_target(test_core CUDA PBRT_SOURCE_DIR)
 
 if(WIN32)
     file(GLOB EMBREE_DLLS "${THIRD_PARTY_DIR}/embree/bin/*.dll")

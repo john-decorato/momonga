@@ -7,207 +7,34 @@ import argparse
 import csv
 import io
 import json
-import math
 import re
 import shlex
-import shutil
 import statistics
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import _toolchain
+from _toolchain import (
+    demangle_short_name,
+    estimate_ampere_occupancy,
+    parse_launch_bounds_map,
+    parse_ptxas_log,
+)
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_BUILD_LOG = REPO_ROOT / "build" / "build.log"
-DEFAULT_RENDERER = REPO_ROOT / "build" / "momonga.exe"
-
-NCU_CANDIDATE = r"C:\Program Files\NVIDIA Corporation\Nsight Compute 2026.4.1\target\windows-desktop-win7-x64\ncu.exe"
-NSYS_CANDIDATE = r"C:\Program Files\NVIDIA Corporation\Nsight Systems 2026.5.2\target-windows-x64\nsys.exe"
-CUOBJDUMP_CANDIDATE = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin\cuobjdump.exe"
-
-
-def resolve_tool(candidate: str, name: str) -> str | None:
-    if Path(candidate).exists():
-        return candidate
-    return shutil.which(name)
-
-
-def demangle_short_name(symbol: str) -> str:
-    """Extract a readable short kernel name from Itanium C++ or MSVC mangled names or full signatures."""
-    s = symbol.strip()
-    if s.startswith("_Z"):
-        # Parse nested Itanium parts _ZN<len><name><len><name>...E
-        idx = 3 if s.startswith("_ZN") else 2
-        parts: list[str] = []
-        while idx < len(s):
-            if s[idx] == "E":
-                break
-            m = re.match(r"(\d+)", s[idx:])
-            if not m:
-                break
-            length = int(m.group(1))
-            idx += len(m.group(1))
-            part = s[idx : idx + length]
-            parts.append(part)
-            idx += length
-        if parts:
-            return "::".join(parts[-2:]) if len(parts) >= 2 else parts[-1]
-    # Unmangled signature e.g. void pbrt::kernels::EvalMatteKernel(...)
-    before_paren = s.split("(", 1)[0].strip()
-    tokens = before_paren.split()
-    return tokens[-1] if tokens else s
-
-
-def estimate_ampere_occupancy(regs: int) -> dict[str, Any]:
-    """Estimate sm_86 register-limited warp occupancy (48 max warps/SM, 65536 regs, 8-reg & 4-warp granularity)."""
-    if regs <= 0:
-        warps_per_sm = 48
-        regs_per_warp = 0
-    else:
-        alloc_unit = ((regs + 7) // 8) * 8
-        regs_per_warp = alloc_unit * 32
-        raw_warps = 65536 // regs_per_warp
-        warps_per_sm = min(48, (raw_warps // 4) * 4)
-    occ_pct = round(100.0 * warps_per_sm / 48.0, 1)
-    return {
-        "warps_per_sm": int(warps_per_sm),
-        "occupancy_pct": occ_pct,
-        "regs_per_warp": int(regs_per_warp),
-    }
-
-
-def parse_ptxas_log(log_path: Path) -> list[dict[str, Any]]:
-    if not log_path.exists():
-        return []
-    text = log_path.read_text(encoding="utf-8", errors="replace")
-    func_re = re.compile(r"Compiling entry function '([^']+)'")
-    used_re = re.compile(
-        r"Used\s+(\d+)\s+registers"
-        r"(?:.*?(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads)?"
-    )
-    stack_spill_re = re.compile(
-        r"(\d+)\s+bytes\s+stack\s+frame,\s+(\d+)\s+bytes\s+spill\s+stores,\s+(\d+)\s+bytes\s+spill\s+loads"
-    )
-    smem_re = re.compile(r"(\d+)\s+bytes\s+smem")
-    cmem_re = re.compile(r"(\d+)\s+bytes\s+cmem")
-
-    kernels: list[dict[str, Any]] = []
-    cur_func: str | None = None
-    pending_spills: tuple[int, int, int] | None = None
-
-    for line in text.splitlines():
-        m_fn = func_re.search(line)
-        if m_fn:
-            cur_func = m_fn.group(1)
-            pending_spills = None
-            continue
-
-        m_st = stack_spill_re.search(line)
-        if m_st:
-            pending_spills = (int(m_st.group(1)), int(m_st.group(2)), int(m_st.group(3)))
-
-        m_us = used_re.search(line)
-        if m_us and cur_func is not None:
-            regs = int(m_us.group(1))
-            if m_us.group(2) is not None and m_us.group(3) is not None:
-                spill_stores = int(m_us.group(2))
-                spill_loads = int(m_us.group(3))
-                stack_bytes = pending_spills[0] if pending_spills else 0
-            elif pending_spills is not None:
-                stack_bytes, spill_stores, spill_loads = pending_spills
-            else:
-                stack_bytes = spill_stores = spill_loads = 0
-
-            m_sm = smem_re.search(line)
-            m_cm = cmem_re.findall(line)
-            smem_bytes = int(m_sm.group(1)) if m_sm else 0
-            cmem_bytes = sum(int(x) for x in m_cm)
-
-            entry = {
-                "kernel": demangle_short_name(cur_func),
-                "symbol": cur_func,
-                "registers": regs,
-                "stack_bytes": stack_bytes,
-                "spill_stores": spill_stores,
-                "spill_loads": spill_loads,
-                "smem_bytes": smem_bytes,
-                "cmem_bytes": cmem_bytes,
-                **estimate_ampere_occupancy(regs),
-            }
-            kernels.append(entry)
-            pending_spills = None
-    return kernels
+DEFAULT_RENDERER = _toolchain.default_momonga_exe(REPO_ROOT)
 
 
 def parse_cuobjdump_fallback(exe_path: Path) -> list[dict[str, Any]]:
-    cuobj = resolve_tool(CUOBJDUMP_CANDIDATE, "cuobjdump")
-    if not cuobj or not exe_path.exists():
-        return []
-    proc = subprocess.run(
-        [cuobj, "-res-usage", str(exe_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    out = proc.stdout + "\n" + proc.stderr
-    fn_re = re.compile(r"^\s*Function\s+(\S+):\s*$")
-    reg_re = re.compile(r"REG:(\d+)")
-    stack_re = re.compile(r"STACK:(\d+)")
-    shared_re = re.compile(r"SHARED:(\d+)")
-    local_re = re.compile(r"LOCAL:(\d+)")
-    const_re = re.compile(r"CONSTANT\[\d+\]:(\d+)")
-
-    kernels: list[dict[str, Any]] = []
-    cur_sym: str | None = None
-    for line in out.splitlines():
-        m_fn = fn_re.match(line)
-        if m_fn:
-            cur_sym = m_fn.group(1)
-            continue
-        if cur_sym is not None and "REG:" in line:
-            regs = int(reg_re.search(line).group(1)) if reg_re.search(line) else 0
-            stack_b = int(stack_re.search(line).group(1)) if stack_re.search(line) else 0
-            smem_b = int(shared_re.search(line).group(1)) if shared_re.search(line) else 0
-            local_b = int(local_re.search(line).group(1)) if local_re.search(line) else 0
-            cmem_b = sum(int(x) for x in const_re.findall(line))
-            kernels.append(
-                {
-                    "kernel": demangle_short_name(cur_sym),
-                    "symbol": cur_sym,
-                    "registers": regs,
-                    "stack_bytes": stack_b,
-                    "spill_stores": local_b,
-                    "spill_loads": local_b,
-                    "smem_bytes": smem_b,
-                    "cmem_bytes": cmem_b,
-                    **estimate_ampere_occupancy(regs),
-                }
-            )
-            cur_sym = None
+    kernels, _err = _toolchain.parse_cuobjdump(exe_path)
     return kernels
-
-
-def parse_launch_bounds_map(root: Path) -> dict[str, tuple[int, int, int]]:
-    """Map kernel short name -> (threads_per_block, min_blocks_per_sm, sm86_max_regs_per_thread)."""
-    lb_re = re.compile(
-        r"__global__\s+__launch_bounds__\s*\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\)\s*void\s+([A-Za-z_][A-Za-z0-9_]*)"
-    )
-    out: dict[str, tuple[int, int, int]] = {}
-    gpu_dir = root / "src" / "gpu"
-    if not gpu_dir.exists():
-        return out
-    for p in sorted(gpu_dir.rglob("*.cu")):
-        txt = p.read_text(encoding="utf-8", errors="replace")
-        for m in lb_re.finditer(txt):
-            tpb = int(m.group(1))
-            min_blks = int(m.group(2)) if m.group(2) else 1
-            kname = m.group(3)
-            warps = max(1, ((tpb + 31) // 32) * min_blks)
-            regs_per_warp = 65536 // warps
-            max_regs = min(255, ((regs_per_warp // 32) // 8) * 8)
-            out[kname] = (tpb, min_blks, max_regs)
-    return out
 
 
 def cmd_ptxas(args: argparse.Namespace) -> dict[str, Any]:
@@ -508,7 +335,7 @@ def cmd_bench(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_ncu(args: argparse.Namespace) -> dict[str, Any]:
-    ncu = resolve_tool(NCU_CANDIDATE, "ncu")
+    ncu = _toolchain.find_ncu()
     if not ncu:
         return {"ok": False, "error": "ncu.exe not found."}
     exe = Path(args.exe)
@@ -595,7 +422,7 @@ def cmd_ncu(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_nsys(args: argparse.Namespace) -> dict[str, Any]:
-    nsys = resolve_tool(NSYS_CANDIDATE, "nsys")
+    nsys = _toolchain.find_nsys()
     if not nsys:
         return {"ok": False, "error": "nsys.exe not found."}
     exe = Path(args.exe)

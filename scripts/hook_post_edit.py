@@ -8,7 +8,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-CLANG_FORMAT = r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang-format.exe"
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import _toolchain
+
 TARGET_EXTS = {".h", ".hpp", ".cpp", ".cuh", ".cu"}
 
 
@@ -45,9 +49,10 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     messages: list[str] = []
 
-    if Path(CLANG_FORMAT).exists():
+    clang_format = _toolchain.find_clang_format()
+    if clang_format:
         cf = subprocess.run(
-            [CLANG_FORMAT, "-i", str(file_path)],
+            [clang_format, "-i", str(file_path)],
             capture_output=True,
             text=True,
             check=False,

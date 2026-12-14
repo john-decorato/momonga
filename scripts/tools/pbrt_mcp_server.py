@@ -12,6 +12,11 @@ import sys
 from pathlib import Path
 from typing import Any
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import _toolchain
+
 
 WORKSPACE_ROOT = Path(
     os.environ.get("PBRT_WORKSPACE_ROOT") or Path(__file__).resolve().parents[2]
@@ -20,10 +25,6 @@ TOOLS_DIR = Path(__file__).resolve().parent
 RENDER_INSPECTOR = TOOLS_DIR / "render_inspector.py"
 GPU_PROFILER = TOOLS_DIR / "gpu_profiler.py"
 PYTHON_EXE = sys.executable
-
-VCVARS64 = r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
-CUDA_BIN = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin"
-NINJA_DIR = r"C:\Program Files\Microsoft Visual Studio\18\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja"
 
 SKIP_DIRS = {".git", "build", "build-relwithdebinfo", "third_party", "out", "__pycache__"}
 
@@ -257,11 +258,9 @@ def tool_build_and_test(args: dict[str, Any]) -> dict[str, Any]:
     if clean_log and build_log.exists():
         build_log.unlink()
 
-    build_cmd = (
-        f'set "PATH={CUDA_BIN};{NINJA_DIR};%PATH%" && '
-        f'call "{VCVARS64}" > nul && '
-        f'cd /d "{WORKSPACE_ROOT}" && '
-        f'cmake --build build > build\\build.log 2>&1'
+    log_rel = "build\\build.log" if os.name == "nt" else "build/build.log"
+    build_cmd = _toolchain.msvc_shell_command(
+        WORKSPACE_ROOT, f"cmake --build build > {log_rel} 2>&1"
     )
     b_proc = subprocess.run(
         build_cmd,
@@ -322,7 +321,7 @@ def tool_build_and_test(args: dict[str, Any]) -> dict[str, Any]:
                     str(build_log),
                     "--require-ptxas",
                     "--ptxas-exe",
-                    str(WORKSPACE_ROOT / "build" / "momonga.exe"),
+                    str(_toolchain.default_momonga_exe(WORKSPACE_ROOT)),
                 ],
                 cwd=str(WORKSPACE_ROOT),
                 capture_output=True,

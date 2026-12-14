@@ -14,26 +14,13 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-CLANG_TIDY = r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\Llvm\x64\bin\clang-tidy.exe"
-VCVARS64 = r"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import _toolchain
+
 LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
 CACHE_VERSION = 1
-
-
-def load_msvc_env() -> dict[str, str]:
-    proc = subprocess.run(
-        f'call "{VCVARS64}" > nul && set',
-        shell=True,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"vcvars64.bat failed ({proc.returncode})")
-    env = dict(line.split("=", 1) for line in proc.stdout.splitlines() if "=" in line)
-    if not any(k.upper() == "INCLUDE" for k in env):
-        raise RuntimeError("vcvars64.bat did not set INCLUDE")
-    return env
 
 
 def _sha256_file(path: Path, memo: dict[Path, str]) -> str:
@@ -161,11 +148,15 @@ def main() -> int:
     cached_count = len(files) - len(to_run)
     failures: list[tuple[Path, int, str]] = []
     if to_run:
-        env = load_msvc_env()
+        clang_tidy = _toolchain.find_clang_tidy()
+        if not clang_tidy:
+            print("ERROR: clang-tidy not found", file=sys.stderr)
+            return 1
+        env = _toolchain.load_msvc_env()
 
         def check_one(p: Path) -> tuple[Path, int, str]:
             cmd = [
-                CLANG_TIDY,
+                clang_tidy,
                 "-p",
                 str(build_dir),
                 "--quiet",
