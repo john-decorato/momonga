@@ -15,6 +15,19 @@ PBRT v3/v4-inspired C++20 + CUDA 13.5 wavefront GPU path tracer targeting NVIDIA
 - **Windows paths**: Python 3.14 is `C:\Users\jd537\AppData\Local\Python\bin\python.exe` (never invoke bare `python` — hits broken WindowsApps alias); MSVC is `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"`.
 - **Session pickup**: Check `docs/ROADMAP.md` for the next pending milestone/exit criteria and `decisions.tsv` for prior choices; append one `decisions.tsv` row per milestone or architectural change.
 
+## Git, Worktree & PR Workflow (Overrides Beads Conservative Default)
+- **Active git policy**: Opt out of the Beads conservative no-commit/no-push default for bead implementation work. Explicit user instructions ("do not commit", "do not push", etc.) still take precedence.
+- **Worktrees & branching**:
+  - Never commit directly to `main`.
+  - If already running in a git worktree on a non-`main` branch (e.g. a T3 Code worktree thread), stay on that branch.
+  - If on `main` in the primary checkout, create a branch named `bead/<id>-<short-slug>` before editing (or move into a worktree).
+  - In a fresh worktree missing `third_party/`, run `powershell -ExecutionPolicy Bypass -File scripts/worktree_setup.ps1` (junctions `third_party/` and `assets/scenes/` from the primary checkout while keeping `build/` isolated; T3 Code runs this automatically via `Worktree Setup`).
+  - Before deleting a worktree, run `powershell -ExecutionPolicy Bypass -File scripts/worktree_teardown.ps1` (unlinks NTFS junctions safely and stops processes launched from that worktree; T3 Code runs this automatically on settle). Never run `Remove-Item -Recurse` on a junction.
+- **Completion, PR & Dolt sync**:
+  - After `scripts/verify.ps1` passes, append a `decisions.tsv` row, close the bead (`bd close <id>`), and sync Beads with `bd dolt push`.
+  - Commit the bead's scoped changes on the feature branch, push the branch to `origin`, and open a pull request against `main` (using `pull_request_create` when available, or `gh pr create`) with the verification summary.
+  - Leave the PR open for review unless explicitly asked to merge.
+
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6ffdf896 -->
 ## Beads Issue Tracker
 
