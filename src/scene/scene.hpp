@@ -25,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace pbrt {
@@ -118,6 +119,19 @@ struct HostGroupInstance {
     std::vector<Mat4f> keyTransforms;
 };
 
+namespace detail {
+
+template <typename T>
+inline void SetPaddedEntry(std::vector<T>& vec, uint32_t idx, const std::type_identity_t<T>& val,
+                           const std::type_identity_t<T>& fillVal = T{}) {
+    if (vec.size() <= idx) {
+        vec.resize(static_cast<size_t>(idx) + 1u, fillVal);
+    }
+    vec[idx] = val;
+}
+
+} // namespace detail
+
 struct SceneData {
     std::string name;
     HostTriangleMesh mesh;
@@ -189,87 +203,51 @@ struct SceneData {
     std::vector<std::string> materialNames;
 
     void SetObjectVisibilityMask(uint32_t objId, uint8_t mask) {
-        if (objectVisMasks.size() <= objId) {
-            objectVisMasks.resize(static_cast<size_t>(objId) + 1u, kVisAll);
-        }
-        objectVisMasks[objId] = mask;
+        detail::SetPaddedEntry(objectVisMasks, objId, mask, kVisAll);
     }
 
     void SetAreaLightVisibilityMask(uint32_t lightIdx, uint8_t mask) {
-        if (areaLightVisMasks.size() <= lightIdx) {
-            areaLightVisMasks.resize(static_cast<size_t>(lightIdx) + 1u, kVisAll);
-        }
-        areaLightVisMasks[lightIdx] = mask;
+        detail::SetPaddedEntry(areaLightVisMasks, lightIdx, mask, kVisAll);
     }
 
     void SetPunctualLightVisibilityMask(uint32_t punctualIdx, uint8_t mask) {
-        if (punctualLightVisMasks.size() <= punctualIdx) {
-            punctualLightVisMasks.resize(static_cast<size_t>(punctualIdx) + 1u, kVisAll);
-        }
-        punctualLightVisMasks[punctualIdx] = mask;
+        detail::SetPaddedEntry(punctualLightVisMasks, punctualIdx, mask, kVisAll);
     }
 
     void SetInfiniteLightVisibilityMask(uint32_t infIdx, uint8_t mask) {
-        if (infiniteLightVisMasks.size() <= infIdx) {
-            infiniteLightVisMasks.resize(static_cast<size_t>(infIdx) + 1u, kVisAll);
-        }
-        infiniteLightVisMasks[infIdx] = mask;
+        detail::SetPaddedEntry(infiniteLightVisMasks, infIdx, mask, kVisAll);
     }
 
     void SetObjectLightLinkBits(uint32_t objId, uint64_t bits) {
-        if (objectLightLinkBits.size() <= objId) {
-            objectLightLinkBits.resize(static_cast<size_t>(objId) + 1u, kDefaultLinkBit);
-        }
-        objectLightLinkBits[objId] = bits;
+        detail::SetPaddedEntry(objectLightLinkBits, objId, bits, kDefaultLinkBit);
     }
 
     void SetObjectShadowLinkBits(uint32_t objId, uint64_t bits) {
-        if (objectShadowLinkBits.size() <= objId) {
-            objectShadowLinkBits.resize(static_cast<size_t>(objId) + 1u, kDefaultLinkBit);
-        }
-        objectShadowLinkBits[objId] = bits;
+        detail::SetPaddedEntry(objectShadowLinkBits, objId, bits, kDefaultLinkBit);
     }
 
     void SetAreaLightLinkMask(uint32_t lightIdx, uint64_t mask) {
-        if (areaLightLinkMasks.size() <= lightIdx) {
-            areaLightLinkMasks.resize(static_cast<size_t>(lightIdx) + 1u, kDefaultLinkMask);
-        }
-        areaLightLinkMasks[lightIdx] = mask;
+        detail::SetPaddedEntry(areaLightLinkMasks, lightIdx, mask, kDefaultLinkMask);
     }
 
     void SetAreaLightShadowMask(uint32_t lightIdx, uint64_t mask) {
-        if (areaShadowLinkMasks.size() <= lightIdx) {
-            areaShadowLinkMasks.resize(static_cast<size_t>(lightIdx) + 1u, kDefaultLinkMask);
-        }
-        areaShadowLinkMasks[lightIdx] = mask;
+        detail::SetPaddedEntry(areaShadowLinkMasks, lightIdx, mask, kDefaultLinkMask);
     }
 
     void SetPunctualLightLinkMask(uint32_t punctualIdx, uint64_t mask) {
-        if (punctualLightLinkMasks.size() <= punctualIdx) {
-            punctualLightLinkMasks.resize(static_cast<size_t>(punctualIdx) + 1u, kDefaultLinkMask);
-        }
-        punctualLightLinkMasks[punctualIdx] = mask;
+        detail::SetPaddedEntry(punctualLightLinkMasks, punctualIdx, mask, kDefaultLinkMask);
     }
 
     void SetPunctualLightShadowMask(uint32_t punctualIdx, uint64_t mask) {
-        if (punctualShadowLinkMasks.size() <= punctualIdx) {
-            punctualShadowLinkMasks.resize(static_cast<size_t>(punctualIdx) + 1u, kDefaultLinkMask);
-        }
-        punctualShadowLinkMasks[punctualIdx] = mask;
+        detail::SetPaddedEntry(punctualShadowLinkMasks, punctualIdx, mask, kDefaultLinkMask);
     }
 
     void SetInfiniteLightLinkMask(uint32_t infIdx, uint64_t mask) {
-        if (infiniteLightLinkMasks.size() <= infIdx) {
-            infiniteLightLinkMasks.resize(static_cast<size_t>(infIdx) + 1u, kDefaultLinkMask);
-        }
-        infiniteLightLinkMasks[infIdx] = mask;
+        detail::SetPaddedEntry(infiniteLightLinkMasks, infIdx, mask, kDefaultLinkMask);
     }
 
     void SetInfiniteLightShadowMask(uint32_t infIdx, uint64_t mask) {
-        if (infiniteShadowLinkMasks.size() <= infIdx) {
-            infiniteShadowLinkMasks.resize(static_cast<size_t>(infIdx) + 1u, kDefaultLinkMask);
-        }
-        infiniteShadowLinkMasks[infIdx] = mask;
+        detail::SetPaddedEntry(infiniteShadowLinkMasks, infIdx, mask, kDefaultLinkMask);
     }
 
     uint8_t GetOrAddLightGroup(const std::string& groupName) {
@@ -289,38 +267,26 @@ struct SceneData {
     }
 
     void SetAreaLightGroup(uint32_t idx, uint8_t grp) {
-        if (areaLightGroups.size() <= idx) {
-            areaLightGroups.resize(static_cast<size_t>(idx) + 1u, 0u);
-        }
-        areaLightGroups[idx] = (grp < kMaxLightGroups) ? grp : 0u;
+        detail::SetPaddedEntry<uint8_t>(areaLightGroups, idx, (grp < kMaxLightGroups) ? grp : 0u,
+                                        0u);
     }
 
     void SetPunctualLightGroup(uint32_t idx, uint8_t grp) {
-        if (punctualLightGroups.size() <= idx) {
-            punctualLightGroups.resize(static_cast<size_t>(idx) + 1u, 0u);
-        }
-        punctualLightGroups[idx] = (grp < kMaxLightGroups) ? grp : 0u;
+        detail::SetPaddedEntry<uint8_t>(punctualLightGroups, idx,
+                                        (grp < kMaxLightGroups) ? grp : 0u, 0u);
     }
 
     void SetInfiniteLightGroup(uint32_t idx, uint8_t grp) {
-        if (infiniteLightGroups.size() <= idx) {
-            infiniteLightGroups.resize(static_cast<size_t>(idx) + 1u, 0u);
-        }
-        infiniteLightGroups[idx] = (grp < kMaxLightGroups) ? grp : 0u;
+        detail::SetPaddedEntry<uint8_t>(infiniteLightGroups, idx,
+                                        (grp < kMaxLightGroups) ? grp : 0u, 0u);
     }
 
     void SetObjectName(uint32_t objId, const std::string& objName) {
-        if (objectNames.size() <= objId) {
-            objectNames.resize(static_cast<size_t>(objId) + 1u);
-        }
-        objectNames[objId] = objName;
+        detail::SetPaddedEntry(objectNames, objId, objName);
     }
 
     void SetMaterialName(uint32_t matId, const std::string& matName) {
-        if (materialNames.size() <= matId) {
-            materialNames.resize(static_cast<size_t>(matId) + 1u);
-        }
-        materialNames[matId] = matName;
+        detail::SetPaddedEntry(materialNames, matId, matName);
     }
 
     uint32_t AddMaterial(const GpuMaterial& mat, const GpuMaterialExt* ext = nullptr,
@@ -497,23 +463,18 @@ struct SceneData {
         return false;
     }
 
-    bool HasProceduralDisplacement() const {
+    bool HasProceduralChannel(ProceduralChannel ch) const {
         for (const HostProceduralMaterialBinding& b : proceduralBindings) {
-            if (b.channelNode[static_cast<size_t>(ProceduralChannel::kDisplacement)] >= 0) {
-                return true;
-            }
+            if (b.channelNode[static_cast<size_t>(ch)] >= 0) return true;
         }
         return false;
     }
 
-    bool HasProceduralOpacity() const {
-        for (const HostProceduralMaterialBinding& b : proceduralBindings) {
-            if (b.channelNode[static_cast<size_t>(ProceduralChannel::kOpacity)] >= 0) {
-                return true;
-            }
-        }
-        return false;
+    bool HasProceduralDisplacement() const {
+        return HasProceduralChannel(ProceduralChannel::kDisplacement);
     }
+
+    bool HasProceduralOpacity() const { return HasProceduralChannel(ProceduralChannel::kOpacity); }
 
     bool HasRenderableContent() const {
         return !mesh.geom.empty() || !instances.empty() || !groupInstances.empty() ||
@@ -732,7 +693,12 @@ private:
     float probSunDisk_ = 0.0f;
     Bounds3f worldBounds_;
     void SetWorldBounds(const Bounds3f& bounds);
+    void SyncCWBVHWorldBounds(const SceneData& scene);
     void ClearMotionResources();
+    void ClearPhysicalSkyResources();
+    void FinalizeDerivedAfterAccel(const SceneData& scene,
+                                   const std::vector<HostInstanceDesc>& flatInstances);
+    void FinalizeFlatRefit(const SceneData& scene);
     void SyncLightBvh(const SceneData& scene, const std::vector<HostInstanceDesc>& flatInstances);
     void ExpandSceneAreaLights(const SceneData& scene,
                                const std::vector<HostInstanceDesc>& flatInstances,

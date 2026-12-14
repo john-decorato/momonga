@@ -26,6 +26,38 @@ GpuJointMatrix PackGpuJointMatrix(const Mat4f& m) {
     return gm;
 }
 
+Bounds3f ComputeExtraPrimitiveBounds(const SceneData& scene) {
+    Bounds3f extraBounds;
+    ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion, scene.spherePrims,
+                               scene.analyticPrims, scene.extraPrimTransforms,
+                               scene.extraPrimMotion, &extraBounds);
+    return extraBounds;
+}
+
+void ResolveMotionTimeRange(const SceneData& scene, float* outStart, float* outEnd) {
+    float tStart = scene.motionTimeStart;
+    float tEnd = scene.motionTimeEnd;
+    if (tEnd <= tStart) {
+        tStart = 0.0f;
+        tEnd = 1.0f;
+    }
+    *outStart = tStart;
+    *outEnd = tEnd;
+}
+
+template <typename T>
+bool HasNonDefault(const std::vector<T>& v, const std::type_identity_t<T>& defVal) {
+    for (const T& m : v) {
+        if (m != defVal) return true;
+    }
+    return false;
+}
+
+uint32_t HashCryptoName(const std::string& name) {
+    return CryptoHashToFloatBits(
+        CryptoMurmurHash3_32(name.data(), static_cast<uint32_t>(name.size()), 0u));
+}
+
 } // namespace
 
 SceneResource::SceneResource() = default;
@@ -40,13 +72,37 @@ void SceneResource::SetWorldBounds(const Bounds3f& bounds) {
               diag.z > 1e-6f ? (1.0f / diag.z) : 0.0f);
 }
 
+void SceneResource::SyncCWBVHWorldBounds(const SceneData& scene) {
+    accel_.SetExtraPrimitiveBounds(ComputeExtraPrimitiveBounds(scene));
+    SetWorldBounds(accel_.WorldBounds());
+}
+
 void SceneResource::ClearMotionResources() {
     hasGeomMotionBlur_ = false;
-    dMotionInstKeys_.Free();
-    dMotionInstKeyRanges_.Free();
-    dMotionTriKeyVerts_.Free();
-    dMotionTriKeyNormals_.Free();
-    dMotionResources_.Free();
+    FreeBuffers(dMotionInstKeys_, dMotionInstKeyRanges_, dMotionTriKeyVerts_, dMotionTriKeyNormals_,
+                dMotionResources_);
+}
+
+void SceneResource::ClearPhysicalSkyResources() {
+    usePhysicalSky_ = false;
+    hasSunDisk_ = false;
+    hasAerialPerspective_ = false;
+    sunDisk_ = GpuSunDisk{};
+    aerialPerspective_ = GpuAerialPerspective{};
+    FreeBuffers(dSunDisk_, dAerialPerspective_, dTransLut_, dMultiScatterLut_);
+}
+
+void SceneResource::FinalizeDerivedAfterAccel(const SceneData& scene,
+                                              const std::vector<HostInstanceDesc>& flatInstances) {
+    BuildSpecularPrims(scene, flatInstances);
+    UpdateLightCategoryProbs();
+    UploadPassResources(scene);
+}
+
+void SceneResource::FinalizeFlatRefit(const SceneData& scene) {
+    const std::vector<HostInstanceDesc> emptyInsts;
+    SyncLightBvh(scene, emptyInsts);
+    FinalizeDerivedAfterAccel(scene, emptyInsts);
 }
 
 void SceneResource::SyncLightBvh(const SceneData& scene,
@@ -65,22 +121,16 @@ void SceneResource::SyncLightBvh(const SceneData& scene,
 void SceneResource::UploadMotionResources(const SceneData& scene,
                                           const std::vector<HostInstanceDesc>& flatInstances,
                                           const InstanceKeyframesByTime& flatKeyTransforms) {
-    dMotionInstKeys_.Free();
-    dMotionInstKeyRanges_.Free();
-    dMotionTriKeyVerts_.Free();
-    dMotionTriKeyNormals_.Free();
-    dMotionResources_.Free();
+    FreeBuffers(dMotionInstKeys_, dMotionInstKeyRanges_, dMotionTriKeyVerts_, dMotionTriKeyNormals_,
+                dMotionResources_);
 
     if (!hasGeomMotionBlur_) {
         return;
     }
 
-    float tStart = scene.motionTimeStart;
-    float tEnd = scene.motionTimeEnd;
-    if (tEnd <= tStart) {
-        tStart = 0.0f;
-        tEnd = 1.0f;
-    }
+    float tStart = 0.0f;
+    float tEnd = 1.0f;
+    ResolveMotionTimeRange(scene, &tStart, &tEnd);
 
     GpuMotionResources desc{};
     desc.timeStart = tStart;
@@ -182,78 +232,40 @@ void SceneResource::UploadExtraPrimResources(const SceneData& scene, Bounds3f* o
         }
     };
     const bool hasObjVisTable = !scene.objectVisMasks.empty();
+    auto syncWithVis = [&](auto& dBuf, const auto& src, auto oidFn) {
+        if (!hasObjVisTable || src.empty()) {
+            dBuf.Sync(src);
+            return;
+        }
+        auto copy = src;
+        for (size_t i = 0u; i < copy.size(); ++i) {
+            bakeExtraVis(copy[i].flags, oidFn(copy[i], i));
+        }
+        dBuf.Upload(copy);
+    };
 
     curveCount_ = static_cast<uint32_t>(scene.curves.size());
-    if (curveCount_ > 0u) {
-        if (hasObjVisTable) {
-            std::vector<GpuCurve> curves = scene.curves;
-            for (size_t i = 0u; i < curves.size(); ++i) {
-                uint32_t extOid = (i < scene.curveExts.size()) ? scene.curveExts[i].objectId : 0u;
-                uint32_t oid = (extOid != 0u) ? extOid : (curves[i].matId + 1u);
-                bakeExtraVis(curves[i].flags, oid);
-            }
-            dCurves_.Upload(curves);
-        } else {
-            dCurves_.Upload(scene.curves);
-        }
-    } else {
-        dCurves_.Free();
-    }
-    if (!scene.curveExts.empty()) {
-        dCurveExts_.Upload(scene.curveExts);
-    } else {
-        dCurveExts_.Free();
-    }
-    if (!scene.curveMotion.empty()) {
-        dCurveMotion_.Upload(scene.curveMotion);
-    } else {
-        dCurveMotion_.Free();
-    }
+    syncWithVis(dCurves_, scene.curves, [&](const GpuCurve& c, size_t i) {
+        uint32_t extOid = (i < scene.curveExts.size()) ? scene.curveExts[i].objectId : 0u;
+        return (extOid != 0u) ? extOid : (c.matId + 1u);
+    });
+    dCurveExts_.Sync(scene.curveExts);
+    dCurveMotion_.Sync(scene.curveMotion);
+
     spherePrimCount_ = static_cast<uint32_t>(scene.spherePrims.size());
-    if (spherePrimCount_ > 0u) {
-        if (hasObjVisTable) {
-            std::vector<GpuSpherePrim> spheres = scene.spherePrims;
-            for (GpuSpherePrim& sp : spheres) {
-                bakeExtraVis(sp.flags, sp.matId + 1u);
-            }
-            dSpherePrims_.Upload(spheres);
-        } else {
-            dSpherePrims_.Upload(scene.spherePrims);
-        }
-    } else {
-        dSpherePrims_.Free();
-    }
+    syncWithVis(dSpherePrims_, scene.spherePrims,
+                [](const GpuSpherePrim& sp, size_t) { return sp.matId + 1u; });
+
     analyticPrimCount_ = static_cast<uint32_t>(scene.analyticPrims.size());
-    if (analyticPrimCount_ > 0u) {
-        if (hasObjVisTable) {
-            std::vector<GpuAnalyticPrim> analytics = scene.analyticPrims;
-            for (GpuAnalyticPrim& ap : analytics) {
-                uint32_t oid = (ap.objectId != 0u) ? ap.objectId : (ap.matId + 1u);
-                bakeExtraVis(ap.flags, oid);
-            }
-            dAnalyticPrims_.Upload(analytics);
-        } else {
-            dAnalyticPrims_.Upload(scene.analyticPrims);
-        }
-    } else {
-        dAnalyticPrims_.Free();
-    }
-    if (!scene.extraPrimTransforms.empty()) {
-        dExtraPrimTransforms_.Upload(scene.extraPrimTransforms);
-    } else {
-        dExtraPrimTransforms_.Free();
-    }
-    if (!scene.extraPrimMotion.empty()) {
-        dExtraPrimMotion_.Upload(scene.extraPrimMotion);
-    } else {
-        dExtraPrimMotion_.Free();
-    }
+    syncWithVis(dAnalyticPrims_, scene.analyticPrims, [](const GpuAnalyticPrim& ap, size_t) {
+        return (ap.objectId != 0u) ? ap.objectId : (ap.matId + 1u);
+    });
+    dExtraPrimTransforms_.Sync(scene.extraPrimTransforms);
+    dExtraPrimMotion_.Sync(scene.extraPrimMotion);
 
     const bool anyExtra = (curveCount_ > 0u || spherePrimCount_ > 0u || analyticPrimCount_ > 0u);
     if (!anyExtra) {
-        dExtraPrimBvhNodes_.Free();
-        dExtraPrimBvhRefs_.Free();
-        dExtraPrimResources_.Free();
+        FreeBuffers(dExtraPrimBvhNodes_, dExtraPrimBvhRefs_, dExtraPrimResources_);
         hasExtraPrimResources_ = false;
         return;
     }
@@ -265,16 +277,12 @@ void SceneResource::UploadExtraPrimResources(const SceneData& scene, Bounds3f* o
         dExtraPrimBvhNodes_.Upload(bvhNodes);
         dExtraPrimBvhRefs_.Upload(bvhRefs);
     } else {
-        dExtraPrimBvhNodes_.Free();
-        dExtraPrimBvhRefs_.Free();
+        FreeBuffers(dExtraPrimBvhNodes_, dExtraPrimBvhRefs_);
     }
 
-    float tStart = scene.motionTimeStart;
-    float tEnd = scene.motionTimeEnd;
-    if (tEnd <= tStart) {
-        tStart = 0.0f;
-        tEnd = 1.0f;
-    }
+    float tStart = 0.0f;
+    float tEnd = 1.0f;
+    ResolveMotionTimeRange(scene, &tStart, &tEnd);
 
     GpuExtraPrimResources desc{};
     desc.bvhNodes = dExtraPrimBvhNodes_.Data();
@@ -309,34 +317,31 @@ void SceneResource::UploadInstanceExtResources(const std::vector<HostInstanceDes
         if (inst.objectIdOverride != 0xFFFFFFFFu) anyObjIdOverride = true;
     }
     if (!anyMatOverride && !anyObjIdOverride) {
-        dInstanceMatOverrides_.Free();
-        dInstanceObjectIdOverrides_.Free();
-        dInstanceExtRes_.Free();
+        FreeBuffers(dInstanceMatOverrides_, dInstanceObjectIdOverrides_, dInstanceExtRes_);
         hasInstanceExtRes_ = false;
         return;
     }
     const size_t totalCanonical = flatInstances.size() + (hasStaticMesh ? 1u : 0u);
-    if (anyMatOverride) {
-        std::vector<uint32_t> matOv(totalCanonical, kNoMaterialOverride);
-        for (size_t i = 0u; i < flatInstances.size(); ++i) {
-            matOv[i] = flatInstances[i].materialOverride;
+    auto syncOverride = [&](bool active, DeviceBuffer<uint32_t>& buf, uint32_t defVal,
+                            auto getter) -> const uint32_t* {
+        if (!active) {
+            buf.Free();
+            return nullptr;
         }
-        dInstanceMatOverrides_.Upload(matOv);
-    } else {
-        dInstanceMatOverrides_.Free();
-    }
-    if (anyObjIdOverride) {
-        std::vector<uint32_t> objOv(totalCanonical, 0xFFFFFFFFu);
+        std::vector<uint32_t> vals(totalCanonical, defVal);
         for (size_t i = 0u; i < flatInstances.size(); ++i) {
-            objOv[i] = flatInstances[i].objectIdOverride;
+            vals[i] = getter(flatInstances[i]);
         }
-        dInstanceObjectIdOverrides_.Upload(objOv);
-    } else {
-        dInstanceObjectIdOverrides_.Free();
-    }
+        buf.Upload(vals);
+        return buf.Data();
+    };
     GpuInstanceExtResources desc{};
-    desc.matOverrides = anyMatOverride ? dInstanceMatOverrides_.Data() : nullptr;
-    desc.objectIdOverrides = anyObjIdOverride ? dInstanceObjectIdOverrides_.Data() : nullptr;
+    desc.matOverrides =
+        syncOverride(anyMatOverride, dInstanceMatOverrides_, kNoMaterialOverride,
+                     [](const HostInstanceDesc& inst) { return inst.materialOverride; });
+    desc.objectIdOverrides =
+        syncOverride(anyObjIdOverride, dInstanceObjectIdOverrides_, 0xFFFFFFFFu,
+                     [](const HostInstanceDesc& inst) { return inst.objectIdOverride; });
     desc.count = static_cast<uint32_t>(totalCanonical);
     dInstanceExtRes_.Upload(&desc, 1u);
     hasInstanceExtRes_ = true;
@@ -379,17 +384,11 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
     hasGeomMotionBlur_ =
         hasFlatKeyVerts || hasTriMotion || hasTriNormalMotion || hasInstMotion || hasBlasMotion;
 
-    auto hasNonDefaultU64 = [](const std::vector<uint64_t>& v, uint64_t defVal) {
-        for (uint64_t m : v) {
-            if (m != defVal) return true;
-        }
-        return false;
-    };
     const bool hasShadowLinksAccel =
-        hasNonDefaultU64(scene.objectShadowLinkBits, kDefaultLinkBit) ||
-        hasNonDefaultU64(scene.areaShadowLinkMasks, kDefaultLinkMask) ||
-        hasNonDefaultU64(scene.punctualShadowLinkMasks, kDefaultLinkMask) ||
-        hasNonDefaultU64(scene.infiniteShadowLinkMasks, kDefaultLinkMask);
+        HasNonDefault(scene.objectShadowLinkBits, kDefaultLinkBit) ||
+        HasNonDefault(scene.areaShadowLinkMasks, kDefaultLinkMask) ||
+        HasNonDefault(scene.punctualShadowLinkMasks, kDefaultLinkMask) ||
+        HasNonDefault(scene.infiniteShadowLinkMasks, kDefaultLinkMask);
 
     HostTriangleMesh patchedStaticMesh;
     std::vector<HostTriangleMesh> patchedBlasMeshes;
@@ -519,66 +518,51 @@ void SceneResource::RebuildAccel(const SceneData& scene, const std::string& bvhC
 
     if (tryOptix) {
         accel_.Clear();
-        if (optix_.Build(buildDesc)) {
-            lightBvh_.BuildAndUpload(std::move(expandedAreaLights), scene.punctualLights, texPtr);
-            usingOptix_ = true;
-            UploadMotionResources(scene, flatInstances, flatKeyTransforms);
-            UpdateInstanceLightOffsets(scene, flatInstances);
-            SetWorldBounds(optix_.WorldBounds());
-            if (hasProcRes_) {
-                hostProcRes_.triVertexExtra = optix_.Geometry().TriVertexExtraData();
-                std::vector<GpuProceduralResources> resVec(1u, hostProcRes_);
-                dProcRes_.Upload(resVec);
-            }
-            if (finalizeDerived) {
-                BuildSpecularPrims(scene, flatInstances);
-                UpdateLightCategoryProbs();
-                UploadPassResources(scene);
-            }
-            return;
-        }
+        usingOptix_ = optix_.Build(buildDesc);
     }
 
-    optix_.ClearSceneAccel();
-    SceneAccelBuildInputs fpInputs{};
-    fpInputs.accel = buildDesc;
-    fpInputs.areaLights = &expandedAreaLights;
-    fpInputs.punctualLights = &scene.punctualLights;
-    fpInputs.triKeyNormals = scene.triKeyNormals.empty() ? nullptr : &scene.triKeyNormals;
-    const uint64_t fp = ComputeSceneAccelFingerprint(fpInputs);
-    if (!bvhCachePath.empty() && !useGpuLbvh) {
-        auto t0 = std::chrono::high_resolution_clock::now();
-        if (LoadBVHCache(bvhCachePath, fp, &accel_, &lightBvh_)) {
-            auto t1 = std::chrono::high_resolution_clock::now();
-            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("[BVHCache] Loaded %s in %.2f ms\n", bvhCachePath.c_str(), ms);
-            loadedFromCache_ = true;
-        }
-    }
-
-    if (!loadedFromCache_) {
-        accel_.Build(buildDesc);
+    if (usingOptix_) {
         lightBvh_.BuildAndUpload(std::move(expandedAreaLights), scene.punctualLights, texPtr);
-        if (!bvhCachePath.empty() && accel_.HasValidHostMirror()) {
-            if (SaveBVHCache(bvhCachePath, fp, accel_, lightBvh_)) {
-                std::printf("[BVHCache] Saved %s\n", bvhCachePath.c_str());
+    } else {
+        optix_.ClearSceneAccel();
+        SceneAccelBuildInputs fpInputs{};
+        fpInputs.accel = buildDesc;
+        fpInputs.areaLights = &expandedAreaLights;
+        fpInputs.punctualLights = &scene.punctualLights;
+        fpInputs.triKeyNormals = scene.triKeyNormals.empty() ? nullptr : &scene.triKeyNormals;
+        const uint64_t fp = ComputeSceneAccelFingerprint(fpInputs);
+        if (!bvhCachePath.empty() && !useGpuLbvh) {
+            auto t0 = std::chrono::high_resolution_clock::now();
+            if (LoadBVHCache(bvhCachePath, fp, &accel_, &lightBvh_)) {
+                auto t1 = std::chrono::high_resolution_clock::now();
+                double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                std::printf("[BVHCache] Loaded %s in %.2f ms\n", bvhCachePath.c_str(), ms);
+                loadedFromCache_ = true;
             }
         }
+
+        if (!loadedFromCache_) {
+            accel_.Build(buildDesc);
+            lightBvh_.BuildAndUpload(std::move(expandedAreaLights), scene.punctualLights, texPtr);
+            if (!bvhCachePath.empty() && accel_.HasValidHostMirror()) {
+                if (SaveBVHCache(bvhCachePath, fp, accel_, lightBvh_)) {
+                    std::printf("[BVHCache] Saved %s\n", bvhCachePath.c_str());
+                }
+            }
+        }
+        accel_.SetExtraPrimitiveBounds(extraBounds);
     }
 
     UploadMotionResources(scene, flatInstances, flatKeyTransforms);
     UpdateInstanceLightOffsets(scene, flatInstances);
-    accel_.SetExtraPrimitiveBounds(extraBounds);
-    SetWorldBounds(accel_.WorldBounds());
+    SetWorldBounds(usingOptix_ ? optix_.WorldBounds() : accel_.WorldBounds());
     if (hasProcRes_) {
-        hostProcRes_.triVertexExtra = accel_.Geometry().TriVertexExtraData();
-        std::vector<GpuProceduralResources> resVec(1u, hostProcRes_);
-        dProcRes_.Upload(resVec);
+        hostProcRes_.triVertexExtra =
+            (usingOptix_ ? optix_.Geometry() : accel_.Geometry()).TriVertexExtraData();
+        dProcRes_.Upload(&hostProcRes_, 1u);
     }
     if (finalizeDerived) {
-        BuildSpecularPrims(scene, flatInstances);
-        UpdateLightCategoryProbs();
-        UploadPassResources(scene);
+        FinalizeDerivedAfterAccel(scene, flatInstances);
     }
 }
 
@@ -588,31 +572,22 @@ void SceneResource::RefitInstances(const SceneData& scene) {
     if (flatInstances.empty()) return;
     ClearMotionResources();
     UploadInstanceExtResources(flatInstances, !scene.mesh.geom.empty());
-    Bounds3f wb;
     if (usingOptix_) {
         if (!optix_.RefitTLAS(flatInstances)) {
             RebuildAccel(scene, "", RayTraceBackend::kOptiX);
             return;
         }
-        wb = optix_.WorldBounds();
+        SetWorldBounds(optix_.WorldBounds());
     } else {
         if (!accel_.RefitTLAS(flatInstances)) {
             RebuildAccel(scene, "", RayTraceBackend::kCWBVH8);
             return;
         }
-        Bounds3f extraBounds;
-        ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion,
-                                   scene.spherePrims, scene.analyticPrims,
-                                   scene.extraPrimTransforms, scene.extraPrimMotion, &extraBounds);
-        accel_.SetExtraPrimitiveBounds(extraBounds);
-        wb = accel_.WorldBounds();
+        SyncCWBVHWorldBounds(scene);
     }
-    SetWorldBounds(wb);
     SyncLightBvh(scene, flatInstances);
     UpdateInstanceLightOffsets(scene, flatInstances);
-    BuildSpecularPrims(scene, flatInstances);
-    UpdateLightCategoryProbs();
-    UploadPassResources(scene);
+    FinalizeDerivedAfterAccel(scene, flatInstances);
 }
 
 void SceneResource::RefitFlatMesh(const SceneData& scene) {
@@ -629,18 +604,9 @@ void SceneResource::RefitFlatMesh(const SceneData& scene) {
             RebuildAccel(scene, "", RayTraceBackend::kCWBVH8);
             return;
         }
-        Bounds3f extraBounds;
-        ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion,
-                                   scene.spherePrims, scene.analyticPrims,
-                                   scene.extraPrimTransforms, scene.extraPrimMotion, &extraBounds);
-        accel_.SetExtraPrimitiveBounds(extraBounds);
-        SetWorldBounds(accel_.WorldBounds());
+        SyncCWBVHWorldBounds(scene);
     }
-    std::vector<HostInstanceDesc> emptyInsts;
-    SyncLightBvh(scene, emptyInsts);
-    BuildSpecularPrims(scene, emptyInsts);
-    UpdateLightCategoryProbs();
-    UploadPassResources(scene);
+    FinalizeFlatRefit(scene);
 }
 
 void SceneResource::RefitFlatMeshGPU(const SceneData& scene, cudaStream_t stream) {
@@ -650,17 +616,8 @@ void SceneResource::RefitFlatMeshGPU(const SceneData& scene, cudaStream_t stream
         RebuildAccel(scene, "", RayTraceBackend::kCWBVH8, true);
         return;
     }
-    Bounds3f extraBounds;
-    ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion, scene.spherePrims,
-                               scene.analyticPrims, scene.extraPrimTransforms,
-                               scene.extraPrimMotion, &extraBounds);
-    accel_.SetExtraPrimitiveBounds(extraBounds);
-    SetWorldBounds(accel_.WorldBounds());
-    std::vector<HostInstanceDesc> emptyInsts;
-    SyncLightBvh(scene, emptyInsts);
-    BuildSpecularPrims(scene, emptyInsts);
-    UpdateLightCategoryProbs();
-    UploadPassResources(scene);
+    SyncCWBVHWorldBounds(scene);
+    FinalizeFlatRefit(scene);
 }
 
 void SceneResource::BuildFlatLBVHGPU(const SceneData& scene, cudaStream_t stream) {
@@ -672,9 +629,7 @@ void SceneResource::BuildFlatLBVHGPU(const SceneData& scene, cudaStream_t stream
     usingOptix_ = false;
     loadedFromCache_ = false;
     ClearMotionResources();
-    dInstanceMatOverrides_.Free();
-    dInstanceObjectIdOverrides_.Free();
-    dInstanceExtRes_.Free();
+    FreeBuffers(dInstanceMatOverrides_, dInstanceObjectIdOverrides_, dInstanceExtRes_);
     hasInstanceExtRes_ = false;
 
     accel_.BuildFlatLBVHGPU(scene.mesh, stream);
@@ -682,14 +637,12 @@ void SceneResource::BuildFlatLBVHGPU(const SceneData& scene, cudaStream_t stream
     UploadExtraPrimResources(scene, &extraBounds);
     accel_.SetExtraPrimitiveBounds(extraBounds);
     SetWorldBounds(accel_.WorldBounds());
-    std::vector<HostInstanceDesc> emptyInsts;
+    const std::vector<HostInstanceDesc> emptyInsts;
     std::vector<GpuAreaLight> expandedArea;
     ExpandSceneAreaLights(scene, emptyInsts, &expandedArea);
     const std::vector<HostTexture>* texPtr = scene.textures.empty() ? nullptr : &scene.textures;
     lightBvh_.BuildAndUpload(std::move(expandedArea), scene.punctualLights, texPtr);
-    BuildSpecularPrims(scene, emptyInsts);
-    UpdateLightCategoryProbs();
-    UploadPassResources(scene);
+    FinalizeDerivedAfterAccel(scene, emptyInsts);
 }
 
 void SceneResource::SyncTriShading(const SceneData& scene) {
@@ -858,6 +811,15 @@ AnimEvalDirtyFlags SceneResource::SkinAndRefitMeshGPU(SceneData& scene, float ti
         const uint32_t* dOrigToPerm = usingOptix_ ? nullptr : st.dOrigToPerm.Data();
         const bool useDqs = (scene.animation.skinningMode == SkinningMode::kDualQuaternion);
 
+        auto uploadSmallAsync = [&](auto& dst, const auto& src, uint32_t count) {
+            if (dst.Size() < count) {
+                dst.Resize(count);
+            }
+            const size_t bytes = static_cast<size_t>(count) * sizeof(src[0]);
+            constexpr auto kH2D = cudaMemcpyHostToDevice;
+            CUDA_CHECK(cudaMemcpyAsync(dst.Data(), src.data(), bytes, kH2D, stream));
+        };
+
         for (size_t bi = 0; bi < numBindings; ++bi) {
             GpuSkinningBindingCache& bc = st.bindings[bi];
             if (bc.vertexCount == 0u || bc.triCount == 0u) continue;
@@ -869,12 +831,7 @@ AnimEvalDirtyFlags SceneResource::SkinAndRefitMeshGPU(SceneData& scene, float ti
                 bc.hMorphWeights.assign(eb.morphWeights.begin(),
                                         eb.morphWeights.begin() +
                                             static_cast<ptrdiff_t>(activeMorphs));
-                if (bc.dMorphWeights.Size() < activeMorphs) {
-                    bc.dMorphWeights.Resize(activeMorphs);
-                }
-                const size_t mwBytes = static_cast<size_t>(activeMorphs) * sizeof(float);
-                CUDA_CHECK(cudaMemcpyAsync(bc.dMorphWeights.Data(), bc.hMorphWeights.data(),
-                                           mwBytes, cudaMemcpyHostToDevice, stream));
+                uploadSmallAsync(bc.dMorphWeights, bc.hMorphWeights, activeMorphs);
             }
 
             const GpuJointMatrix nodeW = PackGpuJointMatrix(eb.nodeWorld);
@@ -887,13 +844,7 @@ AnimEvalDirtyFlags SceneResource::SkinAndRefitMeshGPU(SceneData& scene, float ti
                     for (uint32_t j = 0u; j < jointCount; ++j) {
                         bc.hJointDqs[j] = PackGpuJointDualQuatFrom3x4(eb.jointMats[j].Data());
                     }
-                    if (bc.dJointDqs.Size() < jointCount) {
-                        bc.dJointDqs.Resize(jointCount);
-                    }
-                    const size_t dqBytes =
-                        static_cast<size_t>(jointCount) * sizeof(GpuJointDualQuat);
-                    CUDA_CHECK(cudaMemcpyAsync(bc.dJointDqs.Data(), bc.hJointDqs.data(), dqBytes,
-                                               cudaMemcpyHostToDevice, stream));
+                    uploadSmallAsync(bc.dJointDqs, bc.hJointDqs, jointCount);
                 }
                 SkinVerticesDqsGPU(bc.dRestVerts.Data(), bc.vertexCount,
                                    activeMorphs > 0u ? bc.dMorphDeltas.Data() : nullptr,
@@ -907,12 +858,7 @@ AnimEvalDirtyFlags SceneResource::SkinAndRefitMeshGPU(SceneData& scene, float ti
                     for (uint32_t j = 0u; j < jointCount; ++j) {
                         bc.hJointMats[j] = PackGpuJointMatrix(eb.jointMats[j]);
                     }
-                    if (bc.dJointMats.Size() < jointCount) {
-                        bc.dJointMats.Resize(jointCount);
-                    }
-                    const size_t jmBytes = static_cast<size_t>(jointCount) * sizeof(GpuJointMatrix);
-                    CUDA_CHECK(cudaMemcpyAsync(bc.dJointMats.Data(), bc.hJointMats.data(), jmBytes,
-                                               cudaMemcpyHostToDevice, stream));
+                    uploadSmallAsync(bc.dJointMats, bc.hJointMats, jointCount);
                 }
                 SkinVerticesLbsGPU(bc.dRestVerts.Data(), bc.vertexCount,
                                    activeMorphs > 0u ? bc.dMorphDeltas.Data() : nullptr,
@@ -928,45 +874,29 @@ AnimEvalDirtyFlags SceneResource::SkinAndRefitMeshGPU(SceneData& scene, float ti
                                        stream);
         }
 
-        Bounds3f wb;
-        if (usingOptix_) {
-            if (!optix_.RefitFlatDevice(dGeom, totalTris, stream)) {
-                EvaluateSceneAnimation(&scene, timeSec);
-                RebuildAccel(scene, "", RayTraceBackend::kOptiX);
-                if (eval.dirty.lightsDirty) {
-                    UpdateLights(scene);
-                }
-                return eval.dirty;
+        const bool refitOk = usingOptix_ ? optix_.RefitFlatDevice(dGeom, totalTris, stream)
+                                         : accel_.RefitFlatDevice(stream);
+        if (!refitOk) {
+            EvaluateSceneAnimation(&scene, timeSec);
+            RebuildAccel(scene, "",
+                         usingOptix_ ? RayTraceBackend::kOptiX : RayTraceBackend::kCWBVH8);
+            if (eval.dirty.lightsDirty) {
+                UpdateLights(scene);
             }
-            wb = ComputeTriGeomBoundsGPU(dGeom, totalTris, st.dBoundsScratchMin,
-                                         st.dBoundsScratchMax, st.dBoundsOut, stream);
-            Bounds3f extraBounds;
-            ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion,
-                                       scene.spherePrims, scene.analyticPrims,
-                                       scene.extraPrimTransforms, scene.extraPrimMotion,
-                                       &extraBounds);
+            return eval.dirty;
+        }
+        if (usingOptix_) {
+            Bounds3f wb = ComputeTriGeomBoundsGPU(dGeom, totalTris, st.dBoundsScratchMin,
+                                                  st.dBoundsScratchMax, st.dBoundsOut, stream);
+            const Bounds3f extraBounds = ComputeExtraPrimitiveBounds(scene);
             if (extraBounds.pMin.x <= extraBounds.pMax.x) {
                 wb.Expand(extraBounds);
             }
             optix_.SetWorldBounds(wb);
+            SetWorldBounds(wb);
         } else {
-            if (!accel_.RefitFlatDevice(stream)) {
-                EvaluateSceneAnimation(&scene, timeSec);
-                RebuildAccel(scene, "", RayTraceBackend::kCWBVH8);
-                if (eval.dirty.lightsDirty) {
-                    UpdateLights(scene);
-                }
-                return eval.dirty;
-            }
-            Bounds3f extraBounds;
-            ExpandExtraPrimitiveBounds(scene.curves, scene.curveExts, scene.curveMotion,
-                                       scene.spherePrims, scene.analyticPrims,
-                                       scene.extraPrimTransforms, scene.extraPrimMotion,
-                                       &extraBounds);
-            accel_.SetExtraPrimitiveBounds(extraBounds);
-            wb = accel_.WorldBounds();
+            SyncCWBVHWorldBounds(scene);
         }
-        SetWorldBounds(wb);
         UpdateLightCategoryProbs();
         UploadPassResources(scene);
     }
@@ -1113,11 +1043,7 @@ void SceneResource::UpdateInstanceLightOffsets(const SceneData& scene,
         }
     }
 
-    if (gpuOffsets.empty()) {
-        dInstanceLightOffsets_.Free();
-    } else {
-        dInstanceLightOffsets_.Upload(gpuOffsets);
-    }
+    dInstanceLightOffsets_.Sync(gpuOffsets);
 }
 
 void SceneResource::UpdatePhysicalSkyOrientationAndScale() {
@@ -1178,20 +1104,22 @@ void SceneResource::UpdateLightCategoryProbs() {
                 il.selectionPmf = uni;
             }
         }
-        dInfiniteLights_.Upload(hostInfiniteLights_);
-    } else {
-        dInfiniteLights_.Free();
     }
+    dInfiniteLights_.Sync(hostInfiniteLights_);
+
+    auto clearProbs = [&]() {
+        probLightBvh_ = 0.0f;
+        probDirectional_ = 0.0f;
+        probEnv_ = 0.0f;
+        probSunDisk_ = 0.0f;
+    };
 
     const bool hasBvh = (lightBvh_.NodeCount() > 0u);
     const bool hasDir = (lightBvh_.DirectionalCount() > 0u);
     const bool hasEnv = !hostInfiniteLights_.empty();
     const bool hasSun = hasSunDisk_ && (sunDisk_.enabled != 0u);
     if (!hasBvh && !hasDir && !hasEnv && !hasSun) {
-        probLightBvh_ = 0.0f;
-        probDirectional_ = 0.0f;
-        probEnv_ = 0.0f;
-        probSunDisk_ = 0.0f;
+        clearProbs();
         return;
     }
 
@@ -1204,10 +1132,7 @@ void SceneResource::UpdateLightCategoryProbs() {
     float phiVol = hasEmissiveVol ? std::max(volumes_.EmissiveTotalPower(), 1e-6f) : 0.0f;
     float totalPhi = phiBvh + phiDir + phiEnv + phiSun + phiVol;
     if (totalPhi <= 0.0f) {
-        probLightBvh_ = 0.0f;
-        probDirectional_ = 0.0f;
-        probEnv_ = 0.0f;
-        probSunDisk_ = 0.0f;
+        clearProbs();
         return;
     }
 
@@ -1395,8 +1320,7 @@ void SceneResource::BuildSpecularPrims(const SceneData& scene,
         }
     }
 
-    specularPrimCount_ = static_cast<uint32_t>(prims.size());
-    if (specularPrimCount_ > 0u) {
+    if (!prims.empty()) {
         double totalArea = 0.0;
         for (double a : areas)
             totalArea += a;
@@ -1408,14 +1332,12 @@ void SceneResource::BuildSpecularPrims(const SceneData& scene,
                 prims[i].areaCdf = static_cast<float>(running / totalArea);
             }
             prims.back().areaCdf = 1.0f;
-            dSpecularPrims_.Upload(prims);
         } else {
-            specularPrimCount_ = 0u;
-            dSpecularPrims_.Free();
+            prims.clear();
         }
-    } else {
-        dSpecularPrims_.Free();
     }
+    specularPrimCount_ = static_cast<uint32_t>(prims.size());
+    dSpecularPrims_.Sync(prims);
 }
 
 void SceneResource::UpdateMaterials(const SceneData& scene) {
@@ -1519,15 +1441,7 @@ void SceneResource::UpdateMaterials(const SceneData& scene) {
 
 void SceneResource::UpdateEnvironmentAndSky(const SceneData& scene, bool finalizeDerived) {
     infiniteLightRes_.clear();
-    usePhysicalSky_ = false;
-    hasSunDisk_ = false;
-    hasAerialPerspective_ = false;
-    sunDisk_ = GpuSunDisk{};
-    aerialPerspective_ = GpuAerialPerspective{};
-    dSunDisk_.Free();
-    dAerialPerspective_.Free();
-    dTransLut_.Free();
-    dMultiScatterLut_.Free();
+    ClearPhysicalSkyResources();
 
     if (scene.usePhysicalSky) {
         HillaireSkyData skyData;
@@ -1566,11 +1480,7 @@ void SceneResource::UpdateEnvironmentAndSky(const SceneData& scene, bool finaliz
     }
 
     portalCount_ = static_cast<uint32_t>(scene.portals.size());
-    if (portalCount_ > 0u) {
-        dPortals_.Upload(scene.portals);
-    } else {
-        dPortals_.Free();
-    }
+    dPortals_.Sync(scene.portals);
 
     enableSky_ = scene.enableSky;
     skyIntensity_ = scene.skyIntensity;
@@ -1607,11 +1517,7 @@ void SceneResource::UpdateMedia(const SceneData& scene, bool finalizeDerived) {
         std::vector<GpuMedium> resolvedMedia;
         volumes_.BuildAndUpload(scene.volumes, scene.media, scene.mediumTransforms, &resolvedMedia,
                                 cameraMediumId_, hasInterfaceMaterials_, hasMeshBoundedMedia_);
-        if (!resolvedMedia.empty()) {
-            dMedia_.Upload(resolvedMedia);
-        } else {
-            dMedia_.Free();
-        }
+        dMedia_.Sync(resolvedMedia);
     } else {
         volumes_.Clear();
         dMedia_.Free();
@@ -1649,16 +1555,8 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
         compiledProc = CompiledProceduralGraphs{};
     }
     if (compiledProc.hasAnyProcedural) {
-        if (!compiledProc.ops.empty()) {
-            dProcOps_.Upload(compiledProc.ops);
-        } else {
-            dProcOps_.Free();
-        }
-        if (!compiledProc.rampStops.empty()) {
-            dProcRampStops_.Upload(compiledProc.rampStops);
-        } else {
-            dProcRampStops_.Free();
-        }
+        dProcOps_.Sync(compiledProc.ops);
+        dProcRampStops_.Sync(compiledProc.rampStops);
         dProcGraphs_.Upload(compiledProc.graphs);
         dProcMatToGraph_.Upload(compiledProc.matToGraph);
 
@@ -1669,14 +1567,9 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
                                       !flatInstances.empty() ? &instAoOffsets : nullptr) &&
             !packedTriAo.empty()) {
             dProcTriAo_.Upload(packedTriAo);
-            if (!instAoOffsets.empty()) {
-                dProcInstAoOffsets_.Upload(instAoOffsets);
-            } else {
-                dProcInstAoOffsets_.Free();
-            }
+            dProcInstAoOffsets_.Sync(instAoOffsets);
         } else {
-            dProcTriAo_.Free();
-            dProcInstAoOffsets_.Free();
+            FreeBuffers(dProcTriAo_, dProcInstAoOffsets_);
         }
 
         hostProcRes_.ops = dProcOps_.Data();
@@ -1700,19 +1593,13 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
         hostProcRes_.hasAo = (!packedTriAo.empty()) ? 1u : 0u;
         hostProcRes_.scratchSlotCount = 0u;
 
-        std::vector<GpuProceduralResources> resVec(1u, hostProcRes_);
-        dProcRes_.Upload(resVec);
+        dProcRes_.Upload(&hostProcRes_, 1u);
         hasProcRes_ = true;
         maxProcLiveRegs_ = compiledProc.maxLiveRegs;
         hasProcOpacity_ = compiledProc.hasOpacity;
     } else {
-        dProcOps_.Free();
-        dProcRampStops_.Free();
-        dProcGraphs_.Free();
-        dProcMatToGraph_.Free();
-        dProcTriAo_.Free();
-        dProcInstAoOffsets_.Free();
-        dProcRes_.Free();
+        FreeBuffers(dProcOps_, dProcRampStops_, dProcGraphs_, dProcMatToGraph_, dProcTriAo_,
+                    dProcInstAoOffsets_, dProcRes_);
     }
 
     dRgb2SpecLut_.Upload(kRgb2SpecLutHost, kRgb2SpecLutFloats);
@@ -1721,22 +1608,10 @@ void SceneResource::Build(const SceneData& scene, uint32_t maxTextureDim,
     dSheenLtcLut_.Upload(kSheenLtcLutHost, kSheenLtcFloats);
 
     spectralCurveCount_ = static_cast<uint32_t>(scene.spectralCurves.size());
-    if (spectralCurveCount_ > 0u) {
-        dSpectralCurves_.Upload(scene.spectralCurves);
-    } else {
-        dSpectralCurves_.Free();
-    }
-    if (!scene.spdSamples.empty()) {
-        dSpdSamples_.Upload(scene.spdSamples);
-    } else {
-        dSpdSamples_.Free();
-    }
+    dSpectralCurves_.Sync(scene.spectralCurves);
+    dSpdSamples_.Sync(scene.spdSamples);
     materialSpectralCount_ = static_cast<uint32_t>(scene.materialSpectral.size());
-    if (materialSpectralCount_ > 0u) {
-        dMaterialSpectral_.Upload(scene.materialSpectral);
-    } else {
-        dMaterialSpectral_.Free();
-    }
+    dMaterialSpectral_.Sync(scene.materialSpectral);
 }
 
 void SceneResource::UploadPassResources(const SceneData& scene) {
@@ -1782,14 +1657,9 @@ void SceneResource::UploadPassResources(const SceneData& scene) {
             std::string nm = (oid < scene.objectNames.size() && !scene.objectNames[oid].empty())
                                  ? scene.objectNames[oid]
                                  : ("object_" + std::to_string(oid));
-            objHashes[oid] = CryptoHashToFloatBits(
-                CryptoMurmurHash3_32(nm.data(), static_cast<uint32_t>(nm.size()), 0u));
+            objHashes[oid] = HashCryptoName(nm);
         }
-        if (!objHashes.empty()) {
-            dObjectCryptoHashes_.Upload(objHashes);
-        } else {
-            dObjectCryptoHashes_.Free();
-        }
+        dObjectCryptoHashes_.Sync(objHashes);
         cryptoObjEntries_.clear();
         std::unordered_set<std::string> seenObjNames;
         for (uint32_t oid : presentObjIds) {
@@ -1797,10 +1667,7 @@ void SceneResource::UploadPassResources(const SceneData& scene) {
                                  ? scene.objectNames[oid]
                                  : ("object_" + std::to_string(oid));
             if (!seenObjNames.insert(nm).second) continue;
-            uint32_t h = (oid < objHashes.size())
-                             ? objHashes[oid]
-                             : CryptoHashToFloatBits(CryptoMurmurHash3_32(
-                                   nm.data(), static_cast<uint32_t>(nm.size()), 0u));
+            uint32_t h = (oid < objHashes.size()) ? objHashes[oid] : HashCryptoName(nm);
             cryptoObjEntries_.emplace_back(std::move(nm), h);
         }
         for (size_t i = 0u; i < scene.punctualLights.size(); ++i) {
@@ -1811,8 +1678,7 @@ void SceneResource::UploadPassResources(const SceneData& scene) {
             }
             std::string nm = "light_" + std::to_string(i);
             if (!seenObjNames.insert(nm).second) continue;
-            uint32_t h = CryptoHashToFloatBits(
-                CryptoMurmurHash3_32(nm.data(), static_cast<uint32_t>(nm.size()), 0u));
+            uint32_t h = HashCryptoName(nm);
             cryptoObjEntries_.emplace_back(std::move(nm), h);
         }
 
@@ -1825,31 +1691,19 @@ void SceneResource::UploadPassResources(const SceneData& scene) {
             std::string nm = (mid < scene.materialNames.size() && !scene.materialNames[mid].empty())
                                  ? scene.materialNames[mid]
                                  : ("material_" + std::to_string(mid));
-            uint32_t h = CryptoHashToFloatBits(
-                CryptoMurmurHash3_32(nm.data(), static_cast<uint32_t>(nm.size()), 0u));
+            uint32_t h = HashCryptoName(nm);
             matHashes[mid] = h;
             if (seenMatNames.insert(nm).second) {
                 cryptoMatEntries_.emplace_back(std::move(nm), h);
             }
         }
-        if (!matHashes.empty()) {
-            dMaterialCryptoHashes_.Upload(matHashes);
-        } else {
-            dMaterialCryptoHashes_.Free();
-        }
+        dMaterialCryptoHashes_.Sync(matHashes);
     }
-
-    auto hasNonDefault = [](const auto& v, auto defVal) {
-        for (const auto& m : v) {
-            if (m != defVal) return true;
-        }
-        return false;
-    };
 
     auto remapInfiniteTable = [&](const auto& src, auto defVal) {
         using ElemT = typename std::decay_t<decltype(src)>::value_type;
         std::vector<ElemT> out;
-        if (!hasNonDefault(src, defVal) || hostInfiniteLights_.empty()) {
+        if (!HasNonDefault(src, defVal) || hostInfiniteLights_.empty()) {
             return out;
         }
         out.assign(hostInfiniteLights_.size(), defVal);
@@ -1906,7 +1760,7 @@ void SceneResource::UploadPassResources(const SceneData& scene) {
 
     auto expandAreaTable = [&](const auto& src, auto defVal) {
         using ElemT = typename std::decay_t<decltype(src)>::value_type;
-        if (!hasNonDefault(src, defVal)) {
+        if (!HasNonDefault(src, defVal)) {
             return std::vector<ElemT>{};
         }
         if (expandedAreaLightSrcIds_.empty()) {
@@ -1928,15 +1782,15 @@ void SceneResource::UploadPassResources(const SceneData& scene) {
     };
 
     std::vector<uint8_t> gpuAreaGroups = expandAreaTable(scene.areaLightGroups, uint8_t{0u});
-    const bool hasAreaGroups = hasNonDefault(gpuAreaGroups, uint8_t{0u});
-    const bool hasPunctGroups = hasNonDefault(scene.punctualLightGroups, uint8_t{0u});
+    const bool hasAreaGroups = HasNonDefault(gpuAreaGroups, uint8_t{0u});
+    const bool hasPunctGroups = HasNonDefault(scene.punctualLightGroups, uint8_t{0u});
     std::vector<uint8_t> gpuInfGroups = remapInfiniteTable(scene.infiniteLightGroups, uint8_t{0u});
-    const bool hasInfGroups = hasNonDefault(gpuInfGroups, uint8_t{0u});
+    const bool hasInfGroups = HasNonDefault(gpuInfGroups, uint8_t{0u});
     hasLightGroups_ =
         hasAreaGroups || hasPunctGroups || hasInfGroups || (lightGroupNames_.size() > 1u);
 
     std::vector<uint8_t> gpuAreaVisMasks = expandAreaTable(scene.areaLightVisMasks, kVisAll);
-    if (hasNonDefault(expandedAreaLightInstVis_, kVisAll)) {
+    if (HasNonDefault(expandedAreaLightInstVis_, kVisAll)) {
         if (gpuAreaVisMasks.size() < expandedAreaLightInstVis_.size()) {
             gpuAreaVisMasks.resize(expandedAreaLightInstVis_.size(), kVisAll);
         }
@@ -1945,175 +1799,97 @@ void SceneResource::UploadPassResources(const SceneData& scene) {
                 static_cast<uint8_t>(gpuAreaVisMasks[i] & expandedAreaLightInstVis_[i]);
         }
     }
-    const bool hasObjVis = hasNonDefault(scene.objectVisMasks, kVisAll);
-    const bool hasAreaVis = hasNonDefault(gpuAreaVisMasks, kVisAll);
-    const bool hasPunctVis = hasNonDefault(scene.punctualLightVisMasks, kVisAll);
+    const bool hasObjVis = HasNonDefault(scene.objectVisMasks, kVisAll);
+    const bool hasAreaVis = HasNonDefault(gpuAreaVisMasks, kVisAll);
+    const bool hasPunctVis = HasNonDefault(scene.punctualLightVisMasks, kVisAll);
     std::vector<uint8_t> gpuInfVisMasks = remapInfiniteTable(scene.infiniteLightVisMasks, kVisAll);
-    const bool hasInfVis = hasNonDefault(gpuInfVisMasks, kVisAll);
+    const bool hasInfVis = HasNonDefault(gpuInfVisMasks, kVisAll);
 
     std::vector<uint64_t> gpuAreaLightLinks =
         expandAreaTable(scene.areaLightLinkMasks, kDefaultLinkMask);
-    const bool hasObjLightLinks = hasNonDefault(scene.objectLightLinkBits, kDefaultLinkBit);
-    const bool hasAreaLightLinks = hasNonDefault(gpuAreaLightLinks, kDefaultLinkMask);
-    const bool hasPunctLightLinks = hasNonDefault(scene.punctualLightLinkMasks, kDefaultLinkMask);
+    const bool hasObjLightLinks = HasNonDefault(scene.objectLightLinkBits, kDefaultLinkBit);
+    const bool hasAreaLightLinks = HasNonDefault(gpuAreaLightLinks, kDefaultLinkMask);
+    const bool hasPunctLightLinks = HasNonDefault(scene.punctualLightLinkMasks, kDefaultLinkMask);
     std::vector<uint64_t> gpuInfLightLinks =
         remapInfiniteTable(scene.infiniteLightLinkMasks, kDefaultLinkMask);
-    const bool hasInfLightLinks = hasNonDefault(gpuInfLightLinks, kDefaultLinkMask);
+    const bool hasInfLightLinks = HasNonDefault(gpuInfLightLinks, kDefaultLinkMask);
     hasLightLinks_ =
         hasObjLightLinks || hasAreaLightLinks || hasPunctLightLinks || hasInfLightLinks;
 
     std::vector<uint64_t> gpuAreaShadowLinks =
         expandAreaTable(scene.areaShadowLinkMasks, kDefaultLinkMask);
-    const bool hasObjShadowLinks = hasNonDefault(scene.objectShadowLinkBits, kDefaultLinkBit);
-    const bool hasAreaShadowLinks = hasNonDefault(gpuAreaShadowLinks, kDefaultLinkMask);
-    const bool hasPunctShadowLinks = hasNonDefault(scene.punctualShadowLinkMasks, kDefaultLinkMask);
+    const bool hasObjShadowLinks = HasNonDefault(scene.objectShadowLinkBits, kDefaultLinkBit);
+    const bool hasAreaShadowLinks = HasNonDefault(gpuAreaShadowLinks, kDefaultLinkMask);
+    const bool hasPunctShadowLinks = HasNonDefault(scene.punctualShadowLinkMasks, kDefaultLinkMask);
     std::vector<uint64_t> gpuInfShadowLinks =
         remapInfiniteTable(scene.infiniteShadowLinkMasks, kDefaultLinkMask);
-    const bool hasInfShadowLinks = hasNonDefault(gpuInfShadowLinks, kDefaultLinkMask);
+    const bool hasInfShadowLinks = HasNonDefault(gpuInfShadowLinks, kDefaultLinkMask);
     hasShadowLinks_ =
         hasObjShadowLinks || hasAreaShadowLinks || hasPunctShadowLinks || hasInfShadowLinks;
 
     if (!hasObjVis && !hasAreaVis && !hasPunctVis && !hasInfVis && !hasLightLinks_ &&
         !hasShadowLinks_ && !hasLightGroups_) {
-        dObjectVisMasks_.Free();
-        dAreaLightVisMasks_.Free();
-        dPunctualLightVisMasks_.Free();
-        dInfiniteLightVisMasks_.Free();
-        dObjectLightLinkBits_.Free();
-        dObjectShadowLinkBits_.Free();
-        dAreaLightLinkMasks_.Free();
-        dAreaShadowLinkMasks_.Free();
-        dPunctualLightLinkMasks_.Free();
-        dPunctualShadowLinkMasks_.Free();
-        dInfiniteLightLinkMasks_.Free();
-        dInfiniteShadowLinkMasks_.Free();
-        dAreaLightGroups_.Free();
-        dPunctualLightGroups_.Free();
-        dInfiniteLightGroups_.Free();
-        dPassRes_.Free();
+        FreeBuffers(dObjectVisMasks_, dAreaLightVisMasks_, dPunctualLightVisMasks_,
+                    dInfiniteLightVisMasks_, dObjectLightLinkBits_, dObjectShadowLinkBits_,
+                    dAreaLightLinkMasks_, dAreaShadowLinkMasks_, dPunctualLightLinkMasks_,
+                    dPunctualShadowLinkMasks_, dInfiniteLightLinkMasks_, dInfiniteShadowLinkMasks_,
+                    dAreaLightGroups_, dPunctualLightGroups_, dInfiniteLightGroups_, dPassRes_);
         hasPassRes_ = false;
         return;
     }
 
     GpuPassResources desc{};
-    if (hasObjVis) {
-        dObjectVisMasks_.Upload(scene.objectVisMasks);
-        desc.objectVisMasks = dObjectVisMasks_.Data();
-        desc.objectVisMaskCount = static_cast<uint32_t>(scene.objectVisMasks.size());
-        desc.passFlags |= kPassFlagHasObjectVis;
-    } else {
-        dObjectVisMasks_.Free();
-    }
-    if (hasAreaVis) {
-        dAreaLightVisMasks_.Upload(gpuAreaVisMasks);
-        desc.areaLightVisMasks = dAreaLightVisMasks_.Data();
-        desc.areaLightVisMaskCount = static_cast<uint32_t>(gpuAreaVisMasks.size());
-        desc.passFlags |= kPassFlagHasLightVis;
-    } else {
-        dAreaLightVisMasks_.Free();
-    }
-    if (hasPunctVis) {
-        dPunctualLightVisMasks_.Upload(scene.punctualLightVisMasks);
-        desc.punctualLightVisMasks = dPunctualLightVisMasks_.Data();
-        desc.punctualLightVisMaskCount = static_cast<uint32_t>(scene.punctualLightVisMasks.size());
-        desc.passFlags |= kPassFlagHasLightVis;
-    } else {
-        dPunctualLightVisMasks_.Free();
-    }
-    if (hasInfVis) {
-        dInfiniteLightVisMasks_.Upload(gpuInfVisMasks);
-        desc.infiniteLightVisMasks = dInfiniteLightVisMasks_.Data();
-        desc.infiniteLightVisMaskCount = static_cast<uint32_t>(gpuInfVisMasks.size());
-        desc.passFlags |= kPassFlagHasLightVis;
-    } else {
-        dInfiniteLightVisMasks_.Free();
-    }
+    auto syncPassTable = [&](bool enabled, auto& buf, const auto& src, const auto*& outPtr,
+                             uint32_t& outCount, uint32_t flag = 0u) {
+        if (enabled) {
+            buf.Sync(src);
+            outPtr = buf.Data();
+            outCount = static_cast<uint32_t>(src.size());
+            desc.passFlags |= flag;
+        } else {
+            buf.Free();
+        }
+    };
 
-    if (hasObjLightLinks) {
-        dObjectLightLinkBits_.Upload(scene.objectLightLinkBits);
-        desc.objectLightLinkBits = dObjectLightLinkBits_.Data();
-        desc.objectLightLinkCount = static_cast<uint32_t>(scene.objectLightLinkBits.size());
-    } else {
-        dObjectLightLinkBits_.Free();
-    }
-    if (hasAreaLightLinks) {
-        dAreaLightLinkMasks_.Upload(gpuAreaLightLinks);
-        desc.areaLightLinkMasks = dAreaLightLinkMasks_.Data();
-        desc.areaLightLinkCount = static_cast<uint32_t>(gpuAreaLightLinks.size());
-    } else {
-        dAreaLightLinkMasks_.Free();
-    }
-    if (hasPunctLightLinks) {
-        dPunctualLightLinkMasks_.Upload(scene.punctualLightLinkMasks);
-        desc.punctualLightLinkMasks = dPunctualLightLinkMasks_.Data();
-        desc.punctualLightLinkCount = static_cast<uint32_t>(scene.punctualLightLinkMasks.size());
-    } else {
-        dPunctualLightLinkMasks_.Free();
-    }
-    if (hasInfLightLinks) {
-        dInfiniteLightLinkMasks_.Upload(gpuInfLightLinks);
-        desc.infiniteLightLinkMasks = dInfiniteLightLinkMasks_.Data();
-        desc.infiniteLightLinkCount = static_cast<uint32_t>(gpuInfLightLinks.size());
-    } else {
-        dInfiniteLightLinkMasks_.Free();
-    }
+    syncPassTable(hasObjVis, dObjectVisMasks_, scene.objectVisMasks, desc.objectVisMasks,
+                  desc.objectVisMaskCount, kPassFlagHasObjectVis);
+    syncPassTable(hasAreaVis, dAreaLightVisMasks_, gpuAreaVisMasks, desc.areaLightVisMasks,
+                  desc.areaLightVisMaskCount, kPassFlagHasLightVis);
+    syncPassTable(hasPunctVis, dPunctualLightVisMasks_, scene.punctualLightVisMasks,
+                  desc.punctualLightVisMasks, desc.punctualLightVisMaskCount, kPassFlagHasLightVis);
+    syncPassTable(hasInfVis, dInfiniteLightVisMasks_, gpuInfVisMasks, desc.infiniteLightVisMasks,
+                  desc.infiniteLightVisMaskCount, kPassFlagHasLightVis);
+
+    syncPassTable(hasObjLightLinks, dObjectLightLinkBits_, scene.objectLightLinkBits,
+                  desc.objectLightLinkBits, desc.objectLightLinkCount);
+    syncPassTable(hasAreaLightLinks, dAreaLightLinkMasks_, gpuAreaLightLinks,
+                  desc.areaLightLinkMasks, desc.areaLightLinkCount);
+    syncPassTable(hasPunctLightLinks, dPunctualLightLinkMasks_, scene.punctualLightLinkMasks,
+                  desc.punctualLightLinkMasks, desc.punctualLightLinkCount);
+    syncPassTable(hasInfLightLinks, dInfiniteLightLinkMasks_, gpuInfLightLinks,
+                  desc.infiniteLightLinkMasks, desc.infiniteLightLinkCount);
     if (hasLightLinks_) {
         desc.passFlags |= kPassFlagHasLightLinks;
     }
 
-    if (hasObjShadowLinks) {
-        dObjectShadowLinkBits_.Upload(scene.objectShadowLinkBits);
-        desc.objectShadowLinkBits = dObjectShadowLinkBits_.Data();
-        desc.objectShadowLinkCount = static_cast<uint32_t>(scene.objectShadowLinkBits.size());
-    } else {
-        dObjectShadowLinkBits_.Free();
-    }
-    if (hasAreaShadowLinks) {
-        dAreaShadowLinkMasks_.Upload(gpuAreaShadowLinks);
-        desc.areaShadowLinkMasks = dAreaShadowLinkMasks_.Data();
-        desc.areaShadowLinkCount = static_cast<uint32_t>(gpuAreaShadowLinks.size());
-    } else {
-        dAreaShadowLinkMasks_.Free();
-    }
-    if (hasPunctShadowLinks) {
-        dPunctualShadowLinkMasks_.Upload(scene.punctualShadowLinkMasks);
-        desc.punctualShadowLinkMasks = dPunctualShadowLinkMasks_.Data();
-        desc.punctualShadowLinkCount = static_cast<uint32_t>(scene.punctualShadowLinkMasks.size());
-    } else {
-        dPunctualShadowLinkMasks_.Free();
-    }
-    if (hasInfShadowLinks) {
-        dInfiniteShadowLinkMasks_.Upload(gpuInfShadowLinks);
-        desc.infiniteShadowLinkMasks = dInfiniteShadowLinkMasks_.Data();
-        desc.infiniteShadowLinkCount = static_cast<uint32_t>(gpuInfShadowLinks.size());
-    } else {
-        dInfiniteShadowLinkMasks_.Free();
-    }
+    syncPassTable(hasObjShadowLinks, dObjectShadowLinkBits_, scene.objectShadowLinkBits,
+                  desc.objectShadowLinkBits, desc.objectShadowLinkCount);
+    syncPassTable(hasAreaShadowLinks, dAreaShadowLinkMasks_, gpuAreaShadowLinks,
+                  desc.areaShadowLinkMasks, desc.areaShadowLinkCount);
+    syncPassTable(hasPunctShadowLinks, dPunctualShadowLinkMasks_, scene.punctualShadowLinkMasks,
+                  desc.punctualShadowLinkMasks, desc.punctualShadowLinkCount);
+    syncPassTable(hasInfShadowLinks, dInfiniteShadowLinkMasks_, gpuInfShadowLinks,
+                  desc.infiniteShadowLinkMasks, desc.infiniteShadowLinkCount);
     if (hasShadowLinks_) {
         desc.passFlags |= kPassFlagHasShadowLinks;
     }
 
-    if (hasAreaGroups) {
-        dAreaLightGroups_.Upload(gpuAreaGroups);
-        desc.areaLightGroups = dAreaLightGroups_.Data();
-        desc.areaLightGroupCount = static_cast<uint32_t>(gpuAreaGroups.size());
-    } else {
-        dAreaLightGroups_.Free();
-    }
-    if (hasPunctGroups) {
-        dPunctualLightGroups_.Upload(scene.punctualLightGroups);
-        desc.punctualLightGroups = dPunctualLightGroups_.Data();
-        desc.punctualLightGroupCount = static_cast<uint32_t>(scene.punctualLightGroups.size());
-    } else {
-        dPunctualLightGroups_.Free();
-    }
-    if (hasInfGroups) {
-        dInfiniteLightGroups_.Upload(gpuInfGroups);
-        desc.infiniteLightGroups = dInfiniteLightGroups_.Data();
-        desc.infiniteLightGroupCount = static_cast<uint32_t>(gpuInfGroups.size());
-    } else {
-        dInfiniteLightGroups_.Free();
-    }
+    syncPassTable(hasAreaGroups, dAreaLightGroups_, gpuAreaGroups, desc.areaLightGroups,
+                  desc.areaLightGroupCount);
+    syncPassTable(hasPunctGroups, dPunctualLightGroups_, scene.punctualLightGroups,
+                  desc.punctualLightGroups, desc.punctualLightGroupCount);
+    syncPassTable(hasInfGroups, dInfiniteLightGroups_, gpuInfGroups, desc.infiniteLightGroups,
+                  desc.infiniteLightGroupCount);
     if (hasLightGroups_) {
         desc.lightGroupCount = static_cast<uint32_t>(lightGroupNames_.size());
         desc.passFlags |= kPassFlagHasLightGroups;
@@ -2142,13 +1918,7 @@ std::string SceneResource::BuildCryptomatteManifestJson(bool isMaterial) const {
 }
 
 void SceneResource::SetEnvMap(const HostEnvMap& env, float intensity, float rotDeg) {
-    usePhysicalSky_ = false;
-    hasSunDisk_ = false;
-    hasAerialPerspective_ = false;
-    dSunDisk_.Free();
-    dAerialPerspective_.Free();
-    dTransLut_.Free();
-    dMultiScatterLut_.Free();
+    ClearPhysicalSkyResources();
     if (env.width > 0 && env.height > 0) {
         auto res = std::make_unique<EnvMapResource>();
         res->BuildAndUpload(env, intensity, rotDeg);

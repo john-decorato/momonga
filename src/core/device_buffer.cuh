@@ -242,6 +242,16 @@ public:
 
     void Upload(const std::vector<T>& hostVec) { Upload(hostVec.data(), hostVec.size()); }
 
+    void Sync(const T* hostData, std::size_t count) {
+        if (count > 0) {
+            Upload(hostData, count);
+        } else {
+            Free();
+        }
+    }
+
+    void Sync(const std::vector<T>& hostVec) { Sync(hostVec.data(), hostVec.size()); }
+
     void UploadAsync(const T* hostData, std::size_t count, cudaStream_t stream) {
         if (count > capacity_) {
             ResizeAsync(count, stream);

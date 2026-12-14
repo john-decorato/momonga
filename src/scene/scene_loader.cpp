@@ -32,32 +32,22 @@ namespace {
 
 void MergeRenderDirectives(const SceneRenderDirectives& src, SceneRenderDirectives* dst) {
     if (dst == nullptr) return;
-    if (!dst->samplerName.has_value() && src.samplerName.has_value())
-        dst->samplerName = src.samplerName;
-    if (!dst->spp.has_value() && src.spp.has_value()) dst->spp = src.spp;
-    if (!dst->integratorName.has_value() && src.integratorName.has_value()) {
-        dst->integratorName = src.integratorName;
-    }
-    if (!dst->maxDepth.has_value() && src.maxDepth.has_value()) dst->maxDepth = src.maxDepth;
-    if (!dst->pixelFilterName.has_value() && src.pixelFilterName.has_value()) {
-        dst->pixelFilterName = src.pixelFilterName;
-    }
-    if (!dst->filterRadius.has_value() && src.filterRadius.has_value()) {
-        dst->filterRadius = src.filterRadius;
-    }
-    if (!dst->filterSigma.has_value() && src.filterSigma.has_value()) {
-        dst->filterSigma = src.filterSigma;
-    }
-    if (!dst->filterB.has_value() && src.filterB.has_value()) dst->filterB = src.filterB;
-    if (!dst->filterC.has_value() && src.filterC.has_value()) dst->filterC = src.filterC;
-    if (!dst->filmFilename.has_value() && src.filmFilename.has_value()) {
-        dst->filmFilename = src.filmFilename;
-    }
-    if (!dst->cropWindow.has_value() && src.cropWindow.has_value())
-        dst->cropWindow = src.cropWindow;
-    if (!dst->filmScale.has_value() && src.filmScale.has_value()) dst->filmScale = src.filmScale;
-    if (!dst->regularize.has_value() && src.regularize.has_value())
-        dst->regularize = src.regularize;
+    auto fillIfUnset = [](auto& dstOpt, const auto& srcOpt) {
+        if (!dstOpt.has_value() && srcOpt.has_value()) dstOpt = srcOpt;
+    };
+    fillIfUnset(dst->samplerName, src.samplerName);
+    fillIfUnset(dst->spp, src.spp);
+    fillIfUnset(dst->integratorName, src.integratorName);
+    fillIfUnset(dst->maxDepth, src.maxDepth);
+    fillIfUnset(dst->pixelFilterName, src.pixelFilterName);
+    fillIfUnset(dst->filterRadius, src.filterRadius);
+    fillIfUnset(dst->filterSigma, src.filterSigma);
+    fillIfUnset(dst->filterB, src.filterB);
+    fillIfUnset(dst->filterC, src.filterC);
+    fillIfUnset(dst->filmFilename, src.filmFilename);
+    fillIfUnset(dst->cropWindow, src.cropWindow);
+    fillIfUnset(dst->filmScale, src.filmScale);
+    fillIfUnset(dst->regularize, src.regularize);
 }
 
 bool LoadStandaloneMaterialXScene(const std::string& path, SceneData* outScene) {
@@ -235,6 +225,144 @@ void PromoteTriangleAreaLightEmissionsToMaterials(SceneData* scene) {
             }
         }
     }
+}
+
+template <typename T> void AppendMoved(std::vector<T>* dst, std::vector<T>* src) {
+    dst->insert(dst->end(), std::make_move_iterator(src->begin()),
+                std::make_move_iterator(src->end()));
+}
+
+template <typename T, typename RemapFn>
+void AppendRemapped(std::vector<T>* dst, const std::vector<T>& src, RemapFn&& remap) {
+    dst->reserve(dst->size() + src.size());
+    for (T elem : src) {
+        remap(&elem);
+        dst->push_back(std::move(elem));
+    }
+}
+
+template <typename T>
+void AppendPaddedSideTable(std::vector<T>* dst, const std::vector<T>& src, size_t baseCount,
+                           size_t partCount, const std::type_identity_t<T>& defVal) {
+    if (dst->empty() && src.empty()) return;
+    if (dst->size() < baseCount) {
+        dst->resize(baseCount, defVal);
+    }
+    dst->reserve(dst->size() + partCount);
+    for (size_t i = 0u; i < partCount; ++i) {
+        dst->push_back((i < src.size()) ? src[i] : defVal);
+    }
+}
+
+template <typename T, typename TransformFn>
+void AppendPaddedSideTable(std::vector<T>* dst, const std::vector<T>& src, size_t baseCount,
+                           size_t partCount, const std::type_identity_t<T>& defVal,
+                           TransformFn&& transform, bool forceCreate = false) {
+    if (!forceCreate && dst->empty() && src.empty()) return;
+    if (dst->size() < baseCount) {
+        dst->resize(baseCount, defVal);
+    }
+    dst->reserve(dst->size() + partCount);
+    for (size_t i = 0u; i < partCount; ++i) {
+        T elem = (i < src.size()) ? src[i] : defVal;
+        transform(&elem, i);
+        dst->push_back(std::move(elem));
+    }
+}
+
+template <typename T>
+void AppendExactOrDefaultSideTable(std::vector<T>* dst, const std::vector<T>& src, size_t baseCount,
+                                   size_t partCount, size_t finalCount,
+                                   const std::type_identity_t<T>& defVal = T{}) {
+    if (dst->empty() && src.empty()) return;
+    if (dst->size() < baseCount) {
+        dst->resize(baseCount, defVal);
+    }
+    if (src.size() == partCount) {
+        dst->insert(dst->end(), src.begin(), src.end());
+    } else {
+        dst->resize(finalCount, defVal);
+    }
+}
+
+template <typename T>
+void AppendMovedPaddedTable(std::vector<T>* dst, std::vector<T>* src, size_t baseCount,
+                            size_t partLimit, size_t finalCount) {
+    if (dst->empty() && src->empty()) return;
+    dst->resize(baseCount);
+    const size_t copyCount = std::min(src->size(), partLimit);
+    for (size_t i = 0u; i < copyCount; ++i) {
+        dst->push_back(std::move((*src)[i]));
+    }
+    dst->resize(finalCount);
+}
+
+template <typename T, typename TransformFn>
+void MergeInfiniteLightSideTable(std::vector<T>* dst, const std::vector<T>& src, size_t infOffset,
+                                 bool adoptPartSky, size_t partSkySlots, size_t partInfCount,
+                                 const std::type_identity_t<T>& defVal, TransformFn&& transform) {
+    if (dst->empty() && src.empty()) return;
+    if (dst->size() < infOffset) {
+        dst->resize(infOffset, defVal);
+    }
+    if (adoptPartSky) {
+        dst->push_back(transform(!src.empty() ? src[0] : defVal));
+    }
+    if (partInfCount > 0u) {
+        for (size_t i = 0u; i < partInfCount; ++i) {
+            const size_t srcIdx = partSkySlots + i;
+            dst->push_back(transform((srcIdx < src.size()) ? src[srcIdx] : defVal));
+        }
+    } else if (!adoptPartSky && dst->empty() && !src.empty()) {
+        dst->reserve(src.size());
+        for (const T& v : src) {
+            dst->push_back(transform(v));
+        }
+    }
+}
+
+template <typename T>
+void MergeInfiniteLightSideTable(std::vector<T>* dst, const std::vector<T>& src, size_t infOffset,
+                                 bool adoptPartSky, size_t partSkySlots, size_t partInfCount,
+                                 const std::type_identity_t<T>& defVal) {
+    MergeInfiniteLightSideTable(dst, src, infOffset, adoptPartSky, partSkySlots, partInfCount,
+                                defVal, [](const T& v) { return v; });
+}
+
+template <typename T, typename IsDefaultFn, typename MergeFn>
+void MergeObjectIdTable(std::vector<T>* dst, const std::vector<T>& src, uint32_t objIdOffset,
+                        const std::type_identity_t<T>& defVal, IsDefaultFn&& isDefault,
+                        MergeFn&& mergeElem) {
+    if (src.empty()) return;
+    const size_t dstSize = static_cast<size_t>(objIdOffset) + src.size();
+    if (dst->size() < dstSize) {
+        dst->resize(dstSize, defVal);
+    }
+    for (size_t i = 0u; i < src.size(); ++i) {
+        if (isDefault(src[i])) continue;
+        const size_t dstIdx = (i == 0u) ? 0u : (static_cast<size_t>(objIdOffset) + i);
+        mergeElem(&(*dst)[dstIdx], src[i]);
+    }
+}
+
+template <typename T, typename BlendFn>
+std::vector<std::vector<T>> ResampleLinearKeys(const std::vector<std::vector<T>>& src,
+                                               size_t dstKeys, BlendFn&& blend) {
+    std::vector<std::vector<T>> out(dstKeys);
+    if (src.size() < 2u || dstKeys < 2u) return out;
+    const size_t n = src[0].size();
+    for (size_t k = 0; k < dstKeys; ++k) {
+        out[k].resize(n);
+        const float pos = static_cast<float>(k) / static_cast<float>(dstKeys - 1u) *
+                          static_cast<float>(src.size() - 1u);
+        const size_t k0 = static_cast<size_t>(pos);
+        const size_t k1 = std::min(k0 + 1u, src.size() - 1u);
+        const float f = pos - static_cast<float>(k0);
+        for (size_t i = 0; i < n; ++i) {
+            out[k][i] = blend(f, src[k0][i], src[k1][i]);
+        }
+    }
+    return out;
 }
 
 template <typename T, typename ResampleFn, typename SynthTargetFn, typename SynthPartFn>
@@ -907,43 +1035,30 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
             RemapTexId(&tid, texOffset);
         }
     }
-    targetScene->textures.insert(targetScene->textures.end(),
-                                 std::make_move_iterator(part.textures.begin()),
-                                 std::make_move_iterator(part.textures.end()));
+    AppendMoved(&targetScene->textures, &part.textures);
 
-    targetScene->materials.reserve(targetScene->materials.size() + part.materials.size());
-    for (GpuMaterial m : part.materials) {
-        RemapMaterialTextureIds(&m, texOffset, procOffset);
-        if (m.layerBottomMatId != 0xFFFFFFFFu) {
-            m.layerBottomMatId += matOffset;
+    AppendRemapped(&targetScene->materials, part.materials, [&](GpuMaterial* m) {
+        RemapMaterialTextureIds(m, texOffset, procOffset);
+        if (m->layerBottomMatId != 0xFFFFFFFFu) {
+            m->layerBottomMatId += matOffset;
         }
-        targetScene->materials.push_back(m);
-    }
-    if (!targetScene->materialExt.empty() || !part.materialExt.empty()) {
-        GpuMaterialExt defExt{};
-        InitDefaultMaterialExt(&defExt);
-        if (targetScene->materialExt.size() < matOffset) {
-            targetScene->materialExt.resize(matOffset, defExt);
-        }
-        for (size_t i = 0; i < part.materials.size(); ++i) {
-            GpuMaterialExt ext = (i < part.materialExt.size()) ? part.materialExt[i] : defExt;
-            RemapMaterialExtTextureIds(&ext, texOffset);
-            RemapTexId(&ext.insideMediumId, medOffset);
-            RemapTexId(&ext.outsideMediumId, medOffset);
-            if (ext.mixMatId0 < part.materials.size()) ext.mixMatId0 += matOffset;
-            if (ext.mixMatId1 < part.materials.size()) ext.mixMatId1 += matOffset;
-            targetScene->materialExt.push_back(ext);
-        }
-    }
-    if (!targetScene->materialNames.empty() || !part.materialNames.empty()) {
-        if (targetScene->materialNames.size() < matOffset) {
-            targetScene->materialNames.resize(matOffset);
-        }
-        for (size_t i = 0u; i < part.materials.size(); ++i) {
-            targetScene->materialNames.push_back(
-                (i < part.materialNames.size()) ? part.materialNames[i] : std::string{});
-        }
-    }
+    });
+    GpuMaterialExt defMatExt{};
+    InitDefaultMaterialExt(&defMatExt);
+    AppendPaddedSideTable(&targetScene->materialExt, part.materialExt, matOffset,
+                          part.materials.size(), defMatExt, [&](GpuMaterialExt* ext, size_t) {
+                              RemapMaterialExtTextureIds(ext, texOffset);
+                              RemapTexId(&ext->insideMediumId, medOffset);
+                              RemapTexId(&ext->outsideMediumId, medOffset);
+                              if (ext->mixMatId0 < part.materials.size()) {
+                                  ext->mixMatId0 += matOffset;
+                              }
+                              if (ext->mixMatId1 < part.materials.size()) {
+                                  ext->mixMatId1 += matOffset;
+                              }
+                          });
+    AppendPaddedSideTable(&targetScene->materialNames, part.materialNames, matOffset,
+                          part.materials.size(), std::string{});
 
     std::vector<uint8_t> partLightGroupRemap(part.lightGroupNames.size(), 0u);
     for (size_t g = 0u; g < part.lightGroupNames.size(); ++g) {
@@ -955,80 +1070,39 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
         }
         return (srcGrp < kMaxLightGroups) ? srcGrp : 0u;
     };
+    auto remapLightGroupInPlace = [&](uint8_t* g, size_t) { *g = remapLightGroup(*g); };
 
-    targetScene->areaLights.reserve(targetScene->areaLights.size() + part.areaLights.size());
-    for (GpuAreaLight l : part.areaLights) {
-        RemapTexId(&l.emissiveTexId, texOffset);
-        RemapTexId(&l.spdId, spdOffset);
-        targetScene->areaLights.push_back(l);
-    }
-    if (!targetScene->areaLightVisMasks.empty() || !part.areaLightVisMasks.empty()) {
-        if (targetScene->areaLightVisMasks.size() < static_cast<size_t>(lightOffset)) {
-            targetScene->areaLightVisMasks.resize(static_cast<size_t>(lightOffset), kVisAll);
-        }
-        for (size_t i = 0u; i < part.areaLights.size(); ++i) {
-            uint8_t m = (i < part.areaLightVisMasks.size()) ? part.areaLightVisMasks[i] : kVisAll;
-            targetScene->areaLightVisMasks.push_back(m);
-        }
-    }
-    auto appendMaskU64 = [](std::vector<uint64_t>* dst, const std::vector<uint64_t>& src,
-                            size_t baseOffset, size_t partCount, uint64_t defVal) {
-        if (dst->empty() && src.empty()) return;
-        if (dst->size() < baseOffset) {
-            dst->resize(baseOffset, defVal);
-        }
-        for (size_t i = 0u; i < partCount; ++i) {
-            uint64_t m = (i < src.size()) ? src[i] : defVal;
-            dst->push_back(m);
-        }
-    };
-    appendMaskU64(&targetScene->areaLightLinkMasks, part.areaLightLinkMasks,
-                  static_cast<size_t>(lightOffset), part.areaLights.size(), kDefaultLinkMask);
-    appendMaskU64(&targetScene->areaShadowLinkMasks, part.areaShadowLinkMasks,
-                  static_cast<size_t>(lightOffset), part.areaLights.size(), kDefaultLinkMask);
-    if (!targetScene->areaLightGroups.empty() || !part.areaLightGroups.empty()) {
-        if (targetScene->areaLightGroups.size() < static_cast<size_t>(lightOffset)) {
-            targetScene->areaLightGroups.resize(static_cast<size_t>(lightOffset), 0u);
-        }
-        for (size_t i = 0u; i < part.areaLights.size(); ++i) {
-            uint8_t g = (i < part.areaLightGroups.size()) ? part.areaLightGroups[i] : 0u;
-            targetScene->areaLightGroups.push_back(remapLightGroup(g));
-        }
-    }
+    AppendRemapped(&targetScene->areaLights, part.areaLights, [&](GpuAreaLight* l) {
+        RemapTexId(&l->emissiveTexId, texOffset);
+        RemapTexId(&l->spdId, spdOffset);
+    });
+    const size_t areaBase = static_cast<size_t>(lightOffset);
+    AppendPaddedSideTable(&targetScene->areaLightVisMasks, part.areaLightVisMasks, areaBase,
+                          part.areaLights.size(), kVisAll);
+    AppendPaddedSideTable(&targetScene->areaLightLinkMasks, part.areaLightLinkMasks, areaBase,
+                          part.areaLights.size(), kDefaultLinkMask);
+    AppendPaddedSideTable(&targetScene->areaShadowLinkMasks, part.areaShadowLinkMasks, areaBase,
+                          part.areaLights.size(), kDefaultLinkMask);
+    AppendPaddedSideTable(&targetScene->areaLightGroups, part.areaLightGroups, areaBase,
+                          part.areaLights.size(), uint8_t{0u}, remapLightGroupInPlace);
 
-    targetScene->punctualLights.reserve(targetScene->punctualLights.size() +
-                                        part.punctualLights.size());
-    for (GpuPunctualLight pl : part.punctualLights) {
-        int32_t pid = pl.ProfileTexId();
+    AppendRemapped(&targetScene->punctualLights, part.punctualLights, [&](GpuPunctualLight* pl) {
+        int32_t pid = pl->ProfileTexId();
         if (pid >= 0) {
-            pl.SetProfileTexId(pid + texOffset);
+            pl->SetProfileTexId(pid + texOffset);
         }
-        RemapTexId(&pl.spdId, spdOffset);
-        targetScene->punctualLights.push_back(pl);
-    }
-    if (!targetScene->punctualLightVisMasks.empty() || !part.punctualLightVisMasks.empty()) {
-        if (targetScene->punctualLightVisMasks.size() < punctualOffset) {
-            targetScene->punctualLightVisMasks.resize(punctualOffset, kVisAll);
-        }
-        for (size_t i = 0u; i < part.punctualLights.size(); ++i) {
-            uint8_t m =
-                (i < part.punctualLightVisMasks.size()) ? part.punctualLightVisMasks[i] : kVisAll;
-            targetScene->punctualLightVisMasks.push_back(m);
-        }
-    }
-    appendMaskU64(&targetScene->punctualLightLinkMasks, part.punctualLightLinkMasks, punctualOffset,
-                  part.punctualLights.size(), kDefaultLinkMask);
-    appendMaskU64(&targetScene->punctualShadowLinkMasks, part.punctualShadowLinkMasks,
-                  punctualOffset, part.punctualLights.size(), kDefaultLinkMask);
-    if (!targetScene->punctualLightGroups.empty() || !part.punctualLightGroups.empty()) {
-        if (targetScene->punctualLightGroups.size() < punctualOffset) {
-            targetScene->punctualLightGroups.resize(punctualOffset, 0u);
-        }
-        for (size_t i = 0u; i < part.punctualLights.size(); ++i) {
-            uint8_t g = (i < part.punctualLightGroups.size()) ? part.punctualLightGroups[i] : 0u;
-            targetScene->punctualLightGroups.push_back(remapLightGroup(g));
-        }
-    }
+        RemapTexId(&pl->spdId, spdOffset);
+    });
+    AppendPaddedSideTable(&targetScene->punctualLightVisMasks, part.punctualLightVisMasks,
+                          punctualOffset, part.punctualLights.size(), kVisAll);
+    AppendPaddedSideTable(&targetScene->punctualLightLinkMasks, part.punctualLightLinkMasks,
+                          punctualOffset, part.punctualLights.size(), kDefaultLinkMask);
+    AppendPaddedSideTable(&targetScene->punctualShadowLinkMasks, part.punctualShadowLinkMasks,
+                          punctualOffset, part.punctualLights.size(), kDefaultLinkMask);
+    AppendPaddedSideTable(&targetScene->punctualLightGroups, part.punctualLightGroups,
+                          punctualOffset, part.punctualLights.size(), uint8_t{0u},
+                          remapLightGroupInPlace);
+
     auto computeMaxObjId = [](const SceneData& s) -> uint32_t {
         uint32_t maxId = 0u;
         auto bump = [&](uint32_t oid) {
@@ -1107,46 +1181,34 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
             ? targetMaxObjId
             : 0u;
 
-    if (!part.objectNames.empty()) {
-        const size_t dstSize = static_cast<size_t>(objIdOffset) + part.objectNames.size();
-        if (targetScene->objectNames.size() < dstSize) {
-            targetScene->objectNames.resize(dstSize);
-        }
-        for (size_t i = 0u; i < part.objectNames.size(); ++i) {
-            if (part.objectNames[i].empty()) continue;
-            const size_t dstIdx = (i == 0u) ? 0u : (static_cast<size_t>(objIdOffset) + i);
-            if (targetScene->objectNames[dstIdx].empty()) {
-                targetScene->objectNames[dstIdx] = part.objectNames[i];
-            }
-        }
-    }
-    if (!part.objectVisMasks.empty()) {
-        const size_t dstSize = static_cast<size_t>(objIdOffset) + part.objectVisMasks.size();
-        if (targetScene->objectVisMasks.size() < dstSize) {
-            targetScene->objectVisMasks.resize(dstSize, kVisAll);
-        }
-        for (size_t i = 0u; i < part.objectVisMasks.size(); ++i) {
-            if (part.objectVisMasks[i] == kVisAll) continue;
-            const size_t dstIdx = (i == 0u) ? 0u : (static_cast<size_t>(objIdOffset) + i);
-            targetScene->objectVisMasks[dstIdx] =
-                static_cast<uint8_t>(targetScene->objectVisMasks[dstIdx] & part.objectVisMasks[i]);
-        }
-    }
-    auto mergeObjectBits = [&](std::vector<uint64_t>* dst, const std::vector<uint64_t>& src) {
-        if (src.empty()) return;
-        const size_t dstSize = static_cast<size_t>(objIdOffset) + src.size();
-        if (dst->size() < dstSize) {
-            dst->resize(dstSize, kDefaultLinkBit);
-        }
-        for (size_t i = 0u; i < src.size(); ++i) {
-            if (src[i] == kDefaultLinkBit) continue;
-            const size_t dstIdx = (i == 0u) ? 0u : (static_cast<size_t>(objIdOffset) + i);
-            (*dst)[dstIdx] =
-                ((*dst)[dstIdx] == kDefaultLinkBit) ? src[i] : ((*dst)[dstIdx] | src[i]);
+    MergeObjectIdTable(
+        &targetScene->objectNames, part.objectNames, objIdOffset, std::string{},
+        [](const std::string& s) { return s.empty(); },
+        [](std::string* d, const std::string& s) {
+            if (d->empty()) *d = s;
+        });
+    MergeObjectIdTable(
+        &targetScene->objectVisMasks, part.objectVisMasks, objIdOffset, kVisAll,
+        [](uint8_t m) { return m == kVisAll; },
+        [](uint8_t* d, uint8_t s) { *d = static_cast<uint8_t>(*d & s); });
+    auto isDefaultObjBit = [](uint64_t b) { return b == kDefaultLinkBit; };
+    auto mergeObjBit = [](uint64_t* d, uint64_t s) { *d = (*d == kDefaultLinkBit) ? s : (*d | s); };
+    MergeObjectIdTable(&targetScene->objectLightLinkBits, part.objectLightLinkBits, objIdOffset,
+                       kDefaultLinkBit, isDefaultObjBit, mergeObjBit);
+    MergeObjectIdTable(&targetScene->objectShadowLinkBits, part.objectShadowLinkBits, objIdOffset,
+                       kDefaultLinkBit, isDefaultObjBit, mergeObjBit);
+
+    auto remapObjectId = [objIdOffset, partHasObjTables](uint32_t* objId, uint32_t fallbackMatId) {
+        if (*objId != 0u) {
+            *objId += objIdOffset;
+        } else if (partHasObjTables && objIdOffset > 0u) {
+            *objId = (fallbackMatId + 1u) + objIdOffset;
         }
     };
-    mergeObjectBits(&targetScene->objectLightLinkBits, part.objectLightLinkBits);
-    mergeObjectBits(&targetScene->objectShadowLinkBits, part.objectShadowLinkBits);
+    auto remapOverrides = [matOffset, objIdOffset](uint32_t* matOv, uint32_t* objOv) {
+        if (*matOv != kNoMaterialOverride) *matOv += matOffset;
+        if (*objOv != 0xFFFFFFFFu) *objOv += objIdOffset;
+    };
 
     targetScene->mesh.geom.reserve(targetScene->mesh.geom.size() + part.mesh.geom.size());
     for (size_t i = 0; i < part.mesh.geom.size(); ++i) {
@@ -1155,35 +1217,18 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
         targetScene->mesh.geom.push_back(tg);
     }
 
-    targetScene->mesh.shading.reserve(targetScene->mesh.shading.size() + part.mesh.shading.size());
-    for (TriShading ts : part.mesh.shading) {
-        if (ts.objectId != 0u) {
-            ts.objectId += objIdOffset;
-        } else if (partHasObjTables && objIdOffset > 0u) {
-            ts.objectId = (ts.matId + 1u) + objIdOffset;
-        }
-        ts.matId += matOffset;
-        if (ts.lightId >= 0) {
-            ts.lightId += lightOffset;
-        }
-        targetScene->mesh.shading.push_back(ts);
-    }
-    if (!targetScene->mesh.vertexExtra.empty() || !part.mesh.vertexExtra.empty()) {
-        TriVertexExtra defVe{};
-        defVe.vcol0 = 0xFFFFFFFFu;
-        defVe.vcol1 = 0xFFFFFFFFu;
-        defVe.vcol2 = 0xFFFFFFFFu;
-        if (targetScene->mesh.vertexExtra.size() < triOffset) {
-            targetScene->mesh.vertexExtra.resize(triOffset, defVe);
-        }
-        if (part.mesh.vertexExtra.size() == part.mesh.shading.size()) {
-            targetScene->mesh.vertexExtra.insert(targetScene->mesh.vertexExtra.end(),
-                                                 part.mesh.vertexExtra.begin(),
-                                                 part.mesh.vertexExtra.end());
-        } else {
-            targetScene->mesh.vertexExtra.resize(targetScene->mesh.shading.size(), defVe);
-        }
-    }
+    AppendRemapped(&targetScene->mesh.shading, part.mesh.shading, [&](TriShading* ts) {
+        remapObjectId(&ts->objectId, ts->matId);
+        ts->matId += matOffset;
+        RemapTexId(&ts->lightId, lightOffset);
+    });
+    TriVertexExtra defVe{};
+    defVe.vcol0 = 0xFFFFFFFFu;
+    defVe.vcol1 = 0xFFFFFFFFu;
+    defVe.vcol2 = 0xFFFFFFFFu;
+    AppendExactOrDefaultSideTable(&targetScene->mesh.vertexExtra, part.mesh.vertexExtra, triOffset,
+                                  part.mesh.shading.size(), targetScene->mesh.shading.size(),
+                                  defVe);
 
     targetScene->blasMeshes.reserve(targetScene->blasMeshes.size() + part.blasMeshes.size());
     for (HostTriangleMesh& bm : part.blasMeshes) {
@@ -1210,45 +1255,29 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
 
     targetScene->instanceGroups.reserve(targetScene->instanceGroups.size() +
                                         part.instanceGroups.size());
-    for (HostInstanceGroup grp : part.instanceGroups) {
+    for (HostInstanceGroup& grp : part.instanceGroups) {
         for (HostInstanceDesc& leaf : grp.leafInstances) {
             leaf.blasIdx += blasOffset;
-            if (leaf.materialOverride != kNoMaterialOverride) {
-                leaf.materialOverride += matOffset;
-            }
-            if (leaf.objectIdOverride != 0xFFFFFFFFu) {
-                leaf.objectIdOverride += objIdOffset;
-            }
+            remapOverrides(&leaf.materialOverride, &leaf.objectIdOverride);
         }
         for (HostChildGroupRef& child : grp.childGroups) {
             child.groupIdx += groupOffset;
-            if (child.materialOverride != kNoMaterialOverride) {
-                child.materialOverride += matOffset;
-            }
-            if (child.objectIdOverride != 0xFFFFFFFFu) {
-                child.objectIdOverride += objIdOffset;
-            }
+            remapOverrides(&child.materialOverride, &child.objectIdOverride);
         }
         targetScene->instanceGroups.push_back(std::move(grp));
     }
 
     targetScene->groupInstances.reserve(targetScene->groupInstances.size() +
                                         part.groupInstances.size());
-    for (HostGroupInstance gi : part.groupInstances) {
+    for (HostGroupInstance& gi : part.groupInstances) {
         gi.groupIdx += groupOffset;
-        if (gi.materialOverride != kNoMaterialOverride) {
-            gi.materialOverride += matOffset;
-        }
-        if (gi.objectIdOverride != 0xFFFFFFFFu) {
-            gi.objectIdOverride += objIdOffset;
-        }
+        remapOverrides(&gi.materialOverride, &gi.objectIdOverride);
         targetScene->groupInstances.push_back(std::move(gi));
     }
 
     const bool targetHadCamera = targetScene->HasCamera();
-    for (const NamedCamera& cam : part.cameras) {
-        targetScene->cameras.push_back(cam);
-    }
+    targetScene->cameras.insert(targetScene->cameras.end(), part.cameras.begin(),
+                                part.cameras.end());
     if (!targetHadCamera && part.HasCamera()) {
         targetScene->activeCameraIndex = camOffset + part.ActiveCameraIndex();
     }
@@ -1259,83 +1288,24 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
     const size_t partSkySlots = part.usePhysicalSky ? 1u : 0u;
     const size_t infOffset = targetSkySlots + targetScene->infiniteLights.size();
     const size_t partInfCount = part.infiniteLights.size();
-    for (HostInfiniteLight& il : part.infiniteLights) {
-        targetScene->infiniteLights.push_back(std::move(il));
-    }
+    AppendMoved(&targetScene->infiniteLights, &part.infiniteLights);
     if (adoptPartSky) {
         targetScene->usePhysicalSky = true;
         targetScene->physicalSky = part.physicalSky;
     }
-    if (!targetScene->infiniteLightVisMasks.empty() || !part.infiniteLightVisMasks.empty()) {
-        if (targetScene->infiniteLightVisMasks.size() < infOffset) {
-            targetScene->infiniteLightVisMasks.resize(infOffset, kVisAll);
-        }
-        if (adoptPartSky) {
-            uint8_t skyM =
-                !part.infiniteLightVisMasks.empty() ? part.infiniteLightVisMasks[0] : kVisAll;
-            targetScene->infiniteLightVisMasks.push_back(skyM);
-        }
-        if (partInfCount > 0u) {
-            for (size_t i = 0u; i < partInfCount; ++i) {
-                size_t srcIdx = partSkySlots + i;
-                uint8_t m = (srcIdx < part.infiniteLightVisMasks.size())
-                                ? part.infiniteLightVisMasks[srcIdx]
-                                : kVisAll;
-                targetScene->infiniteLightVisMasks.push_back(m);
-            }
-        } else if (!adoptPartSky && targetScene->infiniteLightVisMasks.empty() &&
-                   !part.infiniteLightVisMasks.empty()) {
-            targetScene->infiniteLightVisMasks = part.infiniteLightVisMasks;
-        }
-    }
-    auto mergeInfMaskU64 = [&](std::vector<uint64_t>* dst, const std::vector<uint64_t>& src) {
-        if (dst->empty() && src.empty()) return;
-        if (dst->size() < infOffset) {
-            dst->resize(infOffset, kDefaultLinkMask);
-        }
-        if (adoptPartSky) {
-            uint64_t skyM = !src.empty() ? src[0] : kDefaultLinkMask;
-            dst->push_back(skyM);
-        }
-        if (partInfCount > 0u) {
-            for (size_t i = 0u; i < partInfCount; ++i) {
-                size_t srcIdx = partSkySlots + i;
-                uint64_t m = (srcIdx < src.size()) ? src[srcIdx] : kDefaultLinkMask;
-                dst->push_back(m);
-            }
-        } else if (!adoptPartSky && dst->empty() && !src.empty()) {
-            *dst = src;
-        }
-    };
-    mergeInfMaskU64(&targetScene->infiniteLightLinkMasks, part.infiniteLightLinkMasks);
-    mergeInfMaskU64(&targetScene->infiniteShadowLinkMasks, part.infiniteShadowLinkMasks);
-    if (!targetScene->infiniteLightGroups.empty() || !part.infiniteLightGroups.empty()) {
-        if (targetScene->infiniteLightGroups.size() < infOffset) {
-            targetScene->infiniteLightGroups.resize(infOffset, 0u);
-        }
-        if (adoptPartSky) {
-            uint8_t skyG = !part.infiniteLightGroups.empty() ? part.infiniteLightGroups[0] : 0u;
-            targetScene->infiniteLightGroups.push_back(remapLightGroup(skyG));
-        }
-        if (partInfCount > 0u) {
-            for (size_t i = 0u; i < partInfCount; ++i) {
-                size_t srcIdx = partSkySlots + i;
-                uint8_t g = (srcIdx < part.infiniteLightGroups.size())
-                                ? part.infiniteLightGroups[srcIdx]
-                                : 0u;
-                targetScene->infiniteLightGroups.push_back(remapLightGroup(g));
-            }
-        } else if (!adoptPartSky && targetScene->infiniteLightGroups.empty() &&
-                   !part.infiniteLightGroups.empty()) {
-            targetScene->infiniteLightGroups.reserve(part.infiniteLightGroups.size());
-            for (uint8_t g : part.infiniteLightGroups) {
-                targetScene->infiniteLightGroups.push_back(remapLightGroup(g));
-            }
-        }
-    }
-    for (const GpuPortalLight& portal : part.portals) {
-        targetScene->portals.push_back(portal);
-    }
+    MergeInfiniteLightSideTable(&targetScene->infiniteLightVisMasks, part.infiniteLightVisMasks,
+                                infOffset, adoptPartSky, partSkySlots, partInfCount, kVisAll);
+    MergeInfiniteLightSideTable(&targetScene->infiniteLightLinkMasks, part.infiniteLightLinkMasks,
+                                infOffset, adoptPartSky, partSkySlots, partInfCount,
+                                kDefaultLinkMask);
+    MergeInfiniteLightSideTable(&targetScene->infiniteShadowLinkMasks, part.infiniteShadowLinkMasks,
+                                infOffset, adoptPartSky, partSkySlots, partInfCount,
+                                kDefaultLinkMask);
+    MergeInfiniteLightSideTable(&targetScene->infiniteLightGroups, part.infiniteLightGroups,
+                                infOffset, adoptPartSky, partSkySlots, partInfCount, uint8_t{0u},
+                                remapLightGroup);
+    targetScene->portals.insert(targetScene->portals.end(), part.portals.begin(),
+                                part.portals.end());
     if (!targetScene->hasFilmResolution && part.hasFilmResolution) {
         targetScene->filmWidth = part.filmWidth;
         targetScene->filmHeight = part.filmHeight;
@@ -1347,92 +1317,60 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
         targetScene->skyIntensity = part.skyIntensity;
     }
 
-    for (HostVolumeGrid& vg : part.volumes) {
-        targetScene->volumes.push_back(std::move(vg));
-    }
-    for (const GpuMediumTransform& mxf : part.mediumTransforms) {
-        targetScene->mediumTransforms.push_back(mxf);
-    }
-    for (GpuMedium med : part.media) {
-        RemapTexId(&med.volumeIdx, volOffset);
-        RemapTexId(&med.transformIdx, medXformOffset);
-        RemapTexId(&med.sigmaASpdId, spdOffset);
-        targetScene->media.push_back(med);
-    }
+    AppendMoved(&targetScene->volumes, &part.volumes);
+    targetScene->mediumTransforms.insert(targetScene->mediumTransforms.end(),
+                                         part.mediumTransforms.begin(),
+                                         part.mediumTransforms.end());
+    AppendRemapped(&targetScene->media, part.media, [&](GpuMedium* med) {
+        RemapTexId(&med->volumeIdx, volOffset);
+        RemapTexId(&med->transformIdx, medXformOffset);
+        RemapTexId(&med->sigmaASpdId, spdOffset);
+    });
     if (targetScene->cameraMediumId < 0 && part.cameraMediumId >= 0) {
         targetScene->cameraMediumId = part.cameraMediumId + medOffset;
     }
-    for (const GpuExtraPrimTransform& xf : part.extraPrimTransforms) {
-        targetScene->extraPrimTransforms.push_back(xf);
-    }
-    for (const GpuExtraPrimMotion& mot : part.extraPrimMotion) {
-        targetScene->extraPrimMotion.push_back(mot);
-    }
-    for (GpuCurve cv : part.curves) {
-        cv.matId += matOffset;
-        targetScene->curves.push_back(cv);
-    }
-    if (!targetScene->curveExts.empty() || !part.curveExts.empty() ||
-        (partHasObjTables && objIdOffset > 0u && !part.curves.empty())) {
-        GpuCurveExt defExt{};
-        defExt.n0 = Normal3f(0.0f, 1.0f, 0.0f);
-        defExt.transformIdx = kInvalidExtraIndex;
-        defExt.n1 = Normal3f(0.0f, 1.0f, 0.0f);
-        defExt.motionIdx = kInvalidExtraIndex;
-        defExt.objectId = 0u;
-        if (targetScene->curveExts.size() < curveOffset) {
-            targetScene->curveExts.resize(curveOffset, defExt);
-        }
-        for (size_t i = 0; i < part.curves.size(); ++i) {
-            GpuCurveExt ext = (i < part.curveExts.size()) ? part.curveExts[i] : defExt;
-            if (ext.transformIdx != kInvalidExtraIndex) ext.transformIdx += extraXformOffset;
-            if (ext.motionIdx != kInvalidExtraIndex) ext.motionIdx += extraMotionOffset;
-            if (ext.objectId != 0u) {
-                ext.objectId += objIdOffset;
-            } else if (partHasObjTables && objIdOffset > 0u) {
-                ext.objectId = (part.curves[i].matId + 1u) + objIdOffset;
-            }
-            targetScene->curveExts.push_back(ext);
-        }
-    }
-    if (!targetScene->curveMotion.empty() || !part.curveMotion.empty()) {
-        if (targetScene->curveMotion.size() < curveOffset) {
-            targetScene->curveMotion.resize(curveOffset, GpuCurveMotion{});
-        }
-        if (part.curveMotion.size() == part.curves.size()) {
-            targetScene->curveMotion.insert(targetScene->curveMotion.end(),
-                                            part.curveMotion.begin(), part.curveMotion.end());
-        } else {
-            targetScene->curveMotion.resize(targetScene->curves.size(), GpuCurveMotion{});
-        }
-    }
-    for (GpuSpherePrim sp : part.spherePrims) {
-        sp.matId += matOffset;
-        targetScene->spherePrims.push_back(sp);
-    }
-    for (GpuAnalyticPrim ap : part.analyticPrims) {
-        if (ap.objectId != 0u) {
-            ap.objectId += objIdOffset;
-        } else if (partHasObjTables && objIdOffset > 0u) {
-            ap.objectId = (ap.matId + 1u) + objIdOffset;
-        }
-        ap.matId += matOffset;
-        if (ap.transformIdx != kInvalidExtraIndex) ap.transformIdx += extraXformOffset;
-        if (ap.motionIdx != kInvalidExtraIndex) ap.motionIdx += extraMotionOffset;
-        targetScene->analyticPrims.push_back(ap);
-    }
+    targetScene->extraPrimTransforms.insert(targetScene->extraPrimTransforms.end(),
+                                            part.extraPrimTransforms.begin(),
+                                            part.extraPrimTransforms.end());
+    targetScene->extraPrimMotion.insert(targetScene->extraPrimMotion.end(),
+                                        part.extraPrimMotion.begin(), part.extraPrimMotion.end());
+    AppendRemapped(&targetScene->curves, part.curves,
+                   [matOffset](GpuCurve* cv) { cv->matId += matOffset; });
+    GpuCurveExt defCurveExt{};
+    defCurveExt.n0 = Normal3f(0.0f, 1.0f, 0.0f);
+    defCurveExt.transformIdx = kInvalidExtraIndex;
+    defCurveExt.n1 = Normal3f(0.0f, 1.0f, 0.0f);
+    defCurveExt.motionIdx = kInvalidExtraIndex;
+    defCurveExt.objectId = 0u;
+    AppendPaddedSideTable(
+        &targetScene->curveExts, part.curveExts, curveOffset, part.curves.size(), defCurveExt,
+        [&](GpuCurveExt* ext, size_t i) {
+            if (ext->transformIdx != kInvalidExtraIndex) ext->transformIdx += extraXformOffset;
+            if (ext->motionIdx != kInvalidExtraIndex) ext->motionIdx += extraMotionOffset;
+            remapObjectId(&ext->objectId, part.curves[i].matId);
+        },
+        partHasObjTables && objIdOffset > 0u && !part.curves.empty());
+    AppendExactOrDefaultSideTable(&targetScene->curveMotion, part.curveMotion, curveOffset,
+                                  part.curves.size(), targetScene->curves.size());
+    AppendRemapped(&targetScene->spherePrims, part.spherePrims,
+                   [matOffset](GpuSpherePrim* sp) { sp->matId += matOffset; });
+    AppendRemapped(&targetScene->analyticPrims, part.analyticPrims, [&](GpuAnalyticPrim* ap) {
+        remapObjectId(&ap->objectId, ap->matId);
+        ap->matId += matOffset;
+        if (ap->transformIdx != kInvalidExtraIndex) ap->transformIdx += extraXformOffset;
+        if (ap->motionIdx != kInvalidExtraIndex) ap->motionIdx += extraMotionOffset;
+    });
     const uint32_t rampOffset = static_cast<uint32_t>(targetScene->proceduralRampStops.size());
     targetScene->proceduralRampStops.insert(targetScene->proceduralRampStops.end(),
                                             part.proceduralRampStops.begin(),
                                             part.proceduralRampStops.end());
-    for (GpuProceduralNode pn : part.proceduralNodes) {
-        RemapProceduralNodeOffsets(&pn, procOffset, texOffset, rampOffset);
-        targetScene->proceduralNodes.push_back(pn);
-    }
-    for (HostProceduralMaterialBinding pb : part.proceduralBindings) {
-        RemapProceduralBindingOffsets(&pb, matOffset, procOffset);
-        targetScene->proceduralBindings.push_back(pb);
-    }
+    AppendRemapped(&targetScene->proceduralNodes, part.proceduralNodes, [&](GpuProceduralNode* pn) {
+        RemapProceduralNodeOffsets(pn, procOffset, texOffset, rampOffset);
+    });
+    AppendRemapped(&targetScene->proceduralBindings, part.proceduralBindings,
+                   [&](HostProceduralMaterialBinding* pb) {
+                       RemapProceduralBindingOffsets(pb, matOffset, procOffset);
+                   });
     if (partHasMotion && !targetHadMotion) {
         targetScene->motionTimeStart = part.motionTimeStart;
         targetScene->motionTimeEnd = part.motionTimeEnd;
@@ -1440,80 +1378,26 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
 
     const size_t newTriCount = targetScene->mesh.geom.size();
     const size_t partTriCount = part.mesh.geom.size();
-    if (!targetScene->triMotion.empty() || !part.triMotion.empty()) {
-        if (targetScene->triMotion.size() < triOffset) {
-            targetScene->triMotion.resize(triOffset, TriGeomMotion{});
-        }
-        if (part.triMotion.size() == partTriCount) {
-            targetScene->triMotion.insert(targetScene->triMotion.end(), part.triMotion.begin(),
-                                          part.triMotion.end());
-        } else {
-            targetScene->triMotion.resize(newTriCount, TriGeomMotion{});
-        }
-    }
-    if (!targetScene->triNormalMotion.empty() || !part.triNormalMotion.empty()) {
-        if (targetScene->triNormalMotion.size() < triOffset) {
-            targetScene->triNormalMotion.resize(triOffset, TriNormalMotion{});
-        }
-        if (part.triNormalMotion.size() == partTriCount) {
-            targetScene->triNormalMotion.insert(targetScene->triNormalMotion.end(),
-                                                part.triNormalMotion.begin(),
-                                                part.triNormalMotion.end());
-        } else {
-            targetScene->triNormalMotion.resize(newTriCount, TriNormalMotion{});
-        }
-    }
-    if (!targetScene->blasTriMotion.empty() || !part.blasTriMotion.empty()) {
-        targetScene->blasTriMotion.resize(blasOffset);
-        const size_t copyCount = std::min(part.blasTriMotion.size(), part.blasMeshes.size());
-        for (size_t bi = 0; bi < copyCount; ++bi) {
-            targetScene->blasTriMotion.push_back(std::move(part.blasTriMotion[bi]));
-        }
-        targetScene->blasTriMotion.resize(targetScene->blasMeshes.size());
-    }
-    if (!targetScene->blasTriNormalMotion.empty() || !part.blasTriNormalMotion.empty()) {
-        targetScene->blasTriNormalMotion.resize(blasOffset);
-        const size_t copyCount = std::min(part.blasTriNormalMotion.size(), part.blasMeshes.size());
-        for (size_t bi = 0; bi < copyCount; ++bi) {
-            targetScene->blasTriNormalMotion.push_back(std::move(part.blasTriNormalMotion[bi]));
-        }
-        targetScene->blasTriNormalMotion.resize(targetScene->blasMeshes.size());
-    }
+    AppendExactOrDefaultSideTable(&targetScene->triMotion, part.triMotion, triOffset, partTriCount,
+                                  newTriCount);
+    AppendExactOrDefaultSideTable(&targetScene->triNormalMotion, part.triNormalMotion, triOffset,
+                                  partTriCount, newTriCount);
+    AppendMovedPaddedTable(&targetScene->blasTriMotion, &part.blasTriMotion, blasOffset,
+                           part.blasMeshes.size(), targetScene->blasMeshes.size());
+    AppendMovedPaddedTable(&targetScene->blasTriNormalMotion, &part.blasTriNormalMotion, blasOffset,
+                           part.blasMeshes.size(), targetScene->blasMeshes.size());
+
     auto resamplePointKeys = [](const std::vector<std::vector<Point3f>>& src, size_t dstKeys) {
-        std::vector<std::vector<Point3f>> out(dstKeys);
-        if (src.size() < 2u || dstKeys < 2u) return out;
-        const size_t n = src[0].size();
-        for (size_t k = 0; k < dstKeys; ++k) {
-            out[k].resize(n);
-            float pos = static_cast<float>(k) / static_cast<float>(dstKeys - 1u) *
-                        static_cast<float>(src.size() - 1u);
-            size_t k0 = static_cast<size_t>(pos);
-            size_t k1 = std::min(k0 + 1u, src.size() - 1u);
-            float f = pos - static_cast<float>(k0);
-            for (size_t i = 0; i < n; ++i) {
-                out[k][i] = Lerp(f, src[k0][i], src[k1][i]);
-            }
-        }
-        return out;
+        return ResampleLinearKeys(src, dstKeys, [](float f, const Point3f& a, const Point3f& b) {
+            return Lerp(f, a, b);
+        });
     };
     auto resampleNormalKeys = [](const std::vector<std::vector<Normal3f>>& src, size_t dstKeys) {
-        std::vector<std::vector<Normal3f>> out(dstKeys);
-        if (src.size() < 2u || dstKeys < 2u) return out;
-        const size_t n = src[0].size();
-        for (size_t k = 0; k < dstKeys; ++k) {
-            out[k].resize(n);
-            float pos = static_cast<float>(k) / static_cast<float>(dstKeys - 1u) *
-                        static_cast<float>(src.size() - 1u);
-            size_t k0 = static_cast<size_t>(pos);
-            size_t k1 = std::min(k0 + 1u, src.size() - 1u);
-            float f = pos - static_cast<float>(k0);
-            for (size_t i = 0; i < n; ++i) {
-                Normal3f nBlend = Lerp(f, src[k0][i], src[k1][i]);
-                float l2 = LengthSquared(nBlend);
-                out[k][i] = (l2 > 1e-12f) ? (nBlend / std::sqrt(l2)) : src[k0][i];
-            }
-        }
-        return out;
+        return ResampleLinearKeys(src, dstKeys, [](float f, const Normal3f& a, const Normal3f& b) {
+            Normal3f nBlend = Lerp(f, a, b);
+            float l2 = LengthSquared(nBlend);
+            return (l2 > 1e-12f) ? (nBlend / std::sqrt(l2)) : a;
+        });
     };
     auto resampleInstKeys = [](const InstanceKeyframesByTime& src, size_t dstKeys) {
         InstanceKeyframesByTime out(dstKeys);
@@ -1538,39 +1422,29 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
 
     const size_t prevVerts = static_cast<size_t>(triOffset) * 3u;
     const size_t partVerts = partTriCount * 3u;
+    auto synthTriVerts = [&](size_t numKeys, std::vector<std::vector<Point3f>>* dst,
+                             size_t startTri, size_t count,
+                             const std::vector<TriGeomMotion>& motion, bool hasDelta) {
+        for (size_t k = 0; k < numKeys; ++k) {
+            const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
+            auto& keyOut = (*dst)[k];
+            for (size_t ti = 0; ti < count; ++ti) {
+                const TriGeom& tg = targetScene->mesh.geom[startTri + ti];
+                keyOut.push_back(tg.v0 + (hasDelta ? u * motion[ti].dv0 : Vec3f(0.0f)));
+                keyOut.push_back(tg.v1 + (hasDelta ? u * motion[ti].dv1 : Vec3f(0.0f)));
+                keyOut.push_back(tg.v2 + (hasDelta ? u * motion[ti].dv2 : Vec3f(0.0f)));
+            }
+        }
+    };
     MergeKeyframedTrack(
         &targetScene->triKeyVerts, part.triKeyVerts, prevVerts, partVerts, 0u, resamplePointKeys,
         [&](size_t numKeys, std::vector<std::vector<Point3f>>* dst) {
-            const bool hasTgtDelta = (targetScene->triMotion.size() >= triOffset);
-            for (size_t k = 0; k < numKeys; ++k) {
-                const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
-                auto& keyOut = (*dst)[k];
-                for (size_t ti = 0; ti < triOffset; ++ti) {
-                    const TriGeom& tg = targetScene->mesh.geom[ti];
-                    keyOut.push_back(
-                        tg.v0 + (hasTgtDelta ? u * targetScene->triMotion[ti].dv0 : Vec3f(0.0f)));
-                    keyOut.push_back(
-                        tg.v1 + (hasTgtDelta ? u * targetScene->triMotion[ti].dv1 : Vec3f(0.0f)));
-                    keyOut.push_back(
-                        tg.v2 + (hasTgtDelta ? u * targetScene->triMotion[ti].dv2 : Vec3f(0.0f)));
-                }
-            }
+            synthTriVerts(numKeys, dst, 0u, triOffset, targetScene->triMotion,
+                          targetScene->triMotion.size() >= triOffset);
         },
         [&](size_t numKeys, std::vector<std::vector<Point3f>>* dst) {
-            const bool partHasDelta = (part.triMotion.size() == partTriCount);
-            for (size_t k = 0; k < numKeys; ++k) {
-                const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
-                auto& keyOut = (*dst)[k];
-                for (size_t ti = 0; ti < partTriCount; ++ti) {
-                    const TriGeom& tg = targetScene->mesh.geom[triOffset + ti];
-                    keyOut.push_back(tg.v0 +
-                                     (partHasDelta ? u * part.triMotion[ti].dv0 : Vec3f(0.0f)));
-                    keyOut.push_back(tg.v1 +
-                                     (partHasDelta ? u * part.triMotion[ti].dv1 : Vec3f(0.0f)));
-                    keyOut.push_back(tg.v2 +
-                                     (partHasDelta ? u * part.triMotion[ti].dv2 : Vec3f(0.0f)));
-                }
-            }
+            synthTriVerts(numKeys, dst, triOffset, partTriCount, part.triMotion,
+                          part.triMotion.size() == partTriCount);
         });
 
     auto interpNormal = [](const Normal3f& n, const Normal3f& dn, float u) -> Normal3f {
@@ -1578,70 +1452,58 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
         float l2 = LengthSquared(v);
         return (l2 > 1e-12f) ? (v / std::sqrt(l2)) : n;
     };
+    auto synthTriNormals = [&](size_t numKeys, std::vector<std::vector<Normal3f>>* dst,
+                               size_t startTri, size_t count,
+                               const std::vector<TriNormalMotion>& normMotion, bool hasNormDelta) {
+        for (size_t k = 0; k < numKeys; ++k) {
+            const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
+            auto& keyOut = (*dst)[k];
+            for (size_t ti = 0; ti < count; ++ti) {
+                const TriShading& ts = targetScene->mesh.shading[startTri + ti];
+                if (hasNormDelta) {
+                    const TriNormalMotion& tnm = normMotion[ti];
+                    keyOut.push_back(interpNormal(ts.n0, tnm.dn0, u));
+                    keyOut.push_back(interpNormal(ts.n1, tnm.dn1, u));
+                    keyOut.push_back(interpNormal(ts.n2, tnm.dn2, u));
+                } else {
+                    keyOut.push_back(ts.n0);
+                    keyOut.push_back(ts.n1);
+                    keyOut.push_back(ts.n2);
+                }
+            }
+        }
+    };
     const size_t forcedNormalKeys =
         (targetScene->triKeyVerts.size() >= 2u) ? targetScene->triKeyVerts.size() : 0u;
     MergeKeyframedTrack(
         &targetScene->triKeyNormals, part.triKeyNormals, prevVerts, partVerts, forcedNormalKeys,
         resampleNormalKeys,
         [&](size_t numKeys, std::vector<std::vector<Normal3f>>* dst) {
-            const bool hasTgtNormDelta = (targetScene->triNormalMotion.size() >= triOffset);
-            for (size_t k = 0; k < numKeys; ++k) {
-                const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
-                auto& keyOut = (*dst)[k];
-                for (size_t ti = 0; ti < triOffset; ++ti) {
-                    const TriShading& ts = targetScene->mesh.shading[ti];
-                    if (hasTgtNormDelta) {
-                        const TriNormalMotion& tnm = targetScene->triNormalMotion[ti];
-                        keyOut.push_back(interpNormal(ts.n0, tnm.dn0, u));
-                        keyOut.push_back(interpNormal(ts.n1, tnm.dn1, u));
-                        keyOut.push_back(interpNormal(ts.n2, tnm.dn2, u));
-                    } else {
-                        keyOut.push_back(ts.n0);
-                        keyOut.push_back(ts.n1);
-                        keyOut.push_back(ts.n2);
-                    }
-                }
-            }
+            synthTriNormals(numKeys, dst, 0u, triOffset, targetScene->triNormalMotion,
+                            targetScene->triNormalMotion.size() >= triOffset);
         },
         [&](size_t numKeys, std::vector<std::vector<Normal3f>>* dst) {
-            const bool partHasNormDelta = (part.triNormalMotion.size() == partTriCount);
-            for (size_t k = 0; k < numKeys; ++k) {
-                const float u = static_cast<float>(k) / static_cast<float>(numKeys - 1u);
-                auto& keyOut = (*dst)[k];
-                for (size_t ti = 0; ti < partTriCount; ++ti) {
-                    const TriShading& ts = targetScene->mesh.shading[triOffset + ti];
-                    if (partHasNormDelta) {
-                        const TriNormalMotion& tnm = part.triNormalMotion[ti];
-                        keyOut.push_back(interpNormal(ts.n0, tnm.dn0, u));
-                        keyOut.push_back(interpNormal(ts.n1, tnm.dn1, u));
-                        keyOut.push_back(interpNormal(ts.n2, tnm.dn2, u));
-                    } else {
-                        keyOut.push_back(ts.n0);
-                        keyOut.push_back(ts.n1);
-                        keyOut.push_back(ts.n2);
-                    }
-                }
-            }
+            synthTriNormals(numKeys, dst, triOffset, partTriCount, part.triNormalMotion,
+                            part.triNormalMotion.size() == partTriCount);
         });
 
+    auto synthInstKeys = [](size_t numKeys, InstanceKeyframesByTime* dst,
+                            const std::vector<HostInstanceDesc>& insts, size_t count) {
+        for (size_t k = 0; k < numKeys; ++k) {
+            auto& keyOut = (*dst)[k];
+            for (size_t ii = 0; ii < count; ++ii) {
+                keyOut.push_back(insts[ii].objToWorld);
+            }
+        }
+    };
     MergeKeyframedTrack(
         &targetScene->instanceKeyTransforms, part.instanceKeyTransforms, instOffset,
         part.instances.size(), 0u, resampleInstKeys,
         [&](size_t numKeys, InstanceKeyframesByTime* dst) {
-            for (size_t k = 0; k < numKeys; ++k) {
-                auto& keyOut = (*dst)[k];
-                for (size_t ii = 0; ii < instOffset; ++ii) {
-                    keyOut.push_back(targetScene->instances[ii].objToWorld);
-                }
-            }
+            synthInstKeys(numKeys, dst, targetScene->instances, instOffset);
         },
         [&](size_t numKeys, InstanceKeyframesByTime* dst) {
-            for (size_t k = 0; k < numKeys; ++k) {
-                auto& keyOut = (*dst)[k];
-                for (const HostInstanceDesc& inst : part.instances) {
-                    keyOut.push_back(inst.objToWorld);
-                }
-            }
+            synthInstKeys(numKeys, dst, part.instances, part.instances.size());
         });
     if (!part.animation.Empty()) {
         AppendSceneAnimation(&targetScene->animation, part.animation,
@@ -1649,26 +1511,18 @@ bool AppendSceneFromFile(const std::string& path, SceneData* targetScene,
                              punctualOffset, matOffset);
     }
 
-    for (GpuSpectralCurve sc : part.spectralCurves) {
-        sc.offset += spdSampleOffset;
-        targetScene->spectralCurves.push_back(sc);
-    }
+    AppendRemapped(&targetScene->spectralCurves, part.spectralCurves,
+                   [spdSampleOffset](GpuSpectralCurve* sc) { sc->offset += spdSampleOffset; });
     targetScene->spdSamples.insert(targetScene->spdSamples.end(), part.spdSamples.begin(),
                                    part.spdSamples.end());
-    if (!targetScene->materialSpectral.empty() || !part.materialSpectral.empty()) {
-        if (targetScene->materialSpectral.size() < matOffset) {
-            targetScene->materialSpectral.resize(matOffset, GpuMaterialSpectral{});
-        }
-        for (size_t i = 0; i < part.materials.size(); ++i) {
-            GpuMaterialSpectral ms = (i < part.materialSpectral.size()) ? part.materialSpectral[i]
-                                                                        : GpuMaterialSpectral{};
-            RemapTexId(&ms.albedoSpdId, spdOffset);
-            RemapTexId(&ms.etaSpdId, spdOffset);
-            RemapTexId(&ms.kSpdId, spdOffset);
-            RemapTexId(&ms.sellmeierSpdId, spdOffset);
-            targetScene->materialSpectral.push_back(ms);
-        }
-    }
+    AppendPaddedSideTable(&targetScene->materialSpectral, part.materialSpectral, matOffset,
+                          part.materials.size(), GpuMaterialSpectral{},
+                          [spdOffset](GpuMaterialSpectral* ms, size_t) {
+                              RemapTexId(&ms->albedoSpdId, spdOffset);
+                              RemapTexId(&ms->etaSpdId, spdOffset);
+                              RemapTexId(&ms->kSpdId, spdOffset);
+                              RemapTexId(&ms->sellmeierSpdId, spdOffset);
+                          });
 
     if (targetScene->name.empty()) {
         targetScene->name = part.name;
