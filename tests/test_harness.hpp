@@ -195,6 +195,9 @@ bool TestP22Slice2HairBsdfOracle();
 bool TestP22Slice3LayeredBsdfOracle();
 bool TestP22Slice4SssOracle();
 
+bool TestSurfaceClosureParityOracle();
+bool TestSurfaceClosureSpectralOracle();
+
 // Pure-host math, sampling, LUT, lights, guiding/SMS tests (tests/test_math_loaders_host.cpp)
 bool TestFrameAndOffsetOrigin();
 bool TestWatertightSharedEdge();
