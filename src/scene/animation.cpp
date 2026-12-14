@@ -34,41 +34,51 @@ float WrapAnimTime(float timeSec, float duration, AnimWrapMode mode) {
     return t;
 }
 
+struct KeyframeBracket {
+    size_t i0 = 0u;
+    size_t i1 = 0u;
+    float dt = 0.0f;
+    float u = 0.0f;
+};
+
+KeyframeBracket FindKeyframeBracket(const std::vector<float>& times, float timeSec) {
+    const size_t nKeys = times.size();
+    if (nKeys <= 1u || timeSec <= times.front()) {
+        return {0u, 0u, 0.0f, 0.0f};
+    }
+    if (timeSec >= times.back()) {
+        const size_t last = nKeys - 1u;
+        return {last, last, 0.0f, 0.0f};
+    }
+    const auto it = std::upper_bound(times.begin(), times.end(), timeSec);
+    size_t i1 = static_cast<size_t>(std::distance(times.begin(), it));
+    if (i1 >= nKeys) i1 = nKeys - 1u;
+    const size_t i0 = (i1 > 0u) ? (i1 - 1u) : 0u;
+    const float dt = std::max(1e-6f, times[i1] - times[i0]);
+    const float u = Clamp((timeSec - times[i0]) / dt, 0.0f, 1.0f);
+    return {i0, i1, dt, u};
+}
+
 void SampleAnimSampler(const AnimSampler& s, float timeSec, float* outVals, uint32_t maxOut) {
     if (outVals == nullptr || maxOut == 0u || s.times.empty() || s.values.empty() ||
         s.components == 0u) {
         return;
     }
     const uint32_t comp = std::min(s.components, maxOut);
-    const size_t nKeys = s.times.size();
     const size_t valCount = s.values.size();
-    if (nKeys == 1u || timeSec <= s.times.front()) {
-        const size_t off = (s.interp == AnimInterpType::kCubicSpline) ? s.components : 0u;
-        for (uint32_t c = 0u; c < comp; ++c) {
-            if (off + c < valCount) outVals[c] = s.values[off + c];
-        }
-        return;
-    }
-    if (timeSec >= s.times.back()) {
-        const size_t kIdx = nKeys - 1u;
+    const KeyframeBracket kb = FindKeyframeBracket(s.times, timeSec);
+    if (kb.i0 == kb.i1) {
         const size_t off = (s.interp == AnimInterpType::kCubicSpline)
-                               ? (kIdx * 3u + 1u) * static_cast<size_t>(s.components)
-                               : kIdx * static_cast<size_t>(s.components);
+                               ? (kb.i0 * 3u + 1u) * static_cast<size_t>(s.components)
+                               : kb.i0 * static_cast<size_t>(s.components);
         for (uint32_t c = 0u; c < comp; ++c) {
             if (off + c < valCount) outVals[c] = s.values[off + c];
         }
         return;
     }
-
-    auto it = std::upper_bound(s.times.begin(), s.times.end(), timeSec);
-    size_t i1 = static_cast<size_t>(std::distance(s.times.begin(), it));
-    if (i1 >= nKeys) i1 = nKeys - 1u;
-    const size_t i0 = (i1 > 0u) ? (i1 - 1u) : 0u;
-    const float dt = std::max(1e-6f, s.times[i1] - s.times[i0]);
-    const float u = Clamp((timeSec - s.times[i0]) / dt, 0.0f, 1.0f);
 
     if (s.interp == AnimInterpType::kStep) {
-        const size_t off = i0 * static_cast<size_t>(s.components);
+        const size_t off = kb.i0 * static_cast<size_t>(s.components);
         for (uint32_t c = 0u; c < comp; ++c) {
             if (off + c < valCount) outVals[c] = s.values[off + c];
         }
@@ -76,9 +86,10 @@ void SampleAnimSampler(const AnimSampler& s, float timeSec, float* outVals, uint
     }
     if (s.interp == AnimInterpType::kCubicSpline) {
         const size_t stride = static_cast<size_t>(3u) * static_cast<size_t>(s.components);
-        const size_t off0 = i0 * stride;
-        const size_t off1 = i1 * stride;
+        const size_t off0 = kb.i0 * stride;
+        const size_t off1 = kb.i1 * stride;
         if (off1 + static_cast<size_t>(2u) * s.components <= valCount) {
+            const float u = kb.u;
             const float u2 = u * u;
             const float u3 = u2 * u;
             const float h00 = 2.0f * u3 - 3.0f * u2 + 1.0f;
@@ -87,19 +98,19 @@ void SampleAnimSampler(const AnimSampler& s, float timeSec, float* outVals, uint
             const float h11 = u3 - u2;
             for (uint32_t c = 0u; c < comp; ++c) {
                 float p0 = s.values[off0 + s.components + c];
-                float b0 = s.values[off0 + static_cast<size_t>(2u) * s.components + c] * dt;
-                float a1 = s.values[off1 + c] * dt;
+                float b0 = s.values[off0 + static_cast<size_t>(2u) * s.components + c] * kb.dt;
+                float a1 = s.values[off1 + c] * kb.dt;
                 float p1 = s.values[off1 + s.components + c];
                 outVals[c] = h00 * p0 + h10 * b0 + h01 * p1 + h11 * a1;
             }
             return;
         }
     }
-    const size_t off0 = i0 * static_cast<size_t>(s.components);
-    const size_t off1 = i1 * static_cast<size_t>(s.components);
+    const size_t off0 = kb.i0 * static_cast<size_t>(s.components);
+    const size_t off1 = kb.i1 * static_cast<size_t>(s.components);
     for (uint32_t c = 0u; c < comp; ++c) {
         if (off0 + c < valCount && off1 + c < valCount) {
-            outVals[c] = Lerp(u, s.values[off0 + c], s.values[off1 + c]);
+            outVals[c] = Lerp(kb.u, s.values[off0 + c], s.values[off1 + c]);
         } else if (off0 + c < valCount) {
             outVals[c] = s.values[off0 + c];
         }
@@ -109,27 +120,17 @@ void SampleAnimSampler(const AnimSampler& s, float timeSec, float* outVals, uint
 void SampleAnimRotation(const AnimSampler& sp, float tSample, Quaternion* outR) {
     if (sp.times.empty() || sp.values.size() < 4u) return;
     if (sp.times.size() >= 2u && sp.interp == AnimInterpType::kLinear && sp.components >= 4u) {
-        auto it = std::upper_bound(sp.times.begin(), sp.times.end(), tSample);
-        const size_t i1 = static_cast<size_t>(std::distance(sp.times.begin(), it));
-        if (i1 == 0u) {
-            *outR = LoadQuat(&sp.values[0]);
-            return;
-        }
-        if (i1 >= sp.times.size()) {
-            const size_t lastKey = sp.times.size() - 1u;
-            const size_t off = lastKey * static_cast<size_t>(sp.components);
-            if (off + 3u < sp.values.size()) {
-                *outR = LoadQuat(&sp.values[off]);
+        const KeyframeBracket kb = FindKeyframeBracket(sp.times, tSample);
+        const size_t off0 = kb.i0 * static_cast<size_t>(sp.components);
+        if (kb.i0 == kb.i1) {
+            if (off0 + 3u < sp.values.size()) {
+                *outR = LoadQuat(&sp.values[off0]);
             }
             return;
         }
-        const size_t i0 = i1 - 1u;
-        const size_t off0 = i0 * static_cast<size_t>(sp.components);
-        const size_t off1 = i1 * static_cast<size_t>(sp.components);
+        const size_t off1 = kb.i1 * static_cast<size_t>(sp.components);
         if (off1 + 3u < sp.values.size()) {
-            const float dt = std::max(1e-6f, sp.times[i1] - sp.times[i0]);
-            const float u = Clamp((tSample - sp.times[i0]) / dt, 0.0f, 1.0f);
-            *outR = Quaternion::Slerp(LoadQuat(&sp.values[off0]), LoadQuat(&sp.values[off1]), u);
+            *outR = Quaternion::Slerp(LoadQuat(&sp.values[off0]), LoadQuat(&sp.values[off1]), kb.u);
             return;
         }
         if (off0 + 3u < sp.values.size()) {
@@ -240,43 +241,508 @@ void RemapPropertyChannel(AnimPropertyChannel* pc, uint32_t camOffset, uint32_t 
     }
 }
 
-Normal3f TransformNormalCofactor3x4(const float m[12], const Normal3f& n) {
-    const float c00 = m[5] * m[10] - m[6] * m[9];
-    const float c01 = m[6] * m[8] - m[4] * m[10];
-    const float c02 = m[4] * m[9] - m[5] * m[8];
+struct ActiveAnimLayers {
+    std::vector<AnimClipBlendLayer> base;
+    std::vector<AnimClipBlendLayer> additive;
+};
 
-    const float c10 = m[2] * m[9] - m[1] * m[10];
-    const float c11 = m[0] * m[10] - m[2] * m[8];
-    const float c12 = m[1] * m[8] - m[0] * m[9];
+struct EvaluatedNodePoses {
+    std::vector<NodePose> poses;
+    std::vector<uint8_t> touchedTrs;
+};
 
-    const float c20 = m[1] * m[6] - m[2] * m[5];
-    const float c21 = m[2] * m[4] - m[0] * m[6];
-    const float c22 = m[0] * m[5] - m[1] * m[4];
-
-    const float det = m[0] * c00 + m[1] * c01 + m[2] * c02;
-    const float sign = (det < 0.0f) ? -1.0f : 1.0f;
-
-    Normal3f res((c00 * n.x + c01 * n.y + c02 * n.z) * sign,
-                 (c10 * n.x + c11 * n.y + c12 * n.z) * sign,
-                 (c20 * n.x + c21 * n.y + c22 * n.z) * sign);
-    const float l2 = LengthSquared(res);
-    if (l2 > 1e-18f) {
-        return res / std::sqrt(l2);
+EvaluatedNodePoses EvaluateAnimNodePoses(const SceneAnimationData& anim, float timeSec,
+                                         ActiveAnimLayers* outLayers) {
+    if (!anim.blendLayers.empty()) {
+        for (const AnimClipBlendLayer& layer : anim.blendLayers) {
+            if (layer.clipIdx >= anim.clips.size()) continue;
+            if (layer.additive) {
+                if (std::fabs(layer.weight) > 1e-6f) outLayers->additive.push_back(layer);
+            } else {
+                if (layer.weight > 1e-6f) outLayers->base.push_back(layer);
+            }
+        }
+    } else if (!anim.clips.empty()) {
+        uint32_t idx = std::min(anim.activeClipIdx, static_cast<uint32_t>(anim.clips.size() - 1u));
+        AnimClipBlendLayer single{};
+        single.clipIdx = idx;
+        single.weight = 1.0f;
+        single.timeOffset = 0.0f;
+        single.speed = 1.0f;
+        single.additive = false;
+        outLayers->base.push_back(single);
     }
-    return n;
+
+    const size_t nodeCount = anim.nodes.size();
+    std::vector<NodePose> restPoses(nodeCount);
+    for (size_t i = 0; i < nodeCount; ++i) {
+        restPoses[i].t = anim.nodes[i].baseT;
+        restPoses[i].r = LoadQuat(anim.nodes[i].baseR);
+        restPoses[i].s = anim.nodes[i].baseS;
+        restPoses[i].weights = anim.nodes[i].baseMorphWeights;
+    }
+
+    EvaluatedNodePoses result;
+    result.poses = restPoses;
+    result.touchedTrs.assign(nodeCount, 0u);
+    if (nodeCount == 0u) return result;
+
+    const auto& baseLayers = outLayers->base;
+    if (baseLayers.size() == 1u) {
+        const AnimClipBlendLayer& l = baseLayers[0];
+        const AnimClip& clip = anim.clips[l.clipIdx];
+        const float tSample =
+            WrapAnimTime(timeSec * l.speed + l.timeOffset, clip.duration, anim.wrapMode);
+        SampleClipIntoPoses(clip, tSample, &result.poses, &result.touchedTrs);
+    } else if (baseLayers.size() > 1u) {
+        float weightSum = 0.0f;
+        for (const AnimClipBlendLayer& l : baseLayers) {
+            weightSum += l.weight;
+        }
+        const float invW = (weightSum > 1e-6f) ? (1.0f / weightSum) : 1.0f;
+
+        std::vector<std::vector<NodePose>> layerPoses(baseLayers.size(), restPoses);
+        for (size_t li = 0; li < baseLayers.size(); ++li) {
+            const AnimClipBlendLayer& l = baseLayers[li];
+            const AnimClip& clip = anim.clips[l.clipIdx];
+            const float tSample =
+                WrapAnimTime(timeSec * l.speed + l.timeOffset, clip.duration, anim.wrapMode);
+            SampleClipIntoPoses(clip, tSample, &layerPoses[li], &result.touchedTrs);
+        }
+
+        for (size_t ni = 0; ni < nodeCount; ++ni) {
+            Vec3f tAcc(0.0f);
+            Vec3f sAcc(0.0f);
+            Quaternion rAcc{0.0f, 0.0f, 0.0f, 0.0f};
+            std::vector<float> wAcc(restPoses[ni].weights.size(), 0.0f);
+
+            if (baseLayers.size() == 2u) {
+                const float w0 = baseLayers[0].weight * invW;
+                const float w1 = baseLayers[1].weight * invW;
+                tAcc = layerPoses[0][ni].t * w0 + layerPoses[1][ni].t * w1;
+                sAcc = layerPoses[0][ni].s * w0 + layerPoses[1][ni].s * w1;
+                rAcc = Quaternion::Slerp(layerPoses[0][ni].r, layerPoses[1][ni].r, w1);
+                for (size_t mi = 0; mi < wAcc.size(); ++mi) {
+                    wAcc[mi] =
+                        layerPoses[0][ni].weights[mi] * w0 + layerPoses[1][ni].weights[mi] * w1;
+                }
+            } else {
+                const Quaternion& qRef = layerPoses[0][ni].r;
+                for (size_t li = 0; li < baseLayers.size(); ++li) {
+                    const float wn = baseLayers[li].weight * invW;
+                    const NodePose& lp = layerPoses[li][ni];
+                    tAcc += lp.t * wn;
+                    sAcc += lp.s * wn;
+                    float sgn = (Quaternion::Dot(qRef, lp.r) < 0.0f) ? -1.0f : 1.0f;
+                    float ws = wn * sgn;
+                    rAcc.x += ws * lp.r.x;
+                    rAcc.y += ws * lp.r.y;
+                    rAcc.z += ws * lp.r.z;
+                    rAcc.w += ws * lp.r.w;
+                    for (size_t mi = 0; mi < wAcc.size(); ++mi) {
+                        wAcc[mi] += lp.weights[mi] * wn;
+                    }
+                }
+                rAcc = Quaternion::Normalize(rAcc);
+            }
+            result.poses[ni].t = tAcc;
+            result.poses[ni].s = sAcc;
+            result.poses[ni].r = rAcc;
+            result.poses[ni].weights = std::move(wAcc);
+        }
+    }
+
+    for (const AnimClipBlendLayer& al : outLayers->additive) {
+        const AnimClip& clip = anim.clips[al.clipIdx];
+        const float tSample =
+            WrapAnimTime(timeSec * al.speed + al.timeOffset, clip.duration, anim.wrapMode);
+        std::vector<NodePose> aPoses = restPoses;
+        std::vector<uint8_t> touched(nodeCount, 0u);
+        SampleClipIntoPoses(clip, tSample, &aPoses, &touched);
+        for (size_t ni = 0; ni < nodeCount; ++ni) {
+            if (touched[ni] == 0u) continue;
+            result.touchedTrs[ni] |= touched[ni];
+            if ((touched[ni] & 1u) != 0u) {
+                result.poses[ni].t += (aPoses[ni].t - restPoses[ni].t) * al.weight;
+            }
+            if ((touched[ni] & 4u) != 0u) {
+                result.poses[ni].s += (aPoses[ni].s - restPoses[ni].s) * al.weight;
+            }
+            if ((touched[ni] & 2u) != 0u) {
+                Quaternion qDelta = Quaternion::Normalize(
+                    Quaternion::Mul(aPoses[ni].r, restPoses[ni].r.Conjugate()));
+                Quaternion qScaled =
+                    Quaternion::Slerp(Quaternion::Identity(), qDelta, Clamp(al.weight, 0.0f, 1.0f));
+                result.poses[ni].r =
+                    Quaternion::Normalize(Quaternion::Mul(qScaled, result.poses[ni].r));
+            }
+            if ((touched[ni] & 8u) != 0u) {
+                for (size_t mi = 0; mi < result.poses[ni].weights.size(); ++mi) {
+                    result.poses[ni].weights[mi] +=
+                        (aPoses[ni].weights[mi] - restPoses[ni].weights[mi]) * al.weight;
+                }
+            }
+        }
+    }
+
+    return result;
 }
 
-Vec4f OrthogonalizeTangent(const Vec3f& tIn, const Normal3f& nUnit, float wSign) {
-    Vec3f tProj = tIn - Vec3f(nUnit.x, nUnit.y, nUnit.z) * Dot(nUnit, tIn);
-    float l2 = LengthSquared(tProj);
-    if (l2 > 1e-12f) {
-        tProj = tProj / std::sqrt(l2);
-    } else {
-        Vec3f fallback =
-            (std::fabs(nUnit.x) < 0.9f) ? Vec3f(1.0f, 0.0f, 0.0f) : Vec3f(0.0f, 1.0f, 0.0f);
-        tProj = Normalize(Cross(fallback, Vec3f(nUnit.x, nUnit.y, nUnit.z)));
+std::vector<Mat4f> ApplyAnimNodeTransforms(SceneData* scene, const SceneAnimationData& anim,
+                                           const std::vector<NodePose>& poses,
+                                           const std::vector<uint8_t>& touchedTrs,
+                                           AnimEvalDirtyFlags* dirty) {
+    const size_t nodeCount = anim.nodes.size();
+    enum class VisitState : uint8_t { kUnvisited = 0u, kVisiting = 1u, kDone = 2u };
+    std::vector<Mat4f> localMats(nodeCount);
+    std::vector<Mat4f> worldMats(nodeCount, Mat4f::Identity());
+    std::vector<VisitState> visitState(nodeCount, VisitState::kUnvisited);
+    for (size_t i = 0; i < nodeCount; ++i) {
+        if (anim.nodes[i].hasBaseMatrix && (touchedTrs[i] & 7u) == 0u) {
+            localMats[i] = anim.nodes[i].baseMatrix.ToMat4f();
+        } else {
+            localMats[i] = Mat4f::FromTRS(poses[i].t, poses[i].r, poses[i].s);
+        }
     }
-    return Vec4f(tProj.x, tProj.y, tProj.z, (wSign < 0.0f) ? -1.0f : 1.0f);
+    auto computeWorld = [&](auto& self, size_t idx) -> Mat4f {
+        if (idx >= nodeCount) return Mat4f::Identity();
+        if (visitState[idx] == VisitState::kDone) return worldMats[idx];
+        if (visitState[idx] == VisitState::kVisiting) return Mat4f::Identity();
+        visitState[idx] = VisitState::kVisiting;
+        const int32_t p = anim.nodes[idx].parentIdx;
+        if (p >= 0 && static_cast<size_t>(p) < nodeCount && static_cast<size_t>(p) != idx) {
+            worldMats[idx] = self(self, static_cast<size_t>(p)) * localMats[idx];
+        } else {
+            worldMats[idx] = localMats[idx];
+        }
+        visitState[idx] = VisitState::kDone;
+        return worldMats[idx];
+    };
+    for (size_t i = 0; i < nodeCount; ++i) {
+        computeWorld(computeWorld, i);
+    }
+
+    for (size_t i = 0; i < nodeCount; ++i) {
+        const AnimNode& node = anim.nodes[i];
+        for (int32_t instIdx : node.instanceIndices) {
+            if (instIdx >= 0 && static_cast<size_t>(instIdx) < scene->instances.size()) {
+                scene->instances[static_cast<size_t>(instIdx)].objToWorld = worldMats[i];
+                dirty->instancesDirty = true;
+            }
+        }
+        for (int32_t camIdx : node.cameraIndices) {
+            if (camIdx >= 0 && static_cast<size_t>(camIdx) < scene->cameras.size()) {
+                Point3f pos = worldMats[i].TransformPoint(Point3f(0.0f, 0.0f, 0.0f));
+                Vec3f fwdRaw = worldMats[i].TransformVector(Vec3f(0.0f, 0.0f, -1.0f));
+                Vec3f upRaw = worldMats[i].TransformVector(Vec3f(0.0f, 1.0f, 0.0f));
+                Vec3f fwd =
+                    (LengthSquared(fwdRaw) > 1e-12f) ? Normalize(fwdRaw) : Vec3f(0.0f, 0.0f, -1.0f);
+                Vec3f up =
+                    (LengthSquared(upRaw) > 1e-12f) ? Normalize(upRaw) : Vec3f(0.0f, 1.0f, 0.0f);
+                CameraParams& cp = scene->cameras[static_cast<size_t>(camIdx)].params;
+                cp.position = pos;
+                cp.lookAt = pos + fwd;
+                cp.up = up;
+                dirty->cameraDirty = true;
+            }
+        }
+        for (int32_t lightIdx : node.punctualLightIndices) {
+            if (lightIdx >= 0 && static_cast<size_t>(lightIdx) < scene->punctualLights.size()) {
+                GpuPunctualLight& pl = scene->punctualLights[static_cast<size_t>(lightIdx)];
+                pl.position = worldMats[i].TransformPoint(Point3f(0.0f, 0.0f, 0.0f));
+                Vec3f dirRaw = worldMats[i].TransformVector(Vec3f(0.0f, 0.0f, -1.0f));
+                pl.direction =
+                    (LengthSquared(dirRaw) > 1e-12f) ? Normalize(dirRaw) : Vec3f(0.0f, -1.0f, 0.0f);
+                Vec3f euRaw = worldMats[i].TransformVector(Vec3f(1.0f, 0.0f, 0.0f));
+                pl.edgeU =
+                    (LengthSquared(euRaw) > 1e-12f) ? Normalize(euRaw) : Vec3f(1.0f, 0.0f, 0.0f);
+                dirty->lightsDirty = true;
+            }
+        }
+    }
+
+    return worldMats;
+}
+
+void ApplyAnimPropertyChannels(SceneData* scene, SceneAnimationData* anim,
+                               const ActiveAnimLayers& layers, float timeSec,
+                               AnimEvalDirtyFlags* dirty) {
+    std::unordered_map<uint64_t, PropBlendAccum> propMap;
+    auto accumulatePropChannels = [&](const AnimClipBlendLayer& layer, bool isAdd) {
+        const AnimClip& clip = anim->clips[layer.clipIdx];
+        if (clip.propertyChannels.empty()) return;
+        const float tSample =
+            WrapAnimTime(timeSec * layer.speed + layer.timeOffset, clip.duration, anim->wrapMode);
+        for (const AnimPropertyChannel& pc : clip.propertyChannels) {
+            if (pc.target == AnimPropertyTarget::kNone || pc.samplerIdx >= clip.samplers.size()) {
+                continue;
+            }
+            const AnimSampler& sp = clip.samplers[pc.samplerIdx];
+            const uint32_t maxC = ExpectedPropComponents(pc.target);
+            if (maxC == 0u || sp.components == 0u) continue;
+            const uint32_t c = std::min(maxC, sp.components);
+            float vals[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            SampleAnimSampler(sp, tSample, vals, c);
+            uint64_t key = MakePropKey(pc.target, pc.targetIndex);
+            PropBlendAccum& acc = propMap[key];
+            acc.target = pc.target;
+            acc.targetIndex = pc.targetIndex;
+            acc.comps = std::max(acc.comps, c);
+            if (!isAdd) {
+                for (uint32_t k = 0u; k < c; ++k) {
+                    acc.baseVals[k] += vals[k] * layer.weight;
+                }
+                acc.baseWeightSum += layer.weight;
+                acc.hasBase = true;
+            } else {
+                for (uint32_t k = 0u; k < c; ++k) {
+                    acc.addVals[k] += vals[k] * layer.weight;
+                }
+                acc.hasAdd = true;
+            }
+        }
+    };
+    for (const AnimClipBlendLayer& l : layers.base) {
+        accumulatePropChannels(l, false);
+    }
+    for (const AnimClipBlendLayer& l : layers.additive) {
+        accumulatePropChannels(l, true);
+    }
+    if (propMap.empty()) return;
+
+    struct LightColorIntEdit {
+        bool hasColor = false;
+        bool hasIntensity = false;
+        Vec3f color{1.0f};
+        float intensity = 1.0f;
+    };
+    std::unordered_map<uint32_t, LightColorIntEdit> lightEdits;
+
+    auto ensureLightBase = [&](uint32_t li) -> const AnimLightBase& {
+        if (anim->lightBases.size() <= li) {
+            anim->lightBases.resize(static_cast<size_t>(li) + 1u);
+        }
+        if (!anim->lightBases[li].valid && li < scene->punctualLights.size()) {
+            Vec3f ci = scene->punctualLights[li].colorIntensity;
+            float mc = MaxComponent(ci);
+            if (mc > 1e-6f) {
+                anim->lightBases[li].color = ci / mc;
+                anim->lightBases[li].intensity = mc;
+            } else {
+                anim->lightBases[li].color = Vec3f(1.0f, 1.0f, 1.0f);
+                anim->lightBases[li].intensity = 0.0f;
+            }
+            anim->lightBases[li].valid = true;
+        }
+        return anim->lightBases[li];
+    };
+
+    auto applyCameraEdit = [&](uint32_t ci, auto fn) {
+        if (ci < scene->cameras.size()) {
+            fn(&scene->cameras[ci].params);
+            dirty->cameraDirty = true;
+        } else if (ci == 0u && scene->cameras.empty()) {
+            fn(&scene->ActiveCamera());
+            dirty->cameraDirty = true;
+        }
+    };
+
+    for (const auto& kv : propMap) {
+        const PropBlendAccum& acc = kv.second;
+        float val[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        if (acc.hasBase && acc.baseWeightSum > 1e-6f) {
+            const float invW = 1.0f / acc.baseWeightSum;
+            for (uint32_t k = 0u; k < acc.comps; ++k) {
+                val[k] = acc.baseVals[k] * invW;
+            }
+        }
+        if (acc.hasAdd) {
+            for (uint32_t k = 0u; k < acc.comps; ++k) {
+                val[k] += acc.addVals[k];
+            }
+        }
+
+        const uint32_t idx = acc.targetIndex;
+        switch (acc.target) {
+        case AnimPropertyTarget::kLightIntensity:
+            if (idx < scene->punctualLights.size()) {
+                ensureLightBase(idx);
+                lightEdits[idx].hasIntensity = true;
+                lightEdits[idx].intensity = std::max(0.0f, val[0]);
+                dirty->lightsDirty = true;
+            }
+            break;
+        case AnimPropertyTarget::kLightColor:
+            if (idx < scene->punctualLights.size()) {
+                ensureLightBase(idx);
+                lightEdits[idx].hasColor = true;
+                lightEdits[idx].color =
+                    Vec3f(std::max(0.0f, val[0]), std::max(0.0f, val[1]), std::max(0.0f, val[2]));
+                dirty->lightsDirty = true;
+            }
+            break;
+        case AnimPropertyTarget::kLightRange:
+            if (idx < scene->punctualLights.size()) {
+                scene->punctualLights[idx].range = std::max(0.0f, val[0]);
+                dirty->lightsDirty = true;
+            }
+            break;
+        case AnimPropertyTarget::kLightSpotInnerCone:
+            if (idx < scene->punctualLights.size()) {
+                GpuPunctualLight& pl = scene->punctualLights[idx];
+                float cosIn = std::cos(Clamp(val[0], 0.0f, 0.5f * kPi));
+                pl.cosInner = std::max(cosIn, pl.cosOuter + 1e-4f);
+                dirty->lightsDirty = true;
+            }
+            break;
+        case AnimPropertyTarget::kLightSpotOuterCone:
+            if (idx < scene->punctualLights.size()) {
+                GpuPunctualLight& pl = scene->punctualLights[idx];
+                pl.cosOuter = std::cos(Clamp(val[0], 0.0f, 0.5f * kPi));
+                if (pl.cosInner < pl.cosOuter + 1e-4f) {
+                    pl.cosInner = pl.cosOuter + 1e-4f;
+                }
+                dirty->lightsDirty = true;
+            }
+            break;
+        case AnimPropertyTarget::kCameraFovY: {
+            const float deg = Clamp(val[0] * (180.0f / kPi), 0.5f, 179.0f);
+            applyCameraEdit(idx, [deg](CameraParams* cp) { cp->vfovDeg = deg; });
+            break;
+        }
+        case AnimPropertyTarget::kCameraFocalDistance: {
+            const float fd = std::max(1e-4f, val[0]);
+            applyCameraEdit(idx, [fd](CameraParams* cp) { cp->focalDistance = fd; });
+            break;
+        }
+        case AnimPropertyTarget::kCameraApertureRadius: {
+            const float lr = std::max(0.0f, val[0]);
+            applyCameraEdit(idx, [lr](CameraParams* cp) { cp->lensRadius = lr; });
+            break;
+        }
+        case AnimPropertyTarget::kCameraAspect: {
+            const float asp = std::max(1e-3f, val[0]);
+            applyCameraEdit(idx, [asp](CameraParams* cp) {
+                cp->screenWindow[0] = -asp;
+                cp->screenWindow[1] = asp;
+                cp->screenWindow[2] = -1.0f;
+                cp->screenWindow[3] = 1.0f;
+                cp->hasScreenWindow = true;
+            });
+            break;
+        }
+        case AnimPropertyTarget::kMaterialBaseColor:
+            if (idx < scene->materials.size()) {
+                scene->materials[idx].albedo =
+                    Vec3f(std::max(0.0f, val[0]), std::max(0.0f, val[1]), std::max(0.0f, val[2]));
+                if (acc.comps >= 4u) {
+                    scene->materials[idx].opacity = Clamp(val[3], 0.0f, 1.0f);
+                }
+                dirty->materialsDirty = true;
+            }
+            break;
+        case AnimPropertyTarget::kMaterialRoughness:
+            if (idx < scene->materials.size()) {
+                float r = Clamp(val[0], 0.02f, 1.0f);
+                scene->materials[idx].roughness = r;
+                scene->materials[idx].roughnessV = r;
+                dirty->materialsDirty = true;
+            }
+            break;
+        case AnimPropertyTarget::kMaterialMetallic:
+            if (idx < scene->materials.size()) {
+                scene->materials[idx].metallic = Clamp(val[0], 0.0f, 1.0f);
+                dirty->materialsDirty = true;
+            }
+            break;
+        case AnimPropertyTarget::kMaterialEmissive:
+            if (idx < scene->materials.size()) {
+                GpuMaterialExt& ext = scene->EnsureMaterialExt(idx);
+                const float prevLum = Luminance(ext.emissionColor * ext.emissionScale);
+                Vec3f em(std::max(0.0f, val[0]), std::max(0.0f, val[1]), std::max(0.0f, val[2]));
+                ext.emissionColor = em;
+                const Vec3f scaledEm = em * ext.emissionScale;
+                const float emLum = Luminance(scaledEm);
+                bool needAreaLightRefresh = false;
+                for (size_t ti = 0; ti < scene->mesh.shading.size(); ++ti) {
+                    const TriShading& ts = scene->mesh.shading[ti];
+                    if (ts.matId != idx) continue;
+                    if (ts.lightId >= 0 &&
+                        static_cast<size_t>(ts.lightId) < scene->areaLights.size()) {
+                        GpuAreaLight& al = scene->areaLights[static_cast<size_t>(ts.lightId)];
+                        al.radiance = scaledEm;
+                        al.power = (al.IsDoubleSided() ? 2.0f : 1.0f) * kPi * al.area * emLum;
+                    } else if (prevLum <= 1e-6f && emLum > 0.0f) {
+                        needAreaLightRefresh = true;
+                    }
+                }
+                if (needAreaLightRefresh) {
+                    RefreshSceneAreaLights(scene);
+                }
+                dirty->materialsDirty = true;
+                dirty->lightsDirty = true;
+            }
+            break;
+        case AnimPropertyTarget::kMaterialOpacity:
+            if (idx < scene->materials.size()) {
+                scene->materials[idx].opacity = Clamp(val[0], 0.0f, 1.0f);
+                dirty->materialsDirty = true;
+            }
+            break;
+        case AnimPropertyTarget::kMaterialIor:
+            if (idx < scene->materials.size()) {
+                scene->materials[idx].eta = std::max(1.0f, val[0]);
+                dirty->materialsDirty = true;
+            }
+            break;
+        case AnimPropertyTarget::kNone:
+        default:
+            break;
+        }
+    }
+
+    for (const auto& kv : lightEdits) {
+        const uint32_t li = kv.first;
+        const LightColorIntEdit& edit = kv.second;
+        const AnimLightBase& base = ensureLightBase(li);
+        Vec3f c = edit.hasColor ? edit.color : base.color;
+        float inten = edit.hasIntensity ? edit.intensity : base.intensity;
+        scene->punctualLights[li].colorIntensity = c * inten;
+    }
+}
+
+void EvaluateAnimDeformBindings(const SceneAnimationData& anim, const std::vector<Mat4f>& worldMats,
+                                const std::vector<NodePose>& poses, EvaluatedAnimFrame* frame) {
+    if (anim.deformBindings.empty()) return;
+    const size_t nodeCount = anim.nodes.size();
+    frame->dirty.deformDirty = true;
+    frame->deformBindings.resize(anim.deformBindings.size());
+    for (size_t bi = 0; bi < anim.deformBindings.size(); ++bi) {
+        const DeformableMeshBinding& dm = anim.deformBindings[bi];
+        EvaluatedDeformBinding& eval = frame->deformBindings[bi];
+        const bool validNode = (dm.nodeIdx >= 0 && static_cast<size_t>(dm.nodeIdx) < nodeCount);
+        eval.nodeWorld = validNode ? worldMats[static_cast<size_t>(dm.nodeIdx)] : Mat4f::Identity();
+        eval.nodeWorldInv = eval.nodeWorld.Inverse();
+
+        const int32_t skinIdx =
+            validNode ? anim.nodes[static_cast<size_t>(dm.nodeIdx)].skinIdx : -1;
+        if (skinIdx >= 0 && static_cast<size_t>(skinIdx) < anim.skins.size()) {
+            const AnimSkin& sk = anim.skins[static_cast<size_t>(skinIdx)];
+            eval.jointMats.resize(sk.jointNodes.size(), Mat4f::Identity());
+            for (size_t j = 0; j < sk.jointNodes.size(); ++j) {
+                const int32_t jn = sk.jointNodes[j];
+                const Mat4f jWorld = (jn >= 0 && static_cast<size_t>(jn) < nodeCount)
+                                         ? worldMats[static_cast<size_t>(jn)]
+                                         : Mat4f::Identity();
+                const Mat4f ibm = (j < sk.inverseBindMatrices.size()) ? sk.inverseBindMatrices[j]
+                                                                      : Mat4f::Identity();
+                eval.jointMats[j] = jWorld * ibm;
+            }
+        }
+        if (validNode) {
+            eval.morphWeights = poses[static_cast<size_t>(dm.nodeIdx)].weights;
+        }
+    }
 }
 
 } // namespace
@@ -400,487 +866,13 @@ EvaluatedAnimFrame EvaluateSceneAnimationNodesAndUniforms(SceneData* scene, floa
     EvaluatedAnimFrame frame;
     if (scene == nullptr || scene->animation.Empty()) return frame;
     SceneAnimationData& anim = scene->animation;
-    const size_t nodeCount = anim.nodes.size();
 
-    std::vector<AnimClipBlendLayer> baseLayers;
-    std::vector<AnimClipBlendLayer> addLayers;
-    if (!anim.blendLayers.empty()) {
-        for (const AnimClipBlendLayer& layer : anim.blendLayers) {
-            if (layer.clipIdx >= anim.clips.size()) continue;
-            if (layer.additive) {
-                if (std::fabs(layer.weight) > 1e-6f) addLayers.push_back(layer);
-            } else {
-                if (layer.weight > 1e-6f) baseLayers.push_back(layer);
-            }
-        }
-    } else if (!anim.clips.empty()) {
-        uint32_t idx = std::min(anim.activeClipIdx, static_cast<uint32_t>(anim.clips.size() - 1u));
-        AnimClipBlendLayer single{};
-        single.clipIdx = idx;
-        single.weight = 1.0f;
-        single.timeOffset = 0.0f;
-        single.speed = 1.0f;
-        single.additive = false;
-        baseLayers.push_back(single);
-    }
-
-    std::vector<NodePose> restPoses(nodeCount);
-    for (size_t i = 0; i < nodeCount; ++i) {
-        restPoses[i].t = anim.nodes[i].baseT;
-        restPoses[i].r = LoadQuat(anim.nodes[i].baseR);
-        restPoses[i].s = anim.nodes[i].baseS;
-        restPoses[i].weights = anim.nodes[i].baseMorphWeights;
-    }
-
-    std::vector<NodePose> poses = restPoses;
-    std::vector<uint8_t> touchedTrs(nodeCount, 0u);
-    if (nodeCount > 0u) {
-        if (baseLayers.size() == 1u) {
-            const AnimClipBlendLayer& l = baseLayers[0];
-            const AnimClip& clip = anim.clips[l.clipIdx];
-            const float tSample =
-                WrapAnimTime(timeSec * l.speed + l.timeOffset, clip.duration, anim.wrapMode);
-            SampleClipIntoPoses(clip, tSample, &poses, &touchedTrs);
-        } else if (baseLayers.size() > 1u) {
-            float weightSum = 0.0f;
-            for (const AnimClipBlendLayer& l : baseLayers) {
-                weightSum += l.weight;
-            }
-            const float invW = (weightSum > 1e-6f) ? (1.0f / weightSum) : 1.0f;
-
-            std::vector<std::vector<NodePose>> layerPoses(baseLayers.size(), restPoses);
-            for (size_t li = 0; li < baseLayers.size(); ++li) {
-                const AnimClipBlendLayer& l = baseLayers[li];
-                const AnimClip& clip = anim.clips[l.clipIdx];
-                const float tSample =
-                    WrapAnimTime(timeSec * l.speed + l.timeOffset, clip.duration, anim.wrapMode);
-                SampleClipIntoPoses(clip, tSample, &layerPoses[li], &touchedTrs);
-            }
-
-            for (size_t ni = 0; ni < nodeCount; ++ni) {
-                Vec3f tAcc(0.0f);
-                Vec3f sAcc(0.0f);
-                Quaternion rAcc{0.0f, 0.0f, 0.0f, 0.0f};
-                std::vector<float> wAcc(restPoses[ni].weights.size(), 0.0f);
-
-                if (baseLayers.size() == 2u) {
-                    const float w0 = baseLayers[0].weight * invW;
-                    const float w1 = baseLayers[1].weight * invW;
-                    tAcc = layerPoses[0][ni].t * w0 + layerPoses[1][ni].t * w1;
-                    sAcc = layerPoses[0][ni].s * w0 + layerPoses[1][ni].s * w1;
-                    rAcc = Quaternion::Slerp(layerPoses[0][ni].r, layerPoses[1][ni].r, w1);
-                    for (size_t mi = 0; mi < wAcc.size(); ++mi) {
-                        wAcc[mi] =
-                            layerPoses[0][ni].weights[mi] * w0 + layerPoses[1][ni].weights[mi] * w1;
-                    }
-                } else {
-                    const Quaternion& qRef = layerPoses[0][ni].r;
-                    for (size_t li = 0; li < baseLayers.size(); ++li) {
-                        const float wn = baseLayers[li].weight * invW;
-                        const NodePose& lp = layerPoses[li][ni];
-                        tAcc += lp.t * wn;
-                        sAcc += lp.s * wn;
-                        float sgn = (Quaternion::Dot(qRef, lp.r) < 0.0f) ? -1.0f : 1.0f;
-                        float ws = wn * sgn;
-                        rAcc.x += ws * lp.r.x;
-                        rAcc.y += ws * lp.r.y;
-                        rAcc.z += ws * lp.r.z;
-                        rAcc.w += ws * lp.r.w;
-                        for (size_t mi = 0; mi < wAcc.size(); ++mi) {
-                            wAcc[mi] += lp.weights[mi] * wn;
-                        }
-                    }
-                    rAcc = Quaternion::Normalize(rAcc);
-                }
-                poses[ni].t = tAcc;
-                poses[ni].s = sAcc;
-                poses[ni].r = rAcc;
-                poses[ni].weights = std::move(wAcc);
-            }
-        }
-
-        for (const AnimClipBlendLayer& al : addLayers) {
-            const AnimClip& clip = anim.clips[al.clipIdx];
-            const float tSample =
-                WrapAnimTime(timeSec * al.speed + al.timeOffset, clip.duration, anim.wrapMode);
-            std::vector<NodePose> aPoses = restPoses;
-            std::vector<uint8_t> touched(nodeCount, 0u);
-            SampleClipIntoPoses(clip, tSample, &aPoses, &touched);
-            for (size_t ni = 0; ni < nodeCount; ++ni) {
-                if (touched[ni] == 0u) continue;
-                touchedTrs[ni] |= touched[ni];
-                if ((touched[ni] & 1u) != 0u) {
-                    poses[ni].t += (aPoses[ni].t - restPoses[ni].t) * al.weight;
-                }
-                if ((touched[ni] & 4u) != 0u) {
-                    poses[ni].s += (aPoses[ni].s - restPoses[ni].s) * al.weight;
-                }
-                if ((touched[ni] & 2u) != 0u) {
-                    Quaternion qDelta = Quaternion::Normalize(
-                        Quaternion::Mul(aPoses[ni].r, restPoses[ni].r.Conjugate()));
-                    Quaternion qScaled = Quaternion::Slerp(Quaternion::Identity(), qDelta,
-                                                           Clamp(al.weight, 0.0f, 1.0f));
-                    poses[ni].r = Quaternion::Normalize(Quaternion::Mul(qScaled, poses[ni].r));
-                }
-                if ((touched[ni] & 8u) != 0u) {
-                    for (size_t mi = 0; mi < poses[ni].weights.size(); ++mi) {
-                        poses[ni].weights[mi] +=
-                            (aPoses[ni].weights[mi] - restPoses[ni].weights[mi]) * al.weight;
-                    }
-                }
-            }
-        }
-    }
-
-    enum class VisitState : uint8_t { kUnvisited = 0u, kVisiting = 1u, kDone = 2u };
-    std::vector<Mat4f> localMats(nodeCount);
-    std::vector<Mat4f> worldMats(nodeCount, Mat4f::Identity());
-    std::vector<VisitState> visitState(nodeCount, VisitState::kUnvisited);
-    for (size_t i = 0; i < nodeCount; ++i) {
-        if (anim.nodes[i].hasBaseMatrix && (touchedTrs[i] & 7u) == 0u) {
-            localMats[i] = anim.nodes[i].baseMatrix.ToMat4f();
-        } else {
-            localMats[i] = Mat4f::FromTRS(poses[i].t, poses[i].r, poses[i].s);
-        }
-    }
-    auto computeWorld = [&](auto& self, size_t idx) -> Mat4f {
-        if (idx >= nodeCount) return Mat4f::Identity();
-        if (visitState[idx] == VisitState::kDone) return worldMats[idx];
-        if (visitState[idx] == VisitState::kVisiting) {
-            return Mat4f::Identity();
-        }
-        visitState[idx] = VisitState::kVisiting;
-        const int32_t p = anim.nodes[idx].parentIdx;
-        if (p >= 0 && static_cast<size_t>(p) < nodeCount && static_cast<size_t>(p) != idx) {
-            worldMats[idx] = self(self, static_cast<size_t>(p)) * localMats[idx];
-        } else {
-            worldMats[idx] = localMats[idx];
-        }
-        visitState[idx] = VisitState::kDone;
-        return worldMats[idx];
-    };
-    for (size_t i = 0; i < nodeCount; ++i) {
-        computeWorld(computeWorld, i);
-    }
-
-    for (size_t i = 0; i < nodeCount; ++i) {
-        const AnimNode& node = anim.nodes[i];
-        for (int32_t instIdx : node.instanceIndices) {
-            if (instIdx >= 0 && static_cast<size_t>(instIdx) < scene->instances.size()) {
-                scene->instances[static_cast<size_t>(instIdx)].objToWorld = worldMats[i];
-                frame.dirty.instancesDirty = true;
-            }
-        }
-        for (int32_t camIdx : node.cameraIndices) {
-            if (camIdx >= 0 && static_cast<size_t>(camIdx) < scene->cameras.size()) {
-                Point3f pos = worldMats[i].TransformPoint(Point3f(0.0f, 0.0f, 0.0f));
-                Vec3f fwdRaw = worldMats[i].TransformVector(Vec3f(0.0f, 0.0f, -1.0f));
-                Vec3f upRaw = worldMats[i].TransformVector(Vec3f(0.0f, 1.0f, 0.0f));
-                Vec3f fwd =
-                    (LengthSquared(fwdRaw) > 1e-12f) ? Normalize(fwdRaw) : Vec3f(0.0f, 0.0f, -1.0f);
-                Vec3f up =
-                    (LengthSquared(upRaw) > 1e-12f) ? Normalize(upRaw) : Vec3f(0.0f, 1.0f, 0.0f);
-                CameraParams& cp = scene->cameras[static_cast<size_t>(camIdx)].params;
-                cp.position = pos;
-                cp.lookAt = pos + fwd;
-                cp.up = up;
-                frame.dirty.cameraDirty = true;
-            }
-        }
-        for (int32_t lightIdx : node.punctualLightIndices) {
-            if (lightIdx >= 0 && static_cast<size_t>(lightIdx) < scene->punctualLights.size()) {
-                GpuPunctualLight& pl = scene->punctualLights[static_cast<size_t>(lightIdx)];
-                pl.position = worldMats[i].TransformPoint(Point3f(0.0f, 0.0f, 0.0f));
-                Vec3f dirRaw = worldMats[i].TransformVector(Vec3f(0.0f, 0.0f, -1.0f));
-                pl.direction =
-                    (LengthSquared(dirRaw) > 1e-12f) ? Normalize(dirRaw) : Vec3f(0.0f, -1.0f, 0.0f);
-                Vec3f euRaw = worldMats[i].TransformVector(Vec3f(1.0f, 0.0f, 0.0f));
-                pl.edgeU =
-                    (LengthSquared(euRaw) > 1e-12f) ? Normalize(euRaw) : Vec3f(1.0f, 0.0f, 0.0f);
-                frame.dirty.lightsDirty = true;
-            }
-        }
-    }
-
-    std::unordered_map<uint64_t, PropBlendAccum> propMap;
-    auto accumulatePropChannels = [&](const AnimClipBlendLayer& layer, bool isAdd) {
-        const AnimClip& clip = anim.clips[layer.clipIdx];
-        if (clip.propertyChannels.empty()) return;
-        const float tSample =
-            WrapAnimTime(timeSec * layer.speed + layer.timeOffset, clip.duration, anim.wrapMode);
-        for (const AnimPropertyChannel& pc : clip.propertyChannels) {
-            if (pc.target == AnimPropertyTarget::kNone || pc.samplerIdx >= clip.samplers.size()) {
-                continue;
-            }
-            const AnimSampler& sp = clip.samplers[pc.samplerIdx];
-            const uint32_t maxC = ExpectedPropComponents(pc.target);
-            if (maxC == 0u || sp.components == 0u) continue;
-            const uint32_t c = std::min(maxC, sp.components);
-            float vals[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-            SampleAnimSampler(sp, tSample, vals, c);
-            uint64_t key = MakePropKey(pc.target, pc.targetIndex);
-            PropBlendAccum& acc = propMap[key];
-            acc.target = pc.target;
-            acc.targetIndex = pc.targetIndex;
-            acc.comps = std::max(acc.comps, c);
-            if (!isAdd) {
-                for (uint32_t k = 0u; k < c; ++k) {
-                    acc.baseVals[k] += vals[k] * layer.weight;
-                }
-                acc.baseWeightSum += layer.weight;
-                acc.hasBase = true;
-            } else {
-                for (uint32_t k = 0u; k < c; ++k) {
-                    acc.addVals[k] += vals[k] * layer.weight;
-                }
-                acc.hasAdd = true;
-            }
-        }
-    };
-    for (const AnimClipBlendLayer& l : baseLayers) {
-        accumulatePropChannels(l, false);
-    }
-    for (const AnimClipBlendLayer& l : addLayers) {
-        accumulatePropChannels(l, true);
-    }
-
-    if (!propMap.empty()) {
-        struct LightColorIntEdit {
-            bool hasColor = false;
-            bool hasIntensity = false;
-            Vec3f color{1.0f};
-            float intensity = 1.0f;
-        };
-        std::unordered_map<uint32_t, LightColorIntEdit> lightEdits;
-
-        auto ensureLightBase = [&](uint32_t li) -> const AnimLightBase& {
-            if (anim.lightBases.size() <= li) {
-                anim.lightBases.resize(static_cast<size_t>(li) + 1u);
-            }
-            if (!anim.lightBases[li].valid && li < scene->punctualLights.size()) {
-                Vec3f ci = scene->punctualLights[li].colorIntensity;
-                float mc = MaxComponent(ci);
-                if (mc > 1e-6f) {
-                    anim.lightBases[li].color = ci / mc;
-                    anim.lightBases[li].intensity = mc;
-                } else {
-                    anim.lightBases[li].color = Vec3f(1.0f, 1.0f, 1.0f);
-                    anim.lightBases[li].intensity = 0.0f;
-                }
-                anim.lightBases[li].valid = true;
-            }
-            return anim.lightBases[li];
-        };
-
-        auto applyCameraEdit = [&](uint32_t ci, auto fn) {
-            if (ci < scene->cameras.size()) {
-                fn(&scene->cameras[ci].params);
-                frame.dirty.cameraDirty = true;
-            } else if (ci == 0u && scene->cameras.empty()) {
-                fn(&scene->ActiveCamera());
-                frame.dirty.cameraDirty = true;
-            }
-        };
-
-        for (const auto& kv : propMap) {
-            const PropBlendAccum& acc = kv.second;
-            float val[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-            if (acc.hasBase && acc.baseWeightSum > 1e-6f) {
-                const float invW = 1.0f / acc.baseWeightSum;
-                for (uint32_t k = 0u; k < acc.comps; ++k) {
-                    val[k] = acc.baseVals[k] * invW;
-                }
-            }
-            if (acc.hasAdd) {
-                for (uint32_t k = 0u; k < acc.comps; ++k) {
-                    val[k] += acc.addVals[k];
-                }
-            }
-
-            const uint32_t idx = acc.targetIndex;
-            switch (acc.target) {
-            case AnimPropertyTarget::kLightIntensity:
-                if (idx < scene->punctualLights.size()) {
-                    ensureLightBase(idx);
-                    lightEdits[idx].hasIntensity = true;
-                    lightEdits[idx].intensity = std::max(0.0f, val[0]);
-                    frame.dirty.lightsDirty = true;
-                }
-                break;
-            case AnimPropertyTarget::kLightColor:
-                if (idx < scene->punctualLights.size()) {
-                    ensureLightBase(idx);
-                    lightEdits[idx].hasColor = true;
-                    lightEdits[idx].color = Vec3f(std::max(0.0f, val[0]), std::max(0.0f, val[1]),
-                                                  std::max(0.0f, val[2]));
-                    frame.dirty.lightsDirty = true;
-                }
-                break;
-            case AnimPropertyTarget::kLightRange:
-                if (idx < scene->punctualLights.size()) {
-                    scene->punctualLights[idx].range = std::max(0.0f, val[0]);
-                    frame.dirty.lightsDirty = true;
-                }
-                break;
-            case AnimPropertyTarget::kLightSpotInnerCone:
-                if (idx < scene->punctualLights.size()) {
-                    GpuPunctualLight& pl = scene->punctualLights[idx];
-                    float cosIn = std::cos(Clamp(val[0], 0.0f, 0.5f * kPi));
-                    pl.cosInner = std::max(cosIn, pl.cosOuter + 1e-4f);
-                    frame.dirty.lightsDirty = true;
-                }
-                break;
-            case AnimPropertyTarget::kLightSpotOuterCone:
-                if (idx < scene->punctualLights.size()) {
-                    GpuPunctualLight& pl = scene->punctualLights[idx];
-                    pl.cosOuter = std::cos(Clamp(val[0], 0.0f, 0.5f * kPi));
-                    if (pl.cosInner < pl.cosOuter + 1e-4f) {
-                        pl.cosInner = pl.cosOuter + 1e-4f;
-                    }
-                    frame.dirty.lightsDirty = true;
-                }
-                break;
-            case AnimPropertyTarget::kCameraFovY: {
-                const float deg = Clamp(val[0] * (180.0f / kPi), 0.5f, 179.0f);
-                applyCameraEdit(idx, [deg](CameraParams* cp) { cp->vfovDeg = deg; });
-                break;
-            }
-            case AnimPropertyTarget::kCameraFocalDistance: {
-                const float fd = std::max(1e-4f, val[0]);
-                applyCameraEdit(idx, [fd](CameraParams* cp) { cp->focalDistance = fd; });
-                break;
-            }
-            case AnimPropertyTarget::kCameraApertureRadius: {
-                const float lr = std::max(0.0f, val[0]);
-                applyCameraEdit(idx, [lr](CameraParams* cp) { cp->lensRadius = lr; });
-                break;
-            }
-            case AnimPropertyTarget::kCameraAspect: {
-                const float asp = std::max(1e-3f, val[0]);
-                applyCameraEdit(idx, [asp](CameraParams* cp) {
-                    cp->screenWindow[0] = -asp;
-                    cp->screenWindow[1] = asp;
-                    cp->screenWindow[2] = -1.0f;
-                    cp->screenWindow[3] = 1.0f;
-                    cp->hasScreenWindow = true;
-                });
-                break;
-            }
-            case AnimPropertyTarget::kMaterialBaseColor:
-                if (idx < scene->materials.size()) {
-                    scene->materials[idx].albedo = Vec3f(
-                        std::max(0.0f, val[0]), std::max(0.0f, val[1]), std::max(0.0f, val[2]));
-                    if (acc.comps >= 4u) {
-                        scene->materials[idx].opacity = Clamp(val[3], 0.0f, 1.0f);
-                    }
-                    frame.dirty.materialsDirty = true;
-                }
-                break;
-            case AnimPropertyTarget::kMaterialRoughness:
-                if (idx < scene->materials.size()) {
-                    float r = Clamp(val[0], 0.02f, 1.0f);
-                    scene->materials[idx].roughness = r;
-                    scene->materials[idx].roughnessV = r;
-                    frame.dirty.materialsDirty = true;
-                }
-                break;
-            case AnimPropertyTarget::kMaterialMetallic:
-                if (idx < scene->materials.size()) {
-                    scene->materials[idx].metallic = Clamp(val[0], 0.0f, 1.0f);
-                    frame.dirty.materialsDirty = true;
-                }
-                break;
-            case AnimPropertyTarget::kMaterialEmissive:
-                if (idx < scene->materials.size()) {
-                    GpuMaterialExt& ext = scene->EnsureMaterialExt(idx);
-                    const float prevLum = Luminance(ext.emissionColor * ext.emissionScale);
-                    Vec3f em(std::max(0.0f, val[0]), std::max(0.0f, val[1]),
-                             std::max(0.0f, val[2]));
-                    ext.emissionColor = em;
-                    const Vec3f scaledEm = em * ext.emissionScale;
-                    const float emLum = Luminance(scaledEm);
-                    bool needAreaLightRefresh = false;
-                    for (size_t ti = 0; ti < scene->mesh.shading.size(); ++ti) {
-                        const TriShading& ts = scene->mesh.shading[ti];
-                        if (ts.matId != idx) continue;
-                        if (ts.lightId >= 0 &&
-                            static_cast<size_t>(ts.lightId) < scene->areaLights.size()) {
-                            GpuAreaLight& al = scene->areaLights[static_cast<size_t>(ts.lightId)];
-                            al.radiance = scaledEm;
-                            al.power = (al.IsDoubleSided() ? 2.0f : 1.0f) * kPi * al.area * emLum;
-                        } else if (prevLum <= 1e-6f && emLum > 0.0f) {
-                            needAreaLightRefresh = true;
-                        }
-                    }
-                    if (needAreaLightRefresh) {
-                        RefreshSceneAreaLights(scene);
-                    }
-                    frame.dirty.materialsDirty = true;
-                    frame.dirty.lightsDirty = true;
-                }
-                break;
-            case AnimPropertyTarget::kMaterialOpacity:
-                if (idx < scene->materials.size()) {
-                    scene->materials[idx].opacity = Clamp(val[0], 0.0f, 1.0f);
-                    frame.dirty.materialsDirty = true;
-                }
-                break;
-            case AnimPropertyTarget::kMaterialIor:
-                if (idx < scene->materials.size()) {
-                    scene->materials[idx].eta = std::max(1.0f, val[0]);
-                    frame.dirty.materialsDirty = true;
-                }
-                break;
-            case AnimPropertyTarget::kNone:
-            default:
-                break;
-            }
-        }
-
-        for (const auto& kv : lightEdits) {
-            const uint32_t li = kv.first;
-            const LightColorIntEdit& edit = kv.second;
-            const AnimLightBase& base = ensureLightBase(li);
-            Vec3f c = edit.hasColor ? edit.color : base.color;
-            float inten = edit.hasIntensity ? edit.intensity : base.intensity;
-            scene->punctualLights[li].colorIntensity = c * inten;
-        }
-    }
-
-    if (!anim.deformBindings.empty()) {
-        frame.dirty.deformDirty = true;
-        frame.deformBindings.resize(anim.deformBindings.size());
-        for (size_t bi = 0; bi < anim.deformBindings.size(); ++bi) {
-            const DeformableMeshBinding& dm = anim.deformBindings[bi];
-            EvaluatedDeformBinding& eval = frame.deformBindings[bi];
-            eval.nodeWorld = (dm.nodeIdx >= 0 && static_cast<size_t>(dm.nodeIdx) < nodeCount)
-                                 ? worldMats[static_cast<size_t>(dm.nodeIdx)]
-                                 : Mat4f::Identity();
-            eval.nodeWorldInv = eval.nodeWorld.Inverse();
-
-            const int32_t skinIdx = (dm.nodeIdx >= 0 && static_cast<size_t>(dm.nodeIdx) < nodeCount)
-                                        ? anim.nodes[static_cast<size_t>(dm.nodeIdx)].skinIdx
-                                        : -1;
-            if (skinIdx >= 0 && static_cast<size_t>(skinIdx) < anim.skins.size()) {
-                const AnimSkin& sk = anim.skins[static_cast<size_t>(skinIdx)];
-                eval.jointMats.resize(sk.jointNodes.size(), Mat4f::Identity());
-                for (size_t j = 0; j < sk.jointNodes.size(); ++j) {
-                    const int32_t jn = sk.jointNodes[j];
-                    const Mat4f jWorld = (jn >= 0 && static_cast<size_t>(jn) < nodeCount)
-                                             ? worldMats[static_cast<size_t>(jn)]
-                                             : Mat4f::Identity();
-                    const Mat4f ibm = (j < sk.inverseBindMatrices.size())
-                                          ? sk.inverseBindMatrices[j]
-                                          : Mat4f::Identity();
-                    eval.jointMats[j] = jWorld * ibm;
-                }
-            }
-            if (dm.nodeIdx >= 0 && static_cast<size_t>(dm.nodeIdx) < nodeCount) {
-                eval.morphWeights = poses[static_cast<size_t>(dm.nodeIdx)].weights;
-            }
-        }
-    }
-
+    ActiveAnimLayers layers;
+    EvaluatedNodePoses nodePoses = EvaluateAnimNodePoses(anim, timeSec, &layers);
+    std::vector<Mat4f> worldMats =
+        ApplyAnimNodeTransforms(scene, anim, nodePoses.poses, nodePoses.touchedTrs, &frame.dirty);
+    ApplyAnimPropertyChannels(scene, &anim, layers, timeSec, &frame.dirty);
+    EvaluateAnimDeformBindings(anim, worldMats, nodePoses.poses, &frame);
     return frame;
 }
 
@@ -944,119 +936,40 @@ AnimEvalDirtyFlags EvaluateSceneAnimation(SceneData* scene, float timeSec) {
             Normal3f nOut;
             Vec4f tOut;
 
+            bool skinned = false;
             if (!jointMats.empty()) {
                 if (useDqs) {
-                    int domK = -1;
+                    const uint32_t jointCount = static_cast<uint32_t>(jointDqs.size());
+                    uint32_t domJ = 0u;
                     float domW = 0.0f;
-                    for (int k = 0; k < 8; ++k) {
-                        if (rv.weights[k] > domW && rv.joints[k] < jointDqs.size()) {
-                            domW = rv.weights[k];
-                            domK = k;
+                    ForEachSkinJoint(rv.joints, rv.weights, [&](uint32_t jIdx, float w) {
+                        if (w > domW && jIdx < jointCount) {
+                            domW = w;
+                            domJ = jIdx;
                         }
-                    }
-                    if (domK >= 0 && domW > 1e-6f) {
-                        const float* qRef = jointDqs[rv.joints[domK]].qr;
-                        float bR[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                        float bD[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                        Vec3f bS(0.0f);
-                        float wSum = 0.0f;
-                        bool anyScale = false;
-                        for (int k = 0; k < 8; ++k) {
-                            const float w = rv.weights[k];
-                            if (w <= 0.0f || rv.joints[k] >= jointDqs.size()) continue;
-                            const GpuJointDualQuat& jdq = jointDqs[rv.joints[k]];
-                            const float dot = qRef[0] * jdq.qr[0] + qRef[1] * jdq.qr[1] +
-                                              qRef[2] * jdq.qr[2] + qRef[3] * jdq.qr[3];
-                            const float sgn = (dot < 0.0f) ? -1.0f : 1.0f;
-                            const float sw = w * sgn;
-                            for (int c = 0; c < 4; ++c) {
-                                bR[c] += sw * jdq.qr[c];
-                                bD[c] += sw * jdq.qd[c];
+                    });
+                    if (domW > 1e-6f) {
+                        const GpuJointDualQuat& refDq = jointDqs[domJ];
+                        DqsAccum acc;
+                        ForEachSkinJoint(rv.joints, rv.weights, [&](uint32_t jIdx, float w) {
+                            if (w > 0.0f && jIdx < jointCount) {
+                                acc.Add(jointDqs[jIdx], refDq.qr, w);
                             }
-                            bS += Vec3f(jdq.scale[0], jdq.scale[1], jdq.scale[2]) * w;
-                            if (jdq.hasScale > 0.5f) anyScale = true;
-                            wSum += w;
-                        }
-                        if (wSum > 1e-6f) {
-                            const float normR = std::sqrt(bR[0] * bR[0] + bR[1] * bR[1] +
-                                                          bR[2] * bR[2] + bR[3] * bR[3]);
-                            float invR = (normR > 1e-12f) ? (1.0f / normR) : 1.0f;
-                            Quaternion qR{bR[0] * invR, bR[1] * invR, bR[2] * invR, bR[3] * invR};
-                            if (normR <= 1e-12f) qR = Quaternion::Identity();
-                            float qD[4] = {bD[0] * invR, bD[1] * invR, bD[2] * invR, bD[3] * invR};
-                            const float dotRD =
-                                qR.x * qD[0] + qR.y * qD[1] + qR.z * qD[2] + qR.w * qD[3];
-                            qD[0] -= qR.x * dotRD;
-                            qD[1] -= qR.y * dotRD;
-                            qD[2] -= qR.z * dotRD;
-                            qD[3] -= qR.w * dotRD;
-
-                            const Vec3f sc = bS / wSum;
-                            const Vec3f pScaled = anyScale
-                                                      ? Vec3f(p.x * sc.x, p.y * sc.y, p.z * sc.z)
-                                                      : Vec3f(p.x, p.y, p.z);
-                            const Vec3f tr(
-                                2.0f * (-qD[3] * qR.x + qD[0] * qR.w - qD[1] * qR.z + qD[2] * qR.y),
-                                2.0f * (-qD[3] * qR.y + qD[0] * qR.z + qD[1] * qR.w - qD[2] * qR.x),
-                                2.0f *
-                                    (-qD[3] * qR.z - qD[0] * qR.y + qD[1] * qR.x + qD[2] * qR.w));
-                            const Vec3f pRot = qR.Rotate(pScaled) + tr;
-                            pOut = Point3f(pRot.x, pRot.y, pRot.z);
-
-                            Vec3f nScaled(n.x, n.y, n.z);
-                            if (anyScale) {
-                                float ix = (std::fabs(sc.x) > 1e-6f) ? (1.0f / sc.x) : 1.0f;
-                                float iy = (std::fabs(sc.y) > 1e-6f) ? (1.0f / sc.y) : 1.0f;
-                                float iz = (std::fabs(sc.z) > 1e-6f) ? (1.0f / sc.z) : 1.0f;
-                                nScaled = Vec3f(n.x * ix, n.y * iy, n.z * iz);
-                            }
-                            Vec3f nRot = qR.Rotate(nScaled);
-                            float nrl2 = LengthSquared(nRot);
-                            nOut = (nrl2 > 1e-12f) ? Normal3f(nRot / std::sqrt(nrl2)) : n;
-
-                            const Vec3f tScaled =
-                                anyScale ? Vec3f(tVec.x * sc.x, tVec.y * sc.y, tVec.z * sc.z)
-                                         : tVec;
-                            tOut = OrthogonalizeTangent(qR.Rotate(tScaled), nOut, tSign);
-                        } else {
-                            pOut = nodeWorld.TransformPoint(p);
-                            nOut = nodeWorld.TransformNormal(n, nodeWorldInv);
-                            tOut =
-                                OrthogonalizeTangent(nodeWorld.TransformVector(tVec), nOut, tSign);
-                        }
-                    } else {
-                        pOut = nodeWorld.TransformPoint(p);
-                        nOut = nodeWorld.TransformNormal(n, nodeWorldInv);
-                        tOut = OrthogonalizeTangent(nodeWorld.TransformVector(tVec), nOut, tSign);
+                        });
+                        skinned = acc.Apply(p, n, tVec, tSign, pOut, nOut, tOut);
                     }
                 } else {
-                    float mBlend[12]{};
-                    float wSum = 0.0f;
-                    for (int k = 0; k < 8; ++k) {
-                        const float w = rv.weights[k];
-                        if (w <= 0.0f || rv.joints[k] >= jointMats.size()) continue;
-                        const Mat4f& jm = jointMats[rv.joints[k]];
-                        for (int c = 0; c < 12; ++c) {
-                            mBlend[c] += jm.m[static_cast<size_t>(c)] * w;
+                    const uint32_t jointCount = static_cast<uint32_t>(jointMats.size());
+                    LbsAccum acc;
+                    ForEachSkinJoint(rv.joints, rv.weights, [&](uint32_t jIdx, float w) {
+                        if (w > 0.0f && jIdx < jointCount) {
+                            acc.Add(jointMats[jIdx].m, w);
                         }
-                        wSum += w;
-                    }
-                    if (wSum > 1e-6f) {
-                        const float invW = 1.0f / wSum;
-                        for (float& c : mBlend) {
-                            c *= invW;
-                        }
-                        pOut = TransformPoint3x4(mBlend, p);
-                        nOut = TransformNormalCofactor3x4(mBlend, n);
-                        Vec3f tSkinned = TransformVector3x4(mBlend, tVec);
-                        tOut = OrthogonalizeTangent(tSkinned, nOut, tSign);
-                    } else {
-                        pOut = nodeWorld.TransformPoint(p);
-                        nOut = nodeWorld.TransformNormal(n, nodeWorldInv);
-                        tOut = OrthogonalizeTangent(nodeWorld.TransformVector(tVec), nOut, tSign);
-                    }
+                    });
+                    skinned = acc.Apply(p, n, tVec, tSign, pOut, nOut, tOut);
                 }
-            } else {
+            }
+            if (!skinned) {
                 pOut = nodeWorld.TransformPoint(p);
                 nOut = nodeWorld.TransformNormal(n, nodeWorldInv);
                 tOut = OrthogonalizeTangent(nodeWorld.TransformVector(tVec), nOut, tSign);

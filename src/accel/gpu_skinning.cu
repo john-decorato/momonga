@@ -2,10 +2,10 @@
 
 #include "accel/gpu_reduce.cuh"
 #include "core/cuda_check.cuh"
-#include "core/quaternion.cuh"
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace pbrt {
 namespace kernels {
@@ -13,98 +13,6 @@ namespace kernels {
 namespace {
 
 constexpr uint32_t kSkinBoundsBlockSize = kBoundsReduceBlockSize;
-
-PBRT_D Normal3f TransformNormalCofactorDev(float m0, float m1, float m2, float m4, float m5,
-                                           float m6, float m8, float m9, float m10,
-                                           const Normal3f& n) {
-    float c00 = m5 * m10 - m6 * m9;
-    float c01 = m6 * m8 - m4 * m10;
-    float c02 = m4 * m9 - m5 * m8;
-
-    float c10 = m2 * m9 - m1 * m10;
-    float c11 = m0 * m10 - m2 * m8;
-    float c12 = m1 * m8 - m0 * m9;
-
-    float c20 = m1 * m6 - m2 * m5;
-    float c21 = m2 * m4 - m0 * m6;
-    float c22 = m0 * m5 - m1 * m4;
-
-    float det = m0 * c00 + m1 * c01 + m2 * c02;
-    float sign = (det < 0.0f) ? -1.0f : 1.0f;
-
-    Normal3f res((c00 * n.x + c01 * n.y + c02 * n.z) * sign,
-                 (c10 * n.x + c11 * n.y + c12 * n.z) * sign,
-                 (c20 * n.x + c21 * n.y + c22 * n.z) * sign);
-    float l2 = LengthSquared(res);
-    return (l2 > 1e-18f) ? (res / sqrtf(l2)) : n;
-}
-
-PBRT_D Vec4f OrthogonalizeTangentDev(const Vec3f& tIn, const Normal3f& nUnit, float wSign) {
-    Vec3f nV(nUnit.x, nUnit.y, nUnit.z);
-    Vec3f tProj = tIn - nV * Dot(nUnit, tIn);
-    float l2 = LengthSquared(tProj);
-    if (l2 > 1e-12f) {
-        tProj = tProj / sqrtf(l2);
-    } else {
-        Vec3f fallback =
-            (fabsf(nUnit.x) < 0.9f) ? Vec3f(1.0f, 0.0f, 0.0f) : Vec3f(0.0f, 1.0f, 0.0f);
-        tProj = Normalize(Cross(fallback, nV));
-    }
-    return Vec4f(tProj.x, tProj.y, tProj.z, (wSign < 0.0f) ? -1.0f : 1.0f);
-}
-
-PBRT_D void AccumJointLbsDev(uint32_t jIdx, float w, const GpuJointMatrix* __restrict__ dJointMats,
-                             uint32_t jointCount, float& m0, float& m1, float& m2, float& m3,
-                             float& m4, float& m5, float& m6, float& m7, float& m8, float& m9,
-                             float& m10, float& m11, float& wSum) {
-    if (w <= 0.0f || jIdx >= jointCount) return;
-    const GpuJointMatrix jm = dJointMats[jIdx];
-    m0 += jm.m[0] * w;
-    m1 += jm.m[1] * w;
-    m2 += jm.m[2] * w;
-    m3 += jm.m[3] * w;
-    m4 += jm.m[4] * w;
-    m5 += jm.m[5] * w;
-    m6 += jm.m[6] * w;
-    m7 += jm.m[7] * w;
-    m8 += jm.m[8] * w;
-    m9 += jm.m[9] * w;
-    m10 += jm.m[10] * w;
-    m11 += jm.m[11] * w;
-    wSum += w;
-}
-
-PBRT_D void PickDomJointDev(uint32_t jIdx, float w, uint32_t jointCount, uint32_t& domJ,
-                            float& domW) {
-    if (w > domW && jIdx < jointCount) {
-        domW = w;
-        domJ = jIdx;
-    }
-}
-
-PBRT_D void AccumJointDqsDev(uint32_t jIdx, float w, const GpuJointDualQuat* __restrict__ dJointDqs,
-                             uint32_t jointCount, float qRefX, float qRefY, float qRefZ,
-                             float qRefW, float& bRx, float& bRy, float& bRz, float& bRw,
-                             float& bDx, float& bDy, float& bDz, float& bDw, float& bSx, float& bSy,
-                             float& bSz, float& wSum, bool& anyScale) {
-    if (w <= 0.0f || jIdx >= jointCount) return;
-    const GpuJointDualQuat jdq = dJointDqs[jIdx];
-    float dot = qRefX * jdq.qr[0] + qRefY * jdq.qr[1] + qRefZ * jdq.qr[2] + qRefW * jdq.qr[3];
-    float sw = (dot < 0.0f) ? -w : w;
-    bRx += sw * jdq.qr[0];
-    bRy += sw * jdq.qr[1];
-    bRz += sw * jdq.qr[2];
-    bRw += sw * jdq.qr[3];
-    bDx += sw * jdq.qd[0];
-    bDy += sw * jdq.qd[1];
-    bDz += sw * jdq.qd[2];
-    bDw += sw * jdq.qd[3];
-    bSx += w * jdq.scale[0];
-    bSy += w * jdq.scale[1];
-    bSz += w * jdq.scale[2];
-    if (jdq.hasScale > 0.5f) anyScale = true;
-    wSum += w;
-}
 
 PBRT_D void EvalMorphTargetsDev(const GpuSkinVertex& rv, uint32_t vi, uint32_t vertexCount,
                                 const GpuMorphDelta* __restrict__ dMorphDeltas,
@@ -132,15 +40,6 @@ PBRT_D void EvalMorphTargetsDev(const GpuSkinVertex& rv, uint32_t vi, uint32_t v
     outNorm = (nl2 > 1e-12f) ? Normal3f(nVec / sqrtf(nl2)) : rv.baseNormal;
 }
 
-PBRT_D void EvalNodeWorldFallbackDev(const GpuJointMatrix& nodeWorld,
-                                     const GpuJointMatrix& nodeWorldInv, const Point3f& p,
-                                     const Normal3f& n, const Vec3f& tVec, float tSign,
-                                     Point3f& pOut, Normal3f& nOut, Vec4f& tOut) {
-    pOut = TransformPoint3x4(nodeWorld.m, p);
-    nOut = TransformNormalInvT3x4(nodeWorldInv.m, n);
-    tOut = OrthogonalizeTangentDev(TransformVector3x4(nodeWorld.m, tVec), nOut, tSign);
-}
-
 } // namespace
 
 __global__ __launch_bounds__(256,
@@ -155,12 +54,14 @@ __global__ __launch_bounds__(256,
     }
 }
 
-__global__ __launch_bounds__(128, 4) void SkinVerticesLbsGpuKernel(
+template <bool kUseDqs>
+__global__ __launch_bounds__(128, 4) void SkinVerticesGpuKernel(
     const GpuSkinVertex* __restrict__ dRestVerts, uint32_t vertexCount,
     const GpuMorphDelta* __restrict__ dMorphDeltas, const float* __restrict__ dMorphWeights,
-    uint32_t morphTargetCount, const GpuJointMatrix* __restrict__ dJointMats, uint32_t jointCount,
-    GpuJointMatrix nodeWorld, GpuJointMatrix nodeWorldInv, Point3f* __restrict__ dOutPos,
-    Normal3f* __restrict__ dOutNorm, Vec4f* __restrict__ dOutTan) {
+    uint32_t morphTargetCount,
+    const std::conditional_t<kUseDqs, GpuJointDualQuat, GpuJointMatrix>* __restrict__ dJoints,
+    uint32_t jointCount, GpuJointMatrix nodeWorld, GpuJointMatrix nodeWorldInv,
+    Point3f* __restrict__ dOutPos, Normal3f* __restrict__ dOutNorm, Vec4f* __restrict__ dOutTan) {
     uint32_t vi = blockIdx.x * blockDim.x + threadIdx.x;
     if (vi >= vertexCount) return;
 
@@ -177,199 +78,42 @@ __global__ __launch_bounds__(128, 4) void SkinVerticesLbsGpuKernel(
     Vec4f tOut;
 
     bool skinned = false;
-    if (jointCount > 0u && dJointMats != nullptr) {
-        float m0 = 0.0f;
-        float m1 = 0.0f;
-        float m2 = 0.0f;
-        float m3 = 0.0f;
-        float m4 = 0.0f;
-        float m5 = 0.0f;
-        float m6 = 0.0f;
-        float m7 = 0.0f;
-        float m8 = 0.0f;
-        float m9 = 0.0f;
-        float m10 = 0.0f;
-        float m11 = 0.0f;
-        float wSum = 0.0f;
-
-        AccumJointLbsDev(rv.j01 & 0xFFFFu, rv.w0, dJointMats, jointCount, m0, m1, m2, m3, m4, m5,
-                         m6, m7, m8, m9, m10, m11, wSum);
-        AccumJointLbsDev(rv.j01 >> 16u, rv.w1, dJointMats, jointCount, m0, m1, m2, m3, m4, m5, m6,
-                         m7, m8, m9, m10, m11, wSum);
-        AccumJointLbsDev(rv.j23 & 0xFFFFu, rv.w2, dJointMats, jointCount, m0, m1, m2, m3, m4, m5,
-                         m6, m7, m8, m9, m10, m11, wSum);
-        AccumJointLbsDev(rv.j23 >> 16u, rv.w3, dJointMats, jointCount, m0, m1, m2, m3, m4, m5, m6,
-                         m7, m8, m9, m10, m11, wSum);
-        AccumJointLbsDev(rv.j45 & 0xFFFFu, rv.w4, dJointMats, jointCount, m0, m1, m2, m3, m4, m5,
-                         m6, m7, m8, m9, m10, m11, wSum);
-        AccumJointLbsDev(rv.j45 >> 16u, rv.w5, dJointMats, jointCount, m0, m1, m2, m3, m4, m5, m6,
-                         m7, m8, m9, m10, m11, wSum);
-        AccumJointLbsDev(rv.j67 & 0xFFFFu, rv.w6, dJointMats, jointCount, m0, m1, m2, m3, m4, m5,
-                         m6, m7, m8, m9, m10, m11, wSum);
-        AccumJointLbsDev(rv.j67 >> 16u, rv.w7, dJointMats, jointCount, m0, m1, m2, m3, m4, m5, m6,
-                         m7, m8, m9, m10, m11, wSum);
-
-        if (wSum > 1e-6f) {
-            float invW = 1.0f / wSum;
-            m0 *= invW;
-            m1 *= invW;
-            m2 *= invW;
-            m3 *= invW;
-            m4 *= invW;
-            m5 *= invW;
-            m6 *= invW;
-            m7 *= invW;
-            m8 *= invW;
-            m9 *= invW;
-            m10 *= invW;
-            m11 *= invW;
-
-            pOut = Point3f(m0 * p.x + m1 * p.y + m2 * p.z + m3, m4 * p.x + m5 * p.y + m6 * p.z + m7,
-                           m8 * p.x + m9 * p.y + m10 * p.z + m11);
-            nOut = TransformNormalCofactorDev(m0, m1, m2, m4, m5, m6, m8, m9, m10, n);
-            Vec3f tSkinned(m0 * tVec.x + m1 * tVec.y + m2 * tVec.z,
-                           m4 * tVec.x + m5 * tVec.y + m6 * tVec.z,
-                           m8 * tVec.x + m9 * tVec.y + m10 * tVec.z);
-            tOut = OrthogonalizeTangentDev(tSkinned, nOut, tSign);
-            skinned = true;
-        }
-    }
-    if (!skinned) {
-        EvalNodeWorldFallbackDev(nodeWorld, nodeWorldInv, p, n, tVec, tSign, pOut, nOut, tOut);
-    }
-
-    dOutPos[vi] = pOut;
-    dOutNorm[vi] = nOut;
-    dOutTan[vi] = tOut;
-}
-
-__global__ __launch_bounds__(128, 4) void SkinVerticesDqsGpuKernel(
-    const GpuSkinVertex* __restrict__ dRestVerts, uint32_t vertexCount,
-    const GpuMorphDelta* __restrict__ dMorphDeltas, const float* __restrict__ dMorphWeights,
-    uint32_t morphTargetCount, const GpuJointDualQuat* __restrict__ dJointDqs, uint32_t jointCount,
-    GpuJointMatrix nodeWorld, GpuJointMatrix nodeWorldInv, Point3f* __restrict__ dOutPos,
-    Normal3f* __restrict__ dOutNorm, Vec4f* __restrict__ dOutTan) {
-    uint32_t vi = blockIdx.x * blockDim.x + threadIdx.x;
-    if (vi >= vertexCount) return;
-
-    const GpuSkinVertex rv = dRestVerts[vi];
-    Point3f p;
-    Normal3f n;
-    Vec3f tVec;
-    float tSign = 1.0f;
-    EvalMorphTargetsDev(rv, vi, vertexCount, dMorphDeltas, dMorphWeights, morphTargetCount, p, n,
-                        tVec, tSign);
-
-    Point3f pOut;
-    Normal3f nOut;
-    Vec4f tOut;
-
-    bool skinned = false;
-    if (jointCount > 0u && dJointDqs != nullptr) {
-        uint32_t domJ = 0u;
-        float domW = 0.0f;
-        PickDomJointDev(rv.j01 & 0xFFFFu, rv.w0, jointCount, domJ, domW);
-        PickDomJointDev(rv.j01 >> 16u, rv.w1, jointCount, domJ, domW);
-        PickDomJointDev(rv.j23 & 0xFFFFu, rv.w2, jointCount, domJ, domW);
-        PickDomJointDev(rv.j23 >> 16u, rv.w3, jointCount, domJ, domW);
-        PickDomJointDev(rv.j45 & 0xFFFFu, rv.w4, jointCount, domJ, domW);
-        PickDomJointDev(rv.j45 >> 16u, rv.w5, jointCount, domJ, domW);
-        PickDomJointDev(rv.j67 & 0xFFFFu, rv.w6, jointCount, domJ, domW);
-        PickDomJointDev(rv.j67 >> 16u, rv.w7, jointCount, domJ, domW);
-
-        if (domW > 1e-6f) {
-            const GpuJointDualQuat refDq = dJointDqs[domJ];
-            float qRefX = refDq.qr[0];
-            float qRefY = refDq.qr[1];
-            float qRefZ = refDq.qr[2];
-            float qRefW = refDq.qr[3];
-
-            float bRx = 0.0f;
-            float bRy = 0.0f;
-            float bRz = 0.0f;
-            float bRw = 0.0f;
-            float bDx = 0.0f;
-            float bDy = 0.0f;
-            float bDz = 0.0f;
-            float bDw = 0.0f;
-            float bSx = 0.0f;
-            float bSy = 0.0f;
-            float bSz = 0.0f;
-            float wSum = 0.0f;
-            bool anyScale = false;
-
-            AccumJointDqsDev(rv.j01 & 0xFFFFu, rv.w0, dJointDqs, jointCount, qRefX, qRefY, qRefZ,
-                             qRefW, bRx, bRy, bRz, bRw, bDx, bDy, bDz, bDw, bSx, bSy, bSz, wSum,
-                             anyScale);
-            AccumJointDqsDev(rv.j01 >> 16u, rv.w1, dJointDqs, jointCount, qRefX, qRefY, qRefZ,
-                             qRefW, bRx, bRy, bRz, bRw, bDx, bDy, bDz, bDw, bSx, bSy, bSz, wSum,
-                             anyScale);
-            AccumJointDqsDev(rv.j23 & 0xFFFFu, rv.w2, dJointDqs, jointCount, qRefX, qRefY, qRefZ,
-                             qRefW, bRx, bRy, bRz, bRw, bDx, bDy, bDz, bDw, bSx, bSy, bSz, wSum,
-                             anyScale);
-            AccumJointDqsDev(rv.j23 >> 16u, rv.w3, dJointDqs, jointCount, qRefX, qRefY, qRefZ,
-                             qRefW, bRx, bRy, bRz, bRw, bDx, bDy, bDz, bDw, bSx, bSy, bSz, wSum,
-                             anyScale);
-            AccumJointDqsDev(rv.j45 & 0xFFFFu, rv.w4, dJointDqs, jointCount, qRefX, qRefY, qRefZ,
-                             qRefW, bRx, bRy, bRz, bRw, bDx, bDy, bDz, bDw, bSx, bSy, bSz, wSum,
-                             anyScale);
-            AccumJointDqsDev(rv.j45 >> 16u, rv.w5, dJointDqs, jointCount, qRefX, qRefY, qRefZ,
-                             qRefW, bRx, bRy, bRz, bRw, bDx, bDy, bDz, bDw, bSx, bSy, bSz, wSum,
-                             anyScale);
-            AccumJointDqsDev(rv.j67 & 0xFFFFu, rv.w6, dJointDqs, jointCount, qRefX, qRefY, qRefZ,
-                             qRefW, bRx, bRy, bRz, bRw, bDx, bDy, bDz, bDw, bSx, bSy, bSz, wSum,
-                             anyScale);
-            AccumJointDqsDev(rv.j67 >> 16u, rv.w7, dJointDqs, jointCount, qRefX, qRefY, qRefZ,
-                             qRefW, bRx, bRy, bRz, bRw, bDx, bDy, bDz, bDw, bSx, bSy, bSz, wSum,
-                             anyScale);
-
-            if (wSum > 1e-6f) {
-                float normR = sqrtf(bRx * bRx + bRy * bRy + bRz * bRz + bRw * bRw);
-                float invR = (normR > 1e-12f) ? (1.0f / normR) : 1.0f;
-                Quaternion qR = (normR > 1e-12f)
-                                    ? Quaternion{bRx * invR, bRy * invR, bRz * invR, bRw * invR}
-                                    : Quaternion::Identity();
-                float qDx = bDx * invR;
-                float qDy = bDy * invR;
-                float qDz = bDz * invR;
-                float qDw = bDw * invR;
-                float dotRD = qR.x * qDx + qR.y * qDy + qR.z * qDz + qR.w * qDw;
-                qDx -= qR.x * dotRD;
-                qDy -= qR.y * dotRD;
-                qDz -= qR.z * dotRD;
-                qDw -= qR.w * dotRD;
-
-                float invW = 1.0f / wSum;
-                Vec3f sc(bSx * invW, bSy * invW, bSz * invW);
-                Vec3f pScaled =
-                    anyScale ? Vec3f(p.x * sc.x, p.y * sc.y, p.z * sc.z) : Vec3f(p.x, p.y, p.z);
-                Vec3f tr(2.0f * (-qDw * qR.x + qDx * qR.w - qDy * qR.z + qDz * qR.y),
-                         2.0f * (-qDw * qR.y + qDx * qR.z + qDy * qR.w - qDz * qR.x),
-                         2.0f * (-qDw * qR.z - qDx * qR.y + qDy * qR.x + qDz * qR.w));
-                Vec3f pRot = qR.Rotate(pScaled) + tr;
-                pOut = Point3f(pRot.x, pRot.y, pRot.z);
-
-                Vec3f nScaled(n.x, n.y, n.z);
-                if (anyScale) {
-                    float ix = (fabsf(sc.x) > 1e-6f) ? (1.0f / sc.x) : 1.0f;
-                    float iy = (fabsf(sc.y) > 1e-6f) ? (1.0f / sc.y) : 1.0f;
-                    float iz = (fabsf(sc.z) > 1e-6f) ? (1.0f / sc.z) : 1.0f;
-                    nScaled = Vec3f(n.x * ix, n.y * iy, n.z * iz);
+    if (jointCount > 0u && dJoints != nullptr) {
+        if constexpr (kUseDqs) {
+            uint32_t domJ = 0u;
+            float domW = 0.0f;
+            ForEachSkinJoint(rv, [&](uint32_t jIdx, float w) {
+                if (w > domW && jIdx < jointCount) {
+                    domW = w;
+                    domJ = jIdx;
                 }
-                Vec3f nRot = qR.Rotate(nScaled);
-                float nrl2 = LengthSquared(nRot);
-                nOut = (nrl2 > 1e-12f) ? Normal3f(nRot / sqrtf(nrl2)) : n;
-
-                Vec3f tScaled =
-                    anyScale ? Vec3f(tVec.x * sc.x, tVec.y * sc.y, tVec.z * sc.z) : tVec;
-                tOut = OrthogonalizeTangentDev(qR.Rotate(tScaled), nOut, tSign);
-                skinned = true;
+            });
+            if (domW > 1e-6f) {
+                const GpuJointDualQuat refDq = dJoints[domJ];
+                DqsAccum acc;
+                ForEachSkinJoint(rv, [&](uint32_t jIdx, float w) {
+                    if (w > 0.0f && jIdx < jointCount) {
+                        const GpuJointDualQuat jdq = dJoints[jIdx];
+                        acc.Add(jdq, refDq.qr, w);
+                    }
+                });
+                skinned = acc.Apply(p, n, tVec, tSign, pOut, nOut, tOut);
             }
+        } else {
+            LbsAccum acc;
+            ForEachSkinJoint(rv, [&](uint32_t jIdx, float w) {
+                if (w > 0.0f && jIdx < jointCount) {
+                    const GpuJointMatrix jm = dJoints[jIdx];
+                    acc.Add(jm.m, w);
+                }
+            });
+            skinned = acc.Apply(p, n, tVec, tSign, pOut, nOut, tOut);
         }
     }
-
     if (!skinned) {
-        EvalNodeWorldFallbackDev(nodeWorld, nodeWorldInv, p, n, tVec, tSign, pOut, nOut, tOut);
+        pOut = TransformPoint3x4(nodeWorld.m, p);
+        nOut = TransformNormalInvT3x4(nodeWorldInv.m, n);
+        tOut = OrthogonalizeTangent(TransformVector3x4(nodeWorld.m, tVec), nOut, tSign);
     }
 
     dOutPos[vi] = pOut;
@@ -461,21 +205,37 @@ void BuildOrigToPermGPU(const TriGeom* dTriGeom, uint32_t triCount, uint32_t* dO
     CUDA_CHECK_LAST();
 }
 
+namespace {
+
+template <bool kUseDqs>
+void LaunchSkinVerticesGPU(
+    const GpuSkinVertex* dRestVerts, uint32_t vertexCount, const GpuMorphDelta* dMorphDeltas,
+    const float* dMorphWeights, uint32_t morphTargetCount,
+    const std::conditional_t<kUseDqs, GpuJointDualQuat, GpuJointMatrix>* dJoints,
+    uint32_t jointCount, const GpuJointMatrix& nodeWorld, const GpuJointMatrix& nodeWorldInv,
+    Point3f* dOutPos, Normal3f* dOutNorm, Vec4f* dOutTan, cudaStream_t stream) {
+    if (dRestVerts == nullptr || dOutPos == nullptr || dOutNorm == nullptr || dOutTan == nullptr ||
+        vertexCount == 0u) {
+        return;
+    }
+    const uint32_t grid = DivUpU32(vertexCount, 128u);
+    kernels::SkinVerticesGpuKernel<kUseDqs><<<grid, 128u, 0, stream>>>(
+        dRestVerts, vertexCount, dMorphDeltas, dMorphWeights, morphTargetCount, dJoints, jointCount,
+        nodeWorld, nodeWorldInv, dOutPos, dOutNorm, dOutTan);
+    CUDA_CHECK_LAST();
+}
+
+} // namespace
+
 void SkinVerticesLbsGPU(const GpuSkinVertex* dRestVerts, uint32_t vertexCount,
                         const GpuMorphDelta* dMorphDeltas, const float* dMorphWeights,
                         uint32_t morphTargetCount, const GpuJointMatrix* dJointMats,
                         uint32_t jointCount, const GpuJointMatrix& nodeWorld,
                         const GpuJointMatrix& nodeWorldInv, Point3f* dOutPos, Normal3f* dOutNorm,
                         Vec4f* dOutTan, cudaStream_t stream) {
-    if (dRestVerts == nullptr || dOutPos == nullptr || dOutNorm == nullptr || dOutTan == nullptr ||
-        vertexCount == 0u) {
-        return;
-    }
-    uint32_t grid = DivUpU32(vertexCount, 128u);
-    kernels::SkinVerticesLbsGpuKernel<<<grid, 128u, 0, stream>>>(
-        dRestVerts, vertexCount, dMorphDeltas, dMorphWeights, morphTargetCount, dJointMats,
-        jointCount, nodeWorld, nodeWorldInv, dOutPos, dOutNorm, dOutTan);
-    CUDA_CHECK_LAST();
+    LaunchSkinVerticesGPU<false>(dRestVerts, vertexCount, dMorphDeltas, dMorphWeights,
+                                 morphTargetCount, dJointMats, jointCount, nodeWorld, nodeWorldInv,
+                                 dOutPos, dOutNorm, dOutTan, stream);
 }
 
 void SkinVerticesDqsGPU(const GpuSkinVertex* dRestVerts, uint32_t vertexCount,
@@ -484,15 +244,9 @@ void SkinVerticesDqsGPU(const GpuSkinVertex* dRestVerts, uint32_t vertexCount,
                         uint32_t jointCount, const GpuJointMatrix& nodeWorld,
                         const GpuJointMatrix& nodeWorldInv, Point3f* dOutPos, Normal3f* dOutNorm,
                         Vec4f* dOutTan, cudaStream_t stream) {
-    if (dRestVerts == nullptr || dOutPos == nullptr || dOutNorm == nullptr || dOutTan == nullptr ||
-        vertexCount == 0u) {
-        return;
-    }
-    uint32_t grid = DivUpU32(vertexCount, 128u);
-    kernels::SkinVerticesDqsGpuKernel<<<grid, 128u, 0, stream>>>(
-        dRestVerts, vertexCount, dMorphDeltas, dMorphWeights, morphTargetCount, dJointDqs,
-        jointCount, nodeWorld, nodeWorldInv, dOutPos, dOutNorm, dOutTan);
-    CUDA_CHECK_LAST();
+    LaunchSkinVerticesGPU<true>(dRestVerts, vertexCount, dMorphDeltas, dMorphWeights,
+                                morphTargetCount, dJointDqs, jointCount, nodeWorld, nodeWorldInv,
+                                dOutPos, dOutNorm, dOutTan, stream);
 }
 
 void ScatterSkinnedTrianglesGPU(const Point3f* dOutPos, const Normal3f* dOutNorm,
