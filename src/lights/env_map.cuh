@@ -105,6 +105,11 @@ PBRT_HD Vec3f EnvUVToDir(const float worldToLight[12], const Vec2f& uv,
     return Normalize(EnvTransformLightToWorld(worldToLight, local));
 }
 
+PBRT_HD float EnvCellPmfToSolidAnglePdf(float pmf, uint32_t cellCount, float sinTheta) {
+    float pdf2D = pmf * static_cast<float>(cellCount);
+    return pdf2D / (2.0f * kPi * kPi * sinTheta);
+}
+
 PBRT_HD float EnvAliasPdf(const AliasEntry* aliasTable, uint32_t sampleW, uint32_t sampleH,
                           const float worldToLight[12], const Vec3f& dir) {
     if (aliasTable == nullptr || sampleW == 0u || sampleH == 0u) return 0.0f;
@@ -117,9 +122,8 @@ PBRT_HD float EnvAliasPdf(const AliasEntry* aliasTable, uint32_t sampleW, uint32
     uint32_t iy = static_cast<uint32_t>(v * static_cast<float>(sampleH));
     if (ix >= sampleW) ix = sampleW - 1u;
     if (iy >= sampleH) iy = sampleH - 1u;
-    uint32_t n = sampleW * sampleH;
-    float pdf2D = aliasTable[iy * sampleW + ix].pmf * static_cast<float>(n);
-    return pdf2D / (2.0f * kPi * kPi * sinTheta);
+    return EnvCellPmfToSolidAnglePdf(aliasTable[iy * sampleW + ix].pmf, sampleW * sampleH,
+                                     sinTheta);
 }
 
 PBRT_HD EnvMapSample SampleEnvAliasDir(const AliasEntry* aliasTable, uint32_t sampleW,
@@ -139,35 +143,50 @@ PBRT_HD EnvMapSample SampleEnvAliasDir(const AliasEntry* aliasTable, uint32_t sa
     float sinTheta = 0.0f;
     res.wi = EnvUVToDir(worldToLight, {u, v}, &sinTheta);
     if (sinTheta <= 1e-6f) return res;
-    float pdf2D = pmf * static_cast<float>(n);
-    res.pdf = pdf2D / (2.0f * kPi * kPi * sinTheta);
+    res.pdf = EnvCellPmfToSolidAnglePdf(pmf, n, sinTheta);
     res.valid = (res.pdf > 1e-8f);
     return res;
 }
 
-// Smooth physically-inspired gradient studio/sky environment light
+PBRT_HD void ProceduralSkyColors(Vec3f* ground, Vec3f* horizon, Vec3f* zenith) {
+    *ground = Vec3f(0.06f, 0.06f, 0.07f);
+    *horizon = Vec3f(0.55f, 0.62f, 0.72f);
+    *zenith = Vec3f(0.18f, 0.34f, 0.65f);
+}
+
+PBRT_HD void ProceduralSkyLuminances(float* lg, float* lh, float* lz) {
+    Vec3f ground, horizon, zenith;
+    ProceduralSkyColors(&ground, &horizon, &zenith);
+    *lg = Luminance(ground);
+    *lh = Luminance(horizon);
+    *lz = Luminance(zenith);
+}
+
+PBRT_HD float SampleLinearSegment(float l0, float l1, float uSeg) {
+    float r = sqrtf(fmaxf(0.0f, l0 * l0 * (1.0f - uSeg) + l1 * l1 * uSeg));
+    float s = ((l0 + l1) * uSeg) / fmaxf(1e-12f, l0 + r);
+    return Clamp(s, 0.0f, 1.0f);
+}
+
 PBRT_HD Vec3f EvaluateEnvLight(const Vec3f& dir, bool enableSky, float intensity) {
     if (!enableSky) return Vec3f(0.0f);
     float t = Clamp(0.5f * (dir.y + 1.0f), 0.0f, 1.0f);
-    Vec3f ground(0.06f, 0.06f, 0.07f);
-    Vec3f horizon(0.55f, 0.62f, 0.72f);
-    Vec3f zenith(0.18f, 0.34f, 0.65f);
+    Vec3f ground, horizon, zenith;
+    ProceduralSkyColors(&ground, &horizon, &zenith);
     Vec3f sky =
         (t < 0.5f) ? Lerp(t * 2.0f, ground, horizon) : Lerp((t - 0.5f) * 2.0f, horizon, zenith);
     return sky * intensity;
 }
 
 PBRT_HD float ProceduralSkyIntegral() {
-    float lg = Luminance(Vec3f(0.06f, 0.06f, 0.07f));
-    float lh = Luminance(Vec3f(0.55f, 0.62f, 0.72f));
-    float lz = Luminance(Vec3f(0.18f, 0.34f, 0.65f));
+    float lg = 0.0f, lh = 0.0f, lz = 0.0f;
+    ProceduralSkyLuminances(&lg, &lh, &lz);
     return 0.25f * (lg + 2.0f * lh + lz);
 }
 
 PBRT_HD float ProceduralSkyPdf(const Vec3f& dir) {
-    float lg = Luminance(Vec3f(0.06f, 0.06f, 0.07f));
-    float lh = Luminance(Vec3f(0.55f, 0.62f, 0.72f));
-    float lz = Luminance(Vec3f(0.18f, 0.34f, 0.65f));
+    float lg = 0.0f, lh = 0.0f, lz = 0.0f;
+    ProceduralSkyLuminances(&lg, &lh, &lz);
     float integral = 0.25f * (lg + 2.0f * lh + lz);
     float t = Clamp(0.5f * (dir.y + 1.0f), 0.0f, 1.0f);
     float lum = (t < 0.5f) ? Lerp(t * 2.0f, lg, lh) : Lerp((t - 0.5f) * 2.0f, lh, lz);
@@ -175,27 +194,17 @@ PBRT_HD float ProceduralSkyPdf(const Vec3f& dir) {
 }
 
 PBRT_HD Vec3f SampleProceduralSkyDir(const Vec2f& u2, float* outPdf) {
-    float lg = Luminance(Vec3f(0.06f, 0.06f, 0.07f));
-    float lh = Luminance(Vec3f(0.55f, 0.62f, 0.72f));
-    float lz = Luminance(Vec3f(0.18f, 0.34f, 0.65f));
+    float lg = 0.0f, lh = 0.0f, lz = 0.0f;
+    ProceduralSkyLuminances(&lg, &lh, &lz);
     float i0 = 0.25f * (lg + lh);
     float i1 = 0.25f * (lh + lz);
-    float integral = i0 + i1;
-    float p0 = i0 / integral;
+    float p0 = i0 / (i0 + i1);
 
     float u = Clamp(u2.y, 0.0f, 1.0f);
-    float t = 0.0f;
-    if (u < p0) {
-        float uSeg = Clamp(u / p0, 0.0f, 1.0f);
-        float r = sqrtf(fmaxf(0.0f, lg * lg * (1.0f - uSeg) + lh * lh * uSeg));
-        float s = ((lg + lh) * uSeg) / fmaxf(1e-12f, lg + r);
-        t = 0.5f * Clamp(s, 0.0f, 1.0f);
-    } else {
-        float uSeg = Clamp((u - p0) / (1.0f - p0), 0.0f, 1.0f);
-        float r = sqrtf(fmaxf(0.0f, lh * lh * (1.0f - uSeg) + lz * lz * uSeg));
-        float s = ((lh + lz) * uSeg) / fmaxf(1e-12f, lh + r);
-        t = 0.5f + 0.5f * Clamp(s, 0.0f, 1.0f);
-    }
+    float t = (u < p0)
+                  ? (0.5f * SampleLinearSegment(lg, lh, Clamp(u / p0, 0.0f, 1.0f)))
+                  : (0.5f +
+                     0.5f * SampleLinearSegment(lh, lz, Clamp((u - p0) / (1.0f - p0), 0.0f, 1.0f)));
 
     float dirY = Clamp(2.0f * t - 1.0f, -1.0f, 1.0f);
     float sinTheta = sqrtf(fmaxf(0.0f, 1.0f - dirY * dirY));
@@ -231,18 +240,25 @@ PBRT_HD float SingleInfiniteLightPdf(const GpuInfiniteLight& il, const Vec3f& di
     return EnvAliasPdf(il.aliasTable, il.sampleW, il.sampleH, il.worldToLight, dir);
 }
 
+PBRT_HD bool SampleSingleInfiniteLightDir(const GpuInfiniteLight& il, const Vec2f& u2, Vec3f* outWi,
+                                          float* outPdf) {
+    if ((il.flags & kInfLightProceduralSky) != 0u) {
+        Vec3f localWi = SampleProceduralSkyDir(u2, outPdf);
+        *outWi = Normalize(EnvTransformLightToWorld(il.worldToLight, localWi));
+        return true;
+    }
+    EnvMapSample es = SampleEnvAliasDir(il.aliasTable, il.sampleW, il.sampleH, il.worldToLight, u2);
+    if (!es.valid) return false;
+    *outWi = es.wi;
+    *outPdf = es.pdf;
+    return true;
+}
+
 PBRT_HD EnvMapSample SampleSingleInfiniteLight(const GpuInfiniteLight& il, const Vec2f& u2) {
     EnvMapSample res;
-    if ((il.flags & kInfLightProceduralSky) != 0u) {
-        float p = 0.0f;
-        Vec3f localWi = SampleProceduralSkyDir(u2, &p);
-        res.wi = Normalize(EnvTransformLightToWorld(il.worldToLight, localWi));
-        res.pdf = p * il.selectionPmf;
-        res.valid = (res.pdf > 1e-10f);
-    } else {
-        res = SampleEnvAliasDir(il.aliasTable, il.sampleW, il.sampleH, il.worldToLight, u2);
-        res.pdf *= il.selectionPmf;
-    }
+    if (!SampleSingleInfiniteLightDir(il, u2, &res.wi, &res.pdf)) return res;
+    res.pdf *= il.selectionPmf;
+    res.valid = ((il.flags & kInfLightProceduralSky) != 0u) ? (res.pdf > 1e-10f) : true;
     if (res.valid) {
         res.radiance = EvalSingleInfiniteLight(il, res.wi);
     }
@@ -291,16 +307,7 @@ PBRT_HD bool SampleInfiniteLightsList(const GpuInfiniteLight* __restrict__ infLi
     const GpuInfiniteLight il = infLights[chosen];
     Vec3f wi(0.0f, 1.0f, 0.0f);
     float singlePdf = 0.0f;
-    if ((il.flags & kInfLightProceduralSky) != 0u) {
-        Vec3f localWi = SampleProceduralSkyDir(u2, &singlePdf);
-        wi = Normalize(EnvTransformLightToWorld(il.worldToLight, localWi));
-    } else {
-        EnvMapSample es =
-            SampleEnvAliasDir(il.aliasTable, il.sampleW, il.sampleH, il.worldToLight, u2);
-        if (!es.valid) return false;
-        wi = es.wi;
-        singlePdf = es.pdf;
-    }
+    if (!SampleSingleInfiniteLightDir(il, u2, &wi, &singlePdf)) return false;
     float totalPdf = (infCount == 1u) ? (il.selectionPmf * singlePdf)
                                       : InfiniteLightsPdfList(infLights, infCount, wi);
     if (totalPdf <= 1e-10f) return false;
