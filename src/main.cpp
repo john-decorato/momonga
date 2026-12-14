@@ -1026,18 +1026,7 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
     cudaDeviceProp prop{};
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
 
-    pbrt::SceneSessionLoadParams loadParams;
-    loadParams.builtinScene = lo.initialScene;
-    loadParams.sceneFiles = lo.sceneFiles;
-    loadParams.lighting = lo.lighting;
-    loadParams.camera = lo.camera;
-    loadParams.geometry = lo.geometryOverrides;
-    loadParams.loader = lo.loader;
-    loadParams.animTime = lo.animTime;
-    loadParams.width = lo.width;
-    loadParams.height = lo.height;
-    loadParams.bvhCachePath = lo.bvhCachePath;
-    loadParams.fallbackToBuiltinOnError = false;
+    const pbrt::SceneSessionLoadParams loadParams = pbrt::ToSceneSessionLoadParams(lo, false);
 
     pbrt::PreparedSceneSession prepared;
     if (!pbrt::LoadAndPrepareScene(loadParams, &prepared)) {
@@ -1071,13 +1060,8 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
     pbrt::WavefrontIntegrator integrator;
     integrator.Initialize(renderWidth, renderHeight);
 
-    pbrt::RenderSettings settings = lo.render;
-    pbrt::ApplySceneRenderDirectives(dir, lo.directiveOverrides, &settings);
+    pbrt::RenderSettings settings = pbrt::ResolveInitialRenderSettings(lo, &dir);
     settings.targetSpp = effSpp;
-    if (!lo.aovExplicit) {
-        settings.aovMode =
-            lo.enableDenoise ? pbrt::AOVViewMode::kDenoised : pbrt::AOVViewMode::kBeauty;
-    }
 
     if (settings.colorMgmt.HasOcio() && settings.colorMgmt.HasLut()) {
         std::fprintf(stderr,
@@ -1209,19 +1193,11 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
     const std::string integratorName =
         pbrt::EnumCliName(pbrt::kIntegratorTypeDescriptors, settings.integrator);
 
-    pbrt::ExrWriteOptions exrOpts = lo.exrOptions;
-    exrOpts.multilayer = opt.exrMultilayer;
-    exrOpts.bakeBloom = settings.bloomBakeExr;
-    exrOpts.includeAlpha =
-        settings.transparentBackground || integrator.Film().passBuffers.HasAlpha();
-    exrOpts.colorSpace = settings.colorMgmt.outputColorSpace;
-
-    const pbrt::ExrMetadata exrMeta = pbrt::BuildExrMetadata(
-        cam, renderWidth, renderHeight, sceneData.name, integratorName, sceneRes.BackendName(),
-        denoiseBackend, pbrt::EnumCliName(pbrt::kTonemapModeDescriptors, settings.tonemap),
-        settings.colorMgmt.outputColorSpace, reportedSpp, settings.maxDepth,
-        static_cast<float>(totalGpuMs), settings.exposure, settings.bloomStrength,
-        exrOpts.bakeBloom && settings.bloomStrength > 0.0f);
+    const pbrt::ExrWriteOptions exrOpts = pbrt::ResolveFilmExrOptions(
+        lo.exrOptions, settings, opt.exrMultilayer, integrator.Film().passBuffers.HasAlpha());
+    const pbrt::ExrMetadata exrMeta = pbrt::BuildFilmExrMetadata(
+        cam, renderWidth, renderHeight, sceneData.name, sceneRes.BackendName(), denoiseBackend,
+        settings, reportedSpp, static_cast<float>(totalGpuMs), exrOpts.bakeBloom);
 
     if (!pbrt::ExportFilmImage(effPng, integrator, renderWidth, renderHeight, settings, hasDenoised,
                                exrOpts, &exrMeta, lo.png16, lo.jpegQuality)) {

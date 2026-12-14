@@ -802,9 +802,143 @@ struct ProgressiveRenderSession {
     }
 };
 
-void ApplySceneRenderDirectives(const SceneRenderDirectives& dir,
-                                const RenderDirectiveOverrides& overrides,
-                                RenderSettings* settings);
+namespace detail {
+
+inline std::optional<SamplerType> MapDirectiveSampler(const std::string& raw) {
+    if (auto parsed = TryParseEnumDescriptor(kSamplerTypeDescriptors, raw)) {
+        return parsed;
+    }
+    const std::string s = ToLowerAscii(raw);
+    if (s == "halton" || s == "pmj02bn" || s == "stratified") return SamplerType::kZSobol;
+    if (s == "random") return SamplerType::kIndependent;
+    return std::nullopt;
+}
+
+inline std::optional<PixelFilterType> MapDirectiveFilter(const std::string& raw) {
+    if (auto parsed = TryParseEnumDescriptor(kPixelFilterTypeDescriptors, raw)) {
+        return parsed;
+    }
+    const std::string s = ToLowerAscii(raw);
+    if (s == "triangle") return PixelFilterType::kBox;
+    if (s == "sinc" || s == "lanczos") return PixelFilterType::kBlackmanHarris;
+    return std::nullopt;
+}
+
+} // namespace detail
+
+inline SceneSessionLoadParams ToSceneSessionLoadParams(const LaunchOptions& opts,
+                                                       bool fallbackToBuiltinOnError) {
+    SceneSessionLoadParams params;
+    params.builtinScene = opts.initialScene;
+    params.sceneFiles = opts.sceneFiles;
+    params.lighting = opts.lighting;
+    params.camera = opts.camera;
+    params.geometry = opts.geometryOverrides;
+    params.loader = opts.loader;
+    params.animTime = opts.animTime;
+    params.width = opts.width;
+    params.height = opts.height;
+    params.bvhCachePath = opts.bvhCachePath;
+    params.fallbackToBuiltinOnError = fallbackToBuiltinOnError;
+    return params;
+}
+
+inline void ApplySceneRenderDirectives(const SceneRenderDirectives& dir,
+                                       const RenderDirectiveOverrides& overrides,
+                                       RenderSettings* settings) {
+    if (settings == nullptr) return;
+    if (!overrides.maxDepth && dir.maxDepth.has_value() && *dir.maxDepth > 0) {
+        settings->maxDepth = *dir.maxDepth;
+    }
+    if (!overrides.sampler && dir.samplerName.has_value()) {
+        if (auto mapped = detail::MapDirectiveSampler(*dir.samplerName)) {
+            settings->samplerType = *mapped;
+        }
+    }
+    if (!overrides.filter && dir.pixelFilterName.has_value()) {
+        if (auto mapped = detail::MapDirectiveFilter(*dir.pixelFilterName)) {
+            settings->pixelFilter = *mapped;
+            if (!overrides.filterRadius && !dir.filterRadius.has_value()) {
+                settings->filterRadius = DefaultFilterRadius(settings->pixelFilter);
+            }
+        }
+    }
+    if (!overrides.filterRadius && dir.filterRadius.has_value() && *dir.filterRadius > 0.0f) {
+        settings->filterRadius = std::max(0.1f, *dir.filterRadius);
+    }
+    if (!overrides.filterSigma && dir.filterSigma.has_value() && *dir.filterSigma > 0.0f) {
+        settings->filterSigma = std::max(0.05f, *dir.filterSigma);
+    }
+    if (!overrides.filterB && dir.filterB.has_value()) {
+        settings->filterB = *dir.filterB;
+    }
+    if (!overrides.filterC && dir.filterC.has_value()) {
+        settings->filterC = *dir.filterC;
+    }
+    if (dir.integratorName.has_value()) {
+        const std::string iname = ToLowerAscii(*dir.integratorName);
+        if (iname == "restir" && !overrides.restir) {
+            settings->enableRestirDI = true;
+        }
+        if (!overrides.integrator) {
+            if (auto mapped = TryParseEnumDescriptor(kIntegratorTypeDescriptors, iname)) {
+                settings->integrator = *mapped;
+            }
+        }
+    }
+    if (!overrides.exposure && dir.filmScale.has_value() && *dir.filmScale > 0.0f) {
+        settings->exposure += std::log2(*dir.filmScale);
+    }
+    if (!overrides.cropWindow && dir.cropWindow.has_value()) {
+        const auto& cw = *dir.cropWindow;
+        RenderCropWindow rcw{cw[0], cw[1], cw[2], cw[3]};
+        if (rcw.xMax > rcw.xMin && rcw.yMax > rcw.yMin) {
+            settings->cropWindow = rcw;
+        }
+    }
+    if (!overrides.regularize && dir.regularize.has_value()) {
+        settings->enablePathRegularization = *dir.regularize;
+    }
+}
+
+inline RenderSettings
+ResolveInitialRenderSettings(const LaunchOptions& opts,
+                             const SceneRenderDirectives* directives = nullptr) {
+    RenderSettings settings = opts.render;
+    if (directives != nullptr) {
+        ApplySceneRenderDirectives(*directives, opts.directiveOverrides, &settings);
+    }
+    settings.maxDepth = std::clamp(settings.maxDepth, 1, 64);
+    settings.volumeMaxDepth = std::clamp(settings.volumeMaxDepth, 0, 64);
+    settings.sssMaxSteps = std::max(0, settings.sssMaxSteps);
+    if (!opts.aovExplicit) {
+        settings.aovMode = opts.enableDenoise ? AOVViewMode::kDenoised : AOVViewMode::kBeauty;
+    }
+    return settings;
+}
+
+inline ExrWriteOptions ResolveFilmExrOptions(const ExrWriteOptions& base,
+                                             const RenderSettings& settings, bool multilayer,
+                                             bool filmHasAlpha) {
+    ExrWriteOptions opts = base;
+    opts.multilayer = multilayer;
+    opts.bakeBloom = settings.bloomBakeExr;
+    opts.includeAlpha = settings.transparentBackground || filmHasAlpha;
+    opts.colorSpace = settings.colorMgmt.outputColorSpace;
+    return opts;
+}
+
+inline ExrMetadata BuildFilmExrMetadata(const CameraParams& cam, uint32_t width, uint32_t height,
+                                        const std::string& sceneName, const std::string& backend,
+                                        const std::string& denoiser, const RenderSettings& settings,
+                                        uint32_t spp, float renderTimeMs, bool bakeBloom) {
+    return BuildExrMetadata(
+        cam, width, height, sceneName, EnumCliName(kIntegratorTypeDescriptors, settings.integrator),
+        backend, denoiser, EnumCliName(kTonemapModeDescriptors, settings.tonemap),
+        settings.colorMgmt.outputColorSpace, spp, settings.maxDepth, renderTimeMs,
+        settings.exposure, settings.bloomStrength, bakeBloom && settings.bloomStrength > 0.0f);
+}
+
 int RunInteractivePreview(const LaunchOptions& opts);
 
 } // namespace pbrt

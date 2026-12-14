@@ -495,6 +495,82 @@ bool TestP43BenchmarkAndCliOverridesHost() {
                     "Invalid AOV strings must not parse");
     }
 
+    {
+        LaunchOptions highOpts;
+        highOpts.initialScene = BuiltinSceneId::kMaterials;
+        highOpts.sceneFiles = {"scene_a.pbrt"};
+        highOpts.width = 640u;
+        highOpts.height = 480u;
+        highOpts.animTime = 1.25f;
+        highOpts.bvhCachePath = "cache.bvh";
+        highOpts.enableDenoise = true;
+        highOpts.aovExplicit = false;
+        highOpts.render.maxDepth = 128;
+        highOpts.render.volumeMaxDepth = 99;
+        highOpts.render.sssMaxSteps = 300;
+        highOpts.render.integrator = IntegratorType::kSppm;
+        highOpts.render.tonemap = TonemapMode::kAgX;
+        highOpts.render.colorMgmt.outputColorSpace = ColorSpace::kACEScg;
+        highOpts.render.bloomStrength = 0.25f;
+        highOpts.render.bloomBakeExr = true;
+
+        const SceneSessionLoadParams headlessParams = ToSceneSessionLoadParams(highOpts, false);
+        const SceneSessionLoadParams interactiveParams = ToSceneSessionLoadParams(highOpts, true);
+        TEST_ASSERT(headlessParams.builtinScene == BuiltinSceneId::kMaterials &&
+                        headlessParams.sceneFiles.size() == 1u &&
+                        headlessParams.sceneFiles[0] == "scene_a.pbrt" &&
+                        headlessParams.width == 640u && headlessParams.height == 480u &&
+                        fabsf(headlessParams.animTime - 1.25f) < 1e-6f &&
+                        headlessParams.bvhCachePath == "cache.bvh" &&
+                        !headlessParams.fallbackToBuiltinOnError &&
+                        interactiveParams.fallbackToBuiltinOnError,
+                    "ToSceneSessionLoadParams field mapping or fallback flag mismatch");
+
+        const RenderSettings clampedHigh = ResolveInitialRenderSettings(highOpts);
+        TEST_ASSERT(clampedHigh.maxDepth == 64 && clampedHigh.volumeMaxDepth == 64 &&
+                        clampedHigh.sssMaxSteps == 300 &&
+                        clampedHigh.aovMode == AOVViewMode::kDenoised,
+                    "ResolveInitialRenderSettings must clamp upper maxDepth/volumeMaxDepth and "
+                    "select denoised AOV");
+
+        LaunchOptions lowOpts;
+        lowOpts.enableDenoise = false;
+        lowOpts.aovExplicit = false;
+        lowOpts.render.aovMode = AOVViewMode::kDenoised;
+        lowOpts.render.maxDepth = 0;
+        lowOpts.render.volumeMaxDepth = -4;
+        lowOpts.render.sssMaxSteps = -7;
+
+        SceneRenderDirectives dir;
+        dir.maxDepth = 200;
+        const RenderSettings clampedFromDir = ResolveInitialRenderSettings(lowOpts, &dir);
+        TEST_ASSERT(clampedFromDir.maxDepth == 64 && clampedFromDir.volumeMaxDepth == 0 &&
+                        clampedFromDir.sssMaxSteps == 0 &&
+                        clampedFromDir.aovMode == AOVViewMode::kBeauty,
+                    "ResolveInitialRenderSettings must clamp directive maxDepth and lower bounds");
+
+        lowOpts.directiveOverrides.maxDepth = true;
+        lowOpts.aovExplicit = true;
+        lowOpts.render.aovMode = AOVViewMode::kNormal;
+        const RenderSettings clampedLow = ResolveInitialRenderSettings(lowOpts, &dir);
+        TEST_ASSERT(clampedLow.maxDepth == 1 && clampedLow.volumeMaxDepth == 0 &&
+                        clampedLow.sssMaxSteps == 0 && clampedLow.aovMode == AOVViewMode::kNormal,
+                    "ResolveInitialRenderSettings must clamp lower maxDepth and honor explicit "
+                    "AOV");
+
+        CameraParams metaCam{};
+        const ExrWriteOptions exrOpts =
+            ResolveFilmExrOptions(highOpts.exrOptions, clampedHigh, true, true);
+        const ExrMetadata meta =
+            BuildFilmExrMetadata(metaCam, 640u, 480u, "unit_scene", "OptiX", "OIDN", clampedHigh,
+                                 16u, 12.5f, exrOpts.bakeBloom);
+        TEST_ASSERT(exrOpts.multilayer && exrOpts.bakeBloom && exrOpts.includeAlpha &&
+                        exrOpts.colorSpace == ColorSpace::kACEScg && meta.integrator == "sppm" &&
+                        meta.tonemap == "agx" && meta.colorSpace == "acescg" &&
+                        meta.maxDepth == 64 && meta.spp == 16u && meta.bloomBaked,
+                    "ResolveFilmExrOptions or BuildFilmExrMetadata mismatch");
+    }
+
     std::printf("[PASS] TestP43BenchmarkAndCliOverridesHost\n");
     return true;
 }
