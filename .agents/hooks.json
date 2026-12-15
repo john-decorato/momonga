@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "C:\\Users\\jd537\\AppData\\Local\\Python\\bin\\python.exe ..\\scripts\\hook_post_edit.py",
+            "command": "\"C:/Users/jd537/AppData/Local/Python/bin/python.exe\" -c \"import pathlib,runpy,sys; p=next((d/'scripts/hook_post_edit.py' for d in (pathlib.Path.cwd(),*pathlib.Path.cwd().parents) if (d/'scripts/hook_post_edit.py').is_file()),None); sys.exit(print('{}') or 0) if p is None else (sys.argv.__setitem__(0,str(p)),runpy.run_path(str(p),run_name='__main__'))\"",
             "timeout": 15
           }
         ]
