@@ -35,7 +35,7 @@ PBRT v3/v4-inspired C++20 + CUDA 13.5 wavefront GPU path tracer targeting NVIDIA
 | Direct-kernel `test_core` tests registered with `RunSanitized` (`--sanitizer-suite` memcheck+initcheck), no silent skips/unresolved AOV reads/orphan tests/gate-skirting, & valid `audit_test_signal.py` mutation anchors | `tests/test_harness.hpp` + `scripts/check_gpu_rules.py` + `scripts/audit_test_signal.py --fail-on-hazards` |
 | Valid `decisions.tsv` formatting, no `refs/heads/origin/*` shadow branches, & no `CLAUDE.md` template stubs | `scripts/check_gpu_rules.py` |
 | Chromatic visual diff gates (`--min-rmse`, `--max-psnr`) & degenerate all-black diff rejection | `.agents/skills/verify-momonga/scripts/verify_momonga.py` |
-| `ast-grep` structural lint & diff-scoped `lizard -Eduplicate` clone gate | `sgconfig.yml` + `rules/ast-grep/` + `scripts/check_duplication.py --fail-on-clones` |
+| `ast-grep` structural lint, diff-scoped `lizard -Eduplicate` clone gate, diff-scoped function length/complexity gate, & advisory high-water file-size ratchet | `sgconfig.yml` + `rules/ast-grep/` + `scripts/check_duplication.py --fail-on-clones` + `scripts/check_size_and_complexity.py --fail-on-complexity` |
 | `clang-format`, cached parallel `clang-tidy` on `src/` & `tests/` (`WarningsAsErrors: '*'`, `tests/.clang-tidy`), `ptxas` watchdog, full host+GPU suites, & `compute-sanitizer` matrix | `scripts/verify.ps1` |
 
 ## Git, Worktree & PR Workflow (Overrides Beads Conservative Default)

@@ -589,6 +589,23 @@ def lint_plan(
         )
     )
 
+    size_argv: list[str] = [
+        python_exe,
+        str(root / "scripts" / "check_size_and_complexity.py"),
+        "--root",
+        str(root),
+        "--fail-on-complexity",
+    ]
+    if base_ref:
+        size_argv.extend(["--diff-base", base_ref])
+    steps.append(
+        PlannedCommand(
+            label="check_size_and_complexity",
+            argv=tuple(size_argv),
+            cwd=root,
+        )
+    )
+
     steps.extend(format_plan(root, changed=changed, check=True, dry_run=dry_run, base_ref=base_ref))
     return steps
 
