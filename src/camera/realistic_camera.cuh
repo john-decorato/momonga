@@ -1,7 +1,6 @@
 #pragma once
 
-#include "camera/lens_presets.hpp"
-#include "camera/lens_system.hpp"
+#include "camera/camera_resources.cuh"
 #include "core/math.cuh"
 #include "sampling/distributions.cuh"
 #include "spectral/spectrum.cuh"

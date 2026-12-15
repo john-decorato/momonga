@@ -1341,21 +1341,33 @@ int32_t ResolveUdimTile(const HostUdimGrid& grid, Vec2f* uvInOut) {
     return tileTexId;
 }
 
-Vec4f SampleSceneTextureBilinear(const std::vector<HostTexture>& textures, int32_t texId, Vec2f uv,
-                                 const Vec4f& fallback) {
-    if (texId < 0 || static_cast<size_t>(texId) >= textures.size()) {
+Vec4f SampleHostTextureForProc2D(const HostTexture* hostTextures, size_t hostTextureCount,
+                                 int32_t texId, Vec2f uv, const Vec4f& fallback,
+                                 bool* outSignedNormal) {
+    if (outSignedNormal != nullptr) *outSignedNormal = false;
+    if (hostTextures == nullptr || texId < 0 || static_cast<size_t>(texId) >= hostTextureCount) {
         return fallback;
     }
-    const HostTexture& tex = textures[static_cast<size_t>(texId)];
-    if (tex.udim.Active()) {
-        Vec2f localUv = uv;
-        const int32_t tileId = ResolveUdimTile(tex.udim, &localUv);
-        if (tileId < 0 || static_cast<size_t>(tileId) >= textures.size()) {
-            return {0.0f, 0.0f, 0.0f, 0.0f};
+    const HostTexture* sampleTex = &hostTextures[static_cast<size_t>(texId)];
+    Vec2f sampleUv = uv;
+    if (sampleTex->udim.Active()) {
+        const int32_t tileId = ResolveUdimTile(sampleTex->udim, &sampleUv);
+        if (tileId < 0 || static_cast<size_t>(tileId) >= hostTextureCount) {
+            return Vec4f();
         }
-        return textures[static_cast<size_t>(tileId)].SampleBilinear(localUv, fallback);
+        sampleTex = &hostTextures[static_cast<size_t>(tileId)];
     }
-    return tex.SampleBilinear(uv, fallback);
+    if (outSignedNormal != nullptr) {
+        *outSignedNormal =
+            sampleTex->HasCompressed() && sampleTex->bcFormat == CompressedTexFormat::kBC5S;
+    }
+    return sampleTex->SampleBilinear(sampleUv, fallback);
+}
+
+Vec4f SampleSceneTextureBilinear(const std::vector<HostTexture>& textures, int32_t texId, Vec2f uv,
+                                 const Vec4f& fallback) {
+    return SampleHostTextureForProc2D(textures.data(), textures.size(), texId, uv, fallback,
+                                      nullptr);
 }
 
 size_t SceneTextureKeyHash::operator()(const SceneTextureKey& k) const {

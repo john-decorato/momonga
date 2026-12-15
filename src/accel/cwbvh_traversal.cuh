@@ -5,7 +5,7 @@
 #include "gpu/pass_resources.cuh"
 #include "materials/material.cuh"
 #include "scene/procedural_shader.cuh"
-#include "scene/texture.hpp"
+#include "scene/texture_types.cuh"
 
 #if defined(__CUDA_ARCH__)
 #include <cuda_fp16.h>

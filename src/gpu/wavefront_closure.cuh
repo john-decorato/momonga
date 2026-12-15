@@ -4,7 +4,7 @@
 #include "gpu/wavefront_queues.cuh"
 #include "materials/closure.cuh"
 #include "materials/material.cuh"
-#include "scene/scene.hpp"
+#include "scene/device_scene_view.cuh"
 
 #include <cstdint>
 #include <vector>

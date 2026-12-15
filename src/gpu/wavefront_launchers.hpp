@@ -1,7 +1,20 @@
 #pragma once
 
+#include "camera/camera_resources.cuh"
 #include "camera/gpu_camera.cuh"
-#include "gpu/wavefront_integrator.hpp"
+#include "gpu/caustics_sms.cuh"
+#include "gpu/pass_resources.cuh"
+#include "gpu/path_guiding.cuh"
+#include "gpu/pixel_probe.cuh"
+#include "gpu/postprocess_types.cuh"
+#include "gpu/restir_di.cuh"
+#include "gpu/restir_gi.cuh"
+#include "gpu/sppm.cuh"
+#include "gpu/wavefront_closure.cuh"
+#include "gpu/wavefront_queues.cuh"
+#include "media/medium.cuh"
+#include "sampling/pixel_filter.cuh"
+#include "scene/device_scene_view.cuh"
 
 #include <cstdint>
 
