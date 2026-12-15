@@ -3,10 +3,10 @@
     "pbrt-dev-tools-mcp": {
       "command": "C:\\Users\\jd537\\AppData\\Local\\Python\\bin\\python.exe",
       "args": [
-        "C:\\Users\\jd537\\Projects\\pbrt-wavefront\\scripts\\tools\\pbrt_mcp_server.py"
+        "-c",
+        "import os, pathlib, runpy, sys; cands = [pathlib.Path.cwd(), *pathlib.Path.cwd().parents]; (cands.insert(0, pathlib.Path(os.environ['PBRT_WORKSPACE_ROOT']).resolve()) if os.environ.get('PBRT_WORKSPACE_ROOT') else None); (cands.extend([pathlib.Path(os.environ['PLUGIN_ROOT']).resolve(), *pathlib.Path(os.environ['PLUGIN_ROOT']).resolve().parents]) if os.environ.get('PLUGIN_ROOT') else None); p = next((d / 'scripts' / 'tools' / 'pbrt_mcp_server.py' for d in cands if (d / 'scripts' / 'tools' / 'pbrt_mcp_server.py').is_file()), None); sys.exit('pbrt_mcp_server.py not found from cwd, PBRT_WORKSPACE_ROOT, or PLUGIN_ROOT') if p is None else (sys.argv.__setitem__(0, str(p)), runpy.run_path(str(p), run_name='__main__'))"
       ],
       "env": {
-        "PBRT_WORKSPACE_ROOT": "C:\\Users\\jd537\\Projects\\pbrt-wavefront",
         "PYTHONUNBUFFERED": "1"
       }
     }
