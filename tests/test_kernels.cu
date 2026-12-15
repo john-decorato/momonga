@@ -2,6 +2,7 @@
 
 #include "accel/cwbvh_traversal.cuh"
 #include "core/cuda_check.cuh"
+#include "core/interval.cuh"
 
 namespace pbrt_test_kernels {
 

@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -599,6 +600,33 @@ def _ptxas_cmdline_windows(pid: int) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def _drain_stream(stream: Any, sink: list[str]) -> None:
+    if stream is None:
+        return
+    try:
+        while True:
+            chunk = stream.read(8192)
+            if not chunk:
+                break
+            sink.append(chunk)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _close_process_streams(proc: subprocess.Popen[str]) -> None:
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
 def run_build_with_ptxas_watchdog(
     cmd: str,
     cwd: Path,
@@ -614,7 +642,20 @@ def run_build_with_ptxas_watchdog(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
+    stdout_chunks: list[str] = []
+    stderr_chunks: list[str] = []
+    out_thread = threading.Thread(
+        target=_drain_stream, args=(proc.stdout, stdout_chunks), daemon=True
+    )
+    err_thread = threading.Thread(
+        target=_drain_stream, args=(proc.stderr, stderr_chunks), daemon=True
+    )
+    out_thread.start()
+    err_thread.start()
+
     first_seen: dict[int, float] = {}
     watchdog_err: str | None = None
 
@@ -651,8 +692,31 @@ def run_build_with_ptxas_watchdog(
                     break
             if watchdog_err is not None:
                 break
-        time.sleep(poll_interval_s)
+        try:
+            proc.wait(timeout=poll_interval_s)
+            break
+        except subprocess.TimeoutExpired:
+            continue
 
-    stdout, stderr = proc.communicate()
+    if watchdog_err is not None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
+        join_timeout = 2.0
+    else:
+        proc.wait()
+        join_timeout = 10.0
+
+    out_thread.join(timeout=join_timeout)
+    err_thread.join(timeout=join_timeout)
+    _close_process_streams(proc)
+
+    stdout = "".join(list(stdout_chunks))
+    stderr = "".join(list(stderr_chunks))
     rc = 1 if watchdog_err is not None else int(proc.returncode or 0)
     return rc, stdout, stderr, watchdog_err

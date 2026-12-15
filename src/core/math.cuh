@@ -1560,5 +1560,3 @@ PBRT_HD uint32_t HashCombine(uint32_t a, uint32_t b) {
 }
 
 } // namespace pbrt
-
-#include "core/interval.cuh"

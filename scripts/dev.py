@@ -56,6 +56,7 @@ class PlannedCommand:
     cwd: Path | None = None
     use_ptxas_watchdog: bool = False
     log_path: Path | None = None
+    configure_log_path: Path | None = None
     note: str | None = None
 
     def display(self) -> str:
@@ -260,15 +261,19 @@ def build_plan(
     chosen_preset = preset or default_preset()
     build_dir = resolve_build_dir(root, chosen_preset)
     log_path = build_dir / "build.log"
+    configure_log_path = build_dir / "configure.log"
     build_dir_arg = _rel_display(build_dir, root)
     log_arg = _rel_display(log_path, root)
+    configure_log_arg = _rel_display(configure_log_path, root)
 
     need_configure = configure or (
         not (build_dir / "CMakeCache.txt").is_file() and not (build_dir / "build.ninja").is_file()
     )
     parts: list[str] = []
     if need_configure:
-        parts.append(f"cmake --preset {_format_cmd_arg(chosen_preset)}")
+        parts.append(
+            f"cmake --preset {_format_cmd_arg(chosen_preset)} > {_format_cmd_arg(configure_log_arg)} 2>&1"
+        )
 
     resolved_targets = list(targets) if targets else ([target] if target != "all" else [])
     resolved_targets = [t for t in resolved_targets if t != "all"]
@@ -289,8 +294,36 @@ def build_plan(
             cwd=root,
             use_ptxas_watchdog=True,
             log_path=log_path,
+            configure_log_path=configure_log_path if need_configure else None,
         )
     ]
+
+
+def _sync_compile_commands_after_build(root: Path, build_dir: Path) -> int:
+    sync_script = root / "scripts" / "sync_compile_commands.py"
+    if not sync_script.is_file():
+        sync_script = Path(__file__).resolve().parent / "sync_compile_commands.py"
+    if not sync_script.is_file():
+        return 0
+    proc = subprocess.run(
+        [
+            _toolchain.find_python(),
+            str(sync_script),
+            "--root",
+            str(root),
+            "--build-dir",
+            str(build_dir),
+            "--if-exists",
+        ],
+        cwd=str(root),
+        check=False,
+    )
+    if proc.returncode != 0:
+        print(
+            f"ERROR: sync_compile_commands.py failed (exit={proc.returncode})",
+            file=sys.stderr,
+        )
+    return int(proc.returncode)
 
 
 def _run_build_step(
@@ -301,8 +334,10 @@ def _run_build_step(
 ) -> int:
     assert step.shell_cmd is not None
     cwd = step.cwd or DEFAULT_ROOT
-    if step.log_path is not None:
-        step.log_path.parent.mkdir(parents=True, exist_ok=True)
+    for p in (step.log_path, step.configure_log_path):
+        if p is not None:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.unlink(missing_ok=True)
     print(f"=== {step.label} ===")
     t0 = time.perf_counter()
     rc, stdout, stderr, watchdog_err = _toolchain.run_build_with_ptxas_watchdog(
@@ -316,6 +351,8 @@ def _run_build_step(
         if watchdog_err:
             print(f"ERROR: {watchdog_err}", file=sys.stderr)
         tail = _tail_lines(step.log_path) if step.log_path else ""
+        if not tail and step.configure_log_path:
+            tail = _tail_lines(step.configure_log_path)
         if tail:
             print(tail, file=sys.stderr)
         else:
@@ -326,6 +363,8 @@ def _run_build_step(
         return rc if rc != 0 else 1
     log_note = f", log={step.log_path}" if step.log_path else ""
     print(f"[OK] {step.label} in {elapsed:.2f}s{log_note}")
+    if step.log_path is not None:
+        return _sync_compile_commands_after_build(cwd, step.log_path.parent)
     return 0
 
 

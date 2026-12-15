@@ -1134,7 +1134,7 @@ def parse_ptxas_blame_log(
             m_lm = _PTXAS_LMEM_EXT_RE.search(line)
             m_cm = _PTXAS_CMEM_EXT_RE.findall(line)
             local_bytes = int(m_lm.group(1)) if m_lm else 0
-            short_name = demangle_short_name(cur_entry)
+            short_name = _display_short_name(cur_entry)
 
             entries_by_key[(cur_entry, cur_arch)] = {
                 "arch": cur_arch,
@@ -1166,12 +1166,12 @@ def parse_ptxas_blame_log(
                 pending_entry_props = (stack_b, spill_stores, spill_loads)
             else:
                 dev_sym = cur_prop_fn
-                dev_short = demangle_short_name(dev_sym)
+                dev_short = _display_short_name(dev_sym)
                 if cur_entry is not None:
                     cur_abi_callees.append(dev_short)
                 key = (dev_sym, cur_arch)
                 rec = dev_by_key.get(key)
-                caller_short = demangle_short_name(cur_entry) if cur_entry else None
+                caller_short = _display_short_name(cur_entry) if cur_entry else None
                 if rec is None:
                     rec = {
                         "arch": cur_arch,
@@ -1231,7 +1231,7 @@ def parse_cuobjdump_resource_usage(text: str) -> list[dict[str, Any]]:
         smem_b = int(m_shm.group(1)) if m_shm else 0
         local_b = int(m_loc.group(1)) if m_loc else 0
         cmem_b = sum(int(x) for x in _CUOBJ_CONST_TOKEN_RE.findall(joined))
-        short_name = demangle_short_name(cur_sym)
+        short_name = _display_short_name(cur_sym)
         by_key[(cur_sym, cur_arch)] = {
             "arch": cur_arch,
             "kernel": short_name,
@@ -1301,6 +1301,68 @@ def run_cuobjdump_resource_usage(exe_path: Path) -> tuple[list[dict[str, Any]], 
     if err is not None or text is None:
         return [], err
     return parse_cuobjdump_resource_usage(text), None
+
+
+_ANON_NS_RE = re.compile(r"_GLOBAL__N_[^:(\s]*")
+
+
+def _normalize_anon_namespace(name: str) -> str:
+    return _ANON_NS_RE.sub("(anon)", name)
+
+
+def _display_short_name(symbol: str) -> str:
+    return _normalize_anon_namespace(demangle_short_name(symbol))
+
+
+def _is_zero_cost_device_fn(entry: dict[str, Any]) -> bool:
+    return (
+        int(entry.get("registers", 0)) == 0
+        and int(entry.get("stack_bytes", 0)) == 0
+        and int(entry.get("local_bytes", 0)) == 0
+        and int(entry.get("spill_stores", 0)) == 0
+        and int(entry.get("spill_loads", 0)) == 0
+    )
+
+
+def _select_displayed_device_functions(
+    filtered_dev_fns: list[dict[str, Any]],
+    top_n: int,
+) -> tuple[list[dict[str, Any]], int]:
+    nonzero = [d for d in filtered_dev_fns if not _is_zero_cost_device_fn(d)]
+    hidden_zero_cost = len(filtered_dev_fns) - len(nonzero)
+    shown = nonzero[:top_n] if top_n > 0 else nonzero
+    return shown, hidden_zero_cost
+
+
+def _format_top_device_functions(res: dict[str, Any]) -> list[str]:
+    raw_dev_fns = res.get("device_functions", [])
+    dev_fns = [d for d in raw_dev_fns if not _is_zero_cost_device_fn(d)]
+    total_dev = int(res.get("total_device_function_count", len(raw_dev_fns)))
+    omitted_zero = int(
+        res.get("zero_cost_device_function_count", max(0, len(raw_dev_fns) - len(dev_fns)))
+    )
+    if not dev_fns and total_dev == 0:
+        return []
+    lines = ["", "Top Device Functions:"]
+    if not dev_fns:
+        count = omitted_zero if omitted_zero > 0 else total_dev
+        lines.append(
+            f"  (none with non-zero registers, stack, or spills; {count} zero-cost omitted)"
+        )
+        return lines
+    lines.append(
+        f"  {'Device Function':44s} {'REG':>4s} {'STK':>6s} {'LOC':>5s} {'Spill':>7s} {'SMEM':>6s} {'CMEM':>6s}"
+    )
+    for d in dev_fns:
+        name = _normalize_anon_namespace(str(d["name"]))
+        spill = int(d["spill_stores"]) + int(d["spill_loads"])
+        lines.append(
+            f"  {name[:44]:44s} {d['registers']:4d} {d['stack_bytes']:6d} "
+            f"{d['local_bytes']:5d} {spill:7d} {d['smem_bytes']:6d} {d['cmem_bytes']:6d}"
+        )
+    if omitted_zero > 0:
+        lines.append(f"  ({omitted_zero} zero-cost device function(s) omitted)")
+    return lines
 
 
 def _looks_like_kernel_name(base_name: str) -> bool:
@@ -1744,7 +1806,9 @@ def analyze_blame(
 
     top_n = int(top)
     shown_kernels = filtered_kernels[:top_n] if top_n > 0 else filtered_kernels
-    shown_dev_fns = filtered_dev_fns[:top_n] if top_n > 0 else filtered_dev_fns
+    shown_dev_fns, zero_cost_dev_count = _select_displayed_device_functions(
+        filtered_dev_fns, top_n
+    )
 
     spill_kernels = [k for k in filtered_kernels if k["has_spills"]]
     spill_dev_fns = [d for d in filtered_dev_fns if d["has_spills"]]
@@ -1770,6 +1834,7 @@ def analyze_blame(
         "kernel_count": len(shown_kernels),
         "total_device_function_count": len(filtered_dev_fns),
         "device_function_count": len(shown_dev_fns),
+        "zero_cost_device_function_count": zero_cost_dev_count,
         "spill_kernel_count": len(spill_kernels),
         "spill_device_function_count": len(spill_dev_fns),
         "zero_headroom_count": len(zero_headroom),
@@ -1831,24 +1896,13 @@ def format_blame_report(res: dict[str, Any]) -> str:
         for k in kernels:
             hr = str(k["reg_headroom"]) if k.get("reg_headroom") is not None else "-"
             spill = int(k["spill_stores"]) + int(k["spill_loads"])
+            kname = _normalize_anon_namespace(str(k["kernel"]))
             lines.append(
-                f"  {k['kernel'][:44]:44s} {k['registers']:4d} {hr:>5s} {k['occupancy_pct']:5.1f} "
+                f"  {kname[:44]:44s} {k['registers']:4d} {hr:>5s} {k['occupancy_pct']:5.1f} "
                 f"{k['stack_bytes']:6d} {k['local_bytes']:5d} {spill:7d} {k['smem_bytes']:6d} {k['cmem_bytes']:6d}"
             )
 
-    dev_fns = res.get("device_functions", [])
-    if dev_fns:
-        lines.append("")
-        lines.append("Top Device Functions:")
-        lines.append(
-            f"  {'Device Function':44s} {'REG':>4s} {'STK':>6s} {'LOC':>5s} {'Spill':>7s} {'SMEM':>6s} {'CMEM':>6s}"
-        )
-        for d in dev_fns:
-            spill = int(d["spill_stores"]) + int(d["spill_loads"])
-            lines.append(
-                f"  {d['name'][:44]:44s} {d['registers']:4d} {d['stack_bytes']:6d} "
-                f"{d['local_bytes']:5d} {spill:7d} {d['smem_bytes']:6d} {d['cmem_bytes']:6d}"
-            )
+    lines.extend(_format_top_device_functions(res))
 
     blame_items = res.get("callee_blame_summary", [])
     if blame_items:
