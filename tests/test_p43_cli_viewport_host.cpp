@@ -2,6 +2,7 @@
 #include "core/io_utils.hpp"
 #include "core/math.cuh"
 #include "display/benchmark_harness.hpp"
+#include "display/introspection.hpp"
 #include "display/preview_window.hpp"
 #include "display/viewport_ux.hpp"
 #include "scene/scene_loader.hpp"
@@ -265,6 +266,395 @@ private:
         return false;
     }
 };
+
+bool RunIntrospectionCliAndJsonHostChecks() {
+    using namespace pbrt;
+
+    {
+        PixelCoord coord{};
+        std::string err;
+        TEST_ASSERT(ParsePixelCoordArg("0,0", &coord, &err) && coord.x == 0u && coord.y == 0u,
+                    "ParsePixelCoordArg failed on 0,0");
+        TEST_ASSERT(ParsePixelCoordArg("64,128", &coord, &err) && coord.x == 64u && coord.y == 128u,
+                    "ParsePixelCoordArg failed on 64,128");
+        TEST_ASSERT(ParsePixelCoordArg("  4294967295,12  ", &coord, &err) &&
+                        coord.x == 4294967295u && coord.y == 12u,
+                    "ParsePixelCoordArg failed on uint32 max");
+
+        const char* kBadCoords[] = {"",     "64",           "64,",           ",64", "-1,5",
+                                    "5,-1", "1.5,2",        "1,2,3",         "a,b", "64, 64",
+                                    "+1,2", "4294967296,0", "0,999999999999"};
+        for (const char* bad : kBadCoords) {
+            err.clear();
+            TEST_ASSERT(!ParsePixelCoordArg(bad, &coord, &err) && !err.empty(),
+                        "ParsePixelCoordArg must reject invalid coordinate syntax");
+        }
+
+        TEST_ASSERT(ValidatePixelCoordBounds(PixelCoord{0u, 0u}, 128u, 64u, &err) &&
+                        ValidatePixelCoordBounds(PixelCoord{127u, 63u}, 128u, 64u, &err),
+                    "ValidatePixelCoordBounds failed on valid bounds");
+        TEST_ASSERT(!ValidatePixelCoordBounds(PixelCoord{128u, 0u}, 128u, 64u, &err) &&
+                        !ValidatePixelCoordBounds(PixelCoord{0u, 64u}, 128u, 64u, &err) &&
+                        !ValidatePixelCoordBounds(PixelCoord{0u, 0u}, 0u, 64u, &err) &&
+                        !ValidatePixelCoordBounds(PixelCoord{0u, 0u}, 128u, 0u, &err),
+                    "ValidatePixelCoordBounds must reject out-of-bounds pixels and zero dims");
+
+        std::string resolved;
+        bool consumed = false;
+        TEST_ASSERT(ResolveDumpSceneSummaryArg(std::nullopt, &resolved, &consumed, &err) &&
+                        resolved == "-" && !consumed,
+                    "ResolveDumpSceneSummaryArg omitted end-of-argv must default to '-'");
+        TEST_ASSERT(ResolveDumpSceneSummaryArg(std::string("-"), &resolved, &consumed, &err) &&
+                        resolved == "-" && consumed,
+                    "ResolveDumpSceneSummaryArg '-' must consume token");
+        TEST_ASSERT(
+            ResolveDumpSceneSummaryArg(std::string("--scene"), &resolved, &consumed, &err) &&
+                resolved == "-" && !consumed,
+            "ResolveDumpSceneSummaryArg before next flag must default to '-' without "
+            "consuming");
+        TEST_ASSERT(ResolveDumpSceneSummaryArg(std::string("out/summary.json"), &resolved,
+                                               &consumed, &err) &&
+                        resolved == "out/summary.json" && consumed,
+                    "ResolveDumpSceneSummaryArg file path must be consumed");
+        TEST_ASSERT(!ResolveDumpSceneSummaryArg(std::string(""), &resolved, &consumed, &err),
+                    "ResolveDumpSceneSummaryArg must reject empty path");
+
+        TEST_ASSERT(ValidateIntrospectionOutputPath("-", "--probe-out", &err) &&
+                        ValidateIntrospectionOutputPath("probe.json", "--probe-out", &err) &&
+                        !ValidateIntrospectionOutputPath("", "--probe-out", &err),
+                    "ValidateIntrospectionOutputPath check failed");
+    }
+
+    {
+        const SceneData cornell = CreateBuiltinScene(BuiltinSceneId::kCornell);
+        SceneSummaryOptions opts;
+        opts.sourceLabel = "builtin:cornell";
+        opts.renderWidth = 256u;
+        opts.renderHeight = 192u;
+        const std::string jsonText = BuildSceneSummaryJson(cornell, opts);
+
+        JsonValue root;
+        StrictJsonParser parser(jsonText);
+        TEST_ASSERT(parser.ParseRoot(&root) && root.kind == JsonValue::Kind::kObject,
+                    "Cornell BuildSceneSummaryJson failed strict JSON parse");
+
+        const auto& jScene = root.objVal.at("scene").objVal;
+        TEST_ASSERT(
+            jScene.at("name").strVal == "cornell" &&
+                jScene.at("source").strVal == "builtin:cornell" &&
+                static_cast<uint32_t>(jScene.at("resolution").objVal.at("width").numVal) == 256u &&
+                static_cast<uint32_t>(jScene.at("resolution").objVal.at("height").numVal) == 192u,
+            "Cornell scene summary metadata mismatch");
+
+        const auto& jGeom = root.objVal.at("geometry").objVal;
+        const uint64_t expectedTris = static_cast<uint64_t>(cornell.mesh.geom.size());
+        TEST_ASSERT(
+            static_cast<uint64_t>(jGeom.at("triangleCount").numVal) == expectedTris &&
+                static_cast<uint64_t>(jGeom.at("vertexCount").numVal) == expectedTris * 3ull &&
+                static_cast<uint64_t>(jGeom.at("meshCount").numVal) == 1ull &&
+                static_cast<uint64_t>(jGeom.at("instanceCount").numVal) == 0ull &&
+                static_cast<uint64_t>(jGeom.at("extraPrimitives").objVal.at("total").numVal) ==
+                    0ull,
+            "Cornell geometry summary counts mismatch");
+
+        const auto& jMats = root.objVal.at("materials").objVal;
+        const auto& jCat = jMats.at("byCategory").objVal;
+        const auto& jTable = jMats.at("table").arrVal;
+        TEST_ASSERT(static_cast<size_t>(jMats.at("count").numVal) == cornell.materials.size() &&
+                        jTable.size() == cornell.materials.size() &&
+                        static_cast<uint32_t>(jCat.at("matte").numVal) == 4u &&
+                        static_cast<uint32_t>(jCat.at("glossy").numVal) == 1u &&
+                        static_cast<uint32_t>(jCat.at("glass_mirror").numVal) == 2u &&
+                        static_cast<uint32_t>(jCat.at("special").numVal) == 0u,
+                    "Cornell material category counts mismatch");
+        TEST_ASSERT(jTable[3].objVal.at("isEmissive").boolVal &&
+                        jTable[3].objVal.at("emissive").arrVal[0].numVal > 10.0 &&
+                        jTable[4].objVal.at("type").strVal == "glass" &&
+                        fabs(jTable[4].objVal.at("ior").numVal - 1.5) < 1e-4,
+                    "Cornell material table emissive/glass entry mismatch");
+
+        const auto& jLights = root.objVal.at("lights").objVal;
+        TEST_ASSERT(static_cast<uint32_t>(jLights.at("areaLightCount").numVal) == 2u &&
+                        static_cast<uint32_t>(jLights.at("punctualLightCount").numVal) == 0u &&
+                        !jLights.at("hasEnvMap").boolVal && !jLights.at("enableSky").boolVal,
+                    "Cornell light summary mismatch");
+
+        const auto& jBounds = root.objVal.at("worldBounds").objVal;
+        TEST_ASSERT(jBounds.at("valid").boolVal && jBounds.at("diagonalLength").numVal > 3.0 &&
+                        fabs(jBounds.at("min").arrVal[0].numVal - (-1.0)) < 1e-4 &&
+                        fabs(jBounds.at("max").arrVal[1].numVal - 2.0) < 1e-4,
+                    "Cornell worldBounds summary mismatch");
+
+        const auto& jCam = root.objVal.at("camera").objVal;
+        TEST_ASSERT(jCam.at("type").strVal == "perspective" &&
+                        fabs(jCam.at("fov").numVal - 40.0) < 1e-4 &&
+                        fabs(jCam.at("position").arrVal[2].numVal - 3.45) < 1e-4 &&
+                        jCam.at("lens").kind == JsonValue::Kind::kObject,
+                    "Cornell camera summary mismatch");
+
+        const auto& jTex = root.objVal.at("textures").objVal;
+        TEST_ASSERT(static_cast<uint32_t>(jTex.at("count").numVal) == 0u &&
+                        static_cast<uint32_t>(jTex.at("warningCount").numVal) == 0u &&
+                        jTex.at("warnings").arrVal.empty(),
+                    "Cornell texture summary mismatch");
+    }
+
+    {
+        SceneData rich;
+        rich.name = "synthetic_introspection";
+        GpuMaterial mMatte = MakeMatteMaterial(Vec3f(0.4f, 0.5f, 0.6f));
+        mMatte.albedoTexId = 99;
+        mMatte.flags |= kMatFlagDoubleSided;
+        const uint32_t idMatte = rich.AddMaterial(mMatte);
+        rich.SetMaterialName(idMatte, "wall_matte");
+
+        GpuMaterial mGloss = MakePlasticMaterial(Vec3f(0.2f, 0.3f, 0.8f), Vec3f(0.5f), 0.25f, 1.5f);
+        const uint32_t idGloss = rich.AddMaterial(mGloss);
+        rich.SetMaterialName(idGloss, "blue_plastic");
+
+        GpuMaterial mGlass = MakeGlassMaterial(Vec3f(0.95f), 1.52f, 0.05f);
+        rich.AddMaterial(mGlass);
+
+        GpuMaterial mSpec = MakeBaseMaterial(MaterialType::kSubsurface);
+        GpuMaterialExt ext{};
+        InitDefaultMaterialExt(&ext);
+        ext.emissionColor = Vec3f(0.2f, 0.3f, 0.4f);
+        ext.emissionScale = 2.0f;
+        mSpec.flags |= kMatFlagHasExt;
+        rich.AddMaterial(mSpec, &ext);
+
+        AddQuad(rich, {-1.0f, 0.0f, -1.0f}, {1.0f, 0.0f, -1.0f}, {1.0f, 0.0f, 1.0f},
+                {-1.0f, 0.0f, 1.0f}, idMatte);
+
+        HostTriangleMesh blas;
+        TriGeom tg{};
+        tg.v0 = Point3f(0.0f, 0.0f, 0.0f);
+        tg.v1 = Point3f(1.0f, 0.0f, 0.0f);
+        tg.v2 = Point3f(0.0f, 1.0f, 0.0f);
+        TriShading ts{};
+        ts.matId = idGloss;
+        ts.geomNormal = Normal3f(0.0f, 0.0f, 1.0f);
+        ts.n0 = ts.n1 = ts.n2 = ts.geomNormal;
+        blas.geom.push_back(tg);
+        blas.shading.push_back(ts);
+        rich.blasMeshes.push_back(blas);
+
+        HostInstanceDesc i0{};
+        i0.blasIdx = 0u;
+        i0.objToWorld = Mat4f::Translate(Vec3f(2.0f, 0.0f, 0.0f));
+        HostInstanceDesc i1{};
+        i1.blasIdx = 0u;
+        i1.objToWorld = Mat4f::Translate(Vec3f(-2.0f, 0.0f, 0.0f));
+        rich.instances.push_back(i0);
+        rich.instances.push_back(i1);
+
+        GpuSpherePrim sp{};
+        sp.center = Point3f(0.0f, 1.0f, 0.0f);
+        sp.radius = 0.5f;
+        sp.matId = idGloss;
+        rich.spherePrims.push_back(sp);
+
+        GpuCurve cv{};
+        cv.p0 = Point3f(0.0f, 0.0f, 0.0f);
+        cv.p1 = Point3f(0.0f, 0.3f, 0.0f);
+        cv.p2 = Point3f(0.0f, 0.6f, 0.0f);
+        cv.p3 = Point3f(0.0f, 1.0f, 0.0f);
+        cv.w0 = 0.02f;
+        cv.w1 = 0.01f;
+        cv.matId = idGloss;
+        rich.AddCurve(cv);
+
+        GpuAnalyticPrim ap{};
+        ap.type = static_cast<uint32_t>(AnalyticPrimType::kDisk);
+        ap.matId = idMatte;
+        ap.p0 = 0.0f;
+        ap.p1 = 0.5f;
+        ap.p2 = 0.0f;
+        ap.p3 = 2.0f * kPi;
+        rich.analyticPrims.push_back(ap);
+
+        rich.media.push_back(MakeHomogeneousMedium(Vec3f(0.1f), Vec3f(0.2f), 0.0f, 10.0f));
+        rich.textures.push_back(MakeCheckerTexture(4u, 4u, Vec3f(1.0f), Vec3f(0.0f), 1.0f, 1.0f));
+        rich.textures.push_back(HostTexture{}); // invalid fallback texture
+        HostTexture udimCtrl{};
+        udimCtrl.udim.uMin = 0;
+        udimCtrl.udim.vMin = 0;
+        udimCtrl.udim.uCount = 2u;
+        udimCtrl.udim.vCount = 1u;
+        udimCtrl.udim.tileTexIds = {0, -1};
+        rich.textures.push_back(udimCtrl);
+
+        std::vector<std::string> capturedWarnings;
+        {
+            ScopedTextureWarningCollector collector(&capturedWarnings);
+            HostTexture missingTex;
+            TEST_ASSERT(!LoadTextureFromFile("nonexistent_momonga_probe_texture_404.png", true,
+                                             &missingTex),
+                        "Missing texture file load must return false");
+        }
+        TEST_ASSERT(!capturedWarnings.empty(),
+                    "ScopedTextureWarningCollector must capture failed texture file load");
+
+        SceneSummaryOptions sumOpts;
+        sumOpts.sourceLabel = "test:synthetic";
+        sumOpts.renderWidth = 64u;
+        sumOpts.renderHeight = 64u;
+        sumOpts.loadWarnings = capturedWarnings;
+        const std::string richJson = BuildSceneSummaryJson(rich, sumOpts);
+
+        JsonValue root;
+        StrictJsonParser parser(richJson);
+        TEST_ASSERT(parser.ParseRoot(&root) && root.kind == JsonValue::Kind::kObject,
+                    "Synthetic BuildSceneSummaryJson failed strict JSON parse");
+
+        const auto& jGeom = root.objVal.at("geometry").objVal;
+        const auto& jExtra = jGeom.at("extraPrimitives").objVal;
+        TEST_ASSERT(static_cast<uint64_t>(jGeom.at("triangleCount").numVal) == 4ull &&
+                        static_cast<uint64_t>(jGeom.at("flatTriangleCount").numVal) == 2ull &&
+                        static_cast<uint64_t>(jGeom.at("uniqueBlasTriangleCount").numVal) == 1ull &&
+                        static_cast<uint64_t>(jGeom.at("meshCount").numVal) == 2ull &&
+                        static_cast<uint64_t>(jGeom.at("instanceCount").numVal) == 2ull &&
+                        static_cast<uint64_t>(jExtra.at("spheres").numVal) == 1ull &&
+                        static_cast<uint64_t>(jExtra.at("curves").numVal) == 1ull &&
+                        static_cast<uint64_t>(jExtra.at("analyticShapes").numVal) == 1ull &&
+                        static_cast<uint64_t>(jExtra.at("total").numVal) == 3ull,
+                    "Synthetic geometry/instancing/extraPrimitives summary mismatch");
+
+        const auto& jMats = root.objVal.at("materials").objVal;
+        const auto& jCat = jMats.at("byCategory").objVal;
+        const auto& jTable = jMats.at("table").arrVal;
+        TEST_ASSERT(static_cast<uint32_t>(jCat.at("matte").numVal) == 1u &&
+                        static_cast<uint32_t>(jCat.at("glossy").numVal) == 1u &&
+                        static_cast<uint32_t>(jCat.at("glass_mirror").numVal) == 1u &&
+                        static_cast<uint32_t>(jCat.at("special").numVal) == 1u &&
+                        jTable[0].objVal.at("name").strVal == "wall_matte" &&
+                        static_cast<int32_t>(
+                            jTable[0].objVal.at("textureIds").objVal.at("albedo").numVal) == 99 &&
+                        jTable[3].objVal.at("isEmissive").boolVal,
+                    "Synthetic material summary/flags/textureIds mismatch");
+
+        const auto& jVols = root.objVal.at("volumes").objVal;
+        const auto& jTex = root.objVal.at("textures").objVal;
+        TEST_ASSERT(static_cast<uint32_t>(jVols.at("mediaCount").numVal) == 1u &&
+                        static_cast<uint32_t>(jTex.at("count").numVal) == 3u &&
+                        static_cast<uint32_t>(jTex.at("validCount").numVal) == 2u &&
+                        static_cast<uint32_t>(jTex.at("invalidCount").numVal) == 1u &&
+                        static_cast<uint32_t>(jTex.at("udimCount").numVal) == 1u &&
+                        static_cast<uint32_t>(jTex.at("warningCount").numVal) >= 4u,
+                    "Synthetic volumes/textures/warnings summary mismatch");
+    }
+
+    {
+        PixelProbeResult film{};
+        film.valid = true;
+        film.hasHit = true;
+        film.x = 32u;
+        film.y = 16u;
+        film.linearRgb = Vec3f(0.4f, 0.5f, 0.6f);
+        film.luminance = Luminance(film.linearRgb);
+        film.albedo = Vec3f(0.73f, 0.73f, 0.73f);
+        film.normal = Vec3f(0.0f, 0.0f, 1.0f);
+        film.depth = 4.45f;
+        film.worldPos = Point3f(0.0f, 1.0f, -1.0f);
+        film.roughness = 0.2f;
+        film.metallic = 0.0f;
+        film.objectId = 2u;
+        film.hitCount = 4u;
+        film.sampleCount = 4u;
+        film.hasNonFinite = false;
+
+        PixelPathTraceResult trace{};
+        trace.valid = true;
+        trace.x = 32u;
+        trace.y = 16u;
+        trace.sampleIndex = 0u;
+        trace.maxDepth = 4u;
+        PixelBounceTrace b0{};
+        b0.bounce = 0u;
+        b0.rayOrigin = Point3f(0.0f, 1.0f, 3.45f);
+        b0.rayDir = Vec3f(0.0f, 0.0f, -1.0f);
+        b0.hit = true;
+        b0.tHit = 4.45f;
+        b0.primId = 5;
+        b0.instanceId = -1;
+        b0.materialId = 0;
+        b0.materialCategory = ProbeMaterialCategory::kMatte;
+        b0.shadingNormal = Vec3f(0.0f, 0.0f, 1.0f);
+        b0.geoNormal = Vec3f(0.0f, 0.0f, 1.0f);
+        b0.throughputRGB = Vec3f(1.0f, 1.0f, 1.0f);
+        b0.emissionRGB = Vec3f(0.0f, 0.0f, 0.0f);
+        b0.bsdfPdf = 0.25f;
+        b0.nextDir = Vec3f(0.0f, 1.0f, 0.0f);
+        b0.terminatedReason = ProbeTerminatedReason::kNone;
+        trace.bounces.push_back(b0);
+
+        PixelBounceTrace b1{};
+        b1.bounce = 1u;
+        b1.rayOrigin = Point3f(0.0f, 1.0f, -1.0f);
+        b1.rayDir = Vec3f(0.0f, 1.0f, 0.0f);
+        b1.hit = false;
+        b1.terminatedReason = ProbeTerminatedReason::kMiss;
+        trace.bounces.push_back(b1);
+
+        PixelProbeJsonMetadata meta{"cornell", "CWBVH8", 128u, 128u, 4u};
+        const std::string probeJson = BuildPixelProbeJson(film, trace, meta);
+
+        const std::filesystem::path tmpDir = std::filesystem::temp_directory_path();
+        TempFileGuard probeGuard((tmpDir / "momonga_p43_probe_test.json").string());
+        std::string ioErr;
+        TEST_ASSERT(WriteJsonOutput(probeGuard.path, probeJson, &ioErr),
+                    "WriteJsonOutput failed for pixel probe JSON");
+        std::vector<uint8_t> rawBytes;
+        TEST_ASSERT(ReadBinaryFile(probeGuard.path, &rawBytes) && rawBytes.size() >= 3u &&
+                        !(rawBytes[0] == 0xEFu && rawBytes[1] == 0xBBu && rawBytes[2] == 0xBFu),
+                    "Written pixel probe JSON must not have UTF-8 BOM");
+
+        const std::string probeJsonRead(rawBytes.begin(), rawBytes.end());
+        JsonValue root;
+        StrictJsonParser parser(probeJsonRead);
+        TEST_ASSERT(parser.ParseRoot(&root) && root.kind == JsonValue::Kind::kObject,
+                    "BuildPixelProbeJson failed strict JSON parse");
+        TEST_ASSERT(!root.objVal.at("hasNonFinite").boolVal &&
+                        root.objVal.at("scene").strVal == "cornell" &&
+                        root.objVal.at("backend").strVal == "CWBVH8",
+                    "Pixel probe JSON top-level metadata mismatch");
+        const auto& jFilm = root.objVal.at("film").objVal;
+        const auto& jTrace = root.objVal.at("pathTrace").objVal;
+        const auto& jBounces = jTrace.at("bounces").arrVal;
+        TEST_ASSERT(jFilm.at("hasHit").boolVal && fabs(jFilm.at("roughness").numVal - 0.2) < 1e-4 &&
+                        static_cast<uint32_t>(jFilm.at("pixelSamples").numVal) == 4u &&
+                        jFilm.at("denoisedRGB").kind == JsonValue::Kind::kNull,
+                    "Pixel probe film AOV fields mismatch");
+        TEST_ASSERT(jBounces.size() == 2u && jBounces[0].objVal.at("hit").boolVal &&
+                        static_cast<int32_t>(jBounces[0].objVal.at("primId").numVal) == 5 &&
+                        jBounces[0].objVal.at("materialCategory").strVal == "matte" &&
+                        jBounces[0].objVal.at("terminatedReason").strVal == "none" &&
+                        !jBounces[1].objVal.at("hit").boolVal &&
+                        jBounces[1].objVal.at("terminatedReason").strVal == "miss",
+                    "Pixel probe bounce fields mismatch");
+
+        // Non-finite values must sanitize to JSON null and flag hasNonFinite=true
+        film.depth = std::numeric_limits<float>::quiet_NaN();
+        trace.bounces[0].bsdfPdf = std::numeric_limits<float>::infinity();
+        const std::string nonFiniteJson = BuildPixelProbeJson(film, trace, meta);
+        JsonValue nfRoot;
+        StrictJsonParser nfParser(nonFiniteJson);
+        TEST_ASSERT(nfParser.ParseRoot(&nfRoot) && nfRoot.objVal.at("hasNonFinite").boolVal &&
+                        nfRoot.objVal.at("film").objVal.at("hasNonFinite").boolVal &&
+                        nfRoot.objVal.at("film").objVal.at("depth").kind ==
+                            JsonValue::Kind::kNull &&
+                        nfRoot.objVal.at("pathTrace").objVal.at("hasNonFinite").boolVal &&
+                        nfRoot.objVal.at("pathTrace")
+                                .objVal.at("bounces")
+                                .arrVal[0]
+                                .objVal.at("bsdfPdf")
+                                .kind == JsonValue::Kind::kNull,
+                    "BuildPixelProbeJson must sanitize non-finite floats to null and flag "
+                    "hasNonFinite");
+    }
+
+    return true;
+}
 
 } // namespace
 
@@ -571,6 +961,9 @@ bool TestP43BenchmarkAndCliOverridesHost() {
                         meta.maxDepth == 64 && meta.spp == 16u && meta.bloomBaked,
                     "ResolveFilmExrOptions or BuildFilmExrMetadata mismatch");
     }
+
+    TEST_ASSERT(RunIntrospectionCliAndJsonHostChecks(),
+                "Headless introspection CLI and JSON host checks failed");
 
     std::printf("[PASS] TestP43BenchmarkAndCliOverridesHost\n");
     return true;

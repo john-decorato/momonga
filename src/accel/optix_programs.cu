@@ -56,6 +56,19 @@ PBRT_D void SetOptixHitPayload(uint32_t primIdx, uint32_t instIdx, float hitT, u
     optixSetPayload_4(p4);
 }
 
+PBRT_D void MaybeRecordOptixProbeHit(uint32_t idx, float hitT, uint32_t triIdx, uint32_t instIdx,
+                                     float b1, float b2) {
+    if (params.sppmPhotonHits != nullptr && idx == 0u) {
+        SppmPhotonHit ph{};
+        ph.hitT = hitT;
+        ph.triIdx = triIdx;
+        ph.instIdx = instIdx;
+        ph.b1 = b1;
+        ph.b2 = b2;
+        params.sppmPhotonHits[0] = ph;
+    }
+}
+
 PBRT_D void DispatchOptixExtraPrimClosestHit(
     const Ray& ray, const ExtraPrimHit& eh, uint32_t prevNOct, float prevPdf, uint32_t packedPix,
     uint32_t pix, uint32_t rayFlags, const MediumStackRef& medRef, int32_t stackMedId,
@@ -141,6 +154,8 @@ extern "C" __global__ void __raygen__closest_hit() {
     if (params.scene.hasAnalyticLights != 0u) {
         AnalyticLightHit ah{};
         if (IntersectAnalyticLightsBVH(params.scene, Ray(ray.o, ray.d, bestT), &ah, rayVisMask)) {
+            MaybeRecordOptixProbeHit(idx, ah.t, ah.punctualIdx, kMediumHitAnalyticInst, ah.uv.x,
+                                     ah.uv.y);
             if (params.scene.mediumCount > 0u && params.mediumQ.ox != nullptr &&
                 RayOverlapsAnyMedium(params.scene, ray, ah.t, stackMedId)) {
                 PushMediumRayItem(params.mediumQ, ray, prevNOct, prevPdf, packedPix, medRef,
@@ -158,6 +173,8 @@ extern "C" __global__ void __raygen__closest_hit() {
     }
 
     if (swEh.hit) {
+        MaybeRecordOptixProbeHit(idx, swEh.t, swEh.primRef, kMediumHitExtraPrimInst, swEh.uv.x,
+                                 swEh.uv.y);
         DispatchOptixExtraPrimClosestHit(
             ray, swEh, prevNOct, prevPdf, packedPix, pix, rayFlags, medRef, stackMedId, depthState,
             coneWidth, coneSpread, beta, rayTime, heroLambda, betaW, rIdx, pathState, prevObjId);
@@ -183,6 +200,7 @@ extern "C" __global__ void __raygen__closest_hit() {
                 return;
             }
         }
+        MaybeRecordOptixProbeHit(idx, eh.t, eh.primRef, kMediumHitExtraPrimInst, eh.uv.x, eh.uv.y);
         DispatchOptixExtraPrimClosestHit(
             ray, eh, prevNOct, prevPdf, packedPix, pix, rayFlags, medRef, stackMedId, depthState,
             coneWidth, coneSpread, beta, rayTime, heroLambda, betaW, rIdx, pathState, prevObjId);
@@ -191,6 +209,8 @@ extern "C" __global__ void __raygen__closest_hit() {
 
     float b1 = (triIdx == 0xFFFFFFFFu) ? 0.0f : __uint_as_float(uBits);
     float b2 = (triIdx == 0xFFFFFFFFu) ? 0.0f : __uint_as_float(vBits);
+    MaybeRecordOptixProbeHit(idx, hitT, triIdx, (params.twoLevel != 0u) ? instIdx : 0xFFFFFFFFu, b1,
+                             b2);
     Vec3f objPError(0.0f);
     if (triIdx != 0xFFFFFFFFu) {
         float b0 = 1.0f - b1 - b2;

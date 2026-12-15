@@ -6,6 +6,7 @@
 #include "denoise/denoiser.hpp"
 #include "display/benchmark_harness.hpp"
 #include "display/image_io.hpp"
+#include "display/introspection.hpp"
 #include "display/preview_window.hpp"
 #include "gpu/wavefront_integrator.hpp"
 #include "lights/env_map.hpp"
@@ -219,6 +220,8 @@ template <typename T> T& Target(CliOptions& o) {
         return o.launch.exrOptions;
     else if constexpr (std::is_same_v<T, pbrt::BenchmarkConfig>)
         return o.bench;
+    else if constexpr (std::is_same_v<T, pbrt::IntrospectionOptions>)
+        return o.launch.introspection;
 }
 
 struct CliBinder {
@@ -452,6 +455,49 @@ const std::vector<CliFlagSpec>& GetCliFlagTable() {
               BindString(&Bench::csvPath)},
              {S::kMode, "--bench-json", "<path>", "Write benchmark trials & summary to JSON",
               BindString(&Bench::jsonPath)},
+             {S::kMode, "--dump-scene-summary", "[path|-]",
+              "Dump loaded host scene summary JSON (path or '-', default stdout; exits early "
+              "unless --output/--exr/--probe-pixel/--benchmark is set)",
+              [](CliParseContext& ctx) {
+                  std::optional<std::string> nextArg;
+                  if (ctx.index + 1 < ctx.argc) {
+                      nextArg = std::string(ctx.argv[ctx.index + 1]);
+                  }
+                  std::string resolvedPath;
+                  bool consumedNext = false;
+                  std::string err;
+                  if (!pbrt::ResolveDumpSceneSummaryArg(nextArg, &resolvedPath, &consumedNext,
+                                                        &err)) {
+                      std::fprintf(stderr, "%s\n", err.c_str());
+                      std::exit(EXIT_FAILURE);
+                  }
+                  if (consumedNext) {
+                      ++ctx.index;
+                  }
+                  ctx.opt.launch.introspection.dumpSceneSummaryPath = std::move(resolvedPath);
+              }},
+             {S::kMode, "--probe-pixel", "<x,y>",
+              "Headless pixel probe at (x,y): emit film AOVs and sample-0 per-bounce trace JSON",
+              [](CliParseContext& ctx) {
+                  pbrt::PixelCoord coord{};
+                  std::string err;
+                  if (!pbrt::ParsePixelCoordArg(ctx.NextStr(), &coord, &err)) {
+                      std::fprintf(stderr, "%s\n", err.c_str());
+                      std::exit(EXIT_FAILURE);
+                  }
+                  ctx.opt.launch.introspection.probePixel = coord;
+              }},
+             {S::kMode, "--probe-out", "<path|->",
+              "Output destination for --probe-pixel JSON (file path or '-', default: '-')",
+              [](CliParseContext& ctx) {
+                  const std::string val = ctx.NextStr();
+                  std::string err;
+                  if (!pbrt::ValidateIntrospectionOutputPath(val, ctx.flag, &err)) {
+                      std::fprintf(stderr, "%s\n", err.c_str());
+                      std::exit(EXIT_FAILURE);
+                  }
+                  ctx.opt.launch.introspection.probeOutPath = val;
+              }},
              {S::kMode, "--width", "<W>", "Film width in pixels", BindUint(&L::width)},
              {S::kMode, "--height", "<H>", "Film height in pixels", BindUint(&L::height)},
              {S::kMode, "--spp", "<N>",
@@ -1023,14 +1069,24 @@ CliOptions ParseArgs(int argc, char** argv, CliExplicitFlags* cliSet = nullptr) 
 
 int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
     const pbrt::LaunchOptions& lo = opt.launch;
-    cudaDeviceProp prop{};
-    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+    const pbrt::IntrospectionOptions& intro = lo.introspection;
+
+    if (intro.DumpToStdout() && intro.ProbeToStdout()) {
+        std::fprintf(stderr,
+                     "Cannot emit both --dump-scene-summary and --probe-pixel JSON to stdout "
+                     "simultaneously; pass a file path to --dump-scene-summary or --probe-out.\n");
+        return 1;
+    }
 
     const pbrt::SceneSessionLoadParams loadParams = pbrt::ToSceneSessionLoadParams(lo, false);
 
+    std::vector<std::string> textureLoadWarnings;
     pbrt::PreparedSceneSession prepared;
-    if (!pbrt::LoadAndPrepareScene(loadParams, &prepared)) {
-        return 1;
+    {
+        pbrt::ScopedTextureWarningCollector warnCollector(&textureLoadWarnings);
+        if (!pbrt::LoadAndPrepareScene(loadParams, &prepared)) {
+            return 1;
+        }
     }
 
     pbrt::SceneData& sceneData = prepared.scene;
@@ -1038,6 +1094,47 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
     const uint32_t renderWidth = prepared.renderWidth;
     const uint32_t renderHeight = prepared.renderHeight;
     const pbrt::SceneRenderDirectives& dir = sceneData.renderDirectives;
+
+    if (intro.probePixel.has_value()) {
+        std::string boundsErr;
+        if (!pbrt::ValidatePixelCoordBounds(*intro.probePixel, renderWidth, renderHeight,
+                                            &boundsErr)) {
+            std::fprintf(stderr, "Invalid --probe-pixel: %s\n", boundsErr.c_str());
+            return 1;
+        }
+    }
+
+    if (intro.dumpSceneSummaryPath.has_value()) {
+        pbrt::SceneSummaryOptions sumOpts;
+        if (!lo.sceneFiles.empty()) {
+            for (size_t i = 0u; i < lo.sceneFiles.size(); ++i) {
+                if (i > 0u) sumOpts.sourceLabel += ", ";
+                sumOpts.sourceLabel += lo.sceneFiles[i];
+            }
+        } else {
+            sumOpts.sourceLabel =
+                std::string("builtin:") +
+                pbrt::EnumCliName(pbrt::kBuiltinSceneDescriptors, lo.initialScene);
+        }
+        sumOpts.renderWidth = renderWidth;
+        sumOpts.renderHeight = renderHeight;
+        sumOpts.loadWarnings = textureLoadWarnings;
+
+        const std::string summaryJson = pbrt::BuildSceneSummaryJson(sceneData, sumOpts);
+        std::string writeErr;
+        if (!pbrt::WriteJsonOutput(*intro.dumpSceneSummaryPath, summaryJson, &writeErr)) {
+            std::fprintf(stderr, "[SceneSummary] %s\n", writeErr.c_str());
+            return 1;
+        }
+        const bool continueToRender =
+            cliSet.outputPng || cliSet.outputExr || opt.benchmark || intro.probePixel.has_value();
+        if (!continueToRender) {
+            return 0;
+        }
+    }
+
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
 
     uint32_t effSpp = (!cliSet.spp && dir.spp.has_value() && *dir.spp > 0u) ? *dir.spp : opt.spp;
     std::string effPng = opt.outputPng;
@@ -1193,13 +1290,45 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
     const std::string integratorName =
         pbrt::EnumCliName(pbrt::kIntegratorTypeDescriptors, settings.integrator);
 
+    if (intro.probePixel.has_value()) {
+        pbrt::PixelProbeResult filmProbe{};
+        if (!integrator.ProbeFilmPixel(intro.probePixel->x, intro.probePixel->y, hasDenoised,
+                                       &filmProbe)) {
+            std::fprintf(stderr, "[Probe] Failed to read film pixel (%u,%u)\n", intro.probePixel->x,
+                         intro.probePixel->y);
+            return 1;
+        }
+        pbrt::PixelPathTraceResult pathTrace{};
+        if (!integrator.ProbePixelPath(sceneRes, cam, settings, intro.probePixel->x,
+                                       intro.probePixel->y, &pathTrace)) {
+            std::fprintf(stderr, "[Probe] Failed to trace pixel path (%u,%u)\n",
+                         intro.probePixel->x, intro.probePixel->y);
+            return 1;
+        }
+        pbrt::PixelProbeJsonMetadata probeMeta;
+        probeMeta.sceneName = sceneData.name;
+        probeMeta.backendName = sceneRes.BackendName();
+        probeMeta.width = renderWidth;
+        probeMeta.height = renderHeight;
+        probeMeta.spp = reportedSpp;
+
+        const std::string probeJson = pbrt::BuildPixelProbeJson(filmProbe, pathTrace, probeMeta);
+        std::string writeErr;
+        if (!pbrt::WriteJsonOutput(intro.probeOutPath, probeJson, &writeErr)) {
+            std::fprintf(stderr, "[Probe] %s\n", writeErr.c_str());
+            return 1;
+        }
+    }
+
     const pbrt::ExrWriteOptions exrOpts = pbrt::ResolveFilmExrOptions(
         lo.exrOptions, settings, opt.exrMultilayer, integrator.Film().passBuffers.HasAlpha());
     const pbrt::ExrMetadata exrMeta = pbrt::BuildFilmExrMetadata(
         cam, renderWidth, renderHeight, sceneData.name, sceneRes.BackendName(), denoiseBackend,
         settings, reportedSpp, static_cast<float>(totalGpuMs), exrOpts.bakeBloom);
 
-    if (!pbrt::ExportFilmImage(effPng, integrator, renderWidth, renderHeight, settings, hasDenoised,
+    const bool writePrimaryImage = !intro.probePixel.has_value() || cliSet.outputPng;
+    if (writePrimaryImage &&
+        !pbrt::ExportFilmImage(effPng, integrator, renderWidth, renderHeight, settings, hasDenoised,
                                exrOpts, &exrMeta, lo.png16, lo.jpegQuality)) {
         return 1;
     }
@@ -1209,13 +1338,15 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
         return 1;
     }
 
+    FILE* const logStream = (intro.DumpToStdout() || intro.ProbeToStdout()) ? stderr : stdout;
     if (opt.benchmark) {
-        std::printf("[Benchmark] warmup=%u trials=%u | mean=%.2f ms median=%.2f ms p95=%.2f ms "
-                    "min=%.2f ms max=%.2f ms | median=%.2f Mrays/s (mean=%.2f)\n",
-                    benchSummary.warmupTrials, benchSummary.measureTrials, benchSummary.meanMs,
-                    benchSummary.medianMs, benchSummary.p95Ms, benchSummary.minMs,
-                    benchSummary.maxMs, benchSummary.medianMraysPerSec,
-                    benchSummary.meanMraysPerSec);
+        std::fprintf(logStream,
+                     "[Benchmark] warmup=%u trials=%u | mean=%.2f ms median=%.2f ms p95=%.2f ms "
+                     "min=%.2f ms max=%.2f ms | median=%.2f Mrays/s (mean=%.2f)\n",
+                     benchSummary.warmupTrials, benchSummary.measureTrials, benchSummary.meanMs,
+                     benchSummary.medianMs, benchSummary.p95Ms, benchSummary.minMs,
+                     benchSummary.maxMs, benchSummary.medianMraysPerSec,
+                     benchSummary.meanMraysPerSec);
 
         pbrt::BenchmarkMetadata benchMeta;
         benchMeta.sceneName = sceneData.name;
@@ -1243,7 +1374,8 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
     double mraysPerSec =
         (totalGpuMs > 0.0) ? (static_cast<double>(totalRays) / (totalGpuMs * 1000.0)) : 0.0;
     double texMb = static_cast<double>(sceneRes.TextureVramBytes()) / (1024.0 * 1024.0);
-    std::printf(
+    std::fprintf(
+        logStream,
         "[%s] GPU=%s | Backend=%s | %ux%u @ %u spp | Accel: %u nodes, %u tris, depth %u (build "
         "%.2f ms) | "
         "Lights: %u (+%u punctual) | Tex: %u (%.1f MB) | Env: %s | Rays: %llu in %.2f ms "
@@ -1252,31 +1384,35 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
         reportedSpp, bStats.nodeCount, bStats.triCount, bStats.maxDepth, bStats.buildTimeMs,
         sceneRes.LightCount(), sceneRes.PunctualLightCount(), sceneRes.TextureCount(), texMb,
         sceneRes.HasEnvMap() ? "HDR" : "None", static_cast<unsigned long long>(totalRays),
-        totalGpuMs, mraysPerSec, denoiseBackend.c_str(), denoiseMs, effPng.c_str());
+        totalGpuMs, mraysPerSec, denoiseBackend.c_str(), denoiseMs,
+        writePrimaryImage ? effPng.c_str() : "(none)");
     if (settings.maxRenderTimeSec > 0.0f && !opt.benchmark) {
         if (effSpp > 0u) {
-            std::printf("[MaxTime] budget=%.2fs elapsed=%.2fs | completed=%u/%u spp%s\n",
-                        static_cast<double>(settings.maxRenderTimeSec), maxTimeElapsedSec,
-                        completedSpp, effSpp, maxTimeTriggered ? " [time-limit]" : "");
+            std::fprintf(logStream,
+                         "[MaxTime] budget=%.2fs elapsed=%.2fs | completed=%u/%u spp%s\n",
+                         static_cast<double>(settings.maxRenderTimeSec), maxTimeElapsedSec,
+                         completedSpp, effSpp, maxTimeTriggered ? " [time-limit]" : "");
         } else {
-            std::printf("[MaxTime] budget=%.2fs elapsed=%.2fs | completed=%u/inf spp%s\n",
-                        static_cast<double>(settings.maxRenderTimeSec), maxTimeElapsedSec,
-                        completedSpp, maxTimeTriggered ? " [time-limit]" : "");
+            std::fprintf(logStream,
+                         "[MaxTime] budget=%.2fs elapsed=%.2fs | completed=%u/inf spp%s\n",
+                         static_cast<double>(settings.maxRenderTimeSec), maxTimeElapsedSec,
+                         completedSpp, maxTimeTriggered ? " [time-limit]" : "");
         }
     }
     if (settings.adaptiveThreshold > 0.0f && st.totalPixels > 0u) {
         double convPct =
             100.0 * static_cast<double>(st.convergedPixels) / static_cast<double>(st.totalPixels);
-        std::printf("[Adaptive] threshold=%.4f minSpp=%u | completed=%u/%u passes | "
-                    "converged=%.1f%% (%u/%u)%s\n",
-                    settings.adaptiveThreshold, settings.adaptiveMinSpp, st.completedSamples,
-                    effSpp, convPct, st.convergedPixels, st.totalPixels,
-                    st.allConverged ? " [early-exit]" : "");
+        std::fprintf(logStream,
+                     "[Adaptive] threshold=%.4f minSpp=%u | completed=%u/%u passes | "
+                     "converged=%.1f%% (%u/%u)%s\n",
+                     settings.adaptiveThreshold, settings.adaptiveMinSpp, st.completedSamples,
+                     effSpp, convPct, st.convergedPixels, st.totalPixels,
+                     st.allConverged ? " [early-exit]" : "");
     }
     if (sceneRes.IsTwoLevel()) {
-        std::printf("[TLAS] instances=%u uniqueTris=%u effectiveTris=%u sortRays=%s\n",
-                    sceneRes.InstanceCount(), sceneRes.UniqueTriCount(), bStats.triCount,
-                    settings.sortRays ? "on" : "off");
+        std::fprintf(logStream, "[TLAS] instances=%u uniqueTris=%u effectiveTris=%u sortRays=%s\n",
+                     sceneRes.InstanceCount(), sceneRes.UniqueTriCount(), bStats.triCount,
+                     settings.sortRays ? "on" : "off");
     }
 
     return 0;
@@ -1287,7 +1423,7 @@ int RunHeadless(const CliOptions& opt, const CliExplicitFlags& cliSet) {
 int main(int argc, char** argv) try {
     CliExplicitFlags cliSet;
     CliOptions opt = ParseArgs(argc, argv, &cliSet);
-    if (opt.headless || opt.benchmark) {
+    if (opt.headless || opt.benchmark || opt.launch.introspection.HasAny()) {
         return RunHeadless(opt, cliSet);
     }
     pbrt::LaunchOptions lo = std::move(opt.launch);

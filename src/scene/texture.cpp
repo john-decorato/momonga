@@ -433,6 +433,14 @@ bool FindUdimToken(const std::string& path, size_t* outPos, size_t* outLen) {
     return false;
 }
 
+thread_local std::vector<std::string>* tlTextureWarnings = nullptr;
+
+void RecordTextureWarning(const std::string& msg) {
+    if (tlTextureWarnings != nullptr && !msg.empty()) {
+        tlTextureWarnings->push_back(msg);
+    }
+}
+
 std::string CanonicalizeTexturePath(const std::string& path) {
     size_t tokPos = 0u;
     size_t tokLen = 0u;
@@ -972,10 +980,18 @@ bool LoadFloatImageFromFile(const std::string& path, uint32_t* outWidth, uint32_
     }
     const std::string ext = LowerExtension(path);
     if (ext == ".exr") {
-        return DecodeExrRgba(path, clampNegative, outWidth, outHeight, outRgba);
+        if (!DecodeExrRgba(path, clampNegative, outWidth, outHeight, outRgba)) {
+            RecordTextureWarning("Failed to load EXR image '" + path + "'");
+            return false;
+        }
+        return true;
     }
     if (ext == ".pfm") {
-        return DecodePfmRgba(path, clampNegative, outWidth, outHeight, outRgba);
+        if (!DecodePfmRgba(path, clampNegative, outWidth, outHeight, outRgba)) {
+            RecordTextureWarning("Failed to load PFM image '" + path + "'");
+            return false;
+        }
+        return true;
     }
     if (ext == ".tif" || ext == ".tiff" || ext == ".ktx2" || ext == ".webp" || ext == ".dds") {
         HostTexture tex;
@@ -984,6 +1000,7 @@ bool LoadFloatImageFromFile(const std::string& path, uint32_t* outWidth, uint32_
         }
         tex.EnsureRgbaLinear();
         if (!tex.HasRgbaLinear()) {
+            RecordTextureWarning("Failed to decode linear float texture '" + path + "'");
             return false;
         }
         *outWidth = tex.width;
@@ -992,7 +1009,11 @@ bool LoadFloatImageFromFile(const std::string& path, uint32_t* outWidth, uint32_
         SanitizeFloatRgba(*outRgba, clampNegative);
         return true;
     }
-    return DecodeStbiFloatRgba(path, clampNegative, outWidth, outHeight, outRgba);
+    if (!DecodeStbiFloatRgba(path, clampNegative, outWidth, outHeight, outRgba)) {
+        RecordTextureWarning("Failed to load float image '" + path + "'");
+        return false;
+    }
+    return true;
 }
 
 bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out) {
@@ -1003,6 +1024,7 @@ bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out)
             return true;
         }
         std::fprintf(stderr, "[Texture] Failed to load DDS %s\n", path.c_str());
+        RecordTextureWarning("Failed to load DDS texture '" + path + "'");
         return false;
     }
     if (ext == ".ktx2") {
@@ -1010,6 +1032,7 @@ bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out)
             return true;
         }
         std::fprintf(stderr, "[Texture] Failed to load KTX2 %s\n", path.c_str());
+        RecordTextureWarning("Failed to load KTX2 texture '" + path + "'");
         return false;
     }
     if (ext == ".tif" || ext == ".tiff") {
@@ -1017,6 +1040,7 @@ bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out)
             return true;
         }
         std::fprintf(stderr, "[Texture] Failed to load TIFF %s\n", path.c_str());
+        RecordTextureWarning("Failed to load TIFF texture '" + path + "'");
         return false;
     }
     if (ext == ".webp") {
@@ -1024,6 +1048,7 @@ bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out)
             return true;
         }
         std::fprintf(stderr, "[Texture] Failed to load WebP %s\n", path.c_str());
+        RecordTextureWarning("Failed to load WebP texture '" + path + "'");
         return false;
     }
     if (ext == ".exr" || ext == ".pfm") {
@@ -1048,13 +1073,17 @@ bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out)
             StoreRGBAHdr(fw, fh, std::move(rgba), out);
             return true;
         }
+        RecordTextureWarning("Failed to load HDR texture '" + path + "'");
         return false;
     }
     if (stbi_is_16_bit(path.c_str()) != 0) {
         stbi_us* data16 = stbi_load_16(path.c_str(), &w, &h, &comp, 4);
         if (data16 == nullptr || w <= 0 || h <= 0) {
+            const char* reason =
+                stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown";
             std::fprintf(stderr, "[Texture] Failed to load 16-bit image %s: %s\n", path.c_str(),
-                         stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown");
+                         reason);
+            RecordTextureWarning("Failed to load 16-bit texture '" + path + "': " + reason);
             if (data16 != nullptr) stbi_image_free(data16);
             return false;
         }
@@ -1064,8 +1093,9 @@ bool LoadTextureFromFile(const std::string& path, bool isSRGB, HostTexture* out)
     }
     uint8_t* data = stbi_load(path.c_str(), &w, &h, &comp, 4);
     if (data == nullptr || w <= 0 || h <= 0) {
-        std::fprintf(stderr, "[Texture] Failed to load %s: %s\n", path.c_str(),
-                     stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown");
+        const char* reason = stbi_failure_reason() != nullptr ? stbi_failure_reason() : "unknown";
+        std::fprintf(stderr, "[Texture] Failed to load %s: %s\n", path.c_str(), reason);
+        RecordTextureWarning("Failed to load texture '" + path + "': " + reason);
         if (data != nullptr) stbi_image_free(data);
         return false;
     }
@@ -1225,7 +1255,10 @@ int32_t LoadUdimTextureFromPattern(const std::string& patternPath, bool isSRGB,
         }
     }
 
-    if (discovered.empty()) return -1;
+    if (discovered.empty()) {
+        RecordTextureWarning("No UDIM tiles matched pattern '" + patternPath + "'");
+        return -1;
+    }
     std::sort(discovered.begin(), discovered.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
 
@@ -1262,6 +1295,7 @@ int32_t LoadUdimTextureFromPattern(const std::string& patternPath, bool isSRGB,
 
     if (tiles.empty()) {
         outTextures->resize(initialSize);
+        RecordTextureWarning("All discovered UDIM tiles failed to load for '" + patternPath + "'");
         return -1;
     }
 
@@ -1269,6 +1303,7 @@ int32_t LoadUdimTextureFromPattern(const std::string& patternPath, bool isSRGB,
     const uint64_t vCount64 = static_cast<uint64_t>(vMax - vMin) + 1ull;
     if (uCount64 == 0ull || vCount64 == 0ull || uCount64 * vCount64 > 4096ull) {
         outTextures->resize(initialSize);
+        RecordTextureWarning("UDIM tile grid exceeds supported span for '" + patternPath + "'");
         return -1;
     }
 
@@ -1387,6 +1422,15 @@ HostTexture MakeCheckerTexture(uint32_t width, uint32_t height, const Vec3f& col
         }
     }
     return tex;
+}
+
+ScopedTextureWarningCollector::ScopedTextureWarningCollector(std::vector<std::string>* outWarnings)
+    : prev_(tlTextureWarnings) {
+    tlTextureWarnings = outWarnings;
+}
+
+ScopedTextureWarningCollector::~ScopedTextureWarningCollector() {
+    tlTextureWarnings = prev_;
 }
 
 GpuTextureSet::~GpuTextureSet() {
