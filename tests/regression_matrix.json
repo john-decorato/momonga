@@ -1,0 +1,254 @@
+{
+  "schema_version": 1,
+  "description": "Declarative visual, backend-parity, and throughput regression matrix for Momonga.",
+  "notes": [
+    "Every CLI flag in a_args, b_args, and extra_args is validated against GetCliFlagTable() in src/main.cpp.",
+    "Tier 1 vs Tier 3 tiled rendering parity is validated at the C++ API level in test_core (RenderTileBounceRange); headless CLI wavefront scheduling parity is covered here via --sort-rays and --bvh-builder.",
+    "All default runner outputs write under build/regression/ (gitignored)."
+  ],
+  "defaults": {
+    "heatmap_gain": 4.0,
+    "all_black_max_luminance": 1e-6,
+    "bench_trials": 3,
+    "max_perf_regression_pct": 8.0
+  },
+  "parity_pairs": [
+    {
+      "name": "cornell_optix_vs_cwbvh",
+      "description": "Dual-backend intersection parity (OptiX RT Cores vs Embree CWBVH8) on Cornell Box.",
+      "scene": "cornell",
+      "width": 256,
+      "height": 256,
+      "spp": 32,
+      "a_label": "OptiX",
+      "b_label": "CWBVH8",
+      "a_args": ["--backend", "optix", "--denoise", "0"],
+      "b_args": ["--backend", "cwbvh8", "--denoise", "0"],
+      "heatmap_gain": 8.0,
+      "thresholds": {
+        "max_rmse": 0.015,
+        "min_psnr": 36.0,
+        "min_ssim": 0.99,
+        "max_abs_mean_bias": 0.005,
+        "allow_nan": false
+      }
+    },
+    {
+      "name": "showcase_optix_vs_cwbvh",
+      "description": "Dual-backend parity across instanced meshes, curves, hair, spheres, volumes, and textures.",
+      "scene": "showcase",
+      "width": 320,
+      "height": 240,
+      "spp": 32,
+      "a_label": "OptiX",
+      "b_label": "CWBVH8",
+      "a_args": ["--backend", "optix", "--denoise", "0"],
+      "b_args": ["--backend", "cwbvh8", "--denoise", "0"],
+      "heatmap_gain": 8.0,
+      "thresholds": {
+        "max_rmse": 0.02,
+        "min_psnr": 34.0,
+        "min_ssim": 0.985,
+        "max_abs_mean_bias": 0.005,
+        "allow_nan": false
+      }
+    },
+    {
+      "name": "volumes_optix_vs_cwbvh",
+      "description": "Dual-backend parity on heterogeneous volumes, homogeneous media, and blackbody emission.",
+      "scene": "volumes",
+      "width": 256,
+      "height": 256,
+      "spp": 32,
+      "a_label": "OptiX",
+      "b_label": "CWBVH8",
+      "a_args": ["--backend", "optix", "--denoise", "0"],
+      "b_args": ["--backend", "cwbvh8", "--denoise", "0"],
+      "heatmap_gain": 4.0,
+      "thresholds": {
+        "max_rmse": 0.05,
+        "min_psnr": 26.0,
+        "min_ssim": 0.92,
+        "max_abs_mean_bias": 0.008,
+        "allow_nan": false
+      }
+    },
+    {
+      "name": "cornell_rgb_vs_spectral",
+      "description": "RGB path transport vs hero-wavelength spectral transport parity on Cornell Box.",
+      "scene": "cornell",
+      "width": 256,
+      "height": 256,
+      "spp": 32,
+      "a_label": "RGB",
+      "b_label": "Spectral",
+      "a_args": ["--backend", "optix", "--spectral", "0", "--denoise", "0"],
+      "b_args": ["--backend", "optix", "--spectral", "1", "--denoise", "0"],
+      "heatmap_gain": 4.0,
+      "thresholds": {
+        "max_rmse": 0.05,
+        "min_psnr": 26.0,
+        "min_ssim": 0.94,
+        "max_abs_mean_bias": 0.015,
+        "allow_nan": false
+      }
+    },
+    {
+      "name": "materials_rgb_vs_spectral",
+      "description": "RGB vs hero-wavelength spectral transport parity on conductor, dielectric, clearcoat, and SSS materials.",
+      "scene": "materials",
+      "width": 320,
+      "height": 240,
+      "spp": 32,
+      "a_label": "RGB",
+      "b_label": "Spectral",
+      "a_args": ["--backend", "optix", "--spectral", "0", "--denoise", "0"],
+      "b_args": ["--backend", "optix", "--spectral", "1", "--denoise", "0"],
+      "heatmap_gain": 4.0,
+      "thresholds": {
+        "max_rmse": 0.05,
+        "min_psnr": 26.0,
+        "min_ssim": 0.95,
+        "max_abs_mean_bias": 0.015,
+        "allow_nan": false
+      }
+    },
+    {
+      "name": "cornell_sort_rays_on_vs_off",
+      "description": "Wavefront sorted ray-queue scheduling vs unsorted execution parity on Cornell Box.",
+      "scene": "cornell",
+      "width": 256,
+      "height": 256,
+      "spp": 32,
+      "a_label": "SortRays=1",
+      "b_label": "SortRays=0",
+      "a_args": ["--backend", "optix", "--sort-rays", "1", "--denoise", "0"],
+      "b_args": ["--backend", "optix", "--sort-rays", "0", "--denoise", "0"],
+      "heatmap_gain": 8.0,
+      "thresholds": {
+        "max_rmse": 0.005,
+        "min_psnr": 46.0,
+        "min_ssim": 0.998,
+        "max_abs_mean_bias": 0.002,
+        "allow_nan": false
+      }
+    },
+    {
+      "name": "cornell_embree_vs_lbvh",
+      "description": "CWBVH8 Embree SAH builder vs GPU LBVH builder numerical parity on Cornell Box.",
+      "scene": "cornell",
+      "width": 256,
+      "height": 256,
+      "spp": 32,
+      "a_label": "Embree",
+      "b_label": "LBVH",
+      "a_args": ["--backend", "cwbvh8", "--bvh-builder", "embree", "--denoise", "0"],
+      "b_args": ["--backend", "cwbvh8", "--bvh-builder", "lbvh", "--denoise", "0"],
+      "heatmap_gain": 8.0,
+      "thresholds": {
+        "max_rmse": 0.005,
+        "min_psnr": 46.0,
+        "min_ssim": 0.998,
+        "max_abs_mean_bias": 0.002,
+        "allow_nan": false
+      }
+    }
+  ],
+  "golden_scenes": [
+    {
+      "name": "cornell",
+      "description": "Canonical Cornell Box diffuse bounce and area-light baseline.",
+      "scene": "cornell",
+      "width": 400,
+      "height": 400,
+      "spp": 32,
+      "extra_args": ["--backend", "optix", "--denoise", "0"],
+      "heatmap_gain": 4.0,
+      "thresholds": {
+        "max_rmse": 0.015,
+        "min_psnr": 36.0,
+        "min_ssim": 0.99,
+        "max_abs_mean_bias": 0.005,
+        "allow_nan": false
+      },
+      "bench_trials": 3,
+      "max_perf_regression_pct": 8.0
+    },
+    {
+      "name": "materials",
+      "description": "PBR material showcase covering dielectric, conductor, thin-film, clearcoat, sheen, and SSS.",
+      "scene": "materials",
+      "width": 400,
+      "height": 300,
+      "spp": 32,
+      "extra_args": ["--backend", "optix", "--denoise", "0"],
+      "heatmap_gain": 4.0,
+      "thresholds": {
+        "max_rmse": 0.02,
+        "min_psnr": 34.0,
+        "min_ssim": 0.985,
+        "max_abs_mean_bias": 0.006,
+        "allow_nan": false
+      },
+      "bench_trials": 3,
+      "max_perf_regression_pct": 8.0
+    },
+    {
+      "name": "volumes",
+      "description": "Heterogeneous clouds, homogeneous fog, and blackbody fire emission baseline.",
+      "scene": "volumes",
+      "width": 400,
+      "height": 300,
+      "spp": 32,
+      "extra_args": ["--backend", "optix", "--denoise", "0"],
+      "heatmap_gain": 4.0,
+      "thresholds": {
+        "max_rmse": 0.025,
+        "min_psnr": 32.0,
+        "min_ssim": 0.98,
+        "max_abs_mean_bias": 0.008,
+        "allow_nan": false
+      },
+      "bench_trials": 3,
+      "max_perf_regression_pct": 8.0
+    },
+    {
+      "name": "many_lights",
+      "description": "64-light scene exercising ReSTIR DI and light BVH importance sampling.",
+      "scene": "many_lights",
+      "width": 400,
+      "height": 300,
+      "spp": 32,
+      "extra_args": ["--backend", "optix", "--restir", "1", "--denoise", "0"],
+      "heatmap_gain": 4.0,
+      "thresholds": {
+        "max_rmse": 0.025,
+        "min_psnr": 32.0,
+        "min_ssim": 0.98,
+        "max_abs_mean_bias": 0.008,
+        "allow_nan": false
+      },
+      "bench_trials": 3,
+      "max_perf_regression_pct": 8.0
+    },
+    {
+      "name": "showcase",
+      "description": "Full feature showcase with instancing, curves, hair, spheres, textures, and media.",
+      "scene": "showcase",
+      "width": 512,
+      "height": 384,
+      "spp": 32,
+      "extra_args": ["--backend", "optix", "--denoise", "0"],
+      "heatmap_gain": 4.0,
+      "thresholds": {
+        "max_rmse": 0.02,
+        "min_psnr": 34.0,
+        "min_ssim": 0.985,
+        "max_abs_mean_bias": 0.006,
+        "allow_nan": false
+      },
+      "bench_trials": 3,
+      "max_perf_regression_pct": 8.0
+    }
+  ]
+}
