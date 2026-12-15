@@ -90,7 +90,9 @@ BARE_FLOAT_RE = re.compile(
 
 DOUBLE_KW_RE = re.compile(r"\bdouble\b")
 CUDA_CALL_RE = re.compile(r"\b(" + "|".join(UNCHECKED_CUDA_CALLS) + r")\s*\(")
-WARNING_RE = re.compile(r"(?:\bwarning\s+(?:C\d+|#\d+(?:-[A-Za-z])?)\s*:|:\s*warning:)")
+WARNING_RE = re.compile(
+    r"(?:\bwarning\s+(?:C\d+|#\d+(?:-[A-Za-z])?)\s*:|:\s*warning:|\bptxas\b[^\n]*\bwarning\s*:)"
+)
 
 AOV_DOWNLOAD_RE = re.compile(
     r"\b(linearColor|linearAlbedo|linearNormal)\s*\.\s*DownloadVector\s*\("

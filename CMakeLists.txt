@@ -61,10 +61,10 @@ find_package(Threads REQUIRED)
 
 if(MSVC)
     set(PBRT_CXX_COMPILE_OPTIONS /W4 /WX /permissive- /external:anglebrackets /external:W0 /EHsc)
-    set(PBRT_CUDA_COMPILE_OPTIONS --ptxas-options=-v -Werror=cross-execution-space-call --expt-relaxed-constexpr -lineinfo -Xcompiler=/W4,/WX,/EHsc,/permissive-)
+    set(PBRT_CUDA_COMPILE_OPTIONS --ptxas-options=-v,--warn-on-spills,--warning-as-error -Werror=cross-execution-space-call,reorder,ext-lambda-captures-this --expt-relaxed-constexpr -lineinfo -Xcompiler=/W4,/WX,/EHsc,/permissive-)
 else()
     set(PBRT_CXX_COMPILE_OPTIONS -Wall -Wextra -Werror)
-    set(PBRT_CUDA_COMPILE_OPTIONS --ptxas-options=-v -Werror=cross-execution-space-call --expt-relaxed-constexpr -lineinfo -Xcompiler=-Wall,-Wextra,-Werror)
+    set(PBRT_CUDA_COMPILE_OPTIONS --ptxas-options=-v,--warn-on-spills,--warning-as-error -Werror=cross-execution-space-call,reorder,ext-lambda-captures-this --expt-relaxed-constexpr -lineinfo -Xcompiler=-Wall,-Wextra,-Werror)
 endif()
 
 set(THIRD_PARTY_DIR "${CMAKE_SOURCE_DIR}/third_party")
