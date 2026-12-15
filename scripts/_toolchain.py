@@ -223,6 +223,21 @@ def find_cuobjdump() -> str | None:
     return _find_cuda_tool("cuobjdump")
 
 
+NV_COMPUTE_SANITIZER_IPC_ENV = "NV_COMPUTE_SANITIZER_LOCAL_CONNECTION_OVERRIDE"
+NV_COMPUTE_PROFILER_IPC_ENV = "NV_COMPUTE_PROFILER_LOCAL_CONNECTION_OVERRIDE"
+
+
+def windows_nv_named_pipes_env(
+    var_name: str,
+    base_env: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Return a subprocess env dict that defaults NVIDIA local IPC to named-pipes on Windows."""
+    env = dict(os.environ if base_env is None else base_env)
+    if os.name == "nt" and not env.get(var_name):
+        env[var_name] = "named-pipes"
+    return env
+
+
 def find_compute_sanitizer() -> str | None:
     return _find_cuda_tool("compute-sanitizer", extra_subdirs=("compute-sanitizer",))
 

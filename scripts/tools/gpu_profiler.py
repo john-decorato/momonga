@@ -383,7 +383,14 @@ def cmd_ncu(args: argparse.Namespace) -> dict[str, Any]:
         ]
     )
 
-    proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=_toolchain.windows_nv_named_pipes_env(_toolchain.NV_COMPUTE_PROFILER_IPC_ENV),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     combined = proc.stdout + "\n" + proc.stderr
     if "ERR_NVGPUCTRPERM" in combined or "permission" in combined.lower():
         return {

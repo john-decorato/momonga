@@ -58,6 +58,7 @@ class PlannedCommand:
     log_path: Path | None = None
     configure_log_path: Path | None = None
     note: str | None = None
+    env: tuple[tuple[str, str], ...] = ()
 
     def display(self) -> str:
         if self.shell_cmd is not None:
@@ -454,6 +455,10 @@ def sanitize_plan(
     build_dir = resolve_build_dir(root, chosen_preset)
     temp_output: Path | None = None
 
+    sanitizer_env: tuple[tuple[str, str], ...] = (
+        ((_toolchain.NV_COMPUTE_SANITIZER_IPC_ENV, "named-pipes"),) if os.name == "nt" else ()
+    )
+
     if target == "test_core":
         exe_path = build_dir / _exe_name("test_core")
         argv: list[str] = [
@@ -468,7 +473,12 @@ def sanitize_plan(
             argv.extend(["--filter", filter_substr])
         if sanitizer_suite or not filter_substr:
             argv.append("--sanitizer-suite")
-        step = PlannedCommand(label=f"sanitize ({tool}, test_core)", argv=tuple(argv), cwd=root)
+        step = PlannedCommand(
+            label=f"sanitize ({tool}, test_core)",
+            argv=tuple(argv),
+            cwd=root,
+            env=sanitizer_env,
+        )
         return [step], None
 
     exe_path = build_dir / _exe_name("momonga")
@@ -498,7 +508,12 @@ def sanitize_plan(
     ]
     if backend:
         argv.extend(["--backend", backend])
-    step = PlannedCommand(label=f"sanitize ({tool}, momonga/{scene})", argv=tuple(argv), cwd=root)
+    step = PlannedCommand(
+        label=f"sanitize ({tool}, momonga/{scene})",
+        argv=tuple(argv),
+        cwd=root,
+        env=sanitizer_env,
+    )
     return [step], temp_output
 
 
@@ -688,10 +703,25 @@ def collect_scratch_candidates(root: Path) -> list[Path]:
     return candidates
 
 
+def _merged_step_env(step: PlannedCommand, base_env: dict[str, str] | None = None) -> dict[str, str] | None:
+    if not step.env:
+        return None
+    env = dict(os.environ if base_env is None else base_env)
+    for key, value in step.env:
+        if not env.get(key):
+            env[key] = value
+    return env
+
+
 def _execute_argv_step(step: PlannedCommand) -> int:
     print(f"=== {step.label} ===")
     t0 = time.perf_counter()
-    proc = subprocess.run(list(step.argv), cwd=str(step.cwd) if step.cwd else None, check=False)
+    proc = subprocess.run(
+        list(step.argv),
+        cwd=str(step.cwd) if step.cwd else None,
+        env=_merged_step_env(step),
+        check=False,
+    )
     elapsed = time.perf_counter() - t0
     if proc.returncode == 0:
         print(f"[OK] {step.label} in {elapsed:.2f}s")
@@ -706,6 +736,7 @@ def _execute_sanitized_test_core(step: PlannedCommand) -> int:
     proc = subprocess.run(
         list(step.argv),
         cwd=str(step.cwd) if step.cwd else None,
+        env=_merged_step_env(step),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
