@@ -1265,7 +1265,8 @@ bool TestGpuBsdfSpectralMatrixOracle() {
     sharedInteg.Initialize(kW, kH);
 
     auto renderMeanAndCheck = [&](const SceneResource& res, const CameraParams& cam, bool spectral,
-                                  Vec3f* albedoCenterOut = nullptr) -> Vec3f {
+                                  Vec3f* albedoCenterOut = nullptr,
+                                  uint32_t sppOverride = 0u) -> Vec3f {
         sharedInteg.ResetFilm();
         RenderSettings s;
         s.maxDepth = 6;
@@ -1273,7 +1274,7 @@ bool TestGpuBsdfSpectralMatrixOracle() {
         s.enableSpectral = spectral;
         s.enableRestirDI = false;
         s.enableRestirGI = false;
-        sharedInteg.RenderSamples(res, cam, s, kSpp);
+        sharedInteg.RenderSamples(res, cam, s, (sppOverride > 0u) ? sppOverride : kSpp);
         sharedInteg.ResolveAOVs();
         std::vector<float> lin = sharedInteg.Film().linearColor.DownloadVector();
         float sr = 0.0f;
@@ -1438,8 +1439,12 @@ bool TestGpuBsdfSpectralMatrixOracle() {
         SceneData sc = makeSphereScene(c.mats, c.exts, c.sphereMatId);
         SceneResource res;
         res.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
-        Vec3f rgbMean = renderMeanAndCheck(res, sc.ActiveCamera(), false);
-        Vec3f specMean = renderMeanAndCheck(res, sc.ActiveCamera(), true);
+        uint32_t caseSpp =
+            (static_cast<MaterialType>(c.mats[c.sphereMatId].type) == MaterialType::kSubsurface)
+                ? 128u
+                : kSpp;
+        Vec3f rgbMean = renderMeanAndCheck(res, sc.ActiveCamera(), false, nullptr, caseSpp);
+        Vec3f specMean = renderMeanAndCheck(res, sc.ActiveCamera(), true, nullptr, caseSpp);
         if (rgbMean.x < 0.0f || specMean.x < 0.0f) {
             std::fprintf(stderr, "FAIL: TestGpuBsdfSpectralMatrixOracle '%s' non-finite pixel\n",
                          c.name);
@@ -1626,7 +1631,7 @@ bool TestP22Slice4SssGpuOracle() {
         sRgb.enableSpectral = false;
         std::vector<float> imgRgb;
         Vec3f rgbMean =
-            renderCenterRgb(sc, cam, sRgb, RayTraceBackend::kCWBVH8, 16u, 32u, 32u, &imgRgb);
+            renderCenterRgb(sc, cam, sRgb, RayTraceBackend::kCWBVH8, 128u, 32u, 32u, &imgRgb);
         TEST_ASSERT(rgbMean.x >= 0.0f, "Textured SSS RGB render non-finite");
 
         // Compare top-left vs top-right quadrants of the front face (different checker cells)
@@ -1640,7 +1645,7 @@ bool TestP22Slice4SssGpuOracle() {
 
         RenderSettings sSpec = sRgb;
         sSpec.enableSpectral = true;
-        Vec3f specMean = renderCenterRgb(sc, cam, sSpec, RayTraceBackend::kCWBVH8, 16u, 32u, 32u);
+        Vec3f specMean = renderCenterRgb(sc, cam, sSpec, RayTraceBackend::kCWBVH8, 128u, 32u, 32u);
         TEST_ASSERT(specMean.x >= 0.0f, "Textured SSS spectral render non-finite");
         specDiff = MaxComponent(Abs(rgbMean - specMean));
         if (specDiff >= 0.08f) {

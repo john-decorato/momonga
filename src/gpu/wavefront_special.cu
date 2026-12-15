@@ -1195,7 +1195,7 @@ __global__ __launch_bounds__(128, 2) void StepSubsurfaceKernel(
         uint32_t seed = HashCombine(
             pix, HashCombine(depth * 0x9E3779B9u + 0x517CC1B7u, sssStep * 0x85EBCA6Bu + 1u));
         uint32_t sampleKey = ComputeSampleKey(pix, frameWidth, sampleIdx, samplerCfg);
-        uint32_t qmcBase = 4u + depth * 1024u + sssStep * 8u;
+        uint32_t qmcBase = 128u + (depth * 128u + sssStep) * 8u;
         int activeCh = (heroLambda == 0.0f) ? 3 : ((heroLambda < 0.0f) ? 1 : 4);
 
         bool doExitNee = false;
