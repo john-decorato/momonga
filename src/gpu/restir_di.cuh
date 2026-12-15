@@ -8,7 +8,7 @@
 #include "lights/env_map.cuh"
 #include "lights/light_eval.cuh"
 #include "materials/bsdf_eval.cuh"
-#include "scene/scene.hpp"
+#include "scene/device_scene_view.cuh"
 #include "spectral/spectral_bsdf.cuh"
 #include "spectral/spectrum.cuh"
 

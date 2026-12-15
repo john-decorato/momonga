@@ -4,7 +4,7 @@
 #include "core/math.cuh"
 #include "gpu/restir_di.cuh"
 #include "materials/bsdf_eval.cuh"
-#include "scene/scene.hpp"
+#include "scene/device_scene_view.cuh"
 
 #include <cuda_runtime.h>
 

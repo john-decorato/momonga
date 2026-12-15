@@ -478,6 +478,7 @@ pbrt_configure_target(pbrt_host CRT_NO_WARNINGS)
 # ---------------------------------------------------------------------------
 set(PBRT_CORE_SOURCES
     src/accel/gpu_bvh.cu
+    src/accel/gpu_bvh_backend.cpp
     src/accel/gpu_skinning.cu
     src/scene/scene.cpp
     src/denoise/denoiser.cpp
@@ -485,9 +486,12 @@ set(PBRT_CORE_SOURCES
     src/display/file_dialog.cpp
     src/display/preview_window.cpp
     src/gpu/wavefront_integrator.cpp
+    src/gpu/wavefront_raygen.cu
     src/gpu/wavefront_trace.cu
+    src/gpu/wavefront_media.cu
     src/gpu/wavefront_closure.cu
     src/gpu/wavefront_shade.cu
+    src/gpu/wavefront_shade_spectral.cu
     src/gpu/wavefront_special.cu
     src/gpu/wavefront_restir.cu
     src/gpu/wavefront_sppm.cu
@@ -564,30 +568,21 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
             "${OPTIX_PROGRAM_SRC}"
             "${CMAKE_SOURCE_DIR}/src/accel/bvh_common.cuh"
             "${CMAKE_SOURCE_DIR}/src/accel/cwbvh_traversal.cuh"
-            "${CMAKE_SOURCE_DIR}/src/accel/device_geometry_store.hpp"
-            "${CMAKE_SOURCE_DIR}/src/accel/embree_bvh_builder.hpp"
             "${CMAKE_SOURCE_DIR}/src/accel/extra_primitives.cuh"
-            "${CMAKE_SOURCE_DIR}/src/accel/intersect_backend.hpp"
-            "${CMAKE_SOURCE_DIR}/src/accel/optix_backend.hpp"
             "${CMAKE_SOURCE_DIR}/src/accel/optix_launch_params.cuh"
-            "${CMAKE_SOURCE_DIR}/src/camera/gpu_camera.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/cuda_check.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/device_buffer.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/math.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/quaternion.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/ray_differential.cuh"
-            "${CMAKE_SOURCE_DIR}/src/core/transform.hpp"
             "${CMAKE_SOURCE_DIR}/src/gpu/pass_resources.cuh"
             "${CMAKE_SOURCE_DIR}/src/gpu/sppm.cuh"
             "${CMAKE_SOURCE_DIR}/src/gpu/wavefront_hit_shade.cuh"
             "${CMAKE_SOURCE_DIR}/src/gpu/wavefront_queues.cuh"
             "${CMAKE_SOURCE_DIR}/src/lights/env_map.cuh"
-            "${CMAKE_SOURCE_DIR}/src/lights/env_map.hpp"
             "${CMAKE_SOURCE_DIR}/src/lights/light_bvh.cuh"
-            "${CMAKE_SOURCE_DIR}/src/lights/light_bvh_builder.hpp"
             "${CMAKE_SOURCE_DIR}/src/lights/light_eval.cuh"
             "${CMAKE_SOURCE_DIR}/src/lights/physical_sky.cuh"
-            "${CMAKE_SOURCE_DIR}/src/lights/physical_sky.hpp"
             "${CMAKE_SOURCE_DIR}/src/materials/bsdf_eval.cuh"
             "${CMAKE_SOURCE_DIR}/src/materials/closure.cuh"
             "${CMAKE_SOURCE_DIR}/src/materials/hair_bsdf.cuh"
@@ -599,18 +594,15 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
             "${CMAKE_SOURCE_DIR}/src/materials/p2_luts.cuh"
             "${CMAKE_SOURCE_DIR}/src/materials/sss.cuh"
             "${CMAKE_SOURCE_DIR}/src/materials/thin_film.cuh"
-            "${CMAKE_SOURCE_DIR}/src/media/equiangular.cuh"
             "${CMAKE_SOURCE_DIR}/src/media/medium.cuh"
             "${CMAKE_SOURCE_DIR}/src/media/phase.cuh"
-            "${CMAKE_SOURCE_DIR}/src/media/volume_grid.hpp"
             "${CMAKE_SOURCE_DIR}/src/sampling/alias_table.cuh"
             "${CMAKE_SOURCE_DIR}/src/sampling/distributions.cuh"
             "${CMAKE_SOURCE_DIR}/src/sampling/sampler.cuh"
             "${CMAKE_SOURCE_DIR}/src/sampling/sobol_tables.cuh"
-            "${CMAKE_SOURCE_DIR}/src/scene/animation.hpp"
+            "${CMAKE_SOURCE_DIR}/src/scene/device_scene_view.cuh"
             "${CMAKE_SOURCE_DIR}/src/scene/procedural_shader.cuh"
-            "${CMAKE_SOURCE_DIR}/src/scene/scene.hpp"
-            "${CMAKE_SOURCE_DIR}/src/scene/texture.hpp"
+            "${CMAKE_SOURCE_DIR}/src/scene/texture_types.cuh"
             "${CMAKE_SOURCE_DIR}/src/spectral/rgb2spec_lut.cuh"
             "${CMAKE_SOURCE_DIR}/src/spectral/spectral_eval.cuh"
             "${CMAKE_SOURCE_DIR}/src/spectral/spectrum.cuh"
@@ -703,6 +695,7 @@ pbrt_configure_target(test_host PBRT_SOURCE_DIR)
 
 add_executable(test_core
     tests/test_kernels.cu
+    tests/test_kernels_special.cu
     tests/test_gpu_accel_optix.cpp
     tests/test_gpu_geometry_anim.cpp
     tests/test_gpu_media_motion.cpp

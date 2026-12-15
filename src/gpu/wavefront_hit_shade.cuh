@@ -10,7 +10,7 @@
 #include "materials/material.cuh"
 #include "materials/medium_stack.cuh"
 #include "media/medium.cuh"
-#include "scene/scene.hpp"
+#include "scene/device_scene_view.cuh"
 #include "spectral/spectral_eval.cuh"
 
 namespace pbrt {

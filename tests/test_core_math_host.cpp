@@ -3,6 +3,7 @@
 #include "accel/bvh_cache.hpp"
 #include "accel/bvh_common.cuh"
 #include "accel/cwbvh_traversal.cuh"
+#include "camera/lens_system.hpp"
 #include "camera/realistic_camera.cuh"
 #include "color/color_spaces.cuh"
 #include "core/arena.hpp"

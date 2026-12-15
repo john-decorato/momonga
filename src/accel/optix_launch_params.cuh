@@ -2,7 +2,7 @@
 
 #include "gpu/sppm.cuh"
 #include "gpu/wavefront_queues.cuh"
-#include "scene/scene.hpp"
+#include "scene/device_scene_view.cuh"
 
 #include <cstdint>
 

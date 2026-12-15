@@ -5,12 +5,10 @@
 #include "core/math.cuh"
 #include "materials/material.cuh"
 #include "materials/microfacet.cuh"
-#include "scene/texture.hpp"
+#include "scene/texture_types.cuh"
 
+#include <cstddef>
 #include <cstdint>
-#if !defined(__CUDA_ARCH__)
-#include <vector>
-#endif
 
 namespace pbrt {
 
@@ -746,14 +744,15 @@ struct ProcTexContext {
     uint32_t gpuTextureCount = 0u;
     const GpuTextureExtResources* gpuTexExtRes = nullptr;
 #if !defined(__CUDA_ARCH__)
-    const std::vector<HostTexture>* hostTextures = nullptr;
+    const HostTexture* hostTextures = nullptr;
+    size_t hostTextureCount = 0u;
 #endif
 
     PBRT_HD bool HasTextures() const {
 #if defined(__CUDA_ARCH__)
         return gpuTextures != nullptr && gpuTextureCount > 0u;
 #else
-        return hostTextures != nullptr && !hostTextures->empty();
+        return hostTextures != nullptr && hostTextureCount > 0u;
 #endif
     }
 };
@@ -782,24 +781,8 @@ PBRT_HD Vec4f SampleProcTexture2D(int32_t texId, Vec2f uv, float4 uvGrad, const 
     return Vec4f(s.x, s.y, s.z, s.w);
 #else
     (void)uvGrad;
-    if (texCtx.hostTextures == nullptr ||
-        static_cast<size_t>(texId) >= texCtx.hostTextures->size()) {
-        return fallback;
-    }
-    const HostTexture* sampleTex = &(*texCtx.hostTextures)[static_cast<size_t>(texId)];
-    Vec2f sampleUv = uv;
-    if (sampleTex->udim.Active()) {
-        const int32_t tileId = ResolveUdimTile(sampleTex->udim, &sampleUv);
-        if (tileId < 0 || static_cast<size_t>(tileId) >= texCtx.hostTextures->size()) {
-            return Vec4f();
-        }
-        sampleTex = &(*texCtx.hostTextures)[static_cast<size_t>(tileId)];
-    }
-    if (outSignedNormal != nullptr) {
-        *outSignedNormal =
-            sampleTex->HasCompressed() && sampleTex->bcFormat == CompressedTexFormat::kBC5S;
-    }
-    return sampleTex->SampleBilinear(sampleUv, fallback);
+    return SampleHostTextureForProc2D(texCtx.hostTextures, texCtx.hostTextureCount, texId, uv,
+                                      fallback, outSignedNormal);
 #endif
 }
 
@@ -1480,7 +1463,7 @@ PBRT_HD Vec4f EvalProceduralSubgraphRange(
     const GpuTextureExtResources* gpuTexExtRes, ProcRegBank8* outSmallBank
 #if !defined(__CUDA_ARCH__)
     ,
-    const std::vector<HostTexture>* hostTextures, Vec4f* hostScratch
+    const HostTexture* hostTextures, size_t hostTextureCount, Vec4f* hostScratch
 #endif
 ) {
     if (procRes == nullptr || procRes->ops == nullptr || opCount == 0u ||
@@ -1494,6 +1477,7 @@ PBRT_HD Vec4f EvalProceduralSubgraphRange(
     texCtx.gpuTexExtRes = gpuTexExtRes;
 #if !defined(__CUDA_ARCH__)
     texCtx.hostTextures = hostTextures;
+    texCtx.hostTextureCount = hostTextureCount;
 #endif
 
     const bool useScratch = (liveRegCount > 8u);

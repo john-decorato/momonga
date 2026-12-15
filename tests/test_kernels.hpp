@@ -126,6 +126,17 @@ struct alignas(16) ClosureStage2Result {
     uint32_t pad1 = 0u;
 };
 
+PBRT_HD uint32_t PackClosureSampleFlags(const pbrt::ClosureSample& s,
+                                        bool terminateSecondary = false) {
+    uint32_t flags = 0u;
+    if (s.valid) flags |= 1u << 0u;
+    if (s.isDelta) flags |= 1u << 1u;
+    if (s.isTransmission) flags |= 1u << 2u;
+    if (s.isDiffuse) flags |= 1u << 3u;
+    if (terminateSecondary) flags |= 1u << 4u;
+    return flags;
+}
+
 void LaunchTestClosureStage2Standard(pbrt::DeviceSceneView scene, pbrt::ClosureQueue::View q,
                                      const ClosureStage2Params& params, ClosureStage2Result* dOut);
 

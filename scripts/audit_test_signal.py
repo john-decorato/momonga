@@ -93,7 +93,12 @@ def audit_tests(root: Path, timings: dict[str, float]) -> list[dict[str, Any]]:
 
     records: list[dict[str, Any]] = []
     for p in sorted(tests_dir.glob("*")):
-        if p.suffix.lower() not in {".cpp", ".cu"} or p.name in {"test_host_main.cpp", "test_core_main.cpp", "test_kernels.cu"}:
+        if p.suffix.lower() not in {".cpp", ".cu"} or p.name in {
+            "test_host_main.cpp",
+            "test_core_main.cpp",
+            "test_kernels.cu",
+            "test_kernels_special.cu",
+        }:
             continue
         lines = p.read_text("utf-8", errors="replace").splitlines()
         starts = [(i, m.group(1)) for i, l in enumerate(lines) if (m := TEST_FN_RE.match(l))]
