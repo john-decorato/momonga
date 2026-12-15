@@ -57,6 +57,7 @@ int main(int argc, char** argv) {
     runner.Run("TestP22Slice4SssOracle", TestP22Slice4SssOracle);
     runner.Run("TestSurfaceClosureParityOracle", TestSurfaceClosureParityOracle);
     runner.Run("TestSurfaceClosureSpectralOracle", TestSurfaceClosureSpectralOracle);
+    runner.Run("TestWaveA5ClosureRoughnessPartitionHost", TestWaveA5ClosureRoughnessPartitionHost);
 
     return runner.PrintSummaryAndExitCode();
 }

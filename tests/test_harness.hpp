@@ -204,6 +204,7 @@ bool TestP22Slice4SssOracle();
 
 bool TestSurfaceClosureParityOracle();
 bool TestSurfaceClosureSpectralOracle();
+bool TestWaveA5ClosureRoughnessPartitionHost();
 
 // Pure-host math, sampling, LUT, lights, guiding/SMS tests (tests/test_math_loaders_host.cpp)
 bool TestFrameAndOffsetOrigin();
