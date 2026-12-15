@@ -271,11 +271,17 @@ void LaunchInitSppmPixelState(SppmPixelStateBuffer::View state, uint32_t pixelCo
 void LaunchPrepareSppmIteration(SppmVisiblePointBuffer::View vp, SppmPixelStateBuffer::View state,
                                 RenderTile tile, uint32_t frameWidth, cudaStream_t stream);
 
-void LaunchEvalSppmEyePass(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
-                           uint32_t depth, uint32_t iterIdx, int maxDepth, float glossyThreshold,
-                           RayQueue::View nextRays, ShadowRayQueue::View shadowQ,
-                           FilmBuffer::View eyeFilm, SppmVisiblePointBuffer::View vp,
-                           cudaStream_t stream);
+void LaunchEvalSppmStandardEyePass(bool spectral, uint32_t grid, DeviceSceneView scene,
+                                   ClosureQueue::View q, uint32_t depth, uint32_t iterIdx,
+                                   int maxDepth, float glossyThreshold, RayQueue::View nextRays,
+                                   ShadowRayQueue::View shadowQ, FilmBuffer::View eyeFilm,
+                                   SppmVisiblePointBuffer::View vp, cudaStream_t stream);
+
+void LaunchEvalSppmSpecialEyePass(bool spectral, uint32_t grid, DeviceSceneView scene,
+                                  ClosureQueues::View queues, uint32_t depth, uint32_t iterIdx,
+                                  int maxDepth, RayQueue::View nextRays,
+                                  ShadowRayQueue::View shadowQ, FilmBuffer::View eyeFilm,
+                                  SppmVisiblePointBuffer::View vp, cudaStream_t stream);
 
 void LaunchBuildSppmHashGrid(SppmVisiblePointBuffer::View vp, SppmPixelStateBuffer::View state,
                              SppmHashGridBuffer::View grid, RenderTile tile, uint32_t frameWidth,

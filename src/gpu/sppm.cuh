@@ -3,6 +3,7 @@
 #include "core/cuda_check.cuh"
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
+#include "materials/closure.cuh"
 
 #include <cuda_runtime.h>
 
@@ -131,24 +132,29 @@ struct alignas(16) SppmPhotonHit {
 static_assert(sizeof(SppmPhotonHit) == 32u, "SppmPhotonHit must be 32 bytes");
 static_assert(alignof(SppmPhotonHit) == 16u, "SppmPhotonHit must be 16-byte aligned");
 
+enum SppmVpFlags : uint8_t {
+    kSppmVpFlagNone = 0u,
+    kSppmVpFlagHasTangent = 1u << 0u,
+    kSppmVpFlagHasTransmission = 1u << 1u,
+};
+
 struct SppmVisiblePointBuffer {
     DeviceBuffer<float> px, py, pz;
     DeviceBuffer<uint32_t> woOct, ngOct, nsOct, dpduOct;
-    DeviceBuffer<float> uvX, uvY;
-    DeviceBuffer<uint32_t> matIdFlags, vcolPacked;
     DeviceBuffer<float> betaR, betaG, betaB;
-    DeviceBuffer<float> albedoR, albedoG, albedoB;
-    DeviceBuffer<float> specR, specG, specB;
-    DeviceBuffer<float> roughU, roughV, metallic, eta;
+    DeviceBuffer<uint4> closureVecs;
+    DeviceBuffer<uint8_t> vpFlags;
     DeviceBuffer<uint8_t> valid;
     uint32_t capacity = 0u;
 
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
-        ResizeBuffers(cap, px, py, pz, woOct, ngOct, nsOct, dpduOct, uvX, uvY, matIdFlags,
-                      vcolPacked, betaR, betaG, betaB, albedoR, albedoG, albedoB, specR, specG,
-                      specB, roughU, roughV, metallic, eta, valid);
+        ResizeBuffers(cap, px, py, pz, woOct, ngOct, nsOct, dpduOct, betaR, betaG, betaB, vpFlags,
+                      valid);
+        closureVecs.Resize(static_cast<size_t>(kClosureUint4Count) * cap);
+        closureVecs.ZeroAsync(nullptr);
+        ZeroBuffersAsync(nullptr, vpFlags, valid);
     }
 
     struct View {
@@ -159,34 +165,19 @@ struct SppmVisiblePointBuffer {
         uint32_t* ngOct;
         uint32_t* nsOct;
         uint32_t* dpduOct;
-        float* uvX;
-        float* uvY;
-        uint32_t* matIdFlags;
-        uint32_t* vcolPacked;
         float* betaR;
         float* betaG;
         float* betaB;
-        float* albedoR;
-        float* albedoG;
-        float* albedoB;
-        float* specR;
-        float* specG;
-        float* specB;
-        float* roughU;
-        float* roughV;
-        float* metallic;
-        float* eta;
+        uint4* closureVecs;
+        uint8_t* vpFlags;
         uint8_t* valid;
         uint32_t capacity;
     };
 
     View GetView() {
-        return {px.Data(),         py.Data(),      pz.Data(),       woOct.Data(), ngOct.Data(),
-                nsOct.Data(),      dpduOct.Data(), uvX.Data(),      uvY.Data(),   matIdFlags.Data(),
-                vcolPacked.Data(), betaR.Data(),   betaG.Data(),    betaB.Data(), albedoR.Data(),
-                albedoG.Data(),    albedoB.Data(), specR.Data(),    specG.Data(), specB.Data(),
-                roughU.Data(),     roughV.Data(),  metallic.Data(), eta.Data(),   valid.Data(),
-                capacity};
+        return {px.Data(),          py.Data(),      pz.Data(),    woOct.Data(), ngOct.Data(),
+                nsOct.Data(),       dpduOct.Data(), betaR.Data(), betaG.Data(), betaB.Data(),
+                closureVecs.Data(), vpFlags.Data(), valid.Data(), capacity};
     }
 };
 

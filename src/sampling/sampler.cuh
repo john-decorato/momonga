@@ -294,6 +294,7 @@ struct QmcBounceDims {
 
     PBRT_HD constexpr QmcDim2D LightPos() const { return {basePair + 0u}; }
     PBRT_HD constexpr QmcDim1D LightPick() const { return {basePair * 2u + 2u}; }
+    PBRT_HD constexpr QmcDim1D SppmLobeSplit() const { return {basePair * 2u + 3u}; }
     PBRT_HD constexpr QmcDim2D Bsdf() const { return {basePair + 2u}; }
     PBRT_HD constexpr QmcDim1D Choice() const { return {basePair * 2u + 6u}; }
     PBRT_HD constexpr QmcDim1D GuidePick() const { return {basePair * 2u + 7u}; }
@@ -396,19 +397,20 @@ static_assert(CheckQmcDisjoint(0u, 8u, QmcPrimaryDims::kJitter, QmcPrimaryDims::
               "Primary QMC dimensions overlap or exceed pre-bounce range [0, 8)");
 
 static_assert(CheckQmcDisjoint(8u, 16u, QmcBounce(0u).LightPos(), QmcBounce(0u).LightPick(),
-                               QmcBounce(0u).Bsdf(), QmcBounce(0u).Choice(),
-                               QmcBounce(0u).GuidePick(), QmcBounce(0u).GuideComp(),
-                               QmcBounce(0u).StandardRr(), QmcBounce(0u).MixChoice(0u),
-                               QmcBounce(0u).MixChoice(1u), QmcBounce(0u).MixChoice(2u),
-                               QmcBounce(0u).MixChoice(3u)),
+                               QmcBounce(0u).SppmLobeSplit(), QmcBounce(0u).Bsdf(),
+                               QmcBounce(0u).Choice(), QmcBounce(0u).GuidePick(),
+                               QmcBounce(0u).GuideComp(), QmcBounce(0u).StandardRr(),
+                               QmcBounce(0u).MixChoice(0u), QmcBounce(0u).MixChoice(1u),
+                               QmcBounce(0u).MixChoice(2u), QmcBounce(0u).MixChoice(3u)),
               "Standard bounce QMC dimensions overlap or exceed 16-dim bounce stride");
 
 static_assert(CheckQmcDisjoint(8u, 16u, QmcBounce(0u).LightPos(), QmcBounce(0u).LightPick(),
-                               QmcBounce(0u).Bsdf(), QmcBounce(0u).Choice(),
-                               QmcBounce(0u).BurleyAxis(), QmcBounce(0u).SpecialRr(),
-                               QmcBounce(0u).BurleyChan(), QmcBounce(0u).MixChoice(0u),
-                               QmcBounce(0u).MixChoice(1u), QmcBounce(0u).MixChoice(2u),
-                               QmcBounce(0u).MixChoice(3u), QmcBounce(0u).BurleyDisk()),
+                               QmcBounce(0u).SppmLobeSplit(), QmcBounce(0u).Bsdf(),
+                               QmcBounce(0u).Choice(), QmcBounce(0u).BurleyAxis(),
+                               QmcBounce(0u).SpecialRr(), QmcBounce(0u).BurleyChan(),
+                               QmcBounce(0u).MixChoice(0u), QmcBounce(0u).MixChoice(1u),
+                               QmcBounce(0u).MixChoice(2u), QmcBounce(0u).MixChoice(3u),
+                               QmcBounce(0u).BurleyDisk()),
               "Special/Burley bounce QMC dimensions overlap or exceed 16-dim bounce stride");
 
 static_assert(CheckQmcDisjoint(12u, 4u, QmcEquiangular(0u).LightPick(),

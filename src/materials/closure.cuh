@@ -948,11 +948,16 @@ PBRT_HD ColorT ApplyLobeCoatAndSheenT(const ClosureLobe& lobe, const ColorT& fIn
     return fOut;
 }
 
+template <bool kUseIdxMask = false>
 PBRT_HD float ActiveWeightSumForWo(const SurfaceClosure& c, const Vec3f& wo, uint16_t lobeMask,
-                                   uint32_t* outActiveCount = nullptr) {
+                                   uint32_t* outActiveCount = nullptr,
+                                   uint8_t lobeIdxMask = 0xFFu) {
     float sum = 0.0f;
     uint32_t count = 0u;
     for (uint8_t i = 0u; i < c.lobeCount && i < kMaxClosureLobes; ++i) {
+        if constexpr (kUseIdxMask) {
+            if ((lobeIdxMask & static_cast<uint8_t>(1u << i)) == 0u) continue;
+        }
         const ClosureLobe& lobe = c.lobes[i];
         if (!LobeMatchesMask(lobe.flags, lobeMask)) continue;
         if (!LobeActiveForWo(lobe, wo)) continue;
@@ -1691,11 +1696,11 @@ struct ClosureSpectralPolicy {
     PBRT_HD bool SecondaryTerminated() const { return sw.secondaryTerminated; }
 };
 
-template <typename Policy, bool kNeedRev = true>
-PBRT_HD typename Policy::Color EvalStandardLobesT(const SurfaceClosure& c, const Vec3f& wo,
-                                                  const Vec3f& wi, const float* sheenLtcLut,
-                                                  uint16_t lobeMask, const Policy& policy,
-                                                  float* pdfFwdOut, float* pdfRevOut) {
+template <typename Policy, bool kNeedRev = true, bool kUseIdxMask = false>
+PBRT_HD typename Policy::Color
+EvalStandardLobesT(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
+                   const float* sheenLtcLut, uint16_t lobeMask, const Policy& policy,
+                   float* pdfFwdOut, float* pdfRevOut, uint8_t lobeIdxMask = 0xFFu) {
     using ColorT = typename Policy::Color;
     using CT = BsdfColorTraits<ColorT>;
     *pdfFwdOut = 0.0f;
@@ -1705,7 +1710,7 @@ PBRT_HD typename Policy::Color EvalStandardLobesT(const SurfaceClosure& c, const
 
     uint32_t activeFwdCount = 0u;
     float activeFwdSum = 0.0f;
-    if constexpr (!kNeedRev) {
+    if constexpr (!kNeedRev && !kUseIdxMask) {
         if (c.lobeCount == 1u) {
             const ClosureLobe& l0 = c.lobes[0];
             if (LobeMatchesMask(l0.flags, lobeMask) && LobeActiveForWo(l0, wo)) {
@@ -1713,10 +1718,11 @@ PBRT_HD typename Policy::Color EvalStandardLobesT(const SurfaceClosure& c, const
                 activeFwdSum = fmaxf(0.0f, l0.sampleWeight);
             }
         } else {
-            activeFwdSum = ActiveWeightSumForWo(c, wo, lobeMask, &activeFwdCount);
+            activeFwdSum = ActiveWeightSumForWo<false>(c, wo, lobeMask, &activeFwdCount);
         }
     } else {
-        activeFwdSum = ActiveWeightSumForWo(c, wo, lobeMask, &activeFwdCount);
+        activeFwdSum =
+            ActiveWeightSumForWo<kUseIdxMask>(c, wo, lobeMask, &activeFwdCount, lobeIdxMask);
     }
     if (activeFwdCount == 0u) return CT::Zero();
 
@@ -1725,9 +1731,11 @@ PBRT_HD typename Policy::Color EvalStandardLobesT(const SurfaceClosure& c, const
     uint32_t activeRevFlipCount = 0u;
     float activeRevFlipSum = 0.0f;
     if constexpr (kNeedRev) {
-        activeRevDirectSum = ActiveWeightSumForWo(c, wi, lobeMask, &activeRevDirectCount);
+        activeRevDirectSum =
+            ActiveWeightSumForWo<kUseIdxMask>(c, wi, lobeMask, &activeRevDirectCount, lobeIdxMask);
         Vec3f woFlip(wi.x, wi.y, -wi.z);
-        activeRevFlipSum = ActiveWeightSumForWo(c, woFlip, lobeMask, &activeRevFlipCount);
+        activeRevFlipSum = ActiveWeightSumForWo<kUseIdxMask>(c, woFlip, lobeMask,
+                                                             &activeRevFlipCount, lobeIdxMask);
     }
 
     float sheenAtten = 1.0f;
@@ -1747,8 +1755,11 @@ PBRT_HD typename Policy::Color EvalStandardLobesT(const SurfaceClosure& c, const
 
     uint8_t nLobes = c.lobeCount;
     for (uint8_t i = 0u; i < nLobes && i < kMaxClosureLobes; ++i) {
+        if constexpr (kUseIdxMask) {
+            if ((lobeIdxMask & static_cast<uint8_t>(1u << i)) == 0u) continue;
+        }
         const ClosureLobe& lobe = c.lobes[i];
-        if constexpr (!kNeedRev) {
+        if constexpr (!kNeedRev && !kUseIdxMask) {
             if (nLobes > 1u) {
                 if (!LobeMatchesMask(lobe.flags, lobeMask)) continue;
                 if (!LobeActiveForWo(lobe, wo)) continue;
@@ -1764,7 +1775,7 @@ PBRT_HD typename Policy::Color EvalStandardLobesT(const SurfaceClosure& c, const
             continue;
         }
 
-        float pFwd = (!kNeedRev && nLobes == 1u)
+        float pFwd = (!kNeedRev && !kUseIdxMask && nLobes == 1u)
                          ? 1.0f
                          : NormalizedLobeProb(lobe, activeFwdSum, activeFwdCount);
         float lobePdfFwd = 0.0f;
@@ -2113,6 +2124,55 @@ PBRT_HD float4 LayeredTransmittanceCtx4(float4 sig4, float thickness, float absC
                   secTerm ? 0.0f : expf(-sig4.z * dist), secTerm ? 0.0f : expf(-sig4.w * dist));
 }
 
+template <bool kUseIdxMask>
+PBRT_HD ClosureEvalResult EvalClosureStandardFwdT(const SurfaceClosure& c, const Vec3f& wo,
+                                                  const Vec3f& wi, const ClosureEvalContext& ctx,
+                                                  uint16_t lobeMask, uint8_t lobeIdxMask) {
+    ClosureEvalResult res{};
+    if constexpr (kUseIdxMask) {
+        if (lobeIdxMask == 0u) return res;
+    }
+    if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return res;
+    if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return res;
+
+    float eta1 = fmaxf(1e-4f, (c.etaIOverride > 0.0f) ? c.etaIOverride : c.mediumEta1);
+    ClosureRgbPolicy policy{c, ctx, eta1};
+    Vec3f fSum = EvalStandardLobesT<ClosureRgbPolicy, false, kUseIdxMask>(
+        c, wo, wi, ctx.sheenLtcLut, lobeMask, policy, &res.pdfFwd, nullptr, lobeIdxMask);
+    res.f = IsFinite(fSum) ? Max(fSum, Vec3f(0.0f)) : Vec3f(0.0f);
+    return res;
+}
+
+template <bool kUseIdxMask>
+PBRT_HD ClosureSpectralEvalResult EvalClosureStandardSpectral4FwdT(
+    const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi, const SampledWavelengths& sw,
+    const ClosureSpectralContext& sctx, uint16_t lobeMask, uint8_t lobeIdxMask) {
+    ClosureSpectralEvalResult res{};
+    if constexpr (kUseIdxMask) {
+        if (lobeIdxMask == 0u) return res;
+    }
+    if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return res;
+    if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return res;
+
+    float fallbackEta1 = fmaxf(1e-4f, c.mediumEta1);
+    float eta1Over =
+        (sctx.topMedMatId == kAirMatSentinel && c.etaIOverride > 0.0f) ? c.etaIOverride : -1.0f;
+    float eta1 = (eta1Over > 0.0f) ? eta1Over
+                                   : ResolveIncidentEtaSpectralCtx(sctx, sctx.topMedMatId,
+                                                                   sw.lambda[0], fallbackEta1);
+    GpuMaterialSpectral ms = LookupSpectralEntry(sctx, c.sourceMatId);
+    ClosureSpectralPolicy policy{c, sctx, ms, sw, eta1, eta1Over, fallbackEta1};
+    float4 fSum = EvalStandardLobesT<ClosureSpectralPolicy, false, kUseIdxMask>(
+        c, wo, wi, sctx.sheenLtcLut, lobeMask, policy, &res.pdfFwd, nullptr, lobeIdxMask);
+    if (sw.secondaryTerminated) {
+        fSum = TermSec4(fSum);
+    }
+    res.f4 = IsFiniteF4(fSum) ? MakeF4(fmaxf(0.0f, fSum.x), fmaxf(0.0f, fSum.y),
+                                       fmaxf(0.0f, fSum.z), fmaxf(0.0f, fSum.w))
+                              : ZeroF4();
+    return res;
+}
+
 template <bool kAllowSpecial = true, typename Sink>
 PBRT_HD void BuildClosureIntoSink(const Sink& sink, const GpuMaterial& matIn,
                                   const GpuMaterialExt* extIn, const ClosureBuildParams& params);
@@ -2126,16 +2186,13 @@ BuildClosureFromMaterial(const GpuMaterial& mat, const GpuMaterialExt* ext = nul
 PBRT_HD_NOINLINE ClosureEvalResult EvalClosureStandardFwd(
     const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
     const ClosureEvalContext& ctx = ClosureEvalContext{}, uint16_t lobeMask = kLobeMaskAll) {
-    ClosureEvalResult res{};
-    if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return res;
-    if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return res;
+    return closure_detail::EvalClosureStandardFwdT<false>(c, wo, wi, ctx, lobeMask, 0xFFu);
+}
 
-    float eta1 = fmaxf(1e-4f, (c.etaIOverride > 0.0f) ? c.etaIOverride : c.mediumEta1);
-    closure_detail::ClosureRgbPolicy policy{c, ctx, eta1};
-    Vec3f fSum = closure_detail::EvalStandardLobesT<closure_detail::ClosureRgbPolicy, false>(
-        c, wo, wi, ctx.sheenLtcLut, lobeMask, policy, &res.pdfFwd, nullptr);
-    res.f = IsFinite(fSum) ? Max(fSum, Vec3f(0.0f)) : Vec3f(0.0f);
-    return res;
+PBRT_HD_NOINLINE ClosureEvalResult EvalClosureStandardIdxMaskFwd(
+    const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
+    const ClosureEvalContext& ctx = ClosureEvalContext{}, uint8_t lobeIdxMask = 0xFFu) {
+    return closure_detail::EvalClosureStandardFwdT<true>(c, wo, wi, ctx, kLobeMaskAll, lobeIdxMask);
 }
 
 PBRT_HD ClosureSample SampleClosureStandardFwd(const SurfaceClosure& c, const Vec3f& wo,
@@ -2268,29 +2325,15 @@ PBRT_HD ClosureSample SampleClosureStandard(const SurfaceClosure& c, const Vec3f
 PBRT_HD_NOINLINE ClosureSpectralEvalResult EvalClosureStandardSpectral4Fwd(
     const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi, const SampledWavelengths& sw,
     const ClosureSpectralContext& sctx, uint16_t lobeMask = kLobeMaskAll) {
-    ClosureSpectralEvalResult res{};
-    if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return res;
-    if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return res;
+    return closure_detail::EvalClosureStandardSpectral4FwdT<false>(c, wo, wi, sw, sctx, lobeMask,
+                                                                   0xFFu);
+}
 
-    float fallbackEta1 = fmaxf(1e-4f, c.mediumEta1);
-    float eta1Over = (sctx.topMedMatId == closure_detail::kAirMatSentinel && c.etaIOverride > 0.0f)
-                         ? c.etaIOverride
-                         : -1.0f;
-    float eta1 = (eta1Over > 0.0f) ? eta1Over
-                                   : closure_detail::ResolveIncidentEtaSpectralCtx(
-                                         sctx, sctx.topMedMatId, sw.lambda[0], fallbackEta1);
-    GpuMaterialSpectral ms = closure_detail::LookupSpectralEntry(sctx, c.sourceMatId);
-    closure_detail::ClosureSpectralPolicy policy{c, sctx, ms, sw, eta1, eta1Over, fallbackEta1};
-    float4 fSum = closure_detail::EvalStandardLobesT<closure_detail::ClosureSpectralPolicy, false>(
-        c, wo, wi, sctx.sheenLtcLut, lobeMask, policy, &res.pdfFwd, nullptr);
-    if (sw.secondaryTerminated) {
-        fSum = closure_detail::TermSec4(fSum);
-    }
-    res.f4 = closure_detail::IsFiniteF4(fSum)
-                 ? closure_detail::MakeF4(fmaxf(0.0f, fSum.x), fmaxf(0.0f, fSum.y),
-                                          fmaxf(0.0f, fSum.z), fmaxf(0.0f, fSum.w))
-                 : closure_detail::ZeroF4();
-    return res;
+PBRT_HD_NOINLINE ClosureSpectralEvalResult EvalClosureStandardSpectral4IdxMaskFwd(
+    const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi, const SampledWavelengths& sw,
+    const ClosureSpectralContext& sctx, uint8_t lobeIdxMask = 0xFFu) {
+    return closure_detail::EvalClosureStandardSpectral4FwdT<true>(c, wo, wi, sw, sctx, kLobeMaskAll,
+                                                                  lobeIdxMask);
 }
 
 PBRT_HD_NOINLINE ClosureSpectralEvalResult EvalClosureStandardSpectral4(
@@ -3678,6 +3721,248 @@ PBRT_HD float ClosureMinNonDeltaRoughness(const SurfaceClosure& c) {
         minR = fminf(minR, closure_detail::LobeEffectiveRoughness(l));
     }
     return (minR <= 1.0f) ? minR : 0.0f;
+}
+
+PBRT_HD bool ClosureLobeIsRoughReceiver(const ClosureLobe& lobe, float glossyThreshold) {
+    auto kind = static_cast<ClosureLobeKind>(lobe.kind);
+    if (kind == ClosureLobeKind::kNone || kind == ClosureLobeKind::kInterface) return false;
+    if (lobe.weight <= 1e-6f || (lobe.flags & kLobeFlagDelta) != 0u) return false;
+    if ((lobe.flags & kLobeFlagDiffuse) != 0u) return true;
+    return sqrtf(fmaxf(0.0f, lobe.roughnessU * lobe.roughnessV)) > glossyThreshold;
+}
+
+PBRT_HD bool ClosureHasRoughReceiverLobe(const SurfaceClosure& c, float glossyThreshold) {
+    if (ClosureHasFlag(c, kClosureFlagUnlit | kClosureFlagHoldout | kClosureFlagInterface)) {
+        return false;
+    }
+    for (uint8_t i = 0u; i < c.lobeCount && i < kMaxClosureLobes; ++i) {
+        if (ClosureLobeIsRoughReceiver(c.lobes[i], glossyThreshold)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct ClosureRoughnessSplit {
+    uint8_t roughMask = 0u;
+    uint8_t sharpMask = 0u;
+    float pSharp = 0.0f;
+    bool hasNonDeltaRough = false;
+    bool hasNonDeltaSharp = false;
+};
+
+namespace closure_detail {
+
+PBRT_HD float EstimateLobeDirectionalEnergy(const SurfaceClosure& c, const ClosureLobe& lobe,
+                                            const Vec3f& woLocal) {
+    float cosO = fmaxf(1e-6f, fabsf(woLocal.z));
+    float eta1 = fmaxf(1e-4f, (c.etaIOverride > 0.0f) ? c.etaIOverride : c.mediumEta1);
+    auto kind = static_cast<ClosureLobeKind>(lobe.kind);
+    float energy = 0.0f;
+
+    switch (kind) {
+    case ClosureLobeKind::kDiffuseEon:
+    case ClosureLobeKind::kDiffuseTransmission: {
+        float albLum = fmaxf(0.0f, Luminance(lobe.colorA));
+        float atten = 1.0f;
+        auto attenKind = static_cast<LobeAttenKind>(lobe.attenKind);
+        if (attenKind == LobeAttenKind::kDielectricPlastic) {
+            float fMacroO = FresnelDielectric(cosO, eta1, lobe.eta);
+            float specLum = Clamp(Luminance(lobe.colorB), 0.0f, 1.0f);
+            atten = fmaxf(0.0f, 1.0f - specLum * fMacroO);
+        } else if (attenKind == LobeAttenKind::kPrincipledDiel) {
+            float f0Base = DielectricF0(lobe.eta, eta1);
+            float specFac = Clamp(lobe.param1, 0.0f, 1.0f);
+            float specLum = Clamp(Luminance(lobe.colorB), 0.0f, 1.0f);
+            float dF0 = Clamp(specLum * f0Base, 0.0f, 1.0f) * specFac;
+            float fMacroO = dF0 + (specFac - dF0) * SchlickPow5(cosO);
+            atten = fmaxf(0.0f, 1.0f - fMacroO);
+        }
+        energy = lobe.weight * albLum * atten;
+        break;
+    }
+    case ClosureLobeKind::kSubstrateDiffuse: {
+        float albLum = fmaxf(0.0f, Luminance(lobe.colorA));
+        float specLum = Clamp(Luminance(lobe.colorB), 0.0f, 1.0f);
+        float attenO = 1.0f - SchlickPow5(0.5f * cosO);
+        energy = lobe.weight * albLum * fmaxf(0.0f, 1.0f - specLum) * attenO;
+        break;
+    }
+    case ClosureLobeKind::kMicrofacetReflect:
+    case ClosureLobeKind::kDeltaReflect: {
+        auto fKind = static_cast<LobeFresnelKind>(lobe.fresnelKind);
+        if (fKind == LobeFresnelKind::kPerfect) {
+            energy = lobe.weight * fmaxf(0.0f, Luminance(lobe.colorA));
+        } else if (fKind == LobeFresnelKind::kConductor) {
+            Vec3f F = FresnelConductor(cosO, Vec3f(eta1), lobe.colorA, lobe.colorB);
+            if ((lobe.flags & kLobeFlagIridescent) != 0u && c.iridescence > 1e-4f) {
+                Vec3f fIrid = EvalThinFilmConductorRGB(cosO, eta1, c.iridescenceIor, lobe.colorA,
+                                                       lobe.colorB, c.iridescenceThicknessNm);
+                F = Lerp(Clamp(c.iridescence, 0.0f, 1.0f), F, fIrid);
+            }
+            energy = lobe.weight * fmaxf(0.0f, Luminance(F));
+        } else if (fKind == LobeFresnelKind::kDielectric) {
+            float F = FresnelDielectric(cosO, eta1, lobe.eta);
+            float fLum = F;
+            if ((lobe.flags & kLobeFlagIridescent) != 0u && c.iridescence > 1e-4f) {
+                Vec3f fIrid = EvalThinFilmDielectricRGB(cosO, eta1, c.iridescenceIor, lobe.eta,
+                                                        c.iridescenceThicknessNm);
+                fLum = Lerp(Clamp(c.iridescence, 0.0f, 1.0f), F, fmaxf(0.0f, Luminance(fIrid)));
+            }
+            energy = lobe.weight * fmaxf(0.0f, Luminance(lobe.colorA)) * fLum;
+        } else if (fKind == LobeFresnelKind::kSubstrateSchlick) {
+            float specLum = Clamp(Luminance(lobe.colorA), 0.0f, 1.0f);
+            float F = specLum + (1.0f - specLum) * SchlickPow5(cosO);
+            energy = lobe.weight * F;
+        } else if (fKind == LobeFresnelKind::kPrincipledF82) {
+            Vec3f alb = lobe.colorA;
+            Vec3f specCol = lobe.colorB;
+            float m = Clamp(lobe.param0, 0.0f, 1.0f);
+            float specFac = Clamp(lobe.param1, 0.0f, 1.0f);
+            float tintFac = Clamp(lobe.param2, 0.0f, 1.0f);
+            float f0Base = DielectricF0(lobe.eta, eta1);
+            Vec3f dielF0 = Min(specCol * f0Base, Vec3f(1.0f)) * specFac;
+            Vec3f fDiel = dielF0 + (Vec3f(specFac) - dielF0) * SchlickPow5(cosO);
+            Vec3f f82Tint = Lerp(tintFac, Vec3f(1.0f), ClampVec(specCol, 0.0f, 1.0f));
+            Vec3f fMet = FresnelF82(cosO, alb, f82Tint);
+            Vec3f F = Lerp(m, fDiel, fMet);
+            if ((lobe.flags & kLobeFlagIridescent) != 0u && c.iridescence > 1e-4f) {
+                Vec3f fIrid = EvalIridescenceFresnel(
+                    cosO, c.iridescenceIor, c.iridescenceThicknessNm, alb, lobe.eta, eta1, m);
+                F = Lerp(Clamp(c.iridescence, 0.0f, 1.0f), F, fIrid);
+            }
+            energy = lobe.weight * fmaxf(0.0f, Luminance(F));
+        }
+        break;
+    }
+    case ClosureLobeKind::kClearcoat: {
+        float f0Coat = DielectricF0(fmaxf(1.01f, lobe.eta));
+        float Fc = f0Coat + (1.0f - f0Coat) * SchlickPow5(cosO);
+        energy = lobe.weight * Fc;
+        break;
+    }
+    case ClosureLobeKind::kSheenLtc: {
+        float shE = SheenDirectionalAlbedo(cosO, lobe.roughnessU);
+        energy = lobe.weight * fmaxf(0.0f, Luminance(lobe.colorA)) * shE;
+        break;
+    }
+    case ClosureLobeKind::kMicrofacetGlass:
+    case ClosureLobeKind::kDeltaGlass: {
+        bool thinWalled = (lobe.flags & kLobeFlagThinWalled) != 0u;
+        bool entering = (woLocal.z > 0.0f);
+        float etaI = 1.0f;
+        float etaT = lobe.eta;
+        ResolveGlassEtasRgb(c, lobe, thinWalled, entering, &etaI, &etaT);
+        float F = FresnelDielectric(cosO, etaI, etaT);
+        if (thinWalled && F < 1.0f) {
+            F = (2.0f * F) / (1.0f + F);
+        }
+        if ((lobe.flags & kLobeFlagIridescent) != 0u && c.iridescence > 1e-4f) {
+            Vec3f fIrid = EvalGlassThinFilmFresnel(cosO, etaI, etaT, thinWalled, c.iridescence,
+                                                   c.iridescenceIor, c.iridescenceThicknessNm);
+            F = Clamp(Luminance(fIrid), 0.0f, 1.0f);
+        }
+        float reflLum = fmaxf(0.0f, Luminance(lobe.colorA));
+        float transLum = fmaxf(0.0f, Luminance(lobe.colorB));
+        energy = lobe.weight * (F * reflLum + (1.0f - F) * transLum);
+        break;
+    }
+    default: {
+        energy = lobe.weight * fmaxf(0.0f, Luminance(lobe.colorA));
+        break;
+    }
+    }
+
+    if ((lobe.flags & kLobeFlagUnderSheen) != 0u) {
+        if ((c.flags & kClosureFlagHasSheen) != 0u || Luminance(c.sheenColor) > 1e-4f) {
+            float shE = SheenDirectionalAlbedo(cosO, c.sheenRoughness);
+            float shAtten = Clamp(1.0f - MaxComponent(c.sheenColor) * shE, 0.0f, 1.0f);
+            energy *= shAtten;
+        }
+    }
+    if ((lobe.flags & kLobeFlagUnderCoat) != 0u) {
+        float cc = Clamp(c.coatWeight, 0.0f, 1.0f);
+        if (cc > 1e-4f) {
+            float coatIor = fmaxf(1.01f, c.coatIor);
+            float f0Coat = DielectricF0(coatIor);
+            float coatF = cc * (f0Coat + (1.0f - f0Coat) * SchlickPow5(cosO));
+            float coatAtten = fmaxf(0.0f, 1.0f - coatF);
+            Vec3f cCol = Lerp(cc, Vec3f(1.0f), ClampVec(c.coatColor, 0.0f, 1.0f));
+            coatAtten *= fmaxf(0.0f, Luminance(cCol));
+            float coatDarken = Clamp(c.coatDarkening, 0.0f, 1.0f);
+            if (coatDarken > 0.0f) {
+                float fAvgCoat = f0Coat + (1.0f - f0Coat) * (1.0f / 21.0f);
+                float kr = Clamp(1.0f - (1.0f - fAvgCoat) / (coatIor * coatIor), 0.0f, 0.95f);
+                float baseAlb = Clamp(c.coatBaseAlbLum, 0.0f, 1.0f);
+                float darkenS = baseAlb / fmaxf(1e-4f, 1.0f - kr * (1.0f - baseAlb));
+                coatAtten *= Lerp(cc * coatDarken, 1.0f, Clamp(darkenS, 0.0f, 1.0f));
+            }
+            energy *= coatAtten;
+        }
+    }
+
+    return isfinite(energy) ? fmaxf(energy, 1e-4f * lobe.weight) : (1e-4f * lobe.weight);
+}
+
+} // namespace closure_detail
+
+PBRT_HD ClosureRoughnessSplit PartitionClosureByRoughness(const SurfaceClosure& c,
+                                                          const Vec3f& woLocal,
+                                                          float glossyThreshold) {
+    ClosureRoughnessSplit split{};
+    float eRough = 0.0f;
+    float eSharp = 0.0f;
+
+    for (uint8_t i = 0u; i < c.lobeCount && i < kMaxClosureLobes; ++i) {
+        const ClosureLobe& lobe = c.lobes[i];
+        auto kind = static_cast<ClosureLobeKind>(lobe.kind);
+        if (kind == ClosureLobeKind::kNone || kind == ClosureLobeKind::kInterface ||
+            lobe.weight <= 1e-6f || !closure_detail::LobeActiveForWo(lobe, woLocal)) {
+            continue;
+        }
+
+        float eLobe = closure_detail::EstimateLobeDirectionalEnergy(c, lobe, woLocal);
+        uint8_t bit = static_cast<uint8_t>(1u << i);
+        if (ClosureLobeIsRoughReceiver(lobe, glossyThreshold)) {
+            split.roughMask |= bit;
+            split.hasNonDeltaRough = true;
+            eRough += eLobe;
+        } else {
+            split.sharpMask |= bit;
+            if ((lobe.flags & kLobeFlagDelta) == 0u) {
+                split.hasNonDeltaSharp = true;
+            }
+            eSharp += eLobe;
+        }
+    }
+
+    if (split.sharpMask == 0u) {
+        split.pSharp = 0.0f;
+    } else if (split.roughMask == 0u) {
+        split.pSharp = 1.0f;
+    } else {
+        split.pSharp = Clamp(eSharp / fmaxf(1e-6f, eRough + eSharp), 0.10f, 0.90f);
+    }
+    return split;
+}
+
+PBRT_HD void FilterClosureLobesInPlace(SurfaceClosure* c, uint8_t keepBitmask) {
+    if (c == nullptr) return;
+    uint8_t n =
+        (c->lobeCount < kMaxClosureLobes) ? c->lobeCount : static_cast<uint8_t>(kMaxClosureLobes);
+    uint8_t kept = 0u;
+    for (uint8_t i = 0u; i < n; ++i) {
+        if ((keepBitmask & static_cast<uint8_t>(1u << i)) != 0u) {
+            if (kept != i) {
+                c->lobes[kept] = c->lobes[i];
+            }
+            ++kept;
+        }
+    }
+    for (uint8_t i = kept; i < kMaxClosureLobes; ++i) {
+        c->lobes[i] = ClosureLobe{};
+    }
+    c->lobeCount = kept;
 }
 
 PBRT_HD void ApplyClosureRegularization(SurfaceClosure* c, float minRoughness) {
