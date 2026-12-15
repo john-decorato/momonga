@@ -1767,7 +1767,6 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
     const Vec3f wiTrans = Normalize(Vec3f(-0.28f, -0.10f, -0.9548f));
     const Vec3f wiList[3] = {wiRefl, wiSpecPeak, wiTrans};
 
-    // 1. Additive decomposition & FilterClosureLobesInPlace parity across RGB and Spectral4
     const uint32_t splitIds[] = {idPlastic16,      idSubstrate16,    idPrincMixed, idPrincCoat,
                                  idPrincPartTrans, idPrincDiffTrans, idTrans16};
     for (uint32_t matId : splitIds) {
@@ -1874,7 +1873,6 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
         }
     }
 
-    // Verify coat & sheen attenuation are preserved on retained rough lobes after filtering
     {
         SurfaceClosure cCoat = buildMatClosure(idPrincCoat);
         ClosureRoughnessSplit splitCoat = PartitionClosureByRoughness(cCoat, woF, kGlossyThreshold);
@@ -1894,7 +1892,6 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
                     "Compacted rough closure must preserve clearcoat attenuation");
     }
 
-    // 2. Zero guards and nLobes == 1u index-mask enforcement
     {
         SurfaceClosure cMatte = buildMatClosure(idMatte);
         SurfaceClosure cEmpty{};
@@ -1933,7 +1930,6 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
                     "Single-lobe closure must respect non-zero lobeIdxMask bits");
     }
 
-    // 3. Classification invariants
     {
         Vec3f woNormal = Normalize(Vec3f(sqrtf(fmaxf(0.0f, 1.0f - 0.95f * 0.95f)), 0.0f, 0.95f));
         Vec3f woGrazing = Normalize(Vec3f(sqrtf(fmaxf(0.0f, 1.0f - 0.25f * 0.25f)), 0.0f, 0.25f));

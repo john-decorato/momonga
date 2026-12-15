@@ -1719,8 +1719,7 @@ __global__ __launch_bounds__(128, 2) void EvalSppmSpecialHairSssEyePassKernel(
 
         if (isPrimaryAov) {
             if ((cFlags & (kClosureFlagHoldout | kClosureFlagShadowCatcher)) != 0u) continue;
-            if ((hitFlags & kClosureHitFlagDeferredAlpha) != 0u &&
-                !ClosureIsInterfaceSoADev(q, i, cFlags, cLobeCount)) {
+            if ((hitFlags & kClosureHitFlagDeferredAlpha) != 0u) {
                 AddFilmPrimaryAlpha(eyeFilm, pix, 1.0f);
             }
         }
@@ -1871,15 +1870,13 @@ __global__ __launch_bounds__(128, 4) void EmitSppmLayeredAovAndUnlitKernel(
         if ((cFlags & kClosureFlagLayered) == 0u) continue;
 
         uint4 h7 = LoadClosureHeader7(q, i);
-        uint8_t cLobeCount = UnpackClosureLobeCount(h7);
         uint32_t hitFlags = q.hitFlags[i];
         uint32_t pix = q.pixelIdx[i];
         bool isPrimaryAov = (hitFlags & kClosureHitFlagPrimaryAov) != 0u;
 
         if (isPrimaryAov) {
             if ((cFlags & (kClosureFlagHoldout | kClosureFlagShadowCatcher)) != 0u) continue;
-            if ((hitFlags & kClosureHitFlagDeferredAlpha) != 0u &&
-                !ClosureIsInterfaceSoADev(q, i, cFlags, cLobeCount)) {
+            if ((hitFlags & kClosureHitFlagDeferredAlpha) != 0u) {
                 AddFilmPrimaryAlpha(eyeFilm, pix, 1.0f);
             }
         }
@@ -2130,8 +2127,7 @@ __global__ __launch_bounds__(128, 2) void SampleSppmLayeredBounceKernel(
             continue;
         }
         uint8_t cLobeCount = UnpackClosureLobeCount(LoadClosureHeader7(q, i));
-        if ((cFlags & kClosureFlagUnlit) != 0u ||
-            ClosureIsInterfaceSoADev(q, i, cFlags, cLobeCount) || cLobeCount == 0u) {
+        if ((cFlags & kClosureFlagUnlit) != 0u || cLobeCount == 0u) {
             continue;
         }
 
@@ -2585,10 +2581,9 @@ void LaunchEvalSppmStandardEyePass(bool spectral, uint32_t grid, DeviceSceneView
 
 void LaunchEvalSppmSpecialEyePass(bool spectral, uint32_t grid, DeviceSceneView scene,
                                   ClosureQueues::View queues, uint32_t depth, uint32_t iterIdx,
-                                  int maxDepth, float glossyThreshold, RayQueue::View nextRays,
+                                  int maxDepth, RayQueue::View nextRays,
                                   ShadowRayQueue::View shadowQ, FilmBuffer::View eyeFilm,
                                   SppmVisiblePointBuffer::View vp, cudaStream_t stream) {
-    (void)glossyThreshold;
     if (grid == 0u) return;
     DispatchBool(spectral, [&](auto spectralTag) {
         constexpr bool kSpectral = decltype(spectralTag)::value;

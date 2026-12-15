@@ -9843,14 +9843,6 @@ bool TestWaveA5SppmClosureGpuOracle() {
         return static_cast<float>(std::fabs(a - b) / std::max(1e-4, std::fabs(b)));
     };
 
-    // -----------------------------------------------------------------------
-    // Part A: kMaterials kPlastic (roughness=0.16) coat-speckle reduction (momonga-7t9)
-    // -----------------------------------------------------------------------
-    MaskMetrics plSplitCw{};
-    MaskMetrics plUnsplitCw{};
-    MaskMetrics plSplitOx{};
-    MaskMetrics plSplitSpecCw{};
-    MaskMetrics plSplitSpecOx{};
     float partAOxRel = 0.0f;
     float partASpecOxRel = 0.0f;
     {
@@ -9951,9 +9943,6 @@ bool TestWaveA5SppmClosureGpuOracle() {
                     "Part A kPlastic SPPM RGB vs Spectral parity failed");
     }
 
-    // -----------------------------------------------------------------------
-    // Part B: Closed-room mixed standard closures (kPrincipled + kTranslucent + kGlass)
-    // -----------------------------------------------------------------------
     float partBPrinErr = 0.0f;
     float partBTransGain = 0.0f;
     float partBCtrGain = 0.0f;
@@ -9990,7 +9979,6 @@ bool TestWaveA5SppmClosureGpuOracle() {
         constexpr uint32_t kObjTrans = 13u;
         constexpr uint32_t kObjWall = 14u;
 
-        // Closed room
         AddQuadWithObjectId(sc, Point3f(-1.6f, 0.0f, 2.4f), Point3f(1.6f, 0.0f, 2.4f),
                             Point3f(1.6f, 0.0f, -2.2f), Point3f(-1.6f, 0.0f, -2.2f), idPrin,
                             kObjPrinFloor);
@@ -10010,12 +9998,10 @@ bool TestWaveA5SppmClosureGpuOracle() {
                             Point3f(1.6f, 2.2f, 2.4f), Point3f(1.6f, 2.2f, -2.2f), idWall,
                             kObjWall);
 
-        // Main ceiling area light (downward -Y)
         AddQuad(sc, Point3f(-0.75f, 2.18f, -0.35f), Point3f(0.75f, 2.18f, -0.35f),
                 Point3f(0.75f, 2.18f, 0.85f), Point3f(-0.75f, 2.18f, 0.85f), idEmit,
                 Vec3f(14.0f, 13.5f, 13.0f));
 
-        // Left kPrincipled block + glass sphere above floor
         {
             const size_t start = sc.mesh.shading.size();
             AddBox(sc, Point3f(-1.10f, 0.01f, -0.55f), Point3f(-0.30f, 0.45f, 0.15f),
@@ -10027,8 +10013,6 @@ bool TestWaveA5SppmClosureGpuOracle() {
         AddSphereWithObjectId(sc, Point3f(-0.70f, 0.78f, -0.20f), 0.32f, idGlass, kObjGlass, 28,
                               14);
 
-        // Right thin kTranslucent panel backlit through second refractive glass sphere by point
-        // light
         AddQuadWithObjectId(sc, Point3f(0.10f, 0.15f, -0.25f), Point3f(1.25f, 0.15f, -0.25f),
                             Point3f(1.25f, 1.35f, -0.25f), Point3f(0.10f, 1.35f, -0.25f), idTrans,
                             kObjTrans);
@@ -10170,9 +10154,6 @@ bool TestWaveA5SppmClosureGpuOracle() {
                     "Part B RGB vs Spectral parity failed");
     }
 
-    // -----------------------------------------------------------------------
-    // Part C: Special closures in SPPM (kSubsurface, kHair, kLayered)
-    // -----------------------------------------------------------------------
     float partCMaxPtRel = 0.0f;
     float partCMaxOxRel = 0.0f;
     float partCMaxSpecRel = 0.0f;
@@ -10195,7 +10176,6 @@ bool TestWaveA5SppmClosureGpuOracle() {
         const uint32_t kObjLayered = idLayered + 1u;
         constexpr uint32_t kObjWall = 100u;
 
-        // Studio box
         AddQuadWithObjectId(sc, Point3f(-2.0f, 0.0f, 2.8f), Point3f(2.0f, 0.0f, 2.8f),
                             Point3f(2.0f, 0.0f, -1.6f), Point3f(-2.0f, 0.0f, -1.6f), idWall,
                             kObjWall);
@@ -10215,15 +10195,12 @@ bool TestWaveA5SppmClosureGpuOracle() {
                             Point3f(2.0f, 2.2f, 2.8f), Point3f(2.0f, 2.2f, -1.6f), idWall,
                             kObjWall);
 
-        // Broad overhead area light (downward -Y)
         AddQuad(sc, Point3f(-1.3f, 2.18f, -0.6f), Point3f(1.3f, 2.18f, -0.6f),
                 Point3f(1.3f, 2.18f, 1.4f), Point3f(-1.3f, 2.18f, 1.4f), idEmit,
                 Vec3f(9.0f, 8.8f, 8.5f));
 
-        // Left: kSubsurface sphere
         AddSphereWithObjectId(sc, Point3f(-0.85f, 0.42f, 0.0f), 0.38f, idSss, kObjSss, 32, 16);
 
-        // Center: kHair curve bundle
         for (int k = 0; k < 12; ++k) {
             float t = static_cast<float>(k) / 11.0f;
             float x = -0.28f + t * 0.56f;
@@ -10240,7 +10217,6 @@ bool TestWaveA5SppmClosureGpuOracle() {
             sc.curves.push_back(c);
         }
 
-        // Right: kLayered sphere (clearcoat over diffuse bottom)
         AddSphereWithObjectId(sc, Point3f(0.85f, 0.42f, 0.0f), 0.38f, idLayered, kObjLayered, 32,
                               16);
 

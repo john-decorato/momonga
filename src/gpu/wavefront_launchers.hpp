@@ -279,7 +279,7 @@ void LaunchEvalSppmStandardEyePass(bool spectral, uint32_t grid, DeviceSceneView
 
 void LaunchEvalSppmSpecialEyePass(bool spectral, uint32_t grid, DeviceSceneView scene,
                                   ClosureQueues::View queues, uint32_t depth, uint32_t iterIdx,
-                                  int maxDepth, float glossyThreshold, RayQueue::View nextRays,
+                                  int maxDepth, RayQueue::View nextRays,
                                   ShadowRayQueue::View shadowQ, FilmBuffer::View eyeFilm,
                                   SppmVisiblePointBuffer::View vp, cudaStream_t stream);
 

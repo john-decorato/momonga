@@ -1688,8 +1688,8 @@ void WavefrontIntegrator::EnqueueSppmIteration(const SceneResource& scene, const
                 kernels::LaunchEvalSppmSpecialEyePass(
                     settings.enableSpectral, tileGrid, sceneView, closureView,
                     static_cast<uint32_t>(depth), iterIdx, settings.maxDepth,
-                    settings.sppmGlossyThreshold, rayQueues_[next].GetView(),
-                    shadowQueue_.GetView(), eyeFilmView, sppmVp_.GetView(), stream_);
+                    rayQueues_[next].GetView(), shadowQueue_.GetView(), eyeFilmView,
+                    sppmVp_.GetView(), stream_);
             }
         }
 
