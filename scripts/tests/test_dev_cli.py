@@ -112,8 +112,6 @@ class TestCliParsing(unittest.TestCase):
         ns = parser.parse_args(["lint"])
         self.assertEqual(ns.command, "lint")
         self.assertFalse(ns.changed)
-        self.assertFalse(ns.skip_duplication)
-        self.assertFalse(ns.skip_ast_grep)
 
         ns = parser.parse_args(["format"])
         self.assertEqual(ns.command, "format")
@@ -122,9 +120,7 @@ class TestCliParsing(unittest.TestCase):
 
         ns = parser.parse_args(["verify"])
         self.assertEqual(ns.command, "verify")
-        self.assertFalse(ns.fast)
-        self.assertFalse(ns.skip_sanitizer)
-        self.assertFalse(ns.skip_clang_tidy)
+        self.assertFalse(ns.dry_run)
 
         ns = parser.parse_args(["clean-scratch"])
         self.assertEqual(ns.command, "clean-scratch")
@@ -138,6 +134,8 @@ class TestCliParsing(unittest.TestCase):
             ["test", "gpu"],
             ["sanitize", "--tool", "bogus"],
             ["sanitize", "--target", "test_host"],
+            ["verify", "--fast"],
+            ["verify", "--skip-sanitizer"],
             ["clean-scratch", "--dry-run", "--apply"],
         ]
         for argv in invalid_cases:
@@ -264,13 +262,6 @@ class TestDryRunPlans(unittest.TestCase):
         self.assertIn("check_duplication", labels_full)
         self.assertTrue(any(l.startswith("format --check") for l in labels_full))
 
-        steps_skipped = dev.lint_plan(
-            _REPO_ROOT, skip_duplication=True, skip_ast_grep=True, dry_run=True
-        )
-        labels_skipped = [s.label for s in steps_skipped]
-        self.assertNotIn("ast-grep", labels_skipped)
-        self.assertNotIn("check_duplication", labels_skipped)
-
         fmt_apply = dev.format_plan(_REPO_ROOT, check=False, dry_run=True)
         self.assertTrue(fmt_apply)
         self.assertIn("-i", fmt_apply[0].argv)
@@ -280,38 +271,11 @@ class TestDryRunPlans(unittest.TestCase):
         self.assertIn("--dry-run", fmt_check[0].argv)
         self.assertIn("--Werror", fmt_check[0].argv)
 
-    def test_verify_plan_full_vs_fast_and_skip_flags(self) -> None:
-        full_steps = dev.verify_plan(_REPO_ROOT, dry_run=True)
+    def test_verify_plan_is_unconditional(self) -> None:
+        full_steps = dev.verify_plan(_REPO_ROOT)
         self.assertEqual(len(full_steps), 1)
         self.assertEqual(full_steps[0].argv[0], "powershell")
         self.assertTrue(full_steps[0].argv[-1].endswith("verify.ps1"))
-
-        fast_steps = dev.verify_plan(_REPO_ROOT, fast=True, dry_run=True)
-        self.assertTrue(any(s.use_ptxas_watchdog for s in fast_steps))
-        self.assertTrue(any("--check-ptxas" in s.argv and "--require-ptxas" in s.argv for s in fast_steps))
-        self.assertTrue(any(s.label == "verify: clang-tidy" and s.note is not None for s in fast_steps))
-        self.assertTrue(
-            any(s.label == "verify: compute-sanitizer" and s.note is not None for s in fast_steps)
-        )
-        self.assertTrue(any(s.label == "test (host)" for s in fast_steps))
-        self.assertTrue(any(s.label == "test (core)" for s in fast_steps))
-
-        no_san = dev.verify_plan(_REPO_ROOT, skip_sanitizer=True, dry_run=True)
-        self.assertTrue(any(s.label == "verify: clang-tidy" and s.note is None for s in no_san))
-        self.assertTrue(
-            any(s.label == "verify: compute-sanitizer" and s.note is not None for s in no_san)
-        )
-
-        no_tidy = dev.verify_plan(_REPO_ROOT, skip_clang_tidy=True, dry_run=True)
-        self.assertTrue(any(s.label == "verify: clang-tidy" and s.note is not None for s in no_tidy))
-        self.assertTrue(any("memcheck" in s.argv for s in no_tidy))
-        self.assertTrue(any("initcheck" in s.argv for s in no_tidy))
-
-        host_only = dev.verify_plan(_REPO_ROOT, fast=True, targets=["test_host"], dry_run=True)
-        gpu_step = next(s for s in host_only if s.label == "verify: check_gpu_rules")
-        self.assertNotIn("--require-ptxas", gpu_step.argv)
-        self.assertTrue(any(s.label == "test (host)" for s in host_only))
-        self.assertFalse(any(s.label == "test (core)" for s in host_only))
 
     def test_main_dry_run_exit_zero_all_subcommands(self) -> None:
         cases = [
@@ -321,7 +285,6 @@ class TestDryRunPlans(unittest.TestCase):
             ["lint", "--dry-run"],
             ["format", "--check", "--dry-run"],
             ["verify", "--dry-run"],
-            ["verify", "--fast", "--dry-run"],
             ["clean-scratch", "--dry-run"],
         ]
         for argv in cases:
@@ -484,7 +447,7 @@ class TestPowerShellScripts(unittest.TestCase):
         dev_ps1 = str(_REPO_ROOT / "scripts" / "dev.ps1")
 
         ok_proc = subprocess.run(
-            ["powershell", "-ExecutionPolicy", "Bypass", "-File", dev_ps1, "verify", "--fast", "--dry-run"],
+            ["powershell", "-ExecutionPolicy", "Bypass", "-File", dev_ps1, "verify", "--dry-run"],
             cwd=str(_REPO_ROOT),
             capture_output=True,
             text=True,

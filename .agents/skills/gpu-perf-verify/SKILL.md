@@ -11,16 +11,22 @@ description: >-
 
 ## Fast Iteration Order (Before `scripts/verify.ps1`)
 
+Use `powershell -ExecutionPolicy Bypass -File scripts/dev.ps1` so MSVC `vcvars64.bat`, CUDA 13.5 PATH, `ptxas` watchdog, and Python 3.14 are wired automatically:
+
 1. **Host+Device BSDF & Math** (`src/materials/*.cuh`, `src/core/*.cuh`, `src/sampling/*.cuh` — MSVC-only, ~4s):
    ```powershell
-   cmd /c 'call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" > nul && cmake --build build --target test_host'
-   .\build\test_host.exe
+   powershell -ExecutionPolicy Bypass -File scripts/dev.ps1 test host --build
    ```
 2. **CUDA Kernels & GPU Oracles** (`src/gpu/*.cu`, `src/accel/*.cu`, `tests/test_gpu_*.cpp`):
    ```powershell
-   cmd /c 'set "PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5\bin;%PATH%" && call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat" > nul && cmake --build build --target momonga test_core > build\build.log 2>&1'
-   C:\Users\jd537\AppData\Local\Python\bin\python.exe scripts/check_gpu_rules.py --root . --check-ptxas build/build.log --check-warnings build/build.log --require-ptxas --ptxas-exe build/momonga.exe
-   .\build\test_core.exe
+   powershell -ExecutionPolicy Bypass -File scripts/dev.ps1 build --target momonga
+   powershell -ExecutionPolicy Bypass -File scripts/dev.ps1 test core --build
+   powershell -ExecutionPolicy Bypass -File scripts/dev.ps1 lint --changed
+   ```
+   For targeted sanitizer runs on a single new GPU kernel/test before full `verify.ps1`:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/dev.ps1 sanitize --tool memcheck --filter <TestName>
+   powershell -ExecutionPolicy Bypass -File scripts/dev.ps1 sanitize --tool initcheck --filter <TestName>
    ```
 3. **Visual Diff**: After shading/material/camera/integrator edits, run a quick `verify-momonga` render + diff heatmap before the full sanitizer pass.
 4. **Benchmarks**: After touching `wavefront_integrator.cpp`, `wavefront_queues.cuh`, or `__launch_bounds__`, compare `cornell` and `materials` (`800x600`, `64 spp`) via `scripts/tools/gpu_profiler.py bench --trials 3 --compare <baseline.json> --max-regression-pct 10 --out <out.json>`. Never act on a single-trial regression under desktop GPU boost jitter without checking 3-trial median and spread.

@@ -499,8 +499,6 @@ def lint_plan(
     root: Path,
     *,
     changed: bool = False,
-    skip_duplication: bool = False,
-    skip_ast_grep: bool = False,
     dry_run: bool = False,
     base_ref: str = "HEAD",
 ) -> list[PlannedCommand]:
@@ -550,145 +548,36 @@ def lint_plan(
         )
     )
 
-    if not skip_ast_grep:
-        if changed_files is not None and not changed_files:
+    if changed_files is not None and not changed_files:
+        steps.append(
+            PlannedCommand(
+                label="ast-grep (--changed)",
+                note="0 changed C++/CUDA files under src/ or tests/ (skipped)",
+            )
+        )
+    else:
+        ast_grep = _tool_or_placeholder(find_ast_grep(), "ast-grep", dry_run)
+        if changed_files is not None:
+            rel_targets = [p.resolve().relative_to(root.resolve()).as_posix() for p in changed_files]
             steps.append(
                 PlannedCommand(
                     label="ast-grep (--changed)",
-                    note="0 changed C++/CUDA files under src/ or tests/ (skipped)",
+                    argv=(ast_grep, "scan", "--report-style", "short", *rel_targets),
+                    cwd=root,
                 )
             )
         else:
-            ast_grep = _tool_or_placeholder(find_ast_grep(), "ast-grep", dry_run)
-            if changed_files is not None:
-                rel_targets = [p.resolve().relative_to(root.resolve()).as_posix() for p in changed_files]
-                steps.append(
-                    PlannedCommand(
-                        label="ast-grep (--changed)",
-                        argv=(ast_grep, "scan", "--report-style", "short", *rel_targets),
-                        cwd=root,
-                    )
+            steps.append(
+                PlannedCommand(
+                    label="ast-grep",
+                    argv=(ast_grep, "scan", "--report-style", "short", str(root / "src"), str(root / "tests")),
+                    cwd=root,
                 )
-            else:
-                steps.append(
-                    PlannedCommand(
-                        label="ast-grep",
-                        argv=(ast_grep, "scan", "--report-style", "short", str(root / "src"), str(root / "tests")),
-                        cwd=root,
-                    )
-                )
-
-    if not skip_duplication:
-        steps.append(
-            PlannedCommand(
-                label="check_duplication",
-                argv=(
-                    python_exe,
-                    str(root / "scripts" / "check_duplication.py"),
-                    "--root",
-                    str(root),
-                    "--fail-on-clones",
-                ),
-                cwd=root,
             )
-        )
 
-    steps.extend(format_plan(root, changed=changed, check=True, dry_run=dry_run, base_ref=base_ref))
-    return steps
-
-
-def verify_plan(
-    root: Path,
-    *,
-    fast: bool = False,
-    skip_sanitizer: bool = False,
-    skip_clang_tidy: bool = False,
-    targets: Sequence[str] | None = None,
-    preset: str | None = None,
-    dry_run: bool = False,
-) -> list[PlannedCommand]:
-    effective_skip_sanitizer = fast or skip_sanitizer
-    effective_skip_tidy = fast or skip_clang_tidy
-    target_list = list(targets) if targets else []
-    has_custom_targets = bool(target_list) and set(target_list) != {"all"}
-
-    if not effective_skip_sanitizer and not effective_skip_tidy and not has_custom_targets:
-        verify_ps1 = root / "scripts" / "verify.ps1"
-        return [
-            PlannedCommand(
-                label="verify (full scripts/verify.ps1)",
-                argv=("powershell", "-ExecutionPolicy", "Bypass", "-File", str(verify_ps1)),
-                cwd=root,
-            )
-        ]
-
-    # scripts/verify.ps1 is strictly unconditional per scripts/check_gpu_rules.py (anti-gate-skirting).
-    # Inner-loop fast/partial verification composes the matching stages directly in dev.py.
-    chosen_preset = preset or default_preset()
-    build_dir = resolve_build_dir(root, chosen_preset)
-    build_log = build_dir / "build.log"
-    python_exe = _toolchain.find_python()
-    steps: list[PlannedCommand] = [
-        PlannedCommand(
-            label="verify (inner-loop notice)",
-            note=(
-                "running inner-loop subset via dev.py (scripts/verify.ps1 stays unconditional "
-                "per check_gpu_rules.py; run full scripts/verify.ps1 before completion)"
-            ),
-        )
-    ]
-
-    if has_custom_targets:
-        steps.extend(build_plan(root, targets=target_list, preset=chosen_preset, configure=True))
-    else:
-        steps.extend(build_plan(root, target="all", preset=chosen_preset, configure=True))
-
-    gpu_rules_argv: list[str] = [
-        python_exe,
-        str(root / "scripts" / "check_gpu_rules.py"),
-        "--root",
-        str(root),
-        "--check-ptxas",
-        str(build_log),
-        "--check-warnings",
-        str(build_log),
-    ]
-    want_momonga = not has_custom_targets or "momonga" in target_list
-    want_test_core = not has_custom_targets or "test_core" in target_list
-    want_test_host = not has_custom_targets or "test_host" in target_list
-
-    if want_momonga or want_test_core:
-        gpu_rules_argv.append("--require-ptxas")
-        if want_momonga:
-            gpu_rules_argv.extend(["--ptxas-exe", str(build_dir / _exe_name("momonga"))])
-        if want_test_core:
-            gpu_rules_argv.extend(["--ptxas-exe", str(build_dir / _exe_name("test_core"))])
-
-    steps.append(PlannedCommand(label="verify: check_gpu_rules", argv=tuple(gpu_rules_argv), cwd=root))
     steps.append(
         PlannedCommand(
-            label="verify: audit_test_signal",
-            argv=(
-                python_exe,
-                str(root / "scripts" / "audit_test_signal.py"),
-                "--root",
-                str(root),
-                "--fail-on-hazards",
-            ),
-            cwd=root,
-        )
-    )
-    ast_grep = _tool_or_placeholder(find_ast_grep(), "ast-grep", dry_run)
-    steps.append(
-        PlannedCommand(
-            label="verify: ast-grep",
-            argv=(ast_grep, "scan", "--report-style", "short", str(root / "src"), str(root / "tests")),
-            cwd=root,
-        )
-    )
-    steps.append(
-        PlannedCommand(
-            label="verify: check_duplication",
+            label="check_duplication",
             argv=(
                 python_exe,
                 str(root / "scripts" / "check_duplication.py"),
@@ -699,39 +588,20 @@ def verify_plan(
             cwd=root,
         )
     )
-    steps.extend(format_plan(root, changed=False, check=True, dry_run=dry_run))
 
-    if effective_skip_tidy:
-        steps.append(PlannedCommand(label="verify: clang-tidy", note="skipped (--fast / --skip-clang-tidy)"))
-    else:
-        steps.append(
-            PlannedCommand(
-                label="verify: clang-tidy",
-                argv=(python_exe, str(root / "scripts" / "run_clang_tidy.py"), "--root", str(root)),
-                cwd=root,
-            )
-        )
-
-    if want_test_host:
-        steps.extend(test_plan(root, suite="host", preset=chosen_preset))
-    if want_test_core:
-        steps.extend(test_plan(root, suite="core", preset=chosen_preset))
-
-    if effective_skip_sanitizer:
-        steps.append(PlannedCommand(label="verify: compute-sanitizer", note="skipped (--fast / --skip-sanitizer)"))
-    elif want_test_core:
-        for san_tool in ("memcheck", "initcheck"):
-            san_steps, _ = sanitize_plan(
-                root,
-                tool=san_tool,
-                target="test_core",
-                sanitizer_suite=True,
-                preset=chosen_preset,
-                dry_run=dry_run,
-            )
-            steps.extend(san_steps)
-
+    steps.extend(format_plan(root, changed=changed, check=True, dry_run=dry_run, base_ref=base_ref))
     return steps
+
+
+def verify_plan(root: Path) -> list[PlannedCommand]:
+    verify_ps1 = root / "scripts" / "verify.ps1"
+    return [
+        PlannedCommand(
+            label="verify (scripts/verify.ps1)",
+            argv=("powershell", "-ExecutionPolicy", "Bypass", "-File", str(verify_ps1)),
+            cwd=root,
+        )
+    ]
 
 
 def collect_scratch_candidates(root: Path) -> list[Path]:
@@ -916,8 +786,6 @@ def cmd_lint(args: argparse.Namespace) -> int:
         steps = lint_plan(
             root,
             changed=args.changed,
-            skip_duplication=args.skip_duplication,
-            skip_ast_grep=args.skip_ast_grep,
             dry_run=args.dry_run,
             base_ref=args.base,
         )
@@ -969,38 +837,11 @@ def cmd_format(args: argparse.Namespace) -> int:
 
 def cmd_verify(args: argparse.Namespace) -> int:
     root: Path = args.root.resolve()
-    try:
-        steps = verify_plan(
-            root,
-            fast=args.fast,
-            skip_sanitizer=args.skip_sanitizer,
-            skip_clang_tidy=args.skip_clang_tidy,
-            targets=args.target,
-            preset=args.preset,
-            dry_run=args.dry_run,
-        )
-    except (ValueError, RuntimeError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
-
+    steps = verify_plan(root)
     if args.dry_run:
         _print_plan(steps)
         return 0
-
-    for step in steps:
-        if step.note:
-            print(f"[info] {step.label}: {step.note}")
-            continue
-        if step.use_ptxas_watchdog:
-            _ensure_worktree_setup(root, dry_run=False)
-            rc = _run_build_step(step)
-        elif step.label.startswith("sanitize (") and "test_core" in step.label:
-            rc = _execute_sanitized_test_core(step)
-        else:
-            rc = _execute_argv_step(step)
-        if rc != 0:
-            return rc
-    return 0
+    return _execute_argv_step(steps[0])
 
 
 def cmd_clean_scratch(args: argparse.Namespace) -> int:
@@ -1086,8 +927,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_lint = sub.add_parser("lint", help="Run GPU lint, test signal audit, ast-grep, duplication, and format checks.")
     p_lint.add_argument("--changed", action="store_true", help="Scope file-based checks to changed C++/CUDA files.")
     p_lint.add_argument("--base", default="HEAD", help="Git ref used with --changed (default: HEAD).")
-    p_lint.add_argument("--skip-duplication", action="store_true", help="Skip check_duplication.py.")
-    p_lint.add_argument("--skip-ast-grep", action="store_true", help="Skip ast-grep scan.")
     p_lint.add_argument("--dry-run", action="store_true", help="Print commands without executing.")
     p_lint.set_defaults(func=cmd_lint)
 
@@ -1098,26 +937,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_fmt.add_argument("--dry-run", action="store_true", help="Print commands without executing.")
     p_fmt.set_defaults(func=cmd_format)
 
-    p_ver = sub.add_parser(
-        "verify",
-        help="Run full scripts/verify.ps1 or fast inner-loop verification steps.",
-    )
-    p_ver.add_argument(
-        "--fast",
-        action="store_true",
-        help="Inner-loop mode (implies --skip-sanitizer and --skip-clang-tidy).",
-    )
-    p_ver.add_argument("--skip-sanitizer", action="store_true", help="Skip CUDA compute-sanitizer checks.")
-    p_ver.add_argument("--skip-clang-tidy", action="store_true", help="Skip parallel clang-tidy checks.")
-    p_ver.add_argument(
-        "--target",
-        action="append",
-        choices=BUILD_TARGETS,
-        default=None,
-        help="Optional build target(s) for inner-loop verification.",
-    )
-    p_ver.add_argument("--preset", default=default_preset(), help="CMake preset for inner-loop verification.")
-    p_ver.add_argument("--dry-run", action="store_true", help="Print commands without executing.")
+    p_ver = sub.add_parser("verify", help="Run the unconditional full scripts/verify.ps1 completion gate.")
+    p_ver.add_argument("--dry-run", action="store_true", help="Print command without executing.")
     p_ver.set_defaults(func=cmd_verify)
 
     p_clean = sub.add_parser(
