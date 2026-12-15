@@ -29,6 +29,12 @@ __global__ __launch_bounds__(1, 1) void ResetBounceQueuesKernel(BounceQueueCount
     counters.rayCursors[0] = 0u;
     counters.rayCursors[1] = 0u;
     counters.rayCursors[2] = 0u;
+    if (counters.closureStdCount != nullptr) {
+        counters.closureStdCount[kClosureCounterTotal] = 0u;
+        counters.closureStdCount[kClosureCounterBucketMask] = 0u;
+        counters.closureStdCount[kClosureCounterMatteEnd] = 0u;
+        counters.closureStdCount[kClosureCounterGlossyEnd] = 0u;
+    }
 }
 
 __global__ __launch_bounds__(1, 1) void ResetSssStepKernel(uint32_t* sssWalkCount,

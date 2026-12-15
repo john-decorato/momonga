@@ -18,8 +18,18 @@ static_assert(alignof(SurfaceClosure) == 16u, "SurfaceClosure must be 16-byte al
 
 __global__ __launch_bounds__(1, 1) void ResetClosureQueuesKernel(uint32_t* standardCount,
                                                                  uint32_t* specialCount) {
-    if (standardCount != nullptr) *standardCount = 0u;
-    if (specialCount != nullptr) *specialCount = 0u;
+    if (standardCount != nullptr) {
+        standardCount[kClosureCounterTotal] = 0u;
+        standardCount[kClosureCounterBucketMask] = 0u;
+        standardCount[kClosureCounterMatteEnd] = 0u;
+        standardCount[kClosureCounterGlossyEnd] = 0u;
+    }
+    if (specialCount != nullptr) {
+        specialCount[kClosureCounterTotal] = 0u;
+        specialCount[kClosureCounterBucketMask] = 0u;
+        specialCount[kClosureCounterMatteEnd] = 0u;
+        specialCount[kClosureCounterGlossyEnd] = 0u;
+    }
 }
 
 PBRT_HD uint32_t PackClosureHitFlags(uint32_t matIdFlags, bool hasLayeredBotExt = false) {
@@ -33,21 +43,50 @@ PBRT_HD uint32_t PackClosureHitFlags(uint32_t matIdFlags, bool hasLayeredBotExt 
     return flags;
 }
 
-PBRT_D void StoreClosureCompactDev(SurfaceClosure* __restrict__ dst, const SurfaceClosure& src) {
-    const uint4* srcVec = reinterpret_cast<const uint4*>(&src);
-    uint4* dstVec = reinterpret_cast<uint4*>(dst);
+PBRT_D uint32_t WarpAtomicIncByPtr(uint32_t* counter) {
 #if defined(__CUDA_ARCH__)
-#pragma unroll
+    uint32_t active = __activemask();
+    uint32_t mask = __match_any_sync(active, reinterpret_cast<uintptr_t>(counter));
+    uint32_t laneId = 0u;
+    asm("mov.u32 %0, %%laneid;" : "=r"(laneId));
+    uint32_t activeCount = static_cast<uint32_t>(__popc(mask));
+    uint32_t leader = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
+    uint32_t base = 0u;
+    if (laneId == leader) {
+        base = atomicAdd(counter, activeCount);
+    }
+    base = __shfl_sync(mask, base, static_cast<int>(leader));
+    uint32_t prefix = static_cast<uint32_t>(__popc(mask & ((1u << laneId) - 1u)));
+    return base + prefix;
+#else
+    (void)counter;
+    return 0u;
 #endif
-    for (uint32_t k = 0u; k < 9u; ++k) {
-        dstVec[k] = srcVec[k];
-    }
-    uint32_t nLobes = (src.lobeCount < kMaxClosureLobes) ? static_cast<uint32_t>(src.lobeCount)
-                                                         : kMaxClosureLobes;
-    uint32_t lobeVecs = nLobes * 4u;
-    for (uint32_t k = 0u; k < lobeVecs; ++k) {
-        dstVec[9u + k] = srcVec[9u + k];
-    }
+}
+
+PBRT_D void StoreClosureEmissionSoARaw(uint4* __restrict__ closureVecs, uint32_t capacity,
+                                       uint32_t slot, const Vec3f& emit) {
+#if defined(__CUDA_ARCH__)
+    closureVecs[8u * static_cast<size_t>(capacity) + slot] =
+        make_uint4(__float_as_uint(emit.x), __float_as_uint(emit.y), __float_as_uint(emit.z), 0u);
+#else
+    (void)closureVecs;
+    (void)capacity;
+    (void)slot;
+    (void)emit;
+#endif
+}
+
+PBRT_D_NOINLINE void ApplyClosureRegularizationSoARawDev(uint4* __restrict__ closureVecs,
+                                                         uint32_t capacity, uint32_t slot,
+                                                         float minRoughness) {
+    ClosureQueue::View tmpQ{};
+    tmpQ.closureVecs = closureVecs;
+    tmpQ.capacity = capacity;
+    SurfaceClosure c{};
+    LoadClosureSoADev(tmpQ, slot, &c);
+    ApplyClosureRegularization(&c, minRoughness);
+    StoreClosureSoADev(tmpQ, slot, c);
 }
 
 PBRT_D void CopyClosureHitPassthroughDev(const ClosureQueue::View& dstQ, uint32_t dst,
@@ -159,25 +198,27 @@ PBRT_D_NOINLINE void EvalLayeredClosureDev(const DeviceSceneView& scene,
                             : Clamp(botMat.metallic, 0.0f, 1.0f);
         c.emission = ComputeSurfaceEmissionColorDev(scene, topMat, topExtPtr, procEmit, uv, uvGrad);
     } else {
-        c.emission = ComputeSurfaceEmissionColorDev(scene, botMat, botHasExt ? &botExt : nullptr,
-                                                    procEmit, uv, uvGrad);
+        c.emission = ((botMat.flags & kMatFlagUnlit) != 0u)
+                         ? botMat.albedo
+                         : ComputeSurfaceEmissionColorDev(
+                               scene, botMat, botHasExt ? &botExt : nullptr, procEmit, uv, uvGrad);
     }
 
     uint32_t nsOct = EncodeOctUnit(ns);
     if (c.tier == ClosureTier::kStandard) {
-        if (out.standard.closures == nullptr || out.standard.count == nullptr) return;
-        uint32_t dst = WarpAtomicInc(out.standard.count);
+        if (out.standard.closureVecs == nullptr || out.standard.count == nullptr) return;
+        uint32_t dst = WarpAtomicIncByPtr(out.standard.count);
         if (dst >= out.standard.capacity) return;
-        StoreClosureCompactDev(&out.standard.closures[dst], c);
+        StoreClosureSoADev(out.standard, dst, c);
         CopyClosureHitPassthroughDev(out.standard, dst, q, i, depth, nsOct, dpduOct,
                                      PackClosureHitFlags(matIdFlags, false));
         return;
     }
 
-    if (out.special.closures == nullptr || out.special.count == nullptr) return;
-    uint32_t dst = WarpAtomicInc(out.special.count);
+    if (out.special.closureVecs == nullptr || out.special.count == nullptr) return;
+    uint32_t dst = WarpAtomicIncByPtr(out.special.count);
     if (dst >= out.special.capacity) return;
-    StoreClosureCompactDev(&out.special.closures[dst], c);
+    StoreClosureSoADev(out.special, dst, c);
     bool writeBotExt = isLayeredClosure && botHasExt && (out.layeredBotExt != nullptr);
     if (isLayeredClosure && out.layeredBotMat != nullptr) {
         out.layeredBotMat[dst] = botMat;
@@ -189,8 +230,280 @@ PBRT_D_NOINLINE void EvalLayeredClosureDev(const DeviceSceneView& scene,
                                  PackClosureHitFlags(matIdFlags, writeBotExt));
 }
 
+struct ComplexEvalQueueView {
+    const uint32_t* ngOct = nullptr;
+    const uint32_t* nsOct = nullptr;
+    const uint32_t* dpduOct = nullptr;
+    const float* uvX = nullptr;
+    const float* uvY = nullptr;
+    const float4* uvGrad = nullptr;
+    const float* coneFootprint = nullptr;
+    const uint32_t* vcolPacked = nullptr;
+    const GpuResolvedProcMat* procResolved = nullptr;
+    const uint32_t* pathState = nullptr;
+};
+
+__device__ __forceinline__ ComplexEvalQueueView
+MakeComplexEvalQueueView(const MaterialEvalQueue::View& q) {
+    return ComplexEvalQueueView{q.ngOct,        q.nsOct,    q.dpduOct,       q.uvX,
+                                q.uvY,          q.uvGrad,   q.coneFootprint, q.vcolPacked,
+                                q.procResolved, q.pathState};
+}
+
+PBRT_D_NOINLINE void
+EvalStandardClosureComplexDev(TexLookupView tv, const GpuMaterial* materials,
+                              const GpuMaterialExt* materialExt, ComplexEvalQueueView qv,
+                              uint4* __restrict__ dstVecs, uint32_t dstCap, uint32_t dstSlot,
+                              uint32_t i, uint32_t matId, uint32_t matIdFlags, float mediumEta1,
+                              uint32_t bounceCtrl, uint32_t* nsOctOut, uint32_t* dpduOctOut) {
+    Normal3f ng = DecodeOctNormal(qv.ngOct[i]);
+    Normal3f ns = DecodeOctNormal(qv.nsOct[i]);
+    bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
+    uint32_t dpduOct = hasTangent ? qv.dpduOct[i] : 0u;
+    Vec2f uv(qv.uvX[i], qv.uvY[i]);
+
+    GpuMaterial mat = materials[matId];
+    const GpuMaterialExt* matExtPtr = LookupMaterialExtPtr(materialExt, mat.flags, matId);
+    GpuMaterialExt matExtLoc{};
+    GpuMaterialExt* matExtMut = nullptr;
+    if (matExtPtr != nullptr) {
+        matExtLoc = *matExtPtr;
+        matExtMut = &matExtLoc;
+    }
+
+    float4 uvGrad = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (tv.textureCount > 0u) {
+        if (qv.uvGrad != nullptr) {
+            uvGrad = qv.uvGrad[i];
+        } else {
+            float fp = (qv.coneFootprint != nullptr) ? qv.coneFootprint[i] : 0.0f;
+            uvGrad = MakeIsoUvGrad(fp);
+        }
+        float toksvigVar = 0.0f;
+        bool hasBump = (mat.normalTexId >= 0 || mat.bumpTexId >= 0 ||
+                        (matExtPtr != nullptr && matExtPtr->coatNormalTexId >= 0));
+        if (hasBump) {
+            toksvigVar = ApplySurfaceNormalAndBumpView(tv, mat, matExtPtr, matIdFlags, uv, uvGrad,
+                                                       ng, dpduOct, &ns);
+        }
+        if (mat.albedoTexId >= 0 && static_cast<uint32_t>(mat.albedoTexId) < tv.textureCount) {
+            float4 texel = SampleTexGradViewDev(tv, mat.albedoTexId, uv.x, uv.y, uvGrad);
+            Vec3f texCol(texel.x, texel.y, texel.z);
+            mat.albedo *= texCol;
+            if (static_cast<MaterialType>(mat.type) == MaterialType::kTranslucent) {
+                mat.k *= texCol;
+            }
+        }
+        if (mat.roughMetalTexId >= 0 &&
+            static_cast<uint32_t>(mat.roughMetalTexId) < tv.textureCount) {
+            float4 rm = SampleTexGradViewDev(tv, mat.roughMetalTexId, uv.x, uv.y, uvGrad);
+            if (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte) {
+                mat.roughness = Clamp(mat.roughness * rm.y, 0.0f, 1.0f);
+                mat.roughnessV = mat.roughness;
+            } else if ((mat.flags & kMatFlagAnisoRoughTex) != 0u) {
+                mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
+                mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.x);
+            } else {
+                mat.roughness = fmaxf(0.02f, mat.roughness * rm.y);
+                mat.roughnessV = fmaxf(0.02f, mat.roughnessV * rm.y);
+                mat.metallic = Clamp(mat.metallic * rm.z, 0.0f, 1.0f);
+            }
+        }
+        if (mat.specularTexId >= 0 && static_cast<uint32_t>(mat.specularTexId) < tv.textureCount) {
+            float4 texel = SampleTexGradViewDev(tv, mat.specularTexId, uv.x, uv.y, uvGrad);
+            Vec3f specCol(texel.x, texel.y, texel.z);
+            mat.specular *= specCol;
+            if (static_cast<MaterialType>(mat.type) == MaterialType::kMirror) {
+                mat.albedo *= specCol;
+            }
+        }
+        if (matExtPtr != nullptr) {
+            ApplyMaterialExtTexturesView(tv, matExtPtr, uv, uvGrad, ns, &mat,
+                                         hasTangent ? &dpduOct : nullptr, matExtMut);
+        }
+        if (toksvigVar > 0.0f) {
+            ApplyToksvigRoughness(toksvigVar, &mat);
+        }
+    }
+
+    Vec3f procEmit(-1.0f, -1.0f, -1.0f);
+    if (qv.procResolved != nullptr && (mat.flags & kMatFlagProcedural) != 0u) {
+        const GpuResolvedProcMat rp = qv.procResolved[i];
+        ApplyResolvedProcMatDev(rp, &mat, &procEmit);
+        if (static_cast<MaterialType>(mat.type) == MaterialType::kMirror &&
+            (rp.channelMask & (1u << 0u)) != 0u) {
+            mat.specular = (rp.albedoReplace != 0u) ? rp.albedo : (mat.specular * rp.albedo);
+        }
+    }
+    if (qv.vcolPacked != nullptr) {
+        uint32_t vp = qv.vcolPacked[i];
+        if (vp != 0xFFFFFFFFu) {
+            Vec3f vc(static_cast<float>(vp & 0xFFu) * (1.0f / 255.0f),
+                     static_cast<float>((vp >> 8u) & 0xFFu) * (1.0f / 255.0f),
+                     static_cast<float>((vp >> 16u) & 0xFFu) * (1.0f / 255.0f));
+            mat.albedo *= vc;
+            if (static_cast<MaterialType>(mat.type) == MaterialType::kTranslucent) {
+                mat.k *= vc;
+            }
+        }
+    }
+
+    ClosureBuildParams bp{};
+    bp.mediumEta1 = mediumEta1;
+    bp.matId = matId;
+    bp.materials = materials;
+    bp.materialExt = materialExt;
+    bp.materialCount = 0xFFFFFFFFu;
+    BuildClosureIntoSoA<false>(dstVecs, dstCap, dstSlot, mat, matExtMut, bp);
+
+    Vec3f emit = ((mat.flags & kMatFlagUnlit) != 0u)
+                     ? mat.albedo
+                     : ComputeSurfaceEmissionColorViewDev(tv, mat, matExtMut, procEmit, uv, uvGrad);
+    StoreClosureEmissionSoARaw(dstVecs, dstCap, dstSlot, emit);
+
+    if (qv.pathState != nullptr && IsPathRegularizationEnabled(bounceCtrl) &&
+        PathHasNonSpecular(qv.pathState[i])) {
+        ApplyClosureRegularizationSoARawDev(dstVecs, dstCap, dstSlot, kPathRegularizeMinRoughness);
+    }
+    *nsOctOut = EncodeOctUnit(ns);
+    *dpduOctOut = dpduOct;
+}
+
+__device__ __forceinline__ uint32_t EvalOneStandardItemDev(
+    const DeviceSceneView& scene, const MaterialEvalQueue::View& q, uint32_t src,
+    const ClosureQueue::View& dstQ, uint32_t dst, uint32_t depth, uint32_t bounceCtrl) {
+    uint32_t matIdFlags = q.matIdFlags[src];
+    uint32_t matId = matIdFlags & kMatIdMask;
+    MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, src};
+    uint32_t topMedMatId = LoadTopDielectricMatIdRef(medRef, scene.materials);
+    float mediumEta1 = ResolveIncidentEtaFast(topMedMatId, scene.materials);
+
+    const GpuMaterial& matRef = scene.materials[matId];
+    bool hasVcol = (q.vcolPacked != nullptr && q.vcolPacked[src] != 0xFFFFFFFFu);
+    bool simpleStandard = (scene.textureCount == 0u) && (q.procResolved == nullptr) && !hasVcol &&
+                          ((matRef.flags & (kMatFlagHasExt | kMatFlagProcedural)) == 0u);
+    uint32_t nsOct = q.nsOct[src];
+    uint32_t dpduOct = ((matIdFlags & kMatFlagHasTangent) != 0u) ? q.dpduOct[src] : 0u;
+    uint32_t bucketBits = kClosureBucketAll | kClosureBucketUnpartitioned;
+    if (simpleStandard) {
+        ClosureBuildParams bp{};
+        bp.mediumEta1 = mediumEta1;
+        bp.matId = matId;
+        BuildClosureIntoSoA<false>(dstQ.closureVecs, dstQ.capacity, dst, matRef, nullptr, bp);
+        if (q.pathState != nullptr && IsPathRegularizationEnabled(bounceCtrl) &&
+            PathHasNonSpecular(q.pathState[src])) {
+            ApplyClosureRegularizationSoARawDev(dstQ.closureVecs, dstQ.capacity, dst,
+                                                kPathRegularizeMinRoughness);
+        }
+        bool hasComplexFlags =
+            ((matRef.flags & (kMatFlagUnlit | kMatFlagHoldout | kMatFlagShadowCatcher)) != 0u) ||
+            (matRef.clearcoat > 1e-4f) || (Luminance(matRef.sheenColor) > 1e-4f) ||
+            (matRef.iridescence > 1e-4f);
+        auto mType = static_cast<MaterialType>(matRef.type);
+        if (!hasComplexFlags && mType == MaterialType::kMatte) {
+            bucketBits = kClosureBucketDiffuse;
+        } else if (!hasComplexFlags &&
+                   (mType == MaterialType::kMirror || mType == MaterialType::kMetal ||
+                    mType == MaterialType::kPlastic)) {
+            bucketBits = kClosureBucketGlossy;
+        } else if (!hasComplexFlags && mType == MaterialType::kGlass) {
+            bucketBits = kClosureBucketGlass;
+        } else {
+            bucketBits = kClosureBucketGeneral | kClosureBucketUnpartitioned;
+        }
+    } else {
+        EvalStandardClosureComplexDev(MakeTexLookupView(scene), scene.materials, scene.materialExt,
+                                      MakeComplexEvalQueueView(q), dstQ.closureVecs, dstQ.capacity,
+                                      dst, src, matId, matIdFlags, mediumEta1, bounceCtrl, &nsOct,
+                                      &dpduOct);
+    }
+    CopyClosureHitPassthroughDev(dstQ, dst, q, src, depth, nsOct, dpduOct,
+                                 PackClosureHitFlags(matIdFlags, false));
+    return bucketBits;
+}
+
+__global__ __launch_bounds__(128, 3) void EvalStandardClosuresBatchKernel(
+    DeviceSceneView scene, MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
+    MaterialEvalQueue::View glassMirrorQ, ClosureQueue::View outStandard, uint32_t* outSpecialCount,
+    uint32_t depth, uint32_t bounceCtrl) {
+    auto clampedCount = [](const MaterialEvalQueue::View& mq) -> uint32_t {
+        if (mq.count == nullptr) return 0u;
+        uint32_t r = *mq.count;
+        return (r < mq.capacity) ? r : mq.capacity;
+    };
+    uint32_t n0 = clampedCount(matteQ);
+    uint32_t n1 = clampedCount(glossyQ);
+    uint32_t n2 = clampedCount(glassMirrorQ);
+    uint32_t total = n0 + n1 + n2;
+    uint32_t outCount = (total < outStandard.capacity) ? total : outStandard.capacity;
+    uint32_t n01 = n0 + n1;
+
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        if (outStandard.count != nullptr) {
+            outStandard.count[kClosureCounterTotal] = outCount;
+            outStandard.count[kClosureCounterMatteEnd] = (n0 < outCount) ? n0 : outCount;
+            outStandard.count[kClosureCounterGlossyEnd] = (n01 < outCount) ? n01 : outCount;
+        }
+        if (outSpecialCount != nullptr) *outSpecialCount = 0u;
+    }
+    if (outCount == 0u || scene.materials == nullptr || outStandard.closureVecs == nullptr) return;
+
+    __shared__ uint32_t sBucketMask;
+    if (threadIdx.x == 0u) sBucketMask = 0u;
+    __syncthreads();
+
+    uint32_t myBits = 0u;
+    uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t dst = blockIdx.x * blockDim.x + threadIdx.x; dst < outCount; dst += stride) {
+        if (dst < n0) {
+            myBits |=
+                EvalOneStandardItemDev(scene, matteQ, dst, outStandard, dst, depth, bounceCtrl);
+        } else if (dst < n01) {
+            myBits |= EvalOneStandardItemDev(scene, glossyQ, dst - n0, outStandard, dst, depth,
+                                             bounceCtrl);
+        } else {
+            myBits |= EvalOneStandardItemDev(scene, glassMirrorQ, dst - n01, outStandard, dst,
+                                             depth, bounceCtrl);
+        }
+    }
+    if (myBits != 0u) {
+        atomicOr(&sBucketMask, myBits);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0u && sBucketMask != 0u && outStandard.count != nullptr) {
+        atomicOr(&outStandard.count[kClosureCounterBucketMask], sBucketMask);
+    }
+}
+
+PBRT_D void EmitEvaluatedClosureToQueueDev(
+    const DeviceSceneView& scene, const MaterialEvalQueue::View& q, uint32_t i,
+    const ClosureQueue::View& dstQ, uint32_t dst, const GpuMaterial& mat,
+    const GpuMaterialExt* matExtMut, const ClosureBuildParams& bp, const Vec3f& procEmit, Vec2f uv,
+    Normal3f ns, uint32_t dpduOct, uint32_t matIdFlags, uint32_t depth, uint32_t bounceCtrl) {
+    BuildClosureIntoSoA<true>(dstQ.closureVecs, dstQ.capacity, dst, mat, matExtMut, bp);
+    Vec3f emit(0.0f);
+    if ((mat.flags & kMatFlagUnlit) != 0u) {
+        emit = mat.albedo;
+    } else {
+        float4 emitGrad = (mat.emissiveTexId >= 0) ? LoadMaterialUvGrad(q, i)
+                                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        emit = ComputeSurfaceEmissionColorDev(scene, mat, matExtMut, procEmit, uv, emitGrad);
+    }
+    StoreClosureEmissionSoADev(dstQ, dst, emit);
+
+    if (q.pathState != nullptr && IsPathRegularizationEnabled(bounceCtrl) &&
+        PathHasNonSpecular(q.pathState[i])) {
+        ApplyClosureRegularizationSoARawDev(dstQ.closureVecs, dstQ.capacity, dst,
+                                            kPathRegularizeMinRoughness);
+    }
+
+    uint32_t nsOct = EncodeOctUnit(ns);
+    uint32_t hitFlags = PackClosureHitFlags(matIdFlags, false);
+    CopyClosureHitPassthroughDev(dstQ, dst, q, i, depth, nsOct, dpduOct, hitFlags);
+}
+
 template <bool kAllowSpecial>
-__global__ __launch_bounds__(128, 2) void EvalSurfaceClosureKernel(
+__global__ __launch_bounds__(128, kAllowSpecial ? 2 : 3) void EvalSurfaceClosureKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, ClosureQueues::View out, uint32_t depth,
     uint32_t sampleIdx, uint32_t activeWidth, uint32_t samplerCfg, uint32_t bounceCtrl) {
     if (q.count == nullptr || scene.materials == nullptr) return;
@@ -199,11 +512,27 @@ __global__ __launch_bounds__(128, 2) void EvalSurfaceClosureKernel(
     if (count == 0u) return;
 
     uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        uint32_t matIdFlags = q.matIdFlags[i];
-        uint32_t matId = matIdFlags & kMatIdMask;
+    if constexpr (!kAllowSpecial) {
+        if (out.standard.closureVecs == nullptr || out.standard.count == nullptr) return;
+        bool wroteStd = false;
+        for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
+            uint32_t dst = WarpAtomicInc(out.standard.count);
+            if (dst >= out.standard.capacity) continue;
+            (void)EvalOneStandardItemDev(scene, q, i, out.standard, dst, depth, bounceCtrl);
+            wroteStd = true;
+        }
+        if (wroteStd) {
+            uint32_t fullBits = kClosureBucketAll | kClosureBucketUnpartitioned;
+            if ((out.standard.count[kClosureCounterBucketMask] & fullBits) != fullBits) {
+                atomicOr(&out.standard.count[kClosureCounterBucketMask], fullBits);
+            }
+        }
+    } else {
+        bool wroteStd = false;
+        for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
+            uint32_t matIdFlags = q.matIdFlags[i];
+            uint32_t matId = matIdFlags & kMatIdMask;
 
-        if constexpr (kAllowSpecial) {
             if (static_cast<MaterialType>(scene.materials[matId].type) == MaterialType::kMix) {
                 uint32_t pix = q.pixelIdx[i];
                 uint32_t basePair = 4u + depth * 8u;
@@ -212,78 +541,71 @@ __global__ __launch_bounds__(128, 2) void EvalSurfaceClosureKernel(
                 matId = ResolveMixMaterialIdQmcDev(scene, q, i, matId, sampleKey, basePair, seed,
                                                    samplerCfg);
             }
-        }
 
-        MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
-        uint32_t topMedMatId = LoadTopDielectricMatIdRef(medRef, scene.materials);
-        float mediumEta1 = ResolveIncidentEtaFast(topMedMatId, scene.materials);
+            MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
+            uint32_t topMedMatId = LoadTopDielectricMatIdRef(medRef, scene.materials);
+            float mediumEta1 = ResolveIncidentEtaFast(topMedMatId, scene.materials);
 
-        auto mType = static_cast<MaterialType>(scene.materials[matId].type);
-        if constexpr (kAllowSpecial) {
+            auto mType = static_cast<MaterialType>(scene.materials[matId].type);
             if (mType == MaterialType::kLayered) {
                 EvalLayeredClosureDev(scene, q, out, i, matId, matIdFlags, depth, bounceCtrl,
                                       mediumEta1);
                 continue;
             }
-        }
 
-        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
-        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
-        bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
-        uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
-        Vec2f uv(q.uvX[i], q.uvY[i]);
+            Normal3f ng = DecodeOctNormal(q.ngOct[i]);
+            Normal3f ns = DecodeOctNormal(q.nsOct[i]);
+            bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
+            uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
+            Vec2f uv(q.uvX[i], q.uvY[i]);
 
-        GpuMaterial mat = scene.materials[matId];
-        const GpuMaterialExt* matExtPtr = LookupMaterialExtPtr(scene.materialExt, mat.flags, matId);
-        GpuMaterialExt matExtLoc{};
-        GpuMaterialExt* matExtMut = nullptr;
-        if (matExtPtr != nullptr) {
-            matExtLoc = *matExtPtr;
-            matExtMut = &matExtLoc;
-        }
+            GpuMaterial mat = scene.materials[matId];
+            const GpuMaterialExt* matExtPtr =
+                LookupMaterialExtPtr(scene.materialExt, mat.flags, matId);
+            GpuMaterialExt matExtLoc{};
+            GpuMaterialExt* matExtMut = nullptr;
+            if (matExtPtr != nullptr) {
+                matExtLoc = *matExtPtr;
+                matExtMut = &matExtLoc;
+            }
 
-        Vec3f procEmit = EvalMaterialTexturesAndProc<BsdfCategoryMode::kDynamic>(
-            scene, q, i, matId, matIdFlags, uv, ng, &mat, &ns, &dpduOct, matExtMut);
+            Vec3f procEmit = EvalMaterialTexturesAndProc<BsdfCategoryMode::kDynamic>(
+                scene, q, i, matId, matIdFlags, uv, ng, &mat, &ns, &dpduOct, matExtMut);
 
-        ClosureBuildParams bp{};
-        bp.mediumEta1 = mediumEta1;
-        bp.hairH = (kAllowSpecial && mType == MaterialType::kHair)
-                       ? Clamp(2.0f * uv.y - 1.0f, -1.0f, 1.0f)
-                       : 0.0f;
-        bp.matId = matId;
-        bp.materials = scene.materials;
-        bp.materialExt = scene.materialExt;
-        bp.materialCount = 0xFFFFFFFFu;
+            ClosureBuildParams bp{};
+            bp.mediumEta1 = mediumEta1;
+            bp.hairH =
+                (mType == MaterialType::kHair) ? Clamp(2.0f * uv.y - 1.0f, -1.0f, 1.0f) : 0.0f;
+            bp.matId = matId;
+            bp.materials = scene.materials;
+            bp.materialExt = scene.materialExt;
+            bp.materialCount = 0xFFFFFFFFu;
 
-        SurfaceClosure c = BuildClosureFromMaterial(mat, matExtMut, bp);
-        float4 emitGrad = (mat.emissiveTexId >= 0) ? LoadMaterialUvGrad(q, i)
-                                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        c.emission = ComputeSurfaceEmissionColorDev(scene, mat, matExtMut, procEmit, uv, emitGrad);
-
-        if (q.pathState != nullptr && IsPathRegularizationEnabled(bounceCtrl) &&
-            PathHasNonSpecular(q.pathState[i])) {
-            ApplyClosureRegularization(&c, kPathRegularizeMinRoughness);
-        }
-
-        uint32_t nsOct = EncodeOctUnit(ns);
-        uint32_t hitFlags = PackClosureHitFlags(matIdFlags, false);
-        if constexpr (kAllowSpecial) {
-            if (c.tier == ClosureTier::kSpecial) {
-                if (out.special.closures == nullptr || out.special.count == nullptr) continue;
-                uint32_t dst = WarpAtomicInc(out.special.count);
+            bool isSpecialTier =
+                (mType == MaterialType::kHair || mType == MaterialType::kSubsurface);
+            if (isSpecialTier) {
+                if (out.special.closureVecs == nullptr || out.special.count == nullptr) continue;
+                uint32_t dst = WarpAtomicIncByPtr(out.special.count);
                 if (dst >= out.special.capacity) continue;
-                StoreClosureCompactDev(&out.special.closures[dst], c);
-                CopyClosureHitPassthroughDev(out.special, dst, q, i, depth, nsOct, dpduOct,
-                                             hitFlags);
-                continue;
+                EmitEvaluatedClosureToQueueDev(scene, q, i, out.special, dst, mat, matExtMut, bp,
+                                               procEmit, uv, ns, dpduOct, matIdFlags, depth,
+                                               bounceCtrl);
+            } else {
+                if (out.standard.closureVecs == nullptr || out.standard.count == nullptr) continue;
+                uint32_t dst = WarpAtomicIncByPtr(out.standard.count);
+                if (dst >= out.standard.capacity) continue;
+                EmitEvaluatedClosureToQueueDev(scene, q, i, out.standard, dst, mat, matExtMut, bp,
+                                               procEmit, uv, ns, dpduOct, matIdFlags, depth,
+                                               bounceCtrl);
+                wroteStd = true;
             }
         }
-
-        if (out.standard.closures == nullptr || out.standard.count == nullptr) continue;
-        uint32_t dst = WarpAtomicInc(out.standard.count);
-        if (dst >= out.standard.capacity) continue;
-        StoreClosureCompactDev(&out.standard.closures[dst], c);
-        CopyClosureHitPassthroughDev(out.standard, dst, q, i, depth, nsOct, dpduOct, hitFlags);
+        if (wroteStd && out.standard.count != nullptr) {
+            uint32_t fullBits = kClosureBucketAll | kClosureBucketUnpartitioned;
+            if ((out.standard.count[kClosureCounterBucketMask] & fullBits) != fullBits) {
+                atomicOr(&out.standard.count[kClosureCounterBucketMask], fullBits);
+            }
+        }
     }
 }
 
@@ -305,6 +627,17 @@ void LaunchEvalSurfaceClosure(bool allowSpecial, uint32_t grid, DeviceSceneView 
         EvalSurfaceClosureKernel<false><<<grid, kBlockSize, 0, stream>>>(
             scene, q, out, depth, sampleIdx, activeWidth, samplerCfg, bounceCtrl);
     }
+    CUDA_CHECK_LAST();
+}
+
+void LaunchEvalStandardClosuresBatch(uint32_t grid, DeviceSceneView scene,
+                                     MaterialEvalQueue::View matteQ,
+                                     MaterialEvalQueue::View glossyQ,
+                                     MaterialEvalQueue::View glassMirrorQ,
+                                     ClosureQueue::View outStandard, uint32_t* outSpecialCount,
+                                     uint32_t depth, uint32_t bounceCtrl, cudaStream_t stream) {
+    EvalStandardClosuresBatchKernel<<<grid, kBlockSize, 0, stream>>>(
+        scene, matteQ, glossyQ, glassMirrorQ, outStandard, outSpecialCount, depth, bounceCtrl);
     CUDA_CHECK_LAST();
 }
 

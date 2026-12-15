@@ -1,6 +1,7 @@
 #include "test_harness.hpp"
 
 #include "core/math.cuh"
+#include "gpu/path_guiding.cuh"
 #include "materials/bsdf_eval.cuh"
 #include "materials/closure.cuh"
 #include "materials/hair_bsdf.cuh"
@@ -962,6 +963,145 @@ bool TestSurfaceClosureParityOracle() {
                         bs.isDelta == cs.isDelta && bs.isTransmission == cs.isTransmission &&
                         bs.isDiffuse == cs.isDiffuse,
                     "ClosureToBSDFSample conversion mismatch");
+
+        SurfaceClosure trMatC = BuildClosureFromMaterial(transMatte);
+        SurfaceClosure trGlC = BuildClosureFromMaterial(transGlossy);
+        SurfaceClosure glRoughC = BuildClosureFromMaterial(glassRough);
+        SurfaceClosure glSmoothC = BuildClosureFromMaterial(glassSmooth);
+        SurfaceClosure glThinC = BuildClosureFromMaterial(glassThin);
+        SurfaceClosure mirSmoothC = BuildClosureFromMaterial(mirrorSmooth);
+        SurfaceClosure mirRoughC = BuildClosureFromMaterial(mirrorRough);
+        SurfaceClosure metSmoothC = BuildClosureFromMaterial(metalSmooth);
+        SurfaceClosure metRoughC = BuildClosureFromMaterial(metalRough);
+        SurfaceClosure prDielC = BuildClosureFromMaterial(princDiel);
+        SurfaceClosure prCoatAnisoC = BuildClosureFromMaterial(princCoatSheen, &princCoatSheenExt);
+        SurfaceClosure ifCleanC = BuildClosureFromMaterial(ifaceMat);
+        SurfaceClosure layMatteC = BuildClosureFromMaterial(
+            layeredRoughMatte, nullptr,
+            ClosureBuildParams{1.0f, -1.0f, -1.0f, 0.0f, 0.5f, 0u, mixTable, mixExtTable, 6u});
+        SurfaceClosure layGlassC = BuildClosureFromMaterial(
+            layeredOverGlass, nullptr,
+            ClosureBuildParams{1.0f, -1.0f, -1.0f, 0.0f, 0.5f, 0u, mixTable, mixExtTable, 6u});
+
+        GpuMaterial unlitHdr = MakeMatteMaterial(Vec3f(3.5f, 1.5f, 0.25f));
+        unlitHdr.flags |= kMatFlagUnlit;
+        SurfaceClosure unlitC = BuildClosureFromMaterial(unlitHdr);
+        TEST_ASSERT(ClosureHasFlag(unlitC, kClosureFlagUnlit) &&
+                        NearVecRel(unlitC.emission, Vec3f(3.5f, 1.5f, 0.25f), 1e-6f) &&
+                        NearVecRel(unlitC.aovAlbedo, Vec3f(1.0f, 1.0f, 0.25f), 1e-6f),
+                    "Unlit closure must store unclamped albedo in emission and clamped aovAlbedo");
+
+        TEST_ASSERT(ClosureFindGlassLobe(matC) == 0xFFu && !ClosureHasDielectricTransmission(matC),
+                    "Matte must not report glass lobe");
+        TEST_ASSERT(ClosureFindGlassLobe(trMatC) == 0xFFu &&
+                        !ClosureHasDielectricTransmission(trMatC),
+                    "Translucent must not report dielectric glass lobe");
+        TEST_ASSERT(
+            ClosureFindGlassLobe(glSmoothC) == 0u && ClosureHasDielectricTransmission(glSmoothC) &&
+                ClosureFindGlassLobe(glRoughC) == 0u &&
+                ClosureHasDielectricTransmission(glRoughC) && ClosureFindGlassLobe(glThinC) == 0u &&
+                ClosureHasDielectricTransmission(glThinC),
+            "Glass closures must report glass lobe index 0");
+        TEST_ASSERT(
+            ClosureFindGlassLobe(uberC) < uberC.lobeCount &&
+                ClosureHasDielectricTransmission(uberC) &&
+                static_cast<ClosureLobeKind>(uberC.lobes[ClosureFindGlassLobe(uberC)].kind) ==
+                    ClosureLobeKind::kMicrofacetGlass,
+            "Principled Uber with transmission must locate its glass lobe");
+        TEST_ASSERT(ClosureFindGlassLobe(prDielC) == 0xFFu &&
+                        !ClosureHasDielectricTransmission(prDielC),
+                    "Opaque principled must not report glass lobe");
+
+        TEST_ASSERT(!ClosureIsAnisotropic(matC) && !ClosureIsAnisotropic(prDielC) &&
+                        !ClosureIsAnisotropic(mirSmoothC) && !ClosureIsAnisotropic(metSmoothC) &&
+                        ClosureIsAnisotropic(metRoughC) && ClosureIsAnisotropic(glRoughC) &&
+                        ClosureIsAnisotropic(mirRoughC) && ClosureIsAnisotropic(prCoatAnisoC) &&
+                        ClosureIsAnisotropic(hairC0),
+                    "ClosureIsAnisotropic classification mismatch");
+
+        TEST_ASSERT(ClosureNeeVisMask(matC) == kVisDiffuse &&
+                        ClosureNeeVisMask(trMatC) == (kVisDiffuse | kVisTransmission) &&
+                        ClosureNeeVisMask(trGlC) == (kVisDiffuse | kVisGlossy | kVisTransmission) &&
+                        ClosureNeeVisMask(metRoughC) == kVisGlossy &&
+                        ClosureNeeVisMask(metPC) == kVisGlossy &&
+                        ClosureNeeVisMask(prDielC) == (kVisDiffuse | kVisGlossy) &&
+                        ClosureNeeVisMask(uberC) == (kVisDiffuse | kVisGlossy | kVisTransmission) &&
+                        ClosureNeeVisMask(glRoughC) == (kVisGlossy | kVisTransmission) &&
+                        ClosureNeeVisMask(mirRoughC) == kVisGlossy &&
+                        ClosureNeeVisMask(sssC) == (kVisGlossy | kVisSss) &&
+                        ClosureNeeVisMask(hairC0) == (kVisGlossy | kVisTransmission) &&
+                        ClosureNeeVisMask(layMatteC) == (kVisGlossy | kVisDiffuse) &&
+                        ClosureNeeVisMask(layGlassC) == (kVisGlossy | kVisTransmission),
+                    "ClosureNeeVisMask mismatch across material categories");
+
+        TEST_ASSERT(
+            ClassifyClosureNeeLpeSymbol(matC, woD, wiFarOff, hostCtx) == kLpeReflectDiffuse &&
+                ClassifyClosureNeeLpeSymbol(trMatC, woD, wiFarOff, hostCtx) == kLpeReflectDiffuse &&
+                ClassifyClosureNeeLpeSymbol(trMatC, woD, wiTrans, hostCtx) == kLpeTransmitDiffuse &&
+                ClassifyClosureNeeLpeSymbol(trGlC, woD, wiTrans, hostCtx) == kLpeTransmitDiffuse &&
+                ClassifyClosureNeeLpeSymbol(spC, woD, wiSpecPeak, hostCtx) == kLpeReflectGlossy &&
+                ClassifyClosureNeeLpeSymbol(spC, woD, wiFarOff, hostCtx) == kLpeReflectDiffuse &&
+                ClassifyClosureNeeLpeSymbol(metRoughC, woD, wiFarOff, hostCtx) ==
+                    kLpeReflectGlossy &&
+                ClassifyClosureNeeLpeSymbol(glRoughC, woD, wiFarOff, hostCtx) ==
+                    kLpeReflectGlossy &&
+                ClassifyClosureNeeLpeSymbol(glRoughC, woD, wiTrans, hostCtx) ==
+                    kLpeTransmitGlossy &&
+                ClassifyClosureNeeLpeSymbol(sssC, woD, wiFarOff, hostCtx) == kLpeReflectGlossy &&
+                ClassifyClosureNeeLpeSymbol(hairC0, woD, wiFarOff, hostCtx) == kLpeReflectGlossy &&
+                ClassifyClosureNeeLpeSymbol(hairC0, woD, wiTrans, hostCtx) == kLpeTransmitGlossy,
+            "ClassifyClosureNeeLpeSymbol mismatch");
+
+        ClosureSample csMir = SampleClosure(mirSmoothC, woD, Vec2f(0.5f, 0.5f), 0.5f, hostCtx);
+        ClosureSample csMetS = SampleClosure(metSmoothC, woD, Vec2f(0.5f, 0.5f), 0.5f, hostCtx);
+        ClosureSample csGlSRefl = SampleClosure(glSmoothC, woD, Vec2f(0.5f, 0.5f), 0.01f, hostCtx);
+        ClosureSample csGlSTrans = SampleClosure(glSmoothC, woD, Vec2f(0.5f, 0.5f), 0.90f, hostCtx);
+        ClosureSample csGlR = SampleClosure(glRoughC, woD, Vec2f(0.5f, 0.5f), 0.5f, hostCtx);
+        ClosureSample csIf = SampleClosure(ifCleanC, woD, Vec2f(0.5f, 0.5f), 0.5f, hostCtx);
+        TEST_ASSERT(ClosureIsSmsSpecularLobe(mirSmoothC, csMir) &&
+                        !ClosureIsSmsSpecularLobe(metSmoothC, csMetS) &&
+                        ClosureIsSmsSpecularLobe(glSmoothC, csGlSRefl) &&
+                        ClosureIsSmsSpecularLobe(glSmoothC, csGlSTrans) &&
+                        !ClosureIsSmsSpecularLobe(glRoughC, csGlR) &&
+                        !ClosureIsSmsSpecularLobe(ifCleanC, csIf) &&
+                        !ClosureIsSmsSpecularLobe(plC, cs),
+                    "ClosureIsSmsSpecularLobe must match only smooth kMirror and kDeltaGlass");
+
+        GuidingCell gCell{};
+        gCell.sampleCount = 64u;
+        gCell.totalWeight = 10.0f;
+        gCell.dir0 = Vec3f(0.0f, 1.0f, 0.0f);
+        gCell.kappa0 = 6.0f;
+        gCell.dir1 = Vec3f(0.2f, 0.9798f, 0.0f);
+        gCell.kappa1 = 4.0f;
+        Normal3f gNs(0.0f, 1.0f, 0.0f);
+        GpuMaterial holdoutM = MakeMatteMaterial(Vec3f(0.5f));
+        holdoutM.flags |= kMatFlagHoldout;
+        GpuMaterial scM = MakeMatteMaterial(Vec3f(0.5f));
+        scM.flags |= kMatFlagShadowCatcher;
+        GpuMaterial sharpPlM = MakePlasticMaterial(Vec3f(0.8f), Vec3f(1.0f), 0.05f);
+        TEST_ASSERT(
+            NearRel(ComputeClosureGuidingAlpha(gCell, gNs, matC), 0.5f, 1e-5f) &&
+                NearRel(ComputeClosureGuidingAlpha(gCell, gNs, trMatC), 0.5f, 1e-5f) &&
+                ComputeClosureGuidingAlpha(gCell, gNs, BuildClosureFromMaterial(sharpPlM)) ==
+                    0.0f &&
+                ComputeClosureGuidingAlpha(gCell, gNs, plC) > 0.25f &&
+                ComputeClosureGuidingAlpha(gCell, gNs, glRoughC) > 0.25f &&
+                ComputeClosureGuidingAlpha(gCell, gNs, mirSmoothC) == 0.0f &&
+                ComputeClosureGuidingAlpha(gCell, gNs, metSmoothC) == 0.0f &&
+                ComputeClosureGuidingAlpha(gCell, gNs, glSmoothC) == 0.0f &&
+                ComputeClosureGuidingAlpha(gCell, gNs, ifCleanC) == 0.0f &&
+                ComputeClosureGuidingAlpha(gCell, gNs, unlitC) == 0.0f &&
+                ComputeClosureGuidingAlpha(gCell, gNs, BuildClosureFromMaterial(holdoutM)) ==
+                    0.0f &&
+                ComputeClosureGuidingAlpha(gCell, gNs, BuildClosureFromMaterial(scM)) == 0.0f,
+            "ComputeClosureGuidingAlpha mismatch");
+        GuidingCell gDownCell = gCell;
+        gDownCell.dir0 = Vec3f(0.0f, -1.0f, 0.0f);
+        gDownCell.dir1 = Vec3f(0.0f, -1.0f, 0.0f);
+        TEST_ASSERT(ComputeClosureGuidingAlpha(gDownCell, gNs, matC) == 0.0f &&
+                        NearRel(ComputeClosureGuidingAlpha(gDownCell, gNs, trMatC), 0.5f, 1e-5f),
+                    "ComputeClosureGuidingAlpha back-hemisphere lobe handling mismatch");
     }
 
     std::printf(

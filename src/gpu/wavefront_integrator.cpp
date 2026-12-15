@@ -210,6 +210,7 @@ void WavefrontIntegrator::Resize(uint32_t width, uint32_t height) {
     ForEachQueue([pixelCount](auto& q) { q.Resize(pixelCount); }, rayQueues_[0], rayQueues_[1],
                  missQueue_, hitLightQueue_, matteQueue_, glossyQueue_, glassMirrorQueue_,
                  specialMatQueue_, shadowQueue_);
+    closureQueues_.Resize(pixelCount, false);
     dRayBuckets_.Resize(pixelCount);
     dSortedRayIdx_.Resize(pixelCount);
     specialMatQueue_.objectId.Allocate(specialMatQueue_.capacity);
@@ -301,6 +302,7 @@ void WavefrontIntegrator::EnsureMediumStackAllocated(bool includeShadows) {
     ForEachQueue([](auto& q) { q.mediumStack.Allocate(q.capacity); }, rayQueues_[0], rayQueues_[1],
                  matteQueue_, glossyQueue_, glassMirrorQueue_, specialMatQueue_, sssRayQueues_[0],
                  sssRayQueues_[1], sssWalkQueue_, mediumRayQueue_, volumeScatterQueue_);
+    closureQueues_.EnsureMediumStackAllocated();
     if (includeShadows) {
         shadowQueue_.mediumStack.Allocate(shadowQueue_.capacity);
     }
@@ -311,6 +313,7 @@ void WavefrontIntegrator::EnsureSpectralAllocated() {
                  missQueue_, hitLightQueue_, matteQueue_, glossyQueue_, glassMirrorQueue_,
                  specialMatQueue_, sssRayQueues_[0], sssRayQueues_[1], sssWalkQueue_,
                  mediumRayQueue_, volumeScatterQueue_, shadowQueue_);
+    closureQueues_.EnsureSpectralAllocated();
     restirGb_[0].EnsureSpectral(restirGb_[0].capacity);
     restirGb_[1].EnsureSpectral(restirGb_[1].capacity);
 }
@@ -320,11 +323,13 @@ void WavefrontIntegrator::EnsurePathStateAllocated() {
                  missQueue_, hitLightQueue_, matteQueue_, glossyQueue_, glassMirrorQueue_,
                  specialMatQueue_, sssRayQueues_[0], sssRayQueues_[1], sssWalkQueue_,
                  mediumRayQueue_, volumeScatterQueue_, shadowQueue_);
+    closureQueues_.EnsurePathStateAllocated();
 }
 
 void WavefrontIntegrator::EnsureLightLinkSidecarsAllocated() {
     ForEachQueue([](auto& q) { q.objectId.Allocate(q.capacity); }, matteQueue_, glossyQueue_,
                  glassMirrorQueue_, specialMatQueue_);
+    closureQueues_.EnsureObjectIdAllocated();
     ForEachQueue([](auto& q) { q.prevObjectId.Allocate(q.capacity); }, rayQueues_[0], rayQueues_[1],
                  missQueue_, hitLightQueue_, mediumRayQueue_);
 }
@@ -337,6 +342,7 @@ void WavefrontIntegrator::EnsureRayDiffAllocated(const SceneResource& scene) {
     if (scene.TextureCount() == 0u && !scene.HasProceduralShaders()) return;
     ForEachQueue([](auto& q) { q.rayDiff.Allocate(q.capacity); }, rayQueues_[0], rayQueues_[1],
                  matteQueue_, glossyQueue_, glassMirrorQueue_, specialMatQueue_, mediumRayQueue_);
+    closureQueues_.EnsureRayDiffAllocated();
 }
 
 void WavefrontIntegrator::EnsureProceduralAllocated(const SceneResource& scene,
@@ -918,6 +924,7 @@ void WavefrontIntegrator::LaunchPrimaryTraceAndLights(
     bounceCounters.shadowCount = shadowQueue_.count.Data();
     bounceCounters.nextRayCount = rayQueues_[next].count.Data();
     bounceCounters.rayCursors = dRayCursor_.Data();
+    bounceCounters.closureStdCount = closureQueues_.standard.count.Data();
     kernels::LaunchResetBounceQueues(bounceCounters, stream_);
 
     const bool twoLevel = scene.IsTwoLevel();
@@ -1102,6 +1109,13 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     if (NeedsPathStateTracking(film_.bounceCtrl) || wantLpe) {
         EnsurePathStateAllocated();
     }
+    if (scene.HasSpecial()) {
+        closureQueues_.EnsureSpecialAllocated(closureQueues_.standard.capacity);
+        closureQueues_.EnsureLayeredBottomAllocated(closureQueues_.standard.capacity);
+    }
+    if (hasSss || scene.HasLightLinks()) {
+        closureQueues_.EnsureObjectIdAllocated();
+    }
     if (wantLightGroups || wantLpe) {
         shadowQueue_.shadowPassTag.Allocate(shadowQueue_.capacity);
     } else if (shadowQueue_.shadowPassTag.IsAllocated()) {
@@ -1194,6 +1208,31 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                             ? (clampedEnd + extraBounces)
                             : clampedEnd;
 
+    {
+        kernels::StandardShadeViews hostStdViews[2]{};
+        ClosureQueue::View stdClosureV = closureQueues_.standard.GetView();
+        ShadowRayQueue::View shadowV = shadowQueue_.GetView();
+        for (int b = 0; b < 2; ++b) {
+            hostStdViews[b].scene = sceneView;
+            hostStdViews[b].closures = stdClosureV;
+            hostStdViews[b].nextRays = rayQueues_[b].GetView();
+            hostStdViews[b].shadowQ = shadowV;
+            hostStdViews[b].film = filmView;
+        }
+        if (!stdShadeViewsUploaded_ || dStdShadeViews_.Size() < 2u ||
+            cachedStdShadeViews_[0] != hostStdViews[0] ||
+            cachedStdShadeViews_[1] != hostStdViews[1]) {
+            if (dStdShadeViews_.Size() < 2u) {
+                dStdShadeViews_.Resize(2u);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            dStdShadeViews_.Upload(hostStdViews, 2u);
+            cachedStdShadeViews_[0] = hostStdViews[0];
+            cachedStdShadeViews_[1] = hostStdViews[1];
+            stdShadeViewsUploaded_ = true;
+        }
+    }
+
     for (int depth = clampedStart; depth < loopEnd; ++depth) {
         int cur = depth & 1;
         int next = 1 - cur;
@@ -1255,124 +1294,107 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             });
         }
 
-        if (scene.HasMatte()) {
-            if (restirGbThisBounce) {
-                kernels::LaunchEvalMatteRestir(
-                    tileGrid, sceneView, matteQueue_.GetView(), static_cast<uint32_t>(depth),
-                    sampleIdx, settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
-                    rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, activeGbView,
-                    restirBounceFlags, giCapView, guidingCellsPtr, guidingPathView, smsActive,
-                    stream_);
-            } else {
-                kernels::LaunchEvalMatte(
-                    tileGrid, sceneView, matteQueue_.GetView(), static_cast<uint32_t>(depth),
-                    sampleIdx, settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
-                    rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, guidingCellsPtr,
-                    guidingPathView, smsActive, stream_);
+        const bool hasSurfaceQueues =
+            scene.HasMatte() || scene.HasGlossy() || scene.HasGlassMirror() || scene.HasSpecial();
+        if (hasSurfaceQueues) {
+            ClosureQueues::View closureView = closureQueues_.GetView();
+            MaterialEvalQueue::View matteV =
+                scene.HasMatte() ? matteQueue_.GetView() : MaterialEvalQueue::View{};
+            MaterialEvalQueue::View glossyV =
+                scene.HasGlossy() ? glossyQueue_.GetView() : MaterialEvalQueue::View{};
+            MaterialEvalQueue::View glassMirrorV =
+                scene.HasGlassMirror() ? glassMirrorQueue_.GetView() : MaterialEvalQueue::View{};
+            kernels::LaunchEvalStandardClosuresBatch(
+                tileGrid, sceneView, matteV, glossyV, glassMirrorV, closureView.standard,
+                scene.HasSpecial() ? closureView.special.count : nullptr,
+                static_cast<uint32_t>(depth), filmView.bounceCtrl, stream_);
+            if (scene.HasSpecial()) {
+                kernels::LaunchEvalSurfaceClosure(
+                    true, tileGrid, sceneView, specialMatQueue_.GetView(), closureView,
+                    static_cast<uint32_t>(depth), sampleIdx, width, filmView.samplerCfg,
+                    filmView.bounceCtrl, stream_);
             }
-        }
 
-        if (scene.HasGlossy()) {
-            if (restirGbThisBounce) {
-                kernels::LaunchEvalGlossyRestir(
-                    tileGrid, sceneView, glossyQueue_.GetView(), static_cast<uint32_t>(depth),
-                    sampleIdx, settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
-                    rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, activeGbView,
-                    restirBounceFlags, giCapView, guidingCellsPtr, guidingPathView, smsActive,
-                    stream_);
-            } else {
-                kernels::LaunchEvalGlossy(
-                    tileGrid, sceneView, glossyQueue_.GetView(), static_cast<uint32_t>(depth),
-                    sampleIdx, settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
-                    rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, guidingCellsPtr,
-                    guidingPathView, smsActive, stream_);
-            }
-        }
+            kernels::LaunchShadeStandardClosures(
+                settings.enableSpectral, restirGbThisBounce, tileGrid,
+                dStdShadeViews_.Data() + next, static_cast<uint32_t>(depth), sampleIdx,
+                settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
+                filmView.activeWidth, filmView.samplerCfg, filmView.bounceCtrl, filmView.passFilm,
+                activeGbView, restirBounceFlags, giCapView, guidingCellsPtr, guidingPathView,
+                smsActive, stream_);
 
-        if (scene.HasGlassMirror()) {
-            kernels::LaunchEvalGlassMirror(
-                tileGrid, sceneView, glassMirrorQueue_.GetView(), static_cast<uint32_t>(depth),
-                sampleIdx, settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
-                rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView, smsActive, stream_);
-        }
+            if (scene.HasSpecial()) {
+                SssRayQueue::View sssRay0View =
+                    hasSss ? sssRayQueues_[0].GetView() : SssRayQueue::View{};
+                kernels::LaunchEvalSpecialClosuresNee(settings.enableSpectral, tileGrid, sceneView,
+                                                      closureView, static_cast<uint32_t>(depth),
+                                                      sampleIdx, settings.indirectClamp,
+                                                      shadowQueue_.GetView(), filmView, stream_);
+                if (hasPassThrough || depth + 1 < settings.maxDepth) {
+                    kernels::LaunchSampleSpecialClosuresBounce(
+                        settings.enableSpectral, tileGrid, sceneView, closureView,
+                        static_cast<uint32_t>(depth), sampleIdx, settings.maxDepth,
+                        settings.rrStartDepth, rayQueues_[next].GetView(), sssRay0View, filmView,
+                        stream_);
+                }
+                if (hasSss && (hasPassThrough || depth + 1 < settings.maxDepth) &&
+                    settings.sssMaxSteps > 0) {
+                    int curSss = 0;
+                    uint32_t activeBound = tilePixels;
+                    for (int sssStep = 0; sssStep < settings.sssMaxSteps; ++sssStep) {
+                        if (sssStep == 0 || sssStep == 1 || (sssStep & 3) == 0) {
+                            const uint32_t* cntPtr = sssRayQueues_[curSss].count.Data();
+                            CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_.Data(), cntPtr, 4u,
+                                                       cudaMemcpyDeviceToHost, stream_));
+                            CUDA_CHECK(cudaStreamSynchronize(stream_));
+                            activeBound = std::min(tilePixels, hPinnedSssCount_[0]);
+                            if (activeBound == 0u) break;
+                        }
+                        int nextSss = 1 - curSss;
+                        kernels::LaunchResetSssStep(sssWalkQueue_.count.Data(),
+                                                    sssRayQueues_[nextSss].count.Data(),
+                                                    dRayCursor_.Data() + 2, stream_);
 
-        if (scene.HasSpecial()) {
-            SssRayQueue::View sssRay0View =
-                hasSss ? sssRayQueues_[0].GetView() : SssRayQueue::View{};
-            kernels::LaunchEvalSpecialMaterials(
-                tileGrid, sceneView, specialMatQueue_.GetView(), static_cast<uint32_t>(depth),
-                sampleIdx, settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
-                rayQueues_[next].GetView(), sssRay0View, shadowQueue_.GetView(), filmView, stream_);
-            kernels::LaunchEvalLayeredNee(settings.enableSpectral, tileGrid, sceneView,
-                                          specialMatQueue_.GetView(), static_cast<uint32_t>(depth),
-                                          sampleIdx, settings.indirectClamp, shadowQueue_.GetView(),
-                                          filmView, stream_);
-            if (!settings.enableSpectral) {
-                kernels::LaunchEvalLayeredStackedNee(
-                    tileGrid, sceneView, specialMatQueue_.GetView(), static_cast<uint32_t>(depth),
-                    sampleIdx, settings.indirectClamp, shadowQueue_.GetView(), filmView.activeWidth,
-                    filmView.samplerCfg, filmView.bounceCtrl, filmView.passFilm, stream_);
-            }
-            if (hasPassThrough || depth + 1 < settings.maxDepth) {
-                kernels::LaunchSampleLayeredBounce(
-                    settings.enableSpectral, tileGrid, sceneView, specialMatQueue_.GetView(),
-                    static_cast<uint32_t>(depth), sampleIdx, settings.maxDepth,
-                    settings.rrStartDepth, rayQueues_[next].GetView(), filmView.activeWidth,
-                    filmView.samplerCfg, filmView.bounceCtrl, filmView.passFilm, stream_);
-            }
-            if (hasSss && (hasPassThrough || depth + 1 < settings.maxDepth) &&
-                settings.sssMaxSteps > 0) {
-                int curSss = 0;
-                uint32_t activeBound = tilePixels;
-                for (int sssStep = 0; sssStep < settings.sssMaxSteps; ++sssStep) {
-                    if (sssStep == 0 || sssStep == 1 || (sssStep & 3) == 0) {
-                        const uint32_t* cntPtr = sssRayQueues_[curSss].count.Data();
-                        CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_.Data(), cntPtr, 4u,
-                                                   cudaMemcpyDeviceToHost, stream_));
-                        CUDA_CHECK(cudaStreamSynchronize(stream_));
-                        activeBound = std::min(tilePixels, hPinnedSssCount_[0]);
-                        if (activeBound == 0u) break;
-                    }
-                    int nextSss = 1 - curSss;
-                    kernels::LaunchResetSssStep(sssWalkQueue_.count.Data(),
-                                                sssRayQueues_[nextSss].count.Data(),
-                                                dRayCursor_.Data() + 2, stream_);
-
-                    uint32_t sssGrid =
-                        std::max(1u, std::min(tileGrid, (activeBound + kernels::kBlockSize - 1u) /
-                                                            kernels::kBlockSize));
-                    if (useOptix) {
+                        uint32_t sssGrid = std::max(
+                            1u, std::min(tileGrid, (activeBound + kernels::kBlockSize - 1u) /
+                                                       kernels::kBlockSize));
+                        if (useOptix) {
 #if defined(PBRT_HAS_OPTIX)
-                        optixParams.sssRays = sssRayQueues_[curSss].GetView();
-                        optixParams.sssWalkQ = sssWalkQueue_.GetView();
-                        scene.Optix().LaunchSssRays(optixParams, activeBound, stream_);
+                            optixParams.sssRays = sssRayQueues_[curSss].GetView();
+                            optixParams.sssWalkQ = sssWalkQueue_.GetView();
+                            scene.Optix().LaunchSssRays(optixParams, activeBound, stream_);
 #endif
-                    } else {
-                        kernels::LaunchTraceSssRays(
-                            twoLevel, sssGrid, sceneView, sssRayQueues_[curSss].GetView(),
-                            sampleIdx, sssWalkQueue_.GetView(), dTotalRaysTraced_.Data(),
-                            dRayCursor_.Data() + 2, dBvhOverflowBase_.Data(),
-                            dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), stream_,
-                            scene.HasProceduralOpacity());
-                    }
+                        } else {
+                            kernels::LaunchTraceSssRays(
+                                twoLevel, sssGrid, sceneView, sssRayQueues_[curSss].GetView(),
+                                sampleIdx, sssWalkQueue_.GetView(), dTotalRaysTraced_.Data(),
+                                dRayCursor_.Data() + 2, dBvhOverflowBase_.Data(),
+                                dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), stream_,
+                                scene.HasProceduralOpacity());
+                        }
 
-                    kernels::LaunchStepSubsurface(
-                        sssGrid, sceneView, sssWalkQueue_.GetView(), static_cast<uint32_t>(depth),
-                        static_cast<uint32_t>(sssStep), sampleIdx, settings.rrStartDepth,
-                        settings.indirectClamp, sssRayQueues_[nextSss].GetView(),
-                        rayQueues_[next].GetView(), shadowQueue_.GetView(), filmView.activeWidth,
-                        filmView.samplerCfg, filmView.bounceCtrl, filmView.passFilm, stream_);
-                    curSss = nextSss;
+                        kernels::LaunchStepSubsurface(
+                            sssGrid, sceneView, sssWalkQueue_.GetView(),
+                            static_cast<uint32_t>(depth), static_cast<uint32_t>(sssStep), sampleIdx,
+                            settings.rrStartDepth, settings.indirectClamp,
+                            sssRayQueues_[nextSss].GetView(), rayQueues_[next].GetView(),
+                            shadowQueue_.GetView(), filmView.activeWidth, filmView.samplerCfg,
+                            filmView.bounceCtrl, filmView.passFilm, stream_);
+                        curSss = nextSss;
+                    }
                 }
             }
-        }
 
-        if (scene.HasShadowCatcherMaterials() && (depth == 0 || hasPassThrough)) {
-            ForEachActiveMaterialQueue(scene, [&](MaterialEvalQueue& q) {
-                kernels::LaunchEvalShadowCatcher(tileGrid, sceneView, q.GetView(),
-                                                 static_cast<uint32_t>(depth), sampleIdx,
-                                                 shadowQueue_.GetView(), filmView, stream_);
-            });
+            if (scene.HasShadowCatcherMaterials() && (depth == 0 || hasPassThrough)) {
+                kernels::LaunchEvalShadowCatcherClosure(tileGrid, sceneView, closureView.standard,
+                                                        static_cast<uint32_t>(depth), sampleIdx,
+                                                        shadowQueue_.GetView(), filmView, stream_);
+                if (scene.HasSpecial()) {
+                    kernels::LaunchEvalShadowCatcherClosure(
+                        tileGrid, sceneView, closureView.special, static_cast<uint32_t>(depth),
+                        sampleIdx, shadowQueue_.GetView(), filmView, stream_);
+                }
+            }
         }
 
         uint32_t shadowLaunch = tilePixels;
@@ -1380,7 +1402,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
         if (hasMedia) shadowLaunch = std::max(shadowLaunch, tilePixels * 3u);
         traceShadows(shadowLaunch, tileGrid, nullptr);
 
-        if (smsActive) {
+        if (smsActive && hasSurfaceQueues) {
             shadowQueue_.count.ZeroAsync(stream_);
             uint32_t* shadowCurPtr = dRayCursor_.Data() + 1;
             CUDA_CHECK(cudaMemsetAsync(shadowCurPtr, 0, sizeof(uint32_t), stream_));
@@ -1388,18 +1410,10 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             CUDA_CHECK(cudaMemsetAsync(dSmsOccluded_.Data(), 0,
                                        static_cast<size_t>(tilePixels) * 2u, stream_));
 
-            if (scene.HasMatte()) {
-                kernels::LaunchEvalSmsCaustics(BsdfCategoryMode::kMatte, tileGrid, sceneView,
-                                               matteQueue_.GetView(), static_cast<uint32_t>(depth),
-                                               sampleIdx, settings.indirectClamp,
-                                               shadowQueue_.GetView(), smsBuf_.GetView(), stream_);
-            }
-            if (scene.HasGlossy()) {
-                kernels::LaunchEvalSmsCaustics(BsdfCategoryMode::kGlossy, tileGrid, sceneView,
-                                               glossyQueue_.GetView(), static_cast<uint32_t>(depth),
-                                               sampleIdx, settings.indirectClamp,
-                                               shadowQueue_.GetView(), smsBuf_.GetView(), stream_);
-            }
+            kernels::LaunchEvalSmsCausticsClosure(
+                settings.enableSpectral, tileGrid, sceneView, closureQueues_.standard.GetView(),
+                static_cast<uint32_t>(depth), sampleIdx, settings.indirectClamp,
+                shadowQueue_.GetView(), smsBuf_.GetView(), stream_);
 
             traceShadows(tilePixels * 2u, tileGrid, dSmsOccluded_.Data());
 

@@ -562,6 +562,8 @@ struct DeviceSceneView {
     const GpuMaterialSpectral* materialSpectral = nullptr;
     uint32_t materialSpectralCount = 0u;
     const GpuPassResources* passRes = nullptr;
+
+    bool operator==(const DeviceSceneView&) const = default;
 };
 
 class SceneResource {

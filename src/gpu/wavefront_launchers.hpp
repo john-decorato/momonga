@@ -85,91 +85,50 @@ void LaunchShadeVolumeScatter(uint32_t grid, DeviceSceneView scene,
                               cudaStream_t stream);
 
 // ---------------------------------------------------------------------------
-// Material Shading & SMS Caustics Launchers (wavefront_shade.cu)
+// Closure Shading, Procedural, Shadow Catcher & SMS Launchers (wavefront_shade.cu)
 // ---------------------------------------------------------------------------
-void LaunchEvalShadowCatcher(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
-                             uint32_t depth, uint32_t sampleIdx, ShadowRayQueue::View shadowQ,
-                             FilmBuffer::View film, cudaStream_t stream);
+void LaunchEvalShadowCatcherClosure(uint32_t grid, DeviceSceneView scene, ClosureQueue::View q,
+                                    uint32_t depth, uint32_t sampleIdx,
+                                    ShadowRayQueue::View shadowQ, FilmBuffer::View film,
+                                    cudaStream_t stream);
 
 void LaunchEvalProceduralShaders(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
                                  cudaStream_t stream);
 
-void LaunchEvalMatte(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
-                     uint32_t depth, uint32_t sampleIdx, int maxDepth, int rrStartDepth,
-                     float indirectClamp, RayQueue::View nextRays, ShadowRayQueue::View shadowQ,
-                     FilmBuffer::View film, const GuidingCell* guidingCells,
-                     GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics,
-                     cudaStream_t stream);
+void LaunchShadeStandardClosures(
+    bool spectral, bool restirMode, uint32_t grid, const StandardShadeViews* dViews, uint32_t depth,
+    uint32_t sampleIdx, int maxDepth, int rrStartDepth, float indirectClamp, uint32_t activeWidth,
+    uint32_t samplerCfg, uint32_t bounceCtrl, const GpuPassFilmView* passFilm,
+    PrimaryGBuffer::View restirGb, RestirBounceFlags restirFlags,
+    GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
+    GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics, cudaStream_t stream);
 
-void LaunchEvalMatteRestir(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
-                           uint32_t depth, uint32_t sampleIdx, int maxDepth, int rrStartDepth,
-                           float indirectClamp, RayQueue::View nextRays,
-                           ShadowRayQueue::View shadowQ, FilmBuffer::View film,
-                           PrimaryGBuffer::View restirGb, RestirBounceFlags restirFlags,
-                           GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
-                           GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics,
-                           cudaStream_t stream);
-
-void LaunchEvalGlossy(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
-                      uint32_t depth, uint32_t sampleIdx, int maxDepth, int rrStartDepth,
-                      float indirectClamp, RayQueue::View nextRays, ShadowRayQueue::View shadowQ,
-                      FilmBuffer::View film, const GuidingCell* guidingCells,
-                      GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics,
-                      cudaStream_t stream);
-
-void LaunchEvalGlossyRestir(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
-                            uint32_t depth, uint32_t sampleIdx, int maxDepth, int rrStartDepth,
-                            float indirectClamp, RayQueue::View nextRays,
-                            ShadowRayQueue::View shadowQ, FilmBuffer::View film,
-                            PrimaryGBuffer::View restirGb, RestirBounceFlags restirFlags,
-                            GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
-                            GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics,
-                            cudaStream_t stream);
-
-void LaunchEvalGlassMirror(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
-                           uint32_t depth, uint32_t sampleIdx, int maxDepth, int rrStartDepth,
-                           float indirectClamp, RayQueue::View nextRays,
-                           ShadowRayQueue::View shadowQ, FilmBuffer::View film,
-                           bool enableSmsCaustics, cudaStream_t stream);
-
-void LaunchEvalSmsCaustics(BsdfCategoryMode categoryMode, uint32_t grid, DeviceSceneView scene,
-                           MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
-                           float indirectClamp, ShadowRayQueue::View shadowQ,
-                           SmsCausticBuffer::View smsBuf, cudaStream_t stream);
+void LaunchEvalSmsCausticsClosure(bool spectral, uint32_t grid, DeviceSceneView scene,
+                                  ClosureQueue::View q, uint32_t depth, uint32_t sampleIdx,
+                                  float indirectClamp, ShadowRayQueue::View shadowQ,
+                                  SmsCausticBuffer::View smsBuf, cudaStream_t stream);
 
 void LaunchApplySmsCaustics(uint32_t grid, DeviceSceneView scene, SmsCausticBuffer::View smsBuf,
                             ShadowRayQueue::View shadowQ, const uint8_t* smsOccluded,
                             uint32_t sampleIdx, FilmBuffer::View film, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------
-// Special Materials, Layered & Subsurface Launchers (wavefront_special.cu)
+// Special Closure Tier, Mix & Subsurface Launchers (wavefront_special.cu)
 // ---------------------------------------------------------------------------
 void LaunchResolveMixMaterials(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
                                uint32_t depth, uint32_t sampleIdx, uint32_t filmWidth,
                                uint32_t samplerCfg, cudaStream_t stream);
 
-void LaunchEvalSpecialMaterials(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
-                                uint32_t depth, uint32_t sampleIdx, int maxDepth, int rrStartDepth,
-                                float indirectClamp, RayQueue::View nextRays,
-                                SssRayQueue::View sssRaysOut, ShadowRayQueue::View shadowQ,
-                                FilmBuffer::View film, cudaStream_t stream);
+void LaunchEvalSpecialClosuresNee(bool spectral, uint32_t grid, DeviceSceneView scene,
+                                  ClosureQueues::View queues, uint32_t depth, uint32_t sampleIdx,
+                                  float indirectClamp, ShadowRayQueue::View shadowQ,
+                                  FilmBuffer::View film, cudaStream_t stream);
 
-void LaunchEvalLayeredNee(bool spectral, uint32_t grid, DeviceSceneView scene,
-                          MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
-                          float indirectClamp, ShadowRayQueue::View shadowQ, FilmBuffer::View film,
-                          cudaStream_t stream);
-
-void LaunchEvalLayeredStackedNee(uint32_t grid, DeviceSceneView scene, MaterialEvalQueue::View q,
-                                 uint32_t depth, uint32_t sampleIdx, float indirectClamp,
-                                 ShadowRayQueue::View shadowQ, uint32_t filmWidth,
-                                 uint32_t samplerCfg, uint32_t bounceCtrl,
-                                 const GpuPassFilmView* passFilm, cudaStream_t stream);
-
-void LaunchSampleLayeredBounce(bool spectral, uint32_t grid, DeviceSceneView scene,
-                               MaterialEvalQueue::View q, uint32_t depth, uint32_t sampleIdx,
-                               int maxDepth, int rrStartDepth, RayQueue::View nextRays,
-                               uint32_t filmWidth, uint32_t samplerCfg, uint32_t bounceCtrl,
-                               const GpuPassFilmView* passFilm, cudaStream_t stream);
+void LaunchSampleSpecialClosuresBounce(bool spectral, uint32_t grid, DeviceSceneView scene,
+                                       ClosureQueues::View queues, uint32_t depth,
+                                       uint32_t sampleIdx, int maxDepth, int rrStartDepth,
+                                       RayQueue::View nextRays, SssRayQueue::View sssRaysOut,
+                                       FilmBuffer::View film, cudaStream_t stream);
 
 void LaunchStepSubsurface(uint32_t grid, DeviceSceneView scene, SubsurfaceWalkQueue::View walkQ,
                           uint32_t depth, uint32_t sssStep, uint32_t sampleIdx, int rrStartDepth,

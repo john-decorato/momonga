@@ -2,6 +2,7 @@
 
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
+#include "materials/closure.cuh"
 
 #include <cstdint>
 
@@ -207,6 +208,20 @@ PBRT_HD float ComputeGuidingAlpha(const GuidingCell& cell, const Normal3f& ns, b
     if (!isGlossy) return 0.5f;
     if (roughness < 0.08f) return 0.0f;
     return 0.5f * Clamp((roughness - 0.08f) / 0.35f, 0.0f, 1.0f);
+}
+
+PBRT_HD float ComputeClosureGuidingAlpha(const GuidingCell& cell, const Normal3f& ns,
+                                         const SurfaceClosure& c) {
+    if (ClosureHasFlag(c, kClosureFlagHasDelta | kClosureFlagInterface | kClosureFlagUnlit |
+                              kClosureFlagHoldout | kClosureFlagShadowCatcher) ||
+        ClosureIsInterface(c) || !ClosureHasNonDelta(c)) {
+        return 0.0f;
+    }
+    bool isTrans = ClosureHasFlag(c, kClosureFlagHasTransmission);
+    bool hasGlossy =
+        ClosureHasFlag(c, kClosureFlagHasGlossy | kClosureFlagHasCoat | kClosureFlagHasSheen);
+    float rough = hasGlossy ? ClosureMinNonDeltaRoughness(c) : 1.0f;
+    return ComputeGuidingAlpha(cell, ns, isTrans, hasGlossy, rough);
 }
 
 #if defined(__CUDA_ARCH__)

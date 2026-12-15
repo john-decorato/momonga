@@ -302,6 +302,54 @@ bool TestSamplingFiltersCameraAndAnimHost() {
         TEST_ASSERT(seen[i] != seen[i - 1u], "Odd log2Spp ZSobol bijection collision");
     }
 
+    // 1b. Cross-epoch (>= 256D) decorrelation and stratification for ZSobol and OwenSobol
+    {
+        constexpr uint32_t kPixCount = 64u;
+        constexpr uint32_t kSpp = 64u;
+        uint32_t zLoCnt = 0u;
+        uint32_t zLoMatch = 0u;
+        float zLoSum = 0.0f;
+        uint32_t sLoCnt = 0u;
+        uint32_t sLoMatch = 0u;
+        for (uint32_t pix = 0u; pix < kPixCount; ++pix) {
+            uint32_t bins1d[kSpp]{};
+            uint32_t grid2d[64]{};
+            for (uint32_t s = 0u; s < kSpp; ++s) {
+                uint32_t q = ZSobolSampleIndex(pix & 7u, pix >> 3u, s, 6u, kZSobolGlobalSeed);
+                float u14 = ZSobolSample1D(q, 14u, kZSobolGlobalSeed);
+                float u2062 = ZSobolSample1D(q, 2062u, kZSobolGlobalSeed);
+                bins1d[std::min(kSpp - 1u, static_cast<uint32_t>(u2062 * kSpp))] += 1u;
+                Vec2f u2 = ZSobolSample2D(q, 1028u, kZSobolGlobalSeed);
+                uint32_t gx = std::min(7u, static_cast<uint32_t>(u2.x * 8.0f));
+                uint32_t gy = std::min(7u, static_cast<uint32_t>(u2.y * 8.0f));
+                grid2d[gy * 8u + gx] += 1u;
+                if (u14 < 0.5f) {
+                    ++zLoCnt;
+                    zLoSum += u2062;
+                    if (u2062 < 0.5f) ++zLoMatch;
+                }
+                uint32_t pSeed = HashCombine(pix, 0x12345678u);
+                float s14 = SobolSample1D(s, 14u, pSeed);
+                float s2062 = SobolSample1D(s, 2062u, pSeed);
+                if (s14 < 0.5f) {
+                    ++sLoCnt;
+                    if (s2062 < 0.5f) ++sLoMatch;
+                }
+            }
+            for (uint32_t b = 0u; b < kSpp; ++b) {
+                TEST_ASSERT(bins1d[b] == 1u && grid2d[b] == 1u,
+                            "Cross-epoch ZSobol lost 1D/2D stratification");
+            }
+        }
+        float zProb = static_cast<float>(zLoMatch) / static_cast<float>(zLoCnt);
+        float zMean = zLoSum / static_cast<float>(zLoCnt);
+        float sProb = static_cast<float>(sLoMatch) / static_cast<float>(sLoCnt);
+        TEST_ASSERT(fabsf(zProb - 0.5f) < 0.05f && fabsf(zMean - 0.5f) < 0.05f,
+                    "ZSobol cross-epoch dim wrap caused dyadic correlation bias");
+        TEST_ASSERT(fabsf(sProb - 0.5f) < 0.05f,
+                    "OwenSobol cross-epoch dim wrap caused dyadic correlation bias");
+    }
+
     // 2. Blue-noise 2x2 spatial error cancellation
     auto evalBlockVar = [](SamplerType st) -> float {
         constexpr uint32_t kW = 64u;
@@ -685,10 +733,11 @@ bool TestSpectralLightsGuidingAndSmsHost() {
         sv.punctualLights = lb.punctualLights.data();
         sv.punctualLightCount = static_cast<uint32_t>(lb.punctualLights.size());
         sv.probLightBvh = 1.0f;
+        SurfaceClosure cDiff = BuildClosureFromMaterial(mats[0]);
         SmsCausticResult res{};
-        bool ok = TrySolveSmsCaustic<BsdfCategoryMode::kMatte>(
-            sv, Point3f(-0.6f, 0.0f, 0.0f), 1e-4f, up, up, mats[0], 0u,
-            Normalize(Vec3f(0.0f, 1.0f, 0.3f)), 0u, 123u, 0.0f, 0.0f, kAirSpectralMediumIds, &res);
+        bool ok = TrySolveSmsCausticClosure<false>(
+            sv, Point3f(-0.6f, 0.0f, 0.0f), 1e-4f, up, up, false, 0u, cDiff,
+            Normalize(Vec3f(0.0f, 1.0f, 0.3f)), 0u, 123u, 0.0f, 0.0f, kAirMediumEntry, &res);
         float d0 = sqrtf(0.6f * 0.6f + 1.0f);
         float refVal = (0.8f * kInvPi) * 10.0f * (1.0f / d0) / ((2.0f * d0) * (2.0f * d0));
         TEST_ASSERT(ok && fabsf(res.ld4.x - refVal) / refVal < 0.015f,

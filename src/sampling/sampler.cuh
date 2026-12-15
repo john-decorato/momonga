@@ -160,7 +160,10 @@ PBRT_HD_NOINLINE uint32_t SobolRaw(uint32_t index, uint32_t dim) {
 }
 
 PBRT_HD_NOINLINE float SobolSample1D(uint32_t sampleIdx, uint32_t dim, uint32_t pixelSeed) {
-    uint32_t idx = OwenScramble(sampleIdx, HashCombine(pixelSeed, 0xA511E9B3u));
+    uint32_t epoch = dim >> 8u;
+    uint32_t idxSeed = (epoch == 0u) ? HashCombine(pixelSeed, 0xA511E9B3u)
+                                     : HashCombine(HashCombine(pixelSeed, epoch + 1u), 0xA511E9B3u);
+    uint32_t idx = OwenScramble(sampleIdx, idxSeed);
     uint32_t raw = SobolRaw(idx, dim & 255u);
     uint32_t scrambled = OwenScramble(raw, HashCombine(pixelSeed, dim + 1u));
     return fminf(static_cast<float>(scrambled) * 2.3283064365386963e-10f, 0.99999994f);
@@ -180,11 +183,16 @@ PBRT_HD_NOINLINE Vec2f SobolSample2D(uint32_t sampleIdx, uint32_t dimPair, uint3
 // True cross-pixel blue-noise ZSobol evaluators:
 // qmcIdx is already Owen-permuted across Morton pixel + sample hierarchy via ZSobolSampleIndex.
 // Using globalSeed for output Owen scrambling preserves (0, m, 2)-net blue-noise correlation
-// across neighboring pixels while decorrelating dimensions.
+// across neighboring pixels while decorrelating dimensions. When dim wraps past 256,
+// Owen-scrambling qmcIdx per 256-dim epoch breaks dyadic half-locking across epochs while
+// preserving stratification.
 PBRT_HD_NOINLINE float ZSobolSample1D(uint32_t qmcIdx, uint32_t dim,
                                       uint32_t globalSeed = kZSobolGlobalSeed) {
-    uint32_t epochSeed = HashCombine(globalSeed, (dim >> 8u) + 1u);
-    uint32_t raw = SobolRaw(qmcIdx, dim & 255u);
+    uint32_t epoch = dim >> 8u;
+    uint32_t epochSeed = HashCombine(globalSeed, epoch + 1u);
+    uint32_t idx =
+        (epoch == 0u) ? qmcIdx : OwenScramble(qmcIdx, HashCombine(epochSeed, 0xA511E9B3u));
+    uint32_t raw = SobolRaw(idx, dim & 255u);
     uint32_t scrambled = OwenScramble(raw, HashCombine(epochSeed, (dim & 255u) + 1u));
     return fminf(static_cast<float>(scrambled) * 2.3283064365386963e-10f, 0.99999994f);
 }
@@ -193,9 +201,12 @@ PBRT_HD_NOINLINE Vec2f ZSobolSample2D(uint32_t qmcIdx, uint32_t dimPair,
                                       uint32_t globalSeed = kZSobolGlobalSeed) {
     uint32_t d0 = (dimPair * 2u) & 255u;
     uint32_t d1 = (dimPair * 2u + 1u) & 255u;
-    uint32_t epochSeed = HashCombine(globalSeed, ((dimPair * 2u) >> 8u) + 1u);
-    uint32_t r0 = OwenScramble(SobolRaw(qmcIdx, d0), HashCombine(epochSeed, d0 + 1u));
-    uint32_t r1 = OwenScramble(SobolRaw(qmcIdx, d1), HashCombine(epochSeed, d1 + 1u));
+    uint32_t epoch = (dimPair * 2u) >> 8u;
+    uint32_t epochSeed = HashCombine(globalSeed, epoch + 1u);
+    uint32_t idx =
+        (epoch == 0u) ? qmcIdx : OwenScramble(qmcIdx, HashCombine(epochSeed, 0xA511E9B3u));
+    uint32_t r0 = OwenScramble(SobolRaw(idx, d0), HashCombine(epochSeed, d0 + 1u));
+    uint32_t r1 = OwenScramble(SobolRaw(idx, d1), HashCombine(epochSeed, d1 + 1u));
     return {fminf(static_cast<float>(r0) * 2.3283064365386963e-10f, 0.99999994f),
             fminf(static_cast<float>(r1) * 2.3283064365386963e-10f, 0.99999994f)};
 }

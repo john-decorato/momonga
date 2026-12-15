@@ -6,6 +6,7 @@
 #include "core/math.cuh"
 #include "lights/light_eval.cuh"
 #include "materials/bsdf_eval.cuh"
+#include "materials/closure.cuh"
 #include "materials/material.cuh"
 #include "materials/medium_stack.cuh"
 #include "sampling/sampler.cuh"
@@ -372,18 +373,18 @@ inline
     return false;
 }
 
-template <BsdfCategoryMode kCategoryMode>
+template <bool kSpectral>
 #if defined(__CUDA_ARCH__)
 __device__ __noinline__
 #else
 inline
 #endif
     bool
-    TrySolveSmsCaustic(const DeviceSceneView& scene, const Point3f& pDiff, float errDistDiff,
-                       const Normal3f& ngDiff, const Normal3f& nsDiff, const GpuMaterial& matDiff,
-                       uint32_t matIdDiff, const Vec3f& woDiff, uint32_t sampleIdx, uint32_t seed,
-                       float rayTime, float heroLambda, uint64_t packedMedIds,
-                       SmsCausticResult* outRes) {
+    TrySolveSmsCausticClosure(const DeviceSceneView& scene, const Point3f& pDiff, float errDistDiff,
+                              const Normal3f& ngDiff, const Normal3f& nsDiff, bool hasTangent,
+                              uint32_t dpduOct, const SurfaceClosure& cDiff, const Vec3f& woDiff,
+                              uint32_t sampleIdx, uint32_t seed, float rayTime, float heroLambda,
+                              uint32_t topMedMatId, SmsCausticResult* outRes) {
     outRes->ld4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (scene.specularPrims == nullptr || scene.specularPrimCount == 0u) return false;
     bool hasBvh =
@@ -589,13 +590,15 @@ inline
 
     // 3. Spectral dispersion IOR update on specular primitive
     bool isSpecDispersive = false;
-    if (heroLambda != 0.0f) {
-        float lam0 = fabsf(heroLambda);
-        isSpecDispersive = IsMaterialDispersive(specMat, scene.materialSpectral,
-                                                scene.materialSpectralCount, specMatId);
-        specMat.eta = EvalDielectricEtaAtLambda(
-            specMat, scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
-            scene.materialSpectral, scene.materialSpectralCount, specMatId, lam0);
+    if constexpr (kSpectral) {
+        if (heroLambda != 0.0f) {
+            float lam0 = fabsf(heroLambda);
+            isSpecDispersive = IsMaterialDispersive(specMat, scene.materialSpectral,
+                                                    scene.materialSpectralCount, specMatId);
+            specMat.eta = EvalDielectricEtaAtLambda(
+                specMat, scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
+                scene.materialSpectral, scene.materialSpectralCount, specMatId, lam0);
+        }
     }
 
     // 4. Solve manifold constraint on triangle or analytic sphere
@@ -720,17 +723,20 @@ inline
         seg2Dist = rawD2 * 0.999f;
     }
 
-    // 7. Receiver BSDF evaluation (no duplicate matDiff.albedo) + spectral 4-lambda support
-    Frame fDiff = Frame::FromZ(nsDiff);
+    Frame fDiff = (hasTangent && ClosureIsAnisotropic(cDiff))
+                      ? Frame::FromZAndTangent(nsDiff, DecodeOctUnit(dpduOct))
+                      : Frame::FromZ(nsDiff);
     Vec3f woLocal = fDiff.ToLocal(woDiff);
     Vec3f wiLocal = fDiff.ToLocal(wiDiff);
     Vec3f specColor = forceReflection ? specMat.specular : specMat.albedo;
 
-    if (heroLambda != 0.0f) {
-        float dummyPdf = 0.0f;
-        float4 f4 = EvalMaterialBsdfSpectral4<kCategoryMode>(
-            scene, matDiff, matIdDiff, woLocal, wiLocal, heroLambda, 0u, 1.0f, matDiff.eta,
-            packedMedIds, true, &dummyPdf);
+    if constexpr (kSpectral) {
+        if (heroLambda == 0.0f) return false;
+        SampledWavelengths sw{};
+        ReconstructHeroWavelengths(heroLambda, &sw);
+        ClosureSpectralContext sctx = MakeClosureSpectralContext(scene, topMedMatId);
+        ClosureSpectralEvalResult ev =
+            EvalClosureStandardSpectral4Fwd(cDiff, woLocal, wiLocal, sw, sctx);
         GpuMaterialSpectral sMs = LookupMaterialSpectral(scene, specMatId);
         int32_t sSpdId = forceReflection ? -1 : sMs.albedoSpdId;
         float4 specCol4 = EvalRgbOrSpd4(scene, specColor, sSpdId, heroLambda);
@@ -738,7 +744,7 @@ inline
         if (lightSpdId >= 0) {
             light4 = Mul4(light4, EvalRgbOrSpd4(scene, lightTexScale, -1, heroLambda));
         }
-        float4 contrib4 = Scale4(Mul4(Mul4(f4, specCol4), light4), scalarScale);
+        float4 contrib4 = Scale4(Mul4(Mul4(ev.f4, specCol4), light4), scalarScale);
         if (isSpecDispersive && isGlass && !forceReflection) {
             contrib4 = TerminateSecondary4(contrib4);
         }
@@ -747,19 +753,22 @@ inline
         outRes->seg2 = Ray(orig2, wiLight, seg2Dist);
         outRes->ld4 = contrib4;
         return true;
+    } else {
+        (void)topMedMatId;
+        (void)heroLambda;
+        ClosureEvalContext evalCtx{};
+        evalCtx.dielectricELut = scene.dielectricELut;
+        evalCtx.dielectricEAvgLut = scene.dielectricEAvgLut;
+        evalCtx.sheenLtcLut = scene.sheenLtcLut;
+        ClosureEvalResult ev = EvalClosureStandardFwd(cDiff, woLocal, wiLocal, evalCtx);
+        Vec3f contrib = ev.f * specColor * lightRad * scalarScale;
+        if (!IsFinite(contrib) || Luminance(contrib) <= 1e-6f) return false;
+
+        outRes->seg1 = Ray(orig1, seg1Vec / seg1Dist, seg1Dist);
+        outRes->seg2 = Ray(orig2, wiLight, seg2Dist);
+        outRes->ld4 = make_float4(contrib.x, contrib.y, contrib.z, 0.0f);
+        return true;
     }
-
-    float dummyPdf = 0.0f;
-    Vec3f fVal = (kCategoryMode == BsdfCategoryMode::kMatte)
-                     ? EvalMatteBSDF(matDiff, woLocal, wiLocal, &dummyPdf)
-                     : EvalGlossyBSDF(matDiff, woLocal, wiLocal, &dummyPdf);
-    Vec3f contrib = fVal * specColor * lightRad * scalarScale;
-    if (!IsFinite(contrib) || Luminance(contrib) <= 1e-6f) return false;
-
-    outRes->seg1 = Ray(orig1, seg1Vec / seg1Dist, seg1Dist);
-    outRes->seg2 = Ray(orig2, wiLight, seg2Dist);
-    outRes->ld4 = make_float4(contrib.x, contrib.y, contrib.z, 0.0f);
-    return true;
 }
 
 } // namespace pbrt

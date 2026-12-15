@@ -827,51 +827,6 @@ PBRT_HD Vec3f EvalGlossyBSDF(const GpuMaterial& mat, const Vec3f& wo, const Vec3
     return Vec3f(r.x, r.y, r.z);
 }
 
-PBRT_HD_NOINLINE bool IsGlossyNeeDiffuseDominant(const GpuMaterial& mat, Vec3f wo, Vec3f wi) {
-    if (!SameHemisphere(wo, wi) || wo.z <= 1e-6f || wi.z <= 1e-6f) return false;
-    auto type = static_cast<MaterialType>(mat.type);
-    if (type == MaterialType::kMetal) return false;
-    float m = (type == MaterialType::kPrincipled) ? Clamp(mat.metallic, 0.0f, 1.0f) : 0.0f;
-    if (m >= 0.99f) return false;
-    Vec3f wh = wo + wi;
-    float whLen2 = LengthSquared(wh);
-    if (whLen2 <= 1e-12f) return false;
-    wh = wh / sqrtf(whLen2);
-    float woDotWh = fmaxf(0.0f, Dot(wo, wh));
-    float ax = RoughnessToAlpha(mat.roughness);
-    float ay = RoughnessToAlpha(mat.roughnessV);
-    float specGeom = GGX_D(wh, ax, ay) * GGX_G(wo, wi, ax, ay) / (4.0f * wo.z * wi.z);
-
-    float diffLum = 0.0f;
-    float specLum = 0.0f;
-    if (type == MaterialType::kPlastic) {
-        float F = FresnelDielectric(woDotWh, 1.0f, mat.eta);
-        diffLum = Luminance(mat.albedo) * kInvPi * fmaxf(0.0f, 1.0f - F);
-        specLum = Luminance(mat.specular) * F * specGeom;
-    } else if (type == MaterialType::kSubstrate) {
-        Vec3f oneMinusSpec = Vec3f(1.0f) - mat.specular;
-        Vec3f F = mat.specular + oneMinusSpec * SchlickPow5(woDotWh);
-        diffLum = Luminance(mat.albedo * oneMinusSpec) * kInvPi;
-        specLum = Luminance(F) * specGeom;
-    } else {
-        float f0Base = DielectricF0(mat.eta);
-        float f0Diel =
-            fminf(1.0f, f0Base * Clamp(mat.specularFactor, 0.0f, 1.0f)) * Luminance(mat.specular);
-        float f0 = Lerp(m, f0Diel, Luminance(mat.albedo));
-        float F = f0 + (1.0f - f0) * SchlickPow5(woDotWh);
-        diffLum = (1.0f - m) * Luminance(mat.albedo) * kInvPi * fmaxf(0.0f, 1.0f - F);
-        specLum = F * specGeom;
-        if (mat.clearcoat > 1e-4f) {
-            float ccA = RoughnessToAlpha(mat.clearcoatRoughness);
-            float ccGeom = GGX_D(wh, ccA, ccA) * GGX_G(wo, wi, ccA, ccA) / (4.0f * wo.z * wi.z);
-            float ccF = 0.04f + 0.96f * SchlickPow5(woDotWh);
-            specLum += mat.clearcoat * ccF * ccGeom;
-            diffLum *= fmaxf(0.0f, 1.0f - 0.25f * mat.clearcoat * ccF);
-        }
-    }
-    return (diffLum > 0.0f && diffLum >= specLum);
-}
-
 PBRT_HD_NOINLINE Vec3f SamplePrincipledExtendedDir(float ccProb, float ccRough, float shProb,
                                                    float shRough, float specProb, float roughU,
                                                    float roughV, const GpuMaterialExt* matExt,
