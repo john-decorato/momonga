@@ -11,7 +11,8 @@ PBRT v3/v4-inspired C++20 + CUDA 13.5 wavefront GPU path tracer targeting NVIDIA
    - Embed verified render PNGs/diff heatmaps in a user-facing artifact when reporting a rendering milestone.
 
 ## Verification & Toolchain
-- After any edit to `src/` or `tests/`, run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1`.
+- **Fast inner loop**: Use `powershell -ExecutionPolicy Bypass -File scripts/dev.ps1 <build|test|sanitize|lint|format|clean-scratch>` (wraps MSVC `vcvars64.bat`, CUDA 13.5 PATH, `ptxas` watchdog, `compute-sanitizer`, and Python 3.14).
+- **Completion gate**: After any edit to `src/` or `tests/`, run `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` (or `scripts/dev.ps1 verify`).
 - **Windows paths**: Python 3.14 is `C:\Users\jd537\AppData\Local\Python\bin\python.exe` (never invoke bare `python` — hits broken WindowsApps alias); MSVC is `"C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"`.
 - **Session pickup**: Check `docs/ROADMAP.md` for the next pending milestone/exit criteria and `decisions.tsv` for prior choices; append one `decisions.tsv` row per milestone or architectural change.
 
