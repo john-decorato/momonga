@@ -1,19 +1,6 @@
 # Project Instructions for AI Agents
 
-This file provides instructions and context for AI coding agents working on this project. See `AGENTS.md` for architecture invariants and verification commands.
-
-## Git, Worktree & PR Workflow (Overrides Beads Conservative Default)
-- **Active git policy**: Opt out of the Beads conservative no-commit/no-push default for bead implementation work. Explicit user instructions ("do not commit", "do not push", etc.) still take precedence.
-- **Worktrees & branching**:
-  - Never commit directly to `main`.
-  - If already running in a git worktree on a non-`main` branch (e.g. a T3 Code worktree thread), stay on that branch.
-  - If on `main` in the primary checkout, create a branch named `bead/<id>-<short-slug>` before editing (or move into a worktree).
-  - In a fresh worktree missing `third_party/`, run `powershell -ExecutionPolicy Bypass -File scripts/worktree_setup.ps1` (junctions `third_party/` and `assets/scenes/` from the primary checkout while keeping `build/` isolated; T3 Code runs this automatically via `Worktree Setup`).
-  - Before deleting a worktree, run `powershell -ExecutionPolicy Bypass -File scripts/worktree_teardown.ps1` (unlinks NTFS junctions safely and stops processes launched from that worktree; T3 Code runs this automatically on settle). Never run `Remove-Item -Recurse` on a junction.
-- **Completion, PR & Dolt sync**:
-  - After `scripts/verify.ps1` passes, append a `decisions.tsv` row, close the bead (`bd close <id>`), and sync Beads with `bd dolt push`.
-  - Commit the bead's scoped changes on the feature branch, push the branch to `origin`, and open a pull request against `main` (using `pull_request_create` when available, or `gh pr create`) with the verification summary.
-  - Leave the PR open for review unless explicitly asked to merge.
+All architecture invariants, verification commands, Rule Enforcement Table, and Git/Worktree/PR workflow live in `AGENTS.md` (single source of truth). Read `AGENTS.md` before making changes.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:cdcea925 -->
 ## Beads Issue Tracker
@@ -69,22 +56,3 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 - Do not commit or push without clear authority from the active profile or the current user request.
 - If a required sync or push is blocked, stop and report the exact command and error.
 <!-- END BEADS INTEGRATION -->
-
-
-## Build & Test
-
-_Add your build and test commands here_
-
-```bash
-# Example:
-# npm install
-# npm test
-```
-
-## Architecture Overview
-
-_Add a brief overview of your project architecture_
-
-## Conventions & Patterns
-
-_Add your project-specific conventions here_

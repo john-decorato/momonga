@@ -1503,6 +1503,32 @@ def check_decisions_and_repo_hygiene(root: Path) -> list[str]:
         except OSError:
             pass
 
+    try:
+        ref_proc = subprocess.run(
+            ["git", "for-each-ref", "--format=%(refname)", "refs/heads/origin"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ref_proc.returncode == 0:
+            for full_ref in [s.strip() for s in ref_proc.stdout.splitlines() if s.strip()]:
+                branch_name = full_ref.removeprefix("refs/heads/")
+                errors.append(
+                    f"git: local branch '{branch_name}' shadows remote tracking ref "
+                    f"'refs/remotes/{branch_name}'; delete it with 'git branch -D {branch_name}'"
+                )
+    except OSError:
+        pass
+
+    claude_md = root / "CLAUDE.md"
+    if claude_md.exists():
+        ctxt = claude_md.read_text(encoding="utf-8", errors="replace")
+        if "_Add your build and test commands here_" in ctxt or "# npm install" in ctxt:
+            errors.append(
+                "CLAUDE.md: contains unedited template placeholder text; delegate to AGENTS.md instead"
+            )
+
     return errors
 
 
