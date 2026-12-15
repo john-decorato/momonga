@@ -954,11 +954,16 @@ PBRT_D_NOINLINE void SampleVolumeLightNonBvhNEE(const DeviceSceneView& scene, co
                              outPtr, kVisVolume);
 }
 
-PBRT_D_NOINLINE void ShadeVolumeScatterNeeStep(
-    const DeviceSceneView& scene, const VolumeScatterQueue::View& vq, uint32_t i, float4 beta4,
-    float heroLambda, uint32_t pix, uint32_t depthState, uint32_t sampleKey, QmcBounceDims qmc,
-    uint32_t seed, uint32_t samplerCfg, float indirectClamp, bool enableEquiangular,
-    const ShadowRayQueue::View& shadowQ, const GpuPassFilmView* passFilm = nullptr) {
+PBRT_D_NOINLINE void ShadeVolumeScatterNeeStep(const VolumeScatterViews* __restrict__ views,
+                                               uint32_t i, float4 beta4, float heroLambda,
+                                               uint32_t pix, uint32_t depthState,
+                                               uint32_t sampleKey, QmcBounceDims qmc, uint32_t seed,
+                                               float indirectClamp, bool enableEquiangular) {
+    const DeviceSceneView& scene = views->scene;
+    const VolumeScatterQueue::View& vq = views->volScatterQ;
+    const ShadowRayQueue::View& shadowQ = views->shadowQ;
+    const uint32_t samplerCfg = views->film.samplerCfg;
+    const GpuPassFilmView* passFilm = views->film.passFilm;
     Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, samplerCfg);
     float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, samplerCfg);
     Point3f pScatter(vq.px[i], vq.py[i], vq.pz[i]);
@@ -1019,11 +1024,16 @@ PBRT_D_NOINLINE void ShadeVolumeScatterNeeStep(
                         passFilm, curPathState, kLpeVolume);
 }
 
-PBRT_D_NOINLINE void ShadeVolumeScatterBounceStep(
-    const DeviceSceneView& scene, const VolumeScatterQueue::View& vq, uint32_t i, float4 beta4,
-    float heroLambda, uint32_t pix, uint32_t depthState, uint32_t sampleKey, QmcBounceDims qmc,
-    uint32_t seed, uint32_t samplerCfg, int rrStartDepth, const RayQueue::View& nextRays,
-    const GpuPassFilmView* passFilm = nullptr) {
+PBRT_D_NOINLINE void ShadeVolumeScatterBounceStep(const VolumeScatterViews* __restrict__ views,
+                                                  uint32_t i, float4 beta4, float heroLambda,
+                                                  uint32_t pix, uint32_t depthState,
+                                                  uint32_t sampleKey, QmcBounceDims qmc,
+                                                  uint32_t seed, int rrStartDepth) {
+    const DeviceSceneView& scene = views->scene;
+    const VolumeScatterQueue::View& vq = views->volScatterQ;
+    const RayQueue::View& nextRays = views->nextRays;
+    const uint32_t samplerCfg = views->film.samplerCfg;
+    const GpuPassFilmView* passFilm = views->film.passFilm;
     uint32_t volDepth = UnpackVolDepth(depthState);
     Vec2f uPhase = SampleQmc2D(sampleKey, qmc.Bsdf(), HashCombine(seed, 0x94D049BBu), samplerCfg);
     uint32_t medIdx = vq.mediumIdx[i];
@@ -1071,15 +1081,18 @@ PBRT_D_NOINLINE void ShadeVolumeScatterBounceStep(
 }
 
 __global__ __launch_bounds__(128, 4) void ShadeVolumeScatterKernel(
-    DeviceSceneView scene, VolumeScatterQueue::View vq, uint32_t depth, uint32_t sampleIdx,
-    int volumeMaxDepth, int rrStartDepth, float indirectClamp, bool enableEquiangular,
-    RayQueue::View nextRays, ShadowRayQueue::View shadowQ, FilmBuffer::View film) {
+    const VolumeScatterViews* __restrict__ views, uint32_t depth, uint32_t sampleIdx,
+    int volumeMaxDepth, int rrStartDepth, float indirectClamp, bool enableEquiangular) {
+    if (views == nullptr) return;
+    const DeviceSceneView& scene = views->scene;
+    const VolumeScatterQueue::View& vq = views->volScatterQ;
     uint32_t rawCount = *vq.count;
     uint32_t count = (rawCount < vq.capacity) ? rawCount : vq.capacity;
     if (count == 0u) return;
 
-    uint32_t activeWidth = film.activeWidth;
-    uint32_t samplerCfg = film.samplerCfg;
+    uint32_t activeWidth = views->film.activeWidth;
+    uint32_t samplerCfg = views->film.samplerCfg;
+    bool hasAnyLight = SceneHasAnyLight(scene);
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         float heroLambda = (vq.heroLambda != nullptr) ? vq.heroLambda[i] : 0.0f;
@@ -1096,29 +1109,73 @@ __global__ __launch_bounds__(128, 4) void ShadeVolumeScatterKernel(
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
         QmcBounceDims qmc = QmcBounce(depth);
 
-        // 1. Volume NEE with Phase MIS + Free-Flight vs Equiangular MIS
-        if (SceneHasAnyLight(scene)) {
-            ShadeVolumeScatterNeeStep(scene, vq, i, beta4, heroLambda, pix, depthState, sampleKey,
-                                      qmc, seed, samplerCfg, indirectClamp, enableEquiangular,
-                                      shadowQ, film.passFilm);
+        if (hasAnyLight) {
+            ShadeVolumeScatterNeeStep(views, i, beta4, heroLambda, pix, depthState, sampleKey, qmc,
+                                      seed, indirectClamp, enableEquiangular);
         }
 
-        // 2. Phase function bounce controlled by dedicated volumeMaxDepth (independent of maxDepth)
         if (static_cast<int>(UnpackVolDepth(depthState)) + 1 < volumeMaxDepth) {
-            ShadeVolumeScatterBounceStep(scene, vq, i, beta4, heroLambda, pix, depthState,
-                                         sampleKey, qmc, seed, samplerCfg, rrStartDepth, nextRays,
-                                         film.passFilm);
+            ShadeVolumeScatterBounceStep(views, i, beta4, heroLambda, pix, depthState, sampleKey,
+                                         qmc, seed, rrStartDepth);
         }
     }
 }
 
 template <bool kTwoLevel>
+PBRT_D_NOINLINE void ResolveMediumEndHitDev(const ClosestHitViews* __restrict__ views, uint32_t i,
+                                            float hitT, float4 beta4, float rayTime,
+                                            float heroLambda, uint32_t depthState,
+                                            uint32_t rayFlags, uint32_t pix, uint32_t pathState) {
+    const MediumRayQueue::View& mediumQ = views->mediumQ;
+    Ray ray(Point3f(mediumQ.ox[i], mediumQ.oy[i], mediumQ.oz[i]),
+            Vec3f(mediumQ.dx[i], mediumQ.dy[i], mediumQ.dz[i]), kInfinity);
+    uint32_t prevNOct = mediumQ.prevNOct[i];
+    float prevPdf = mediumQ.prevPdf[i];
+    uint32_t triIdx = mediumQ.triIdx[i];
+    uint32_t instIdx = mediumQ.instIdx[i];
+    uint32_t prevObjId =
+        (mediumQ.prevObjectId != nullptr) ? mediumQ.prevObjectId[i] : kNoLightLinkObjId;
+    MediumStackRef medRef{mediumQ.medStackIds, mediumQ.medStackMeta, mediumQ.capacity, i};
+    if (triIdx == 0xFFFFFFFFu) {
+        PushMissItem(views->missQ, ray.d, BetaVec3(beta4), prevPdf, rayFlags, pix,
+                     UnpackSurfaceDepth(depthState), heroLambda, beta4.w, ray.o, prevNOct,
+                     UnpackVolDepth(depthState), GetRayVisMask(depthState), pathState, prevObjId);
+    } else if (instIdx == kMediumHitAnalyticInst) {
+        AnalyticLightHit ah{};
+        ah.punctualIdx = triIdx;
+        ah.t = hitT;
+        ah.normal = Normal3f(mediumQ.errX[i], mediumQ.errY[i], mediumQ.errZ[i]);
+        ah.uv = Vec2f(mediumQ.b1[i], mediumQ.b2[i]);
+        ah.hit = true;
+        ProcessAnalyticLightHit(views->scene, ray, prevNOct, prevPdf, rayFlags, BetaVec3(beta4),
+                                pix, depthState, ah, medRef, views->lightQ, views->film, heroLambda,
+                                beta4.w, pathState, prevObjId);
+    } else {
+        float coneWidth = mediumQ.coneWidth[i];
+        float coneSpread = mediumQ.coneSpread[i];
+        Vec3f pErr(mediumQ.errX[i], mediumQ.errY[i], mediumQ.errZ[i]);
+        ClosestHitSurfaceGeom g{};
+        if (!EvalClosestHitSurfaceGeomFromPtr<kTwoLevel>(&views->scene, ray, triIdx, instIdx, hitT,
+                                                         mediumQ.b1[i], mediumQ.b2[i], pErr,
+                                                         coneWidth, coneSpread, rayTime, &g)) {
+            return;
+        }
+        FinalizeClosestHitSurfaceGeom<kTwoLevel, true>(
+            views->scene, g, ray, prevNOct, prevPdf, rayFlags, BetaVec3(beta4), pix, depthState,
+            triIdx, instIdx, mediumQ.b1[i], mediumQ.b2[i], medRef, coneSpread, views->lightQ,
+            views->matteQ, views->glossyQ, views->glassMirrorQ, views->specialMatQ, views->film,
+            rayTime, heroLambda, beta4.w, mediumQ.rayDiff, i, pathState, prevObjId);
+    }
+}
+
+template <bool kTwoLevel>
 __global__ __launch_bounds__(128, 2) void SampleMediumKernel(
-    DeviceSceneView scene, MediumRayQueue::View mediumQ, uint32_t depth, uint32_t sampleIdx,
-    float indirectClamp, bool enableEquiangular, MissQueue::View missQ,
-    HitAreaLightQueue::View lightQ, MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
-    MaterialEvalQueue::View glassMirrorQ, MaterialEvalQueue::View specialMatQ,
-    VolumeScatterQueue::View volScatterQ, ShadowRayQueue::View shadowQ, FilmBuffer::View film) {
+    DeviceSceneView scene, const ClosestHitViews* __restrict__ views, uint32_t depth,
+    uint32_t sampleIdx, float indirectClamp, bool enableEquiangular,
+    VolumeScatterQueue::View volScatterQ, ShadowRayQueue::View shadowQ) {
+    if (views == nullptr) return;
+    const MediumRayQueue::View& mediumQ = views->mediumQ;
+    const FilmBuffer::View& film = views->film;
     uint32_t rawCount = *mediumQ.count;
     uint32_t count = (rawCount < mediumQ.capacity) ? rawCount : mediumQ.capacity;
     if (count == 0u) return;
@@ -1146,8 +1203,6 @@ __global__ __launch_bounds__(128, 2) void SampleMediumKernel(
         uint32_t seed = HashCombine(pix, HashCombine(sampleIdx * 0x9E3779B9u + depth, 0x85EBCA6Bu));
         MediumStackRef medRef{mediumQ.medStackIds, mediumQ.medStackMeta, mediumQ.capacity, i};
 
-        // Equiangular NEE runs on every ray segment overlapping a homogeneous medium (before
-        // scatter/exit branching) for exact unbiased Power-Heuristic MIS with Free-Flight NEE.
         if (enableEquiangular && scene.lightNodeCount > 0u) {
             EvalEquiangularMediaNEE(
                 scene, ray, stackMedId, origBeta4, make_uint4(depth, sampleIdx, pix, seed),
@@ -1189,63 +1244,30 @@ __global__ __launch_bounds__(128, 2) void SampleMediumKernel(
         }
 
         if (MaxComponent4(tr.beta4) <= 1e-6f || !IsFinite4(tr.beta4)) continue;
-        uint32_t prevNOct = mediumQ.prevNOct[i];
-        float coneWidth = mediumQ.coneWidth[i];
-        float coneSpread = mediumQ.coneSpread[i];
-        uint32_t triIdx = mediumQ.triIdx[i];
-        uint32_t instIdx = mediumQ.instIdx[i];
-        uint32_t prevObjId =
-            (mediumQ.prevObjectId != nullptr) ? mediumQ.prevObjectId[i] : kNoLightLinkObjId;
-        if (triIdx == 0xFFFFFFFFu) {
-            PushMissItem(missQ, ray.d, BetaVec3(tr.beta4), prevPdf, rayFlags, pix, surfDepth,
-                         heroLambda, tr.beta4.w, ray.o, prevNOct, volDepth,
-                         GetRayVisMask(depthState), pathState, prevObjId);
-        } else if (instIdx == kMediumHitAnalyticInst) {
-            AnalyticLightHit ah{};
-            ah.punctualIdx = triIdx;
-            ah.t = hitT;
-            ah.normal = Normal3f(mediumQ.errX[i], mediumQ.errY[i], mediumQ.errZ[i]);
-            ah.uv = Vec2f(mediumQ.b1[i], mediumQ.b2[i]);
-            ah.hit = true;
-            ProcessAnalyticLightHit(scene, ray, prevNOct, prevPdf, rayFlags, BetaVec3(tr.beta4),
-                                    pix, depthState, ah, medRef, lightQ, film, heroLambda,
-                                    tr.beta4.w, pathState, prevObjId);
-        } else {
-            Vec3f pErr(mediumQ.errX[i], mediumQ.errY[i], mediumQ.errZ[i]);
-            ProcessClosestHitSurface<kTwoLevel>(
-                scene, ray, prevNOct, prevPdf, rayFlags, BetaVec3(tr.beta4), pix, depthState,
-                triIdx, instIdx, hitT, mediumQ.b1[i], mediumQ.b2[i], pErr, medRef, coneWidth,
-                coneSpread, lightQ, matteQ, glossyQ, glassMirrorQ, specialMatQ, film, rayTime,
-                heroLambda, tr.beta4.w, mediumQ.rayDiff, i, pathState, prevObjId);
-        }
+        ResolveMediumEndHitDev<kTwoLevel>(views, i, hitT, tr.beta4, rayTime, heroLambda, depthState,
+                                          rayFlags, pix, pathState);
     }
 }
 
-void LaunchSampleMedium(bool twoLevel, uint32_t grid, DeviceSceneView scene,
-                        MediumRayQueue::View mediumQ, uint32_t depth, uint32_t sampleIdx,
-                        float indirectClamp, bool enableEquiangular, MissQueue::View missQ,
-                        HitAreaLightQueue::View lightQ, MaterialEvalQueue::View matteQ,
-                        MaterialEvalQueue::View glossyQ, MaterialEvalQueue::View glassMirrorQ,
-                        MaterialEvalQueue::View specialMatQ, VolumeScatterQueue::View volScatterQ,
-                        ShadowRayQueue::View shadowQ, FilmBuffer::View film, cudaStream_t stream) {
+void LaunchSampleMedium(bool twoLevel, uint32_t grid, const DeviceSceneView& scene,
+                        const ClosestHitViews* dViews, uint32_t depth, uint32_t sampleIdx,
+                        float indirectClamp, bool enableEquiangular,
+                        VolumeScatterQueue::View volScatterQ, ShadowRayQueue::View shadowQ,
+                        cudaStream_t stream) {
     DispatchBool(twoLevel, [&](auto twoLevelTag) {
         constexpr bool kTwoLevel = decltype(twoLevelTag)::value;
-        SampleMediumKernel<kTwoLevel><<<grid, kBlockSize, 0, stream>>>(
-            scene, mediumQ, depth, sampleIdx, indirectClamp, enableEquiangular, missQ, lightQ,
-            matteQ, glossyQ, glassMirrorQ, specialMatQ, volScatterQ, shadowQ, film);
+        SampleMediumKernel<kTwoLevel>
+            <<<grid, kBlockSize, 0, stream>>>(scene, dViews, depth, sampleIdx, indirectClamp,
+                                              enableEquiangular, volScatterQ, shadowQ);
         CUDA_CHECK_LAST();
     });
 }
 
-void LaunchShadeVolumeScatter(uint32_t grid, DeviceSceneView scene,
-                              VolumeScatterQueue::View volScatterQ, uint32_t depth,
+void LaunchShadeVolumeScatter(uint32_t grid, const VolumeScatterViews* dViews, uint32_t depth,
                               uint32_t sampleIdx, int volumeMaxDepth, int rrStartDepth,
-                              float indirectClamp, bool enableEquiangular, RayQueue::View nextRays,
-                              ShadowRayQueue::View shadowQ, FilmBuffer::View film,
-                              cudaStream_t stream) {
+                              float indirectClamp, bool enableEquiangular, cudaStream_t stream) {
     ShadeVolumeScatterKernel<<<grid, kBlockSize, 0, stream>>>(
-        scene, volScatterQ, depth, sampleIdx, volumeMaxDepth, rrStartDepth, indirectClamp,
-        enableEquiangular, nextRays, shadowQ, film);
+        dViews, depth, sampleIdx, volumeMaxDepth, rrStartDepth, indirectClamp, enableEquiangular);
     CUDA_CHECK_LAST();
 }
 

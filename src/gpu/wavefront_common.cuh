@@ -1026,14 +1026,14 @@ ApplySurfaceNormalAndBump(const DeviceSceneView& scene, const GpuMaterial& mat,
                                          uvGrad, ng, dpduOct, nsOut);
 }
 
-PBRT_D void ApplyRoughMetalTexture(const DeviceSceneView& scene, const Vec2f& uv, float4 uvGrad,
-                                   GpuMaterial* mat, bool isMatteCategory = false,
-                                   bool applyMetallic = true) {
+PBRT_D void ApplyRoughMetalTextureView(TexLookupView tv, const Vec2f& uv, float4 uvGrad,
+                                       GpuMaterial* mat, bool isMatteCategory = false,
+                                       bool applyMetallic = true) {
     if (mat->roughMetalTexId < 0 ||
-        static_cast<uint32_t>(mat->roughMetalTexId) >= scene.textureCount) {
+        static_cast<uint32_t>(mat->roughMetalTexId) >= tv.textureCount) {
         return;
     }
-    float4 rm = SampleTexGradDev(scene, mat->roughMetalTexId, uv.x, uv.y, uvGrad);
+    float4 rm = SampleTexGradViewDev(tv, mat->roughMetalTexId, uv.x, uv.y, uvGrad);
     if (isMatteCategory) {
         mat->roughness = Clamp(mat->roughness * rm.y, 0.0f, 1.0f);
         mat->roughnessV = mat->roughness;
@@ -1197,10 +1197,10 @@ PBRT_D void AccumulatePrimaryMaterialAov(const FilmBuffer::View& film, uint32_t 
     if (film.metalAccum != nullptr) film.metalAccum[pix] += metallic;
 }
 
-__device__ inline void ApplyVertexColorModulation(const MaterialEvalQueue::View& q, uint32_t i,
+__device__ inline void ApplyVertexColorModulation(const uint32_t* vcolPacked, uint32_t i,
                                                   GpuMaterial* mat, bool isTranslucent) {
-    if (q.vcolPacked == nullptr) return;
-    uint32_t vp = q.vcolPacked[i];
+    if (vcolPacked == nullptr) return;
+    uint32_t vp = vcolPacked[i];
     if (vp == 0xFFFFFFFFu) return;
     Vec3f vc(static_cast<float>(vp & 0xFFu) * (1.0f / 255.0f),
              static_cast<float>((vp >> 8u) & 0xFFu) * (1.0f / 255.0f),
@@ -1244,7 +1244,7 @@ ApplySurfaceTexturesDev(const DeviceSceneView& scene, uint32_t matIdFlags, const
     } else if constexpr (kMode == BsdfCategoryMode::kDynamic) {
         isMatteRough = (static_cast<MaterialCategory>(mat->category) == MaterialCategory::kMatte);
     }
-    ApplyRoughMetalTexture(scene, uv, uvGrad, mat, isMatteRough);
+    ApplyRoughMetalTextureView(MakeTexLookupView(scene), uv, uvGrad, mat, isMatteRough);
 
     if constexpr (kMode != BsdfCategoryMode::kMatte) {
         if (mat->specularTexId >= 0 &&
@@ -1301,7 +1301,7 @@ __device__ __forceinline__ Vec3f EvalMaterialTexturesAndProc(
                   kMode == BsdfCategoryMode::kDynamic) {
         isTranslucent = (static_cast<MaterialType>(mat->type) == MaterialType::kTranslucent);
     }
-    ApplyVertexColorModulation(q, i, mat, isTranslucent);
+    ApplyVertexColorModulation(q.vcolPacked, i, mat, isTranslucent);
     return procEmit;
 }
 
@@ -1314,7 +1314,7 @@ __device__ __forceinline__ uint32_t ResolveMixMaterialIdDev(const DeviceSceneVie
                                                MaterialType::kMix;
          ++mixDepth) {
         if (scene.materialExt == nullptr) break;
-        GpuMaterialExt mixExt = scene.materialExt[matId];
+        const GpuMaterialExt& mixExt = scene.materialExt[matId];
         float wMix = Clamp(mixExt.mixAmount, 0.0f, 1.0f);
         if (mixExt.mixAmountTexId >= 0 &&
             static_cast<uint32_t>(mixExt.mixAmountTexId) < scene.textureCount) {
@@ -1339,67 +1339,68 @@ __device__ __forceinline__ uint32_t ResolveMixMaterialIdQmcDev(
         });
 }
 
-PBRT_D_NOINLINE void ResolveLayeredBottomMaterial(const DeviceSceneView& scene,
-                                                  const GpuMaterial& topMat, const Vec2f& uv,
-                                                  float4 uvGrad, const Normal3f& ns,
-                                                  uint32_t* botIdOut, GpuMaterial* botMatOut,
-                                                  GpuMaterialExt* botExtOut, bool* botHasExtOut) {
-    uint32_t botId = (scene.materials != nullptr && topMat.layerBottomMatId != 0xFFFFFFFFu)
-                         ? topMat.layerBottomMatId
+PBRT_D_NOINLINE void ResolveLayeredBottomMaterialView(
+    TexLookupView tv, const GpuMaterial* materials, const GpuMaterialExt* materialExt,
+    const GpuMaterial* topMat, Vec2f uv, float4 uvGrad, Normal3f ns, uint32_t* botIdOut,
+    GpuMaterial* botMatOut, GpuMaterialExt* botExtOut, bool* botHasExtOut) {
+    uint32_t botId = (materials != nullptr && topMat->layerBottomMatId != 0xFFFFFFFFu)
+                         ? topMat->layerBottomMatId
                          : 0xFFFFFFFFu;
-    GpuMaterial bm =
-        (botId != 0xFFFFFFFFu) ? scene.materials[botId] : MakeMatteMaterial(topMat.albedo);
-    const GpuMaterialExt* bExtPtr =
-        (botId != 0xFFFFFFFFu) ? LookupMaterialExtPtr(scene.materialExt, bm.flags, botId) : nullptr;
+    *botMatOut = (botId != 0xFFFFFFFFu) ? materials[botId] : MakeMatteMaterial(topMat->albedo);
+    const GpuMaterialExt* bExtPtr = (botId != 0xFFFFFFFFu)
+                                        ? LookupMaterialExtPtr(materialExt, botMatOut->flags, botId)
+                                        : nullptr;
     if (bExtPtr != nullptr) {
         *botExtOut = *bExtPtr;
     }
-    if (scene.textureCount > 0u) {
-        if (bm.albedoTexId >= 0 && static_cast<uint32_t>(bm.albedoTexId) < scene.textureCount) {
-            float4 t = SampleTexGradDev(scene, bm.albedoTexId, uv.x, uv.y, uvGrad);
-            bm.albedo *= Vec3f(t.x, t.y, t.z);
-            if (static_cast<MaterialType>(bm.type) == MaterialType::kTranslucent) {
-                bm.k *= Vec3f(t.x, t.y, t.z);
+    if (tv.textureCount > 0u) {
+        if (botMatOut->albedoTexId >= 0 &&
+            static_cast<uint32_t>(botMatOut->albedoTexId) < tv.textureCount) {
+            float4 t = SampleTexGradViewDev(tv, botMatOut->albedoTexId, uv.x, uv.y, uvGrad);
+            botMatOut->albedo *= Vec3f(t.x, t.y, t.z);
+            if (static_cast<MaterialType>(botMatOut->type) == MaterialType::kTranslucent) {
+                botMatOut->k *= Vec3f(t.x, t.y, t.z);
             }
         }
-        if (bm.specularTexId >= 0 && static_cast<uint32_t>(bm.specularTexId) < scene.textureCount) {
-            float4 t = SampleTexGradDev(scene, bm.specularTexId, uv.x, uv.y, uvGrad);
-            bm.specular *= Vec3f(t.x, t.y, t.z);
+        if (botMatOut->specularTexId >= 0 &&
+            static_cast<uint32_t>(botMatOut->specularTexId) < tv.textureCount) {
+            float4 t = SampleTexGradViewDev(tv, botMatOut->specularTexId, uv.x, uv.y, uvGrad);
+            botMatOut->specular *= Vec3f(t.x, t.y, t.z);
         }
-        ApplyRoughMetalTexture(scene, uv, uvGrad, &bm);
+        ApplyRoughMetalTextureView(tv, uv, uvGrad, botMatOut);
         if (bExtPtr != nullptr) {
-            ApplyMaterialExtTextures(scene, bExtPtr, uv, uvGrad, ns, &bm, nullptr, botExtOut);
+            ApplyMaterialExtTexturesView(tv, bExtPtr, uv, uvGrad, ns, botMatOut, nullptr,
+                                         botExtOut);
         }
     }
     *botIdOut = botId;
-    *botMatOut = bm;
     *botHasExtOut = (bExtPtr != nullptr);
 }
 
-PBRT_D_NOINLINE void ResolveLayeredTopTextures(const DeviceSceneView& scene, uint32_t matId,
-                                               uint32_t matIdFlags, const Vec2f& uv, float4 uvGrad,
-                                               const Normal3f& ng, GpuMaterial* matOut,
-                                               Normal3f* nsInOut, uint32_t* dpduOctInOut) {
-    GpuMaterial mat = scene.materials[matId];
-    const GpuMaterialExt* matExtPtr = LookupMaterialExtPtr(scene.materialExt, mat.flags, matId);
+PBRT_D_NOINLINE void ResolveLayeredTopTexturesView(TexLookupView tv, const GpuMaterial* materials,
+                                                   const GpuMaterialExt* materialExt,
+                                                   uint32_t matId, uint32_t matIdFlags, Vec2f uv,
+                                                   float4 uvGrad, Normal3f ng, GpuMaterial* matOut,
+                                                   Normal3f* nsInOut, uint32_t* dpduOctInOut) {
+    *matOut = materials[matId];
+    const GpuMaterialExt* matExtPtr = LookupMaterialExtPtr(materialExt, matOut->flags, matId);
     bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
-    if (scene.textureCount > 0u) {
+    if (tv.textureCount > 0u) {
         float toksvigVar = 0.0f;
-        if (mat.normalTexId >= 0 || mat.bumpTexId >= 0 ||
+        if (matOut->normalTexId >= 0 || matOut->bumpTexId >= 0 ||
             (matExtPtr != nullptr && matExtPtr->coatNormalTexId >= 0)) {
-            toksvigVar = ApplySurfaceNormalAndBump(scene, mat, matExtPtr, matIdFlags, uv, uvGrad,
-                                                   ng, *dpduOctInOut, nsInOut);
+            toksvigVar = ApplySurfaceNormalAndBumpView(tv, *matOut, matExtPtr, matIdFlags, uv,
+                                                       uvGrad, ng, *dpduOctInOut, nsInOut);
         }
-        ApplyRoughMetalTexture(scene, uv, uvGrad, &mat, false, false);
+        ApplyRoughMetalTextureView(tv, uv, uvGrad, matOut, false, false);
         if (matExtPtr != nullptr) {
-            ApplyMaterialExtTextures(scene, matExtPtr, uv, uvGrad, *nsInOut, &mat,
-                                     hasTangent ? dpduOctInOut : nullptr, nullptr);
+            ApplyMaterialExtTexturesView(tv, matExtPtr, uv, uvGrad, *nsInOut, matOut,
+                                         hasTangent ? dpduOctInOut : nullptr, nullptr);
         }
         if (toksvigVar > 0.0f) {
-            ApplyToksvigRoughness(toksvigVar, &mat);
+            ApplyToksvigRoughness(toksvigVar, matOut);
         }
     }
-    *matOut = mat;
 }
 
 struct FilmEmitView {
@@ -1679,30 +1680,31 @@ PBRT_D ClosureSpectralContext MakeSpecialStage2ContextDev(const DeviceSceneView&
     return MakeSpecialStage2ContextFromFlagsDev(scene, queues, i, c.flags, layerSeed);
 }
 
-PBRT_D void ReconstructLayeredTopFromSoADev(const ClosureQueue::View& q, uint32_t i,
-                                            GpuMaterial* topMatOut, uint32_t* sourceMatIdOut,
-                                            uint32_t* specialSubMatIdOut, uint16_t* lobeFlagsOut,
-                                            float* lobeEffRoughOut, float* fallbackEta1Out) {
-    uint4 h0 = LoadClosureHeader0(q, i);
-    uint4 h1 = LoadClosureHeader1(q, i);
-    uint4 h2 = LoadClosureHeader2(q, i);
-    uint4 l0v0 = LoadClosureLobeVec(q, i, 0u, 0u);
-    uint4 l0v1 = LoadClosureLobeVec(q, i, 0u, 1u);
-    uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
-    uint4 l0v3 = LoadClosureLobeVec(q, i, 0u, 3u);
+PBRT_D_NOINLINE void
+ReconstructLayeredTopFromSoARawDev(const uint4* __restrict__ closureVecs, uint32_t capacity,
+                                   uint32_t i, GpuMaterial* topMatOut, uint32_t* sourceMatIdOut,
+                                   uint32_t* specialSubMatIdOut, uint16_t* lobeFlagsOut,
+                                   float* lobeEffRoughOut, float* fallbackEta1Out) {
+    const size_t stride = static_cast<size_t>(capacity);
+    uint4 h0 = closureVecs[0u * stride + i];
+    uint4 h1 = closureVecs[1u * stride + i];
+    uint4 h2 = closureVecs[2u * stride + i];
+    uint4 l0v0 = closureVecs[9u * stride + i];
+    uint4 l0v1 = closureVecs[10u * stride + i];
+    uint4 l0v2 = closureVecs[11u * stride + i];
+    uint4 l0v3 = closureVecs[12u * stride + i];
 
-    GpuMaterial topMat = MakeBaseMaterial(MaterialType::kLayered);
-    topMat.albedo = UnpackVec3FromUint4(l0v0);
-    topMat.eta = __uint_as_float(l0v2.z);
-    topMat.roughness = __uint_as_float(l0v2.x);
-    topMat.roughnessV = __uint_as_float(l0v2.y);
-    topMat.layerBottomMatId = h0.w;
-    topMat.layerThickness = __uint_as_float(l0v2.w);
-    topMat.attenuationSigma = UnpackVec3FromUint4(l0v1);
-    topMat.iridescence = __uint_as_float(h2.x);
-    topMat.iridescenceIor = __uint_as_float(h2.y);
-    topMat.iridescenceThicknessNm = __uint_as_float(h2.z);
-    *topMatOut = topMat;
+    *topMatOut = MakeBaseMaterial(MaterialType::kLayered);
+    topMatOut->albedo = UnpackVec3FromUint4(l0v0);
+    topMatOut->eta = __uint_as_float(l0v2.z);
+    topMatOut->roughness = __uint_as_float(l0v2.x);
+    topMatOut->roughnessV = __uint_as_float(l0v2.y);
+    topMatOut->layerBottomMatId = h0.w;
+    topMatOut->layerThickness = __uint_as_float(l0v2.w);
+    topMatOut->attenuationSigma = UnpackVec3FromUint4(l0v1);
+    topMatOut->iridescence = __uint_as_float(h2.x);
+    topMatOut->iridescenceIor = __uint_as_float(h2.y);
+    topMatOut->iridescenceThicknessNm = __uint_as_float(h2.z);
     if (sourceMatIdOut != nullptr) *sourceMatIdOut = h0.y;
     if (specialSubMatIdOut != nullptr) *specialSubMatIdOut = h0.w;
     uint16_t lFlags = static_cast<uint16_t>(l0v3.w & 0xFFFFu);
@@ -1713,13 +1715,22 @@ PBRT_D void ReconstructLayeredTopFromSoADev(const ClosureQueue::View& q, uint32_
                 ? 0.0f
                 : (((lFlags & kLobeFlagDiffuse) != 0u)
                        ? 1.0f
-                       : Clamp(0.5f * (topMat.roughness + topMat.roughnessV), 0.0f, 1.0f));
+                       : Clamp(0.5f * (topMatOut->roughness + topMatOut->roughnessV), 0.0f, 1.0f));
     }
     if (fallbackEta1Out != nullptr) {
         float etaIOver = __uint_as_float(h1.x);
         float medEta1 = __uint_as_float(h1.z);
         *fallbackEta1Out = (etaIOver > 0.0f) ? fmaxf(1.0f, etaIOver) : fmaxf(1.0f, medEta1);
     }
+}
+
+PBRT_D void ReconstructLayeredTopFromSoADev(const ClosureQueue::View& q, uint32_t i,
+                                            GpuMaterial* topMatOut, uint32_t* sourceMatIdOut,
+                                            uint32_t* specialSubMatIdOut, uint16_t* lobeFlagsOut,
+                                            float* lobeEffRoughOut, float* fallbackEta1Out) {
+    ReconstructLayeredTopFromSoARawDev(q.closureVecs, q.capacity, i, topMatOut, sourceMatIdOut,
+                                       specialSubMatIdOut, lobeFlagsOut, lobeEffRoughOut,
+                                       fallbackEta1Out);
 }
 
 PBRT_D const GpuMaterial*
@@ -1935,6 +1946,27 @@ PBRT_D Vec3f ComputeSppmVpBetaRgbDev(bool isSpectral, Vec3f beta, float betaW, f
         }
     }
     return vpBeta * (1.0f / fmaxf(1e-6f, denom));
+}
+
+template <bool kTwoLevel>
+PBRT_D_NOINLINE bool
+EvalClosestHitSurfaceGeomFromPtr(const DeviceSceneView* __restrict__ scenePtr, Ray ray,
+                                 uint32_t triIdx, uint32_t instIdx, float hitT, float b1, float b2,
+                                 Vec3f objPError, float coneWidth, float coneSpread, float rayTime,
+                                 ClosestHitSurfaceGeom* __restrict__ out) {
+    return EvalClosestHitSurfaceGeomImpl<kTwoLevel>(*scenePtr, ray, triIdx, instIdx, hitT, b1, b2,
+                                                    objPError, coneWidth, coneSpread, rayTime, out);
+}
+
+template <bool kPrecomputedTr>
+PBRT_D_NOINLINE void
+FinalizeShadowVisibilityFromViews(const ShadowTraceViews* __restrict__ views, uint32_t idx,
+                                  const Ray& ray, uint32_t alphaHash = 0u, float rayTime = 0.0f,
+                                  float heroLambdaIn = 0.0f,
+                                  float4 totalTr4 = make_float4(1.0f, 1.0f, 1.0f, 1.0f)) {
+    FinalizeShadowVisibility<kPrecomputedTr>(views->scene, views->shadowQ, idx, views->film,
+                                             nullptr, false, ray, alphaHash, rayTime, heroLambdaIn,
+                                             totalTr4);
 }
 
 } // namespace kernels

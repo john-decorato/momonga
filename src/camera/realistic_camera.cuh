@@ -158,6 +158,40 @@ PBRT_HD bool TraceLensElements(const GpuLensElement* elems, uint32_t count, floa
     return true;
 }
 
+PBRT_HD_NOINLINE float EvalRealisticStopFilter(const GpuCameraResources* resPtr, int apertureBlades,
+                                               float apertureRotation, float hitX, float hitY,
+                                               float maxR) {
+    if (apertureBlades >= 3) {
+        int nBlades = (apertureBlades > 16) ? 16 : apertureBlades;
+        float stepAng = 2.0f * kPi / static_cast<float>(nBlades);
+        float maxProj = maxR * cosf(0.5f * stepAng);
+        for (int b = 0; b < nBlades; ++b) {
+            float ang = apertureRotation + (static_cast<float>(b) + 0.5f) * stepAng;
+            if (hitX * cosf(ang) + hitY * sinf(ang) > maxProj) {
+                return -1.0f;
+            }
+        }
+    }
+    float mul = 1.0f;
+    const float* mask = resPtr->bokehMask;
+    if (mask != nullptr && resPtr->bokehW > 0u && resPtr->bokehH > 0u) {
+        float invMaxR = 1.0f / fmaxf(1e-5f, maxR);
+        float bu = 0.5f + 0.5f * (hitX * invMaxR);
+        float bv = 0.5f - 0.5f * (hitY * invMaxR);
+        if (bu < 0.0f || bu >= 1.0f || bv < 0.0f || bv >= 1.0f) return -1.0f;
+        uint32_t bw = resPtr->bokehW;
+        uint32_t bh = resPtr->bokehH;
+        uint32_t bx = static_cast<uint32_t>(bu * static_cast<float>(bw));
+        uint32_t by = static_cast<uint32_t>(bv * static_cast<float>(bh));
+        if (bx >= bw) bx = bw - 1u;
+        if (by >= bh) by = bh - 1u;
+        float maskVal = mask[by * bw + bx];
+        if (maskVal <= 0.01f) return -1.0f;
+        mul = maskVal;
+    }
+    return mul;
+}
+
 PBRT_HD_NOINLINE RealisticRaySample GenerateRealisticCameraRay(
     const GpuCameraResources* resPtr, int apertureBlades, float apertureRotation, float filmXMm,
     float filmYMm, Vec2f uLens, float heroLambda = 0.0f) {
@@ -211,33 +245,10 @@ PBRT_HD_NOINLINE RealisticRaySample GenerateRealisticCameraRay(
     float weight = cos4 * areaRatio;
 
     auto stopFilter = [&](const Point3f& pHit, float maxR) -> bool {
-        if (apertureBlades >= 3) {
-            int nBlades = (apertureBlades > 16) ? 16 : apertureBlades;
-            float stepAng = 2.0f * kPi / static_cast<float>(nBlades);
-            float maxProj = maxR * cosf(0.5f * stepAng);
-            for (int b = 0; b < nBlades; ++b) {
-                float ang = apertureRotation + (static_cast<float>(b) + 0.5f) * stepAng;
-                if (pHit.x * cosf(ang) + pHit.y * sinf(ang) > maxProj) {
-                    return false;
-                }
-            }
-        }
-        const float* mask = resPtr->bokehMask;
-        if (mask != nullptr && resPtr->bokehW > 0u && resPtr->bokehH > 0u) {
-            float invMaxR = 1.0f / fmaxf(1e-5f, maxR);
-            float bu = 0.5f + 0.5f * (pHit.x * invMaxR);
-            float bv = 0.5f - 0.5f * (pHit.y * invMaxR);
-            if (bu < 0.0f || bu >= 1.0f || bv < 0.0f || bv >= 1.0f) return false;
-            uint32_t bw = resPtr->bokehW;
-            uint32_t bh = resPtr->bokehH;
-            uint32_t bx = static_cast<uint32_t>(bu * static_cast<float>(bw));
-            uint32_t by = static_cast<uint32_t>(bv * static_cast<float>(bh));
-            if (bx >= bw) bx = bw - 1u;
-            if (by >= bh) by = bh - 1u;
-            float maskVal = mask[by * bw + bx];
-            if (maskVal <= 0.01f) return false;
-            weight *= maskVal;
-        }
+        float mul =
+            EvalRealisticStopFilter(resPtr, apertureBlades, apertureRotation, pHit.x, pHit.y, maxR);
+        if (mul < 0.0f) return false;
+        weight *= mul;
         return true;
     };
 

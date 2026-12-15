@@ -226,19 +226,6 @@ PBRT_D Vec3f UnpackVec3FromUint4(uint4 v) {
 #endif
 }
 
-PBRT_D void StoreClosureEmissionSoADev(const ClosureQueue::View& q, uint32_t slot,
-                                       const Vec3f& emit) {
-#if defined(__CUDA_ARCH__)
-    StoreClosureVecSoADev(
-        q, slot, 8u,
-        make_uint4(__float_as_uint(emit.x), __float_as_uint(emit.y), __float_as_uint(emit.z), 0u));
-#else
-    (void)q;
-    (void)slot;
-    (void)emit;
-#endif
-}
-
 PBRT_D void StoreClosureEtaOverridesSoA(const ClosureQueue::View& q, uint32_t slot, float etaI,
                                         float etaT) {
 #if defined(__CUDA_ARCH__)
@@ -480,6 +467,8 @@ struct ClosureQueues {
         ClosureQueue::View special{};
         GpuMaterial* layeredBotMat = nullptr;
         GpuMaterialExt* layeredBotExt = nullptr;
+
+        bool operator==(const View&) const = default;
     };
 
     View GetView() {
@@ -498,6 +487,57 @@ struct StandardShadeViews {
     FilmBuffer::View film;
 
     bool operator==(const StandardShadeViews&) const = default;
+};
+
+struct ClosestHitViews {
+    DeviceSceneView scene;
+    RayQueue::View rays;
+    MissQueue::View missQ;
+    HitAreaLightQueue::View lightQ;
+    MaterialEvalQueue::View matteQ;
+    MaterialEvalQueue::View glossyQ;
+    MaterialEvalQueue::View glassMirrorQ;
+    MaterialEvalQueue::View specialMatQ;
+    MediumRayQueue::View mediumQ;
+    FilmBuffer::View film;
+
+    bool operator==(const ClosestHitViews&) const = default;
+};
+
+struct ShadowTraceViews {
+    DeviceSceneView scene;
+    ShadowRayQueue::View shadowQ;
+    FilmBuffer::View film;
+
+    bool operator==(const ShadowTraceViews&) const = default;
+};
+
+struct SssTraceViews {
+    DeviceSceneView scene;
+    SssRayQueue::View sssRays;
+    SubsurfaceWalkQueue::View sssWalkQ;
+
+    bool operator==(const SssTraceViews&) const = default;
+};
+
+struct VolumeScatterViews {
+    DeviceSceneView scene;
+    VolumeScatterQueue::View volScatterQ;
+    RayQueue::View nextRays;
+    ShadowRayQueue::View shadowQ;
+    FilmBuffer::View film;
+
+    bool operator==(const VolumeScatterViews&) const = default;
+};
+
+struct SpecialClosureViews {
+    DeviceSceneView scene;
+    ClosureQueues::View queues;
+    RayQueue::View nextRays;
+    ShadowRayQueue::View shadowQ;
+    FilmBuffer::View film;
+
+    bool operator==(const SpecialClosureViews&) const = default;
 };
 
 void LaunchEvalSurfaceClosure(bool allowSpecial, uint32_t grid, DeviceSceneView scene,

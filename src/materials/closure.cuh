@@ -224,6 +224,7 @@ struct ClosureBuildParams {
     uint32_t materialCount = 0u;
     const GpuMaterial* layeredBotMat = nullptr;
     const GpuMaterialExt* layeredBotExt = nullptr;
+    bool forceThinWalled = false;
 };
 
 struct ClosureEvalContext {
@@ -2814,14 +2815,13 @@ struct ClosureSpectralLayeredOps {
         out.weight = ScaleF4(f4, fabsf(out.bs.wiLocal.z) / fmaxf(1e-7f, out.bs.pdf));
         return out;
     }
-    PBRT_HD SurfaceClosure BuildLeafBottomClosure(float woZ, float etaIn,
-                                                  ClosureSpectralContext* outBotSctx) const {
+    PBRT_HD void BuildLeafBottomClosure(float woZ, float etaIn, SurfaceClosure* outBc,
+                                        ClosureSpectralContext* outBotSctx) const {
         *outBotSctx = *sctx;
         outBotSctx->topMedMatId = kAirMatSentinel;
         outBotSctx->etaTMedMatId = kAirMatSentinel;
         outBotSctx->mode = TransportMode::kRadiance;
 
-        GpuMaterial gMat = *botMat;
         ClosureBuildParams bp{};
         bp.mediumEta1 = etaIn;
         bp.matId = botId;
@@ -2832,7 +2832,7 @@ struct ClosureSpectralLayeredOps {
         auto bType = static_cast<MaterialType>(botMat->type);
         if (bType == MaterialType::kGlass) {
             LayeredBottomGlassEtas be = ResolveLayeredBottomGlassEtas(*botMat, woZ, etaIn);
-            if (be.matched) gMat.flags |= kMatFlagThinWalled;
+            bp.forceThinWalled = be.matched;
             bp.etaIOverride = be.etaI;
             bp.etaTOverride = be.etaT;
         } else if (bType == MaterialType::kPrincipled && botExt != nullptr &&
@@ -2842,9 +2842,8 @@ struct ClosureSpectralLayeredOps {
             bp.etaIOverride = be.etaI;
             bp.etaTOverride = be.etaT;
         }
-        SurfaceClosure bc{};
-        BuildClosureIntoSink<false>(ClosureLocalSink{&bc}, gMat, botExt, bp);
-        return bc;
+        *outBc = SurfaceClosure{};
+        BuildClosureIntoSink<false>(ClosureLocalSink{outBc}, *botMat, botExt, bp);
     }
     PBRT_HD_NOINLINE float4 EvalBot(const Vec3f& wo, const Vec3f& wi, uint32_t, float etaIn,
                                     float* pdfOut) const {
@@ -2858,7 +2857,8 @@ struct ClosureSpectralLayeredOps {
             if (be.matched && botMat->iridescence <= 1e-4f) return ZeroF4();
         }
         ClosureSpectralContext botSctx{};
-        SurfaceClosure bc = BuildLeafBottomClosure(wo.z, etaIn, &botSctx);
+        SurfaceClosure bc{};
+        BuildLeafBottomClosure(wo.z, etaIn, &bc, &botSctx);
         ClosureSpectralEvalResult ev =
             EvalClosureStandardSpectral4Fwd(bc, wo, wi, *sw, botSctx, kLobeMaskAll);
         *pdfOut = ev.pdfFwd;
@@ -3030,7 +3030,6 @@ ResolveSpectralLayeredBottomCtx(const SurfaceClosure& c, const ClosureLobe& lobe
 template <bool kAllowSpecial, typename Sink>
 PBRT_HD void BuildClosureIntoSink(const Sink& sink, const GpuMaterial& matIn,
                                   const GpuMaterialExt* extIn, const ClosureBuildParams& params) {
-    std::conditional_t<kAllowSpecial, GpuMaterial, uint8_t> curMatStorage{};
     const GpuMaterial* curMatPtr = &matIn;
     const GpuMaterialExt* curExt = extIn;
     uint32_t curMatId = params.matId;
@@ -3068,8 +3067,7 @@ PBRT_HD void BuildClosureIntoSink(const Sink& sink, const GpuMaterial& matIn,
                         pick1 ? Clamp(uStep / fmaxf(1e-6f, wMix), 0.0f, 0.999999f)
                               : Clamp((uStep - wMix) / fmaxf(1e-6f, 1.0f - wMix), 0.0f, 0.999999f);
                     curMatId = nextId;
-                    curMatStorage = *nextMat;
-                    curMatPtr = &curMatStorage;
+                    curMatPtr = nextMat;
                     curExt = LookupMaterialExtSafe(
                         params.materials, params.materialExt, params.materialCount, curMatId,
                         static_cast<MaterialType>(curMatPtr->type) != MaterialType::kMix);
@@ -3093,8 +3091,7 @@ PBRT_HD void BuildClosureIntoSink(const Sink& sink, const GpuMaterial& matIn,
                 }
                 if (botPtr != nullptr) {
                     curMatId = (botId != kAirMatSentinel) ? botId : curMatId;
-                    curMatStorage = *botPtr;
-                    curMatPtr = &curMatStorage;
+                    curMatPtr = botPtr;
                     curExt = botExt;
                     layBotOverride = nullptr;
                     layBotExtOverride = nullptr;
@@ -3110,7 +3107,8 @@ PBRT_HD void BuildClosureIntoSink(const Sink& sink, const GpuMaterial& matIn,
 
     uint32_t cFlags = kClosureFlagNone;
     uint8_t lobeCount = 0u;
-    if ((curMat.flags & kMatFlagThinWalled) != 0u) cFlags |= kClosureFlagThinWalled;
+    bool isThinWalled = ((curMat.flags & kMatFlagThinWalled) != 0u) || params.forceThinWalled;
+    if (isThinWalled) cFlags |= kClosureFlagThinWalled;
     if ((curMat.flags & kMatFlagUnlit) != 0u) cFlags |= kClosureFlagUnlit;
     if ((curMat.flags & kMatFlagHoldout) != 0u) cFlags |= kClosureFlagHoldout;
     if ((curMat.flags & kMatFlagShadowCatcher) != 0u) cFlags |= kClosureFlagShadowCatcher;
@@ -3135,7 +3133,6 @@ PBRT_HD void BuildClosureIntoSink(const Sink& sink, const GpuMaterial& matIn,
     ClosureTier tier = ClosureTier::kStandard;
 
     bool hasIrid = (curMat.iridescence > 1e-4f);
-    bool isThinWalled = (curMat.flags & kMatFlagThinWalled) != 0u;
     bool isSmooth = (curMat.roughness < 0.005f && curMat.roughnessV < 0.005f);
 
     switch (type) {
@@ -4479,7 +4476,7 @@ PBRT_HD bool ClosureIsAnisotropic(const SurfaceClosure& c) {
     return false;
 }
 
-PBRT_HD uint8_t ClosureNeeVisMaskFromFlags(uint32_t cFlags) {
+PBRT_HD_NOINLINE uint8_t ClosureNeeVisMaskFromFlags(uint32_t cFlags) {
     if ((cFlags & kClosureFlagSubsurface) != 0u) {
         return static_cast<uint8_t>(kVisGlossy | kVisSss);
     }

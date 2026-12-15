@@ -65,7 +65,7 @@ __global__ __launch_bounds__(128, 4) void SkinVerticesGpuKernel(
     uint32_t vi = blockIdx.x * blockDim.x + threadIdx.x;
     if (vi >= vertexCount) return;
 
-    const GpuSkinVertex rv = dRestVerts[vi];
+    const GpuSkinVertex& rv = dRestVerts[vi];
     Point3f p;
     Normal3f n;
     Vec3f tVec;
@@ -101,12 +101,23 @@ __global__ __launch_bounds__(128, 4) void SkinVerticesGpuKernel(
             }
         } else {
             LbsAccum acc;
-            ForEachSkinJoint(rv, [&](uint32_t jIdx, float w) {
-                if (w > 0.0f && jIdx < jointCount) {
-                    const GpuJointMatrix jm = dJoints[jIdx];
-                    acc.Add(jm.m, w);
+#if defined(__CUDA_ARCH__)
+#pragma unroll 1
+#endif
+            for (int k = 0; k < 4; ++k) {
+                uint32_t jp =
+                    (k == 0) ? rv.j01 : ((k == 1) ? rv.j23 : ((k == 2) ? rv.j45 : rv.j67));
+                float w0 = (k == 0) ? rv.w0 : ((k == 1) ? rv.w2 : ((k == 2) ? rv.w4 : rv.w6));
+                float w1 = (k == 0) ? rv.w1 : ((k == 1) ? rv.w3 : ((k == 2) ? rv.w5 : rv.w7));
+                uint32_t j0 = jp & 0xFFFFu;
+                if (w0 > 0.0f && j0 < jointCount) {
+                    acc.Add(dJoints[j0].m, w0);
                 }
-            });
+                uint32_t j1 = jp >> 16u;
+                if (w1 > 0.0f && j1 < jointCount) {
+                    acc.Add(dJoints[j1].m, w1);
+                }
+            }
             skinned = acc.Apply(p, n, tVec, tSign, pOut, nOut, tOut);
         }
     }

@@ -21,15 +21,16 @@ namespace {
 inline constexpr uint32_t kSppmBlockSize = 128u;
 
 template <bool kSpectral>
-PBRT_D_NOINLINE void HandleSppmSssVpFromSoADev(const DeviceSceneView* __restrict__ scene,
-                                               const ClosureQueue::View* __restrict__ qPtr,
-                                               const ShadowRayQueue::View* __restrict__ shadowQ,
-                                               SppmVisiblePointBuffer::View* __restrict__ vpPtr,
+PBRT_D_NOINLINE void HandleSppmSssVpFromSoADev(const SppmEyePassViews* __restrict__ views,
                                                uint32_t i, uint32_t cFlags, uint32_t sourceMatId,
                                                Normal3f ng, Normal3f ns, uint32_t depth,
-                                               uint32_t iterIdx, uint32_t activeWidth,
-                                               uint32_t samplerCfg) {
-    const ClosureQueue::View& q = *qPtr;
+                                               uint32_t iterIdx) {
+    const DeviceSceneView& scene = views->scene;
+    const ClosureQueue::View& q = views->queues.special;
+    const ShadowRayQueue::View& shadowQ = views->shadowQ;
+    const SppmVisiblePointBuffer::View& vp = views->vp;
+    uint32_t activeWidth = views->eyeFilm.activeWidth;
+    uint32_t samplerCfg = views->eyeFilm.samplerCfg;
     uint4 h6 = LoadClosureHeader6(q, i);
     uint4 l0v0 = LoadClosureLobeVec(q, i, 0u, 0u);
     uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
@@ -60,7 +61,7 @@ PBRT_D_NOINLINE void HandleSppmSssVpFromSoADev(const DeviceSceneView* __restrict
     float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
     MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
 
-    if (SceneHasAnyLight(*scene)) {
+    if (SceneHasAnyLight(scene)) {
         QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, iterIdx, samplerCfg);
@@ -69,8 +70,8 @@ PBRT_D_NOINLINE void HandleSppmSssVpFromSoADev(const DeviceSceneView* __restrict
         uint8_t neeVisMask = ClosureNeeVisMaskFromFlags(cFlags);
         uint32_t neeObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
         UnifiedNeeSample nee =
-            SampleUnifiedLightNEE(*scene, p, errDist, ng, ns, true, uLightPick, uLightPos,
-                                  kSpectral, rayTime, heroLambda, neeVisMask, neeObjId);
+            SampleUnifiedLightNEE(scene, p, errDist, ng, ns, true, uLightPick, uLightPos, kSpectral,
+                                  rayTime, heroLambda, neeVisMask, neeObjId);
         if (nee.valid && nee.pdf > 1e-10f) {
             float cosSurf = fabsf(Dot(ns, nee.wi));
             if (cosSurf > 0.0f) {
@@ -82,33 +83,33 @@ PBRT_D_NOINLINE void HandleSppmSssVpFromSoADev(const DeviceSceneView* __restrict
                 if constexpr (kSpectral) {
                     SampledWavelengths sw{};
                     ReconstructHeroWavelengths(heroLambda, &sw);
-                    ClosureSpectralContext sctx = MakeClosureSpectralContext(*scene);
+                    ClosureSpectralContext sctx = MakeClosureSpectralContext(scene);
                     ClosureSpectralEvalResult ev =
                         EvalClosureStandardSpectral4Fwd(vpC, woLocal, wiLocal, sw, sctx);
                     if (MaxComponent4(ev.f4) > 0.0f) {
-                        float4 rad4 = ResolveNeeRadiance4(*scene, nee.radiance, nee.radianceW,
+                        float4 rad4 = ResolveNeeRadiance4(scene, nee.radiance, nee.radianceW,
                                                           nee.spdId, nee.hasTexScale, heroLambda);
                         float4 ld4 = Scale4(Mul4(Mul4(MakeBeta4(beta, betaW), ev.f4), rad4),
                                             cosSurf * stTerm / nee.pdf);
                         if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
-                            PushShadowRay(*shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax),
+                            PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax),
                                           BetaVec3(ld4), pix | kShadowFlagDirect, rayTime,
-                                          heroLambda, ld4.w, medRef, 0u, scene->passRes,
-                                          scene->infiniteLightCount, nee.packedShadowLight);
+                                          heroLambda, ld4.w, medRef, 0u, scene.passRes,
+                                          scene.infiniteLightCount, nee.packedShadowLight);
                         }
                     }
                 } else {
                     ClosureEvalContext ctx{};
-                    ctx.dielectricELut = scene->dielectricELut;
-                    ctx.dielectricEAvgLut = scene->dielectricEAvgLut;
-                    ctx.sheenLtcLut = scene->sheenLtcLut;
+                    ctx.dielectricELut = scene.dielectricELut;
+                    ctx.dielectricEAvgLut = scene.dielectricEAvgLut;
+                    ctx.sheenLtcLut = scene.sheenLtcLut;
                     ClosureEvalResult ev = EvalClosureStandardFwd(vpC, woLocal, wiLocal, ctx);
                     if (Luminance(ev.f) > 0.0f) {
                         Vec3f ld = beta * ev.f * nee.radiance * (cosSurf * stTerm / nee.pdf);
                         if (IsFinite(ld) && Luminance(ld) > 0.0f) {
-                            PushShadowRay(*shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), ld,
+                            PushShadowRay(shadowQ, Ray(nee.shadowOrig, nee.wi, nee.tMax), ld,
                                           pix | kShadowFlagDirect, rayTime, 0.0f, 0.0f, medRef, 0u,
-                                          scene->passRes, scene->infiniteLightCount,
+                                          scene.passRes, scene.infiniteLightCount,
                                           nee.packedShadowLight);
                         }
                     }
@@ -117,7 +118,6 @@ PBRT_D_NOINLINE void HandleSppmSssVpFromSoADev(const DeviceSceneView* __restrict
         }
     }
 
-    SppmVisiblePointBuffer::View& vp = *vpPtr;
     if (pix < vp.capacity) {
         Vec3f vpBeta = ComputeSppmVpBetaRgbDev(kSpectral, beta, betaW, heroLambda, 1.0f);
         if (IsFinite(vpBeta) && MaxComponent(vpBeta) > 0.0f) {
@@ -140,12 +140,11 @@ PBRT_D_NOINLINE void HandleSppmSssVpFromSoADev(const DeviceSceneView* __restrict
 
 template <bool kSpectral>
 PBRT_D_NOINLINE void
-EvalSppmHairNeeFromSoADev(const DeviceSceneView* __restrict__ scene,
-                          const ClosureQueues::View* __restrict__ queues, uint32_t i, Vec3f woLocal,
+EvalSppmHairNeeFromSoADev(const SppmEyePassViews* __restrict__ views, uint32_t i, Vec3f woLocal,
                           Vec3f wiLocal, float heroLambda, uint32_t hairSeed,
                           float4* __restrict__ fOut, float* __restrict__ pdfOut) {
     SurfaceClosure c{};
-    LoadClosureSoADev(queues->special, i, &c);
+    LoadClosureSoADev(views->queues.special, i, &c);
     if (c.lobeCount == 0u) {
         *fOut = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         *pdfOut = 0.0f;
@@ -155,7 +154,7 @@ EvalSppmHairNeeFromSoADev(const DeviceSceneView* __restrict__ scene,
         SampledWavelengths sw{};
         ReconstructHeroWavelengths(heroLambda, &sw);
         ClosureSpectralContext sctx =
-            MakeClosureSpectralContext(*scene, kAirMediumEntry, kAirMediumEntry, hairSeed);
+            MakeClosureSpectralContext(views->scene, kAirMediumEntry, kAirMediumEntry, hairSeed);
         ClosureSpectralEvalResult ev =
             closure_detail::EvalClosureHairSpectral4T<false>(c, woLocal, wiLocal, sw, sctx);
         *fOut = ev.f4;
@@ -174,13 +173,11 @@ EvalSppmHairNeeFromSoADev(const DeviceSceneView* __restrict__ scene,
 }
 
 template <bool kSpectral>
-PBRT_D_NOINLINE void SampleSppmHairBounceFromSoADev(const DeviceSceneView* __restrict__ scene,
-                                                    const ClosureQueues::View* __restrict__ queues,
-                                                    const RayQueue::View* __restrict__ nextRaysPtr,
+PBRT_D_NOINLINE void SampleSppmHairBounceFromSoADev(const SppmEyePassViews* __restrict__ views,
                                                     uint32_t i, uint32_t cFlags, Normal3f ng,
                                                     Normal3f ns, uint32_t depthState, Vec2f uBsdf,
                                                     float uChoice, uint32_t hairSeed) {
-    const ClosureQueue::View& q = queues->special;
+    const ClosureQueue::View& q = views->queues.special;
     SurfaceClosure c{};
     LoadClosureSoADev(q, i, &c);
     if (c.lobeCount == 0u) return;
@@ -203,7 +200,7 @@ PBRT_D_NOINLINE void SampleSppmHairBounceFromSoADev(const DeviceSceneView* __res
         SampledWavelengths sw{};
         ReconstructHeroWavelengths(heroLambda, &sw);
         ClosureSpectralContext sctx =
-            MakeClosureSpectralContext(*scene, kAirMediumEntry, kAirMediumEntry, hairSeed);
+            MakeClosureSpectralContext(views->scene, kAirMediumEntry, kAirMediumEntry, hairSeed);
         ClosureSpectralSample ssp =
             SampleClosureHairSpectral4T<false>(c, woLocal, uBsdf, uChoice, sw, sctx);
         cs = ssp.sample;
@@ -237,20 +234,21 @@ PBRT_D_NOINLINE void SampleSppmHairBounceFromSoADev(const DeviceSceneView* __res
     uint32_t bounceObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
     MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
     uint32_t dstIdx =
-        PushNextRay(*nextRaysPtr, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(nextBeta4), ns,
+        PushNextRay(views->nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(nextBeta4), ns,
                     cs.pdfFwd, pix, nextFlags, medRef, nextDepthState, cw, outSpread, rayT,
                     heroLambda, kSpectral ? nextBeta4.w : 0.0f, 0u, bounceObjId);
-    if (nextRaysPtr->rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
-        StoreConeRayDiffDev(nextRaysPtr->rayDiff, dstIdx, p, wiWorld, cw, outSpread);
+    if (views->nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
+        StoreConeRayDiffDev(views->nextRays.rayDiff, dstIdx, p, wiWorld, cw, outSpread);
     }
 }
 
 PBRT_D_NOINLINE bool SampleSppmSpecialNeeLightDev(
-    const DeviceSceneView& scene, const Point3f& p, float errDist, const Vec3f& wo,
+    const DeviceSceneView* __restrict__ scenePtr, const Point3f& p, float errDist, const Vec3f& wo,
     const Normal3f& ng, const Normal3f& ns, bool layeredTransGlass, bool twoSidedCull,
     uint32_t sampleKey, QmcBounceDims qmc, uint32_t seed, uint32_t samplerCfg, bool spectralMode,
     float rayTime, float heroLambda, UnifiedNeeSample* out, uint8_t neeVisMask = kVisAll,
     uint32_t objId = kNoLightLinkObjId) {
+    const DeviceSceneView& scene = *scenePtr;
     if (!SceneHasAnyLight(scene)) return false;
 
     Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, samplerCfg);
@@ -312,11 +310,13 @@ PBRT_D void EvalSppmLayeredNeeInlineDev(const DeviceSceneView& scene,
 }
 
 template <bool kSpectral>
-PBRT_D_NOINLINE void PushSppmLayeredNeeShadowSoADev(
-    const DeviceSceneView* __restrict__ scene, const ClosureQueue::View* __restrict__ qPtr,
-    const ShadowRayQueue::View* __restrict__ shadowQ, const UnifiedNeeSample* __restrict__ nee,
-    uint32_t i, uint32_t depth, int maxDepth, float4 fVal, float bsdfPdf, float cosSt) {
-    const ClosureQueue::View& q = *qPtr;
+PBRT_D_NOINLINE void PushSppmLayeredNeeShadowSoADev(const SppmEyePassViews* __restrict__ views,
+                                                    const UnifiedNeeSample* __restrict__ nee,
+                                                    uint32_t i, uint32_t depth, int maxDepth,
+                                                    float4 fVal, float bsdfPdf, float cosSt) {
+    const DeviceSceneView& scene = views->scene;
+    const ClosureQueue::View& q = views->queues.special;
+    const ShadowRayQueue::View& shadowQ = views->shadowQ;
     uint32_t pix = q.pixelIdx[i];
     float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
     Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
@@ -334,23 +334,23 @@ PBRT_D_NOINLINE void PushSppmLayeredNeeShadowSoADev(
         if (MaxComponent4(fVal) <= 0.0f) return;
         float betaW = (q.betaW != nullptr) ? q.betaW[i] : 0.0f;
         float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
-        float4 rad4 = ResolveNeeRadiance4(*scene, nee->radiance, nee->radianceW, nee->spdId,
+        float4 rad4 = ResolveNeeRadiance4(scene, nee->radiance, nee->radianceW, nee->spdId,
                                           nee->hasTexScale, heroLambda);
         float4 ld4 =
             Scale4(Mul4(Mul4(MakeBeta4(beta, betaW), fVal), rad4), cosSt * misW / nee->pdf);
         if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
-            PushShadowRay(*shadowQ, Ray(nee->shadowOrig, nee->wi, nee->tMax), BetaVec3(ld4),
+            PushShadowRay(shadowQ, Ray(nee->shadowOrig, nee->wi, nee->tMax), BetaVec3(ld4),
                           pix | kShadowFlagDirect, rayTime, heroLambda, ld4.w, medRef, 0u,
-                          scene->passRes, scene->infiniteLightCount, nee->packedShadowLight);
+                          scene.passRes, scene.infiniteLightCount, nee->packedShadowLight);
         }
     } else {
         Vec3f fRgb(fVal.x, fVal.y, fVal.z);
         if (Luminance(fRgb) <= 0.0f) return;
         Vec3f ld = beta * fRgb * nee->radiance * (cosSt * misW / nee->pdf);
         if (IsFinite(ld) && Luminance(ld) > 0.0f) {
-            PushShadowRay(*shadowQ, Ray(nee->shadowOrig, nee->wi, nee->tMax), ld,
-                          pix | kShadowFlagDirect, rayTime, 0.0f, 0.0f, medRef, 0u, scene->passRes,
-                          scene->infiniteLightCount, nee->packedShadowLight);
+            PushShadowRay(shadowQ, Ray(nee->shadowOrig, nee->wi, nee->tMax), ld,
+                          pix | kShadowFlagDirect, rayTime, 0.0f, 0.0f, medRef, 0u, scene.passRes,
+                          scene.infiniteLightCount, nee->packedShadowLight);
         }
     }
 }
@@ -432,13 +432,11 @@ PBRT_D void SampleSppmLayeredBounceInlineDev(const DeviceSceneView& scene,
 }
 
 template <bool kSpectral>
-PBRT_D_NOINLINE void FinishSppmLayeredBounceSoADev(const DeviceSceneView* __restrict__ scene,
-                                                   const ClosureQueues::View* __restrict__ queues,
-                                                   const RayQueue::View* __restrict__ nextRaysPtr,
+PBRT_D_NOINLINE void FinishSppmLayeredBounceSoADev(const SppmEyePassViews* __restrict__ views,
                                                    uint32_t i, uint32_t depth,
                                                    const ClosureSample* __restrict__ csPtr,
                                                    float4 w4, bool termSec) {
-    const ClosureQueue::View& q = queues->special;
+    const ClosureQueue::View& q = views->queues.special;
     const ClosureSample& cs = *csPtr;
     if (!cs.valid || cs.pdfFwd <= 1e-6f) return;
 
@@ -454,8 +452,8 @@ PBRT_D_NOINLINE void FinishSppmLayeredBounceSoADev(const DeviceSceneView* __rest
     Normal3f ng = DecodeOctNormal(q.ngOct[i]);
     Normal3f ns = DecodeOctNormal(q.nsOct[i]);
     bool layeredTransGlass =
-        (queues->layeredBotMat != nullptr) &&
-        (static_cast<MaterialType>(queues->layeredBotMat[i].type) == MaterialType::kGlass);
+        (views->queues.layeredBotMat != nullptr) &&
+        (static_cast<MaterialType>(views->queues.layeredBotMat[i].type) == MaterialType::kGlass);
     if (!layeredTransGlass) {
         if (Dot(ng, wo) < 0.0f) ng = -ng;
         if (Dot(ns, wo) < 0.0f) ns = -ns;
@@ -503,24 +501,25 @@ PBRT_D_NOINLINE void FinishSppmLayeredBounceSoADev(const DeviceSceneView* __rest
     uint32_t dstIdx = 0xFFFFFFFFu;
     float diffEta = 1.0f;
     uint32_t diffFlags = 0u;
-    if (layeredTransGlass && queues->layeredBotMat != nullptr) {
-        const GpuMaterial& botMat = queues->layeredBotMat[i];
+    if (layeredTransGlass && views->queues.layeredBotMat != nullptr) {
+        const GpuMaterial& botMat = views->queues.layeredBotMat[i];
         dstIdx = PushDielectricBounceRay(
-            *scene, *nextRaysPtr, medRef, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(newBeta4),
-            kSpectral ? newBeta4.w : 0.0f, ns, cs.pdfFwd, pix, nextFlags, nextDepthState, cw,
-            outSpread, rayT, heroLambda, true, cs.isTransmission, cs.isDelta, h0.w, botMat.flags,
-            botMat.eta, enteringGlass, -1.0f, -1.0f, &diffEta, &diffFlags, 0u, bounceObjId);
+            views->scene, views->nextRays, medRef, Ray(nextOrig, wiWorld, kInfinity),
+            BetaVec3(newBeta4), kSpectral ? newBeta4.w : 0.0f, ns, cs.pdfFwd, pix, nextFlags,
+            nextDepthState, cw, outSpread, rayT, heroLambda, true, cs.isTransmission, cs.isDelta,
+            h0.w, botMat.flags, botMat.eta, enteringGlass, -1.0f, -1.0f, &diffEta, &diffFlags, 0u,
+            bounceObjId);
     } else {
-        dstIdx = PushNextRay(*nextRaysPtr, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(newBeta4),
+        dstIdx = PushNextRay(views->nextRays, Ray(nextOrig, wiWorld, kInfinity), BetaVec3(newBeta4),
                              ns, cs.pdfFwd, pix, nextFlags, medRef, nextDepthState, cw, outSpread,
                              rayT, heroLambda, kSpectral ? newBeta4.w : 0.0f, 0u, bounceObjId);
     }
-    if (nextRaysPtr->rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
+    if (views->nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
         if (diffFlags != 0u) {
-            StoreBounceRayDiffDev(nextRaysPtr->rayDiff, dstIdx, q.rayDiff, i, p, q.ngOct[i],
+            StoreBounceRayDiffDev(views->nextRays.rayDiff, dstIdx, q.rayDiff, i, p, q.ngOct[i],
                                   q.woOct[i], wiWorld, diffEta, diffFlags, cw, outSpread);
         } else {
-            StoreConeRayDiffDev(nextRaysPtr->rayDiff, dstIdx, p, wiWorld, cw, outSpread);
+            StoreConeRayDiffDev(views->nextRays.rayDiff, dstIdx, p, wiWorld, cw, outSpread);
         }
     }
 }
@@ -528,9 +527,11 @@ PBRT_D_NOINLINE void FinishSppmLayeredBounceSoADev(const DeviceSceneView* __rest
 
 template <bool kSpectral>
 __global__ __launch_bounds__(128, 2) void EvalSppmSpecialHairSssEyePassKernel(
-    DeviceSceneView scene, ClosureQueues::View queues, uint32_t depth, uint32_t iterIdx,
-    int maxDepth, RayQueue::View nextRays, ShadowRayQueue::View shadowQ, FilmBuffer::View eyeFilm,
-    SppmVisiblePointBuffer::View vp) {
+    const SppmEyePassViews* __restrict__ views, uint32_t depth, uint32_t iterIdx, int maxDepth) {
+    const DeviceSceneView& scene = views->scene;
+    const ClosureQueues::View& queues = views->queues;
+    const ShadowRayQueue::View& shadowQ = views->shadowQ;
+    const FilmBuffer::View& eyeFilm = views->eyeFilm;
     const ClosureQueue::View& q = queues.special;
     if (q.count == nullptr || q.closureVecs == nullptr) return;
     uint32_t rawCount = q.count[kClosureCounterTotal];
@@ -605,9 +606,7 @@ __global__ __launch_bounds__(128, 2) void EvalSppmSpecialHairSssEyePassKernel(
         if (cLobeCount == 0u) continue;
 
         if (isSss) {
-            HandleSppmSssVpFromSoADev<kSpectral>(&scene, &q, &shadowQ, &vp, i, cFlags, h0.y, ng, ns,
-                                                 depth, iterIdx, eyeFilm.activeWidth,
-                                                 eyeFilm.samplerCfg);
+            HandleSppmSssVpFromSoADev<kSpectral>(views, i, cFlags, h0.y, ng, ns, depth, iterIdx);
             continue;
         }
 
@@ -638,8 +637,8 @@ __global__ __launch_bounds__(128, 2) void EvalSppmSpecialHairSssEyePassKernel(
                     Vec3f wiLocal = frame.ToLocal(nee.wi);
                     float4 fVal = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                     float bsdfPdf = 0.0f;
-                    EvalSppmHairNeeFromSoADev<kSpectral>(&scene, &queues, i, woLocal, wiLocal,
-                                                         heroLambda, hairSeed, &fVal, &bsdfPdf);
+                    EvalSppmHairNeeFromSoADev<kSpectral>(views, i, woLocal, wiLocal, heroLambda,
+                                                         hairSeed, &fVal, &bsdfPdf);
                     float misW =
                         (canBounce && !nee.isDelta)
                             ? ((bsdfPdf > 1e-6f) ? PowerHeuristic(1, nee.pdf, 1, bsdfPdf) : 0.0f)
@@ -683,14 +682,17 @@ __global__ __launch_bounds__(128, 2) void EvalSppmSpecialHairSssEyePassKernel(
             Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, eyeFilm.samplerCfg);
             float uChoice = SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du),
                                         eyeFilm.samplerCfg);
-            SampleSppmHairBounceFromSoADev<kSpectral>(&scene, &queues, &nextRays, i, cFlags, ng, ns,
-                                                      depthState, uBsdf, uChoice, hairSeed);
+            SampleSppmHairBounceFromSoADev<kSpectral>(views, i, cFlags, ng, ns, depthState, uBsdf,
+                                                      uChoice, hairSeed);
         }
     }
 }
 
 __global__ __launch_bounds__(128, 4) void EmitSppmLayeredAovAndUnlitKernel(
-    DeviceSceneView scene, ClosureQueues::View queues, uint32_t depth, FilmBuffer::View eyeFilm) {
+    const SppmEyePassViews* __restrict__ views, uint32_t depth) {
+    const DeviceSceneView& scene = views->scene;
+    const ClosureQueues::View& queues = views->queues;
+    const FilmBuffer::View& eyeFilm = views->eyeFilm;
     const ClosureQueue::View& q = queues.special;
     if (q.count == nullptr || q.closureVecs == nullptr) return;
     uint32_t rawCount = q.count[kClosureCounterTotal];
@@ -765,33 +767,56 @@ __global__ __launch_bounds__(128, 4) void EmitSppmLayeredAovAndUnlitKernel(
     }
 }
 
-template <bool kSpectral>
-__global__ __launch_bounds__(128, 2) void EvalSppmLayeredNeeKernel(
-    DeviceSceneView scene, ClosureQueues::View queues, uint32_t depth, uint32_t iterIdx,
-    int maxDepth, ShadowRayQueue::View shadowQ, uint32_t activeWidth, uint32_t samplerCfg) {
-    const ClosureQueue::View& q = queues.special;
-    if (q.count == nullptr || q.closureVecs == nullptr) return;
+PBRT_D uint32_t LoadSppmSpecialQueueCount(const ClosureQueue::View& q) {
+    if (q.count == nullptr || q.closureVecs == nullptr) return 0u;
     uint32_t rawCount = q.count[kClosureCounterTotal];
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
-    if (count == 0u) return;
+    return (rawCount < q.capacity) ? rawCount : q.capacity;
+}
 
+PBRT_D bool IsSppmLayeredWorkItemActive(const ClosureQueue::View& q, uint32_t i,
+                                        uint32_t* __restrict__ cFlagsOut,
+                                        uint32_t* __restrict__ hitFlagsOut) {
+    uint32_t cFlags = LoadClosureHeader0(q, i).x;
+    if ((cFlags & kClosureFlagLayered) == 0u) return false;
+    uint32_t hitFlags = q.hitFlags[i];
+    if ((hitFlags & kClosureHitFlagPrimaryAov) != 0u &&
+        (cFlags & (kClosureFlagHoldout | kClosureFlagShadowCatcher)) != 0u) {
+        return false;
+    }
+    uint8_t cLobeCount = UnpackClosureLobeCount(LoadClosureHeader7(q, i));
+    if ((cFlags & kClosureFlagUnlit) != 0u || cLobeCount == 0u) return false;
+    *cFlagsOut = cFlags;
+    *hitFlagsOut = hitFlags;
+    return true;
+}
+
+template <typename Fn>
+PBRT_D void ForEachSppmLayeredItem(const SppmEyePassViews* __restrict__ views, Fn&& fn) {
+    const ClosureQueue::View& q = views->queues.special;
+    uint32_t count = LoadSppmSpecialQueueCount(q);
+    if (count == 0u) return;
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        uint4 h0 = LoadClosureHeader0(q, i);
-        uint32_t cFlags = h0.x;
-        if ((cFlags & kClosureFlagLayered) == 0u) continue;
+        uint32_t cFlags = 0u;
+        uint32_t hitFlags = 0u;
+        if (!IsSppmLayeredWorkItemActive(q, i, &cFlags, &hitFlags)) continue;
+        fn(i, cFlags, hitFlags);
+    }
+}
 
-        uint32_t hitFlags = q.hitFlags[i];
-        if ((hitFlags & kClosureHitFlagPrimaryAov) != 0u &&
-            (cFlags & (kClosureFlagHoldout | kClosureFlagShadowCatcher)) != 0u) {
-            continue;
-        }
-        uint8_t cLobeCount = UnpackClosureLobeCount(LoadClosureHeader7(q, i));
-        if ((cFlags & kClosureFlagUnlit) != 0u || cLobeCount == 0u) continue;
+template <bool kSpectral>
+__global__ __launch_bounds__(128, 2) void EvalSppmLayeredNeeKernel(
+    const SppmEyePassViews* __restrict__ views, uint32_t depth, uint32_t iterIdx, int maxDepth) {
+    const DeviceSceneView& scene = views->scene;
+    const ClosureQueues::View& queues = views->queues;
+    const ClosureQueue::View& q = queues.special;
+    uint32_t activeWidth = views->eyeFilm.activeWidth;
+    uint32_t samplerCfg = views->eyeFilm.samplerCfg;
+    ForEachSppmLayeredItem(views, [&](uint32_t i, uint32_t cFlags, uint32_t hitFlags) {
         if constexpr (!kSpectral) {
             if (queues.layeredBotMat != nullptr &&
                 static_cast<MaterialType>(queues.layeredBotMat[i].type) == MaterialType::kLayered) {
-                continue;
+                return;
             }
         }
 
@@ -808,7 +833,7 @@ __global__ __launch_bounds__(128, 2) void EvalSppmLayeredNeeKernel(
         if (!layeredTransGlass) {
             if ((cFlags & kClosureFlagSingleSided) != 0u &&
                 (cFlags & kClosureFlagHasTransmission) == 0u && Dot(ng, wo) < 0.0f) {
-                continue;
+                return;
             }
             if (Dot(ng, wo) < 0.0f) ng = -ng;
             if (Dot(ns, wo) < 0.0f) ns = -ns;
@@ -826,14 +851,14 @@ __global__ __launch_bounds__(128, 2) void EvalSppmLayeredNeeKernel(
         uint32_t neeObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
 
         UnifiedNeeSample nee{};
-        if (!SampleSppmSpecialNeeLightDev(scene, p, errDist, wo, ng, ns, layeredTransGlass,
+        if (!SampleSppmSpecialNeeLightDev(&views->scene, p, errDist, wo, ng, ns, layeredTransGlass,
                                           twoSidedCull, sampleKey, qmc, seed, samplerCfg, kSpectral,
                                           rayTime, heroLambda, &nee, neeVisMask, neeObjId)) {
-            continue;
+            return;
         }
 
         float cosSurf = fabsf(Dot(ns, nee.wi));
-        if (cosSurf <= 0.0f) continue;
+        if (cosSurf <= 0.0f) return;
 
         float cosSt = cosSurf * ((twoSidedCull && Dot(ns, nee.wi) > 0.0f)
                                      ? ShadowTerminatorTerm(ng, ns, nee.wi)
@@ -849,34 +874,23 @@ __global__ __launch_bounds__(128, 2) void EvalSppmLayeredNeeKernel(
         float bsdfPdf = 0.0f;
         EvalSppmLayeredNeeInlineDev<kSpectral>(scene, queues, i, woLocal, wiLocal, heroLambda,
                                                layerSeed, &fVal, &bsdfPdf);
-        PushSppmLayeredNeeShadowSoADev<kSpectral>(&scene, &q, &shadowQ, &nee, i, depth, maxDepth,
-                                                  fVal, bsdfPdf, cosSt);
-    }
+        PushSppmLayeredNeeShadowSoADev<kSpectral>(views, &nee, i, depth, maxDepth, fVal, bsdfPdf,
+                                                  cosSt);
+    });
 }
 
 __global__ __launch_bounds__(128, 2) void EvalSppmLayeredStackedNeeKernel(
-    DeviceSceneView scene, ClosureQueues::View queues, uint32_t depth, uint32_t iterIdx,
-    int maxDepth, ShadowRayQueue::View shadowQ, uint32_t activeWidth, uint32_t samplerCfg) {
+    const SppmEyePassViews* __restrict__ views, uint32_t depth, uint32_t iterIdx, int maxDepth) {
+    const DeviceSceneView& scene = views->scene;
+    const ClosureQueues::View& queues = views->queues;
     const ClosureQueue::View& q = queues.special;
-    if (q.count == nullptr || q.closureVecs == nullptr || queues.layeredBotMat == nullptr) return;
-    uint32_t rawCount = q.count[kClosureCounterTotal];
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
-    if (count == 0u) return;
+    uint32_t activeWidth = views->eyeFilm.activeWidth;
+    uint32_t samplerCfg = views->eyeFilm.samplerCfg;
+    if (queues.layeredBotMat == nullptr) return;
 
-    uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        uint4 h0 = LoadClosureHeader0(q, i);
-        uint32_t cFlags = h0.x;
-        if ((cFlags & kClosureFlagLayered) == 0u) continue;
-        uint32_t hitFlags = q.hitFlags[i];
-        if ((hitFlags & kClosureHitFlagPrimaryAov) != 0u &&
-            (cFlags & (kClosureFlagHoldout | kClosureFlagShadowCatcher)) != 0u) {
-            continue;
-        }
-        uint8_t cLobeCount = UnpackClosureLobeCount(LoadClosureHeader7(q, i));
-        if ((cFlags & kClosureFlagUnlit) != 0u || cLobeCount == 0u) continue;
+    ForEachSppmLayeredItem(views, [&](uint32_t i, uint32_t cFlags, uint32_t /*hitFlags*/) {
         if (static_cast<MaterialType>(queues.layeredBotMat[i].type) != MaterialType::kLayered) {
-            continue;
+            return;
         }
 
         uint32_t pix = q.pixelIdx[i];
@@ -887,7 +901,7 @@ __global__ __launch_bounds__(128, 2) void EvalSppmLayeredStackedNeeKernel(
         Normal3f ns = DecodeOctNormal(q.nsOct[i]);
         if ((cFlags & kClosureFlagSingleSided) != 0u &&
             (cFlags & kClosureFlagHasTransmission) == 0u && Dot(ng, wo) < 0.0f) {
-            continue;
+            return;
         }
         if (Dot(ng, wo) < 0.0f) ng = -ng;
         if (Dot(ns, wo) < 0.0f) ns = -ns;
@@ -900,14 +914,14 @@ __global__ __launch_bounds__(128, 2) void EvalSppmLayeredStackedNeeKernel(
         uint8_t neeVisMask = ClosureNeeVisMaskFromFlags(cFlags);
 
         UnifiedNeeSample nee{};
-        if (!SampleSppmSpecialNeeLightDev(scene, p, errDist, wo, ng, ns, false, true, sampleKey,
-                                          qmc, seed, samplerCfg, false, rayTime, 0.0f, &nee,
-                                          neeVisMask, neeObjId)) {
-            continue;
+        if (!SampleSppmSpecialNeeLightDev(&views->scene, p, errDist, wo, ng, ns, false, true,
+                                          sampleKey, qmc, seed, samplerCfg, false, rayTime, 0.0f,
+                                          &nee, neeVisMask, neeObjId)) {
+            return;
         }
 
         float cosSurf = fabsf(Dot(ns, nee.wi));
-        if (cosSurf <= 0.0f) continue;
+        if (cosSurf <= 0.0f) return;
 
         float cosSt =
             cosSurf * ((Dot(ns, nee.wi) > 0.0f) ? ShadowTerminatorTerm(ng, ns, nee.wi) : 1.0f);
@@ -929,41 +943,24 @@ __global__ __launch_bounds__(128, 2) void EvalSppmLayeredStackedNeeKernel(
             scene.sheenLtcLut, innerPtr, eta1,    kDefaultLayeredSamples, kDefaultLayeredMaxDepth};
         uint32_t layerSeed = HashCombine(seed, iterIdx * 0x9E3779B9u + 0x7F4A7C15u);
         float4 lr = EvalLayeredLevel1(&lctx, woLocal, wiLocal, layerSeed);
-        PushSppmLayeredNeeShadowSoADev<false>(&scene, &q, &shadowQ, &nee, i, depth, maxDepth,
+        PushSppmLayeredNeeShadowSoADev<false>(views, &nee, i, depth, maxDepth,
                                               make_float4(lr.x, lr.y, lr.z, 0.0f), lr.w, cosSt);
-    }
+    });
 }
 
 template <bool kSpectral>
 __global__ __launch_bounds__(128, 2) void SampleSppmLayeredBounceKernel(
-    DeviceSceneView scene, ClosureQueues::View queues, uint32_t depth, uint32_t iterIdx,
-    int maxDepth, RayQueue::View nextRays, uint32_t activeWidth, uint32_t samplerCfg) {
+    const SppmEyePassViews* __restrict__ views, uint32_t depth, uint32_t iterIdx, int maxDepth) {
+    const DeviceSceneView& scene = views->scene;
+    const ClosureQueues::View& queues = views->queues;
     const ClosureQueue::View& q = queues.special;
-    if (q.count == nullptr || q.closureVecs == nullptr) return;
-    uint32_t rawCount = q.count[kClosureCounterTotal];
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
-    if (count == 0u) return;
-
-    uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        uint4 h0 = LoadClosureHeader0(q, i);
-        uint32_t cFlags = h0.x;
-        if ((cFlags & kClosureFlagLayered) == 0u) continue;
-
+    uint32_t activeWidth = views->eyeFilm.activeWidth;
+    uint32_t samplerCfg = views->eyeFilm.samplerCfg;
+    ForEachSppmLayeredItem(views, [&](uint32_t i, uint32_t cFlags, uint32_t hitFlags) {
         uint32_t depthState =
             (q.rayDepthState != nullptr) ? q.rayDepthState[i] : PackRayDepthState(depth, 0u);
         uint32_t surfDepth = UnpackSurfaceDepth(depthState);
-        if (static_cast<int>(surfDepth) + 1 >= maxDepth) continue;
-
-        uint32_t hitFlags = q.hitFlags[i];
-        if ((hitFlags & kClosureHitFlagPrimaryAov) != 0u &&
-            (cFlags & (kClosureFlagHoldout | kClosureFlagShadowCatcher)) != 0u) {
-            continue;
-        }
-        uint8_t cLobeCount = UnpackClosureLobeCount(LoadClosureHeader7(q, i));
-        if ((cFlags & kClosureFlagUnlit) != 0u || cLobeCount == 0u) {
-            continue;
-        }
+        if (static_cast<int>(surfDepth) + 1 >= maxDepth) return;
 
         Vec3f wo = DecodeOctUnit(q.woOct[i]);
         Normal3f ng = DecodeOctNormal(q.ngOct[i]);
@@ -975,7 +972,7 @@ __global__ __launch_bounds__(128, 2) void SampleSppmLayeredBounceKernel(
         if (!layeredTransGlass) {
             if ((cFlags & kClosureFlagSingleSided) != 0u &&
                 (cFlags & kClosureFlagHasTransmission) == 0u && Dot(ng, wo) < 0.0f) {
-                continue;
+                return;
             }
             if (Dot(ns, wo) < 0.0f) ns = -ns;
         } else if (Dot(ng, ns) < 0.0f) {
@@ -1002,39 +999,32 @@ __global__ __launch_bounds__(128, 2) void SampleSppmLayeredBounceKernel(
         bool termSec = false;
         SampleSppmLayeredBounceInlineDev<kSpectral>(scene, queues, i, woLocal, uBsdf, uChoice,
                                                     heroLambda, layerSeed, &cs, &w4, &termSec);
-        FinishSppmLayeredBounceSoADev<kSpectral>(&scene, &queues, &nextRays, i, depth, &cs, w4,
-                                                 termSec);
-    }
+        FinishSppmLayeredBounceSoADev<kSpectral>(views, i, depth, &cs, w4, termSec);
+    });
 }
 
-void LaunchEvalSppmSpecialEyePass(bool spectral, uint32_t grid, DeviceSceneView scene,
-                                  ClosureQueues::View queues, uint32_t depth, uint32_t iterIdx,
-                                  int maxDepth, RayQueue::View nextRays,
-                                  ShadowRayQueue::View shadowQ, FilmBuffer::View eyeFilm,
-                                  SppmVisiblePointBuffer::View vp, cudaStream_t stream) {
+void LaunchEvalSppmSpecialEyePass(bool spectral, uint32_t grid, const SppmEyePassViews* dViews,
+                                  uint32_t depth, uint32_t iterIdx, int maxDepth,
+                                  cudaStream_t stream) {
     if (grid == 0u) return;
     DispatchBool(spectral, [&](auto spectralTag) {
         constexpr bool kSpectral = decltype(spectralTag)::value;
-        EvalSppmSpecialHairSssEyePassKernel<kSpectral><<<grid, kSppmBlockSize, 0, stream>>>(
-            scene, queues, depth, iterIdx, maxDepth, nextRays, shadowQ, eyeFilm, vp);
+        EvalSppmSpecialHairSssEyePassKernel<kSpectral>
+            <<<grid, kSppmBlockSize, 0, stream>>>(dViews, depth, iterIdx, maxDepth);
         CUDA_CHECK_LAST();
-        EmitSppmLayeredAovAndUnlitKernel<<<grid, kSppmBlockSize, 0, stream>>>(scene, queues, depth,
-                                                                              eyeFilm);
+        EmitSppmLayeredAovAndUnlitKernel<<<grid, kSppmBlockSize, 0, stream>>>(dViews, depth);
         CUDA_CHECK_LAST();
         EvalSppmLayeredNeeKernel<kSpectral>
-            <<<grid, kSppmBlockSize, 0, stream>>>(scene, queues, depth, iterIdx, maxDepth, shadowQ,
-                                                  eyeFilm.activeWidth, eyeFilm.samplerCfg);
+            <<<grid, kSppmBlockSize, 0, stream>>>(dViews, depth, iterIdx, maxDepth);
         CUDA_CHECK_LAST();
         if constexpr (!kSpectral) {
-            EvalSppmLayeredStackedNeeKernel<<<grid, kSppmBlockSize, 0, stream>>>(
-                scene, queues, depth, iterIdx, maxDepth, shadowQ, eyeFilm.activeWidth,
-                eyeFilm.samplerCfg);
+            EvalSppmLayeredStackedNeeKernel<<<grid, kSppmBlockSize, 0, stream>>>(dViews, depth,
+                                                                                 iterIdx, maxDepth);
             CUDA_CHECK_LAST();
         }
         if (maxDepth > 1) {
-            SampleSppmLayeredBounceKernel<kSpectral><<<grid, kSppmBlockSize, 0, stream>>>(
-                scene, queues, depth, iterIdx, maxDepth, nextRays, eyeFilm.activeWidth,
-                eyeFilm.samplerCfg);
+            SampleSppmLayeredBounceKernel<kSpectral>
+                <<<grid, kSppmBlockSize, 0, stream>>>(dViews, depth, iterIdx, maxDepth);
             CUDA_CHECK_LAST();
         }
     });

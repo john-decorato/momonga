@@ -289,8 +289,8 @@ PBRT_HD const GpuMaterial* ResolveLayeredInnerBottomPtr(const GpuMaterial& botMa
     return fallbackStorage;
 }
 
-// Forward declarations for non-recursive level-0 (leaf bottom) layered core
 PBRT_HD_NOINLINE float PdfLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi);
+PBRT_HD_NOINLINE float PdfLayeredLevel1(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi);
 PBRT_HD_NOINLINE float4 EvalLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec3f wi,
                                           uint32_t seed);
 PBRT_HD_NOINLINE BSDFSample SampleLayeredLevel0(const LayeredEvalCtx* ctx, Vec3f wo, Vec2f u,
@@ -912,7 +912,11 @@ template <int kNestLevel> struct RgbLayeredOps {
         return IsLayeredBottomPureDeltaCtx<kNestLevel>(ctx, e2);
     }
     PBRT_HD float PdfLayered(const Vec3f& wo, const Vec3f& wi) const {
-        return PdfLayeredCoreImpl<kNestLevel>(ctx, wo, wi);
+        if constexpr (kNestLevel > 0) {
+            return PdfLayeredLevel1(ctx, wo, wi);
+        } else {
+            return PdfLayeredLevel0(ctx, wo, wi);
+        }
     }
     PBRT_HD Vec3f EvalTop(const Vec3f& wo, const Vec3f& wi, float* pdfOut) const {
         float4 r = EvalLayeredTopInterfacePacked(ctx->topMat, etaI, eta2, wo, wi,
@@ -969,7 +973,7 @@ template <int kNestLevel> struct RgbLayeredOps {
             s.f = betaExit / fmaxf(1e-6f, fabsf(wiExit.z));
             s.valid = IsFinite(s.f);
         } else {
-            s.pdf = PdfLayeredCoreImpl<kNestLevel>(ctx, wo, wiExit);
+            s.pdf = PdfLayered(wo, wiExit);
             if (s.pdf > 1e-6f) {
                 s.f = betaExit * (s.pdf / fmaxf(1e-6f, fabsf(wiExit.z)));
                 s.valid = IsFinite(s.f);

@@ -14,6 +14,7 @@
 #include "gpu/restir_gi.cuh"
 #include "gpu/sppm.cuh"
 #include "gpu/wavefront_closure.cuh"
+#include "gpu/wavefront_launchers.hpp"
 #include "gpu/wavefront_queues.cuh"
 #include "sampling/pixel_filter.cuh"
 #include "sampling/sampler.cuh"
@@ -255,6 +256,47 @@ private:
     }
     void SetupCommonSidecars(const SceneResource& scene, const RenderSettings& settings,
                              uint32_t filmPixels, DeviceSceneView* sceneView);
+    template <typename T>
+    const T* EnsureCachedView1(DeviceBuffer<T>& buf, T& cached, bool& uploaded, const T& value) {
+        if (!uploaded || buf.Size() < 1u || cached != value) {
+            if (buf.Size() < 1u) {
+                buf.Resize(1u);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            buf.Upload(&value, 1u);
+            cached = value;
+            uploaded = true;
+        }
+        return buf.Data();
+    }
+    template <typename T>
+    const T* EnsureCachedView2(DeviceBuffer<T>& buf, T (&cached)[2], bool& uploaded,
+                               const T (&values)[2]) {
+        if (!uploaded || buf.Size() < 2u || cached[0] != values[0] || cached[1] != values[1]) {
+            if (buf.Size() < 2u) {
+                buf.Resize(2u);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            buf.Upload(values, 2u);
+            cached[0] = values[0];
+            cached[1] = values[1];
+            uploaded = true;
+        }
+        return buf.Data();
+    }
+    const DeviceSceneView* EnsureDeviceSceneView(const DeviceSceneView& sceneView);
+    const kernels::ClosestHitViews* EnsureClosestHitViews(const DeviceSceneView& sceneView,
+                                                          bool hasMedia,
+                                                          const FilmBuffer::View& filmView);
+    const kernels::ShadowTraceViews* EnsureShadowTraceViews(const DeviceSceneView& sceneView,
+                                                            const FilmBuffer::View& filmView);
+    const kernels::SssTraceViews* EnsureSssTraceViews(const DeviceSceneView& sceneView);
+    const kernels::VolumeScatterViews* EnsureVolumeScatterViews(const DeviceSceneView& sceneView,
+                                                                const FilmBuffer::View& filmView);
+    const kernels::SpecialClosureViews* EnsureSpecialClosureViews(const DeviceSceneView& sceneView,
+                                                                  const FilmBuffer::View& filmView);
+    const kernels::SppmEyePassViews* EnsureSppmEyePassViews(const DeviceSceneView& sceneView,
+                                                            const FilmBuffer::View& eyeFilmView);
     void LaunchCameraRaysForTile(const CameraParams& cam, const GpuCamera& gpuCam,
                                  const RenderTile& tile, uint32_t sampleIdx,
                                  const RenderSettings& settings, const DeviceSceneView& sceneView,
@@ -409,9 +451,30 @@ private:
     PinnedBuffer<unsigned long long> hPinnedRays_;
     PinnedBuffer<uint32_t> hPinnedConverged_;
     PinnedBuffer<uint32_t> hPinnedSssCount_;
+    DeviceBuffer<DeviceSceneView> dSceneView_;
+    DeviceSceneView cachedSceneView_{};
+    bool sceneViewUploaded_ = false;
+    DeviceBuffer<kernels::ClosestHitViews> dClosestHitViews_;
+    kernels::ClosestHitViews cachedClosestHitViews_[2]{};
+    bool closestHitViewsUploaded_ = false;
+    DeviceBuffer<kernels::ShadowTraceViews> dShadowTraceViews_;
+    kernels::ShadowTraceViews cachedShadowTraceViews_{};
+    bool shadowTraceViewsUploaded_ = false;
+    DeviceBuffer<kernels::SssTraceViews> dSssTraceViews_;
+    kernels::SssTraceViews cachedSssTraceViews_[2]{};
+    bool sssTraceViewsUploaded_ = false;
+    DeviceBuffer<kernels::VolumeScatterViews> dVolScatterViews_;
+    kernels::VolumeScatterViews cachedVolScatterViews_[2]{};
+    bool volScatterViewsUploaded_ = false;
     DeviceBuffer<kernels::StandardShadeViews> dStdShadeViews_;
     kernels::StandardShadeViews cachedStdShadeViews_[2]{};
     bool stdShadeViewsUploaded_ = false;
+    DeviceBuffer<kernels::SpecialClosureViews> dSpecialClosureViews_;
+    kernels::SpecialClosureViews cachedSpecialClosureViews_[2]{};
+    bool specialClosureViewsUploaded_ = false;
+    DeviceBuffer<kernels::SppmEyePassViews> dSppmEyeViews_;
+    kernels::SppmEyePassViews cachedSppmEyeViews_[2]{};
+    bool sppmEyeViewsUploaded_ = false;
 
     // Lazy pixel-probe device buffers (allocated only when ProbePixelPath is called)
     DeviceBuffer<GpuPixelProbeBounce> dProbeBounces_;

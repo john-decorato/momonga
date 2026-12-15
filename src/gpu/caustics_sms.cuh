@@ -373,19 +373,204 @@ inline
     return false;
 }
 
-template <bool kSpectral>
+struct SmsSolvedGeometry {
+    Ray seg1;
+    Ray seg2;
+    Vec3f wiDiff;
+    Vec3f lightRad;
+    Vec3f lightTexScale;
+    Vec3f specColor;
+    float scalarScale = 0.0f;
+    int32_t lightSpdId = -1;
+    uint32_t specMatId = 0u;
+    bool isSpecDispersive = false;
+    bool isGlass = false;
+    bool forceReflection = false;
+};
+
+struct SmsLightEndpoint {
+    Point3f xLight{0.0f, 0.0f, 0.0f};
+    Vec3f lightRad{0.0f};
+    Vec3f lightTexScale{1.0f};
+    Vec3f dirToLight{0.0f, 1.0f, 0.0f};
+    Normal3f analyticNormal{0.0f, 1.0f, 0.0f};
+    float lightInvPdf = 1.0f;
+    float analyticArea = 0.0f;
+    int32_t lightSpdId = -1;
+    uint32_t chosenLightIdx = 0u;
+    PunctualLightType chosenPunctType = PunctualLightType::kPoint;
+    bool isDirectional = false;
+    bool chosenIsPunctual = false;
+    bool analyticDoubleSided = false;
+};
+
+PBRT_HD bool SampleSmsLightEndpoint(const DeviceSceneView& scene, const Point3f& pSpecApprox,
+                                    bool hasBvh, bool hasDir, uint32_t sampleIdx, uint32_t seed,
+                                    SmsLightEndpoint* __restrict__ ep) {
+    float pSum = (hasBvh ? scene.probLightBvh : 0.0f) + (hasDir ? scene.probDirectional : 0.0f);
+    if (pSum <= 0.0f) return false;
+    float pSelBvh = hasBvh ? (scene.probLightBvh / pSum) : 0.0f;
+    float pSelDir = hasDir ? (scene.probDirectional / pSum) : 0.0f;
+    bool useDir = hasDir;
+    if (hasBvh && hasDir) {
+        float uCat =
+            SobolSample1D(sampleIdx, QmcSmsDims::kLightCategory, HashCombine(seed, 0xA24BAED4u));
+        useDir = (uCat >= pSelBvh);
+    }
+
+    if (useDir) {
+        float uP = SobolSample1D(sampleIdx, QmcSmsDims::kDirLightPick, seed);
+        uint32_t loDir = SampleDirectionalIndex(scene.directionalCdf, scene.directionalCount, uP);
+        uint32_t pIdx = scene.directionalIndices[loDir];
+        float dirPmf = scene.directionalPmf[loDir];
+        if (pIdx >= scene.punctualLightCount || scene.punctualLights == nullptr) return false;
+        const GpuPunctualLight& pl = scene.punctualLights[pIdx];
+        ep->chosenIsPunctual = true;
+        ep->chosenLightIdx = pIdx;
+        ep->chosenPunctType = static_cast<PunctualLightType>(pl.type);
+        ep->isDirectional = true;
+        ep->dirToLight = -Normalize(pl.direction);
+        ep->lightRad = pl.colorIntensity;
+        ep->lightSpdId = pl.spdId;
+        ep->lightInvPdf = 1.0f / fmaxf(1e-10f, pSelDir * dirPmf);
+        return true;
+    }
+
+    Vec2f uL = SobolSample2D(sampleIdx, QmcSmsDims::kLightPos, seed);
+    float uPick = SobolSample1D(sampleIdx, QmcSmsDims::kBvhLightPick, seed);
+    LightSampleResult ls =
+        SampleLightBVH(scene.lightNodes, scene.lights, scene.punctualLights,
+                       scene.lightAliasEntries, scene.lightAliasDescs, scene.textures,
+                       scene.textureCount, scene.lightNodeCount, pSpecApprox, 0.0f,
+                       Normal3f(0.0f, 1.0f, 0.0f), Normal3f(0.0f, 1.0f, 0.0f), false, uPick, uL);
+    if (ls.pmf <= 1e-6f) return false;
+
+    if (ls.isPunctual) {
+        if (ls.lightIdx >= scene.punctualLightCount || scene.punctualLights == nullptr) {
+            return false;
+        }
+        const GpuPunctualLight& pl = scene.punctualLights[ls.lightIdx];
+        ep->chosenIsPunctual = true;
+        ep->chosenLightIdx = ls.lightIdx;
+        ep->chosenPunctType = static_cast<PunctualLightType>(pl.type);
+        ep->lightRad = pl.colorIntensity;
+        ep->lightSpdId = pl.spdId;
+        ep->lightInvPdf = 1.0f / fmaxf(1e-10f, pSelBvh * ls.pmf);
+        ep->analyticDoubleSided = ((pl.flags & kPunctualFlagDoubleSided) != 0u);
+        if (ep->chosenPunctType == PunctualLightType::kPoint ||
+            ep->chosenPunctType == PunctualLightType::kSpot) {
+            ep->xLight = pl.position;
+        } else if (ep->chosenPunctType == PunctualLightType::kSphere) {
+            if (pl.radius <= 1e-5f) return false;
+            Vec3f sphDir = Normalize(SampleUniformSphere(uL));
+            ep->analyticNormal = Normal3f(sphDir);
+            ep->xLight = pl.position + pl.radius * sphDir;
+            ep->analyticArea = 4.0f * kPi * pl.radius * pl.radius;
+            ep->analyticDoubleSided = false;
+        } else if (ep->chosenPunctType == PunctualLightType::kDisk) {
+            if (pl.radius <= 1e-5f) return false;
+            ep->analyticNormal = (LengthSquared(pl.direction) > 1e-12f)
+                                     ? Normal3f(Normalize(pl.direction))
+                                     : Normal3f(0.0f, 1.0f, 0.0f);
+            Frame df = Frame::FromZ(ep->analyticNormal);
+            Vec2f d = SampleConcentricDisk(uL) * pl.radius;
+            ep->xLight = pl.position + d.x * df.x + d.y * df.y;
+            ep->analyticArea = kPi * pl.radius * pl.radius;
+        } else if (ep->chosenPunctType == PunctualLightType::kQuad) {
+            Vec3f cProd = Cross(pl.edgeU, pl.edgeV);
+            ep->analyticArea = Length(cProd);
+            if (ep->analyticArea <= 1e-8f) return false;
+            ep->analyticNormal = QuadLightNormal(pl);
+            ep->xLight = pl.position + uL.x * pl.edgeU + uL.y * pl.edgeV;
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    if (!ls.valid) return false;
+    ep->chosenLightIdx = ls.lightIdx;
+    ep->xLight = ls.lightPoint;
+    ep->lightRad = ls.radiance;
+    if (ls.emissiveTexId >= 0 && static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
 #if defined(__CUDA_ARCH__)
-__device__ __noinline__
-#else
-inline
+        int32_t emId = ls.emissiveTexId;
+        float emU = ls.uv.x;
+        float emV = ls.uv.y;
+        if (scene.texExtRes != nullptr && scene.texExtRes->hasUdim != 0u) {
+            UdimSampleCoord uc = ResolveUdimTexIdDev(scene.texExtRes, emId, emU, emV);
+            emId = uc.texId;
+            emU = uc.u;
+            emV = uc.v;
+        }
+        if (emId >= 0 && static_cast<uint32_t>(emId) < scene.textureCount) {
+            float4 emTex = tex2DLod<float4>(scene.textures[emId], emU, emV, 0.0f);
+            ep->lightTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
+        } else {
+            ep->lightTexScale = Vec3f(0.0f);
+        }
+        if (scene.lights[ls.lightIdx].spdId < 0) ep->lightRad *= ep->lightTexScale;
 #endif
-    bool
-    TrySolveSmsCausticClosure(const DeviceSceneView& scene, const Point3f& pDiff, float errDistDiff,
-                              const Normal3f& ngDiff, const Normal3f& nsDiff, bool hasTangent,
-                              uint32_t dpduOct, const SurfaceClosure& cDiff, const Vec3f& woDiff,
-                              uint32_t sampleIdx, uint32_t seed, float rayTime, float heroLambda,
-                              uint32_t topMedMatId, SmsCausticResult* outRes) {
-    outRes->ld4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    ep->lightSpdId = scene.lights[ls.lightIdx].spdId;
+    ep->lightInvPdf = 1.0f / fmaxf(1e-10f, pSelBvh * ls.pmf * ls.texPdf);
+    return true;
+}
+
+PBRT_HD bool EvalSmsLightAreaCosWeight(const DeviceSceneView& scene, SmsLightEndpoint* ep,
+                                       const Vec3f& wiLight, float dLight, float* outWeight) {
+    float areaCosWeight = 1.0f;
+    if (ep->chosenIsPunctual) {
+        const GpuPunctualLight& pl = scene.punctualLights[ep->chosenLightIdx];
+        if (ep->chosenPunctType == PunctualLightType::kSphere ||
+            ep->chosenPunctType == PunctualLightType::kDisk ||
+            ep->chosenPunctType == PunctualLightType::kQuad) {
+            float dotLight = Dot(ep->analyticNormal, -wiLight);
+            float cosLight = ep->analyticDoubleSided ? fabsf(dotLight) : dotLight;
+            if (cosLight <= 1e-5f) return false;
+            areaCosWeight = ep->analyticArea * cosLight;
+            if ((ep->chosenPunctType == PunctualLightType::kSphere ||
+                 ep->chosenPunctType == PunctualLightType::kDisk) &&
+                pl.ProfileTexId() >= 0) {
+                Vec3f prof =
+                    EvalPhotometricProfile(pl, -wiLight, scene.textures, scene.textureCount);
+                ep->lightRad *= prof;
+                ep->lightTexScale *= prof;
+            } else if (ep->chosenPunctType == PunctualLightType::kQuad && pl.ProfileTexId() >= 0) {
+                Vec3f prof = EvalQuadProfileTex(pl, ep->xLight, scene.textures, scene.textureCount);
+                ep->lightRad *= prof;
+                ep->lightTexScale *= prof;
+            }
+        } else {
+            float falloff =
+                (ep->isDirectional ? 1.0f : EvalPunctualRangeFalloff(dLight, pl.range)) *
+                EvalSpotConeFalloff(pl, -wiLight);
+            ep->lightRad *= falloff;
+            ep->lightTexScale *= falloff;
+            if (ep->chosenPunctType == PunctualLightType::kPoint ||
+                ep->chosenPunctType == PunctualLightType::kSpot) {
+                Vec3f prof =
+                    EvalPhotometricProfile(pl, -wiLight, scene.textures, scene.textureCount);
+                ep->lightRad *= prof;
+                ep->lightTexScale *= prof;
+            }
+        }
+    } else {
+        const GpuAreaLight& light = scene.lights[ep->chosenLightIdx];
+        float dotLight = Dot(light.normal, -wiLight);
+        float cosLight = light.IsDoubleSided() ? fabsf(dotLight) : dotLight;
+        if (cosLight <= 1e-5f) return false;
+        areaCosWeight = light.area * cosLight;
+    }
+    *outWeight = areaCosWeight;
+    return true;
+}
+
+template <bool kSpectral>
+PBRT_HD_NOINLINE bool
+SolveSmsCausticGeometry(const DeviceSceneView& scene, const Point3f& pDiff, float errDistDiff,
+                        const Normal3f& ngDiff, const Normal3f& nsDiff, uint32_t sampleIdx,
+                        uint32_t seed, float rayTime, float heroLambda, SmsSolvedGeometry* outGeo) {
     if (scene.specularPrims == nullptr || scene.specularPrimCount == 0u) return false;
     bool hasBvh =
         (scene.lightNodeCount > 0u && scene.lightNodes != nullptr && scene.probLightBvh > 0.0f);
@@ -394,7 +579,6 @@ inline
                    scene.probDirectional > 0.0f);
     if (!hasBvh && !hasDir) return false;
 
-    // 1. Area-importance sample a smooth specular primitive via CDF binary search
     float uSpec = SobolSample1D(sampleIdx, QmcSmsDims::kSpecPrim, HashCombine(seed, 0xD15EA5E5u));
     uint32_t lo = 0u;
     uint32_t hi = scene.specularPrimCount - 1u;
@@ -455,8 +639,9 @@ inline
         pSpecApprox = (tg.v0 + tg.v1 + tg.v2) * (1.0f / 3.0f);
     }
 
-    GpuMaterial specMat = scene.materials[specMatId];
-    auto specType = static_cast<MaterialType>(specMat.type);
+    std::conditional_t<kSpectral, GpuMaterial, uint8_t> specMatStorage{};
+    const GpuMaterial* specMatPtr = &scene.materials[specMatId];
+    auto specType = static_cast<MaterialType>(specMatPtr->type);
     bool isGlass = (specType == MaterialType::kGlass);
     bool forceReflection = !isGlass;
     float branchWeight = 1.0f;
@@ -467,152 +652,38 @@ inline
         branchWeight = 2.0f;
     }
 
-    // 2. Sample Light BVH (area + finite punctual/analytic) or power-weighted directional light
-    float pSum = (hasBvh ? scene.probLightBvh : 0.0f) + (hasDir ? scene.probDirectional : 0.0f);
-    if (pSum <= 0.0f) return false;
-    float pSelBvh = hasBvh ? (scene.probLightBvh / pSum) : 0.0f;
-    float pSelDir = hasDir ? (scene.probDirectional / pSum) : 0.0f;
-    bool useDir = false;
-    if (hasBvh && hasDir) {
-        float uCat =
-            SobolSample1D(sampleIdx, QmcSmsDims::kLightCategory, HashCombine(seed, 0xA24BAED4u));
-        useDir = (uCat >= pSelBvh);
-    } else {
-        useDir = hasDir;
+    SmsLightEndpoint ep{};
+    if (!SampleSmsLightEndpoint(scene, pSpecApprox, hasBvh, hasDir, sampleIdx, seed, &ep)) {
+        return false;
     }
 
-    Point3f xLight(0.0f, 0.0f, 0.0f);
-    Vec3f lightRad(0.0f);
-    Vec3f lightTexScale(1.0f);
-    int32_t lightSpdId = -1;
-    bool isDirectional = false;
-    Vec3f dirToLight(0.0f, 1.0f, 0.0f);
-    float lightInvPdf = 1.0f;
-    uint32_t chosenLightIdx = 0u;
-    bool chosenIsPunctual = false;
-    PunctualLightType chosenPunctType = PunctualLightType::kPoint;
-    Normal3f analyticNormal(0.0f, 1.0f, 0.0f);
-    float analyticArea = 0.0f;
-    bool analyticDoubleSided = false;
-
-    if (useDir) {
-        float uP = SobolSample1D(sampleIdx, QmcSmsDims::kDirLightPick, seed);
-        uint32_t loDir = SampleDirectionalIndex(scene.directionalCdf, scene.directionalCount, uP);
-        uint32_t pIdx = scene.directionalIndices[loDir];
-        float dirPmf = scene.directionalPmf[loDir];
-        if (pIdx >= scene.punctualLightCount || scene.punctualLights == nullptr) return false;
-        chosenIsPunctual = true;
-        chosenLightIdx = pIdx;
-        const GpuPunctualLight& pl = scene.punctualLights[pIdx];
-        chosenPunctType = static_cast<PunctualLightType>(pl.type);
-        isDirectional = true;
-        dirToLight = -Normalize(pl.direction);
-        lightRad = pl.colorIntensity;
-        lightSpdId = pl.spdId;
-        lightInvPdf = 1.0f / fmaxf(1e-10f, pSelDir * dirPmf);
-    } else {
-        Vec2f uL = SobolSample2D(sampleIdx, QmcSmsDims::kLightPos, seed);
-        float uPick = SobolSample1D(sampleIdx, QmcSmsDims::kBvhLightPick, seed);
-        LightSampleResult ls = SampleLightBVH(
-            scene.lightNodes, scene.lights, scene.punctualLights, scene.lightAliasEntries,
-            scene.lightAliasDescs, scene.textures, scene.textureCount, scene.lightNodeCount,
-            pSpecApprox, 0.0f, Normal3f(0.0f, 1.0f, 0.0f), Normal3f(0.0f, 1.0f, 0.0f), false, uPick,
-            uL);
-        if (ls.pmf <= 1e-6f) return false;
-        if (ls.isPunctual) {
-            if (ls.lightIdx >= scene.punctualLightCount || scene.punctualLights == nullptr) {
-                return false;
-            }
-            chosenIsPunctual = true;
-            chosenLightIdx = ls.lightIdx;
-            const GpuPunctualLight& pl = scene.punctualLights[ls.lightIdx];
-            chosenPunctType = static_cast<PunctualLightType>(pl.type);
-            lightRad = pl.colorIntensity;
-            lightSpdId = pl.spdId;
-            lightInvPdf = 1.0f / fmaxf(1e-10f, pSelBvh * ls.pmf);
-            analyticDoubleSided = ((pl.flags & kPunctualFlagDoubleSided) != 0u);
-            if (chosenPunctType == PunctualLightType::kPoint ||
-                chosenPunctType == PunctualLightType::kSpot) {
-                xLight = pl.position;
-            } else if (chosenPunctType == PunctualLightType::kSphere) {
-                if (pl.radius <= 1e-5f) return false;
-                Vec3f sphDir = Normalize(SampleUniformSphere(uL));
-                analyticNormal = Normal3f(sphDir);
-                xLight = pl.position + pl.radius * sphDir;
-                analyticArea = 4.0f * kPi * pl.radius * pl.radius;
-                analyticDoubleSided = false;
-            } else if (chosenPunctType == PunctualLightType::kDisk) {
-                if (pl.radius <= 1e-5f) return false;
-                analyticNormal = (LengthSquared(pl.direction) > 1e-12f)
-                                     ? Normal3f(Normalize(pl.direction))
-                                     : Normal3f(0.0f, 1.0f, 0.0f);
-                Frame df = Frame::FromZ(analyticNormal);
-                Vec2f d = SampleConcentricDisk(uL) * pl.radius;
-                xLight = pl.position + d.x * df.x + d.y * df.y;
-                analyticArea = kPi * pl.radius * pl.radius;
-            } else if (chosenPunctType == PunctualLightType::kQuad) {
-                Vec3f cProd = Cross(pl.edgeU, pl.edgeV);
-                analyticArea = Length(cProd);
-                if (analyticArea <= 1e-8f) return false;
-                analyticNormal = QuadLightNormal(pl);
-                xLight = pl.position + uL.x * pl.edgeU + uL.y * pl.edgeV;
-            } else {
-                return false;
-            }
-        } else {
-            if (!ls.valid) return false;
-            chosenLightIdx = ls.lightIdx;
-            xLight = ls.lightPoint;
-            lightRad = ls.radiance;
-            if (ls.emissiveTexId >= 0 &&
-                static_cast<uint32_t>(ls.emissiveTexId) < scene.textureCount) {
-#if defined(__CUDA_ARCH__)
-                int32_t emId = ls.emissiveTexId;
-                float emU = ls.uv.x;
-                float emV = ls.uv.y;
-                if (scene.texExtRes != nullptr && scene.texExtRes->hasUdim != 0u) {
-                    UdimSampleCoord uc = ResolveUdimTexIdDev(scene.texExtRes, emId, emU, emV);
-                    emId = uc.texId;
-                    emU = uc.u;
-                    emV = uc.v;
-                }
-                if (emId >= 0 && static_cast<uint32_t>(emId) < scene.textureCount) {
-                    float4 emTex = tex2DLod<float4>(scene.textures[emId], emU, emV, 0.0f);
-                    lightTexScale = Vec3f(emTex.x, emTex.y, emTex.z);
-                } else {
-                    lightTexScale = Vec3f(0.0f);
-                }
-                if (scene.lights[ls.lightIdx].spdId < 0) lightRad *= lightTexScale;
-#endif
-            }
-            lightSpdId = scene.lights[ls.lightIdx].spdId;
-            lightInvPdf = 1.0f / fmaxf(1e-10f, pSelBvh * ls.pmf * ls.texPdf);
-        }
-    }
-
-    // 3. Spectral dispersion IOR update on specular primitive
     bool isSpecDispersive = false;
     if constexpr (kSpectral) {
         if (heroLambda != 0.0f) {
             float lam0 = fabsf(heroLambda);
-            isSpecDispersive = IsMaterialDispersive(specMat, scene.materialSpectral,
+            specMatStorage = *specMatPtr;
+            isSpecDispersive = IsMaterialDispersive(specMatStorage, scene.materialSpectral,
                                                     scene.materialSpectralCount, specMatId);
-            specMat.eta = EvalDielectricEtaAtLambda(
-                specMat, scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
+            specMatStorage.eta = EvalDielectricEtaAtLambda(
+                specMatStorage, scene.spectralCurves, scene.spectralCurveCount, scene.spdSamples,
                 scene.materialSpectral, scene.materialSpectralCount, specMatId, lam0);
+            specMatPtr = &specMatStorage;
         }
+    } else {
+        (void)heroLambda;
+        (void)specMatStorage;
     }
 
-    // 4. Solve manifold constraint on triangle or analytic sphere
     Point3f xSpec(0.0f, 0.0f, 0.0f);
     Normal3f nSpec(0.0f, 1.0f, 0.0f);
     float detST = 1.0f;
     bool solved =
         isSpherePrim
-            ? SolveSpecularManifoldSphere(sph, specMat, pDiff, xLight, &xSpec, &nSpec, &detST,
-                                          isDirectional, dirToLight, forceReflection)
-            : SolveSpecularManifoldTriangle(tg, ts, specMat, pDiff, xLight, &xSpec, &nSpec, &detST,
-                                            isDirectional, dirToLight, forceReflection);
+            ? SolveSpecularManifoldSphere(sph, *specMatPtr, pDiff, ep.xLight, &xSpec, &nSpec,
+                                          &detST, ep.isDirectional, ep.dirToLight, forceReflection)
+            : SolveSpecularManifoldTriangle(tg, ts, *specMatPtr, pDiff, ep.xLight, &xSpec, &nSpec,
+                                            &detST, ep.isDirectional, ep.dirToLight,
+                                            forceReflection);
     if (!solved || detST <= 1e-8f) return false;
 
     Vec3f toSpec = xSpec - pDiff;
@@ -624,78 +695,37 @@ inline
     float cosDiff = fmaxf(0.0f, Dot(nsDiff, wiDiff));
     if (cosDiff <= 1e-4f) return false;
 
-    Vec3f wiLight = dirToLight;
+    Vec3f wiLight = ep.dirToLight;
     float dLight = 1.0f;
-    if (!isDirectional) {
-        Vec3f toLight = xLight - xSpec;
+    if (!ep.isDirectional) {
+        Vec3f toLight = ep.xLight - xSpec;
         dLight = Length(toLight);
         if (dLight < 1e-4f) return false;
         wiLight = toLight / dLight;
     }
 
-    // Apply punctual spotlight / range / IES profile attenuation or area/analytic cosLight factor
     float areaCosWeight = 1.0f;
-    if (chosenIsPunctual) {
-        const GpuPunctualLight& pl = scene.punctualLights[chosenLightIdx];
-        if (chosenPunctType == PunctualLightType::kSphere ||
-            chosenPunctType == PunctualLightType::kDisk ||
-            chosenPunctType == PunctualLightType::kQuad) {
-            float dotLight = Dot(analyticNormal, -wiLight);
-            float cosLight = analyticDoubleSided ? fabsf(dotLight) : dotLight;
-            if (cosLight <= 1e-5f) return false;
-            areaCosWeight = analyticArea * cosLight;
-            if ((chosenPunctType == PunctualLightType::kSphere ||
-                 chosenPunctType == PunctualLightType::kDisk) &&
-                pl.ProfileTexId() >= 0) {
-                Vec3f prof =
-                    EvalPhotometricProfile(pl, -wiLight, scene.textures, scene.textureCount);
-                lightRad *= prof;
-                lightTexScale *= prof;
-            } else if (chosenPunctType == PunctualLightType::kQuad && pl.ProfileTexId() >= 0) {
-                Vec3f prof = EvalQuadProfileTex(pl, xLight, scene.textures, scene.textureCount);
-                lightRad *= prof;
-                lightTexScale *= prof;
-            }
-        } else {
-            float falloff = (isDirectional ? 1.0f : EvalPunctualRangeFalloff(dLight, pl.range)) *
-                            EvalSpotConeFalloff(pl, -wiLight);
-            lightRad *= falloff;
-            lightTexScale *= falloff;
-            if (chosenPunctType == PunctualLightType::kPoint ||
-                chosenPunctType == PunctualLightType::kSpot) {
-                Vec3f prof =
-                    EvalPhotometricProfile(pl, -wiLight, scene.textures, scene.textureCount);
-                lightRad *= prof;
-                lightTexScale *= prof;
-            }
-        }
-    } else {
-        const GpuAreaLight& light = scene.lights[chosenLightIdx];
-        float dotLight = Dot(light.normal, -wiLight);
-        float cosLight = light.IsDoubleSided() ? fabsf(dotLight) : dotLight;
-        if (cosLight <= 1e-5f) return false;
-        areaCosWeight = light.area * cosLight;
-    }
+    if (!EvalSmsLightAreaCosWeight(scene, &ep, wiLight, dLight, &areaCosWeight)) return false;
 
-    // 5. Generalized SMS path-space Jacobian geometry term G_SMS
     Vec3f hUnit(0.0f);
     float hNorm = 0.0f;
     float etaI = 1.0f;
     float etaO = 1.0f;
-    if (!EvalManifoldHalfVector(pDiff, xLight, isDirectional, dirToLight, xSpec, nSpec, specMat.eta,
-                                forceReflection, &hUnit, &hNorm, &etaI, &etaO)) {
+    if (!EvalManifoldHalfVector(pDiff, ep.xLight, ep.isDirectional, ep.dirToLight, xSpec, nSpec,
+                                specMatPtr->eta, forceReflection, &hUnit, &hNorm, &etaI, &etaO)) {
         return false;
     }
     if (hNorm <= 1e-6f) return false;
 
     float cosSpecO = fabsf(Dot(nSpec, woSpec));
     float cosSpecI = fabsf(Dot(nSpec, wiLight));
-    float denomLight = isDirectional ? 1.0f : (dLight * dLight);
+    float denomLight = ep.isDirectional ? 1.0f : (dLight * dLight);
     float gSms = (cosSpecO / fmaxf(1e-6f, dSpec * dSpec)) *
                  ((etaO * etaO * cosSpecI) / fmaxf(1e-8f, denomLight * hNorm * hNorm)) /
                  fmaxf(1e-7f, detST);
     if (!isfinite(gSms) || gSms <= 0.0f) return false;
-    float maxG = isDirectional ? 1e3f : (1e3f / fmaxf(1e-4f, (dSpec + dLight) * (dSpec + dLight)));
+    float maxG =
+        ep.isDirectional ? 1e3f : (1e3f / fmaxf(1e-4f, (dSpec + dLight) * (dSpec + dLight)));
     gSms = fminf(gSms, maxG);
 
     float specThru = 1.0f;
@@ -706,10 +736,9 @@ inline
     if (specThru <= 1e-6f) return false;
 
     float scalarScale =
-        cosDiff * specThru * branchWeight * gSms * specInvPdf * lightInvPdf * areaCosWeight;
+        cosDiff * specThru * branchWeight * gSms * specInvPdf * ep.lightInvPdf * areaCosWeight;
     if (!isfinite(scalarScale) || scalarScale <= 0.0f) return false;
 
-    // 6. Build BOTH visibility segments (pDiff -> xSpec and xSpec -> xLight)
     Vec3f pErrSpec = Gamma(7) * Max(Vec3f(Abs(xSpec)), Vec3f(1.0f));
     Point3f orig1 = OffsetRayOriginDist(pDiff, errDistDiff, ngDiff, wiDiff);
     Point3f target1 = OffsetRayOrigin(xSpec, pErrSpec, nSpec, -wiDiff);
@@ -719,18 +748,38 @@ inline
 
     Point3f orig2 = OffsetRayOrigin(xSpec, pErrSpec, nSpec, wiLight);
     float seg2Dist = kInfinity;
-    if (!isDirectional) {
-        float rawD2 = Length(xLight - orig2);
+    if (!ep.isDirectional) {
+        float rawD2 = Length(ep.xLight - orig2);
         if (rawD2 < 1e-4f) return false;
         seg2Dist = rawD2 * 0.999f;
     }
 
+    outGeo->seg1 = Ray(orig1, seg1Vec / seg1Dist, seg1Dist);
+    outGeo->seg2 = Ray(orig2, wiLight, seg2Dist);
+    outGeo->wiDiff = wiDiff;
+    outGeo->lightRad = ep.lightRad;
+    outGeo->lightTexScale = ep.lightTexScale;
+    outGeo->specColor = forceReflection ? specMatPtr->specular : specMatPtr->albedo;
+    outGeo->scalarScale = scalarScale;
+    outGeo->lightSpdId = ep.lightSpdId;
+    outGeo->specMatId = specMatId;
+    outGeo->isSpecDispersive = isSpecDispersive;
+    outGeo->isGlass = isGlass;
+    outGeo->forceReflection = forceReflection;
+    return true;
+}
+
+template <bool kSpectral>
+PBRT_HD bool EvalSmsCausticClosureDiff(const DeviceSceneView& scene, const SmsSolvedGeometry& geo,
+                                       const Normal3f& nsDiff, bool hasTangent, uint32_t dpduOct,
+                                       const SurfaceClosure& cDiff, const Vec3f& woDiff,
+                                       float heroLambda, uint32_t topMedMatId,
+                                       SmsCausticResult* outRes) {
     Frame fDiff = (hasTangent && ClosureIsAnisotropic(cDiff))
                       ? Frame::FromZAndTangent(nsDiff, DecodeOctUnit(dpduOct))
                       : Frame::FromZ(nsDiff);
     Vec3f woLocal = fDiff.ToLocal(woDiff);
-    Vec3f wiLocal = fDiff.ToLocal(wiDiff);
-    Vec3f specColor = forceReflection ? specMat.specular : specMat.albedo;
+    Vec3f wiLocal = fDiff.ToLocal(geo.wiDiff);
 
     if constexpr (kSpectral) {
         if (heroLambda == 0.0f) return false;
@@ -739,20 +788,20 @@ inline
         ClosureSpectralContext sctx = MakeClosureSpectralContext(scene, topMedMatId);
         ClosureSpectralEvalResult ev =
             EvalClosureStandardSpectral4Fwd(cDiff, woLocal, wiLocal, sw, sctx);
-        GpuMaterialSpectral sMs = LookupMaterialSpectral(scene, specMatId);
-        int32_t sSpdId = forceReflection ? -1 : sMs.albedoSpdId;
-        float4 specCol4 = EvalRgbOrSpd4(scene, specColor, sSpdId, heroLambda);
-        float4 light4 = EvalRgbOrSpd4(scene, lightRad, lightSpdId, heroLambda);
-        if (lightSpdId >= 0) {
-            light4 = Mul4(light4, EvalRgbOrSpd4(scene, lightTexScale, -1, heroLambda));
+        GpuMaterialSpectral sMs = LookupMaterialSpectral(scene, geo.specMatId);
+        int32_t sSpdId = geo.forceReflection ? -1 : sMs.albedoSpdId;
+        float4 specCol4 = EvalRgbOrSpd4(scene, geo.specColor, sSpdId, heroLambda);
+        float4 light4 = EvalRgbOrSpd4(scene, geo.lightRad, geo.lightSpdId, heroLambda);
+        if (geo.lightSpdId >= 0) {
+            light4 = Mul4(light4, EvalRgbOrSpd4(scene, geo.lightTexScale, -1, heroLambda));
         }
-        float4 contrib4 = Scale4(Mul4(Mul4(ev.f4, specCol4), light4), scalarScale);
-        if (isSpecDispersive && isGlass && !forceReflection) {
+        float4 contrib4 = Scale4(Mul4(Mul4(ev.f4, specCol4), light4), geo.scalarScale);
+        if (geo.isSpecDispersive && geo.isGlass && !geo.forceReflection) {
             contrib4 = TerminateSecondary4(contrib4);
         }
         if (!IsFinite4(contrib4) || MeanActive4(contrib4, heroLambda) <= 1e-6f) return false;
-        outRes->seg1 = Ray(orig1, seg1Vec / seg1Dist, seg1Dist);
-        outRes->seg2 = Ray(orig2, wiLight, seg2Dist);
+        outRes->seg1 = geo.seg1;
+        outRes->seg2 = geo.seg2;
         outRes->ld4 = contrib4;
         return true;
     } else {
@@ -763,14 +812,31 @@ inline
         evalCtx.dielectricEAvgLut = scene.dielectricEAvgLut;
         evalCtx.sheenLtcLut = scene.sheenLtcLut;
         ClosureEvalResult ev = EvalClosureStandardFwd(cDiff, woLocal, wiLocal, evalCtx);
-        Vec3f contrib = ev.f * specColor * lightRad * scalarScale;
+        Vec3f contrib = ev.f * geo.specColor * geo.lightRad * geo.scalarScale;
         if (!IsFinite(contrib) || Luminance(contrib) <= 1e-6f) return false;
 
-        outRes->seg1 = Ray(orig1, seg1Vec / seg1Dist, seg1Dist);
-        outRes->seg2 = Ray(orig2, wiLight, seg2Dist);
+        outRes->seg1 = geo.seg1;
+        outRes->seg2 = geo.seg2;
         outRes->ld4 = make_float4(contrib.x, contrib.y, contrib.z, 0.0f);
         return true;
     }
+}
+
+template <bool kSpectral>
+PBRT_HD bool
+TrySolveSmsCausticClosure(const DeviceSceneView& scene, const Point3f& pDiff, float errDistDiff,
+                          const Normal3f& ngDiff, const Normal3f& nsDiff, bool hasTangent,
+                          uint32_t dpduOct, const SurfaceClosure& cDiff, const Vec3f& woDiff,
+                          uint32_t sampleIdx, uint32_t seed, float rayTime, float heroLambda,
+                          uint32_t topMedMatId, SmsCausticResult* outRes) {
+    outRes->ld4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    SmsSolvedGeometry geo{};
+    if (!SolveSmsCausticGeometry<kSpectral>(scene, pDiff, errDistDiff, ngDiff, nsDiff, sampleIdx,
+                                            seed, rayTime, heroLambda, &geo)) {
+        return false;
+    }
+    return EvalSmsCausticClosureDiff<kSpectral>(scene, geo, nsDiff, hasTangent, dpduOct, cDiff,
+                                                woDiff, heroLambda, topMedMatId, outRes);
 }
 
 } // namespace pbrt

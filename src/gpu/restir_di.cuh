@@ -228,7 +228,6 @@ PBRT_HD bool ReprojectRestirPixel(const GpuCamera& curCam, const GpuCamera& prev
 PBRT_D void LoadGBufferMaterial(const DeviceSceneView& scene, const PrimaryGBuffer::View& gb,
                                 uint32_t pix, GpuMaterial* outMat, Point3f* outP, float* outErr,
                                 Normal3f* outNg, Normal3f* outNs, Vec3f* outWo, Vec3f* outDpdu) {
-    float4 pe = gb.posErr[pix];
     uint4 of = gb.octFrames[pix];
     float4 ar = gb.albedoRoughU[pix];
     float4 sr = gb.specRoughV[pix];
@@ -236,56 +235,74 @@ PBRT_D void LoadGBufferMaterial(const DeviceSceneView& scene, const PrimaryGBuff
     float4 si = gb.sheenIrid[pix];
     float4 mc = gb.metalCoatTime[pix];
 
-    *outP = Point3f(pe.x, pe.y, pe.z);
-    *outErr = pe.w;
+    if (outP != nullptr || outErr != nullptr) {
+        float4 pe = gb.posErr[pix];
+        if (outP != nullptr) *outP = Point3f(pe.x, pe.y, pe.z);
+        if (outErr != nullptr) *outErr = pe.w;
+    }
     Vec3f wo = DecodeOctUnit(of.z);
-    Normal3f ng = DecodeOctNormal(of.x);
+    if (outNg != nullptr) {
+        Normal3f ng = DecodeOctNormal(of.x);
+        if (Dot(ng, wo) < 0.0f) ng = -ng;
+        *outNg = ng;
+    }
     Normal3f ns = DecodeOctNormal(of.y);
-    if (Dot(ng, wo) < 0.0f) ng = -ng;
     if (Dot(ns, wo) < 0.0f) ns = -ns;
-    *outNg = ng;
     *outNs = ns;
     *outWo = wo;
     *outDpdu = DecodeOctUnit(of.w);
 
-    GpuMaterial mat = scene.materials[gb.matId[pix]];
-    mat.albedo = Vec3f(ar.x, ar.y, ar.z);
-    mat.roughness = ar.w;
-    mat.specular = Vec3f(sr.x, sr.y, sr.z);
-    mat.roughnessV = sr.w;
-    mat.k = Vec3f(ke.x, ke.y, ke.z);
-    mat.eta = ke.w;
-    mat.sheenColor = Vec3f(si.x, si.y, si.z);
-    mat.iridescence = si.w;
-    mat.metallic = mc.x;
-    mat.clearcoat = mc.y;
-    mat.clearcoatRoughness = mc.z;
-    *outMat = mat;
+    *outMat = scene.materials[gb.matId[pix]];
+    outMat->albedo = Vec3f(ar.x, ar.y, ar.z);
+    outMat->roughness = ar.w;
+    outMat->specular = Vec3f(sr.x, sr.y, sr.z);
+    outMat->roughnessV = sr.w;
+    outMat->k = Vec3f(ke.x, ke.y, ke.z);
+    outMat->eta = ke.w;
+    outMat->sheenColor = Vec3f(si.x, si.y, si.z);
+    outMat->iridescence = si.w;
+    outMat->metallic = mc.x;
+    outMat->clearcoat = mc.y;
+    outMat->clearcoatRoughness = mc.z;
 }
 
-PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
-                                            const PrimaryGBuffer::View& gb, uint32_t pix,
-                                            uint32_t lightTypeAndIdx, float2 sampleUV, Vec3f* outWi,
-                                            Vec3f* outContrib, float* outTMax,
-                                            Point3f* outShadowOrig, float4* outContrib4 = nullptr) {
-    *outContrib = Vec3f(0.0f);
-    if (outContrib4 != nullptr) *outContrib4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    *outWi = Vec3f(0.0f, 1.0f, 0.0f);
-    *outTMax = kInfinity;
-    uint32_t lType = UnpackRestirLightType(lightTypeAndIdx);
-    if (lType == kRestirLightNone || (gb.valid[pix] & kGbFlagDiValid) == 0u) return 0.0f;
+PBRT_D_NOINLINE float EvalReSTIRSpectralContribDev(const DeviceSceneView& scene,
+                                                   const GpuMaterial& mat, uint32_t matId,
+                                                   Vec3f woLocal, Vec3f wiLocal, float heroLambda,
+                                                   Vec3f rad, int32_t lightSpdId, uint32_t lType,
+                                                   Vec3f lightTexScale, float geomTerm,
+                                                   float4* __restrict__ outContrib4) {
+    SampledWavelengths sw = ReconstructHeroWavelengths(heroLambda);
+    float4 f4 = EvalMaterialBsdfSpectral4<BsdfCategoryMode::kMatteOrGlossy>(
+        scene, mat, matId, woLocal, wiLocal, heroLambda, 0u, 1.0f, mat.eta, kAirSpectralMediumIds,
+        true, nullptr);
+    float4 rad4 = EvalRgbOrSpd4Sw(scene, rad, lightSpdId, sw);
+    if (lightSpdId >= 0 && (lType == kRestirLightArea || lType == kRestirLightPunctual) &&
+        (lightTexScale.x != 1.0f || lightTexScale.y != 1.0f || lightTexScale.z != 1.0f)) {
+        rad4 = Mul4(rad4, EvalRgbOrSpd4Sw(scene, lightTexScale, -1, sw));
+    }
+    float4 contrib4 = Scale4(Mul4(f4, rad4), geomTerm);
+    if (!IsFinite4(contrib4)) return 0.0f;
+    float pHat = MeanActive4(contrib4, heroLambda);
+    if (pHat <= 0.0f) return 0.0f;
+    *outContrib4 = contrib4;
+    return pHat;
+}
 
-    Point3f p(0.0f);
-    float errDist = 0.0f;
-    Normal3f ng(0.0f, 1.0f, 0.0f);
-    Normal3f ns(0.0f, 1.0f, 0.0f);
-    Vec3f wo(0.0f, 1.0f, 0.0f);
-    Vec3f dpdu(1.0f, 0.0f, 0.0f);
-    GpuMaterial mat{};
-    LoadGBufferMaterial(scene, gb, pix, &mat, &p, &errDist, &ng, &ns, &wo, &dpdu);
+struct RestirLightGeomEval {
+    Vec3f wi;
+    Vec3f rad;
+    Vec3f lightTexScale;
+    Point3f shadowOrig;
+    float geomTerm;
+    float tMax;
+    int32_t lightSpdId;
+};
 
-    float heroLambda = gb.betaLambda[pix].w;
-    uint32_t lIdx = UnpackRestirLightIdx(lightTypeAndIdx);
+PBRT_D_NOINLINE bool EvalReSTIRLightGeomDev(const DeviceSceneView& scene, Point3f p, float errDist,
+                                            Normal3f ng, Normal3f ns, uint8_t restirVisMask,
+                                            uint32_t lType, uint32_t lIdx, float2 sampleUV,
+                                            RestirLightGeomEval* __restrict__ out) {
     Vec3f wi(0.0f);
     Vec3f rad(0.0f);
     int32_t lightSpdId = -1;
@@ -295,32 +312,28 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
     Point3f shadowOrig(0.0f);
 
     if (lType == kRestirLightArea) {
-        if (lIdx >= scene.lightCount) return 0.0f;
-        uint8_t restirVisMask =
-            (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
-                ? kVisDiffuse
-                : static_cast<uint8_t>(kVisDiffuse | kVisGlossy);
-        if (!IsAreaLightVisible(scene.passRes, lIdx, restirVisMask)) return 0.0f;
-        const GpuAreaLight light = scene.lights[lIdx];
+        if (lIdx >= scene.lightCount) return false;
+        if (!IsAreaLightVisible(scene.passRes, lIdx, restirVisMask)) return false;
+        const GpuAreaLight& light = scene.lights[lIdx];
         float b0 = sampleUV.x;
         float b1 = sampleUV.y;
         float b2 = fmaxf(0.0f, 1.0f - b0 - b1);
         Point3f lp = b0 * light.v0 + b1 * light.v1 + b2 * light.v2;
         Vec3f toL = lp - p;
         float d2 = LengthSquared(toL);
-        if (d2 <= 1e-10f) return 0.0f;
+        if (d2 <= 1e-10f) return false;
         Vec3f dirEst = toL / sqrtf(d2);
         shadowOrig = OffsetRayOriginDist(p, errDist, ng, dirEst);
         Vec3f seg = lp - shadowOrig;
         float segLen2 = LengthSquared(seg);
-        if (segLen2 <= 1e-10f) return 0.0f;
+        if (segLen2 <= 1e-10f) return false;
         float segLen = sqrtf(segLen2);
         wi = seg / segLen;
         float dotLight = Dot(light.normal, -wi);
         float cosLight = light.IsDoubleSided() ? fabsf(dotLight) : dotLight;
-        if (cosLight <= 0.0f) return 0.0f;
+        if (cosLight <= 0.0f) return false;
         float cosSurf = fabsf(Dot(ns, wi));
-        if (cosSurf <= 0.0f) return 0.0f;
+        if (cosSurf <= 0.0f) return false;
 
         rad = light.radiance;
         lightSpdId = light.spdId;
@@ -347,41 +360,33 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         geomTerm = (cosSurf * cosLight) / segLen2;
         tMax = segLen * 0.999f;
     } else if (lType == kRestirLightPunctual) {
-        if (lIdx >= scene.punctualLightCount) return 0.0f;
-        uint8_t restirVisMask =
-            (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
-                ? kVisDiffuse
-                : static_cast<uint8_t>(kVisDiffuse | kVisGlossy);
-        if (!IsPunctualLightVisible(scene.passRes, lIdx, restirVisMask)) return 0.0f;
+        if (lIdx >= scene.punctualLightCount) return false;
+        if (!IsPunctualLightVisible(scene.passRes, lIdx, restirVisMask)) return false;
         PunctualSampleResult ps = SamplePunctualLightDist(scene.punctualLights[lIdx], p, errDist,
                                                           ng, Vec2f(sampleUV.x, sampleUV.y),
                                                           scene.textures, scene.textureCount);
-        if (!ps.valid) return 0.0f;
+        if (!ps.valid) return false;
         wi = ps.wi;
         rad = ps.radiance;
         lightTexScale = ps.profileScale;
         lightSpdId = scene.punctualLights[lIdx].spdId;
         float cosSurf = fabsf(Dot(ns, wi));
-        if (cosSurf <= 0.0f) return 0.0f;
+        if (cosSurf <= 0.0f) return false;
         geomTerm = cosSurf / fmaxf(ps.pdf, 1e-8f);
         tMax = ps.tMax;
         shadowOrig = ps.shadowOrig;
     } else if (lType == kRestirLightEnv) {
         wi = DecodeOctUnitFloat2(sampleUV);
         float cosSurf = fabsf(Dot(ns, wi));
-        if (cosSurf <= 0.0f) return 0.0f;
-        uint8_t restirVisMask =
-            (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
-                ? kVisDiffuse
-                : static_cast<uint8_t>(kVisDiffuse | kVisGlossy);
+        if (cosSurf <= 0.0f) return false;
         if (lIdx == 1u) {
             if (scene.sunDisk == nullptr || scene.sunDisk->enabled == 0u ||
                 !IsInfiniteLightVisible(scene.passRes, 0u, restirVisMask)) {
-                return 0.0f;
+                return false;
             }
             rad = EvalSunDiskRadiance(*scene.sunDisk, wi);
         } else {
-            if (scene.infiniteLightCount == 0u || scene.infiniteLights == nullptr) return 0.0f;
+            if (scene.infiniteLightCount == 0u || scene.infiniteLights == nullptr) return false;
             if (scene.passRes != nullptr &&
                 (scene.passRes->passFlags & kPassFlagHasLightVis) != 0u) {
                 rad = Vec3f(0.0f);
@@ -398,54 +403,90 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
         tMax = kInfinity;
         shadowOrig = OffsetRayOriginDist(p, errDist, ng, wi);
     } else {
+        return false;
+    }
+
+    if (Luminance(rad) <= 0.0f && lightSpdId < 0) return false;
+    out->wi = wi;
+    out->rad = rad;
+    out->lightTexScale = lightTexScale;
+    out->shadowOrig = shadowOrig;
+    out->geomTerm = geomTerm;
+    out->tMax = tMax;
+    out->lightSpdId = lightSpdId;
+    return true;
+}
+
+PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
+                                            const PrimaryGBuffer::View& gb, uint32_t pix,
+                                            uint32_t lightTypeAndIdx, float2 sampleUV, Vec3f* outWi,
+                                            Vec3f* outContrib, float* outTMax,
+                                            Point3f* outShadowOrig, float4* outContrib4 = nullptr) {
+    *outContrib = Vec3f(0.0f);
+    if (outContrib4 != nullptr) *outContrib4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    *outWi = Vec3f(0.0f, 1.0f, 0.0f);
+    *outTMax = kInfinity;
+    uint32_t lType = UnpackRestirLightType(lightTypeAndIdx);
+    if (lType == kRestirLightNone || (gb.valid[pix] & kGbFlagDiValid) == 0u) return 0.0f;
+
+    float4 pe = gb.posErr[pix];
+    uint4 of = gb.octFrames[pix];
+    Point3f p(pe.x, pe.y, pe.z);
+    Normal3f ng = DecodeOctNormal(of.x);
+    Normal3f ns = DecodeOctNormal(of.y);
+    uint32_t matId = gb.matId[pix];
+    uint8_t restirVisMask =
+        (static_cast<MaterialCategory>(scene.materials[matId].category) == MaterialCategory::kMatte)
+            ? kVisDiffuse
+            : static_cast<uint8_t>(kVisDiffuse | kVisGlossy);
+
+    RestirLightGeomEval lg{};
+    if (!EvalReSTIRLightGeomDev(scene, p, pe.w, ng, ns, restirVisMask, lType,
+                                UnpackRestirLightIdx(lightTypeAndIdx), sampleUV, &lg)) {
         return 0.0f;
     }
 
-    if (Luminance(rad) <= 0.0f && lightSpdId < 0) return 0.0f;
+    Vec3f wo(0.0f, 1.0f, 0.0f);
+    Vec3f dpdu(1.0f, 0.0f, 0.0f);
+    GpuMaterial mat{};
+    LoadGBufferMaterial(scene, gb, pix, &mat, nullptr, nullptr, nullptr, &ns, &wo, &dpdu);
 
+    float heroLambda = gb.betaLambda[pix].w;
     Frame frame = (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) ? Frame::FromZAndTangent(ns, dpdu)
                                                                   : Frame::FromZ(ns);
     Vec3f woLocal = frame.ToLocal(wo);
-    Vec3f wiLocal = frame.ToLocal(wi);
+    Vec3f wiLocal = frame.ToLocal(lg.wi);
     if (heroLambda != 0.0f) {
-        SampledWavelengths sw = ReconstructHeroWavelengths(heroLambda);
-        float4 f4 = EvalMaterialBsdfSpectral4<BsdfCategoryMode::kMatteOrGlossy>(
-            scene, mat, gb.matId[pix], woLocal, wiLocal, heroLambda, 0u, 1.0f, mat.eta,
-            kAirSpectralMediumIds, true, nullptr);
-        float4 rad4 = EvalRgbOrSpd4Sw(scene, rad, lightSpdId, sw);
-        if (lightSpdId >= 0 && (lType == kRestirLightArea || lType == kRestirLightPunctual) &&
-            (lightTexScale.x != 1.0f || lightTexScale.y != 1.0f || lightTexScale.z != 1.0f)) {
-            rad4 = Mul4(rad4, EvalRgbOrSpd4Sw(scene, lightTexScale, -1, sw));
-        }
-        float4 contrib4 = Scale4(Mul4(f4, rad4), geomTerm);
-        if (!IsFinite4(contrib4)) return 0.0f;
-        float pHat = MeanActive4(contrib4, heroLambda);
+        float4 contrib4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float pHat = EvalReSTIRSpectralContribDev(scene, mat, matId, woLocal, wiLocal, heroLambda,
+                                                  lg.rad, lg.lightSpdId, lType, lg.lightTexScale,
+                                                  lg.geomTerm, &contrib4);
         if (pHat <= 0.0f) return 0.0f;
-        *outWi = wi;
+        *outWi = lg.wi;
         *outContrib = BetaVec3(contrib4);
         if (outContrib4 != nullptr) *outContrib4 = contrib4;
-        *outTMax = tMax;
-        *outShadowOrig = shadowOrig;
+        *outTMax = lg.tMax;
+        *outShadowOrig = lg.shadowOrig;
         return pHat;
     }
 
     const GpuMaterialExt* matExt =
         (scene.materialExt != nullptr && (mat.flags & kMatFlagHasExt) != 0u)
-            ? &scene.materialExt[gb.matId[pix]]
+            ? &scene.materialExt[matId]
             : nullptr;
     Vec3f f = (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
                   ? EvalMatteBSDF(mat, woLocal, wiLocal, nullptr)
                   : EvalGlossyBSDF(mat, woLocal, wiLocal, nullptr, matExt, scene.sheenLtcLut);
-    Vec3f contrib = f * rad * geomTerm;
+    Vec3f contrib = f * lg.rad * lg.geomTerm;
     if (!IsFinite(contrib)) return 0.0f;
     float pHat = Luminance(contrib);
     if (pHat <= 0.0f) return 0.0f;
 
-    *outWi = wi;
+    *outWi = lg.wi;
     *outContrib = contrib;
     if (outContrib4 != nullptr) *outContrib4 = make_float4(contrib.x, contrib.y, contrib.z, 0.0f);
-    *outTMax = tMax;
-    *outShadowOrig = shadowOrig;
+    *outTMax = lg.tMax;
+    *outShadowOrig = lg.shadowOrig;
     return pHat;
 }
 
