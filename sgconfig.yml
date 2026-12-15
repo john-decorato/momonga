@@ -1,0 +1,7 @@
+ruleDirs:
+  - rules/ast-grep
+languageGlobs:
+  cpp:
+    - "*.cu"
+    - "*.cuh"
+

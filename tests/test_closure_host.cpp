@@ -354,8 +354,8 @@ bool TestSurfaceClosureParityOracle() {
 
     GpuMaterial mixTable[6]{};
     GpuMaterialExt mixExtTable[6]{};
-    for (int i = 0; i < 6; ++i)
-        InitDefaultMaterialExt(&mixExtTable[i]);
+    for (auto& extEntry : mixExtTable)
+        InitDefaultMaterialExt(&extEntry);
     mixTable[0] = matteEon;
     mixTable[1] = metalRough;
     mixTable[2] = glassRough;
@@ -379,7 +379,9 @@ bool TestSurfaceClosureParityOracle() {
     TEST_ASSERT(NearRel(uberSW, 1.0f, 1e-5f), "Principled Uber sampleWeight sum must be 1.0");
     SurfaceClosure uberCopy{};
     std::memcpy(&uberCopy, &uberC, sizeof(SurfaceClosure));
-    TEST_ASSERT(std::memcmp(&uberCopy, &uberC, sizeof(SurfaceClosure)) == 0,
+    const void* uberCopyBytes = &uberCopy;
+    const void* uberCBytes = &uberC;
+    TEST_ASSERT(std::memcmp(uberCopyBytes, uberCBytes, sizeof(SurfaceClosure)) == 0,
                 "SurfaceClosure memcpy round-trip mismatch");
 
     SurfaceClosure metPC = BuildClosureFromMaterial(princMet);
@@ -463,10 +465,8 @@ bool TestSurfaceClosureParityOracle() {
         ctx.layerSeed = 0x12345678u;
 
         uint32_t checked = 0u;
-        for (size_t io = 0u; io < dirs.size(); ++io) {
-            const Vec3f& wo = dirs[io];
-            for (size_t ii = 0u; ii < dirs.size(); ++ii) {
-                const Vec3f& wi = dirs[ii];
+        for (const Vec3f& wo : dirs) {
+            for (const Vec3f& wi : dirs) {
                 ClosureEvalResult cr = EvalClosure(c, wo, wi, ctx);
                 ClosureEvalResult crStd = EvalClosureStandard(c, wo, wi, ctx);
                 if (c.tier == ClosureTier::kStandard) {
@@ -1358,8 +1358,7 @@ bool TestSurfaceClosureSpectralOracle() {
                                 idSubstrate,    idPrincUber,  idHair,       idLayMet,
                                 idLayGlass,     idSss,        idIface};
 
-    for (int swIdx = 0; swIdx < 2; ++swIdx) {
-        const SampledWavelengths& sw = swList[swIdx];
+    for (const SampledWavelengths& sw : swList) {
         float encLam = sw.secondaryTerminated ? -sw.lambda[0] : sw.lambda[0];
         uint32_t layerSeed = 0x55AA33CCu;
         ClosureSpectralContext sctx = MakeClosureSpectralContext(

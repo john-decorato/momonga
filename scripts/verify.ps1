@@ -101,6 +101,20 @@ Run-Step "2. GPU Lint, Test Integrity, Zero-Warning & Full-Binary ptxas Gate" {
 
     & $Python "$Root\scripts\audit_test_signal.py" --root $Root --fail-on-hazards
     if ($LASTEXITCODE -ne 0) { throw "Test signal hazard check failed" }
+
+    $AstGrepCmd = Get-Command ast-grep -ErrorAction SilentlyContinue
+    $AstGrep = if ($AstGrepCmd) { $AstGrepCmd.Source } elseif (Test-Path "$env:USERPROFILE\.local\bin\ast-grep.exe") { "$env:USERPROFILE\.local\bin\ast-grep.exe" } else { $null }
+    if (-not $AstGrep) { throw "ast-grep executable not found (checked PATH and ~/.local/bin/ast-grep.exe)" }
+    Push-Location $Root
+    try {
+        & $AstGrep scan --report-style short "$Root\src" "$Root\tests"
+        if ($LASTEXITCODE -ne 0) { throw "ast-grep structural lint failed" }
+    } finally {
+        Pop-Location
+    }
+
+    & $Python "$Root\scripts\check_duplication.py" --root $Root --fail-on-clones
+    if ($LASTEXITCODE -ne 0) { throw "Diff-scoped duplication check failed" }
 }
 
 Run-Step "3. clang-format Check" {

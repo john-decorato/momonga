@@ -775,9 +775,9 @@ bool TestP22Slice1PolarizedThinFilmOracle() {
     tfMetalNeutral.iridescenceThicknessNm = 360.0f;
 
     struct SpecParityCase {
-        const char* name;
-        const GpuMaterial* mat;
-        int catMode;
+        const char* name = nullptr;
+        const GpuMaterial* mat = nullptr;
+        int catMode = 0;
         Vec3f wi;
     };
     const SpecParityCase specCases[] = {
@@ -810,8 +810,8 @@ bool TestP22Slice1PolarizedThinFilmOracle() {
         GpuMaterial tfGlassThin = tfGlassRough;
         tfGlassThin.flags |= kMatFlagThinWalled;
         struct GlassSpecCase {
-            const char* name;
-            const GpuMaterial* mat;
+            const char* name = nullptr;
+            const GpuMaterial* mat = nullptr;
             Vec3f wi;
         };
         const GlassSpecCase gCases[] = {
@@ -1682,12 +1682,12 @@ bool TestP22Slice3LayeredBsdfOracle() {
         MakeMatteMaterial(Vec3f(0.70f, 0.30f, 0.20f), 0.40f),
         MakeMetalMaterial(Vec3f(0.18f, 0.42f, 1.37f), Vec3f(3.42f, 2.35f, 1.77f), 0.30f),
     };
-    for (int i = 0; i < 2; ++i) {
+    for (const auto& collapseBase : collapseBases) {
         float pdfBase = 0.0f;
         float pdfLay = 0.0f;
-        Vec3f fBase = EvalBSDF(collapseBases[i], woRecip, wiRecip, &pdfBase, nullptr,
+        Vec3f fBase = EvalBSDF(collapseBase, woRecip, wiRecip, &pdfBase, nullptr,
                                kDielectricELutHost, kDielectricEAvgHost, kSheenLtcLutHost);
-        Vec3f fLay = EvalLayeredBSDFWithBottom(nullCoat, collapseBases[i], woRecip, wiRecip, 123u,
+        Vec3f fLay = EvalLayeredBSDFWithBottom(nullCoat, collapseBase, woRecip, wiRecip, 123u,
                                                &pdfLay, 1.0f, nullptr, kDielectricELutHost,
                                                kDielectricEAvgHost, kSheenLtcLutHost);
         float dF = Length(fLay - fBase);

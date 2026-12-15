@@ -1,0 +1,2700 @@
+#include "test_harness.hpp"
+
+#include "accel/bvh_cache.hpp"
+#include "accel/bvh_common.cuh"
+#include "accel/cwbvh_traversal.cuh"
+#include "camera/realistic_camera.cuh"
+#include "color/color_spaces.cuh"
+#include "core/arena.hpp"
+#include "core/interval.cuh"
+#include "core/math.cuh"
+#include "core/quaternion.cuh"
+#include "core/ray_differential.cuh"
+#include "display/image_io.hpp"
+#include "gpu/caustics_sms.cuh"
+#include "gpu/lpe.hpp"
+#include "gpu/path_guiding.cuh"
+#include "gpu/sppm.cuh"
+#include "gpu/wavefront_queues.cuh"
+#include "lights/env_map.hpp"
+#include "lights/ies_loader.hpp"
+#include "lights/light_bvh.cuh"
+#include "lights/light_eval.cuh"
+#include "lights/physical_sky.hpp"
+#include "materials/bsdf_eval.cuh"
+#include "materials/material.cuh"
+#include "materials/medium_stack.cuh"
+#include "materials/thin_film.cuh"
+#include "media/equiangular.cuh"
+#include "media/phase.cuh"
+#include "media/volume_grid.hpp"
+#include "sampling/pixel_filter.cuh"
+#include "sampling/sampler.cuh"
+#include "scene/animation.hpp"
+#include "scene/builtin_scenes.hpp"
+#include "scene/dds_loader.hpp"
+#include "scene/image_formats.hpp"
+#include "scene/loaders/gltf_loader.hpp"
+#include "scene/loaders/mtlx_loader.hpp"
+#include "scene/loaders/obj_loader.hpp"
+#include "scene/loaders/pbrt_loader.hpp"
+#include "scene/loaders/ply_loader.hpp"
+#include "scene/loaders/usd_loader.hpp"
+#include "scene/procedural_graph.hpp"
+#include "scene/procedural_shader.cuh"
+#include "scene/scene_geometry.hpp"
+#include "scene/scene_loader.hpp"
+#include "scene/subdiv_displace.hpp"
+#include "spectral/rgb2spec_lut.cuh"
+#include "spectral/spectral_bsdf.cuh"
+#include "spectral/spectrum.cuh"
+
+#include <blosc.h>
+#include <miniz.h>
+#include <nanovdb/NanoVDB.h>
+
+#include <algorithm>
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+namespace pbrt_tests {
+
+using namespace pbrt;
+
+bool TestP23LightBvhAndAnalyticHost() {
+    // 1. Unified Light BVH PMF normalization over mixed area + point + spot + sphere + disk + quad
+    {
+        std::vector<GpuAreaLight> areaLights(2);
+        areaLights[0].v0 = Point3f(-0.5f, 3.0f, -0.5f);
+        areaLights[0].v1 = Point3f(0.5f, 3.0f, -0.5f);
+        areaLights[0].v2 = Point3f(0.5f, 3.0f, 0.5f);
+        areaLights[0].normal = Normal3f(0.0f, -1.0f, 0.0f);
+        areaLights[0].area = 0.5f;
+        areaLights[0].radiance = Vec3f(8.0f, 7.0f, 6.0f);
+
+        areaLights[1].v0 = Point3f(-0.5f, 3.0f, -0.5f);
+        areaLights[1].v1 = Point3f(0.5f, 3.0f, 0.5f);
+        areaLights[1].v2 = Point3f(-0.5f, 3.0f, 0.5f);
+        areaLights[1].normal = Normal3f(0.0f, -1.0f, 0.0f);
+        areaLights[1].area = 0.5f;
+        areaLights[1].radiance = Vec3f(8.0f, 7.0f, 6.0f);
+
+        std::vector<GpuPunctualLight> punctual(6);
+        punctual[0].type = static_cast<uint32_t>(PunctualLightType::kPoint);
+        punctual[0].position = Point3f(-1.5f, 2.5f, 0.5f);
+        punctual[0].colorIntensity = Vec3f(12.0f, 10.0f, 8.0f);
+
+        punctual[1].type = static_cast<uint32_t>(PunctualLightType::kSpot);
+        punctual[1].position = Point3f(1.5f, 3.0f, 0.0f);
+        punctual[1].direction = Normalize(Vec3f(-0.3f, -1.0f, 0.0f));
+        punctual[1].cosOuter = cosf(Radians(40.0f));
+        punctual[1].cosInner = cosf(Radians(20.0f));
+        punctual[1].colorIntensity = Vec3f(20.0f);
+
+        punctual[2].type = static_cast<uint32_t>(PunctualLightType::kSphere);
+        punctual[2].position = Point3f(0.0f, 2.2f, -1.5f);
+        punctual[2].radius = 0.35f;
+        punctual[2].colorIntensity = Vec3f(6.0f, 8.0f, 10.0f);
+
+        punctual[3].type = static_cast<uint32_t>(PunctualLightType::kDisk);
+        punctual[3].position = Point3f(-1.0f, 2.8f, -1.0f);
+        punctual[3].direction = Vec3f(0.0f, -1.0f, 0.0f);
+        punctual[3].radius = 0.45f;
+        punctual[3].colorIntensity = Vec3f(9.0f);
+
+        punctual[4].type = static_cast<uint32_t>(PunctualLightType::kQuad);
+        punctual[4].position = Point3f(0.8f, 2.6f, 0.8f);
+        punctual[4].edgeU = Vec3f(0.6f, 0.0f, 0.0f);
+        punctual[4].edgeV = Vec3f(0.15f, 0.0f, 0.55f);
+        punctual[4].direction = Vec3f(0.0f, -1.0f, 0.0f);
+        punctual[4].colorIntensity = Vec3f(11.0f);
+
+        punctual[5].type = static_cast<uint32_t>(PunctualLightType::kDirectional);
+        punctual[5].direction = Normalize(Vec3f(0.2f, -1.0f, -0.3f));
+        punctual[5].colorIntensity = Vec3f(3.0f);
+
+        LightBVHResource lbvh;
+        lbvh.BuildAndUpload(areaLights, punctual);
+        TEST_ASSERT(lbvh.HasAnalyticLights(), "Expected analytic lights flag in unified BVH");
+        TEST_ASSERT(lbvh.DirectionalCount() == 1u,
+                    "Expected 1 directional light excluded from BVH");
+
+        const auto& nodes = lbvh.HostNodes();
+        const auto& aLights = lbvh.HostLights();
+        const auto& pLights = lbvh.HostPunctualLights();
+        Point3f shadeP(0.2f, 0.0f, 0.1f);
+        Normal3f shadeN(0.0f, 1.0f, 0.0f);
+
+        float sumPmf = 0.0f;
+        for (uint32_t i = 0u; i < static_cast<uint32_t>(aLights.size()); ++i) {
+            float pmf = LightBVHPmf(nodes.data(), aLights.data(),
+                                    static_cast<uint32_t>(nodes.size()), shadeP, shadeN, true, i);
+            TEST_ASSERT(pmf > 0.0f && pmf <= 1.0f, "Invalid unified area PMF");
+            sumPmf += pmf;
+        }
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            float pmf =
+                LightBVHPmfPunctual(nodes.data(), pLights.data(),
+                                    static_cast<uint32_t>(nodes.size()), shadeP, shadeN, true, i);
+            TEST_ASSERT(pmf >= 0.0f && pmf <= 1.0f, "Invalid unified punctual PMF");
+            sumPmf += pmf;
+        }
+        TEST_ASSERT(fabsf(sumPmf - 1.0f) < 1e-4f, "Unified LightBVH PMFs must sum to 1.0");
+
+        for (uint32_t s = 0u; s < 32u; ++s) {
+            float uSel = SobolSample1D(s, 0u, 777u);
+            Vec2f uPos = SobolSample2D(s, 1u, 888u);
+            LightSampleResult ls =
+                SampleLightBVH(nodes.data(), aLights.data(), pLights.data(), nullptr, nullptr,
+                               nullptr, 0u, static_cast<uint32_t>(nodes.size()), shadeP, 0.0f,
+                               shadeN, shadeN, true, uSel, uPos);
+            TEST_ASSERT(ls.valid && ls.pmf > 0.0f,
+                        "Unified SampleLightBVH returned invalid sample");
+            float checkPmf =
+                ls.isPunctual
+                    ? LightBVHPmfPunctual(nodes.data(), pLights.data(),
+                                          static_cast<uint32_t>(nodes.size()), shadeP, shadeN, true,
+                                          ls.lightIdx)
+                    : LightBVHPmf(nodes.data(), aLights.data(), static_cast<uint32_t>(nodes.size()),
+                                  shadeP, shadeN, true, ls.lightIdx);
+            TEST_ASSERT(fabsf(ls.pmf - checkPmf) < 1e-5f,
+                        "Unified SampleLightBVH PMF differs from bottom-up LightBVHPmf");
+        }
+    }
+
+    // 2. Spotlight cosThetaE pruning (0 importance outside cone, positive inside)
+    {
+        GpuPunctualLight spot{};
+        spot.type = static_cast<uint32_t>(PunctualLightType::kSpot);
+        spot.position = Point3f(0.0f, 3.0f, 0.0f);
+        spot.direction = Vec3f(0.0f, -1.0f, 0.0f);
+        spot.cosOuter = cosf(Radians(25.0f));
+        spot.cosInner = cosf(Radians(15.0f));
+        spot.colorIntensity = Vec3f(30.0f);
+
+        GpuPunctualLight point{};
+        point.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+        point.position = Point3f(5.0f, 3.0f, 0.0f);
+        point.colorIntensity = Vec3f(10.0f);
+
+        LightBVHResource lbvh;
+        lbvh.BuildAndUpload({}, {spot, point});
+        const auto& nodes = lbvh.HostNodes();
+        const auto& pls = lbvh.HostPunctualLights();
+        uint32_t spotLeaf = pls[0].leafNodeIdx;
+        TEST_ASSERT(spotLeaf < nodes.size(), "Spotlight leaf index invalid");
+
+        Normal3f up(0.0f, 1.0f, 0.0f);
+        Point3f insidePt(0.3f, 0.0f, 0.0f);
+        Point3f outsidePt(3.0f, 0.0f, 0.0f); // 45 deg > 25 deg outer cone
+        TEST_ASSERT(LightClusterImportance(nodes[spotLeaf], insidePt, up, true) > 0.0f,
+                    "Spotlight cluster importance must be positive inside cone");
+        TEST_ASSERT(LightClusterImportance(nodes[spotLeaf], outsidePt, up, true) == 0.0f,
+                    "Spotlight cluster importance must be 0 outside cosThetaE cone");
+        TEST_ASSERT(LightBVHPmfPunctual(nodes.data(), pls.data(),
+                                        static_cast<uint32_t>(nodes.size()), outsidePt, up, true,
+                                        0u) == 0.0f,
+                    "Spotlight PMF outside cone must be pruned to 0");
+    }
+
+    // 3. Balanced depth fallback + unlimited depth > 64 parentIdx LightBVHPmf
+    {
+        std::vector<GpuAreaLight> expLights(128);
+        for (int i = 0; i < 128; ++i) {
+            float x = std::pow(1.15f, static_cast<float>(i));
+            expLights[i].v0 = Point3f(x, 3.0f, -0.1f);
+            expLights[i].v1 = Point3f(x + 0.1f, 3.0f, -0.1f);
+            expLights[i].v2 = Point3f(x, 3.0f, 0.1f);
+            expLights[i].normal = Normal3f(0.0f, -1.0f, 0.0f);
+            expLights[i].area = 0.01f;
+            expLights[i].radiance = Vec3f(5.0f);
+        }
+        LightBVHResource balBvh;
+        balBvh.BuildAndUpload(expLights);
+        TEST_ASSERT(balBvh.MaxDepth() <= 45u,
+                    "Exponential light positions must remain depth-balanced <= 45");
+
+        // Synthetic depth-74 chain testing > 64 depth parentIdx bottom-up traversal
+        constexpr uint32_t kChainLights = 76u;
+        std::vector<LightBVHNode> chainNodes(kChainLights * 2u - 1u);
+        std::vector<GpuAreaLight> chainLights(kChainLights);
+        for (uint32_t i = 0u; i < kChainLights; ++i) {
+            chainLights[i].v0 = Point3f(static_cast<float>(i), 3.0f, -0.2f);
+            chainLights[i].v1 = Point3f(static_cast<float>(i) + 0.2f, 3.0f, -0.2f);
+            chainLights[i].v2 = Point3f(static_cast<float>(i), 3.0f, 0.2f);
+            chainLights[i].normal = Normal3f(0.0f, -1.0f, 0.0f);
+            chainLights[i].area = 0.04f;
+            chainLights[i].radiance = Vec3f(4.0f);
+            chainLights[i].power = 4.0f;
+        }
+        // Build right-leaning binary chain in preorder: internal i at 2*i, leaf i at 2*i+1
+        for (uint32_t i = 0u; i < kChainLights - 1u; ++i) {
+            uint32_t intIdx = 2u * i;
+            uint32_t leftIdx = 2u * i + 1u;
+            uint32_t rightIdx = (i + 1u < kChainLights - 1u) ? (2u * (i + 1u)) : (2u * i + 2u);
+            chainNodes[intIdx].bounds =
+                Bounds3f(Point3f(0.0f, 3.0f, -0.2f), Point3f(80.0f, 3.0f, 0.2f));
+            chainNodes[intIdx].axis = Vec3f(0.0f, -1.0f, 0.0f);
+            chainNodes[intIdx].cosThetaO = 1.0f;
+            chainNodes[intIdx].cosThetaE = 0.0f;
+            chainNodes[intIdx].phi = static_cast<float>(kChainLights - i) * 4.0f;
+            chainNodes[intIdx].leftOrLight = rightIdx;
+            chainNodes[intIdx].isLeaf = 0u;
+            chainNodes[intIdx].parentIdx = (i == 0u) ? 0xFFFFFFFFu : (2u * (i - 1u));
+
+            chainNodes[leftIdx].bounds =
+                Bounds3f(Point3f(static_cast<float>(i), 3.0f, -0.2f),
+                         Point3f(static_cast<float>(i) + 0.2f, 3.0f, 0.2f));
+            chainNodes[leftIdx].axis = Vec3f(0.0f, -1.0f, 0.0f);
+            chainNodes[leftIdx].cosThetaO = 1.0f;
+            chainNodes[leftIdx].cosThetaE = 0.0f;
+            chainNodes[leftIdx].phi = 4.0f;
+            chainNodes[leftIdx].leftOrLight = i;
+            chainNodes[leftIdx].isLeaf = 1u;
+            chainNodes[leftIdx].parentIdx = intIdx;
+            chainLights[i].leafNodeIdx = leftIdx;
+        }
+        uint32_t lastLeafIdx = 2u * (kChainLights - 2u) + 2u;
+        uint32_t lastIdx = kChainLights - 1u;
+        chainNodes[lastLeafIdx].bounds =
+            Bounds3f(Point3f(static_cast<float>(lastIdx), 3.0f, -0.2f),
+                     Point3f(static_cast<float>(lastIdx) + 0.2f, 3.0f, 0.2f));
+        chainNodes[lastLeafIdx].axis = Vec3f(0.0f, -1.0f, 0.0f);
+        chainNodes[lastLeafIdx].cosThetaO = 1.0f;
+        chainNodes[lastLeafIdx].cosThetaE = 0.0f;
+        chainNodes[lastLeafIdx].phi = 4.0f;
+        chainNodes[lastLeafIdx].leftOrLight = lastIdx;
+        chainNodes[lastLeafIdx].isLeaf = 1u;
+        chainNodes[lastLeafIdx].parentIdx = 2u * (kChainLights - 2u);
+        chainLights[lastIdx].leafNodeIdx = lastLeafIdx;
+
+        float chainSum = 0.0f;
+        Point3f qP(20.0f, 0.0f, 0.0f);
+        Normal3f qN(0.0f, 1.0f, 0.0f);
+        for (uint32_t i = 0u; i < kChainLights; ++i) {
+            float pmf = LightBVHPmf(chainNodes.data(), chainLights.data(),
+                                    static_cast<uint32_t>(chainNodes.size()), qP, qN, true, i);
+            TEST_ASSERT(pmf > 0.0f && std::isfinite(pmf), "Depth-75 LightBVHPmf underflowed");
+            chainSum += pmf;
+        }
+        TEST_ASSERT(fabsf(chainSum - 1.0f) < 1e-4f, "Depth-75 LightBVHPmf sum != 1.0");
+    }
+
+    // 4. LightBVHResource::Refit matches fresh rebuild after moving lights
+    {
+        std::vector<GpuAreaLight> a0(2);
+        a0[0].v0 = Point3f(-2.0f, 2.0f, -0.5f);
+        a0[0].v1 = Point3f(-1.5f, 2.0f, -0.5f);
+        a0[0].v2 = Point3f(-1.5f, 2.0f, 0.5f);
+        a0[0].normal = Normal3f(0.0f, -1.0f, 0.0f);
+        a0[0].area = 0.25f;
+        a0[0].radiance = Vec3f(5.0f);
+        a0[1].v0 = Point3f(1.5f, 2.0f, -0.5f);
+        a0[1].v1 = Point3f(2.0f, 2.0f, -0.5f);
+        a0[1].v2 = Point3f(2.0f, 2.0f, 0.5f);
+        a0[1].normal = Normal3f(0.0f, -1.0f, 0.0f);
+        a0[1].area = 0.25f;
+        a0[1].radiance = Vec3f(8.0f);
+
+        GpuPunctualLight p0{};
+        p0.type = static_cast<uint32_t>(PunctualLightType::kSphere);
+        p0.position = Point3f(0.0f, 2.5f, 0.0f);
+        p0.radius = 0.3f;
+        p0.colorIntensity = Vec3f(6.0f);
+
+        LightBVHResource refitBvh;
+        refitBvh.BuildAndUpload(a0, {p0});
+
+        std::vector<GpuAreaLight> a1 = a0;
+        a1[0].v0.y += 0.4f;
+        a1[0].v1.y += 0.4f;
+        a1[0].v2.y += 0.4f;
+        a1[1].radiance = Vec3f(14.0f);
+        a1[1].power = 0.0f; // Force recompute from radiance
+        GpuPunctualLight p1 = p0;
+        p1.position = Point3f(0.1f, 3.1f, 0.2f);
+        p1.radius = 0.45f;
+
+        refitBvh.Refit(a1, {p1});
+        LightBVHResource freshBvh;
+        freshBvh.BuildAndUpload(a1, {p1});
+
+        TEST_ASSERT(fabsf(refitBvh.TotalPower() - freshBvh.TotalPower()) < 1e-3f,
+                    "Refit TotalPower mismatch vs fresh rebuild");
+        Point3f tp(0.0f, 0.0f, 0.0f);
+        Normal3f tn(0.0f, 1.0f, 0.0f);
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            float pmfR = LightBVHPmf(refitBvh.HostNodes().data(), refitBvh.HostLights().data(),
+                                     refitBvh.NodeCount(), tp, tn, true, i);
+            float pmfF = LightBVHPmf(freshBvh.HostNodes().data(), freshBvh.HostLights().data(),
+                                     freshBvh.NodeCount(), tp, tn, true, i);
+            TEST_ASSERT(fabsf(pmfR - pmfF) < 1e-4f, "Refit area PMF mismatch vs fresh rebuild");
+        }
+        float pmfPR =
+            LightBVHPmfPunctual(refitBvh.HostNodes().data(), refitBvh.HostPunctualLights().data(),
+                                refitBvh.NodeCount(), tp, tn, true, 0u);
+        float pmfPF =
+            LightBVHPmfPunctual(freshBvh.HostNodes().data(), freshBvh.HostPunctualLights().data(),
+                                freshBvh.NodeCount(), tp, tn, true, 0u);
+        TEST_ASSERT(fabsf(pmfPR - pmfPF) < 1e-4f, "Refit punctual PMF mismatch vs fresh rebuild");
+    }
+
+    // 5. Solid-angle kDisk PDF agreement (face-on & 75 deg oblique) & MC sphere integral == 1.0
+    {
+        GpuPunctualLight disk{};
+        disk.type = static_cast<uint32_t>(PunctualLightType::kDisk);
+        disk.position = Point3f(0.0f, 0.0f, 0.0f);
+        disk.direction = Vec3f(0.0f, 1.0f, 0.0f);
+        disk.radius = 0.85f;
+        disk.colorIntensity = Vec3f(5.0f);
+
+        Point3f facePt(0.0f, 1.5f, 0.0f);
+        Point3f obliquePt(2.5f, 2.5f / tanf(Radians(75.0f)), 0.0f);
+        Normal3f n(0.0f, -1.0f, 0.0f);
+
+        for (const Point3f& p : {facePt, obliquePt}) {
+            double omegaEst = 0.0;
+            constexpr uint32_t kNSamp = 1024u;
+            for (uint32_t i = 0u; i < kNSamp; ++i) {
+                Vec2f u = SobolSample2D(i, 0u, 321u);
+                PunctualSampleResult ps = SamplePunctualLightDist(disk, p, 0.0f, n, u, nullptr, 0u);
+                TEST_ASSERT(ps.valid && !ps.isDelta && ps.pdf > 0.0f, "Invalid kDisk sample");
+                float pdfEval = AnalyticLightSolidAnglePdf(disk, p, ps.wi);
+                TEST_ASSERT(fabsf(ps.pdf - pdfEval) / fmaxf(1e-6f, ps.pdf) < 1e-4f,
+                            "kDisk Sample vs AnalyticLightSolidAnglePdf mismatch");
+                omegaEst += 1.0 / static_cast<double>(ps.pdf);
+            }
+            omegaEst /= static_cast<double>(kNSamp);
+
+            constexpr uint32_t kNSphere = 16384u;
+            double mcIntegral = 0.0;
+            double mcOmega = 0.0;
+            for (uint32_t i = 0u; i < kNSphere; ++i) {
+                Vec3f dir = SampleUniformSphere(SobolSample2D(i, 2u, 654u));
+                float pdf = AnalyticLightSolidAnglePdf(disk, p, dir);
+                if (pdf > 0.0f) {
+                    mcIntegral += static_cast<double>(pdf);
+                    mcOmega += 1.0;
+                }
+            }
+            mcIntegral *= (4.0 * static_cast<double>(kPi)) / static_cast<double>(kNSphere);
+            mcOmega *= (4.0 * static_cast<double>(kPi)) / static_cast<double>(kNSphere);
+            TEST_ASSERT(fabs(mcIntegral - 1.0) < 0.03,
+                        "kDisk PDF integral over sphere deviated > 3% from 1.0");
+            TEST_ASSERT(fabs(omegaEst - mcOmega) / mcOmega < 0.04,
+                        "kDisk sampled solid angle disagreed with MC solid angle");
+        }
+    }
+
+    // 6. Sheared kQuad exact parallelogram geometry, Sample/Pdf agreement, & MC integral == 1.0
+    {
+        GpuPunctualLight sQuad{};
+        sQuad.type = static_cast<uint32_t>(PunctualLightType::kQuad);
+        sQuad.position = Point3f(0.0f, 0.0f, 0.0f);
+        sQuad.edgeU = Vec3f(1.2f, 0.0f, 0.0f);
+        sQuad.edgeV = Vec3f(0.9f, 0.0f, 1.0f); // strongly sheared
+        sQuad.direction = Vec3f(0.0f, 1.0f, 0.0f);
+        sQuad.colorIntensity = Vec3f(7.0f);
+
+        // Hit point inside parallelogram (u=0.5, v=0.5 => (1.05, 0, 0.5))
+        AnalyticLightHit hit{};
+        Ray inRay(Point3f(1.05f, 2.0f, 0.5f), Vec3f(0.0f, -1.0f, 0.0f), kInfinity);
+        TEST_ASSERT(IntersectAnalyticLight(inRay, sQuad, &hit) && fabsf(hit.t - 2.0f) < 1e-4f,
+                    "Sheared kQuad failed to hit interior point");
+
+        // Point inside bounding orthogonal rectangle (x=0.1, z=0.9 => u=-0.59, v=0.9) MUST miss
+        Ray cornerRay(Point3f(0.1f, 2.0f, 0.9f), Vec3f(0.0f, -1.0f, 0.0f), kInfinity);
+        TEST_ASSERT(!IntersectAnalyticLight(cornerRay, sQuad, &hit),
+                    "Sheared kQuad falsely hit non-parallelogram rectangle corner");
+
+        Point3f shadeP(0.8f, 1.4f, 0.4f);
+        Normal3f shadeN(0.0f, -1.0f, 0.0f);
+        for (uint32_t i = 0u; i < 512u; ++i) {
+            PunctualSampleResult ps = SamplePunctualLightDist(
+                sQuad, shadeP, 0.0f, shadeN, SobolSample2D(i, 0u, 987u), nullptr, 0u);
+            TEST_ASSERT(ps.valid && !ps.isDelta && ps.pdf > 0.0f, "Invalid sheared kQuad sample");
+            AnalyticLightHit sHit{};
+            TEST_ASSERT(IntersectAnalyticLight(Ray(shadeP, ps.wi, kInfinity), sQuad, &sHit),
+                        "Sampled sheared kQuad direction missed parallelogram");
+            float pdfEval = AnalyticLightSolidAnglePdf(sQuad, shadeP, ps.wi);
+            TEST_ASSERT(fabsf(ps.pdf - pdfEval) / fmaxf(1e-6f, ps.pdf) < 1e-4f,
+                        "Sheared kQuad Sample vs AnalyticLightSolidAnglePdf mismatch");
+        }
+
+        constexpr uint32_t kNSphere = 16384u;
+        double mcIntegral = 0.0;
+        for (uint32_t i = 0u; i < kNSphere; ++i) {
+            Vec3f dir = SampleUniformSphere(SobolSample2D(i, 3u, 111u));
+            mcIntegral += static_cast<double>(AnalyticLightSolidAnglePdf(sQuad, shadeP, dir));
+        }
+        mcIntegral *= (4.0 * static_cast<double>(kPi)) / static_cast<double>(kNSphere);
+        TEST_ASSERT(fabs(mcIntegral - 1.0) < 0.03,
+                    "Sheared kQuad PDF integral over sphere deviated > 3% from 1.0");
+    }
+
+    // 7. Textured area light 2D alias table + InvertUniformTriangle + flux integration
+    {
+        HostTexture tex;
+        tex.width = 16u;
+        tex.height = 16u;
+        tex.isHDR = true;
+        tex.rgbaLinear.resize(16u * 16u * 4u);
+        for (uint32_t y = 0u; y < 16u; ++y) {
+            for (uint32_t x = 0u; x < 16u; ++x) {
+                float v = (x < 8u) ? 10.0f : 0.2f; // Left UV half 50x brighter
+                size_t idx = (static_cast<size_t>(y) * 16u + x) * 4u;
+                tex.rgbaLinear[idx + 0u] = v;
+                tex.rgbaLinear[idx + 1u] = v;
+                tex.rgbaLinear[idx + 2u] = v;
+                tex.rgbaLinear[idx + 3u] = 1.0f;
+            }
+        }
+
+        // Right-triangle quad half covering u in [0,1], v in [0,1] via (0,0),(1,0),(0,1)
+        GpuAreaLight tri{};
+        tri.v0 = Point3f(0.0f, 3.0f, 0.0f);
+        tri.v1 = Point3f(1.0f, 3.0f, 0.0f);
+        tri.v2 = Point3f(0.0f, 3.0f, 1.0f);
+        tri.normal = Normal3f(0.0f, -1.0f, 0.0f);
+        tri.area = 0.5f;
+        tri.radiance = Vec3f(2.0f);
+        tri.uv0 = Vec2f(0.0f, 0.0f);
+        tri.uv1 = Vec2f(1.0f, 0.0f);
+        tri.uv2 = Vec2f(0.0f, 1.0f);
+        tri.emissiveTexId = 0;
+
+        std::vector<HostTexture> textures{tex};
+        LightBVHResource lbvh;
+        lbvh.BuildAndUpload({tri}, {}, &textures);
+        TEST_ASSERT(lbvh.HostLights().size() == 1u && lbvh.HostLights()[0].distId == 0 &&
+                        lbvh.HostAliasDescs().size() == 1u,
+                    "Textured area light did not receive valid 2D alias distId");
+        // Analytic flux: triangle spans b0*0 + b1*1 + b2*0 = b1 in [0,1].
+        // Fraction with b1 < 0.5 (x < 8, tex=10) is 3/4, b1 >= 0.5 (tex=0.2) is 1/4:
+        // mean tex = 0.75 * 10 + 0.25 * 0.2 = 7.55, power = pi * 0.5 * 2.0 * 7.55 = 23.719
+        float expPower = kPi * 0.5f * 2.0f * 7.55f;
+        TEST_ASSERT(fabsf(lbvh.HostLights()[0].power - expPower) / expPower < 0.04f,
+                    "Textured area light integrated power mismatch");
+
+        uint32_t brightCount = 0u;
+        constexpr uint32_t kN = 2048u;
+        for (uint32_t i = 0u; i < kN; ++i) {
+            Vec2f u2 = SobolSample2D(i, 0u, 555u);
+            float pdf = 0.0f;
+            Vec2f uTri = SampleAliasTable2D(lbvh.HostAliasEntries().data(),
+                                            lbvh.HostAliasDescs()[0], u2, &pdf);
+            Vec2f bary = SampleUniformTriangle(uTri);
+            Vec2f uInv = InvertUniformTriangle(bary.x, bary.y);
+            float pdfEval =
+                AliasTable2DPdf(lbvh.HostAliasEntries().data(), lbvh.HostAliasDescs()[0], uInv);
+            TEST_ASSERT(fabsf(pdf - pdfEval) / fmaxf(1e-6f, pdf) < 1e-4f,
+                        "2D alias Sample vs InvertUniformTriangle+AliasTable2DPdf mismatch");
+            float uCoord = bary.y; // b0*0 + b1*1 + b2*0
+            if (uCoord < 0.5f) ++brightCount;
+        }
+        float brightFrac = static_cast<float>(brightCount) / static_cast<float>(kN);
+        TEST_ASSERT(brightFrac > 0.95f,
+                    "Textured 2D alias table did not concentrate samples on bright region");
+
+        // LightBVHResource::Refit must preserve distId only when emissiveTexId is unchanged.
+        GpuAreaLight triSameTex = tri;
+        triSameTex.v0 = Point3f(0.0f, 2.5f, 0.0f);
+        triSameTex.v1 = Point3f(1.0f, 2.5f, 0.0f);
+        triSameTex.v2 = Point3f(0.0f, 2.5f, 1.0f);
+        triSameTex.distId = -1;
+        triSameTex.power = 0.0f;
+        lbvh.Refit({triSameTex}, {});
+        TEST_ASSERT(lbvh.HostLights().size() == 1u && lbvh.HostLights()[0].distId == 0,
+                    "LightBVHResource::Refit did not restore distId for unchanged emissiveTexId");
+
+        GpuAreaLight triChangedTex = triSameTex;
+        triChangedTex.emissiveTexId = 1;
+        triChangedTex.distId = 0;
+        lbvh.Refit({triChangedTex}, {});
+        TEST_ASSERT(lbvh.HostLights().size() == 1u && lbvh.HostLights()[0].distId == -1,
+                    "LightBVHResource::Refit failed to clear distId when emissiveTexId changed");
+    }
+
+    // 4. Multi-directional-light CDF & SampleDirectionalIndex (2 and 3 unequal-power lights)
+    {
+        auto makeDirLight = [](const Vec3f& dir, const Vec3f& rad) {
+            GpuPunctualLight dl{};
+            dl.type = static_cast<uint32_t>(PunctualLightType::kDirectional);
+            dl.direction = Normalize(dir);
+            dl.colorIntensity = rad;
+            return dl;
+        };
+
+        // 2 directional lights: powers 1 and 3 -> pmf = {0.25, 0.75}
+        LightBVHResource lbvh2;
+        lbvh2.BuildAndUpload({}, {makeDirLight(Vec3f(-0.3f, -1.0f, 0.0f), Vec3f(1.0f)),
+                                  makeDirLight(Vec3f(0.3f, -1.0f, 0.0f), Vec3f(3.0f))});
+        const auto& cdf2 = lbvh2.HostDirectionalCdf();
+        const auto& pmf2 = lbvh2.HostDirectionalPmf();
+        TEST_ASSERT(lbvh2.HostDirectionalIndices().size() == 2u && cdf2.size() == 3u &&
+                        pmf2.size() == 2u && fabsf(pmf2[0] - 0.25f) < 1e-4f &&
+                        fabsf(pmf2[1] - 0.75f) < 1e-4f && cdf2[0] == 0.0f &&
+                        fabsf(cdf2[1] - 0.25f) < 1e-4f && fabsf(cdf2[2] - 1.0f) < 1e-5f,
+                    "2-directional-light CDF/PMF table mismatch");
+        TEST_ASSERT(SampleDirectionalIndex(cdf2.data(), 2u, 0.0f) == 0u &&
+                        SampleDirectionalIndex(cdf2.data(), 2u, 0.249f) == 0u &&
+                        SampleDirectionalIndex(cdf2.data(), 2u, 0.25f) == 1u &&
+                        SampleDirectionalIndex(cdf2.data(), 2u, 0.999f) == 1u,
+                    "SampleDirectionalIndex boundary check failed for 2 directional lights");
+
+        constexpr uint32_t kDraws = 4096u;
+        uint32_t counts2[2]{0u, 0u};
+        for (uint32_t i = 0u; i < kDraws; ++i) {
+            float u = (static_cast<float>(i) + 0.5f) / static_cast<float>(kDraws);
+            uint32_t idx = SampleDirectionalIndex(cdf2.data(), 2u, u);
+            TEST_ASSERT(idx < 2u, "SampleDirectionalIndex out of range for N=2");
+            ++counts2[idx];
+        }
+        float freq2_0 = static_cast<float>(counts2[0]) / static_cast<float>(kDraws);
+        float freq2_1 = static_cast<float>(counts2[1]) / static_cast<float>(kDraws);
+        TEST_ASSERT(fabsf(freq2_0 - pmf2[0]) < 1e-3f && fabsf(freq2_1 - pmf2[1]) < 1e-3f,
+                    "2-directional-light SampleDirectionalIndex frequency mismatch");
+
+        // 3 directional lights: powers 1, 2, 7 -> pmf = {0.1, 0.2, 0.7}
+        LightBVHResource lbvh3;
+        lbvh3.BuildAndUpload({}, {makeDirLight(Vec3f(-0.4f, -1.0f, 0.0f), Vec3f(1.0f)),
+                                  makeDirLight(Vec3f(0.0f, -1.0f, 0.2f), Vec3f(2.0f)),
+                                  makeDirLight(Vec3f(0.4f, -1.0f, -0.2f), Vec3f(7.0f))});
+        const auto& cdf3 = lbvh3.HostDirectionalCdf();
+        const auto& pmf3 = lbvh3.HostDirectionalPmf();
+        TEST_ASSERT(lbvh3.HostDirectionalIndices().size() == 3u && cdf3.size() == 4u &&
+                        pmf3.size() == 3u && fabsf(pmf3[0] - 0.1f) < 1e-4f &&
+                        fabsf(pmf3[1] - 0.2f) < 1e-4f && fabsf(pmf3[2] - 0.7f) < 1e-4f,
+                    "3-directional-light CDF/PMF table mismatch");
+
+        uint32_t counts3[3]{0u, 0u, 0u};
+        uint32_t sobolCounts3[3]{0u, 0u, 0u};
+        for (uint32_t i = 0u; i < kDraws; ++i) {
+            float uStrat = (static_cast<float>(i) + 0.5f) / static_cast<float>(kDraws);
+            uint32_t idxStrat = SampleDirectionalIndex(cdf3.data(), 3u, uStrat);
+            TEST_ASSERT(idxStrat < 3u, "SampleDirectionalIndex out of range for N=3");
+            ++counts3[idxStrat];
+
+            float uSobol = SobolSample1D(i, 0u, 13579u);
+            uint32_t idxSobol = SampleDirectionalIndex(cdf3.data(), 3u, uSobol);
+            TEST_ASSERT(idxSobol < 3u, "SampleDirectionalIndex Sobol out of range for N=3");
+            ++sobolCounts3[idxSobol];
+        }
+        for (int k = 0; k < 3; ++k) {
+            float fStrat = static_cast<float>(counts3[k]) / static_cast<float>(kDraws);
+            float fSobol = static_cast<float>(sobolCounts3[k]) / static_cast<float>(kDraws);
+            TEST_ASSERT(fabsf(fStrat - pmf3[k]) < 1e-3f && fabsf(fSobol - pmf3[k]) < 0.02f,
+                        "3-directional-light SampleDirectionalIndex frequency mismatch");
+        }
+    }
+
+    std::printf("[PASS] TestP23LightBvhAndAnalyticHost\n");
+    return true;
+}
+
+bool TestP23IesGoboAndLoadersHost() {
+    const std::string buildDir = std::string(PBRT_SOURCE_DIR) + "/build";
+    auto writePpmFile = [](const std::string& path, uint32_t w, uint32_t h,
+                           const std::vector<uint8_t>& rgb) {
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        ofs << "P6\n" << w << " " << h << "\n255\n";
+        ofs.write(reinterpret_cast<const char*>(rgb.data()),
+                  static_cast<std::streamsize>(rgb.size()));
+        return ofs.good();
+    };
+
+    // 1. TILT=INCLUDE (multi-line wrapping) + external TILT=<file>
+    {
+        const std::string iesInc =
+            "IESNA:LM-63-2002\n[TEST] Multi-line TILT=INCLUDE\nTILT=INCLUDE\n"
+            "1\n4\n0.0 30.0\n60.0 90.0\n1.0 0.6\n0.4 0.2\n"
+            "1 1000 1.0 3 1 1 2 0 0 0\n1.0 1.0 50.0\n"
+            "0.0 45.0 90.0\n0.0\n1000.0 500.0 0.0\n";
+        HostTexture tex0, tex45;
+        IESProfileInfo info0{}, info45{};
+        TEST_ASSERT(LoadIESProfileFromMemory(iesInc, &tex0, nullptr, &info0, 0.0f) &&
+                        fabsf(info0.tiltMultiplier - 1.0f) < 1e-4f &&
+                        fabsf(info0.peakCandela - 1000.0f) < 1e-2f,
+                    "TILT=INCLUDE @ 0 deg failed");
+        TEST_ASSERT(LoadIESProfileFromMemory(iesInc, &tex45, nullptr, &info45, 45.0f) &&
+                        fabsf(info45.tiltMultiplier - 0.5f) < 1e-4f &&
+                        fabsf(info45.peakCandela - 500.0f) < 1e-2f,
+                    "TILT=INCLUDE @ 45 deg linear interpolation failed");
+
+        const std::string tiltPath = buildDir + "/test_p23_tilt.dat";
+        const std::string extIesPath = buildDir + "/test_p23_ext_tilt.ies";
+        TempFileGuard gTilt(tiltPath);
+        TempFileGuard gExtIes(extIesPath);
+        TEST_ASSERT(WriteTextFile(tiltPath, "1\n3\n0.0 30.0 60.0\n1.0 0.5 0.1\n"),
+                    "Failed to write external tilt file");
+        const std::string iesExt = "IESNA:LM-63-1995\nTILT=test_p23_tilt.dat\n"
+                                   "1 1000 1.0 3 1 1 2 0 0 0\n1.0 1.0 50.0\n"
+                                   "0.0 45.0 90.0\n0.0\n1000.0 500.0 0.0\n";
+        TEST_ASSERT(WriteTextFile(extIesPath, iesExt), "Failed to write external IES file");
+        HostTexture texExt;
+        IESProfileInfo infoExt{};
+        TEST_ASSERT(LoadIESProfileFromFile(extIesPath, &texExt, nullptr, &infoExt, 15.0f) &&
+                        fabsf(infoExt.tiltMultiplier - 0.75f) < 1e-4f &&
+                        fabsf(infoExt.peakCandela - 750.0f) < 1e-2f,
+                    "External TILT=<file> resolution or interpolation failed");
+    }
+
+    // 2. 1-channel rLinear texture, wrap/wrapV, Type C/B/A photometry, fluxScale & cosThetaE
+    {
+        const std::string iesIso = "IESNA:LM-63-1995\nTILT=NONE\n"
+                                   "1 1000 1.0 3 1 1 2 0 0 0\n1.0 1.0 50.0\n"
+                                   "0.0 90.0 180.0\n0.0\n100.0 100.0 100.0\n";
+        HostTexture texIso;
+        IESProfileInfo infoIso{};
+        TEST_ASSERT(LoadIESProfileFromMemory(iesIso, &texIso, nullptr, &infoIso) &&
+                        texIso.HasRLinear() && !texIso.HasRgbaLinear() && texIso.Valid() &&
+                        texIso.width == 128u && texIso.height == 64u &&
+                        texIso.wrap == TextureWrap::kRepeat &&
+                        texIso.wrapV == TextureWrap::kClamp && texIso.isHDR && !texIso.isSRGB,
+                    "IES 1-channel rLinear or wrap/wrapV flags invalid");
+        TEST_ASSERT(fabsf(infoIso.fluxScale - 1.0f) < 1e-2f && infoIso.cosThetaE <= -0.99f &&
+                        infoIso.photometricType == 1,
+                    "Isotropic IES fluxScale or cosThetaE invalid");
+        Vec4f ft = texIso.FetchLinearTexel(10u, 10u);
+        TEST_ASSERT(fabsf(ft.x - 1.0f) < 1e-5f && fabsf(ft.y - 1.0f) < 1e-5f &&
+                        fabsf(ft.w - 1.0f) < 1e-5f,
+                    "FetchLinearTexel on rLinear failed");
+        HostTexture convTex = texIso;
+        convTex.EnsureRgbaLinear();
+        TEST_ASSERT(convTex.HasRgbaLinear() && !convTex.HasRLinear() &&
+                        fabsf(convTex.FetchLinearTexel(10u, 10u).x - 1.0f) < 1e-5f,
+                    "EnsureRgbaLinear on rLinear failed");
+
+        // Type C asymmetric downlight (phi=0 bright 800, phi=180 dim 100 at theta=45)
+        const std::string iesTypeC = "IESNA:LM-63-1995\nTILT=NONE\n"
+                                     "1 1000 1.0 3 3 1 2 0 0 0\n1.0 1.0 50.0\n"
+                                     "0.0 45.0 90.0\n0.0 90.0 180.0\n"
+                                     "1000.0 800.0 0.0\n"
+                                     "1000.0 400.0 0.0\n"
+                                     "1000.0 100.0 0.0\n";
+        HostTexture texC;
+        IESProfileInfo infoC{};
+        TEST_ASSERT(LoadIESProfileFromMemory(iesTypeC, &texC, nullptr, &infoC) &&
+                        infoC.photometricType == 1 && infoC.fluxScale < 0.45f &&
+                        infoC.cosThetaE > -0.10f && infoC.cosThetaE <= 0.0f,
+                    "Type C asymmetric IES fluxScale/cosThetaE mismatch");
+        float phi0Val = texC.FetchLinearTexel(0u, 16u).x;
+        float phi180Val = texC.FetchLinearTexel(64u, 16u).x;
+        float backVal = texC.FetchLinearTexel(0u, 48u).x;
+        TEST_ASSERT(phi0Val > 7.0f * phi180Val && backVal == 0.0f,
+                    "Type C asymmetric phi lobes or upper-hemisphere zero failed");
+
+        // Type B vs Type A with identical numeric table (distinguishable off-axis response)
+        const std::string iesTypeB = "IESNA:LM-63-1995\nTILT=NONE\n"
+                                     "1 1000 1.0 3 2 2 2 0 0 0\n1.0 1.0 50.0\n"
+                                     "-60.0 0.0 60.0\n0.0 60.0\n"
+                                     "100.0 1000.0 1000.0\n"
+                                     "10.0 100.0 100.0\n";
+        const std::string iesTypeA = "IESNA:LM-63-1995\nTILT=NONE\n"
+                                     "1 1000 1.0 3 2 3 2 0 0 0\n1.0 1.0 50.0\n"
+                                     "-60.0 0.0 60.0\n0.0 60.0\n"
+                                     "100.0 1000.0 1000.0\n"
+                                     "10.0 100.0 100.0\n";
+        HostTexture texB, texA;
+        IESProfileInfo infoB{}, infoA{};
+        TEST_ASSERT(LoadIESProfileFromMemory(iesTypeB, &texB, nullptr, &infoB) &&
+                        LoadIESProfileFromMemory(iesTypeA, &texA, nullptr, &infoA) &&
+                        infoB.photometricType == 2 && infoA.photometricType == 3,
+                    "Type B / Type A IES load failed");
+        // Check texel (x=16 -> phi~46.4 deg, y=22 -> theta~63.3 deg): Type B ~0.192 vs Type A
+        // ~0.430
+        float bVal = texB.FetchLinearTexel(16u, 22u).x;
+        float aVal = texA.FetchLinearTexel(16u, 22u).x;
+        float bNegY = texB.FetchLinearTexel(96u, 20u).x;
+        float bBack = texB.FetchLinearTexel(16u, 48u).x;
+        float aBack = texA.FetchLinearTexel(16u, 48u).x;
+        TEST_ASSERT(fabsf(bVal - 0.192f) < 0.025f && fabsf(aVal - 0.430f) < 0.025f &&
+                        fabsf(aVal - bVal) > 0.20f && bNegY < 0.30f && bBack == 0.0f &&
+                        aBack == 0.0f,
+                    "Type B vs Type A angular mapping failed distinction or z<=0 culling");
+
+        // 3. IES 2D alias importance sampling + Light BVH flux & cosThetaE
+        GpuPunctualLight iesPt{};
+        iesPt.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+        iesPt.position = Point3f(0.0f, 3.0f, 0.0f);
+        iesPt.direction = Vec3f(0.0f, -1.0f, 0.0f);
+        iesPt.edgeU = Vec3f(1.0f, 0.0f, 0.0f);
+        iesPt.colorIntensity = Vec3f(10.0f);
+        iesPt.flags = kPunctualFlagScalarProfile;
+        iesPt.SetProfileTexId(0);
+
+        std::vector<HostTexture> iesTexVec{texC};
+        LightBVHResource lbvh;
+        lbvh.BuildAndUpload({}, {iesPt}, &iesTexVec);
+        TEST_ASSERT(lbvh.HostPunctualLights().size() == 1u &&
+                        lbvh.HostPunctualLights()[0].profileDistId == 0 &&
+                        lbvh.HostAliasDescs().size() == 1u,
+                    "IES punctual light did not build 2D alias table");
+        const GpuPunctualLight& builtPl = lbvh.HostPunctualLights()[0];
+        float expPower = 4.0f * kPi * 10.0f * infoC.fluxScale;
+        TEST_ASSERT(fabsf(builtPl.power - expPower) / expPower < 1e-3f,
+                    "IES punctual light power did not integrate fluxScale");
+        const LightBVHNode& leafNode = lbvh.HostNodes()[builtPl.leafNodeIdx];
+        TEST_ASSERT(leafNode.cosThetaE > -0.15f &&
+                        LightClusterImportance(leafNode, Point3f(0.0f, 4.0f, 0.0f),
+                                               Normal3f(0.0f, -1.0f, 0.0f), true) == 0.0f,
+                    "IES LightBVH leaf cosThetaE did not prune upper hemisphere");
+
+        uint32_t downCount = 0u;
+        uint32_t pdfMismatchCount = 0u;
+        constexpr uint32_t kNSamp = 1024u;
+        for (uint32_t i = 0u; i < kNSamp; ++i) {
+            float pdf = 0.0f;
+            Vec3f dir =
+                SampleIESDirection(builtPl, lbvh.HostAliasEntries().data(),
+                                   lbvh.HostAliasDescs().data(), SobolSample2D(i, 0u, 4242u), &pdf);
+            float pdfEval = IESDirectionPdf(builtPl, lbvh.HostAliasEntries().data(),
+                                            lbvh.HostAliasDescs().data(), dir);
+            if (fabsf(Length(dir) - 1.0f) > 1e-4f || pdf <= 0.0f ||
+                fabsf(pdf - pdfEval) / fmaxf(1e-6f, pdf) > 1e-3f) {
+                ++pdfMismatchCount;
+            }
+            if (dir.y < 0.0f) ++downCount;
+        }
+        TEST_ASSERT(
+            pdfMismatchCount <= 2u && downCount == kNSamp,
+            "SampleIESDirection vs IESDirectionPdf mismatch or leaked into dark hemisphere");
+
+        constexpr uint32_t kNSphere = 16384u;
+        double mcInt = 0.0;
+        for (uint32_t i = 0u; i < kNSphere; ++i) {
+            Vec3f dir = SampleUniformSphere(SobolSample2D(i, 2u, 9191u));
+            mcInt += static_cast<double>(IESDirectionPdf(builtPl, lbvh.HostAliasEntries().data(),
+                                                         lbvh.HostAliasDescs().data(), dir));
+        }
+        mcInt *= (4.0 * static_cast<double>(kPi)) / static_cast<double>(kNSphere);
+        TEST_ASSERT(fabs(mcInt - 1.0) < 0.03,
+                    "IESDirectionPdf MC sphere integral deviated > 3% from 1.0");
+    }
+
+    // 4. EvalPhotometricUV gobo aspect & roll
+    {
+        GpuPunctualLight gobo{};
+        gobo.type = static_cast<uint32_t>(PunctualLightType::kSpot);
+        gobo.flags = kPunctualFlagGobo;
+        gobo.direction = Vec3f(0.0f, 0.0f, 1.0f);
+        gobo.edgeU = Vec3f(1.0f, 0.0f, 0.0f);
+        gobo.cosOuter = cosf(Radians(45.0f)); // tanO = 1.0
+        gobo.goboAspect = 2.0f;
+        gobo.goboRollRad = 0.0f;
+        Vec2f uv(0.0f);
+        TEST_ASSERT(EvalPhotometricUV(gobo, Normalize(Vec3f(1.5f, 0.0f, 1.0f)), &uv) &&
+                        fabsf(uv.x - 0.875f) < 1e-4f && fabsf(uv.y - 0.5f) < 1e-4f,
+                    "Gobo UV aspect=2.0 projection failed");
+        TEST_ASSERT(!EvalPhotometricUV(gobo, Normalize(Vec3f(0.0f, 1.2f, 1.0f)), &uv),
+                    "Gobo UV failed vertical clip outside cone");
+        gobo.goboRollRad = Radians(45.0f);
+        TEST_ASSERT(EvalPhotometricUV(gobo, Normalize(Vec3f(0.5f, 0.5f, 1.0f)), &uv) &&
+                        fabsf(uv.y - 0.5f) < 1e-4f && uv.x > 0.65f,
+                    "Gobo UV 45-deg roll failed");
+    }
+
+    // 5. PBRT, USD, glTF, and AppendSceneFromFile loader wiring
+    {
+        const std::string iesFile = buildDir + "/test_p23_loader.ies";
+        const std::string goboFile = buildDir + "/test_p23_gobo.ppm";
+        const std::string pbrtA = buildDir + "/test_p23_scene_a.pbrt";
+        const std::string pbrtB = buildDir + "/test_p23_scene_b.pbrt";
+        const std::string gltfFile = buildDir + "/test_p23_lights.gltf";
+        const std::string binFile = buildDir + "/test_p23_lights.bin";
+        TempFileGuard g1(iesFile), g2(goboFile), g3(pbrtA), g4(pbrtB), g5(gltfFile), g6(binFile);
+
+        const std::string iesData = "IESNA:LM-63-1995\nTILT=NONE\n"
+                                    "1 1000 1.0 3 1 1 2 0 0 0\n1.0 1.0 50.0\n"
+                                    "0.0 45.0 90.0\n0.0\n1000.0 500.0 0.0\n";
+        TEST_ASSERT(WriteTextFile(iesFile, iesData), "Failed writing test IES");
+        std::vector<uint8_t> ppmBytes(4u * 2u * 3u, 200u);
+        TEST_ASSERT(writePpmFile(goboFile, 4u, 2u, ppmBytes), "Failed writing test PPM");
+
+        const std::string pbrtASrc =
+            "WorldBegin\n"
+            "LightSource \"spot\" \"point from\" [0 3 0] \"point to\" [0 0 0] "
+            "\"float coneangle\" 30 \"float conedeltaangle\" 10 \"rgb I\" [8 6 4]\n"
+            "LightSource \"goniometric\" \"string filename\" \"test_p23_loader.ies\" "
+            "\"blackbody I\" [3500 12]\n"
+            "AttributeBegin\n"
+            "Translate 1 2 0\n"
+            "LightSource \"projection\" \"string mapname\" \"test_p23_gobo.ppm\" "
+            "\"float fov\" 60 \"float roll\" 30 \"rgb I\" [5 5 5]\n"
+            "AttributeEnd\n"
+            "Material \"matte\" \"rgb Kd\" [0.7 0.7 0.7]\n"
+            "Shape \"trianglemesh\" \"point P\" [-1 0 -1 1 0 -1 1 0 1] \"integer indices\" [0 1 "
+            "2]\n"
+            "WorldEnd\n";
+        TEST_ASSERT(WriteTextFile(pbrtA, pbrtASrc), "Failed writing PBRT A");
+
+        const std::string pbrtBSrc =
+            "WorldBegin\n"
+            "LightSource \"goniometric\" \"string filename\" \"test_p23_loader.ies\" "
+            "\"blackbody I\" [5000 5]\n"
+            "Material \"matte\" \"rgb Kd\" [0.5 0.5 0.5]\n"
+            "Shape \"trianglemesh\" \"point P\" [2 0 -1 4 0 -1 4 0 1] \"integer indices\" [0 1 2]\n"
+            "WorldEnd\n";
+        TEST_ASSERT(WriteTextFile(pbrtB, pbrtBSrc), "Failed writing PBRT B");
+
+        SceneData scPbrt;
+        TEST_ASSERT(LoadPbrtScene(pbrtA, &scPbrt) && scPbrt.punctualLights.size() == 3u,
+                    "LoadPbrtScene failed to load spot/goniometric/projection lights");
+        const GpuPunctualLight& pSpot = scPbrt.punctualLights[0];
+        const GpuPunctualLight& pGonio = scPbrt.punctualLights[1];
+        const GpuPunctualLight& pProj = scPbrt.punctualLights[2];
+        TEST_ASSERT(static_cast<PunctualLightType>(pSpot.type) == PunctualLightType::kSpot &&
+                        fabsf(pSpot.cosOuter - cosf(Radians(30.0f))) < 1e-4f &&
+                        fabsf(pSpot.cosInner - cosf(Radians(20.0f))) < 1e-4f,
+                    "PBRT spot light angles mismatch");
+        TEST_ASSERT(static_cast<PunctualLightType>(pGonio.type) == PunctualLightType::kPoint &&
+                        pGonio.ProfileTexId() >= 0 &&
+                        (pGonio.flags & kPunctualFlagScalarProfile) != 0u && pGonio.spdId >= 0,
+                    "PBRT goniometric IES light mismatch");
+        TEST_ASSERT(static_cast<PunctualLightType>(pProj.type) == PunctualLightType::kSpot &&
+                        (pProj.flags & kPunctualFlagGobo) != 0u && pProj.ProfileTexId() >= 0 &&
+                        fabsf(pProj.position.x - 1.0f) < 1e-4f &&
+                        fabsf(pProj.goboAspect - 2.0f) < 1e-4f &&
+                        fabsf(pProj.goboRollRad - Radians(30.0f)) < 1e-4f &&
+                        fabsf(pProj.cosOuter - cosf(Radians(30.0f))) < 1e-4f,
+                    "PBRT projection gobo light mismatch");
+
+        SceneData merged;
+        TEST_ASSERT(LoadScenesFromFiles({pbrtA, pbrtB}, &merged) &&
+                        merged.punctualLights.size() == 4u && merged.textures.size() == 3u &&
+                        merged.punctualLights[3].ProfileTexId() == 2 &&
+                        merged.punctualLights[3].spdId == 1,
+                    "AppendSceneFromFile failed to remap punctual profileTexId or spdId");
+
+        // USD loader checks
+        const std::string usdSrc = "#usda 1.0\n"
+                                   "def Xform \"World\" {\n"
+                                   "  def Mesh \"Tri\" {\n"
+                                   "    point3f[] points = [(-1,0,-1),(1,0,-1),(0,0,1)]\n"
+                                   "    int[] faceVertexCounts = [3]\n"
+                                   "    int[] faceVertexIndices = [0,1,2]\n"
+                                   "  }\n"
+                                   "  def Xform \"RectX\" {\n"
+                                   "    float3 xformOp:translate = (2, 4, 1)\n"
+                                   "    uniform token[] xformOpOrder = [\"xformOp:translate\"]\n"
+                                   "    def RectLight \"RectL\" {\n"
+                                   "      float inputs:width = 2.0\n"
+                                   "      float inputs:height = 4.0\n"
+                                   "      float inputs:intensity = 5.0\n"
+                                   "      float inputs:exposure = 1.0\n"
+                                   "      asset inputs:texture:file = @test_p23_gobo.ppm@\n"
+                                   "    }\n"
+                                   "  }\n"
+                                   "  def DiskLight \"DiskL\" {\n"
+                                   "    float inputs:radius = 0.5\n"
+                                   "    float inputs:intensity = 3.0\n"
+                                   "  }\n"
+                                   "  def SphereLight \"SpotCone\" {\n"
+                                   "    float inputs:intensity = 4.0\n"
+                                   "    float inputs:shaping:cone:angle = 30.0\n"
+                                   "    float inputs:shaping:cone:softness = 0.5\n"
+                                   "  }\n"
+                                   "  def SphereLight \"IesRaw\" {\n"
+                                   "    float inputs:intensity = 10.0\n"
+                                   "    float inputs:radius = 0.2\n"
+                                   "    asset inputs:shaping:ies:file = @test_p23_loader.ies@\n"
+                                   "    bool inputs:shaping:ies:normalize = false\n"
+                                   "  }\n"
+                                   "  def SphereLight \"IesNorm\" {\n"
+                                   "    float inputs:intensity = 10.0\n"
+                                   "    float inputs:radius = 0.2\n"
+                                   "    asset inputs:shaping:ies:file = @test_p23_loader.ies@\n"
+                                   "    bool inputs:shaping:ies:normalize = true\n"
+                                   "  }\n"
+                                   "  def SphereLight \"PtLight\" {\n"
+                                   "    bool treatAsPoint = true\n"
+                                   "    float inputs:intensity = 2.0\n"
+                                   "  }\n"
+                                   "}\n";
+        SceneData scUsd;
+        TEST_ASSERT(LoadUsdFromString(usdSrc, buildDir, &scUsd) &&
+                        scUsd.punctualLights.size() == 6u,
+                    "LoadUsdFromString failed to parse USD lights");
+        const GpuPunctualLight& uRect = scUsd.punctualLights[0];
+        const GpuPunctualLight& uDisk = scUsd.punctualLights[1];
+        const GpuPunctualLight& uSpot = scUsd.punctualLights[2];
+        const GpuPunctualLight& uIesRaw = scUsd.punctualLights[3];
+        const GpuPunctualLight& uIesNorm = scUsd.punctualLights[4];
+        const GpuPunctualLight& uPt = scUsd.punctualLights[5];
+        TEST_ASSERT(static_cast<PunctualLightType>(uRect.type) == PunctualLightType::kQuad &&
+                        fabsf(uRect.position.x - 1.0f) < 1e-4f &&
+                        fabsf(uRect.position.y - 2.0f) < 1e-4f &&
+                        fabsf(uRect.colorIntensity.x - 10.0f) < 1e-4f && uRect.ProfileTexId() >= 0,
+                    "USD RectLight corner fix, exposure, or texture failed");
+        TEST_ASSERT(static_cast<PunctualLightType>(uDisk.type) == PunctualLightType::kDisk &&
+                        fabsf(uDisk.radius - 0.5f) < 1e-4f && uDisk.direction.z < -0.99f,
+                    "USD DiskLight failed");
+        TEST_ASSERT(static_cast<PunctualLightType>(uSpot.type) == PunctualLightType::kSpot &&
+                        fabsf(uSpot.cosOuter - cosf(Radians(30.0f))) < 1e-4f &&
+                        fabsf(uSpot.cosInner - cosf(Radians(15.0f))) < 1e-4f,
+                    "USD shaping:cone angle/softness failed");
+        TEST_ASSERT(uIesRaw.ProfileTexId() >= 0 &&
+                        (uIesRaw.flags & kPunctualFlagScalarProfile) != 0u &&
+                        fabsf(uIesRaw.colorIntensity.x - 10.0f) < 1e-4f &&
+                        uIesNorm.colorIntensity.x > uIesRaw.colorIntensity.x * 2.0f,
+                    "USD shaping:ies:file or ies:normalize failed");
+        TEST_ASSERT(static_cast<PunctualLightType>(uPt.type) == PunctualLightType::kPoint,
+                    "USD treatAsPoint failed");
+
+        // glTF KHR_lights_punctual extras test
+        std::vector<float> triVerts = {-1.0f, 0.0f, -1.0f, 1.0f, 0.0f, -1.0f, 0.0f, 0.0f, 1.0f};
+        std::ofstream binOut(binFile, std::ios::binary | std::ios::trunc);
+        binOut.write(reinterpret_cast<const char*>(triVerts.data()),
+                     static_cast<std::streamsize>(triVerts.size() * sizeof(float)));
+        binOut.close();
+        const std::string gltfSrc =
+            "{\n"
+            "  \"asset\": { \"version\": \"2.0\" },\n"
+            "  \"extensionsUsed\": [\"KHR_lights_punctual\"],\n"
+            "  \"extensions\": {\n"
+            "    \"KHR_lights_punctual\": {\n"
+            "      \"lights\": [\n"
+            "        { \"type\": \"point\", \"intensity\": 7.0, \"extras\": { \"ies\": "
+            "\"test_p23_loader.ies\" } },\n"
+            "        { \"type\": \"spot\", \"intensity\": 9.0, \"spot\": { \"outerConeAngle\": 0.5 "
+            "}, "
+            "\"extras\": { \"gobo\": \"test_p23_gobo.ppm\", \"goboAspect\": 1.75, \"goboRoll\": "
+            "25.0 } }\n"
+            "      ]\n"
+            "    }\n"
+            "  },\n"
+            "  \"buffers\": [{ \"uri\": \"test_p23_lights.bin\", \"byteLength\": 36 }],\n"
+            "  \"bufferViews\": [{ \"buffer\": 0, \"byteOffset\": 0, \"byteLength\": 36 }],\n"
+            "  \"accessors\": [{ \"bufferView\": 0, \"componentType\": 5126, \"count\": 3, "
+            "\"type\": \"VEC3\" }],\n"
+            "  \"meshes\": [{ \"primitives\": [{ \"attributes\": { \"POSITION\": 0 } }] }],\n"
+            "  \"nodes\": [\n"
+            "    { \"mesh\": 0 },\n"
+            "    { \"extensions\": { \"KHR_lights_punctual\": { \"light\": 0 } } },\n"
+            "    { \"extensions\": { \"KHR_lights_punctual\": { \"light\": 1 } } }\n"
+            "  ],\n"
+            "  \"scene\": 0,\n"
+            "  \"scenes\": [{ \"nodes\": [0, 1, 2] }]\n"
+            "}\n";
+        TEST_ASSERT(WriteTextFile(gltfFile, gltfSrc), "Failed writing test glTF");
+        SceneData scGltf;
+        TEST_ASSERT(LoadGltfScene(gltfFile, &scGltf) && scGltf.punctualLights.size() == 2u,
+                    "LoadGltfScene failed on KHR_lights_punctual extras");
+        const GpuPunctualLight& gIes = scGltf.punctualLights[0];
+        const GpuPunctualLight& gGobo = scGltf.punctualLights[1];
+        TEST_ASSERT(gIes.ProfileTexId() >= 0 && (gIes.flags & kPunctualFlagScalarProfile) != 0u &&
+                        Length(gIes.edgeU) > 0.99f,
+                    "glTF IES extras or edgeU failed");
+        TEST_ASSERT(gGobo.ProfileTexId() >= 0 && (gGobo.flags & kPunctualFlagGobo) != 0u &&
+                        fabsf(gGobo.goboAspect - 1.75f) < 1e-4f &&
+                        fabsf(gGobo.goboRollRad - Radians(25.0f)) < 1e-4f,
+                    "glTF gobo extras failed");
+
+        const std::filesystem::path subDir = std::filesystem::path(buildDir) / "test_p23_ies_sub";
+        TempDirGuard subDirGuard(subDir);
+        const std::string fallbackTiltPath = buildDir + "/test_p23_fallback_tilt.dat";
+        TempFileGuard gFbTilt(fallbackTiltPath);
+
+        const std::string subTiltPath = (subDir / "sub_tilt.dat").string();
+        const std::string subIesPath = (subDir / "sub_ext.ies").string();
+        const std::string subFbIesPath = (subDir / "sub_fallback.ies").string();
+        TEST_ASSERT(WriteTextFile(subTiltPath, "1\n3\n0.0 30.0 60.0\n1.0 0.5 0.1\n"),
+                    "Failed writing subdir tilt file");
+        TEST_ASSERT(WriteTextFile(fallbackTiltPath, "1\n2\n0.0 90.0\n0.4 0.8\n"),
+                    "Failed writing baseDir fallback tilt file");
+        const std::string subIesSrc = "IESNA:LM-63-1995\nTILT=sub_tilt.dat\n"
+                                      "1 1000 1.0 3 1 1 2 0 0 0\n1.0 1.0 50.0\n"
+                                      "0.0 45.0 90.0\n0.0\n1000.0 500.0 0.0\n";
+        const std::string subFbIesSrc = "IESNA:LM-63-1995\nTILT=test_p23_fallback_tilt.dat\n"
+                                        "1 1000 1.0 3 1 1 2 0 0 0\n1.0 1.0 50.0\n"
+                                        "0.0 45.0 90.0\n0.0\n1000.0 500.0 0.0\n";
+        TEST_ASSERT(WriteTextFile(subIesPath, subIesSrc) &&
+                        WriteTextFile(subFbIesPath, subFbIesSrc),
+                    "Failed writing subdir IES files");
+
+        HostTexture texSub, texFb;
+        IESProfileInfo infoSub{}, infoFb{};
+        TEST_ASSERT(
+            LoadIESProfileFromFile(subIesPath, &texSub, nullptr, &infoSub, 15.0f, buildDir) &&
+                fabsf(infoSub.tiltMultiplier - 0.75f) < 1e-4f,
+            "Subdirectory .ies external TILT= resolution failed when baseDir != iesDir");
+        TEST_ASSERT(
+            LoadIESProfileFromFile(subFbIesPath, &texFb, nullptr, &infoFb, 45.0f, buildDir) &&
+                fabsf(infoFb.tiltMultiplier - 0.60f) < 1e-4f,
+            "Subdirectory .ies external TILT= baseDir fallback failed");
+
+        const std::string usdExtSrc =
+            "#usda 1.0\n"
+            "def Xform \"World\" {\n"
+            "  def Mesh \"Tri\" {\n"
+            "    point3f[] points = [(-1,0,-1),(1,0,-1),(0,0,1)]\n"
+            "    int[] faceVertexCounts = [3]\n"
+            "    int[] faceVertexIndices = [0,1,2]\n"
+            "  }\n"
+            "  def SphereLight \"GoboSphere\" {\n"
+            "    float inputs:intensity = 6.0\n"
+            "    float inputs:shaping:cone:angle = 30.0\n"
+            "    float inputs:shaping:gobo:roll = 20.0\n"
+            "    asset inputs:shaping:gobo:file = @test_p23_gobo.ppm@\n"
+            "  }\n"
+            "  def DiskLight \"TexConeDisk\" {\n"
+            "    float inputs:intensity = 5.0\n"
+            "    float inputs:shaping:cone:angle = 25.0\n"
+            "    float inputs:shaping:cone:softness = 0.2\n"
+            "    asset inputs:texture:file = @test_p23_gobo.ppm@\n"
+            "  }\n"
+            "  def DiskLight \"IesDisk\" {\n"
+            "    float inputs:radius = 0.5\n"
+            "    float inputs:intensity = 10.0\n"
+            "    asset inputs:shaping:ies:file = @test_p23_ies_sub/sub_ext.ies@\n"
+            "    bool inputs:shaping:ies:normalize = false\n"
+            "  }\n"
+            "  def Xform \"WinX\" {\n"
+            "    float3 xformOp:translate = (0, 2, -1)\n"
+            "    uniform token[] xformOpOrder = [\"xformOp:translate\"]\n"
+            "    def PortalLight \"WinPortal\" {\n"
+            "      float inputs:width = 2.0\n"
+            "      float inputs:height = 3.0\n"
+            "    }\n"
+            "  }\n"
+            "}\n";
+        SceneData scUsdExt;
+        TEST_ASSERT(LoadUsdFromString(usdExtSrc, buildDir, &scUsdExt) &&
+                        scUsdExt.punctualLights.size() == 3u && scUsdExt.portals.size() == 1u,
+                    "LoadUsdFromString failed to parse USD gobo, DiskLight IES, or PortalLight");
+        const GpuPunctualLight& uGoboSph = scUsdExt.punctualLights[0];
+        const GpuPunctualLight& uGoboDsk = scUsdExt.punctualLights[1];
+        const GpuPunctualLight& uIesDsk = scUsdExt.punctualLights[2];
+        TEST_ASSERT(static_cast<PunctualLightType>(uGoboSph.type) == PunctualLightType::kSpot &&
+                        (uGoboSph.flags & kPunctualFlagGobo) != 0u &&
+                        uGoboSph.ProfileTexId() >= 0 &&
+                        scUsdExt.textures[uGoboSph.ProfileTexId()].wrap == TextureWrap::kBlack &&
+                        fabsf(uGoboSph.goboAspect - 2.0f) < 1e-4f &&
+                        fabsf(uGoboSph.goboRollRad - Radians(20.0f)) < 1e-4f &&
+                        fabsf(uGoboSph.cosOuter - cosf(Radians(30.0f))) < 1e-4f,
+                    "USD shaping:gobo:file parsing failed");
+        TEST_ASSERT(static_cast<PunctualLightType>(uGoboDsk.type) == PunctualLightType::kSpot &&
+                        (uGoboDsk.flags & kPunctualFlagGobo) != 0u &&
+                        uGoboDsk.ProfileTexId() >= 0 &&
+                        scUsdExt.textures[uGoboDsk.ProfileTexId()].wrap == TextureWrap::kBlack &&
+                        fabsf(uGoboDsk.cosOuter - cosf(Radians(25.0f))) < 1e-4f &&
+                        fabsf(uGoboDsk.cosInner - cosf(Radians(20.0f))) < 1e-4f,
+                    "USD DiskLight texture:file + cone:angle gobo parsing failed");
+        TEST_ASSERT(static_cast<PunctualLightType>(uIesDsk.type) == PunctualLightType::kDisk &&
+                        uIesDsk.ProfileTexId() >= 0 &&
+                        (uIesDsk.flags & kPunctualFlagScalarProfile) != 0u,
+                    "USD DiskLight shaping:ies:file parsing failed");
+        TEST_ASSERT(fabsf(scUsdExt.portals[0].area - 6.0f) < 1e-4f &&
+                        fabsf(scUsdExt.portals[0].p0.x - (-1.0f)) < 1e-4f &&
+                        fabsf(scUsdExt.portals[0].p0.y - 0.5f) < 1e-4f &&
+                        fabsf(scUsdExt.portals[0].p0.z - (-1.0f)) < 1e-4f &&
+                        fabsf(fabsf(scUsdExt.portals[0].normal.z) - 1.0f) < 1e-4f,
+                    "USD PortalLight width/height/transform parsing failed");
+
+        LightBVHResource dskLbvh;
+        dskLbvh.BuildAndUpload({}, {uIesDsk}, &scUsdExt.textures);
+        TEST_ASSERT(dskLbvh.HostPunctualLights().size() == 1u &&
+                        dskLbvh.HostPunctualLights()[0].profileDistId >= 0,
+                    "kDisk IES light did not build 2D alias table");
+        float unprofiledDiskPower =
+            kPi * kPi * uIesDsk.radius * uIesDsk.radius * Luminance(uIesDsk.colorIntensity);
+        TEST_ASSERT(
+            dskLbvh.HostPunctualLights()[0].power < unprofiledDiskPower * 0.5f &&
+                dskLbvh.HostNodes()[dskLbvh.HostPunctualLights()[0].leafNodeIdx].cosThetaE >= 0.0f,
+            "kDisk IES LightBVH did not apply pm.fluxScale / pm.cosThetaE");
+
+        // FinalizeLoadedScene with instanced-only emissive BLAS (direct + LoadSceneFromFile glTF)
+        SceneData scInstOnly;
+        scInstOnly.materials.push_back(MakeMatteMaterial(Vec3f(0.5f)));
+        AddTriangle(scInstOnly, Point3f(-1.0f, 0.0f, -1.0f), Point3f(1.0f, 0.0f, -1.0f),
+                    Point3f(0.0f, 0.0f, 1.0f), Normal3f(0.0f, 1.0f, 0.0f),
+                    Normal3f(0.0f, 1.0f, 0.0f), Normal3f(0.0f, 1.0f, 0.0f), Vec2f(0.0f),
+                    Vec2f(1.0f, 0.0f), Vec2f(0.0f, 1.0f), 0u);
+        HostTriangleMesh emitBlas;
+        TriGeom etg{};
+        etg.v0 = Point3f(-0.2f, 1.0f, 0.0f);
+        etg.v1 = Point3f(0.2f, 1.0f, 0.0f);
+        etg.v2 = Point3f(0.0f, 1.4f, 0.0f);
+        TriShading ets{};
+        ets.matId = 0u;
+        ets.lightId = 0;
+        emitBlas.geom.push_back(etg);
+        emitBlas.shading.push_back(ets);
+        scInstOnly.blasMeshes.push_back(emitBlas);
+
+        SceneData scUninstanced = scInstOnly;
+        FinalizeLoadedScene(&scUninstanced);
+        TEST_ASSERT(scUninstanced.enableSky,
+                    "FinalizeLoadedScene should enable fallback sky when emissive BLAS is "
+                    "uninstanced");
+
+        scInstOnly.instances.push_back(HostInstanceDesc{0u, Mat4f::Identity()});
+        FinalizeLoadedScene(&scInstOnly);
+        TEST_ASSERT(!scInstOnly.enableSky,
+                    "FinalizeLoadedScene wrongly enabled fallback sky on instanced-only emissive "
+                    "scene");
+
+        const std::string gltfInstFile = buildDir + "/test_p23_inst_emit.gltf";
+        TempFileGuard gInstGltf(gltfInstFile);
+        const std::string gltfInstSrc =
+            "{\n"
+            "  \"asset\": { \"version\": \"2.0\" },\n"
+            "  \"materials\": [{ \"emissiveFactor\": [4.0, 4.0, 4.0] }],\n"
+            "  \"buffers\": [{ \"uri\": \"test_p23_lights.bin\", \"byteLength\": 36 }],\n"
+            "  \"bufferViews\": [{ \"buffer\": 0, \"byteOffset\": 0, \"byteLength\": 36 }],\n"
+            "  \"accessors\": [{ \"bufferView\": 0, \"componentType\": 5126, \"count\": 3, "
+            "\"type\": \"VEC3\" }],\n"
+            "  \"meshes\": [{ \"primitives\": [{ \"attributes\": { \"POSITION\": 0 }, "
+            "\"material\": 0 }] }],\n"
+            "  \"nodes\": [\n"
+            "    { \"mesh\": 0, \"translation\": [0, 0, 0] },\n"
+            "    { \"mesh\": 0, \"translation\": [2, 0, 0] },\n"
+            "    { \"mesh\": 0, \"translation\": [4, 0, 0] },\n"
+            "    { \"mesh\": 0, \"translation\": [6, 0, 0] },\n"
+            "    { \"mesh\": 0, \"translation\": [8, 0, 0] },\n"
+            "    { \"mesh\": 0, \"translation\": [10, 0, 0] },\n"
+            "    { \"mesh\": 0, \"translation\": [12, 0, 0] },\n"
+            "    { \"mesh\": 0, \"translation\": [14, 0, 0] }\n"
+            "  ],\n"
+            "  \"scene\": 0,\n"
+            "  \"scenes\": [{ \"nodes\": [0, 1, 2, 3, 4, 5, 6, 7] }]\n"
+            "}\n";
+        TEST_ASSERT(WriteTextFile(gltfInstFile, gltfInstSrc), "Failed writing instanced glTF");
+        SceneData scInstLoaded;
+        TEST_ASSERT(LoadSceneFromFile(gltfInstFile, &scInstLoaded) &&
+                        scInstLoaded.areaLights.empty() && !scInstLoaded.instances.empty() &&
+                        !scInstLoaded.enableSky,
+                    "LoadSceneFromFile wrongly enabled fallback sky on instanced emissive glTF");
+    }
+
+    std::printf("[PASS] TestP23IesGoboAndLoadersHost\n");
+    return true;
+}
+
+bool TestP23EnvPortalsAndHillaireSkyHost() {
+    auto evalHostInfiniteTex = [](const HostEnvMap& env, const GpuInfiniteLight& il,
+                                  const Vec3f& dir) -> Vec3f {
+        Vec2f uv = DirToEnvUV(il.worldToLight, dir);
+        float u = uv.x - floorf(uv.x);
+        float v = Clamp(uv.y, 0.0f, 0.999999f);
+        uint32_t ix = std::min(env.width - 1u, static_cast<uint32_t>(u * env.width));
+        uint32_t iy = std::min(env.height - 1u, static_cast<uint32_t>(v * env.height));
+        const size_t base = (static_cast<size_t>(iy) * env.width + ix) * 4u;
+        return Vec3f(env.rgbaFloat[base], env.rgbaFloat[base + 1u], env.rgbaFloat[base + 2u]) *
+               il.tint;
+    };
+
+    // 1. Multiple infinite lights + 3D rotation + RGB tint + alias PDF consistency.
+    HostEnvMap lobeA;
+    lobeA.width = 64u;
+    lobeA.height = 32u;
+    lobeA.rgbaFloat.assign(static_cast<size_t>(lobeA.width) * lobeA.height * 4u, 0.05f);
+    for (uint32_t y = 0u; y < 4u; ++y) {
+        for (uint32_t x = 0u; x < lobeA.width; ++x) {
+            const size_t idx = (static_cast<size_t>(y) * lobeA.width + x) * 4u;
+            lobeA.rgbaFloat[idx] = 8.0f;
+            lobeA.rgbaFloat[idx + 1u] = 8.0f;
+            lobeA.rgbaFloat[idx + 2u] = 8.0f;
+        }
+    }
+    HostEnvMap lobeB = lobeA;
+
+    EnvMapResource resA, resB;
+    Mat4f rotA = Mat4f::Rotate(90.0f, Vec3f(1.0f, 0.0f, 0.0f));  // +Y zenith -> +Z
+    Mat4f rotB = Mat4f::Rotate(-90.0f, Vec3f(0.0f, 0.0f, 1.0f)); // +Y zenith -> +X
+    resA.BuildAndUpload(lobeA, 1.0f, 0.0f, Vec3f(1.6f, 0.3f, 0.2f), &rotA);
+    resB.BuildAndUpload(lobeB, 1.0f, 0.0f, Vec3f(0.2f, 0.7f, 1.9f), &rotB);
+
+    GpuInfiniteLight infList[2]{};
+    infList[0] = resA.ToGpuInfiniteLight(0.0f, 10.0f, kInfLightTexEnv);
+    infList[0].aliasTable = resA.HostAliasTable().data();
+    infList[1] = resB.ToGpuInfiniteLight(0.0f, 10.0f, kInfLightTexEnv);
+    infList[1].aliasTable = resB.HostAliasTable().data();
+    float totP = infList[0].power + infList[1].power;
+    infList[0].selectionPmf = infList[0].power / totP;
+    infList[1].selectionPmf = infList[1].power / totP;
+
+    Vec3f lobeAtZ = evalHostInfiniteTex(lobeA, infList[0], Vec3f(0.0f, 0.0f, 1.0f));
+    Vec3f lobeAtY = evalHostInfiniteTex(lobeA, infList[0], Vec3f(0.0f, 1.0f, 0.0f));
+    Vec3f lobeBAtX = evalHostInfiniteTex(lobeB, infList[1], Vec3f(1.0f, 0.0f, 0.0f));
+    TEST_ASSERT(lobeAtZ.x > 8.0f && lobeAtZ.x > 3.0f * lobeAtZ.z &&
+                    Luminance(lobeAtY) < 0.25f * Luminance(lobeAtZ) && lobeBAtX.z > 8.0f &&
+                    lobeBAtX.z > 3.0f * lobeBAtX.x,
+                "3D rotation or RGB tint failed on GpuInfiniteLight");
+
+    constexpr int kMcSamples = 16384;
+    double multiPdfInt = 0.0;
+    for (int i = 0; i < kMcSamples; ++i) {
+        Vec2f u = SobolSample2D(static_cast<uint32_t>(i), 0u, 1111u);
+        Vec3f dir = SampleUniformSphere(u);
+        float p = InfiniteLightsPdfList(infList, 2u, dir);
+        TEST_ASSERT(isfinite(p) && p >= 0.0f, "Invalid InfiniteLightsPdfList");
+        multiPdfInt += static_cast<double>(p) * (4.0 * kPi);
+    }
+    multiPdfInt /= static_cast<double>(kMcSamples);
+    TEST_ASSERT(multiPdfInt > 0.96 && multiPdfInt < 1.04,
+                "Multiple InfiniteLightsPdfList sphere integral deviated from 1.0");
+
+    for (int i = 0; i < 128; ++i) {
+        float uPick = SobolSample1D(static_cast<uint32_t>(i), 2u, 2222u);
+        Vec2f u2 = SobolSample2D(static_cast<uint32_t>(i), 4u, 2222u);
+        Vec3f wi(0.0f);
+        float pdf = 0.0f;
+        TEST_ASSERT(SampleInfiniteLightsList(infList, 2u, uPick, u2, &wi, nullptr, &pdf),
+                    "SampleInfiniteLightsList failed");
+        float pdfCheck = InfiniteLightsPdfList(infList, 2u, wi);
+        TEST_ASSERT(fabsf(pdf - pdfCheck) < 1e-3f * fmaxf(1.0f, pdf),
+                    "SampleInfiniteLightsList PDF mismatch");
+    }
+
+    // 2. Fallback procedural sky closed-form quadratic CDF.
+    double procInt = 0.0;
+    for (int i = 0; i < kMcSamples; ++i) {
+        Vec2f u = SobolSample2D(static_cast<uint32_t>(i), 6u, 3333u);
+        Vec3f dir = SampleUniformSphere(u);
+        float p = ProceduralSkyPdf(dir);
+        TEST_ASSERT(isfinite(p) && p >= 0.0f, "Invalid ProceduralSkyPdf");
+        procInt += static_cast<double>(p) * (4.0 * kPi);
+    }
+    procInt /= static_cast<double>(kMcSamples);
+    TEST_ASSERT(procInt > 0.96 && procInt < 1.04,
+                "ProceduralSkyPdf sphere integral deviated from 1.0");
+
+    for (int i = 0; i < 128; ++i) {
+        Vec2f u2 = SobolSample2D(static_cast<uint32_t>(i), 8u, 4444u);
+        float pdf = 0.0f;
+        Vec3f wi = SampleProceduralSkyDir(u2, &pdf);
+        float pdfCheck = ProceduralSkyPdf(wi);
+        TEST_ASSERT(fabsf(pdf - pdfCheck) < 1e-3f * fmaxf(1.0f, pdf),
+                    "SampleProceduralSkyDir PDF mismatch");
+    }
+
+    // 3. Interior Portal Light mixture sampling & solid-angle PDF.
+    GpuPortalLight portals[1]{
+        MakePortalLight(Point3f(-0.4f, 1.5f, -0.4f), Point3f(0.4f, 1.5f, -0.4f),
+                        Point3f(0.4f, 1.5f, 0.4f), Point3f(-0.4f, 1.5f, 0.4f)),
+    };
+    const Point3f portalRefP(0.0f, 0.0f, 0.0f);
+    const Normal3f portalRefN(0.0f, 1.0f, 0.0f);
+    double portalInt = 0.0;
+    for (int i = 0; i < 32768; ++i) {
+        Vec2f u = SobolSample2D(static_cast<uint32_t>(i), 10u, 5555u);
+        Vec3f dir = SampleUniformSphere(u);
+        float p = InfiniteLightsPdfWithPortalsList(infList, 2u, portals, 1u, portalRefP, portalRefN,
+                                                   true, dir);
+        TEST_ASSERT(isfinite(p) && p >= 0.0f, "Invalid portal mixture PDF");
+        portalInt += static_cast<double>(p) * (4.0 * kPi);
+    }
+    portalInt /= 32768.0;
+    TEST_ASSERT(portalInt > 0.95 && portalInt < 1.05,
+                "InfiniteLightsPdfWithPortalsList sphere integral deviated from 1.0");
+
+    int hitsThroughPortal = 0;
+    constexpr int kPortalDraws = 512;
+    for (int i = 0; i < kPortalDraws; ++i) {
+        float uPick = SobolSample1D(static_cast<uint32_t>(i), 12u, 6666u);
+        Vec2f u2 = SobolSample2D(static_cast<uint32_t>(i), 14u, 6666u);
+        Vec3f wi(0.0f);
+        float pdf = 0.0f;
+        TEST_ASSERT(SampleInfiniteLightsWithPortalsList(infList, 2u, portals, 1u, portalRefP,
+                                                        portalRefN, true, uPick, u2, &wi, nullptr,
+                                                        &pdf),
+                    "SampleInfiniteLightsWithPortalsList failed");
+        float pCheck = InfiniteLightsPdfWithPortalsList(infList, 2u, portals, 1u, portalRefP,
+                                                        portalRefN, true, wi);
+        TEST_ASSERT(fabsf(pdf - pCheck) < 2e-3f * fmaxf(1.0f, pdf), "Portal mixture PDF mismatch");
+        if (RayHitsPortal(portals[0], portalRefP, wi)) {
+            ++hitsThroughPortal;
+        }
+    }
+    TEST_ASSERT(hitsThroughPortal >= (kPortalDraws * 4) / 5,
+                "Expected >= 80% of portal mixture samples to pass through portal");
+
+    // 3b. Portal MC integral unbiasedness check: compare E[f(wi)/pdf(wi)] against naive sphere
+    // quadrature on a small window portal at (y = 3.0) from floor (0,0,0) and wall (0,1.5,-2).
+    {
+        GpuPortalLight winPortal[1]{
+            MakePortalLight(Point3f(-0.30f, 3.0f, -0.30f), Point3f(0.30f, 3.0f, -0.30f),
+                            Point3f(0.30f, 3.0f, 0.30f), Point3f(-0.30f, 3.0f, 0.30f)),
+        };
+        const Point3f testPts[2]{Point3f(0.0f, 0.0f, 0.0f), Point3f(0.0f, 1.5f, -2.0f)};
+        const Normal3f testNrms[2]{Normal3f(0.0f, 1.0f, 0.0f), Normal3f(0.0f, 0.0f, 1.0f)};
+        for (int ti = 0; ti < 2; ++ti) {
+            constexpr int kN = 16384;
+            double mcSum = 0.0;
+            for (int s = 0; s < kN; ++s) {
+                float uPick = SobolSample1D(static_cast<uint32_t>(s), 2u, 8888u + ti);
+                Vec2f u2 = SobolSample2D(static_cast<uint32_t>(s), 4u, 8888u + ti);
+                Vec3f wi(0.0f);
+                float pdf = 0.0f;
+                TEST_ASSERT(SampleInfiniteLightsWithPortalsList(infList, 2u, winPortal, 1u,
+                                                                testPts[ti], testNrms[ti], true,
+                                                                uPick, u2, &wi, nullptr, &pdf),
+                            "Portal MC sample failed");
+                float cosS = std::max(0.0f, Dot(testNrms[ti], wi));
+                if (cosS > 0.0f && RayHitsPortal(winPortal[0], testPts[ti], wi)) {
+                    mcSum += static_cast<double>(cosS) / static_cast<double>(pdf);
+                }
+            }
+            double mcIrrad = mcSum / static_cast<double>(kN);
+            // Reference: uniform hemisphere cosine-weighted MC over 65536 samples
+            double refSum = 0.0;
+            constexpr int kRefN = 65536;
+            for (int s = 0; s < kRefN; ++s) {
+                Vec2f u2 = SobolSample2D(static_cast<uint32_t>(s), 6u, 9999u + ti);
+                Vec3f local = SampleCosineHemisphere(u2);
+                Frame fr = Frame::FromZ(testNrms[ti]);
+                Vec3f wi = Normalize(fr.ToWorld(local));
+                if (RayHitsPortal(winPortal[0], testPts[ti], wi)) {
+                    refSum += static_cast<double>(kPi);
+                }
+            }
+            double refIrrad = refSum / static_cast<double>(kRefN);
+            double relDiff = std::abs(mcIrrad - refIrrad) / std::max(1e-6, refIrrad);
+            std::printf("  [HostPortalMC pt=%d] portalMc=%.6f refCos=%.6f relDiff=%.4f\n", ti,
+                        mcIrrad, refIrrad, relDiff);
+            TEST_ASSERT(relDiff < 0.03, "Portal MC cosine irradiance unbiasedness check failed");
+        }
+    }
+
+    // 4. Hillaire (2020) multi-scattering Physical Sky, analytic Sun Disk, & Aerial Perspective.
+    PhysicalSkyParams baseParams;
+    baseParams.sunElevationDeg = 18.0f;
+    baseParams.sunAzimuthDeg = 45.0f;
+    baseParams.turbidity = 2.5f;
+    baseParams.width = 128u;
+    baseParams.height = 64u;
+    baseParams.enableAerialPerspective = true;
+    baseParams.aerialPerspectiveScale = 1.0f;
+
+    HillaireSkyData baseSky;
+    GenerateHillaireSkyData(baseParams, &baseSky);
+    TEST_ASSERT(baseSky.transLut.size() == static_cast<size_t>(kSkyTransLutW) * kSkyTransLutH &&
+                    baseSky.multiScatterLut.size() ==
+                        static_cast<size_t>(kSkyMsLutRes) * kSkyMsLutRes &&
+                    baseSky.sunDisk.enabled != 0u && baseSky.aerialPerspective.enabled != 0u,
+                "Hillaire sky LUT or descriptor generation incomplete");
+
+    PhysicalSkyParams groundRedParams = baseParams;
+    groundRedParams.groundAlbedo = Vec3f(0.95f, 0.05f, 0.05f);
+    HillaireSkyData groundRedSky;
+    GenerateHillaireSkyData(groundRedParams, &groundRedSky);
+
+    PhysicalSkyParams ozoneParams = baseParams;
+    ozoneParams.ozoneScale = 6.0f;
+    HillaireSkyData ozoneSky;
+    GenerateHillaireSkyData(ozoneParams, &ozoneSky);
+
+    PhysicalSkyParams aerosolParams = baseParams;
+    aerosolParams.aerosolScale = 5.0f;
+    HillaireSkyData aerosolSky;
+    GenerateHillaireSkyData(aerosolParams, &aerosolSky);
+
+    auto meanEnvHemisphere = [](const HostEnvMap& env, uint32_t yStart, uint32_t yEnd) -> Vec3f {
+        Vec3f acc(0.0f);
+        uint32_t cnt = 0u;
+        for (uint32_t y = yStart; y < yEnd; ++y) {
+            for (uint32_t x = 0u; x < env.width; ++x) {
+                const size_t idx = (static_cast<size_t>(y) * env.width + x) * 4u;
+                acc += Vec3f(env.rgbaFloat[idx], env.rgbaFloat[idx + 1u], env.rgbaFloat[idx + 2u]);
+                ++cnt;
+            }
+        }
+        return acc / static_cast<float>(std::max(1u, cnt));
+    };
+
+    const uint32_t halfH = baseParams.height / 2u;
+    Vec3f baseUp = meanEnvHemisphere(baseSky.skyEnv, 0u, halfH);
+    Vec3f baseDown = meanEnvHemisphere(baseSky.skyEnv, halfH, baseParams.height);
+    Vec3f groundRedUp = meanEnvHemisphere(groundRedSky.skyEnv, 0u, halfH);
+    Vec3f groundRedDown = meanEnvHemisphere(groundRedSky.skyEnv, halfH, baseParams.height);
+    Vec3f ozoneUp = meanEnvHemisphere(ozoneSky.skyEnv, 0u, halfH);
+    Vec3f aerosolUp = meanEnvHemisphere(aerosolSky.skyEnv, 0u, halfH);
+
+    TEST_ASSERT(
+        groundRedDown.x > baseDown.x * 1.5f && groundRedUp.x > baseUp.x * 1.05f &&
+            fabsf(Luminance(ozoneUp) - Luminance(baseUp)) > 0.02f &&
+            fabsf(Luminance(aerosolUp) - Luminance(baseUp)) > 0.05f,
+        "groundAlbedo, ozoneScale, or aerosolScale did not produce physical Hillaire delta");
+
+    // Ensure sky dome does NOT bake a sharp solar disk spike into env texels.
+    float maxEnvLum = 0.0f;
+    for (size_t idx = 0u; idx + 3u < baseSky.skyEnv.rgbaFloat.size(); idx += 4u) {
+        maxEnvLum = std::max(maxEnvLum, Luminance(Vec3f(baseSky.skyEnv.rgbaFloat[idx],
+                                                        baseSky.skyEnv.rgbaFloat[idx + 1u],
+                                                        baseSky.skyEnv.rgbaFloat[idx + 2u])));
+    }
+    TEST_ASSERT(maxEnvLum < Luminance(baseSky.sunDisk.sunRadiance) * 0.05f,
+                "Hillaire sky dome should not bake sharp sun disk radiance");
+
+    // Analytic Sun Disk cone PDF integral == 1.0 over disk solid angle.
+    double diskPdfCheckSum = 0.0;
+    for (int i = 0; i < 256; ++i) {
+        Vec2f u2 = SobolSample2D(static_cast<uint32_t>(i), 16u, 7777u);
+        float pdf = 0.0f;
+        Vec3f wi = SampleSunDisk(baseSky.sunDisk, u2, &pdf);
+        TEST_ASSERT(Dot(wi, baseSky.sunDisk.sunDir) >= baseSky.sunDisk.cosRadius - 1e-5f,
+                    "SampleSunDisk exited sun cone");
+        TEST_ASSERT(fabsf(pdf - SunDiskPdf(baseSky.sunDisk, wi)) < 1e-4f * pdf,
+                    "SampleSunDisk / SunDiskPdf mismatch");
+        TEST_ASSERT(Luminance(EvalSunDiskRadiance(baseSky.sunDisk, wi)) > 0.0f,
+                    "EvalSunDiskRadiance zero inside disk");
+        diskPdfCheckSum += static_cast<double>(pdf * baseSky.sunDisk.solidAngle);
+    }
+    TEST_ASSERT(fabs(diskPdfCheckSum / 256.0 - 1.0) < 1e-4,
+                "Sun disk cone integral deviated from 1.0");
+    TEST_ASSERT(SunDiskPdf(baseSky.sunDisk, -baseSky.sunDisk.sunDir) == 0.0f &&
+                    Luminance(EvalSunDiskRadiance(baseSky.sunDisk, -baseSky.sunDisk.sunDir)) ==
+                        0.0f,
+                "Sun disk non-zero outside disk");
+
+    // Aerial perspective monotonic transmittance decay & inscatter growth with distance.
+    GpuAerialPerspective apHost = baseSky.aerialPerspective;
+    apHost.transmittanceLut = baseSky.transLut.data();
+    apHost.multiScatterLut = baseSky.multiScatterLut.data();
+    Vec3f tr500(1.0f), in500(0.0f), tr2k(1.0f), in2k(0.0f), tr8k(1.0f), in8k(0.0f);
+    Vec3f horizDir = Normalize(Vec3f(1.0f, 0.05f, 0.0f));
+    EvalAerialPerspectivePtr(&apHost, Point3f(0.0f), horizDir, 500.0f, &tr500, &in500);
+    EvalAerialPerspectivePtr(&apHost, Point3f(0.0f), horizDir, 2000.0f, &tr2k, &in2k);
+    EvalAerialPerspectivePtr(&apHost, Point3f(0.0f), horizDir, 8000.0f, &tr8k, &in8k);
+    TEST_ASSERT(Luminance(tr8k) < Luminance(tr2k) && Luminance(tr2k) < Luminance(tr500) &&
+                    Luminance(tr500) < 1.0f && Luminance(in8k) > Luminance(in2k) &&
+                    Luminance(in2k) > Luminance(in500) && Luminance(in500) > 0.0f,
+                "Aerial perspective failed monotonic transmittance/inscatter check");
+
+    // 5. PBRT multi-infinite + 3D rotation + portal AND USD DomeLight parsing.
+    TempFileGuard pbrtGuard("test_p23_env_portal_tmp.pbrt");
+    {
+        std::ofstream pf(pbrtGuard.path);
+        TEST_ASSERT(pf.is_open(), "Failed opening temp .pbrt");
+        pf << "WorldBegin\n"
+           << "AttributeBegin\n"
+           << "  Rotate 90 1 0 0\n"
+           << "  LightSource \"infinite\" \"rgb L\" [0.4 0.8 1.2] "
+           << "\"point3 portal\" [-1 2 -1 1 2 -1 1 2 1 -1 2 1]\n"
+           << "AttributeEnd\n"
+           << "LightSource \"infinite\" \"rgb L\" [0.3 0.5 0.7] \"rgb scale\" [2 2 2]\n"
+           << "Shape \"trianglemesh\" \"point P\" [0 0 0 1 0 0 0 1 0] \"integer indices\" [0 1 2]\n"
+           << "WorldEnd\n";
+    }
+    SceneData scPbrt;
+    TEST_ASSERT(LoadPbrtScene(pbrtGuard.path, &scPbrt), "LoadPbrtScene failed");
+    TEST_ASSERT(scPbrt.HasEnvMap() && scPbrt.infiniteLights.size() == 2u &&
+                    scPbrt.portals.size() == 1u && scPbrt.infiniteLights[0].hasMatrix &&
+                    fabsf(scPbrt.infiniteLights[0].tint.x - 0.4f) < 1e-4f &&
+                    fabsf(scPbrt.infiniteLights[0].tint.z - 1.2f) < 1e-4f &&
+                    fabsf(scPbrt.infiniteLights[1].tint.x - 0.6f) < 1e-4f &&
+                    fabsf(scPbrt.infiniteLights[1].tint.z - 1.4f) < 1e-4f,
+                "PBRT multiple infinite lights / tint / portal parsing mismatch");
+    TEST_ASSERT(fabsf(scPbrt.portals[0].area - 4.0f) < 1e-3f &&
+                    fabsf(scPbrt.portals[0].p0.z - 2.0f) < 1e-3f,
+                "PBRT portal CTM transformation failed");
+
+    const std::string usdSrc = "#usda 1.0\n"
+                               "def Mesh \"Tri\" {\n"
+                               "  point3f[] points = [(-1, 0, -1), (1, 0, -1), (0, 0, 1)]\n"
+                               "  int[] faceVertexCounts = [3]\n"
+                               "  int[] faceVertexIndices = [0, 1, 2]\n"
+                               "}\n"
+                               "def DomeLight \"SkyDome\" {\n"
+                               "  color3f inputs:color = (0.5, 0.75, 1.0)\n"
+                               "  float inputs:intensity = 2.0\n"
+                               "  float inputs:exposure = 1.0\n"
+                               "  float3 xformOp:rotateXYZ = (30, 45, 0)\n"
+                               "  uniform token[] xformOpOrder = [\"xformOp:rotateXYZ\"]\n"
+                               "}\n";
+    SceneData scUsd;
+    TEST_ASSERT(LoadUsdFromString(usdSrc, "", &scUsd), "LoadUsdFromString DomeLight failed");
+    TEST_ASSERT(scUsd.infiniteLights.size() == 1u && scUsd.infiniteLights[0].hasMatrix &&
+                    fabsf(scUsd.infiniteLights[0].tint.x - 2.0f) < 1e-4f &&
+                    fabsf(scUsd.infiniteLights[0].tint.y - 3.0f) < 1e-4f &&
+                    fabsf(scUsd.infiniteLights[0].tint.z - 4.0f) < 1e-4f,
+                "USD DomeLight HostInfiniteLight tint or transform mismatch");
+
+    std::printf("[PASS] TestP23EnvPortalsAndHillaireSkyHost\n");
+    return true;
+}
+
+bool TestP24VolumeFormatsAndSparseBricks() {
+    auto refTrilinearScalar = [](const std::vector<float>& vals, uint32_t nx, uint32_t ny,
+                                 uint32_t nz, const Vec3f& uvw) -> float {
+        float gx = Clamp(uvw.x * static_cast<float>(nx) - 0.5f, 0.0f, static_cast<float>(nx - 1u));
+        float gy = Clamp(uvw.y * static_cast<float>(ny) - 0.5f, 0.0f, static_cast<float>(ny - 1u));
+        float gz = Clamp(uvw.z * static_cast<float>(nz) - 0.5f, 0.0f, static_cast<float>(nz - 1u));
+        uint32_t x0 = static_cast<uint32_t>(std::floor(gx));
+        uint32_t y0 = static_cast<uint32_t>(std::floor(gy));
+        uint32_t z0 = static_cast<uint32_t>(std::floor(gz));
+        uint32_t x1 = std::min(x0 + 1u, nx - 1u);
+        uint32_t y1 = std::min(y0 + 1u, ny - 1u);
+        uint32_t z1 = std::min(z0 + 1u, nz - 1u);
+        float fx = gx - static_cast<float>(x0);
+        float fy = gy - static_cast<float>(y0);
+        float fz = gz - static_cast<float>(z0);
+        auto at = [&](uint32_t x, uint32_t y, uint32_t z) {
+            return vals[(static_cast<size_t>(z) * ny + y) * nx + x];
+        };
+        float x00 = Lerp(fx, at(x0, y0, z0), at(x1, y0, z0));
+        float x10 = Lerp(fx, at(x0, y1, z0), at(x1, y1, z0));
+        float x01 = Lerp(fx, at(x0, y0, z1), at(x1, y0, z1));
+        float x11 = Lerp(fx, at(x0, y1, z1), at(x1, y1, z1));
+        return Lerp(fz, Lerp(fy, x00, x10), Lerp(fy, x01, x11));
+    };
+
+    // 1. Build a multi-channel sparse 32x32x32 volume (only ~20% occupied) + rotated affine xform
+    HostVolumeGrid src;
+    src.nx = 32u;
+    src.ny = 32u;
+    src.nz = 32u;
+    src.bMin = Point3f(-1.0f, -1.0f, -1.0f);
+    src.bMax = Point3f(1.0f, 1.0f, 1.0f);
+    const size_t nVox = 32u * 32u * 32u;
+    src.density.assign(nVox, 0.0f);
+    src.temperature.assign(nVox, 0.0f);
+    src.albedo.assign(nVox * 3u, 0.0f);
+    src.velocity.assign(nVox * 3u, 0.0f);
+    src.gGrid.assign(nVox, 0.0f);
+
+    // Populate two active corners (0..7)^3 and (24..31)^3 -> 2/64 bricks (3.1%) active + border
+    // neighbors, leaving > 60% bricks empty while spanning full [0..31]^3 index bounding box!
+    for (uint32_t z = 0u; z < 32u; ++z) {
+        for (uint32_t y = 0u; y < 32u; ++y) {
+            for (uint32_t x = 0u; x < 32u; ++x) {
+                const bool inCornerA = (x < 7u && y < 7u && z < 7u);
+                const bool inCornerB = (x >= 25u && y >= 25u && z >= 25u);
+                if (!inCornerA && !inCornerB) continue;
+                size_t idx = (static_cast<size_t>(z) * 32u + y) * 32u + x;
+                float u = static_cast<float>(x) / 31.0f;
+                float v = static_cast<float>(y) / 31.0f;
+                float w = static_cast<float>(z) / 31.0f;
+                src.density[idx] = 0.25f + 0.5f * u + 0.25f * v;
+                src.temperature[idx] = 0.4f + 0.6f * w;
+                src.albedo[idx * 3u + 0u] = 0.9f;
+                src.albedo[idx * 3u + 1u] = 0.35f + 0.25f * u;
+                src.albedo[idx * 3u + 2u] = 0.15f + 0.35f * v;
+                src.velocity[idx * 3u + 0u] = 0.5f * (u - 0.5f);
+                src.velocity[idx * 3u + 1u] = 1.25f;
+                src.velocity[idx * 3u + 2u] = -0.3f * w;
+                src.gGrid[idx] = -0.4f + 0.8f * w;
+            }
+        }
+    }
+
+    Mat4f rotXform = Mat4f::Translate(Vec3f(1.5f, -0.5f, 0.25f)) *
+                     Mat4f::Rotate(30.0f, Vec3f(0.0f, 1.0f, 0.0f)) *
+                     Mat4f::Scale(Vec3f(1.2f, 0.8f, 1.0f));
+    src.worldFromVolume = Affine3x4::FromMat4f(rotXform);
+    TEST_ASSERT(src.HasNonIdentityTransform(), "Expected rotated volume to report non-identity");
+
+    // 2. Real OpenVDB (.vdb) ZLIB compressed multi-grid + affine transform round-trip
+    std::string vdbPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_roundtrip.vdb";
+    TempFileGuard vdbGuard(vdbPath);
+    TEST_ASSERT(SaveVdbFile(vdbPath, src, true), "SaveVdbFile failed");
+    HostVolumeGrid vdbLoaded;
+    TEST_ASSERT(LoadVolumeFile(vdbPath, &vdbLoaded), "LoadVolumeFile(.vdb) failed");
+    TEST_ASSERT(vdbLoaded.nx == src.nx && vdbLoaded.ny == src.ny && vdbLoaded.nz == src.nz,
+                "OpenVDB round-trip dimensions mismatch");
+    TEST_ASSERT(vdbLoaded.temperature.size() == nVox && vdbLoaded.albedo.size() == nVox * 3u &&
+                    vdbLoaded.velocity.size() == nVox * 3u && vdbLoaded.gGrid.size() == nVox,
+                "OpenVDB multi-grid channel extraction incomplete");
+    TEST_ASSERT(vdbLoaded.HasNonIdentityTransform(),
+                "OpenVDB AffineMap transform was not preserved");
+    float maxVdbErr = 0.0f;
+    for (size_t i = 0u; i < nVox; ++i) {
+        maxVdbErr = std::max(maxVdbErr, std::fabs(vdbLoaded.density[i] - src.density[i]));
+        maxVdbErr = std::max(maxVdbErr, std::fabs(vdbLoaded.temperature[i] - src.temperature[i]));
+        maxVdbErr = std::max(maxVdbErr, std::fabs(vdbLoaded.gGrid[i] - src.gGrid[i]));
+        for (size_t c = 0u; c < 3u; ++c) {
+            maxVdbErr = std::max(maxVdbErr,
+                                 std::fabs(vdbLoaded.albedo[i * 3u + c] - src.albedo[i * 3u + c]));
+            maxVdbErr = std::max(
+                maxVdbErr, std::fabs(vdbLoaded.velocity[i * 3u + c] - src.velocity[i * 3u + c]));
+        }
+    }
+    TEST_ASSERT(maxVdbErr < 1e-5f, "OpenVDB round-trip voxel values drifted");
+
+    // 3. Standard sparse NanoVDB (.nvdb) raw NanoVDB0 AND compressed NanoVDB1 round-trip
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool zip = (mode == 1);
+        std::string nvdbPath = std::string(PBRT_SOURCE_DIR) +
+                               (zip ? "/build/test_p24_zip.nvdb" : "/build/test_p24_raw.nvdb");
+        TempFileGuard nvdbGuard(nvdbPath);
+        TEST_ASSERT(SaveNanoVdbFile(nvdbPath, src, zip), "SaveNanoVdbFile failed");
+        HostVolumeGrid nvdbLoaded;
+        TEST_ASSERT(LoadVolumeFile(nvdbPath, &nvdbLoaded), "LoadVolumeFile(.nvdb) failed");
+        TEST_ASSERT(nvdbLoaded.nx == src.nx && nvdbLoaded.ny == src.ny && nvdbLoaded.nz == src.nz,
+                    "NanoVDB round-trip dimensions mismatch");
+        TEST_ASSERT(nvdbLoaded.temperature.size() == nVox &&
+                        nvdbLoaded.albedo.size() == nVox * 3u &&
+                        nvdbLoaded.velocity.size() == nVox * 3u,
+                    "NanoVDB multi-grid channels missing");
+        TEST_ASSERT(nvdbLoaded.HasNonIdentityTransform(), "NanoVDB affine Map not preserved");
+        float maxNvdbErr = 0.0f;
+        for (size_t i = 0u; i < nVox; ++i) {
+            maxNvdbErr = std::max(maxNvdbErr, std::fabs(nvdbLoaded.density[i] - src.density[i]));
+            maxNvdbErr =
+                std::max(maxNvdbErr, std::fabs(nvdbLoaded.temperature[i] - src.temperature[i]));
+            for (size_t c = 0u; c < 3u; ++c) {
+                maxNvdbErr = std::max(
+                    maxNvdbErr, std::fabs(nvdbLoaded.albedo[i * 3u + c] - src.albedo[i * 3u + c]));
+                maxNvdbErr = std::max(maxNvdbErr, std::fabs(nvdbLoaded.velocity[i * 3u + c] -
+                                                            src.velocity[i * 3u + c]));
+            }
+        }
+        TEST_ASSERT(maxNvdbErr < 1e-5f, "NanoVDB round-trip voxel values drifted");
+    }
+
+    // 3b. Upstream NanoVDB ReadAccessor ABI check + Blosc-compressed .nvdb (LZ4 + BloscLZ)
+    {
+        std::string rawPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_abi_raw.nvdb";
+        std::string bloscPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_blosc.nvdb";
+        TempFileGuard rawGuard(rawPath);
+        TempFileGuard bloscGuard(bloscPath);
+        TEST_ASSERT(SaveNanoVdbFile(rawPath, src, false), "SaveNanoVdbFile raw for Blosc failed");
+
+        std::vector<uint8_t> rawBytes;
+        {
+            std::ifstream ifs(rawPath, std::ios::binary | std::ios::ate);
+            TEST_ASSERT(ifs.is_open(), "Failed to read raw NanoVDB buffer");
+            rawBytes.resize(static_cast<size_t>(ifs.tellg()));
+            ifs.seekg(0);
+            ifs.read(reinterpret_cast<char*>(rawBytes.data()),
+                     static_cast<std::streamsize>(rawBytes.size()));
+        }
+
+        // Verify raw buffer directly via upstream nanovdb::NanoGrid + ReadAccessor and re-pack with
+        // Blosc (alternating LZ4+byte-shuffle and BloscLZ+bit-shuffle)
+        struct alignas(NANOVDB_DATA_ALIGNMENT) Block32 {
+            uint8_t b[NANOVDB_DATA_ALIGNMENT]{};
+        };
+        std::vector<nanovdb::io::FileMetaData> metas;
+        std::vector<std::string> names;
+        std::vector<std::vector<uint8_t>> compGrids;
+        size_t cursor = 0u;
+        bool checkedDensityAcc = false;
+        bool checkedAlbedoAcc = false;
+        while (cursor + sizeof(nanovdb::GridData) <= rawBytes.size()) {
+            nanovdb::GridData gd{};
+            std::memcpy(&gd, rawBytes.data() + cursor, sizeof(gd));
+            TEST_ASSERT(gd.isValid() && cursor + gd.mGridSize <= rawBytes.size(),
+                        "Saved NanoVDB GridData failed upstream isValid()");
+            const size_t gSize = static_cast<size_t>(gd.mGridSize);
+            std::vector<Block32> aligned((gSize + NANOVDB_DATA_ALIGNMENT - 1u) /
+                                         NANOVDB_DATA_ALIGNMENT);
+            std::memcpy(aligned.data(), rawBytes.data() + cursor, gSize);
+            const auto* alignedGd = reinterpret_cast<const nanovdb::GridData*>(aligned.data());
+            const std::string gName = alignedGd->gridName();
+            if (gName == "density") {
+                const auto* g = reinterpret_cast<const nanovdb::NanoGrid<float>*>(alignedGd);
+                auto acc = g->getAccessor();
+                const float got = acc.getValue(nanovdb::Coord(10, 12, 14));
+                const float want = src.density[(14u * 32u + 12u) * 32u + 10u];
+                TEST_ASSERT(std::fabs(got - want) < 1e-5f,
+                            "Upstream NanoVDB ReadAccessor<float> value mismatch");
+                checkedDensityAcc = true;
+            } else if (gName == "albedo") {
+                const auto* g =
+                    reinterpret_cast<const nanovdb::NanoGrid<nanovdb::Vec3f>*>(alignedGd);
+                auto acc = g->getAccessor();
+                const nanovdb::Vec3f got = acc.getValue(nanovdb::Coord(10, 12, 14));
+                const size_t idx = (14u * 32u + 12u) * 32u + 10u;
+                TEST_ASSERT(std::fabs(got[0] - src.albedo[idx * 3u + 0u]) < 1e-5f &&
+                                std::fabs(got[1] - src.albedo[idx * 3u + 1u]) < 1e-5f &&
+                                std::fabs(got[2] - src.albedo[idx * 3u + 2u]) < 1e-5f,
+                            "Upstream NanoVDB ReadAccessor<Vec3f> value mismatch");
+                checkedAlbedoAcc = true;
+            }
+
+            const bool useBitShuffle = (metas.size() % 2u) == 1u;
+            std::vector<uint8_t> comp(gSize + BLOSC_MAX_OVERHEAD);
+            const int cBytes = blosc_compress_ctx(
+                5, useBitShuffle ? BLOSC_BITSHUFFLE : BLOSC_SHUFFLE, 4, gSize, aligned.data(),
+                comp.data(), comp.size(),
+                useBitShuffle ? BLOSC_BLOSCLZ_COMPNAME : BLOSC_LZ4_COMPNAME, 0, 1);
+            TEST_ASSERT(cBytes > 0, "blosc_compress_ctx failed for NanoVDB test");
+            comp.resize(static_cast<size_t>(cBytes));
+
+            nanovdb::io::FileMetaData meta{};
+            meta.gridSize = gSize;
+            meta.fileSize = comp.size();
+            meta.gridType = alignedGd->mGridType;
+            meta.gridClass = alignedGd->mGridClass;
+            meta.worldBBox = alignedGd->mWorldBBox;
+            meta.voxelSize = alignedGd->mVoxelSize;
+            meta.nameSize = static_cast<uint32_t>(gName.size());
+            meta.codec = nanovdb::io::Codec::BLOSC;
+            meta.version = alignedGd->mVersion;
+            metas.push_back(meta);
+            names.push_back(gName);
+            compGrids.push_back(std::move(comp));
+            cursor += gSize;
+        }
+        TEST_ASSERT(checkedDensityAcc && checkedAlbedoAcc && metas.size() == 5u,
+                    "Expected upstream NanoVDB ReadAccessor checks on all 5 saved grids");
+
+        {
+            std::ofstream ofs(bloscPath, std::ios::binary | std::ios::trunc);
+            const nanovdb::io::FileHeader head{NANOVDB_MAGIC_FILE, nanovdb::Version(),
+                                               static_cast<uint16_t>(metas.size()),
+                                               nanovdb::io::Codec::BLOSC};
+            ofs.write(reinterpret_cast<const char*>(&head), sizeof(head));
+            for (size_t i = 0u; i < metas.size(); ++i) {
+                ofs.write(reinterpret_cast<const char*>(&metas[i]), sizeof(metas[i]));
+                ofs.write(names[i].data(), static_cast<std::streamsize>(names[i].size()));
+            }
+            for (const auto& cb : compGrids) {
+                ofs.write(reinterpret_cast<const char*>(cb.data()),
+                          static_cast<std::streamsize>(cb.size()));
+            }
+            TEST_ASSERT(ofs.good(), "Failed writing Blosc NanoVDB test file");
+        }
+
+        HostVolumeGrid bloscLoaded;
+        TEST_ASSERT(LoadVolumeFile(bloscPath, &bloscLoaded),
+                    "LoadVolumeFile failed on Blosc-compressed .nvdb");
+        TEST_ASSERT(bloscLoaded.nx == src.nx && bloscLoaded.ny == src.ny &&
+                        bloscLoaded.nz == src.nz && bloscLoaded.HasNonIdentityTransform(),
+                    "Blosc NanoVDB dimensions or transform mismatch");
+        float maxBloscErr = 0.0f;
+        for (size_t i = 0u; i < nVox; ++i) {
+            maxBloscErr = std::max(maxBloscErr, std::fabs(bloscLoaded.density[i] - src.density[i]));
+            maxBloscErr =
+                std::max(maxBloscErr, std::fabs(bloscLoaded.temperature[i] - src.temperature[i]));
+            for (size_t c = 0u; c < 3u; ++c) {
+                maxBloscErr = std::max(maxBloscErr, std::fabs(bloscLoaded.albedo[i * 3u + c] -
+                                                              src.albedo[i * 3u + c]));
+                maxBloscErr = std::max(maxBloscErr, std::fabs(bloscLoaded.velocity[i * 3u + c] -
+                                                              src.velocity[i * 3u + c]));
+            }
+        }
+        TEST_ASSERT(maxBloscErr < 1e-5f, "Blosc NanoVDB decoded voxel values drifted");
+    }
+
+    // 3c. Blosc-compressed OpenVDB (.vdb) leaf decode (LZ4 + byte-shuffle)
+    {
+        HostVolumeGrid smallVol;
+        smallVol.nx = 8u;
+        smallVol.ny = 8u;
+        smallVol.nz = 8u;
+        smallVol.bMin = Point3f(0.0f, 0.0f, 0.0f);
+        smallVol.bMax = Point3f(1.0f, 1.0f, 1.0f);
+        smallVol.density.resize(512u);
+        for (size_t i = 0u; i < 512u; ++i) {
+            smallVol.density[i] = 0.1f + 0.002f * static_cast<float>(i);
+        }
+        std::string vdbBloscPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_blosc.vdb";
+        TempFileGuard vdbBloscGuard(vdbBloscPath);
+        TEST_ASSERT(SaveVdbFile(vdbBloscPath, smallVol, false),
+                    "SaveVdbFile uncompressed for Blosc test failed");
+
+        std::vector<uint8_t> bytes;
+        {
+            std::ifstream ifs(vdbBloscPath, std::ios::binary | std::ios::ate);
+            TEST_ASSERT(ifs.is_open(), "Failed reopening VDB for Blosc patch");
+            bytes.resize(static_cast<size_t>(ifs.tellg()));
+            ifs.seekg(0);
+            ifs.read(reinterpret_cast<char*>(bytes.data()),
+                     static_cast<std::streamsize>(bytes.size()));
+        }
+        size_t pos = 8u + 4u + 4u + 4u + 1u + 36u + 4u + 4u;
+        for (int s = 0; s < 3; ++s) {
+            uint32_t len = 0u;
+            std::memcpy(&len, bytes.data() + pos, 4u);
+            pos += 4u + len;
+        }
+        int64_t gridPos = 0;
+        int64_t blockPos = 0;
+        std::memcpy(&gridPos, bytes.data() + pos + 0u, 8u);
+        std::memcpy(&blockPos, bytes.data() + pos + 8u, 8u);
+
+        // Locate the 3 uncompressed value blobs (upper 32768f, lower 4096f, leaf 512f) and wrap
+        // them in OpenVDB Blosc format (int64_t cLen + Blosc chunk).
+        std::vector<uint8_t> out(bytes.begin(), bytes.begin() + static_cast<size_t>(gridPos));
+        const uint32_t bloscComp = 0x4u;
+        const auto appendBytes = [&](const void* srcPtr, size_t n) {
+            const auto* p = static_cast<const uint8_t*>(srcPtr);
+            out.insert(out.end(), p, p + n);
+        };
+        const auto appendBloscBlob = [&](const uint8_t* rawPtr, size_t rawLen, const char* compName,
+                                         int shuffle) {
+            std::vector<uint8_t> comp(rawLen + BLOSC_MAX_OVERHEAD);
+            const int cBytes = blosc_compress_ctx(5, shuffle, 4, rawLen, rawPtr, comp.data(),
+                                                  comp.size(), compName, 0, 1);
+            TEST_ASSERT(cBytes > 0, "blosc_compress_ctx failed for OpenVDB blob");
+            const int64_t cLen64 = static_cast<int64_t>(cBytes);
+            appendBytes(&cLen64, 8u);
+            appendBytes(comp.data(), static_cast<size_t>(cBytes));
+            return true;
+        };
+
+        appendBytes(&bloscComp, 4u);
+        // Copy grid meta + transform + root header + upper origin + upper masks + metaAll
+        // Upper values start at blockPos - 64 - (4096*4) - 1 - 512 - 512 - (32768*4)
+        const size_t leafValOff = static_cast<size_t>(blockPos) + 64u + 1u;
+        const size_t lowerValOff = static_cast<size_t>(blockPos) - 64u - 4096u * 4u;
+        const size_t upperValOff = lowerValOff - 1u - 512u - 512u - 32768u * 4u;
+        appendBytes(bytes.data() + static_cast<size_t>(gridPos) + 4u,
+                    upperValOff - (static_cast<size_t>(gridPos) + 4u));
+        TEST_ASSERT(appendBloscBlob(bytes.data() + upperValOff, 32768u * 4u, BLOSC_LZ4_COMPNAME,
+                                    BLOSC_SHUFFLE),
+                    "Blosc compress upper failed");
+        appendBytes(bytes.data() + upperValOff + 32768u * 4u,
+                    lowerValOff - (upperValOff + 32768u * 4u));
+        TEST_ASSERT(appendBloscBlob(bytes.data() + lowerValOff, 4096u * 4u, BLOSC_BLOSCLZ_COMPNAME,
+                                    BLOSC_BITSHUFFLE),
+                    "Blosc compress lower failed");
+        appendBytes(bytes.data() + lowerValOff + 4096u * 4u,
+                    static_cast<size_t>(blockPos) - (lowerValOff + 4096u * 4u));
+        const int64_t newBlockPos = static_cast<int64_t>(out.size());
+        appendBytes(bytes.data() + static_cast<size_t>(blockPos), 65u);
+        TEST_ASSERT(appendBloscBlob(bytes.data() + leafValOff, 512u * 4u, BLOSC_LZ4_COMPNAME,
+                                    BLOSC_SHUFFLE),
+                    "Blosc compress leaf failed");
+        const int64_t newEndPos = static_cast<int64_t>(out.size());
+        std::memcpy(out.data() + pos + 8u, &newBlockPos, 8u);
+        std::memcpy(out.data() + pos + 16u, &newEndPos, 8u);
+        {
+            std::ofstream ofs(vdbBloscPath, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(out.data()),
+                      static_cast<std::streamsize>(out.size()));
+            TEST_ASSERT(ofs.good(), "Failed writing Blosc VDB file");
+        }
+
+        HostVolumeGrid vdbBloscLoaded;
+        TEST_ASSERT(LoadVolumeFile(vdbBloscPath, &vdbBloscLoaded),
+                    "LoadVolumeFile failed on Blosc-compressed .vdb");
+        TEST_ASSERT(vdbBloscLoaded.nx == 8u && vdbBloscLoaded.ny == 8u && vdbBloscLoaded.nz == 8u,
+                    "Blosc VDB dimensions mismatch");
+        float maxVdbBloscErr = 0.0f;
+        for (size_t i = 0u; i < 512u; ++i) {
+            maxVdbBloscErr = std::max(maxVdbBloscErr,
+                                      std::fabs(vdbBloscLoaded.density[i] - smallVol.density[i]));
+        }
+        TEST_ASSERT(maxVdbBloscErr < 1e-5f, "Blosc VDB decoded voxel values drifted");
+    }
+
+    // 4. Multi-channel .vol (float32 + float16, 2/4/5/8 channels) round-trip
+    {
+        HostVolumeGrid volBase;
+        volBase.nx = 8u;
+        volBase.ny = 8u;
+        volBase.nz = 8u;
+        volBase.bMin = Point3f(-0.5f, -0.5f, -0.5f);
+        volBase.bMax = Point3f(0.5f, 0.5f, 0.5f);
+        const size_t nSmall = 512u;
+        volBase.density.resize(nSmall);
+        for (size_t i = 0u; i < nSmall; ++i) {
+            volBase.density[i] = 0.1f + 0.8f * static_cast<float>(i % 17u) / 16.0f;
+        }
+        for (int chMode : {2, 4, 5, 8}) {
+            HostVolumeGrid g = volBase;
+            if (chMode == 2 || chMode == 5 || chMode == 8) {
+                g.temperature.resize(nSmall);
+                for (size_t i = 0u; i < nSmall; ++i)
+                    g.temperature[i] = 0.25f + 0.5f * (i % 5u) / 4.0f;
+            }
+            if (chMode == 4 || chMode == 5 || chMode == 8) {
+                g.albedo.resize(nSmall * 3u);
+                for (size_t i = 0u; i < nSmall; ++i) {
+                    g.albedo[i * 3u + 0u] = 0.8f;
+                    g.albedo[i * 3u + 1u] = 0.4f;
+                    g.albedo[i * 3u + 2u] = 0.2f;
+                }
+            }
+            if (chMode == 8) {
+                g.velocity.resize(nSmall * 3u);
+                for (size_t i = 0u; i < nSmall; ++i) {
+                    g.velocity[i * 3u + 0u] = -0.25f;
+                    g.velocity[i * 3u + 1u] = 0.75f;
+                    g.velocity[i * 3u + 2u] = 0.125f;
+                }
+            }
+            for (int32_t enc : {1, 2}) {
+                std::string volPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_ch" +
+                                      std::to_string(chMode) + "_e" + std::to_string(enc) + ".vol";
+                TempFileGuard volGuard(volPath);
+                TEST_ASSERT(SaveVolFile(volPath, g, enc), "SaveVolFile multi-channel failed");
+                HostVolumeGrid loaded;
+                TEST_ASSERT(LoadVolumeFile(volPath, &loaded), "LoadVolumeFile(.vol) failed");
+                const float tol = (enc == 1) ? 1e-5f : 2e-3f;
+                TEST_ASSERT(loaded.nx == 8u && loaded.ny == 8u && loaded.nz == 8u,
+                            "VOL dimensions mismatch");
+                for (size_t i = 0u; i < nSmall; ++i) {
+                    TEST_ASSERT(std::fabs(loaded.density[i] - g.density[i]) < tol,
+                                "VOL density round-trip mismatch");
+                    if (!g.temperature.empty()) {
+                        TEST_ASSERT(loaded.temperature.size() == nSmall &&
+                                        std::fabs(loaded.temperature[i] - g.temperature[i]) < tol,
+                                    "VOL temperature round-trip mismatch");
+                    }
+                    if (!g.albedo.empty()) {
+                        TEST_ASSERT(
+                            loaded.albedo.size() == nSmall * 3u &&
+                                std::fabs(loaded.albedo[i * 3u + 1u] - g.albedo[i * 3u + 1u]) < tol,
+                            "VOL albedo round-trip mismatch");
+                    }
+                    if (!g.velocity.empty()) {
+                        TEST_ASSERT(loaded.velocity.size() == nSmall * 3u &&
+                                        std::fabs(loaded.velocity[i * 3u + 1u] -
+                                                  g.velocity[i * 3u + 1u]) < tol,
+                                    "VOL velocity round-trip mismatch");
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Sparse FP16 brick builder: <40% allocation on sparse volume + <2e-3 trilinear accuracy
+    HostSparseVolumeData sparseData;
+    BuildHostSparseVolumes({src}, &sparseData);
+    TEST_ASSERT(sparseData.descs.size() == 1u && sparseData.totalBricks > 0u,
+                "BuildHostSparseVolumes produced empty result");
+    float allocRatio =
+        static_cast<float>(sparseData.allocatedBricks) / static_cast<float>(sparseData.totalBricks);
+    TEST_ASSERT(allocRatio < 0.40f, "Sparse brick pool allocated >= 40% of total bricks");
+
+    const GpuSparseVolumeDesc& desc = sparseData.descs[0];
+    uint32_t rng = 0x12345678u;
+    float maxTriErr = 0.0f;
+    for (int s = 0; s < 256; ++s) {
+        Vec3f uvw(MediumRand01(rng), MediumRand01(rng), MediumRand01(rng));
+        float gotD = SampleSparseVolumeScalar(desc, sparseData.brickTables.data(),
+                                              sparseData.brickPool.data(), desc.densityTableOffset,
+                                              desc.densityValScale, uvw);
+        float refD = refTrilinearScalar(src.density, src.nx, src.ny, src.nz, uvw);
+        maxTriErr = std::max(maxTriErr, std::fabs(gotD - refD));
+
+        Vec3f gotVel =
+            SampleSparseVolumeVec3(desc, sparseData.brickTables.data(), sparseData.brickPool.data(),
+                                   desc.velocityTableOffset, desc.velocityValScale, uvw);
+        std::vector<float> velY(nVox);
+        for (size_t i = 0u; i < nVox; ++i)
+            velY[i] = src.velocity[i * 3u + 1u];
+        float refVy = refTrilinearScalar(velY, src.nx, src.ny, src.nz, uvw);
+        maxTriErr = std::max(maxTriErr, std::fabs(gotVel.y - refVy));
+    }
+    TEST_ASSERT(maxTriErr < 2e-3f, "Sparse FP16 brick trilinear error exceeded 2e-3");
+
+    // 6. PBRT MakeNamedMedium (nanovdb/heterogeneous) + USD Volume/OpenVDBAsset loader tests
+    {
+        std::string pbrtPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_med.pbrt";
+        TempFileGuard pbrtGuard(pbrtPath);
+        {
+            std::ofstream ofs(pbrtPath);
+            ofs << "WorldBegin\n"
+                << "Translate 2 1 -3\n"
+                << "MakeNamedMedium \"cloud\" \"string type\" \"nanovdb\" "
+                << "\"string filename\" \"test_p24_roundtrip.vdb\" "
+                << "\"rgb sigma_a\" [0.1 0.1 0.1] \"rgb sigma_s\" [1.5 1.5 1.5] "
+                << "\"float g\" 0.4 \"float scale\" 2.0\n"
+                << "WorldEnd\n";
+        }
+        SceneData pbrtScene;
+        TEST_ASSERT(LoadPbrtScene(pbrtPath, &pbrtScene), "LoadPbrtScene volume-only failed");
+        TEST_ASSERT(pbrtScene.media.size() == 1u && pbrtScene.volumes.size() == 1u &&
+                        pbrtScene.mediumTransforms.size() == 1u &&
+                        pbrtScene.media[0].volumeIdx == 0 && pbrtScene.media[0].transformIdx == 0 &&
+                        fabsf(pbrtScene.media[0].densityScale - 2.0f) < 1e-4f,
+                    "PBRT MakeNamedMedium heterogeneous/CTM wiring mismatch");
+
+        const std::string usdVol =
+            "#usda 1.0\n"
+            "def Volume \"SmokeCloud\" {\n"
+            "  double3 xformOp:translate = (1.0, 2.0, -1.0)\n"
+            "  float3 xformOp:rotateXYZ = (0, 45, 0)\n"
+            "  uniform token[] xformOpOrder = [\"xformOp:translate\", \"xformOp:rotateXYZ\"]\n"
+            "  def OpenVDBAsset \"density\" {\n"
+            "    asset filePath = @test_p24_roundtrip.vdb@\n"
+            "    token fieldName = \"density\"\n"
+            "  }\n"
+            "}\n";
+        SceneData usdScene;
+        std::string buildDir = std::string(PBRT_SOURCE_DIR) + "/build";
+        TEST_ASSERT(LoadUsdFromString(usdVol, buildDir, &usdScene),
+                    "LoadUsdFromString volume-only failed");
+        TEST_ASSERT(usdScene.media.size() == 1u && usdScene.volumes.size() == 1u &&
+                        usdScene.mediumTransforms.size() == 1u &&
+                        usdScene.media[0].volumeIdx == 0 && usdScene.media[0].transformIdx == 0,
+                    "USD Volume/OpenVDBAsset wiring mismatch");
+    }
+
+    std::printf("[PASS] TestP24VolumeFormatsAndSparseBricks (alloc=%.1f%%, vdbErr=%.2e, "
+                "triErr=%.2e)\n",
+                allocRatio * 100.0f, maxVdbErr, maxTriErr);
+    return true;
+}
+
+bool TestP24MediumStackAndInterfaceHost() {
+    // 1. 6+ nested entries (>4 slots) push/pop integrity + SoA round-trip
+    std::vector<GpuMaterial> mats(8u);
+    std::vector<GpuMedium> media(4u);
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        mats[i] = MakeGlassMaterial(Vec3f(1.0f), 1.30f + 0.05f * static_cast<float>(i), 0.0f);
+        mats[i].dielectricPriority = (i + 1u) * 10u;
+    }
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        media[i] = MakeMeshBoundedHomogeneousMedium(Vec3f(0.1f * static_cast<float>(i + 1u)),
+                                                    Vec3f(0.0f), 0.0f, Vec3f(0.0f), 15u + i * 20u);
+    }
+
+    MediumStack st = MakeEmptyMediumStack();
+    TEST_ASSERT(MediumStackIsEmpty(st), "Empty MediumStack must report empty");
+    TEST_ASSERT(ResolveTopDielectricMatId(st) == kAirMediumEntry,
+                "Empty MediumStack dielectric matId must be kAirMediumEntry");
+    TEST_ASSERT(ResolveTopMediumId(st, nullptr, nullptr, 0u) == -1,
+                "Empty MediumStack top medium must be -1");
+
+    // Push 7 distinct entries (5 materials + 2 raw media) out of priority order
+    st = PushMediumEntry(st, 1u, false, mats.data(), media.data()); // prio 20
+    st = PushMediumEntry(st, 0u, true, mats.data(), media.data());  // prio 15 (raw)
+    st = PushMediumEntry(st, 5u, false, mats.data(), media.data()); // prio 60
+    st = PushMediumEntry(st, 2u, true, mats.data(), media.data());  // prio 55 (raw)
+    st = PushMediumEntry(st, 3u, false, mats.data(), media.data()); // prio 40
+    st = PushMediumEntry(st, 6u, false, mats.data(), media.data()); // prio 70
+    st = PushMediumEntry(st, 0u, false, mats.data(), media.data()); // prio 10
+
+    const uint32_t expectedIds[7] = {6u, 5u, 2u, 3u, 1u, 0u, 0u};
+    const bool expectedRaw[7] = {false, false, true, false, false, true, false};
+    for (int s = 0; s < 7; ++s) {
+        TEST_ASSERT(MediumStackSlotRefCount(st, s) == 1u, "Expected refCount=1 for 7-deep stack");
+        TEST_ASSERT(st.ids[s] == expectedIds[s] && MediumStackSlotIsRaw(st, s) == expectedRaw[s],
+                    "7-deep MediumStack priority ordering mismatch");
+    }
+    TEST_ASSERT(MediumStackSlotRefCount(st, 7) == 0u, "Slot 7 must remain empty");
+
+    // Verify SoA StoreMediumStack / LoadMediumStack round-trip for 7-deep stack
+    constexpr uint32_t kCap = 4u;
+    std::vector<uint32_t> soaIds(static_cast<size_t>(kCap) * kMaxMediumStackDepth, 0u);
+    std::vector<uint64_t> soaMeta(kCap, 0ull);
+    StoreMediumStack(soaIds.data(), soaMeta.data(), kCap, 2u, st);
+    MediumStack loaded = LoadMediumStack(soaIds.data(), soaMeta.data(), kCap, 2u);
+    TEST_ASSERT(loaded.meta == st.meta, "SoA MediumStack meta mismatch");
+    for (int s = 0; s < 7; ++s) {
+        TEST_ASSERT(loaded.ids[s] == st.ids[s], "SoA MediumStack ids mismatch");
+    }
+    MediumStack emptySlot = LoadMediumStack(soaIds.data(), soaMeta.data(), kCap, 0u);
+    TEST_ASSERT(MediumStackIsEmpty(emptySlot), "Unused SoA slot must load empty");
+
+    // Pop all 7 entries in arbitrary order and confirm exact return to empty
+    st = RemoveMediumEntry(st, 2u, true);
+    st = RemoveMediumEntry(st, 6u, false);
+    st = RemoveMediumEntry(st, 0u, false);
+    st = RemoveMediumEntry(st, 5u, false);
+    st = RemoveMediumEntry(st, 1u, false);
+    st = RemoveMediumEntry(st, 3u, false);
+    st = RemoveMediumEntry(st, 0u, true);
+    TEST_ASSERT(MediumStackIsEmpty(st) && st.meta == 0ull,
+                "Removing all 7 entries must restore exact empty MediumStack");
+
+    // 2. Full 32-bit matId (> 65535) round-trip without 16-bit truncation
+    {
+        constexpr uint32_t kBigMatA = 0x00020005u;
+        constexpr uint32_t kBigMatB = 0x0002000Au;
+        std::vector<GpuMaterial> bigMats(kBigMatB + 1u);
+        bigMats[kBigMatA] = MakeGlassMaterial(Vec3f(1.0f), 1.33f, 0.0f);
+        bigMats[kBigMatA].dielectricPriority = 10u;
+        bigMats[kBigMatB] = MakeGlassMaterial(Vec3f(1.0f), 1.52f, 0.0f);
+        bigMats[kBigMatB].dielectricPriority = 20u;
+
+        MediumStack bigSt = MakeEmptyMediumStack();
+        DielectricInterfaceInfo infoA =
+            ResolveDielectricInterface(bigSt, kBigMatA, true, bigMats.data(), media.data());
+        TEST_ASSERT(!infoA.isFalseInterface && fabsf(infoA.etaI - 1.0f) < 1e-5f &&
+                        fabsf(infoA.etaT - 1.33f) < 1e-5f,
+                    "32-bit matId A entry IOR mismatch");
+        TEST_ASSERT(ResolveTopDielectricMatId(infoA.transmittedStack) == kBigMatA,
+                    "32-bit matId A truncated in MediumStack");
+
+        DielectricInterfaceInfo infoB = ResolveDielectricInterface(
+            infoA.transmittedStack, kBigMatB, true, bigMats.data(), media.data());
+        TEST_ASSERT(!infoB.isFalseInterface && fabsf(infoB.etaI - 1.33f) < 1e-5f &&
+                        fabsf(infoB.etaT - 1.52f) < 1e-5f,
+                    "32-bit matId B nested entry IOR mismatch");
+        TEST_ASSERT(ResolveTopDielectricMatId(infoB.transmittedStack) == kBigMatB &&
+                        infoB.transmittedStack.ids[1] == kBigMatA,
+                    "32-bit matId stack order mismatch");
+        TEST_ASSERT(infoB.etaIMatId == kBigMatA && infoB.etaTMatId == kBigMatB,
+                    "32-bit DielectricInterfaceInfo etaI/etaT matIds truncated");
+
+        uint64_t packedSpec = PackSpectralMediumIds(infoB.etaIMatId, infoB.etaTMatId);
+        TEST_ASSERT(UnpackSpectralEtaIMatId(packedSpec) == kBigMatA &&
+                        UnpackSpectralEtaTMatId(packedSpec) == kBigMatB,
+                    "PackSpectralMediumIds truncated 32-bit matIds");
+
+        StoreMediumStack(soaIds.data(), soaMeta.data(), kCap, 3u, infoB.transmittedStack);
+        MediumStack bigLoaded = LoadMediumStack(soaIds.data(), soaMeta.data(), kCap, 3u);
+        TEST_ASSERT(bigLoaded.ids[0] == kBigMatB && bigLoaded.ids[1] == kBigMatA,
+                    "32-bit matId SoA round-trip failed");
+    }
+
+    // 3. Reference counting (push twice -> refCount 2, pop once -> refCount 1, pop twice -> empty)
+    {
+        MediumStack rc = MakeEmptyMediumStack();
+        rc = PushMediumEntry(rc, 2u, false, mats.data(), media.data());
+        rc = PushMediumEntry(rc, 2u, false, mats.data(), media.data());
+        TEST_ASSERT(MediumStackSlotRefCount(rc, 0) == 2u && MediumStackSlotRefCount(rc, 1) == 0u,
+                    "Duplicate push must increment refCount to 2 without duplicating slot");
+
+        // Exiting while refCount==2 must be a false interface leaving refCount==1
+        DielectricInterfaceInfo exitFirst =
+            ResolveDielectricInterface(rc, 2u, false, mats.data(), media.data());
+        TEST_ASSERT(exitFirst.isFalseInterface &&
+                        MediumStackSlotRefCount(exitFirst.transmittedStack, 0) == 1u &&
+                        ResolveTopDielectricMatId(exitFirst.transmittedStack) == 2u,
+                    "First exit of refCount=2 entry must be false interface leaving refCount=1");
+
+        // Second exit transitions back to air
+        DielectricInterfaceInfo exitSecond = ResolveDielectricInterface(
+            exitFirst.transmittedStack, 2u, false, mats.data(), media.data());
+        TEST_ASSERT(!exitSecond.isFalseInterface &&
+                        MediumStackIsEmpty(exitSecond.transmittedStack) &&
+                        fabsf(exitSecond.etaI - mats[2].eta) < 1e-5f &&
+                        fabsf(exitSecond.etaT - 1.0f) < 1e-5f,
+                    "Second exit of refCount=2 entry must transition back to air");
+    }
+
+    // 4. Deterministic equal-priority tie-breaking regardless of insertion order
+    {
+        std::vector<GpuMaterial> tieMats(4u);
+        tieMats[0] = MakeGlassMaterial(Vec3f(1.0f), 1.40f, 0.0f);
+        tieMats[0].dielectricPriority = 25u;
+        tieMats[1] = MakeGlassMaterial(Vec3f(1.0f), 1.60f, 0.0f);
+        tieMats[1].dielectricPriority = 25u;
+        GpuMedium tieMed =
+            MakeMeshBoundedHomogeneousMedium(Vec3f(0.2f), Vec3f(0.0f), 0.0f, Vec3f(0.0f), 25u);
+
+        MediumStack stAB = MakeEmptyMediumStack();
+        stAB = PushMediumEntry(stAB, 0u, false, tieMats.data(), &tieMed);
+        stAB = PushMediumEntry(stAB, 1u, false, tieMats.data(), &tieMed);
+        stAB = PushMediumEntry(stAB, 0u, true, tieMats.data(), &tieMed);
+
+        MediumStack stBA = MakeEmptyMediumStack();
+        stBA = PushMediumEntry(stBA, 0u, true, tieMats.data(), &tieMed);
+        stBA = PushMediumEntry(stBA, 1u, false, tieMats.data(), &tieMed);
+        stBA = PushMediumEntry(stBA, 0u, false, tieMats.data(), &tieMed);
+
+        TEST_ASSERT(stAB.meta == stBA.meta && stAB.ids[0] == stBA.ids[0] &&
+                        stAB.ids[1] == stBA.ids[1] && stAB.ids[2] == stBA.ids[2],
+                    "Equal-priority tie-breaking must be independent of push order");
+        TEST_ASSERT(stAB.ids[0] == 0u && !MediumStackSlotIsRaw(stAB, 0) && stAB.ids[1] == 1u &&
+                        !MediumStackSlotIsRaw(stAB, 1) && stAB.ids[2] == 0u &&
+                        MediumStackSlotIsRaw(stAB, 2),
+                    "Tie-break order must be (priority DESC, isRaw ASC, id ASC)");
+    }
+
+    // 5. Symmetric ResolveMediumInterfaceTransition round-trip (air and exterior medium)
+    {
+        std::vector<GpuMaterial> ifMats(2u);
+        std::vector<GpuMaterialExt> ifExt(2u);
+        ifMats[0] = MakeInterfaceMaterial();
+        ifMats[0].flags |= kMatFlagHasExt;
+        InitDefaultMaterialExt(&ifExt[0]);
+        ifExt[0].insideMediumId = 0;
+        ifExt[0].outsideMediumId = 1;
+
+        // Starting from air
+        MediumStack sAir = MakeEmptyMediumStack();
+        MediumStack sIn = ResolveMediumInterfaceTransition(sAir, 0u, true, ifMats.data(),
+                                                           ifExt.data(), 2u, media.data());
+        TEST_ASSERT(ResolveTopMediumId(sIn, ifMats.data(), ifExt.data(), 2u) == 0,
+                    "Entering kInterface must activate insideMediumId");
+        MediumStack sOut = ResolveMediumInterfaceTransition(sIn, 0u, false, ifMats.data(),
+                                                            ifExt.data(), 2u, media.data());
+        TEST_ASSERT(ResolveTopMediumId(sOut, ifMats.data(), ifExt.data(), 2u) == 1,
+                    "Exiting kInterface with explicit outsideMediumId must expose outsideMediumId");
+
+        // Starting from exterior medium 1: entering then exiting restores exact stack
+        MediumStack sExt0 = MakeSingleRawMediumStack(1u);
+        MediumStack sExtIn = ResolveMediumInterfaceTransition(sExt0, 0u, true, ifMats.data(),
+                                                              ifExt.data(), 2u, media.data());
+        TEST_ASSERT(ResolveTopMediumId(sExtIn, ifMats.data(), ifExt.data(), 2u) == 0,
+                    "Entering kInterface from outsideMedium must switch to insideMedium");
+        MediumStack sExtOut = ResolveMediumInterfaceTransition(sExtIn, 0u, false, ifMats.data(),
+                                                               ifExt.data(), 2u, media.data());
+        TEST_ASSERT(sExtOut.meta == sExt0.meta && sExtOut.ids[0] == sExt0.ids[0],
+                    "Entering then exiting kInterface from outsideMedium must round-trip exactly");
+
+        // 5b. Glass inside kInterface volume (glassMatId > ifaceMatId at equal & higher raw prio)
+        ifMats.resize(3u);
+        ifExt.resize(3u);
+        ifMats[0] = MakeInterfaceMaterial(10u);
+        ifMats[0].flags |= kMatFlagHasExt;
+        InitDefaultMaterialExt(&ifExt[0]);
+        ifExt[0].insideMediumId = 0;
+        ifExt[0].outsideMediumId = 1;
+        ifMats[2] = MakeGlassMaterial(Vec3f(1.0f), 1.52f, 0.0f);
+        ifMats[2].dielectricPriority = 10u;
+        ifMats[2].flags |= kMatFlagHasExt;
+        InitDefaultMaterialExt(&ifExt[2]);
+        ifExt[2].outsideMediumId = 0;
+
+        std::vector<GpuMedium> hiMedia = media;
+        hiMedia[0].priority = 30u; // Higher than glass priority 10
+
+        MediumStack inFog = ResolveMediumInterfaceTransition(
+            MakeEmptyMediumStack(), 0u, true, ifMats.data(), ifExt.data(), 3u, hiMedia.data());
+        TEST_ASSERT(ResolveTopMediumId(inFog, ifMats.data(), ifExt.data(), 3u) == 0 &&
+                        ResolveTopDielectricMatId(inFog, ifMats.data()) == kAirMediumEntry,
+                    "kInterface must push raw insideMedium without masking dielectric lookup");
+
+        DielectricInterfaceInfo glassInFog =
+            ResolveDielectricInterface(inFog, 2u, true, ifMats.data(), hiMedia.data());
+        TEST_ASSERT(!glassInFog.isFalseInterface && fabsf(glassInFog.etaI - 1.0f) < 1e-5f &&
+                        fabsf(glassInFog.etaT - 1.52f) < 1e-5f,
+                    "Glass inside kInterface volume must NOT become a false interface");
+        TEST_ASSERT(ResolveTopDielectricMatId(glassInFog.transmittedStack, ifMats.data()) == 2u,
+                    "Raw medium must not mask enclosing dielectric in ResolveTopDielectricMatId");
+        StoreMediumStack(soaIds.data(), soaMeta.data(), kCap, 1u, glassInFog.transmittedStack);
+        TEST_ASSERT(
+            LoadTopDielectricMatId(soaIds.data(), soaMeta.data(), kCap, 1u, ifMats.data()) == 2u,
+            "Raw medium must not mask enclosing dielectric in LoadTopDielectricMatId");
+
+        // TransitionDielectricMediumStack handles matExt[glass].outsideMediumId symmetrically
+        MediumStack trEnter = TransitionDielectricMediumStack(inFog, 2u, true, ifMats.data(),
+                                                              ifExt.data(), 3u, hiMedia.data());
+        TEST_ASSERT(!MediumStackHasEntry(trEnter, 0u, true) &&
+                        MediumStackHasEntry(trEnter, 2u, false),
+                    "Dielectric entry must remove declared outsideMediumId");
+        MediumStack trExit = TransitionDielectricMediumStack(trEnter, 2u, false, ifMats.data(),
+                                                             ifExt.data(), 3u, hiMedia.data());
+        TEST_ASSERT(MediumStackHasEntry(trExit, 0u, true) &&
+                        !MediumStackHasEntry(trExit, 2u, false),
+                    "Dielectric exit must restore declared outsideMediumId");
+    }
+
+    // 6. Non-glass etaI physics: conductor (kMetal) & translucent (kTranslucent) in water vs air
+    {
+        GpuMaterial chrome = MakeMetalMaterial(Vec3f(3.0f), Vec3f(3.5f), 0.015f);
+        GpuMaterial leaf =
+            MakeTranslucentMaterial(Vec3f(0.25f, 0.5f, 0.15f), Vec3f(0.15f, 0.35f, 0.08f));
+        leaf.specular = Vec3f(1.0f);
+        leaf.roughness = 0.2f;
+        leaf.eta = 1.5f;
+        GpuMaterial water = MakeGlassMaterial(Vec3f(1.0f), 1.33f, 0.0f);
+        GpuMaterial sceneMats[3] = {chrome, leaf, water};
+
+        Vec3f wo = Normalize(Vec3f(0.25f, 0.0f, 0.9682458f));
+        Vec3f wiRefl = Normalize(Vec3f(-0.25f, 0.0f, 0.9682458f));
+        Vec3f wiTrans = Normalize(Vec3f(-0.20f, 0.0f, -0.9797959f));
+
+        Vec3f chromeAir = EvalGlossyBSDF(chrome, wo, wiRefl, nullptr, nullptr, nullptr, 1.0f, 1.0f);
+        Vec3f chromeWater =
+            EvalGlossyBSDF(chrome, wo, wiRefl, nullptr, nullptr, nullptr, 1.0f, 1.33f);
+        Vec3f wh = Normalize(wo + wiRefl);
+        float cosH = Dot(wo, wh);
+        Vec3f fAirRef = FresnelConductor(cosH, Vec3f(1.0f), chrome.specular, chrome.k);
+        Vec3f fWatRef = FresnelConductor(cosH, Vec3f(1.33f), chrome.specular, chrome.k);
+        float expectedRatio = fWatRef.x / fAirRef.x;
+        float gotRatio = chromeWater.x / chromeAir.x;
+        TEST_ASSERT(chromeWater.x < chromeAir.x && fabsf(gotRatio - expectedRatio) < 1e-4f,
+                    "Conductor Fresnel in water (etaI=1.33) must match scaled eta/etaI, k/etaI");
+
+        Vec3f leafReflAir = EvalMatteBSDF(leaf, wo, wiRefl, nullptr, 1.0f);
+        Vec3f leafReflWater = EvalMatteBSDF(leaf, wo, wiRefl, nullptr, 1.33f);
+        Vec3f leafTransAir = EvalMatteBSDF(leaf, wo, wiTrans, nullptr, 1.0f);
+        Vec3f leafTransWater = EvalMatteBSDF(leaf, wo, wiTrans, nullptr, 1.33f);
+        TEST_ASSERT(leafReflWater.x < leafReflAir.x && leafTransWater.y > leafTransAir.y,
+                    "Translucent reflection must decrease and transmission increase in water");
+
+        // Spectral parity for non-glass etaI on both kMetal and kTranslucent
+        DeviceSceneView sv{};
+        sv.materials = sceneMats;
+        SampledWavelengths sw = SampleHeroWavelengths(0.5f);
+        float4 specMetAir = EvalGlossyBsdfSpectral4(sv, chrome, 0u, wo, wiRefl, sw, nullptr,
+                                                    nullptr, 1.0f, kAirSpectralMediumIds);
+        float4 specMetWat =
+            EvalGlossyBsdfSpectral4(sv, chrome, 0u, wo, wiRefl, sw, nullptr, nullptr, 1.0f,
+                                    PackSpectralMediumIds(2u, kAirMediumEntry));
+        TEST_ASSERT(specMetWat.x < specMetAir.x &&
+                        fabsf((specMetWat.x / specMetAir.x) - expectedRatio) < 1e-3f,
+                    "Spectral kMetal etaI scaling mismatch");
+
+        float4 specLeafReflAir =
+            EvalMatteBsdfSpectral4(sv, leaf, 1u, wo, wiRefl, sw, nullptr, kAirMediumEntry);
+        float4 specLeafReflWat = EvalMatteBsdfSpectral4(sv, leaf, 1u, wo, wiRefl, sw, nullptr, 2u);
+        TEST_ASSERT(specLeafReflWat.x < specLeafReflAir.x,
+                    "Spectral kTranslucent etaI scaling mismatch");
+    }
+
+    // 7. PBRT MakeNamedMedium + global/per-shape MediumInterface + Material "interface" parsing
+    {
+        std::string pbrtPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_iface.pbrt";
+        TempFileGuard pbrtGuard(pbrtPath);
+        {
+            std::ofstream ofs(pbrtPath);
+            ofs << "MakeNamedMedium \"fog\" \"string type\" \"homogeneous\" "
+                << "\"rgb sigma_a\" [0.05 0.05 0.05] \"rgb sigma_s\" [0.1 0.1 0.1] "
+                << "\"integer priority\" 5\n"
+                << "MakeNamedMedium \"glassFog\" \"string type\" \"homogeneous\" "
+                << "\"rgb sigma_a\" [0.2 0.6 0.9] \"rgb sigma_s\" [0.0 0.0 0.0] "
+                << "\"integer priority\" 20\n"
+                << "MediumInterface \"\" \"fog\"\n"
+                << "WorldBegin\n"
+                << "MakeNamedMaterial \"nullBound\" \"string type\" \"interface\"\n"
+                << "AttributeBegin\n"
+                << "  NamedMaterial \"nullBound\"\n"
+                << "  MediumInterface \"glassFog\" \"fog\"\n"
+                << "  Shape \"trianglemesh\" \"point P\" [0 0 0 1 0 0 0 1 0] \"integer indices\" "
+                   "[0 1 2]\n"
+                << "AttributeEnd\n"
+                << "AttributeBegin\n"
+                << "  Material \"interface\"\n"
+                << "  MediumInterface \"glassFog\" \"\"\n"
+                << "  Shape \"trianglemesh\" \"point P\" [0 0 1 1 0 1 0 1 1] \"integer indices\" "
+                   "[0 1 2]\n"
+                << "AttributeEnd\n"
+                << "AttributeBegin\n"
+                << "  Material \"none\"\n"
+                << "  MediumInterface \"glassFog\" \"fog\"\n"
+                << "  Shape \"trianglemesh\" \"point P\" [0 0 2 1 0 2 0 1 2] \"integer indices\" "
+                   "[0 1 2]\n"
+                << "AttributeEnd\n"
+                << "WorldEnd\n";
+        }
+        SceneData sc;
+        TEST_ASSERT(LoadPbrtScene(pbrtPath, &sc), "LoadPbrtScene MediumInterface failed");
+        TEST_ASSERT(sc.media.size() == 2u, "Expected 2 media from PBRT MakeNamedMedium");
+        TEST_ASSERT(sc.cameraMediumId == 0,
+                    "Pre-WorldBegin MediumInterface must set cameraMediumId");
+        TEST_ASSERT(sc.media[0].priority == 5u && sc.media[1].priority == 20u,
+                    "MakeNamedMedium integer priority mismatch");
+        TEST_ASSERT(sc.media[0].isMeshBounded == 1u && sc.media[1].isMeshBounded == 1u,
+                    "MediumInterface-referenced media must set isMeshBounded=1");
+        TEST_ASSERT(sc.mesh.shading.size() == 3u, "Expected 3 triangles");
+
+        uint32_t m0 = sc.mesh.shading[0].matId;
+        uint32_t m1 = sc.mesh.shading[1].matId;
+        uint32_t m2 = sc.mesh.shading[2].matId;
+        TEST_ASSERT(m0 != m1,
+                    "Distinct MediumInterface pairs must produce distinct material clones");
+        TEST_ASSERT(
+            static_cast<MaterialType>(sc.materials[m0].type) == MaterialType::kInterface &&
+                static_cast<MaterialType>(sc.materials[m1].type) == MaterialType::kInterface &&
+                static_cast<MaterialType>(sc.materials[m2].type) == MaterialType::kInterface,
+            "Expected MaterialType::kInterface for interface and Material \"none\" shapes");
+        TEST_ASSERT(m0 < sc.materialExt.size() && m1 < sc.materialExt.size() &&
+                        m2 < sc.materialExt.size(),
+                    "Interface material clones must populate materialExt");
+        TEST_ASSERT(sc.materialExt[m0].insideMediumId == 1 &&
+                        sc.materialExt[m0].outsideMediumId == 0,
+                    "First shape MediumInterface inside/outside IDs mismatch");
+        TEST_ASSERT(sc.materialExt[m1].insideMediumId == 1 &&
+                        sc.materialExt[m1].outsideMediumId == -1,
+                    "Second shape MediumInterface inside/outside IDs mismatch");
+        TEST_ASSERT(sc.materialExt[m2].insideMediumId == 1 &&
+                        sc.materialExt[m2].outsideMediumId == 0,
+                    "Material \"none\" MediumInterface inside/outside IDs mismatch");
+
+        // Verify AppendSceneFromFile remaps inside/outside medium IDs and preserves cameraMediumId
+        SceneData combined;
+        combined.media.push_back(
+            MakeMeshBoundedHomogeneousMedium(Vec3f(0.01f), Vec3f(0.0f), 0.0f, Vec3f(0.0f), 1u));
+        TEST_ASSERT(AppendSceneFromFile(pbrtPath, &combined),
+                    "AppendSceneFromFile on PBRT MediumInterface failed");
+        TEST_ASSERT(combined.cameraMediumId == 1,
+                    "AppendSceneFromFile must offset cameraMediumId by medOffset");
+        uint32_t cm0 = combined.mesh.shading[0].matId;
+        TEST_ASSERT(combined.materialExt[cm0].insideMediumId == 2 &&
+                        combined.materialExt[cm0].outsideMediumId == 1,
+                    "AppendSceneFromFile must remap insideMediumId/outsideMediumId by medOffset");
+    }
+
+    // 8. OpenVDB NO_MASK_AND_MINUS_BG (metadata == 1) leaf decoding without stream desync
+    {
+        HostVolumeGrid src;
+        src.nx = 8u;
+        src.ny = 8u;
+        src.nz = 8u;
+        src.bMin = Point3f(0.0f, 0.0f, 0.0f);
+        src.bMax = Point3f(1.0f, 1.0f, 1.0f);
+        src.density.assign(512u, 0.0f);
+        // Active voxels at (0,0,0) -> bit 0 and (2,1,0) -> bit (2<<6)|(1<<3)|0 = 136
+        src.density[0] = 3.5f;
+        src.density[1u * 8u + 2u] = 7.25f;
+
+        std::string vdbPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_minus_bg.vdb";
+        TempFileGuard vdbGuard(vdbPath);
+        TEST_ASSERT(SaveVdbFile(vdbPath, src, false), "SaveVdbFile for metadata=1 test failed");
+
+        std::vector<uint8_t> bytes;
+        {
+            std::ifstream ifs(vdbPath, std::ios::binary | std::ios::ate);
+            TEST_ASSERT(ifs.is_open(), "Failed to reopen VDB file for metadata=1 patch");
+            std::streamsize sz = ifs.tellg();
+            ifs.seekg(0);
+            bytes.resize(static_cast<size_t>(sz));
+            ifs.read(reinterpret_cast<char*>(bytes.data()), sz);
+        }
+        // Locate gridPos/blockPos/endPos offsets right after grid header strings
+        size_t pos = 8u + 4u + 4u + 4u + 1u + 36u + 4u + 4u;
+        for (int s = 0; s < 3; ++s) {
+            uint32_t len = 0u;
+            std::memcpy(&len, bytes.data() + pos, 4u);
+            pos += 4u + len;
+        }
+        int64_t gridPos = 0;
+        int64_t blockPos = 0;
+        std::memcpy(&gridPos, bytes.data() + pos + 0u, 8u);
+        std::memcpy(&blockPos, bytes.data() + pos + 8u, 8u);
+
+        // Enable ACTIVE_MASK compression and rewrite the single leaf to metadata == 1
+        // (NO_MASK_AND_MINUS_BG: zero inactive bytes before the 2 active floats)
+        uint32_t compMask = 0x2u;
+        std::memcpy(bytes.data() + static_cast<size_t>(gridPos), &compMask, 4u);
+        const size_t leafMetaOff = static_cast<size_t>(blockPos) + 64u;
+        TEST_ASSERT(leafMetaOff < bytes.size() && bytes[leafMetaOff] == 6u,
+                    "Unexpected VDB leaf metadata byte offset");
+        bytes[leafMetaOff] = 1u;
+        bytes.resize(leafMetaOff + 1u + 2u * sizeof(float));
+        const float activeVals[2] = {3.5f, 7.25f};
+        std::memcpy(bytes.data() + leafMetaOff + 1u, activeVals, sizeof(activeVals));
+        int64_t newEndPos = static_cast<int64_t>(bytes.size());
+        std::memcpy(bytes.data() + pos + 16u, &newEndPos, 8u);
+        {
+            std::ofstream ofs(vdbPath, std::ios::binary | std::ios::trunc);
+            ofs.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+        }
+
+        HostVolumeGrid decoded;
+        TEST_ASSERT(LoadVolumeFile(vdbPath, &decoded),
+                    "LoadVolumeFile failed on OpenVDB NO_MASK_AND_MINUS_BG (metadata == 1)");
+        TEST_ASSERT(decoded.density.size() == decoded.nx * decoded.ny * decoded.nz &&
+                        !decoded.density.empty(),
+                    "Decoded metadata=1 VDB density grid empty");
+        float maxVal = 0.0f;
+        int count35 = 0;
+        int count725 = 0;
+        for (float v : decoded.density) {
+            if (v > maxVal) maxVal = v;
+            if (fabsf(v - 3.5f) < 1e-4f) ++count35;
+            if (fabsf(v - 7.25f) < 1e-4f) ++count725;
+        }
+        TEST_ASSERT(fabsf(maxVal - 7.25f) < 1e-4f && count35 >= 1 && count725 >= 1,
+                    "OpenVDB metadata=1 leaf decoded corrupted active voxel values");
+    }
+
+    std::printf("[PASS] TestP24MediumStackAndInterfaceHost (7-deep, 32-bit, refCount, tie-break, "
+                "etaI, PBRT MediumInterface)\n");
+    return true;
+}
+
+bool TestP24PhasePlanckAndEquiangularHost() {
+    using namespace pbrt;
+
+    // 1. All 5 phase functions: MC sphere normalization, SamplePhase PDF == EvalPhase, mean cosine
+    const Vec3f wo = Normalize(Vec3f(0.31f, -0.68f, 0.665f));
+    struct PhaseCase {
+        const char* name = nullptr;
+        PhaseParams params{};
+        float minMeanMu = 0.0f;
+        float maxMeanMu = 0.0f;
+    };
+    const PhaseCase cases[5] = {
+        {"HG",
+         PhaseParams{static_cast<uint32_t>(PhaseFunctionType::kHenyeyGreenstein), 0.65f, 0.0f, 0.0f,
+                     1.0f},
+         0.635f, 0.665f},
+        {"DualHG",
+         PhaseParams{static_cast<uint32_t>(PhaseFunctionType::kDualHenyeyGreenstein), 0.75f, -0.35f,
+                     0.30f, 1.0f},
+         0.405f, 0.435f},
+        {"Rayleigh",
+         PhaseParams{static_cast<uint32_t>(PhaseFunctionType::kRayleigh), 0.0f, 0.0f, 0.0f, 1.0f},
+         -0.015f, 0.015f},
+        {"Mie10um",
+         PhaseParams{static_cast<uint32_t>(PhaseFunctionType::kMie), 0.0f, 0.0f, 0.0f, 10.0f},
+         0.78f, 0.92f},
+        {"HGDraine",
+         PhaseParams{static_cast<uint32_t>(PhaseFunctionType::kHgDraine), 0.55f, 0.72f, 0.60f,
+                     2.5f},
+         0.55f, 0.78f},
+    };
+
+    float maxNormErr = 0.0f;
+    float maxPdfErr = 0.0f;
+    float maxMeanCosErr = 0.0f;
+    constexpr int kThetaBins = 4096;
+    constexpr int kSampleChecks = 2048;
+    Frame woFrame = Frame::FromZ(wo);
+    for (int ci = 0; ci < 5; ++ci) {
+        const PhaseParams& p = cases[ci].params;
+        double pdfInt = 0.0;
+        double muInt = 0.0;
+        const double dTheta = static_cast<double>(kPi) / static_cast<double>(kThetaBins);
+        for (int i = 0; i < kThetaBins; ++i) {
+            double theta = (static_cast<double>(i) + 0.5) * dTheta;
+            float cosT = static_cast<float>(cos(theta));
+            float sinT = static_cast<float>(sin(theta));
+            float phi =
+                2.0f * kPi *
+                SobolSample1D(static_cast<uint32_t>(i), 0u, 101u + static_cast<uint32_t>(ci));
+            Vec3f wi = Normalize(woFrame.ToWorld(Vec3f(sinT * cosf(phi), sinT * sinf(phi), -cosT)));
+            float pv = EvalPhase(p, wo, wi);
+            TEST_ASSERT(isfinite(pv) && pv >= 0.0f, "EvalPhase returned non-finite or negative");
+            double w = 2.0 * static_cast<double>(kPi) * static_cast<double>(sinT) * dTheta;
+            pdfInt += static_cast<double>(pv) * w;
+            muInt += static_cast<double>(pv) * static_cast<double>(cosT) * w;
+        }
+        float normErr = fabsf(static_cast<float>(pdfInt) - 1.0f);
+        maxNormErr = std::max(maxNormErr, normErr);
+        TEST_ASSERT(normErr < 0.005f, "Phase function sphere integral deviated from 1.0");
+
+        double sampledMuSum = 0.0;
+        for (int i = 0; i < kSampleChecks; ++i) {
+            Vec2f u = SobolSample2D(static_cast<uint32_t>(i), 2u, 202u + static_cast<uint32_t>(ci));
+            Vec3f wi(0.0f);
+            float samplePdf = 0.0f;
+            SamplePhase(p, wo, u, &wi, &samplePdf);
+            TEST_ASSERT(IsFinite(wi) && fabsf(Length(wi) - 1.0f) < 1e-4f,
+                        "SamplePhase returned non-unit direction");
+            float evalPdf = EvalPhase(p, wo, wi);
+            float pdfErr = fabsf(samplePdf - evalPdf) / fmaxf(1.0f, evalPdf);
+            maxPdfErr = std::max(maxPdfErr, pdfErr);
+            TEST_ASSERT(pdfErr < 1e-4f, "SamplePhase PDF did not match EvalPhase");
+            sampledMuSum += static_cast<double>(Clamp(-Dot(wo, wi), -1.0f, 1.0f));
+        }
+        float sampledMu = static_cast<float>(sampledMuSum / static_cast<double>(kSampleChecks));
+        float meanCosErr = fabsf(sampledMu - static_cast<float>(muInt));
+        maxMeanCosErr = std::max(maxMeanCosErr, meanCosErr);
+        TEST_ASSERT(meanCosErr < 0.025f && sampledMu >= cases[ci].minMeanMu &&
+                        sampledMu <= cases[ci].maxMeanMu,
+                    "SamplePhase mean cosine deviated from analytic/MC expectation");
+    }
+
+    // 2. True physical Planck blackbody: Stefan-Boltzmann ordering, chromaticity, RGB vs 4-lambda
+    // HWSS parity
+    Vec3f bbCold = BlackbodyPlanckRGB(500.0f);
+    Vec3f bb1800 = BlackbodyPlanckRGB(1800.0f);
+    Vec3f bb3400 = BlackbodyPlanckRGB(3400.0f);
+    Vec3f bb6500 = BlackbodyPlanckRGB(6500.0f);
+    TEST_ASSERT(Luminance(bbCold) == 0.0f, "Blackbody below 600K cutoff must be zero");
+    TEST_ASSERT(Luminance(bb1800) > 0.0f && Luminance(bb3400) > 50.0f * Luminance(bb1800) &&
+                    Luminance(bb6500) > 10.0f * Luminance(bb3400),
+                "Planck blackbody luminosity must grow physically with temperature");
+    TEST_ASSERT(bb1800.x > bb1800.y && bb1800.y > bb1800.z && bb3400.x > bb3400.z,
+                "Warm Planck blackbody chromatic ordering R > G > B failed");
+    Vec3f bb5500 = BlackbodyPlanckRGB(5500.0f);
+    Vec3f bb10000 = BlackbodyPlanckRGB(10000.0f);
+    float ratio5500RG = bb5500.x / fmaxf(1e-6f, bb5500.y);
+    float ratio5500BG = bb5500.z / fmaxf(1e-6f, bb5500.y);
+    TEST_ASSERT(ratio5500RG > 0.85f && ratio5500RG < 1.15f && ratio5500BG > 0.85f &&
+                    ratio5500BG < 1.15f && bb10000.z > bb10000.y && bb10000.y > bb10000.x,
+                "5500K neutral white or 10000K blue-shift Planck chromaticity failed");
+
+    const float temps[3] = {1800.0f, 3400.0f, 6500.0f};
+    float maxBbSpecRel = 0.0f;
+    constexpr int kSpecSamples = 16384;
+    for (float tempK : temps) {
+        Vec3f rgbRef = BlackbodyPlanckRGB(tempK);
+        Vec3f specSum(0.0f);
+        for (int i = 0; i < kSpecSamples; ++i) {
+            float u = (static_cast<float>(i) + 0.5f) / static_cast<float>(kSpecSamples);
+            SampledWavelengths sw = SampleHeroWavelengths(u);
+            float vals[4];
+            for (int c = 0; c < 4; ++c) {
+                vals[c] = BlackbodyPlanckSpectral(sw.lambda[c], tempK);
+            }
+            specSum += SpectralToLinearRGB(vals, sw.lambda, sw.pdf);
+        }
+        Vec3f rgbSpec = specSum / static_cast<float>(kSpecSamples);
+        float relErr =
+            fabsf(Luminance(rgbSpec) - Luminance(rgbRef)) / fmaxf(1e-8f, Luminance(rgbRef));
+        maxBbSpecRel = std::max(maxBbSpecRel, relErr);
+        TEST_ASSERT(relErr < 0.02f, "Planck RGB quadrature disagreed with 4-lambda HWSS > 2%");
+    }
+
+    // 3. Equiangular sampling: normalization (finite + unbounded), exact PDF match, >10x variance
+    // reduction on 1/r^2 integral
+    Point3f eqO(0.0f, 0.0f, 0.0f);
+    Vec3f eqD(0.0f, 0.0f, 1.0f);
+    const float perpDists[3] = {0.05f, 0.5f, 2.0f};
+    float maxEqPdfErr = 0.0f;
+    for (float perpDist : perpDists) {
+        Point3f lp(perpDist, 0.0f, 4.0f);
+        for (int i = 0; i < 512; ++i) {
+            float u = (static_cast<float>(i) + 0.5f) / 512.0f;
+            float tS = 0.0f;
+            float pdfS = 0.0f;
+            TEST_ASSERT(SampleEquiangular(eqO, eqD, 0.5f, 12.0f, lp, u, &tS, &pdfS),
+                        "SampleEquiangular finite segment failed");
+            float pdfE = PdfEquiangular(eqO, eqD, 0.5f, 12.0f, lp, tS);
+            float err = fabsf(pdfS - pdfE) / fmaxf(1e-6f, pdfE);
+            maxEqPdfErr = std::max(maxEqPdfErr, err);
+            TEST_ASSERT(err < 1e-5f, "SampleEquiangular PDF did not match PdfEquiangular");
+        }
+    }
+
+    // Finite integral of PdfEquiangular == 1.0
+    Point3f lpInt(0.35f, 0.0f, 3.0f);
+    double eqFiniteInt = 0.0;
+    constexpr int kEqQuad = 4096;
+    for (int i = 0; i < kEqQuad; ++i) {
+        float t = 0.5f + (static_cast<float>(i) + 0.5f) * (11.5f / static_cast<float>(kEqQuad));
+        eqFiniteInt += static_cast<double>(PdfEquiangular(eqO, eqD, 0.5f, 12.0f, lpInt, t)) *
+                       (11.5 / static_cast<double>(kEqQuad));
+    }
+    TEST_ASSERT(fabs(eqFiniteInt - 1.0) < 0.01, "Finite PdfEquiangular did not integrate to 1.0");
+
+    // Unbounded semi-infinite [0.2, kInfinity] exact match + 1/r^2 integral unbiasedness
+    Point3f lpVar(0.15f, 0.0f, 5.0f);
+    double exactInfInt = (0.5 * kPi - atan2(0.2 - 5.0, 0.15)) / 0.15;
+    double eqInfEst = 0.0;
+    for (int i = 0; i < 4096; ++i) {
+        float u = (static_cast<float>(i) + 0.5f) / 4096.0f;
+        float tS = 0.0f;
+        float pdfS = 0.0f;
+        TEST_ASSERT(SampleEquiangular(eqO, eqD, 0.2f, kInfinity, lpVar, u, &tS, &pdfS),
+                    "SampleEquiangular semi-infinite segment failed");
+        float pdfE = PdfEquiangular(eqO, eqD, 0.2f, kInfinity, lpVar, tS);
+        TEST_ASSERT(fabsf(pdfS - pdfE) / fmaxf(1e-6f, pdfE) < 1e-4f,
+                    "Semi-infinite PdfEquiangular mismatch");
+        Point3f pt = eqO + tS * eqD;
+        double r2 = static_cast<double>(LengthSquared(pt - lpVar));
+        eqInfEst += (1.0 / r2) / static_cast<double>(pdfS);
+    }
+    eqInfEst /= 4096.0;
+    TEST_ASSERT(fabs(eqInfEst - exactInfInt) / exactInfInt < 0.01,
+                "Semi-infinite equiangular 1/r^2 integral deviated from analytic value");
+
+    // Variance reduction comparison on finite [0, 20] 1/r^2 integral with light at D = 0.15
+    double exactFinInt = (atan2(20.0 - 5.0, 0.15) - atan2(0.0 - 5.0, 0.15)) / 0.15;
+    double unifSum = 0.0, unifSq = 0.0;
+    double eqSum = 0.0, eqSq = 0.0;
+    constexpr int kVarN = 4096;
+    for (int i = 0; i < kVarN; ++i) {
+        float u = SobolSample1D(static_cast<uint32_t>(i), 0u, 777u);
+        float tU = u * 20.0f;
+        double fU = 20.0 / static_cast<double>(LengthSquared((eqO + tU * eqD) - lpVar));
+        unifSum += fU;
+        unifSq += fU * fU;
+
+        float tE = 0.0f, pdfE = 0.0f;
+        TEST_ASSERT(SampleEquiangular(eqO, eqD, 0.0f, 20.0f, lpVar, u, &tE, &pdfE),
+                    "SampleEquiangular variance check failed");
+        double fE = (1.0 / static_cast<double>(LengthSquared((eqO + tE * eqD) - lpVar))) /
+                    static_cast<double>(pdfE);
+        eqSum += fE;
+        eqSq += fE * fE;
+    }
+    double unifMean = unifSum / static_cast<double>(kVarN);
+    double eqMean = eqSum / static_cast<double>(kVarN);
+    double unifVar = unifSq / static_cast<double>(kVarN) - unifMean * unifMean;
+    double eqVar = std::max(1e-12, eqSq / static_cast<double>(kVarN) - eqMean * eqMean);
+    double eqVarRatio = unifVar / eqVar;
+    TEST_ASSERT(fabs(eqMean - exactFinInt) / exactFinInt < 1e-3 && eqVarRatio > 10.0,
+                "Equiangular estimator failed unbiasedness or >10x variance reduction");
+
+    std::printf("[PASS] TestP24PhasePlanckAndEquiangularHost (phaseNormErr=%.4f phasePdfErr=%.2e "
+                "phaseCosErr=%.4f bbSpecRel=%.4f eqPdfErr=%.2e eqVarRatio=%.1fx)\n",
+                maxNormErr, maxPdfErr, maxMeanCosErr, maxBbSpecRel, maxEqPdfErr, eqVarRatio);
+    return true;
+}
+
+} // namespace pbrt_tests

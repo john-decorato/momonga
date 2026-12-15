@@ -144,8 +144,8 @@ bool TestP42ColorSpacesGradingAndOcioHost() {
     for (float tk : kWbTemps) {
         for (float tt : kWbTints) {
             const Mat3f wbM = BuildWhiteBalanceMatrix(tk, tt);
-            for (int k = 0; k < 9; ++k) {
-                TEST_ASSERT(std::isfinite(wbM.m[k]) && fabsf(wbM.m[k]) < 15.0f,
+            for (float entry : wbM.m) {
+                TEST_ASSERT(std::isfinite(entry) && fabsf(entry) < 15.0f,
                             "WB matrix entry exploded or became non-finite on valid slider domain");
             }
             const Vec3f adaptedWhite = MulMat3f(wbM, Vec3f(1.0f, 1.0f, 1.0f));
@@ -549,8 +549,12 @@ bool TestP42ImageIoFormatsAndExrHost() {
         for (ExrCompression comp : kComps) {
             const std::string compName = EnumCliName(kExrCompressionDescriptors, comp);
             const std::string ptName = EnumCliName(kExrPixelTypeDescriptors, pt);
-            const std::string exrPath =
-                (tmpDir / ("momonga_p42_exr_" + compName + "_" + ptName + ".exr")).string();
+            std::string exrName = "momonga_p42_exr_";
+            exrName += compName;
+            exrName += '_';
+            exrName += ptName;
+            exrName += ".exr";
+            const std::string exrPath = (tmpDir / exrName).string();
             TempFileGuard guard(exrPath);
 
             ExrWriteOptions opts{};

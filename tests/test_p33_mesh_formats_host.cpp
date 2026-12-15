@@ -242,9 +242,8 @@ bool RunObjMtlAllMapsTexOptsAndDisplacement() {
                 "map_Ke with Ke 0 0 0 must set emissionColor = (1,1,1)");
     TEST_ASSERT(!scene.areaLights.empty(), "map_Ke mesh should emit area lights");
     bool foundAreaLightOnPbrMat = false;
-    for (size_t ti = 0; ti < scene.mesh.shading.size(); ++ti) {
-        if (scene.mesh.shading[ti].matId == static_cast<uint32_t>(mPbrIdx) &&
-            scene.mesh.shading[ti].lightId >= 0) {
+    for (const auto& tri : scene.mesh.shading) {
+        if (tri.matId == static_cast<uint32_t>(mPbrIdx) && tri.lightId >= 0) {
             foundAreaLightOnPbrMat = true;
             break;
         }
@@ -350,8 +349,8 @@ bool RunObjDissolveGlassSmoothingGroupsAndVertexColors() {
                 }
             }
         } else if (s.matId == static_cast<uint32_t>(glassIdx)) {
-            for (int k = 0; k < 3; ++k) {
-                const float dotGeom = Dot(Vec3f(ns[k]->x, ns[k]->y, ns[k]->z), s.geomNormal);
+            for (const Normal3f* nPtr : ns) {
+                const float dotGeom = Dot(Vec3f(nPtr->x, nPtr->y, nPtr->z), s.geomNormal);
                 TEST_ASSERT(dotGeom > 0.999f,
                             "s off faces without vn must keep flat geometric normal");
                 checkedFlatCrease = true;
