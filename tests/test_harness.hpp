@@ -99,15 +99,55 @@ struct TestTimingRecord {
     bool passed = false;
 };
 
+struct ListedTestRecord {
+    std::string name;
+    bool sanitized = false;
+};
+
+inline std::string EscapeJsonString(const std::string& input) {
+    std::string out;
+    out.reserve(input.size());
+    for (const char ch : input) {
+        switch (ch) {
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            out.push_back(ch);
+            break;
+        }
+    }
+    return out;
+}
+
 struct TestRunner {
+    enum class ListMode : uint8_t { kNone = 0, kText = 1, kJson = 2 };
+
     std::string filter;
     std::string timingsJsonPath;
     bool sanitizerSuiteOnly = false;
+    ListMode listMode = ListMode::kNone;
     int passed = 0;
     int failed = 0;
     int skippedByFilter = 0;
+    int skippedBySuite = 0;
     bool invalidArgs = false;
     std::vector<TestTimingRecord> timings;
+    std::vector<ListedTestRecord> listedTests;
+
+    bool IsListMode() const { return listMode != ListMode::kNone; }
 
     void ParseArgs(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
@@ -116,6 +156,10 @@ struct TestRunner {
                 filter = argv[++i];
             } else if (arg == "--sanitizer-suite") {
                 sanitizerSuiteOnly = true;
+            } else if (arg == "--list") {
+                listMode = ListMode::kText;
+            } else if (arg == "--list-json") {
+                listMode = ListMode::kJson;
             } else if (arg == "--timings-json" && i + 1 < argc) {
                 timingsJsonPath = argv[++i];
             } else {
@@ -133,8 +177,16 @@ struct TestRunner {
         if (invalidArgs) {
             return;
         }
-        if ((sanitizerSuiteOnly && !inSanitizerSuite) || !MatchesFilter(name)) {
+        if (sanitizerSuiteOnly && !inSanitizerSuite) {
+            ++skippedBySuite;
+            return;
+        }
+        if (!MatchesFilter(name)) {
             ++skippedByFilter;
+            return;
+        }
+        if (IsListMode()) {
+            listedTests.push_back({name, inSanitizerSuite});
             return;
         }
         const auto t0 = std::chrono::steady_clock::now();
@@ -155,6 +207,29 @@ struct TestRunner {
 
     void RunSanitized(const char* name, bool (*fn)()) { RunImpl(name, fn, true); }
 
+    void PrintListedTests() const {
+        if (listMode == ListMode::kJson) {
+            std::printf("[\n");
+            for (size_t i = 0; i < listedTests.size(); ++i) {
+                const auto& r = listedTests[i];
+                const std::string escaped = EscapeJsonString(r.name);
+                std::printf("  {\"name\": \"%s\", \"sanitized\": %s}%s\n", escaped.c_str(),
+                            r.sanitized ? "true" : "false",
+                            (i + 1 < listedTests.size()) ? "," : "");
+            }
+            std::printf("]\n");
+        } else {
+            for (const auto& r : listedTests) {
+                if (r.sanitized) {
+                    std::printf("%s [sanitizer]\n", r.name.c_str());
+                } else {
+                    std::printf("%s\n", r.name.c_str());
+                }
+            }
+        }
+        std::fflush(stdout);
+    }
+
     void WriteTimingsJson() const {
         if (timingsJsonPath.empty()) return;
         std::ofstream ofs(timingsJsonPath);
@@ -162,7 +237,8 @@ struct TestRunner {
         ofs << "[\n";
         for (size_t i = 0; i < timings.size(); ++i) {
             const auto& r = timings[i];
-            ofs << "  {\"name\": \"" << r.name << "\", \"elapsed_ms\": " << r.elapsedMs
+            ofs << "  {\"name\": \"" << EscapeJsonString(r.name)
+                << "\", \"elapsed_ms\": " << r.elapsedMs
                 << ", \"passed\": " << (r.passed ? "true" : "false") << "}"
                 << (i + 1 < timings.size() ? "," : "") << "\n";
         }
@@ -173,9 +249,14 @@ struct TestRunner {
         if (invalidArgs) {
             return 2;
         }
+        if (IsListMode()) {
+            PrintListedTests();
+            return 0;
+        }
         WriteTimingsJson();
+        const int filteredOut = skippedByFilter + skippedBySuite;
         std::printf("Summary: passed=%d, failed=%d, filtered_out=%d\n", passed, failed,
-                    skippedByFilter);
+                    filteredOut);
         std::fflush(stdout);
         if (passed + failed == 0) {
             std::fprintf(stderr, "FAIL: 0 tests executed.\n");

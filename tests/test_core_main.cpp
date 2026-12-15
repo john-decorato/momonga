@@ -7,7 +7,9 @@ int main(int argc, char** argv) {
     TestRunner runner;
     runner.ParseArgs(argc, argv);
 
-    std::printf("=== Momonga GPU Test Suite ===\n");
+    if (!runner.IsListMode()) {
+        std::printf("=== Momonga GPU Test Suite ===\n");
+    }
 
     runner.RunSanitized("TestCWBVHOracleAllScenes", TestCWBVHOracleAllScenes);
     runner.RunSanitized("TestAlphaMaskTraversalAndShadows", TestAlphaMaskTraversalAndShadows);
