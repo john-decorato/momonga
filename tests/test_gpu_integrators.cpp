@@ -9843,6 +9843,11 @@ bool TestWaveA5SppmClosureGpuOracle() {
         return static_cast<float>(std::fabs(a - b) / std::max(1e-4, std::fabs(b)));
     };
 
+    MaskMetrics plSplitCw{};
+    MaskMetrics plUnsplitCw{};
+    MaskMetrics plSplitOx{};
+    MaskMetrics plSplitSpecCw{};
+    MaskMetrics plSplitSpecOx{};
     float partAOxRel = 0.0f;
     float partASpecOxRel = 0.0f;
     {

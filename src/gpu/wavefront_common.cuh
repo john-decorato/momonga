@@ -1922,5 +1922,20 @@ PBRT_D uint32_t PushDielectricBounceRay(
     return dstIdx;
 }
 
+PBRT_D Vec3f ComputeSppmVpBetaRgbDev(bool isSpectral, Vec3f beta, float betaW, float heroLambda,
+                                     float denom) {
+    Vec3f vpBeta = beta;
+    if (isSpectral && heroLambda != 0.0f) {
+        float4 b4 = MakeBeta4(beta, betaW);
+        if (heroLambda > 0.0f && fabsf(b4.x - b4.y) < 1e-4f && fabsf(b4.x - b4.z) < 1e-4f &&
+            fabsf(b4.x - b4.w) < 1e-4f) {
+            vpBeta = Vec3f(b4.x);
+        } else {
+            vpBeta = Max(Vec3f(0.0f), SpectralToLinearRGB4(b4, heroLambda));
+        }
+    }
+    return vpBeta * (1.0f / fmaxf(1e-6f, denom));
+}
+
 } // namespace kernels
 } // namespace pbrt

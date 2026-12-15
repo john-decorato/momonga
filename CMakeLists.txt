@@ -472,6 +472,7 @@ set(PBRT_CORE_SOURCES
     src/gpu/wavefront_special.cu
     src/gpu/wavefront_restir.cu
     src/gpu/wavefront_sppm.cu
+    src/gpu/wavefront_sppm_special.cu
     src/gpu/wavefront_post.cu
 )
 
