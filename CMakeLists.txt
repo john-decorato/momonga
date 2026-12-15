@@ -660,7 +660,11 @@ pbrt_configure_target(momonga)
 add_library(test_host_lib STATIC
     tests/test_bsdf_host.cpp
     tests/test_closure_host.cpp
-    tests/test_math_loaders_host.cpp
+    tests/test_core_math_host.cpp
+    tests/test_geometry_accel_host.cpp
+    tests/test_lights_media_host.cpp
+    tests/test_optics_passes_host.cpp
+    tests/test_textures_proc_host.cpp
     tests/test_p33_gltf_host.cpp
     tests/test_p33_pbrt_host.cpp
     tests/test_p33_mtlx_host.cpp
@@ -681,8 +685,15 @@ pbrt_configure_target(test_host PBRT_SOURCE_DIR)
 
 add_executable(test_core
     tests/test_kernels.cu
-    tests/test_gpu_scene_accel.cpp
-    tests/test_gpu_integrators.cpp
+    tests/test_gpu_accel_optix.cpp
+    tests/test_gpu_geometry_anim.cpp
+    tests/test_gpu_media_motion.cpp
+    tests/test_gpu_textures_loaders.cpp
+    tests/test_gpu_sampling_bsdf.cpp
+    tests/test_gpu_lights_media_optics.cpp
+    tests/test_gpu_passes_sppm.cpp
+    tests/test_gpu_post_cli.cpp
+    tests/test_gpu_closures.cpp
     tests/test_core_main.cpp
 )
 target_include_directories(test_core PRIVATE "${CMAKE_SOURCE_DIR}/tests")

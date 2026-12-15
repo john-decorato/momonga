@@ -206,7 +206,9 @@ bool TestSurfaceClosureParityOracle();
 bool TestSurfaceClosureSpectralOracle();
 bool TestWaveA5ClosureRoughnessPartitionHost();
 
-// Pure-host math, sampling, LUT, lights, guiding/SMS tests (tests/test_math_loaders_host.cpp)
+// Pure-host math, sampling, lights, media, optics, accel, and texture tests
+// (test_core_math_host.cpp, test_lights_media_host.cpp, test_optics_passes_host.cpp,
+//  test_geometry_accel_host.cpp, test_textures_proc_host.cpp)
 bool TestFrameAndOffsetOrigin();
 bool TestWatertightSharedEdge();
 bool TestLightBVHNormalization();
@@ -252,7 +254,9 @@ bool TestP42ImageIoFormatsAndExrHost();
 bool TestP43BenchmarkAndCliOverridesHost();
 bool TestP43ViewportUxHost();
 
-// GPU scene, acceleration, OptiX, volumes, AOV, and denoiser tests (tests/test_gpu_scene_accel.cpp)
+// GPU scene, acceleration, OptiX, volumes, motion, geometry, and texture tests
+// (test_gpu_accel_optix.cpp, test_gpu_media_motion.cpp, test_gpu_geometry_anim.cpp,
+//  test_gpu_textures_loaders.cpp)
 bool TestCWBVHOracleAllScenes();
 bool TestAlphaMaskTraversalAndShadows();
 bool TestOptixBackendOracle();
@@ -277,8 +281,9 @@ bool TestP33SceneLoadersRenderGpuOracle();
 bool TestP52DeviceMathAndTransformKernel();
 bool TestP52AsyncDeviceBufferAndPinnedGpu();
 
-// GPU integrator, ReSTIR, spectral, guiding/SMS, QMC, and BSDF/SSS oracles
-// (tests/test_gpu_integrators.cpp)
+// GPU integrator, ReSTIR, spectral, guiding/SMS, SPPM, post/CLI, and closure oracles
+// (test_gpu_sampling_bsdf.cpp, test_gpu_lights_media_optics.cpp, test_gpu_passes_sppm.cpp,
+//  test_gpu_post_cli.cpp, test_gpu_closures.cpp)
 bool TestP13RestirDiHardeningParity();
 bool TestP13RestirGiOverhaulAndTiersE2E();
 bool TestP14SpectralHWSSAndRgb2SpecOracle();

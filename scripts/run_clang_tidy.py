@@ -20,7 +20,11 @@ if _SCRIPTS_DIR not in sys.path:
 import _toolchain
 
 LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
-CACHE_VERSION = 1
+WRAPPER_PREFIX_RE = re.compile(
+    r'^\s*(?:"[^"]*?[\\/](?:sccache|ccache)(?:\.exe)?"|\S*?(?:[\\/]|^)(?:sccache|ccache)(?:\.exe)?)\s+',
+    re.IGNORECASE,
+)
+CACHE_VERSION = 2
 
 
 def _sha256_file(path: Path, memo: dict[Path, str]) -> str:
@@ -34,7 +38,7 @@ def _sha256_file(path: Path, memo: dict[Path, str]) -> str:
 
 def _collect_local_headers(
     src_file: Path,
-    src_root: Path,
+    search_roots: tuple[Path, ...],
     inc_memo: dict[Path, list[Path]],
 ) -> set[Path]:
     visited: set[Path] = set()
@@ -49,7 +53,7 @@ def _collect_local_headers(
             deps = []
             txt = cur.read_text(encoding="utf-8", errors="replace")
             for rel_inc in LOCAL_INCLUDE_RE.findall(txt):
-                for base in (cur.parent, src_root):
+                for base in (cur.parent, *search_roots):
                     cand = (base / rel_inc).resolve()
                     if cand.is_file():
                         deps.append(cand)
@@ -61,20 +65,43 @@ def _collect_local_headers(
     return visited
 
 
-def _load_compile_commands(build_dir: Path) -> dict[str, str]:
+def _load_and_sanitize_compile_commands(build_dir: Path) -> tuple[dict[str, str], Path]:
     cc_path = build_dir / "compile_commands.json"
     entries = json.loads(cc_path.read_text(encoding="utf-8"))
     out: dict[str, str] = {}
+    sanitized: list[dict[str, object]] = []
+    changed = False
     for e in entries:
-        f = Path(e["file"]).resolve()
-        cmd = e.get("command") or " ".join(e.get("arguments", []))
-        out[str(f).lower()] = cmd
-    return out
+        entry = dict(e)
+        if "command" in entry and isinstance(entry["command"], str):
+            stripped = WRAPPER_PREFIX_RE.sub("", entry["command"], count=1)
+            if stripped != entry["command"]:
+                entry["command"] = stripped
+                changed = True
+        if "arguments" in entry and isinstance(entry["arguments"], list) and entry["arguments"]:
+            first = str(entry["arguments"][0])
+            if Path(first).stem.lower() in {"sccache", "ccache"}:
+                entry["arguments"] = entry["arguments"][1:]
+                changed = True
+        sanitized.append(entry)
+        f = Path(str(entry["file"])).resolve()
+        cmd = entry.get("command") or " ".join(str(a) for a in entry.get("arguments", []))
+        out[str(f).lower()] = str(cmd)
+
+    db_dir = build_dir
+    if changed:
+        db_dir = build_dir / ".clang_tidy_cc"
+        db_dir.mkdir(parents=True, exist_ok=True)
+        (db_dir / "compile_commands.json").write_text(
+            json.dumps(sanitized, indent=2),
+            encoding="utf-8",
+        )
+    return out, db_dir
 
 
 def _compute_tu_fingerprint(
     cpp_path: Path,
-    src_root: Path,
+    search_roots: tuple[Path, ...],
     tidy_cfg_hash: str,
     compile_cmd: str,
     file_hashes: dict[Path, str],
@@ -82,7 +109,7 @@ def _compute_tu_fingerprint(
 ) -> str:
     h = hashlib.sha256()
     h.update(f"v{CACHE_VERSION}\0{tidy_cfg_hash}\0{compile_cmd}\0".encode("utf-8"))
-    deps = sorted(_collect_local_headers(cpp_path, src_root, inc_memo), key=lambda p: str(p).lower())
+    deps = sorted(_collect_local_headers(cpp_path, search_roots, inc_memo), key=lambda p: str(p).lower())
     for dep in deps:
         h.update(str(dep).lower().encode("utf-8"))
         h.update(b"\0")
@@ -96,26 +123,32 @@ def main() -> int:
     ap.add_argument("--root", type=Path, default=Path("."))
     ap.add_argument("--jobs", type=int, default=max(1, min(os.cpu_count() or 8, 16)))
     ap.add_argument("--no-cache", action="store_true", help="Ignore and rebuild the tidy cache.")
+    ap.add_argument("--no-tests", action="store_true", help="Skip tests/**/*.cpp.")
     ap.add_argument(
         "--files",
         nargs="*",
         type=Path,
         default=None,
-        help="Optional subset of src/*.cpp files to analyze.",
+        help="Optional subset of C++ files to analyze.",
     )
     args = ap.parse_args()
 
     root = args.root.resolve()
     src_root = root / "src"
+    tests_root = root / "tests"
+    search_roots = (src_root, tests_root)
     build_dir = root / "build"
     if args.files:
         files = sorted((p if p.is_absolute() else (root / p)).resolve() for p in args.files)
     else:
-        files = sorted(src_root.rglob("*.cpp"))
+        files = list(src_root.rglob("*.cpp"))
+        if not args.no_tests and tests_root.is_dir():
+            files.extend(tests_root.rglob("*.cpp"))
+        files = sorted(set(files))
 
     cc_path = build_dir / "compile_commands.json"
     if not files or not cc_path.exists():
-        print("ERROR: missing src/*.cpp or build/compile_commands.json", file=sys.stderr)
+        print("ERROR: missing C++ files or build/compile_commands.json", file=sys.stderr)
         return 1
 
     t0 = time.perf_counter()
@@ -131,16 +164,19 @@ def main() -> int:
 
     file_hashes: dict[Path, str] = {}
     inc_memo: dict[Path, list[Path]] = {}
-    tidy_cfg = root / ".clang-tidy"
-    tidy_cfg_hash = _sha256_file(tidy_cfg, file_hashes) if tidy_cfg.exists() else "none"
-    compile_cmds = _load_compile_commands(build_dir)
+    root_cfg = root / ".clang-tidy"
+    tests_cfg = tests_root / ".clang-tidy"
+    root_cfg_hash = _sha256_file(root_cfg, file_hashes) if root_cfg.exists() else "none"
+    tests_cfg_hash = _sha256_file(tests_cfg, file_hashes) if tests_cfg.exists() else "none"
+    compile_cmds, tidy_db_dir = _load_and_sanitize_compile_commands(build_dir)
 
     fingerprints: dict[Path, str] = {}
     to_run: list[Path] = []
     for p in files:
         rel_key = p.relative_to(root).as_posix().lower()
+        cfg_hash = f"{root_cfg_hash}+{tests_cfg_hash}" if rel_key.startswith("tests/") else root_cfg_hash
         cmd = compile_cmds.get(str(p.resolve()).lower(), "")
-        fp = _compute_tu_fingerprint(p.resolve(), src_root, tidy_cfg_hash, cmd, file_hashes, inc_memo)
+        fp = _compute_tu_fingerprint(p.resolve(), search_roots, cfg_hash, cmd, file_hashes, inc_memo)
         fingerprints[p] = fp
         if args.no_cache or cache_entries.get(rel_key) != fp:
             to_run.append(p)
@@ -158,7 +194,7 @@ def main() -> int:
             cmd = [
                 clang_tidy,
                 "-p",
-                str(build_dir),
+                str(tidy_db_dir),
                 "--quiet",
                 "--warnings-as-errors=*",
                 "--extra-arg=-Wno-unused-command-line-argument",

@@ -10,6 +10,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -73,7 +74,7 @@ bool ParseCsvLines(const std::string& text, std::vector<std::vector<std::string>
 }
 
 struct JsonValue {
-    enum class Kind { kNull, kBool, kNumber, kString, kArray, kObject };
+    enum class Kind : std::uint8_t { kNull, kBool, kNumber, kString, kArray, kObject };
     Kind kind = Kind::kNull;
     bool boolVal = false;
     double numVal = 0.0;
