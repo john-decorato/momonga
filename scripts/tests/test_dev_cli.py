@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import io
 import json
@@ -17,11 +18,15 @@ from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS_DIR = str(_REPO_ROOT / "scripts")
+_TOOLS_DIR = str(_REPO_ROOT / "scripts" / "tools")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
 
 import _toolchain  # noqa: E402
 import dev  # noqa: E402
+import gpu_profiler  # noqa: E402
 import sync_compile_commands  # noqa: E402
 
 
@@ -263,6 +268,58 @@ class TestDryRunPlans(unittest.TestCase):
             self.assertIn("--backend", argv_m)
             self.assertIn("cwbvh", argv_m)
 
+            if os.name == "nt":
+                expected_env = ((_toolchain.NV_COMPUTE_SANITIZER_IPC_ENV, "named-pipes"),)
+                self.assertEqual(steps_default[0].env, expected_env)
+                self.assertEqual(steps_momonga[0].env, expected_env)
+
+    def test_windows_nv_named_pipes_env_and_merged_step_env(self) -> None:
+        key = _toolchain.NV_COMPUTE_SANITIZER_IPC_ENV
+        defaulted = _toolchain.windows_nv_named_pipes_env(key, base_env={"PATH": "x"})
+        if os.name == "nt":
+            self.assertEqual(defaulted.get(key), "named-pipes")
+        else:
+            self.assertNotIn(key, defaulted)
+
+        overridden = _toolchain.windows_nv_named_pipes_env(key, base_env={key: "tcp"})
+        self.assertEqual(overridden.get(key), "tcp")
+
+        step = dev.PlannedCommand(label="san", argv=("compute-sanitizer",), env=((key, "named-pipes"),))
+        merged_default = dev._merged_step_env(step, base_env={})
+        self.assertIsNotNone(merged_default)
+        assert merged_default is not None
+        self.assertEqual(merged_default[key], "named-pipes")
+
+        merged_override = dev._merged_step_env(step, base_env={key: "tcp"})
+        self.assertIsNotNone(merged_override)
+        assert merged_override is not None
+        self.assertEqual(merged_override[key], "tcp")
+
+    def test_gpu_profiler_cmd_ncu_sets_named_pipes_env_on_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            fake_exe = Path(td) / "momonga.exe"
+            fake_exe.write_bytes(b"")
+            ns = argparse.Namespace(
+                exe=str(fake_exe),
+                scene="cornell",
+                width=64,
+                height=64,
+                spp=1,
+                kernel=None,
+            )
+            fake_proc = subprocess.CompletedProcess(args=["ncu"], returncode=0, stdout="", stderr="")
+            with (
+                mock.patch.object(_toolchain, "find_ncu", return_value="ncu.exe"),
+                mock.patch.object(gpu_profiler.subprocess, "run", return_value=fake_proc) as mock_run,
+            ):
+                res = gpu_profiler.cmd_ncu(ns)
+            self.assertTrue(res["ok"])
+            self.assertEqual(mock_run.call_count, 1)
+            passed_env = mock_run.call_args.kwargs.get("env")
+            self.assertIsInstance(passed_env, dict)
+            if os.name == "nt":
+                self.assertEqual(passed_env.get(_toolchain.NV_COMPUTE_PROFILER_IPC_ENV), "named-pipes")
+
     def test_lint_and_format_dry_run_flags(self) -> None:
         steps_full = dev.lint_plan(_REPO_ROOT, dry_run=True)
         labels_full = [s.label for s in steps_full]
@@ -453,6 +510,9 @@ class TestPowerShellScripts(unittest.TestCase):
     def test_dev_ps1_and_verify_ps1_ast_syntax(self) -> None:
         self._assert_powershell_ast_valid(_REPO_ROOT / "scripts" / "dev.ps1")
         self._assert_powershell_ast_valid(_REPO_ROOT / "scripts" / "verify.ps1")
+        verify_text = (_REPO_ROOT / "scripts" / "verify.ps1").read_text(encoding="utf-8")
+        self.assertIn("NV_COMPUTE_SANITIZER_LOCAL_CONNECTION_OVERRIDE", verify_text)
+        self.assertIn('"named-pipes"', verify_text)
 
     def test_dev_ps1_forwards_args_and_preserves_exit_codes(self) -> None:
         dev_ps1 = str(_REPO_ROOT / "scripts" / "dev.ps1")

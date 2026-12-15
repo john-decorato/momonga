@@ -142,6 +142,10 @@ Run-Step "5. Host & GPU Unit/Oracle Suites (Full Unfiltered)" {
 
 Run-Step "6. CUDA compute-sanitizer Matrix (memcheck, racecheck, initcheck, synccheck)" {
     $sanTemp = "$Root\build\sanity_verify_tmp.png"
+    $prevSanitizerIpc = $env:NV_COMPUTE_SANITIZER_LOCAL_CONNECTION_OVERRIDE
+    if (-not $prevSanitizerIpc) {
+        $env:NV_COMPUTE_SANITIZER_LOCAL_CONNECTION_OVERRIDE = "named-pipes"
+    }
     try {
         # OptiX (default kAuto) memcheck + racecheck on cornell
         & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene cornell --width 256 --height 256 --spp 4 --output "$Root\build\sanity_memcheck.png"
@@ -192,6 +196,11 @@ Run-Step "6. CUDA compute-sanitizer Matrix (memcheck, racecheck, initcheck, sync
         Invoke-SanitizedTestCore -Tool "memcheck"
         Invoke-SanitizedTestCore -Tool "initcheck"
     } finally {
+        if ($null -eq $prevSanitizerIpc) {
+            Remove-Item Env:\NV_COMPUTE_SANITIZER_LOCAL_CONNECTION_OVERRIDE -ErrorAction SilentlyContinue
+        } else {
+            $env:NV_COMPUTE_SANITIZER_LOCAL_CONNECTION_OVERRIDE = $prevSanitizerIpc
+        }
         foreach ($tmp in @($sanTemp, "$Root\build\sanity_verify_passes.exr", "$Root\build\sanity_memcheck.png", "$Root\build\sanity_racecheck.png")) {
             if (Test-Path $tmp) { Remove-Item $tmp -Force }
         }
