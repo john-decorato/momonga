@@ -1204,6 +1204,7 @@ def check_canonical_helpers(index: SourceIndex) -> list[str]:
     local_normal_decode_re = re.compile(
         r"\bfloat\s+nx\s*=\s*[A-Za-z_][A-Za-z0-9_]*\.x\s*\*\s*2\.0f\s*-\s*1\.0f\b"
     )
+    local_warp_atomic_re = re.compile(r"\buint32_t\s+(WarpAtomicInc[A-Za-z0-9_]*)\s*\(")
     for entry in index.src_files:
         rel = entry.rel
         for line_no, code, raw in entry.lines:
@@ -1234,6 +1235,23 @@ def check_canonical_helpers(index: SourceIndex) -> list[str]:
                         f"{rel}:{line_no}: duplicated tangent-space normal decode; "
                         "use DecodeTangentNormalTexel() from src/materials/material.cuh so BC5S signed and 2-channel normals stay in sync"
                     )
+            if rel != "src/gpu/wavefront_hit_shade.cuh":
+                m_wa = local_warp_atomic_re.search(code)
+                if m_wa:
+                    errors.append(
+                        f"{rel}:{line_no}: duplicate warp-atomic helper '{m_wa.group(1)}'; "
+                        "use pointer-partitioned WarpAtomicInc() from src/gpu/wavefront_hit_shade.cuh"
+                    )
+    hit_shade = index.get("src/gpu/wavefront_hit_shade.cuh")
+    if hit_shade:
+        m_wa_fn = re.search(r"\bWarpAtomicInc\s*\([^)]*\)\s*\{", hit_shade.code)
+        if m_wa_fn:
+            wa_body, _ = _extract_brace_body(hit_shade.code, m_wa_fn.end())
+            if "__match_any_sync" not in wa_body:
+                errors.append(
+                    "src/gpu/wavefront_hit_shade.cuh: WarpAtomicInc() must partition active lanes "
+                    "by counter pointer with __match_any_sync to prevent divergent warp counter corruption"
+                )
     return errors
 
 

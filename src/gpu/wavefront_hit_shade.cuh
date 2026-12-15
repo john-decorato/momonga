@@ -20,7 +20,8 @@ inline constexpr uint32_t kMediumHitExtraPrimInst = kHitInstMediumExtraPrim;
 
 PBRT_D uint32_t WarpAtomicInc(uint32_t* counter) {
 #if defined(__CUDA_ARCH__)
-    uint32_t mask = __activemask();
+    uint32_t active = __activemask();
+    uint32_t mask = __match_any_sync(active, reinterpret_cast<uintptr_t>(counter));
     uint32_t laneId = 0u;
     asm("mov.u32 %0, %%laneid;" : "=r"(laneId));
     uint32_t activeCount = static_cast<uint32_t>(__popc(mask));

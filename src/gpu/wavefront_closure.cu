@@ -43,27 +43,6 @@ PBRT_HD uint32_t PackClosureHitFlags(uint32_t matIdFlags, bool hasLayeredBotExt 
     return flags;
 }
 
-PBRT_D uint32_t WarpAtomicIncByPtr(uint32_t* counter) {
-#if defined(__CUDA_ARCH__)
-    uint32_t active = __activemask();
-    uint32_t mask = __match_any_sync(active, reinterpret_cast<uintptr_t>(counter));
-    uint32_t laneId = 0u;
-    asm("mov.u32 %0, %%laneid;" : "=r"(laneId));
-    uint32_t activeCount = static_cast<uint32_t>(__popc(mask));
-    uint32_t leader = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
-    uint32_t base = 0u;
-    if (laneId == leader) {
-        base = atomicAdd(counter, activeCount);
-    }
-    base = __shfl_sync(mask, base, static_cast<int>(leader));
-    uint32_t prefix = static_cast<uint32_t>(__popc(mask & ((1u << laneId) - 1u)));
-    return base + prefix;
-#else
-    (void)counter;
-    return 0u;
-#endif
-}
-
 PBRT_D void StoreClosureEmissionSoARaw(uint4* __restrict__ closureVecs, uint32_t capacity,
                                        uint32_t slot, const Vec3f& emit) {
 #if defined(__CUDA_ARCH__)
@@ -130,7 +109,7 @@ PBRT_D void CopyClosureHitPassthroughDev(const ClosureQueue::View& dstQ, uint32_
     }
 }
 
-PBRT_D_NOINLINE void EvalLayeredClosureDev(const DeviceSceneView& scene,
+PBRT_D_NOINLINE bool EvalLayeredClosureDev(const DeviceSceneView& scene,
                                            const MaterialEvalQueue::View& q,
                                            const ClosureQueues::View& out, uint32_t i,
                                            uint32_t matId, uint32_t matIdFlags, uint32_t depth,
@@ -206,18 +185,18 @@ PBRT_D_NOINLINE void EvalLayeredClosureDev(const DeviceSceneView& scene,
 
     uint32_t nsOct = EncodeOctUnit(ns);
     if (c.tier == ClosureTier::kStandard) {
-        if (out.standard.closureVecs == nullptr || out.standard.count == nullptr) return;
-        uint32_t dst = WarpAtomicIncByPtr(out.standard.count);
-        if (dst >= out.standard.capacity) return;
+        if (out.standard.closureVecs == nullptr || out.standard.count == nullptr) return false;
+        uint32_t dst = WarpAtomicInc(out.standard.count);
+        if (dst >= out.standard.capacity) return false;
         StoreClosureSoADev(out.standard, dst, c);
         CopyClosureHitPassthroughDev(out.standard, dst, q, i, depth, nsOct, dpduOct,
                                      PackClosureHitFlags(matIdFlags, false));
-        return;
+        return true;
     }
 
-    if (out.special.closureVecs == nullptr || out.special.count == nullptr) return;
-    uint32_t dst = WarpAtomicIncByPtr(out.special.count);
-    if (dst >= out.special.capacity) return;
+    if (out.special.closureVecs == nullptr || out.special.count == nullptr) return false;
+    uint32_t dst = WarpAtomicInc(out.special.count);
+    if (dst >= out.special.capacity) return false;
     StoreClosureSoADev(out.special, dst, c);
     bool writeBotExt = isLayeredClosure && botHasExt && (out.layeredBotExt != nullptr);
     if (isLayeredClosure && out.layeredBotMat != nullptr) {
@@ -228,6 +207,7 @@ PBRT_D_NOINLINE void EvalLayeredClosureDev(const DeviceSceneView& scene,
     }
     CopyClosureHitPassthroughDev(out.special, dst, q, i, depth, nsOct, dpduOct,
                                  PackClosureHitFlags(matIdFlags, writeBotExt));
+    return false;
 }
 
 struct ComplexEvalQueueView {
@@ -548,8 +528,10 @@ __global__ __launch_bounds__(128, kAllowSpecial ? 2 : 3) void EvalSurfaceClosure
 
             auto mType = static_cast<MaterialType>(scene.materials[matId].type);
             if (mType == MaterialType::kLayered) {
-                EvalLayeredClosureDev(scene, q, out, i, matId, matIdFlags, depth, bounceCtrl,
-                                      mediumEta1);
+                if (EvalLayeredClosureDev(scene, q, out, i, matId, matIdFlags, depth, bounceCtrl,
+                                          mediumEta1)) {
+                    wroteStd = true;
+                }
                 continue;
             }
 
@@ -585,14 +567,14 @@ __global__ __launch_bounds__(128, kAllowSpecial ? 2 : 3) void EvalSurfaceClosure
                 (mType == MaterialType::kHair || mType == MaterialType::kSubsurface);
             if (isSpecialTier) {
                 if (out.special.closureVecs == nullptr || out.special.count == nullptr) continue;
-                uint32_t dst = WarpAtomicIncByPtr(out.special.count);
+                uint32_t dst = WarpAtomicInc(out.special.count);
                 if (dst >= out.special.capacity) continue;
                 EmitEvaluatedClosureToQueueDev(scene, q, i, out.special, dst, mat, matExtMut, bp,
                                                procEmit, uv, ns, dpduOct, matIdFlags, depth,
                                                bounceCtrl);
             } else {
                 if (out.standard.closureVecs == nullptr || out.standard.count == nullptr) continue;
-                uint32_t dst = WarpAtomicIncByPtr(out.standard.count);
+                uint32_t dst = WarpAtomicInc(out.standard.count);
                 if (dst >= out.standard.capacity) continue;
                 EmitEvaluatedClosureToQueueDev(scene, q, i, out.standard, dst, mat, matExtMut, bp,
                                                procEmit, uv, ns, dpduOct, matIdFlags, depth,
