@@ -740,6 +740,29 @@ elseif(UNIX)
 endif()
 
 # ---------------------------------------------------------------------------
+# CTest Registration
+# ---------------------------------------------------------------------------
+include(CTest)
+enable_testing()
+
+add_test(
+    NAME test_host
+    COMMAND $<TARGET_FILE:test_host>
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+add_test(
+    NAME test_core
+    COMMAND $<TARGET_FILE:test_core>
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+add_test(
+    NAME test_core_sanitizer_suite
+    COMMAND $<TARGET_FILE:test_core> --sanitizer-suite
+    WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+)
+set_tests_properties(test_core test_core_sanitizer_suite PROPERTIES RUN_SERIAL TRUE)
+
+# ---------------------------------------------------------------------------
 # Lint Target
 # ---------------------------------------------------------------------------
 set(_clang_format_hints "")
