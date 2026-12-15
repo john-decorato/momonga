@@ -840,6 +840,45 @@ void WavefrontIntegrator::SetupCommonSidecars(const SceneResource& scene,
     }
 }
 
+bool WavefrontIntegrator::EvaluateSurfaceClosures(const SceneResource& scene,
+                                                  const DeviceSceneView& sceneView, uint32_t depth,
+                                                  uint32_t sampleIdx, uint32_t width,
+                                                  const FilmBuffer::View& filmView,
+                                                  uint32_t tileGrid) {
+    if (scene.HasProceduralShaders()) {
+        if (scene.HasSpecial()) {
+            kernels::LaunchResolveMixMaterials(tileGrid, sceneView, specialMatQueue_.GetView(),
+                                               depth, sampleIdx, filmView.activeWidth,
+                                               filmView.samplerCfg, stream_);
+        }
+        ForEachActiveMaterialQueue(scene, [&](MaterialEvalQueue& q) {
+            kernels::LaunchEvalProceduralShaders(tileGrid, sceneView, q.GetView(), stream_);
+        });
+    }
+
+    const bool hasSurfaceQueues =
+        scene.HasMatte() || scene.HasGlossy() || scene.HasGlassMirror() || scene.HasSpecial();
+    if (!hasSurfaceQueues) return false;
+
+    ClosureQueues::View closureView = closureQueues_.GetView();
+    MaterialEvalQueue::View matteV =
+        scene.HasMatte() ? matteQueue_.GetView() : MaterialEvalQueue::View{};
+    MaterialEvalQueue::View glossyV =
+        scene.HasGlossy() ? glossyQueue_.GetView() : MaterialEvalQueue::View{};
+    MaterialEvalQueue::View glassMirrorV =
+        scene.HasGlassMirror() ? glassMirrorQueue_.GetView() : MaterialEvalQueue::View{};
+    kernels::LaunchEvalStandardClosuresBatch(
+        tileGrid, sceneView, matteV, glossyV, glassMirrorV, closureView.standard,
+        scene.HasSpecial() ? closureView.special.count : nullptr, depth, filmView.bounceCtrl,
+        stream_);
+    if (scene.HasSpecial()) {
+        kernels::LaunchEvalSurfaceClosure(true, tileGrid, sceneView, specialMatQueue_.GetView(),
+                                          closureView, depth, sampleIdx, width, filmView.samplerCfg,
+                                          filmView.bounceCtrl, stream_);
+    }
+    return true;
+}
+
 void WavefrontIntegrator::LaunchCameraRaysForTile(const CameraParams& cam, const GpuCamera& gpuCam,
                                                   const RenderTile& tile, uint32_t sampleIdx,
                                                   const RenderSettings& settings,
@@ -1283,38 +1322,10 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                                                     stream_);
         }
 
-        if (scene.HasProceduralShaders()) {
-            if (scene.HasSpecial()) {
-                kernels::LaunchResolveMixMaterials(
-                    tileGrid, sceneView, specialMatQueue_.GetView(), static_cast<uint32_t>(depth),
-                    sampleIdx, filmView.activeWidth, filmView.samplerCfg, stream_);
-            }
-            ForEachActiveMaterialQueue(scene, [&](MaterialEvalQueue& q) {
-                kernels::LaunchEvalProceduralShaders(tileGrid, sceneView, q.GetView(), stream_);
-            });
-        }
-
-        const bool hasSurfaceQueues =
-            scene.HasMatte() || scene.HasGlossy() || scene.HasGlassMirror() || scene.HasSpecial();
+        const bool hasSurfaceQueues = EvaluateSurfaceClosures(
+            scene, sceneView, static_cast<uint32_t>(depth), sampleIdx, width, filmView, tileGrid);
         if (hasSurfaceQueues) {
             ClosureQueues::View closureView = closureQueues_.GetView();
-            MaterialEvalQueue::View matteV =
-                scene.HasMatte() ? matteQueue_.GetView() : MaterialEvalQueue::View{};
-            MaterialEvalQueue::View glossyV =
-                scene.HasGlossy() ? glossyQueue_.GetView() : MaterialEvalQueue::View{};
-            MaterialEvalQueue::View glassMirrorV =
-                scene.HasGlassMirror() ? glassMirrorQueue_.GetView() : MaterialEvalQueue::View{};
-            kernels::LaunchEvalStandardClosuresBatch(
-                tileGrid, sceneView, matteV, glossyV, glassMirrorV, closureView.standard,
-                scene.HasSpecial() ? closureView.special.count : nullptr,
-                static_cast<uint32_t>(depth), filmView.bounceCtrl, stream_);
-            if (scene.HasSpecial()) {
-                kernels::LaunchEvalSurfaceClosure(
-                    true, tileGrid, sceneView, specialMatQueue_.GetView(), closureView,
-                    static_cast<uint32_t>(depth), sampleIdx, width, filmView.samplerCfg,
-                    filmView.bounceCtrl, stream_);
-            }
-
             kernels::LaunchShadeStandardClosures(
                 settings.enableSpectral, restirGbThisBounce, tileGrid,
                 dStdShadeViews_.Data() + next, static_cast<uint32_t>(depth), sampleIdx,
@@ -1610,6 +1621,13 @@ void WavefrontIntegrator::EnqueueSppmIteration(const SceneResource& scene, const
     EnsureSppmAllocated(framePixels, photonsPerIter, settings.enableSpectral);
     DeviceSceneView sceneView{};
     SetupCommonSidecars(scene, settings, filmPixels, &sceneView);
+    if (scene.HasSpecial()) {
+        closureQueues_.EnsureSpecialAllocated(closureQueues_.standard.capacity);
+        closureQueues_.EnsureLayeredBottomAllocated(closureQueues_.standard.capacity);
+    }
+    if (shadowQueue_.shadowPassTag.IsAllocated()) {
+        shadowQueue_.shadowPassTag.Free();
+    }
 
     if (!sppmStateInitialized_) {
         sppmState_.ResetAsync(stream_);
@@ -1658,23 +1676,22 @@ void WavefrontIntegrator::EnqueueSppmIteration(const SceneResource& scene, const
                                     iterIdx, cur, next, tilePixels, tileGrid, nullptr, false, false,
                                     eyeFilmView, settings);
 
-        if (scene.HasSpecial()) {
-            kernels::LaunchResolveMixMaterials(
-                tileGrid, sceneView, specialMatQueue_.GetView(), static_cast<uint32_t>(depth),
-                iterIdx, eyeFilmView.activeWidth, eyeFilmView.samplerCfg, stream_);
+        if (EvaluateSurfaceClosures(scene, sceneView, static_cast<uint32_t>(depth), iterIdx, width,
+                                    eyeFilmView, tileGrid)) {
+            ClosureQueues::View closureView = closureQueues_.GetView();
+            kernels::LaunchEvalSppmStandardEyePass(
+                settings.enableSpectral, tileGrid, sceneView, closureView.standard,
+                static_cast<uint32_t>(depth), iterIdx, settings.maxDepth,
+                settings.sppmGlossyThreshold, rayQueues_[next].GetView(), shadowQueue_.GetView(),
+                eyeFilmView, sppmVp_.GetView(), stream_);
+            if (scene.HasSpecial()) {
+                kernels::LaunchEvalSppmSpecialEyePass(
+                    settings.enableSpectral, tileGrid, sceneView, closureView,
+                    static_cast<uint32_t>(depth), iterIdx, settings.maxDepth,
+                    settings.sppmGlossyThreshold, rayQueues_[next].GetView(),
+                    shadowQueue_.GetView(), eyeFilmView, sppmVp_.GetView(), stream_);
+            }
         }
-        if (scene.HasProceduralShaders()) {
-            ForEachActiveMaterialQueue(scene, [&](MaterialEvalQueue& q) {
-                kernels::LaunchEvalProceduralShaders(tileGrid, sceneView, q.GetView(), stream_);
-            });
-        }
-
-        ForEachActiveMaterialQueue(scene, [&](MaterialEvalQueue& q) {
-            kernels::LaunchEvalSppmEyePass(
-                tileGrid, sceneView, q.GetView(), static_cast<uint32_t>(depth), iterIdx,
-                settings.maxDepth, settings.sppmGlossyThreshold, rayQueues_[next].GetView(),
-                shadowQueue_.GetView(), eyeFilmView, sppmVp_.GetView(), stream_);
-        });
 
         TraceShadowRaysAsync(scene, sceneView, baseOptixParams, tilePixels, tileGrid, iterIdx,
                              eyeFilmView, nullptr);

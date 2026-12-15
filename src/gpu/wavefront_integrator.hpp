@@ -298,6 +298,9 @@ private:
                                const RenderSettings& settings, const RenderTile& tile,
                                uint32_t startSampleIdx, uint32_t numSamples, int startDepth,
                                int endDepth, bool allowAdaptiveEarlyOut);
+    bool EvaluateSurfaceClosures(const SceneResource& scene, const DeviceSceneView& sceneView,
+                                 uint32_t depth, uint32_t sampleIdx, uint32_t width,
+                                 const FilmBuffer::View& filmView, uint32_t tileGrid);
     void EnqueueTileBounceRange(const SceneResource& scene, const CameraParams& cam,
                                 const RenderSettings& settings, const RenderTile& tile,
                                 uint32_t sampleIdx, int startDepth, int endDepth);

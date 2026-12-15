@@ -570,6 +570,7 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
             "${CMAKE_SOURCE_DIR}/src/lights/physical_sky.cuh"
             "${CMAKE_SOURCE_DIR}/src/lights/physical_sky.hpp"
             "${CMAKE_SOURCE_DIR}/src/materials/bsdf_eval.cuh"
+            "${CMAKE_SOURCE_DIR}/src/materials/closure.cuh"
             "${CMAKE_SOURCE_DIR}/src/materials/hair_bsdf.cuh"
             "${CMAKE_SOURCE_DIR}/src/materials/layered_bsdf.cuh"
             "${CMAKE_SOURCE_DIR}/src/materials/material.cuh"
