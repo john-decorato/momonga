@@ -9722,4 +9722,617 @@ bool TestWaveA3ClosurePathAndSidecarsGpuOracle() {
     return true;
 }
 
+bool TestWaveA5SppmClosureGpuOracle() {
+    using namespace pbrt;
+
+    TEST_ASSERT(OptixBackend::IsAvailable(),
+                "OptiX runtime must be available for Wave A.5 SPPM closure parity");
+
+    struct MaskMetrics {
+        uint32_t count = 0u;
+        uint32_t interior = 0u;
+        double meanLum = 0.0;
+        double refMeanLum = 0.0;
+        Vec3f meanAlb{0.0f};
+        float rgbRmse = 0.0f;
+        float lapRms = 0.0f;
+        float refLapRms = 0.0f;
+        float peakLum = 0.0f;
+    };
+
+    auto computeMask = [](const std::vector<float>& img, const std::vector<float>& ref,
+                          const std::vector<uint32_t>& objIds, uint32_t targetId, uint32_t w,
+                          uint32_t h, const std::vector<float>* alb = nullptr) -> MaskMetrics {
+        MaskMetrics m{};
+        double sum = 0.0;
+        double refSum = 0.0;
+        double sqDiff = 0.0;
+        double lapSq = 0.0;
+        double refLapSq = 0.0;
+        double albR = 0.0;
+        double albG = 0.0;
+        double albB = 0.0;
+        auto lumAt = [](const std::vector<float>& buf, size_t idx) -> double {
+            const size_t k = idx * 3u;
+            return static_cast<double>(Luminance(Vec3f(buf[k], buf[k + 1u], buf[k + 2u])));
+        };
+        for (uint32_t y = 1u; y + 1u < h; ++y) {
+            for (uint32_t x = 1u; x + 1u < w; ++x) {
+                const size_t pIdx = static_cast<size_t>(y) * w + x;
+                if (objIds[pIdx] != targetId) continue;
+                ++m.count;
+                const double l = lumAt(img, pIdx);
+                sum += l;
+                if (static_cast<float>(l) > m.peakLum) m.peakLum = static_cast<float>(l);
+                if (!ref.empty()) {
+                    refSum += lumAt(ref, pIdx);
+                    for (size_t ch = 0u; ch < 3u; ++ch) {
+                        const double d = static_cast<double>(img[pIdx * 3u + ch]) -
+                                         static_cast<double>(ref[pIdx * 3u + ch]);
+                        sqDiff += d * d;
+                    }
+                }
+                if (alb != nullptr) {
+                    albR += static_cast<double>((*alb)[pIdx * 3u + 0u]);
+                    albG += static_cast<double>((*alb)[pIdx * 3u + 1u]);
+                    albB += static_cast<double>((*alb)[pIdx * 3u + 2u]);
+                }
+                if (objIds[pIdx - 1u] == targetId && objIds[pIdx + 1u] == targetId &&
+                    objIds[pIdx - w] == targetId && objIds[pIdx + w] == targetId) {
+                    const double dImg = l - 0.25 * (lumAt(img, pIdx - 1u) + lumAt(img, pIdx + 1u) +
+                                                    lumAt(img, pIdx - w) + lumAt(img, pIdx + w));
+                    lapSq += dImg * dImg;
+                    if (!ref.empty()) {
+                        const double dRef = lumAt(ref, pIdx) -
+                                            0.25 * (lumAt(ref, pIdx - 1u) + lumAt(ref, pIdx + 1u) +
+                                                    lumAt(ref, pIdx - w) + lumAt(ref, pIdx + w));
+                        refLapSq += dRef * dRef;
+                    }
+                    ++m.interior;
+                }
+            }
+        }
+        if (m.count > 0u) {
+            const double invC = 1.0 / static_cast<double>(m.count);
+            m.meanLum = sum * invC;
+            m.refMeanLum = refSum * invC;
+            m.rgbRmse = static_cast<float>(std::sqrt(sqDiff / static_cast<double>(m.count * 3u)));
+            if (alb != nullptr) {
+                m.meanAlb = Vec3f(static_cast<float>(albR * invC), static_cast<float>(albG * invC),
+                                  static_cast<float>(albB * invC));
+            }
+        }
+        if (m.interior > 0u) {
+            const double invI = 1.0 / static_cast<double>(m.interior);
+            m.lapRms = static_cast<float>(std::sqrt(lapSq * invI));
+            m.refLapRms = static_cast<float>(std::sqrt(refLapSq * invI));
+        }
+        return m;
+    };
+
+    struct RenderOut {
+        std::vector<float> color;
+        std::vector<float> indirect;
+        std::vector<float> albedo;
+        std::vector<uint32_t> objectId;
+        float meanLum = 0.0f;
+        bool valid = false;
+    };
+
+    auto runRender = [](WavefrontIntegrator* integ, const SceneResource& res,
+                        const CameraParams& cam, const RenderSettings& settings, uint32_t spp,
+                        bool wantExtras) -> RenderOut {
+        RenderOut out{};
+        integ->ResetFilm();
+        integ->RenderSamples(res, cam, settings, spp);
+        integ->ResolveAOVs();
+        out.color = integ->Film().linearColor.DownloadVector();
+        out.valid = AllFiniteBuffer(out.color);
+        if (!out.valid) return out;
+        out.meanLum = MeanImageLuminance(out.color);
+        if (wantExtras) {
+            out.indirect = integ->Film().linearIndirect.DownloadVector();
+            out.albedo = integ->Film().linearAlbedo.DownloadVector();
+            out.objectId = integ->Film().objectId.DownloadVector();
+            out.valid = AllFiniteBuffer(out.indirect) && AllFiniteBuffer(out.albedo);
+        }
+        return out;
+    };
+
+    auto relDiff = [](double a, double b) -> float {
+        return static_cast<float>(std::fabs(a - b) / std::max(1e-4, std::fabs(b)));
+    };
+
+    // -----------------------------------------------------------------------
+    // Part A: kMaterials kPlastic (roughness=0.16) coat-speckle reduction (momonga-7t9)
+    // -----------------------------------------------------------------------
+    MaskMetrics plSplitCw{};
+    MaskMetrics plUnsplitCw{};
+    MaskMetrics plSplitOx{};
+    MaskMetrics plSplitSpecCw{};
+    MaskMetrics plSplitSpecOx{};
+    float partAOxRel = 0.0f;
+    float partASpecOxRel = 0.0f;
+    {
+        SceneData matSc = CreateBuiltinScene(BuiltinSceneId::kMaterials);
+        const CameraParams& cam = matSc.ActiveCamera();
+        uint32_t plasticObjId = 0u;
+        Vec3f plasticAlbedo(0.0f);
+        for (size_t mi = 0u; mi < matSc.materials.size(); ++mi) {
+            if (static_cast<MaterialType>(matSc.materials[mi].type) == MaterialType::kPlastic) {
+                plasticObjId = static_cast<uint32_t>(mi) + 1u;
+                plasticAlbedo = matSc.materials[mi].albedo;
+                break;
+            }
+        }
+        TEST_ASSERT(plasticObjId != 0u, "kMaterials scene must contain a kPlastic sphere");
+
+        SceneResource resCw;
+        resCw.Build(matSc, 0u, "", RayTraceBackend::kCWBVH8);
+        SceneResource resOx;
+        resOx.Build(matSc, 0u, "", RayTraceBackend::kOptiX);
+        TEST_ASSERT(resOx.UsingOptix(), "Part A OptiX backend must be active");
+
+        const uint32_t wA = 64u;
+        const uint32_t hA = 64u;
+        WavefrontIntegrator integ;
+        integ.Initialize(wA, hA);
+
+        RenderSettings ptRgb{};
+        ptRgb.integrator = IntegratorType::kPath;
+        ptRgb.maxDepth = 8;
+        ptRgb.pixelFilter = PixelFilterType::kBox;
+        ptRgb.filterRadius = 0.5f;
+
+        RenderSettings sppmSplit = ptRgb;
+        sppmSplit.integrator = IntegratorType::kSppm;
+        sppmSplit.sppmPhotonsPerIter = 24576u;
+        sppmSplit.sppmInitialRadius = 0.12f;
+        TEST_ASSERT(sppmSplit.sppmGlossyThreshold >= 0.25f,
+                    "Default SPPM glossy threshold must stay >= 0.25 to split kPlastic coat");
+        sppmSplit.sppmGlossyThreshold = 0.25f;
+
+        RenderSettings sppmUnsplit = sppmSplit;
+        sppmUnsplit.sppmGlossyThreshold = 0.05f;
+
+        RenderSettings ptSpec = ptRgb;
+        ptSpec.enableSpectral = true;
+        RenderSettings sppmSplitSpec = sppmSplit;
+        sppmSplitSpec.enableSpectral = true;
+
+        RenderOut ptOut = runRender(&integ, resCw, cam, ptRgb, 16u, true);
+        RenderOut splitCwOut = runRender(&integ, resCw, cam, sppmSplit, 8u, false);
+        RenderOut unsplitCwOut = runRender(&integ, resCw, cam, sppmUnsplit, 8u, false);
+        RenderOut splitOxOut = runRender(&integ, resOx, cam, sppmSplit, 8u, false);
+
+        RenderOut ptSpecOut = runRender(&integ, resCw, cam, ptSpec, 16u, false);
+        RenderOut splitSpecCwOut = runRender(&integ, resCw, cam, sppmSplitSpec, 8u, false);
+        RenderOut splitSpecOxOut = runRender(&integ, resOx, cam, sppmSplitSpec, 8u, false);
+
+        TEST_ASSERT(ptOut.valid && splitCwOut.valid && unsplitCwOut.valid && splitOxOut.valid &&
+                        ptSpecOut.valid && splitSpecCwOut.valid && splitSpecOxOut.valid,
+                    "Part A kMaterials renders produced non-finite values");
+        TEST_ASSERT(ptOut.meanLum > 0.05f && splitCwOut.meanLum > 0.05f &&
+                        splitSpecCwOut.meanLum > 0.05f,
+                    "Part A kMaterials render unexpectedly dark");
+
+        plSplitCw = computeMask(splitCwOut.color, ptOut.color, ptOut.objectId, plasticObjId, wA, hA,
+                                &ptOut.albedo);
+        plUnsplitCw =
+            computeMask(unsplitCwOut.color, ptOut.color, ptOut.objectId, plasticObjId, wA, hA);
+        plSplitOx =
+            computeMask(splitOxOut.color, ptOut.color, ptOut.objectId, plasticObjId, wA, hA);
+        plSplitSpecCw = computeMask(splitSpecCwOut.color, ptSpecOut.color, ptOut.objectId,
+                                    plasticObjId, wA, hA);
+        plSplitSpecOx = computeMask(splitSpecOxOut.color, ptSpecOut.color, ptOut.objectId,
+                                    plasticObjId, wA, hA);
+
+        TEST_ASSERT(plSplitCw.count >= 200u && plSplitCw.interior >= 150u,
+                    "Part A blue kPlastic sphere mask unexpectedly small");
+        TEST_ASSERT(MaxComponent(Abs(plSplitCw.meanAlb - plasticAlbedo)) < 0.05f,
+                    "Part A blue kPlastic sphere albedo mismatch");
+        TEST_ASSERT(relDiff(plSplitCw.meanLum, plSplitCw.refMeanLum) < 0.10f &&
+                        relDiff(plSplitSpecCw.meanLum, plSplitSpecCw.refMeanLum) < 0.10f,
+                    "Part A kPlastic SPPM mean luminance must match PT within < 10%");
+        TEST_ASSERT(plSplitCw.lapRms < plUnsplitCw.lapRms * 0.72f &&
+                        plSplitCw.rgbRmse < plUnsplitCw.rgbRmse * 0.90f,
+                    "Part A roughness-split SPPM must reduce coat-speckle lapRms and RMSE vs "
+                    "unsplit SPPM (momonga-7t9)");
+        TEST_ASSERT(plSplitCw.lapRms < 0.09f && plSplitSpecCw.lapRms < 0.09f,
+                    "Part A kPlastic SPPM spatial speckle exceeded bound");
+
+        partAOxRel = relDiff(splitOxOut.meanLum, splitCwOut.meanLum);
+        partASpecOxRel = relDiff(splitSpecOxOut.meanLum, splitSpecCwOut.meanLum);
+        TEST_ASSERT(partAOxRel < 0.02f && partASpecOxRel < 0.02f &&
+                        relDiff(plSplitOx.meanLum, plSplitCw.meanLum) < 0.02f &&
+                        relDiff(plSplitSpecOx.meanLum, plSplitSpecCw.meanLum) < 0.02f,
+                    "Part A kMaterials SPPM CWBVH8 vs OptiX parity failed");
+        TEST_ASSERT(relDiff(plSplitSpecCw.meanLum, plSplitCw.meanLum) < 0.10f,
+                    "Part A kPlastic SPPM RGB vs Spectral parity failed");
+    }
+
+    // -----------------------------------------------------------------------
+    // Part B: Closed-room mixed standard closures (kPrincipled + kTranslucent + kGlass)
+    // -----------------------------------------------------------------------
+    float partBPrinErr = 0.0f;
+    float partBTransGain = 0.0f;
+    float partBCtrGain = 0.0f;
+    float partBOxRel = 0.0f;
+    {
+        SceneData sc{};
+        sc.name = "wave_a5_sppm_mixed_std";
+        sc.enableSky = false;
+
+        uint32_t idWall = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.55f, 0.55f, 0.55f), 0.25f));
+        GpuMaterial mPrin = MakePrincipledMaterial(Vec3f(0.45f, 0.52f, 0.62f), 0.0f, 0.55f);
+        mPrin.clearcoat = 0.85f;
+        mPrin.clearcoatRoughness = 0.08f;
+        mPrin.sheenColor = Vec3f(0.85f, 0.35f, 0.65f);
+        mPrin.sheenRoughness = 0.40f;
+        mPrin.iridescence = 0.75f;
+        mPrin.iridescenceIor = 1.35f;
+        mPrin.iridescenceThicknessNm = 420.0f;
+        GpuMaterialExt extPrin{};
+        InitDefaultMaterialExt(&extPrin);
+        extPrin.coatColor = Vec3f(0.95f, 0.90f, 1.0f);
+        extPrin.coatDarkening = 0.50f;
+        uint32_t idPrin = sc.AddMaterial(mPrin, &extPrin);
+
+        uint32_t idGlass =
+            sc.AddMaterial(MakeGlassMaterial(Vec3f(0.98f, 0.99f, 1.0f), 1.52f, 0.0f));
+        uint32_t idTrans = sc.AddMaterial(
+            MakeTranslucentMaterial(Vec3f(0.02f, 0.02f, 0.02f), Vec3f(0.90f, 0.80f, 0.55f)));
+        uint32_t idEmit = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
+
+        constexpr uint32_t kObjPrinFloor = 10u;
+        constexpr uint32_t kObjPrinBlock = 11u;
+        constexpr uint32_t kObjGlass = 12u;
+        constexpr uint32_t kObjTrans = 13u;
+        constexpr uint32_t kObjWall = 14u;
+
+        // Closed room
+        AddQuadWithObjectId(sc, Point3f(-1.6f, 0.0f, 2.4f), Point3f(1.6f, 0.0f, 2.4f),
+                            Point3f(1.6f, 0.0f, -2.2f), Point3f(-1.6f, 0.0f, -2.2f), idPrin,
+                            kObjPrinFloor);
+        AddQuadWithObjectId(sc, Point3f(-1.6f, 2.2f, -2.2f), Point3f(1.6f, 2.2f, -2.2f),
+                            Point3f(1.6f, 2.2f, 2.4f), Point3f(-1.6f, 2.2f, 2.4f), idWall,
+                            kObjWall);
+        AddQuadWithObjectId(sc, Point3f(-1.6f, 0.0f, -2.2f), Point3f(1.6f, 0.0f, -2.2f),
+                            Point3f(1.6f, 2.2f, -2.2f), Point3f(-1.6f, 2.2f, -2.2f), idWall,
+                            kObjWall);
+        AddQuadWithObjectId(sc, Point3f(1.6f, 0.0f, 2.4f), Point3f(-1.6f, 0.0f, 2.4f),
+                            Point3f(-1.6f, 2.2f, 2.4f), Point3f(1.6f, 2.2f, 2.4f), idWall,
+                            kObjWall);
+        AddQuadWithObjectId(sc, Point3f(-1.6f, 0.0f, 2.4f), Point3f(-1.6f, 0.0f, -2.2f),
+                            Point3f(-1.6f, 2.2f, -2.2f), Point3f(-1.6f, 2.2f, 2.4f), idWall,
+                            kObjWall);
+        AddQuadWithObjectId(sc, Point3f(1.6f, 0.0f, -2.2f), Point3f(1.6f, 0.0f, 2.4f),
+                            Point3f(1.6f, 2.2f, 2.4f), Point3f(1.6f, 2.2f, -2.2f), idWall,
+                            kObjWall);
+
+        // Main ceiling area light (downward -Y)
+        AddQuad(sc, Point3f(-0.75f, 2.18f, -0.35f), Point3f(0.75f, 2.18f, -0.35f),
+                Point3f(0.75f, 2.18f, 0.85f), Point3f(-0.75f, 2.18f, 0.85f), idEmit,
+                Vec3f(14.0f, 13.5f, 13.0f));
+
+        // Left kPrincipled block + glass sphere above floor
+        {
+            const size_t start = sc.mesh.shading.size();
+            AddBox(sc, Point3f(-1.10f, 0.01f, -0.55f), Point3f(-0.30f, 0.45f, 0.15f),
+                   Point3f(-0.70f, 0.01f, -0.20f), 15.0f, idPrin);
+            for (size_t i = start; i < sc.mesh.shading.size(); ++i) {
+                sc.mesh.shading[i].objectId = kObjPrinBlock;
+            }
+        }
+        AddSphereWithObjectId(sc, Point3f(-0.70f, 0.78f, -0.20f), 0.32f, idGlass, kObjGlass, 28,
+                              14);
+
+        // Right thin kTranslucent panel backlit through second refractive glass sphere by point
+        // light
+        AddQuadWithObjectId(sc, Point3f(0.10f, 0.15f, -0.25f), Point3f(1.25f, 0.15f, -0.25f),
+                            Point3f(1.25f, 1.35f, -0.25f), Point3f(0.10f, 1.35f, -0.25f), idTrans,
+                            kObjTrans);
+        AddSphereWithObjectId(sc, Point3f(0.68f, 0.75f, -0.95f), 0.34f, idGlass, kObjGlass, 28, 14);
+        GpuPunctualLight backPt{};
+        backPt.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+        backPt.position = Point3f(0.68f, 0.80f, -1.75f);
+        backPt.colorIntensity = Vec3f(28.0f, 27.0f, 25.0f);
+        sc.punctualLights.push_back(backPt);
+
+        CameraParams cam{};
+        cam.position = Point3f(0.0f, 1.05f, 2.05f);
+        cam.lookAt = Point3f(0.0f, 0.65f, -0.25f);
+        cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        cam.vfovDeg = 46.0f;
+
+        SceneResource resCw;
+        resCw.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+        SceneResource resOx;
+        resOx.Build(sc, 0u, "", RayTraceBackend::kOptiX);
+        TEST_ASSERT(resOx.UsingOptix(), "Part B OptiX backend must be active");
+
+        const uint32_t wB = 48u;
+        const uint32_t hB = 48u;
+        WavefrontIntegrator integ;
+        integ.Initialize(wB, hB);
+
+        RenderSettings ptRgb{};
+        ptRgb.integrator = IntegratorType::kPath;
+        ptRgb.maxDepth = 8;
+        ptRgb.pixelFilter = PixelFilterType::kBox;
+        ptRgb.filterRadius = 0.5f;
+
+        RenderSettings sppmRgb = ptRgb;
+        sppmRgb.integrator = IntegratorType::kSppm;
+        sppmRgb.sppmPhotonsPerIter = 24576u;
+        sppmRgb.sppmInitialRadius = 0.06f;
+
+        RenderSettings ptSpec = ptRgb;
+        ptSpec.enableSpectral = true;
+        RenderSettings sppmSpec = sppmRgb;
+        sppmSpec.enableSpectral = true;
+
+        RenderOut ptOut = runRender(&integ, resCw, cam, ptRgb, 12u, true);
+        RenderOut sppmCwOut = runRender(&integ, resCw, cam, sppmRgb, 8u, true);
+        RenderOut sppmOxOut = runRender(&integ, resOx, cam, sppmRgb, 8u, false);
+        RenderOut ptSpecOut = runRender(&integ, resCw, cam, ptSpec, 12u, false);
+        RenderOut sppmSpecCwOut = runRender(&integ, resCw, cam, sppmSpec, 8u, true);
+        RenderOut sppmSpecOxOut = runRender(&integ, resOx, cam, sppmSpec, 8u, false);
+
+        TEST_ASSERT(ptOut.valid && sppmCwOut.valid && sppmOxOut.valid && ptSpecOut.valid &&
+                        sppmSpecCwOut.valid && sppmSpecOxOut.valid,
+                    "Part B renders produced non-finite values");
+
+        MaskMetrics prinBlkCw =
+            computeMask(sppmCwOut.color, ptOut.color, ptOut.objectId, kObjPrinBlock, wB, hB);
+        MaskMetrics prinBlkOx =
+            computeMask(sppmOxOut.color, ptOut.color, ptOut.objectId, kObjPrinBlock, wB, hB);
+        MaskMetrics prinBlkSpecCw = computeMask(sppmSpecCwOut.color, ptSpecOut.color,
+                                                ptOut.objectId, kObjPrinBlock, wB, hB);
+        MaskMetrics prinBlkSpecOx = computeMask(sppmSpecOxOut.color, ptSpecOut.color,
+                                                ptOut.objectId, kObjPrinBlock, wB, hB);
+
+        MaskMetrics prinFlrCw =
+            computeMask(sppmCwOut.color, ptOut.color, ptOut.objectId, kObjPrinFloor, wB, hB);
+        MaskMetrics prinFlrIndCw =
+            computeMask(sppmCwOut.indirect, {}, ptOut.objectId, kObjPrinFloor, wB, hB);
+        MaskMetrics prinFlrOx =
+            computeMask(sppmOxOut.color, ptOut.color, ptOut.objectId, kObjPrinFloor, wB, hB);
+        MaskMetrics prinFlrSpecCw = computeMask(sppmSpecCwOut.color, ptSpecOut.color,
+                                                ptOut.objectId, kObjPrinFloor, wB, hB);
+        MaskMetrics prinFlrSpecOx = computeMask(sppmSpecOxOut.color, ptSpecOut.color,
+                                                ptOut.objectId, kObjPrinFloor, wB, hB);
+
+        MaskMetrics transPt = computeMask(ptOut.color, {}, ptOut.objectId, kObjTrans, wB, hB);
+        MaskMetrics transCw =
+            computeMask(sppmCwOut.color, ptOut.color, ptOut.objectId, kObjTrans, wB, hB);
+        MaskMetrics transIndCw =
+            computeMask(sppmCwOut.indirect, {}, ptOut.objectId, kObjTrans, wB, hB);
+        MaskMetrics transOx =
+            computeMask(sppmOxOut.color, ptOut.color, ptOut.objectId, kObjTrans, wB, hB);
+        MaskMetrics transSpecCw =
+            computeMask(sppmSpecCwOut.color, ptSpecOut.color, ptOut.objectId, kObjTrans, wB, hB);
+        MaskMetrics transSpecIndCw =
+            computeMask(sppmSpecCwOut.indirect, {}, ptOut.objectId, kObjTrans, wB, hB);
+        MaskMetrics transSpecOx =
+            computeMask(sppmSpecOxOut.color, ptSpecOut.color, ptOut.objectId, kObjTrans, wB, hB);
+
+        TEST_ASSERT(prinBlkCw.count >= 150u && prinFlrCw.count >= 250u && transCw.count >= 250u,
+                    "Part B object masks unexpectedly small");
+        TEST_ASSERT(prinFlrIndCw.meanLum > 0.10,
+                    "Part B kPrincipled floor SPPM indirect photon contribution missing");
+
+        partBPrinErr = std::max(relDiff(prinBlkCw.meanLum, prinBlkCw.refMeanLum),
+                                relDiff(prinFlrCw.meanLum, prinFlrCw.refMeanLum));
+        float partBPrinSpecErr = std::max(relDiff(prinBlkSpecCw.meanLum, prinBlkSpecCw.refMeanLum),
+                                          relDiff(prinFlrSpecCw.meanLum, prinFlrSpecCw.refMeanLum));
+        TEST_ASSERT(
+            partBPrinErr < 0.15f && partBPrinSpecErr < 0.15f,
+            "Part B kPrincipled (coat+sheen+iridescence) SPPM vs PT luminosity parity failed");
+
+        const Point3f backCausticPt(0.68f, 0.72f, -0.25f);
+        const float ptCtrLum =
+            Luminance(SampleProjectedWorldRgb(ptOut.color, wB, hB, cam, backCausticPt, 2));
+        const float sppmCtrLum =
+            Luminance(SampleProjectedWorldRgb(sppmCwOut.color, wB, hB, cam, backCausticPt, 2));
+        const float sppmIndCtrLum =
+            Luminance(SampleProjectedWorldRgb(sppmCwOut.indirect, wB, hB, cam, backCausticPt, 2));
+        const float ptSpecCtrLum =
+            Luminance(SampleProjectedWorldRgb(ptSpecOut.color, wB, hB, cam, backCausticPt, 2));
+        const float sppmSpecCtrLum =
+            Luminance(SampleProjectedWorldRgb(sppmSpecCwOut.color, wB, hB, cam, backCausticPt, 2));
+        const float sppmSpecIndCtrLum = Luminance(
+            SampleProjectedWorldRgb(sppmSpecCwOut.indirect, wB, hB, cam, backCausticPt, 2));
+
+        partBTransGain = static_cast<float>(transCw.meanLum / std::max(1e-4, transCw.refMeanLum));
+        partBCtrGain = sppmCtrLum / std::max(1e-4f, ptCtrLum);
+        TEST_ASSERT(transIndCw.meanLum > 3.5 && transSpecIndCw.meanLum > 3.5,
+                    "Part B kTranslucent back-side SPPM indirect splats unexpectedly weak");
+        TEST_ASSERT(
+            partBTransGain > 1.5f && transCw.peakLum > transPt.peakLum * 10.0f &&
+                partBCtrGain > 6.0f && sppmIndCtrLum > ptCtrLum * 6.0f &&
+                sppmSpecCtrLum > ptSpecCtrLum * 6.0f && sppmSpecIndCtrLum > ptSpecCtrLum * 6.0f,
+            "Part B kTranslucent failed to accumulate transmitted back-side caustic splats");
+
+        partBOxRel = std::max(relDiff(sppmOxOut.meanLum, sppmCwOut.meanLum),
+                              relDiff(sppmSpecOxOut.meanLum, sppmSpecCwOut.meanLum));
+        TEST_ASSERT(partBOxRel < 0.02f && relDiff(prinBlkOx.meanLum, prinBlkCw.meanLum) < 0.02f &&
+                        relDiff(prinFlrOx.meanLum, prinFlrCw.meanLum) < 0.02f &&
+                        relDiff(transOx.meanLum, transCw.meanLum) < 0.02f &&
+                        relDiff(prinBlkSpecOx.meanLum, prinBlkSpecCw.meanLum) < 0.02f &&
+                        relDiff(prinFlrSpecOx.meanLum, prinFlrSpecCw.meanLum) < 0.02f &&
+                        relDiff(transSpecOx.meanLum, transSpecCw.meanLum) < 0.02f,
+                    "Part B CWBVH8 vs OptiX parity failed");
+        TEST_ASSERT(relDiff(sppmSpecCwOut.meanLum, sppmCwOut.meanLum) < 0.08f &&
+                        relDiff(prinBlkSpecCw.meanLum, prinBlkCw.meanLum) < 0.10f &&
+                        relDiff(prinFlrSpecCw.meanLum, prinFlrCw.meanLum) < 0.10f &&
+                        relDiff(transSpecCw.meanLum, transCw.meanLum) < 0.08f,
+                    "Part B RGB vs Spectral parity failed");
+    }
+
+    // -----------------------------------------------------------------------
+    // Part C: Special closures in SPPM (kSubsurface, kHair, kLayered)
+    // -----------------------------------------------------------------------
+    float partCMaxPtRel = 0.0f;
+    float partCMaxOxRel = 0.0f;
+    float partCMaxSpecRel = 0.0f;
+    {
+        SceneData sc{};
+        sc.name = "wave_a5_sppm_special";
+        sc.enableSky = false;
+
+        uint32_t idWall = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.55f, 0.55f, 0.55f), 0.25f));
+        uint32_t idEmit = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
+        uint32_t idSss = sc.AddMaterial(MakeSubsurfaceMaterial(
+            Vec3f(0.85f, 0.42f, 0.32f), Vec3f(0.015f, 0.010f, 0.008f), 1.35f, 0.0f));
+        uint32_t idHair = sc.AddMaterial(MakeHairMaterial(0.32f, 0.45f, 0.25f, 0.28f, 1.55f));
+        uint32_t idLayBot =
+            sc.AddMaterial(MakePlasticMaterial(Vec3f(0.22f, 0.65f, 0.42f), Vec3f(0.6f), 0.28f));
+        uint32_t idLayered = sc.AddMaterial(MakeLayeredMaterial(idLayBot, 1.5f, 0.08f, 0.05f));
+
+        const uint32_t kObjSss = idSss + 1u;
+        const uint32_t kObjHair = idHair + 1u;
+        const uint32_t kObjLayered = idLayered + 1u;
+        constexpr uint32_t kObjWall = 100u;
+
+        // Studio box
+        AddQuadWithObjectId(sc, Point3f(-2.0f, 0.0f, 2.8f), Point3f(2.0f, 0.0f, 2.8f),
+                            Point3f(2.0f, 0.0f, -1.6f), Point3f(-2.0f, 0.0f, -1.6f), idWall,
+                            kObjWall);
+        AddQuadWithObjectId(sc, Point3f(-2.0f, 2.2f, -1.6f), Point3f(2.0f, 2.2f, -1.6f),
+                            Point3f(2.0f, 2.2f, 2.8f), Point3f(-2.0f, 2.2f, 2.8f), idWall,
+                            kObjWall);
+        AddQuadWithObjectId(sc, Point3f(-2.0f, 0.0f, -1.6f), Point3f(2.0f, 0.0f, -1.6f),
+                            Point3f(2.0f, 2.2f, -1.6f), Point3f(-2.0f, 2.2f, -1.6f), idWall,
+                            kObjWall);
+        AddQuadWithObjectId(sc, Point3f(2.0f, 0.0f, 2.8f), Point3f(-2.0f, 0.0f, 2.8f),
+                            Point3f(-2.0f, 2.2f, 2.8f), Point3f(2.0f, 2.2f, 2.8f), idWall,
+                            kObjWall);
+        AddQuadWithObjectId(sc, Point3f(-2.0f, 0.0f, 2.8f), Point3f(-2.0f, 0.0f, -1.6f),
+                            Point3f(-2.0f, 2.2f, -1.6f), Point3f(-2.0f, 2.2f, 2.8f), idWall,
+                            kObjWall);
+        AddQuadWithObjectId(sc, Point3f(2.0f, 0.0f, -1.6f), Point3f(2.0f, 0.0f, 2.8f),
+                            Point3f(2.0f, 2.2f, 2.8f), Point3f(2.0f, 2.2f, -1.6f), idWall,
+                            kObjWall);
+
+        // Broad overhead area light (downward -Y)
+        AddQuad(sc, Point3f(-1.3f, 2.18f, -0.6f), Point3f(1.3f, 2.18f, -0.6f),
+                Point3f(1.3f, 2.18f, 1.4f), Point3f(-1.3f, 2.18f, 1.4f), idEmit,
+                Vec3f(9.0f, 8.8f, 8.5f));
+
+        // Left: kSubsurface sphere
+        AddSphereWithObjectId(sc, Point3f(-0.85f, 0.42f, 0.0f), 0.38f, idSss, kObjSss, 32, 16);
+
+        // Center: kHair curve bundle
+        for (int k = 0; k < 12; ++k) {
+            float t = static_cast<float>(k) / 11.0f;
+            float x = -0.28f + t * 0.56f;
+            float bend = (t - 0.5f) * 0.16f;
+            GpuCurve c{};
+            c.p0 = Point3f(x, 0.05f, 0.04f);
+            c.w0 = 0.050f;
+            c.p1 = Point3f(x + bend * 0.5f, 0.35f, 0.10f);
+            c.w1 = 0.040f;
+            c.p2 = Point3f(x + bend * 0.9f, 0.65f, -0.04f);
+            c.matId = idHair;
+            c.p3 = Point3f(x + bend * 1.1f, 0.95f, 0.04f);
+            c.flags = PackCurveFlags(CurveBasis::kBezier, CurveType::kCylinder);
+            sc.curves.push_back(c);
+        }
+
+        // Right: kLayered sphere (clearcoat over diffuse bottom)
+        AddSphereWithObjectId(sc, Point3f(0.85f, 0.42f, 0.0f), 0.38f, idLayered, kObjLayered, 32,
+                              16);
+
+        CameraParams cam{};
+        cam.position = Point3f(0.0f, 0.80f, 2.45f);
+        cam.lookAt = Point3f(0.0f, 0.50f, 0.0f);
+        cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+        cam.vfovDeg = 46.0f;
+
+        SceneResource resCw;
+        resCw.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+        SceneResource resOx;
+        resOx.Build(sc, 0u, "", RayTraceBackend::kOptiX);
+        TEST_ASSERT(resOx.UsingOptix(), "Part C OptiX backend must be active");
+
+        const uint32_t wC = 48u;
+        const uint32_t hC = 48u;
+        WavefrontIntegrator integ;
+        integ.Initialize(wC, hC);
+
+        RenderSettings ptRgb{};
+        ptRgb.integrator = IntegratorType::kPath;
+        ptRgb.maxDepth = 8;
+        ptRgb.pixelFilter = PixelFilterType::kBox;
+        ptRgb.filterRadius = 0.5f;
+
+        RenderSettings sppmRgb = ptRgb;
+        sppmRgb.integrator = IntegratorType::kSppm;
+        sppmRgb.sppmPhotonsPerIter = 16384u;
+        sppmRgb.sppmInitialRadius = 0.06f;
+
+        RenderSettings ptSpec = ptRgb;
+        ptSpec.enableSpectral = true;
+        RenderSettings sppmSpec = sppmRgb;
+        sppmSpec.enableSpectral = true;
+
+        RenderOut ptOut = runRender(&integ, resCw, cam, ptRgb, 12u, true);
+        RenderOut sppmCwOut = runRender(&integ, resCw, cam, sppmRgb, 8u, true);
+        RenderOut sppmOxOut = runRender(&integ, resOx, cam, sppmRgb, 8u, false);
+        RenderOut ptSpecOut = runRender(&integ, resCw, cam, ptSpec, 12u, false);
+        RenderOut sppmSpecCwOut = runRender(&integ, resCw, cam, sppmSpec, 8u, false);
+        RenderOut sppmSpecOxOut = runRender(&integ, resOx, cam, sppmSpec, 8u, false);
+
+        TEST_ASSERT(ptOut.valid && sppmCwOut.valid && sppmOxOut.valid && ptSpecOut.valid &&
+                        sppmSpecCwOut.valid && sppmSpecOxOut.valid,
+                    "Part C special closure renders produced non-finite values");
+        TEST_ASSERT(relDiff(sppmOxOut.meanLum, sppmCwOut.meanLum) < 0.02f &&
+                        relDiff(sppmSpecOxOut.meanLum, sppmSpecCwOut.meanLum) < 0.02f,
+                    "Part C whole-image CWBVH8 vs OptiX parity failed");
+
+        const uint32_t specialObjs[3] = {kObjSss, kObjHair, kObjLayered};
+        for (uint32_t objId : specialObjs) {
+            MaskMetrics mCw =
+                computeMask(sppmCwOut.color, ptOut.color, ptOut.objectId, objId, wC, hC);
+            MaskMetrics mInd = computeMask(sppmCwOut.indirect, {}, ptOut.objectId, objId, wC, hC);
+            MaskMetrics mOx =
+                computeMask(sppmOxOut.color, ptOut.color, ptOut.objectId, objId, wC, hC);
+            MaskMetrics mSpecCw =
+                computeMask(sppmSpecCwOut.color, ptSpecOut.color, ptOut.objectId, objId, wC, hC);
+            MaskMetrics mSpecOx =
+                computeMask(sppmSpecOxOut.color, ptSpecOut.color, ptOut.objectId, objId, wC, hC);
+
+            const float ptRelRgb = relDiff(mCw.meanLum, mCw.refMeanLum);
+            const float ptRelSpec = relDiff(mSpecCw.meanLum, mSpecCw.refMeanLum);
+            const float oxRelRgb = relDiff(mOx.meanLum, mCw.meanLum);
+            const float oxRelSpec = relDiff(mSpecOx.meanLum, mSpecCw.meanLum);
+            const float specRel = relDiff(mSpecCw.meanLum, mCw.meanLum);
+
+            partCMaxPtRel = std::max({partCMaxPtRel, ptRelRgb, ptRelSpec});
+            partCMaxOxRel = std::max({partCMaxOxRel, oxRelRgb, oxRelSpec});
+            partCMaxSpecRel = std::max(partCMaxSpecRel, specRel);
+
+            TEST_ASSERT(mCw.count >= 100u && mCw.meanLum > 0.25 && mSpecCw.meanLum > 0.25 &&
+                            mInd.meanLum > 0.04,
+                        "Part C special closure mask missing or dark");
+            TEST_ASSERT(ptRelRgb < 0.12f && ptRelSpec < 0.12f,
+                        "Part C special closure SPPM vs PT mean luminance parity failed");
+            TEST_ASSERT(oxRelRgb < 0.03f && oxRelSpec < 0.03f,
+                        "Part C special closure CWBVH8 vs OptiX parity failed");
+            TEST_ASSERT(specRel < 0.08f, "Part C special closure RGB vs Spectral parity failed");
+        }
+    }
+
+    std::printf("[PASS] TestWaveA5SppmClosureGpuOracle "
+                "(partA[split=%.4f unsplit=%.4f lap=%.4f->%.4f ox=%.2f%%/%.2f%%] "
+                "partB[prinErr=%.2f%% transGain=%.2fx ctrGain=%.1fx ox=%.2f%%] "
+                "partC[maxPtErr=%.2f%% maxOx=%.2f%% maxSpec=%.2f%%])\n",
+                plSplitCw.meanLum, plUnsplitCw.meanLum, plUnsplitCw.lapRms, plSplitCw.lapRms,
+                partAOxRel * 100.0f, partASpecOxRel * 100.0f, partBPrinErr * 100.0f, partBTransGain,
+                partBCtrGain, partBOxRel * 100.0f, partCMaxPtRel * 100.0f, partCMaxOxRel * 100.0f,
+                partCMaxSpecRel * 100.0f);
+    return true;
+}
+
 } // namespace pbrt_tests

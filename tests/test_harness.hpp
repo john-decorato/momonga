@@ -303,5 +303,6 @@ bool TestP43CliFlagsAndAovRenderOracle();
 bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle();
 bool TestWaveA2ClosureStage1GpuOracle();
 bool TestWaveA3ClosurePathAndSidecarsGpuOracle();
+bool TestWaveA5SppmClosureGpuOracle();
 
 } // namespace pbrt_tests
