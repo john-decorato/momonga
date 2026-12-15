@@ -343,5 +343,39 @@ void LaunchTonemapRGBA16(FilmBuffer::View film, ushort4* outRgba16, uint32_t out
 void LaunchTonemapTile(FilmBuffer::View film, uchar4* outRgba, RenderTile tile,
                        const GpuPostProcessParams& pp, const float* bloomRgb, cudaStream_t stream);
 
+// ---------------------------------------------------------------------------
+// Headless Single-Pixel Path Probe Launchers (wavefront_trace.cu / wavefront_closure.cu)
+// ---------------------------------------------------------------------------
+void LaunchSaveRestoreProbeFilmPixel(FilmBuffer::View film, uint32_t pix,
+                                     GpuProbeSavedFilmPixel* saved, bool save, cudaStream_t stream);
+
+void LaunchProbeSingleRayHitCWBVH(bool twoLevel, bool useProcOpacity, DeviceSceneView scene,
+                                  RayQueue::View rays, uint32_t depth, uint32_t sampleIdx,
+                                  uint32_t* gOverflowBase, uint32_t* gOverflowMaskTMin,
+                                  uint32_t* gOverflowCount, SppmPhotonHit* outHit,
+                                  cudaStream_t stream);
+
+void LaunchCaptureProbePreTrace(RayQueue::View rays, FilmBuffer::View film, uint32_t pix,
+                                uint32_t bounce, GpuPixelProbeBounce* outBounce,
+                                GpuProbeScratch* scratch, cudaStream_t stream);
+
+void LaunchCaptureProbePostHit(bool twoLevel, DeviceSceneView scene, const SppmPhotonHit* rawHit,
+                               MissQueue::View missQ, HitAreaLightQueue::View lightQ,
+                               MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
+                               MaterialEvalQueue::View glassMirrorQ,
+                               MaterialEvalQueue::View specialMatQ,
+                               VolumeScatterQueue::View volScatterQ, GpuPixelProbeBounce* outBounce,
+                               const GpuProbeScratch* scratch, cudaStream_t stream);
+
+void LaunchCaptureProbePostClosure(DeviceSceneView scene, ClosureQueues::View closures,
+                                   GpuPixelProbeBounce* outBounce, const GpuProbeScratch* scratch,
+                                   cudaStream_t stream);
+
+void LaunchCaptureProbePostShade(RayQueue::View nextRays, FilmBuffer::View film, uint32_t pix,
+                                 int maxDepth, int volumeMaxDepth, uint32_t bounce,
+                                 uint32_t maxRecordBounces, GpuPixelProbeBounce* outBounce,
+                                 const GpuProbeScratch* scratch, uint32_t* outContinueFlag,
+                                 cudaStream_t stream);
+
 } // namespace kernels
 } // namespace pbrt

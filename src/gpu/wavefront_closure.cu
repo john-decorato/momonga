@@ -1,5 +1,6 @@
 #include "gpu/wavefront_closure.cuh"
 
+#include "gpu/pixel_probe.cuh"
 #include "gpu/wavefront_common.cuh"
 #include "gpu/wavefront_hit_shade.cuh"
 #include "materials/closure.cuh"
@@ -620,6 +621,68 @@ void LaunchEvalStandardClosuresBatch(uint32_t grid, DeviceSceneView scene,
                                      uint32_t depth, uint32_t bounceCtrl, cudaStream_t stream) {
     EvalStandardClosuresBatchKernel<<<grid, kBlockSize, 0, stream>>>(
         scene, matteQ, glossyQ, glassMirrorQ, outStandard, outSpecialCount, depth, bounceCtrl);
+    CUDA_CHECK_LAST();
+}
+
+__global__ __launch_bounds__(1,
+                             1) void CaptureProbePostClosureKernel(DeviceSceneView scene,
+                                                                   ClosureQueues::View closures,
+                                                                   GpuPixelProbeBounce* outBounce,
+                                                                   const GpuProbeScratch* scratch) {
+    if (outBounce == nullptr || scratch == nullptr || scratch->hasRay == 0u) return;
+    if ((outBounce->stageFlags & kProbeStageSurfaceQueue) == 0u) return;
+
+    const bool hasStd =
+        (closures.standard.count != nullptr && closures.standard.count[kClosureCounterTotal] > 0u);
+    const bool hasSpec =
+        (closures.special.count != nullptr && closures.special.count[kClosureCounterTotal] > 0u);
+    if (!hasStd && !hasSpec) return;
+
+    const ClosureQueue::View q = hasStd ? closures.standard : closures.special;
+    Normal3f ng = DecodeOctNormal(q.ngOct[0]);
+    Normal3f ns = DecodeOctNormal(q.nsOct[0]);
+    Vec3f wo = DecodeOctUnit(q.woOct[0]);
+    uint4 h0 = LoadClosureHeader0(q, 0u);
+    uint32_t cFlags = h0.x;
+    uint32_t matId = h0.y;
+
+    outBounce->geoNormalX = ng.x;
+    outBounce->geoNormalY = ng.y;
+    outBounce->geoNormalZ = ng.z;
+    outBounce->shadingNormalX = ns.x;
+    outBounce->shadingNormalY = ns.y;
+    outBounce->shadingNormalZ = ns.z;
+    outBounce->recMaterialId = static_cast<int32_t>(matId);
+    if (scene.materials != nullptr) {
+        outBounce->recMaterialCategory =
+            static_cast<uint32_t>(ProbeCategoryFromMaterial(scene.materials[matId].category));
+    }
+
+    if ((cFlags & kClosureFlagUnlit) != 0u) {
+        outBounce->stageFlags |= kProbeStageUnlit;
+    }
+    if ((cFlags & kClosureFlagHoldout) != 0u) {
+        outBounce->stageFlags |= kProbeStageHoldout;
+    }
+    if ((cFlags & kClosureFlagShadowCatcher) != 0u) {
+        outBounce->stageFlags |= kProbeStageShadowCatcher;
+    }
+    if ((cFlags & kClosureFlagSingleSided) != 0u && Dot(wo, ng) <= 0.0f) {
+        outBounce->stageFlags |= kProbeStageBackfaceCulled;
+    }
+    if ((cFlags & kClosureFlagSubsurface) != 0u) {
+        outBounce->stageFlags |= kProbeStageSubsurface;
+    }
+    if ((cFlags & kClosureFlagInterface) != 0u) {
+        outBounce->stageFlags |= kProbeStageInterface;
+    }
+}
+
+void LaunchCaptureProbePostClosure(DeviceSceneView scene, ClosureQueues::View closures,
+                                   GpuPixelProbeBounce* outBounce, const GpuProbeScratch* scratch,
+                                   cudaStream_t stream) {
+    if (outBounce == nullptr || scratch == nullptr) return;
+    CaptureProbePostClosureKernel<<<1, 1, 0, stream>>>(scene, closures, outBounce, scratch);
     CUDA_CHECK_LAST();
 }
 

@@ -5,6 +5,7 @@
 #include "core/math.cuh"
 #include "denoise/denoiser.hpp"
 #include "display/image_io.hpp"
+#include "display/introspection.hpp"
 #include "gpu/wavefront_integrator.hpp"
 #include "lights/light_bvh.cuh"
 #include "scene/builtin_scenes.hpp"
@@ -110,6 +111,7 @@ struct LaunchOptions {
     ExrWriteOptions exrOptions{};
     bool png16 = false;
     int jpegQuality = 92;
+    IntrospectionOptions introspection{};
 };
 
 struct MaterialInspectorEntry {

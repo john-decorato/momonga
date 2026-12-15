@@ -191,6 +191,18 @@ bool LoadTextureFromMemory(const uint8_t* bytes, size_t byteLen, bool isSRGB, Ho
 HostTexture MakeCheckerTexture(uint32_t width, uint32_t height, const Vec3f& colorA,
                                const Vec3f& colorB, float repeatU, float repeatV);
 
+class ScopedTextureWarningCollector {
+public:
+    explicit ScopedTextureWarningCollector(std::vector<std::string>* outWarnings);
+    ~ScopedTextureWarningCollector();
+
+    ScopedTextureWarningCollector(const ScopedTextureWarningCollector&) = delete;
+    ScopedTextureWarningCollector& operator=(const ScopedTextureWarningCollector&) = delete;
+
+private:
+    std::vector<std::string>* prev_ = nullptr;
+};
+
 struct SceneTextureKey {
     std::string canonicalId;
     bool isSRGB = false;

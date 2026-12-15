@@ -949,7 +949,9 @@ void WavefrontIntegrator::LaunchPrimaryTraceAndLights(
     const OptixLaunchParams& baseOptixParams, uint32_t depth, uint32_t sampleIdx, int cur, int next,
     uint32_t tilePixels, uint32_t tileGrid, const uint32_t* sortedIdxPtr, bool hasMedia,
     bool hasSss, const FilmBuffer::View& filmView, const RenderSettings& settings,
-    OptixLaunchParams* outOptixParams) {
+    OptixLaunchParams* outOptixParams, unsigned long long* totalRaysPtr) {
+    unsigned long long* raysCounter =
+        (totalRaysPtr != nullptr) ? totalRaysPtr : dTotalRaysTraced_.Data();
     BounceQueueCounters bounceCounters{};
     bounceCounters.missCount = missQueue_.count.Data();
     bounceCounters.hitLightCount = hitLightQueue_.count.Data();
@@ -983,6 +985,7 @@ void WavefrontIntegrator::LaunchPrimaryTraceAndLights(
         optixParams.mediumQ = hasMedia ? mediumRayQueue_.GetView() : MediumRayQueue::View{};
         optixParams.shadowQ = shadowQueue_.GetView();
         optixParams.restirOccluded = nullptr;
+        optixParams.totalRays = raysCounter;
         scene.Optix().LaunchClosestHit(optixParams, tilePixels, stream_);
 #endif
     } else {
@@ -992,8 +995,8 @@ void WavefrontIntegrator::LaunchPrimaryTraceAndLights(
             twoLevel, tileGrid, sceneView, rayQueues_[cur].GetView(), sortedIdxPtr, depth,
             sampleIdx, missQueue_.GetView(), hitLightQueue_.GetView(), matteQueue_.GetView(),
             glossyQueue_.GetView(), glassMirrorQueue_.GetView(), specialMatQueue_.GetView(),
-            mediumView, filmView, dTotalRaysTraced_.Data(), dRayCursor_.Data() + 0,
-            dBvhOverflowBase_.Data(), dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), stream_,
+            mediumView, filmView, raysCounter, dRayCursor_.Data() + 0, dBvhOverflowBase_.Data(),
+            dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), stream_,
             scene.HasProceduralShaders(), scene.HasProceduralOpacity(), dProcRawHits_.Data());
     }
     if (outOptixParams != nullptr) *outOptixParams = optixParams;
@@ -1020,6 +1023,61 @@ void WavefrontIntegrator::LaunchPrimaryTraceAndLights(
     if (sceneView.lightCount > 0u || sceneView.hasAnalyticLights != 0u) {
         kernels::LaunchHandleAreaLightHits(tileGrid, sceneView, hitLightQueue_.GetView(), depth,
                                            settings.indirectClamp, filmView, stream_);
+    }
+}
+
+void WavefrontIntegrator::RunSssWalkLoop(const SceneResource& scene,
+                                         const DeviceSceneView& sceneView,
+                                         OptixLaunchParams* optixParams, uint32_t depth,
+                                         uint32_t sampleIdx, int next, uint32_t tilePixels,
+                                         uint32_t tileGrid, const FilmBuffer::View& filmView,
+                                         const RenderSettings& settings,
+                                         unsigned long long* totalRaysPtr) {
+    unsigned long long* raysCounter =
+        (totalRaysPtr != nullptr) ? totalRaysPtr : dTotalRaysTraced_.Data();
+    const bool useOptix = scene.UsingOptix();
+    const bool twoLevel = scene.IsTwoLevel();
+    int curSss = 0;
+    uint32_t activeBound = tilePixels;
+    for (int sssStep = 0; sssStep < settings.sssMaxSteps; ++sssStep) {
+        if (sssStep == 0 || sssStep == 1 || (sssStep & 3) == 0) {
+            const uint32_t* cntPtr = sssRayQueues_[curSss].count.Data();
+            CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_.Data(), cntPtr, 4u, cudaMemcpyDeviceToHost,
+                                       stream_));
+            CUDA_CHECK(cudaStreamSynchronize(stream_));
+            activeBound = std::min(tilePixels, hPinnedSssCount_[0]);
+            if (activeBound == 0u) break;
+        }
+        int nextSss = 1 - curSss;
+        kernels::LaunchResetSssStep(sssWalkQueue_.count.Data(), sssRayQueues_[nextSss].count.Data(),
+                                    dRayCursor_.Data() + 2, stream_);
+
+        uint32_t sssGrid = std::max(
+            1u, std::min(tileGrid, (activeBound + kernels::kBlockSize - 1u) / kernels::kBlockSize));
+        if (useOptix) {
+#if defined(PBRT_HAS_OPTIX)
+            optixParams->sssRays = sssRayQueues_[curSss].GetView();
+            optixParams->sssWalkQ = sssWalkQueue_.GetView();
+            optixParams->totalRays = raysCounter;
+            scene.Optix().LaunchSssRays(*optixParams, activeBound, stream_);
+#else
+            (void)optixParams;
+#endif
+        } else {
+            kernels::LaunchTraceSssRays(
+                twoLevel, sssGrid, sceneView, sssRayQueues_[curSss].GetView(), sampleIdx,
+                sssWalkQueue_.GetView(), raysCounter, dRayCursor_.Data() + 2,
+                dBvhOverflowBase_.Data(), dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(),
+                stream_, scene.HasProceduralOpacity());
+        }
+
+        kernels::LaunchStepSubsurface(
+            sssGrid, sceneView, sssWalkQueue_.GetView(), depth, static_cast<uint32_t>(sssStep),
+            sampleIdx, settings.rrStartDepth, settings.indirectClamp,
+            sssRayQueues_[nextSss].GetView(), rayQueues_[next].GetView(), shadowQueue_.GetView(),
+            filmView.activeWidth, filmView.samplerCfg, filmView.bounceCtrl, filmView.passFilm,
+            stream_);
+        curSss = nextSss;
     }
 }
 
@@ -1350,49 +1408,9 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                 }
                 if (hasSss && (hasPassThrough || depth + 1 < settings.maxDepth) &&
                     settings.sssMaxSteps > 0) {
-                    int curSss = 0;
-                    uint32_t activeBound = tilePixels;
-                    for (int sssStep = 0; sssStep < settings.sssMaxSteps; ++sssStep) {
-                        if (sssStep == 0 || sssStep == 1 || (sssStep & 3) == 0) {
-                            const uint32_t* cntPtr = sssRayQueues_[curSss].count.Data();
-                            CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_.Data(), cntPtr, 4u,
-                                                       cudaMemcpyDeviceToHost, stream_));
-                            CUDA_CHECK(cudaStreamSynchronize(stream_));
-                            activeBound = std::min(tilePixels, hPinnedSssCount_[0]);
-                            if (activeBound == 0u) break;
-                        }
-                        int nextSss = 1 - curSss;
-                        kernels::LaunchResetSssStep(sssWalkQueue_.count.Data(),
-                                                    sssRayQueues_[nextSss].count.Data(),
-                                                    dRayCursor_.Data() + 2, stream_);
-
-                        uint32_t sssGrid = std::max(
-                            1u, std::min(tileGrid, (activeBound + kernels::kBlockSize - 1u) /
-                                                       kernels::kBlockSize));
-                        if (useOptix) {
-#if defined(PBRT_HAS_OPTIX)
-                            optixParams.sssRays = sssRayQueues_[curSss].GetView();
-                            optixParams.sssWalkQ = sssWalkQueue_.GetView();
-                            scene.Optix().LaunchSssRays(optixParams, activeBound, stream_);
-#endif
-                        } else {
-                            kernels::LaunchTraceSssRays(
-                                twoLevel, sssGrid, sceneView, sssRayQueues_[curSss].GetView(),
-                                sampleIdx, sssWalkQueue_.GetView(), dTotalRaysTraced_.Data(),
-                                dRayCursor_.Data() + 2, dBvhOverflowBase_.Data(),
-                                dBvhOverflowMask_.Data(), dBvhOverflowCount_.Data(), stream_,
-                                scene.HasProceduralOpacity());
-                        }
-
-                        kernels::LaunchStepSubsurface(
-                            sssGrid, sceneView, sssWalkQueue_.GetView(),
-                            static_cast<uint32_t>(depth), static_cast<uint32_t>(sssStep), sampleIdx,
-                            settings.rrStartDepth, settings.indirectClamp,
-                            sssRayQueues_[nextSss].GetView(), rayQueues_[next].GetView(),
-                            shadowQueue_.GetView(), filmView.activeWidth, filmView.samplerCfg,
-                            filmView.bounceCtrl, filmView.passFilm, stream_);
-                        curSss = nextSss;
-                    }
+                    RunSssWalkLoop(scene, sceneView, &optixParams, static_cast<uint32_t>(depth),
+                                   sampleIdx, next, tilePixels, tileGrid, filmView, settings,
+                                   dTotalRaysTraced_.Data());
                 }
             }
 
@@ -2000,8 +2018,10 @@ bool WavefrontIntegrator::ProbeFilmPixel(uint32_t px, uint32_t py, bool hasDenoi
     const size_t vec3Off = pix * 3u;
     if (film_.linearColor.Size() < vec3Off + 3u || film_.linearDepth.Size() <= pix ||
         film_.linearPos.Size() < vec3Off + 3u || film_.linearAlbedo.Size() < vec3Off + 3u ||
-        film_.linearNormal.Size() < vec3Off + 3u || film_.linearObjectId.Size() <= pix ||
-        film_.pixelSamples.Size() <= pix || film_.hitSamples.Size() <= pix) {
+        film_.linearNormal.Size() < vec3Off + 3u || film_.linearRoughness.Size() <= pix ||
+        film_.linearMetallic.Size() <= pix || film_.linearObjectId.Size() <= pix ||
+        film_.pixelSamples.Size() <= pix || film_.hitSamples.Size() <= pix ||
+        film_.accumR.Size() <= pix || film_.accumG.Size() <= pix || film_.accumB.Size() <= pix) {
         return false;
     }
 
@@ -2011,7 +2031,12 @@ bool WavefrontIntegrator::ProbeFilmPixel(uint32_t px, uint32_t py, bool hasDenoi
     float pos[3] = {0.0f, 0.0f, 0.0f};
     float alb[3] = {0.0f, 0.0f, 0.0f};
     float nrm[3] = {0.0f, 0.0f, 0.0f};
+    float roughness = 0.0f;
+    float metallic = 0.0f;
     float objIdF = 0.0f;
+    float rawAccumR = 0.0f;
+    float rawAccumG = 0.0f;
+    float rawAccumB = 0.0f;
     uint32_t sampleCount = 0u;
     uint32_t hitCount = 0u;
 
@@ -2032,13 +2057,34 @@ bool WavefrontIntegrator::ProbeFilmPixel(uint32_t px, uint32_t py, bool hasDenoi
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaMemcpyAsync(nrm, film_.linearNormal.Data() + vec3Off, sizeof(nrm),
                                cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&roughness, film_.linearRoughness.Data() + pix, sizeof(roughness),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&metallic, film_.linearMetallic.Data() + pix, sizeof(metallic),
+                               cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaMemcpyAsync(&objIdF, film_.linearObjectId.Data() + pix, sizeof(objIdF),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&rawAccumR, film_.accumR.Data() + pix, sizeof(rawAccumR),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&rawAccumG, film_.accumG.Data() + pix, sizeof(rawAccumG),
+                               cudaMemcpyDeviceToHost, stream_));
+    CUDA_CHECK(cudaMemcpyAsync(&rawAccumB, film_.accumB.Data() + pix, sizeof(rawAccumB),
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaMemcpyAsync(&sampleCount, film_.pixelSamples.Data() + pix, sizeof(sampleCount),
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaMemcpyAsync(&hitCount, film_.hitSamples.Data() + pix, sizeof(hitCount),
                                cudaMemcpyDeviceToHost, stream_));
     CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    const bool allFinite =
+        std::isfinite(rgb[0]) && std::isfinite(rgb[1]) && std::isfinite(rgb[2]) &&
+        (!readDenoised ||
+         (std::isfinite(denRgb[0]) && std::isfinite(denRgb[1]) && std::isfinite(denRgb[2]))) &&
+        std::isfinite(depth) && std::isfinite(pos[0]) && std::isfinite(pos[1]) &&
+        std::isfinite(pos[2]) && std::isfinite(alb[0]) && std::isfinite(alb[1]) &&
+        std::isfinite(alb[2]) && std::isfinite(nrm[0]) && std::isfinite(nrm[1]) &&
+        std::isfinite(nrm[2]) && std::isfinite(roughness) && std::isfinite(metallic) &&
+        std::isfinite(objIdF) && std::isfinite(rawAccumR) && std::isfinite(rawAccumG) &&
+        std::isfinite(rawAccumB);
 
     out->valid = true;
     out->hasHit = (hitCount > 0u && depth > 0.0f && std::isfinite(depth));
@@ -2052,10 +2098,230 @@ bool WavefrontIntegrator::ProbeFilmPixel(uint32_t px, uint32_t py, bool hasDenoi
     out->worldPos = Point3f(pos[0], pos[1], pos[2]);
     out->albedo = Vec3f(alb[0], alb[1], alb[2]);
     out->normal = Vec3f(nrm[0], nrm[1], nrm[2]);
-    out->objectId =
-        (hitCount > 0u) ? static_cast<uint32_t>(std::lround(std::max(0.0f, objIdF))) : 0u;
+    out->roughness = roughness;
+    out->metallic = metallic;
+    out->objectId = (hitCount > 0u && std::isfinite(objIdF))
+                        ? static_cast<uint32_t>(std::lround(std::max(0.0f, objIdF)))
+                        : 0u;
     out->sampleCount = sampleCount;
     out->hitCount = hitCount;
+    out->hasNonFinite = !allFinite;
+    return true;
+}
+
+bool WavefrontIntegrator::ProbePixelPath(const SceneResource& scene, const CameraParams& cam,
+                                         const RenderSettings& settings, uint32_t px, uint32_t py,
+                                         PixelPathTraceResult* out) {
+    if (out == nullptr) return false;
+    *out = PixelPathTraceResult{};
+    const uint32_t width = film_.activeWidth;
+    const uint32_t height = film_.activeHeight;
+    if (width == 0u || height == 0u || px >= width || py >= height) {
+        return false;
+    }
+
+    const int effMaxDepth = std::max(1, settings.maxDepth);
+    out->x = px;
+    out->y = py;
+    out->sampleIndex = 0u;
+    out->maxDepth = static_cast<uint32_t>(effMaxDepth);
+    out->maxRecordedBounces = kMaxProbeBounces;
+
+    if (dProbeBounces_.Size() < kMaxProbeBounces) {
+        dProbeBounces_.Resize(kMaxProbeBounces);
+    }
+    if (dProbeRawHit_.Size() < 1u) dProbeRawHit_.Resize(1u);
+    if (dProbeScratch_.Size() < 1u) dProbeScratch_.Resize(1u);
+    if (dProbeSavedFilm_.Size() < 1u) dProbeSavedFilm_.Resize(1u);
+    if (dProbeContinue_.Size() < 1u) dProbeContinue_.Resize(1u);
+    if (dProbeRaysTraced_.Size() < 1u) dProbeRaysTraced_.Resize(1u);
+    if (dProbeStdShadeViews_.Size() < 2u) dProbeStdShadeViews_.Resize(2u);
+    ZeroBuffersAsync(stream_, dProbeBounces_, dProbeRawHit_, dProbeScratch_, dProbeSavedFilm_,
+                     dProbeContinue_, dProbeRaysTraced_);
+
+    const uint32_t filmPixels = film_.width * film_.height;
+    const bool hasMedia = scene.HasMedia();
+    const bool hasSss = scene.HasSubsurface();
+    if (hasMedia) {
+        mediumRayQueue_.Resize(1u);
+        volumeScatterQueue_.Resize(1u);
+        if (shadowQueue_.capacity < 3u) {
+            shadowQueue_.Resize(3u);
+        }
+    }
+    if (hasSss) {
+        EnsureSssAllocated(1u, settings.enableSpectral);
+    }
+    DeviceSceneView sceneView = scene.View();
+    SetupCommonSidecars(scene, settings, filmPixels, &sceneView);
+    if (NeedsPathStateTracking(film_.bounceCtrl) || !settings.lpeExpressions.empty()) {
+        EnsurePathStateAllocated();
+    }
+    if (scene.HasSpecial()) {
+        closureQueues_.EnsureSpecialAllocated(closureQueues_.standard.capacity);
+        closureQueues_.EnsureLayeredBottomAllocated(closureQueues_.standard.capacity);
+    }
+    if (hasSss || scene.HasLightLinks()) {
+        closureQueues_.EnsureObjectIdAllocated();
+    }
+
+    FilmBuffer::View probeFilmView = film_.GetView();
+    probeFilmView.passFilm = nullptr;
+    probeFilmView.pixelConverged = nullptr;
+
+    {
+        kernels::StandardShadeViews hostProbeViews[2]{};
+        ClosureQueue::View stdClosureV = closureQueues_.standard.GetView();
+        ShadowRayQueue::View shadowV = shadowQueue_.GetView();
+        for (int b = 0; b < 2; ++b) {
+            hostProbeViews[b].scene = sceneView;
+            hostProbeViews[b].closures = stdClosureV;
+            hostProbeViews[b].nextRays = rayQueues_[b].GetView();
+            hostProbeViews[b].shadowQ = shadowV;
+            hostProbeViews[b].film = probeFilmView;
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        dProbeStdShadeViews_.Upload(hostProbeViews, 2u);
+    }
+
+    const uint32_t pix = py * width + px;
+    const RenderTile tile{px, py, 1u, 1u};
+    const GpuCamera gpuCam = BuildGpuCamera(cam, width, height);
+    const GpuCameraResources* camResPtr = EnsureCameraResources(cam, gpuCam);
+
+    kernels::LaunchSaveRestoreProbeFilmPixel(probeFilmView, pix, dProbeSavedFilm_.Data(), true,
+                                             stream_);
+
+    rayQueues_[0].count.ZeroAsync(stream_);
+    kernels::LaunchGenerateCameraRays(gpuCam, tile, 0u, settings.pixelFilter, settings.filterRadius,
+                                      settings.filterSigma, settings.filterB, settings.filterC,
+                                      sceneView.volumeRes, camResPtr, rayQueues_[0].GetView(),
+                                      probeFilmView, false, true, settings.enableSpectral, stream_);
+
+    OptixLaunchParams probeBaseOptix = BuildBaseOptixParams(scene, sceneView, 0u, probeFilmView);
+    probeBaseOptix.totalRays = dProbeRaysTraced_.Data();
+    probeBaseOptix.sppmPhotonHits = dProbeRawHit_.Data();
+
+    const bool useOptix = scene.UsingOptix();
+    const bool twoLevel = scene.IsTwoLevel();
+    const bool hasPassThrough = scene.HasPassThroughPotential();
+    int extraBounces = hasPassThrough ? static_cast<int>(kMaxInterfacePassThrough) : 0;
+    if (hasMedia && settings.volumeMaxDepth > 0) {
+        extraBounces += settings.volumeMaxDepth;
+    }
+    const uint32_t maxTraceSteps =
+        std::min(kMaxProbeBounces, static_cast<uint32_t>(effMaxDepth + extraBounces));
+
+    uint32_t recordedCount = 0u;
+    for (uint32_t bounce = 0u; bounce < maxTraceSteps; ++bounce) {
+        const int cur = static_cast<int>(bounce & 1u);
+        const int next = 1 - cur;
+        GpuPixelProbeBounce* curRec = dProbeBounces_.Data() + bounce;
+
+        kernels::LaunchCaptureProbePreTrace(rayQueues_[cur].GetView(), probeFilmView, pix, bounce,
+                                            curRec, dProbeScratch_.Data(), stream_);
+
+        if (!useOptix) {
+            kernels::LaunchProbeSingleRayHitCWBVH(
+                twoLevel, scene.HasProceduralOpacity(), sceneView, rayQueues_[cur].GetView(),
+                bounce, 0u, dBvhOverflowBase_.Data(), dBvhOverflowMask_.Data(),
+                dBvhOverflowCount_.Data(), dProbeRawHit_.Data(), stream_);
+        }
+
+        OptixLaunchParams optixParams{};
+        LaunchPrimaryTraceAndLights(scene, sceneView, probeBaseOptix, bounce, 0u, cur, next, 1u, 1u,
+                                    nullptr, hasMedia, hasSss, probeFilmView, settings,
+                                    &optixParams, dProbeRaysTraced_.Data());
+
+        kernels::LaunchCaptureProbePostHit(
+            twoLevel, sceneView, dProbeRawHit_.Data(), missQueue_.GetView(),
+            hitLightQueue_.GetView(), matteQueue_.GetView(), glossyQueue_.GetView(),
+            glassMirrorQueue_.GetView(), specialMatQueue_.GetView(), volumeScatterQueue_.GetView(),
+            curRec, dProbeScratch_.Data(), stream_);
+
+        const bool hasSurfaceQueues =
+            EvaluateSurfaceClosures(scene, sceneView, bounce, 0u, width, probeFilmView, 1u);
+        if (hasSurfaceQueues) {
+            ClosureQueues::View closureView = closureQueues_.GetView();
+            kernels::LaunchCaptureProbePostClosure(sceneView, closureView, curRec,
+                                                   dProbeScratch_.Data(), stream_);
+            kernels::LaunchShadeStandardClosures(
+                settings.enableSpectral, false, 1u, dProbeStdShadeViews_.Data() + next, bounce, 0u,
+                effMaxDepth, settings.rrStartDepth, settings.indirectClamp,
+                probeFilmView.activeWidth, probeFilmView.samplerCfg, probeFilmView.bounceCtrl,
+                nullptr, PrimaryGBuffer::View{}, RestirBounceFlags::kNone,
+                GiSnapshotBuffer::CaptureView{}, nullptr, GuidingPathBuffer::View{}, false,
+                stream_);
+            if (scene.HasSpecial()) {
+                SssRayQueue::View sssRay0View =
+                    hasSss ? sssRayQueues_[0].GetView() : SssRayQueue::View{};
+                kernels::LaunchEvalSpecialClosuresNee(
+                    settings.enableSpectral, 1u, sceneView, closureView, bounce, 0u,
+                    settings.indirectClamp, shadowQueue_.GetView(), probeFilmView, stream_);
+                if (hasPassThrough || static_cast<int>(bounce) + 1 < effMaxDepth) {
+                    kernels::LaunchSampleSpecialClosuresBounce(
+                        settings.enableSpectral, 1u, sceneView, closureView, bounce, 0u,
+                        effMaxDepth, settings.rrStartDepth, rayQueues_[next].GetView(), sssRay0View,
+                        probeFilmView, stream_);
+                }
+                if (hasSss && (hasPassThrough || static_cast<int>(bounce) + 1 < effMaxDepth) &&
+                    settings.sssMaxSteps > 0) {
+                    RunSssWalkLoop(scene, sceneView, &optixParams, bounce, 0u, next, 1u, 1u,
+                                   probeFilmView, settings, dProbeRaysTraced_.Data());
+                }
+            }
+        }
+
+        kernels::LaunchCaptureProbePostShade(
+            rayQueues_[next].GetView(), probeFilmView, pix, effMaxDepth, settings.volumeMaxDepth,
+            bounce, maxTraceSteps, curRec, dProbeScratch_.Data(), dProbeContinue_.Data(), stream_);
+
+        CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_.Data(), dProbeContinue_.Data(),
+                                   sizeof(uint32_t), cudaMemcpyDeviceToHost, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        recordedCount = bounce + 1u;
+        if (hPinnedSssCount_[0] == 0u) {
+            break;
+        }
+    }
+
+    kernels::LaunchSaveRestoreProbeFilmPixel(probeFilmView, pix, dProbeSavedFilm_.Data(), false,
+                                             stream_);
+
+    std::vector<GpuPixelProbeBounce> hostBounces(recordedCount);
+    if (recordedCount > 0u) {
+        CUDA_CHECK(cudaMemcpyAsync(hostBounces.data(), dProbeBounces_.Data(),
+                                   static_cast<size_t>(recordedCount) * sizeof(GpuPixelProbeBounce),
+                                   cudaMemcpyDeviceToHost, stream_));
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream_));
+
+    out->bounces.reserve(recordedCount);
+    for (uint32_t i = 0u; i < recordedCount; ++i) {
+        const GpuPixelProbeBounce& g = hostBounces[i];
+        PixelBounceTrace b{};
+        b.bounce = g.recBounce;
+        b.rayOrigin = Point3f(g.rayOriginX, g.rayOriginY, g.rayOriginZ);
+        b.rayDir = Vec3f(g.rayDirX, g.rayDirY, g.rayDirZ);
+        b.hit = (g.recHit != 0u);
+        b.tHit = g.tHit;
+        b.primId = g.recPrimId;
+        b.instanceId = g.recInstanceId;
+        b.materialId = g.recMaterialId;
+        b.materialCategory = static_cast<ProbeMaterialCategory>(g.recMaterialCategory);
+        b.shadingNormal = Vec3f(g.shadingNormalX, g.shadingNormalY, g.shadingNormalZ);
+        b.geoNormal = Vec3f(g.geoNormalX, g.geoNormalY, g.geoNormalZ);
+        b.throughputRGB = Vec3f(g.throughputR, g.throughputG, g.throughputB);
+        b.emissionRGB = Vec3f(g.emissionR, g.emissionG, g.emissionB);
+        b.bsdfPdf = g.bsdfPdf;
+        b.nextDir = Vec3f(g.nextDirX, g.nextDirY, g.nextDirZ);
+        b.terminatedReason = static_cast<ProbeTerminatedReason>(g.recTerminatedReason);
+        b.hasNonFinite = (g.recHasNonFinite != 0u);
+        if (b.hasNonFinite) out->hasNonFinite = true;
+        if (b.terminatedReason == ProbeTerminatedReason::kTraceCap) out->truncated = true;
+        out->bounces.push_back(b);
+    }
+    out->valid = true;
     return true;
 }
 

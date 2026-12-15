@@ -8,6 +8,7 @@
 #include "gpu/lpe.hpp"
 #include "gpu/pass_resources.cuh"
 #include "gpu/path_guiding.cuh"
+#include "gpu/pixel_probe.cuh"
 #include "gpu/restir_di.cuh"
 #include "gpu/restir_gi.cuh"
 #include "gpu/sppm.cuh"
@@ -190,9 +191,12 @@ struct PixelProbeResult {
     Point3f worldPos{0.0f, 0.0f, 0.0f};
     Vec3f albedo{0.0f, 0.0f, 0.0f};
     Vec3f normal{0.0f, 0.0f, 0.0f};
+    float roughness = 0.0f;
+    float metallic = 0.0f;
     uint32_t objectId = 0u;
     uint32_t sampleCount = 0u;
     uint32_t hitCount = 0u;
+    bool hasNonFinite = false;
 };
 
 struct CameraHistoryState {
@@ -287,6 +291,9 @@ public:
     void TonemapTileToRGBA8Async(uchar4* deviceOutRgba8, const RenderTile& tile,
                                  const RenderSettings& settings, bool hasDenoised);
     bool ProbeFilmPixel(uint32_t px, uint32_t py, bool hasDenoised, PixelProbeResult* out) const;
+    bool ProbePixelPath(const SceneResource& scene, const CameraParams& cam,
+                        const RenderSettings& settings, uint32_t px, uint32_t py,
+                        PixelPathTraceResult* out);
 
     FilmBuffer& Film() { return film_; }
     const FilmBuffer& Film() const { return film_; }
@@ -330,7 +337,13 @@ private:
                                      uint32_t tileGrid, const uint32_t* sortedIdxPtr, bool hasMedia,
                                      bool hasSss, const FilmBuffer::View& filmView,
                                      const RenderSettings& settings,
-                                     OptixLaunchParams* outOptixParams = nullptr);
+                                     OptixLaunchParams* outOptixParams = nullptr,
+                                     unsigned long long* totalRaysPtr = nullptr);
+    void RunSssWalkLoop(const SceneResource& scene, const DeviceSceneView& sceneView,
+                        OptixLaunchParams* optixParams, uint32_t depth, uint32_t sampleIdx,
+                        int next, uint32_t tilePixels, uint32_t tileGrid,
+                        const FilmBuffer::View& filmView, const RenderSettings& settings,
+                        unsigned long long* totalRaysPtr);
     void TraceShadowRaysAsync(const SceneResource& scene, const DeviceSceneView& sceneView,
                               const OptixLaunchParams& baseOptixParams, uint32_t launchW,
                               uint32_t cwbvhGrid, uint32_t sampleIdx,
@@ -468,6 +481,15 @@ private:
     DeviceBuffer<kernels::StandardShadeViews> dStdShadeViews_;
     kernels::StandardShadeViews cachedStdShadeViews_[2]{};
     bool stdShadeViewsUploaded_ = false;
+
+    // Lazy pixel-probe device buffers (allocated only when ProbePixelPath is called)
+    DeviceBuffer<GpuPixelProbeBounce> dProbeBounces_;
+    DeviceBuffer<SppmPhotonHit> dProbeRawHit_;
+    DeviceBuffer<GpuProbeScratch> dProbeScratch_;
+    DeviceBuffer<GpuProbeSavedFilmPixel> dProbeSavedFilm_;
+    DeviceBuffer<uint32_t> dProbeContinue_;
+    DeviceBuffer<unsigned long long> dProbeRaysTraced_;
+    DeviceBuffer<kernels::StandardShadeViews> dProbeStdShadeViews_;
 };
 
 } // namespace pbrt

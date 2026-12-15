@@ -1,6 +1,7 @@
 #include "accel/cwbvh_traversal.cuh"
 #include "camera/gpu_camera.cuh"
 #include "camera/realistic_camera.cuh"
+#include "gpu/pixel_probe.cuh"
 #include "gpu/wavefront_common.cuh"
 #include "gpu/wavefront_hit_shade.cuh"
 #include "lights/env_map.cuh"
@@ -3173,6 +3174,562 @@ void LaunchShadeVolumeScatter(uint32_t grid, DeviceSceneView scene,
     ShadeVolumeScatterKernel<<<grid, kBlockSize, 0, stream>>>(
         scene, volScatterQ, depth, sampleIdx, volumeMaxDepth, rrStartDepth, indirectClamp,
         enableEquiangular, nextRays, shadowQ, film);
+    CUDA_CHECK_LAST();
+}
+
+// ---------------------------------------------------------------------------
+// Headless Single-Pixel Path Probe Kernels (cold <<<1, 1>>>; zero spill)
+// ---------------------------------------------------------------------------
+
+template <typename T> PBRT_D void SaveOrRestoreFilmSlot(T* buf, uint32_t pix, T* saved, bool save) {
+    if (buf == nullptr) return;
+    if (save) {
+        *saved = buf[pix];
+    } else {
+        buf[pix] = *saved;
+    }
+}
+
+PBRT_D void ZeroFilmSlotIfPresent(float* buf, uint32_t pix) {
+    if (buf != nullptr) buf[pix] = 0.0f;
+}
+
+__global__ __launch_bounds__(1, 1) void SaveRestoreProbeFilmPixelKernel(
+    FilmBuffer::View film, uint32_t pix, GpuProbeSavedFilmPixel* saved, bool save) {
+    if (saved == nullptr) return;
+    SaveOrRestoreFilmSlot(film.accumR, pix, &saved->accumR, save);
+    SaveOrRestoreFilmSlot(film.accumG, pix, &saved->accumG, save);
+    SaveOrRestoreFilmSlot(film.accumB, pix, &saved->accumB, save);
+    SaveOrRestoreFilmSlot(film.directR, pix, &saved->directR, save);
+    SaveOrRestoreFilmSlot(film.directG, pix, &saved->directG, save);
+    SaveOrRestoreFilmSlot(film.directB, pix, &saved->directB, save);
+    SaveOrRestoreFilmSlot(film.volumeR, pix, &saved->volumeR, save);
+    SaveOrRestoreFilmSlot(film.volumeG, pix, &saved->volumeG, save);
+    SaveOrRestoreFilmSlot(film.volumeB, pix, &saved->volumeB, save);
+    SaveOrRestoreFilmSlot(film.volumeScatterR, pix, &saved->volumeScatterR, save);
+    SaveOrRestoreFilmSlot(film.volumeScatterG, pix, &saved->volumeScatterG, save);
+    SaveOrRestoreFilmSlot(film.volumeScatterB, pix, &saved->volumeScatterB, save);
+    SaveOrRestoreFilmSlot(film.albedoR, pix, &saved->albedoR, save);
+    SaveOrRestoreFilmSlot(film.albedoG, pix, &saved->albedoG, save);
+    SaveOrRestoreFilmSlot(film.albedoB, pix, &saved->albedoB, save);
+    SaveOrRestoreFilmSlot(film.normalX, pix, &saved->normalX, save);
+    SaveOrRestoreFilmSlot(film.normalY, pix, &saved->normalY, save);
+    SaveOrRestoreFilmSlot(film.normalZ, pix, &saved->normalZ, save);
+    SaveOrRestoreFilmSlot(film.posX, pix, &saved->posX, save);
+    SaveOrRestoreFilmSlot(film.posY, pix, &saved->posY, save);
+    SaveOrRestoreFilmSlot(film.posZ, pix, &saved->posZ, save);
+    SaveOrRestoreFilmSlot(film.depthAccum, pix, &saved->depthAccum, save);
+    SaveOrRestoreFilmSlot(film.roughAccum, pix, &saved->roughAccum, save);
+    SaveOrRestoreFilmSlot(film.metalAccum, pix, &saved->metalAccum, save);
+    SaveOrRestoreFilmSlot(film.objectId, pix, &saved->objectId, save);
+    SaveOrRestoreFilmSlot(film.motionX, pix, &saved->motionX, save);
+    SaveOrRestoreFilmSlot(film.motionY, pix, &saved->motionY, save);
+    SaveOrRestoreFilmSlot(film.pixelSamples, pix, &saved->pixelSamples, save);
+    SaveOrRestoreFilmSlot(film.hitSamples, pix, &saved->hitSamples, save);
+    SaveOrRestoreFilmSlot(film.filterWeightSum, pix, &saved->filterWeightSum, save);
+    SaveOrRestoreFilmSlot(film.curFilterWeight, pix, &saved->curFilterWeight, save);
+    SaveOrRestoreFilmSlot(film.prevAccumR, pix, &saved->prevAccumR, save);
+    SaveOrRestoreFilmSlot(film.prevAccumG, pix, &saved->prevAccumG, save);
+    SaveOrRestoreFilmSlot(film.prevAccumB, pix, &saved->prevAccumB, save);
+
+    if (save) {
+        ZeroFilmSlotIfPresent(film.accumR, pix);
+        ZeroFilmSlotIfPresent(film.accumG, pix);
+        ZeroFilmSlotIfPresent(film.accumB, pix);
+        ZeroFilmSlotIfPresent(film.directR, pix);
+        ZeroFilmSlotIfPresent(film.directG, pix);
+        ZeroFilmSlotIfPresent(film.directB, pix);
+        ZeroFilmSlotIfPresent(film.volumeR, pix);
+        ZeroFilmSlotIfPresent(film.volumeG, pix);
+        ZeroFilmSlotIfPresent(film.volumeB, pix);
+        ZeroFilmSlotIfPresent(film.volumeScatterR, pix);
+        ZeroFilmSlotIfPresent(film.volumeScatterG, pix);
+        ZeroFilmSlotIfPresent(film.volumeScatterB, pix);
+        ZeroFilmSlotIfPresent(film.prevAccumR, pix);
+        ZeroFilmSlotIfPresent(film.prevAccumG, pix);
+        ZeroFilmSlotIfPresent(film.prevAccumB, pix);
+    }
+}
+
+template <bool kTwoLevel, bool kProceduralOpacity>
+__global__ __launch_bounds__(1, 1) void ProbeSingleRayHitCWBVHKernel(
+    DeviceSceneView scene, RayQueue::View rays, uint32_t depth, uint32_t sampleIdx,
+    uint32_t* gOverflowBase, uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount,
+    SppmPhotonHit* outHit) {
+    if (outHit == nullptr) return;
+    SppmPhotonHit res{};
+    res.hitT = kInfinity;
+    res.triIdx = 0xFFFFFFFFu;
+    res.instIdx = 0xFFFFFFFFu;
+    if (rays.count == nullptr || *rays.count == 0u) {
+        outHit[0] = res;
+        return;
+    }
+
+    __shared__ uint32_t sStackBase[kCWBVHSharedStackDepth];
+    __shared__ uint16_t sStackMask[kCWBVHSharedStackDepth];
+    __shared__ uint16_t sStackTMin[kCWBVHSharedStackDepth];
+
+    Ray ray(Point3f(rays.ox[0], rays.oy[0], rays.oz[0]), Vec3f(rays.dx[0], rays.dy[0], rays.dz[0]),
+            kInfinity);
+    uint32_t pix = UnpackRayPixel(rays.pixelIdx[0]);
+    float rayTime = (rays.rayTime != nullptr) ? rays.rayTime[0] : 0.0f;
+    uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, depth * 0x9E3779B9u + 1u));
+    uint32_t rayVisMask = (rays.rayDepthState != nullptr)
+                              ? static_cast<uint32_t>(GetRayVisMask(rays.rayDepthState[0]))
+                              : static_cast<uint32_t>(kVisAll);
+
+    AlphaTestData alphaTest{
+        scene.triShading, scene.materials, scene.textures, scene.textureCount,
+        scene.instExtRes, scene.texExtRes, scene.procRes,  kTwoLevel ? nullptr : scene.passRes};
+    RayHit hit{};
+    if constexpr (kTwoLevel) {
+        hit = IntersectTLASShared<false, kProceduralOpacity>(
+            scene.tlasNodes, scene.instances, scene.bvhNodes, scene.triGeom, ray, sStackBase,
+            sStackMask, 1u, gOverflowBase, gOverflowMaskTMin, 0u, 1u, alphaTest, alphaHash,
+            sStackTMin, scene.triMotion, scene.motionRes, rayTime, gOverflowCount, 0u, rayVisMask);
+    } else {
+        hit = IntersectCWBVHShared<false, kProceduralOpacity>(
+            scene.bvhNodes, scene.triGeom, ray, sStackBase, sStackMask, 1u, gOverflowBase,
+            gOverflowMaskTMin, 0u, 1u, alphaTest, alphaHash, sStackTMin, scene.triMotion, rayTime,
+            gOverflowCount, 0u, scene.motionRes, rayVisMask);
+    }
+    if (!hit.hit) {
+        hit.t = kInfinity;
+        hit.triIdx = 0xFFFFFFFFu;
+        hit.instIdx = 0xFFFFFFFFu;
+    }
+
+    if (scene.extraPrimRes != nullptr) {
+        ExtraPrimClosestResult ex = IntersectExtraPrimitivesClosestBVH(
+            Ray(ray.o, ray.d, hit.t), rayTime, scene.extraPrimRes, rayVisMask);
+        if (ex.primRef != 0xFFFFFFFFu) {
+            hit.hit = true;
+            hit.t = ex.t;
+            hit.triIdx = ex.primRef;
+            hit.instIdx = kMediumHitExtraPrimInst;
+            hit.u = -1.0f;
+            hit.v = 0.0f;
+        }
+    }
+
+    if (scene.hasAnalyticLights != 0u) {
+        AnalyticLightHit ah{};
+        if (IntersectAnalyticLightsBVH(scene, Ray(ray.o, ray.d, hit.t), &ah,
+                                       static_cast<uint8_t>(rayVisMask))) {
+            hit.hit = true;
+            hit.t = ah.t;
+            hit.triIdx = ah.punctualIdx;
+            hit.instIdx = kMediumHitAnalyticInst;
+            hit.u = ah.uv.x;
+            hit.v = ah.uv.y;
+        }
+    }
+
+    res.hitT = hit.t;
+    res.triIdx = hit.triIdx;
+    res.instIdx = hit.instIdx;
+    res.b1 = hit.u;
+    res.b2 = hit.v;
+    outHit[0] = res;
+}
+
+__global__ __launch_bounds__(1, 1) void CaptureProbePreTraceKernel(RayQueue::View rays,
+                                                                   FilmBuffer::View film,
+                                                                   uint32_t pix, uint32_t bounce,
+                                                                   GpuPixelProbeBounce* outBounce,
+                                                                   GpuProbeScratch* scratch) {
+    if (outBounce == nullptr || scratch == nullptr) return;
+    GpuPixelProbeBounce rec{};
+    rec.recBounce = bounce;
+
+    GpuProbeScratch sc{};
+    sc.prevAccumR = (film.accumR != nullptr) ? film.accumR[pix] : 0.0f;
+    sc.prevAccumG = (film.accumG != nullptr) ? film.accumG[pix] : 0.0f;
+    sc.prevAccumB = (film.accumB != nullptr) ? film.accumB[pix] : 0.0f;
+    sc.filterWeight = (film.curFilterWeight != nullptr) ? film.curFilterWeight[pix] : 1.0f;
+
+    uint32_t cnt = (rays.count != nullptr) ? *rays.count : 0u;
+    if (cnt == 0u) {
+        sc.hasRay = 0u;
+        rec.stageFlags = kProbeStageInvalidRay;
+        rec.recTerminatedReason = static_cast<uint32_t>(ProbeTerminatedReason::kInvalidRay);
+        *scratch = sc;
+        *outBounce = rec;
+        return;
+    }
+
+    rec.rayOriginX = rays.ox[0];
+    rec.rayOriginY = rays.oy[0];
+    rec.rayOriginZ = rays.oz[0];
+    rec.rayDirX = rays.dx[0];
+    rec.rayDirY = rays.dy[0];
+    rec.rayDirZ = rays.dz[0];
+
+    Vec3f beta(rays.betaR[0], rays.betaG[0], rays.betaB[0]);
+    float heroLambda = (rays.heroLambda != nullptr) ? rays.heroLambda[0] : 0.0f;
+    float betaW = (rays.betaW != nullptr) ? rays.betaW[0] : 0.0f;
+    if (heroLambda != 0.0f) {
+        beta = SpectralToLinearRGB4(MakeBeta4(beta, betaW), heroLambda);
+    }
+    rec.throughputR = beta.x;
+    rec.throughputG = beta.y;
+    rec.throughputB = beta.z;
+
+    uint32_t depthState =
+        (rays.rayDepthState != nullptr) ? rays.rayDepthState[0] : PackRayDepthState(bounce, 0u);
+    sc.surfDepth = UnpackSurfaceDepth(depthState);
+    sc.volDepth = UnpackVolDepth(depthState);
+    sc.hasRay = 1u;
+
+    *scratch = sc;
+    *outBounce = rec;
+}
+
+PBRT_D void ResolveProbeRawHitIds(bool twoLevel, const DeviceSceneView& scene,
+                                  const SppmPhotonHit* rawHit, int32_t* outPrimId,
+                                  int32_t* outInstId) {
+    *outPrimId = -1;
+    *outInstId = -1;
+    if (rawHit == nullptr || rawHit->triIdx == 0xFFFFFFFFu) return;
+    if (rawHit->instIdx == kMediumHitAnalyticInst) {
+        *outPrimId = static_cast<int32_t>(rawHit->triIdx);
+        return;
+    }
+    if (rawHit->instIdx == kMediumHitExtraPrimInst) {
+        *outPrimId = static_cast<int32_t>(UnpackExtraPrimIdx(rawHit->triIdx));
+        return;
+    }
+    *outPrimId = (scene.triGeom != nullptr)
+                     ? static_cast<int32_t>(scene.triGeom[rawHit->triIdx].origTriIdx)
+                     : static_cast<int32_t>(rawHit->triIdx);
+    if (twoLevel && rawHit->instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
+        *outInstId = static_cast<int32_t>(CanonicalInstanceId(scene.instances[rawHit->instIdx]));
+    }
+}
+
+PBRT_D uint32_t ResolveProbeTriMatId(bool twoLevel, const DeviceSceneView& scene,
+                                     const SppmPhotonHit* rawHit) {
+    uint32_t matId = scene.triShading[rawHit->triIdx].matId;
+    if (twoLevel && rawHit->instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
+        uint32_t canonicalInstId = CanonicalInstanceId(scene.instances[rawHit->instIdx]);
+        matId = ResolveInstanceMatId(matId, canonicalInstId, scene.instExtRes);
+    }
+    return matId;
+}
+
+PBRT_D Normal3f ResolveProbeTriGeoNormal(bool twoLevel, const DeviceSceneView& scene,
+                                         const SppmPhotonHit* rawHit) {
+    Normal3f ng = scene.triShading[rawHit->triIdx].geomNormal;
+    if (twoLevel && rawHit->instIdx != 0xFFFFFFFFu && scene.instances != nullptr) {
+        float o2w[12];
+        float w2o[12];
+        LoadInstanceMats(scene.instances[rawHit->instIdx], scene.motionRes, 0.0f, o2w, w2o);
+        ng = TransformNormalInvT3x4(w2o, ng);
+    }
+    return ng;
+}
+
+PBRT_D bool CaptureSurfaceQueueHit(bool twoLevel, const DeviceSceneView& scene,
+                                   const SppmPhotonHit* rawHit, MaterialEvalQueue::View q,
+                                   ProbeMaterialCategory cat, GpuPixelProbeBounce* outBounce) {
+    if (q.count == nullptr || *q.count == 0u) return false;
+    outBounce->recHit = 1u;
+    if (rawHit != nullptr && isfinite(rawHit->hitT) && rawHit->hitT < kInfinity) {
+        outBounce->tHit = rawHit->hitT;
+    } else {
+        Vec3f dp(q.px[0] - outBounce->rayOriginX, q.py[0] - outBounce->rayOriginY,
+                 q.pz[0] - outBounce->rayOriginZ);
+        outBounce->tHit = Length(dp);
+    }
+    ResolveProbeRawHitIds(twoLevel, scene, rawHit, &outBounce->recPrimId,
+                          &outBounce->recInstanceId);
+    outBounce->recMaterialId = static_cast<int32_t>(q.matIdFlags[0] & kMatIdMask);
+    outBounce->recMaterialCategory = static_cast<uint32_t>(cat);
+    Normal3f ng = DecodeOctNormal(q.ngOct[0]);
+    Normal3f ns = DecodeOctNormal(q.nsOct[0]);
+    outBounce->geoNormalX = ng.x;
+    outBounce->geoNormalY = ng.y;
+    outBounce->geoNormalZ = ng.z;
+    outBounce->shadingNormalX = ns.x;
+    outBounce->shadingNormalY = ns.y;
+    outBounce->shadingNormalZ = ns.z;
+    outBounce->stageFlags |= kProbeStageSurfaceQueue;
+    return true;
+}
+
+__global__ __launch_bounds__(1, 1) void CaptureProbePostHitKernel(
+    bool twoLevel, DeviceSceneView scene, const SppmPhotonHit* rawHit, MissQueue::View missQ,
+    HitAreaLightQueue::View lightQ, MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
+    MaterialEvalQueue::View glassMirrorQ, MaterialEvalQueue::View specialMatQ,
+    VolumeScatterQueue::View volScatterQ, GpuPixelProbeBounce* outBounce,
+    const GpuProbeScratch* scratch) {
+    if (outBounce == nullptr || scratch == nullptr || scratch->hasRay == 0u) return;
+
+    if (volScatterQ.count != nullptr && *volScatterQ.count > 0u) {
+        outBounce->recHit = 1u;
+        Vec3f dp(volScatterQ.px[0] - outBounce->rayOriginX,
+                 volScatterQ.py[0] - outBounce->rayOriginY,
+                 volScatterQ.pz[0] - outBounce->rayOriginZ);
+        outBounce->tHit = Length(dp);
+        outBounce->recPrimId = -1;
+        outBounce->recInstanceId = -1;
+        outBounce->recMaterialId = -1;
+        outBounce->recMaterialCategory = static_cast<uint32_t>(ProbeMaterialCategory::kVolume);
+        outBounce->stageFlags |= kProbeStageVolumeScatter;
+        return;
+    }
+
+    if (CaptureSurfaceQueueHit(twoLevel, scene, rawHit, matteQ, ProbeMaterialCategory::kMatte,
+                               outBounce) ||
+        CaptureSurfaceQueueHit(twoLevel, scene, rawHit, glossyQ, ProbeMaterialCategory::kGlossy,
+                               outBounce) ||
+        CaptureSurfaceQueueHit(twoLevel, scene, rawHit, glassMirrorQ,
+                               ProbeMaterialCategory::kGlassMirror, outBounce) ||
+        CaptureSurfaceQueueHit(twoLevel, scene, rawHit, specialMatQ,
+                               ProbeMaterialCategory::kSpecial, outBounce)) {
+        return;
+    }
+
+    if (lightQ.count != nullptr && *lightQ.count > 0u) {
+        outBounce->recHit = 1u;
+        outBounce->tHit = lightQ.hitDist[0];
+        ResolveProbeRawHitIds(twoLevel, scene, rawHit, &outBounce->recPrimId,
+                              &outBounce->recInstanceId);
+        const bool isAnalytic = (rawHit != nullptr && rawHit->instIdx == kMediumHitAnalyticInst) ||
+                                ((lightQ.lightId[0] & kHitLightAnalyticFlag) != 0u);
+        if (isAnalytic) {
+            outBounce->recMaterialId = -1;
+            outBounce->recMaterialCategory =
+                static_cast<uint32_t>(ProbeMaterialCategory::kAnalyticLight);
+            outBounce->stageFlags |= kProbeStageAnalyticLight;
+            uint32_t plIdx = lightQ.lightId[0] & ~kHitLightAnalyticFlag;
+            if (scene.punctualLights != nullptr && plIdx < scene.punctualLightCount) {
+                const GpuPunctualLight pl = scene.punctualLights[plIdx];
+                Normal3f ln(0.0f, 0.0f, 0.0f);
+                auto pType = static_cast<PunctualLightType>(pl.type);
+                if (pType == PunctualLightType::kQuad) {
+                    ln = QuadLightNormal(pl);
+                } else if (pType == PunctualLightType::kSphere) {
+                    Point3f hp(outBounce->rayOriginX + outBounce->tHit * outBounce->rayDirX,
+                               outBounce->rayOriginY + outBounce->tHit * outBounce->rayDirY,
+                               outBounce->rayOriginZ + outBounce->tHit * outBounce->rayDirZ);
+                    Vec3f rad = hp - pl.position;
+                    ln = (LengthSquared(rad) > 1e-12f) ? Normal3f(Normalize(rad))
+                                                       : Normal3f(0.0f, 1.0f, 0.0f);
+                } else if (LengthSquared(pl.direction) > 1e-12f) {
+                    ln = Normal3f(Normalize(pl.direction));
+                }
+                outBounce->geoNormalX = ln.x;
+                outBounce->geoNormalY = ln.y;
+                outBounce->geoNormalZ = ln.z;
+                outBounce->shadingNormalX = ln.x;
+                outBounce->shadingNormalY = ln.y;
+                outBounce->shadingNormalZ = ln.z;
+            }
+            return;
+        }
+        outBounce->recMaterialCategory = static_cast<uint32_t>(ProbeMaterialCategory::kAreaLight);
+        outBounce->stageFlags |= kProbeStageAreaLight;
+        if (rawHit != nullptr && rawHit->triIdx != 0xFFFFFFFFu &&
+            rawHit->instIdx != kMediumHitExtraPrimInst && scene.triShading != nullptr) {
+            outBounce->recMaterialId =
+                static_cast<int32_t>(ResolveProbeTriMatId(twoLevel, scene, rawHit));
+        }
+        uint32_t lid = lightQ.lightId[0];
+        if (scene.lights != nullptr && lid < scene.lightCount) {
+            Normal3f ln = scene.lights[lid].normal;
+            outBounce->geoNormalX = ln.x;
+            outBounce->geoNormalY = ln.y;
+            outBounce->geoNormalZ = ln.z;
+            outBounce->shadingNormalX = ln.x;
+            outBounce->shadingNormalY = ln.y;
+            outBounce->shadingNormalZ = ln.z;
+        }
+        return;
+    }
+
+    if (missQ.count != nullptr && *missQ.count > 0u) {
+        outBounce->recHit = 0u;
+        outBounce->tHit = 0.0f;
+        outBounce->recPrimId = -1;
+        outBounce->recInstanceId = -1;
+        outBounce->recMaterialId = -1;
+        outBounce->recMaterialCategory = static_cast<uint32_t>(ProbeMaterialCategory::kNone);
+        outBounce->stageFlags |= kProbeStageMiss;
+        return;
+    }
+
+    if (rawHit != nullptr && rawHit->triIdx != 0xFFFFFFFFu) {
+        outBounce->recHit = 1u;
+        outBounce->tHit =
+            (isfinite(rawHit->hitT) && rawHit->hitT < kInfinity) ? rawHit->hitT : 0.0f;
+        ResolveProbeRawHitIds(twoLevel, scene, rawHit, &outBounce->recPrimId,
+                              &outBounce->recInstanceId);
+        if (rawHit->instIdx == kMediumHitAnalyticInst) {
+            outBounce->recMaterialCategory =
+                static_cast<uint32_t>(ProbeMaterialCategory::kAnalyticLight);
+            outBounce->stageFlags |= kProbeStageAnalyticLight;
+        } else if (rawHit->instIdx != kMediumHitExtraPrimInst && scene.triShading != nullptr &&
+                   scene.materials != nullptr) {
+            uint32_t matId = ResolveProbeTriMatId(twoLevel, scene, rawHit);
+            outBounce->recMaterialId = static_cast<int32_t>(matId);
+            outBounce->recMaterialCategory =
+                static_cast<uint32_t>(ProbeCategoryFromMaterial(scene.materials[matId].category));
+            if ((scene.materials[matId].flags & kMatFlagHoldout) != 0u) {
+                outBounce->stageFlags |= kProbeStageHoldout;
+            }
+            Normal3f ng = ResolveProbeTriGeoNormal(twoLevel, scene, rawHit);
+            outBounce->geoNormalX = ng.x;
+            outBounce->geoNormalY = ng.y;
+            outBounce->geoNormalZ = ng.z;
+            outBounce->shadingNormalX = ng.x;
+            outBounce->shadingNormalY = ng.y;
+            outBounce->shadingNormalZ = ng.z;
+        }
+        return;
+    }
+
+    outBounce->recHit = 0u;
+    outBounce->stageFlags |= kProbeStageMiss;
+}
+
+__global__ __launch_bounds__(1, 1) void CaptureProbePostShadeKernel(
+    RayQueue::View nextRays, FilmBuffer::View film, uint32_t pix, int maxDepth, int volumeMaxDepth,
+    uint32_t bounce, uint32_t maxRecordBounces, GpuPixelProbeBounce* outBounce,
+    const GpuProbeScratch* scratch, uint32_t* outContinueFlag) {
+    if (outContinueFlag != nullptr) *outContinueFlag = 0u;
+    if (outBounce == nullptr || scratch == nullptr) return;
+    if (scratch->hasRay == 0u) return;
+
+    float fw = scratch->filterWeight;
+    float invW = (isfinite(fw) && fabsf(fw) > 1e-12f) ? (1.0f / fw) : 1.0f;
+    float curR = (film.accumR != nullptr) ? film.accumR[pix] : scratch->prevAccumR;
+    float curG = (film.accumG != nullptr) ? film.accumG[pix] : scratch->prevAccumG;
+    float curB = (film.accumB != nullptr) ? film.accumB[pix] : scratch->prevAccumB;
+    outBounce->emissionR = (curR - scratch->prevAccumR) * invW;
+    outBounce->emissionG = (curG - scratch->prevAccumG) * invW;
+    outBounce->emissionB = (curB - scratch->prevAccumB) * invW;
+
+    uint32_t nextCnt = (nextRays.count != nullptr) ? *nextRays.count : 0u;
+    if (nextCnt > 0u) {
+        outBounce->nextDirX = nextRays.dx[0];
+        outBounce->nextDirY = nextRays.dy[0];
+        outBounce->nextDirZ = nextRays.dz[0];
+        outBounce->bsdfPdf = nextRays.prevPdf[0];
+        if (bounce + 1u < maxRecordBounces) {
+            outBounce->recTerminatedReason = static_cast<uint32_t>(ProbeTerminatedReason::kNone);
+            if (outContinueFlag != nullptr) *outContinueFlag = 1u;
+        } else {
+            outBounce->recTerminatedReason =
+                static_cast<uint32_t>(ProbeTerminatedReason::kTraceCap);
+        }
+    } else {
+        uint32_t sf = outBounce->stageFlags;
+        ProbeTerminatedReason reason = ProbeTerminatedReason::kRrOrBsdfTerminated;
+        if ((sf & kProbeStageInvalidRay) != 0u) {
+            reason = ProbeTerminatedReason::kInvalidRay;
+        } else if ((sf & kProbeStageMiss) != 0u) {
+            reason = ProbeTerminatedReason::kMiss;
+        } else if ((sf & kProbeStageAnalyticLight) != 0u) {
+            reason = ProbeTerminatedReason::kAnalyticLight;
+        } else if ((sf & kProbeStageAreaLight) != 0u) {
+            reason = ProbeTerminatedReason::kAreaLight;
+        } else if ((sf & kProbeStageHoldout) != 0u) {
+            reason = ProbeTerminatedReason::kHoldout;
+        } else if ((sf & kProbeStageShadowCatcher) != 0u) {
+            reason = ProbeTerminatedReason::kShadowCatcher;
+        } else if ((sf & kProbeStageUnlit) != 0u) {
+            reason = ProbeTerminatedReason::kUnlit;
+        } else if ((sf & kProbeStageBackfaceCulled) != 0u) {
+            reason = ProbeTerminatedReason::kBackfaceCulled;
+        } else if ((sf & kProbeStageVolumeScatter) != 0u) {
+            reason = (static_cast<int>(scratch->volDepth) + 1 >= volumeMaxDepth)
+                         ? ProbeTerminatedReason::kMaxDepth
+                         : ProbeTerminatedReason::kVolumeTerminated;
+        } else if ((sf & kProbeStageInterface) == 0u &&
+                   static_cast<int>(scratch->surfDepth) + 1 >= maxDepth) {
+            reason = ProbeTerminatedReason::kMaxDepth;
+        }
+        outBounce->recTerminatedReason = static_cast<uint32_t>(reason);
+    }
+
+    bool allFinite = isfinite(outBounce->rayOriginX) && isfinite(outBounce->rayOriginY) &&
+                     isfinite(outBounce->rayOriginZ) && isfinite(outBounce->tHit) &&
+                     isfinite(outBounce->rayDirX) && isfinite(outBounce->rayDirY) &&
+                     isfinite(outBounce->rayDirZ) && isfinite(outBounce->bsdfPdf) &&
+                     isfinite(outBounce->shadingNormalX) && isfinite(outBounce->shadingNormalY) &&
+                     isfinite(outBounce->shadingNormalZ) && isfinite(outBounce->geoNormalX) &&
+                     isfinite(outBounce->geoNormalY) && isfinite(outBounce->geoNormalZ) &&
+                     isfinite(outBounce->throughputR) && isfinite(outBounce->throughputG) &&
+                     isfinite(outBounce->throughputB) && isfinite(outBounce->emissionR) &&
+                     isfinite(outBounce->emissionG) && isfinite(outBounce->emissionB) &&
+                     isfinite(outBounce->nextDirX) && isfinite(outBounce->nextDirY) &&
+                     isfinite(outBounce->nextDirZ);
+    outBounce->recHasNonFinite = allFinite ? 0u : 1u;
+}
+
+void LaunchSaveRestoreProbeFilmPixel(FilmBuffer::View film, uint32_t pix,
+                                     GpuProbeSavedFilmPixel* saved, bool save,
+                                     cudaStream_t stream) {
+    if (saved == nullptr) return;
+    SaveRestoreProbeFilmPixelKernel<<<1, 1, 0, stream>>>(film, pix, saved, save);
+    CUDA_CHECK_LAST();
+}
+
+void LaunchProbeSingleRayHitCWBVH(bool twoLevel, bool useProcOpacity, DeviceSceneView scene,
+                                  RayQueue::View rays, uint32_t depth, uint32_t sampleIdx,
+                                  uint32_t* gOverflowBase, uint32_t* gOverflowMaskTMin,
+                                  uint32_t* gOverflowCount, SppmPhotonHit* outHit,
+                                  cudaStream_t stream) {
+    if (outHit == nullptr) return;
+    DispatchBool(twoLevel, [&](auto twoLevelTag) {
+        constexpr bool kTwoLevel = decltype(twoLevelTag)::value;
+        if (useProcOpacity) {
+            ProbeSingleRayHitCWBVHKernel<kTwoLevel, true>
+                <<<1, 1, 0, stream>>>(scene, rays, depth, sampleIdx, gOverflowBase,
+                                      gOverflowMaskTMin, gOverflowCount, outHit);
+            CUDA_CHECK_LAST();
+        } else {
+            ProbeSingleRayHitCWBVHKernel<kTwoLevel, false>
+                <<<1, 1, 0, stream>>>(scene, rays, depth, sampleIdx, gOverflowBase,
+                                      gOverflowMaskTMin, gOverflowCount, outHit);
+            CUDA_CHECK_LAST();
+        }
+    });
+}
+
+void LaunchCaptureProbePreTrace(RayQueue::View rays, FilmBuffer::View film, uint32_t pix,
+                                uint32_t bounce, GpuPixelProbeBounce* outBounce,
+                                GpuProbeScratch* scratch, cudaStream_t stream) {
+    if (outBounce == nullptr || scratch == nullptr) return;
+    CaptureProbePreTraceKernel<<<1, 1, 0, stream>>>(rays, film, pix, bounce, outBounce, scratch);
+    CUDA_CHECK_LAST();
+}
+
+void LaunchCaptureProbePostHit(bool twoLevel, DeviceSceneView scene, const SppmPhotonHit* rawHit,
+                               MissQueue::View missQ, HitAreaLightQueue::View lightQ,
+                               MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
+                               MaterialEvalQueue::View glassMirrorQ,
+                               MaterialEvalQueue::View specialMatQ,
+                               VolumeScatterQueue::View volScatterQ, GpuPixelProbeBounce* outBounce,
+                               const GpuProbeScratch* scratch, cudaStream_t stream) {
+    if (outBounce == nullptr || scratch == nullptr) return;
+    CaptureProbePostHitKernel<<<1, 1, 0, stream>>>(twoLevel, scene, rawHit, missQ, lightQ, matteQ,
+                                                   glossyQ, glassMirrorQ, specialMatQ, volScatterQ,
+                                                   outBounce, scratch);
+    CUDA_CHECK_LAST();
+}
+
+void LaunchCaptureProbePostShade(RayQueue::View nextRays, FilmBuffer::View film, uint32_t pix,
+                                 int maxDepth, int volumeMaxDepth, uint32_t bounce,
+                                 uint32_t maxRecordBounces, GpuPixelProbeBounce* outBounce,
+                                 const GpuProbeScratch* scratch, uint32_t* outContinueFlag,
+                                 cudaStream_t stream) {
+    if (outBounce == nullptr || scratch == nullptr) return;
+    CaptureProbePostShadeKernel<<<1, 1, 0, stream>>>(nextRays, film, pix, maxDepth, volumeMaxDepth,
+                                                     bounce, maxRecordBounces, outBounce, scratch,
+                                                     outContinueFlag);
     CUDA_CHECK_LAST();
 }
 
