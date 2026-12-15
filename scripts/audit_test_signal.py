@@ -18,7 +18,7 @@ if _SCRIPTS_DIR not in sys.path:
 import _toolchain
 
 TEST_FN_RE = re.compile(r"^(?:static\s+)?bool\s+((?:Test|Oracle)[A-Za-z0-9_]+)\s*\(")
-RUNNER_REG_RE = re.compile(r'\brunner\.Run\s*\(\s*"([^"]+)"\s*,')
+RUNNER_REG_RE = re.compile(r'\brunner\.Run(?:Sanitized)?\s*\(\s*"([^"]+)"\s*,')
 QUANT_RE = re.compile(
     r"\bfabsf?\s*\(|\bLength\s*\([^)]*-|\bMaxComponent\s*\(\s*Abs\s*\(|"
     r"\b(?:rmse|relErr|relDiff|maxErr|rmsErr|maxDiff|diff|mae|chi2|asym|err)\b|"
@@ -55,8 +55,8 @@ MUTATIONS = [
      "    if ((e0 < 0.0f || e1 < 0.0f || e2 < 0.0f) && (e0 > 0.0f || e1 > 0.0f || e2 > 0.0f)) {",
      "    if (e0 <= 1e-3f || e1 <= 1e-3f || e2 <= 1e-3f) {", "host", "test_host"),
     ("M5_lightbvh_drop_weight", "Light BVH PMF", "src/lights/light_eval.cuh",
-     "        if (u < pL) {\n            u = u / fmaxf(pL, 1e-6f);\n            pmf *= pL;",
-     "        if (u < pL) {\n            u = u / fmaxf(pL, 1e-6f);\n            pmf *= 0.5f;", "host", "test_host"),
+     "        if (pL >= 1.0f || (pL > 0.0f && u < pL)) {\n            u = Clamp(u / fmaxf(pL, 1e-6f), 0.0f, 0.999999f);\n            pmf *= pL;",
+     "        if (pL >= 1.0f || (pL > 0.0f && u < pL)) {\n            u = Clamp(u / fmaxf(pL, 1e-6f), 0.0f, 0.999999f);\n            pmf *= 0.5f;", "host", "test_host"),
     ("M6_burley_cdf_scale", "Burley SSS sampling", "src/materials/sss.cuh",
      "    return x * dSafe;", "    return 2.0f * x * dSafe;", "host", "test_host"),
     ("M7_alpha_mask_invert", "GPU alpha-mask cutout", "src/accel/cwbvh_traversal.cuh",
@@ -154,6 +154,25 @@ def audit_tests(root: Path, timings: dict[str, float]) -> list[dict[str, Any]]:
     return records
 
 
+def validate_mutation_anchors(root: Path) -> list[str]:
+    """Ensure every MUTATIONS target still matches uniquely in the current tree."""
+    errors: list[str] = []
+    for mid, _subsys, rel, target, _repl, _suite, _btarget in MUTATIONS:
+        fp = root / rel
+        if not fp.exists():
+            errors.append(f"scripts/audit_test_signal.py: mutation '{mid}' target file missing: {rel}")
+            continue
+        orig = fp.read_text("utf-8", errors="replace")
+        nl = "\r\n" if "\r\n" in orig else "\n"
+        count = orig.count(target.replace("\n", nl))
+        if count != 1:
+            errors.append(
+                f"scripts/audit_test_signal.py: mutation '{mid}' anchor in {rel} matched {count}x "
+                "(expected 1; update MUTATIONS anchor to match refactored source)"
+            )
+    return errors
+
+
 def run_mutations(root: Path, only_suite: str | None) -> dict[str, Any]:
     specs = [m for m in MUTATIONS if only_suite is None or m[5] == only_suite]
     exe_suffix = ".exe" if os.name == "nt" else ""
@@ -238,10 +257,15 @@ def main() -> int:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps({"total_tests": len(records), "tier_counts": counts, "tests": records, "mutations": mut_report}, indent=2), encoding="utf-8")
 
+    anchor_errors = validate_mutation_anchors(root)
+    if anchor_errors:
+        for err in anchor_errors:
+            print(f"  [ANCHOR] {err}", file=sys.stderr)
+
     if args.fail_on_hazards:
         bad = [r for r in records if r["signal_tier"] in {"LOW_SIGNAL_SMOKE", "HAZARD_SILENT_SKIP"} or r["artifact_dump_hits"] > 0 or len(r["registered_in"]) != 1]
-        if bad or (mut_report and (mut_report["failed_probes"] > 0 or mut_report["killed"] < mut_report["total"])):
-            print(f"FAIL: {len(bad)} test hazard(s) or surviving/broken mutants.", file=sys.stderr)
+        if bad or anchor_errors or (mut_report and (mut_report["failed_probes"] > 0 or mut_report["killed"] < mut_report["total"])):
+            print(f"FAIL: {len(bad)} test hazard(s), {len(anchor_errors)} stale mutation anchor(s), or surviving/broken mutants.", file=sys.stderr)
             return 1
     return 0
 

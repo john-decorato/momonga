@@ -98,8 +98,7 @@ AOV_DOWNLOAD_RE = re.compile(
 RESOLVE_AOV_RE = re.compile(r"\bResolveAOVs(?:Async|TileAsync)?\s*\(")
 
 STOCHASTIC_SEED_SINK_RE = re.compile(
-    r"\b(EvalLayeredLevel0|EvalLayeredLevel1|EvalLayeredBSDF|EvalLayeredBSDFWithBottom|"
-    r"SampleLayeredBSDF|SampleLayeredBSDFWithBottom|LayeredSpecCall)\s*[({]"
+    r"\b([A-Za-z_][A-Za-z0-9_]*Layered[A-Za-z0-9_]*)\s*(?:<[^;{}()]*>)?\s*[({]"
 )
 UINT32_DECL_RE = re.compile(r"\buint32_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);")
 
@@ -123,11 +122,21 @@ def check_stochastic_rng_seeds(path: Path, lines: list[tuple[int, str, str]]) ->
         if m_decl:
             var_name = m_decl.group(1)
             rhs = m_decl.group(2)
-            if "seed" in var_name.lower():
-                if "sampleidx" in rhs.lower() or "samplekey" in rhs.lower():
+            var_low = var_name.lower()
+            rhs_low = rhs.lower()
+            if "seed" in var_low:
+                has_per_sample = (
+                    "sampleidx" in rhs_low or "samplekey" in rhs_low or "iteridx" in rhs_low
+                )
+                if has_per_sample:
                     static_seeds.discard(var_name)
                 else:
                     static_seeds.add(var_name)
+                    if "layer" in var_low or "stochastic" in var_low:
+                        errors.append(
+                            f"{path}:{start_line}: stochastic seed '{var_name}' is missing sampleIdx; "
+                            "mix sampleIdx into a per-sample seed (e.g. HashCombine(seed, sampleIdx * 0x9E3779B9u + ...))"
+                        )
         if static_seeds:
             m_sink = STOCHASTIC_SEED_SINK_RE.search(stmt)
             if m_sink:
@@ -1899,16 +1908,25 @@ def check_ptxas_log(
 TEST_FUNC_DEF_RE = re.compile(
     r"^\s*(?:static\s+)?bool\s+((?:Test|Oracle)[A-Za-z0-9_]*)\s*\(\s*\)\s*\{", re.MULTILINE
 )
-RUNNER_REG_RE = re.compile(r'runner\.Run\s*\(\s*"([^"]+)"\s*,\s*([A-Za-z0-9_]+)\s*\)')
+RUNNER_REG_RE = re.compile(r'runner\.(Run(?:Sanitized)?)\s*\(\s*"([^"]+)"\s*,\s*([A-Za-z0-9_]+)\s*\)')
 
 
 def check_test_and_gate_integrity(index: SourceIndex) -> list[str]:
-    """Prevent silent test skips, orphan/duplicate tests, artifact dumps, and gate-skirting flags."""
+    """Prevent silent test skips, orphan/duplicate tests, unsanitized direct-kernel tests, artifact dumps, and gate-skirting flags."""
     errors: list[str] = []
 
     if index.test_files:
         defined: dict[str, list[str]] = {}
         registered: dict[str, list[str]] = {}
+        sanitized_registered: set[str] = set()
+        test_kernel_launchers: set[str] = set()
+
+        tk_hpp = index.get("tests/test_kernels.hpp")
+        if tk_hpp:
+            for m in re.finditer(r"\bvoid\s+(Launch[A-Za-z0-9_]+)\s*\(", tk_hpp.code):
+                test_kernel_launchers.add(m.group(1))
+
+        direct_kernel_tests: dict[str, set[str]] = {}
         for entry in index.test_files:
             rel = entry.rel
             for ln, _code, raw in entry.lines:
@@ -1926,11 +1944,25 @@ def check_test_and_gate_integrity(index: SourceIndex) -> list[str]:
                     )
 
             for m in TEST_FUNC_DEF_RE.finditer(entry.code):
-                defined.setdefault(m.group(1), []).append(rel)
+                fn_name = m.group(1)
+                defined.setdefault(fn_name, []).append(rel)
+                body, _end = _extract_brace_body(entry.code, m.end())
+                used_launchers: set[str] = set()
+                for mk in re.finditer(r"\bkernels::(Launch[A-Za-z0-9_]+)\s*\(", body):
+                    used_launchers.add(f"kernels::{mk.group(1)}")
+                for lk in test_kernel_launchers:
+                    if re.search(rf"\b{re.escape(lk)}\s*\(", body):
+                        used_launchers.add(lk)
+                if used_launchers:
+                    direct_kernel_tests.setdefault(fn_name, set()).update(used_launchers)
+
             no_comments = re.sub(r"/\*.*?\*/", "", entry.text, flags=re.DOTALL)
             no_comments = re.sub(r"//[^\n]*", "", no_comments)
             for m in RUNNER_REG_RE.finditer(no_comments):
-                registered.setdefault(m.group(2), []).append(rel)
+                reg_method, _label, fn_name = m.group(1), m.group(2), m.group(3)
+                registered.setdefault(fn_name, []).append(rel)
+                if reg_method == "RunSanitized":
+                    sanitized_registered.add(fn_name)
 
         for fn, files in sorted(defined.items()):
             regs = registered.get(fn, [])
@@ -1941,6 +1973,14 @@ def check_test_and_gate_integrity(index: SourceIndex) -> list[str]:
             elif len(regs) > 1:
                 errors.append(
                     f"{', '.join(regs)}: test function '{fn}' is registered {len(regs)} times (duplicate execution)"
+                )
+
+        for fn, launchers in sorted(direct_kernel_tests.items()):
+            if fn not in sanitized_registered:
+                errors.append(
+                    f"tests/test_core_main.cpp: test '{fn}' invokes standalone/test GPU kernel(s) "
+                    f"({', '.join(sorted(launchers))}) and must be registered with "
+                    "runner.RunSanitized(...) so scripts/verify.ps1 runs compute-sanitizer memcheck+initcheck on it"
                 )
 
     root = index.root

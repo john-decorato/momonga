@@ -60,13 +60,12 @@ function Invoke-BuildWithPtxasWatchdog {
 
 function Invoke-SanitizedTestCore {
     param(
-        [string]$Tool,
-        [string]$Filter
+        [string]$Tool
     )
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $output = & $Sanitizer --tool $Tool --error-exitcode 11 "$Root\build\test_core.exe" --filter $Filter 2>&1
+        $output = & $Sanitizer --tool $Tool --error-exitcode 11 "$Root\build\test_core.exe" --sanitizer-suite 2>&1
         $exitCode = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prevEap
@@ -76,9 +75,9 @@ function Invoke-SanitizedTestCore {
         $text -notmatch "Summary:\s+passed=[1-9]\d*,\s+failed=0" -or
         $text -notmatch "ERROR SUMMARY:\s+0 errors") {
         Write-Host $text
-        throw "compute-sanitizer $Tool (test_core --filter $Filter) failed (exit=$exitCode)"
+        throw "compute-sanitizer $Tool (test_core --sanitizer-suite) failed (exit=$exitCode)"
     }
-    Write-Host ("  [OK] compute-sanitizer {0} (test_core --filter {1})" -f $Tool, $Filter)
+    Write-Host ("  [OK] compute-sanitizer {0} (test_core --sanitizer-suite)" -f $Tool)
 }
 
 Run-Step "1. Configure & Build (momonga + test_host + test_core)" {
@@ -172,11 +171,9 @@ Run-Step "6. CUDA compute-sanitizer Matrix (memcheck, racecheck, initcheck, sync
         & $Sanitizer --tool memcheck --error-exitcode 1 "$Root\build\momonga.exe" --headless --scene materials --width 128 --height 128 --spp 2 --denoise 0 --bloom 0.35 --bloom-knee 0.5 --bloom-bake-exr 1 --ocio-config "builtin://cg" --transparent-bg 1 --png16 1 --exr $sanExr --exr-multilayer --exr-compression zip --exr-half 1 --output $sanTemp
         if ($LASTEXITCODE -ne 0) { throw "compute-sanitizer memcheck (materials p4.2 bloom+ocio+alpha+exr) failed" }
 
-        # Standalone GPU unit/oracle kernels in test_core.exe (unwired kernels + test_kernels.cu)
-        foreach ($tcFilter in @("TestWaveA2ClosureStage1GpuOracle", "TestP52DeviceMathAndTransformKernel", "TestCWBVHOracleAllScenes", "TestAlphaMaskTraversalAndShadows")) {
-            Invoke-SanitizedTestCore -Tool "memcheck" -Filter $tcFilter
-            Invoke-SanitizedTestCore -Tool "initcheck" -Filter $tcFilter
-        }
+        # Standalone GPU unit/oracle kernels registered via runner.RunSanitized(...) in test_core_main.cpp
+        Invoke-SanitizedTestCore -Tool "memcheck"
+        Invoke-SanitizedTestCore -Tool "initcheck"
     } finally {
         foreach ($tmp in @($sanTemp, "$Root\build\sanity_verify_passes.exr", "$Root\build\sanity_memcheck.png", "$Root\build\sanity_racecheck.png")) {
             if (Test-Path $tmp) { Remove-Item $tmp -Force }
