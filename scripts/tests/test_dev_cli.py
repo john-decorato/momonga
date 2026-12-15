@@ -260,6 +260,7 @@ class TestDryRunPlans(unittest.TestCase):
         self.assertIn("audit_test_signal", labels_full)
         self.assertIn("ast-grep", labels_full)
         self.assertIn("check_duplication", labels_full)
+        self.assertIn("check_size_and_complexity", labels_full)
         self.assertTrue(any(l.startswith("format --check") for l in labels_full))
 
         fmt_apply = dev.format_plan(_REPO_ROOT, check=False, dry_run=True)

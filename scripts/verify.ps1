@@ -115,6 +115,9 @@ Run-Step "2. GPU Lint, Test Integrity, Zero-Warning & Full-Binary ptxas Gate" {
 
     & $Python "$Root\scripts\check_duplication.py" --root $Root --fail-on-clones
     if ($LASTEXITCODE -ne 0) { throw "Diff-scoped duplication check failed" }
+
+    & $Python "$Root\scripts\check_size_and_complexity.py" --root $Root --fail-on-complexity
+    if ($LASTEXITCODE -ne 0) { throw "Diff-scoped function complexity check failed" }
 }
 
 Run-Step "3. clang-format Check" {
