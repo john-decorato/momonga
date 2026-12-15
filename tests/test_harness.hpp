@@ -102,6 +102,7 @@ struct TestTimingRecord {
 struct TestRunner {
     std::string filter;
     std::string timingsJsonPath;
+    bool sanitizerSuiteOnly = false;
     int passed = 0;
     int failed = 0;
     int skippedByFilter = 0;
@@ -113,6 +114,8 @@ struct TestRunner {
             std::string arg = argv[i];
             if (arg == "--filter" && i + 1 < argc) {
                 filter = argv[++i];
+            } else if (arg == "--sanitizer-suite") {
+                sanitizerSuiteOnly = true;
             } else if (arg == "--timings-json" && i + 1 < argc) {
                 timingsJsonPath = argv[++i];
             } else {
@@ -126,11 +129,11 @@ struct TestRunner {
         return filter.empty() || std::string(name).find(filter) != std::string::npos;
     }
 
-    void Run(const char* name, bool (*fn)()) {
+    void RunImpl(const char* name, bool (*fn)(), bool inSanitizerSuite) {
         if (invalidArgs) {
             return;
         }
-        if (!MatchesFilter(name)) {
+        if ((sanitizerSuiteOnly && !inSanitizerSuite) || !MatchesFilter(name)) {
             ++skippedByFilter;
             return;
         }
@@ -147,6 +150,10 @@ struct TestRunner {
             ++failed;
         }
     }
+
+    void Run(const char* name, bool (*fn)()) { RunImpl(name, fn, false); }
+
+    void RunSanitized(const char* name, bool (*fn)()) { RunImpl(name, fn, true); }
 
     void WriteTimingsJson() const {
         if (timingsJsonPath.empty()) return;

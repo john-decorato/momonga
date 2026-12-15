@@ -726,7 +726,7 @@ __global__ __launch_bounds__(128, 2) void EvalSppmEyePassKernel(
         }
         Vec3f woLocal = frame.ToLocal(wo);
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey =
             ComputeSampleKey(pix, eyeFilm.activeWidth, iterIdx, eyeFilm.samplerCfg);
@@ -737,8 +737,8 @@ __global__ __launch_bounds__(128, 2) void EvalSppmEyePassKernel(
         const bool twoSidedCull = !isTransDielectric && !isTranslucent;
 
         if (!isPureDelta && SceneHasAnyLight(scene)) {
-            Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, eyeFilm.samplerCfg);
-            float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, eyeFilm.samplerCfg);
+            Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, eyeFilm.samplerCfg);
+            float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, eyeFilm.samplerCfg);
             Normal3f nRef = isTransDielectric ? FaceForward(ns, wo) : ns;
             uint32_t neeObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
             UnifiedNeeSample nee = SampleUnifiedLightNEE(scene, p, errDist, ng, nRef, twoSidedCull,
@@ -789,8 +789,8 @@ __global__ __launch_bounds__(128, 2) void EvalSppmEyePassKernel(
 
         if (continueSpec) {
             if (!canBounce) continue;
-            Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, eyeFilm.samplerCfg);
-            float uChoice = SampleQmc1D(sampleKey, basePair * 2u + 6u, seed, eyeFilm.samplerCfg);
+            Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, eyeFilm.samplerCfg);
+            float uChoice = SampleQmc1D(sampleKey, qmc.Choice(), seed, eyeFilm.samplerCfg);
             BSDFSample bs = SampleSppmMaterialBsdfDev(scene, mat, matId, woLocal, uBsdf, uChoice,
                                                       etaIOver, etaTOver);
             if (!bs.valid || bs.pdf <= 1e-6f) continue;

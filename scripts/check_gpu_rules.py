@@ -98,8 +98,7 @@ AOV_DOWNLOAD_RE = re.compile(
 RESOLVE_AOV_RE = re.compile(r"\bResolveAOVs(?:Async|TileAsync)?\s*\(")
 
 STOCHASTIC_SEED_SINK_RE = re.compile(
-    r"\b(EvalLayeredLevel0|EvalLayeredLevel1|EvalLayeredBSDF|EvalLayeredBSDFWithBottom|"
-    r"SampleLayeredBSDF|SampleLayeredBSDFWithBottom|LayeredSpecCall)\s*[({]"
+    r"\b([A-Za-z_][A-Za-z0-9_]*Layered[A-Za-z0-9_]*)\s*(?:<[^;{}()]*>)?\s*[({]"
 )
 UINT32_DECL_RE = re.compile(r"\buint32_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;]+);")
 
@@ -123,11 +122,21 @@ def check_stochastic_rng_seeds(path: Path, lines: list[tuple[int, str, str]]) ->
         if m_decl:
             var_name = m_decl.group(1)
             rhs = m_decl.group(2)
-            if "seed" in var_name.lower():
-                if "sampleidx" in rhs.lower() or "samplekey" in rhs.lower():
+            var_low = var_name.lower()
+            rhs_low = rhs.lower()
+            if "seed" in var_low:
+                has_per_sample = (
+                    "sampleidx" in rhs_low or "samplekey" in rhs_low or "iteridx" in rhs_low
+                )
+                if has_per_sample:
                     static_seeds.discard(var_name)
                 else:
                     static_seeds.add(var_name)
+                    if "layer" in var_low or "stochastic" in var_low:
+                        errors.append(
+                            f"{path}:{start_line}: stochastic seed '{var_name}' is missing sampleIdx; "
+                            "mix sampleIdx into a per-sample seed (e.g. HashCombine(seed, sampleIdx * 0x9E3779B9u + ...))"
+                        )
         if static_seeds:
             m_sink = STOCHASTIC_SEED_SINK_RE.search(stmt)
             if m_sink:
@@ -1204,6 +1213,7 @@ def check_canonical_helpers(index: SourceIndex) -> list[str]:
     local_normal_decode_re = re.compile(
         r"\bfloat\s+nx\s*=\s*[A-Za-z_][A-Za-z0-9_]*\.x\s*\*\s*2\.0f\s*-\s*1\.0f\b"
     )
+    local_warp_atomic_re = re.compile(r"\buint32_t\s+(WarpAtomicInc[A-Za-z0-9_]*)\s*\(")
     for entry in index.src_files:
         rel = entry.rel
         for line_no, code, raw in entry.lines:
@@ -1234,6 +1244,100 @@ def check_canonical_helpers(index: SourceIndex) -> list[str]:
                         f"{rel}:{line_no}: duplicated tangent-space normal decode; "
                         "use DecodeTangentNormalTexel() from src/materials/material.cuh so BC5S signed and 2-channel normals stay in sync"
                     )
+            if rel != "src/gpu/wavefront_hit_shade.cuh":
+                m_wa = local_warp_atomic_re.search(code)
+                if m_wa:
+                    errors.append(
+                        f"{rel}:{line_no}: duplicate warp-atomic helper '{m_wa.group(1)}'; "
+                        "use pointer-partitioned WarpAtomicInc() from src/gpu/wavefront_hit_shade.cuh"
+                    )
+    hit_shade = index.get("src/gpu/wavefront_hit_shade.cuh")
+    if hit_shade:
+        m_wa_fn = re.search(r"\bWarpAtomicInc\s*\([^)]*\)\s*\{", hit_shade.code)
+        if m_wa_fn:
+            wa_body, _ = _extract_brace_body(hit_shade.code, m_wa_fn.end())
+            if "__match_any_sync" not in wa_body:
+                errors.append(
+                    "src/gpu/wavefront_hit_shade.cuh: WarpAtomicInc() must partition active lanes "
+                    "by counter pointer with __match_any_sync to prevent divergent warp counter corruption"
+                )
+    return errors
+
+
+QMC_CALL_RE = re.compile(
+    r"\b(SampleQmc[12]D|SobolSample[12]D|ZSobolSample[12]D)\s*\("
+)
+RAW_QMC_FORMULA_RE = re.compile(
+    r"\b(?:basePair|qmcBase)\s*=\s*(?:\d+u?\s*\+\s*depth\s*\*\s*\d+u?|depth\s*\*\s*\d+u?)"
+)
+
+
+def _split_top_level_args(args_str: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(args_str):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(args_str[start:idx].strip())
+            start = idx + 1
+    tail = args_str[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def check_qmc_dim_layout(index: SourceIndex) -> list[str]:
+    """Enforce typed QmcDim1D/QmcDim2D layout helpers in src/gpu/ to prevent QMC dim/pair collisions."""
+    errors: list[str] = []
+    for entry in index.src_files:
+        if not entry.rel.startswith("src/gpu/") or entry.ext not in CUDA_EXTS:
+            continue
+        code = entry.code
+        n = len(code)
+        line_starts = entry.line_starts
+        for ln, line_code, raw in entry.lines:
+            if "// gpu-lint: allow-raw-qmc-dim" in raw:
+                continue
+            if RAW_QMC_FORMULA_RE.search(line_code):
+                errors.append(
+                    f"{entry.rel}:{ln}: raw bounce/SSS QMC basePair formula is forbidden; "
+                    "use QmcBounce(depth) / QmcEquiangular(depth) / QmcSss(depth, sssStep) "
+                    "from src/sampling/sampler.cuh"
+                )
+        for m in QMC_CALL_RE.finditer(code):
+            fn_name = m.group(1)
+            open_idx = m.end() - 1
+            depth = 1
+            j = open_idx + 1
+            while j < n and depth > 0:
+                ch = code[j]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                j += 1
+            if depth != 0:
+                continue
+            args = _split_top_level_args(code[open_idx + 1 : j - 1])
+            if len(args) < 2:
+                continue
+            dim_arg = args[1]
+            ln = bisect.bisect_right(line_starts, open_idx)
+            raw_line = entry.lines[ln - 1][2] if 1 <= ln <= len(entry.lines) else ""
+            if "// gpu-lint: allow-raw-qmc-dim" in raw_line:
+                continue
+            is_raw_lit = bool(re.fullmatch(r"\d+[uUlL]*", dim_arg))
+            has_raw_arith = bool(re.search(r"[+\-*/]", dim_arg))
+            if is_raw_lit or has_raw_arith:
+                errors.append(
+                    f"{entry.rel}:{ln}: raw QMC dimension expression '{dim_arg}' in {fn_name}(...); "
+                    "use QmcPrimaryDims / QmcBounce / QmcEquiangular / QmcSss / QmcSmsDims / "
+                    "QmcRestirDims from src/sampling/sampler.cuh"
+                )
     return errors
 
 
@@ -1398,6 +1502,32 @@ def check_decisions_and_repo_hygiene(root: Path) -> list[str]:
                     )
         except OSError:
             pass
+
+    try:
+        ref_proc = subprocess.run(
+            ["git", "for-each-ref", "--format=%(refname)", "refs/heads/origin"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if ref_proc.returncode == 0:
+            for full_ref in [s.strip() for s in ref_proc.stdout.splitlines() if s.strip()]:
+                branch_name = full_ref.removeprefix("refs/heads/")
+                errors.append(
+                    f"git: local branch '{branch_name}' shadows remote tracking ref "
+                    f"'refs/remotes/{branch_name}'; delete it with 'git branch -D {branch_name}'"
+                )
+    except OSError:
+        pass
+
+    claude_md = root / "CLAUDE.md"
+    if claude_md.exists():
+        ctxt = claude_md.read_text(encoding="utf-8", errors="replace")
+        if "_Add your build and test commands here_" in ctxt or "# npm install" in ctxt:
+            errors.append(
+                "CLAUDE.md: contains unedited template placeholder text; delegate to AGENTS.md instead"
+            )
 
     return errors
 
@@ -1804,16 +1934,25 @@ def check_ptxas_log(
 TEST_FUNC_DEF_RE = re.compile(
     r"^\s*(?:static\s+)?bool\s+((?:Test|Oracle)[A-Za-z0-9_]*)\s*\(\s*\)\s*\{", re.MULTILINE
 )
-RUNNER_REG_RE = re.compile(r'runner\.Run\s*\(\s*"([^"]+)"\s*,\s*([A-Za-z0-9_]+)\s*\)')
+RUNNER_REG_RE = re.compile(r'runner\.(Run(?:Sanitized)?)\s*\(\s*"([^"]+)"\s*,\s*([A-Za-z0-9_]+)\s*\)')
 
 
 def check_test_and_gate_integrity(index: SourceIndex) -> list[str]:
-    """Prevent silent test skips, orphan/duplicate tests, artifact dumps, and gate-skirting flags."""
+    """Prevent silent test skips, orphan/duplicate tests, unsanitized direct-kernel tests, artifact dumps, and gate-skirting flags."""
     errors: list[str] = []
 
     if index.test_files:
         defined: dict[str, list[str]] = {}
         registered: dict[str, list[str]] = {}
+        sanitized_registered: set[str] = set()
+        test_kernel_launchers: set[str] = set()
+
+        tk_hpp = index.get("tests/test_kernels.hpp")
+        if tk_hpp:
+            for m in re.finditer(r"\bvoid\s+(Launch[A-Za-z0-9_]+)\s*\(", tk_hpp.code):
+                test_kernel_launchers.add(m.group(1))
+
+        direct_kernel_tests: dict[str, set[str]] = {}
         for entry in index.test_files:
             rel = entry.rel
             for ln, _code, raw in entry.lines:
@@ -1831,11 +1970,25 @@ def check_test_and_gate_integrity(index: SourceIndex) -> list[str]:
                     )
 
             for m in TEST_FUNC_DEF_RE.finditer(entry.code):
-                defined.setdefault(m.group(1), []).append(rel)
+                fn_name = m.group(1)
+                defined.setdefault(fn_name, []).append(rel)
+                body, _end = _extract_brace_body(entry.code, m.end())
+                used_launchers: set[str] = set()
+                for mk in re.finditer(r"\bkernels::(Launch[A-Za-z0-9_]+)\s*\(", body):
+                    used_launchers.add(f"kernels::{mk.group(1)}")
+                for lk in test_kernel_launchers:
+                    if re.search(rf"\b{re.escape(lk)}\s*\(", body):
+                        used_launchers.add(lk)
+                if used_launchers:
+                    direct_kernel_tests.setdefault(fn_name, set()).update(used_launchers)
+
             no_comments = re.sub(r"/\*.*?\*/", "", entry.text, flags=re.DOTALL)
             no_comments = re.sub(r"//[^\n]*", "", no_comments)
             for m in RUNNER_REG_RE.finditer(no_comments):
-                registered.setdefault(m.group(2), []).append(rel)
+                reg_method, _label, fn_name = m.group(1), m.group(2), m.group(3)
+                registered.setdefault(fn_name, []).append(rel)
+                if reg_method == "RunSanitized":
+                    sanitized_registered.add(fn_name)
 
         for fn, files in sorted(defined.items()):
             regs = registered.get(fn, [])
@@ -1846,6 +1999,14 @@ def check_test_and_gate_integrity(index: SourceIndex) -> list[str]:
             elif len(regs) > 1:
                 errors.append(
                     f"{', '.join(regs)}: test function '{fn}' is registered {len(regs)} times (duplicate execution)"
+                )
+
+        for fn, launchers in sorted(direct_kernel_tests.items()):
+            if fn not in sanitized_registered:
+                errors.append(
+                    f"tests/test_core_main.cpp: test '{fn}' invokes standalone/test GPU kernel(s) "
+                    f"({', '.join(sorted(launchers))}) and must be registered with "
+                    "runner.RunSanitized(...) so scripts/verify.ps1 runs compute-sanitizer memcheck+initcheck on it"
                 )
 
     root = index.root
@@ -1934,6 +2095,7 @@ def main() -> int:
         all_errors.extend(check_material_sidecar_encapsulation(source_index))
         all_errors.extend(check_gpu_struct_zero_padding(source_index))
         all_errors.extend(check_canonical_helpers(source_index))
+        all_errors.extend(check_qmc_dim_layout(source_index))
         all_errors.extend(check_shadow_ray_sidecar_writes(source_index))
         all_errors.extend(check_no_unconditional_tile_sync(source_index))
         all_errors.extend(check_optix_cwbvh_parity_guards(source_index))

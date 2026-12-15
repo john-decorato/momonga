@@ -9,8 +9,8 @@ int main(int argc, char** argv) {
 
     std::printf("=== Momonga GPU Test Suite ===\n");
 
-    runner.Run("TestCWBVHOracleAllScenes", TestCWBVHOracleAllScenes);
-    runner.Run("TestAlphaMaskTraversalAndShadows", TestAlphaMaskTraversalAndShadows);
+    runner.RunSanitized("TestCWBVHOracleAllScenes", TestCWBVHOracleAllScenes);
+    runner.RunSanitized("TestAlphaMaskTraversalAndShadows", TestAlphaMaskTraversalAndShadows);
     runner.Run("TestOptixBackendOracle", TestOptixBackendOracle);
     runner.Run("TestPhase3HomogeneousMediumBeerLambert", TestPhase3HomogeneousMediumBeerLambert);
     runner.Run("TestNestedDielectricsAndOptixVolumesParity",
@@ -57,7 +57,7 @@ int main(int argc, char** argv) {
     runner.Run("TestP32ProceduralGraphGpuOracle", TestP32ProceduralGraphGpuOracle);
     runner.Run("TestP32LoaderProceduralRenderGpuOracle", TestP32LoaderProceduralRenderGpuOracle);
     runner.Run("TestP33SceneLoadersRenderGpuOracle", TestP33SceneLoadersRenderGpuOracle);
-    runner.Run("TestP52DeviceMathAndTransformKernel", TestP52DeviceMathAndTransformKernel);
+    runner.RunSanitized("TestP52DeviceMathAndTransformKernel", TestP52DeviceMathAndTransformKernel);
     runner.Run("TestP52AsyncDeviceBufferAndPinnedGpu", TestP52AsyncDeviceBufferAndPinnedGpu);
     runner.Run("TestP41CropBounceRegVisGpuOracle", TestP41CropBounceRegVisGpuOracle);
     runner.Run("TestP41HoldoutCatcherLinkingGpuOracle", TestP41HoldoutCatcherLinkingGpuOracle);
@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
     runner.Run("TestP43CliFlagsAndAovRenderOracle", TestP43CliFlagsAndAovRenderOracle);
     runner.Run("TestP43LiveSceneUpdatesAndPixelProbeGpuOracle",
                TestP43LiveSceneUpdatesAndPixelProbeGpuOracle);
-    runner.Run("TestWaveA2ClosureStage1GpuOracle", TestWaveA2ClosureStage1GpuOracle);
+    runner.RunSanitized("TestWaveA2ClosureStage1GpuOracle", TestWaveA2ClosureStage1GpuOracle);
     runner.Run("TestWaveA3ClosurePathAndSidecarsGpuOracle",
                TestWaveA3ClosurePathAndSidecarsGpuOracle);
 

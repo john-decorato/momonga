@@ -17,13 +17,13 @@ __device__ __noinline__ bool
 SampleSpecialNeeLight(const DeviceSceneView& scene, const Point3f& p, float errDist,
                       const Vec3f& wo, const Normal3f& ng, const Normal3f& ns,
                       bool layeredTransGlass, bool twoSidedCull, uint32_t sampleKey,
-                      uint32_t basePair, uint32_t seed, uint32_t samplerCfg, bool spectralMode,
+                      QmcBounceDims qmc, uint32_t seed, uint32_t samplerCfg, bool spectralMode,
                       float rayTime, float heroLambda, UnifiedNeeSample* out,
                       uint8_t neeVisMask = kVisAll, uint32_t objId = kNoLightLinkObjId) {
     if (!SceneHasAnyLight(scene)) return false;
 
-    Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, samplerCfg);
-    float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, samplerCfg);
+    Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, samplerCfg);
+    float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, samplerCfg);
     Normal3f nRef = layeredTransGlass ? FaceForward(ns, wo) : ns;
     SampleUnifiedLightNEEOut(scene, p, errDist, ng, nRef, twoSidedCull, uLightPick, uLightPos,
                              spectralMode, rayTime, heroLambda, out, neeVisMask, objId);
@@ -381,12 +381,12 @@ FinishLayeredBounceSoADev(const DeviceSceneView* __restrict__ scene,
     if (!IsFinite4(newBeta4) || MaxComponent4(newBeta4) <= 0.0f) return;
 
     if (static_cast<int>(surfDepth) >= rrStartDepth) {
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
         float qProb = fminf(0.95f, MaxComponent4(newBeta4));
         float uRR =
-            SampleQmc1D(sampleKey, basePair * 2u + 8u, HashCombine(seed, 0x165667B1u), samplerCfg);
+            SampleQmc1D(sampleKey, qmc.SpecialRr(), HashCombine(seed, 0x165667B1u), samplerCfg);
         if (uRR >= qProb) return;
         newBeta4 = Scale4(newBeta4, 1.0f / fmaxf(qProb, 1e-4f));
     }
@@ -534,7 +534,7 @@ __global__ __launch_bounds__(128, 2) void EvalHairSssClosureNeeKernel(
             if (sssRoughU < 0.005f && sssRoughV < 0.005f) continue;
         }
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
         float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
@@ -544,8 +544,8 @@ __global__ __launch_bounds__(128, 2) void EvalHairSssClosureNeeKernel(
 
         UnifiedNeeSample nee{};
         if (!SampleSpecialNeeLight(scene, p, errDist, wo, ng, ns, false, twoSidedCull, sampleKey,
-                                   basePair, seed, film.samplerCfg, kSpectral, rayTime, heroLambda,
-                                   &nee, neeVisMask, neeObjId)) {
+                                   qmc, seed, film.samplerCfg, kSpectral, rayTime, heroLambda, &nee,
+                                   neeVisMask, neeObjId)) {
             continue;
         }
 
@@ -655,7 +655,7 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredClosureNeeKernel(
             ns = -ns;
         }
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
         float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
@@ -666,8 +666,8 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredClosureNeeKernel(
 
         UnifiedNeeSample nee{};
         if (!SampleSpecialNeeLight(scene, p, errDist, wo, ng, ns, layeredTransGlass, twoSidedCull,
-                                   sampleKey, basePair, seed, samplerCfg, kSpectral, rayTime,
-                                   heroLambda, &nee, neeVisMask, neeObjId)) {
+                                   sampleKey, qmc, seed, samplerCfg, kSpectral, rayTime, heroLambda,
+                                   &nee, neeVisMask, neeObjId)) {
             continue;
         }
 
@@ -733,14 +733,14 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialLayeredStackedNeeKernel(
         if (Dot(ng, wo) < 0.0f) ng = -ng;
         if (Dot(ns, wo) < 0.0f) ns = -ns;
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
         float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
         uint32_t stackedObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
         UnifiedNeeSample nee{};
-        if (!SampleSpecialNeeLight(scene, p, errDist, wo, ng, ns, false, true, sampleKey, basePair,
-                                   seed, samplerCfg, false, rayTime, 0.0f, &nee,
+        if (!SampleSpecialNeeLight(scene, p, errDist, wo, ng, ns, false, true, sampleKey, qmc, seed,
+                                   samplerCfg, false, rayTime, 0.0f, &nee,
                                    static_cast<uint8_t>(kVisGlossy | kVisDiffuse), stackedObjId)) {
             continue;
         }
@@ -837,12 +837,12 @@ __global__ __launch_bounds__(128, 2) void SampleHairSssClosureBounceKernel(
             hasTan ? Frame::FromZAndTangent(ns, DecodeOctUnit(q.dpduOct[i])) : Frame::FromZ(ns);
         Vec3f woLocal = frame.ToLocal(wo);
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
-        Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, samplerCfg);
+        Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, samplerCfg);
         float uChoice =
-            SampleQmc1D(sampleKey, basePair * 2u + 6u, HashCombine(seed, 0x27D4EB2Du), samplerCfg);
+            SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du), samplerCfg);
         float cw = (q.coneWidth != nullptr) ? q.coneWidth[i] : 0.0f;
         float cs0 = (q.coneSpread != nullptr) ? q.coneSpread[i] : 0.0f;
         float rayT = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
@@ -913,10 +913,10 @@ __global__ __launch_bounds__(128, 2) void SampleHairSssClosureBounceKernel(
                 if (!IsFinite4(b4) || MaxComponent4(b4) <= 0.0f) continue;
 
                 uint32_t burleySeed = HashCombine(seed, 0xB3A79C21u);
-                float uAxis = SampleQmc1D(sampleKey, basePair * 2u + 7u, burleySeed, samplerCfg);
-                float uChan = SampleQmc1D(sampleKey, basePair * 2u + 9u,
+                float uAxis = SampleQmc1D(sampleKey, qmc.BurleyAxis(), burleySeed, samplerCfg);
+                float uChan = SampleQmc1D(sampleKey, qmc.BurleyChan(),
                                           HashCombine(burleySeed, 0x9E3779B9u), samplerCfg);
-                Vec2f uDisk = SampleQmc2D(sampleKey, basePair + 5u,
+                Vec2f uDisk = SampleQmc2D(sampleKey, qmc.BurleyDisk(),
                                           HashCombine(burleySeed, 0x517CC1B7u), samplerCfg);
 
                 float dChan = 1e-4f;
@@ -1012,8 +1012,8 @@ __global__ __launch_bounds__(128, 2) void SampleHairSssClosureBounceKernel(
 
         if (static_cast<int>(surfDepth) >= rrStartDepth) {
             float qProb = fminf(0.95f, MaxComponent4(newBeta4));
-            float uRR = SampleQmc1D(sampleKey, basePair * 2u + 8u, HashCombine(seed, 0x165667B1u),
-                                    samplerCfg);
+            float uRR =
+                SampleQmc1D(sampleKey, qmc.SpecialRr(), HashCombine(seed, 0x165667B1u), samplerCfg);
             if (uRR >= qProb) continue;
             newBeta4 = Scale4(newBeta4, 1.0f / fmaxf(qProb, 1e-4f));
         }
@@ -1108,12 +1108,12 @@ __global__ __launch_bounds__(128, 2) void SampleLayeredClosureBounceKernel(
             hasTan ? Frame::FromZAndTangent(ns, DecodeOctUnit(q.dpduOct[i])) : Frame::FromZ(ns);
         Vec3f woLocal = frame.ToLocal(wo);
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
-        Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, samplerCfg);
+        Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, samplerCfg);
         float uChoice =
-            SampleQmc1D(sampleKey, basePair * 2u + 6u, HashCombine(seed, 0x27D4EB2Du), samplerCfg);
+            SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du), samplerCfg);
 
         uint32_t layerSeed = HashCombine(seed, sampleIdx * 0x9E3779B9u + 0x517CC1B7u);
         ClosureSample cs{};
@@ -1142,12 +1142,11 @@ __global__ __launch_bounds__(128, 4) void ResolveMixMaterialsKernel(
             continue;
         }
         uint32_t pix = q.pixelIdx[i];
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
 
-        matId =
-            ResolveMixMaterialIdQmcDev(scene, q, i, matId, sampleKey, basePair, seed, samplerCfg);
+        matId = ResolveMixMaterialIdQmcDev(scene, q, i, matId, sampleKey, qmc, seed, samplerCfg);
         q.matIdFlags[i] = (matIdFlags & ~kMatIdMask) | (matId & kMatIdMask);
     }
 }
@@ -1195,7 +1194,7 @@ __global__ __launch_bounds__(128, 2) void StepSubsurfaceKernel(
         uint32_t seed = HashCombine(
             pix, HashCombine(depth * 0x9E3779B9u + 0x517CC1B7u, sssStep * 0x85EBCA6Bu + 1u));
         uint32_t sampleKey = ComputeSampleKey(pix, frameWidth, sampleIdx, samplerCfg);
-        uint32_t qmcBase = 128u + (depth * 128u + sssStep) * 8u;
+        QmcSssDims sssQmc = QmcSss(depth, sssStep);
         int activeCh = (heroLambda == 0.0f) ? 3 : ((heroLambda < 0.0f) ? 1 : 4);
 
         bool doExitNee = false;
@@ -1288,8 +1287,8 @@ __global__ __launch_bounds__(128, 2) void StepSubsurfaceKernel(
             ngSurf = ng;
             exitFrame = Frame::FromZ(nSurf);
 
-            Vec2f uBounce =
-                SampleQmc2D(sampleKey, qmcBase + 1u, HashCombine(seed, 0x7F4A7C15u), samplerCfg);
+            Vec2f uBounce = SampleQmc2D(sampleKey, sssQmc.Direction(),
+                                        HashCombine(seed, 0x7F4A7C15u), samplerCfg);
             Vec3f wiLocal = SampleCosineHemisphere(uBounce);
             float exitF = FresnelDielectric(wiLocal.z, 1.0f, etaRel);
             bounceBeta4 = Scale4(exitBeta4, (1.0f - exitF) / burleyCNorm);
@@ -1346,9 +1345,9 @@ __global__ __launch_bounds__(128, 2) void StepSubsurfaceKernel(
                 dwivediW = 0.0f;
             }
 
-            float uStratDist = SampleQmc1D(sampleKey, qmcBase * 2u + 4u, seed, samplerCfg);
-            float uChan = SampleQmc1D(sampleKey, qmcBase * 2u + 5u, seed, samplerCfg);
-            float uDist = SampleQmc1D(sampleKey, qmcBase * 2u + 6u, seed, samplerCfg);
+            float uStratDist = SampleQmc1D(sampleKey, sssQmc.StratDist(), seed, samplerCfg);
+            float uChan = SampleQmc1D(sampleKey, sssQmc.Channel(), seed, samplerCfg);
+            float uDist = SampleQmc1D(sampleKey, sssQmc.Distance(), seed, samplerCfg);
 
             float cosToEntry = Dot(-wo, entryN);
             SssDistanceSample ds =
@@ -1359,10 +1358,10 @@ __global__ __launch_bounds__(128, 2) void StepSubsurfaceKernel(
 
             if (ds.scattered) {
                 Point3f pWalk = p + wo * (hitT - ds.t);
-                float uStratDir = SampleQmc1D(sampleKey, qmcBase * 2u + 7u,
+                float uStratDir = SampleQmc1D(sampleKey, sssQmc.StratDir(),
                                               HashCombine(seed, 0x27D4EB2Du), samplerCfg);
-                Vec2f uDir = SampleQmc2D(sampleKey, qmcBase + 1u, HashCombine(seed, 0x7F4A7C15u),
-                                         samplerCfg);
+                Vec2f uDir = SampleQmc2D(sampleKey, sssQmc.Direction(),
+                                         HashCombine(seed, 0x7F4A7C15u), samplerCfg);
                 float dirW = 1.0f;
                 Vec3f wiWorld = SampleSssDirectionMIS(wo, mat.sssAnisotropy, entryN, nu0, dwivediW,
                                                       uStratDir, uDir, &dirW);
@@ -1373,8 +1372,8 @@ __global__ __launch_bounds__(128, 2) void StepSubsurfaceKernel(
                     (rrStartDepth > 4) ? static_cast<uint32_t>(rrStartDepth * 4) : 16u;
                 if (sssStep >= rrStep) {
                     float qProb = fminf(0.95f, MaxComponent4(newBeta4) * (mat.eta * mat.eta));
-                    float uRR = SampleQmc1D(sampleKey, qmcBase * 2u + 8u,
-                                            HashCombine(seed, 0x165667B1u), samplerCfg);
+                    float uRR = SampleQmc1D(sampleKey, sssQmc.Rr(), HashCombine(seed, 0x165667B1u),
+                                            samplerCfg);
                     if (uRR >= qProb) continue;
                     newBeta4 = Scale4(newBeta4, 1.0f / fmaxf(qProb, 1e-4f));
                 }
@@ -1403,10 +1402,10 @@ __global__ __launch_bounds__(128, 2) void StepSubsurfaceKernel(
             ngSurf = -nIn;
 
             bool isRoughExit = (mat.roughness >= 0.005f || mat.roughnessV >= 0.005f);
-            Vec2f uMicro =
-                SampleQmc2D(sampleKey, qmcBase + 1u, HashCombine(seed, 0x7F4A7C15u), samplerCfg);
-            float uExitF = SampleQmc1D(sampleKey, qmcBase * 2u + 9u, HashCombine(seed, 0x27D4EB2Du),
-                                       samplerCfg);
+            Vec2f uMicro = SampleQmc2D(sampleKey, sssQmc.Direction(),
+                                       HashCombine(seed, 0x7F4A7C15u), samplerCfg);
+            float uExitF = SampleQmc1D(sampleKey, sssQmc.ExitFresnel(),
+                                       HashCombine(seed, 0x27D4EB2Du), samplerCfg);
             SssBoundarySample bs = SampleSssBoundary(rwWoLocal, mat.roughness, mat.roughnessV,
                                                      exitEtaIn, exitEtaOut, uMicro, uExitF);
 
@@ -1480,10 +1479,10 @@ __global__ __launch_bounds__(128, 2) void StepSubsurfaceKernel(
         // Shared exit NEE for non-delta exits (Burley or rough Random Walk boundary)
         bool hasAnyLight = SceneHasAnyLight(scene);
         if (doExitNee && hasAnyLight) {
-            Vec2f uNeeDir =
-                SampleQmc2D(sampleKey, qmcBase + 0u, HashCombine(seed, 0xA24BAED4u), samplerCfg);
-            float uPick = SampleQmc1D(sampleKey, qmcBase * 2u + 10u, HashCombine(seed, 0x9E3779B9u),
-                                      samplerCfg);
+            Vec2f uNeeDir = SampleQmc2D(sampleKey, sssQmc.ExitNeePos(),
+                                        HashCombine(seed, 0xA24BAED4u), samplerCfg);
+            float uPick = SampleQmc1D(sampleKey, sssQmc.ExitNeePick(),
+                                      HashCombine(seed, 0x9E3779B9u), samplerCfg);
             UnifiedNeeSample nee =
                 SampleUnifiedLightNEE(scene, p, errDist, ngSurf, nSurf, true, uPick, uNeeDir,
                                       heroLambda != 0.0f, rayTime, heroLambda, kVisSss, sssObjId);
