@@ -1,6 +1,7 @@
 #pragma once
 
 #include "accel/bvh_common.cuh"
+#include "core/interval.cuh"
 #include "core/math.cuh"
 #include "core/transform.hpp"
 #include "gpu/wavefront_closure.cuh"

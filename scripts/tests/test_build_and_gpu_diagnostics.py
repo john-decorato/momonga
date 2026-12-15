@@ -785,6 +785,70 @@ ptxas info    : Used 168 registers, used 0 barriers, 512 bytes cmem[0]
             self.assertEqual(ptx_res["max_registers"], 168)
             self.assertEqual(ptx_res["spill_kernel_count"], 0)
 
+    def test_blame_filters_zero_cost_device_fns_and_normalizes_anon_namespaces(self) -> None:
+        sym_k = _mangle_kernel("pbrt", "kernels", "HealthyKernel")
+        anon_ns = "_GLOBAL__N__1c3b7a89_20_wavefront_sppm_cu_5d2e9a1f"
+        sym_zero_anon = _mangle_kernel("pbrt", anon_ns, "InlinedZeroHelper")
+        sym_nonzero_anon = _mangle_kernel("pbrt", anon_ns, "HeavyAnonHelper")
+
+        ptxas_log = f"""ptxas info    : Compiling entry function '{sym_k}' for 'sm_86'
+ptxas info    : Function properties for {sym_k}
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for {sym_zero_anon}
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for {sym_nonzero_anon}
+    128 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 256 bytes cmem[0]
+"""
+        cuobj_text = f"""arch = sm_86
+Resource usage:
+ Function {sym_k}:
+  REG:40 STACK:0 SHARED:0 LOCAL:0 CONSTANT[0]:256
+ Function {sym_nonzero_anon}:
+  REG:64 STACK:128 SHARED:0 LOCAL:0 CONSTANT[0]:128
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report, baseline = gpu_profiler.analyze_blame(
+                ptxas_text=ptxas_log,
+                cuobjdump_texts=[("momonga.exe", cuobj_text)],
+                root=root,
+                top=20,
+            )
+            self.assertEqual(baseline["device_function_count"], 2)
+            self.assertEqual(report["total_device_function_count"], 2)
+            self.assertEqual(report["zero_cost_device_function_count"], 1)
+            self.assertEqual(report["device_function_count"], 1)
+            self.assertEqual(len(report["device_functions"]), 1)
+            self.assertEqual(report["device_functions"][0]["name"], "(anon)::HeavyAnonHelper")
+
+            rendered = gpu_profiler.format_blame_report(report)
+            self.assertIn("(anon)::HeavyAnonHelper", rendered)
+            self.assertNotIn("_GLOBAL__N__", rendered)
+            self.assertNotIn("InlinedZeroHelper", rendered)
+            self.assertIn("1 zero-cost device function(s) omitted", rendered)
+
+            zero_only_log = f"""ptxas info    : Compiling entry function '{sym_k}' for 'sm_86'
+ptxas info    : Function properties for {sym_k}
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Function properties for {sym_zero_anon}
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 40 registers, used 0 barriers, 256 bytes cmem[0]
+"""
+            report_zero, baseline_zero = gpu_profiler.analyze_blame(
+                ptxas_text=zero_only_log,
+                root=root,
+                top=20,
+            )
+            self.assertEqual(baseline_zero["device_function_count"], 1)
+            self.assertEqual(report_zero["total_device_function_count"], 1)
+            self.assertEqual(report_zero["device_function_count"], 0)
+            self.assertEqual(report_zero["zero_cost_device_function_count"], 1)
+            rendered_zero = gpu_profiler.format_blame_report(report_zero)
+            self.assertIn("Top Device Functions:", rendered_zero)
+            self.assertIn("none with non-zero registers, stack, or spills; 1 zero-cost omitted", rendered_zero)
+            self.assertNotIn("_GLOBAL__N__", rendered_zero)
+
 
 if __name__ == "__main__":
     unittest.main()

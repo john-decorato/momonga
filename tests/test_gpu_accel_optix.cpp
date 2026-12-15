@@ -7,6 +7,7 @@
 #include "camera/realistic_camera.cuh"
 #include "core/cuda_check.cuh"
 #include "core/device_buffer.cuh"
+#include "core/interval.cuh"
 #include "core/math.cuh"
 #include "denoise/denoiser.hpp"
 #include "denoise/optix_denoiser.hpp"

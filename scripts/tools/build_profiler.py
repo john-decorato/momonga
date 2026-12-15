@@ -794,11 +794,11 @@ def build_summary(
     cuda_weight: int = DEFAULT_CUDA_WEIGHT,
 ) -> dict[str, Any]:
     root_resolved = root.resolve()
-    resolved_log = log_path
-    if not resolved_log.is_absolute() and not resolved_log.is_file():
+    if log_path.is_absolute():
+        resolved_log = log_path
+    else:
         cand = root_resolved / log_path
-        if cand.is_file():
-            resolved_log = cand
+        resolved_log = cand if cand.is_file() else log_path
 
     ninja_raw_entries: dict[str, dict[str, Any]] = {}
     if resolved_log.is_file():

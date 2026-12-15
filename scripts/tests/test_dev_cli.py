@@ -10,15 +10,19 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS_DIR = str(_REPO_ROOT / "scripts")
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
+import _toolchain  # noqa: E402
 import dev  # noqa: E402
+import sync_compile_commands  # noqa: E402
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -166,8 +170,10 @@ class TestDryRunPlans(unittest.TestCase):
             step = steps[0]
             self.assertTrue(step.use_ptxas_watchdog)
             self.assertEqual(step.log_path, root / "build" / "build.log")
+            self.assertEqual(step.configure_log_path, root / "build" / "configure.log")
             assert step.shell_cmd is not None
             self.assertIn("cmake --preset windows-release", step.shell_cmd)
+            self.assertIn("configure.log", step.shell_cmd)
             self.assertIn("cmake --build build --target test_host", step.shell_cmd)
             self.assertIn("build.log", step.shell_cmd)
 
@@ -176,12 +182,16 @@ class TestDryRunPlans(unittest.TestCase):
 
             inc_steps = dev.build_plan(root, target="momonga", preset="windows-release", configure=False)
             assert inc_steps[0].shell_cmd is not None
+            self.assertIsNone(inc_steps[0].configure_log_path)
             self.assertNotIn("cmake --preset", inc_steps[0].shell_cmd)
+            self.assertNotIn("configure.log", inc_steps[0].shell_cmd)
             self.assertIn("cmake --build build --target momonga", inc_steps[0].shell_cmd)
 
             cfg_steps = dev.build_plan(root, target="all", preset="windows-release", configure=True)
             assert cfg_steps[0].shell_cmd is not None
+            self.assertEqual(cfg_steps[0].configure_log_path, root / "build" / "configure.log")
             self.assertIn("cmake --preset windows-release", cfg_steps[0].shell_cmd)
+            self.assertIn("configure.log", cfg_steps[0].shell_cmd)
             self.assertNotIn("--target", cfg_steps[0].shell_cmd)
 
     def test_test_plan_variants(self) -> None:
@@ -465,6 +475,127 @@ class TestPowerShellScripts(unittest.TestCase):
             check=False,
         )
         self.assertEqual(bad_proc.returncode, 2)
+
+
+class TestWatchdogPipeDeadlock(unittest.TestCase):
+    def test_watchdog_drains_large_stdout_and_stderr_without_deadlock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cwd = Path(td)
+            writer = cwd / "spam_pipes.py"
+            chunk_len = 1024
+            repeat = 128
+            writer.write_text(
+                "\n".join(
+                    [
+                        "import sys",
+                        f"out_chunk = 'O' * {chunk_len} + '\\n'",
+                        f"err_chunk = 'E' * {chunk_len} + '\\n'",
+                        f"for _ in range({repeat}):",
+                        "    sys.stdout.write(out_chunk)",
+                        "    sys.stdout.flush()",
+                        "    sys.stderr.write(err_chunk)",
+                        "    sys.stderr.flush()",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            cmd = subprocess.list2cmdline([sys.executable, str(writer)])
+            t0 = time.monotonic()
+            rc, out, err, watchdog_err = _toolchain.run_build_with_ptxas_watchdog(
+                cmd,
+                cwd,
+                poll_interval_s=0.1,
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 0)
+            self.assertIsNone(watchdog_err)
+            self.assertLess(elapsed, 15.0, msg=f"watchdog took too long ({elapsed:.2f}s)")
+            self.assertEqual(out.count("O"), chunk_len * repeat)
+            self.assertEqual(err.count("E"), chunk_len * repeat)
+
+
+class TestBuildAutoSyncCompileCommands(unittest.TestCase):
+    def _write_sample_compile_commands(self, build_dir: Path) -> None:
+        build_dir.mkdir(parents=True, exist_ok=True)
+        entries = [
+            {
+                "directory": str(build_dir),
+                "command": "sccache.exe cl.exe /c src/main.cpp",
+                "file": str(build_dir.parent / "src" / "main.cpp"),
+            }
+        ]
+        (build_dir / "compile_commands.json").write_text(
+            json.dumps(entries, indent=2),
+            encoding="utf-8",
+        )
+
+    def test_cmd_build_syncs_compile_commands_only_on_success(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build_dir = root / "build"
+            synced_cc = build_dir / ".clangd_cc" / "compile_commands.json"
+
+            self._write_sample_compile_commands(build_dir)
+
+            def fake_fail_configure(*_args, **_kwargs):
+                (build_dir / "configure.log").write_text(
+                    "CMake Error: synthetic configure failure\n", encoding="utf-8"
+                )
+                return 1, "", "", None
+
+            with mock.patch.object(_toolchain, "run_build_with_ptxas_watchdog", side_effect=fake_fail_configure):
+                rc, _out, err = _run_main_captured(
+                    ["--root", str(root), "build", "--target", "test_host", "--configure"]
+                )
+            self.assertEqual(rc, 1)
+            self.assertIn("synthetic configure failure", err)
+            self.assertFalse(synced_cc.exists())
+
+            def fake_ok_build(*_args, **_kwargs):
+                self._write_sample_compile_commands(build_dir)
+                return 0, "", "", None
+
+            with mock.patch.object(_toolchain, "run_build_with_ptxas_watchdog", side_effect=fake_ok_build):
+                rc, _out, err = _run_main_captured(
+                    ["--root", str(root), "build", "--target", "test_host"]
+                )
+            self.assertEqual(rc, 0, msg=err)
+            self.assertTrue(synced_cc.is_file())
+            synced_data = json.loads(synced_cc.read_text(encoding="utf-8"))
+            self.assertEqual(synced_data[0]["command"], "cl.exe /c src/main.cpp")
+            check_rc = sync_compile_commands.main(["--root", str(root), "--check", "--quiet"])
+            self.assertEqual(check_rc, 0)
+
+            (build_dir / "compile_commands.json").unlink()
+            with mock.patch.object(_toolchain, "run_build_with_ptxas_watchdog", return_value=(0, "", "", None)):
+                rc, _out, err = _run_main_captured(
+                    ["--root", str(root), "build", "--target", "test_host"]
+                )
+            self.assertEqual(rc, 0, msg=err)
+
+    def test_cmd_test_with_build_flag_syncs_compile_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            build_dir = root / "build"
+            synced_cc = build_dir / ".clangd_cc" / "compile_commands.json"
+            fake_test_exe = build_dir / dev._exe_name("test_host")
+
+            def fake_ok_build(*_args, **_kwargs):
+                self._write_sample_compile_commands(build_dir)
+                fake_test_exe.write_bytes(b"stub")
+                return 0, "", "", None
+
+            with (
+                mock.patch.object(_toolchain, "run_build_with_ptxas_watchdog", side_effect=fake_ok_build),
+                mock.patch.object(dev, "_execute_argv_step", return_value=0) as exec_mock,
+            ):
+                rc, _out, err = _run_main_captured(["--root", str(root), "test", "host", "--build"])
+            self.assertEqual(rc, 0, msg=err)
+            self.assertEqual(exec_mock.call_count, 1)
+            self.assertTrue(synced_cc.is_file())
+            synced_data = json.loads(synced_cc.read_text(encoding="utf-8"))
+            self.assertEqual(synced_data[0]["command"], "cl.exe /c src/main.cpp")
 
 
 if __name__ == "__main__":

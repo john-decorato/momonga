@@ -573,7 +573,6 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
             "${CMAKE_SOURCE_DIR}/src/camera/gpu_camera.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/cuda_check.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/device_buffer.cuh"
-            "${CMAKE_SOURCE_DIR}/src/core/interval.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/math.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/quaternion.cuh"
             "${CMAKE_SOURCE_DIR}/src/core/ray_differential.cuh"
