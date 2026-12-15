@@ -18,12 +18,9 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 import _toolchain
+import sync_compile_commands
 
 LOCAL_INCLUDE_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.MULTILINE)
-WRAPPER_PREFIX_RE = re.compile(
-    r'^\s*(?:"[^"]*?[\\/](?:sccache|ccache)(?:\.exe)?"|\S*?(?:[\\/]|^)(?:sccache|ccache)(?:\.exe)?)\s+',
-    re.IGNORECASE,
-)
 CACHE_VERSION = 2
 
 
@@ -66,37 +63,15 @@ def _collect_local_headers(
 
 
 def _load_and_sanitize_compile_commands(build_dir: Path) -> tuple[dict[str, str], Path]:
-    cc_path = build_dir / "compile_commands.json"
-    entries = json.loads(cc_path.read_text(encoding="utf-8"))
+    result, sanitized = sync_compile_commands.sync_compile_commands(build_dir)
+    if result.status == "missing":
+        raise FileNotFoundError(result.input_path)
     out: dict[str, str] = {}
-    sanitized: list[dict[str, object]] = []
-    changed = False
-    for e in entries:
-        entry = dict(e)
-        if "command" in entry and isinstance(entry["command"], str):
-            stripped = WRAPPER_PREFIX_RE.sub("", entry["command"], count=1)
-            if stripped != entry["command"]:
-                entry["command"] = stripped
-                changed = True
-        if "arguments" in entry and isinstance(entry["arguments"], list) and entry["arguments"]:
-            first = str(entry["arguments"][0])
-            if Path(first).stem.lower() in {"sccache", "ccache"}:
-                entry["arguments"] = entry["arguments"][1:]
-                changed = True
-        sanitized.append(entry)
+    for entry in sanitized:
         f = Path(str(entry["file"])).resolve()
         cmd = entry.get("command") or " ".join(str(a) for a in entry.get("arguments", []))
         out[str(f).lower()] = str(cmd)
-
-    db_dir = build_dir
-    if changed:
-        db_dir = build_dir / ".clang_tidy_cc"
-        db_dir.mkdir(parents=True, exist_ok=True)
-        (db_dir / "compile_commands.json").write_text(
-            json.dumps(sanitized, indent=2),
-            encoding="utf-8",
-        )
-    return out, db_dir
+    return out, result.output_path.parent
 
 
 def _compute_tu_fingerprint(

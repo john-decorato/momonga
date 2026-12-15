@@ -53,7 +53,9 @@ encoding: "utf-8"
 # abort activation. a per-project timeout (activation_command_timeout, default 180s) is the safety
 # backstop for non-terminating commands; on expiry the process is killed and activation continues.
 # example: activation_command: "npx nx run-many -t build"
-activation_command:
+# Syncs launcher-stripped build/.clangd_cc/compile_commands.json before clangd starts;
+# exits 0 cleanly via --if-exists when a fresh worktree has not been configured yet.
+activation_command: "py -3 scripts/sync_compile_commands.py --if-exists || python3 scripts/sync_compile_commands.py --if-exists"
 
 # maximum time in seconds to wait for activation_command to complete before killing it (default 180s).
 # must be a positive number.
@@ -121,6 +123,7 @@ ignored_paths:
   - third_party
   - build
   - build-relwithdebinfo
+  - build-multi-arch
   - assets/scenes
   - out
 

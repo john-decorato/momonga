@@ -1,5 +1,6 @@
 CompileFlags:
-  CompilationDatabase: build
+  # Maintained by scripts/sync_compile_commands.py (strips sccache/ccache prefixes)
+  CompilationDatabase: build/.clangd_cc
   Remove:
     - -forward-unknown-to-host-compiler
     - -Xcompiler=*
