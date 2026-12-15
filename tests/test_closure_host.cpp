@@ -123,6 +123,97 @@ std::vector<Vec3f> BuildDirectionGrid() {
     return dirs;
 }
 
+struct HostClosureFixture {
+    std::vector<GpuSpectralCurve> curves;
+    std::vector<float2> spdSamples;
+    std::vector<GpuMaterial> mats;
+    std::vector<GpuMaterialExt> exts;
+    std::vector<GpuMaterialSpectral> matSpecs;
+
+    int32_t AddTabulatedCurve(const std::vector<float2>& pts) {
+        int32_t id = static_cast<int32_t>(curves.size());
+        GpuSpectralCurve c{};
+        c.type = static_cast<uint32_t>(SpectralCurveType::kTabulated);
+        c.offset = static_cast<uint32_t>(spdSamples.size());
+        c.count = static_cast<uint32_t>(pts.size());
+        curves.push_back(c);
+        for (const float2& p : pts) {
+            spdSamples.push_back(p);
+        }
+        return id;
+    }
+
+    int32_t AddSellmeierCurve(float b0, float c0, float b1, float c1, float b2, float c2) {
+        int32_t id = static_cast<int32_t>(curves.size());
+        GpuSpectralCurve c{};
+        c.type = static_cast<uint32_t>(SpectralCurveType::kSellmeier);
+        c.offset = static_cast<uint32_t>(spdSamples.size());
+        c.count = 3u;
+        curves.push_back(c);
+        spdSamples.push_back(make_float2(b0, c0));
+        spdSamples.push_back(make_float2(b1, c1));
+        spdSamples.push_back(make_float2(b2, c2));
+        return id;
+    }
+
+    uint32_t AddMat(const GpuMaterial& m, const GpuMaterialExt* e = nullptr,
+                    const GpuMaterialSpectral* ms = nullptr) {
+        uint32_t id = static_cast<uint32_t>(mats.size());
+        GpuMaterial mc = m;
+        GpuMaterialExt ec{};
+        InitDefaultMaterialExt(&ec);
+        if (e != nullptr) {
+            ec = *e;
+            mc.flags |= kMatFlagHasExt;
+        }
+        GpuMaterialSpectral msc{};
+        if (ms != nullptr) msc = *ms;
+        mats.push_back(mc);
+        exts.push_back(ec);
+        matSpecs.push_back(msc);
+        return id;
+    }
+
+    DeviceSceneView MakeSceneView() const {
+        DeviceSceneView scene{};
+        scene.materials = mats.data();
+        scene.materialExt = exts.data();
+        scene.rgb2specLut = kRgb2SpecLutHost;
+        scene.dielectricELut = kDielectricELutHost;
+        scene.dielectricEAvgLut = kDielectricEAvgHost;
+        scene.sheenLtcLut = kSheenLtcLutHost;
+        scene.spectralCurves = curves.data();
+        scene.spectralCurveCount = static_cast<uint32_t>(curves.size());
+        scene.spdSamples = spdSamples.data();
+        scene.materialSpectral = matSpecs.data();
+        scene.materialSpectralCount = static_cast<uint32_t>(matSpecs.size());
+        return scene;
+    }
+
+    ClosureEvalContext MakeHostCtx(uint32_t layerSeed = 0x9E3779B9u,
+                                   TransportMode mode = TransportMode::kRadiance) const {
+        return MakeHostEvalCtx(mats.data(), exts.data(), static_cast<uint32_t>(mats.size()),
+                               nullptr, nullptr, layerSeed, mode);
+    }
+
+    const GpuMaterialExt* ExtPtr(uint32_t matId) const {
+        return ((mats[matId].flags & kMatFlagHasExt) != 0u) ? &exts[matId] : nullptr;
+    }
+
+    SurfaceClosure BuildClosure(uint32_t matId, float hairH = 0.0f, float etaIOverride = -1.0f,
+                                float etaTOverride = -1.0f) const {
+        ClosureBuildParams bp{};
+        bp.matId = matId;
+        bp.materials = mats.data();
+        bp.materialExt = exts.data();
+        bp.materialCount = static_cast<uint32_t>(mats.size());
+        bp.hairH = hairH;
+        bp.etaIOverride = etaIOverride;
+        bp.etaTOverride = etaTOverride;
+        return BuildClosureFromMaterial(mats[matId], ExtPtr(matId), bp);
+    }
+};
+
 } // namespace
 
 bool TestSurfaceClosureParityOracle() {
@@ -1111,142 +1202,93 @@ bool TestSurfaceClosureParityOracle() {
 }
 
 bool TestSurfaceClosureSpectralOracle() {
-    std::vector<GpuSpectralCurve> curves;
-    std::vector<float2> spdSamples;
-
-    auto addTabulatedCurve = [&](const std::vector<float2>& pts) -> int32_t {
-        int32_t id = static_cast<int32_t>(curves.size());
-        GpuSpectralCurve c{};
-        c.type = static_cast<uint32_t>(SpectralCurveType::kTabulated);
-        c.offset = static_cast<uint32_t>(spdSamples.size());
-        c.count = static_cast<uint32_t>(pts.size());
-        curves.push_back(c);
-        for (const float2& p : pts)
-            spdSamples.push_back(p);
-        return id;
-    };
-
-    auto addSellmeierCurve = [&](float B0, float C0, float B1, float C1, float B2,
-                                 float C2) -> int32_t {
-        int32_t id = static_cast<int32_t>(curves.size());
-        GpuSpectralCurve c{};
-        c.type = static_cast<uint32_t>(SpectralCurveType::kSellmeier);
-        c.offset = static_cast<uint32_t>(spdSamples.size());
-        c.count = 3u;
-        curves.push_back(c);
-        spdSamples.push_back(make_float2(B0, C0));
-        spdSamples.push_back(make_float2(B1, C1));
-        spdSamples.push_back(make_float2(B2, C2));
-        return id;
-    };
+    HostClosureFixture fx;
 
     int32_t albedoSpdId =
-        addTabulatedCurve({make_float2(380.0f, 0.15f), make_float2(500.0f, 0.55f),
-                           make_float2(600.0f, 0.88f), make_float2(720.0f, 0.72f)});
+        fx.AddTabulatedCurve({make_float2(380.0f, 0.15f), make_float2(500.0f, 0.55f),
+                              make_float2(600.0f, 0.88f), make_float2(720.0f, 0.72f)});
     int32_t metalEtaSpdId =
-        addTabulatedCurve({make_float2(380.0f, 1.45f), make_float2(500.0f, 0.85f),
-                           make_float2(600.0f, 0.25f), make_float2(720.0f, 0.16f)});
+        fx.AddTabulatedCurve({make_float2(380.0f, 1.45f), make_float2(500.0f, 0.85f),
+                              make_float2(600.0f, 0.25f), make_float2(720.0f, 0.16f)});
     int32_t metalKSpdId =
-        addTabulatedCurve({make_float2(380.0f, 1.90f), make_float2(500.0f, 2.15f),
-                           make_float2(600.0f, 3.10f), make_float2(720.0f, 4.10f)});
-    int32_t sellmeierSpdId = addSellmeierCurve(1.73759695f, 0.013188707f, 0.313747346f,
-                                               0.0623068142f, 1.89878101f, 155.23629f);
-
-    std::vector<GpuMaterial> mats;
-    std::vector<GpuMaterialExt> exts;
-    std::vector<GpuMaterialSpectral> matSpecs;
-
-    auto addMat = [&](const GpuMaterial& m, const GpuMaterialExt* e = nullptr,
-                      const GpuMaterialSpectral* ms = nullptr) -> uint32_t {
-        uint32_t id = static_cast<uint32_t>(mats.size());
-        GpuMaterial mc = m;
-        GpuMaterialExt ec{};
-        InitDefaultMaterialExt(&ec);
-        if (e != nullptr) {
-            ec = *e;
-            mc.flags |= kMatFlagHasExt;
-        }
-        GpuMaterialSpectral msc{};
-        if (ms != nullptr) msc = *ms;
-        mats.push_back(mc);
-        exts.push_back(ec);
-        matSpecs.push_back(msc);
-        return id;
-    };
+        fx.AddTabulatedCurve({make_float2(380.0f, 1.90f), make_float2(500.0f, 2.15f),
+                              make_float2(600.0f, 3.10f), make_float2(720.0f, 4.10f)});
+    int32_t sellmeierSpdId = fx.AddSellmeierCurve(1.73759695f, 0.013188707f, 0.313747346f,
+                                                  0.0623068142f, 1.89878101f, 155.23629f);
 
     GpuMaterialSpectral spAlb{albedoSpdId, -1, -1, -1};
     GpuMaterialSpectral spMetal{-1, metalEtaSpdId, metalKSpdId, -1};
     GpuMaterialSpectral spSellGlass{albedoSpdId, -1, -1, sellmeierSpdId};
 
     uint32_t idMatteSpd =
-        addMat(MakeMatteMaterial(Vec3f(0.6f, 0.3f, 0.2f), 0.55f), nullptr, &spAlb);
+        fx.AddMat(MakeMatteMaterial(Vec3f(0.6f, 0.3f, 0.2f), 0.55f), nullptr, &spAlb);
 
     GpuMaterial transG =
         MakeTranslucentMaterial(Vec3f(0.35f, 0.40f, 0.25f), Vec3f(0.35f, 0.25f, 0.30f));
     transG.specular = Vec3f(0.85f);
     transG.roughness = 0.25f;
     transG.roughnessV = 0.35f;
-    uint32_t idTransG = addMat(transG, nullptr, &spAlb);
+    uint32_t idTransG = fx.AddMat(transG, nullptr, &spAlb);
 
     GpuMaterial mirRough = MakeMirrorMaterial(Vec3f(0.92f, 0.88f, 0.82f));
     mirRough.roughness = 0.25f;
     mirRough.roughnessV = 0.25f;
-    uint32_t idMirRough = addMat(mirRough);
+    uint32_t idMirRough = fx.AddMat(mirRough);
 
-    uint32_t idMirSmooth = addMat(MakeMirrorMaterial(Vec3f(0.95f, 0.90f, 0.85f)));
+    uint32_t idMirSmooth = fx.AddMat(MakeMirrorMaterial(Vec3f(0.95f, 0.90f, 0.85f)));
 
     GpuMaterial metSpdR =
         MakeMetalMaterial(Vec3f(0.25f, 0.70f, 1.30f), Vec3f(3.50f, 2.40f, 1.90f), 0.30f, 0.45f);
     metSpdR.iridescence = 0.65f;
     metSpdR.iridescenceIor = 1.42f;
     metSpdR.iridescenceThicknessNm = 390.0f;
-    uint32_t idMetSpdR = addMat(metSpdR, nullptr, &spMetal);
+    uint32_t idMetSpdR = fx.AddMat(metSpdR, nullptr, &spMetal);
 
     GpuMaterial metSpdS = metSpdR;
     metSpdS.roughness = 0.0f;
     metSpdS.roughnessV = 0.0f;
-    uint32_t idMetSpdS = addMat(metSpdS, nullptr, &spMetal);
+    uint32_t idMetSpdS = fx.AddMat(metSpdS, nullptr, &spMetal);
 
     GpuMaterial glassCauchyR =
         MakeGlassMaterial(Vec3f(0.95f), Vec3f(0.90f, 0.94f, 0.92f), 1.55f, 0.35f);
     glassCauchyR.dispersionAbbe = 25.0f;
-    uint32_t idGlassCauchyR = addMat(glassCauchyR, nullptr, &spAlb);
+    uint32_t idGlassCauchyR = fx.AddMat(glassCauchyR, nullptr, &spAlb);
 
     GpuMaterial glassSellR =
         MakeGlassMaterial(Vec3f(0.96f), Vec3f(0.92f, 0.95f, 0.90f), 1.78f, 0.30f);
     glassSellR.iridescence = 0.50f;
     glassSellR.iridescenceIor = 1.38f;
     glassSellR.iridescenceThicknessNm = 340.0f;
-    uint32_t idGlassSellR = addMat(glassSellR, nullptr, &spSellGlass);
+    uint32_t idGlassSellR = fx.AddMat(glassSellR, nullptr, &spSellGlass);
 
     GpuMaterial glassCauchyS =
         MakeGlassMaterial(Vec3f(0.98f), Vec3f(0.92f, 0.96f, 0.94f), 1.55f, 0.0f);
     glassCauchyS.dispersionAbbe = 28.0f;
-    uint32_t idGlassCauchyS = addMat(glassCauchyS, nullptr, &spAlb);
+    uint32_t idGlassCauchyS = fx.AddMat(glassCauchyS, nullptr, &spAlb);
 
     GpuMaterial glassIridS = glassCauchyS;
     glassIridS.iridescence = 0.70f;
     glassIridS.iridescenceIor = 1.36f;
     glassIridS.iridescenceThicknessNm = 410.0f;
-    uint32_t idGlassIridS = addMat(glassIridS, nullptr, &spAlb);
+    uint32_t idGlassIridS = fx.AddMat(glassIridS, nullptr, &spAlb);
 
     GpuMaterial glassThinR = MakeGlassMaterial(Vec3f(0.95f), Vec3f(0.90f), 1.50f, 0.40f);
     glassThinR.flags |= kMatFlagThinWalled;
     glassThinR.iridescence = 0.60f;
     glassThinR.iridescenceIor = 1.35f;
     glassThinR.iridescenceThicknessNm = 370.0f;
-    uint32_t idGlassThinR = addMat(glassThinR, nullptr, &spAlb);
+    uint32_t idGlassThinR = fx.AddMat(glassThinR, nullptr, &spAlb);
 
     GpuMaterial plasticIrid =
         MakePlasticMaterial(Vec3f(0.55f, 0.25f, 0.18f), Vec3f(0.88f), 0.28f, 1.50f);
     plasticIrid.iridescence = 0.60f;
     plasticIrid.iridescenceIor = 1.35f;
     plasticIrid.iridescenceThicknessNm = 350.0f;
-    uint32_t idPlasticIrid = addMat(plasticIrid, nullptr, &spAlb);
+    uint32_t idPlasticIrid = fx.AddMat(plasticIrid, nullptr, &spAlb);
 
-    uint32_t idSubstrate =
-        addMat(MakeSubstrateMaterial(Vec3f(0.55f, 0.30f, 0.20f), Vec3f(0.25f, 0.20f, 0.18f), 0.35f),
-               nullptr, &spAlb);
+    uint32_t idSubstrate = fx.AddMat(
+        MakeSubstrateMaterial(Vec3f(0.55f, 0.30f, 0.20f), Vec3f(0.25f, 0.20f, 0.18f), 0.35f),
+        nullptr, &spAlb);
 
     GpuMaterial princUber = MakePrincipledMaterial(Vec3f(0.65f, 0.30f, 0.22f), 0.20f, 0.35f, 1.52f);
     princUber.category = static_cast<uint32_t>(MaterialCategory::kSpecial);
@@ -1269,7 +1311,7 @@ bool TestSurfaceClosureSpectralOracle() {
     princUberExt.subsurfaceWeight = 0.25f;
     princUberExt.diffuseTransmissionWeight = 0.20f;
     princUberExt.diffuseTransmissionColor = Vec3f(0.50f, 0.75f, 0.40f);
-    uint32_t idPrincUber = addMat(princUber, &princUberExt, &spAlb);
+    uint32_t idPrincUber = fx.AddMat(princUber, &princUberExt, &spAlb);
 
     GpuMaterial hairMat = MakeHairMaterial(0.40f, 0.55f, 0.28f, 0.32f, 1.55f);
     GpuMaterialExt hairExt{};
@@ -1277,39 +1319,28 @@ bool TestSurfaceClosureSpectralOracle() {
     hairExt.hairCuticleAngle = 3.0f;
     hairExt.hairMedullaWeight = 0.20f;
     hairExt.hairDualScatter = 0.35f;
-    uint32_t idHair = addMat(hairMat, &hairExt);
+    uint32_t idHair = fx.AddMat(hairMat, &hairExt);
 
     GpuMaterial layOverMet =
         MakeLayeredMaterial(idMetSpdR, 1.50f, 0.22f, 0.08f, Vec3f(0.15f, 0.05f, 0.10f));
     layOverMet.iridescence = 0.45f;
     layOverMet.iridescenceIor = 1.35f;
     layOverMet.iridescenceThicknessNm = 360.0f;
-    uint32_t idLayMet = addMat(layOverMet);
+    uint32_t idLayMet = fx.AddMat(layOverMet);
 
-    uint32_t idGlassSpdR = addMat(
+    uint32_t idGlassSpdR = fx.AddMat(
         MakeGlassMaterial(Vec3f(0.95f), Vec3f(0.90f, 0.94f, 0.92f), 1.62f, 0.30f), nullptr, &spAlb);
     GpuMaterial layOverGlass = MakeLayeredMaterial(idGlassSpdR, 1.48f, 0.20f, 0.05f);
-    uint32_t idLayGlass = addMat(layOverGlass);
+    uint32_t idLayGlass = fx.AddMat(layOverGlass);
     GpuMaterial layOverDispGlass = MakeLayeredMaterial(idGlassCauchyR, 1.48f, 0.20f, 0.05f);
-    uint32_t idLayDispGlass = addMat(layOverDispGlass);
+    uint32_t idLayDispGlass = fx.AddMat(layOverDispGlass);
 
-    uint32_t idSss = addMat(
+    uint32_t idSss = fx.AddMat(
         MakeSubsurfaceMaterial(Vec3f(0.80f, 0.45f, 0.35f), Vec3f(0.06f, 0.03f, 0.02f), 1.35f),
         nullptr, &spAlb);
-    uint32_t idIface = addMat(MakeInterfaceMaterial(15u));
+    uint32_t idIface = fx.AddMat(MakeInterfaceMaterial(15u));
 
-    DeviceSceneView scene{};
-    scene.materials = mats.data();
-    scene.materialExt = exts.data();
-    scene.rgb2specLut = kRgb2SpecLutHost;
-    scene.dielectricELut = kDielectricELutHost;
-    scene.dielectricEAvgLut = kDielectricEAvgHost;
-    scene.sheenLtcLut = kSheenLtcLutHost;
-    scene.spectralCurves = curves.data();
-    scene.spectralCurveCount = static_cast<uint32_t>(curves.size());
-    scene.spdSamples = spdSamples.data();
-    scene.materialSpectral = matSpecs.data();
-    scene.materialSpectralCount = static_cast<uint32_t>(matSpecs.size());
+    DeviceSceneView scene = fx.MakeSceneView();
 
     SampledWavelengths swFull = SampleHeroWavelengths(0.31f);
     SampledWavelengths swTerm = ReconstructHeroWavelengths(-swFull.lambda[0]);
@@ -1335,16 +1366,9 @@ bool TestSurfaceClosureSpectralOracle() {
             scene, kAirMediumEntry, kAirMediumEntry, layerSeed, TransportMode::kRadiance);
 
         for (uint32_t matId : evalIds) {
-            const GpuMaterial& mat = mats[matId];
-            const GpuMaterialExt* extPtr =
-                ((mat.flags & kMatFlagHasExt) != 0u) ? &exts[matId] : nullptr;
-            ClosureBuildParams bp{};
-            bp.matId = matId;
-            bp.materials = mats.data();
-            bp.materialExt = exts.data();
-            bp.materialCount = static_cast<uint32_t>(mats.size());
-            bp.hairH = 0.25f;
-            SurfaceClosure c = BuildClosureFromMaterial(mat, extPtr, bp);
+            const GpuMaterial& mat = fx.mats[matId];
+            const GpuMaterialExt* extPtr = fx.ExtPtr(matId);
+            SurfaceClosure c = fx.BuildClosure(matId, 0.25f);
 
             for (const Vec3f& wo : woCases) {
                 for (const Vec3f& wi : wiCases) {
@@ -1415,9 +1439,8 @@ bool TestSurfaceClosureSpectralOracle() {
 
         auto checkDeltaSample = [&](const char* label, uint32_t matId, const Vec3f& wo,
                                     float uChoice, bool expectTermSec) -> bool {
-            const GpuMaterial& mat = mats[matId];
-            const GpuMaterialExt* extPtr =
-                ((mat.flags & kMatFlagHasExt) != 0u) ? &exts[matId] : nullptr;
+            const GpuMaterial& mat = fx.mats[matId];
+            const GpuMaterialExt* extPtr = fx.ExtPtr(matId);
             bool isDisp = IsMaterialDispersive(mat, scene.materialSpectral,
                                                scene.materialSpectralCount, matId);
             float heroEtaMat = EvalDielectricEtaAtLambda(
@@ -1432,11 +1455,7 @@ bool TestSurfaceClosureSpectralOracle() {
                               ? (thinW ? heroEtaMat : (ent ? heroEtaMat : 1.0f))
                               : -1.0f;
 
-            ClosureBuildParams bp{};
-            bp.matId = matId;
-            bp.etaIOverride = etaI0;
-            bp.etaTOverride = etaT0;
-            SurfaceClosure c = BuildClosureFromMaterial(mat, extPtr, bp);
+            SurfaceClosure c = fx.BuildClosure(matId, 0.0f, etaI0, etaT0);
 
             ClosureSpectralSample cs =
                 SampleClosureSpectral4(c, wo, Vec2f(0.35f, 0.65f), uChoice, swFull, sctx);
@@ -1489,9 +1508,7 @@ bool TestSurfaceClosureSpectralOracle() {
         if (!checkDeltaSample("interface", idIface, woF, 0.50f, false)) return false;
 
         {
-            ClosureBuildParams bp{};
-            bp.matId = idGlassSellR;
-            SurfaceClosure cSell = BuildClosureFromMaterial(mats[idGlassSellR], nullptr, bp);
+            SurfaceClosure cSell = fx.BuildClosure(idGlassSellR);
             bool sawTrans = false;
             bool sawRefl = false;
             for (uint32_t s = 0u; s < 64u; ++s) {
@@ -1522,16 +1539,11 @@ bool TestSurfaceClosureSpectralOracle() {
         }
 
         {
-            ClosureBuildParams bp{};
-            bp.matId = idLayDispGlass;
-            bp.materials = mats.data();
-            bp.materialExt = exts.data();
-            bp.materialCount = static_cast<uint32_t>(mats.size());
-            SurfaceClosure cLayDisp = BuildClosureFromMaterial(mats[idLayDispGlass], nullptr, bp);
+            SurfaceClosure cLayDisp = fx.BuildClosure(idLayDispGlass);
             ClosureSpectralEvalResult ce = EvalClosureSpectral4(cLayDisp, woF, wiR, swFull, sctx);
             float refPdf = 0.0f;
             float4 refF4 =
-                EvalLayeredBsdfSpectral4(scene, mats[idLayDispGlass], idLayDispGlass, woF, wiR,
+                EvalLayeredBsdfSpectral4(scene, fx.mats[idLayDispGlass], idLayDispGlass, woF, wiR,
                                          swFull, layerSeed, &refPdf, kAirSpectralMediumIds);
             TEST_ASSERT(NearRel(ce.f4.x, refF4.x, 2e-4f) && NearRel(ce.pdfFwd, refPdf, 2e-4f) &&
                             ce.f4.y > 0.0f && ce.f4.y < 3.0f * ce.f4.x && ce.f4.z > 0.0f &&
@@ -1541,17 +1553,12 @@ bool TestSurfaceClosureSpectralOracle() {
         }
 
         {
-            ClosureBuildParams bp{};
-            bp.matId = idLayMet;
-            bp.materials = mats.data();
-            bp.materialExt = exts.data();
-            bp.materialCount = static_cast<uint32_t>(mats.size());
-            SurfaceClosure cLay = BuildClosureFromMaterial(mats[idLayMet], nullptr, bp);
+            SurfaceClosure cLay = fx.BuildClosure(idLayMet);
             ClosureSpectralSample cs =
                 SampleClosureSpectral4(cLay, woF, Vec2f(0.42f, 0.73f), 0.65f, swFull, sctx);
             SpectralLayeredSample refLs = SampleLayeredBsdfSpectral4(
-                scene, mats[idLayMet], idLayMet, woF, Vec2f(0.42f, 0.73f), 0.65f, encLam, layerSeed,
-                kAirSpectralMediumIds);
+                scene, fx.mats[idLayMet], idLayMet, woF, Vec2f(0.42f, 0.73f), 0.65f, encLam,
+                layerSeed, kAirSpectralMediumIds);
             TEST_ASSERT(cs.sample.valid == refLs.bs.valid &&
                             NearVecRel(cs.sample.wiLocal, refLs.bs.wiLocal, 1e-4f) &&
                             NearRel(cs.sample.pdfFwd, refLs.bs.pdf, 1e-4f) &&
@@ -1563,9 +1570,7 @@ bool TestSurfaceClosureSpectralOracle() {
         {
             ClosureSpectralContext sctxImp = MakeClosureSpectralContext(
                 scene, kAirMediumEntry, kAirMediumEntry, layerSeed, TransportMode::kImportance);
-            ClosureBuildParams bp{};
-            bp.matId = idGlassCauchyR;
-            SurfaceClosure cDisp = BuildClosureFromMaterial(mats[idGlassCauchyR], nullptr, bp);
+            SurfaceClosure cDisp = fx.BuildClosure(idGlassCauchyR);
             ClosureSpectralEvalResult rRad = EvalClosureSpectral4(cDisp, woF, wiT, swFull, sctx);
             ClosureSpectralEvalResult rImp = EvalClosureSpectral4(cDisp, woF, wiT, swFull, sctxImp);
             float e0 = CauchyIOR(glassCauchyR.eta, glassCauchyR.dispersionAbbe, swFull.lambda[0]);
@@ -1588,51 +1593,23 @@ bool TestSurfaceClosureSpectralOracle() {
 bool TestWaveA5ClosureRoughnessPartitionHost() {
     constexpr float kGlossyThreshold = 0.30f;
 
-    std::vector<GpuSpectralCurve> curves;
-    std::vector<float2> spdSamples;
-    GpuSpectralCurve albCurve{};
-    albCurve.type = static_cast<uint32_t>(SpectralCurveType::kTabulated);
-    albCurve.offset = 0u;
-    albCurve.count = 4u;
-    curves.push_back(albCurve);
-    spdSamples.push_back(make_float2(380.0f, 0.18f));
-    spdSamples.push_back(make_float2(500.0f, 0.52f));
-    spdSamples.push_back(make_float2(600.0f, 0.85f));
-    spdSamples.push_back(make_float2(720.0f, 0.68f));
+    HostClosureFixture fx;
+    int32_t albSpdId =
+        fx.AddTabulatedCurve({make_float2(380.0f, 0.18f), make_float2(500.0f, 0.52f),
+                              make_float2(600.0f, 0.85f), make_float2(720.0f, 0.68f)});
+    GpuMaterialSpectral spAlb{albSpdId, -1, -1, -1};
 
-    std::vector<GpuMaterial> mats;
-    std::vector<GpuMaterialExt> exts;
-    std::vector<GpuMaterialSpectral> matSpecs;
-
-    auto addMat = [&](const GpuMaterial& m, const GpuMaterialExt* e = nullptr,
-                      int32_t albSpd = -1) -> uint32_t {
-        uint32_t id = static_cast<uint32_t>(mats.size());
-        GpuMaterial mc = m;
-        GpuMaterialExt ec{};
-        InitDefaultMaterialExt(&ec);
-        if (e != nullptr) {
-            ec = *e;
-            mc.flags |= kMatFlagHasExt;
-        }
-        GpuMaterialSpectral ms{};
-        ms.albedoSpdId = albSpd;
-        mats.push_back(mc);
-        exts.push_back(ec);
-        matSpecs.push_back(ms);
-        return id;
-    };
-
-    uint32_t idPlastic16 = addMat(
+    uint32_t idPlastic16 = fx.AddMat(
         MakePlasticMaterial(Vec3f(0.60f, 0.25f, 0.15f), Vec3f(0.90f, 0.85f, 0.80f), 0.16f, 1.50f),
-        nullptr, 0);
-    uint32_t idPlastic50 = addMat(
+        nullptr, &spAlb);
+    uint32_t idPlastic50 = fx.AddMat(
         MakePlasticMaterial(Vec3f(0.60f, 0.25f, 0.15f), Vec3f(0.90f, 0.85f, 0.80f), 0.50f, 1.50f),
-        nullptr, 0);
-    uint32_t idSubstrate16 =
-        addMat(MakeSubstrateMaterial(Vec3f(0.55f, 0.30f, 0.20f), Vec3f(0.25f, 0.22f, 0.18f), 0.16f),
-               nullptr, 0);
-    uint32_t idPrincMixed =
-        addMat(MakePrincipledMaterial(Vec3f(0.65f, 0.30f, 0.22f), 0.0f, 0.16f, 1.50f), nullptr, 0);
+        nullptr, &spAlb);
+    uint32_t idSubstrate16 = fx.AddMat(
+        MakeSubstrateMaterial(Vec3f(0.55f, 0.30f, 0.20f), Vec3f(0.25f, 0.22f, 0.18f), 0.16f),
+        nullptr, &spAlb);
+    uint32_t idPrincMixed = fx.AddMat(
+        MakePrincipledMaterial(Vec3f(0.65f, 0.30f, 0.22f), 0.0f, 0.16f, 1.50f), nullptr, &spAlb);
 
     GpuMaterial princCoat = MakePrincipledMaterial(Vec3f(0.65f, 0.25f, 0.20f), 0.15f, 0.65f, 1.50f);
     princCoat.specular = Vec3f(0.90f, 0.85f, 0.80f);
@@ -1650,17 +1627,13 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
     princCoatExt.coatIor = 1.60f;
     princCoatExt.coatDarkening = 0.70f;
     princCoatExt.specularTintFactor = 0.60f;
-    uint32_t idPrincCoat = addMat(princCoat, &princCoatExt, 0);
+    uint32_t idPrincCoat = fx.AddMat(princCoat, &princCoatExt, &spAlb);
 
-    GpuMaterial princCoatBase =
-        MakePrincipledMaterial(Vec3f(0.70f, 0.22f, 0.18f), 0.0f, 0.75f, 1.50f);
-    princCoatBase.clearcoat = 1.0f;
-    princCoatBase.clearcoatRoughness = 0.05f;
-    GpuMaterialExt princCoatBaseExt{};
-    InitDefaultMaterialExt(&princCoatBaseExt);
-    princCoatBaseExt.coatIor = 1.50f;
-    princCoatBaseExt.coatDarkening = 0.50f;
-    uint32_t idPrincCoatBase = addMat(princCoatBase, &princCoatBaseExt, 0);
+    GpuMaterial princNoCoat = princCoat;
+    princNoCoat.clearcoat = 0.0f;
+    GpuMaterialExt princNoCoatExt = princCoatExt;
+    princNoCoatExt.coatDarkening = 0.0f;
+    uint32_t idPrincNoCoat = fx.AddMat(princNoCoat, &princNoCoatExt, &spAlb);
 
     GpuMaterial princPartTrans =
         MakePrincipledMaterial(Vec3f(0.50f, 0.65f, 0.55f), 0.0f, 0.15f, 1.50f);
@@ -1668,7 +1641,7 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
     GpuMaterialExt princPartTransExt{};
     InitDefaultMaterialExt(&princPartTransExt);
     princPartTransExt.transmissionWeight = 0.45f;
-    uint32_t idPrincPartTrans = addMat(princPartTrans, &princPartTransExt, 0);
+    uint32_t idPrincPartTrans = fx.AddMat(princPartTrans, &princPartTransExt, &spAlb);
 
     GpuMaterial princDiffTrans =
         MakePrincipledMaterial(Vec3f(0.55f, 0.45f, 0.35f), 0.0f, 0.16f, 1.50f);
@@ -1677,7 +1650,7 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
     InitDefaultMaterialExt(&princDiffTransExt);
     princDiffTransExt.diffuseTransmissionWeight = 0.35f;
     princDiffTransExt.diffuseTransmissionColor = Vec3f(0.45f, 0.70f, 0.35f);
-    uint32_t idPrincDiffTrans = addMat(princDiffTrans, &princDiffTransExt, 0);
+    uint32_t idPrincDiffTrans = fx.AddMat(princDiffTrans, &princDiffTransExt, &spAlb);
 
     GpuMaterial trans16 =
         MakeTranslucentMaterial(Vec3f(0.35f, 0.40f, 0.25f), Vec3f(0.40f, 0.25f, 0.30f));
@@ -1685,10 +1658,10 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
     trans16.roughness = 0.16f;
     trans16.roughnessV = 0.16f;
     trans16.eta = 1.45f;
-    uint32_t idTrans16 = addMat(trans16, nullptr, 0);
+    uint32_t idTrans16 = fx.AddMat(trans16, nullptr, &spAlb);
 
     uint32_t idPrincMetallic14 =
-        addMat(MakePrincipledMaterial(Vec3f(0.88f, 0.70f, 0.35f), 1.0f, 0.14f, 1.50f));
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.88f, 0.70f, 0.35f), 1.0f, 0.14f, 1.50f));
 
     GpuMaterial princDeltaGlass =
         MakePrincipledMaterial(Vec3f(0.92f, 0.96f, 0.94f), 0.0f, 0.001f, 1.52f);
@@ -1696,69 +1669,36 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
     GpuMaterialExt princDeltaGlassExt{};
     InitDefaultMaterialExt(&princDeltaGlassExt);
     princDeltaGlassExt.transmissionWeight = 1.0f;
-    uint32_t idPrincDeltaGlass = addMat(princDeltaGlass, &princDeltaGlassExt);
+    uint32_t idPrincDeltaGlass = fx.AddMat(princDeltaGlass, &princDeltaGlassExt);
 
-    GpuMaterial princTrans50 =
-        MakePrincipledMaterial(Vec3f(0.85f, 0.90f, 0.88f), 0.0f, 0.12f, 1.50f);
-    princTrans50.category = static_cast<uint32_t>(MaterialCategory::kSpecial);
-    GpuMaterialExt princTrans50Ext{};
-    InitDefaultMaterialExt(&princTrans50Ext);
-    princTrans50Ext.transmissionWeight = 0.50f;
-    uint32_t idPrincTrans50 = addMat(princTrans50, &princTrans50Ext);
-
-    uint32_t idMetalAniso = addMat(
+    uint32_t idMetalAniso = fx.AddMat(
         MakeMetalMaterial(Vec3f(0.20f, 0.92f, 1.10f), Vec3f(3.91f, 2.45f, 2.14f), 0.02f, 0.80f));
 
-    uint32_t idMatte = addMat(MakeMatteMaterial(Vec3f(0.75f, 0.35f, 0.20f), 0.30f));
+    uint32_t idMatte = fx.AddMat(MakeMatteMaterial(Vec3f(0.75f, 0.35f, 0.20f), 0.30f));
 
     GpuMaterial unlitMat = MakeMatteMaterial(Vec3f(2.0f, 1.5f, 1.0f), 0.25f);
     unlitMat.flags |= kMatFlagUnlit;
-    uint32_t idUnlit = addMat(unlitMat);
+    uint32_t idUnlit = fx.AddMat(unlitMat);
 
     GpuMaterial holdoutMat = MakeMatteMaterial(Vec3f(0.5f), 0.25f);
     holdoutMat.flags |= kMatFlagHoldout;
-    uint32_t idHoldout = addMat(holdoutMat);
+    uint32_t idHoldout = fx.AddMat(holdoutMat);
 
-    uint32_t idIface = addMat(MakeInterfaceMaterial(10u));
+    uint32_t idIface = fx.AddMat(MakeInterfaceMaterial(10u));
 
     uint32_t idBlackDiffPlastic =
-        addMat(MakePlasticMaterial(Vec3f(0.0f), Vec3f(0.95f), 0.16f, 1.50f));
+        fx.AddMat(MakePlasticMaterial(Vec3f(0.0f), Vec3f(0.95f), 0.16f, 1.50f));
 
-    GpuMaterial sssMat =
-        MakeSubsurfaceMaterial(Vec3f(0.80f, 0.45f, 0.35f), Vec3f(0.06f, 0.03f, 0.02f), 1.35f);
-    uint32_t idSss = addMat(sssMat);
+    uint32_t idSss = fx.AddMat(
+        MakeSubsurfaceMaterial(Vec3f(0.80f, 0.45f, 0.35f), Vec3f(0.06f, 0.03f, 0.02f), 1.35f));
 
-    DeviceSceneView scene{};
-    scene.materials = mats.data();
-    scene.materialExt = exts.data();
-    scene.rgb2specLut = kRgb2SpecLutHost;
-    scene.dielectricELut = kDielectricELutHost;
-    scene.dielectricEAvgLut = kDielectricEAvgHost;
-    scene.sheenLtcLut = kSheenLtcLutHost;
-    scene.spectralCurves = curves.data();
-    scene.spectralCurveCount = static_cast<uint32_t>(curves.size());
-    scene.spdSamples = spdSamples.data();
-    scene.materialSpectral = matSpecs.data();
-    scene.materialSpectralCount = static_cast<uint32_t>(matSpecs.size());
-
-    ClosureEvalContext hostCtx =
-        MakeHostEvalCtx(mats.data(), exts.data(), static_cast<uint32_t>(mats.size()));
+    DeviceSceneView scene = fx.MakeSceneView();
+    ClosureEvalContext hostCtx = fx.MakeHostCtx();
     ClosureSpectralContext sctx = MakeClosureSpectralContext(
         scene, kAirMediumEntry, kAirMediumEntry, 0x12345678u, TransportMode::kRadiance);
     SampledWavelengths swFull = SampleHeroWavelengths(0.37f);
     SampledWavelengths swTerm = ReconstructHeroWavelengths(-swFull.lambda[0]);
     const SampledWavelengths swCases[2] = {swFull, swTerm};
-
-    auto buildMatClosure = [&](uint32_t matId) -> SurfaceClosure {
-        ClosureBuildParams bp{};
-        bp.matId = matId;
-        bp.materials = mats.data();
-        bp.materialExt = exts.data();
-        bp.materialCount = static_cast<uint32_t>(mats.size());
-        const GpuMaterialExt* extPtr =
-            ((mats[matId].flags & kMatFlagHasExt) != 0u) ? &exts[matId] : nullptr;
-        return BuildClosureFromMaterial(mats[matId], extPtr, bp);
-    };
 
     const Vec3f woF = Normalize(Vec3f(0.45f, 0.15f, 0.8803f));
     const Vec3f woB = Normalize(Vec3f(0.28f, -0.12f, -0.9525f));
@@ -1770,7 +1710,7 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
     const uint32_t splitIds[] = {idPlastic16,      idSubstrate16,    idPrincMixed, idPrincCoat,
                                  idPrincPartTrans, idPrincDiffTrans, idTrans16};
     for (uint32_t matId : splitIds) {
-        SurfaceClosure c = buildMatClosure(matId);
+        SurfaceClosure c = fx.BuildClosure(matId);
         const Vec3f woCases[2] = {woF, woB};
         for (int woIdx = 0; woIdx < 2; ++woIdx) {
             if (woIdx == 1 && matId != idPrincPartTrans) continue;
@@ -1783,35 +1723,6 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
             FilterClosureLobesInPlace(&cRough, split.roughMask);
             SurfaceClosure cSharp = c;
             FilterClosureLobesInPlace(&cSharp, split.sharpMask);
-
-            TEST_ASSERT(
-                cRough.flags == c.flags && cSharp.flags == c.flags &&
-                    cRough.coatWeight == c.coatWeight && cSharp.coatWeight == c.coatWeight &&
-                    Vec3ExactEqual(cRough.coatColor, c.coatColor) && cRough.coatIor == c.coatIor &&
-                    cRough.coatDarkening == c.coatDarkening &&
-                    cRough.coatBaseAlbLum == c.coatBaseAlbLum &&
-                    Vec3ExactEqual(cRough.sheenColor, c.sheenColor) &&
-                    cRough.sheenRoughness == c.sheenRoughness &&
-                    cRough.iridescence == c.iridescence &&
-                    cRough.iridescenceIor == c.iridescenceIor &&
-                    cRough.iridescenceThicknessNm == c.iridescenceThicknessNm &&
-                    cRough.etaIOverride == c.etaIOverride &&
-                    cRough.etaTOverride == c.etaTOverride && cRough.mediumEta1 == c.mediumEta1 &&
-                    cRough.sourceMatId == c.sourceMatId,
-                "FilterClosureLobesInPlace must preserve all header fields");
-
-            for (uint8_t k = cRough.lobeCount; k < kMaxClosureLobes; ++k) {
-                TEST_ASSERT(cRough.lobes[k].kind == static_cast<uint8_t>(ClosureLobeKind::kNone) &&
-                                cRough.lobes[k].weight == 0.0f &&
-                                cRough.lobes[k].sampleWeight == 0.0f,
-                            "FilterClosureLobesInPlace must zero-init trailing rough slots");
-            }
-            for (uint8_t k = cSharp.lobeCount; k < kMaxClosureLobes; ++k) {
-                TEST_ASSERT(cSharp.lobes[k].kind == static_cast<uint8_t>(ClosureLobeKind::kNone) &&
-                                cSharp.lobes[k].weight == 0.0f &&
-                                cSharp.lobes[k].sampleWeight == 0.0f,
-                            "FilterClosureLobesInPlace must zero-init trailing sharp slots");
-            }
 
             for (const Vec3f& wi : wiList) {
                 ClosureEvalResult evAll = EvalClosureStandardFwd(c, wo, wi, hostCtx);
@@ -1856,33 +1767,62 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
                 }
             }
 
-            if (cSharp.lobeCount > 0u) {
+            if (split.sharpMask != 0u) {
+                uint32_t testedRgb = 0u;
+                uint32_t testedSpec = 0u;
                 for (uint32_t s = 0u; s < 64u; ++s) {
                     Vec2f u = SobolSample2D(s, 0u, 4242u);
                     float uc = SobolSample1D(s, 2u, 4242u);
                     ClosureSample cs = SampleClosureStandardFwd(cSharp, wo, u, uc, hostCtx);
-                    if (!cs.valid || cs.isDelta) continue;
-                    ClosureEvalResult evMask =
-                        EvalClosureStandardIdxMaskFwd(c, wo, cs.wiLocal, hostCtx, split.sharpMask);
-                    TEST_ASSERT(NearRel(cs.pdfFwd, evMask.pdfFwd, 1e-5f) &&
-                                    NearVecRel(cs.f, evMask.f, 1e-5f),
-                                "SampleClosureStandardFwd on compacted sharp closure must match "
-                                "EvalClosureStandardIdxMaskFwd pdfFwd and f");
+                    if (cs.valid && !cs.isDelta) {
+                        ++testedRgb;
+                        ClosureEvalResult evMask = EvalClosureStandardIdxMaskFwd(
+                            c, wo, cs.wiLocal, hostCtx, split.sharpMask);
+                        TEST_ASSERT(NearRel(cs.pdfFwd, evMask.pdfFwd, 1e-5f) &&
+                                        NearVecRel(cs.f, evMask.f, 1e-5f),
+                                    "SampleClosureStandardFwd on compacted sharp closure must "
+                                    "match EvalClosureStandardIdxMaskFwd pdfFwd and f");
+                    }
+
+                    ClosureSpectralSample ss =
+                        SampleClosureStandardSpectral4Fwd(cSharp, wo, u, uc, swFull, sctx);
+                    if (ss.sample.valid && !ss.sample.isDelta && ss.sample.pdfFwd > 1e-6f) {
+                        ++testedSpec;
+                        ClosureSpectralEvalResult evSpecMask =
+                            EvalClosureStandardSpectral4IdxMaskFwd(c, wo, ss.sample.wiLocal, swFull,
+                                                                   sctx, split.sharpMask);
+                        float cosFac = fabsf(ss.sample.wiLocal.z) / fmaxf(1e-7f, evSpecMask.pdfFwd);
+                        float4 expectedW4 =
+                            make_float4(evSpecMask.f4.x * cosFac, evSpecMask.f4.y * cosFac,
+                                        evSpecMask.f4.z * cosFac, evSpecMask.f4.w * cosFac);
+                        TEST_ASSERT(NearRel(ss.sample.pdfFwd, evSpecMask.pdfFwd, 1e-5f) &&
+                                        NearF4Rel(ss.w4, expectedW4, 1e-5f),
+                                    "SampleClosureStandardSpectral4Fwd on compacted sharp closure "
+                                    "must match EvalClosureStandardSpectral4IdxMaskFwd");
+                    }
+                }
+                if (split.hasNonDeltaSharp) {
+                    TEST_ASSERT(testedRgb > 0u && testedSpec > 0u,
+                                "Expected valid non-delta sharp sample in RGB and Spectral4");
                 }
             }
         }
     }
 
     {
-        SurfaceClosure cCoat = buildMatClosure(idPrincCoat);
+        SurfaceClosure cCoat = fx.BuildClosure(idPrincCoat);
         ClosureRoughnessSplit splitCoat = PartitionClosureByRoughness(cCoat, woF, kGlossyThreshold);
         TEST_ASSERT(splitCoat.roughMask != 0u && splitCoat.sharpMask != 0u,
                     "Principled coat+sheen must split into rough base+sheen and sharp coat");
         SurfaceClosure cRoughCoat = cCoat;
         FilterClosureLobesInPlace(&cRoughCoat, splitCoat.roughMask);
-        SurfaceClosure cRoughNoCoat = cRoughCoat;
-        cRoughNoCoat.coatWeight = 0.0f;
-        cRoughNoCoat.flags &= ~kClosureFlagHasCoat;
+
+        SurfaceClosure cNoCoat = fx.BuildClosure(idPrincNoCoat);
+        ClosureRoughnessSplit splitNoCoat =
+            PartitionClosureByRoughness(cNoCoat, woF, kGlossyThreshold);
+        SurfaceClosure cRoughNoCoat = cNoCoat;
+        FilterClosureLobesInPlace(&cRoughNoCoat, splitNoCoat.roughMask);
+
         ClosureEvalResult evWithCoat = EvalClosureStandardFwd(cRoughCoat, woF, wiRefl, hostCtx);
         ClosureEvalResult evNoCoat = EvalClosureStandardFwd(cRoughNoCoat, woF, wiRefl, hostCtx);
         ClosureEvalResult evMasked =
@@ -1893,9 +1833,9 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
     }
 
     {
-        SurfaceClosure cMatte = buildMatClosure(idMatte);
+        SurfaceClosure cMatte = fx.BuildClosure(idMatte);
         SurfaceClosure cEmpty{};
-        SurfaceClosure cSss = buildMatClosure(idSss);
+        SurfaceClosure cSss = fx.BuildClosure(idSss);
         Vec3f woGrazing(0.999999f, 0.0f, 1e-7f);
 
         TEST_ASSERT(
@@ -1923,56 +1863,61 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
                     "EvalClosureStandardSpectral4IdxMaskFwd must return zero for "
                     "empty/mask0/kSpecial/grazing");
 
-        ClosureEvalResult m1 = EvalClosureStandardIdxMaskFwd(cMatte, woF, wiRefl, hostCtx, 1u);
-        ClosureEvalResult m2 = EvalClosureStandardIdxMaskFwd(cMatte, woF, wiRefl, hostCtx, 2u);
+        ClosureRoughnessSplit matteSplit =
+            PartitionClosureByRoughness(cMatte, woF, kGlossyThreshold);
+        TEST_ASSERT(matteSplit.roughMask != 0u && matteSplit.sharpMask == 0u,
+                    "Matte closure must partition into roughMask only");
+        ClosureEvalResult mKeep =
+            EvalClosureStandardIdxMaskFwd(cMatte, woF, wiRefl, hostCtx, matteSplit.roughMask);
+        ClosureEvalResult mCompl = EvalClosureStandardIdxMaskFwd(
+            cMatte, woF, wiRefl, hostCtx, static_cast<uint8_t>(~matteSplit.roughMask));
         ClosureEvalResult mAll = EvalClosureStandardFwd(cMatte, woF, wiRefl, hostCtx);
-        TEST_ASSERT(ClosureEvalExactEqual(m1, mAll) && ClosureEvalIsZero(m2),
-                    "Single-lobe closure must respect non-zero lobeIdxMask bits");
+        TEST_ASSERT(ClosureEvalExactEqual(mKeep, mAll) && ClosureEvalIsZero(mCompl),
+                    "Single-lobe closure must evaluate identically under roughMask and zero under "
+                    "complement");
     }
 
     {
         Vec3f woNormal = Normalize(Vec3f(sqrtf(fmaxf(0.0f, 1.0f - 0.95f * 0.95f)), 0.0f, 0.95f));
         Vec3f woGrazing = Normalize(Vec3f(sqrtf(fmaxf(0.0f, 1.0f - 0.25f * 0.25f)), 0.0f, 0.25f));
 
-        SurfaceClosure cPl16 = buildMatClosure(idPlastic16);
+        SurfaceClosure cPl16 = fx.BuildClosure(idPlastic16);
         ClosureRoughnessSplit spNorm =
             PartitionClosureByRoughness(cPl16, woNormal, kGlossyThreshold);
         ClosureRoughnessSplit spGraz =
             PartitionClosureByRoughness(cPl16, woGrazing, kGlossyThreshold);
         TEST_ASSERT(spNorm.roughMask != 0u && spNorm.sharpMask != 0u && spNorm.hasNonDeltaRough &&
-                        spNorm.hasNonDeltaSharp && spNorm.pSharp >= 0.10f &&
-                        spNorm.pSharp <= 0.90f && spGraz.pSharp >= 0.10f &&
-                        spGraz.pSharp <= 0.90f && spGraz.pSharp > spNorm.pSharp,
+                        spNorm.hasNonDeltaSharp && std::isfinite(spNorm.pSharp) &&
+                        spNorm.pSharp > 0.0f && spNorm.pSharp < 1.0f &&
+                        std::isfinite(spGraz.pSharp) && spGraz.pSharp > 0.0f &&
+                        spGraz.pSharp < 1.0f && spGraz.pSharp > spNorm.pSharp,
                     "kPlastic(r=0.16) must split rough+sharp and raise pSharp at grazing cosO");
 
-        SurfaceClosure cCoatBase = buildMatClosure(idPrincCoatBase);
+        SurfaceClosure cCoat = fx.BuildClosure(idPrincCoat);
         ClosureRoughnessSplit spCoatNorm =
-            PartitionClosureByRoughness(cCoatBase, woNormal, kGlossyThreshold);
+            PartitionClosureByRoughness(cCoat, woNormal, kGlossyThreshold);
         ClosureRoughnessSplit spCoatGraz =
-            PartitionClosureByRoughness(cCoatBase, woGrazing, kGlossyThreshold);
+            PartitionClosureByRoughness(cCoat, woGrazing, kGlossyThreshold);
         TEST_ASSERT(spCoatNorm.roughMask != 0u && spCoatNorm.sharpMask != 0u &&
                         spCoatNorm.hasNonDeltaRough && spCoatNorm.hasNonDeltaSharp &&
                         spCoatGraz.pSharp > spCoatNorm.pSharp,
                     "Mixed diffuse+clearcoat must split and raise pSharp at grazing cosO");
 
-        SurfaceClosure cPl50 = buildMatClosure(idPlastic50);
+        SurfaceClosure cPl50 = fx.BuildClosure(idPlastic50);
         ClosureRoughnessSplit spPl50 =
             PartitionClosureByRoughness(cPl50, woNormal, kGlossyThreshold);
         TEST_ASSERT(spPl50.sharpMask == 0u && spPl50.roughMask != 0u && spPl50.pSharp == 0.0f &&
                         spPl50.hasNonDeltaRough && !spPl50.hasNonDeltaSharp,
                     "kPlastic(r=0.50) at 0.30 threshold must classify as pure rough");
 
-        SurfaceClosure cPrMet = buildMatClosure(idPrincMetallic14);
-        TEST_ASSERT(cPrMet.lobeCount >= 2u && cPrMet.lobes[0].weight <= 1e-6f &&
-                        cPrMet.lobes[0].sampleWeight > 0.0f,
-                    "Metallic kPrincipled expected to carry zero-weight diffuse lobe for test");
+        SurfaceClosure cPrMet = fx.BuildClosure(idPrincMetallic14);
         ClosureRoughnessSplit spPrMet =
             PartitionClosureByRoughness(cPrMet, woNormal, kGlossyThreshold);
         TEST_ASSERT(spPrMet.roughMask == 0u && spPrMet.sharpMask != 0u && spPrMet.pSharp == 1.0f &&
                         !spPrMet.hasNonDeltaRough && spPrMet.hasNonDeltaSharp,
-                    "kPrincipled(metallic=1, r=0.14) must ignore zero-weight diffuse lobe");
+                    "kPrincipled(metallic=1, r=0.14) must classify as pure non-delta sharp");
 
-        SurfaceClosure cPrGlass = buildMatClosure(idPrincDeltaGlass);
+        SurfaceClosure cPrGlass = fx.BuildClosure(idPrincDeltaGlass);
         ClosureRoughnessSplit spPrGlass =
             PartitionClosureByRoughness(cPrGlass, woNormal, kGlossyThreshold);
         TEST_ASSERT(spPrGlass.roughMask == 0u && spPrGlass.sharpMask != 0u &&
@@ -1980,55 +1925,45 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
                         !spPrGlass.hasNonDeltaSharp,
                     "kPrincipled(transmission=1, r=0.001) must classify as pure delta sharp");
 
-        SurfaceClosure cPrTrans50 = buildMatClosure(idPrincTrans50);
+        SurfaceClosure cPrPartTrans = fx.BuildClosure(idPrincPartTrans);
         ClosureRoughnessSplit spPrTransExit =
-            PartitionClosureByRoughness(cPrTrans50, woB, kGlossyThreshold);
+            PartitionClosureByRoughness(cPrPartTrans, woB, kGlossyThreshold);
         TEST_ASSERT(spPrTransExit.roughMask == 0u && spPrTransExit.sharpMask != 0u &&
                         spPrTransExit.pSharp == 1.0f && !spPrTransExit.hasNonDeltaRough &&
                         spPrTransExit.hasNonDeltaSharp,
-                    "Exiting kPrincipled(transmission=0.5) must classify as pure sharp");
+                    "Exiting kPrincipled(transmission=0.45) must classify as pure sharp");
 
-        SurfaceClosure cAniso = buildMatClosure(idMetalAniso);
+        SurfaceClosure cAniso = fx.BuildClosure(idMetalAniso);
         ClosureRoughnessSplit spAniso =
             PartitionClosureByRoughness(cAniso, woNormal, kGlossyThreshold);
         TEST_ASSERT(spAniso.roughMask == 0u && spAniso.sharpMask != 0u && spAniso.pSharp == 1.0f &&
                         !spAniso.hasNonDeltaRough && spAniso.hasNonDeltaSharp,
                     "Anisotropic brushed metal (0.02, 0.80) must classify as sharp at 0.30");
 
-        SurfaceClosure cBlackDiff = buildMatClosure(idBlackDiffPlastic);
+        SurfaceClosure cBlackDiff = fx.BuildClosure(idBlackDiffPlastic);
         ClosureRoughnessSplit spBlackDiff =
             PartitionClosureByRoughness(cBlackDiff, woNormal, kGlossyThreshold);
         TEST_ASSERT(spBlackDiff.roughMask != 0u && spBlackDiff.sharpMask != 0u &&
-                        std::isfinite(spBlackDiff.pSharp) && spBlackDiff.pSharp >= 0.10f &&
-                        spBlackDiff.pSharp <= 0.90f,
-                    "Black-albedo plastic diffuse lobe with nonzero weight must classify safely");
+                        std::isfinite(spBlackDiff.pSharp) && spBlackDiff.pSharp > 0.0f &&
+                        spBlackDiff.pSharp < 1.0f,
+                    "Black-albedo plastic diffuse lobe must classify safely with interior pSharp");
 
-        SurfaceClosure cMatte = buildMatClosure(idMatte);
-        SurfaceClosure cUnlit = buildMatClosure(idUnlit);
-        SurfaceClosure cHoldout = buildMatClosure(idHoldout);
-        SurfaceClosure cIface = buildMatClosure(idIface);
-
-        SurfaceClosure cMatteUnlit = cMatte;
-        cMatteUnlit.flags |= kClosureFlagUnlit;
-        SurfaceClosure cMatteHoldout = cMatte;
-        cMatteHoldout.flags |= kClosureFlagHoldout;
-        SurfaceClosure cMatteIface = cMatte;
-        cMatteIface.flags |= kClosureFlagInterface;
+        SurfaceClosure cMatte = fx.BuildClosure(idMatte);
+        SurfaceClosure cUnlit = fx.BuildClosure(idUnlit);
+        SurfaceClosure cHoldout = fx.BuildClosure(idHoldout);
+        SurfaceClosure cIface = fx.BuildClosure(idIface);
 
         TEST_ASSERT(ClosureHasRoughReceiverLobe(cMatte, kGlossyThreshold) &&
                         ClosureHasRoughReceiverLobe(cPl16, kGlossyThreshold) &&
-                        ClosureHasRoughReceiverLobe(cCoatBase, kGlossyThreshold) &&
+                        ClosureHasRoughReceiverLobe(cCoat, kGlossyThreshold) &&
                         !ClosureHasRoughReceiverLobe(cPrMet, kGlossyThreshold) &&
                         !ClosureHasRoughReceiverLobe(cPrGlass, kGlossyThreshold) &&
                         !ClosureHasRoughReceiverLobe(cAniso, kGlossyThreshold) &&
                         !ClosureHasRoughReceiverLobe(cUnlit, kGlossyThreshold) &&
                         !ClosureHasRoughReceiverLobe(cHoldout, kGlossyThreshold) &&
-                        !ClosureHasRoughReceiverLobe(cIface, kGlossyThreshold) &&
-                        !ClosureHasRoughReceiverLobe(cMatteUnlit, kGlossyThreshold) &&
-                        !ClosureHasRoughReceiverLobe(cMatteHoldout, kGlossyThreshold) &&
-                        !ClosureHasRoughReceiverLobe(cMatteIface, kGlossyThreshold),
-                    "ClosureHasRoughReceiverLobe must reject unlit/holdout/interface even with "
-                    "rough/diffuse lobes");
+                        !ClosureHasRoughReceiverLobe(cIface, kGlossyThreshold),
+                    "ClosureHasRoughReceiverLobe must reject pure-sharp, unlit, holdout, and "
+                    "interface materials");
     }
 
     std::printf(

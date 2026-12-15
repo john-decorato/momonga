@@ -312,6 +312,7 @@ struct GpuRenderExtras {
     std::vector<float>* roughness = nullptr;
     std::vector<float>* metallic = nullptr;
     std::vector<float>* direct = nullptr;
+    std::vector<float>* indirect = nullptr;
     std::vector<float>* volume = nullptr;
     std::vector<float>* volumeScatter = nullptr;
     std::vector<uint32_t>* objectId = nullptr;
@@ -320,21 +321,94 @@ struct GpuRenderExtras {
     bool checkFinite = true;
 };
 
+struct ObjectMaskMetrics {
+    uint32_t count = 0u;
+    uint32_t interior = 0u;
+    double meanLum = 0.0;
+    double refMeanLum = 0.0;
+    float rgbRmse = 0.0f;
+    float lapRms = 0.0f;
+    float refLapRms = 0.0f;
+    float peakLum = 0.0f;
+};
+
+inline ObjectMaskMetrics MeasureObjectMask(const std::vector<float>& img,
+                                           const std::vector<float>& ref,
+                                           const std::vector<uint32_t>& objIds, uint32_t targetId,
+                                           uint32_t w, uint32_t h) {
+    ObjectMaskMetrics m{};
+    if (w < 3u || h < 3u || img.size() < static_cast<size_t>(w) * h * 3u ||
+        objIds.size() < static_cast<size_t>(w) * h) {
+        return m;
+    }
+    const bool hasRef = (ref.size() == img.size());
+    double sum = 0.0;
+    double refSum = 0.0;
+    double sqDiff = 0.0;
+    double lapSq = 0.0;
+    double refLapSq = 0.0;
+    auto lumAt = [](const std::vector<float>& buf, size_t idx) -> double {
+        const size_t k = idx * 3u;
+        return static_cast<double>(pbrt::Luminance(pbrt::Vec3f(buf[k], buf[k + 1u], buf[k + 2u])));
+    };
+    for (uint32_t y = 1u; y + 1u < h; ++y) {
+        for (uint32_t x = 1u; x + 1u < w; ++x) {
+            const size_t pIdx = static_cast<size_t>(y) * w + x;
+            if (objIds[pIdx] != targetId) continue;
+            ++m.count;
+            const double l = lumAt(img, pIdx);
+            sum += l;
+            if (static_cast<float>(l) > m.peakLum) m.peakLum = static_cast<float>(l);
+            if (hasRef) {
+                refSum += lumAt(ref, pIdx);
+                for (size_t ch = 0u; ch < 3u; ++ch) {
+                    const double d = static_cast<double>(img[pIdx * 3u + ch]) -
+                                     static_cast<double>(ref[pIdx * 3u + ch]);
+                    sqDiff += d * d;
+                }
+            }
+            if (objIds[pIdx - 1u] == targetId && objIds[pIdx + 1u] == targetId &&
+                objIds[pIdx - w] == targetId && objIds[pIdx + w] == targetId) {
+                const double dImg = l - 0.25 * (lumAt(img, pIdx - 1u) + lumAt(img, pIdx + 1u) +
+                                                lumAt(img, pIdx - w) + lumAt(img, pIdx + w));
+                lapSq += dImg * dImg;
+                if (hasRef) {
+                    const double dRef =
+                        lumAt(ref, pIdx) - 0.25 * (lumAt(ref, pIdx - 1u) + lumAt(ref, pIdx + 1u) +
+                                                   lumAt(ref, pIdx - w) + lumAt(ref, pIdx + w));
+                    refLapSq += dRef * dRef;
+                }
+                ++m.interior;
+            }
+        }
+    }
+    if (m.count > 0u) {
+        const double invC = 1.0 / static_cast<double>(m.count);
+        m.meanLum = sum * invC;
+        m.refMeanLum = refSum * invC;
+        m.rgbRmse = static_cast<float>(std::sqrt(sqDiff / static_cast<double>(m.count * 3u)));
+    }
+    if (m.interior > 0u) {
+        const double invI = 1.0 / static_cast<double>(m.interior);
+        m.lapRms = static_cast<float>(std::sqrt(lapSq * invI));
+        m.refLapRms = static_cast<float>(std::sqrt(refLapSq * invI));
+    }
+    return m;
+}
+
 inline std::vector<float>
-RenderResourceLinear(const pbrt::SceneResource& res, const pbrt::CameraParams& cam,
-                     const pbrt::RenderSettings& settings, uint32_t w, uint32_t h, uint32_t spp,
-                     float* outMeanLum = nullptr, GpuRenderExtras* extras = nullptr) {
-    pbrt::WavefrontIntegrator integ;
-    integ.Initialize(w, h);
+RenderResourceLinear(pbrt::WavefrontIntegrator& integ, const pbrt::SceneResource& res,
+                     const pbrt::CameraParams& cam, const pbrt::RenderSettings& settings,
+                     uint32_t spp, float* outMeanLum = nullptr, GpuRenderExtras* extras = nullptr) {
+    integ.ResetFilm();
     const pbrt::SampleStats st = integ.RenderSamples(res, cam, settings, spp);
     integ.ResolveAOVs();
     if (extras != nullptr && extras->stats != nullptr) {
         *extras->stats = st;
     }
     std::vector<float> col = integ.Film().linearColor.DownloadVector();
-    if (extras == nullptr || extras->checkFinite) {
-        if (!AllFiniteBuffer(col)) return {};
-    }
+    const bool checkFinite = (extras == nullptr || extras->checkFinite);
+    if (checkFinite && !AllFiniteBuffer(col)) return {};
     if (extras != nullptr) {
         if (extras->albedo != nullptr) *extras->albedo = integ.Film().linearAlbedo.DownloadVector();
         if (extras->normal != nullptr) *extras->normal = integ.Film().linearNormal.DownloadVector();
@@ -345,6 +419,10 @@ RenderResourceLinear(const pbrt::SceneResource& res, const pbrt::CameraParams& c
             *extras->metallic = integ.Film().linearMetallic.DownloadVector();
         }
         if (extras->direct != nullptr) *extras->direct = integ.Film().linearDirect.DownloadVector();
+        if (extras->indirect != nullptr) {
+            *extras->indirect = integ.Film().linearIndirect.DownloadVector();
+            if (checkFinite && !AllFiniteBuffer(*extras->indirect)) return {};
+        }
         if (extras->volume != nullptr) *extras->volume = integ.Film().linearVolume.DownloadVector();
         if (extras->volumeScatter != nullptr) {
             *extras->volumeScatter = integ.Film().linearVolumeScatter.DownloadVector();
@@ -358,6 +436,15 @@ RenderResourceLinear(const pbrt::SceneResource& res, const pbrt::CameraParams& c
         *outMeanLum = MeanImageLuminance(col);
     }
     return col;
+}
+
+inline std::vector<float>
+RenderResourceLinear(const pbrt::SceneResource& res, const pbrt::CameraParams& cam,
+                     const pbrt::RenderSettings& settings, uint32_t w, uint32_t h, uint32_t spp,
+                     float* outMeanLum = nullptr, GpuRenderExtras* extras = nullptr) {
+    pbrt::WavefrontIntegrator integ;
+    integ.Initialize(w, h);
+    return RenderResourceLinear(integ, res, cam, settings, spp, outMeanLum, extras);
 }
 
 inline std::vector<float> RenderResourceLinear(const pbrt::SceneResource& res,
