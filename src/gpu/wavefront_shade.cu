@@ -407,6 +407,39 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardDiffuseRgbKernel(
     }
 }
 
+PBRT_D Vec3f EvalFastMetalFromSoADev(const ClosureQueue::View& q, uint32_t i, float eta1,
+                                     const Vec3f& wo, const Vec3f& wi, float* pdfOut) {
+    uint4 l0v0 = LoadClosureLobeVec(q, i, 0u, 0u);
+    uint4 l0v1 = LoadClosureLobeVec(q, i, 0u, 1u);
+    uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
+    uint4 l0v3 = LoadClosureLobeVec(q, i, 0u, 3u);
+    auto fKind = static_cast<LobeFresnelKind>((l0v3.z >> 8u) & 0xFFu);
+    return EvalFastMetalMirrorDev(fKind, UnpackVec3FromUint4(l0v0), UnpackVec3FromUint4(l0v1),
+                                  __uint_as_float(l0v0.w), __uint_as_float(l0v2.x),
+                                  __uint_as_float(l0v2.y), eta1, wo, wi, pdfOut);
+}
+
+PBRT_D void EvalFastPlasticFromSoADev(const ClosureQueue::View& q, uint32_t i, float eta1,
+                                      const Vec3f& wo, const Vec3f& wi, Vec3f* fSpecOut,
+                                      Vec3f* fDiffOut, float* pdfOut) {
+    uint4 l0v0 = LoadClosureLobeVec(q, i, 0u, 0u);
+    uint4 l0v1 = LoadClosureLobeVec(q, i, 0u, 1u);
+    uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
+    uint4 l1v0 = LoadClosureLobeVec(q, i, 1u, 0u);
+    uint4 l1v1 = LoadClosureLobeVec(q, i, 1u, 1u);
+    uint4 l1v2 = LoadClosureLobeVec(q, i, 1u, 2u);
+    float l0Sw = fmaxf(0.0f, __uint_as_float(l0v1.w));
+    float l1Sw = fmaxf(0.0f, __uint_as_float(l1v1.w));
+    float swSum = l0Sw + l1Sw;
+    float p0 = (swSum > 1e-8f) ? (l0Sw / swSum) : 0.5f;
+    float p1 = (swSum > 1e-8f) ? (l1Sw / swSum) : 0.5f;
+    EvalFastPlasticDev(UnpackVec3FromUint4(l0v0), __uint_as_float(l0v0.w), __uint_as_float(l0v2.x),
+                       __uint_as_float(l0v2.y), __uint_as_float(l0v2.z), UnpackVec3FromUint4(l1v0),
+                       __uint_as_float(l1v0.w), UnpackVec3FromUint4(l1v1), __uint_as_float(l1v2.x),
+                       __uint_as_float(l1v2.y), __uint_as_float(l1v2.z), eta1, p0, p1, wo, wi,
+                       fSpecOut, fDiffOut, pdfOut);
+}
+
 __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
     const StandardShadeViews* __restrict__ views, uint32_t depth, uint32_t sampleIdx, int maxDepth,
     int rrStartDepth, float indirectClamp, bool enableSmsCaustics) {
@@ -479,21 +512,8 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
         float etaIOver = __uint_as_float(h1.x);
         float eta1 = fmaxf(1e-4f, (etaIOver > 0.0f) ? etaIOver : __uint_as_float(h1.z));
 
-        uint4 l0v0 = LoadClosureLobeVec(q, i, 0u, 0u);
-        uint4 l0v1 = LoadClosureLobeVec(q, i, 0u, 1u);
-        uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
-        uint4 l0v3 = LoadClosureLobeVec(q, i, 0u, 3u);
-        Vec3f l0ColA = UnpackVec3FromUint4(l0v0);
-        float l0W = __uint_as_float(l0v0.w);
-        Vec3f l0ColB = UnpackVec3FromUint4(l0v1);
-        float l0Sw = fmaxf(0.0f, __uint_as_float(l0v1.w));
-        float l0RoughU = __uint_as_float(l0v2.x);
-        float l0RoughV = __uint_as_float(l0v2.y);
-        float l0Eta = __uint_as_float(l0v2.z);
-        auto l0Kind = static_cast<ClosureLobeKind>(l0v3.z & 0xFFu);
-        auto l0FKind = static_cast<LobeFresnelKind>((l0v3.z >> 8u) & 0xFFu);
-
-        bool isAniso = (fabsf(l0RoughU - l0RoughV) > 1e-4f);
+        uint4 l0v2Init = LoadClosureLobeVec(q, i, 0u, 2u);
+        bool isAniso = (fabsf(__uint_as_float(l0v2Init.x) - __uint_as_float(l0v2Init.y)) > 1e-4f);
         Frame frame = ((hitFlags & kClosureHitFlagHasTangent) != 0u && isAniso)
                           ? Frame::FromZAndTangent(ns, DecodeOctUnit(q.dpduOct[i]))
                           : Frame::FromZ(ns);
@@ -505,7 +525,9 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
         MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
 
         if (fastKind == 1u) {
-            bool isDeltaMir = (l0Kind == ClosureLobeKind::kDeltaReflect);
+            uint32_t l0Meta = LoadClosureLobeVec(q, i, 0u, 3u).z;
+            bool isDeltaMir =
+                (static_cast<ClosureLobeKind>(l0Meta & 0xFFu) == ClosureLobeKind::kDeltaReflect);
             if (!isDeltaMir && hasAnyLight) {
                 float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
                 uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
@@ -519,9 +541,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
                     if (cosSurf > 0.0f) {
                         Vec3f wiLocal = frame.ToLocal(nee.wi);
                         float evPdf = 0.0f;
-                        Vec3f evF =
-                            EvalFastMetalMirrorDev(l0FKind, l0ColA, l0ColB, l0W, l0RoughU, l0RoughV,
-                                                   eta1, woLocal, wiLocal, &evPdf);
+                        Vec3f evF = EvalFastMetalFromSoADev(q, i, eta1, woLocal, wiLocal, &evPdf);
                         float stTerm =
                             (Dot(ns, nee.wi) > 0.0f) ? ShadowTerminatorTerm(ng, ns, nee.wi) : 1.0f;
                         uint32_t shadowSlot = PushNeeShadowRgbSlot(
@@ -540,14 +560,24 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
 
             if (static_cast<int>(surfDepth) + 1 >= maxDepth || woLocal.z <= 1e-6f) continue;
 
+            uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
+            float l0RoughU = __uint_as_float(l0v2.x);
+            float l0RoughV = __uint_as_float(l0v2.y);
+            auto l0FKind = static_cast<LobeFresnelKind>((l0Meta >> 8u) & 0xFFu);
+
             Vec3f wiLocal(0.0f);
             Vec3f bsF(0.0f);
             float bsPdf = 0.0f;
             if (isDeltaMir) {
+                uint4 l0v0 = LoadClosureLobeVec(q, i, 0u, 0u);
+                Vec3f l0ColA = UnpackVec3FromUint4(l0v0);
+                float l0W = __uint_as_float(l0v0.w);
                 wiLocal = Vec3f(-woLocal.x, -woLocal.y, woLocal.z);
-                Vec3f F = (l0FKind == LobeFresnelKind::kConductor)
-                              ? FresnelConductor(woLocal.z, Vec3f(eta1), l0ColA, l0ColB)
-                              : l0ColA;
+                Vec3f F =
+                    (l0FKind == LobeFresnelKind::kConductor)
+                        ? FresnelConductor(woLocal.z, Vec3f(eta1), l0ColA,
+                                           UnpackVec3FromUint4(LoadClosureLobeVec(q, i, 0u, 1u)))
+                        : l0ColA;
                 bsF = F * (l0W / fmaxf(1e-6f, AbsCosTheta(wiLocal)));
                 bsPdf = 1.0f;
             } else {
@@ -574,8 +604,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
                     wiLocal = Reflect(woLocal, wh);
                 }
                 if (wiLocal.z <= 1e-6f) continue;
-                bsF = EvalFastMetalMirrorDev(l0FKind, l0ColA, l0ColB, l0W, l0RoughU, l0RoughV, eta1,
-                                             woLocal, wiLocal, &bsPdf);
+                bsF = EvalFastMetalFromSoADev(q, i, eta1, woLocal, wiLocal, &bsPdf);
             }
             if (bsPdf <= 1e-6f || !IsFinite(bsF)) continue;
 
@@ -636,20 +665,6 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
             continue;
         }
 
-        uint4 l1v0 = LoadClosureLobeVec(q, i, 1u, 0u);
-        uint4 l1v1 = LoadClosureLobeVec(q, i, 1u, 1u);
-        uint4 l1v2 = LoadClosureLobeVec(q, i, 1u, 2u);
-        Vec3f l1Alb = UnpackVec3FromUint4(l1v0);
-        float l1W = __uint_as_float(l1v0.w);
-        Vec3f l1SpecCol = UnpackVec3FromUint4(l1v1);
-        float l1Sw = fmaxf(0.0f, __uint_as_float(l1v1.w));
-        float l1RoughU = __uint_as_float(l1v2.x);
-        float l1RoughV = __uint_as_float(l1v2.y);
-        float l1Eta = __uint_as_float(l1v2.z);
-        float swSum = l0Sw + l1Sw;
-        float p0 = (swSum > 1e-8f) ? (l0Sw / swSum) : 0.5f;
-        float p1 = (swSum > 1e-8f) ? (l1Sw / swSum) : 0.5f;
-
         if (hasAnyLight) {
             float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
             uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
@@ -665,9 +680,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
                     Vec3f fSpec(0.0f);
                     Vec3f fDiff(0.0f);
                     float evPdf = 0.0f;
-                    EvalFastPlasticDev(l0ColA, l0W, l0RoughU, l0RoughV, l0Eta, l1Alb, l1W,
-                                       l1SpecCol, l1RoughU, l1RoughV, l1Eta, eta1, p0, p1, woLocal,
-                                       wiLocal, &fSpec, &fDiff, &evPdf);
+                    EvalFastPlasticFromSoADev(q, i, eta1, woLocal, wiLocal, &fSpec, &fDiff, &evPdf);
                     float stTerm =
                         (Dot(ns, nee.wi) > 0.0f) ? ShadowTerminatorTerm(ng, ns, nee.wi) : 1.0f;
                     uint32_t shadowSlot = PushNeeShadowRgbSlot(
@@ -690,6 +703,15 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
 
         if (static_cast<int>(surfDepth) + 1 >= maxDepth || woLocal.z <= 1e-6f) continue;
 
+        float l0Sw = fmaxf(0.0f, __uint_as_float(LoadClosureLobeVec(q, i, 0u, 1u).w));
+        float l1Sw = fmaxf(0.0f, __uint_as_float(LoadClosureLobeVec(q, i, 1u, 1u).w));
+        float swSum = l0Sw + l1Sw;
+        float p0 = (swSum > 1e-8f) ? (l0Sw / swSum) : 0.5f;
+        float p1 = (swSum > 1e-8f) ? (l1Sw / swSum) : 0.5f;
+        uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
+        float l0RoughU = __uint_as_float(l0v2.x);
+        float l0RoughV = __uint_as_float(l0v2.y);
+
         Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
         float uChoice =
             SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du), film.samplerCfg);
@@ -709,8 +731,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
         Vec3f fSpec(0.0f);
         Vec3f fDiff(0.0f);
         float bsPdf = 0.0f;
-        EvalFastPlasticDev(l0ColA, l0W, l0RoughU, l0RoughV, l0Eta, l1Alb, l1W, l1SpecCol, l1RoughU,
-                           l1RoughV, l1Eta, eta1, p0, p1, woLocal, wiLocal, &fSpec, &fDiff, &bsPdf);
+        EvalFastPlasticFromSoADev(q, i, eta1, woLocal, wiLocal, &fSpec, &fDiff, &bsPdf);
         Vec3f bsF = fSpec + fDiff;
         if (bsPdf <= 1e-6f || !IsFinite(bsF)) continue;
 

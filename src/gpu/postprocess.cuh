@@ -10,7 +10,8 @@
 namespace pbrt {
 namespace kernels {
 
-PBRT_D Vec3f SampleBilinearClampedRgb(const float* src, uint32_t w, uint32_t h, float u, float v) {
+PBRT_D_NOINLINE Vec3f SampleBilinearClampedRgb(const float* src, uint32_t w, uint32_t h, float u,
+                                               float v) {
     float fx = Clamp(u * static_cast<float>(w) - 0.5f, 0.0f, static_cast<float>(w - 1u));
     float fy = Clamp(v * static_cast<float>(h) - 0.5f, 0.0f, static_cast<float>(h - 1u));
     uint32_t x0 = static_cast<uint32_t>(floorf(fx));
@@ -79,28 +80,48 @@ __global__ __launch_bounds__(256, 4) void BloomDownsample13TapKernel(const float
     float x = 1.0f / static_cast<float>(srcW);
     float y = 1.0f / static_cast<float>(srcH);
 
-    Vec3f a = SampleBilinearClampedRgb(src, srcW, srcH, u - 2.0f * x, v - 2.0f * y);
-    Vec3f b = SampleBilinearClampedRgb(src, srcW, srcH, u, v - 2.0f * y);
-    Vec3f c = SampleBilinearClampedRgb(src, srcW, srcH, u + 2.0f * x, v - 2.0f * y);
+    Vec3f g0 = (SampleBilinearClampedRgb(src, srcW, srcH, u - x, v - y) +
+                SampleBilinearClampedRgb(src, srcW, srcH, u + x, v - y) +
+                SampleBilinearClampedRgb(src, srcW, srcH, u - x, v + y) +
+                SampleBilinearClampedRgb(src, srcW, srcH, u + x, v + y)) *
+               0.25f;
 
-    Vec3f d = SampleBilinearClampedRgb(src, srcW, srcH, u - 2.0f * x, v);
-    Vec3f e = SampleBilinearClampedRgb(src, srcW, srcH, u, v);
-    Vec3f f = SampleBilinearClampedRgb(src, srcW, srcH, u + 2.0f * x, v);
+    Vec3f g1(0.0f);
+    Vec3f g2(0.0f);
+    Vec3f g3(0.0f);
+    Vec3f g4(0.0f);
+    Vec3f t = SampleBilinearClampedRgb(src, srcW, srcH, u - 2.0f * x, v - 2.0f * y);
+    g1 += t;
+    t = SampleBilinearClampedRgb(src, srcW, srcH, u, v - 2.0f * y);
+    g1 += t;
+    g2 += t;
+    t = SampleBilinearClampedRgb(src, srcW, srcH, u + 2.0f * x, v - 2.0f * y);
+    g2 += t;
 
-    Vec3f g = SampleBilinearClampedRgb(src, srcW, srcH, u - 2.0f * x, v + 2.0f * y);
-    Vec3f h = SampleBilinearClampedRgb(src, srcW, srcH, u, v + 2.0f * y);
-    Vec3f iTap = SampleBilinearClampedRgb(src, srcW, srcH, u + 2.0f * x, v + 2.0f * y);
+    t = SampleBilinearClampedRgb(src, srcW, srcH, u - 2.0f * x, v);
+    g1 += t;
+    g3 += t;
+    t = SampleBilinearClampedRgb(src, srcW, srcH, u, v);
+    g1 += t;
+    g2 += t;
+    g3 += t;
+    g4 += t;
+    t = SampleBilinearClampedRgb(src, srcW, srcH, u + 2.0f * x, v);
+    g2 += t;
+    g4 += t;
 
-    Vec3f j = SampleBilinearClampedRgb(src, srcW, srcH, u - x, v - y);
-    Vec3f k = SampleBilinearClampedRgb(src, srcW, srcH, u + x, v - y);
-    Vec3f l = SampleBilinearClampedRgb(src, srcW, srcH, u - x, v + y);
-    Vec3f m = SampleBilinearClampedRgb(src, srcW, srcH, u + x, v + y);
+    t = SampleBilinearClampedRgb(src, srcW, srcH, u - 2.0f * x, v + 2.0f * y);
+    g3 += t;
+    t = SampleBilinearClampedRgb(src, srcW, srcH, u, v + 2.0f * y);
+    g3 += t;
+    g4 += t;
+    t = SampleBilinearClampedRgb(src, srcW, srcH, u + 2.0f * x, v + 2.0f * y);
+    g4 += t;
 
-    Vec3f g0 = (j + k + l + m) * 0.25f;
-    Vec3f g1 = (a + b + d + e) * 0.25f;
-    Vec3f g2 = (b + c + e + f) * 0.25f;
-    Vec3f g3 = (d + e + g + h) * 0.25f;
-    Vec3f g4 = (e + f + h + iTap) * 0.25f;
+    g1 *= 0.25f;
+    g2 *= 0.25f;
+    g3 *= 0.25f;
+    g4 *= 0.25f;
 
     Vec3f out(0.0f);
     if (useKarisAverage) {
@@ -138,19 +159,17 @@ __global__ __launch_bounds__(256, 4) void BloomUpsampleTent9TapKernel(
     float x = rad / static_cast<float>(lowW);
     float y = rad / static_cast<float>(lowH);
 
-    Vec3f a = SampleBilinearClampedRgb(srcLow, lowW, lowH, u - x, v - y);
-    Vec3f b = SampleBilinearClampedRgb(srcLow, lowW, lowH, u, v - y);
-    Vec3f c = SampleBilinearClampedRgb(srcLow, lowW, lowH, u + x, v - y);
-
-    Vec3f d = SampleBilinearClampedRgb(srcLow, lowW, lowH, u - x, v);
-    Vec3f e = SampleBilinearClampedRgb(srcLow, lowW, lowH, u, v);
-    Vec3f f = SampleBilinearClampedRgb(srcLow, lowW, lowH, u + x, v);
-
-    Vec3f g = SampleBilinearClampedRgb(srcLow, lowW, lowH, u - x, v + y);
-    Vec3f h = SampleBilinearClampedRgb(srcLow, lowW, lowH, u, v + y);
-    Vec3f iTap = SampleBilinearClampedRgb(srcLow, lowW, lowH, u + x, v + y);
-
-    Vec3f up = (e * 4.0f + (b + d + f + h) * 2.0f + (a + c + g + iTap)) * (1.0f / 16.0f);
+    Vec3f up(0.0f);
+    up += SampleBilinearClampedRgb(srcLow, lowW, lowH, u - x, v - y);
+    up += SampleBilinearClampedRgb(srcLow, lowW, lowH, u, v - y) * 2.0f;
+    up += SampleBilinearClampedRgb(srcLow, lowW, lowH, u + x, v - y);
+    up += SampleBilinearClampedRgb(srcLow, lowW, lowH, u - x, v) * 2.0f;
+    up += SampleBilinearClampedRgb(srcLow, lowW, lowH, u, v) * 4.0f;
+    up += SampleBilinearClampedRgb(srcLow, lowW, lowH, u + x, v) * 2.0f;
+    up += SampleBilinearClampedRgb(srcLow, lowW, lowH, u - x, v + y);
+    up += SampleBilinearClampedRgb(srcLow, lowW, lowH, u, v + y) * 2.0f;
+    up += SampleBilinearClampedRgb(srcLow, lowW, lowH, u + x, v + y);
+    up *= (1.0f / 16.0f);
 
     uint32_t base = i * 3u;
     Vec3f cur(dstHigh[base + 0u], dstHigh[base + 1u], dstHigh[base + 2u]);

@@ -172,6 +172,8 @@ struct SppmVisiblePointBuffer {
         uint8_t* vpFlags;
         uint8_t* valid;
         uint32_t capacity;
+
+        bool operator==(const View&) const = default;
     };
 
     View GetView() {

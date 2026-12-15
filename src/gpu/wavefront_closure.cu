@@ -110,107 +110,6 @@ PBRT_D void CopyClosureHitPassthroughDev(const ClosureQueue::View& dstQ, uint32_
     }
 }
 
-PBRT_D_NOINLINE bool EvalLayeredClosureDev(const DeviceSceneView& scene,
-                                           const MaterialEvalQueue::View& q,
-                                           const ClosureQueues::View& out, uint32_t i,
-                                           uint32_t matId, uint32_t matIdFlags, uint32_t depth,
-                                           uint32_t bounceCtrl, float mediumEta1) {
-    Normal3f ng = DecodeOctNormal(q.ngOct[i]);
-    Normal3f ns = DecodeOctNormal(q.nsOct[i]);
-    bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
-    uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
-    Vec2f uv(q.uvX[i], q.uvY[i]);
-    float4 uvGrad = LoadMaterialUvGrad(q, i);
-
-    GpuMaterial topMat{};
-    ResolveLayeredTopTextures(scene, matId, matIdFlags, uv, uvGrad, ng, &topMat, &ns, &dpduOct);
-    Vec3f procEmit(-1.0f, -1.0f, -1.0f);
-    if (q.procResolved != nullptr && (topMat.flags & kMatFlagProcedural) != 0u) {
-        ApplyResolvedProcMatDev(q.procResolved[i], &topMat, &procEmit);
-    }
-
-    uint32_t botId = 0xFFFFFFFFu;
-    GpuMaterial botMat{};
-    GpuMaterialExt botExt{};
-    bool botHasExt = false;
-    ResolveLayeredBottomMaterial(scene, topMat, uv, uvGrad, ns, &botId, &botMat, &botExt,
-                                 &botHasExt);
-    if (q.procResolved != nullptr && (topMat.flags & kMatFlagProcedural) != 0u) {
-        const GpuResolvedProcMat& rp = q.procResolved[i];
-        if ((rp.channelMask & (1u << 0u)) != 0u) {
-            botMat.albedo = (rp.albedoReplace != 0u) ? rp.albedo : (botMat.albedo * rp.albedo);
-        }
-    }
-    bool botIsTranslucent = (static_cast<MaterialType>(botMat.type) == MaterialType::kTranslucent);
-    ApplyVertexColorModulation(q, i, &botMat, botIsTranslucent);
-
-    bool regularize = (q.pathState != nullptr) && IsPathRegularizationEnabled(bounceCtrl) &&
-                      PathHasNonSpecular(q.pathState[i]);
-    if (regularize) {
-        ApplyPathRegularization(&botMat, bounceCtrl, q.pathState[i]);
-    }
-
-    const GpuMaterialExt* topExtPtr = LookupMaterialExtPtr(scene.materialExt, topMat.flags, matId);
-    ClosureBuildParams bp{};
-    bp.mediumEta1 = mediumEta1;
-    bp.hairH = Clamp(2.0f * uv.y - 1.0f, -1.0f, 1.0f);
-    bp.matId = matId;
-    bp.materials = scene.materials;
-    bp.materialExt = scene.materialExt;
-    bp.materialCount = (scene.materials != nullptr) ? 0xFFFFFFFFu : 0u;
-    bp.layeredBotMat = &botMat;
-    bp.layeredBotExt = botHasExt ? &botExt : nullptr;
-
-    SurfaceClosure c = BuildClosureFromMaterial(topMat, topExtPtr, bp);
-    if (regularize) {
-        ApplyClosureRegularization(&c, kPathRegularizeMinRoughness);
-    }
-
-    bool isLayeredClosure = ClosureHasFlag(c, kClosureFlagLayered);
-    if (isLayeredClosure) {
-        c.aovAlbedo = ClampVec(botMat.albedo, 0.0f, 1.0f);
-        auto botType = static_cast<MaterialType>(botMat.type);
-        if (MaxComponent(c.aovAlbedo) <= 0.0f && botType == MaterialType::kMirror) {
-            c.aovAlbedo = ClampVec(botMat.specular, 0.0f, 1.0f);
-        }
-        c.aovMetallic = (botType == MaterialType::kMetal || botType == MaterialType::kMirror)
-                            ? 1.0f
-                            : Clamp(botMat.metallic, 0.0f, 1.0f);
-        c.emission = ComputeSurfaceEmissionColorDev(scene, topMat, topExtPtr, procEmit, uv, uvGrad);
-    } else {
-        c.emission = ((botMat.flags & kMatFlagUnlit) != 0u)
-                         ? botMat.albedo
-                         : ComputeSurfaceEmissionColorDev(
-                               scene, botMat, botHasExt ? &botExt : nullptr, procEmit, uv, uvGrad);
-    }
-
-    uint32_t nsOct = EncodeOctUnit(ns);
-    if (c.tier == ClosureTier::kStandard) {
-        if (out.standard.closureVecs == nullptr || out.standard.count == nullptr) return false;
-        uint32_t dst = WarpAtomicInc(out.standard.count);
-        if (dst >= out.standard.capacity) return false;
-        StoreClosureSoADev(out.standard, dst, c);
-        CopyClosureHitPassthroughDev(out.standard, dst, q, i, depth, nsOct, dpduOct,
-                                     PackClosureHitFlags(matIdFlags, false));
-        return true;
-    }
-
-    if (out.special.closureVecs == nullptr || out.special.count == nullptr) return false;
-    uint32_t dst = WarpAtomicInc(out.special.count);
-    if (dst >= out.special.capacity) return false;
-    StoreClosureSoADev(out.special, dst, c);
-    bool writeBotExt = isLayeredClosure && botHasExt && (out.layeredBotExt != nullptr);
-    if (isLayeredClosure && out.layeredBotMat != nullptr) {
-        out.layeredBotMat[dst] = botMat;
-    }
-    if (writeBotExt) {
-        out.layeredBotExt[dst] = botExt;
-    }
-    CopyClosureHitPassthroughDev(out.special, dst, q, i, depth, nsOct, dpduOct,
-                                 PackClosureHitFlags(matIdFlags, writeBotExt));
-    return false;
-}
-
 struct ComplexEvalQueueView {
     const uint32_t* ngOct = nullptr;
     const uint32_t* nsOct = nullptr;
@@ -229,6 +128,202 @@ MakeComplexEvalQueueView(const MaterialEvalQueue::View& q) {
     return ComplexEvalQueueView{q.ngOct,        q.nsOct,    q.dpduOct,       q.uvX,
                                 q.uvY,          q.uvGrad,   q.coneFootprint, q.vcolPacked,
                                 q.procResolved, q.pathState};
+}
+
+struct LayeredClosureDstView {
+    uint4* stdVecs = nullptr;
+    uint32_t* stdCount = nullptr;
+    uint32_t stdCap = 0u;
+    uint4* specVecs = nullptr;
+    uint32_t* specCount = nullptr;
+    uint32_t specCap = 0u;
+    GpuMaterial* layeredBotMat = nullptr;
+    GpuMaterialExt* layeredBotExt = nullptr;
+};
+
+PBRT_D void ResolveLayeredCollapsedTierDev(const GpuMaterial& topMat, const GpuMaterial& botMat,
+                                           const GpuMaterialExt* botExtPtr,
+                                           const GpuMaterial* materials,
+                                           const GpuMaterialExt* materialExt, uint32_t matId,
+                                           float mediumEta1, bool* isLayeredOut,
+                                           bool* isStdTierOut) {
+    const GpuMaterial* cur = &topMat;
+    const GpuMaterialExt* curExt = LookupMaterialExtPtr(materialExt, topMat.flags, matId);
+    uint32_t curId = matId;
+    const GpuMaterial* layBot = &botMat;
+    const GpuMaterialExt* layBotExt = botExtPtr;
+    const uint32_t matCount = (materials != nullptr) ? 0xFFFFFFFFu : 0u;
+    for (int pass = 0; pass < 2; ++pass) {
+        if (static_cast<MaterialType>(cur->type) == MaterialType::kMix) {
+            float uStep = 0.5f;
+            for (int d = 0; d < 4 && static_cast<MaterialType>(cur->type) == MaterialType::kMix;
+                 ++d) {
+                const GpuMaterialExt* mixExt =
+                    (curExt != nullptr) ? curExt
+                                        : closure_detail::LookupMaterialExtSafe(
+                                              materials, materialExt, matCount, curId, false);
+                if (mixExt == nullptr || materials == nullptr) break;
+                float wMix = Clamp(mixExt->mixAmount, 0.0f, 1.0f);
+                bool pick1 = (uStep < wMix);
+                uint32_t nextId = pick1 ? mixExt->mixMatId1 : mixExt->mixMatId0;
+                const GpuMaterial* nextMat =
+                    closure_detail::LookupMaterialSafe(materials, matCount, nextId);
+                if (nextMat == nullptr) break;
+                uStep = pick1 ? Clamp(uStep / fmaxf(1e-6f, wMix), 0.0f, 0.999999f)
+                              : Clamp((uStep - wMix) / fmaxf(1e-6f, 1.0f - wMix), 0.0f, 0.999999f);
+                curId = nextId;
+                cur = nextMat;
+                curExt = closure_detail::LookupMaterialExtSafe(
+                    materials, materialExt, matCount, curId,
+                    static_cast<MaterialType>(cur->type) != MaterialType::kMix);
+            }
+        }
+        if (static_cast<MaterialType>(cur->type) == MaterialType::kLayered &&
+            LayeredShouldCollapse(*cur, fmaxf(1.0f, mediumEta1))) {
+            const GpuMaterial* nextPtr = layBot;
+            const GpuMaterialExt* nextExt = layBotExt;
+            uint32_t botId = cur->layerBottomMatId;
+            if (nextPtr == nullptr && botId != closure_detail::kAirMatSentinel) {
+                nextPtr = closure_detail::LookupMaterialSafe(materials, matCount, botId);
+                if (nextPtr != nullptr) {
+                    nextExt = closure_detail::LookupMaterialExtSafe(materials, materialExt,
+                                                                    matCount, botId);
+                }
+            } else if (nextPtr != nullptr && nextExt == nullptr &&
+                       botId != closure_detail::kAirMatSentinel) {
+                nextExt =
+                    closure_detail::LookupMaterialExtSafe(materials, materialExt, matCount, botId);
+            }
+            if (nextPtr != nullptr) {
+                curId = (botId != closure_detail::kAirMatSentinel) ? botId : curId;
+                cur = nextPtr;
+                curExt = nextExt;
+                layBot = nullptr;
+                layBotExt = nullptr;
+                continue;
+            }
+        }
+        break;
+    }
+    auto ft = static_cast<MaterialType>(cur->type);
+    *isLayeredOut = (ft == MaterialType::kLayered);
+    *isStdTierOut =
+        !*isLayeredOut && (ft != MaterialType::kHair) && (ft != MaterialType::kSubsurface);
+}
+
+PBRT_D_NOINLINE bool EvalLayeredClosureDev(TexLookupView tv, const GpuMaterial* materials,
+                                           const GpuMaterialExt* materialExt,
+                                           ComplexEvalQueueView qv, LayeredClosureDstView dstV,
+                                           uint32_t i, uint32_t matId, uint32_t matIdFlags,
+                                           uint32_t bounceCtrl, float mediumEta1,
+                                           uint32_t* dstSlotOut, uint32_t* nsOctOut,
+                                           uint32_t* dpduOctOut, uint32_t* outFlags) {
+    Normal3f ng = DecodeOctNormal(qv.ngOct[i]);
+    Normal3f ns = DecodeOctNormal(qv.nsOct[i]);
+    bool hasTangent = (matIdFlags & kMatFlagHasTangent) != 0u;
+    uint32_t dpduOct = hasTangent ? qv.dpduOct[i] : 0u;
+    Vec2f uv(qv.uvX[i], qv.uvY[i]);
+    float4 uvGrad = (qv.uvGrad != nullptr)
+                        ? qv.uvGrad[i]
+                        : MakeIsoUvGrad((qv.coneFootprint != nullptr) ? qv.coneFootprint[i] : 0.0f);
+
+    GpuMaterial topMat{};
+    ResolveLayeredTopTexturesView(tv, materials, materialExt, matId, matIdFlags, uv, uvGrad, ng,
+                                  &topMat, &ns, &dpduOct);
+    Vec3f procEmit(-1.0f, -1.0f, -1.0f);
+    if (qv.procResolved != nullptr && (topMat.flags & kMatFlagProcedural) != 0u) {
+        ApplyResolvedProcMatDev(qv.procResolved[i], &topMat, &procEmit);
+    }
+
+    uint32_t botId = 0xFFFFFFFFu;
+    GpuMaterial botMat{};
+    GpuMaterialExt botExt{};
+    bool botHasExt = false;
+    ResolveLayeredBottomMaterialView(tv, materials, materialExt, &topMat, uv, uvGrad, ns, &botId,
+                                     &botMat, &botExt, &botHasExt);
+    if (qv.procResolved != nullptr && (topMat.flags & kMatFlagProcedural) != 0u) {
+        const GpuResolvedProcMat& rp = qv.procResolved[i];
+        if ((rp.channelMask & (1u << 0u)) != 0u) {
+            botMat.albedo = (rp.albedoReplace != 0u) ? rp.albedo : (botMat.albedo * rp.albedo);
+        }
+    }
+    ApplyVertexColorModulation(qv.vcolPacked, i, &botMat,
+                               static_cast<MaterialType>(botMat.type) ==
+                                   MaterialType::kTranslucent);
+
+    bool regularize = (qv.pathState != nullptr) && IsPathRegularizationEnabled(bounceCtrl) &&
+                      PathHasNonSpecular(qv.pathState[i]);
+    if (regularize) {
+        ApplyPathRegularization(&botMat, bounceCtrl, qv.pathState[i]);
+    }
+
+    bool isLayeredClosure = false;
+    bool isStdTier = false;
+    ResolveLayeredCollapsedTierDev(topMat, botMat, botHasExt ? &botExt : nullptr, materials,
+                                   materialExt, matId, mediumEta1, &isLayeredClosure, &isStdTier);
+
+    uint4* dstVecs = isStdTier ? dstV.stdVecs : dstV.specVecs;
+    uint32_t* dstCount = isStdTier ? dstV.stdCount : dstV.specCount;
+    uint32_t dstCap = isStdTier ? dstV.stdCap : dstV.specCap;
+    if (dstVecs == nullptr || dstCount == nullptr) return false;
+    uint32_t dst = WarpAtomicInc(dstCount);
+    if (dst >= dstCap) return false;
+
+    const GpuMaterialExt* topExtPtr = LookupMaterialExtPtr(materialExt, topMat.flags, matId);
+    ClosureBuildParams bp{};
+    bp.mediumEta1 = mediumEta1;
+    bp.hairH = Clamp(2.0f * uv.y - 1.0f, -1.0f, 1.0f);
+    bp.matId = matId;
+    bp.materials = materials;
+    bp.materialExt = materialExt;
+    bp.materialCount = (materials != nullptr) ? 0xFFFFFFFFu : 0u;
+    bp.layeredBotMat = &botMat;
+    bp.layeredBotExt = botHasExt ? &botExt : nullptr;
+
+    BuildClosureIntoSoA<true>(dstVecs, dstCap, dst, topMat, topExtPtr, bp);
+    if (regularize) {
+        ApplyClosureRegularizationSoARawDev(dstVecs, dstCap, dst, kPathRegularizeMinRoughness);
+    }
+
+    Vec3f emit(0.0f);
+    if (isLayeredClosure) {
+        Vec3f aovAlb = ClampVec(botMat.albedo, 0.0f, 1.0f);
+        auto botType = static_cast<MaterialType>(botMat.type);
+        if (MaxComponent(aovAlb) <= 0.0f && botType == MaterialType::kMirror) {
+            aovAlb = ClampVec(botMat.specular, 0.0f, 1.0f);
+        }
+        float aovMetal = (botType == MaterialType::kMetal || botType == MaterialType::kMirror)
+                             ? 1.0f
+                             : Clamp(botMat.metallic, 0.0f, 1.0f);
+        const size_t stride = static_cast<size_t>(dstCap);
+        uint4 h6 = dstVecs[6u * stride + dst];
+        h6.w = __float_as_uint(aovMetal);
+        dstVecs[6u * stride + dst] = h6;
+        uint4 h7 = dstVecs[7u * stride + dst];
+        dstVecs[7u * stride + dst] = make_uint4(
+            __float_as_uint(aovAlb.x), __float_as_uint(aovAlb.y), __float_as_uint(aovAlb.z), h7.w);
+        emit = ComputeSurfaceEmissionColorViewDev(tv, topMat, topExtPtr, procEmit, uv, uvGrad);
+    } else {
+        emit = ((botMat.flags & kMatFlagUnlit) != 0u)
+                   ? botMat.albedo
+                   : ComputeSurfaceEmissionColorViewDev(tv, botMat, botHasExt ? &botExt : nullptr,
+                                                        procEmit, uv, uvGrad);
+    }
+    StoreClosureEmissionSoARaw(dstVecs, dstCap, dst, emit);
+
+    bool writeBotExt =
+        !isStdTier && isLayeredClosure && botHasExt && (dstV.layeredBotExt != nullptr);
+    if (!isStdTier && isLayeredClosure && dstV.layeredBotMat != nullptr) {
+        dstV.layeredBotMat[dst] = botMat;
+    }
+    if (writeBotExt) {
+        dstV.layeredBotExt[dst] = botExt;
+    }
+    *dstSlotOut = dst;
+    *nsOctOut = EncodeOctUnit(ns);
+    *dpduOctOut = dpduOct;
+    *outFlags = (isStdTier ? 1u : 0u) | (writeBotExt ? 2u : 0u);
+    return true;
 }
 
 PBRT_D_NOINLINE void
@@ -316,18 +411,8 @@ EvalStandardClosureComplexDev(TexLookupView tv, const GpuMaterial* materials,
             mat.specular = (rp.albedoReplace != 0u) ? rp.albedo : (mat.specular * rp.albedo);
         }
     }
-    if (qv.vcolPacked != nullptr) {
-        uint32_t vp = qv.vcolPacked[i];
-        if (vp != 0xFFFFFFFFu) {
-            Vec3f vc(static_cast<float>(vp & 0xFFu) * (1.0f / 255.0f),
-                     static_cast<float>((vp >> 8u) & 0xFFu) * (1.0f / 255.0f),
-                     static_cast<float>((vp >> 16u) & 0xFFu) * (1.0f / 255.0f));
-            mat.albedo *= vc;
-            if (static_cast<MaterialType>(mat.type) == MaterialType::kTranslucent) {
-                mat.k *= vc;
-            }
-        }
-    }
+    ApplyVertexColorModulation(qv.vcolPacked, i, &mat,
+                               static_cast<MaterialType>(mat.type) == MaterialType::kTranslucent);
 
     ClosureBuildParams bp{};
     bp.mediumEta1 = mediumEta1;
@@ -456,33 +541,6 @@ __global__ __launch_bounds__(128, 3) void EvalStandardClosuresBatchKernel(
     }
 }
 
-PBRT_D void EmitEvaluatedClosureToQueueDev(
-    const DeviceSceneView& scene, const MaterialEvalQueue::View& q, uint32_t i,
-    const ClosureQueue::View& dstQ, uint32_t dst, const GpuMaterial& mat,
-    const GpuMaterialExt* matExtMut, const ClosureBuildParams& bp, const Vec3f& procEmit, Vec2f uv,
-    Normal3f ns, uint32_t dpduOct, uint32_t matIdFlags, uint32_t depth, uint32_t bounceCtrl) {
-    BuildClosureIntoSoA<true>(dstQ.closureVecs, dstQ.capacity, dst, mat, matExtMut, bp);
-    Vec3f emit(0.0f);
-    if ((mat.flags & kMatFlagUnlit) != 0u) {
-        emit = mat.albedo;
-    } else {
-        float4 emitGrad = (mat.emissiveTexId >= 0) ? LoadMaterialUvGrad(q, i)
-                                                   : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        emit = ComputeSurfaceEmissionColorDev(scene, mat, matExtMut, procEmit, uv, emitGrad);
-    }
-    StoreClosureEmissionSoADev(dstQ, dst, emit);
-
-    if (q.pathState != nullptr && IsPathRegularizationEnabled(bounceCtrl) &&
-        PathHasNonSpecular(q.pathState[i])) {
-        ApplyClosureRegularizationSoARawDev(dstQ.closureVecs, dstQ.capacity, dst,
-                                            kPathRegularizeMinRoughness);
-    }
-
-    uint32_t nsOct = EncodeOctUnit(ns);
-    uint32_t hitFlags = PackClosureHitFlags(matIdFlags, false);
-    CopyClosureHitPassthroughDev(dstQ, dst, q, i, depth, nsOct, dpduOct, hitFlags);
-}
-
 template <bool kAllowSpecial>
 __global__ __launch_bounds__(128, kAllowSpecial ? 2 : 3) void EvalSurfaceClosureKernel(
     DeviceSceneView scene, MaterialEvalQueue::View q, ClosureQueues::View out, uint32_t depth,
@@ -529,9 +587,29 @@ __global__ __launch_bounds__(128, kAllowSpecial ? 2 : 3) void EvalSurfaceClosure
 
             auto mType = static_cast<MaterialType>(scene.materials[matId].type);
             if (mType == MaterialType::kLayered) {
-                if (EvalLayeredClosureDev(scene, q, out, i, matId, matIdFlags, depth, bounceCtrl,
-                                          mediumEta1)) {
-                    wroteStd = true;
+                LayeredClosureDstView dstV{out.standard.closureVecs, out.standard.count,
+                                           out.standard.capacity,    out.special.closureVecs,
+                                           out.special.count,        out.special.capacity,
+                                           out.layeredBotMat,        out.layeredBotExt};
+                uint32_t dstSlot = 0u;
+                uint32_t nsOct = 0u;
+                uint32_t dpduOct = 0u;
+                uint32_t outFlags = 0u;
+                if (EvalLayeredClosureDev(MakeTexLookupView(scene), scene.materials,
+                                          scene.materialExt, MakeComplexEvalQueueView(q), dstV, i,
+                                          matId, matIdFlags, bounceCtrl, mediumEta1, &dstSlot,
+                                          &nsOct, &dpduOct, &outFlags)) {
+                    bool isStd = (outFlags & 1u) != 0u;
+                    bool writeBotExt = (outFlags & 2u) != 0u;
+                    uint32_t hitFlags = PackClosureHitFlags(matIdFlags, writeBotExt);
+                    if (isStd) {
+                        CopyClosureHitPassthroughDev(out.standard, dstSlot, q, i, depth, nsOct,
+                                                     dpduOct, hitFlags);
+                        wroteStd = true;
+                    } else {
+                        CopyClosureHitPassthroughDev(out.special, dstSlot, q, i, depth, nsOct,
+                                                     dpduOct, hitFlags);
+                    }
                 }
                 continue;
             }
@@ -566,20 +644,36 @@ __global__ __launch_bounds__(128, kAllowSpecial ? 2 : 3) void EvalSurfaceClosure
 
             bool isSpecialTier =
                 (mType == MaterialType::kHair || mType == MaterialType::kSubsurface);
-            if (isSpecialTier) {
-                if (out.special.closureVecs == nullptr || out.special.count == nullptr) continue;
-                uint32_t dst = WarpAtomicInc(out.special.count);
-                if (dst >= out.special.capacity) continue;
-                EmitEvaluatedClosureToQueueDev(scene, q, i, out.special, dst, mat, matExtMut, bp,
-                                               procEmit, uv, ns, dpduOct, matIdFlags, depth,
-                                               bounceCtrl);
+            uint4* dstVecs = isSpecialTier ? out.special.closureVecs : out.standard.closureVecs;
+            uint32_t* dstCount = isSpecialTier ? out.special.count : out.standard.count;
+            uint32_t dstCap = isSpecialTier ? out.special.capacity : out.standard.capacity;
+            if (dstVecs == nullptr || dstCount == nullptr) continue;
+            uint32_t dst = WarpAtomicInc(dstCount);
+            if (dst >= dstCap) continue;
+            BuildClosureIntoSoA<true>(dstVecs, dstCap, dst, mat, matExtMut, bp);
+            Vec3f emit(0.0f);
+            if ((mat.flags & kMatFlagUnlit) != 0u) {
+                emit = mat.albedo;
             } else {
-                if (out.standard.closureVecs == nullptr || out.standard.count == nullptr) continue;
-                uint32_t dst = WarpAtomicInc(out.standard.count);
-                if (dst >= out.standard.capacity) continue;
-                EmitEvaluatedClosureToQueueDev(scene, q, i, out.standard, dst, mat, matExtMut, bp,
-                                               procEmit, uv, ns, dpduOct, matIdFlags, depth,
-                                               bounceCtrl);
+                float4 emitGrad = (mat.emissiveTexId >= 0) ? LoadMaterialUvGrad(q, i)
+                                                           : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                emit =
+                    ComputeSurfaceEmissionColorDev(scene, mat, matExtMut, procEmit, uv, emitGrad);
+            }
+            StoreClosureEmissionSoARaw(dstVecs, dstCap, dst, emit);
+            if (q.pathState != nullptr && IsPathRegularizationEnabled(bounceCtrl) &&
+                PathHasNonSpecular(q.pathState[i])) {
+                ApplyClosureRegularizationSoARawDev(dstVecs, dstCap, dst,
+                                                    kPathRegularizeMinRoughness);
+            }
+            uint32_t nsOct = EncodeOctUnit(ns);
+            uint32_t hitFlags = PackClosureHitFlags(matIdFlags, false);
+            if (isSpecialTier) {
+                CopyClosureHitPassthroughDev(out.special, dst, q, i, depth, nsOct, dpduOct,
+                                             hitFlags);
+            } else {
+                CopyClosureHitPassthroughDev(out.standard, dst, q, i, depth, nsOct, dpduOct,
+                                             hitFlags);
                 wroteStd = true;
             }
         }

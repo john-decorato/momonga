@@ -280,21 +280,25 @@ PBRT_D EvalCameraPose ResolveCameraPose(const GpuCamera& cam, const GpuCameraRes
     return {cam.pos, cam.forward, cam.right, cam.up};
 }
 
-PBRT_D float ComputeCameraPixelConeSpread(const GpuCamera& cam, const GpuCameraResources* camRes,
-                                          CameraType camType, float hCam, float spanY) {
-    if (camType == CameraType::kRealistic || cam.lensPresetId > 0u) {
+PBRT_D_NOINLINE float ComputeCameraPixelConeSpread(CameraType camType, uint32_t lensPresetId,
+                                                   float focalLengthMm, float sensorWidthMm,
+                                                   float widthF, float fisheyeFovRad,
+                                                   float tanHalfFov,
+                                                   const GpuCameraResources* camRes, float hCam,
+                                                   float spanY) {
+    if (camType == CameraType::kRealistic || lensPresetId > 0u) {
         float effF = (camRes != nullptr && camRes->lensEffFocalMm > 1.0f) ? camRes->lensEffFocalMm
-                                                                          : cam.focalLengthMm;
-        float sensorH = cam.sensorWidthMm * hCam / fmaxf(1.0f, static_cast<float>(cam.width));
+                                                                          : focalLengthMm;
+        float sensorH = sensorWidthMm * hCam / fmaxf(1.0f, widthF);
         return atanf(sensorH / fmaxf(1e-3f, hCam * fmaxf(1e-3f, effF)));
     }
     if (camType == CameraType::kOrthographic) return 0.0f;
     if (camType == CameraType::kEnvironment) return kPi / hCam;
     if (camType == CameraType::kFisheye) {
-        return cam.fisheyeFovRad / fminf(fmaxf(1.0f, static_cast<float>(cam.width)), hCam);
+        return fisheyeFovRad / fminf(fmaxf(1.0f, widthF), hCam);
     }
     if (camType == CameraType::kSphericalStereo) return (2.0f * kPi) / hCam;
-    return atanf(spanY * cam.tanHalfFov / hCam);
+    return atanf(spanY * tanHalfFov / hCam);
 }
 
 PBRT_D void WriteGeneratedCameraRaySlot(const GpuCamera& cam, const GpuCameraResources* camRes,
@@ -339,8 +343,9 @@ PBRT_D void WriteGeneratedCameraRaySlot(const GpuCamera& cam, const GpuCameraRes
         outRays.coneWidth[raySlot] = (camType == CameraType::kOrthographic) ? (spanY / hCam) : 0.0f;
     }
     if (outRays.coneSpread != nullptr) {
-        outRays.coneSpread[raySlot] =
-            ComputeCameraPixelConeSpread(cam, camRes, camType, hCam, spanY);
+        outRays.coneSpread[raySlot] = ComputeCameraPixelConeSpread(
+            camType, cam.lensPresetId, cam.focalLengthMm, cam.sensorWidthMm,
+            static_cast<float>(cam.width), cam.fisheyeFovRad, cam.tanHalfFov, camRes, hCam, spanY);
     }
     if (outRays.rayTime != nullptr) outRays.rayTime[raySlot] = rayTime;
     if (enableSpectral) {
@@ -368,6 +373,7 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     uint32_t y = tile.y + ly;
     if (x >= cam.width || y >= cam.height) return;
 
+    uint32_t linearSlot = ly * tile.w + lx;
     uint32_t pix = y * cam.width + x;
     if (adaptiveActive && film.pixelConverged != nullptr && film.pixelConverged[pix] != 0u) {
         return;
@@ -384,8 +390,6 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
 
     float uPx = (static_cast<float>(x) + 0.5f + fs.offset.x) / static_cast<float>(cam.width);
     float vPx = (static_cast<float>(y) + 0.5f + fs.offset.y) / static_cast<float>(cam.height);
-    float sx = Lerp(uPx, cam.screenMinX, cam.screenMaxX);
-    float sy = Lerp(vPx, cam.screenMaxY, cam.screenMinY);
 
     float rayTime = cam.shutterOpen;
     if (cam.shutterClose > cam.shutterOpen) {
@@ -411,6 +415,9 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
                                     HashCombine(seed, 0xD1B54A35u), film.samplerCfg);
         heroLambda = SampleVisibleWavelength(uLambda);
     }
+
+    float sx = Lerp(uPx, cam.screenMinX, cam.screenMaxX);
+    float sy = Lerp(vPx, cam.screenMaxY, cam.screenMinY);
 
     if (camType == CameraType::kRealistic || cam.lensPresetId > 0u) {
         if (camRes == nullptr) return;
@@ -470,7 +477,7 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
         orig += dir * tNear;
     }
 
-    uint32_t raySlot = compactCameraRays ? WarpAtomicInc(outRays.count) : (ly * tile.w + lx);
+    uint32_t raySlot = compactCameraRays ? WarpAtomicInc(outRays.count) : linearSlot;
     if (raySlot >= outRays.capacity) return;
 
     WriteGeneratedCameraRaySlot(cam, camRes, volumeRes, camType, outRays, raySlot, pix, orig, dir,

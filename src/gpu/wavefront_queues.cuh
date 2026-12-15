@@ -544,6 +544,8 @@ struct MaterialEvalQueue {
         uint32_t* pathState;
         uint32_t* count;
         uint32_t capacity;
+
+        bool operator==(const View&) const = default;
     };
 
     View GetView() {
@@ -617,6 +619,8 @@ struct SssRayQueue {
     }
 
     struct View {
+        bool operator==(const View&) const = default;
+
         float* ox;
         float* oy;
         float* oz;
@@ -733,6 +737,8 @@ struct SubsurfaceWalkQueue {
     }
 
     struct View {
+        bool operator==(const View&) const = default;
+
         float* px;
         float* py;
         float* pz;
@@ -987,6 +993,8 @@ struct VolumeScatterQueue {
         uint32_t* pathState;
         uint32_t* count;
         uint32_t capacity;
+
+        bool operator==(const View&) const = default;
     };
 
     View GetView() {

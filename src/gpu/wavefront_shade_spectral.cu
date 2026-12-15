@@ -470,11 +470,36 @@ __global__ __launch_bounds__(128, 2) void SampleStandardClosuresBounceSpectralKe
     }
 }
 
+PBRT_D bool ClosureHasNonDeltaSoADev(const ClosureQueue::View& q, uint32_t i, uint8_t lobeCount) {
+    uint8_t n = (lobeCount < kMaxClosureLobes) ? lobeCount : static_cast<uint8_t>(kMaxClosureLobes);
+    for (uint8_t k = 0u; k < n; ++k) {
+        uint4 lv3 = LoadClosureLobeVec(q, i, k, 3u);
+        uint16_t lFlags = static_cast<uint16_t>(lv3.w & 0xFFFFu);
+        if ((lFlags & kLobeFlagDelta) == 0u) return true;
+    }
+    return false;
+}
+
+template <bool kSpectral>
+PBRT_D_NOINLINE bool EvalSmsDiffFromSoADev(const DeviceSceneView* __restrict__ scene,
+                                           const uint4* __restrict__ closureVecs, uint32_t capacity,
+                                           uint32_t i, const SmsSolvedGeometry* __restrict__ geo,
+                                           Normal3f nsDiff, bool hasTangent, uint32_t dpduOct,
+                                           Vec3f woDiff, float heroLambda, uint32_t topMedMatId,
+                                           SmsCausticResult* __restrict__ outRes) {
+    SurfaceClosure cDiff{};
+    LoadClosureSoARawDev(closureVecs, capacity, i, &cDiff);
+    return EvalSmsCausticClosureDiff<kSpectral>(*scene, *geo, nsDiff, hasTangent, dpduOct, cDiff,
+                                                woDiff, heroLambda, topMedMatId, outRes);
+}
+
 template <bool kSpectral>
 __global__ __launch_bounds__(128, kSpectral ? 2 : 3) void EvalSmsCausticsClosureKernel(
-    DeviceSceneView scene, ClosureQueue::View q, uint32_t depth, uint32_t sampleIdx,
-    float indirectClamp, ShadowRayQueue::View shadowQ, SmsCausticBuffer::View smsBuf) {
-    if (q.count == nullptr || q.closureVecs == nullptr) return;
+    const DeviceSceneView* __restrict__ scenePtr, ClosureQueue::View q, uint32_t depth,
+    uint32_t sampleIdx, float indirectClamp, ShadowRayQueue::View shadowQ,
+    SmsCausticBuffer::View smsBuf) {
+    if (scenePtr == nullptr || q.count == nullptr || q.closureVecs == nullptr) return;
+    const DeviceSceneView& scene = *scenePtr;
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
@@ -496,9 +521,9 @@ __global__ __launch_bounds__(128, kSpectral ? 2 : 3) void EvalSmsCausticsClosure
                        kClosureFlagHasSheen | kClosureFlagSubsurface)) == 0u) {
             continue;
         }
-        SurfaceClosure c{};
-        LoadClosureSoADev(q, i, &c);
-        if (ClosureIsInterface(c) || !ClosureHasNonDelta(c)) {
+        uint8_t cLobeCount = UnpackClosureLobeCount(LoadClosureHeader7(q, i));
+        if (ClosureIsInterfaceSoADev(q, i, cFlags, cLobeCount) ||
+            !ClosureHasNonDeltaSoADev(q, i, cLobeCount)) {
             continue;
         }
 
@@ -528,10 +553,15 @@ __global__ __launch_bounds__(128, kSpectral ? 2 : 3) void EvalSmsCausticsClosure
         bool hasTangent = (hitFlags & kClosureHitFlagHasTangent) != 0u;
         uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
 
+        SmsSolvedGeometry geo{};
+        if (!SolveSmsCausticGeometry<kSpectral>(scene, p, errDist, ng, ns, sampleIdx, seed, rayTime,
+                                                heroLambda, &geo)) {
+            continue;
+        }
         SmsCausticResult res{};
-        if (!TrySolveSmsCausticClosure<kSpectral>(scene, p, errDist, ng, ns, hasTangent, dpduOct, c,
-                                                  wo, sampleIdx, seed, rayTime, heroLambda,
-                                                  topMedMatId, &res)) {
+        if (!EvalSmsDiffFromSoADev<kSpectral>(scenePtr, q.closureVecs, q.capacity, i, &geo, ns,
+                                              hasTangent, dpduOct, wo, heroLambda, topMedMatId,
+                                              &res)) {
             continue;
         }
         float4 ld4 = Mul4(beta4, res.ld4);
@@ -565,8 +595,11 @@ __global__ __launch_bounds__(128, kSpectral ? 2 : 3) void EvalSmsCausticsClosure
 }
 
 __global__ __launch_bounds__(128, 4) void ApplySmsCausticsKernel(
-    DeviceSceneView scene, SmsCausticBuffer::View smsBuf, ShadowRayQueue::View shadowQ,
-    const uint8_t* smsOccluded, uint32_t sampleIdx, FilmBuffer::View film) {
+    const DeviceSceneView* __restrict__ scenePtr, SmsCausticBuffer::View smsBuf,
+    ShadowRayQueue::View shadowQ, const uint8_t* smsOccluded, uint32_t sampleIdx,
+    FilmBuffer::View film) {
+    if (scenePtr == nullptr) return;
+    const DeviceSceneView& scene = *scenePtr;
     uint32_t rawCount = *smsBuf.count;
     uint32_t count = (rawCount < smsBuf.capacity) ? rawCount : smsBuf.capacity;
     if (count == 0u) return;
@@ -723,9 +756,9 @@ __global__ __launch_bounds__(128, 2) void EvalProceduralShadersKernel(DeviceScen
 }
 
 __global__ __launch_bounds__(128, 3) void EvalShadowCatcherClosureKernel(
-    DeviceSceneView scene, ClosureQueue::View q, uint32_t depth, uint32_t sampleIdx,
-    ShadowRayQueue::View shadowQ, FilmBuffer::View film) {
-    if (q.count == nullptr || q.closureVecs == nullptr) return;
+    const DeviceSceneView* __restrict__ scenePtr, ClosureQueue::View q, uint32_t depth,
+    uint32_t sampleIdx, ShadowRayQueue::View shadowQ, FilmBuffer::View film) {
+    if (scenePtr == nullptr || q.count == nullptr || q.closureVecs == nullptr) return;
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     if (count == 0u) return;
@@ -733,15 +766,15 @@ __global__ __launch_bounds__(128, 3) void EvalShadowCatcherClosureKernel(
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         if ((q.hitFlags[i] & kClosureHitFlagPrimaryAov) == 0u) continue;
         if ((LoadClosureHeader0(q, i).x & kClosureFlagShadowCatcher) == 0u) continue;
-        ShadePrimaryShadowCatcherClosureDev(scene, q, i, depth, sampleIdx, shadowQ, film);
+        ShadePrimaryShadowCatcherClosureDev(*scenePtr, q, i, depth, sampleIdx, shadowQ, film);
     }
 }
 
-void LaunchEvalShadowCatcherClosure(uint32_t grid, DeviceSceneView scene, ClosureQueue::View q,
-                                    uint32_t depth, uint32_t sampleIdx,
+void LaunchEvalShadowCatcherClosure(uint32_t grid, const DeviceSceneView* dScene,
+                                    ClosureQueue::View q, uint32_t depth, uint32_t sampleIdx,
                                     ShadowRayQueue::View shadowQ, FilmBuffer::View film,
                                     cudaStream_t stream) {
-    EvalShadowCatcherClosureKernel<<<grid, kBlockSize, 0, stream>>>(scene, q, depth, sampleIdx,
+    EvalShadowCatcherClosureKernel<<<grid, kBlockSize, 0, stream>>>(dScene, q, depth, sampleIdx,
                                                                     shadowQ, film);
     CUDA_CHECK_LAST();
 }
@@ -771,24 +804,25 @@ void LaunchShadeStandardClosuresSpectral(
     });
 }
 
-void LaunchEvalSmsCausticsClosure(bool spectral, uint32_t grid, DeviceSceneView scene,
+void LaunchEvalSmsCausticsClosure(bool spectral, uint32_t grid, const DeviceSceneView* dScene,
                                   ClosureQueue::View q, uint32_t depth, uint32_t sampleIdx,
                                   float indirectClamp, ShadowRayQueue::View shadowQ,
                                   SmsCausticBuffer::View smsBuf, cudaStream_t stream) {
     if (spectral) {
         EvalSmsCausticsClosureKernel<true><<<grid, kBlockSize, 0, stream>>>(
-            scene, q, depth, sampleIdx, indirectClamp, shadowQ, smsBuf);
+            dScene, q, depth, sampleIdx, indirectClamp, shadowQ, smsBuf);
     } else {
         EvalSmsCausticsClosureKernel<false><<<grid, kBlockSize, 0, stream>>>(
-            scene, q, depth, sampleIdx, indirectClamp, shadowQ, smsBuf);
+            dScene, q, depth, sampleIdx, indirectClamp, shadowQ, smsBuf);
     }
     CUDA_CHECK_LAST();
 }
 
-void LaunchApplySmsCaustics(uint32_t grid, DeviceSceneView scene, SmsCausticBuffer::View smsBuf,
-                            ShadowRayQueue::View shadowQ, const uint8_t* smsOccluded,
-                            uint32_t sampleIdx, FilmBuffer::View film, cudaStream_t stream) {
-    ApplySmsCausticsKernel<<<grid, kBlockSize, 0, stream>>>(scene, smsBuf, shadowQ, smsOccluded,
+void LaunchApplySmsCaustics(uint32_t grid, const DeviceSceneView* dScene,
+                            SmsCausticBuffer::View smsBuf, ShadowRayQueue::View shadowQ,
+                            const uint8_t* smsOccluded, uint32_t sampleIdx, FilmBuffer::View film,
+                            cudaStream_t stream) {
+    ApplySmsCausticsKernel<<<grid, kBlockSize, 0, stream>>>(dScene, smsBuf, shadowQ, smsOccluded,
                                                             sampleIdx, film);
     CUDA_CHECK_LAST();
 }

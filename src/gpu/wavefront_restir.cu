@@ -461,40 +461,44 @@ __device__ __forceinline__ void RestirTemporalCombineImpl(
         return;
     }
 
+    uint32_t mask = visMaskIn[lIdx];
+    float pHatPrevVisC = 0.0f;
+    float jCurToPrev = 0.0f;
+    if ((mask & 1u) != 0u && occluded[lIdx * 2u + 0u] == 0u &&
+        Policy::WeightSum(curRes, pix) > 0.0f && Policy::TargetPdf(curRes, pix) > 0.0f) {
+        float4 pe = gb.posErr[pix];
+        float4 prevPe = prevGb.posErr[qPix];
+        Vec3f tmpWi(0.0f);
+        float tmpTMax = 0.0f;
+        Point3f tmpOrig(0.0f);
+        pHatPrevVisC = Policy::EvalShiftedTarget(
+            scene, prevGb, qPix, Point3f(prevPe.x, prevPe.y, prevPe.z), Point3f(pe.x, pe.y, pe.z),
+            curRes, pix, &tmpWi, &tmpTMax, &tmpOrig, &jCurToPrev);
+    }
+
+    float pHatCurVisP = 0.0f;
+    float jPrevToCur = 0.0f;
+    if ((mask & 2u) != 0u && occluded[lIdx * 2u + 1u] == 0u &&
+        Policy::WeightSum(prevRes, qPix) > 0.0f && Policy::TargetPdf(prevRes, qPix) > 0.0f) {
+        float4 pe = gb.posErr[pix];
+        float4 prevPe = prevGb.posErr[qPix];
+        Vec3f tmpWi(0.0f);
+        float tmpTMax = 0.0f;
+        Point3f tmpOrig(0.0f);
+        pHatCurVisP = Policy::EvalShiftedTarget(scene, gb, pix, Point3f(pe.x, pe.y, pe.z),
+                                                Point3f(prevPe.x, prevPe.y, prevPe.z), prevRes,
+                                                qPix, &tmpWi, &tmpTMax, &tmpOrig, &jPrevToCur);
+    }
+
     uint32_t mC = curRes.M[pix];
     uint32_t mP =
         (prevRes.M[qPix] < Policy::kMaxTemporalM) ? prevRes.M[qPix] : Policy::kMaxTemporalM;
     float fMc = static_cast<float>(mC);
     float fMp = static_cast<float>(mP);
-
     float curTarget = Policy::TargetPdf(curRes, pix);
     float curW = Policy::WeightSum(curRes, pix);
     float prevTarget = Policy::TargetPdf(prevRes, qPix);
     float prevW = Policy::WeightSum(prevRes, qPix);
-
-    float4 pe = gb.posErr[pix];
-    Point3f curP(pe.x, pe.y, pe.z);
-    float4 prevPe = prevGb.posErr[qPix];
-    Point3f prevP(prevPe.x, prevPe.y, prevPe.z);
-
-    Vec3f tmpWi(0.0f);
-    float tmpTMax = 0.0f;
-    Point3f tmpOrig(0.0f);
-    uint32_t mask = visMaskIn[lIdx];
-
-    float pHatPrevVisC = 0.0f;
-    float jCurToPrev = 0.0f;
-    if (curW > 0.0f && curTarget > 0.0f && (mask & 1u) != 0u && occluded[lIdx * 2u + 0u] == 0u) {
-        pHatPrevVisC = Policy::EvalShiftedTarget(scene, prevGb, qPix, prevP, curP, curRes, pix,
-                                                 &tmpWi, &tmpTMax, &tmpOrig, &jCurToPrev);
-    }
-
-    float pHatCurVisP = 0.0f;
-    float jPrevToCur = 0.0f;
-    if (prevW > 0.0f && prevTarget > 0.0f && (mask & 2u) != 0u && occluded[lIdx * 2u + 1u] == 0u) {
-        pHatCurVisP = Policy::EvalShiftedTarget(scene, gb, pix, curP, prevP, prevRes, qPix, &tmpWi,
-                                                &tmpTMax, &tmpOrig, &jPrevToCur);
-    }
 
     float wC = 0.0f;
     if (curW > 0.0f && curTarget > 0.0f) {
@@ -833,8 +837,11 @@ PBRT_D_NOINLINE float4 SampleRestirBvhCandidate(const DeviceSceneView& scene, fl
 }
 
 __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
-    DeviceSceneView scene, PrimaryGBuffer::View gb, uint32_t pixelCount, uint32_t sampleIdx,
-    uint32_t candidateCount, DiReservoirBuffer::View outRes, ShadowRayQueue::View shadowQ) {
+    const DeviceSceneView* __restrict__ scenePtr, PrimaryGBuffer::View gb, uint32_t pixelCount,
+    uint32_t sampleIdx, uint32_t candidateCount, DiReservoirBuffer::View outRes,
+    ShadowRayQueue::View shadowQ) {
+    if (scenePtr == nullptr) return;
+    const DeviceSceneView& scene = *scenePtr;
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
     if (pix >= pixelCount) return;
 
@@ -968,63 +975,72 @@ __global__ __launch_bounds__(128, 6) void ReSTIRApplyInitialVisKernel(
 }
 
 __global__ __launch_bounds__(128, 3) void ReSTIRTemporalPrepKernel(
-    DeviceSceneView scene, GpuCamera curCam, GpuCamera prevCam, uint32_t width, uint32_t height,
-    PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb, const float* linearMotion,
-    const float* objMotionX, const float* objMotionY, const uint32_t* hitSamples,
-    DiReservoirBuffer::View curRes, DiReservoirBuffer::View prevRes, uint32_t* neighborPix,
-    uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
+    const DeviceSceneView* __restrict__ scenePtr, GpuCamera curCam, GpuCamera prevCam,
+    uint32_t width, uint32_t height, PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb,
+    const float* linearMotion, const float* objMotionX, const float* objMotionY,
+    const uint32_t* hitSamples, DiReservoirBuffer::View curRes, DiReservoirBuffer::View prevRes,
+    uint32_t* neighborPix, uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
+    if (scenePtr == nullptr) return;
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
     if (pix >= width * height) return;
     RestirTemporalPrepImpl<RestirDiReusePolicy>(
-        scene, curCam, prevCam, width, height, pix, pix, gb, prevGb, linearMotion, objMotionX,
+        *scenePtr, curCam, prevCam, width, height, pix, pix, gb, prevGb, linearMotion, objMotionX,
         objMotionY, hitSamples, curRes, prevRes, neighborPix, visMaskOut, shadowQ);
 }
 
 __global__ __launch_bounds__(128, 3) void ReSTIRTemporalCombineKernel(
-    DeviceSceneView scene, uint32_t pixelCount, uint32_t sampleIdx, PrimaryGBuffer::View gb,
-    PrimaryGBuffer::View prevGb, DiReservoirBuffer::View curRes, DiReservoirBuffer::View prevRes,
-    DiReservoirBuffer::View outRes, const uint32_t* neighborPix, const uint32_t* visMaskIn,
-    const uint8_t* occluded, uint32_t* shadowCount, uint32_t* shadowCursor) {
+    const DeviceSceneView* __restrict__ scenePtr, uint32_t pixelCount, uint32_t sampleIdx,
+    PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb, DiReservoirBuffer::View curRes,
+    DiReservoirBuffer::View prevRes, DiReservoirBuffer::View outRes, const uint32_t* neighborPix,
+    const uint32_t* visMaskIn, const uint8_t* occluded, uint32_t* shadowCount,
+    uint32_t* shadowCursor) {
+    if (scenePtr == nullptr) return;
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
     if (pix == 0u) {
         *shadowCount = 0u;
         if (shadowCursor != nullptr) *shadowCursor = 0u;
     }
     if (pix >= pixelCount) return;
-    RestirTemporalCombineImpl<RestirDiReusePolicy>(scene, sampleIdx, pix, pix, gb, prevGb, curRes,
-                                                   prevRes, outRes, neighborPix, visMaskIn,
+    RestirTemporalCombineImpl<RestirDiReusePolicy>(*scenePtr, sampleIdx, pix, pix, gb, prevGb,
+                                                   curRes, prevRes, outRes, neighborPix, visMaskIn,
                                                    occluded);
 }
 
 __global__ __launch_bounds__(128, 3) void ReSTIRSpatialPrepKernel(
-    DeviceSceneView scene, GpuCamera curCam, uint32_t width, uint32_t height, uint32_t sampleIdx,
-    uint32_t passIdx, uint32_t spatialK, PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes,
-    uint32_t* neighborPix, uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
+    const DeviceSceneView* __restrict__ scenePtr, GpuCamera curCam, uint32_t width, uint32_t height,
+    uint32_t sampleIdx, uint32_t passIdx, uint32_t spatialK, PrimaryGBuffer::View gb,
+    DiReservoirBuffer::View inRes, uint32_t* neighborPix, uint32_t* visMaskOut,
+    ShadowRayQueue::View shadowQ) {
+    if (scenePtr == nullptr) return;
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
     if (pix >= width * height) return;
     RestirSpatialPrepImpl<RestirDiReusePolicy>(
-        scene, curCam.pos, width, height, 0u, width, 0u, height, sampleIdx, passIdx, spatialK,
+        *scenePtr, curCam.pos, width, height, 0u, width, 0u, height, sampleIdx, passIdx, spatialK,
         pix % width, pix / width, pix, pix, gb, inRes, neighborPix, visMaskOut, shadowQ);
 }
 
 __global__ __launch_bounds__(128, 3) void ReSTIRSpatialCombineKernel(
-    DeviceSceneView scene, uint32_t pixelCount, uint32_t sampleIdx, uint32_t passIdx,
-    uint32_t spatialK, PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes,
+    const DeviceSceneView* __restrict__ scenePtr, uint32_t pixelCount, uint32_t sampleIdx,
+    uint32_t passIdx, uint32_t spatialK, PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes,
     DiReservoirBuffer::View outRes, const uint32_t* neighborPix, const uint32_t* visMaskIn,
     const uint8_t* occluded, uint32_t* shadowCount, uint32_t* shadowCursor) {
+    if (scenePtr == nullptr) return;
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
     if (pix == 0u) {
         *shadowCount = 0u;
         if (shadowCursor != nullptr) *shadowCursor = 0u;
     }
     if (pix >= pixelCount) return;
-    RestirSpatialCombineImpl<RestirDiReusePolicy>(scene, sampleIdx, passIdx, spatialK, pix, pix, gb,
-                                                  inRes, outRes, neighborPix, visMaskIn, occluded);
+    RestirSpatialCombineImpl<RestirDiReusePolicy>(*scenePtr, sampleIdx, passIdx, spatialK, pix, pix,
+                                                  gb, inRes, outRes, neighborPix, visMaskIn,
+                                                  occluded);
 }
 
 __global__ __launch_bounds__(128, 4) void ReSTIRSpatialResolveAndShadeKernel(
-    DeviceSceneView scene, uint32_t pixelCount, uint32_t sampleIdx, PrimaryGBuffer::View gb,
-    DiReservoirBuffer::View outRes, FilmBuffer::View film) {
+    const DeviceSceneView* __restrict__ scenePtr, uint32_t pixelCount, uint32_t sampleIdx,
+    PrimaryGBuffer::View gb, DiReservoirBuffer::View outRes, FilmBuffer::View film) {
+    if (scenePtr == nullptr) return;
+    const DeviceSceneView& scene = *scenePtr;
     uint32_t pix = blockIdx.x * blockDim.x + threadIdx.x;
     if (pix >= pixelCount) return;
     uint8_t v = gb.valid[pix];
@@ -1170,11 +1186,11 @@ __global__ __launch_bounds__(128, 6) void SnapshotFilmForGiKernel(FilmBuffer::Vi
     }
 }
 
-__global__ __launch_bounds__(128, 4) void CaptureRestirGiSecondaryKernel(DeviceSceneView scene,
-                                                                         MaterialEvalQueue::View q,
-                                                                         GiReservoirBuffer::View gi,
-                                                                         bool hasMedia,
-                                                                         bool skipSmoothSpecular) {
+__global__ __launch_bounds__(128, 4) void CaptureRestirGiSecondaryKernel(
+    const DeviceSceneView* __restrict__ scenePtr, MaterialEvalQueue::View q,
+    GiReservoirBuffer::View gi, bool hasMedia, bool skipSmoothSpecular) {
+    if (scenePtr == nullptr) return;
+    const DeviceSceneView& scene = *scenePtr;
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     uint32_t stride = gridDim.x * blockDim.x;
@@ -1182,7 +1198,7 @@ __global__ __launch_bounds__(128, 4) void CaptureRestirGiSecondaryKernel(DeviceS
         uint32_t pix = q.pixelIdx[i];
         if (pix >= gi.capacity || gi.valid[pix] != GiReservoirState::kEmpty) continue;
         if (skipSmoothSpecular) {
-            GpuMaterial mat = scene.materials[q.matIdFlags[i] & kMatIdMask];
+            const GpuMaterial& mat = scene.materials[q.matIdFlags[i] & kMatIdMask];
             auto type = static_cast<MaterialType>(mat.type);
             auto cat = static_cast<MaterialCategory>(mat.category);
             if (type == MaterialType::kMirror ||
@@ -1209,8 +1225,11 @@ __global__ __launch_bounds__(128, 4) void CaptureRestirGiSecondaryKernel(DeviceS
 }
 
 __global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
-    DeviceSceneView scene, RenderTile tile, uint32_t width, FilmBuffer::View film,
-    PrimaryGBuffer::View gb, GiSnapshotBuffer::View snap, GiReservoirBuffer::View gi) {
+    const DeviceSceneView* __restrict__ scenePtr, RenderTile tile, uint32_t width,
+    FilmBuffer::View film, PrimaryGBuffer::View gb, GiSnapshotBuffer::View snap,
+    GiReservoirBuffer::View gi) {
+    if (scenePtr == nullptr) return;
+    const DeviceSceneView& scene = *scenePtr;
     uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= tile.w || ly >= tile.h) return;
@@ -1283,45 +1302,62 @@ __global__ __launch_bounds__(128, 4) void HarvestRestirGiSampleKernel(
 }
 
 __global__ __launch_bounds__(128, 4) void RestirGiTemporalPrepKernel(
-    DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t height, GpuCamera curCam,
-    GpuCamera prevCam, PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb,
+    const DeviceSceneView* __restrict__ scenePtr, RenderTile tile, uint32_t width, uint32_t height,
+    GpuCamera curCam, GpuCamera prevCam, PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb,
     const float* linearMotion, const float* objMotionX, const float* objMotionY,
     const uint32_t* hitSamples, GiReservoirBuffer::View curRes, GiReservoirBuffer::View prevRes,
     uint32_t* neighborPix, uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
+    if (scenePtr == nullptr) return;
     uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= tile.w || ly >= tile.h) return;
     uint32_t lIdx = ly * tile.w + lx;
     uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
     RestirTemporalPrepImpl<RestirGiReusePolicy>(
-        scene, curCam, prevCam, width, height, pix, lIdx, gb, prevGb, linearMotion, objMotionX,
+        *scenePtr, curCam, prevCam, width, height, pix, lIdx, gb, prevGb, linearMotion, objMotionX,
         objMotionY, hitSamples, curRes, prevRes, neighborPix, visMaskOut, shadowQ);
 }
 
-__global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
-    DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t sampleIdx,
-    PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb, GiReservoirBuffer::View curRes,
-    GiReservoirBuffer::View prevRes, GiReservoirBuffer::View outRes, const uint32_t* neighborPix,
-    const uint32_t* visMaskIn, const uint8_t* occluded, uint32_t* shadowCount,
-    uint32_t* shadowCursor) {
+PBRT_D bool ResolveRestirGiCombinePixel(const DeviceSceneView* scenePtr, RenderTile tile,
+                                        uint32_t width, uint32_t* shadowCount,
+                                        uint32_t* shadowCursor, uint32_t* lIdxOut,
+                                        uint32_t* pixOut) {
+    if (scenePtr == nullptr) return false;
     uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx == 0u && ly == 0u) {
         *shadowCount = 0u;
         if (shadowCursor != nullptr) *shadowCursor = 0u;
     }
-    if (lx >= tile.w || ly >= tile.h) return;
-    uint32_t lIdx = ly * tile.w + lx;
-    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
-    RestirTemporalCombineImpl<RestirGiReusePolicy>(scene, sampleIdx, pix, lIdx, gb, prevGb, curRes,
-                                                   prevRes, outRes, neighborPix, visMaskIn,
+    if (lx >= tile.w || ly >= tile.h) return false;
+    *lIdxOut = ly * tile.w + lx;
+    *pixOut = (tile.y + ly) * width + (tile.x + lx);
+    return true;
+}
+
+__global__ __launch_bounds__(128, 4) void RestirGiTemporalCombineKernel(
+    const DeviceSceneView* __restrict__ scenePtr, RenderTile tile, uint32_t width,
+    uint32_t sampleIdx, PrimaryGBuffer::View gb, PrimaryGBuffer::View prevGb,
+    GiReservoirBuffer::View curRes, GiReservoirBuffer::View prevRes, GiReservoirBuffer::View outRes,
+    const uint32_t* neighborPix, const uint32_t* visMaskIn, const uint8_t* occluded,
+    uint32_t* shadowCount, uint32_t* shadowCursor) {
+    uint32_t lIdx = 0u;
+    uint32_t pix = 0u;
+    if (!ResolveRestirGiCombinePixel(scenePtr, tile, width, shadowCount, shadowCursor, &lIdx,
+                                     &pix)) {
+        return;
+    }
+    RestirTemporalCombineImpl<RestirGiReusePolicy>(*scenePtr, sampleIdx, pix, lIdx, gb, prevGb,
+                                                   curRes, prevRes, outRes, neighborPix, visMaskIn,
                                                    occluded);
 }
 
 __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
-    DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t height, uint32_t sampleIdx,
-    uint32_t passIdx, uint32_t spatialK, PrimaryGBuffer::View gb, GiReservoirBuffer::View inRes,
-    uint32_t* neighborPix, uint32_t* visMaskOut, ShadowRayQueue::View shadowQ) {
+    const DeviceSceneView* __restrict__ scenePtr, RenderTile tile, uint32_t width, uint32_t height,
+    uint32_t sampleIdx, uint32_t passIdx, uint32_t spatialK, PrimaryGBuffer::View gb,
+    GiReservoirBuffer::View inRes, uint32_t* neighborPix, uint32_t* visMaskOut,
+    ShadowRayQueue::View shadowQ) {
+    if (scenePtr == nullptr) return;
     uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= tile.w || ly >= tile.h) return;
@@ -1329,34 +1365,35 @@ __global__ __launch_bounds__(128, 3) void RestirGiSpatialPrepKernel(
     uint32_t cx = tile.x + lx;
     uint32_t cy = tile.y + ly;
     uint32_t pix = cy * width + cx;
-    RestirSpatialPrepImpl<RestirGiReusePolicy>(scene, Point3f(0.0f), width, height, tile.x,
+    RestirSpatialPrepImpl<RestirGiReusePolicy>(*scenePtr, Point3f(0.0f), width, height, tile.x,
                                                tile.x + tile.w, tile.y, tile.y + tile.h, sampleIdx,
                                                passIdx, spatialK, cx, cy, pix, lIdx, gb, inRes,
                                                neighborPix, visMaskOut, shadowQ);
 }
 
 __global__ __launch_bounds__(128, 3) void RestirGiSpatialCombineKernel(
-    DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t sampleIdx, uint32_t passIdx,
-    uint32_t spatialK, PrimaryGBuffer::View gb, GiReservoirBuffer::View inRes,
-    GiReservoirBuffer::View outRes, const uint32_t* neighborPix, const uint32_t* visMaskIn,
-    const uint8_t* occluded, uint32_t* shadowCount, uint32_t* shadowCursor) {
-    uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
-    if (lx == 0u && ly == 0u) {
-        *shadowCount = 0u;
-        if (shadowCursor != nullptr) *shadowCursor = 0u;
+    const DeviceSceneView* __restrict__ scenePtr, RenderTile tile, uint32_t width,
+    uint32_t sampleIdx, uint32_t passIdx, uint32_t spatialK, PrimaryGBuffer::View gb,
+    GiReservoirBuffer::View inRes, GiReservoirBuffer::View outRes, const uint32_t* neighborPix,
+    const uint32_t* visMaskIn, const uint8_t* occluded, uint32_t* shadowCount,
+    uint32_t* shadowCursor) {
+    uint32_t lIdx = 0u;
+    uint32_t pix = 0u;
+    if (!ResolveRestirGiCombinePixel(scenePtr, tile, width, shadowCount, shadowCursor, &lIdx,
+                                     &pix)) {
+        return;
     }
-    if (lx >= tile.w || ly >= tile.h) return;
-    uint32_t lIdx = ly * tile.w + lx;
-    uint32_t pix = (tile.y + ly) * width + (tile.x + lx);
-    RestirSpatialCombineImpl<RestirGiReusePolicy>(scene, sampleIdx, passIdx, spatialK, pix, lIdx,
-                                                  gb, inRes, outRes, neighborPix, visMaskIn,
+    RestirSpatialCombineImpl<RestirGiReusePolicy>(*scenePtr, sampleIdx, passIdx, spatialK, pix,
+                                                  lIdx, gb, inRes, outRes, neighborPix, visMaskIn,
                                                   occluded);
 }
 
 __global__ __launch_bounds__(128, 4) void RestirGiApplyKernel(
-    DeviceSceneView scene, RenderTile tile, uint32_t width, uint32_t sampleIdx, float indirectClamp,
-    PrimaryGBuffer::View gb, GiReservoirBuffer::View res, FilmBuffer::View film) {
+    const DeviceSceneView* __restrict__ scenePtr, RenderTile tile, uint32_t width,
+    uint32_t sampleIdx, float indirectClamp, PrimaryGBuffer::View gb, GiReservoirBuffer::View res,
+    FilmBuffer::View film) {
+    if (scenePtr == nullptr) return;
+    const DeviceSceneView& scene = *scenePtr;
     uint32_t lx = blockIdx.x * blockDim.x + threadIdx.x;
     uint32_t ly = blockIdx.y * blockDim.y + threadIdx.y;
     if (lx >= tile.w || ly >= tile.h) return;
@@ -1500,13 +1537,13 @@ void LaunchCopyGiReservoirTile(RenderTile tile, uint32_t width, GiReservoirBuffe
     CUDA_CHECK_LAST();
 }
 
-void LaunchReSTIRInitialCandidates(uint32_t grid, DeviceSceneView scene,
+void LaunchReSTIRInitialCandidates(uint32_t grid, const DeviceSceneView* dScene,
                                    PrimaryGBuffer::View restirGb, uint32_t pixelCount,
                                    uint32_t sampleIdx, uint32_t numCandidates,
                                    DiReservoirBuffer::View resOut, ShadowRayQueue::View shadowQ,
                                    cudaStream_t stream) {
     ReSTIRInitialCandidatesKernel<<<grid, kBlockSize, 0, stream>>>(
-        scene, restirGb, pixelCount, sampleIdx, numCandidates, resOut, shadowQ);
+        dScene, restirGb, pixelCount, sampleIdx, numCandidates, resOut, shadowQ);
     CUDA_CHECK_LAST();
 }
 
@@ -1519,7 +1556,7 @@ void LaunchReSTIRApplyInitialVis(uint32_t grid, PrimaryGBuffer::View restirGb,
     CUDA_CHECK_LAST();
 }
 
-void LaunchReSTIRTemporalPrep(uint32_t grid, DeviceSceneView scene, const GpuCamera& curCam,
+void LaunchReSTIRTemporalPrep(uint32_t grid, const DeviceSceneView* dScene, const GpuCamera& curCam,
                               const GpuCamera& prevCam, uint32_t width, uint32_t height,
                               PrimaryGBuffer::View curGb, PrimaryGBuffer::View prevGb,
                               const float* linearMotion, const float* motionX, const float* motionY,
@@ -1528,12 +1565,12 @@ void LaunchReSTIRTemporalPrep(uint32_t grid, DeviceSceneView scene, const GpuCam
                               uint32_t* visMaskOut, ShadowRayQueue::View shadowQ,
                               cudaStream_t stream) {
     ReSTIRTemporalPrepKernel<<<grid, kBlockSize, 0, stream>>>(
-        scene, curCam, prevCam, width, height, curGb, prevGb, linearMotion, motionX, motionY,
+        dScene, curCam, prevCam, width, height, curGb, prevGb, linearMotion, motionX, motionY,
         hitSamples, curRes, prevRes, neighborPixOut, visMaskOut, shadowQ);
     CUDA_CHECK_LAST();
 }
 
-void LaunchReSTIRTemporalCombine(uint32_t grid, DeviceSceneView scene, uint32_t pixelCount,
+void LaunchReSTIRTemporalCombine(uint32_t grid, const DeviceSceneView* dScene, uint32_t pixelCount,
                                  uint32_t sampleIdx, PrimaryGBuffer::View curGb,
                                  PrimaryGBuffer::View prevGb, DiReservoirBuffer::View curRes,
                                  DiReservoirBuffer::View prevRes, DiReservoirBuffer::View outRes,
@@ -1541,24 +1578,24 @@ void LaunchReSTIRTemporalCombine(uint32_t grid, DeviceSceneView scene, uint32_t 
                                  const uint8_t* occluded, uint32_t* shadowCount,
                                  uint32_t* shadowCursor, cudaStream_t stream) {
     ReSTIRTemporalCombineKernel<<<grid, kBlockSize, 0, stream>>>(
-        scene, pixelCount, sampleIdx, curGb, prevGb, curRes, prevRes, outRes, neighborPix, visMask,
+        dScene, pixelCount, sampleIdx, curGb, prevGb, curRes, prevRes, outRes, neighborPix, visMask,
         occluded, shadowCount, shadowCursor);
     CUDA_CHECK_LAST();
 }
 
-void LaunchReSTIRSpatialPrep(uint32_t grid, DeviceSceneView scene, const GpuCamera& curCam,
+void LaunchReSTIRSpatialPrep(uint32_t grid, const DeviceSceneView* dScene, const GpuCamera& curCam,
                              uint32_t width, uint32_t height, uint32_t sampleIdx, uint32_t passIdx,
                              uint32_t spatialK, PrimaryGBuffer::View gb,
                              DiReservoirBuffer::View inRes, uint32_t* neighborPixOut,
                              uint32_t* visMaskOut, ShadowRayQueue::View shadowQ,
                              cudaStream_t stream) {
     ReSTIRSpatialPrepKernel<<<grid, kBlockSize, 0, stream>>>(
-        scene, curCam, width, height, sampleIdx, passIdx, spatialK, gb, inRes, neighborPixOut,
+        dScene, curCam, width, height, sampleIdx, passIdx, spatialK, gb, inRes, neighborPixOut,
         visMaskOut, shadowQ);
     CUDA_CHECK_LAST();
 }
 
-void LaunchReSTIRSpatialCombine(uint32_t grid, DeviceSceneView scene, uint32_t pixelCount,
+void LaunchReSTIRSpatialCombine(uint32_t grid, const DeviceSceneView* dScene, uint32_t pixelCount,
                                 uint32_t sampleIdx, uint32_t passIdx, uint32_t spatialK,
                                 PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes,
                                 DiReservoirBuffer::View outRes, const uint32_t* neighborPix,
@@ -1566,17 +1603,17 @@ void LaunchReSTIRSpatialCombine(uint32_t grid, DeviceSceneView scene, uint32_t p
                                 uint32_t* shadowCount, uint32_t* shadowCursor,
                                 cudaStream_t stream) {
     ReSTIRSpatialCombineKernel<<<grid, kBlockSize, 0, stream>>>(
-        scene, pixelCount, sampleIdx, passIdx, spatialK, gb, inRes, outRes, neighborPix, visMask,
+        dScene, pixelCount, sampleIdx, passIdx, spatialK, gb, inRes, outRes, neighborPix, visMask,
         occluded, shadowCount, shadowCursor);
     CUDA_CHECK_LAST();
 }
 
-void LaunchReSTIRSpatialResolveAndShade(uint32_t grid, DeviceSceneView scene, uint32_t pixelCount,
-                                        uint32_t sampleIdx, PrimaryGBuffer::View gb,
-                                        DiReservoirBuffer::View finalRes, FilmBuffer::View film,
-                                        cudaStream_t stream) {
+void LaunchReSTIRSpatialResolveAndShade(uint32_t grid, const DeviceSceneView* dScene,
+                                        uint32_t pixelCount, uint32_t sampleIdx,
+                                        PrimaryGBuffer::View gb, DiReservoirBuffer::View finalRes,
+                                        FilmBuffer::View film, cudaStream_t stream) {
     ReSTIRSpatialResolveAndShadeKernel<<<grid, kBlockSize, 0, stream>>>(
-        scene, pixelCount, sampleIdx, gb, finalRes, film);
+        dScene, pixelCount, sampleIdx, gb, finalRes, film);
     CUDA_CHECK_LAST();
 }
 
@@ -1596,26 +1633,26 @@ void LaunchSnapshotFilmForGi(FilmBuffer::View film, GiSnapshotBuffer::View snap,
     CUDA_CHECK_LAST();
 }
 
-void LaunchCaptureRestirGiSecondary(uint32_t grid, DeviceSceneView scene,
+void LaunchCaptureRestirGiSecondary(uint32_t grid, const DeviceSceneView* dScene,
                                     MaterialEvalQueue::View matQ, GiReservoirBuffer::View giCur,
                                     bool hasMedia, bool specularRoughCheck, cudaStream_t stream) {
-    CaptureRestirGiSecondaryKernel<<<grid, kBlockSize, 0, stream>>>(scene, matQ, giCur, hasMedia,
+    CaptureRestirGiSecondaryKernel<<<grid, kBlockSize, 0, stream>>>(dScene, matQ, giCur, hasMedia,
                                                                     specularRoughCheck);
     CUDA_CHECK_LAST();
 }
 
-void LaunchHarvestRestirGiSample(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
-                                 FilmBuffer::View film, PrimaryGBuffer::View curGb,
-                                 GiSnapshotBuffer::View snap, GiReservoirBuffer::View giCur,
-                                 cudaStream_t stream) {
+void LaunchHarvestRestirGiSample(const DeviceSceneView* dScene, RenderTile tile,
+                                 uint32_t frameWidth, FilmBuffer::View film,
+                                 PrimaryGBuffer::View curGb, GiSnapshotBuffer::View snap,
+                                 GiReservoirBuffer::View giCur, cudaStream_t stream) {
     dim3 blk(16, 8);
     dim3 grid((tile.w + blk.x - 1u) / blk.x, (tile.h + blk.y - 1u) / blk.y);
-    HarvestRestirGiSampleKernel<<<grid, blk, 0, stream>>>(scene, tile, frameWidth, film, curGb,
+    HarvestRestirGiSampleKernel<<<grid, blk, 0, stream>>>(dScene, tile, frameWidth, film, curGb,
                                                           snap, giCur);
     CUDA_CHECK_LAST();
 }
 
-void LaunchRestirGiTemporalPrep(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
+void LaunchRestirGiTemporalPrep(const DeviceSceneView* dScene, RenderTile tile, uint32_t frameWidth,
                                 uint32_t frameHeight, const GpuCamera& curCam,
                                 const GpuCamera& prevCam, PrimaryGBuffer::View curGb,
                                 PrimaryGBuffer::View prevGb, const float* linearMotion,
@@ -1627,27 +1664,28 @@ void LaunchRestirGiTemporalPrep(DeviceSceneView scene, RenderTile tile, uint32_t
     dim3 blk(16, 8);
     dim3 grid((tile.w + blk.x - 1u) / blk.x, (tile.h + blk.y - 1u) / blk.y);
     RestirGiTemporalPrepKernel<<<grid, blk, 0, stream>>>(
-        scene, tile, frameWidth, frameHeight, curCam, prevCam, curGb, prevGb, linearMotion, motionX,
-        motionY, hitSamples, curRes, prevRes, neighborPixOut, visMaskOut, shadowQ);
+        dScene, tile, frameWidth, frameHeight, curCam, prevCam, curGb, prevGb, linearMotion,
+        motionX, motionY, hitSamples, curRes, prevRes, neighborPixOut, visMaskOut, shadowQ);
     CUDA_CHECK_LAST();
 }
 
-void LaunchRestirGiTemporalCombine(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
-                                   uint32_t sampleIdx, PrimaryGBuffer::View curGb,
-                                   PrimaryGBuffer::View prevGb, GiReservoirBuffer::View curRes,
-                                   GiReservoirBuffer::View prevRes, GiReservoirBuffer::View outRes,
-                                   const uint32_t* neighborPix, const uint32_t* visMask,
-                                   const uint8_t* occluded, uint32_t* shadowCount,
-                                   uint32_t* shadowCursor, cudaStream_t stream) {
+void LaunchRestirGiTemporalCombine(const DeviceSceneView* dScene, RenderTile tile,
+                                   uint32_t frameWidth, uint32_t sampleIdx,
+                                   PrimaryGBuffer::View curGb, PrimaryGBuffer::View prevGb,
+                                   GiReservoirBuffer::View curRes, GiReservoirBuffer::View prevRes,
+                                   GiReservoirBuffer::View outRes, const uint32_t* neighborPix,
+                                   const uint32_t* visMask, const uint8_t* occluded,
+                                   uint32_t* shadowCount, uint32_t* shadowCursor,
+                                   cudaStream_t stream) {
     dim3 blk(16, 8);
     dim3 grid((tile.w + blk.x - 1u) / blk.x, (tile.h + blk.y - 1u) / blk.y);
     RestirGiTemporalCombineKernel<<<grid, blk, 0, stream>>>(
-        scene, tile, frameWidth, sampleIdx, curGb, prevGb, curRes, prevRes, outRes, neighborPix,
+        dScene, tile, frameWidth, sampleIdx, curGb, prevGb, curRes, prevRes, outRes, neighborPix,
         visMask, occluded, shadowCount, shadowCursor);
     CUDA_CHECK_LAST();
 }
 
-void LaunchRestirGiSpatialPrep(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
+void LaunchRestirGiSpatialPrep(const DeviceSceneView* dScene, RenderTile tile, uint32_t frameWidth,
                                uint32_t frameHeight, uint32_t sampleIdx, uint32_t passIdx,
                                uint32_t spatialK, PrimaryGBuffer::View gb,
                                GiReservoirBuffer::View inRes, uint32_t* neighborPixOut,
@@ -1655,35 +1693,35 @@ void LaunchRestirGiSpatialPrep(DeviceSceneView scene, RenderTile tile, uint32_t 
                                cudaStream_t stream) {
     dim3 blk(16, 8);
     dim3 grid((tile.w + blk.x - 1u) / blk.x, (tile.h + blk.y - 1u) / blk.y);
-    RestirGiSpatialPrepKernel<<<grid, blk, 0, stream>>>(scene, tile, frameWidth, frameHeight,
+    RestirGiSpatialPrepKernel<<<grid, blk, 0, stream>>>(dScene, tile, frameWidth, frameHeight,
                                                         sampleIdx, passIdx, spatialK, gb, inRes,
                                                         neighborPixOut, visMaskOut, shadowQ);
     CUDA_CHECK_LAST();
 }
 
-void LaunchRestirGiSpatialCombine(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
-                                  uint32_t sampleIdx, uint32_t passIdx, uint32_t spatialK,
-                                  PrimaryGBuffer::View gb, GiReservoirBuffer::View inRes,
-                                  GiReservoirBuffer::View outRes, const uint32_t* neighborPix,
-                                  const uint32_t* visMask, const uint8_t* occluded,
-                                  uint32_t* shadowCount, uint32_t* shadowCursor,
-                                  cudaStream_t stream) {
+void LaunchRestirGiSpatialCombine(const DeviceSceneView* dScene, RenderTile tile,
+                                  uint32_t frameWidth, uint32_t sampleIdx, uint32_t passIdx,
+                                  uint32_t spatialK, PrimaryGBuffer::View gb,
+                                  GiReservoirBuffer::View inRes, GiReservoirBuffer::View outRes,
+                                  const uint32_t* neighborPix, const uint32_t* visMask,
+                                  const uint8_t* occluded, uint32_t* shadowCount,
+                                  uint32_t* shadowCursor, cudaStream_t stream) {
     dim3 blk(16, 8);
     dim3 grid((tile.w + blk.x - 1u) / blk.x, (tile.h + blk.y - 1u) / blk.y);
     RestirGiSpatialCombineKernel<<<grid, blk, 0, stream>>>(
-        scene, tile, frameWidth, sampleIdx, passIdx, spatialK, gb, inRes, outRes, neighborPix,
+        dScene, tile, frameWidth, sampleIdx, passIdx, spatialK, gb, inRes, outRes, neighborPix,
         visMask, occluded, shadowCount, shadowCursor);
     CUDA_CHECK_LAST();
 }
 
-void LaunchRestirGiApply(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
+void LaunchRestirGiApply(const DeviceSceneView* dScene, RenderTile tile, uint32_t frameWidth,
                          uint32_t sampleIdx, float indirectClamp, PrimaryGBuffer::View gb,
                          GiReservoirBuffer::View finalRes, FilmBuffer::View film,
                          cudaStream_t stream) {
     dim3 blk(16, 8);
     dim3 grid((tile.w + blk.x - 1u) / blk.x, (tile.h + blk.y - 1u) / blk.y);
-    RestirGiApplyKernel<<<grid, blk, 0, stream>>>(scene, tile, frameWidth, sampleIdx, indirectClamp,
-                                                  gb, finalRes, film);
+    RestirGiApplyKernel<<<grid, blk, 0, stream>>>(dScene, tile, frameWidth, sampleIdx,
+                                                  indirectClamp, gb, finalRes, film);
     CUDA_CHECK_LAST();
 }
 

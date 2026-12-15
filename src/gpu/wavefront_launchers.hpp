@@ -47,61 +47,51 @@ void LaunchSortRays(uint32_t sortGrid, RayQueue::View rays, Point3f bMin, Vec3f 
                     uint32_t* rayBuckets, uint32_t* bucketCounts, uint32_t* bucketOffsets,
                     uint32_t* sortedRayIdx, cudaStream_t stream);
 
-void LaunchTraceClosestHit(bool twoLevel, uint32_t grid, DeviceSceneView scene, RayQueue::View rays,
+void LaunchTraceClosestHit(bool twoLevel, uint32_t grid, const DeviceSceneView& scene,
+                           const ClosestHitViews* dViews, RayQueue::View rays,
                            const uint32_t* sortedRayIdx, uint32_t depth, uint32_t sampleIdx,
-                           MissQueue::View missQ, HitAreaLightQueue::View lightQ,
-                           MaterialEvalQueue::View matteQ, MaterialEvalQueue::View glossyQ,
-                           MaterialEvalQueue::View glassMirrorQ,
-                           MaterialEvalQueue::View specialMatQ, MediumRayQueue::View mediumQ,
-                           FilmBuffer::View film, unsigned long long* totalRays,
-                           uint32_t* rayCursor, uint32_t* gOverflowBase,
-                           uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount,
-                           cudaStream_t stream, bool useProcPref = false,
+                           unsigned long long* totalRays, uint32_t* rayCursor,
+                           uint32_t* gOverflowBase, uint32_t* gOverflowMaskTMin,
+                           uint32_t* gOverflowCount, cudaStream_t stream, bool useProcPref = false,
                            bool useProcOpacity = false, GpuProcRawHit* procRawHits = nullptr);
 
-void LaunchTraceSssRays(bool twoLevel, uint32_t grid, DeviceSceneView scene,
-                        SssRayQueue::View sssRays, uint32_t sampleIdx,
-                        SubsurfaceWalkQueue::View sssWalkQ, unsigned long long* totalRays,
-                        uint32_t* rayCursor, uint32_t* gOverflowBase, uint32_t* gOverflowMaskTMin,
-                        uint32_t* gOverflowCount, cudaStream_t stream, bool useProcOpacity = false);
+void LaunchTraceSssRays(bool twoLevel, uint32_t grid, const DeviceSceneView& scene,
+                        const SssTraceViews* dViews, SssRayQueue::View sssRays, uint32_t sampleIdx,
+                        unsigned long long* totalRays, uint32_t* rayCursor, uint32_t* gOverflowBase,
+                        uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount, cudaStream_t stream,
+                        bool useProcOpacity = false);
 
-void LaunchHandleMissRays(uint32_t grid, DeviceSceneView scene, MissQueue::View missQ,
-                          uint32_t depth, float indirectClamp, FilmBuffer::View film,
-                          cudaStream_t stream, bool suppressPrimaryEnv = false);
+void LaunchHandleMissRays(uint32_t grid, const ClosestHitViews* dViews, uint32_t depth,
+                          float indirectClamp, cudaStream_t stream,
+                          bool suppressPrimaryEnv = false);
 
-void LaunchHandleAreaLightHits(uint32_t grid, DeviceSceneView scene, HitAreaLightQueue::View lightQ,
-                               uint32_t depth, float indirectClamp, FilmBuffer::View film,
-                               cudaStream_t stream);
+void LaunchHandleAreaLightHits(uint32_t grid, const ClosestHitViews* dViews, uint32_t depth,
+                               float indirectClamp, cudaStream_t stream);
 
 void LaunchTraceShadowRays(bool twoLevel, bool useInterfaceShadow, uint32_t grid,
-                           DeviceSceneView scene, ShadowRayQueue::View shadowQ, uint32_t sampleIdx,
-                           FilmBuffer::View film, unsigned long long* totalRays,
-                           uint32_t* rayCursor, uint32_t* gOverflowBase,
-                           uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount,
-                           uint8_t* restirOccluded, cudaStream_t stream,
+                           const DeviceSceneView& scene, const ShadowTraceViews* dViews,
+                           ShadowRayQueue::View shadowQ, uint32_t sampleIdx,
+                           unsigned long long* totalRays, uint32_t* rayCursor,
+                           uint32_t* gOverflowBase, uint32_t* gOverflowMaskTMin,
+                           uint32_t* gOverflowCount, uint8_t* restirOccluded, cudaStream_t stream,
                            bool useProcOpacity = false, GpuProcRawHit* procRawHits = nullptr,
                            GpuProcShadowIfcState* procShadowIfc = nullptr);
 
-void LaunchSampleMedium(bool twoLevel, uint32_t grid, DeviceSceneView scene,
-                        MediumRayQueue::View mediumQ, uint32_t depth, uint32_t sampleIdx,
-                        float indirectClamp, bool enableEquiangular, MissQueue::View missQ,
-                        HitAreaLightQueue::View lightQ, MaterialEvalQueue::View matteQ,
-                        MaterialEvalQueue::View glossyQ, MaterialEvalQueue::View glassMirrorQ,
-                        MaterialEvalQueue::View specialMatQ, VolumeScatterQueue::View volScatterQ,
-                        ShadowRayQueue::View shadowQ, FilmBuffer::View film, cudaStream_t stream);
+void LaunchSampleMedium(bool twoLevel, uint32_t grid, const DeviceSceneView& scene,
+                        const ClosestHitViews* dViews, uint32_t depth, uint32_t sampleIdx,
+                        float indirectClamp, bool enableEquiangular,
+                        VolumeScatterQueue::View volScatterQ, ShadowRayQueue::View shadowQ,
+                        cudaStream_t stream);
 
-void LaunchShadeVolumeScatter(uint32_t grid, DeviceSceneView scene,
-                              VolumeScatterQueue::View volScatterQ, uint32_t depth,
+void LaunchShadeVolumeScatter(uint32_t grid, const VolumeScatterViews* dViews, uint32_t depth,
                               uint32_t sampleIdx, int volumeMaxDepth, int rrStartDepth,
-                              float indirectClamp, bool enableEquiangular, RayQueue::View nextRays,
-                              ShadowRayQueue::View shadowQ, FilmBuffer::View film,
-                              cudaStream_t stream);
+                              float indirectClamp, bool enableEquiangular, cudaStream_t stream);
 
 // ---------------------------------------------------------------------------
 // Closure Shading, Procedural, Shadow Catcher & SMS Launchers (wavefront_shade.cu)
 // ---------------------------------------------------------------------------
-void LaunchEvalShadowCatcherClosure(uint32_t grid, DeviceSceneView scene, ClosureQueue::View q,
-                                    uint32_t depth, uint32_t sampleIdx,
+void LaunchEvalShadowCatcherClosure(uint32_t grid, const DeviceSceneView* dScene,
+                                    ClosureQueue::View q, uint32_t depth, uint32_t sampleIdx,
                                     ShadowRayQueue::View shadowQ, FilmBuffer::View film,
                                     cudaStream_t stream);
 
@@ -116,14 +106,15 @@ void LaunchShadeStandardClosures(
     GiSnapshotBuffer::CaptureView giCap, const GuidingCell* guidingCells,
     GuidingPathBuffer::View guidingPaths, bool enableSmsCaustics, cudaStream_t stream);
 
-void LaunchEvalSmsCausticsClosure(bool spectral, uint32_t grid, DeviceSceneView scene,
+void LaunchEvalSmsCausticsClosure(bool spectral, uint32_t grid, const DeviceSceneView* dScene,
                                   ClosureQueue::View q, uint32_t depth, uint32_t sampleIdx,
                                   float indirectClamp, ShadowRayQueue::View shadowQ,
                                   SmsCausticBuffer::View smsBuf, cudaStream_t stream);
 
-void LaunchApplySmsCaustics(uint32_t grid, DeviceSceneView scene, SmsCausticBuffer::View smsBuf,
-                            ShadowRayQueue::View shadowQ, const uint8_t* smsOccluded,
-                            uint32_t sampleIdx, FilmBuffer::View film, cudaStream_t stream);
+void LaunchApplySmsCaustics(uint32_t grid, const DeviceSceneView* dScene,
+                            SmsCausticBuffer::View smsBuf, ShadowRayQueue::View shadowQ,
+                            const uint8_t* smsOccluded, uint32_t sampleIdx, FilmBuffer::View film,
+                            cudaStream_t stream);
 
 // ---------------------------------------------------------------------------
 // Special Closure Tier, Mix & Subsurface Launchers (wavefront_special.cu)
@@ -132,22 +123,23 @@ void LaunchResolveMixMaterials(uint32_t grid, DeviceSceneView scene, MaterialEva
                                uint32_t depth, uint32_t sampleIdx, uint32_t filmWidth,
                                uint32_t samplerCfg, cudaStream_t stream);
 
-void LaunchEvalSpecialClosuresNee(bool spectral, uint32_t grid, DeviceSceneView scene,
-                                  ClosureQueues::View queues, uint32_t depth, uint32_t sampleIdx,
-                                  float indirectClamp, ShadowRayQueue::View shadowQ,
-                                  FilmBuffer::View film, cudaStream_t stream);
+void LaunchEvalSpecialClosuresNee(bool spectral, uint32_t grid, const DeviceSceneView& scene,
+                                  ClosureQueue::View specialQ, const SpecialClosureViews* dViews,
+                                  uint32_t depth, uint32_t sampleIdx, float indirectClamp,
+                                  cudaStream_t stream);
 
-void LaunchSampleSpecialClosuresBounce(bool spectral, uint32_t grid, DeviceSceneView scene,
-                                       ClosureQueues::View queues, uint32_t depth,
+void LaunchSampleSpecialClosuresBounce(bool spectral, uint32_t grid, const DeviceSceneView& scene,
+                                       ClosureQueue::View specialQ,
+                                       const SpecialClosureViews* dViews, uint32_t depth,
                                        uint32_t sampleIdx, int maxDepth, int rrStartDepth,
-                                       RayQueue::View nextRays, SssRayQueue::View sssRaysOut,
-                                       FilmBuffer::View film, cudaStream_t stream);
+                                       SssRayQueue::View sssRaysOut, cudaStream_t stream);
 
-void LaunchStepSubsurface(uint32_t grid, DeviceSceneView scene, SubsurfaceWalkQueue::View walkQ,
-                          uint32_t depth, uint32_t sssStep, uint32_t sampleIdx, int rrStartDepth,
-                          float indirectClamp, SssRayQueue::View nextSssRays,
-                          RayQueue::View nextRays, ShadowRayQueue::View shadowQ, uint32_t filmWidth,
-                          uint32_t samplerCfg, uint32_t bounceCtrl, const GpuPassFilmView* passFilm,
+void LaunchStepSubsurface(uint32_t grid, const DeviceSceneView* dScene,
+                          SubsurfaceWalkQueue::View walkQ, uint32_t depth, uint32_t sssStep,
+                          uint32_t sampleIdx, int rrStartDepth, float indirectClamp,
+                          SssRayQueue::View nextSssRays, RayQueue::View nextRays,
+                          ShadowRayQueue::View shadowQ, uint32_t filmWidth, uint32_t samplerCfg,
+                          uint32_t bounceCtrl, const GpuPassFilmView* passFilm,
                           cudaStream_t stream);
 
 // ---------------------------------------------------------------------------
@@ -165,7 +157,7 @@ void LaunchCopyGBufferTile(RenderTile tile, uint32_t width, PrimaryGBuffer::View
 void LaunchCopyGiReservoirTile(RenderTile tile, uint32_t width, GiReservoirBuffer::View src,
                                GiReservoirBuffer::View dst, cudaStream_t stream);
 
-void LaunchReSTIRInitialCandidates(uint32_t grid, DeviceSceneView scene,
+void LaunchReSTIRInitialCandidates(uint32_t grid, const DeviceSceneView* dScene,
                                    PrimaryGBuffer::View restirGb, uint32_t pixelCount,
                                    uint32_t sampleIdx, uint32_t numCandidates,
                                    DiReservoirBuffer::View resOut, ShadowRayQueue::View shadowQ,
@@ -176,7 +168,7 @@ void LaunchReSTIRApplyInitialVis(uint32_t grid, PrimaryGBuffer::View restirGb,
                                  const uint8_t* occluded, uint32_t* shadowCount,
                                  uint32_t* shadowCursor, cudaStream_t stream);
 
-void LaunchReSTIRTemporalPrep(uint32_t grid, DeviceSceneView scene, const GpuCamera& curCam,
+void LaunchReSTIRTemporalPrep(uint32_t grid, const DeviceSceneView* dScene, const GpuCamera& curCam,
                               const GpuCamera& prevCam, uint32_t width, uint32_t height,
                               PrimaryGBuffer::View curGb, PrimaryGBuffer::View prevGb,
                               const float* linearMotion, const float* motionX, const float* motionY,
@@ -185,7 +177,7 @@ void LaunchReSTIRTemporalPrep(uint32_t grid, DeviceSceneView scene, const GpuCam
                               uint32_t* visMaskOut, ShadowRayQueue::View shadowQ,
                               cudaStream_t stream);
 
-void LaunchReSTIRTemporalCombine(uint32_t grid, DeviceSceneView scene, uint32_t pixelCount,
+void LaunchReSTIRTemporalCombine(uint32_t grid, const DeviceSceneView* dScene, uint32_t pixelCount,
                                  uint32_t sampleIdx, PrimaryGBuffer::View curGb,
                                  PrimaryGBuffer::View prevGb, DiReservoirBuffer::View curRes,
                                  DiReservoirBuffer::View prevRes, DiReservoirBuffer::View outRes,
@@ -193,24 +185,24 @@ void LaunchReSTIRTemporalCombine(uint32_t grid, DeviceSceneView scene, uint32_t 
                                  const uint8_t* occluded, uint32_t* shadowCount,
                                  uint32_t* shadowCursor, cudaStream_t stream);
 
-void LaunchReSTIRSpatialPrep(uint32_t grid, DeviceSceneView scene, const GpuCamera& curCam,
+void LaunchReSTIRSpatialPrep(uint32_t grid, const DeviceSceneView* dScene, const GpuCamera& curCam,
                              uint32_t width, uint32_t height, uint32_t sampleIdx, uint32_t passIdx,
                              uint32_t spatialK, PrimaryGBuffer::View gb,
                              DiReservoirBuffer::View inRes, uint32_t* neighborPixOut,
                              uint32_t* visMaskOut, ShadowRayQueue::View shadowQ,
                              cudaStream_t stream);
 
-void LaunchReSTIRSpatialCombine(uint32_t grid, DeviceSceneView scene, uint32_t pixelCount,
+void LaunchReSTIRSpatialCombine(uint32_t grid, const DeviceSceneView* dScene, uint32_t pixelCount,
                                 uint32_t sampleIdx, uint32_t passIdx, uint32_t spatialK,
                                 PrimaryGBuffer::View gb, DiReservoirBuffer::View inRes,
                                 DiReservoirBuffer::View outRes, const uint32_t* neighborPix,
                                 const uint32_t* visMask, const uint8_t* occluded,
                                 uint32_t* shadowCount, uint32_t* shadowCursor, cudaStream_t stream);
 
-void LaunchReSTIRSpatialResolveAndShade(uint32_t grid, DeviceSceneView scene, uint32_t pixelCount,
-                                        uint32_t sampleIdx, PrimaryGBuffer::View gb,
-                                        DiReservoirBuffer::View finalRes, FilmBuffer::View film,
-                                        cudaStream_t stream);
+void LaunchReSTIRSpatialResolveAndShade(uint32_t grid, const DeviceSceneView* dScene,
+                                        uint32_t pixelCount, uint32_t sampleIdx,
+                                        PrimaryGBuffer::View gb, DiReservoirBuffer::View finalRes,
+                                        FilmBuffer::View film, cudaStream_t stream);
 
 void LaunchUpdateAdaptiveVariance(FilmBuffer::View film, RenderTile tile, uint32_t minSpp,
                                   float threshold, cudaStream_t stream);
@@ -218,16 +210,16 @@ void LaunchUpdateAdaptiveVariance(FilmBuffer::View film, RenderTile tile, uint32
 void LaunchSnapshotFilmForGi(FilmBuffer::View film, GiSnapshotBuffer::View snap, RenderTile tile,
                              uint32_t frameWidth, cudaStream_t stream);
 
-void LaunchCaptureRestirGiSecondary(uint32_t grid, DeviceSceneView scene,
+void LaunchCaptureRestirGiSecondary(uint32_t grid, const DeviceSceneView* dScene,
                                     MaterialEvalQueue::View matQ, GiReservoirBuffer::View giCur,
                                     bool hasMedia, bool specularRoughCheck, cudaStream_t stream);
 
-void LaunchHarvestRestirGiSample(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
-                                 FilmBuffer::View film, PrimaryGBuffer::View curGb,
-                                 GiSnapshotBuffer::View snap, GiReservoirBuffer::View giCur,
-                                 cudaStream_t stream);
+void LaunchHarvestRestirGiSample(const DeviceSceneView* dScene, RenderTile tile,
+                                 uint32_t frameWidth, FilmBuffer::View film,
+                                 PrimaryGBuffer::View curGb, GiSnapshotBuffer::View snap,
+                                 GiReservoirBuffer::View giCur, cudaStream_t stream);
 
-void LaunchRestirGiTemporalPrep(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
+void LaunchRestirGiTemporalPrep(const DeviceSceneView* dScene, RenderTile tile, uint32_t frameWidth,
                                 uint32_t frameHeight, const GpuCamera& curCam,
                                 const GpuCamera& prevCam, PrimaryGBuffer::View curGb,
                                 PrimaryGBuffer::View prevGb, const float* linearMotion,
@@ -237,30 +229,31 @@ void LaunchRestirGiTemporalPrep(DeviceSceneView scene, RenderTile tile, uint32_t
                                 uint32_t* visMaskOut, ShadowRayQueue::View shadowQ,
                                 cudaStream_t stream);
 
-void LaunchRestirGiTemporalCombine(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
-                                   uint32_t sampleIdx, PrimaryGBuffer::View curGb,
-                                   PrimaryGBuffer::View prevGb, GiReservoirBuffer::View curRes,
-                                   GiReservoirBuffer::View prevRes, GiReservoirBuffer::View outRes,
-                                   const uint32_t* neighborPix, const uint32_t* visMask,
-                                   const uint8_t* occluded, uint32_t* shadowCount,
-                                   uint32_t* shadowCursor, cudaStream_t stream);
+void LaunchRestirGiTemporalCombine(const DeviceSceneView* dScene, RenderTile tile,
+                                   uint32_t frameWidth, uint32_t sampleIdx,
+                                   PrimaryGBuffer::View curGb, PrimaryGBuffer::View prevGb,
+                                   GiReservoirBuffer::View curRes, GiReservoirBuffer::View prevRes,
+                                   GiReservoirBuffer::View outRes, const uint32_t* neighborPix,
+                                   const uint32_t* visMask, const uint8_t* occluded,
+                                   uint32_t* shadowCount, uint32_t* shadowCursor,
+                                   cudaStream_t stream);
 
-void LaunchRestirGiSpatialPrep(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
+void LaunchRestirGiSpatialPrep(const DeviceSceneView* dScene, RenderTile tile, uint32_t frameWidth,
                                uint32_t frameHeight, uint32_t sampleIdx, uint32_t passIdx,
                                uint32_t spatialK, PrimaryGBuffer::View gb,
                                GiReservoirBuffer::View inRes, uint32_t* neighborPixOut,
                                uint32_t* visMaskOut, ShadowRayQueue::View shadowQ,
                                cudaStream_t stream);
 
-void LaunchRestirGiSpatialCombine(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
-                                  uint32_t sampleIdx, uint32_t passIdx, uint32_t spatialK,
-                                  PrimaryGBuffer::View gb, GiReservoirBuffer::View inRes,
-                                  GiReservoirBuffer::View outRes, const uint32_t* neighborPix,
-                                  const uint32_t* visMask, const uint8_t* occluded,
-                                  uint32_t* shadowCount, uint32_t* shadowCursor,
-                                  cudaStream_t stream);
+void LaunchRestirGiSpatialCombine(const DeviceSceneView* dScene, RenderTile tile,
+                                  uint32_t frameWidth, uint32_t sampleIdx, uint32_t passIdx,
+                                  uint32_t spatialK, PrimaryGBuffer::View gb,
+                                  GiReservoirBuffer::View inRes, GiReservoirBuffer::View outRes,
+                                  const uint32_t* neighborPix, const uint32_t* visMask,
+                                  const uint8_t* occluded, uint32_t* shadowCount,
+                                  uint32_t* shadowCursor, cudaStream_t stream);
 
-void LaunchRestirGiApply(DeviceSceneView scene, RenderTile tile, uint32_t frameWidth,
+void LaunchRestirGiApply(const DeviceSceneView* dScene, RenderTile tile, uint32_t frameWidth,
                          uint32_t sampleIdx, float indirectClamp, PrimaryGBuffer::View gb,
                          GiReservoirBuffer::View finalRes, FilmBuffer::View film,
                          cudaStream_t stream);
@@ -284,17 +277,24 @@ void LaunchInitSppmPixelState(SppmPixelStateBuffer::View state, uint32_t pixelCo
 void LaunchPrepareSppmIteration(SppmVisiblePointBuffer::View vp, SppmPixelStateBuffer::View state,
                                 RenderTile tile, uint32_t frameWidth, cudaStream_t stream);
 
-void LaunchEvalSppmStandardEyePass(bool spectral, uint32_t grid, DeviceSceneView scene,
-                                   ClosureQueue::View q, uint32_t depth, uint32_t iterIdx,
-                                   int maxDepth, float glossyThreshold, RayQueue::View nextRays,
-                                   ShadowRayQueue::View shadowQ, FilmBuffer::View eyeFilm,
-                                   SppmVisiblePointBuffer::View vp, cudaStream_t stream);
+struct SppmEyePassViews {
+    DeviceSceneView scene;
+    ClosureQueues::View queues;
+    RayQueue::View nextRays;
+    ShadowRayQueue::View shadowQ;
+    FilmBuffer::View eyeFilm;
+    SppmVisiblePointBuffer::View vp;
 
-void LaunchEvalSppmSpecialEyePass(bool spectral, uint32_t grid, DeviceSceneView scene,
-                                  ClosureQueues::View queues, uint32_t depth, uint32_t iterIdx,
-                                  int maxDepth, RayQueue::View nextRays,
-                                  ShadowRayQueue::View shadowQ, FilmBuffer::View eyeFilm,
-                                  SppmVisiblePointBuffer::View vp, cudaStream_t stream);
+    bool operator==(const SppmEyePassViews&) const = default;
+};
+
+void LaunchEvalSppmStandardEyePass(bool spectral, uint32_t grid, const SppmEyePassViews* dViews,
+                                   uint32_t depth, uint32_t iterIdx, int maxDepth,
+                                   float glossyThreshold, cudaStream_t stream);
+
+void LaunchEvalSppmSpecialEyePass(bool spectral, uint32_t grid, const SppmEyePassViews* dViews,
+                                  uint32_t depth, uint32_t iterIdx, int maxDepth,
+                                  cudaStream_t stream);
 
 void LaunchBuildSppmHashGrid(SppmVisiblePointBuffer::View vp, SppmPixelStateBuffer::View state,
                              SppmHashGridBuffer::View grid, RenderTile tile, uint32_t frameWidth,
@@ -312,7 +312,7 @@ void LaunchTraceSppmPhotonsCWBVH(bool twoLevel, uint32_t grid, DeviceSceneView s
                                  uint32_t* gOverflowMaskTMin, uint32_t* gOverflowCount,
                                  cudaStream_t stream);
 
-void LaunchShadeSppmPhotonsAndSplat(bool twoLevel, uint32_t grid, DeviceSceneView scene,
+void LaunchShadeSppmPhotonsAndSplat(bool twoLevel, uint32_t grid, const DeviceSceneView* dScene,
                                     SppmPhotonQueue::View photonsIn, const SppmPhotonHit* hits,
                                     SppmVisiblePointBuffer::View vp,
                                     SppmPixelStateBuffer::View state,

@@ -1001,7 +1001,8 @@ PBRT_HD_NOINLINE PunctualSampleResult SampleAnalyticAreaLightDist(
     return res;
 }
 
-PBRT_HD uint32_t SampleDirectionalIndex(const float* directionalCdf, uint32_t count, float u) {
+PBRT_HD_NOINLINE uint32_t SampleDirectionalIndex(const float* directionalCdf, uint32_t count,
+                                                 float u) {
     if (directionalCdf == nullptr || count <= 1u) return 0u;
     uint32_t lo = 0u;
     uint32_t hi = count - 1u;

@@ -591,7 +591,7 @@ __global__ __launch_bounds__(128, 4) void CollapseCWBVH8LevelKernel(
         atomicAdd(leafSlotCounter, leafSlotCount);
     }
 
-    CWBVHNode node{};
+    CWBVHNode& node = outNodes[cwbvhIdx];
     SetCWBVHNodeHeaderBounds(node, Point3f(nodeMin.x, nodeMin.y, nodeMin.z),
                              Point3f(nodeMax.x, nodeMax.y, nodeMax.z));
     node.imask = imask;
@@ -601,7 +601,7 @@ __global__ __launch_bounds__(128, 4) void CollapseCWBVH8LevelKernel(
     uint32_t nextInt = 0u;
     uint32_t primOff = 0u;
 
-#pragma unroll
+#pragma unroll 1
     for (int s = 0; s < 8; ++s) {
         int c = slotToCh[s];
         if (c < 0) {
@@ -655,8 +655,6 @@ __global__ __launch_bounds__(128, 4) void CollapseCWBVH8LevelKernel(
             ++nextInt;
         }
     }
-
-    outNodes[cwbvhIdx] = node;
 }
 
 } // namespace kernels
