@@ -1,0 +1,10 @@
+id: tests-no-vacuous-assert
+language: cpp
+severity: error
+files:
+  - "tests/**/*.cpp"
+message: "Vacuous TEST_ASSERT(true/1, ...) is forbidden; assert observable behavior."
+rule:
+  any:
+    - pattern: TEST_ASSERT(true, $MSG)
+    - pattern: TEST_ASSERT(1, $MSG)

@@ -1,0 +1,8 @@
+id: src-no-std-function-in-cuh
+language: cpp
+severity: error
+files:
+  - "src/**/*.cuh"
+message: "std::function is forbidden inside CUDA headers (src/**/*.cuh)."
+rule:
+  pattern: std::function<$T>

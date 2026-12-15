@@ -1,0 +1,15 @@
+id: tests-no-local-render-out
+language: cpp
+severity: error
+files:
+  - "tests/**/*.cpp"
+message: "Reuse RenderResourceLinear(WavefrontIntegrator&, ...) and GpuRenderExtras in tests/test_gpu_helpers.hpp instead of defining a local RenderOut struct."
+rule:
+  kind: struct_specifier
+  all:
+    - has:
+        field: name
+        regex: "^RenderOut$"
+    - has:
+        kind: field_declaration_list
+

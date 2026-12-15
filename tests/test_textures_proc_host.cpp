@@ -2154,8 +2154,8 @@ bool TestP32ProceduralGraphHost() {
         TEST_ASSERT(BakeSceneTriangleAoEmbree(mirAoSd, 2.0f, &mirTriAo, &mirInstOff) &&
                         mirTriAo.size() == 12u,
                     "BakeSceneTriangleAoEmbree failed on mirrored instance cube");
-        for (uint32_t triAo : mirTriAo) {
-            TEST_ASSERT(unpackMid(triAo) > 0.5f,
+        for (uint32_t packedAo : mirTriAo) {
+            TEST_ASSERT(unpackMid(packedAo) > 0.5f,
                         "Mirrored negative-det instance Embree AO flipped inward");
         }
     }

@@ -34,3 +34,7 @@ __pycache__/
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+# Serena cache/logs (keep .serena/project.yml tracked)
+.serena/cache/
+.serena/logs/

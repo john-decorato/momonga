@@ -1,0 +1,15 @@
+id: tests-no-local-mask-metrics
+language: cpp
+severity: error
+files:
+  - "tests/**/*.cpp"
+message: "Reuse ObjectMaskMetrics and MeasureObjectMask in tests/test_gpu_helpers.hpp instead of defining a local MaskMetrics struct."
+rule:
+  kind: struct_specifier
+  all:
+    - has:
+        field: name
+        regex: "^MaskMetrics$"
+    - has:
+        kind: field_declaration_list
+
