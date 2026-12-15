@@ -1255,6 +1255,83 @@ def check_canonical_helpers(index: SourceIndex) -> list[str]:
     return errors
 
 
+QMC_CALL_RE = re.compile(
+    r"\b(SampleQmc[12]D|SobolSample[12]D|ZSobolSample[12]D)\s*\("
+)
+RAW_QMC_FORMULA_RE = re.compile(
+    r"\b(?:basePair|qmcBase)\s*=\s*(?:\d+u?\s*\+\s*depth\s*\*\s*\d+u?|depth\s*\*\s*\d+u?)"
+)
+
+
+def _split_top_level_args(args_str: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(args_str):
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(args_str[start:idx].strip())
+            start = idx + 1
+    tail = args_str[start:].strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def check_qmc_dim_layout(index: SourceIndex) -> list[str]:
+    """Enforce typed QmcDim1D/QmcDim2D layout helpers in src/gpu/ to prevent QMC dim/pair collisions."""
+    errors: list[str] = []
+    for entry in index.src_files:
+        if not entry.rel.startswith("src/gpu/") or entry.ext not in CUDA_EXTS:
+            continue
+        code = entry.code
+        n = len(code)
+        line_starts = entry.line_starts
+        for ln, line_code, raw in entry.lines:
+            if "// gpu-lint: allow-raw-qmc-dim" in raw:
+                continue
+            if RAW_QMC_FORMULA_RE.search(line_code):
+                errors.append(
+                    f"{entry.rel}:{ln}: raw bounce/SSS QMC basePair formula is forbidden; "
+                    "use QmcBounce(depth) / QmcEquiangular(depth) / QmcSss(depth, sssStep) "
+                    "from src/sampling/sampler.cuh"
+                )
+        for m in QMC_CALL_RE.finditer(code):
+            fn_name = m.group(1)
+            open_idx = m.end() - 1
+            depth = 1
+            j = open_idx + 1
+            while j < n and depth > 0:
+                ch = code[j]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                j += 1
+            if depth != 0:
+                continue
+            args = _split_top_level_args(code[open_idx + 1 : j - 1])
+            if len(args) < 2:
+                continue
+            dim_arg = args[1]
+            ln = bisect.bisect_right(line_starts, open_idx)
+            raw_line = entry.lines[ln - 1][2] if 1 <= ln <= len(entry.lines) else ""
+            if "// gpu-lint: allow-raw-qmc-dim" in raw_line:
+                continue
+            is_raw_lit = bool(re.fullmatch(r"\d+[uUlL]*", dim_arg))
+            has_raw_arith = bool(re.search(r"[+\-*/]", dim_arg))
+            if is_raw_lit or has_raw_arith:
+                errors.append(
+                    f"{entry.rel}:{ln}: raw QMC dimension expression '{dim_arg}' in {fn_name}(...); "
+                    "use QmcPrimaryDims / QmcBounce / QmcEquiangular / QmcSss / QmcSmsDims / "
+                    "QmcRestirDims from src/sampling/sampler.cuh"
+                )
+    return errors
+
+
 def check_shadow_ray_sidecar_writes(index: SourceIndex) -> list[str]:
     """Ensure every direct PushShadowRaySlot() caller outside wavefront_common.cuh writes both shadowLinkMask and shadowPassTag."""
     errors: list[str] = []
@@ -1952,6 +2029,7 @@ def main() -> int:
         all_errors.extend(check_material_sidecar_encapsulation(source_index))
         all_errors.extend(check_gpu_struct_zero_padding(source_index))
         all_errors.extend(check_canonical_helpers(source_index))
+        all_errors.extend(check_qmc_dim_layout(source_index))
         all_errors.extend(check_shadow_ray_sidecar_writes(source_index))
         all_errors.extend(check_no_unconditional_tile_sync(source_index))
         all_errors.extend(check_optix_cwbvh_parity_guards(source_index))

@@ -307,7 +307,7 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
 
     uint32_t seed = HashCombine(pix, 0x9E3779B9u);
     uint32_t sampleKey = ComputeSampleKey(pix, cam.width, sampleIdx, film.samplerCfg);
-    Vec2f jitter = SampleQmc2D(sampleKey, 0u, seed, film.samplerCfg);
+    Vec2f jitter = SampleQmc2D(sampleKey, QmcPrimaryDims::kJitter, seed, film.samplerCfg);
     FilterSample fs =
         SamplePixelFilterWeighted(pixelFilter, filterRadius, filterSigma, filterB, filterC, jitter);
     if (film.curFilterWeight != nullptr) film.curFilterWeight[pix] = fs.weight;
@@ -321,7 +321,8 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
 
     float rayTime = cam.shutterOpen;
     if (cam.shutterClose > cam.shutterOpen) {
-        float uTime = SampleQmc1D(sampleKey, 4u, HashCombine(seed, 0xA24BAED4u), film.samplerCfg);
+        float uTime = SampleQmc1D(sampleKey, QmcPrimaryDims::kTime, HashCombine(seed, 0xA24BAED4u),
+                                  film.samplerCfg);
         rayTime = Lerp(uTime, cam.shutterOpen, cam.shutterClose);
     }
     EvalCameraPose pose = ResolveCameraPose(cam, camRes, rayTime);
@@ -338,13 +339,15 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     float heroLambda = 0.0f;
     bool lensDispersed = false;
     if (enableSpectral) {
-        float uLambda = SampleQmc1D(sampleKey, 5u, HashCombine(seed, 0xD1B54A35u), film.samplerCfg);
+        float uLambda = SampleQmc1D(sampleKey, QmcPrimaryDims::kLambda,
+                                    HashCombine(seed, 0xD1B54A35u), film.samplerCfg);
         heroLambda = SampleVisibleWavelength(uLambda);
     }
 
     if (camType == CameraType::kRealistic || cam.lensPresetId > 0u) {
         if (camRes == nullptr) return;
-        Vec2f uLens = SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), film.samplerCfg);
+        Vec2f uLens = SampleQmc2D(sampleKey, QmcPrimaryDims::kLens, HashCombine(seed, 0x517CC1B7u),
+                                  film.samplerCfg);
         float filmXMm = -(sx + cam.shiftX) * cam.filmScaleMm;
         float filmYMm = -(sy + cam.shiftY) * cam.filmScaleMm;
         RealisticRaySample rs = GenerateRealisticCameraRay(
@@ -357,10 +360,10 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
         camWeight = rs.weight;
         lensDispersed = rs.dispersed;
     } else if (camType != CameraType::kPerspective) {
-        Vec2f uLens =
-            (camType == CameraType::kOrthographic && cam.lensRadius > 0.0f)
-                ? SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), film.samplerCfg)
-                : Vec2f(0.5f, 0.5f);
+        Vec2f uLens = (camType == CameraType::kOrthographic && cam.lensRadius > 0.0f)
+                          ? SampleQmc2D(sampleKey, QmcPrimaryDims::kLens,
+                                        HashCombine(seed, 0x517CC1B7u), film.samplerCfg)
+                          : Vec2f(0.5f, 0.5f);
         float aspect = static_cast<float>(cam.width) / fmaxf(1.0f, static_cast<float>(cam.height));
         GeneratedCamRay r = GenerateSpecialCameraRayDev(
             camType, aspect, cam.fisheyeFovRad, cam.interocularDist, cam.lensRadius,
@@ -373,10 +376,10 @@ __global__ __launch_bounds__(128, 6) void GenerateCameraRaysKernel(
     } else if (cam.lensRadius > 0.0f || cam.vignetteStrength > 0.0f || cam.shiftX != 0.0f ||
                cam.shiftY != 0.0f || cam.tiltXRad != 0.0f || cam.tiltYRad != 0.0f ||
                cam.radialK1 != 0.0f || cam.radialK2 != 0.0f || cam.catsEyeStrength > 0.0f) {
-        Vec2f uLens =
-            (cam.lensRadius > 0.0f)
-                ? SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), film.samplerCfg)
-                : Vec2f(0.5f, 0.5f);
+        Vec2f uLens = (cam.lensRadius > 0.0f)
+                          ? SampleQmc2D(sampleKey, QmcPrimaryDims::kLens,
+                                        HashCombine(seed, 0x517CC1B7u), film.samplerCfg)
+                          : Vec2f(0.5f, 0.5f);
         GeneratedCamRay r = GeneratePerspectiveOpticalRayDev(
             cam.tanHalfFov, cam.shiftX, cam.shiftY, cam.tiltXRad, cam.tiltYRad, cam.radialK1,
             cam.radialK2, cam.catsEyeStrength, cam.vignetteStrength, cam.lensRadius,
@@ -489,7 +492,7 @@ __global__ __launch_bounds__(128, 4) void GenerateCameraRayDiffsKernel(
     uint32_t y = pix / cam.width;
     uint32_t seed = HashCombine(pix, 0x9E3779B9u);
     uint32_t sampleKey = ComputeSampleKey(pix, cam.width, sampleIdx, samplerCfg);
-    Vec2f jitter = SampleQmc2D(sampleKey, 0u, seed, samplerCfg);
+    Vec2f jitter = SampleQmc2D(sampleKey, QmcPrimaryDims::kJitter, seed, samplerCfg);
     FilterSample fs =
         SamplePixelFilterWeighted(pixelFilter, filterRadius, filterSigma, filterB, filterC, jitter);
 
@@ -518,7 +521,8 @@ __global__ __launch_bounds__(128, 4) void GenerateCameraRayDiffsKernel(
     auto camType = static_cast<CameraType>(cam.type);
 
     if (camType == CameraType::kRealistic || cam.lensPresetId > 0u) {
-        Vec2f uLens = SampleQmc2D(sampleKey, 1u, HashCombine(seed, 0x517CC1B7u), samplerCfg);
+        Vec2f uLens = SampleQmc2D(sampleKey, QmcPrimaryDims::kLens, HashCombine(seed, 0x517CC1B7u),
+                                  samplerCfg);
         float heroLambda = (rays.heroLambda != nullptr) ? fabsf(rays.heroLambda[raySlot]) : 0.0f;
         float filmXMm = -(sx + cam.shiftX) * cam.filmScaleMm;
         float filmYMm = -(sy + cam.shiftY) * cam.filmScaleMm;
@@ -2399,7 +2403,7 @@ EvalEquiangularMediaNEE(const DeviceSceneView& scene, const Ray& ray, int32_t st
     uint32_t numCh = 3u;
     ComputeMillerChannelProbs(origBeta4, heroLambda, &chanProbs, &numCh);
     uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
-    uint32_t basePair = 6u + depth * 8u;
+    QmcEquiangularDims eqQmc = QmcEquiangular(depth);
     Vec3f wo = -ray.d;
     bool isPrimaryScatter = (surfDepth == 0u && volDepth == 0u);
     uint32_t shadowFlags =
@@ -2423,10 +2427,10 @@ EvalEquiangularMediaNEE(const DeviceSceneView& scene, const Ray& ray, int32_t st
         if (MaxComponent4(sS4) <= 1e-7f) continue;
 
         uint32_t mSeed = HashCombine(seed, m * 0x517CC1B7u + 0x2C1B3C6Du);
-        float uPick = SampleQmc1D(sampleKey, basePair * 2u + 0u, mSeed, samplerCfg);
-        Vec2f uPos = SampleQmc2D(sampleKey, basePair + 1u, mSeed, samplerCfg);
+        float uPick = SampleQmc1D(sampleKey, eqQmc.LightPick(), mSeed, samplerCfg);
+        Vec2f uPos = SampleQmc2D(sampleKey, eqQmc.LightPos(), mSeed, samplerCfg);
         float uEq =
-            SampleQmc1D(sampleKey, basePair * 2u + 3u, HashCombine(mSeed, 0x94D049BBu), samplerCfg);
+            SampleQmc1D(sampleKey, eqQmc.Distance(), HashCombine(mSeed, 0x94D049BBu), samplerCfg);
 
         // Traverse LightBVH by pure node power so eqPmf == leaf.power / root.power
         uint32_t nodeIdx = 0u;
@@ -2659,11 +2663,11 @@ PBRT_D_NOINLINE void SampleVolumeLightNonBvhNEE(const DeviceSceneView& scene, co
 
 PBRT_D_NOINLINE void ShadeVolumeScatterNeeStep(
     const DeviceSceneView& scene, const VolumeScatterQueue::View& vq, uint32_t i, float4 beta4,
-    float heroLambda, uint32_t pix, uint32_t depthState, uint32_t sampleKey, uint32_t basePair,
+    float heroLambda, uint32_t pix, uint32_t depthState, uint32_t sampleKey, QmcBounceDims qmc,
     uint32_t seed, uint32_t samplerCfg, float indirectClamp, bool enableEquiangular,
     const ShadowRayQueue::View& shadowQ, const GpuPassFilmView* passFilm = nullptr) {
-    Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, samplerCfg);
-    float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, samplerCfg);
+    Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, samplerCfg);
+    float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, samplerCfg);
     Point3f pScatter(vq.px[i], vq.py[i], vq.pz[i]);
     float rayTime = vq.rayTime[i];
 
@@ -2724,12 +2728,11 @@ PBRT_D_NOINLINE void ShadeVolumeScatterNeeStep(
 
 PBRT_D_NOINLINE void ShadeVolumeScatterBounceStep(
     const DeviceSceneView& scene, const VolumeScatterQueue::View& vq, uint32_t i, float4 beta4,
-    float heroLambda, uint32_t pix, uint32_t depthState, uint32_t sampleKey, uint32_t basePair,
+    float heroLambda, uint32_t pix, uint32_t depthState, uint32_t sampleKey, QmcBounceDims qmc,
     uint32_t seed, uint32_t samplerCfg, int rrStartDepth, const RayQueue::View& nextRays,
     const GpuPassFilmView* passFilm = nullptr) {
     uint32_t volDepth = UnpackVolDepth(depthState);
-    Vec2f uPhase =
-        SampleQmc2D(sampleKey, basePair + 2u, HashCombine(seed, 0x94D049BBu), samplerCfg);
+    Vec2f uPhase = SampleQmc2D(sampleKey, qmc.Bsdf(), HashCombine(seed, 0x94D049BBu), samplerCfg);
     uint32_t medIdx = vq.mediumIdx[i];
     float gLocal = vq.gLocal[i];
     PhaseParams phaseP{};
@@ -2748,7 +2751,7 @@ PBRT_D_NOINLINE void ShadeVolumeScatterBounceStep(
     if (static_cast<int>(volDepth) + 1 >= rrStartDepth) {
         float qRR = Clamp(MaxComponent4(newBeta4), 0.05f, 0.95f);
         float uRR =
-            SampleQmc1D(sampleKey, basePair * 2u + 6u, HashCombine(seed, 0xBF58476Du), samplerCfg);
+            SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0xBF58476Du), samplerCfg);
         if (uRR > qRR) return;
         newBeta4 = Scale4(newBeta4, 1.0f / qRR);
     }
@@ -2798,20 +2801,20 @@ __global__ __launch_bounds__(128, 4) void ShadeVolumeScatterKernel(
         uint32_t depthState = vq.rayDepthState[i];
         uint32_t seed = HashCombine(pix, HashCombine(sampleIdx * 0x9E3779B9u + depth, 0x85EBCA6Bu));
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
 
         // 1. Volume NEE with Phase MIS + Free-Flight vs Equiangular MIS
         if (SceneHasAnyLight(scene)) {
             ShadeVolumeScatterNeeStep(scene, vq, i, beta4, heroLambda, pix, depthState, sampleKey,
-                                      basePair, seed, samplerCfg, indirectClamp, enableEquiangular,
+                                      qmc, seed, samplerCfg, indirectClamp, enableEquiangular,
                                       shadowQ, film.passFilm);
         }
 
         // 2. Phase function bounce controlled by dedicated volumeMaxDepth (independent of maxDepth)
         if (static_cast<int>(UnpackVolDepth(depthState)) + 1 < volumeMaxDepth) {
             ShadeVolumeScatterBounceStep(scene, vq, i, beta4, heroLambda, pix, depthState,
-                                         sampleKey, basePair, seed, samplerCfg, rrStartDepth,
-                                         nextRays, film.passFilm);
+                                         sampleKey, qmc, seed, samplerCfg, rrStartDepth, nextRays,
+                                         film.passFilm);
         }
     }
 }

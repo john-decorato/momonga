@@ -395,7 +395,7 @@ inline
     if (!hasBvh && !hasDir) return false;
 
     // 1. Area-importance sample a smooth specular primitive via CDF binary search
-    float uSpec = SobolSample1D(sampleIdx, 19u, HashCombine(seed, 0xD15EA5E5u));
+    float uSpec = SobolSample1D(sampleIdx, QmcSmsDims::kSpecPrim, HashCombine(seed, 0xD15EA5E5u));
     uint32_t lo = 0u;
     uint32_t hi = scene.specularPrimCount - 1u;
     while (lo < hi) {
@@ -461,7 +461,8 @@ inline
     bool forceReflection = !isGlass;
     float branchWeight = 1.0f;
     if (isGlass) {
-        float uMode = SobolSample1D(sampleIdx, 22u, HashCombine(seed, 0x9E3779B9u));
+        float uMode =
+            SobolSample1D(sampleIdx, QmcSmsDims::kGlassMode, HashCombine(seed, 0x9E3779B9u));
         forceReflection = (uMode < 0.5f);
         branchWeight = 2.0f;
     }
@@ -473,7 +474,8 @@ inline
     float pSelDir = hasDir ? (scene.probDirectional / pSum) : 0.0f;
     bool useDir = false;
     if (hasBvh && hasDir) {
-        float uCat = SobolSample1D(sampleIdx, 23u, HashCombine(seed, 0xA24BAED4u));
+        float uCat =
+            SobolSample1D(sampleIdx, QmcSmsDims::kLightCategory, HashCombine(seed, 0xA24BAED4u));
         useDir = (uCat >= pSelBvh);
     } else {
         useDir = hasDir;
@@ -494,7 +496,7 @@ inline
     bool analyticDoubleSided = false;
 
     if (useDir) {
-        float uP = SobolSample1D(sampleIdx, 20u, seed);
+        float uP = SobolSample1D(sampleIdx, QmcSmsDims::kDirLightPick, seed);
         uint32_t loDir = SampleDirectionalIndex(scene.directionalCdf, scene.directionalCount, uP);
         uint32_t pIdx = scene.directionalIndices[loDir];
         float dirPmf = scene.directionalPmf[loDir];
@@ -509,8 +511,8 @@ inline
         lightSpdId = pl.spdId;
         lightInvPdf = 1.0f / fmaxf(1e-10f, pSelDir * dirPmf);
     } else {
-        Vec2f uL = SobolSample2D(sampleIdx, 11u, seed);
-        float uPick = SobolSample1D(sampleIdx, 21u, seed);
+        Vec2f uL = SobolSample2D(sampleIdx, QmcSmsDims::kLightPos, seed);
+        float uPick = SobolSample1D(sampleIdx, QmcSmsDims::kBvhLightPick, seed);
         LightSampleResult ls = SampleLightBVH(
             scene.lightNodes, scene.lights, scene.punctualLights, scene.lightAliasEntries,
             scene.lightAliasDescs, scene.textures, scene.textureCount, scene.lightNodeCount,

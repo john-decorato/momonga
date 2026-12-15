@@ -515,10 +515,10 @@ __global__ __launch_bounds__(128, kAllowSpecial ? 2 : 3) void EvalSurfaceClosure
 
             if (static_cast<MaterialType>(scene.materials[matId].type) == MaterialType::kMix) {
                 uint32_t pix = q.pixelIdx[i];
-                uint32_t basePair = 4u + depth * 8u;
+                QmcBounceDims qmc = QmcBounce(depth);
                 uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
                 uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
-                matId = ResolveMixMaterialIdQmcDev(scene, q, i, matId, sampleKey, basePair, seed,
+                matId = ResolveMixMaterialIdQmcDev(scene, q, i, matId, sampleKey, qmc, seed,
                                                    samplerCfg);
             }
 

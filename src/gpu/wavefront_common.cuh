@@ -1331,11 +1331,11 @@ __device__ __forceinline__ uint32_t ResolveMixMaterialIdDev(const DeviceSceneVie
 
 __device__ __forceinline__ uint32_t ResolveMixMaterialIdQmcDev(
     const DeviceSceneView& scene, const MaterialEvalQueue::View& q, uint32_t i, uint32_t matId,
-    uint32_t sampleKey, uint32_t basePair, uint32_t seed, uint32_t samplerCfg) {
+    uint32_t sampleKey, QmcBounceDims qmc, uint32_t seed, uint32_t samplerCfg) {
     return ResolveMixMaterialIdDev(
         scene, matId, Vec2f(q.uvX[i], q.uvY[i]), [&]() { return LoadMaterialUvGrad(q, i); },
         [&](uint32_t mixDepth) {
-            return SampleQmc1D(sampleKey, basePair * 2u + 10u + mixDepth, seed, samplerCfg);
+            return SampleQmc1D(sampleKey, qmc.MixChoice(mixDepth), seed, samplerCfg);
         });
 }
 
@@ -1761,11 +1761,11 @@ PBRT_D void ShadePrimaryShadowCatcherClosureDev(const DeviceSceneView& scene,
 
     if (!SceneHasAnyLight(scene)) return;
 
-    uint32_t basePair = 4u + depth * 8u;
+    QmcBounceDims qmc = QmcBounce(depth);
     uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
     uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
-    Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
-    float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
+    Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
+    float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
     float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
     uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
 

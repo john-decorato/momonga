@@ -79,7 +79,7 @@ PBRT_D void UnpackSpatialVisMask(uint32_t meta, uint32_t* curVisMask, uint32_t* 
 }
 
 template <bool kClampToBounds>
-PBRT_D bool SampleSpatialDiskNeighbor(uint32_t qmcIdx, uint32_t dim, uint32_t hashSeed, uint32_t cx,
+PBRT_D bool SampleSpatialDiskNeighbor(uint32_t qmcIdx, QmcDim2D dim, uint32_t hashSeed, uint32_t cx,
                                       uint32_t cy, float radius, uint32_t minX, uint32_t maxX,
                                       uint32_t minY, uint32_t maxY, uint32_t frameWidth,
                                       uint32_t* outPix) {
@@ -112,12 +112,14 @@ struct RestirDiReusePolicy {
     static constexpr bool kClampDiskToBounds = true;
     static constexpr uint32_t kMaxTemporalM = kRestirMaxTemporalM;
     static constexpr uint32_t kMaxSpatialM = kRestirMaxTemporalM * 4u;
-    static constexpr uint32_t kTemporalSelDim = 29u;
+    static constexpr QmcDim1D kTemporalSelDim = QmcRestirDims::kDiTemporalSel;
     static constexpr uint32_t kTemporalSelSalt = 0x5BF03635u;
-    static constexpr uint32_t kSpatialDiskDim = 15u;
+    static constexpr QmcDim2D kSpatialDiskDim = QmcRestirDims::kDiSpatialDisk;
     static constexpr uint32_t kSpatialDiskMul = 0x9E3779B9u;
     static constexpr uint32_t kSpatialDiskAdd = 0x94D049BBu;
-    static constexpr uint32_t kSpatialSelDimBase = 32u;
+    PBRT_D static constexpr QmcDim1D SpatialSelDim(uint32_t k) {
+        return QmcRestirDims::DiSpatialSel(k);
+    }
     static constexpr uint32_t kSpatialSelMul = 0x9E3779B9u;
     static constexpr uint32_t kSpatialSelAdd = 0xD1B54A35u;
 
@@ -223,12 +225,14 @@ struct RestirGiReusePolicy {
     static constexpr bool kClampDiskToBounds = false;
     static constexpr uint32_t kMaxTemporalM = kRestirGiMaxM;
     static constexpr uint32_t kMaxSpatialM = kRestirGiMaxM;
-    static constexpr uint32_t kTemporalSelDim = 33u;
+    static constexpr QmcDim1D kTemporalSelDim = QmcRestirDims::kGiTemporalSel;
     static constexpr uint32_t kTemporalSelSalt = 0x85EBCA6Bu;
-    static constexpr uint32_t kSpatialDiskDim = 18u;
+    static constexpr QmcDim2D kSpatialDiskDim = QmcRestirDims::kGiSpatialDisk;
     static constexpr uint32_t kSpatialDiskMul = 0x9E3779B9u;
     static constexpr uint32_t kSpatialDiskAdd = 73u;
-    static constexpr uint32_t kSpatialSelDimBase = 40u;
+    PBRT_D static constexpr QmcDim1D SpatialSelDim(uint32_t k) {
+        return QmcRestirDims::GiSpatialSel(k);
+    }
     static constexpr uint32_t kSpatialSelMul = 0x85EBCA6Bu;
     static constexpr uint32_t kSpatialSelAdd = 0x9E3779B9u;
 
@@ -690,7 +694,7 @@ RestirSpatialCombineImpl(const DeviceSceneView& scene, uint32_t sampleIdx, uint3
             if (wK > 0.0f && isfinite(wK)) {
                 wSum += wK;
                 float uSel = SobolSample1D(
-                    sampleIdx * 4u + passIdx, Policy::kSpatialSelDimBase + (k & 7u),
+                    sampleIdx * 4u + passIdx, Policy::SpatialSelDim(k),
                     HashCombine(pix, k * Policy::kSpatialSelMul + Policy::kSpatialSelAdd));
                 if (uSel * wSum < wK) {
                     winSrcPix = nPix;
@@ -883,9 +887,9 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
 
     for (uint32_t c = 0u; c < cands; ++c) {
         uint32_t qmcIdx = sampleIdx * cands + c;
-        float uPick = SobolSample1D(qmcIdx, 24u, seed);
-        Vec2f u2 = SobolSample2D(qmcIdx, 13u, seed);
-        float uSel = SobolSample1D(qmcIdx, 28u, seed);
+        float uPick = SobolSample1D(qmcIdx, QmcRestirDims::kDiInitPick, seed);
+        Vec2f u2 = SobolSample2D(qmcIdx, QmcRestirDims::kDiInitUv, seed);
+        float uSel = SobolSample1D(qmcIdx, QmcRestirDims::kDiInitSel, seed);
         uint32_t candLight = 0u;
         float2 candUV = make_float2(0.0f, 0.0f);
         float srcPdf = 0.0f;

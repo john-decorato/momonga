@@ -313,7 +313,7 @@ PBRT_D_NOINLINE bool SampleGuidedClosureBounceFromSoADev(
     const DeviceSceneView* __restrict__ scene, const GuidingCell* __restrict__ guidingCells,
     const ClosureQueue::View* __restrict__ qPtr, uint32_t i, Normal3f ns, uint32_t hitFlags,
     bool hasGlass, uint32_t etaIMatId, uint32_t etaTMatId, float heroLambda, uint32_t sampleKey,
-    uint32_t basePair, uint32_t seed, uint32_t samplerCfg, Vec2f uBsdf, uint32_t* gSlotOut,
+    QmcBounceDims qmc, uint32_t seed, uint32_t samplerCfg, Vec2f uBsdf, uint32_t* gSlotOut,
     float* alphaGuideOut, ClosureSample* csOut, Vec3f* wiWorldOut, float4* w4Out,
     bool* termSecOut) {
     const ClosureQueue::View& q = *qPtr;
@@ -332,12 +332,12 @@ PBRT_D_NOINLINE bool SampleGuidedClosureBounceFromSoADev(
     if (alphaGuide <= 0.0f) return false;
 
     float uBranch =
-        SampleQmc1D(sampleKey, basePair * 2u + 7u, HashCombine(seed, 0x7F4A7C15u), samplerCfg);
+        SampleQmc1D(sampleKey, qmc.GuidePick(), HashCombine(seed, 0x7F4A7C15u), samplerCfg);
     if (uBranch >= alphaGuide) return false;
 
     bool isTransGuide = (c.flags & kClosureFlagHasTransmission) != 0u;
     float uPick =
-        SampleQmc1D(sampleKey, basePair * 2u + 8u, HashCombine(seed, 0x94D049BBu), samplerCfg);
+        SampleQmc1D(sampleKey, qmc.GuideComp(), HashCombine(seed, 0x94D049BBu), samplerCfg);
     float guidePdf = 0.0f;
     Vec3f wiWorld = SampleGuidingMixtureHemisphere(guidingCells[gSlot], ns, isTransGuide, uBsdf,
                                                    uPick, &guidePdf);
@@ -728,7 +728,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardDiffuseRgbKernel(
         if (Dot(ng, wo) < 0.0f) ng = -ng;
         if (Dot(ns, wo) < 0.0f) ns = -ns;
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
         MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
@@ -736,8 +736,8 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardDiffuseRgbKernel(
         if (hasAnyLight) {
             float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
             uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
-            Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
-            float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
+            Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
+            float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
             UnifiedNeeSample nee =
                 SampleUnifiedLightNEE(scene, p, errDist, ng, ns, true, uLightPick, uLightPos, false,
                                       rayTime, 0.0f, kVisDiffuse, objId);
@@ -769,7 +769,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardDiffuseRgbKernel(
 
         if (static_cast<int>(surfDepth) + 1 >= maxDepth) continue;
 
-        Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, film.samplerCfg);
+        Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
         Frame frame = Frame::FromZ(ns);
         Vec3f woLocal = frame.ToLocal(wo);
         Vec3f wi = SampleCosineHemisphere(uBsdf);
@@ -785,7 +785,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardDiffuseRgbKernel(
 
         if (static_cast<int>(surfDepth) >= rrStartDepth) {
             float qProb = fminf(0.95f, MaxComponent(newBeta));
-            float uRR = SampleQmc1D(sampleKey, basePair * 2u + 9u, HashCombine(seed, 0x165667B1u),
+            float uRR = SampleQmc1D(sampleKey, qmc.StandardRr(), HashCombine(seed, 0x165667B1u),
                                     film.samplerCfg);
             if (uRR >= qProb) continue;
             newBeta *= (1.0f / fmaxf(qProb, 1e-4f));
@@ -908,7 +908,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
                           : Frame::FromZ(ns);
         Vec3f woLocal = frame.ToLocal(wo);
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
         MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
@@ -918,9 +918,8 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
             if (!isDeltaMir && hasAnyLight) {
                 float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
                 uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
-                Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
-                float uLightPick =
-                    SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
+                Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
+                float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
                 UnifiedNeeSample nee =
                     SampleUnifiedLightNEE(scene, p, errDist, ng, ns, true, uLightPick, uLightPos,
                                           false, rayTime, 0.0f, kVisGlossy, objId);
@@ -961,7 +960,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
                 bsF = F * (l0W / fmaxf(1e-6f, AbsCosTheta(wiLocal)));
                 bsPdf = 1.0f;
             } else {
-                Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, film.samplerCfg);
+                Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
                 bool sampleCos = false;
                 if (l0FKind == LobeFresnelKind::kConductor) {
                     float rMean = 0.5f * (l0RoughU + l0RoughV);
@@ -970,8 +969,8 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
                                        : 0.0f;
                     if (msProb > 0.0f) {
                         float uChoice =
-                            SampleQmc1D(sampleKey, basePair * 2u + 6u,
-                                        HashCombine(seed, 0x27D4EB2Du), film.samplerCfg);
+                            SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du),
+                                        film.samplerCfg);
                         sampleCos = (Clamp(uChoice, 0.0f, 0.999999f) >= (1.0f - msProb));
                     }
                 }
@@ -996,8 +995,8 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
 
             if (static_cast<int>(surfDepth) >= rrStartDepth) {
                 float qProb = fminf(0.95f, MaxComponent(newBeta));
-                float uRR = SampleQmc1D(sampleKey, basePair * 2u + 9u,
-                                        HashCombine(seed, 0x165667B1u), film.samplerCfg);
+                float uRR = SampleQmc1D(sampleKey, qmc.StandardRr(), HashCombine(seed, 0x165667B1u),
+                                        film.samplerCfg);
                 if (uRR >= qProb) continue;
                 newBeta *= (1.0f / fmaxf(qProb, 1e-4f));
             }
@@ -1063,8 +1062,8 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
         if (hasAnyLight) {
             float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
             uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
-            Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
-            float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
+            Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
+            float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
             UnifiedNeeSample nee = SampleUnifiedLightNEE(
                 scene, p, errDist, ng, ns, true, uLightPick, uLightPos, false, rayTime, 0.0f,
                 static_cast<uint8_t>(kVisDiffuse | kVisGlossy), objId);
@@ -1100,9 +1099,9 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
 
         if (static_cast<int>(surfDepth) + 1 >= maxDepth || woLocal.z <= 1e-6f) continue;
 
-        Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, film.samplerCfg);
-        float uChoice = SampleQmc1D(sampleKey, basePair * 2u + 6u, HashCombine(seed, 0x27D4EB2Du),
-                                    film.samplerCfg);
+        Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
+        float uChoice =
+            SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du), film.samplerCfg);
         float uc = Clamp(uChoice, 0.0f, 0.999999f);
         bool pickSpec = (uc < p0 && p0 > 0.0f) || (p1 <= 0.0f);
         Vec3f wiLocal(0.0f);
@@ -1131,7 +1130,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
 
         if (static_cast<int>(surfDepth) >= rrStartDepth) {
             float qProb = fminf(0.95f, MaxComponent(newBeta));
-            float uRR = SampleQmc1D(sampleKey, basePair * 2u + 9u, HashCombine(seed, 0x165667B1u),
+            float uRR = SampleQmc1D(sampleKey, qmc.StandardRr(), HashCombine(seed, 0x165667B1u),
                                     film.samplerCfg);
             if (uRR >= qProb) continue;
             newBeta *= (1.0f / fmaxf(qProb, 1e-4f));
@@ -1273,7 +1272,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlassRgbKernel(
         float etaT =
             (etaTOver > 0.0f) ? etaTOver : (thinWalled ? lobeEta : (entering ? lobeEta : med1));
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
         MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
@@ -1281,8 +1280,8 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlassRgbKernel(
         if (!isDeltaGlass && hasAnyLight) {
             float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
             uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
-            Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
-            float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
+            Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
+            float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
             Normal3f nRef = FaceForward(ns, wo);
             UnifiedNeeSample nee = SampleUnifiedLightNEE(
                 scene, p, errDist, ng, nRef, false, uLightPick, uLightPos, false, rayTime, 0.0f,
@@ -1313,9 +1312,9 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlassRgbKernel(
 
         if (static_cast<int>(surfDepth) + 1 >= maxDepth) continue;
 
-        Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, film.samplerCfg);
-        float uChoice = SampleQmc1D(sampleKey, basePair * 2u + 6u, HashCombine(seed, 0x27D4EB2Du),
-                                    film.samplerCfg);
+        Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
+        float uChoice =
+            SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du), film.samplerCfg);
         float uInner = Clamp(uChoice, 0.0f, 0.999999f);
 
         Vec3f wiLocal(0.0f);
@@ -1394,7 +1393,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlassRgbKernel(
 
         if (static_cast<int>(surfDepth) >= rrStartDepth) {
             float qProb = fminf(0.95f, MaxComponent(newBeta));
-            float uRR = SampleQmc1D(sampleKey, basePair * 2u + 9u, HashCombine(seed, 0x165667B1u),
+            float uRR = SampleQmc1D(sampleKey, qmc.StandardRr(), HashCombine(seed, 0x165667B1u),
                                     film.samplerCfg);
             if (uRR >= qProb) continue;
             newBeta *= (1.0f / fmaxf(qProb, 1e-4f));
@@ -1566,7 +1565,7 @@ __global__ __launch_bounds__(128, 2) void ShadeStandardGeneralRgbKernel(
             }
         }
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
         bool twoSidedCull = (cFlags & kClosureFlagHasTransmission) == 0u;
@@ -1577,8 +1576,8 @@ __global__ __launch_bounds__(128, 2) void ShadeStandardGeneralRgbKernel(
         MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
 
         if ((restirMask & 1u) == 0u && !isPureDelta && hasAnyLight) {
-            Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
-            float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
+            Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
+            float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
             Normal3f nRef = hasGlass ? FaceForward(ns, wo) : ns;
             uint8_t neeVisMask = isFastDiffuse ? kVisDiffuse : ClosureNeeVisMaskFromFlags(cFlags);
             uint32_t neeObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
@@ -1631,7 +1630,7 @@ __global__ __launch_bounds__(128, 2) void ShadeStandardGeneralRgbKernel(
             continue;
         }
 
-        Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, film.samplerCfg);
+        Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
         ClosureSample cs{};
         Vec3f wiWorld(0.0f);
         bool guideEligible = ((cFlags & kClosureFlagHasDelta) == 0u);
@@ -1643,7 +1642,7 @@ __global__ __launch_bounds__(128, 2) void ShadeStandardGeneralRgbKernel(
             bool dummyTerm = false;
             sampledByGuiding = SampleGuidedClosureBounceFromSoADev<false>(
                 &scene, guidingCells, &q, i, ns, hitFlags, hasGlass, kAirMediumEntry,
-                kAirMediumEntry, 0.0f, sampleKey, basePair, seed, film.samplerCfg, uBsdf, &gSlot,
+                kAirMediumEntry, 0.0f, sampleKey, qmc, seed, film.samplerCfg, uBsdf, &gSlot,
                 &alphaGuide, &cs, &wiWorld, &dummyW4, &dummyTerm);
         }
 
@@ -1666,8 +1665,8 @@ __global__ __launch_bounds__(128, 2) void ShadeStandardGeneralRgbKernel(
                     cs.valid = IsFinite(cs.f);
                 }
             } else {
-                float uChoice = SampleQmc1D(sampleKey, basePair * 2u + 6u,
-                                            HashCombine(seed, 0x27D4EB2Du), film.samplerCfg);
+                float uChoice = SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du),
+                                            film.samplerCfg);
                 SampleStandardClosureRgbFromSoADev(&scene, &q, i, woLocal, uBsdf, uChoice, &cs);
             }
             if (cs.valid) {
@@ -1706,7 +1705,7 @@ __global__ __launch_bounds__(128, 2) void ShadeStandardGeneralRgbKernel(
         float rrProb = 1.0f;
         if (static_cast<int>(surfDepth) >= rrStartDepth) {
             float qProb = fminf(0.95f, MaxComponent(newBeta));
-            float uRR = SampleQmc1D(sampleKey, basePair * 2u + 9u, HashCombine(seed, 0x165667B1u),
+            float uRR = SampleQmc1D(sampleKey, qmc.StandardRr(), HashCombine(seed, 0x165667B1u),
                                     film.samplerCfg);
             if (uRR >= qProb) {
                 if constexpr (kRestirMode) {
@@ -1942,12 +1941,12 @@ __global__ __launch_bounds__(128, 2) void EvalStandardClosuresNeeSpectralKernel(
             continue;
         }
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
         bool twoSidedCull = (cFlags & kClosureFlagHasTransmission) == 0u;
-        Vec2f uLightPos = SampleQmc2D(sampleKey, basePair, seed, film.samplerCfg);
-        float uLightPick = SampleQmc1D(sampleKey, basePair * 2u + 2u, seed, film.samplerCfg);
+        Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
+        float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
         Normal3f nRef = hasGlass ? FaceForward(ns, wo) : ns;
         uint8_t neeVisMask = ClosureNeeVisMaskFromFlags(cFlags);
         uint32_t neeObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
@@ -2049,10 +2048,10 @@ __global__ __launch_bounds__(128, 2) void SampleStandardClosuresBounceSpectralKe
             if ((hitFlags & kClosureHitFlagRestirGi) != 0u) restirMask |= 2u;
         }
 
-        uint32_t basePair = 4u + depth * 8u;
+        QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
         uint32_t sampleKey = ComputeSampleKey(pix, activeWidth, sampleIdx, samplerCfg);
-        Vec2f uBsdf = SampleQmc2D(sampleKey, basePair + 2u, seed, samplerCfg);
+        Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, samplerCfg);
 
         ClosureSample cs{};
         float4 w4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -2065,7 +2064,7 @@ __global__ __launch_bounds__(128, 2) void SampleStandardClosuresBounceSpectralKe
         if (guidingCells != nullptr && guideEligible) {
             sampledByGuiding = SampleGuidedClosureBounceFromSoADev<true>(
                 &scene, guidingCells, &q, i, ns, hitFlags, hasGlass, etaIMatId, etaTMatId,
-                heroLambda, sampleKey, basePair, seed, samplerCfg, uBsdf, &gSlot, &alphaGuide, &cs,
+                heroLambda, sampleKey, qmc, seed, samplerCfg, uBsdf, &gSlot, &alphaGuide, &cs,
                 &wiWorld, &w4, &termSec);
         }
 
@@ -2073,8 +2072,8 @@ __global__ __launch_bounds__(128, 2) void SampleStandardClosuresBounceSpectralKe
             Frame frame =
                 BuildClosureShadingFrameSoADev(q, i, cFlags, cLobeCount, hitFlags, false, ns);
             Vec3f woLocal = frame.ToLocal(wo);
-            float uChoice = SampleQmc1D(sampleKey, basePair * 2u + 6u,
-                                        HashCombine(seed, 0x27D4EB2Du), samplerCfg);
+            float uChoice =
+                SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du), samplerCfg);
             ClosureSpectralSample ssp{};
             SampleStandardClosureSpectralFromSoADev(&scene, &q, i, woLocal, uBsdf, uChoice,
                                                     heroLambda, etaIMatId, etaTMatId, &ssp);
@@ -2126,7 +2125,7 @@ __global__ __launch_bounds__(128, 2) void SampleStandardClosuresBounceSpectralKe
         float rrProb = 1.0f;
         if (static_cast<int>(surfDepth) >= rrStartDepth) {
             float qProb = fminf(0.95f, MaxComponent4(newBeta4));
-            float uRR = SampleQmc1D(sampleKey, basePair * 2u + 9u, HashCombine(seed, 0x165667B1u),
+            float uRR = SampleQmc1D(sampleKey, qmc.StandardRr(), HashCombine(seed, 0x165667B1u),
                                     samplerCfg);
             if (uRR >= qProb) {
                 if constexpr (kRestirMode) {
