@@ -27,6 +27,148 @@ namespace {
 namespace lusd = lightusd::next;
 namespace fs = std::filesystem;
 
+bool LoadInlineUsdFixture(const char* usda, const char* failMsg, pbrt::SceneData* outScene) {
+    TEST_ASSERT(pbrt::LoadUsdFromString(usda, "", outScene), failMsg);
+    return true;
+}
+
+constexpr const char* kPointInstancerUsd = R"(#usda 1.0
+(
+    startTimeCode = 0
+    endTimeCode = 1
+)
+def PointInstancer "Scatter" {
+    rel prototypes = [</Scatter/Protos/TriProto>, </Scatter/Protos/CubeProto>]
+    int[] protoIndices = [0, 1, 0, 1]
+    int64[] invisibleIds = [2]
+    point3f[] positions.timeSamples = {
+        0: [(1, 0, 0), (0, 2, 0), (99, 99, 99), (-2, 0, 0)],
+        1: [(3, 0, 0), (0, 4, 0), (99, 99, 99), (-2, 0, 0)],
+    }
+    quath[] orientations = [
+        (0.7071068, 0, 0, 0.7071068),
+        (1, 0, 0, 0),
+        (1, 0, 0, 0),
+        (1, 0, 0, 0),
+    ]
+    float3[] scales = [(2, 1, 1), (0.5, 0.5, 0.5), (1, 1, 1), (1, 1, 1)]
+    def Scope "Protos" {
+        def Mesh "TriProto" {
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+            int[] faceVertexCounts = [3]
+            int[] faceVertexIndices = [0, 1, 2]
+        }
+        def Cube "CubeProto" {
+            double size = 2.0
+        }
+    }
+}
+)";
+
+constexpr const char* kStageMetaXformsUsd = R"(#usda 1.0
+(
+    upAxis = "Z"
+    metersPerUnit = 0.01
+)
+def Xform "HiddenRoot" {
+    token visibility = "invisible"
+    def Mesh "HiddenChild" {
+        point3f[] points = [(0, 0, 0), (100, 0, 0), (0, 100, 0)]
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+    }
+}
+def Xform "ParentX" {
+    double3 xformOp:translate = (500, 0, 0)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+    def Mesh "UnitTestTri" {
+        double3 xformOp:translate = (100, 200, 300)
+        quatf xformOp:orient = (0.7071068, 0, 0, 0.7071068)
+        double3 xformOp:translate:offset = (50, 0, 0)
+        uniform token[] xformOpOrder = ["!resetXformStack!", "xformOp:translate", "xformOp:orient", "!invert!xformOp:translate:offset"]
+        point3f[] points = [(0, 0, 0), (100, 0, 0), (0, 100, 0)]
+        int[] faceVertexCounts = [3]
+        int[] faceVertexIndices = [0, 1, 2]
+    }
+}
+)";
+
+constexpr const char* kPrimvarsEmissiveUsd = R"(#usda 1.0
+def Material "EmitMat" {
+    token outputs:surface.connect = </EmitMat/Surf.outputs:surface>
+    def Shader "Surf" {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0.1, 0.1, 0.1)
+        color3f inputs:emissiveColor = (3.0, 1.5, 0.25)
+    }
+}
+def Mesh "AuthorMesh" {
+    uniform token orientation = "leftHanded"
+    bool doubleSided = true
+    point3f[] points = [(0, 0, 0), (2, 0, 0), (0, 2, 0)]
+    int[] faceVertexCounts = [3]
+    int[] faceVertexIndices = [0, 1, 2]
+    normal3f[] primvars:normals = [(0.6, 0.8, 0.0), (0.0, 1.0, 0.0), (0.0, 0.6, 0.8)] (
+        interpolation = "faceVarying"
+    )
+    texCoord2f[] primvars:st = [(0.9, 0.1), (0.2, 0.8), (0.5, 0.5)]
+    int[] primvars:st:indices = [2, 0, 1]
+    texCoord2f[] primvars:st1 = [(0.1, 0.1), (0.9, 0.1), (0.1, 0.9)] (
+        interpolation = "vertex"
+    )
+    color3f[] primvars:displayColor = [(1.0, 0.0, 0.0)] (
+        interpolation = "constant"
+    )
+    rel material:binding = </EmitMat>
+}
+)";
+
+constexpr const char* kPrimitivesTransform2dUsd = R"(#usda 1.0
+def Material "XfMat" {
+    token outputs:surface.connect = </XfMat/Surf.outputs:surface>
+    def Shader "Surf" {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor.connect = </XfMat/MissTex.outputs:rgb>
+        float inputs:roughness.connect = </XfMat/TransTex.outputs:r>
+    }
+    def Shader "MissTex" {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @does_not_exist_p33.png@
+        float4 inputs:fallback = (0.25, 0.75, 0.5, 1.0)
+        float2 inputs:st.connect = </XfMat/Xf2d.outputs:result>
+    }
+    def Shader "TransTex" {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @does_not_exist_p33_r.png@
+        float4 inputs:fallback = (0.33, 0.33, 0.33, 1.0)
+        float2 inputs:st.connect = </XfMat/Xf2d.outputs:result>
+    }
+    def Shader "Xf2d" {
+        uniform token info:id = "UsdTransform2d"
+        float2 inputs:scale = (2.0, 3.0)
+        float inputs:rotation = 45.0
+        float2 inputs:translation = (0.1, 0.2)
+    }
+}
+def Cube "Box" {
+    double size = 4.0
+    rel material:binding = </XfMat>
+}
+def Cylinder "Cyl" {
+    double radius = 0.5
+    double height = 2.0
+    uniform token axis = "Y"
+}
+def Sphere "Sph" {
+    double radius = 1.5
+}
+def Cone "Con" {
+    double radius = 1.0
+    double height = 2.0
+    uniform token axis = "Z"
+}
+)";
+
 std::vector<uint8_t> MakeSolidPpmBytes(uint8_t r, uint8_t g, uint8_t b, int w = 2, int h = 2) {
     std::string hdr = "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
     std::vector<uint8_t> out(hdr.begin(), hdr.end());
@@ -319,40 +461,10 @@ def "PayHost" (
 }
 
 bool VerifyPointInstancerAndMotion() {
-    const std::string usd = R"(#usda 1.0
-(
-    startTimeCode = 0
-    endTimeCode = 1
-)
-def PointInstancer "Scatter" {
-    rel prototypes = [</Scatter/Protos/TriProto>, </Scatter/Protos/CubeProto>]
-    int[] protoIndices = [0, 1, 0, 1]
-    int64[] invisibleIds = [2]
-    point3f[] positions.timeSamples = {
-        0: [(1, 0, 0), (0, 2, 0), (99, 99, 99), (-2, 0, 0)],
-        1: [(3, 0, 0), (0, 4, 0), (99, 99, 99), (-2, 0, 0)],
-    }
-    quath[] orientations = [
-        (0.7071068, 0, 0, 0.7071068),
-        (1, 0, 0, 0),
-        (1, 0, 0, 0),
-        (1, 0, 0, 0),
-    ]
-    float3[] scales = [(2, 1, 1), (0.5, 0.5, 0.5), (1, 1, 1), (1, 1, 1)]
-    def Scope "Protos" {
-        def Mesh "TriProto" {
-            point3f[] points = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
-            int[] faceVertexCounts = [3]
-            int[] faceVertexIndices = [0, 1, 2]
-        }
-        def Cube "CubeProto" {
-            double size = 2.0
-        }
-    }
-}
-)";
     pbrt::SceneData sc;
-    TEST_ASSERT(pbrt::LoadUsdFromString(usd, "", &sc), "PointInstancer LoadUsdFromString failed");
+    if (!LoadInlineUsdFixture(kPointInstancerUsd, "PointInstancer LoadUsdFromString failed", &sc)) {
+        return false;
+    }
     TEST_ASSERT(sc.mesh.geom.empty(),
                 "Prototypes nested under PointInstancer must not leak into scene flat mesh");
     TEST_ASSERT(sc.blasMeshes.size() == 2u, "Expected 2 PointInstancer prototype BLASes");
@@ -378,35 +490,10 @@ def PointInstancer "Scatter" {
 }
 
 bool VerifyStageMetaXformsAndVisibility() {
-    const std::string usd = R"(#usda 1.0
-(
-    upAxis = "Z"
-    metersPerUnit = 0.01
-)
-def Xform "HiddenRoot" {
-    token visibility = "invisible"
-    def Mesh "HiddenChild" {
-        point3f[] points = [(0, 0, 0), (100, 0, 0), (0, 100, 0)]
-        int[] faceVertexCounts = [3]
-        int[] faceVertexIndices = [0, 1, 2]
-    }
-}
-def Xform "ParentX" {
-    double3 xformOp:translate = (500, 0, 0)
-    uniform token[] xformOpOrder = ["xformOp:translate"]
-    def Mesh "UnitTestTri" {
-        double3 xformOp:translate = (100, 200, 300)
-        quatf xformOp:orient = (0.7071068, 0, 0, 0.7071068)
-        double3 xformOp:translate:offset = (50, 0, 0)
-        uniform token[] xformOpOrder = ["!resetXformStack!", "xformOp:translate", "xformOp:orient", "!invert!xformOp:translate:offset"]
-        point3f[] points = [(0, 0, 0), (100, 0, 0), (0, 100, 0)]
-        int[] faceVertexCounts = [3]
-        int[] faceVertexIndices = [0, 1, 2]
-    }
-}
-)";
     pbrt::SceneData sc;
-    TEST_ASSERT(pbrt::LoadUsdFromString(usd, "", &sc), "Z-up cm scene failed to load");
+    if (!LoadInlineUsdFixture(kStageMetaXformsUsd, "Z-up cm scene failed to load", &sc)) {
+        return false;
+    }
     TEST_ASSERT(sc.mesh.geom.size() == 1u,
                 "Invisible subtree should be omitted leaving 1 triangle");
     TEST_ASSERT(
@@ -416,37 +503,10 @@ def Xform "ParentX" {
 }
 
 bool VerifyPrimvarsOrientationAndEmissiveMesh() {
-    const std::string usd = R"(#usda 1.0
-def Material "EmitMat" {
-    token outputs:surface.connect = </EmitMat/Surf.outputs:surface>
-    def Shader "Surf" {
-        uniform token info:id = "UsdPreviewSurface"
-        color3f inputs:diffuseColor = (0.1, 0.1, 0.1)
-        color3f inputs:emissiveColor = (3.0, 1.5, 0.25)
-    }
-}
-def Mesh "AuthorMesh" {
-    uniform token orientation = "leftHanded"
-    bool doubleSided = true
-    point3f[] points = [(0, 0, 0), (2, 0, 0), (0, 2, 0)]
-    int[] faceVertexCounts = [3]
-    int[] faceVertexIndices = [0, 1, 2]
-    normal3f[] primvars:normals = [(0.6, 0.8, 0.0), (0.0, 1.0, 0.0), (0.0, 0.6, 0.8)] (
-        interpolation = "faceVarying"
-    )
-    texCoord2f[] primvars:st = [(0.9, 0.1), (0.2, 0.8), (0.5, 0.5)]
-    int[] primvars:st:indices = [2, 0, 1]
-    texCoord2f[] primvars:st1 = [(0.1, 0.1), (0.9, 0.1), (0.1, 0.9)] (
-        interpolation = "vertex"
-    )
-    color3f[] primvars:displayColor = [(1.0, 0.0, 0.0)] (
-        interpolation = "constant"
-    )
-    rel material:binding = </EmitMat>
-}
-)";
     pbrt::SceneData sc;
-    TEST_ASSERT(pbrt::LoadUsdFromString(usd, "", &sc), "AuthorMesh failed to load");
+    if (!LoadInlineUsdFixture(kPrimvarsEmissiveUsd, "AuthorMesh failed to load", &sc)) {
+        return false;
+    }
     TEST_ASSERT(sc.mesh.geom.size() == 1u && sc.mesh.vertexExtra.size() == 1u,
                 "Expected 1 triangle + vertexExtra");
 
@@ -644,54 +704,11 @@ def DiskLight "ShapedDisk" {
 }
 
 bool VerifyPrimitivesTransform2dAndFallback() {
-    const std::string usd = R"(#usda 1.0
-def Material "XfMat" {
-    token outputs:surface.connect = </XfMat/Surf.outputs:surface>
-    def Shader "Surf" {
-        uniform token info:id = "UsdPreviewSurface"
-        color3f inputs:diffuseColor.connect = </XfMat/MissTex.outputs:rgb>
-        float inputs:roughness.connect = </XfMat/TransTex.outputs:r>
-    }
-    def Shader "MissTex" {
-        uniform token info:id = "UsdUVTexture"
-        asset inputs:file = @does_not_exist_p33.png@
-        float4 inputs:fallback = (0.25, 0.75, 0.5, 1.0)
-        float2 inputs:st.connect = </XfMat/Xf2d.outputs:result>
-    }
-    def Shader "TransTex" {
-        uniform token info:id = "UsdUVTexture"
-        asset inputs:file = @does_not_exist_p33_r.png@
-        float4 inputs:fallback = (0.33, 0.33, 0.33, 1.0)
-        float2 inputs:st.connect = </XfMat/Xf2d.outputs:result>
-    }
-    def Shader "Xf2d" {
-        uniform token info:id = "UsdTransform2d"
-        float2 inputs:scale = (2.0, 3.0)
-        float inputs:rotation = 45.0
-        float2 inputs:translation = (0.1, 0.2)
-    }
-}
-def Cube "Box" {
-    double size = 4.0
-    rel material:binding = </XfMat>
-}
-def Cylinder "Cyl" {
-    double radius = 0.5
-    double height = 2.0
-    uniform token axis = "Y"
-}
-def Sphere "Sph" {
-    double radius = 1.5
-}
-def Cone "Con" {
-    double radius = 1.0
-    double height = 2.0
-    uniform token axis = "Z"
-}
-)";
     pbrt::SceneData sc;
-    TEST_ASSERT(pbrt::LoadUsdFromString(usd, "", &sc),
-                "Primitives/Transform2d/Fallback USD failed to load");
+    if (!LoadInlineUsdFixture(kPrimitivesTransform2dUsd,
+                              "Primitives/Transform2d/Fallback USD failed to load", &sc)) {
+        return false;
+    }
     TEST_ASSERT(sc.mesh.geom.size() > 20u,
                 "Expected geometry from Cube, Cylinder, Sphere, and Cone");
 

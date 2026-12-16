@@ -1,16 +1,10 @@
-#include "test_harness.hpp"
+#include "test_main_common.hpp"
 
-#include <cstdio>
+namespace {
 
-int main(int argc, char** argv) {
-    using namespace pbrt_tests;
-    TestRunner runner;
-    runner.ParseArgs(argc, argv);
+using namespace pbrt_tests;
 
-    if (!runner.IsListMode()) {
-        std::printf("=== Momonga GPU Test Suite ===\n");
-    }
-
+void RegisterGpuAccelCoreTests(TestRunner& runner) {
     runner.RunSanitized("TestCWBVHOracleAllScenes", TestCWBVHOracleAllScenes);
     runner.RunSanitized("TestAlphaMaskTraversalAndShadows", TestAlphaMaskTraversalAndShadows);
     runner.Run("TestOptixBackendOracle", TestOptixBackendOracle);
@@ -24,13 +18,18 @@ int main(int argc, char** argv) {
                TestP12OptixHardwareCurvesAndSpheresParity);
     runner.Run("TestP12BvhCacheTwoLevelRefitAndFingerprint",
                TestP12BvhCacheTwoLevelRefitAndFingerprint);
+}
+
+void RegisterGpuMediaMotionTests(TestRunner& runner) {
     runner.Run("TestP24SparseVolumeTransformsAndInstancing",
                TestP24SparseVolumeTransformsAndInstancing);
     runner.Run("TestP24MeshBoundedMediaAndNestedDielectricsOracle",
                TestP24MeshBoundedMediaAndNestedDielectricsOracle);
     runner.Run("TestP25MotionBlurSlerpMultiKeyAndParityOracle",
                TestP25MotionBlurSlerpMultiKeyAndParityOracle);
+}
 
+void RegisterGpuSamplingBsdfTests(TestRunner& runner) {
     runner.Run("TestP13RestirDiHardeningParity", TestP13RestirDiHardeningParity);
     runner.Run("TestP13RestirGiOverhaulAndTiersE2E", TestP13RestirGiOverhaulAndTiersE2E);
     runner.Run("TestP14SpectralHWSSAndRgb2SpecOracle", TestP14SpectralHWSSAndRgb2SpecOracle);
@@ -40,6 +39,9 @@ int main(int argc, char** argv) {
     runner.Run("TestGpuBsdfSpectralMatrixOracle", TestGpuBsdfSpectralMatrixOracle);
     runner.Run("TestP22Slice4SssGpuOracle", TestP22Slice4SssGpuOracle);
     runner.Run("TestP22LayeredMultiSppConvergenceOracle", TestP22LayeredMultiSppConvergenceOracle);
+}
+
+void RegisterGpuLightsOpticsTests(TestRunner& runner) {
     runner.Run("TestP23UnifiedLightAndAnalyticOracle", TestP23UnifiedLightAndAnalyticOracle);
     runner.Run("TestP23IesAndGoboGpuOracle", TestP23IesAndGoboGpuOracle);
     runner.Run("TestP23EnvPortalsAndHillaireSkyGpuOracle",
@@ -48,12 +50,18 @@ int main(int argc, char** argv) {
     runner.Run("TestP25RealisticCameraAndModesGpuOracle", TestP25RealisticCameraAndModesGpuOracle);
     runner.Run("TestP25RayDiffAndAnisoTex2DGradGpuOracle",
                TestP25RayDiffAndAnisoTex2DGradGpuOracle);
+}
+
+void RegisterGpuGeometryAnimTests(TestRunner& runner) {
     runner.Run("TestP31ExtraPrimsAndVolScatterOracle", TestP31ExtraPrimsAndVolScatterOracle);
     runner.Run("TestP31InstancingMasksOverridesAndGpuBvhOracle",
                TestP31InstancingMasksOverridesAndGpuBvhOracle);
     runner.Run("TestP31SubdivDisplaceGpuRenderOracle", TestP31SubdivDisplaceGpuRenderOracle);
     runner.Run("TestP31GpuSkinningAndAnimatedLightsOracle",
                TestP31GpuSkinningAndAnimatedLightsOracle);
+}
+
+void RegisterGpuTexturesAndDeviceTests(TestRunner& runner) {
     runner.Run("TestP32TextureFilteringToksvigUdimOracle",
                TestP32TextureFilteringToksvigUdimOracle);
     runner.Run("TestP32ProceduralGraphGpuOracle", TestP32ProceduralGraphGpuOracle);
@@ -61,20 +69,43 @@ int main(int argc, char** argv) {
     runner.Run("TestP33SceneLoadersRenderGpuOracle", TestP33SceneLoadersRenderGpuOracle);
     runner.RunSanitized("TestP52DeviceMathAndTransformKernel", TestP52DeviceMathAndTransformKernel);
     runner.Run("TestP52AsyncDeviceBufferAndPinnedGpu", TestP52AsyncDeviceBufferAndPinnedGpu);
+}
+
+void RegisterGpuPassesSppmTests(TestRunner& runner) {
     runner.Run("TestP41CropBounceRegVisGpuOracle", TestP41CropBounceRegVisGpuOracle);
     runner.Run("TestP41HoldoutCatcherLinkingGpuOracle", TestP41HoldoutCatcherLinkingGpuOracle);
     runner.Run("TestP41LpeLightGroupsCryptomatteGpuOracle",
                TestP41LpeLightGroupsCryptomatteGpuOracle);
     runner.Run("TestP41SppmSdsCausticsGpuOracle", TestP41SppmSdsCausticsGpuOracle);
+}
+
+void RegisterGpuPostCliTests(TestRunner& runner) {
     runner.Run("TestP42BloomColorMgmtAndAlphaGpuOracle", TestP42BloomColorMgmtAndAlphaGpuOracle);
     runner.Run("TestP42ExportPipelineGpuOracle", TestP42ExportPipelineGpuOracle);
     runner.Run("TestP43CliFlagsAndAovRenderOracle", TestP43CliFlagsAndAovRenderOracle);
     runner.Run("TestP43LiveSceneUpdatesAndPixelProbeGpuOracle",
                TestP43LiveSceneUpdatesAndPixelProbeGpuOracle);
+}
+
+void RegisterGpuClosureTests(TestRunner& runner) {
     runner.RunSanitized("TestWaveA2ClosureStage1GpuOracle", TestWaveA2ClosureStage1GpuOracle);
     runner.Run("TestWaveA3ClosurePathAndSidecarsGpuOracle",
                TestWaveA3ClosurePathAndSidecarsGpuOracle);
     runner.Run("TestWaveA5SppmClosureGpuOracle", TestWaveA5SppmClosureGpuOracle);
+}
 
-    return runner.PrintSummaryAndExitCode();
+} // namespace
+
+int main(int argc, char** argv) {
+    return RunTestBinaryMain(argc, argv, "=== Momonga GPU Test Suite ===", [](TestRunner& runner) {
+        RegisterGpuAccelCoreTests(runner);
+        RegisterGpuMediaMotionTests(runner);
+        RegisterGpuSamplingBsdfTests(runner);
+        RegisterGpuLightsOpticsTests(runner);
+        RegisterGpuGeometryAnimTests(runner);
+        RegisterGpuTexturesAndDeviceTests(runner);
+        RegisterGpuPassesSppmTests(runner);
+        RegisterGpuPostCliTests(runner);
+        RegisterGpuClosureTests(runner);
+    });
 }

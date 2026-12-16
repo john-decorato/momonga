@@ -198,51 +198,12 @@ void LaunchP52DeviceMathVerification(const P52DeviceMathInputs* dInputs,
     CUDA_CHECK(cudaDeviceSynchronize());
 }
 
+template <bool kSpectral>
 __global__ __launch_bounds__(128,
-                             2) void TestClosureStage2StandardRgbKernel(DeviceSceneView scene,
-                                                                        ClosureQueue::View q,
-                                                                        ClosureStage2Params params,
-                                                                        ClosureStage2Result* out) {
-    if (q.count == nullptr || q.closureVecs == nullptr || out == nullptr) return;
-    uint32_t rawCount = *q.count;
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
-    if (count == 0u) return;
-
-    uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        SurfaceClosure c{};
-        LoadClosureSoADev(q, i, &c);
-        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
-        Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        bool hasTan = (q.hitFlags[i] & kClosureHitFlagHasTangent) != 0u;
-        Frame frame =
-            hasTan ? Frame::FromZAndTangent(ns, DecodeOctUnit(q.dpduOct[i])) : Frame::FromZ(ns);
-        Vec3f woLocal = frame.ToLocal(wo);
-        Vec3f wiLocal = Normalize(params.wiLocal);
-
-        uint32_t topMedMatId =
-            LoadTopDielectricMatId(q.medStackIds, q.medStackMeta, q.capacity, i, scene.materials);
-        ClosureEvalContext ctx = ToClosureEvalContext(
-            MakeClosureSpectralContext(scene, topMedMatId, 0xFFFFFFFFu, params.layerSeed));
-
-        ClosureEvalResult ev = EvalClosureStandard(c, woLocal, wiLocal, ctx, params.lobeMask);
-        out[i].rgbEvalF = ev.f;
-        out[i].rgbEvalPdfFwd = ev.pdfFwd;
-        out[i].rgbEvalPdfRev = ev.pdfRev;
-
-        ClosureSample sp =
-            SampleClosureStandard(c, woLocal, params.uSample, params.uChoice, ctx, params.lobeMask);
-        out[i].rgbSampleWi = sp.wiLocal;
-        out[i].rgbSampleF = sp.f;
-        out[i].rgbSamplePdfFwd = sp.pdfFwd;
-        out[i].rgbSamplePdfRev = sp.pdfRev;
-        out[i].rgbSampleFlags = PackClosureSampleFlags(sp, false);
-    }
-}
-
-__global__ __launch_bounds__(128, 2) void TestClosureStage2StandardSpectralKernel(
-    DeviceSceneView scene, ClosureQueue::View q, ClosureStage2Params params,
-    ClosureStage2Result* out) {
+                             2) void TestClosureStage2StandardKernel(DeviceSceneView scene,
+                                                                     ClosureQueue::View q,
+                                                                     ClosureStage2Params params,
+                                                                     ClosureStage2Result* out) {
     if (q.count == nullptr || q.closureVecs == nullptr || out == nullptr) return;
     uint32_t rawCount = *q.count;
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
@@ -264,25 +225,41 @@ __global__ __launch_bounds__(128, 2) void TestClosureStage2StandardSpectralKerne
             LoadTopDielectricMatId(q.medStackIds, q.medStackMeta, q.capacity, i, scene.materials);
         ClosureSpectralContext sctx =
             MakeClosureSpectralContext(scene, topMedMatId, 0xFFFFFFFFu, params.layerSeed);
-        float heroLam = (q.heroLambda != nullptr && q.heroLambda[i] != 0.0f)
-                            ? q.heroLambda[i]
-                            : params.defaultHeroLambda;
-        SampledWavelengths sw{};
-        ReconstructHeroWavelengths(heroLam, &sw);
+        if constexpr (!kSpectral) {
+            ClosureEvalContext ctx = ToClosureEvalContext(sctx);
+            ClosureEvalResult ev = EvalClosureStandard(c, woLocal, wiLocal, ctx, params.lobeMask);
+            out[i].rgbEvalF = ev.f;
+            out[i].rgbEvalPdfFwd = ev.pdfFwd;
+            out[i].rgbEvalPdfRev = ev.pdfRev;
 
-        ClosureSpectralEvalResult sev =
-            EvalClosureStandardSpectral4(c, woLocal, wiLocal, sw, sctx, params.lobeMask);
-        out[i].specEvalF4 = sev.f4;
-        out[i].specEvalPdfFwd = sev.pdfFwd;
-        out[i].specEvalPdfRev = sev.pdfRev;
+            ClosureSample sp = SampleClosureStandard(c, woLocal, params.uSample, params.uChoice,
+                                                     ctx, params.lobeMask);
+            out[i].rgbSampleWi = sp.wiLocal;
+            out[i].rgbSampleF = sp.f;
+            out[i].rgbSamplePdfFwd = sp.pdfFwd;
+            out[i].rgbSamplePdfRev = sp.pdfRev;
+            out[i].rgbSampleFlags = PackClosureSampleFlags(sp, false);
+        } else {
+            float heroLam = (q.heroLambda != nullptr && q.heroLambda[i] != 0.0f)
+                                ? q.heroLambda[i]
+                                : params.defaultHeroLambda;
+            SampledWavelengths sw{};
+            ReconstructHeroWavelengths(heroLam, &sw);
 
-        ClosureSpectralSample ssp = SampleClosureStandardSpectral4(
-            c, woLocal, params.uSample, params.uChoice, sw, sctx, params.lobeMask);
-        out[i].specSampleWi = ssp.sample.wiLocal;
-        out[i].specSampleW4 = ssp.w4;
-        out[i].specSamplePdfFwd = ssp.sample.pdfFwd;
-        out[i].specSamplePdfRev = ssp.sample.pdfRev;
-        out[i].specSampleFlags = PackClosureSampleFlags(ssp.sample, ssp.terminateSecondary);
+            ClosureSpectralEvalResult sev =
+                EvalClosureStandardSpectral4(c, woLocal, wiLocal, sw, sctx, params.lobeMask);
+            out[i].specEvalF4 = sev.f4;
+            out[i].specEvalPdfFwd = sev.pdfFwd;
+            out[i].specEvalPdfRev = sev.pdfRev;
+
+            ClosureSpectralSample ssp = SampleClosureStandardSpectral4(
+                c, woLocal, params.uSample, params.uChoice, sw, sctx, params.lobeMask);
+            out[i].specSampleWi = ssp.sample.wiLocal;
+            out[i].specSampleW4 = ssp.w4;
+            out[i].specSamplePdfFwd = ssp.sample.pdfFwd;
+            out[i].specSamplePdfRev = ssp.sample.pdfRev;
+            out[i].specSampleFlags = PackClosureSampleFlags(ssp.sample, ssp.terminateSecondary);
+        }
     }
 }
 
@@ -290,9 +267,9 @@ void LaunchTestClosureStage2Standard(DeviceSceneView scene, ClosureQueue::View q
                                      const ClosureStage2Params& params, ClosureStage2Result* dOut) {
     uint32_t grid = (q.capacity + 127u) / 128u;
     if (grid == 0u) grid = 1u;
-    TestClosureStage2StandardRgbKernel<<<grid, 128>>>(scene, q, params, dOut);
+    TestClosureStage2StandardKernel<false><<<grid, 128>>>(scene, q, params, dOut);
     CUDA_CHECK_LAST();
-    TestClosureStage2StandardSpectralKernel<<<grid, 128>>>(scene, q, params, dOut);
+    TestClosureStage2StandardKernel<true><<<grid, 128>>>(scene, q, params, dOut);
     CUDA_CHECK_LAST();
     CUDA_CHECK(cudaDeviceSynchronize());
 }

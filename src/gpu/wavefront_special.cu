@@ -509,6 +509,28 @@ __global__ __launch_bounds__(128, 2) void EvalHairSssClosureNeeKernel(
     }
 }
 
+PBRT_D uint32_t ActiveClosureCountDev(const ClosureQueue::View& q) {
+    if (q.count == nullptr || q.closureVecs == nullptr) return 0u;
+    uint32_t rawCount = *q.count;
+    return (rawCount < q.capacity) ? rawCount : q.capacity;
+}
+
+PBRT_D bool IsActiveLayeredNeeItemDev(const ClosureQueue::View& q, uint32_t i, uint32_t* cFlagsOut,
+                                      uint32_t* hitFlagsOut) {
+    uint32_t cFlags = LoadClosureHeader0(q, i).x;
+    if ((cFlags & kClosureFlagLayered) == 0u) return false;
+    uint32_t hitFlags = q.hitFlags[i];
+    if ((hitFlags & kClosureHitFlagPrimaryAov) != 0u &&
+        (cFlags & (kClosureFlagHoldout | kClosureFlagShadowCatcher)) != 0u) {
+        return false;
+    }
+    uint8_t cLobeCount = UnpackClosureLobeCount(LoadClosureHeader7(q, i));
+    if ((cFlags & kClosureFlagUnlit) != 0u || cLobeCount == 0u) return false;
+    *cFlagsOut = cFlags;
+    *hitFlagsOut = hitFlags;
+    return true;
+}
+
 template <bool kSpectral>
 __global__ __launch_bounds__(128, 2) void EvalLayeredClosureNeeKernel(
     const SpecialClosureViews* __restrict__ views, uint32_t depth, uint32_t sampleIdx,
@@ -518,24 +540,14 @@ __global__ __launch_bounds__(128, 2) void EvalLayeredClosureNeeKernel(
     const ClosureQueue::View& q = queues.special;
     uint32_t activeWidth = views->film.activeWidth;
     uint32_t samplerCfg = views->film.samplerCfg;
-    if (q.count == nullptr || q.closureVecs == nullptr) return;
-    uint32_t rawCount = *q.count;
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
+    uint32_t count = ActiveClosureCountDev(q);
     if (count == 0u) return;
 
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        uint4 h0 = LoadClosureHeader0(q, i);
-        uint32_t cFlags = h0.x;
-        if ((cFlags & kClosureFlagLayered) == 0u) continue;
-
-        uint32_t hitFlags = q.hitFlags[i];
-        if ((hitFlags & kClosureHitFlagPrimaryAov) != 0u &&
-            (cFlags & (kClosureFlagHoldout | kClosureFlagShadowCatcher)) != 0u) {
-            continue;
-        }
-        uint8_t cLobeCount = UnpackClosureLobeCount(LoadClosureHeader7(q, i));
-        if ((cFlags & kClosureFlagUnlit) != 0u || cLobeCount == 0u) continue;
+        uint32_t cFlags = 0u;
+        uint32_t hitFlags = 0u;
+        if (!IsActiveLayeredNeeItemDev(q, i, &cFlags, &hitFlags)) continue;
         if constexpr (!kSpectral) {
             if (queues.layeredBotMat != nullptr &&
                 static_cast<MaterialType>(queues.layeredBotMat[i].type) == MaterialType::kLayered) {
@@ -615,23 +627,15 @@ __global__ __launch_bounds__(128, 2) void EvalSpecialLayeredStackedNeeKernel(
     const ClosureQueue::View& q = queues.special;
     uint32_t activeWidth = views->film.activeWidth;
     uint32_t samplerCfg = views->film.samplerCfg;
-    if (q.count == nullptr || q.closureVecs == nullptr || queues.layeredBotMat == nullptr) return;
-    uint32_t rawCount = *q.count;
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
+    if (queues.layeredBotMat == nullptr) return;
+    uint32_t count = ActiveClosureCountDev(q);
     if (count == 0u) return;
 
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        uint4 h0 = LoadClosureHeader0(q, i);
-        uint32_t cFlags = h0.x;
-        if ((cFlags & kClosureFlagLayered) == 0u) continue;
-        uint32_t hitFlags = q.hitFlags[i];
-        if ((hitFlags & kClosureHitFlagPrimaryAov) != 0u &&
-            (cFlags & (kClosureFlagHoldout | kClosureFlagShadowCatcher)) != 0u) {
-            continue;
-        }
-        uint8_t cLobeCount = UnpackClosureLobeCount(LoadClosureHeader7(q, i));
-        if ((cFlags & kClosureFlagUnlit) != 0u || cLobeCount == 0u) continue;
+        uint32_t cFlags = 0u;
+        uint32_t hitFlags = 0u;
+        if (!IsActiveLayeredNeeItemDev(q, i, &cFlags, &hitFlags)) continue;
         if (static_cast<MaterialType>(queues.layeredBotMat[i].type) != MaterialType::kLayered) {
             continue;
         }

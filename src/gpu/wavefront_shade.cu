@@ -250,70 +250,132 @@ PBRT_D Vec3f EvalFastMicrofacetGlassDev(const Vec3f& colorA, const Vec3f& colorB
     return col * (gs * weight);
 }
 
+struct FastShadeLoopState {
+    uint32_t loopStart;
+    uint32_t loopEnd;
+    uint32_t stride;
+    bool hasAnyLight;
+};
+
+struct FastClosureHeaderMeta {
+    uint4 h7;
+    uint32_t cFlags;
+    uint32_t sourceMatId;
+    uint8_t cLobeCount;
+};
+
+struct FastClosureHitPreamble {
+    uint32_t pix;
+    Point3f p;
+    float errDist;
+    Vec3f wo;
+    Normal3f ng;
+    Normal3f ns;
+    Vec3f beta;
+    uint32_t depthState;
+    uint32_t surfDepth;
+};
+
+PBRT_D bool ResolveFastShadeLoopDev(const StandardShadeViews* views, uint32_t bucketBit,
+                                    uint32_t startCounterIdx, uint32_t endCounterIdx,
+                                    FastShadeLoopState* stateOut) {
+    if (views == nullptr) return false;
+    const ClosureQueue::View& q = views->closures;
+    if (q.count == nullptr || q.closureVecs == nullptr) return false;
+    uint32_t rawCount = q.count[kClosureCounterTotal];
+    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
+    if (count == 0u) return false;
+    uint32_t bucketMask = q.count[kClosureCounterBucketMask];
+    if (bucketMask == 0u) bucketMask = kClosureBucketAll | kClosureBucketUnpartitioned;
+    if ((bucketMask & bucketBit) == 0u) return false;
+    bool partitioned = (bucketMask & kClosureBucketUnpartitioned) == 0u;
+    uint32_t start = (partitioned && startCounterIdx != 0u && q.count[startCounterIdx] <= count)
+                         ? q.count[startCounterIdx]
+                         : 0u;
+    uint32_t end = (partitioned && endCounterIdx != 0u && q.count[endCounterIdx] <= count)
+                       ? q.count[endCounterIdx]
+                       : count;
+    if (start >= end) return false;
+    stateOut->loopStart = start;
+    stateOut->loopEnd = end;
+    stateOut->stride = gridDim.x * blockDim.x;
+    stateOut->hasAnyLight = SceneHasAnyLight(views->scene);
+    return true;
+}
+
+PBRT_D FastClosureHeaderMeta LoadFastClosureHeaderMetaDev(const ClosureQueue::View& q, uint32_t i) {
+    uint4 h0 = LoadClosureHeader0(q, i);
+    uint4 h7 = LoadClosureHeader7(q, i);
+    return {h7, h0.x, h0.y, UnpackClosureLobeCount(h7)};
+}
+
+PBRT_D FastClosureHitPreamble LoadFastClosureHitPreambleDev(const DeviceSceneView& scene,
+                                                            const ClosureQueue::View& q,
+                                                            const FilmBuffer::View& film,
+                                                            uint32_t i, uint32_t depth, uint4 h7,
+                                                            uint32_t* hitFlagsOut = nullptr) {
+    FastClosureHitPreamble out{};
+    uint32_t hitFlags = q.hitFlags[i];
+    if (hitFlagsOut != nullptr) *hitFlagsOut = hitFlags;
+    out.pix = q.pixelIdx[i];
+    bool isPrimaryAov = (hitFlags & kClosureHitFlagPrimaryAov) != 0u;
+    if (isPrimaryAov && (hitFlags & kClosureHitFlagDeferredAlpha) != 0u) {
+        AddFilmPrimaryAlpha(film, out.pix, 1.0f);
+    }
+
+    out.p = Point3f(q.px[i], q.py[i], q.pz[i]);
+    out.errDist = q.errDist[i];
+    out.wo = DecodeOctUnit(q.woOct[i]);
+    out.ng = DecodeOctNormal(q.ngOct[i]);
+    out.ns = DecodeOctNormal(q.nsOct[i]);
+    out.beta = Vec3f(q.betaR[i], q.betaG[i], q.betaB[i]);
+    out.depthState =
+        (q.rayDepthState != nullptr) ? q.rayDepthState[i] : PackRayDepthState(depth, 0u);
+    out.surfDepth = UnpackSurfaceDepth(out.depthState);
+
+    if ((hitFlags & kClosureHitFlagFromAreaLight) == 0u) {
+        Vec3f emitCol = UnpackVec3FromUint4(LoadClosureHeader8(q, i));
+        if (Luminance(emitCol) > 0.0f) {
+            uint32_t emitPs = (q.pathState != nullptr) ? q.pathState[i] : 0u;
+            EmitEvaluatedColorRadiance(scene, emitCol, out.beta, 0.0f, 0.0f, out.surfDepth, out.pix,
+                                       film, emitPs);
+        }
+    }
+
+    if (isPrimaryAov) {
+        uint4 h6 = LoadClosureHeader6(q, i);
+        AccumulatePrimaryMaterialAov(film, out.pix, UnpackVec3FromUint4(h7), out.ns, out.wo,
+                                     __uint_as_float(h6.z), __uint_as_float(h6.w));
+    }
+    return out;
+}
+
 __global__ __launch_bounds__(128, 3) void ShadeStandardDiffuseRgbKernel(
     const StandardShadeViews* __restrict__ views, uint32_t depth, uint32_t sampleIdx, int maxDepth,
     int rrStartDepth, float indirectClamp) {
-    if (views == nullptr) return;
-    const ClosureQueue::View& q = views->closures;
-    if (q.count == nullptr || q.closureVecs == nullptr) return;
-    uint32_t rawCount = q.count[kClosureCounterTotal];
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
-    if (count == 0u) return;
-    uint32_t bucketMask = q.count[kClosureCounterBucketMask];
-    if (bucketMask == 0u) bucketMask = kClosureBucketAll | kClosureBucketUnpartitioned;
-    if ((bucketMask & kClosureBucketDiffuse) == 0u) return;
-    uint32_t loopEnd = ((bucketMask & kClosureBucketUnpartitioned) == 0u &&
-                        q.count[kClosureCounterMatteEnd] <= count)
-                           ? q.count[kClosureCounterMatteEnd]
-                           : count;
-    if (loopEnd == 0u) return;
+    FastShadeLoopState loop{};
+    if (!ResolveFastShadeLoopDev(views, kClosureBucketDiffuse, 0u, kClosureCounterMatteEnd,
+                                 &loop)) {
+        return;
+    }
 
+    const ClosureQueue::View& q = views->closures;
     const DeviceSceneView& scene = views->scene;
     const RayQueue::View& nextRays = views->nextRays;
     const ShadowRayQueue::View& shadowQ = views->shadowQ;
     const FilmBuffer::View& film = views->film;
-    bool hasAnyLight = SceneHasAnyLight(scene);
-    uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < loopEnd; i += stride) {
-        uint4 h0 = LoadClosureHeader0(q, i);
-        uint4 h7 = LoadClosureHeader7(q, i);
-        uint32_t cFlags = h0.x;
-        uint8_t cLobeCount = UnpackClosureLobeCount(h7);
+    for (uint32_t i = loop.loopStart + blockIdx.x * blockDim.x + threadIdx.x; i < loop.loopEnd;
+         i += loop.stride) {
+        FastClosureHeaderMeta hdr = LoadFastClosureHeaderMetaDev(q, i);
+        uint32_t cFlags = hdr.cFlags;
         Vec3f diffAlb(0.0f);
         float diffRough = 0.0f;
-        if (!IsFastDiffuseClosureSoADev(q, i, cFlags, cLobeCount, &diffAlb, &diffRough)) continue;
-
-        uint32_t hitFlags = q.hitFlags[i];
-        uint32_t pix = q.pixelIdx[i];
-        bool isPrimaryAov = (hitFlags & kClosureHitFlagPrimaryAov) != 0u;
-        if (isPrimaryAov && (hitFlags & kClosureHitFlagDeferredAlpha) != 0u) {
-            AddFilmPrimaryAlpha(film, pix, 1.0f);
+        if (!IsFastDiffuseClosureSoADev(q, i, cFlags, hdr.cLobeCount, &diffAlb, &diffRough)) {
+            continue;
         }
 
-        Point3f p(q.px[i], q.py[i], q.pz[i]);
-        float errDist = q.errDist[i];
-        Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
-        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
-        Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
-        uint32_t depthState =
-            (q.rayDepthState != nullptr) ? q.rayDepthState[i] : PackRayDepthState(depth, 0u);
-        uint32_t surfDepth = UnpackSurfaceDepth(depthState);
-
-        if ((hitFlags & kClosureHitFlagFromAreaLight) == 0u) {
-            Vec3f emitCol = UnpackVec3FromUint4(LoadClosureHeader8(q, i));
-            if (Luminance(emitCol) > 0.0f) {
-                uint32_t emitPs = (q.pathState != nullptr) ? q.pathState[i] : 0u;
-                EmitEvaluatedColorRadiance(scene, emitCol, beta, 0.0f, 0.0f, surfDepth, pix, film,
-                                           emitPs);
-            }
-        }
-
-        if (isPrimaryAov) {
-            uint4 h6 = LoadClosureHeader6(q, i);
-            AccumulatePrimaryMaterialAov(film, pix, UnpackVec3FromUint4(h7), ns, wo,
-                                         __uint_as_float(h6.z), __uint_as_float(h6.w));
-        }
+        auto [pix, p, errDist, wo, ng, ns, beta, depthState, surfDepth] =
+            LoadFastClosureHitPreambleDev(scene, q, film, i, depth, hdr.h7);
 
         if ((cFlags & kClosureFlagSingleSided) != 0u && Dot(ng, wo) < 0.0f) continue;
         if (Dot(ng, wo) < 0.0f) ng = -ng;
@@ -324,7 +386,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardDiffuseRgbKernel(
         uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
         MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
 
-        if (hasAnyLight) {
+        if (loop.hasAnyLight) {
             float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
             uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
             Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
@@ -443,66 +505,26 @@ PBRT_D void EvalFastPlasticFromSoADev(const ClosureQueue::View& q, uint32_t i, f
 __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
     const StandardShadeViews* __restrict__ views, uint32_t depth, uint32_t sampleIdx, int maxDepth,
     int rrStartDepth, float indirectClamp, bool enableSmsCaustics) {
-    if (views == nullptr) return;
-    const ClosureQueue::View& q = views->closures;
-    if (q.count == nullptr || q.closureVecs == nullptr) return;
-    uint32_t rawCount = q.count[kClosureCounterTotal];
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
-    if (count == 0u) return;
-    uint32_t bucketMask = q.count[kClosureCounterBucketMask];
-    if (bucketMask == 0u) bucketMask = kClosureBucketAll | kClosureBucketUnpartitioned;
-    if ((bucketMask & kClosureBucketGlossy) == 0u) return;
-    uint32_t loopStart = ((bucketMask & kClosureBucketUnpartitioned) == 0u &&
-                          q.count[kClosureCounterMatteEnd] <= count)
-                             ? q.count[kClosureCounterMatteEnd]
-                             : 0u;
-    if (loopStart >= count) return;
+    FastShadeLoopState loop{};
+    if (!ResolveFastShadeLoopDev(views, kClosureBucketGlossy, kClosureCounterMatteEnd, 0u, &loop)) {
+        return;
+    }
 
+    const ClosureQueue::View& q = views->closures;
     const DeviceSceneView& scene = views->scene;
     const RayQueue::View& nextRays = views->nextRays;
     const ShadowRayQueue::View& shadowQ = views->shadowQ;
     const FilmBuffer::View& film = views->film;
-    bool hasAnyLight = SceneHasAnyLight(scene);
-    uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = loopStart + blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        uint4 h0 = LoadClosureHeader0(q, i);
-        uint4 h7 = LoadClosureHeader7(q, i);
-        uint32_t cFlags = h0.x;
-        uint8_t cLobeCount = UnpackClosureLobeCount(h7);
-        uint8_t fastKind = ClassifyFastGlossyClosureSoADev(q, i, cFlags, cLobeCount);
+    for (uint32_t i = loop.loopStart + blockIdx.x * blockDim.x + threadIdx.x; i < loop.loopEnd;
+         i += loop.stride) {
+        FastClosureHeaderMeta hdr = LoadFastClosureHeaderMetaDev(q, i);
+        uint32_t cFlags = hdr.cFlags;
+        uint8_t fastKind = ClassifyFastGlossyClosureSoADev(q, i, cFlags, hdr.cLobeCount);
         if (fastKind == 0u) continue;
 
-        uint32_t hitFlags = q.hitFlags[i];
-        uint32_t pix = q.pixelIdx[i];
-        bool isPrimaryAov = (hitFlags & kClosureHitFlagPrimaryAov) != 0u;
-        if (isPrimaryAov && (hitFlags & kClosureHitFlagDeferredAlpha) != 0u) {
-            AddFilmPrimaryAlpha(film, pix, 1.0f);
-        }
-
-        Point3f p(q.px[i], q.py[i], q.pz[i]);
-        float errDist = q.errDist[i];
-        Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
-        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
-        Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
-        uint32_t depthState =
-            (q.rayDepthState != nullptr) ? q.rayDepthState[i] : PackRayDepthState(depth, 0u);
-        uint32_t surfDepth = UnpackSurfaceDepth(depthState);
-
-        if ((hitFlags & kClosureHitFlagFromAreaLight) == 0u) {
-            Vec3f emitCol = UnpackVec3FromUint4(LoadClosureHeader8(q, i));
-            if (Luminance(emitCol) > 0.0f) {
-                uint32_t emitPs = (q.pathState != nullptr) ? q.pathState[i] : 0u;
-                EmitEvaluatedColorRadiance(scene, emitCol, beta, 0.0f, 0.0f, surfDepth, pix, film,
-                                           emitPs);
-            }
-        }
-
-        if (isPrimaryAov) {
-            uint4 h6 = LoadClosureHeader6(q, i);
-            AccumulatePrimaryMaterialAov(film, pix, UnpackVec3FromUint4(h7), ns, wo,
-                                         __uint_as_float(h6.z), __uint_as_float(h6.w));
-        }
+        uint32_t hitFlags = 0u;
+        auto [pix, p, errDist, wo, ng, ns, beta, depthState, surfDepth] =
+            LoadFastClosureHitPreambleDev(scene, q, film, i, depth, hdr.h7, &hitFlags);
 
         if ((cFlags & kClosureFlagSingleSided) != 0u && Dot(ng, wo) < 0.0f) continue;
         if (Dot(ng, wo) < 0.0f) ng = -ng;
@@ -528,7 +550,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
             uint32_t l0Meta = LoadClosureLobeVec(q, i, 0u, 3u).z;
             bool isDeltaMir =
                 (static_cast<ClosureLobeKind>(l0Meta & 0xFFu) == ClosureLobeKind::kDeltaReflect);
-            if (!isDeltaMir && hasAnyLight) {
+            if (!isDeltaMir && loop.hasAnyLight) {
                 float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
                 uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
                 Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
@@ -665,7 +687,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
             continue;
         }
 
-        if (hasAnyLight) {
+        if (loop.hasAnyLight) {
             float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
             uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
             Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
@@ -782,71 +804,31 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
 __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlassRgbKernel(
     const StandardShadeViews* __restrict__ views, uint32_t depth, uint32_t sampleIdx, int maxDepth,
     int rrStartDepth, float indirectClamp, bool enableSmsCaustics) {
-    if (views == nullptr) return;
-    const ClosureQueue::View& q = views->closures;
-    if (q.count == nullptr || q.closureVecs == nullptr) return;
-    uint32_t rawCount = q.count[kClosureCounterTotal];
-    uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
-    if (count == 0u) return;
-    uint32_t bucketMask = q.count[kClosureCounterBucketMask];
-    if (bucketMask == 0u) bucketMask = kClosureBucketAll | kClosureBucketUnpartitioned;
-    if ((bucketMask & kClosureBucketGlass) == 0u) return;
-    uint32_t loopStart = ((bucketMask & kClosureBucketUnpartitioned) == 0u &&
-                          q.count[kClosureCounterGlossyEnd] <= count)
-                             ? q.count[kClosureCounterGlossyEnd]
-                             : 0u;
-    if (loopStart >= count) return;
+    FastShadeLoopState loop{};
+    if (!ResolveFastShadeLoopDev(views, kClosureBucketGlass, kClosureCounterGlossyEnd, 0u, &loop)) {
+        return;
+    }
 
+    const ClosureQueue::View& q = views->closures;
     const DeviceSceneView& scene = views->scene;
     const RayQueue::View& nextRays = views->nextRays;
     const ShadowRayQueue::View& shadowQ = views->shadowQ;
     const FilmBuffer::View& film = views->film;
-    bool hasAnyLight = SceneHasAnyLight(scene);
-    uint32_t stride = gridDim.x * blockDim.x;
-    for (uint32_t i = loopStart + blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
-        uint4 h0 = LoadClosureHeader0(q, i);
-        uint4 h7 = LoadClosureHeader7(q, i);
-        uint32_t cFlags = h0.x;
-        uint8_t cLobeCount = UnpackClosureLobeCount(h7);
-        if (!IsFastGlassClosureSoADev(q, i, cFlags, cLobeCount)) continue;
+    for (uint32_t i = loop.loopStart + blockIdx.x * blockDim.x + threadIdx.x; i < loop.loopEnd;
+         i += loop.stride) {
+        FastClosureHeaderMeta hdr = LoadFastClosureHeaderMetaDev(q, i);
+        uint32_t cFlags = hdr.cFlags;
+        if (!IsFastGlassClosureSoADev(q, i, cFlags, hdr.cLobeCount)) continue;
 
-        uint32_t hitFlags = q.hitFlags[i];
-        uint32_t pix = q.pixelIdx[i];
-        bool isPrimaryAov = (hitFlags & kClosureHitFlagPrimaryAov) != 0u;
-        if (isPrimaryAov && (hitFlags & kClosureHitFlagDeferredAlpha) != 0u) {
-            AddFilmPrimaryAlpha(film, pix, 1.0f);
-        }
-
-        Point3f p(q.px[i], q.py[i], q.pz[i]);
-        float errDist = q.errDist[i];
-        Vec3f wo = DecodeOctUnit(q.woOct[i]);
-        Normal3f ng = DecodeOctNormal(q.ngOct[i]);
-        Normal3f ns = DecodeOctNormal(q.nsOct[i]);
-        Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
-        uint32_t depthState =
-            (q.rayDepthState != nullptr) ? q.rayDepthState[i] : PackRayDepthState(depth, 0u);
-        uint32_t surfDepth = UnpackSurfaceDepth(depthState);
-
-        if ((hitFlags & kClosureHitFlagFromAreaLight) == 0u) {
-            Vec3f emitCol = UnpackVec3FromUint4(LoadClosureHeader8(q, i));
-            if (Luminance(emitCol) > 0.0f) {
-                uint32_t emitPs = (q.pathState != nullptr) ? q.pathState[i] : 0u;
-                EmitEvaluatedColorRadiance(scene, emitCol, beta, 0.0f, 0.0f, surfDepth, pix, film,
-                                           emitPs);
-            }
-        }
-
-        if (isPrimaryAov) {
-            uint4 h6 = LoadClosureHeader6(q, i);
-            AccumulatePrimaryMaterialAov(film, pix, UnpackVec3FromUint4(h7), ns, wo,
-                                         __uint_as_float(h6.z), __uint_as_float(h6.w));
-        }
+        uint32_t hitFlags = 0u;
+        auto [pix, p, errDist, wo, ng, ns, beta, depthState, surfDepth] =
+            LoadFastClosureHitPreambleDev(scene, q, film, i, depth, hdr.h7, &hitFlags);
 
         uint8_t glassIdx = 0xFFu;
         bool enteringGlass = true;
         if (!ResolveClosureDielectricInterfaceSoADev<false>(
-                &scene, &q, &nextRays, i, cFlags, h0.y, cLobeCount, depth, maxDepth, &ns,
-                &enteringGlass, &glassIdx, nullptr, nullptr)) {
+                &scene, &q, &nextRays, i, cFlags, hdr.sourceMatId, hdr.cLobeCount, depth, maxDepth,
+                &ns, &enteringGlass, &glassIdx, nullptr, nullptr)) {
             continue;
         }
         if (glassIdx == 0xFFu) continue;
@@ -889,7 +871,7 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlassRgbKernel(
         uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
         MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
 
-        if (!isDeltaGlass && hasAnyLight) {
+        if (!isDeltaGlass && loop.hasAnyLight) {
             float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
             uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
             Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);

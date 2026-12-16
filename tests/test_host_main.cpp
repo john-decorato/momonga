@@ -1,10 +1,10 @@
-#include "test_harness.hpp"
+#include "test_main_common.hpp"
 
-int main(int argc, char** argv) {
-    using namespace pbrt_tests;
-    TestRunner runner;
-    runner.ParseArgs(argc, argv);
+namespace {
 
+using namespace pbrt_tests;
+
+void RegisterHostCoreAndLightingTests(TestRunner& runner) {
     runner.Run("TestFrameAndOffsetOrigin", TestFrameAndOffsetOrigin);
     runner.Run("TestWatertightSharedEdge", TestWatertightSharedEdge);
     runner.Run("TestLightBVHNormalization", TestLightBVHNormalization);
@@ -14,12 +14,18 @@ int main(int argc, char** argv) {
     runner.Run("TestP23LightBvhAndAnalyticHost", TestP23LightBvhAndAnalyticHost);
     runner.Run("TestP23IesGoboAndLoadersHost", TestP23IesGoboAndLoadersHost);
     runner.Run("TestP23EnvPortalsAndHillaireSkyHost", TestP23EnvPortalsAndHillaireSkyHost);
+}
+
+void RegisterHostMediaAndOpticsTests(TestRunner& runner) {
     runner.Run("TestP24VolumeFormatsAndSparseBricks", TestP24VolumeFormatsAndSparseBricks);
     runner.Run("TestP24MediumStackAndInterfaceHost", TestP24MediumStackAndInterfaceHost);
     runner.Run("TestP24PhasePlanckAndEquiangularHost", TestP24PhasePlanckAndEquiangularHost);
     runner.Run("TestP25LensParserFocusAndExitPupilHost", TestP25LensParserFocusAndExitPupilHost);
     runner.Run("TestP25SlerpMotionAndStbvhHost", TestP25SlerpMotionAndStbvhHost);
     runner.Run("TestP25RayDifferentialsHost", TestP25RayDifferentialsHost);
+}
+
+void RegisterHostGeometryAndTextureTests(TestRunner& runner) {
     runner.Run("TestP31MergeAutoFrameAndMicroTriOracle", TestP31MergeAutoFrameAndMicroTriOracle);
     runner.Run("TestP31ExtraPrimMathAndBvhOracle", TestP31ExtraPrimMathAndBvhOracle);
     runner.Run("TestP31HierarchyAndInstanceMasksHostOracle",
@@ -32,11 +38,17 @@ int main(int argc, char** argv) {
     runner.Run("TestP32ProceduralGraphHost", TestP32ProceduralGraphHost);
     runner.Run("TestP32LoaderProceduralAndTextureWiringHost",
                TestP32LoaderProceduralAndTextureWiringHost);
+}
+
+void RegisterHostSceneLoaderTests(TestRunner& runner) {
     runner.Run("TestP33GltfParityHost", TestP33GltfParityHost);
     runner.Run("TestP33PbrtParityHost", TestP33PbrtParityHost);
     runner.Run("TestP33MtlxParityHost", TestP33MtlxParityHost);
     runner.Run("TestP33UsdParityHost", TestP33UsdParityHost);
     runner.Run("TestP33MeshFormatsParityHost", TestP33MeshFormatsParityHost);
+}
+
+void RegisterHostPassesAndCoreTypesTests(TestRunner& runner) {
     runner.Run("TestP41RenderControlsHost", TestP41RenderControlsHost);
     runner.Run("TestP41HoldoutCatcherLinkHost", TestP41HoldoutCatcherLinkHost);
     runner.Run("TestP41LpeLightGroupCryptoHost", TestP41LpeLightGroupCryptoHost);
@@ -45,11 +57,13 @@ int main(int argc, char** argv) {
     runner.Run("TestP52TransformAndAnimatedTransformHost",
                TestP52TransformAndAnimatedTransformHost);
     runner.Run("TestP52MemoryArenaHardeningHost", TestP52MemoryArenaHardeningHost);
+}
+
+void RegisterHostColorCliAndBsdfTests(TestRunner& runner) {
     runner.Run("TestP42ColorSpacesGradingAndOcioHost", TestP42ColorSpacesGradingAndOcioHost);
     runner.Run("TestP42ImageIoFormatsAndExrHost", TestP42ImageIoFormatsAndExrHost);
     runner.Run("TestP43BenchmarkAndCliOverridesHost", TestP43BenchmarkAndCliOverridesHost);
     runner.Run("TestP43ViewportUxHost", TestP43ViewportUxHost);
-
     runner.Run("TestBsdfMatrixOracle", TestBsdfMatrixOracle);
     runner.Run("TestP22Slice1PolarizedThinFilmOracle", TestP22Slice1PolarizedThinFilmOracle);
     runner.Run("TestP22Slice2HairBsdfOracle", TestP22Slice2HairBsdfOracle);
@@ -58,6 +72,17 @@ int main(int argc, char** argv) {
     runner.Run("TestSurfaceClosureParityOracle", TestSurfaceClosureParityOracle);
     runner.Run("TestSurfaceClosureSpectralOracle", TestSurfaceClosureSpectralOracle);
     runner.Run("TestWaveA5ClosureRoughnessPartitionHost", TestWaveA5ClosureRoughnessPartitionHost);
+}
 
-    return runner.PrintSummaryAndExitCode();
+} // namespace
+
+int main(int argc, char** argv) {
+    return RunTestBinaryMain(argc, argv, nullptr, [](TestRunner& runner) {
+        RegisterHostCoreAndLightingTests(runner);
+        RegisterHostMediaAndOpticsTests(runner);
+        RegisterHostGeometryAndTextureTests(runner);
+        RegisterHostSceneLoaderTests(runner);
+        RegisterHostPassesAndCoreTypesTests(runner);
+        RegisterHostColorCliAndBsdfTests(runner);
+    });
 }
