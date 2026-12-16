@@ -240,6 +240,93 @@ private:
     bool EvaluateSurfaceClosures(const SceneResource& scene, const DeviceSceneView& sceneView,
                                  uint32_t depth, uint32_t sampleIdx, uint32_t width,
                                  const FilmBuffer::View& filmView, uint32_t tileGrid);
+    struct TileBouncePlan {
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        uint32_t framePixels = 0u;
+        uint32_t tilePixels = 0u;
+        uint32_t tileGrid = 1u;
+        uint32_t sortGrid = 1u;
+        int clampedStart = 0;
+        int clampedEnd = 0;
+        int loopEnd = 0;
+        bool isFullFrame = false;
+        bool adaptiveActive = false;
+        bool restirActive = false;
+        bool restirGiActive = false;
+        bool smsActive = false;
+        bool hasMedia = false;
+        bool hasSss = false;
+        bool hasPassThrough = false;
+        bool guidingActive = false;
+        uint32_t spatialK = 0u;
+        uint32_t spatialPasses = 0u;
+        PrimaryGBuffer::View activeGbView{};
+        GiSnapshotBuffer::CaptureView giCapView{};
+        const GuidingCell* guidingCellsPtr = nullptr;
+        GuidingPathBuffer::View guidingPathView{};
+    };
+
+    void ConfigureTileBouncePassBuffers(const SceneResource& scene, const RenderSettings& settings,
+                                        uint32_t filmPixels, bool* outWantLightGroups,
+                                        bool* outWantLpe);
+    bool PrepareTileBouncePlan(const SceneResource& scene, const RenderSettings& settings,
+                               const RenderTile& tile, int startDepth, int endDepth,
+                               TileBouncePlan* outPlan, DeviceSceneView* outSceneView,
+                               FilmBuffer::View* outFilmView);
+    void TraceRestirVisAsync(const SceneResource& scene, const DeviceSceneView& sceneView,
+                             const OptixLaunchParams& baseOptixParams, uint32_t visRays,
+                             uint32_t cwbvhGrid, uint32_t sampleIdx,
+                             const FilmBuffer::View& filmView);
+    template <typename BufT, typename TPrep, typename TComb, typename SPrep, typename SComb>
+    BufT* RunRestirReusePasses(const SceneResource& scene, const DeviceSceneView& sceneView,
+                               const OptixLaunchParams& baseOptixParams, uint32_t sampleIdx,
+                               const FilmBuffer::View& filmView, bool doTemporal, uint32_t pixCount,
+                               uint32_t cwbvhGrid, uint32_t spatialK, uint32_t spatialPasses,
+                               BufT* initBuf, BufT* pingBuf, BufT* finalBuf, TPrep&& temporalPrep,
+                               TComb&& temporalCombine, SPrep&& spatialPrep,
+                               SComb&& spatialCombine) {
+        BufT* curIn = initBuf;
+        if (doTemporal) {
+            temporalPrep(curIn);
+            TraceRestirVisAsync(scene, sceneView, baseOptixParams, pixCount * 2u, cwbvhGrid,
+                                sampleIdx, filmView);
+            temporalCombine(curIn, pingBuf);
+            curIn = pingBuf;
+        }
+        if (spatialPasses > 0u) {
+            const uint32_t spatialRays = pixCount * (spatialK * 2u);
+            for (uint32_t passIdx = 0u; passIdx < spatialPasses; ++passIdx) {
+                BufT* nextOut = (passIdx + 1u == spatialPasses)
+                                    ? finalBuf
+                                    : ((curIn == pingBuf) ? initBuf : pingBuf);
+                spatialPrep(passIdx, curIn);
+                TraceRestirVisAsync(scene, sceneView, baseOptixParams, spatialRays, cwbvhGrid,
+                                    sampleIdx, filmView);
+                spatialCombine(passIdx, curIn, nextOut);
+                curIn = nextOut;
+            }
+        }
+        return curIn;
+    }
+    void ShadeSurfaceClosuresBounce(const SceneResource& scene, const DeviceSceneView& sceneView,
+                                    const RenderSettings& settings, const TileBouncePlan& plan,
+                                    const FilmBuffer::View& filmView,
+                                    OptixLaunchParams* optixParams, uint32_t depth,
+                                    uint32_t sampleIdx, int next, bool restirGbThisBounce,
+                                    RestirBounceFlags restirBounceFlags);
+    void RunSmsCausticsPass(const SceneResource& scene, const DeviceSceneView& sceneView,
+                            const OptixLaunchParams& baseOptixParams,
+                            const RenderSettings& settings, const TileBouncePlan& plan,
+                            const FilmBuffer::View& filmView, uint32_t depth, uint32_t sampleIdx);
+    void RunRestirDiPass(const SceneResource& scene, const DeviceSceneView& sceneView,
+                         const OptixLaunchParams& baseOptixParams, const RenderSettings& settings,
+                         const GpuCamera& gpuCam, const TileBouncePlan& plan,
+                         const FilmBuffer::View& filmView, uint32_t sampleIdx);
+    void RunRestirGiPass(const SceneResource& scene, const DeviceSceneView& sceneView,
+                         const OptixLaunchParams& baseOptixParams, const RenderSettings& settings,
+                         const GpuCamera& gpuCam, const TileBouncePlan& plan,
+                         const FilmBuffer::View& filmView, uint32_t sampleIdx);
     void EnqueueTileBounceRange(const SceneResource& scene, const CameraParams& cam,
                                 const RenderSettings& settings, const RenderTile& tile,
                                 uint32_t sampleIdx, int startDepth, int endDepth);

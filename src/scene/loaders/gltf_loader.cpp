@@ -767,41 +767,41 @@ void ApplyGltfPbrExtensions(const cgltf_material& m, const GltfMatViews& tv, con
     }
 }
 
-GltfMatMeta ConvertSingleGltfMaterial(GltfLoadContext* ctx, const cgltf_material& m,
-                                      SceneTextureCache& imgCache,
-                                      std::unordered_map<uint64_t, int32_t>& imgMemo,
-                                      std::unordered_map<uint64_t, int32_t>& sgRoughMemo) {
-    using PC = ProceduralChannel;
+struct GltfBaseParams {
+    Vec3f baseColor{0.8f};
+    Vec3f specColor{0.04f};
+    float alphaFactor = 1.0f;
+    float metallic = 0.0f;
+    float roughness = 0.5f;
+    bool useSG = false;
+};
+
+void LoadGltfMaterialViews(GltfLoadContext* ctx, const cgltf_material& m, bool lit,
+                           TextureMipMode baseMip, SceneTextureCache& imgCache,
+                           std::unordered_map<uint64_t, int32_t>& imgMemo,
+                           std::unordered_map<uint64_t, int32_t>& sgRoughMemo,
+                           GltfProcBinder* binder, GltfBaseParams* outBase, GltfMatViews* outTv) {
     const cgltf_data* data = ctx->data;
     SceneData* out = ctx->out;
-    const bool isUnlit = (m.unlit != 0), lit = !isUnlit;
-    const TextureMipMode baseMip =
-        (m.alpha_mode == cgltf_alpha_mode_mask || m.alpha_mode == cgltf_alpha_mode_blend)
-            ? TextureMipMode::kPremultipliedAlpha
-            : TextureMipMode::kStandard;
-
-    GltfProcBinder binder(out);
     auto loadTv = [&](const cgltf_texture_view& view, bool srgb, bool cond = true,
                       TextureMipMode mip = TextureMipMode::kStandard) {
         if (!cond) return GltfTexViewInfo{};
         const GltfTexViewInfo info =
             ParseGltfTexView(&view, LoadGltfTexture(ctx->baseDir, data, view.texture, srgb,
                                                     imgCache, imgMemo, out, mip));
-        binder.Observe(info);
+        binder->Observe(info);
         return info;
     };
 
-    Vec3f baseColor(0.8f), specColor(0.04f);
-    float alphaFactor = 1.0f, metallic = 0.0f, roughness = 0.5f;
-    bool useSG = false;
+    GltfBaseParams bp{};
     GltfMatViews tv{};
     if (m.has_pbr_specular_glossiness) {
-        useSG = true;
+        bp.useSG = true;
         const auto& sg = m.pbr_specular_glossiness;
-        baseColor = ToVec3(sg.diffuse_factor);
-        alphaFactor = sg.diffuse_factor[3];
-        roughness = Clamp(1.0f - sg.glossiness_factor, 0.02f, 1.0f);
-        specColor = ToVec3(sg.specular_factor);
+        bp.baseColor = ToVec3(sg.diffuse_factor);
+        bp.alphaFactor = sg.diffuse_factor[3];
+        bp.roughness = Clamp(1.0f - sg.glossiness_factor, 0.02f, 1.0f);
+        bp.specColor = ToVec3(sg.specular_factor);
         tv.base = loadTv(sg.diffuse_texture, true, true, baseMip);
         tv.sgCol = loadTv(sg.specular_glossiness_texture, true, lit);
         if (tv.sgCol.texId >= 0) {
@@ -812,10 +812,10 @@ GltfMatMeta ConvertSingleGltfMaterial(GltfLoadContext* ctx, const cgltf_material
         }
     } else if (m.has_pbr_metallic_roughness) {
         const auto& p = m.pbr_metallic_roughness;
-        baseColor = ToVec3(p.base_color_factor);
-        alphaFactor = p.base_color_factor[3];
-        metallic = p.metallic_factor;
-        roughness = p.roughness_factor;
+        bp.baseColor = ToVec3(p.base_color_factor);
+        bp.alphaFactor = p.base_color_factor[3];
+        bp.metallic = p.metallic_factor;
+        bp.roughness = p.roughness_factor;
         tv.base = loadTv(p.base_color_texture, true, true, baseMip);
         tv.mr = loadTv(p.metallic_roughness_texture, false, lit);
     }
@@ -825,7 +825,7 @@ GltfMatMeta ConvertSingleGltfMaterial(GltfLoadContext* ctx, const cgltf_material
     const auto& ir = m.iridescence;
     const auto& dt = m.diffuse_transmission;
     const auto kTok = TextureMipMode::kNormalToksvig;
-    const bool hasSpecExt = lit && !useSG && m.has_specular;
+    const bool hasSpecExt = lit && !bp.useSG && m.has_specular;
     const bool hasDtExt = lit && m.has_diffuse_transmission != 0;
 
     tv.norm = loadTv(m.normal_texture, false, lit, kTok);
@@ -845,142 +845,191 @@ GltfMatMeta ConvertSingleGltfMaterial(GltfLoadContext* ctx, const cgltf_material
     tv.specC = loadTv(m.specular.specular_color_texture, true, hasSpecExt);
     tv.dt = loadTv(dt.diffuse_transmission_texture, false, hasDtExt);
     tv.dtC = loadTv(dt.diffuse_transmission_color_texture, true, hasDtExt);
-    binder.FinalizeMode();
+    binder->FinalizeMode();
+    *outBase = bp;
+    *outTv = tv;
+}
 
-    GpuMaterial gm{};
-    GpuMaterialExt ext{};
-    InitDefaultMaterialExt(&ext);
-    auto bindN = [&](const GltfTexViewInfo& t, int32_t* d) { BindGltfTexView(&binder, t, d); };
-    auto hasExt = [&](bool flag, float val, const GltfTexViewInfo& t) {
-        return lit && flag && (val > 0.0f || t.texId >= 0);
-    };
-
+void BuildGltfBaseAndVolume(const cgltf_material& m, const GltfBaseParams& bp,
+                            const GltfMatViews& tv, const GltfExtFlags& fl, bool isUnlit,
+                            bool pureGlass, GltfProcBinder* binder, GpuMaterial* gm,
+                            GpuMaterialExt* ext) {
+    const bool lit = !isUnlit;
     const float ior = m.has_ior ? m.ior.ior : 1.5f;
-    const GltfExtFlags fl{
-        hasSpecExt,
-        hasExt(m.has_clearcoat, cc.clearcoat_factor, tv.coat),
-        hasExt(m.has_sheen, Luminance(ToVec3(sh.sheen_color_factor)), tv.sheenC),
-        hasExt(m.has_iridescence, ir.iridescence_factor, tv.irid),
-        hasExt(m.has_anisotropy, m.anisotropy.anisotropy_strength, tv.aniso) ||
-            (lit && m.has_anisotropy && std::fabs(m.anisotropy.anisotropy_rotation) > 1e-6f),
-        hasExt(m.has_transmission, m.transmission.transmission_factor, tv.trans),
-        hasExt(hasDtExt, dt.diffuse_transmission_factor, tv.dt)};
-    const bool pureGlass = fl.trans && !useSG && metallic <= 1e-4f && tv.mr.texId < 0 &&
-                           m.transmission.transmission_factor >= 0.999f && tv.trans.texId < 0 &&
-                           !fl.coat && !fl.sheen && !fl.irid && !fl.aniso && !fl.spec && !fl.dt &&
-                           !binder.needsProc;
-
     if (isUnlit) {
-        gm = MakeMatteMaterial(baseColor);
-        gm.flags |= kMatFlagUnlit;
+        *gm = MakeMatteMaterial(bp.baseColor);
+        gm->flags |= kMatFlagUnlit;
     } else if (pureGlass) {
-        const float gR = (roughness > 0.01f) ? Clamp(roughness, 0.0f, 1.0f) : 0.0f;
-        gm = MakeGlassMaterial(baseColor * Clamp(m.transmission.transmission_factor, 0.0f, 1.0f),
-                               ior, gR);
-    } else if (useSG && !fl.trans && !fl.coat && !fl.sheen && !fl.irid && !fl.aniso && !fl.dt) {
-        const float rB = (tv.sgGloss.texId >= 0) ? 1.0f : Clamp(roughness, 0.02f, 1.0f);
-        gm = MakeSubstrateMaterial(baseColor, specColor, rB, rB);
+        const float gR = (bp.roughness > 0.01f) ? Clamp(bp.roughness, 0.0f, 1.0f) : 0.0f;
+        *gm = MakeGlassMaterial(
+            bp.baseColor * Clamp(m.transmission.transmission_factor, 0.0f, 1.0f), ior, gR);
+    } else if (bp.useSG && !fl.trans && !fl.coat && !fl.sheen && !fl.irid && !fl.aniso && !fl.dt) {
+        const float rB = (tv.sgGloss.texId >= 0) ? 1.0f : Clamp(bp.roughness, 0.02f, 1.0f);
+        *gm = MakeSubstrateMaterial(bp.baseColor, bp.specColor, rB, rB);
     } else {
-        const float rB = (useSG && tv.sgGloss.texId >= 0) ? 1.0f : Clamp(roughness, 0.02f, 1.0f);
+        const float rB =
+            (bp.useSG && tv.sgGloss.texId >= 0) ? 1.0f : Clamp(bp.roughness, 0.02f, 1.0f);
         float rU = rB;
         if (m.has_anisotropy && m.anisotropy.anisotropy_strength > 0.0f) {
             const float s = Clamp(m.anisotropy.anisotropy_strength, 0.0f, 1.0f);
             rU = Clamp(std::sqrt(Lerp(s * s, rB * rB, 1.0f)), 0.02f, 1.0f);
         }
-        gm = MakePrincipledMaterial(baseColor, Clamp(metallic, 0.0f, 1.0f), rU, ior, rB);
-        if (useSG) {
-            gm.specular = specColor;
-            gm.specularFactor = 1.0f;
+        *gm = MakePrincipledMaterial(bp.baseColor, Clamp(bp.metallic, 0.0f, 1.0f), rU, ior, rB);
+        if (bp.useSG) {
+            gm->specular = bp.specColor;
+            gm->specularFactor = 1.0f;
         }
-        ApplyGltfPbrExtensions(m, tv, fl, &binder, &gm, &ext);
+        ApplyGltfPbrExtensions(m, tv, fl, binder, gm, ext);
     }
-    if (lit && useSG) bindN(tv.sgCol, &gm.specularTexId);
+    if (lit && bp.useSG) BindGltfTexView(binder, tv.sgCol, &gm->specularTexId);
 
     if (lit && (pureGlass || fl.trans || fl.dt)) {
         if (!m.has_volume || (m.volume.thickness_factor <= 0.0f && tv.volT.texId < 0)) {
-            gm.flags |= kMatFlagThinWalled;
+            gm->flags |= kMatFlagThinWalled;
         } else {
-            gm.layerThickness = std::max(0.0f, m.volume.thickness_factor);
-            bindN(tv.volT, &ext.thicknessTexId);
+            gm->layerThickness = std::max(0.0f, m.volume.thickness_factor);
+            BindGltfTexView(binder, tv.volT, &ext->thicknessTexId);
             if (const float d = m.volume.attenuation_distance; std::isfinite(d) && d > 1e-6f) {
-                gm.attenuationSigma =
+                gm->attenuationSigma =
                     ComputeBeerLambertSigma(ToVec3(m.volume.attenuation_color), d);
             }
         }
     }
     if (lit && m.has_dispersion && m.dispersion.dispersion > 0.0f)
-        gm.dispersionAbbe = Clamp(20.0f / m.dispersion.dispersion, 10.0f, 100.0f);
+        gm->dispersionAbbe = Clamp(20.0f / m.dispersion.dispersion, 10.0f, 100.0f);
+}
 
-    const bool routeBase = binder.needsProc && GltfProcBinder::IsNonDefault(tv.base);
-    const bool routeOcc = binder.needsProc && lit && GltfProcBinder::IsNonDefault(tv.occ);
+void BindGltfBaseAndRoughnessChannels(const cgltf_material& m, const GltfBaseParams& bp,
+                                      const GltfMatViews& tv, bool lit, GltfProcBinder* binder,
+                                      GpuMaterial* gm, GpuMaterialExt* ext) {
+    using PC = ProceduralChannel;
+    const bool routeBase = binder->needsProc && GltfProcBinder::IsNonDefault(tv.base);
+    const bool routeOcc = binder->needsProc && lit && GltfProcBinder::IsNonDefault(tv.occ);
     if (lit && tv.occ.texId >= 0)
-        ext.occlusionStrength = Clamp(m.occlusion_texture.scale, 0.0f, 1.0f);
+        ext->occlusionStrength = Clamp(m.occlusion_texture.scale, 0.0f, 1.0f);
     if (routeBase || routeOcc) {
         int32_t alb = (tv.base.texId >= 0)
-                          ? binder.Mul(binder.Sample(tv.base, 0u), baseColor, alphaFactor)
-                          : binder.builder.EmitConstant(baseColor, alphaFactor);
+                          ? binder->Mul(binder->Sample(tv.base, 0u), bp.baseColor, bp.alphaFactor)
+                          : binder->builder.EmitConstant(bp.baseColor, bp.alphaFactor);
         if (routeOcc) {
             const int32_t mod =
-                binder.builder.EmitMix(binder.Sample(tv.occ, 1u), -1, -1, Vec3f(0.0f), Vec3f(1.0f),
-                                       1.0f - ext.occlusionStrength, 0u);
-            alb = binder.builder.EmitMath(1u, alb, mod, -1, Vec3f(1.0f), Vec3f(1.0f));
+                binder->builder.EmitMix(binder->Sample(tv.occ, 1u), -1, -1, Vec3f(0.0f),
+                                        Vec3f(1.0f), 1.0f - ext->occlusionStrength, 0u);
+            alb = binder->builder.EmitMath(1u, alb, mod, -1, Vec3f(1.0f), Vec3f(1.0f));
         } else if (lit) {
-            bindN(tv.occ, &ext.occlusionTexId);
+            BindGltfTexView(binder, tv.occ, &ext->occlusionTexId);
         }
-        binder.BindNode(PC::kAlbedo, alb);
+        binder->BindNode(PC::kAlbedo, alb);
         if (tv.base.texId >= 0 && m.alpha_mode != cgltf_alpha_mode_opaque) {
-            binder.BindNode(
-                PC::kOpacity,
-                (m.alpha_mode == cgltf_alpha_mode_mask || alphaFactor >= 0.9999f)
-                    ? binder.Sample(tv.base, 0u)
-                    : binder.Mul(binder.Sample(tv.base, 4u), Vec3f(alphaFactor), alphaFactor));
+            binder->BindNode(PC::kOpacity,
+                             (m.alpha_mode == cgltf_alpha_mode_mask || bp.alphaFactor >= 0.9999f)
+                                 ? binder->Sample(tv.base, 0u)
+                                 : binder->Mul(binder->Sample(tv.base, 4u), Vec3f(bp.alphaFactor),
+                                               bp.alphaFactor));
         }
     } else {
-        bindN(tv.base, &gm.albedoTexId);
-        if (lit) bindN(tv.occ, &ext.occlusionTexId);
+        BindGltfTexView(binder, tv.base, &gm->albedoTexId);
+        if (lit) BindGltfTexView(binder, tv.occ, &ext->occlusionTexId);
     }
 
-    if (lit && useSG && tv.sgGloss.texId >= 0) {
-        if (!BindGltfTexView(&binder, tv.sgGloss, &ext.roughnessUTexId, PC::kRoughness, 2u,
+    if (lit && bp.useSG && tv.sgGloss.texId >= 0) {
+        if (!BindGltfTexView(binder, tv.sgGloss, &ext->roughnessUTexId, PC::kRoughness, 2u,
                              Vec3f(1.0f), 1.0f, false))
-            ext.roughnessVTexId = ext.roughnessUTexId;
-    } else if (lit && !useSG && tv.mr.texId >= 0) {
-        if (BindGltfTexView(&binder, tv.mr, &gm.roughMetalTexId, PC::kRoughness, 2u,
-                            Vec3f(Clamp(roughness, 0.02f, 1.0f)), Clamp(roughness, 0.02f, 1.0f))) {
-            BindGltfTexView(&binder, tv.mr, nullptr, PC::kMetallic, 3u,
-                            Vec3f(Clamp(metallic, 0.0f, 1.0f)), Clamp(metallic, 0.0f, 1.0f));
+            ext->roughnessVTexId = ext->roughnessUTexId;
+    } else if (lit && !bp.useSG && tv.mr.texId >= 0) {
+        if (BindGltfTexView(binder, tv.mr, &gm->roughMetalTexId, PC::kRoughness, 2u,
+                            Vec3f(Clamp(bp.roughness, 0.02f, 1.0f)),
+                            Clamp(bp.roughness, 0.02f, 1.0f))) {
+            BindGltfTexView(binder, tv.mr, nullptr, PC::kMetallic, 3u,
+                            Vec3f(Clamp(bp.metallic, 0.0f, 1.0f)), Clamp(bp.metallic, 0.0f, 1.0f));
         }
     }
+}
 
+void ApplyGltfNormalEmitAndAlpha(const cgltf_material& m, const GltfBaseParams& bp,
+                                 const GltfMatViews& tv, bool lit, SceneData* out,
+                                 GltfProcBinder* binder, GpuMaterial* gm, GpuMaterialExt* ext,
+                                 Vec3f* outEmit, bool* outSkipTransparent) {
+    using PC = ProceduralChannel;
     Vec3f emit(0.0f);
     if (lit) {
-        gm.normalScale = (tv.norm.texId >= 0) ? m.normal_texture.scale : 1.0f;
-        if (!BindGltfTexView(&binder, tv.norm, &gm.normalTexId, PC::kNormal, 5u, Vec3f(1.0f), 1.0f,
+        gm->normalScale = (tv.norm.texId >= 0) ? m.normal_texture.scale : 1.0f;
+        if (!BindGltfTexView(binder, tv.norm, &gm->normalTexId, PC::kNormal, 5u, Vec3f(1.0f), 1.0f,
                              false, Vec3f(0.0f, 0.0f, 1.0f))) {
-            BindNormalTextureWithFlags(&gm, out->textures, gm.normalTexId);
+            BindNormalTextureWithFlags(gm, out->textures, gm->normalTexId);
         }
         emit = ToVec3(m.emissive_factor) *
                (m.has_emissive_strength ? m.emissive_strength.emissive_strength : 1.0f);
         if (Luminance(emit) > 0.0f) {
             const bool procEm =
-                BindGltfTexView(&binder, tv.emit, &gm.emissiveTexId, PC::kEmission, 0u, emit);
-            ApplyMaterialEmissionExt(&gm, &ext, procEm ? Vec3f(1.0f) : emit, 1.0f);
+                BindGltfTexView(binder, tv.emit, &gm->emissiveTexId, PC::kEmission, 0u, emit);
+            ApplyMaterialEmissionExt(gm, ext, procEm ? Vec3f(1.0f) : emit, 1.0f);
         }
     }
 
     bool skipTransparent = false;
     if (m.alpha_mode == cgltf_alpha_mode_mask) {
-        gm.flags |= kMatFlagAlphaMask;
-        gm.alphaCutoff =
-            (alphaFactor > 1e-6f) ? Clamp(m.alpha_cutoff / alphaFactor, 0.0f, 1.001f) : 2.0f;
-        skipTransparent = (tv.base.texId < 0 && alphaFactor < m.alpha_cutoff);
+        gm->flags |= kMatFlagAlphaMask;
+        gm->alphaCutoff =
+            (bp.alphaFactor > 1e-6f) ? Clamp(m.alpha_cutoff / bp.alphaFactor, 0.0f, 1.001f) : 2.0f;
+        skipTransparent = (tv.base.texId < 0 && bp.alphaFactor < m.alpha_cutoff);
     } else if (m.alpha_mode == cgltf_alpha_mode_blend) {
-        gm.flags |= kMatFlagAlphaBlend;
-        gm.opacity = Clamp(alphaFactor, 0.0f, 1.0f);
-        skipTransparent = (tv.base.texId < 0 && alphaFactor <= 1e-4f);
+        gm->flags |= kMatFlagAlphaBlend;
+        gm->opacity = Clamp(bp.alphaFactor, 0.0f, 1.0f);
+        skipTransparent = (tv.base.texId < 0 && bp.alphaFactor <= 1e-4f);
     }
-    if (m.double_sided) gm.flags |= kMatFlagDoubleSided;
-    if (binder.nativeUv1 && !binder.nativeUv0) ext.uvSetMask |= 1u;
+    if (m.double_sided) gm->flags |= kMatFlagDoubleSided;
+    if (binder->nativeUv1 && !binder->nativeUv0) ext->uvSetMask |= 1u;
+    *outEmit = emit;
+    *outSkipTransparent = skipTransparent;
+}
+
+GltfMatMeta ConvertSingleGltfMaterial(GltfLoadContext* ctx, const cgltf_material& m,
+                                      SceneTextureCache& imgCache,
+                                      std::unordered_map<uint64_t, int32_t>& imgMemo,
+                                      std::unordered_map<uint64_t, int32_t>& sgRoughMemo) {
+    SceneData* out = ctx->out;
+    const bool isUnlit = (m.unlit != 0);
+    const bool lit = !isUnlit;
+    const TextureMipMode baseMip =
+        (m.alpha_mode == cgltf_alpha_mode_mask || m.alpha_mode == cgltf_alpha_mode_blend)
+            ? TextureMipMode::kPremultipliedAlpha
+            : TextureMipMode::kStandard;
+
+    GltfProcBinder binder(out);
+    GltfBaseParams bp{};
+    GltfMatViews tv{};
+    LoadGltfMaterialViews(ctx, m, lit, baseMip, imgCache, imgMemo, sgRoughMemo, &binder, &bp, &tv);
+
+    GpuMaterial gm{};
+    GpuMaterialExt ext{};
+    InitDefaultMaterialExt(&ext);
+    auto hasExt = [&](bool flag, float val, const GltfTexViewInfo& t) {
+        return lit && flag && (val > 0.0f || t.texId >= 0);
+    };
+
+    const bool hasSpecExt = lit && !bp.useSG && m.has_specular;
+    const bool hasDtExt = lit && m.has_diffuse_transmission != 0;
+    const GltfExtFlags fl{
+        hasSpecExt,
+        hasExt(m.has_clearcoat, m.clearcoat.clearcoat_factor, tv.coat),
+        hasExt(m.has_sheen, Luminance(ToVec3(m.sheen.sheen_color_factor)), tv.sheenC),
+        hasExt(m.has_iridescence, m.iridescence.iridescence_factor, tv.irid),
+        hasExt(m.has_anisotropy, m.anisotropy.anisotropy_strength, tv.aniso) ||
+            (lit && m.has_anisotropy && std::fabs(m.anisotropy.anisotropy_rotation) > 1e-6f),
+        hasExt(m.has_transmission, m.transmission.transmission_factor, tv.trans),
+        hasExt(hasDtExt, m.diffuse_transmission.diffuse_transmission_factor, tv.dt)};
+    const bool pureGlass = fl.trans && !bp.useSG && bp.metallic <= 1e-4f && tv.mr.texId < 0 &&
+                           m.transmission.transmission_factor >= 0.999f && tv.trans.texId < 0 &&
+                           !fl.coat && !fl.sheen && !fl.irid && !fl.aniso && !fl.spec && !fl.dt &&
+                           !binder.needsProc;
+
+    BuildGltfBaseAndVolume(m, bp, tv, fl, isUnlit, pureGlass, &binder, &gm, &ext);
+    BindGltfBaseAndRoughnessChannels(m, bp, tv, lit, &binder, &gm, &ext);
+
+    Vec3f emit(0.0f);
+    bool skipTransparent = false;
+    ApplyGltfNormalEmitAndAlpha(m, bp, tv, lit, out, &binder, &gm, &ext, &emit, &skipTransparent);
 
     const uint32_t sceneMatId = FinalizeSceneMaterial(out, gm, &ext, &binder.binding);
     return GltfMatMeta{sceneMatId,
@@ -989,7 +1038,7 @@ GltfMatMeta ConvertSingleGltfMaterial(GltfLoadContext* ctx, const cgltf_material
                        skipTransparent,
                        binder.UseUniformUv0(),
                        binder.uniformTransform,
-                       alphaFactor,
+                       bp.alphaFactor,
                        m.alpha_mode,
                        m.alpha_cutoff,
                        tv.base.texId >= 0};

@@ -153,6 +153,232 @@ void ApplyObjMaterialDisplacement(SceneData* out, const ObjMatDispInfo& disp,
     });
 }
 
+struct ObjMatTexIds {
+    int32_t albedoTex = -1;
+    int32_t specTex = -1;
+    int32_t bumpTex = -1;
+    int32_t normalTex = -1;
+    int32_t nsRoughTex = -1;
+    int32_t rawPrTex = -1;
+    int32_t rawPmTex = -1;
+    int32_t sheenTex = -1;
+    int32_t emitTex = -1;
+    int32_t alphaTex = -1;
+    int32_t dispTex = -1;
+};
+
+bool ObjTexAlphaVaries(const SceneData& out, int32_t tid) {
+    return tid >= 0 &&
+           InspectTextureAlpha(out.textures[static_cast<size_t>(tid)], false).alphaVaries;
+}
+
+ObjMatTexIds LoadObjMaterialTextures(const tinyobj::material_t& m,
+                                     const std::filesystem::path& baseDir,
+                                     SceneTextureCache& texCache, SceneData* out) {
+    auto loadTex = [&](const std::string& name, const tinyobj::texture_option_t& opt, bool srgb,
+                       TextureMipMode mip = TextureMipMode::kStandard) -> int32_t {
+        if (name.empty()) return -1;
+        const TextureWrap w = opt.clamp ? TextureWrap::kClamp : TextureWrap::kRepeat;
+        return LoadSceneTextureRelativeOrRaw(texCache, name, baseDir,
+                                             ResolveTextureSRGB(opt.colorspace, srgb),
+                                             &out->textures, w, w, TextureFilter::kLinear, mip);
+    };
+
+    ObjMatTexIds t{};
+    t.albedoTex = loadTex(m.diffuse_texname, m.diffuse_texopt, true);
+    t.specTex = loadTex(m.specular_texname, m.specular_texopt, true);
+    const int32_t rawBumpTex = loadTex(m.bump_texname, m.bump_texopt, false);
+    t.bumpTex =
+        BakeScalarOrMappedTexture(rawBumpTex, m.bump_texopt, ObjTexAlphaVaries(*out, rawBumpTex),
+                                  0.0f, false, &out->textures);
+    t.normalTex = loadTex(m.normal_texname, m.normal_texopt, false, TextureMipMode::kNormalToksvig);
+    const int32_t rawNsTex =
+        loadTex(m.specular_highlight_texname, m.specular_highlight_texopt, false);
+    t.nsRoughTex = (rawNsTex >= 0 && m.roughness_texname.empty())
+                       ? BakeScalarOrMappedTexture(rawNsTex, m.specular_highlight_texopt,
+                                                   ObjTexAlphaVaries(*out, rawNsTex),
+                                                   ObjOpt::F(m.shininess), true, &out->textures)
+                       : -1;
+    t.rawPrTex = loadTex(m.roughness_texname, m.roughness_texopt, false);
+    t.rawPmTex = loadTex(m.metallic_texname, m.metallic_texopt, false);
+    t.sheenTex = loadTex(m.sheen_texname, m.sheen_texopt, true);
+    t.emitTex = loadTex(m.emissive_texname, m.emissive_texopt, true);
+    t.alphaTex = loadTex(m.alpha_texname, m.alpha_texopt, false);
+    t.dispTex = loadTex(m.displacement_texname, m.displacement_texopt, false);
+    return t;
+}
+
+void BuildObjBaseMaterial(const tinyobj::material_t& m, const ObjMatTexIds& t, const Vec3f& kd,
+                          const Vec3f& ks, const Vec3f& tf, bool isGlass, bool hasPbr,
+                          SceneData* out, GpuMaterial* gm, GpuMaterialExt* ext) {
+    using O = ObjOpt;
+    const float rough = (m.roughness > 0.0f)
+                            ? Clamp(O::F(m.roughness), 0.02f, 1.0f)
+                            : ShininessToRoughness(std::max(1.0f, O::F(m.shininess)));
+    const float ior = (m.ior > 1.0f) ? O::F(m.ior) : 1.5f;
+
+    if (isGlass) {
+        *gm =
+            MakeGlassMaterial((Luminance(tf) > 0.01f) ? tf : Vec3f(0.96f, 0.99f, 0.99f), ior,
+                              (m.roughness > 0.005f) ? Clamp(O::F(m.roughness), 0.0f, 1.0f) : 0.0f);
+    } else if (hasPbr) {
+        *gm = MakePrincipledMaterial(kd, Clamp(O::F(m.metallic), 0.0f, 1.0f), rough, ior);
+        if (t.specTex >= 0) {
+            gm->specularTexId = t.specTex;
+            gm->specular = (Luminance(ks) > 1e-4f) ? ks : Vec3f(1.0f);
+        }
+        if (m.sheen > 0.0f) gm->sheenColor = Vec3f(Clamp(O::F(m.sheen), 0.0f, 1.0f));
+        if (m.clearcoat_thickness > 0.0f) {
+            gm->clearcoat = Clamp(O::F(m.clearcoat_thickness), 0.0f, 1.0f);
+            gm->clearcoatRoughness = Clamp(O::F(m.clearcoat_roughness), 0.01f, 1.0f);
+        }
+        if (m.anisotropy > 0.0f) {
+            gm->roughnessV = Clamp(
+                gm->roughness * (1.0f - 0.9f * Clamp(O::F(m.anisotropy), 0.0f, 1.0f)), 0.02f, 1.0f);
+        }
+        if (std::fabs(O::F(m.anisotropy_rotation)) > 1e-5f) {
+            ext->anisotropyRotation = O::F(m.anisotropy_rotation) * 2.0f * kPi;
+        }
+    } else if (Luminance(ks) > 0.04f && m.shininess > 2.0f) {
+        *gm = MakePlasticMaterial(kd, ks, rough, ior);
+    } else {
+        *gm = MakeMatteMaterial(kd, 0.0f);
+    }
+
+    gm->albedoTexId = t.albedoTex;
+    gm->bumpTexId = t.bumpTex;
+    BindNormalTextureWithFlags(gm, out->textures, t.normalTex);
+    if (t.normalTex >= 0 &&
+        (std::fabs(O::F(m.normal_texopt.bump_multiplier) - 1.0f) > 1e-5f || t.bumpTex < 0)) {
+        gm->normalScale = std::max(0.0f, O::F(m.normal_texopt.bump_multiplier));
+    } else if (t.bumpTex >= 0) {
+        gm->normalScale = std::max(0.0f, O::F(m.bump_texopt.bump_multiplier));
+    }
+}
+
+void BindObjRoughMetalAndSurfaceMaps(const tinyobj::material_t& m, const ObjMatTexIds& t,
+                                     SceneData* out, ProceduralGraphBuilder& pb, GpuMaterial* gm,
+                                     GpuMaterialExt* ext, HostProceduralMaterialBinding* procBind) {
+    using O = ObjOpt;
+    auto bindUvImg = [&](ProceduralChannel ch, int32_t tid, const tinyobj::texture_option_t& opt,
+                         uint32_t mode, const Vec3f& fb) {
+        BindProceduralChannel(procBind, ch, pb.EmitImage(tid, O::UvNode(pb, opt), mode, fb));
+    };
+
+    if (t.rawPrTex >= 0 || t.rawPmTex >= 0) {
+        const HostTexture* prP =
+            (t.rawPrTex >= 0) ? &out->textures[static_cast<size_t>(t.rawPrTex)] : nullptr;
+        const HostTexture* pmP =
+            (t.rawPmTex >= 0) ? &out->textures[static_cast<size_t>(t.rawPmTex)] : nullptr;
+        const bool prA = ObjTexAlphaVaries(*out, t.rawPrTex);
+        const bool pmA = ObjTexAlphaVaries(*out, t.rawPmTex);
+        const float rMul = (m.roughness > 0.0f) ? Clamp(O::F(m.roughness), 0.02f, 1.0f) : 1.0f;
+        const float mMul = (m.metallic > 0.0f) ? Clamp(O::F(m.metallic), 0.0f, 1.0f) : 1.0f;
+        uint32_t w = 0u;
+        uint32_t h = 0u;
+        if (ComputeMaxTextureDimensions(prP, pmP, &w, &h)) {
+            const TextureWrap rmW =
+                ((prP && m.roughness_texopt.clamp) || (pmP && m.metallic_texopt.clamp))
+                    ? TextureWrap::kClamp
+                    : TextureWrap::kRepeat;
+            gm->roughMetalTexId = AppendBakedLinearTexture(
+                &out->textures, w, h, rmW, rmW, TextureFilter::kLinear,
+                [&](uint32_t x, uint32_t y) {
+                    const float rv =
+                        prP ? SampleChannelAtPixel(*prP, x, y, w, h, m.roughness_texopt, prA)
+                            : 1.0f;
+                    const float mv =
+                        pmP ? SampleChannelAtPixel(*pmP, x, y, w, h, m.metallic_texopt, pmA) : 1.0f;
+                    return Vec4f(0.0f, rv, mv, 1.0f);
+                });
+            if (t.rawPrTex >= 0) gm->roughness = gm->roughnessV = rMul;
+            if (t.rawPmTex >= 0) gm->metallic = mMul;
+        }
+        if (t.rawPrTex >= 0 && O::Uv(m.roughness_texopt)) {
+            BindProceduralChannel(
+                procBind, ProceduralChannel::kRoughness,
+                BuildObjProcNode(pb, t.rawPrTex, m.roughness_texopt, prA, true, Vec3f(rMul)));
+        }
+        if (t.rawPmTex >= 0 && O::Uv(m.metallic_texopt)) {
+            BindProceduralChannel(
+                procBind, ProceduralChannel::kMetallic,
+                BuildObjProcNode(pb, t.rawPmTex, m.metallic_texopt, pmA, true, Vec3f(mMul)));
+        }
+    } else if (t.nsRoughTex >= 0) {
+        ext->roughnessUTexId = ext->roughnessVTexId = t.nsRoughTex;
+        gm->roughness = gm->roughnessV = 1.0f;
+        if (O::Uv(m.specular_highlight_texopt)) {
+            bindUvImg(ProceduralChannel::kRoughness, t.nsRoughTex, m.specular_highlight_texopt, 2u,
+                      Vec3f(1.0f));
+        }
+    }
+
+    if (t.bumpTex >= 0 && O::Uv(m.bump_texopt)) {
+        bindUvImg(ProceduralChannel::kBump, t.bumpTex, m.bump_texopt, 1u, Vec3f(0.0f));
+        gm->bumpTexId = -1;
+    }
+    if (t.normalTex >= 0 && O::Uv(m.normal_texopt)) {
+        bindUvImg(ProceduralChannel::kNormal, t.normalTex, m.normal_texopt, 5u, Vec3f(0, 0, 1));
+        BindNormalTextureWithFlags(gm, out->textures, -1);
+    }
+}
+
+void BindObjSheenEmitAlphaDisp(const tinyobj::material_t& m, const ObjMatTexIds& t, bool isGlass,
+                               float dissolve, SceneData* out, ProceduralGraphBuilder& pb,
+                               GpuMaterial* gm, GpuMaterialExt* ext,
+                               HostProceduralMaterialBinding* procBind, Vec3f* ke) {
+    using O = ObjOpt;
+    if (t.sheenTex >= 0) {
+        ext->sheenColorTexId = t.sheenTex;
+        if (Luminance(gm->sheenColor) < 1e-4f) gm->sheenColor = Vec3f(1.0f);
+        if (O::Uv(m.sheen_texopt) || O::Mm(m.sheen_texopt)) {
+            BindProceduralChannel(procBind, ProceduralChannel::kSheen,
+                                  BuildObjProcNode(pb, t.sheenTex, m.sheen_texopt,
+                                                   ObjTexAlphaVaries(*out, t.sheenTex), false,
+                                                   gm->sheenColor));
+        }
+    }
+
+    bool procEmit = false;
+    int32_t finalEmitTex = t.emitTex;
+    if (t.emitTex >= 0) {
+        if (Luminance(*ke) <= 1e-6f) *ke = Vec3f(1.0f);
+        if (O::Uv(m.emissive_texopt) || O::Mm(m.emissive_texopt)) {
+            BindProceduralChannel(procBind, ProceduralChannel::kEmission,
+                                  BuildObjProcNode(pb, t.emitTex, m.emissive_texopt,
+                                                   ObjTexAlphaVaries(*out, t.emitTex), false, *ke));
+            finalEmitTex = -1;
+            procEmit = true;
+        }
+    }
+    if (t.emitTex >= 0 || Luminance(*ke) > 0.0f) {
+        ApplyMaterialEmissionExt(gm, ext, procEmit ? Vec3f(1.0f) : *ke, 1.0f, finalEmitTex);
+    }
+
+    if (t.alphaTex >= 0) {
+        const HostTexture& aH = out->textures[static_cast<size_t>(t.alphaTex)];
+        const bool useA = (m.alpha_texopt.imfchan == 'm' || m.alpha_texopt.imfchan == '\0') &&
+                          InspectTextureAlpha(aH, true).alphaVaries;
+        const TextureAlphaInfo aScan = InspectTextureAlpha(aH, useA);
+        BindProceduralChannel(
+            procBind, ProceduralChannel::kOpacity,
+            BuildObjProcNode(pb, t.alphaTex, m.alpha_texopt, useA, true, Vec3f(dissolve)));
+        gm->opacity = dissolve;
+        gm->flags |= (aScan.hasFractionalOpacity || dissolve < 0.999f) ? kMatFlagAlphaBlend
+                                                                       : kMatFlagAlphaMask;
+    } else if (!isGlass && dissolve < 0.999f) {
+        gm->opacity = dissolve;
+        gm->flags |= kMatFlagAlphaBlend;
+    }
+
+    if (t.dispTex >= 0 && !out->textures[static_cast<size_t>(t.dispTex)].udim.Active()) {
+        BindProceduralChannel(procBind, ProceduralChannel::kDisplacement,
+                              BuildObjProcNode(pb, t.dispTex, m.displacement_texopt,
+                                               ObjTexAlphaVaries(*out, t.dispTex), true,
+                                               Vec3f(1.0f)));
+    }
+}
+
 ObjMaterialTable ConvertObjMaterials(const std::vector<tinyobj::material_t>& objMats,
                                      const std::filesystem::path& baseDir, SceneData* out) {
     using O = ObjOpt;
@@ -163,235 +389,59 @@ ObjMaterialTable ConvertObjMaterials(const std::vector<tinyobj::material_t>& obj
     tbl.objToGpuMat.assign(objMats.size(), 0u);
     tbl.defaultMatId = out->AddMaterial(MakeMatteMaterial(Vec3f(0.73f)));
 
-    auto texAt = [&](int32_t id) -> const HostTexture& {
-        return out->textures[static_cast<size_t>(id)];
-    };
-    auto loadTex = [&](const std::string& name, const tinyobj::texture_option_t& opt, bool srgb,
-                       TextureMipMode mip = TextureMipMode::kStandard) -> int32_t {
-        if (name.empty()) return -1;
-        const TextureWrap w = opt.clamp ? TextureWrap::kClamp : TextureWrap::kRepeat;
-        return LoadSceneTextureRelativeOrRaw(texCache, name, baseDir,
-                                             ResolveTextureSRGB(opt.colorspace, srgb),
-                                             &out->textures, w, w, TextureFilter::kLinear, mip);
-    };
-    auto alphaVar = [&](int32_t tid) {
-        return tid >= 0 && InspectTextureAlpha(texAt(tid), false).alphaVaries;
-    };
-
     for (size_t i = 0u; i < objMats.size(); ++i) {
         const tinyobj::material_t& m = objMats[i];
-        Vec3f kd = O::V(m.diffuse), ks = O::V(m.specular), ke = O::V(m.emission),
-              tf = O::V(m.transmittance);
+        Vec3f kd = O::V(m.diffuse);
+        const Vec3f ks = O::V(m.specular);
+        Vec3f ke = O::V(m.emission);
+        const Vec3f tf = O::V(m.transmittance);
 
-        const int32_t albedoTex = loadTex(m.diffuse_texname, m.diffuse_texopt, true);
-        if (albedoTex >= 0 && Luminance(kd) < 1e-4f) kd = Vec3f(1.0f);
-        const int32_t specTex = loadTex(m.specular_texname, m.specular_texopt, true);
-        const int32_t rawBumpTex = loadTex(m.bump_texname, m.bump_texopt, false);
-        const int32_t bumpTex = BakeScalarOrMappedTexture(
-            rawBumpTex, m.bump_texopt, alphaVar(rawBumpTex), 0.0f, false, &out->textures);
-        const int32_t normalTex =
-            loadTex(m.normal_texname, m.normal_texopt, false, TextureMipMode::kNormalToksvig);
-        const int32_t rawNsTex =
-            loadTex(m.specular_highlight_texname, m.specular_highlight_texopt, false);
-        const int32_t nsRoughTex =
-            (rawNsTex >= 0 && m.roughness_texname.empty())
-                ? BakeScalarOrMappedTexture(rawNsTex, m.specular_highlight_texopt,
-                                            alphaVar(rawNsTex), O::F(m.shininess), true,
-                                            &out->textures)
-                : -1;
-        const int32_t rawPrTex = loadTex(m.roughness_texname, m.roughness_texopt, false);
-        const int32_t rawPmTex = loadTex(m.metallic_texname, m.metallic_texopt, false);
-        const int32_t sheenTex = loadTex(m.sheen_texname, m.sheen_texopt, true);
-        const int32_t emitTex = loadTex(m.emissive_texname, m.emissive_texopt, true);
-        const int32_t alphaTex = loadTex(m.alpha_texname, m.alpha_texopt, false);
-        const int32_t dispTex = loadTex(m.displacement_texname, m.displacement_texopt, false);
+        const ObjMatTexIds t = LoadObjMaterialTextures(m, baseDir, texCache, out);
+        if (t.albedoTex >= 0 && Luminance(kd) < 1e-4f) kd = Vec3f(1.0f);
 
-        const float rough = (m.roughness > 0.0f)
-                                ? Clamp(O::F(m.roughness), 0.02f, 1.0f)
-                                : ShininessToRoughness(std::max(1.0f, O::F(m.shininess)));
-        const float ior = (m.ior > 1.0f) ? O::F(m.ior) : 1.5f;
         const float dissolve = Clamp(O::F(m.dissolve), 0.0f, 1.0f);
         const bool isGlass = (m.illum == 4 || m.illum == 6 || m.illum == 7 || m.illum == 9) ||
                              (std::fabs(O::F(m.ior) - 1.0f) > 1e-3f && Luminance(tf) > 1e-4f &&
                               (tf.x < 0.99f || tf.y < 0.99f || tf.z < 0.99f));
         const bool hasPbr = m.roughness > 0.0f || m.metallic > 0.0f || m.sheen > 0.0f ||
-                            m.clearcoat_thickness > 0.0f || m.anisotropy > 0.0f || rawPrTex >= 0 ||
-                            rawPmTex >= 0 || specTex >= 0 || sheenTex >= 0 || nsRoughTex >= 0;
+                            m.clearcoat_thickness > 0.0f || m.anisotropy > 0.0f ||
+                            t.rawPrTex >= 0 || t.rawPmTex >= 0 || t.specTex >= 0 ||
+                            t.sheenTex >= 0 || t.nsRoughTex >= 0;
 
         GpuMaterial gm{};
         GpuMaterialExt ext{};
         InitDefaultMaterialExt(&ext);
-
-        if (isGlass) {
-            gm = MakeGlassMaterial((Luminance(tf) > 0.01f) ? tf : Vec3f(0.96f, 0.99f, 0.99f), ior,
-                                   (m.roughness > 0.005f) ? Clamp(O::F(m.roughness), 0.0f, 1.0f)
-                                                          : 0.0f);
-        } else if (hasPbr) {
-            gm = MakePrincipledMaterial(kd, Clamp(O::F(m.metallic), 0.0f, 1.0f), rough, ior);
-            if (specTex >= 0) {
-                gm.specularTexId = specTex;
-                gm.specular = (Luminance(ks) > 1e-4f) ? ks : Vec3f(1.0f);
-            }
-            if (m.sheen > 0.0f) gm.sheenColor = Vec3f(Clamp(O::F(m.sheen), 0.0f, 1.0f));
-            if (m.clearcoat_thickness > 0.0f) {
-                gm.clearcoat = Clamp(O::F(m.clearcoat_thickness), 0.0f, 1.0f);
-                gm.clearcoatRoughness = Clamp(O::F(m.clearcoat_roughness), 0.01f, 1.0f);
-            }
-            if (m.anisotropy > 0.0f) {
-                gm.roughnessV =
-                    Clamp(gm.roughness * (1.0f - 0.9f * Clamp(O::F(m.anisotropy), 0.0f, 1.0f)),
-                          0.02f, 1.0f);
-            }
-            if (std::fabs(O::F(m.anisotropy_rotation)) > 1e-5f) {
-                ext.anisotropyRotation = O::F(m.anisotropy_rotation) * 2.0f * kPi;
-            }
-        } else if (Luminance(ks) > 0.04f && m.shininess > 2.0f) {
-            gm = MakePlasticMaterial(kd, ks, rough, ior);
-        } else {
-            gm = MakeMatteMaterial(kd, 0.0f);
-        }
-
-        gm.albedoTexId = albedoTex;
-        gm.bumpTexId = bumpTex;
-        BindNormalTextureWithFlags(&gm, out->textures, normalTex);
-        if (normalTex >= 0 &&
-            (std::fabs(O::F(m.normal_texopt.bump_multiplier) - 1.0f) > 1e-5f || bumpTex < 0)) {
-            gm.normalScale = std::max(0.0f, O::F(m.normal_texopt.bump_multiplier));
-        } else if (bumpTex >= 0) {
-            gm.normalScale = std::max(0.0f, O::F(m.bump_texopt.bump_multiplier));
-        }
+        BuildObjBaseMaterial(m, t, kd, ks, tf, isGlass, hasPbr, out, &gm, &ext);
 
         HostProceduralMaterialBinding procBind{};
         procBind.albedoReplace = true;
         procBind.bumpStrength = gm.normalScale;
-        auto bindUvImg = [&](ProceduralChannel ch, int32_t tid,
-                             const tinyobj::texture_option_t& opt, uint32_t mode, const Vec3f& fb) {
-            BindProceduralChannel(&procBind, ch, pb.EmitImage(tid, O::UvNode(pb, opt), mode, fb));
-        };
 
-        if (albedoTex >= 0) {
-            const TextureAlphaInfo scan = InspectTextureAlpha(texAt(albedoTex), true);
+        if (t.albedoTex >= 0) {
+            const TextureAlphaInfo scan =
+                InspectTextureAlpha(out->textures[static_cast<size_t>(t.albedoTex)], true);
             const char ch = m.diffuse_texopt.imfchan;
             if (O::Uv(m.diffuse_texopt) || O::Mm(m.diffuse_texopt) || ch == 'r' || ch == 'g' ||
                 ch == 'b' || ch == 'l') {
-                BindProceduralChannel(
-                    &procBind, ProceduralChannel::kAlbedo,
-                    BuildObjProcNode(pb, albedoTex, m.diffuse_texopt, scan.alphaVaries, false, kd));
+                BindProceduralChannel(&procBind, ProceduralChannel::kAlbedo,
+                                      BuildObjProcNode(pb, t.albedoTex, m.diffuse_texopt,
+                                                       scan.alphaVaries, false, kd));
             }
-            if (!isGlass && alphaTex < 0 && dissolve >= 0.999f && scan.alphaVaries) {
+            if (!isGlass && t.alphaTex < 0 && dissolve >= 0.999f && scan.alphaVaries) {
                 gm.flags |= scan.hasFractionalOpacity ? kMatFlagAlphaBlend : kMatFlagAlphaMask;
             }
         }
 
-        if (rawPrTex >= 0 || rawPmTex >= 0) {
-            const HostTexture* prP = (rawPrTex >= 0) ? &texAt(rawPrTex) : nullptr;
-            const HostTexture* pmP = (rawPmTex >= 0) ? &texAt(rawPmTex) : nullptr;
-            const bool prA = alphaVar(rawPrTex), pmA = alphaVar(rawPmTex);
-            const float rMul = (m.roughness > 0.0f) ? Clamp(O::F(m.roughness), 0.02f, 1.0f) : 1.0f;
-            const float mMul = (m.metallic > 0.0f) ? Clamp(O::F(m.metallic), 0.0f, 1.0f) : 1.0f;
-            uint32_t w = 0u, h = 0u;
-            if (ComputeMaxTextureDimensions(prP, pmP, &w, &h)) {
-                const TextureWrap rmW =
-                    ((prP && m.roughness_texopt.clamp) || (pmP && m.metallic_texopt.clamp))
-                        ? TextureWrap::kClamp
-                        : TextureWrap::kRepeat;
-                gm.roughMetalTexId = AppendBakedLinearTexture(
-                    &out->textures, w, h, rmW, rmW, TextureFilter::kLinear,
-                    [&](uint32_t x, uint32_t y) {
-                        const float rv =
-                            prP ? SampleChannelAtPixel(*prP, x, y, w, h, m.roughness_texopt, prA)
-                                : 1.0f;
-                        const float mv =
-                            pmP ? SampleChannelAtPixel(*pmP, x, y, w, h, m.metallic_texopt, pmA)
-                                : 1.0f;
-                        return Vec4f(0.0f, rv, mv, 1.0f);
-                    });
-                if (rawPrTex >= 0) gm.roughness = gm.roughnessV = rMul;
-                if (rawPmTex >= 0) gm.metallic = mMul;
-            }
-            if (rawPrTex >= 0 && O::Uv(m.roughness_texopt)) {
-                BindProceduralChannel(
-                    &procBind, ProceduralChannel::kRoughness,
-                    BuildObjProcNode(pb, rawPrTex, m.roughness_texopt, prA, true, Vec3f(rMul)));
-            }
-            if (rawPmTex >= 0 && O::Uv(m.metallic_texopt)) {
-                BindProceduralChannel(
-                    &procBind, ProceduralChannel::kMetallic,
-                    BuildObjProcNode(pb, rawPmTex, m.metallic_texopt, pmA, true, Vec3f(mMul)));
-            }
-        } else if (nsRoughTex >= 0) {
-            ext.roughnessUTexId = ext.roughnessVTexId = nsRoughTex;
-            gm.roughness = gm.roughnessV = 1.0f;
-            if (O::Uv(m.specular_highlight_texopt)) {
-                bindUvImg(ProceduralChannel::kRoughness, nsRoughTex, m.specular_highlight_texopt,
-                          2u, Vec3f(1.0f));
-            }
-        }
-
-        if (bumpTex >= 0 && O::Uv(m.bump_texopt)) {
-            bindUvImg(ProceduralChannel::kBump, bumpTex, m.bump_texopt, 1u, Vec3f(0.0f));
-            gm.bumpTexId = -1;
-        }
-        if (normalTex >= 0 && O::Uv(m.normal_texopt)) {
-            bindUvImg(ProceduralChannel::kNormal, normalTex, m.normal_texopt, 5u, Vec3f(0, 0, 1));
-            BindNormalTextureWithFlags(&gm, out->textures, -1);
-        }
-
-        if (sheenTex >= 0) {
-            ext.sheenColorTexId = sheenTex;
-            if (Luminance(gm.sheenColor) < 1e-4f) gm.sheenColor = Vec3f(1.0f);
-            if (O::Uv(m.sheen_texopt) || O::Mm(m.sheen_texopt)) {
-                BindProceduralChannel(&procBind, ProceduralChannel::kSheen,
-                                      BuildObjProcNode(pb, sheenTex, m.sheen_texopt,
-                                                       alphaVar(sheenTex), false, gm.sheenColor));
-            }
-        }
-
-        bool procEmit = false;
-        int32_t finalEmitTex = emitTex;
-        if (emitTex >= 0) {
-            if (Luminance(ke) <= 1e-6f) ke = Vec3f(1.0f);
-            if (O::Uv(m.emissive_texopt) || O::Mm(m.emissive_texopt)) {
-                BindProceduralChannel(
-                    &procBind, ProceduralChannel::kEmission,
-                    BuildObjProcNode(pb, emitTex, m.emissive_texopt, alphaVar(emitTex), false, ke));
-                finalEmitTex = -1;
-                procEmit = true;
-            }
-        }
-        if (emitTex >= 0 || Luminance(ke) > 0.0f) {
-            ApplyMaterialEmissionExt(&gm, &ext, procEmit ? Vec3f(1.0f) : ke, 1.0f, finalEmitTex);
-        }
-
-        if (alphaTex >= 0) {
-            const HostTexture& aH = texAt(alphaTex);
-            const bool useA = (m.alpha_texopt.imfchan == 'm' || m.alpha_texopt.imfchan == '\0') &&
-                              InspectTextureAlpha(aH, true).alphaVaries;
-            const TextureAlphaInfo aScan = InspectTextureAlpha(aH, useA);
-            BindProceduralChannel(
-                &procBind, ProceduralChannel::kOpacity,
-                BuildObjProcNode(pb, alphaTex, m.alpha_texopt, useA, true, Vec3f(dissolve)));
-            gm.opacity = dissolve;
-            gm.flags |= (aScan.hasFractionalOpacity || dissolve < 0.999f) ? kMatFlagAlphaBlend
-                                                                          : kMatFlagAlphaMask;
-        } else if (!isGlass && dissolve < 0.999f) {
-            gm.opacity = dissolve;
-            gm.flags |= kMatFlagAlphaBlend;
-        }
-
-        if (dispTex >= 0 && !texAt(dispTex).udim.Active()) {
-            BindProceduralChannel(&procBind, ProceduralChannel::kDisplacement,
-                                  BuildObjProcNode(pb, dispTex, m.displacement_texopt,
-                                                   alphaVar(dispTex), true, Vec3f(1.0f)));
-        }
+        BindObjRoughMetalAndSurfaceMaps(m, t, out, pb, &gm, &ext, &procBind);
+        BindObjSheenEmitAlphaDisp(m, t, isGlass, dissolve, out, pb, &gm, &ext, &procBind, &ke);
 
         const uint32_t gpuMatId = FinalizeSceneMaterial(out, gm, &ext, &procBind);
         tbl.objToGpuMat[i] = gpuMatId;
         tbl.matEmissions[i] = ke;
-        if (dispTex >= 0) {
-            tbl.dispJobs.push_back(ObjMatDispInfo{gpuMatId, m.displacement_texname,
-                                                  m.displacement_texopt,
-                                                  !texAt(dispTex).udim.Active()});
+        if (t.dispTex >= 0) {
+            tbl.dispJobs.push_back(
+                ObjMatDispInfo{gpuMatId, m.displacement_texname, m.displacement_texopt,
+                               !out->textures[static_cast<size_t>(t.dispTex)].udim.Active()});
         }
     }
     return tbl;
