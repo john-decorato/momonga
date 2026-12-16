@@ -573,10 +573,10 @@ PBRT_HD float EvalThinFilmGlassLane(float cosH, float etaI, float etaT, bool thi
     return Clamp(Lerp(irid, fDiel, fIrid), 0.0f, 1.0f);
 }
 
-PBRT_HD float4 EvalThinFilmMetalCtx4(const ClosureSpectralContext& sctx, float cosTheta1,
-                                     float filmIor, float thicknessNm, float4 eta3, float4 k3,
-                                     const SampledWavelengths& sw, float eta1Override,
-                                     float fallbackEta1) {
+PBRT_HD_NOINLINE float4 EvalThinFilmMetalCtx4(const ClosureSpectralContext& sctx, float cosTheta1,
+                                              float filmIor, float thicknessNm, float4 eta3,
+                                              float4 k3, const SampledWavelengths& sw,
+                                              float eta1Override, float fallbackEta1) {
     float4 out = ZeroF4();
     auto evalLane = [&](float lam, float e3, float kk) -> float {
         float eta1 = (eta1Override > 0.0f)
@@ -593,10 +593,11 @@ PBRT_HD float4 EvalThinFilmMetalCtx4(const ClosureSpectralContext& sctx, float c
     return out;
 }
 
-PBRT_HD float4 EvalThinFilmDielectricCtx4(const ClosureSpectralContext& sctx, float cosTheta1,
-                                          float filmIor, float thicknessNm, float eta3,
-                                          const SampledWavelengths& sw, float eta1Override,
-                                          float fallbackEta1) {
+PBRT_HD_NOINLINE float4 EvalThinFilmDielectricCtx4(const ClosureSpectralContext& sctx,
+                                                   float cosTheta1, float filmIor,
+                                                   float thicknessNm, float eta3,
+                                                   const SampledWavelengths& sw, float eta1Override,
+                                                   float fallbackEta1) {
     float4 out = ZeroF4();
     auto evalLane = [&](float lam) -> float {
         float eta1 = (eta1Override > 0.0f)
@@ -613,11 +614,11 @@ PBRT_HD float4 EvalThinFilmDielectricCtx4(const ClosureSpectralContext& sctx, fl
     return out;
 }
 
-PBRT_HD float4 EvalThinFilmPrincipledCtx4(const ClosureSpectralContext& sctx, float cosTheta1,
-                                          float filmIor, float thicknessNm, float baseIor,
-                                          float metallic, float4 baseAlb4,
-                                          const SampledWavelengths& sw, float eta1Override,
-                                          float fallbackEta1) {
+PBRT_HD_NOINLINE float4 EvalThinFilmPrincipledCtx4(const ClosureSpectralContext& sctx,
+                                                   float cosTheta1, float filmIor,
+                                                   float thicknessNm, float baseIor, float metallic,
+                                                   float4 baseAlb4, const SampledWavelengths& sw,
+                                                   float eta1Override, float fallbackEta1) {
     float4 out = ZeroF4();
     float m = Clamp(metallic, 0.0f, 1.0f);
     auto evalLane = [&](float lam, float albVal) -> float {

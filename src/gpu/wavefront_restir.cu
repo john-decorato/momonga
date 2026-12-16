@@ -1,34 +1,33 @@
 #include "gpu/path_guiding.cuh"
 #include "gpu/restir_di.cuh"
 #include "gpu/restir_gi.cuh"
+#include "gpu/wavefront_closure.cuh"
 #include "gpu/wavefront_common.cuh"
 #include "lights/env_map.cuh"
 #include "lights/light_eval.cuh"
-#include "materials/bsdf_eval.cuh"
 #include "media/medium.cuh"
 #include "sampling/sampler.cuh"
-#include "spectral/spectral_bsdf.cuh"
+#include "spectral/spectral_eval.cuh"
 
 namespace pbrt {
 namespace kernels {
 
-// ---------------------------------------------------------------------------
-// Unbiased Wavefront ReSTIR DI, ReSTIR GI & Adaptive Sampling Kernels
-// ---------------------------------------------------------------------------
 PBRT_D void CopyPrimaryGBufferPixel(PrimaryGBuffer::View src, uint32_t sPix,
                                     PrimaryGBuffer::View dst, uint32_t dPix,
                                     uint8_t validOverride) {
+    dst.valid[dPix] = validOverride;
+    if ((validOverride & (kGbFlagDiValid | kGbFlagGiValid)) == 0u) return;
     dst.posErr[dPix] = src.posErr[sPix];
     dst.octFrames[dPix] = src.octFrames[sPix];
-    dst.albedoRoughU[dPix] = src.albedoRoughU[sPix];
-    dst.specRoughV[dPix] = src.specRoughV[sPix];
-    dst.kEta[dPix] = src.kEta[sPix];
-    dst.sheenIrid[dPix] = src.sheenIrid[sPix];
-    dst.metalCoatTime[dPix] = src.metalCoatTime[sPix];
     dst.betaLambda[dPix] = src.betaLambda[sPix];
+    dst.meta[dPix] = src.meta[sPix];
     if (dst.betaW != nullptr && src.betaW != nullptr) dst.betaW[dPix] = src.betaW[sPix];
-    dst.matId[dPix] = src.matId[sPix];
-    dst.valid[dPix] = validOverride;
+    if (dst.topMedMatId != nullptr && src.topMedMatId != nullptr) {
+        dst.topMedMatId[dPix] = src.topMedMatId[sPix];
+    }
+    if (src.closures != nullptr && dst.closures != nullptr) {
+        StoreClosureActiveContigDev(&dst.closures[dPix], &src.closures[sPix]);
+    }
 }
 
 PBRT_D void CopyDiReservoirSlot(DiReservoirBuffer::View src, uint32_t sIdx,
@@ -175,10 +174,10 @@ struct RestirDiReusePolicy {
                                               const PrimaryGBuffer::View& prevGb, uint32_t prevPix,
                                               const ResView&, bool usedDynMotion) {
         if ((prevGb.valid[prevPix] & kGbFlagDiValid) == 0u ||
-            gb.matId[pix] != prevGb.matId[prevPix]) {
+            UnpackGbSourceMatId(gb.meta[pix]) != UnpackGbSourceMatId(prevGb.meta[prevPix])) {
             return false;
         }
-        Normal3f prevNg = DecodeOctNormal(prevGb.octFrames[prevPix].x);
+        Normal3f prevNg = UnpackGbNg(prevGb.octFrames[prevPix]);
         float4 prevPe = prevGb.posErr[prevPix];
         Point3f prevP(prevPe.x, prevPe.y, prevPe.z);
         float depthCur = Length(p - curCam.pos);
@@ -196,10 +195,11 @@ struct RestirDiReusePolicy {
                                              const PrimaryGBuffer::View& gb, uint32_t pix,
                                              const Point3f& cP, const Normal3f& cNg, uint32_t nPix,
                                              const ResView&) {
-        if ((gb.valid[nPix] & kGbFlagDiValid) == 0u || gb.matId[nPix] != gb.matId[pix]) {
+        if ((gb.valid[nPix] & kGbFlagDiValid) == 0u ||
+            UnpackGbSourceMatId(gb.meta[nPix]) != UnpackGbSourceMatId(gb.meta[pix])) {
             return false;
         }
-        Normal3f nNg = DecodeOctNormal(gb.octFrames[nPix].x);
+        Normal3f nNg = UnpackGbNg(gb.octFrames[nPix]);
         float4 nPe = gb.posErr[nPix];
         Point3f nP(nPe.x, nPe.y, nPe.z);
         float cDist = Length(cP - curCamPos);
@@ -213,9 +213,13 @@ struct RestirDiReusePolicy {
                                           uint32_t srcPix, Vec3f* outWi, float* outTMax,
                                           Point3f* outOrig, float* outJac) {
         *outJac = 1.0f;
-        Vec3f tmpContrib(0.0f);
-        return EvalReSTIRLightSample(scene, dstGb, dstPix, srcRes.lightTypeAndIdx[srcPix],
-                                     srcRes.sampleUV[srcPix], outWi, &tmpContrib, outTMax, outOrig);
+        RestirLightSampleEval eval{};
+        float pHat = EvalReSTIRLightSample(scene, dstGb, dstPix, srcRes.lightTypeAndIdx[srcPix],
+                                           srcRes.sampleUV[srcPix], &eval);
+        *outWi = eval.wi;
+        *outTMax = eval.tMax;
+        *outOrig = eval.shadowOrig;
+        return pHat;
     }
 };
 
@@ -306,11 +310,13 @@ struct RestirGiReusePolicy {
             prevRes.valid[prevPix] == GiReservoirState::kInvalid) {
             return false;
         }
-        float curRough = gb.albedoRoughU[pix].w;
-        float curMetal = gb.metalCoatTime[pix].x;
-        Normal3f prevNg = DecodeOctNormal(prevGb.octFrames[prevPix].x);
-        float prevRough = prevGb.albedoRoughU[prevPix].w;
-        float prevMetal = prevGb.metalCoatTime[prevPix].x;
+        uint4 curMeta = gb.meta[pix];
+        float curRough = UnpackGbEffRough(curMeta);
+        float curMetal = UnpackGbMetallic(curMeta);
+        Normal3f prevNg = UnpackGbNg(prevGb.octFrames[prevPix]);
+        uint4 prevMeta = prevGb.meta[prevPix];
+        float prevRough = UnpackGbEffRough(prevMeta);
+        float prevMetal = UnpackGbMetallic(prevMeta);
         float4 prevPe = prevGb.posErr[prevPix];
         Point3f xvPrev(prevPe.x, prevPe.y, prevPe.z);
         float depthCur = Length(xv - curCam.pos);
@@ -336,13 +342,15 @@ struct RestirGiReusePolicy {
             inRes.valid[qPix] == GiReservoirState::kInvalid) {
             return false;
         }
-        float cRough = gb.albedoRoughU[pix].w;
-        float cMetal = gb.metalCoatTime[pix].x;
+        uint4 cMeta = gb.meta[pix];
+        float cRough = UnpackGbEffRough(cMeta);
+        float cMetal = UnpackGbMetallic(cMeta);
         float4 nPe = gb.posErr[qPix];
         Point3f xvQ(nPe.x, nPe.y, nPe.z);
-        Normal3f nNg = DecodeOctNormal(gb.octFrames[qPix].x);
-        float nRough = gb.albedoRoughU[qPix].w;
-        float nMetal = gb.metalCoatTime[qPix].x;
+        Normal3f nNg = UnpackGbNg(gb.octFrames[qPix]);
+        uint4 nMeta = gb.meta[qPix];
+        float nRough = UnpackGbEffRough(nMeta);
+        float nMetal = UnpackGbMetallic(nMeta);
         float minDot = (cRough < 0.15f) ? 0.95f : 0.85f;
         float roughTol = fminf(0.25f, 0.05f + 0.5f * fminf(cRough, nRough));
         float distThresh = 0.08f * ComputeSceneDiag(scene.worldBoundsInvDiag);
@@ -385,7 +393,7 @@ __device__ __forceinline__ void RestirTemporalPrepImpl(
 
     float4 pe = gb.posErr[pix];
     Point3f curP(pe.x, pe.y, pe.z);
-    Normal3f curNg = DecodeOctNormal(gb.octFrames[pix].x);
+    Normal3f curNg = UnpackGbNg(gb.octFrames[pix]);
 
     uint32_t prevPix = 0u;
     bool usedDynMotion = false;
@@ -418,7 +426,7 @@ __device__ __forceinline__ void RestirTemporalPrepImpl(
                                                     pix, &tmpWi, &tmpTMax, &tmpOrig, &tmpJac);
         if (pHatPrevC > 0.0f) {
             mask |= 1u;
-            float prevTime = prevGb.metalCoatTime[prevPix].w;
+            float prevTime = UnpackGbRayTime(prevGb.meta[prevPix]);
             PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), lIdx * 2u + 0u,
                           prevTime);
         }
@@ -429,7 +437,7 @@ __device__ __forceinline__ void RestirTemporalPrepImpl(
                                                    &tmpWi, &tmpTMax, &tmpOrig, &tmpJac);
         if (pHatCurP > 0.0f) {
             mask |= 2u;
-            float curTime = gb.metalCoatTime[pix].w;
+            float curTime = UnpackGbRayTime(gb.meta[pix]);
             PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), lIdx * 2u + 1u,
                           curTime);
         }
@@ -544,8 +552,8 @@ RestirSpatialPrepImpl(const DeviceSceneView& scene, const Point3f& curCamPos, ui
 
     float4 cPe = gb.posErr[pix];
     Point3f cP(cPe.x, cPe.y, cPe.z);
-    Normal3f cNg = DecodeOctNormal(gb.octFrames[pix].x);
-    float cRayTime = gb.metalCoatTime[pix].w;
+    Normal3f cNg = UnpackGbNg(gb.octFrames[pix]);
+    float cRayTime = UnpackGbRayTime(gb.meta[pix]);
 
     uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
     uint32_t qmcIdx = sampleIdx * 4u + passIdx;
@@ -587,7 +595,7 @@ RestirSpatialPrepImpl(const DeviceSceneView& scene, const Point3f& curCamPos, ui
                                                     &tmpTMax, &tmpOrig, &tmpJac);
             if (pHatN > 0.0f) {
                 curVisMask |= (1u << k);
-                float nRayTime = gb.metalCoatTime[nPix].w;
+                float nRayTime = UnpackGbRayTime(gb.meta[nPix]);
                 PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), visBase + 0u,
                               nRayTime);
             }
@@ -775,9 +783,9 @@ PBRT_D_NOINLINE float4 SampleRestirEnvOrSunCandidate(const DeviceSceneView& scen
         uPick < pEnv) {
         Point3f p(pe.x, pe.y, pe.z);
         float errDist = pe.w;
-        Normal3f ng = DecodeOctNormal(of.x);
-        Normal3f ns = DecodeOctNormal(of.y);
-        Vec3f wo = DecodeOctUnit(of.z);
+        Normal3f ng = UnpackGbNg(of);
+        Normal3f ns = UnpackGbNs(of);
+        Vec3f wo = UnpackGbWo(of);
         if (Dot(ng, wo) < 0.0f) ng = -ng;
         if (Dot(ns, wo) < 0.0f) ns = -ns;
         float uEnv = Clamp(uPick / fmaxf(pEnv, 1e-6f), 0.0f, 0.999999f);
@@ -808,9 +816,9 @@ PBRT_D_NOINLINE float4 SampleRestirBvhCandidate(const DeviceSceneView& scene, fl
                                                 float pBvh, float uBvh, Vec2f u2) {
     Point3f p(pe.x, pe.y, pe.z);
     float errDist = pe.w;
-    Normal3f ng = DecodeOctNormal(of.x);
-    Normal3f ns = DecodeOctNormal(of.y);
-    Vec3f wo = DecodeOctUnit(of.z);
+    Normal3f ng = UnpackGbNg(of);
+    Normal3f ns = UnpackGbNs(of);
+    Vec3f wo = UnpackGbWo(of);
     if (Dot(ng, wo) < 0.0f) ng = -ng;
     if (Dot(ns, wo) < 0.0f) ns = -ns;
     Point3f bvhOrig = OffsetRayOriginDist(p, errDist, ng, Vec3f(ns));
@@ -852,22 +860,23 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
         return;
     }
 
-    float4 pe = gb.posErr[pix];
-    uint4 of = gb.octFrames[pix];
-
-    bool hasEnv =
-        (scene.infiniteLightCount > 0u && scene.infiniteLights != nullptr && scene.probEnv > 0.0f);
-    bool hasSun =
-        (scene.sunDisk != nullptr && scene.sunDisk->enabled != 0u && scene.probSunDisk > 0.0f);
-    bool hasBvh =
-        (scene.lightNodeCount > 0u && scene.lightNodes != nullptr && scene.probLightBvh > 0.0f);
-    bool hasDir = (scene.directionalCount > 0u && scene.directionalIndices != nullptr &&
-                   scene.directionalCdf != nullptr && scene.directionalPmf != nullptr &&
-                   scene.probDirectional > 0.0f);
-    float pEnv = hasEnv ? scene.probEnv : 0.0f;
-    float pSun = hasSun ? scene.probSunDisk : 0.0f;
-    float pBvh = hasBvh ? scene.probLightBvh : 0.0f;
-    float pDir = hasDir ? scene.probDirectional : 0.0f;
+    float pEnv =
+        (scene.infiniteLightCount > 0u && scene.infiniteLights != nullptr && scene.probEnv > 0.0f)
+            ? scene.probEnv
+            : 0.0f;
+    float pSun =
+        (scene.sunDisk != nullptr && scene.sunDisk->enabled != 0u && scene.probSunDisk > 0.0f)
+            ? scene.probSunDisk
+            : 0.0f;
+    float pBvh =
+        (scene.lightNodeCount > 0u && scene.lightNodes != nullptr && scene.probLightBvh > 0.0f)
+            ? scene.probLightBvh
+            : 0.0f;
+    float pDir = (scene.directionalCount > 0u && scene.directionalIndices != nullptr &&
+                  scene.directionalCdf != nullptr && scene.directionalPmf != nullptr &&
+                  scene.probDirectional > 0.0f)
+                     ? scene.probDirectional
+                     : 0.0f;
     float totalRestirProb = pEnv + pSun + pBvh + pDir;
     if (totalRestirProb <= 1e-12f) {
         ZeroDiReservoirSlot(outRes, pix);
@@ -887,11 +896,6 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
     float chosenTarget = 0.0f;
     float wSum = 0.0f;
 
-    Vec3f tmpWi(0.0f);
-    Vec3f tmpContrib(0.0f);
-    float tmpTMax = 0.0f;
-    Point3f tmpOrig(0.0f);
-
     for (uint32_t c = 0u; c < cands; ++c) {
         uint32_t qmcIdx = sampleIdx * cands + c;
         float uPick = SobolSample1D(qmcIdx, QmcRestirDims::kDiInitPick, seed);
@@ -901,19 +905,20 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
         float2 candUV = make_float2(0.0f, 0.0f);
         float srcPdf = 0.0f;
 
-        if ((hasEnv && uPick < pEnv) || (hasSun && uPick < (pEnv + pSun))) {
-            float4 res = SampleRestirEnvOrSunCandidate(scene, pe, of,
+        if ((pEnv > 0.0f && uPick < pEnv) || (pSun > 0.0f && uPick < (pEnv + pSun))) {
+            float4 res = SampleRestirEnvOrSunCandidate(scene, gb.posErr[pix], gb.octFrames[pix],
                                                        make_float4(pEnv, pSun, uPick, u2.x), u2.y);
             candLight = __float_as_uint(res.x);
             candUV = make_float2(res.y, res.z);
             srcPdf = res.w;
-        } else if (hasBvh && uPick < (pEnv + pSun + pBvh)) {
+        } else if (pBvh > 0.0f && uPick < (pEnv + pSun + pBvh)) {
             float uBvh = Clamp((uPick - pEnv - pSun) / fmaxf(pBvh, 1e-6f), 0.0f, 0.999999f);
-            float4 res = SampleRestirBvhCandidate(scene, pe, of, pBvh, uBvh, u2);
+            float4 res =
+                SampleRestirBvhCandidate(scene, gb.posErr[pix], gb.octFrames[pix], pBvh, uBvh, u2);
             candLight = __float_as_uint(res.x);
             candUV = make_float2(res.y, res.z);
             srcPdf = res.w;
-        } else if (hasDir && uPick < (pEnv + pSun + pBvh + pDir + 1e-6f)) {
+        } else if (pDir > 0.0f && uPick < (pEnv + pSun + pBvh + pDir + 1e-6f)) {
             float uDir = Clamp((uPick - pEnv - pSun - pBvh) / fmaxf(pDir, 1e-6f), 0.0f, 0.999999f);
             uint32_t dirSlot =
                 SampleDirectionalIndex(scene.directionalCdf, scene.directionalCount, uDir);
@@ -925,8 +930,7 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
         }
 
         if (candLight != 0u && srcPdf > 1e-12f) {
-            float pHat = EvalReSTIRLightSample(scene, gb, pix, candLight, candUV, &tmpWi,
-                                               &tmpContrib, &tmpTMax, &tmpOrig);
+            float pHat = EvalReSTIRLightSample(scene, gb, pix, candLight, candUV, nullptr);
             float w = pHat / srcPdf;
             if (w > 0.0f && isfinite(w)) {
                 wSum += w;
@@ -947,11 +951,12 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
     outRes.M[pix] = 1u;
 
     if (W > 0.0f) {
-        float rayTime = gb.metalCoatTime[pix].w;
-        float pHat = EvalReSTIRLightSample(scene, gb, pix, chosenLight, chosenUV, &tmpWi,
-                                           &tmpContrib, &tmpTMax, &tmpOrig);
+        float rayTime = UnpackGbRayTime(gb.meta[pix]);
+        RestirLightSampleEval eval{};
+        float pHat = EvalReSTIRLightSample(scene, gb, pix, chosenLight, chosenUV, &eval);
         if (pHat > 0.0f) {
-            PushShadowRay(shadowQ, Ray(tmpOrig, tmpWi, tmpTMax), Vec3f(0.0f), pix, rayTime);
+            PushShadowRay(shadowQ, Ray(eval.shadowOrig, eval.wi, eval.tMax), Vec3f(0.0f), pix,
+                          rayTime);
         }
     }
 }
@@ -1049,25 +1054,24 @@ __global__ __launch_bounds__(128, 4) void ReSTIRSpatialResolveAndShadeKernel(
     float W = outRes.weightSum[pix];
     uint32_t winLight = outRes.lightTypeAndIdx[pix];
     if (W > 0.0f && winLight != 0u) {
-        Vec3f wi(0.0f);
-        Vec3f contrib(0.0f);
-        float4 contrib4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float tMax = 0.0f;
-        Point3f sOrig(0.0f);
-        float pHat = EvalReSTIRLightSample(scene, gb, pix, winLight, outRes.sampleUV[pix], &wi,
-                                           &contrib, &tMax, &sOrig, &contrib4);
+        RestirLightSampleEval eval{};
+        float pHat = EvalReSTIRLightSample(scene, gb, pix, winLight, outRes.sampleUV[pix], &eval);
         if (pHat > 0.0f) {
             float4 bl = gb.betaLambda[pix];
             Vec3f beta(bl.x, bl.y, bl.z);
             float heroLambda = bl.w;
             float betaW = (gb.betaW != nullptr) ? gb.betaW[pix] : 0.0f;
-            float4 ld4 = (heroLambda != 0.0f) ? Scale4(Mul4(MakeBeta4(beta, betaW), contrib4), W)
-                                              : MakeBeta4(beta * contrib * W, 0.0f);
+            float4 ld4 =
+                (heroLambda != 0.0f)
+                    ? Scale4(Mul4(MakeBeta4(beta, betaW), MakeBeta4(eval.contrib, eval.contribW)),
+                             W)
+                    : MakeBeta4(beta * eval.contrib * W, 0.0f);
             if (scene.mediumCount > 0u) {
                 uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, 0x517CC1B7u));
-                float rayTime = gb.metalCoatTime[pix].w;
-                ld4 = Mul4(ld4, EvaluateMediaTransmittance4(scene, Ray(sOrig, wi, tMax), alphaHash,
-                                                            heroLambda, rayTime));
+                float rayTime = UnpackGbRayTime(gb.meta[pix]);
+                ld4 = Mul4(ld4, EvaluateMediaTransmittance4(
+                                    scene, Ray(eval.shadowOrig, eval.wi, eval.tMax), alphaHash,
+                                    heroLambda, rayTime));
             }
             if (IsFinite4(ld4) && MeanActive4(ld4, heroLambda) > 0.0f) {
                 Vec3f ld =
@@ -1186,27 +1190,25 @@ __global__ __launch_bounds__(128, 6) void SnapshotFilmForGiKernel(FilmBuffer::Vi
     }
 }
 
-__global__ __launch_bounds__(128, 4) void CaptureRestirGiSecondaryKernel(
-    const DeviceSceneView* __restrict__ scenePtr, MaterialEvalQueue::View q,
-    GiReservoirBuffer::View gi, bool hasMedia, bool skipSmoothSpecular) {
-    if (scenePtr == nullptr) return;
-    const DeviceSceneView& scene = *scenePtr;
-    uint32_t rawCount = *q.count;
+PBRT_D_NOINLINE bool ShouldSkipGiSecondaryClosureDev(const ClosureQueue::View& q, uint32_t i) {
+    SurfaceClosure c{};
+    LoadClosureSoADev(q, i, &c);
+    return ClassifyClosureForRestir(c).skipAsGiSecondary;
+}
+
+__global__ __launch_bounds__(128, 4) void CaptureRestirGiSecondaryKernel(ClosureQueue::View q,
+                                                                         GiReservoirBuffer::View gi,
+                                                                         bool hasMedia,
+                                                                         bool skipSmoothSpecular) {
+    if (q.count == nullptr || q.closureVecs == nullptr) return;
+    uint32_t rawCount = q.count[kClosureCounterTotal];
     uint32_t count = (rawCount < q.capacity) ? rawCount : q.capacity;
     uint32_t stride = gridDim.x * blockDim.x;
     for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count; i += stride) {
         uint32_t pix = q.pixelIdx[i];
         if (pix >= gi.capacity || gi.valid[pix] != GiReservoirState::kEmpty) continue;
-        if (skipSmoothSpecular) {
-            const GpuMaterial& mat = scene.materials[q.matIdFlags[i] & kMatIdMask];
-            auto type = static_cast<MaterialType>(mat.type);
-            auto cat = static_cast<MaterialCategory>(mat.category);
-            if (type == MaterialType::kMirror ||
-                (type == MaterialType::kGlass && mat.roughness < 0.05f && mat.roughnessV < 0.05f) ||
-                (cat == MaterialCategory::kGlossy &&
-                 (mat.roughness < 0.20f || mat.roughnessV < 0.20f || mat.clearcoat > 0.1f))) {
-                continue;
-            }
+        if (skipSmoothSpecular && ShouldSkipGiSecondaryClosureDev(q, i)) {
+            continue;
         }
         float sampleLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
         Normal3f ns = FaceForward(DecodeOctNormal(q.nsOct[i]), DecodeOctUnit(q.woOct[i]));
@@ -1424,7 +1426,7 @@ __global__ __launch_bounds__(128, 4) void RestirGiApplyKernel(
     Vec3f ld = beta * contrib * lw.w;
     if (scene.mediumCount > 0u) {
         uint32_t alphaHash = HashCombine(pix, HashCombine(sampleIdx, 0xA24BAED4u));
-        float rayTime = gb.metalCoatTime[pix].w;
+        float rayTime = UnpackGbRayTime(gb.meta[pix]);
         Vec3f tr = EvaluateMediaTransmittance(scene.media, scene.mediumCount, scene.volumeRes,
                                               Ray(sOrig, wi, tMax), alphaHash, rayTime);
         ld *= tr;
@@ -1633,11 +1635,11 @@ void LaunchSnapshotFilmForGi(FilmBuffer::View film, GiSnapshotBuffer::View snap,
     CUDA_CHECK_LAST();
 }
 
-void LaunchCaptureRestirGiSecondary(uint32_t grid, const DeviceSceneView* dScene,
-                                    MaterialEvalQueue::View matQ, GiReservoirBuffer::View giCur,
-                                    bool hasMedia, bool specularRoughCheck, cudaStream_t stream) {
-    CaptureRestirGiSecondaryKernel<<<grid, kBlockSize, 0, stream>>>(dScene, matQ, giCur, hasMedia,
-                                                                    specularRoughCheck);
+void LaunchCaptureRestirGiSecondary(uint32_t grid, ClosureQueue::View closureQ,
+                                    GiReservoirBuffer::View giCur, bool hasMedia,
+                                    bool skipSmoothSpecular, cudaStream_t stream) {
+    CaptureRestirGiSecondaryKernel<<<grid, kBlockSize, 0, stream>>>(closureQ, giCur, hasMedia,
+                                                                    skipSmoothSpecular);
     CUDA_CHECK_LAST();
 }
 

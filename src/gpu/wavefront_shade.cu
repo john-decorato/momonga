@@ -1365,9 +1365,9 @@ __global__ __launch_bounds__(128, 2) void ShadeStandardGeneralRgbKernel(
         bool hasAnyLight = SceneHasAnyLight(scene);
         uint8_t restirMask = 0u;
         if constexpr (kRestirMode) {
-            restirMask =
-                TryPopulateRestirGBufferFromSoADev(&q, i, restirGb, restirFlags, giCap, hasAnyLight,
-                                                   static_cast<int>(surfDepth) + 1 < maxDepth);
+            restirMask = TryPopulateRestirGBufferFromSoADev(
+                &scene, &q, i, restirGb, restirFlags, giCap, hasAnyLight,
+                static_cast<int>(surfDepth) + 1 < maxDepth);
         }
 
         if (isPrimaryAov) {

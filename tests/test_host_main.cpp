@@ -71,6 +71,8 @@ void RegisterHostColorCliAndBsdfTests(TestRunner& runner) {
     runner.Run("TestP22Slice4SssOracle", TestP22Slice4SssOracle);
     runner.Run("TestSurfaceClosureParityOracle", TestSurfaceClosureParityOracle);
     runner.Run("TestSurfaceClosureSpectralOracle", TestSurfaceClosureSpectralOracle);
+    runner.Run("TestWaveA4RestirClosureClassificationHost",
+               TestWaveA4RestirClosureClassificationHost);
     runner.Run("TestWaveA5ClosureRoughnessPartitionHost", TestWaveA5ClosureRoughnessPartitionHost);
 }
 

@@ -2,6 +2,7 @@
 
 #include "core/math.cuh"
 #include "gpu/path_guiding.cuh"
+#include "gpu/wavefront_closure.cuh"
 #include "materials/bsdf_eval.cuh"
 #include "materials/closure.cuh"
 #include "materials/hair_bsdf.cuh"
@@ -201,13 +202,14 @@ struct HostClosureFixture {
     }
 
     SurfaceClosure BuildClosure(uint32_t matId, float hairH = 0.0f, float etaIOverride = -1.0f,
-                                float etaTOverride = -1.0f) const {
+                                float etaTOverride = -1.0f, float uMix = 0.5f) const {
         ClosureBuildParams bp{};
         bp.matId = matId;
         bp.materials = mats.data();
         bp.materialExt = exts.data();
         bp.materialCount = static_cast<uint32_t>(mats.size());
         bp.hairH = hairH;
+        bp.uMix = uMix;
         bp.etaIOverride = etaIOverride;
         bp.etaTOverride = etaTOverride;
         return BuildClosureFromMaterial(mats[matId], ExtPtr(matId), bp);
@@ -1967,6 +1969,321 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
 
     std::printf(
         "[PASS] TestWaveA5ClosureRoughnessPartitionHost (splitMats=7 classificationCases=9)\n");
+    return true;
+}
+
+namespace {
+
+bool ExpectRestirClass(const SurfaceClosure& c, bool expDi, bool expGi, bool expSkipSec,
+                       bool expAniso, float expRough, float expMetal, const char* label,
+                       bool expFastDiffuse = false) {
+    RestirClosureClassification got = ClassifyClosureForRestir(c);
+    if (got.eligibleDi != expDi || got.eligibleGi != expGi || got.skipAsGiSecondary != expSkipSec ||
+        got.isAnisotropic != expAniso || got.isFastDiffuse != expFastDiffuse ||
+        !NearRel(got.effRoughness, expRough, 1e-4f) || !NearRel(got.metallic, expMetal, 1e-4f)) {
+        std::fprintf(stderr,
+                     "FAIL RestirClosureClassification [%s]: got(di=%d gi=%d skipSec=%d aniso=%d "
+                     "fastDiff=%d rough=%.4f metal=%.4f) exp(di=%d gi=%d skipSec=%d aniso=%d "
+                     "fastDiff=%d rough=%.4f metal=%.4f)\n",
+                     label, static_cast<int>(got.eligibleDi), static_cast<int>(got.eligibleGi),
+                     static_cast<int>(got.skipAsGiSecondary), static_cast<int>(got.isAnisotropic),
+                     static_cast<int>(got.isFastDiffuse), got.effRoughness, got.metallic,
+                     static_cast<int>(expDi), static_cast<int>(expGi), static_cast<int>(expSkipSec),
+                     static_cast<int>(expAniso), static_cast<int>(expFastDiffuse), expRough,
+                     expMetal);
+        return false;
+    }
+    return true;
+}
+
+bool VerifyOpaqueReflectClosureParity(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
+                                      const ClosureEvalContext& ctx, const SampledWavelengths& sw,
+                                      const ClosureSpectralContext& sctx) {
+    ClosureEvalResult refRgb = EvalClosureStandardFwd(c, wo, wi, ctx);
+    Vec3f fastRgb = EvalClosureOpaqueReflectRgb(c, wo, wi, ctx);
+    TEST_ASSERT(NearVecRel(fastRgb, refRgb.f, 1e-5f),
+                "EvalClosureOpaqueReflectRgb must match EvalClosureStandardFwd");
+
+    ClosureSpectralEvalResult refSpec = EvalClosureStandardSpectral4Fwd(c, wo, wi, sw, sctx);
+    float4 fastSpec = EvalClosureOpaqueReflectSpectral4(c, wo, wi, sw, sctx);
+    TEST_ASSERT(NearF4Rel(fastSpec, refSpec.f4, 1e-5f),
+                "EvalClosureOpaqueReflectSpectral4 must match EvalClosureStandardSpectral4Fwd");
+    return true;
+}
+
+} // namespace
+
+bool TestWaveA4RestirClosureClassificationHost() {
+    HostClosureFixture fx;
+
+    uint32_t idMatteLamb = fx.AddMat(MakeMatteMaterial(Vec3f(0.75f, 0.35f, 0.20f), 0.0f));
+    uint32_t idMatteEon = fx.AddMat(MakeMatteMaterial(Vec3f(0.65f, 0.55f, 0.45f), 0.65f));
+
+    uint32_t idPrincRough =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.60f, 0.40f, 0.30f), 0.0f, 0.35f));
+    uint32_t idPrincMid =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.60f, 0.40f, 0.30f), 0.0f, 0.14f));
+    uint32_t idPrincSharp =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.60f, 0.40f, 0.30f), 0.0f, 0.04f));
+
+    GpuMaterial princStrongCoat = MakePrincipledMaterial(Vec3f(0.55f, 0.30f, 0.25f), 0.0f, 0.35f);
+    princStrongCoat.clearcoat = 0.50f;
+    princStrongCoat.clearcoatRoughness = 0.08f;
+    uint32_t idPrincStrongCoat = fx.AddMat(princStrongCoat);
+
+    GpuMaterial princFaintCoat = princStrongCoat;
+    princFaintCoat.clearcoat = 0.05f;
+    uint32_t idPrincFaintCoat = fx.AddMat(princFaintCoat);
+
+    GpuMaterial princSheen = MakePrincipledMaterial(Vec3f(0.45f, 0.20f, 0.25f), 0.0f, 0.60f);
+    princSheen.sheenColor = Vec3f(0.80f, 0.45f, 0.40f);
+    princSheen.sheenRoughness = 0.50f;
+    uint32_t idPrincSheen = fx.AddMat(princSheen);
+
+    uint32_t idPrincMetMid =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.90f, 0.72f, 0.38f), 1.0f, 0.14f));
+    uint32_t idPrincMetRough =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.90f, 0.72f, 0.38f), 1.0f, 0.30f));
+    uint32_t idPrincAniso =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.65f, 0.65f, 0.65f), 0.0f, 0.05f, 1.50f, 0.40f));
+
+    GpuMaterial princTransRough = MakePrincipledMaterial(Vec3f(0.85f, 0.92f, 0.90f), 0.0f, 0.35f);
+    GpuMaterialExt princTransExt{};
+    InitDefaultMaterialExt(&princTransExt);
+    princTransExt.transmissionWeight = 0.50f;
+    uint32_t idPrincTransRough = fx.AddMat(princTransRough, &princTransExt);
+
+    GpuMaterial princTransSharp = MakePrincipledMaterial(Vec3f(0.85f, 0.92f, 0.90f), 0.0f, 0.03f);
+    uint32_t idPrincTransSharp = fx.AddMat(princTransSharp, &princTransExt);
+
+    GpuMaterial princDiffTrans = MakePrincipledMaterial(Vec3f(0.55f, 0.65f, 0.40f), 0.0f, 0.35f);
+    GpuMaterialExt princDiffTransExt{};
+    InitDefaultMaterialExt(&princDiffTransExt);
+    princDiffTransExt.diffuseTransmissionWeight = 0.40f;
+    princDiffTransExt.diffuseTransmissionColor = Vec3f(0.40f, 0.70f, 0.35f);
+    uint32_t idPrincDiffTrans = fx.AddMat(princDiffTrans, &princDiffTransExt);
+
+    uint32_t idMetalSmooth =
+        fx.AddMat(MakeMetalMaterial(Vec3f(0.20f, 0.92f, 1.10f), Vec3f(3.91f, 2.45f, 2.14f), 0.0f));
+    uint32_t idMetalRough =
+        fx.AddMat(MakeMetalMaterial(Vec3f(0.20f, 0.92f, 1.10f), Vec3f(3.91f, 2.45f, 2.14f), 0.30f));
+
+    uint32_t idMirrorSmooth = fx.AddMat(MakeMirrorMaterial(Vec3f(0.95f, 0.92f, 0.88f)));
+    GpuMaterial mirrorRough = MakeMirrorMaterial(Vec3f(0.92f, 0.86f, 0.78f));
+    mirrorRough.roughness = 0.30f;
+    mirrorRough.roughnessV = 0.30f;
+    uint32_t idMirrorRough = fx.AddMat(mirrorRough);
+
+    uint32_t idPlasticRough =
+        fx.AddMat(MakePlasticMaterial(Vec3f(0.60f, 0.25f, 0.15f), Vec3f(0.90f), 0.35f));
+    uint32_t idPlasticSharp =
+        fx.AddMat(MakePlasticMaterial(Vec3f(0.60f, 0.25f, 0.15f), Vec3f(0.90f), 0.05f));
+    uint32_t idSubstrateRough =
+        fx.AddMat(MakeSubstrateMaterial(Vec3f(0.55f, 0.30f, 0.20f), Vec3f(0.25f), 0.35f));
+    uint32_t idSubstrateSharp =
+        fx.AddMat(MakeSubstrateMaterial(Vec3f(0.55f, 0.30f, 0.20f), Vec3f(0.25f), 0.05f));
+
+    uint32_t idGlassSmooth = fx.AddMat(MakeGlassMaterial(Vec3f(0.95f), 1.50f, 0.0f));
+    uint32_t idGlassNearDelta = fx.AddMat(MakeGlassMaterial(Vec3f(0.95f), 1.50f, 0.03f));
+    uint32_t idGlassRough = fx.AddMat(MakeGlassMaterial(Vec3f(0.95f), 1.50f, 0.25f));
+    uint32_t idTransMatte =
+        fx.AddMat(MakeTranslucentMaterial(Vec3f(0.35f, 0.40f, 0.25f), Vec3f(0.40f, 0.25f, 0.30f)));
+    GpuMaterial transSharp =
+        MakeTranslucentMaterial(Vec3f(0.35f, 0.40f, 0.25f), Vec3f(0.40f, 0.25f, 0.30f));
+    transSharp.specular = Vec3f(0.85f);
+    transSharp.roughness = 0.10f;
+    transSharp.roughnessV = 0.10f;
+    uint32_t idTransSharp = fx.AddMat(transSharp);
+
+    uint32_t idInterface = fx.AddMat(MakeInterfaceMaterial(10u));
+    GpuMaterial unlitMat = MakeMatteMaterial(Vec3f(2.0f, 1.5f, 1.0f), 0.25f);
+    unlitMat.flags |= kMatFlagUnlit;
+    uint32_t idUnlit = fx.AddMat(unlitMat);
+    GpuMaterial holdoutMat = MakeMatteMaterial(Vec3f(0.5f), 0.25f);
+    holdoutMat.flags |= kMatFlagHoldout;
+    uint32_t idHoldout = fx.AddMat(holdoutMat);
+    GpuMaterial catcherMat = MakeMatteMaterial(Vec3f(0.5f), 0.25f);
+    catcherMat.flags |= kMatFlagShadowCatcher;
+    uint32_t idCatcher = fx.AddMat(catcherMat);
+
+    GpuMaterialExt mixExt{};
+    InitDefaultMaterialExt(&mixExt);
+    mixExt.mixMatId0 = idMatteLamb;
+    mixExt.mixMatId1 = idMirrorSmooth;
+    mixExt.mixAmount = 0.50f;
+    uint32_t idMix = fx.AddMat(MakeMixMaterial(), &mixExt);
+
+    uint32_t idHair = fx.AddMat(MakeHairMaterial(0.40f, 0.50f, 0.25f, 0.30f));
+    uint32_t idSss = fx.AddMat(
+        MakeSubsurfaceMaterial(Vec3f(0.80f, 0.45f, 0.35f), Vec3f(0.06f, 0.03f, 0.02f), 1.35f));
+    uint32_t idLayered = fx.AddMat(MakeLayeredMaterial(idMatteLamb, 1.50f, 0.12f, 0.10f));
+
+    if (!ExpectRestirClass(fx.BuildClosure(idMatteLamb), true, true, false, false, 1.0f, 0.0f,
+                           "matte_lambert", true) ||
+        !ExpectRestirClass(fx.BuildClosure(idMatteEon), true, true, false, false, 1.0f, 0.0f,
+                           "matte_eon", true) ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincRough), true, true, false, false, 0.35f, 0.0f,
+                           "principled_rough_035") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincMid), false, true, true, false, 0.14f, 0.0f,
+                           "principled_mid_014") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincSharp), false, false, true, false, 0.04f, 0.0f,
+                           "principled_sharp_004") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincStrongCoat), false, true, true, false, 0.08f,
+                           0.0f, "principled_strong_coat") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincFaintCoat), true, true, false, false, 0.08f, 0.0f,
+                           "principled_faint_coat") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincSheen), true, true, false, false, 0.50f, 0.0f,
+                           "principled_sheen") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincMetMid), false, true, true, false, 0.14f, 1.0f,
+                           "principled_metal_014") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincMetRough), true, true, false, false, 0.30f, 1.0f,
+                           "principled_metal_030") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincAniso), false, true, true, true, 0.225f, 0.0f,
+                           "principled_aniso") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincTransRough), false, false, false, false, 1.0f,
+                           0.0f, "principled_trans_rough") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincTransSharp), false, false, true, false, 1.0f,
+                           0.0f, "principled_trans_sharp") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincDiffTrans), false, false, false, false, 1.0f,
+                           0.0f, "principled_diff_trans") ||
+        !ExpectRestirClass(fx.BuildClosure(idMetalSmooth), false, false, true, false, 1.0f, 1.0f,
+                           "metal_smooth") ||
+        !ExpectRestirClass(fx.BuildClosure(idMetalRough), true, true, false, false, 0.30f, 1.0f,
+                           "metal_rough_030") ||
+        !ExpectRestirClass(fx.BuildClosure(idMirrorSmooth), false, false, true, false, 1.0f, 1.0f,
+                           "mirror_smooth") ||
+        !ExpectRestirClass(fx.BuildClosure(idMirrorRough), true, true, false, false, 0.30f, 1.0f,
+                           "mirror_rough_030") ||
+        !ExpectRestirClass(fx.BuildClosure(idPlasticRough), true, true, false, false, 0.35f, 0.0f,
+                           "plastic_rough") ||
+        !ExpectRestirClass(fx.BuildClosure(idPlasticSharp), false, false, true, false, 0.05f, 0.0f,
+                           "plastic_sharp") ||
+        !ExpectRestirClass(fx.BuildClosure(idSubstrateRough), true, true, false, false, 0.35f, 0.0f,
+                           "substrate_rough") ||
+        !ExpectRestirClass(fx.BuildClosure(idSubstrateSharp), false, false, true, false, 0.05f,
+                           0.0f, "substrate_sharp") ||
+        !ExpectRestirClass(fx.BuildClosure(idGlassSmooth), false, false, true, false, 1.0f, 0.0f,
+                           "glass_smooth") ||
+        !ExpectRestirClass(fx.BuildClosure(idGlassNearDelta), false, false, true, false, 1.0f, 0.0f,
+                           "glass_near_delta") ||
+        !ExpectRestirClass(fx.BuildClosure(idGlassRough), false, false, false, false, 1.0f, 0.0f,
+                           "glass_rough") ||
+        !ExpectRestirClass(fx.BuildClosure(idTransMatte), false, false, false, false, 1.0f, 0.0f,
+                           "translucent_matte") ||
+        !ExpectRestirClass(fx.BuildClosure(idTransSharp), false, false, true, false, 1.0f, 0.0f,
+                           "translucent_sharp") ||
+        !ExpectRestirClass(fx.BuildClosure(idInterface), false, false, true, false, 1.0f, 0.0f,
+                           "interface") ||
+        !ExpectRestirClass(fx.BuildClosure(idUnlit), false, false, false, false, 1.0f, 0.0f,
+                           "unlit") ||
+        !ExpectRestirClass(fx.BuildClosure(idHoldout), false, false, true, false, 1.0f, 0.0f,
+                           "holdout") ||
+        !ExpectRestirClass(fx.BuildClosure(idCatcher), false, false, false, false, 1.0f, 0.0f,
+                           "shadow_catcher") ||
+        !ExpectRestirClass(fx.BuildClosure(idMix, 0.0f, -1.0f, -1.0f, 0.75f), true, true, false,
+                           false, 1.0f, 0.0f, "mix_to_matte", true) ||
+        !ExpectRestirClass(fx.BuildClosure(idMix, 0.0f, -1.0f, -1.0f, 0.25f), false, false, true,
+                           false, 1.0f, 1.0f, "mix_to_mirror") ||
+        !ExpectRestirClass(fx.BuildClosure(idHair), false, false, false, true, 1.0f, 0.0f,
+                           "special_hair") ||
+        !ExpectRestirClass(fx.BuildClosure(idSss), false, false, false, false, 1.0f, 0.0f,
+                           "special_sss") ||
+        !ExpectRestirClass(fx.BuildClosure(idLayered), false, false, false, false, 1.0f, 0.0f,
+                           "special_layered") ||
+        !ExpectRestirClass(SurfaceClosure{}, false, false, true, false, 1.0f, 0.0f,
+                           "empty_zero_lobe")) {
+        return false;
+    }
+
+    {
+        SurfaceClosure diffSheen = fx.BuildClosure(idMatteLamb);
+        ClosureLobe sheenLobe{};
+        sheenLobe.kind = static_cast<uint8_t>(ClosureLobeKind::kSheenLtc);
+        sheenLobe.colorA = Vec3f(0.75f, 0.40f, 0.35f);
+        sheenLobe.weight = 1.0f;
+        sheenLobe.sampleWeight = 0.25f;
+        sheenLobe.roughnessU = 0.45f;
+        sheenLobe.roughnessV = 0.45f;
+        sheenLobe.flags = kLobeFlagReflection | kLobeFlagGlossy | kLobeFlagSheen;
+        diffSheen.lobes[diffSheen.lobeCount++] = sheenLobe;
+        diffSheen.sheenColor = sheenLobe.colorA;
+        diffSheen.sheenRoughness = 0.45f;
+        closure_detail::RefreshClosureFlags(&diffSheen);
+        if (!ExpectRestirClass(diffSheen, true, true, false, false, 0.45f, 0.0f,
+                               "diffuse_sheen_no_microfacet")) {
+            return false;
+        }
+        diffSheen.coatWeight = 0.40f;
+        if (!ExpectRestirClass(diffSheen, false, true, true, false, 0.45f, 0.0f,
+                               "diffuse_sheen_strong_coat_no_microfacet")) {
+            return false;
+        }
+    }
+
+    {
+        SurfaceClosure regMetal = fx.BuildClosure(idMetalSmooth);
+        ApplyClosureRegularization(&regMetal, 0.30f);
+        if (!ExpectRestirClass(regMetal, true, true, false, false, 0.30f, 1.0f,
+                               "regularized_smooth_metal")) {
+            return false;
+        }
+
+        SurfaceClosure regPrinc = fx.BuildClosure(idPrincSharp);
+        ApplyClosureRegularization(&regPrinc, 0.28f);
+        if (!ExpectRestirClass(regPrinc, true, true, false, false, 0.28f, 0.0f,
+                               "regularized_sharp_principled")) {
+            return false;
+        }
+    }
+
+    {
+        SurfaceClosure cMirrorRough = fx.BuildClosure(idMirrorRough);
+        Vec3f wo = Normalize(Vec3f(0.35f, 0.10f, 0.9314f));
+        Vec3f wi = Normalize(Vec3f(-0.30f, -0.05f, 0.9526f));
+        ClosureEvalContext hostCtx = fx.MakeHostCtx();
+        DeviceSceneView scene = fx.MakeSceneView();
+        ClosureSpectralContext sctx = MakeClosureSpectralContext(
+            scene, kAirMediumEntry, kAirMediumEntry, 0x12345678u, TransportMode::kRadiance);
+        SampledWavelengths sw = SampleHeroWavelengths(0.41f);
+
+        ClosureEvalResult rgbEv = EvalClosureStandardFwd(cMirrorRough, wo, wi, hostCtx);
+        TEST_ASSERT(IsFinite(rgbEv.f) && rgbEv.f.x > 0.0f && rgbEv.f.y > 0.0f && rgbEv.f.z > 0.0f &&
+                        std::isfinite(rgbEv.pdfFwd) && rgbEv.pdfFwd > 0.0f,
+                    "Rough kMirror EvalClosureStandardFwd must return positive finite reflectance");
+
+        ClosureSpectralEvalResult specEv =
+            EvalClosureStandardSpectral4Fwd(cMirrorRough, wo, wi, sw, sctx);
+        TEST_ASSERT(closure_detail::IsFiniteF4(specEv.f4) && specEv.f4.x > 0.0f &&
+                        specEv.f4.y > 0.0f && specEv.f4.z > 0.0f && specEv.f4.w > 0.0f &&
+                        std::isfinite(specEv.pdfFwd) && specEv.pdfFwd > 0.0f,
+                    "Rough kMirror EvalClosureStandardSpectral4Fwd must return positive finite "
+                    "reflectance");
+
+        GpuMaterial multiLobeMat = MakePrincipledMaterial(Vec3f(0.60f, 0.35f, 0.25f), 0.0f, 0.35f);
+        multiLobeMat.clearcoat = 0.50f;
+        multiLobeMat.clearcoatRoughness = 0.08f;
+        multiLobeMat.sheenColor = Vec3f(0.75f, 0.50f, 0.40f);
+        multiLobeMat.sheenRoughness = 0.45f;
+        multiLobeMat.iridescence = 0.70f;
+        multiLobeMat.iridescenceIor = 1.42f;
+        multiLobeMat.iridescenceThicknessNm = 420.0f;
+        uint32_t idMulti = fx.AddMat(multiLobeMat);
+        SurfaceClosure cMulti = fx.BuildClosure(idMulti);
+        TEST_ASSERT(cMulti.lobeCount == 4u, "Expected 4-lobe principled coat+sheen closure");
+
+        const uint32_t opaqueIds[] = {idMatteLamb,      idMatteEon,   idPrincRough,  idPrincSheen,
+                                      idPrincMetRough,  idMetalRough, idMirrorRough, idPlasticRough,
+                                      idSubstrateRough, idMulti};
+        for (uint32_t oid : opaqueIds) {
+            if (!VerifyOpaqueReflectClosureParity(fx.BuildClosure(oid), wo, wi, hostCtx, sw,
+                                                  sctx)) {
+                return false;
+            }
+        }
+    }
+
+    std::printf("[PASS] TestWaveA4RestirClosureClassificationHost (cases=41 roughMirrorEval=OK "
+                "opaqueReflectParity=10)\n");
     return true;
 }
 

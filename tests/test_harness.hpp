@@ -287,6 +287,7 @@ bool TestP22Slice4SssOracle();
 
 bool TestSurfaceClosureParityOracle();
 bool TestSurfaceClosureSpectralOracle();
+bool TestWaveA4RestirClosureClassificationHost();
 bool TestWaveA5ClosureRoughnessPartitionHost();
 
 // Pure-host math, sampling, lights, media, optics, accel, and texture tests
@@ -391,6 +392,7 @@ bool TestP43CliFlagsAndAovRenderOracle();
 bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle();
 bool TestWaveA2ClosureStage1GpuOracle();
 bool TestWaveA3ClosurePathAndSidecarsGpuOracle();
+bool TestWaveA4RestirClosureGpuOracle();
 bool TestWaveA5SppmClosureGpuOracle();
 
 } // namespace pbrt_tests

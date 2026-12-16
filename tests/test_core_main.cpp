@@ -118,6 +118,7 @@ void RegisterGpuClosureTests(TestRunner& runner) {
     runner.RunSanitized("TestWaveA2ClosureStage1GpuOracle", TestWaveA2ClosureStage1GpuOracle);
     runner.Run("TestWaveA3ClosurePathAndSidecarsGpuOracle",
                TestWaveA3ClosurePathAndSidecarsGpuOracle);
+    runner.Run("TestWaveA4RestirClosureGpuOracle", TestWaveA4RestirClosureGpuOracle);
     runner.Run("TestWaveA5SppmClosureGpuOracle", TestWaveA5SppmClosureGpuOracle);
 }
 

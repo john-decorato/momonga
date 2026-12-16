@@ -7,9 +7,9 @@
 #include "gpu/wavefront_queues.cuh"
 #include "lights/env_map.cuh"
 #include "lights/light_eval.cuh"
-#include "materials/bsdf_eval.cuh"
+#include "materials/closure.cuh"
 #include "scene/device_scene_view.cuh"
-#include "spectral/spectral_bsdf.cuh"
+#include "spectral/spectral_eval.cuh"
 #include "spectral/spectrum.cuh"
 
 #include <cuda_runtime.h>
@@ -30,6 +30,8 @@ inline constexpr uint32_t kRestirMaxSpatialK = 8u;
 inline constexpr uint8_t kGbFlagDiValid = 1u << 0u;
 inline constexpr uint8_t kGbFlagGiValid = 1u << 1u;
 inline constexpr uint8_t kGbFlagConverged = 1u << 2u;
+inline constexpr uint8_t kGbFlagHasTangent = 1u << 3u;
+inline constexpr uint8_t kGbFlagFastDiffuse = 1u << 4u;
 
 enum class RestirBounceFlags : uint32_t {
     kNone = 0u,
@@ -46,32 +48,48 @@ PBRT_HD constexpr bool HasRestirBounceFlag(RestirBounceFlags flags, RestirBounce
 }
 
 struct PrimaryGBuffer {
-    DeviceBuffer<float4> posErr;       // xyz = p, w = errDist
-    DeviceBuffer<uint4> octFrames;     // x = ngOct, y = nsOct, z = woOct, w = dpduOct
-    DeviceBuffer<float4> albedoRoughU; // xyz = albedo, w = roughness
-    DeviceBuffer<float4> specRoughV;   // xyz = specular, w = roughnessV
-    DeviceBuffer<float4> kEta;         // xyz = k, w = eta
-    DeviceBuffer<float4> sheenIrid;    // xyz = sheenColor, w = iridescence
-    DeviceBuffer<float4>
-        metalCoatTime;               // x = metallic, y = clearcoat, z = clearcoatRough, w = rayTime
-    DeviceBuffer<float4> betaLambda; // xyz = primary beta (camWeight * medTr), w = heroLambda
+    DeviceBuffer<float4> posErr;
+    DeviceBuffer<uint4> octFrames;
+    DeviceBuffer<float4> betaLambda;
+    DeviceBuffer<uint4> meta;
+    DeviceBuffer<SurfaceClosure> closures;
     DeviceBuffer<float> betaW;
-    DeviceBuffer<uint32_t> matId;
-    DeviceBuffer<uint8_t> valid; // bit0: DI valid, bit1: GI valid, bit2: converged
+    DeviceBuffer<uint32_t> topMedMatId;
+    DeviceBuffer<uint8_t> valid;
     uint32_t capacity = 0u;
+
+    void FillTopMedAirSentinel() {
+        static_assert(closure_detail::kAirMatSentinel == 0xFFFFFFFFu,
+                      "kAirMatSentinel must be all-1 bits for 0xFF byte memset");
+        if (topMedMatId.Size() > 0u) {
+            CUDA_CHECK(cudaMemset(topMedMatId.Data(), 0xFF, topMedMatId.Size() * sizeof(uint32_t)));
+        }
+    }
 
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
         capacity = cap;
-        ResizeBuffers(cap, posErr, octFrames, albedoRoughU, specRoughV, kEta, sheenIrid,
-                      metalCoatTime, betaLambda, matId, valid);
-        if (betaW.Size() > 0u) betaW.Resize(cap);
+        ResizeBuffers(cap, posErr, octFrames, betaLambda, meta, closures, valid);
+        closures.ZeroAsync(nullptr);
+        if (betaW.Size() > 0u) {
+            betaW.Resize(cap);
+            betaW.Zero();
+            topMedMatId.Resize(cap);
+            FillTopMedAirSentinel();
+        }
         valid.Zero();
     }
 
     void EnsureSpectral(uint32_t cap) {
         uint32_t target = (cap > capacity) ? cap : capacity;
-        if (target > 0u && betaW.Size() < target) betaW.Resize(target);
+        if (target > 0u && betaW.Size() < target) {
+            betaW.Resize(target);
+            betaW.Zero();
+        }
+        if (target > 0u && topMedMatId.Size() < target) {
+            topMedMatId.Resize(target);
+            FillTopMedAirSentinel();
+        }
     }
 
     void ZeroValidAsync(cudaStream_t stream) {
@@ -79,26 +97,65 @@ struct PrimaryGBuffer {
     }
 
     struct View {
-        float4* posErr;
-        uint4* octFrames;
-        float4* albedoRoughU;
-        float4* specRoughV;
-        float4* kEta;
-        float4* sheenIrid;
-        float4* metalCoatTime;
-        float4* betaLambda;
-        float* betaW;
-        uint32_t* matId;
-        uint8_t* valid;
-        uint32_t capacity;
+        float4* posErr = nullptr;
+        uint4* octFrames = nullptr;
+        float4* betaLambda = nullptr;
+        uint4* meta = nullptr;
+        SurfaceClosure* closures = nullptr;
+        float* betaW = nullptr;
+        uint32_t* topMedMatId = nullptr;
+        uint8_t* valid = nullptr;
+        uint32_t capacity = 0u;
     };
 
     View GetView() {
-        return {posErr.Data(), octFrames.Data(), albedoRoughU.Data(),  specRoughV.Data(),
-                kEta.Data(),   sheenIrid.Data(), metalCoatTime.Data(), betaLambda.Data(),
-                betaW.Data(),  matId.Data(),     valid.Data(),         capacity};
+        return {posErr.Data(), octFrames.Data(),   betaLambda.Data(), meta.Data(), closures.Data(),
+                betaW.Data(),  topMedMatId.Data(), valid.Data(),      capacity};
     }
 };
+
+PBRT_HD uint4 PackPrimaryGbOctFrames(const Normal3f& ng, const Normal3f& ns, const Vec3f& wo,
+                                     const Vec3f& dpdu) {
+    return make_uint4(EncodeOctUnit(ng), EncodeOctUnit(ns), EncodeOctUnit(wo), EncodeOctUnit(dpdu));
+}
+
+PBRT_HD Normal3f UnpackGbNg(uint4 of) {
+    return DecodeOctNormal(of.x);
+}
+
+PBRT_HD Normal3f UnpackGbNs(uint4 of) {
+    return DecodeOctNormal(of.y);
+}
+
+PBRT_HD Vec3f UnpackGbWo(uint4 of) {
+    return DecodeOctUnit(of.z);
+}
+
+PBRT_HD Vec3f UnpackGbDpdu(uint4 of) {
+    return DecodeOctUnit(of.w);
+}
+
+PBRT_HD uint4 PackPrimaryGbMeta(float rayTime, float effRoughness, float metallic,
+                                uint32_t sourceMatId) {
+    return make_uint4(FloatToBits(rayTime), FloatToBits(effRoughness), FloatToBits(metallic),
+                      sourceMatId);
+}
+
+PBRT_HD float UnpackGbRayTime(uint4 m) {
+    return BitsToFloat(m.x);
+}
+
+PBRT_HD float UnpackGbEffRough(uint4 m) {
+    return BitsToFloat(m.y);
+}
+
+PBRT_HD float UnpackGbMetallic(uint4 m) {
+    return BitsToFloat(m.z);
+}
+
+PBRT_HD uint32_t UnpackGbSourceMatId(uint4 m) {
+    return m.w;
+}
 
 struct DiReservoirBuffer {
     DeviceBuffer<uint32_t> lightTypeAndIdx;
@@ -225,70 +282,6 @@ PBRT_HD bool ReprojectRestirPixel(const GpuCamera& curCam, const GpuCamera& prev
     return true;
 }
 
-PBRT_D void LoadGBufferMaterial(const DeviceSceneView& scene, const PrimaryGBuffer::View& gb,
-                                uint32_t pix, GpuMaterial* outMat, Point3f* outP, float* outErr,
-                                Normal3f* outNg, Normal3f* outNs, Vec3f* outWo, Vec3f* outDpdu) {
-    uint4 of = gb.octFrames[pix];
-    float4 ar = gb.albedoRoughU[pix];
-    float4 sr = gb.specRoughV[pix];
-    float4 ke = gb.kEta[pix];
-    float4 si = gb.sheenIrid[pix];
-    float4 mc = gb.metalCoatTime[pix];
-
-    if (outP != nullptr || outErr != nullptr) {
-        float4 pe = gb.posErr[pix];
-        if (outP != nullptr) *outP = Point3f(pe.x, pe.y, pe.z);
-        if (outErr != nullptr) *outErr = pe.w;
-    }
-    Vec3f wo = DecodeOctUnit(of.z);
-    if (outNg != nullptr) {
-        Normal3f ng = DecodeOctNormal(of.x);
-        if (Dot(ng, wo) < 0.0f) ng = -ng;
-        *outNg = ng;
-    }
-    Normal3f ns = DecodeOctNormal(of.y);
-    if (Dot(ns, wo) < 0.0f) ns = -ns;
-    *outNs = ns;
-    *outWo = wo;
-    *outDpdu = DecodeOctUnit(of.w);
-
-    *outMat = scene.materials[gb.matId[pix]];
-    outMat->albedo = Vec3f(ar.x, ar.y, ar.z);
-    outMat->roughness = ar.w;
-    outMat->specular = Vec3f(sr.x, sr.y, sr.z);
-    outMat->roughnessV = sr.w;
-    outMat->k = Vec3f(ke.x, ke.y, ke.z);
-    outMat->eta = ke.w;
-    outMat->sheenColor = Vec3f(si.x, si.y, si.z);
-    outMat->iridescence = si.w;
-    outMat->metallic = mc.x;
-    outMat->clearcoat = mc.y;
-    outMat->clearcoatRoughness = mc.z;
-}
-
-PBRT_D_NOINLINE float EvalReSTIRSpectralContribDev(const DeviceSceneView& scene,
-                                                   const GpuMaterial& mat, uint32_t matId,
-                                                   Vec3f woLocal, Vec3f wiLocal, float heroLambda,
-                                                   Vec3f rad, int32_t lightSpdId, uint32_t lType,
-                                                   Vec3f lightTexScale, float geomTerm,
-                                                   float4* __restrict__ outContrib4) {
-    SampledWavelengths sw = ReconstructHeroWavelengths(heroLambda);
-    float4 f4 = EvalMaterialBsdfSpectral4<BsdfCategoryMode::kMatteOrGlossy>(
-        scene, mat, matId, woLocal, wiLocal, heroLambda, 0u, 1.0f, mat.eta, kAirSpectralMediumIds,
-        true, nullptr);
-    float4 rad4 = EvalRgbOrSpd4Sw(scene, rad, lightSpdId, sw);
-    if (lightSpdId >= 0 && (lType == kRestirLightArea || lType == kRestirLightPunctual) &&
-        (lightTexScale.x != 1.0f || lightTexScale.y != 1.0f || lightTexScale.z != 1.0f)) {
-        rad4 = Mul4(rad4, EvalRgbOrSpd4Sw(scene, lightTexScale, -1, sw));
-    }
-    float4 contrib4 = Scale4(Mul4(f4, rad4), geomTerm);
-    if (!IsFinite4(contrib4)) return 0.0f;
-    float pHat = MeanActive4(contrib4, heroLambda);
-    if (pHat <= 0.0f) return 0.0f;
-    *outContrib4 = contrib4;
-    return pHat;
-}
-
 struct RestirLightGeomEval {
     Vec3f wi;
     Vec3f rad;
@@ -298,6 +291,65 @@ struct RestirLightGeomEval {
     float tMax;
     int32_t lightSpdId;
 };
+
+struct RestirLightSampleEval {
+    Vec3f wi;
+    Vec3f contrib;
+    Point3f shadowOrig;
+    float tMax;
+    float contribW;
+};
+
+PBRT_D void StoreClosureActiveContigDev(SurfaceClosure* __restrict__ dst,
+                                        const SurfaceClosure* __restrict__ src) {
+    uint4* __restrict__ dstVec = reinterpret_cast<uint4*>(dst);
+    const uint4* __restrict__ srcVec = reinterpret_cast<const uint4*>(src);
+#if defined(__CUDA_ARCH__)
+#pragma unroll
+#endif
+    for (uint32_t k = 0u; k < kClosureHeaderUint4Count; ++k) {
+        dstVec[k] = srcVec[k];
+    }
+    uint32_t rawLobes = static_cast<uint32_t>(src->lobeCount);
+    uint32_t nLobes = (rawLobes < kMaxClosureLobes) ? rawLobes : kMaxClosureLobes;
+    uint32_t lobeVecs = nLobes * kClosureLobeUint4Count;
+    for (uint32_t k = 0u; k < lobeVecs; ++k) {
+        dstVec[kClosureHeaderUint4Count + k] = srcVec[kClosureHeaderUint4Count + k];
+    }
+}
+
+PBRT_D Vec3f EvalFastDiffuseClosureLobeRgb(const ClosureLobe& l0, Vec3f woLocal, Vec3f wiLocal) {
+    if (woLocal.z <= 1e-6f || wiLocal.z <= 1e-6f || l0.weight <= 0.0f) return Vec3f(0.0f);
+    if (l0.roughnessU <= 1e-4f) return l0.colorA * (l0.weight * kInvPi);
+    return EvalEonDiffuse(l0.colorA, l0.roughnessU, woLocal, wiLocal) * l0.weight;
+}
+
+PBRT_D_NOINLINE float EvalReSTIRSpectralContribDev(const DeviceSceneView& scene,
+                                                   const SurfaceClosure* __restrict__ cPtr,
+                                                   uint32_t topMedMatId, Vec3f woLocal,
+                                                   Vec3f wiLocal, float heroLambda, uint32_t lType,
+                                                   const RestirLightGeomEval* __restrict__ lg,
+                                                   RestirLightSampleEval* __restrict__ out) {
+    SampledWavelengths sw{};
+    ReconstructHeroWavelengths(heroLambda, &sw);
+    ClosureSpectralContext sctx = MakeClosureSpectralContext(scene, topMedMatId);
+    float4 f4 = EvalClosureOpaqueReflectSpectral4(*cPtr, woLocal, wiLocal, sw, sctx);
+    float4 rad4 = EvalRgbOrSpd4Sw(scene, lg->rad, lg->lightSpdId, sw);
+    if (lg->lightSpdId >= 0 && (lType == kRestirLightArea || lType == kRestirLightPunctual) &&
+        (lg->lightTexScale.x != 1.0f || lg->lightTexScale.y != 1.0f ||
+         lg->lightTexScale.z != 1.0f)) {
+        rad4 = Mul4(rad4, EvalRgbOrSpd4Sw(scene, lg->lightTexScale, -1, sw));
+    }
+    float4 contrib4 = Scale4(Mul4(f4, rad4), lg->geomTerm);
+    if (!IsFinite4(contrib4)) return 0.0f;
+    float pHat = MeanActive4(contrib4, heroLambda);
+    if (pHat <= 0.0f) return 0.0f;
+    if (out != nullptr) {
+        out->contrib = BetaVec3(contrib4);
+        out->contribW = contrib4.w;
+    }
+    return pHat;
+}
 
 PBRT_D_NOINLINE bool EvalReSTIRLightGeomDev(const DeviceSceneView& scene, Point3f p, float errDist,
                                             Normal3f ng, Normal3f ns, uint8_t restirVisMask,
@@ -419,74 +471,74 @@ PBRT_D_NOINLINE bool EvalReSTIRLightGeomDev(const DeviceSceneView& scene, Point3
 
 PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
                                             const PrimaryGBuffer::View& gb, uint32_t pix,
-                                            uint32_t lightTypeAndIdx, float2 sampleUV, Vec3f* outWi,
-                                            Vec3f* outContrib, float* outTMax,
-                                            Point3f* outShadowOrig, float4* outContrib4 = nullptr) {
-    *outContrib = Vec3f(0.0f);
-    if (outContrib4 != nullptr) *outContrib4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    *outWi = Vec3f(0.0f, 1.0f, 0.0f);
-    *outTMax = kInfinity;
+                                            uint32_t lightTypeAndIdx, float2 sampleUV,
+                                            RestirLightSampleEval* __restrict__ out) {
+    if (out != nullptr) {
+        out->wi = Vec3f(0.0f, 1.0f, 0.0f);
+        out->contrib = Vec3f(0.0f);
+        out->tMax = kInfinity;
+        out->contribW = 0.0f;
+    }
     uint32_t lType = UnpackRestirLightType(lightTypeAndIdx);
-    if (lType == kRestirLightNone || (gb.valid[pix] & kGbFlagDiValid) == 0u) return 0.0f;
+    if (pix >= gb.capacity || gb.closures == nullptr) return 0.0f;
+    uint8_t gbFlags = gb.valid[pix];
+    if (lType == kRestirLightNone || (gbFlags & kGbFlagDiValid) == 0u) return 0.0f;
 
     float4 pe = gb.posErr[pix];
     uint4 of = gb.octFrames[pix];
     Point3f p(pe.x, pe.y, pe.z);
-    Normal3f ng = DecodeOctNormal(of.x);
-    Normal3f ns = DecodeOctNormal(of.y);
-    uint32_t matId = gb.matId[pix];
+    float errDist = pe.w;
+    Vec3f wo = UnpackGbWo(of);
+    Normal3f ng = UnpackGbNg(of);
+    Normal3f ns = UnpackGbNs(of);
+    if (Dot(ng, wo) < 0.0f) ng = -ng;
+    if (Dot(ns, wo) < 0.0f) ns = -ns;
+    const SurfaceClosure& c = gb.closures[pix];
     uint8_t restirVisMask =
-        (static_cast<MaterialCategory>(scene.materials[matId].category) == MaterialCategory::kMatte)
-            ? kVisDiffuse
-            : static_cast<uint8_t>(kVisDiffuse | kVisGlossy);
+        ((gbFlags & kGbFlagFastDiffuse) != 0u) ? kVisDiffuse : ClosureNeeVisMaskFromFlags(c.flags);
 
     RestirLightGeomEval lg{};
-    if (!EvalReSTIRLightGeomDev(scene, p, pe.w, ng, ns, restirVisMask, lType,
+    if (!EvalReSTIRLightGeomDev(scene, p, errDist, ng, ns, restirVisMask, lType,
                                 UnpackRestirLightIdx(lightTypeAndIdx), sampleUV, &lg)) {
         return 0.0f;
     }
 
-    Vec3f wo(0.0f, 1.0f, 0.0f);
-    Vec3f dpdu(1.0f, 0.0f, 0.0f);
-    GpuMaterial mat{};
-    LoadGBufferMaterial(scene, gb, pix, &mat, nullptr, nullptr, nullptr, &ns, &wo, &dpdu);
+    if (out != nullptr) {
+        out->wi = lg.wi;
+        out->tMax = lg.tMax;
+        out->shadowOrig = lg.shadowOrig;
+    }
 
     float heroLambda = gb.betaLambda[pix].w;
-    Frame frame = (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) ? Frame::FromZAndTangent(ns, dpdu)
-                                                                  : Frame::FromZ(ns);
+    Frame frame = ((gbFlags & kGbFlagHasTangent) != 0u)
+                      ? Frame::FromZAndTangent(ns, UnpackGbDpdu(of))
+                      : Frame::FromZ(ns);
     Vec3f woLocal = frame.ToLocal(wo);
     Vec3f wiLocal = frame.ToLocal(lg.wi);
     if (heroLambda != 0.0f) {
-        float4 contrib4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float pHat = EvalReSTIRSpectralContribDev(scene, mat, matId, woLocal, wiLocal, heroLambda,
-                                                  lg.rad, lg.lightSpdId, lType, lg.lightTexScale,
-                                                  lg.geomTerm, &contrib4);
-        if (pHat <= 0.0f) return 0.0f;
-        *outWi = lg.wi;
-        *outContrib = BetaVec3(contrib4);
-        if (outContrib4 != nullptr) *outContrib4 = contrib4;
-        *outTMax = lg.tMax;
-        *outShadowOrig = lg.shadowOrig;
-        return pHat;
+        uint32_t topMed =
+            (gb.topMedMatId != nullptr) ? gb.topMedMatId[pix] : closure_detail::kAirMatSentinel;
+        return EvalReSTIRSpectralContribDev(scene, &c, topMed, woLocal, wiLocal, heroLambda, lType,
+                                            &lg, out);
     }
 
-    const GpuMaterialExt* matExt =
-        (scene.materialExt != nullptr && (mat.flags & kMatFlagHasExt) != 0u)
-            ? &scene.materialExt[matId]
-            : nullptr;
-    Vec3f f = (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
-                  ? EvalMatteBSDF(mat, woLocal, wiLocal, nullptr)
-                  : EvalGlossyBSDF(mat, woLocal, wiLocal, nullptr, matExt, scene.sheenLtcLut);
+    Vec3f f(0.0f);
+    if ((gbFlags & kGbFlagFastDiffuse) != 0u) {
+        f = EvalFastDiffuseClosureLobeRgb(c.lobes[0], woLocal, wiLocal);
+    } else {
+        ClosureEvalContext evalCtx{};
+        evalCtx.sheenLtcLut = scene.sheenLtcLut;
+        f = EvalClosureOpaqueReflectRgb(c, woLocal, wiLocal, evalCtx);
+    }
     Vec3f contrib = f * lg.rad * lg.geomTerm;
     if (!IsFinite(contrib)) return 0.0f;
     float pHat = Luminance(contrib);
     if (pHat <= 0.0f) return 0.0f;
 
-    *outWi = lg.wi;
-    *outContrib = contrib;
-    if (outContrib4 != nullptr) *outContrib4 = make_float4(contrib.x, contrib.y, contrib.z, 0.0f);
-    *outTMax = lg.tMax;
-    *outShadowOrig = lg.shadowOrig;
+    if (out != nullptr) {
+        out->contrib = contrib;
+        out->contribW = 0.0f;
+    }
     return pHat;
 }
 

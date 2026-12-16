@@ -210,9 +210,9 @@ void LaunchUpdateAdaptiveVariance(FilmBuffer::View film, RenderTile tile, uint32
 void LaunchSnapshotFilmForGi(FilmBuffer::View film, GiSnapshotBuffer::View snap, RenderTile tile,
                              uint32_t frameWidth, cudaStream_t stream);
 
-void LaunchCaptureRestirGiSecondary(uint32_t grid, const DeviceSceneView* dScene,
-                                    MaterialEvalQueue::View matQ, GiReservoirBuffer::View giCur,
-                                    bool hasMedia, bool specularRoughCheck, cudaStream_t stream);
+void LaunchCaptureRestirGiSecondary(uint32_t grid, ClosureQueue::View closureQ,
+                                    GiReservoirBuffer::View giCur, bool hasMedia,
+                                    bool skipSmoothSpecular, cudaStream_t stream);
 
 void LaunchHarvestRestirGiSample(const DeviceSceneView* dScene, RenderTile tile,
                                  uint32_t frameWidth, FilmBuffer::View film,

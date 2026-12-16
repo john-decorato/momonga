@@ -1148,4 +1148,409 @@ bool TestWaveA5SppmClosureGpuOracle() {
     return true;
 }
 
+namespace {
+
+constexpr uint32_t kWaveA4HeroCount = 6u;
+
+struct WaveA4RestirHeroConfig {
+    uint32_t objectIds[kWaveA4HeroCount] = {101u, 102u, 103u, 104u, 105u, 106u};
+    uint32_t minPixels[kWaveA4HeroCount] = {70u, 70u, 70u, 70u, 180u, 120u};
+    const char* names[kWaveA4HeroCount] = {"prinExt",     "mixMatteMetal", "anisoMetal",
+                                           "roughMirror", "procBackWall",  "normFloor"};
+};
+
+void BuildWaveA4RestirClosureScene(SceneData* outSc, CameraParams* outCam,
+                                   const WaveA4RestirHeroConfig& cfg) {
+    SceneData& sc = *outSc;
+    sc = SceneData{};
+    sc.name = "wave_a4_restir_closure_oracle";
+    sc.enableSky = false;
+
+    const int32_t texChecker = static_cast<int32_t>(sc.textures.size());
+    sc.textures.push_back(MakeCheckerTexture(32u, 32u, Vec3f(0.86f, 0.36f, 0.24f),
+                                             Vec3f(0.24f, 0.62f, 0.84f), 4.0f, 4.0f));
+
+    HostTexture rmPrinTex;
+    rmPrinTex.width = 16u;
+    rmPrinTex.height = 16u;
+    rmPrinTex.isSRGB = false;
+    rmPrinTex.rgbaLinear.resize(16u * 16u * 4u);
+    for (uint32_t y = 0u; y < 16u; ++y) {
+        for (uint32_t x = 0u; x < 16u; ++x) {
+            const bool alt = (((x / 4u) + (y / 4u)) & 1u) != 0u;
+            const size_t p = (static_cast<size_t>(y) * 16u + x) * 4u;
+            rmPrinTex.rgbaLinear[p + 0u] = 0.0f;
+            rmPrinTex.rgbaLinear[p + 1u] = alt ? 0.80f : 0.48f;
+            rmPrinTex.rgbaLinear[p + 2u] = alt ? 0.65f : 0.25f;
+            rmPrinTex.rgbaLinear[p + 3u] = 1.0f;
+        }
+    }
+    const int32_t texRmPrin = static_cast<int32_t>(sc.textures.size());
+    sc.textures.push_back(std::move(rmPrinTex));
+
+    HostTexture rmSmoothTex;
+    rmSmoothTex.width = 4u;
+    rmSmoothTex.height = 4u;
+    rmSmoothTex.isSRGB = false;
+    rmSmoothTex.rgbaLinear.resize(4u * 4u * 4u);
+    for (size_t i = 0u; i < 16u; ++i) {
+        rmSmoothTex.rgbaLinear[i * 4u + 0u] = 0.0f;
+        rmSmoothTex.rgbaLinear[i * 4u + 1u] = 0.0625f;
+        rmSmoothTex.rgbaLinear[i * 4u + 2u] = 1.0f;
+        rmSmoothTex.rgbaLinear[i * 4u + 3u] = 1.0f;
+    }
+    const int32_t texRmSmooth = static_cast<int32_t>(sc.textures.size());
+    sc.textures.push_back(std::move(rmSmoothTex));
+
+    HostTexture floorNrmTex;
+    floorNrmTex.width = 16u;
+    floorNrmTex.height = 16u;
+    floorNrmTex.isSRGB = false;
+    floorNrmTex.rgbaLinear.resize(16u * 16u * 4u);
+    for (uint32_t y = 0u; y < 16u; ++y) {
+        const float v = (static_cast<float>(y) + 0.5f) / 16.0f;
+        for (uint32_t x = 0u; x < 16u; ++x) {
+            const float u = (static_cast<float>(x) + 0.5f) / 16.0f;
+            const float nx = sinf(2.0f * kPi * u * 2.0f) * 0.30f;
+            const float ny = cosf(2.0f * kPi * v * 2.0f) * 0.30f;
+            const float nz = sqrtf(fmaxf(0.0f, 1.0f - nx * nx - ny * ny));
+            const size_t p = (static_cast<size_t>(y) * 16u + x) * 4u;
+            floorNrmTex.rgbaLinear[p + 0u] = nx * 0.5f + 0.5f;
+            floorNrmTex.rgbaLinear[p + 1u] = ny * 0.5f + 0.5f;
+            floorNrmTex.rgbaLinear[p + 2u] = nz * 0.5f + 0.5f;
+            floorNrmTex.rgbaLinear[p + 3u] = 1.0f;
+        }
+    }
+    const int32_t texFloorNrm = static_cast<int32_t>(sc.textures.size());
+    sc.textures.push_back(std::move(floorNrmTex));
+
+    const uint32_t idWallWhite =
+        sc.AddMaterial(MakeMatteMaterial(Vec3f(0.68f, 0.68f, 0.66f), 0.30f));
+    const uint32_t idWallRed = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.76f, 0.22f, 0.18f), 0.50f));
+    const uint32_t idEmit = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
+
+    GpuMaterial mFloor = MakePrincipledMaterial(Vec3f(0.62f, 0.60f, 0.56f), 0.0f, 0.65f);
+    mFloor.normalTexId = texFloorNrm;
+    mFloor.normalScale = 1.0f;
+    const uint32_t idNormFloor = sc.AddMaterial(mFloor);
+
+    GpuMaterial mSecSmooth = MakePrincipledMaterial(Vec3f(0.55f, 0.62f, 0.58f), 0.25f, 0.80f);
+    mSecSmooth.roughMetalTexId = texRmSmooth;
+    const uint32_t idSecSmooth = sc.AddMaterial(mSecSmooth);
+
+    GpuMaterial mPrin = MakePrincipledMaterial(Vec3f(1.0f), 0.70f, 0.60f);
+    mPrin.albedoTexId = texChecker;
+    mPrin.roughMetalTexId = texRmPrin;
+    mPrin.specularFactor = 0.25f;
+    mPrin.sheenColor = Vec3f(0.85f, 0.35f, 0.55f);
+    mPrin.sheenRoughness = 0.22f;
+    mPrin.iridescence = 0.85f;
+    mPrin.iridescenceIor = 1.45f;
+    mPrin.iridescenceThicknessNm = 480.0f;
+    mPrin.clearcoat = 0.08f;
+    mPrin.clearcoatRoughness = 0.24f;
+    mPrin.flags |= kMatFlagHasExt;
+    GpuMaterialExt extPrin{};
+    InitDefaultMaterialExt(&extPrin);
+    extPrin.coatColor = Vec3f(0.90f, 0.70f, 0.30f);
+    extPrin.coatIor = 1.80f;
+    extPrin.coatDarkening = 0.70f;
+    extPrin.specularTintFactor = 0.50f;
+    const uint32_t idPrinExt = sc.AddMaterial(mPrin, &extPrin);
+
+    const uint32_t idMixMatte =
+        sc.AddMaterial(MakeMatteMaterial(Vec3f(0.76f, 0.32f, 0.24f), 0.70f));
+    const uint32_t idMixMetal = sc.AddMaterial(
+        MakeMetalMaterial(Vec3f(0.18f, 0.42f, 1.37f), Vec3f(3.42f, 2.35f, 1.77f), 0.32f));
+    GpuMaterialExt extMix{};
+    InitDefaultMaterialExt(&extMix);
+    extMix.mixAmount = 0.50f;
+    extMix.mixMatId0 = idMixMatte;
+    extMix.mixMatId1 = idMixMetal;
+    const uint32_t idMix = sc.AddMaterial(MakeMixMaterial(Vec3f(0.65f, 0.48f, 0.30f)), &extMix);
+
+    const uint32_t idAnisoMetal = sc.AddMaterial(
+        MakeMetalMaterial(Vec3f(0.24f, 0.62f, 1.18f), Vec3f(3.55f, 2.55f, 2.18f), 0.24f, 0.68f));
+
+    GpuMaterial mRoughMir = MakeMirrorMaterial(Vec3f(0.88f, 0.84f, 0.76f));
+    mRoughMir.roughness = 0.30f;
+    mRoughMir.roughnessV = 0.30f;
+    const uint32_t idRoughMir = sc.AddMaterial(mRoughMir);
+
+    GpuMaterial mProc = MakePrincipledMaterial(Vec3f(1.0f), 0.0f, 0.50f);
+    mProc.flags |= kMatFlagProcedural;
+    const uint32_t idProcWall = sc.AddMaterial(mProc);
+
+    GpuProceduralNode procAlb{};
+    procAlb.type = static_cast<uint32_t>(ProceduralNodeType::kChecker3D);
+    procAlb.coordSpace = static_cast<uint32_t>(ProceduralCoordSpace::kWorld);
+    procAlb.scale = 2.5f;
+    procAlb.offset = Vec3f(0.13f, 0.17f, 0.23f);
+    procAlb.colorA = Vec3f(0.80f, 0.60f, 0.28f);
+    procAlb.colorB = Vec3f(0.24f, 0.44f, 0.76f);
+    const int32_t nProcAlb = static_cast<int32_t>(sc.proceduralNodes.size());
+    sc.proceduralNodes.push_back(procAlb);
+
+    GpuProceduralNode procRough{};
+    procRough.type = static_cast<uint32_t>(ProceduralNodeType::kChecker3D);
+    procRough.coordSpace = static_cast<uint32_t>(ProceduralCoordSpace::kWorld);
+    procRough.scale = 2.5f;
+    procRough.offset = Vec3f(0.45f, 0.31f, 0.23f);
+    procRough.colorA = Vec3f(0.32f);
+    procRough.colorB = Vec3f(0.76f);
+    const int32_t nProcRough = static_cast<int32_t>(sc.proceduralNodes.size());
+    sc.proceduralNodes.push_back(procRough);
+
+    HostProceduralMaterialBinding procBind{};
+    procBind.matId = idProcWall;
+    procBind.albedoReplace = true;
+    procBind.channelNode[static_cast<size_t>(ProceduralChannel::kAlbedo)] = nProcAlb;
+    procBind.channelNode[static_cast<size_t>(ProceduralChannel::kRoughness)] = nProcRough;
+    sc.proceduralBindings.push_back(procBind);
+
+    constexpr float kX = 1.50f;
+    constexpr float kY = 2.40f;
+    constexpr float kZNear = 2.60f;
+    constexpr float kZFar = -1.60f;
+    constexpr uint32_t kObjRoom = 100u;
+    constexpr uint32_t kObjSecBounce = 107u;
+
+    AddQuadWithObjectId(sc, Point3f(-kX, 0.0f, kZNear), Point3f(kX, 0.0f, kZNear),
+                        Point3f(kX, 0.0f, kZFar), Point3f(-kX, 0.0f, kZFar), idNormFloor,
+                        cfg.objectIds[5]);
+    AddQuadWithObjectId(sc, Point3f(-kX, kY, kZFar), Point3f(kX, kY, kZFar),
+                        Point3f(kX, kY, kZNear), Point3f(-kX, kY, kZNear), idWallWhite, kObjRoom);
+    AddQuadWithObjectId(sc, Point3f(-kX, 0.0f, kZFar), Point3f(kX, 0.0f, kZFar),
+                        Point3f(kX, kY, kZFar), Point3f(-kX, kY, kZFar), idProcWall,
+                        cfg.objectIds[4]);
+    AddQuadWithObjectId(sc, Point3f(kX, 0.0f, kZNear), Point3f(-kX, 0.0f, kZNear),
+                        Point3f(-kX, kY, kZNear), Point3f(kX, kY, kZNear), idWallWhite, kObjRoom);
+    AddQuadWithObjectId(sc, Point3f(-kX, 0.0f, kZNear), Point3f(-kX, 0.0f, kZFar),
+                        Point3f(-kX, kY, kZFar), Point3f(-kX, kY, kZNear), idWallRed, kObjRoom);
+    AddQuadWithObjectId(sc, Point3f(kX, 0.0f, kZFar), Point3f(kX, 0.0f, kZNear),
+                        Point3f(kX, kY, kZNear), Point3f(kX, kY, kZFar), idSecSmooth,
+                        kObjSecBounce);
+
+    AddSphereWithObjectId(sc, Point3f(-0.78f, 1.08f, -0.55f), 0.34f, idPrinExt, cfg.objectIds[0],
+                          20, 12);
+    AddSphereWithObjectId(sc, Point3f(0.78f, 1.08f, -0.55f), 0.34f, idMix, cfg.objectIds[1], 20,
+                          12);
+    const Vec3f anisoN = Normalize(Vec3f(0.22f, 0.42f, 0.88f));
+    const Vec3f anisoU = Normalize(Cross(Vec3f(-0.55f, 0.83f, 0.0f), anisoN));
+    const Vec3f anisoV = Normalize(Cross(anisoN, anisoU));
+    const Point3f anisoC(-0.50f, 0.48f, 0.28f);
+    constexpr float kAnisoHalf = 0.32f;
+    AddQuadWithObjectId(sc, anisoC - anisoU * kAnisoHalf - anisoV * kAnisoHalf,
+                        anisoC + anisoU * kAnisoHalf - anisoV * kAnisoHalf,
+                        anisoC + anisoU * kAnisoHalf + anisoV * kAnisoHalf,
+                        anisoC - anisoU * kAnisoHalf + anisoV * kAnisoHalf, idAnisoMetal,
+                        cfg.objectIds[2]);
+    AddSphereWithObjectId(sc, Point3f(0.42f, 0.36f, 0.32f), 0.33f, idRoughMir, cfg.objectIds[3], 20,
+                          12);
+
+    AddQuad(sc, Point3f(-1.10f, kY - 0.02f, -0.55f), Point3f(-0.12f, kY - 0.02f, -0.55f),
+            Point3f(-0.12f, kY - 0.02f, 0.65f), Point3f(-1.10f, kY - 0.02f, 0.65f), idEmit,
+            Vec3f(9.0f, 7.8f, 6.2f));
+    AddQuad(sc, Point3f(0.12f, kY - 0.02f, -0.55f), Point3f(1.10f, kY - 0.02f, -0.55f),
+            Point3f(1.10f, kY - 0.02f, 0.65f), Point3f(0.12f, kY - 0.02f, 0.65f), idEmit,
+            Vec3f(6.2f, 7.8f, 10.0f));
+
+    GpuPunctualLight ptLight{};
+    ptLight.type = static_cast<uint32_t>(PunctualLightType::kPoint);
+    ptLight.position = Point3f(0.0f, 1.85f, -0.15f);
+    ptLight.colorIntensity = Vec3f(3.0f, 1.8f, 4.2f);
+    sc.punctualLights.push_back(ptLight);
+
+    CameraParams cam{};
+    cam.position = Point3f(0.0f, 1.12f, 2.48f);
+    cam.lookAt = Point3f(0.0f, 0.78f, -0.25f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 48.0f;
+    *outCam = cam;
+}
+
+bool VerifyWaveA4HeroMasks(const char* label, const std::vector<float>& img,
+                           const std::vector<float>& ref, const std::vector<uint32_t>& objIds,
+                           const WaveA4RestirHeroConfig& cfg, uint32_t w, uint32_t h,
+                           float maxRelDiff, float* outMaxRel) {
+    float worstRel = 0.0f;
+    bool allOk = true;
+    for (uint32_t k = 0u; k < kWaveA4HeroCount; ++k) {
+        const ObjectMaskMetrics m = MeasureObjectMask(img, ref, objIds, cfg.objectIds[k], w, h);
+        const float rel =
+            static_cast<float>(std::fabs(m.meanLum - m.refMeanLum) / std::max(1e-4, m.refMeanLum));
+        worstRel = std::max(worstRel, rel);
+        if (m.count < cfg.minPixels[k] || m.meanLum <= 0.04 || rel >= maxRelDiff) {
+            std::printf("  [DIAG WaveA4 %s/%s] px=%u lum=%.4f ref=%.4f rel=%.4f (limit=%.3f)\n",
+                        label, cfg.names[k], m.count, m.meanLum, m.refMeanLum, rel, maxRelDiff);
+            allOk = false;
+        }
+    }
+    if (outMaxRel != nullptr) {
+        *outMaxRel = worstRel;
+    }
+    return allOk;
+}
+
+} // namespace
+
+bool TestWaveA4RestirClosureGpuOracle() {
+    TEST_ASSERT(OptixBackend::IsAvailable(),
+                "OptiX runtime must be available for Wave A.4 ReSTIR closure parity oracle");
+
+    constexpr uint32_t kW = 48u;
+    constexpr uint32_t kH = 48u;
+    constexpr uint32_t kPtSpp = 40u;
+    constexpr uint32_t kRestirSpp = 36u;
+
+    WaveA4RestirHeroConfig heroCfg{};
+    SceneData sc;
+    CameraParams cam{};
+    BuildWaveA4RestirClosureScene(&sc, &cam, heroCfg);
+
+    SceneResource cwRes;
+    cwRes.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+    SceneResource oxRes;
+    oxRes.Build(sc, 0u, "", RayTraceBackend::kOptiX);
+    TEST_ASSERT(oxRes.UsingOptix(),
+                "OptiX backend must be active for Wave A.4 ReSTIR closure parity oracle");
+
+    WavefrontIntegrator integ;
+    integ.Initialize(kW, kH);
+
+    auto renderClean = [&](const SceneResource& res, const RenderSettings& set, uint32_t spp,
+                           float* outLum, GpuRenderExtras* extras = nullptr) -> std::vector<float> {
+        integ.ClearRestirHistory();
+        return RenderResourceLinear(integ, res, cam, set, spp, outLum, extras);
+    };
+
+    auto relDiff = [](float a, float b) -> float { return fabsf(a - b) / fmaxf(1e-4f, fabsf(b)); };
+
+    RenderSettings ptRgbSet = MakeTestRenderSettings(4, false, false);
+    ptRgbSet.indirectClamp = 12.0f;
+    RenderSettings diRgbSet = ptRgbSet;
+    diRgbSet.enableRestirDI = true;
+    diRgbSet.restirSpatialSamples = 4u;
+    diRgbSet.restirSpatialPasses = 1u;
+
+    RenderSettings giRgbSet = ptRgbSet;
+    giRgbSet.enableRestirGI = true;
+    giRgbSet.restirSpatialSamples = 4u;
+    giRgbSet.restirSpatialPasses = 1u;
+
+    RenderSettings diGiRgbSet = diRgbSet;
+    diGiRgbSet.enableRestirGI = true;
+
+    RenderSettings ptSpecSet = ptRgbSet;
+    ptSpecSet.enableSpectral = true;
+    RenderSettings diGiSpecSet = diGiRgbSet;
+    diGiSpecSet.enableSpectral = true;
+
+    std::vector<uint32_t> objIds;
+    GpuRenderExtras ptExtras{};
+    ptExtras.objectId = &objIds;
+    float ptRgbLum = 0.0f;
+    std::vector<float> ptRgb = renderClean(cwRes, ptRgbSet, kPtSpp, &ptRgbLum, &ptExtras);
+    TEST_ASSERT(!ptRgb.empty() && ptRgbLum > 0.15f && objIds.size() == kW * kH,
+                "Wave A.4 RGB PT reference render failed or unexpectedly dark");
+
+    float diRgbLum = 0.0f;
+    std::vector<float> diRgb = renderClean(cwRes, diRgbSet, kRestirSpp, &diRgbLum);
+    TEST_ASSERT(!diRgb.empty(), "Wave A.4 RGB ReSTIR DI produced non-finite pixels");
+    const float diLumRel = relDiff(diRgbLum, ptRgbLum);
+    const float diRmse = ComputeReinhardRmse(diRgb, ptRgb);
+    float diHeroMaxRel = 1.0f;
+    const bool diHeroesOk = VerifyWaveA4HeroMasks("rgb-DI", diRgb, ptRgb, objIds, heroCfg, kW, kH,
+                                                  0.10f, &diHeroMaxRel);
+    if (diLumRel >= 0.04f || diRmse >= 0.04f || !diHeroesOk) {
+        std::printf("  [DIAG WaveA4 rgb-DI] lum=%.4f ref=%.4f rel=%.4f rmse=%.4f heroMax=%.4f\n",
+                    diRgbLum, ptRgbLum, diLumRel, diRmse, diHeroMaxRel);
+    }
+    TEST_ASSERT(diLumRel < 0.04f && diRmse < 0.04f && diHeroesOk,
+                "Wave A.4 RGB ReSTIR DI closure parity vs PT failed");
+
+    std::vector<float> giDirect;
+    std::vector<float> giIndirect;
+    GpuRenderExtras giExtras{};
+    giExtras.direct = &giDirect;
+    giExtras.indirect = &giIndirect;
+    float giRgbLum = 0.0f;
+    std::vector<float> giRgb = renderClean(cwRes, giRgbSet, kRestirSpp, &giRgbLum, &giExtras);
+    TEST_ASSERT(!giRgb.empty() && giDirect.size() == giRgb.size() &&
+                    giIndirect.size() == giRgb.size(),
+                "Wave A.4 RGB ReSTIR GI produced non-finite pixels or missing AOVs");
+    float maxDirIndErr = 0.0f;
+    for (size_t i = 0u; i < giRgb.size(); ++i) {
+        maxDirIndErr = std::max(maxDirIndErr, fabsf((giDirect[i] + giIndirect[i]) - giRgb[i]));
+    }
+    const float giLumRel = relDiff(giRgbLum, ptRgbLum);
+    const float giRmse = ComputeReinhardRmse(giRgb, ptRgb);
+    float giHeroMaxRel = 1.0f;
+    const bool giHeroesOk = VerifyWaveA4HeroMasks("rgb-GI", giRgb, ptRgb, objIds, heroCfg, kW, kH,
+                                                  0.08f, &giHeroMaxRel);
+    if (giLumRel >= 0.04f || giRmse >= 0.05f || maxDirIndErr >= 1e-3f || !giHeroesOk) {
+        std::printf("  [DIAG WaveA4 rgb-GI] lum=%.4f ref=%.4f rel=%.4f rmse=%.4f heroMax=%.4f "
+                    "dirIndErr=%.6f\n",
+                    giRgbLum, ptRgbLum, giLumRel, giRmse, giHeroMaxRel, maxDirIndErr);
+    }
+    TEST_ASSERT(giLumRel < 0.04f && giRmse < 0.05f && maxDirIndErr < 1e-3f && giHeroesOk,
+                "Wave A.4 RGB ReSTIR GI closure parity or direct+indirect identity failed");
+
+    float diGiCwLum = 0.0f;
+    float diGiOxLum = 0.0f;
+    std::vector<float> diGiCw = renderClean(cwRes, diGiRgbSet, kRestirSpp, &diGiCwLum);
+    std::vector<float> diGiOx = renderClean(oxRes, diGiRgbSet, kRestirSpp, &diGiOxLum);
+    TEST_ASSERT(!diGiCw.empty() && !diGiOx.empty(),
+                "Wave A.4 simultaneous ReSTIR DI+GI render produced non-finite pixels");
+    const float diGiLumRel = relDiff(diGiCwLum, ptRgbLum);
+    const float diGiRmse = ComputeReinhardRmse(diGiCw, ptRgb);
+    const float oxLumRel = relDiff(diGiOxLum, diGiCwLum);
+    const float oxRmse = ComputeReinhardRmse(diGiOx, diGiCw);
+    float diGiHeroMaxRel = 1.0f;
+    float oxHeroMaxRel = 1.0f;
+    const bool diGiHeroesOk = VerifyWaveA4HeroMasks("rgb-DIGI", diGiCw, ptRgb, objIds, heroCfg, kW,
+                                                    kH, 0.095f, &diGiHeroMaxRel);
+    const bool oxHeroesOk = VerifyWaveA4HeroMasks("optix-DIGI", diGiOx, diGiCw, objIds, heroCfg, kW,
+                                                  kH, 0.03f, &oxHeroMaxRel);
+    if (diGiLumRel >= 0.05f || diGiRmse >= 0.055f || oxLumRel >= 0.03f || oxRmse >= 0.03f ||
+        !diGiHeroesOk || !oxHeroesOk) {
+        std::printf("  [DIAG WaveA4 rgb-DIGI] lum=%.4f ref=%.4f rel=%.4f rmse=%.4f heroMax=%.4f "
+                    "oxRel=%.4f oxRmse=%.4f oxHero=%.4f\n",
+                    diGiCwLum, ptRgbLum, diGiLumRel, diGiRmse, diGiHeroMaxRel, oxLumRel, oxRmse,
+                    oxHeroMaxRel);
+    }
+    TEST_ASSERT(diGiLumRel < 0.05f && diGiRmse < 0.055f && diGiHeroesOk,
+                "Wave A.4 simultaneous RGB ReSTIR DI+GI closure parity vs PT failed");
+    TEST_ASSERT(oxLumRel < 0.03f && oxRmse < 0.03f && oxHeroesOk,
+                "Wave A.4 simultaneous RGB ReSTIR DI+GI CWBVH8 vs OptiX parity failed");
+
+    float ptSpecLum = 0.0f;
+    float diGiSpecLum = 0.0f;
+    std::vector<float> ptSpec = renderClean(cwRes, ptSpecSet, kPtSpp, &ptSpecLum);
+    std::vector<float> diGiSpec = renderClean(cwRes, diGiSpecSet, kRestirSpp, &diGiSpecLum);
+    TEST_ASSERT(!ptSpec.empty() && !diGiSpec.empty() && ptSpecLum > 0.15f,
+                "Wave A.4 Spectral PT or ReSTIR DI+GI render failed");
+    const float specLumRel = relDiff(diGiSpecLum, ptSpecLum);
+    const float specRmse = ComputeReinhardRmse(diGiSpec, ptSpec);
+    float specHeroMaxRel = 1.0f;
+    const bool specHeroesOk = VerifyWaveA4HeroMasks("spec-DIGI", diGiSpec, ptSpec, objIds, heroCfg,
+                                                    kW, kH, 0.10f, &specHeroMaxRel);
+    if (specLumRel >= 0.05f || specRmse >= 0.06f || !specHeroesOk) {
+        std::printf("  [DIAG WaveA4 spec-DIGI] lum=%.4f ref=%.4f rel=%.4f rmse=%.4f heroMax=%.4f\n",
+                    diGiSpecLum, ptSpecLum, specLumRel, specRmse, specHeroMaxRel);
+    }
+    TEST_ASSERT(specLumRel < 0.05f && specRmse < 0.06f && specHeroesOk,
+                "Wave A.4 Spectral ReSTIR DI+GI closure parity vs Spectral PT failed");
+
+    std::printf("[PASS] TestWaveA4RestirClosureGpuOracle "
+                "(di[rel=%.2f%% rmse=%.4f hero=%.2f%%] gi[rel=%.2f%% rmse=%.4f hero=%.2f%% "
+                "sumErr=%.5f] diGi[rel=%.2f%% rmse=%.4f hero=%.2f%%] ox[rel=%.2f%% rmse=%.4f] "
+                "spec[rel=%.2f%% rmse=%.4f hero=%.2f%%])\n",
+                diLumRel * 100.0f, diRmse, diHeroMaxRel * 100.0f, giLumRel * 100.0f, giRmse,
+                giHeroMaxRel * 100.0f, maxDirIndErr, diGiLumRel * 100.0f, diGiRmse,
+                diGiHeroMaxRel * 100.0f, oxLumRel * 100.0f, oxRmse, specLumRel * 100.0f, specRmse,
+                specHeroMaxRel * 100.0f);
+    return true;
+}
+
 } // namespace pbrt_tests

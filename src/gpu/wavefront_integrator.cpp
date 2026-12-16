@@ -1667,26 +1667,20 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
                                     sortedIdxPtr, plan.hasMedia, plan.hasSss, filmView, settings,
                                     &optixParams);
 
-        if (plan.restirGiActive && depth == 1) {
-            const DeviceSceneView* dScene = dSceneView_.Data();
-            kernels::LaunchCaptureRestirGiSecondary(plan.tileGrid, dScene, matteQueue_.GetView(),
-                                                    giCurCapture_.GetView(), plan.hasMedia, false,
-                                                    stream_);
-            kernels::LaunchCaptureRestirGiSecondary(plan.tileGrid, dScene, glossyQueue_.GetView(),
-                                                    giCurCapture_.GetView(), plan.hasMedia, true,
-                                                    stream_);
-            kernels::LaunchCaptureRestirGiSecondary(
-                plan.tileGrid, dScene, glassMirrorQueue_.GetView(), giCurCapture_.GetView(),
-                plan.hasMedia, true, stream_);
-            kernels::LaunchCaptureRestirGiSecondary(
-                plan.tileGrid, dScene, specialMatQueue_.GetView(), giCurCapture_.GetView(),
-                plan.hasMedia, false, stream_);
-        }
-
         const bool hasSurfaceQueues =
             EvaluateSurfaceClosures(scene, sceneView, static_cast<uint32_t>(depth), sampleIdx,
                                     plan.width, filmView, plan.tileGrid);
         if (hasSurfaceQueues) {
+            if (plan.restirGiActive && depth == 1) {
+                kernels::LaunchCaptureRestirGiSecondary(
+                    plan.tileGrid, closureQueues_.standard.GetView(), giCurCapture_.GetView(),
+                    plan.hasMedia, true, stream_);
+                if (scene.HasSpecial()) {
+                    kernels::LaunchCaptureRestirGiSecondary(
+                        plan.tileGrid, closureQueues_.special.GetView(), giCurCapture_.GetView(),
+                        plan.hasMedia, false, stream_);
+                }
+            }
             ShadeSurfaceClosuresBounce(scene, sceneView, settings, plan, filmView, &optixParams,
                                        static_cast<uint32_t>(depth), sampleIdx, next,
                                        restirGbThisBounce, restirBounceFlags);
