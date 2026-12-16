@@ -12,9 +12,6 @@
 namespace pbrt {
 namespace kernels {
 
-// ---------------------------------------------------------------------------
-// Unbiased Wavefront ReSTIR DI, ReSTIR GI & Adaptive Sampling Kernels
-// ---------------------------------------------------------------------------
 PBRT_D void CopyPrimaryGBufferPixel(PrimaryGBuffer::View src, uint32_t sPix,
                                     PrimaryGBuffer::View dst, uint32_t dPix,
                                     uint8_t validOverride) {
@@ -180,7 +177,7 @@ struct RestirDiReusePolicy {
             UnpackGbSourceMatId(gb.meta[pix]) != UnpackGbSourceMatId(prevGb.meta[prevPix])) {
             return false;
         }
-        Normal3f prevNg = DecodeOctNormal(prevGb.octFrames[prevPix].x);
+        Normal3f prevNg = UnpackGbNg(prevGb.octFrames[prevPix]);
         float4 prevPe = prevGb.posErr[prevPix];
         Point3f prevP(prevPe.x, prevPe.y, prevPe.z);
         float depthCur = Length(p - curCam.pos);
@@ -202,7 +199,7 @@ struct RestirDiReusePolicy {
             UnpackGbSourceMatId(gb.meta[nPix]) != UnpackGbSourceMatId(gb.meta[pix])) {
             return false;
         }
-        Normal3f nNg = DecodeOctNormal(gb.octFrames[nPix].x);
+        Normal3f nNg = UnpackGbNg(gb.octFrames[nPix]);
         float4 nPe = gb.posErr[nPix];
         Point3f nP(nPe.x, nPe.y, nPe.z);
         float cDist = Length(cP - curCamPos);
@@ -316,7 +313,7 @@ struct RestirGiReusePolicy {
         uint4 curMeta = gb.meta[pix];
         float curRough = UnpackGbEffRough(curMeta);
         float curMetal = UnpackGbMetallic(curMeta);
-        Normal3f prevNg = DecodeOctNormal(prevGb.octFrames[prevPix].x);
+        Normal3f prevNg = UnpackGbNg(prevGb.octFrames[prevPix]);
         uint4 prevMeta = prevGb.meta[prevPix];
         float prevRough = UnpackGbEffRough(prevMeta);
         float prevMetal = UnpackGbMetallic(prevMeta);
@@ -350,7 +347,7 @@ struct RestirGiReusePolicy {
         float cMetal = UnpackGbMetallic(cMeta);
         float4 nPe = gb.posErr[qPix];
         Point3f xvQ(nPe.x, nPe.y, nPe.z);
-        Normal3f nNg = DecodeOctNormal(gb.octFrames[qPix].x);
+        Normal3f nNg = UnpackGbNg(gb.octFrames[qPix]);
         uint4 nMeta = gb.meta[qPix];
         float nRough = UnpackGbEffRough(nMeta);
         float nMetal = UnpackGbMetallic(nMeta);
@@ -396,7 +393,7 @@ __device__ __forceinline__ void RestirTemporalPrepImpl(
 
     float4 pe = gb.posErr[pix];
     Point3f curP(pe.x, pe.y, pe.z);
-    Normal3f curNg = DecodeOctNormal(gb.octFrames[pix].x);
+    Normal3f curNg = UnpackGbNg(gb.octFrames[pix]);
 
     uint32_t prevPix = 0u;
     bool usedDynMotion = false;
@@ -555,7 +552,7 @@ RestirSpatialPrepImpl(const DeviceSceneView& scene, const Point3f& curCamPos, ui
 
     float4 cPe = gb.posErr[pix];
     Point3f cP(cPe.x, cPe.y, cPe.z);
-    Normal3f cNg = DecodeOctNormal(gb.octFrames[pix].x);
+    Normal3f cNg = UnpackGbNg(gb.octFrames[pix]);
     float cRayTime = UnpackGbRayTime(gb.meta[pix]);
 
     uint32_t K = (spatialK < kRestirMaxSpatialK) ? spatialK : kRestirMaxSpatialK;
@@ -786,9 +783,9 @@ PBRT_D_NOINLINE float4 SampleRestirEnvOrSunCandidate(const DeviceSceneView& scen
         uPick < pEnv) {
         Point3f p(pe.x, pe.y, pe.z);
         float errDist = pe.w;
-        Normal3f ng = DecodeOctNormal(of.x);
-        Normal3f ns = DecodeOctNormal(of.y);
-        Vec3f wo = DecodeOctUnit(of.z);
+        Normal3f ng = UnpackGbNg(of);
+        Normal3f ns = UnpackGbNs(of);
+        Vec3f wo = UnpackGbWo(of);
         if (Dot(ng, wo) < 0.0f) ng = -ng;
         if (Dot(ns, wo) < 0.0f) ns = -ns;
         float uEnv = Clamp(uPick / fmaxf(pEnv, 1e-6f), 0.0f, 0.999999f);
@@ -819,9 +816,9 @@ PBRT_D_NOINLINE float4 SampleRestirBvhCandidate(const DeviceSceneView& scene, fl
                                                 float pBvh, float uBvh, Vec2f u2) {
     Point3f p(pe.x, pe.y, pe.z);
     float errDist = pe.w;
-    Normal3f ng = DecodeOctNormal(of.x);
-    Normal3f ns = DecodeOctNormal(of.y);
-    Vec3f wo = DecodeOctUnit(of.z);
+    Normal3f ng = UnpackGbNg(of);
+    Normal3f ns = UnpackGbNs(of);
+    Vec3f wo = UnpackGbWo(of);
     if (Dot(ng, wo) < 0.0f) ng = -ng;
     if (Dot(ns, wo) < 0.0f) ns = -ns;
     Point3f bvhOrig = OffsetRayOriginDist(p, errDist, ng, Vec3f(ns));

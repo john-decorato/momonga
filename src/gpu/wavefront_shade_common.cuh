@@ -51,8 +51,7 @@ PBRT_D_NOINLINE uint8_t TryPopulateRestirGBufferFromSoADev(
                                 : Frame::FromZ(gbNs);
 
     restirGb.posErr[pix] = make_float4(p.x, p.y, p.z, errDist);
-    restirGb.octFrames[pix] = make_uint4(EncodeOctUnit(gbNg), EncodeOctUnit(gbNs),
-                                         EncodeOctUnit(wo), EncodeOctUnit(gbFrame.x));
+    restirGb.octFrames[pix] = PackPrimaryGbOctFrames(gbNg, gbNs, wo, gbFrame.x);
     restirGb.betaLambda[pix] = make_float4(beta.x, beta.y, beta.z, heroLambda);
     restirGb.meta[pix] = PackPrimaryGbMeta(rayTime, cls.effRoughness, cls.metallic, c.sourceMatId);
     StoreClosureActiveContigDev(&restirGb.closures[pix], &c);

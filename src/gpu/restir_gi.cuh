@@ -121,8 +121,6 @@ PBRT_HD float ComputeGiShiftJacobian(const Point3f& xvNew, const Point3f& xvOld,
     return j;
 }
 
-// Evaluates full post-shaded SurfaceClosure BSDF at primary G-buffer vertex pix toward x_s with
-// error-bounded ray origin offset.
 PBRT_D_NOINLINE float EvalGiSample(const DeviceSceneView& scene, const PrimaryGBuffer::View& gb,
                                    uint32_t pix, const Point3f& xs, const Vec3f& lo,
                                    float sampleLambda, Vec3f* outWi, Vec3f* outContrib,
@@ -141,9 +139,9 @@ PBRT_D_NOINLINE float EvalGiSample(const DeviceSceneView& scene, const PrimaryGB
     uint4 of = gb.octFrames[pix];
     Point3f xv(pe.x, pe.y, pe.z);
     float errDist = pe.w;
-    Vec3f wo = DecodeOctUnit(of.z);
-    Normal3f ng = DecodeOctNormal(of.x);
-    Normal3f ns = DecodeOctNormal(of.y);
+    Vec3f wo = UnpackGbWo(of);
+    Normal3f ng = UnpackGbNg(of);
+    Normal3f ns = UnpackGbNs(of);
     if (Dot(ng, wo) < 0.0f) ng = -ng;
     if (Dot(ns, wo) < 0.0f) ns = -ns;
 
@@ -162,7 +160,7 @@ PBRT_D_NOINLINE float EvalGiSample(const DeviceSceneView& scene, const PrimaryGB
     if (cosSurf <= 1e-5f) return 0.0f;
 
     Frame frame = ((gbFlags & kGbFlagHasTangent) != 0u)
-                      ? Frame::FromZAndTangent(ns, DecodeOctUnit(of.w))
+                      ? Frame::FromZAndTangent(ns, UnpackGbDpdu(of))
                       : Frame::FromZ(ns);
     Vec3f woLocal = frame.ToLocal(wo);
     Vec3f wiLocal = frame.ToLocal(wi);

@@ -48,16 +48,23 @@ PBRT_HD constexpr bool HasRestirBounceFlag(RestirBounceFlags flags, RestirBounce
 }
 
 struct PrimaryGBuffer {
-    DeviceBuffer<float4> posErr;     // xyz = p, w = errDist
-    DeviceBuffer<uint4> octFrames;   // x = ngOct, y = nsOct, z = woOct, w = dpduOct
-    DeviceBuffer<float4> betaLambda; // xyz = primary beta (camWeight * medTr), w = heroLambda
-    DeviceBuffer<uint4>
-        meta; // x = rayTime bits, y = effRoughness bits, z = metallic bits, w = sourceMatId
+    DeviceBuffer<float4> posErr;
+    DeviceBuffer<uint4> octFrames;
+    DeviceBuffer<float4> betaLambda;
+    DeviceBuffer<uint4> meta;
     DeviceBuffer<SurfaceClosure> closures;
     DeviceBuffer<float> betaW;
-    DeviceBuffer<uint32_t> topMedMatId; // lazy spectral sidecar; 0xFFFFFFFFu = air
+    DeviceBuffer<uint32_t> topMedMatId;
     DeviceBuffer<uint8_t> valid;
     uint32_t capacity = 0u;
+
+    void FillTopMedAirSentinel() {
+        static_assert(closure_detail::kAirMatSentinel == 0xFFFFFFFFu,
+                      "kAirMatSentinel must be all-1 bits for 0xFF byte memset");
+        if (topMedMatId.Size() > 0u) {
+            CUDA_CHECK(cudaMemset(topMedMatId.Data(), 0xFF, topMedMatId.Size() * sizeof(uint32_t)));
+        }
+    }
 
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
@@ -68,7 +75,7 @@ struct PrimaryGBuffer {
             betaW.Resize(cap);
             betaW.Zero();
             topMedMatId.Resize(cap);
-            CUDA_CHECK(cudaMemset(topMedMatId.Data(), 0xFF, topMedMatId.Size() * sizeof(uint32_t)));
+            FillTopMedAirSentinel();
         }
         valid.Zero();
     }
@@ -81,7 +88,7 @@ struct PrimaryGBuffer {
         }
         if (target > 0u && topMedMatId.Size() < target) {
             topMedMatId.Resize(target);
-            CUDA_CHECK(cudaMemset(topMedMatId.Data(), 0xFF, topMedMatId.Size() * sizeof(uint32_t)));
+            FillTopMedAirSentinel();
         }
     }
 
@@ -106,6 +113,27 @@ struct PrimaryGBuffer {
                 betaW.Data(),  topMedMatId.Data(), valid.Data(),      capacity};
     }
 };
+
+PBRT_HD uint4 PackPrimaryGbOctFrames(const Normal3f& ng, const Normal3f& ns, const Vec3f& wo,
+                                     const Vec3f& dpdu) {
+    return make_uint4(EncodeOctUnit(ng), EncodeOctUnit(ns), EncodeOctUnit(wo), EncodeOctUnit(dpdu));
+}
+
+PBRT_HD Normal3f UnpackGbNg(uint4 of) {
+    return DecodeOctNormal(of.x);
+}
+
+PBRT_HD Normal3f UnpackGbNs(uint4 of) {
+    return DecodeOctNormal(of.y);
+}
+
+PBRT_HD Vec3f UnpackGbWo(uint4 of) {
+    return DecodeOctUnit(of.z);
+}
+
+PBRT_HD Vec3f UnpackGbDpdu(uint4 of) {
+    return DecodeOctUnit(of.w);
+}
 
 PBRT_HD uint4 PackPrimaryGbMeta(float rayTime, float effRoughness, float metallic,
                                 uint32_t sourceMatId) {
@@ -460,9 +488,9 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
     uint4 of = gb.octFrames[pix];
     Point3f p(pe.x, pe.y, pe.z);
     float errDist = pe.w;
-    Vec3f wo = DecodeOctUnit(of.z);
-    Normal3f ng = DecodeOctNormal(of.x);
-    Normal3f ns = DecodeOctNormal(of.y);
+    Vec3f wo = UnpackGbWo(of);
+    Normal3f ng = UnpackGbNg(of);
+    Normal3f ns = UnpackGbNs(of);
     if (Dot(ng, wo) < 0.0f) ng = -ng;
     if (Dot(ns, wo) < 0.0f) ns = -ns;
     const SurfaceClosure& c = gb.closures[pix];
@@ -483,7 +511,7 @@ PBRT_D_NOINLINE float EvalReSTIRLightSample(const DeviceSceneView& scene,
 
     float heroLambda = gb.betaLambda[pix].w;
     Frame frame = ((gbFlags & kGbFlagHasTangent) != 0u)
-                      ? Frame::FromZAndTangent(ns, DecodeOctUnit(of.w))
+                      ? Frame::FromZAndTangent(ns, UnpackGbDpdu(of))
                       : Frame::FromZ(ns);
     Vec3f woLocal = frame.ToLocal(wo);
     Vec3f wiLocal = frame.ToLocal(lg.wi);
