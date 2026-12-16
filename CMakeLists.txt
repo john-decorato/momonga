@@ -683,8 +683,11 @@ add_library(test_host_lib STATIC
     tests/test_closure_host.cpp
     tests/test_core_math_host.cpp
     tests/test_geometry_accel_host.cpp
-    tests/test_lights_media_host.cpp
+    tests/test_subdiv_anim_host.cpp
+    tests/test_lights_host.cpp
+    tests/test_media_host.cpp
     tests/test_optics_passes_host.cpp
+    tests/test_textures_host.cpp
     tests/test_textures_proc_host.cpp
     tests/test_p33_gltf_host.cpp
     tests/test_p33_pbrt_host.cpp
@@ -710,12 +713,16 @@ add_executable(test_core
     tests/test_gpu_accel_optix.cpp
     tests/test_gpu_geometry_anim.cpp
     tests/test_gpu_media_motion.cpp
-    tests/test_gpu_textures_loaders.cpp
+    tests/test_gpu_textures_proc.cpp
+    tests/test_gpu_scene_loaders.cpp
     tests/test_gpu_sampling_bsdf.cpp
-    tests/test_gpu_lights_media_optics.cpp
+    tests/test_gpu_lights.cpp
+    tests/test_gpu_volumetrics.cpp
+    tests/test_gpu_optics.cpp
     tests/test_gpu_passes_sppm.cpp
     tests/test_gpu_post_cli.cpp
     tests/test_gpu_closures.cpp
+    tests/test_gpu_closures_transport.cpp
     tests/test_core_main.cpp
 )
 target_include_directories(test_core PRIVATE "${CMAKE_SOURCE_DIR}/tests")

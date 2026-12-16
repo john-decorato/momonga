@@ -935,17 +935,29 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
     constexpr uint32_t kW = 64u;
     constexpr uint32_t kH = 64u;
     constexpr size_t kPix = static_cast<size_t>(kW) * kH;
+    constexpr uint32_t kProbeW = 128u;
+    constexpr uint32_t kProbeH = 128u;
+    constexpr uint32_t kCenterX = 64u;
+    constexpr uint32_t kCenterY = 64u;
+    constexpr uint32_t kLightX = 64u;
+    constexpr uint32_t kLightY = 13u;
 
     WavefrontIntegrator integ;
     integ.Initialize(kW, kH);
+    WavefrontIntegrator probeInteg;
+    probeInteg.Initialize(kProbeW, kProbeH);
 
     RenderSettings baseSet;
     baseSet.maxDepth = 4;
     baseSet.targetSpp = 4u;
 
+    TEST_ASSERT(OptixBackend::IsAvailable(), "OptiX runtime must be available");
+
     SceneData cornell = CreateBuiltinScene(BuiltinSceneId::kCornell);
     SceneResource cornellRes;
     cornellRes.Build(cornell, 0u, "", RayTraceBackend::kAuto);
+    SceneResource cornellCw;
+    cornellCw.Build(cornell, 0u, "", RayTraceBackend::kCWBVH8);
 
     std::vector<float> rgbBase;
     const double meanBase = RenderWithIntegratorCheckFinite(cornellRes, cornell.ActiveCamera(),
@@ -1083,6 +1095,145 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
                     "ExportFilmExr did not honor aovMode for beauty vs denoised buffer");
     }
 
+    RenderSettings probeSet;
+    probeSet.maxDepth = 4;
+    probeSet.pixelFilter = PixelFilterType::kBox;
+    probeSet.filterRadius = 0.5f;
+    probeSet.targetSpp = 4u;
+
+    {
+        bool haveCwbvhPrimary = false;
+        PixelBounceTrace cwbvhPrimary{};
+
+        const std::pair<RayTraceBackend, const SceneResource*> probeBackends[] = {
+            {RayTraceBackend::kCWBVH8, &cornellCw},
+            {RayTraceBackend::kOptiX, &cornellRes},
+        };
+
+        for (const auto& [reqBackend, resPtr] : probeBackends) {
+            const SceneResource& res = *resPtr;
+            probeInteg.ResetFilm();
+            probeInteg.RenderSamples(res, cornell.ActiveCamera(), probeSet, 4u);
+            probeInteg.ResolveAOVs();
+
+            PixelProbeResult filmBefore{};
+            TEST_ASSERT(probeInteg.ProbeFilmPixel(kCenterX, kCenterY, false, &filmBefore) &&
+                            filmBefore.valid && filmBefore.hasHit && !filmBefore.hasNonFinite &&
+                            filmBefore.sampleCount == 4u && filmBefore.hitCount == 4u &&
+                            filmBefore.depth > 3.5f && filmBefore.depth < 5.5f &&
+                            filmBefore.luminance > 0.05f &&
+                            fabsf(Length(filmBefore.normal) - 1.0f) < 0.05f &&
+                            filmBefore.albedo.x > 0.5f && filmBefore.albedo.y > 0.5f &&
+                            filmBefore.albedo.z > 0.5f && filmBefore.metallic < 0.05f,
+                        "ProbeFilmPixel failed on Cornell center pixel");
+
+            PixelPathTraceResult centerTrace{};
+            TEST_ASSERT(probeInteg.ProbePixelPath(res, cornell.ActiveCamera(), probeSet, kCenterX,
+                                                  kCenterY, &centerTrace) &&
+                            centerTrace.valid && !centerTrace.hasNonFinite &&
+                            !centerTrace.bounces.empty() && centerTrace.bounces.size() <= 4u,
+                        "ProbePixelPath failed on Cornell center pixel");
+
+            const PixelBounceTrace& b0 = centerTrace.bounces[0];
+            TEST_ASSERT(
+                b0.bounce == 0u && b0.hit && b0.tHit > 3.5f && b0.tHit < 5.5f && b0.primId >= 0 &&
+                    b0.instanceId == -1 && b0.materialId == 0 &&
+                    b0.materialCategory == ProbeMaterialCategory::kMatte &&
+                    fabsf(Length(b0.rayDir) - 1.0f) < 1e-3f &&
+                    fabsf(Length(b0.geoNormal) - 1.0f) < 1e-2f &&
+                    fabsf(Length(b0.shadingNormal) - 1.0f) < 1e-2f && b0.geoNormal.z > 0.95f &&
+                    Length(b0.throughputRGB - Vec3f(1.0f, 1.0f, 1.0f)) < 1e-4f && !b0.hasNonFinite,
+                "Cornell center pixel bounce 0 geometry/material/normal oracle mismatch");
+            if (centerTrace.bounces.size() > 1u) {
+                const PixelBounceTrace& b1 = centerTrace.bounces[1];
+                TEST_ASSERT(b0.terminatedReason == ProbeTerminatedReason::kNone &&
+                                b0.bsdfPdf > 0.0f && fabsf(Length(b0.nextDir) - 1.0f) < 1e-3f &&
+                                Length(b1.rayDir - b0.nextDir) < 1e-3f,
+                            "Cornell center bounce 0 -> bounce 1 continuation mismatch");
+            }
+            TEST_ASSERT(centerTrace.bounces.back().terminatedReason != ProbeTerminatedReason::kNone,
+                        "Final probe bounce must record a non-none termination reason");
+
+            PixelProbeResult filmAfter{};
+            TEST_ASSERT(probeInteg.ProbeFilmPixel(kCenterX, kCenterY, false, &filmAfter) &&
+                            filmAfter.valid && filmAfter.sampleCount == filmBefore.sampleCount &&
+                            filmAfter.hitCount == filmBefore.hitCount &&
+                            Length(filmAfter.linearRgb - filmBefore.linearRgb) == 0.0f &&
+                            filmAfter.depth == filmBefore.depth &&
+                            filmAfter.roughness == filmBefore.roughness &&
+                            filmAfter.metallic == filmBefore.metallic,
+                        "ProbePixelPath mutated FilmBuffer state");
+
+            PixelPathTraceResult lightTrace{};
+            TEST_ASSERT(probeInteg.ProbePixelPath(res, cornell.ActiveCamera(), probeSet, kLightX,
+                                                  kLightY, &lightTrace) &&
+                            lightTrace.valid && !lightTrace.hasNonFinite &&
+                            lightTrace.bounces.size() == 1u,
+                        "ProbePixelPath failed on Cornell ceiling area light pixel");
+            const PixelBounceTrace& lb = lightTrace.bounces[0];
+            TEST_ASSERT(lb.hit && lb.primId >= 0 && lb.materialId == 3 &&
+                            lb.materialCategory == ProbeMaterialCategory::kAreaLight &&
+                            lb.terminatedReason == ProbeTerminatedReason::kAreaLight &&
+                            lb.emissionRGB.x > 10.0f && lb.emissionRGB.y > 10.0f &&
+                            lb.emissionRGB.z > 8.0f && lb.geoNormal.y < -0.95f,
+                        "Cornell ceiling area light bounce oracle mismatch");
+
+            PixelPathTraceResult oobTrace{};
+            TEST_ASSERT(!probeInteg.ProbePixelPath(res, cornell.ActiveCamera(), probeSet, kProbeW,
+                                                   kCenterY, &oobTrace),
+                        "ProbePixelPath must reject out-of-bounds pixel");
+
+            if (reqBackend == RayTraceBackend::kCWBVH8) {
+                cwbvhPrimary = b0;
+                haveCwbvhPrimary = true;
+            } else if (haveCwbvhPrimary) {
+                TEST_ASSERT(b0.primId == cwbvhPrimary.primId &&
+                                b0.materialId == cwbvhPrimary.materialId &&
+                                b0.materialCategory == cwbvhPrimary.materialCategory &&
+                                fabsf(b0.tHit - cwbvhPrimary.tHit) < 1e-4f,
+                            "OptiX vs CWBVH8 ProbePixelPath primary hit parity mismatch");
+            }
+
+            PixelProbeJsonMetadata meta{cornell.name, res.BackendName(), kProbeW, kProbeH, 4u};
+            const std::string probeJson = BuildPixelProbeJson(filmBefore, centerTrace, meta);
+            TEST_ASSERT(probeJson.find("\"beautyRGB\"") != std::string::npos &&
+                            probeJson.find("\"roughness\"") != std::string::npos &&
+                            probeJson.find("\"metallic\"") != std::string::npos &&
+                            probeJson.find("\"bounces\"") != std::string::npos &&
+                            probeJson.find("\"hasNonFinite\": false") != std::string::npos,
+                        "BuildPixelProbeJson missing required keys on live GPU probe");
+        }
+    }
+
+    {
+        RenderSettings fogSet;
+        fogSet.maxDepth = 4;
+        fogSet.targetSpp = 8u;
+
+        std::vector<float> rgbNoFog;
+        const double meanNoFog = RenderWithIntegratorCheckFinite(cornellRes, cornell.ActiveCamera(),
+                                                                 fogSet, 8u, &integ, &rgbNoFog);
+
+        cornell.media.push_back(MakeHomogeneousMedium(Vec3f(0.12f, 0.12f, 0.12f),
+                                                      Vec3f(0.55f, 0.55f, 0.55f), 0.0f, kInfinity));
+        cornellRes.UpdateMedia(cornell);
+        TEST_ASSERT(cornellRes.HasMedia() && cornellRes.MediumCount() == 1u,
+                    "UpdateMedia failed to enable homogeneous fog medium");
+
+        std::vector<float> rgbFog;
+        const double meanFog = RenderWithIntegratorCheckFinite(cornellRes, cornell.ActiveCamera(),
+                                                               fogSet, 8u, &integ, &rgbFog);
+        const double fogRmse = ComputeImageRmseDouble(rgbNoFog, rgbFog);
+        const double relFogDiff = std::fabs(meanFog - meanNoFog) / std::max(meanNoFog, 1e-4);
+        TEST_ASSERT(meanFog > 0.01 && fogRmse > 0.05 && relFogDiff > 0.05,
+                    "UpdateMedia homogeneous fog failed to change scene transmittance/radiance");
+
+        cornell.media.clear();
+        cornellRes.UpdateMedia(cornell);
+        TEST_ASSERT(!cornellRes.HasMedia() && cornellRes.MediumCount() == 0u,
+                    "UpdateMedia failed to clear homogeneous fog medium");
+    }
+
     std::vector<float> rgbMat;
     double meanMat = 0.0;
     {
@@ -1129,11 +1280,13 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
         TEST_ASSERT(meanPoint > mean4x * 1.15,
                     "UpdateLights punctual light addition did not increase scene brightness");
 
-        TEST_ASSERT(OptixBackend::IsAvailable(), "OptiX runtime must be available");
-        for (RayTraceBackend be : {RayTraceBackend::kCWBVH8, RayTraceBackend::kOptiX}) {
+        for (SceneResource* emitResPtr : {&cornellCw, &cornellRes}) {
+            SceneResource& emitRes = *emitResPtr;
             SceneData emitSc = CreateBuiltinScene(BuiltinSceneId::kCornell);
-            SceneResource emitRes;
-            emitRes.Build(emitSc, 0u, "", be);
+            if (emitResPtr == &cornellRes) {
+                emitRes.UpdateMaterials(emitSc);
+                emitRes.UpdateLights(emitSc);
+            }
 
             std::vector<float> rgbPre;
             const double meanPre = RenderWithIntegratorCheckFinite(emitRes, emitSc.ActiveCamera(),
@@ -1192,6 +1345,8 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
         skyCam.vfovDeg = 55.0f;
         skySc.usePhysicalSky = false;
         skySc.enableSky = false;
+        skySc.physicalSky.width = 128u;
+        skySc.physicalSky.height = 64u;
 
         SceneResource skyRes;
         skyRes.Build(skySc, 0u, "", RayTraceBackend::kAuto);
@@ -1219,6 +1374,18 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
                         !probeSky45.hasHit && probeSky45.luminance > 0.1f && meanSky45 > 0.1,
                     "UpdateEnvironmentAndSky physical sky (45 deg) failed to illuminate sky");
 
+        PixelPathTraceResult missTrace{};
+        TEST_ASSERT(probeInteg.ProbePixelPath(skyRes, skySc.ActiveCamera(), probeSet, kCenterX, 4u,
+                                              &missTrace) &&
+                        missTrace.valid && !missTrace.hasNonFinite &&
+                        missTrace.bounces.size() == 1u && !missTrace.bounces[0].hit &&
+                        missTrace.bounces[0].primId == -1 &&
+                        missTrace.bounces[0].materialId == -1 &&
+                        missTrace.bounces[0].materialCategory == ProbeMaterialCategory::kNone &&
+                        missTrace.bounces[0].terminatedReason == ProbeTerminatedReason::kMiss &&
+                        Luminance(missTrace.bounces[0].emissionRGB) > 0.05f,
+                    "ProbePixelPath sky miss oracle mismatch");
+
         skySc.physicalSky.sunElevationDeg = 5.0f;
         skyRes.UpdateEnvironmentAndSky(skySc);
 
@@ -1237,32 +1404,6 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
     }
 
     {
-        SceneData fogSc = CreateBuiltinScene(BuiltinSceneId::kCornell);
-        SceneResource fogRes;
-        fogRes.Build(fogSc, 0u, "", RayTraceBackend::kAuto);
-
-        RenderSettings fogSet;
-        fogSet.maxDepth = 4;
-        fogSet.targetSpp = 8u;
-
-        std::vector<float> rgbNoFog;
-        const double meanNoFog = RenderWithIntegratorCheckFinite(fogRes, fogSc.ActiveCamera(),
-                                                                 fogSet, 8u, &integ, &rgbNoFog);
-
-        fogSc.media.push_back(MakeHomogeneousMedium(Vec3f(0.12f, 0.12f, 0.12f),
-                                                    Vec3f(0.55f, 0.55f, 0.55f), 0.0f, kInfinity));
-        fogRes.UpdateMedia(fogSc);
-        TEST_ASSERT(fogRes.HasMedia() && fogRes.MediumCount() == 1u,
-                    "UpdateMedia failed to enable homogeneous fog medium");
-
-        std::vector<float> rgbFog;
-        const double meanFog = RenderWithIntegratorCheckFinite(fogRes, fogSc.ActiveCamera(), fogSet,
-                                                               8u, &integ, &rgbFog);
-        const double fogRmse = ComputeImageRmseDouble(rgbNoFog, rgbFog);
-        const double relFogDiff = std::fabs(meanFog - meanNoFog) / std::max(meanNoFog, 1e-4);
-        TEST_ASSERT(meanFog > 0.01 && fogRmse > 0.05 && relFogDiff > 0.05,
-                    "UpdateMedia homogeneous fog failed to change scene transmittance/radiance");
-
         SceneData volSc = CreateBuiltinScene(BuiltinSceneId::kVolumes);
         TEST_ASSERT(volSc.media.size() == 3u && volSc.media[0].isBounded == 1u,
                     "kVolumes must start with bounded homogeneous medium");
@@ -1292,159 +1433,6 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle() {
                 Length(volSc.media[0].bMin - origBMin) < 1e-6f &&
                 Length(volSc.media[0].bMax - origBMax) < 1e-6f && volRes.MediumCount() == 3u,
             "Removing unbounded fog deleted or altered kVolumes bounded homogeneous medium");
-    }
-
-    {
-        constexpr uint32_t kProbeW = 128u;
-        constexpr uint32_t kProbeH = 128u;
-        constexpr uint32_t kCenterX = 64u;
-        constexpr uint32_t kCenterY = 64u;
-        constexpr uint32_t kLightX = 64u;
-        constexpr uint32_t kLightY = 13u;
-
-        SceneData probeCornell = CreateBuiltinScene(BuiltinSceneId::kCornell);
-        RenderSettings probeSet;
-        probeSet.maxDepth = 4;
-        probeSet.pixelFilter = PixelFilterType::kBox;
-        probeSet.filterRadius = 0.5f;
-        probeSet.targetSpp = 4u;
-
-        std::vector<RayTraceBackend> backends = {RayTraceBackend::kCWBVH8};
-        if (OptixBackend::IsAvailable()) {
-            backends.push_back(RayTraceBackend::kOptiX);
-        }
-
-        bool haveCwbvhPrimary = false;
-        PixelBounceTrace cwbvhPrimary{};
-
-        for (RayTraceBackend reqBackend : backends) {
-            SceneResource res;
-            res.Build(probeCornell, 0u, "", reqBackend);
-
-            WavefrontIntegrator probeInteg;
-            probeInteg.Initialize(kProbeW, kProbeH);
-            probeInteg.RenderSamples(res, probeCornell.ActiveCamera(), probeSet, 4u);
-            probeInteg.ResolveAOVs();
-
-            PixelProbeResult filmBefore{};
-            TEST_ASSERT(probeInteg.ProbeFilmPixel(kCenterX, kCenterY, false, &filmBefore) &&
-                            filmBefore.valid && filmBefore.hasHit && !filmBefore.hasNonFinite &&
-                            filmBefore.sampleCount == 4u && filmBefore.hitCount == 4u &&
-                            filmBefore.depth > 3.5f && filmBefore.depth < 5.5f &&
-                            filmBefore.luminance > 0.05f &&
-                            fabsf(Length(filmBefore.normal) - 1.0f) < 0.05f &&
-                            filmBefore.albedo.x > 0.5f && filmBefore.albedo.y > 0.5f &&
-                            filmBefore.albedo.z > 0.5f && filmBefore.metallic < 0.05f,
-                        "ProbeFilmPixel failed on Cornell center pixel");
-
-            PixelPathTraceResult centerTrace{};
-            TEST_ASSERT(probeInteg.ProbePixelPath(res, probeCornell.ActiveCamera(), probeSet,
-                                                  kCenterX, kCenterY, &centerTrace) &&
-                            centerTrace.valid && !centerTrace.hasNonFinite &&
-                            !centerTrace.bounces.empty() && centerTrace.bounces.size() <= 4u,
-                        "ProbePixelPath failed on Cornell center pixel");
-
-            const PixelBounceTrace& b0 = centerTrace.bounces[0];
-            TEST_ASSERT(
-                b0.bounce == 0u && b0.hit && b0.tHit > 3.5f && b0.tHit < 5.5f && b0.primId >= 0 &&
-                    b0.instanceId == -1 && b0.materialId == 0 &&
-                    b0.materialCategory == ProbeMaterialCategory::kMatte &&
-                    fabsf(Length(b0.rayDir) - 1.0f) < 1e-3f &&
-                    fabsf(Length(b0.geoNormal) - 1.0f) < 1e-2f &&
-                    fabsf(Length(b0.shadingNormal) - 1.0f) < 1e-2f && b0.geoNormal.z > 0.95f &&
-                    Length(b0.throughputRGB - Vec3f(1.0f, 1.0f, 1.0f)) < 1e-4f && !b0.hasNonFinite,
-                "Cornell center pixel bounce 0 geometry/material/normal oracle mismatch");
-            if (centerTrace.bounces.size() > 1u) {
-                const PixelBounceTrace& b1 = centerTrace.bounces[1];
-                TEST_ASSERT(b0.terminatedReason == ProbeTerminatedReason::kNone &&
-                                b0.bsdfPdf > 0.0f && fabsf(Length(b0.nextDir) - 1.0f) < 1e-3f &&
-                                Length(b1.rayDir - b0.nextDir) < 1e-3f,
-                            "Cornell center bounce 0 -> bounce 1 continuation mismatch");
-            }
-            TEST_ASSERT(centerTrace.bounces.back().terminatedReason != ProbeTerminatedReason::kNone,
-                        "Final probe bounce must record a non-none termination reason");
-
-            // FilmBuffer must be completely untouched by ProbePixelPath
-            PixelProbeResult filmAfter{};
-            TEST_ASSERT(probeInteg.ProbeFilmPixel(kCenterX, kCenterY, false, &filmAfter) &&
-                            filmAfter.valid && filmAfter.sampleCount == filmBefore.sampleCount &&
-                            filmAfter.hitCount == filmBefore.hitCount &&
-                            Length(filmAfter.linearRgb - filmBefore.linearRgb) == 0.0f &&
-                            filmAfter.depth == filmBefore.depth &&
-                            filmAfter.roughness == filmBefore.roughness &&
-                            filmAfter.metallic == filmBefore.metallic,
-                        "ProbePixelPath mutated FilmBuffer state");
-
-            // Ceiling area light pixel must record area_light category, emission, and termination
-            PixelPathTraceResult lightTrace{};
-            TEST_ASSERT(probeInteg.ProbePixelPath(res, probeCornell.ActiveCamera(), probeSet,
-                                                  kLightX, kLightY, &lightTrace) &&
-                            lightTrace.valid && !lightTrace.hasNonFinite &&
-                            lightTrace.bounces.size() == 1u,
-                        "ProbePixelPath failed on Cornell ceiling area light pixel");
-            const PixelBounceTrace& lb = lightTrace.bounces[0];
-            TEST_ASSERT(lb.hit && lb.primId >= 0 && lb.materialId == 3 &&
-                            lb.materialCategory == ProbeMaterialCategory::kAreaLight &&
-                            lb.terminatedReason == ProbeTerminatedReason::kAreaLight &&
-                            lb.emissionRGB.x > 10.0f && lb.emissionRGB.y > 10.0f &&
-                            lb.emissionRGB.z > 8.0f && lb.geoNormal.y < -0.95f,
-                        "Cornell ceiling area light bounce oracle mismatch");
-
-            // Out-of-bounds pixel must be rejected cleanly
-            PixelPathTraceResult oobTrace{};
-            TEST_ASSERT(!probeInteg.ProbePixelPath(res, probeCornell.ActiveCamera(), probeSet,
-                                                   kProbeW, kCenterY, &oobTrace),
-                        "ProbePixelPath must reject out-of-bounds pixel");
-
-            if (reqBackend == RayTraceBackend::kCWBVH8) {
-                cwbvhPrimary = b0;
-                haveCwbvhPrimary = true;
-            } else if (haveCwbvhPrimary) {
-                TEST_ASSERT(b0.primId == cwbvhPrimary.primId &&
-                                b0.materialId == cwbvhPrimary.materialId &&
-                                b0.materialCategory == cwbvhPrimary.materialCategory &&
-                                fabsf(b0.tHit - cwbvhPrimary.tHit) < 1e-4f,
-                            "OptiX vs CWBVH8 ProbePixelPath primary hit parity mismatch");
-            }
-
-            PixelProbeJsonMetadata meta{probeCornell.name, res.BackendName(), kProbeW, kProbeH, 4u};
-            const std::string probeJson = BuildPixelProbeJson(filmBefore, centerTrace, meta);
-            TEST_ASSERT(probeJson.find("\"beautyRGB\"") != std::string::npos &&
-                            probeJson.find("\"roughness\"") != std::string::npos &&
-                            probeJson.find("\"metallic\"") != std::string::npos &&
-                            probeJson.find("\"bounces\"") != std::string::npos &&
-                            probeJson.find("\"hasNonFinite\": false") != std::string::npos,
-                        "BuildPixelProbeJson missing required keys on live GPU probe");
-        }
-
-        // Sky/miss pixel trace oracle
-        SceneData skyOnly;
-        skyOnly.name = "probe_sky_miss";
-        const uint32_t mFloor = skyOnly.AddMaterial(MakeMatteMaterial(Vec3f(0.4f)));
-        AddQuad(skyOnly, {-4.0f, 0.0f, 4.0f}, {4.0f, 0.0f, 4.0f}, {4.0f, 0.0f, -4.0f},
-                {-4.0f, 0.0f, -4.0f}, mFloor);
-        CameraParams& scCam = skyOnly.ActiveCamera();
-        scCam.position = Point3f(0.0f, 1.0f, 3.0f);
-        scCam.lookAt = Point3f(0.0f, 1.8f, 0.0f);
-        scCam.up = Vec3f(0.0f, 1.0f, 0.0f);
-        scCam.vfovDeg = 50.0f;
-        skyOnly.usePhysicalSky = true;
-        skyOnly.physicalSky.sunElevationDeg = 40.0f;
-
-        SceneResource skyRes;
-        skyRes.Build(skyOnly, 0u, "", RayTraceBackend::kAuto);
-        WavefrontIntegrator skyInteg;
-        skyInteg.Initialize(kProbeW, kProbeH);
-        PixelPathTraceResult missTrace{};
-        TEST_ASSERT(skyInteg.ProbePixelPath(skyRes, scCam, probeSet, kCenterX, 4u, &missTrace) &&
-                        missTrace.valid && !missTrace.hasNonFinite &&
-                        missTrace.bounces.size() == 1u && !missTrace.bounces[0].hit &&
-                        missTrace.bounces[0].primId == -1 &&
-                        missTrace.bounces[0].materialId == -1 &&
-                        missTrace.bounces[0].materialCategory == ProbeMaterialCategory::kNone &&
-                        missTrace.bounces[0].terminatedReason == ProbeTerminatedReason::kMiss &&
-                        Luminance(missTrace.bounces[0].emissionRGB) > 0.05f,
-                    "ProbePixelPath sky miss oracle mismatch");
     }
 
     std::printf("[PASS] TestP43LiveSceneUpdatesAndPixelProbeGpuOracle\n");

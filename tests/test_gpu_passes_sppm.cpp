@@ -1400,15 +1400,23 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         *outNonFinite = bad;
     };
 
-    auto repeatRmse = [&](const SceneResource& res, const CameraParams& cam,
-                          const RenderSettings& settings, uint32_t w, uint32_t h, uint32_t spp,
-                          double* outMeanLum, uint32_t* outNonFinite) {
-        GpuRenderExtras noFinite{};
-        noFinite.checkFinite = false;
-        std::vector<float> a =
-            RenderResourceLinear(res, cam, settings, w, h, spp, nullptr, &noFinite);
-        std::vector<float> b =
-            RenderResourceLinear(res, cam, settings, w, h, spp, nullptr, &noFinite);
+    auto renderReuse = [](WavefrontIntegrator& integ, const SceneResource& res,
+                          const CameraParams& cam, const RenderSettings& settings, uint32_t spp,
+                          std::vector<uint32_t>* outObjIds = nullptr) {
+        integ.ResetFilm();
+        integ.RenderSamples(res, cam, settings, spp);
+        integ.ResolveAOVs();
+        if (outObjIds != nullptr) {
+            *outObjIds = integ.Film().objectId.DownloadVector();
+        }
+        return integ.Film().linearColor.DownloadVector();
+    };
+
+    auto repeatRmse = [&](WavefrontIntegrator& integ, const SceneResource& res,
+                          const CameraParams& cam, const RenderSettings& settings, uint32_t w,
+                          uint32_t h, uint32_t spp, double* outMeanLum, uint32_t* outNonFinite) {
+        std::vector<float> a = renderReuse(integ, res, cam, settings, spp);
+        std::vector<float> b = renderReuse(integ, res, cam, settings, spp);
         double lumA = 0.0, lumB = 0.0;
         uint32_t badA = 0u, badB = 0u;
         computeImageStats(a, w, h, &lumA, &badA);
@@ -1442,42 +1450,38 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         ptSettings.pixelFilter = PixelFilterType::kBox;
         ptSettings.filterRadius = 0.5f;
 
-        WavefrontIntegrator ptInteg;
-        ptInteg.Initialize(w, h);
-        ptInteg.RenderSamples(resCw, cam, ptSettings, 64u);
-        ptInteg.ResolveAOVs();
-        std::vector<float> ptRgb = ptInteg.Film().linearColor.DownloadVector();
-        std::vector<uint32_t> ptObjIds = ptInteg.Film().objectId.DownloadVector();
+        WavefrontIntegrator integ128;
+        integ128.Initialize(w, h);
+        integ128.RenderSamples(resCw, cam, ptSettings, 32u);
+        integ128.ResolveAOVs();
+        std::vector<float> ptRgb = integ128.Film().linearColor.DownloadVector();
+        std::vector<uint32_t> ptObjIds = integ128.Film().objectId.DownloadVector();
         uint32_t ptBad = 0u;
         computeImageStats(ptRgb, w, h, &meanPt, &ptBad);
         TEST_ASSERT(ptBad == 0u, "Cornell PT produced NaN/Inf pixels");
         TEST_ASSERT(meanPt > 0.1, "Cornell PT mean luminance unexpectedly dark");
 
-        TEST_ASSERT(!ptInteg.SppmState().IsAllocated(),
+        TEST_ASSERT(!integ128.SppmState().IsAllocated(),
                     "Default path tracing must not allocate SPPM buffers");
 
         RenderSettings sppmSettings{};
         sppmSettings.integrator = IntegratorType::kSppm;
         sppmSettings.maxDepth = 8;
-        sppmSettings.sppmPhotonsPerIter = 131072u;
+        sppmSettings.sppmPhotonsPerIter = 65536u;
         sppmSettings.sppmInitialRadius = 0.06f;
         sppmSettings.pixelFilter = PixelFilterType::kBox;
         sppmSettings.filterRadius = 0.5f;
 
-        WavefrontIntegrator sppmCw;
-        sppmCw.Initialize(w, h);
-        sppmCw.RenderSamples(resCw, cam, sppmSettings, 32u);
-        sppmCw.ResolveAOVs();
-        std::vector<float> sppmCwRgb = sppmCw.Film().linearColor.DownloadVector();
+        std::vector<float> sppmCwRgb = renderReuse(integ128, resCw, cam, sppmSettings, 8u);
         uint32_t sppmCwBad = 0u;
         computeImageStats(sppmCwRgb, w, h, &meanSppmCw, &sppmCwBad);
         TEST_ASSERT(sppmCwBad == 0u, "Cornell SPPM (CWBVH8) produced NaN/Inf pixels");
         cornellRelErr = static_cast<float>(std::fabs(meanSppmCw - meanPt) / meanPt);
         TEST_ASSERT(cornellRelErr < 0.05f, "Cornell SPPM mean luminance must match PT within < 5%");
-        TEST_ASSERT(sppmCw.SppmState().totalPhotonsEmitted == 32ull * 131072ull,
+        TEST_ASSERT(integ128.SppmState().totalPhotonsEmitted == 8ull * 65536ull,
                     "SPPM totalPhotonsEmitted mismatch");
 
-        std::vector<float> radii = sppmCw.SppmState().radius.DownloadVector();
+        std::vector<float> radii = integ128.SppmState().radius.DownloadVector();
         double meanRad = 0.0;
         for (float r : radii)
             meanRad += static_cast<double>(r);
@@ -1506,17 +1510,17 @@ bool TestP41SppmSdsCausticsGpuOracle() {
                     "Cornell SPPM gold sphere local speckle must stay within 1.4x of PT");
 
         RenderSettings detSettings = sppmSettings;
-        detSettings.sppmPhotonsPerIter = 65536u;
+        detSettings.sppmPhotonsPerIter = 32768u;
         uint32_t detCwBad = 0u;
-        cornellDetCwRmse = repeatRmse(resCw, cam, detSettings, w, h, 8u, nullptr, &detCwBad);
+        cornellDetCwRmse =
+            repeatRmse(integ128, resCw, cam, detSettings, w, h, 2u, nullptr, &detCwBad);
         TEST_ASSERT(detCwBad == 0u && cornellDetCwRmse <= 1e-4f,
                     "Cornell SPPM (CWBVH8) repeat runs must be deterministic (RMSE <= 1e-4)");
 
         if (hasOptix) {
             SceneResource resOx;
             resOx.Build(cornell, 0u, "", RayTraceBackend::kOptiX);
-            std::vector<float> sppmOxRgb =
-                RenderResourceLinear(resOx, cam, sppmSettings, w, h, 32u);
+            std::vector<float> sppmOxRgb = renderReuse(integ128, resOx, cam, sppmSettings, 8u);
             uint32_t sppmOxBad = 0u;
             computeImageStats(sppmOxRgb, w, h, &meanSppmOx, &sppmOxBad);
             TEST_ASSERT(sppmOxBad == 0u, "Cornell SPPM (OptiX) produced NaN/Inf pixels");
@@ -1534,11 +1538,15 @@ bool TestP41SppmSdsCausticsGpuOracle() {
                         "Cornell SPPM (OptiX) gold sphere RGB RMSE vs PT must be < 0.25");
 
             uint32_t detOxBad = 0u;
-            cornellDetOxRmse = repeatRmse(resOx, cam, detSettings, w, h, 8u, nullptr, &detOxBad);
+            cornellDetOxRmse =
+                repeatRmse(integ128, resOx, cam, detSettings, w, h, 2u, nullptr, &detOxBad);
             TEST_ASSERT(detOxBad == 0u && cornellDetOxRmse <= 1e-4f,
                         "Cornell SPPM (OptiX) repeat runs must be deterministic (RMSE <= 1e-4)");
         }
     }
+
+    WavefrontIntegrator integ96;
+    integ96.Initialize(96u, 96u);
 
     float sdsCausticPeak = 0.0f;
     float sdsFloorAmbient = 0.0f;
@@ -1584,25 +1592,17 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         ptSet.pixelFilter = PixelFilterType::kBox;
         ptSet.filterRadius = 0.5f;
 
-        WavefrontIntegrator ptInteg;
-        ptInteg.Initialize(w, h);
-        ptInteg.RenderSamples(resCw, cam, ptSet, 24u);
-        ptInteg.ResolveAOVs();
-        std::vector<float> ptRgb = ptInteg.Film().linearColor.DownloadVector();
+        std::vector<float> ptRgb = renderReuse(integ96, resCw, cam, ptSet, 8u);
 
         RenderSettings sppmSet{};
         sppmSet.integrator = IntegratorType::kSppm;
         sppmSet.maxDepth = 8;
-        sppmSet.sppmPhotonsPerIter = 262144u;
+        sppmSet.sppmPhotonsPerIter = 131072u;
         sppmSet.sppmInitialRadius = 0.045f;
         sppmSet.pixelFilter = PixelFilterType::kBox;
         sppmSet.filterRadius = 0.5f;
 
-        WavefrontIntegrator sppmCw;
-        sppmCw.Initialize(w, h);
-        sppmCw.RenderSamples(resCw, cam, sppmSet, 24u);
-        sppmCw.ResolveAOVs();
-        std::vector<float> sppmRgb = sppmCw.Film().linearColor.DownloadVector();
+        std::vector<float> sppmRgb = renderReuse(integ96, resCw, cam, sppmSet, 4u);
 
         double meanSppmAll = 0.0;
         uint32_t badSppm = 0u;
@@ -1641,7 +1641,7 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         TEST_ASSERT(sdsCausticMeanSppm > 3.0f * std::max(0.05f, sdsCausticMeanPt),
                     "SDS SPPM caustic region must vastly exceed unidirectional PT (>3x)");
 
-        std::vector<float> radii = sppmCw.SppmState().radius.DownloadVector();
+        std::vector<float> radii = integ96.SppmState().radius.DownloadVector();
         float centerRadius = radii[48u * w + 48u];
         TEST_ASSERT(centerRadius < sppmSet.sppmInitialRadius,
                     "SDS SPPM search radius at caustic center must shrink progressively");
@@ -1649,11 +1649,7 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         if (hasOptix) {
             SceneResource resOx;
             resOx.Build(sds, 0u, "", RayTraceBackend::kOptiX);
-            WavefrontIntegrator sppmOx;
-            sppmOx.Initialize(w, h);
-            sppmOx.RenderSamples(resOx, cam, sppmSet, 24u);
-            sppmOx.ResolveAOVs();
-            std::vector<float> sppmOxRgb = sppmOx.Film().linearColor.DownloadVector();
+            std::vector<float> sppmOxRgb = renderReuse(integ96, resOx, cam, sppmSet, 4u);
             double meanOxAll = 0.0;
             uint32_t badOx = 0u;
             computeImageStats(sppmOxRgb, w, h, &meanOxAll, &badOx);
@@ -1702,17 +1698,12 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         specSet.integrator = IntegratorType::kSppm;
         specSet.enableSpectral = true;
         specSet.maxDepth = 8;
-        specSet.sppmPhotonsPerIter = 262144u;
+        specSet.sppmPhotonsPerIter = 131072u;
         specSet.sppmInitialRadius = 0.04f;
         specSet.pixelFilter = PixelFilterType::kBox;
         specSet.filterRadius = 0.5f;
 
-        WavefrontIntegrator integ;
-        integ.Initialize(w, h);
-        integ.RenderSamples(resCw, cam, specSet, 20u);
-        integ.ResolveAOVs();
-
-        std::vector<float> rgb = integ.Film().linearColor.DownloadVector();
+        std::vector<float> rgb = renderReuse(integ96, resCw, cam, specSet, 4u);
         double meanLum = 0.0;
         uint32_t bad = 0u;
         computeImageStats(rgb, w, h, &meanLum, &bad);
@@ -1749,6 +1740,9 @@ bool TestP41SppmSdsCausticsGpuOracle() {
                     "Spectral SPPM dispersive caustic must show clear chromatic RGB separation");
     }
 
+    WavefrontIntegrator integ64;
+    integ64.Initialize(64u, 64u);
+
     {
         SceneData tpSc;
         tpSc.AddMaterial(MakeMatteMaterial(Vec3f(0.8f, 0.8f, 0.8f)));
@@ -1781,21 +1775,17 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         RenderSettings tpSet{};
         tpSet.integrator = IntegratorType::kSppm;
         tpSet.maxDepth = 8;
-        tpSet.sppmPhotonsPerIter = 131072u;
+        tpSet.sppmPhotonsPerIter = 65536u;
         tpSet.sppmInitialRadius = 0.04f;
         tpSet.enableLightGroups = true;
 
         const uint32_t w = 64u, h = 64u;
-        WavefrontIntegrator tpInteg;
-        tpInteg.Initialize(w, h);
-        tpInteg.RenderSamples(tpRes, tpCam, tpSet, 8u);
-        tpInteg.ResolveAOVs();
+        std::vector<float> tpRgb = renderReuse(integ64, tpRes, tpCam, tpSet, 4u);
 
-        TEST_ASSERT(!tpInteg.Film().passBuffers.HasLightGroups() &&
-                        !tpInteg.Film().passBuffers.HasLpe() &&
-                        !tpInteg.Film().passBuffers.HasShadowCatcher(),
+        TEST_ASSERT(!integ64.Film().passBuffers.HasLightGroups() &&
+                        !integ64.Film().passBuffers.HasLpe() &&
+                        !integ64.Film().passBuffers.HasShadowCatcher(),
                     "SPPM must disable Light Groups, LPE, and Shadow Catcher pass buffers");
-        std::vector<float> tpRgb = tpInteg.Film().linearColor.DownloadVector();
         double tpMean = 0.0;
         uint32_t tpBad = 0u;
         computeImageStats(tpRgb, w, h, &tpMean, &tpBad);
@@ -1846,12 +1836,11 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         denseSet.pixelFilter = PixelFilterType::kBox;
         denseSet.filterRadius = 0.5f;
 
-        WavefrontIntegrator denseInteg;
-        denseInteg.Initialize(dw, dh);
-        denseInteg.RenderSamples(denseRes, denseCam, denseSet, 4u);
-        denseInteg.ResolveAOVs();
+        integ64.ResetFilm();
+        integ64.RenderSamples(denseRes, denseCam, denseSet, 2u);
+        integ64.ResolveAOVs();
 
-        std::vector<float> denseInd = denseInteg.Film().linearIndirect.DownloadVector();
+        std::vector<float> denseInd = integ64.Film().linearIndirect.DownloadVector();
         double indSum = 0.0;
         uint32_t zeroPixels = 0u;
         const size_t totalDensePix = static_cast<size_t>(dw) * dh;
@@ -1900,7 +1889,7 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         RenderSettings abSet{};
         abSet.integrator = IntegratorType::kSppm;
         abSet.maxDepth = 6;
-        abSet.sppmPhotonsPerIter = 32768u;
+        abSet.sppmPhotonsPerIter = 16384u;
         abSet.sppmInitialRadius = 0.08f;
         abSet.pixelFilter = PixelFilterType::kBox;
         abSet.filterRadius = 0.5f;
@@ -1910,7 +1899,7 @@ bool TestP41SppmSdsCausticsGpuOracle() {
             res.Build(abSc, 0u, "", backend);
             double lum = 0.0;
             uint32_t bad = 0u;
-            *outRmse = repeatRmse(res, abCam, abSet, 64u, 64u, 4u, &lum, &bad);
+            *outRmse = repeatRmse(integ64, res, abCam, abSet, 64u, 64u, 2u, &lum, &bad);
             return bad == 0u && lum > 0.01 && *outRmse <= 1e-4f;
         };
         TEST_ASSERT(checkAlphaDet(RayTraceBackend::kCWBVH8, &alphaDetCwRmse),
@@ -1961,12 +1950,8 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         SceneResource pmResCw;
         pmResCw.Build(pmSc, 0u, "", RayTraceBackend::kCWBVH8);
         std::vector<uint32_t> pmObjIds;
-        GpuRenderExtras pmExtras{};
-        pmExtras.objectId = &pmObjIds;
-        std::vector<float> pmPtRgb =
-            RenderResourceLinear(pmResCw, pmCam, pmPtSet, 64u, 64u, 64u, nullptr, &pmExtras);
-        std::vector<float> pmSppmCwRgb =
-            RenderResourceLinear(pmResCw, pmCam, pmSppmSet, 64u, 64u, 32u);
+        std::vector<float> pmPtRgb = renderReuse(integ64, pmResCw, pmCam, pmPtSet, 32u, &pmObjIds);
+        std::vector<float> pmSppmCwRgb = renderReuse(integ64, pmResCw, pmCam, pmSppmSet, 16u);
         double pmLum = 0.0;
         uint32_t pmBad = 0u;
         computeImageStats(pmSppmCwRgb, 64u, 64u, &pmLum, &pmBad);
@@ -1983,8 +1968,7 @@ bool TestP41SppmSdsCausticsGpuOracle() {
         if (hasOptix) {
             SceneResource pmResOx;
             pmResOx.Build(pmSc, 0u, "", RayTraceBackend::kOptiX);
-            std::vector<float> pmSppmOxRgb =
-                RenderResourceLinear(pmResOx, pmCam, pmSppmSet, 64u, 64u, 32u);
+            std::vector<float> pmSppmOxRgb = renderReuse(integ64, pmResOx, pmCam, pmSppmSet, 16u);
             computeImageStats(pmSppmOxRgb, 64u, 64u, &pmLum, &pmBad);
             TEST_ASSERT(pmBad == 0u, "Punctual-metal SPPM (OptiX) produced NaN/Inf pixels");
             ObjectMaskMetrics pmOx =

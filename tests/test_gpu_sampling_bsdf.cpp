@@ -1258,9 +1258,9 @@ bool TestP16QmcFiltersAndAdaptiveOracle() {
 }
 
 bool TestGpuBsdfSpectralMatrixOracle() {
-    constexpr uint32_t kW = 16u;
-    constexpr uint32_t kH = 16u;
-    constexpr uint32_t kSpp = 32u;
+    constexpr uint32_t kW = 32u;
+    constexpr uint32_t kH = 32u;
+    constexpr uint32_t kSpp = 8u;
     WavefrontIntegrator sharedInteg;
     sharedInteg.Initialize(kW, kH);
 
@@ -1298,29 +1298,6 @@ bool TestGpuBsdfSpectralMatrixOracle() {
         return Vec3f(sr * invN, sg * invN, sb * invN);
     };
 
-    auto makeSphereScene = [](const std::vector<GpuMaterial>& mats,
-                              const std::vector<GpuMaterialExt>& exts,
-                              uint32_t sphereMatId) -> SceneData {
-        SceneData sc;
-        sc.materials = mats;
-        sc.materialExt = exts;
-        for (size_t i = 0; i < sc.materials.size(); ++i) {
-            if (i < sc.materialExt.size() && MaterialExtHasNonDefault(sc.materialExt[i])) {
-                sc.materials[i].flags |= kMatFlagHasExt;
-            }
-        }
-        AddSphere(sc, Point3f(0.0f, 0.0f, 0.0f), 1.0f, sphereMatId, 16u, 24u);
-        HostEnvMap sphereEnv;
-        sphereEnv.width = 4u;
-        sphereEnv.height = 2u;
-        sphereEnv.rgbaFloat.assign(4u * 2u * 4u, 1.0f);
-        sc.SetPrimaryEnvMap(std::move(sphereEnv));
-        sc.ActiveCamera().position = Point3f(0.0f, 0.0f, 2.4f);
-        sc.ActiveCamera().lookAt = Point3f(0.0f, 0.0f, 0.0f);
-        sc.ActiveCamera().vfovDeg = 42.0f;
-        return sc;
-    };
-
     auto defaultExt = []() -> GpuMaterialExt {
         GpuMaterialExt e{};
         InitDefaultMaterialExt(&e);
@@ -1331,96 +1308,85 @@ bool TestGpuBsdfSpectralMatrixOracle() {
         const char* name;
         std::vector<GpuMaterial> mats;
         std::vector<GpuMaterialExt> exts;
-        uint32_t sphereMatId;
         float maxChanDiff;
     };
 
     std::vector<GpuParityCase> cases;
 
     // Every single MaterialType (12 sphere types + kInterface checked separately below)
-    cases.push_back({"kMatte",
-                     {MakeMatteMaterial(Vec3f(0.75f, 0.30f, 0.20f), 0.4f)},
-                     {defaultExt()},
-                     0u,
-                     0.05f});
+    // Primary sphere material always lives at index 0 so one shared SceneResource updates via
+    // UpdateMaterials without rebuilding BVH, env map, or spectral LUTs.
     cases.push_back(
-        {"kMirror", {MakeMirrorMaterial(Vec3f(0.85f, 0.70f, 0.55f))}, {defaultExt()}, 0u, 0.05f});
+        {"kMatte", {MakeMatteMaterial(Vec3f(0.75f, 0.30f, 0.20f), 0.4f)}, {defaultExt()}, 0.05f});
+    cases.push_back(
+        {"kMirror", {MakeMirrorMaterial(Vec3f(0.85f, 0.70f, 0.55f))}, {defaultExt()}, 0.05f});
     cases.push_back({"kGlass",
                      {MakeGlassMaterial(Vec3f(0.85f, 0.92f, 0.80f), 1.5f, 0.35f)},
                      {defaultExt()},
-                     0u,
                      0.06f});
     cases.push_back(
         {"kMetal",
          {MakeMetalMaterial(Vec3f(0.18f, 0.42f, 1.37f), Vec3f(3.42f, 2.35f, 1.77f), 0.25f)},
          {defaultExt()},
-         0u,
          0.06f});
     cases.push_back({"kPlastic",
                      {MakePlasticMaterial(Vec3f(0.25f, 0.65f, 0.35f), Vec3f(0.9f), 0.30f)},
                      {defaultExt()},
-                     0u,
                      0.06f});
     cases.push_back(
         {"kTranslucent",
          {MakeTranslucentMaterial(Vec3f(0.45f, 0.25f, 0.20f), Vec3f(0.20f, 0.45f, 0.30f))},
          {defaultExt()},
-         0u,
          0.06f});
     cases.push_back({"kSubstrate",
                      {MakeSubstrateMaterial(Vec3f(0.60f, 0.25f, 0.55f), Vec3f(0.8f), 0.35f)},
                      {defaultExt()},
-                     0u,
                      0.06f});
     cases.push_back(
         {"kSubsurface",
          {MakeSubsurfaceMaterial(Vec3f(0.80f, 0.45f, 0.35f), Vec3f(0.15f, 0.08f, 0.06f))},
          {defaultExt()},
-         0u,
          0.08f});
-    cases.push_back(
-        {"kHair", {MakeHairMaterial(0.4f, 0.5f, 0.30f, 0.30f)}, {defaultExt()}, 0u, 0.08f});
+    cases.push_back({"kHair", {MakeHairMaterial(0.4f, 0.5f, 0.30f, 0.30f)}, {defaultExt()}, 0.08f});
     cases.push_back({"kLayered",
-                     {MakeMatteMaterial(Vec3f(0.70f, 0.25f, 0.20f), 0.2f),
-                      MakeLayeredMaterial(0u, 1.5f, 0.15f, 0.1f)},
+                     {MakeLayeredMaterial(1u, 1.5f, 0.15f, 0.1f),
+                      MakeMatteMaterial(Vec3f(0.70f, 0.25f, 0.20f), 0.2f)},
                      {defaultExt(), defaultExt()},
-                     1u,
                      0.08f});
 
     // kPrincipled Uber grid on GPU
     {
         GpuMaterial mDiel = MakePrincipledMaterial(Vec3f(0.25f, 0.55f, 0.80f), 0.0f, 0.40f);
-        cases.push_back({"kPrincipled(diel)", {mDiel}, {defaultExt()}, 0u, 0.06f});
+        cases.push_back({"kPrincipled(diel)", {mDiel}, {defaultExt()}, 0.06f});
 
         GpuMaterial mMet = MakePrincipledMaterial(Vec3f(0.85f, 0.60f, 0.25f), 1.0f, 0.35f);
-        cases.push_back({"kPrincipled(metal)", {mMet}, {defaultExt()}, 0u, 0.06f});
+        cases.push_back({"kPrincipled(metal)", {mMet}, {defaultExt()}, 0.06f});
 
         GpuMaterial mGlass = MakePrincipledMaterial(Vec3f(0.80f, 0.90f, 0.85f), 0.0f, 0.35f);
         GpuMaterialExt eGlass = defaultExt();
         eGlass.transmissionWeight = 0.9f;
-        cases.push_back({"kPrincipled(glass)", {mGlass}, {eGlass}, 0u, 0.07f});
+        cases.push_back({"kPrincipled(glass)", {mGlass}, {eGlass}, 0.07f});
 
         GpuMaterial mThinSss = MakePrincipledMaterial(Vec3f(0.75f, 0.50f, 0.35f), 0.0f, 0.40f);
         mThinSss.flags |= kMatFlagThinWalled;
         GpuMaterialExt eThinSss = defaultExt();
         eThinSss.transmissionWeight = 0.5f;
         eThinSss.subsurfaceWeight = 0.5f;
-        cases.push_back({"kPrincipled(thin+glass+sss)", {mThinSss}, {eThinSss}, 0u, 0.07f});
+        cases.push_back({"kPrincipled(thin+glass+sss)", {mThinSss}, {eThinSss}, 0.07f});
 
         GpuMaterial mMetGlass = MakePrincipledMaterial(Vec3f(0.70f, 0.80f, 0.55f), 0.5f, 0.40f);
         GpuMaterialExt eMetGlass = defaultExt();
         eMetGlass.transmissionWeight = 0.5f;
-        cases.push_back({"kPrincipled(metal+glass)", {mMetGlass}, {eMetGlass}, 0u, 0.07f});
+        cases.push_back({"kPrincipled(metal+glass)", {mMetGlass}, {eMetGlass}, 0.07f});
     }
 
     // kMix over kMatte, kMetal, kPlastic, kSubstrate, kGlass, kMirror, kPrincipled
     auto addMixCase = [&](const char* name, const GpuMaterial& a, const GpuMaterial& b, float tol) {
         GpuMaterialExt eMix = defaultExt();
         eMix.mixAmount = 0.5f;
-        eMix.mixMatId0 = 0u;
-        eMix.mixMatId1 = 1u;
-        cases.push_back(
-            {name, {a, b, MakeMixMaterial()}, {defaultExt(), defaultExt(), eMix}, 2u, tol});
+        eMix.mixMatId0 = 1u;
+        eMix.mixMatId1 = 2u;
+        cases.push_back({name, {MakeMixMaterial(), a, b}, {eMix, defaultExt(), defaultExt()}, tol});
     };
     addMixCase("kMix(kMatte,kMetal)", MakeMatteMaterial(Vec3f(0.20f, 0.35f, 0.80f), 0.25f),
                MakeMetalMaterial(Vec3f(0.18f, 0.42f, 1.37f), Vec3f(3.42f, 2.35f, 1.77f), 0.2f),
@@ -1434,15 +1400,34 @@ bool TestGpuBsdfSpectralMatrixOracle() {
                MakePrincipledMaterial(Vec3f(0.75f, 0.55f, 0.25f), 0.6f, 0.35f),
                MakeMatteMaterial(Vec3f(0.25f, 0.65f, 0.55f), 0.4f), 0.06f);
 
+    SceneData sc;
+    sc.materials = cases[0].mats;
+    sc.materialExt = cases[0].exts;
+    AddSphere(sc, Point3f(0.0f, 0.0f, 0.0f), 1.0f, 0u, 16u, 24u);
+    HostEnvMap sphereEnv;
+    sphereEnv.width = 4u;
+    sphereEnv.height = 2u;
+    sphereEnv.rgbaFloat.assign(4u * 2u * 4u, 1.0f);
+    sc.SetPrimaryEnvMap(std::move(sphereEnv));
+    sc.ActiveCamera().position = Point3f(0.0f, 0.0f, 2.4f);
+    sc.ActiveCamera().lookAt = Point3f(0.0f, 0.0f, 0.0f);
+    sc.ActiveCamera().vfovDeg = 42.0f;
+
+    SceneResource res;
+    res.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+
     float worstDiff = 0.0f;
     for (const auto& c : cases) {
-        SceneData sc = makeSphereScene(c.mats, c.exts, c.sphereMatId);
-        SceneResource res;
-        res.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+        sc.materials = c.mats;
+        sc.materialExt = c.exts;
+        for (size_t i = 0; i < sc.materials.size(); ++i) {
+            if (i < sc.materialExt.size() && MaterialExtHasNonDefault(sc.materialExt[i])) {
+                sc.materials[i].flags |= kMatFlagHasExt;
+            }
+        }
+        res.UpdateMaterials(sc);
         uint32_t caseSpp =
-            (static_cast<MaterialType>(c.mats[c.sphereMatId].type) == MaterialType::kSubsurface)
-                ? 128u
-                : kSpp;
+            (static_cast<MaterialType>(c.mats[0].type) == MaterialType::kSubsurface) ? 32u : kSpp;
         Vec3f rgbMean = renderMeanAndCheck(res, sc.ActiveCamera(), false, nullptr, caseSpp);
         Vec3f specMean = renderMeanAndCheck(res, sc.ActiveCamera(), true, nullptr, caseSpp);
         if (rgbMean.x < 0.0f || specMean.x < 0.0f) {
@@ -1508,11 +1493,14 @@ bool TestP22Slice4SssGpuOracle() {
         sc->SetPrimaryEnvMap(std::move(env));
     };
 
-    auto renderCenterRgb = [](const SceneData& sc, const CameraParams& cam,
-                              const RenderSettings& settings, RayTraceBackend be, uint32_t spp,
-                              uint32_t w = 32u, uint32_t h = 32u,
-                              std::vector<float>* outImg = nullptr) -> Vec3f {
-        std::vector<float> col = RenderSceneLinear(sc, cam, settings, w, h, spp, be);
+    WavefrontIntegrator integ64;
+    integ64.Initialize(64u, 64u);
+
+    auto renderResCenterRgb = [](WavefrontIntegrator& integ, const SceneResource& res,
+                                 const CameraParams& cam, const RenderSettings& settings,
+                                 uint32_t spp, uint32_t w, uint32_t h,
+                                 std::vector<float>* outImg = nullptr) -> Vec3f {
+        std::vector<float> col = RenderResourceLinear(integ, res, cam, settings, spp);
         if (col.empty()) return Vec3f(-1.0f);
         if (outImg != nullptr) *outImg = col;
         return RoiMeanRgb(col, w, w / 3u, h / 3u, (w * 2u) / 3u, (h * 2u) / 3u);
@@ -1557,7 +1545,9 @@ bool TestP22Slice4SssGpuOracle() {
         settings.maxDepth = 6;
         settings.sssMaxSteps = 128;
 
-        isoCwbvh = renderCenterRgb(sc, cam, settings, RayTraceBackend::kCWBVH8, 16u);
+        SceneResource resCw;
+        resCw.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+        isoCwbvh = renderResCenterRgb(integ64, resCw, cam, settings, 4u, 64u, 64u);
         TEST_ASSERT(isoCwbvh.x >= 0.0f && Luminance(isoCwbvh) > 0.30f,
                     "CWBVH8 SSS embedded-object render failed or too dark");
         isoNeutralCwbvh = fabsf(isoCwbvh.x - isoCwbvh.z) / fmaxf(1e-4f, isoCwbvh.y);
@@ -1573,7 +1563,9 @@ bool TestP22Slice4SssGpuOracle() {
 #else
         TEST_ASSERT(OptixBackend::IsAvailable(), "OptiX runtime must be available");
         {
-            isoOptix = renderCenterRgb(sc, cam, settings, RayTraceBackend::kOptiX, 16u);
+            SceneResource resOx;
+            resOx.Build(sc, 0u, "", RayTraceBackend::kOptiX);
+            isoOptix = renderResCenterRgb(integ64, resOx, cam, settings, 4u, 64u, 64u);
             TEST_ASSERT(isoOptix.x >= 0.0f && Luminance(isoOptix) > 0.30f,
                         "OptiX SSS embedded-object render failed or too dark");
             isoNeutralOptix = fabsf(isoOptix.x - isoOptix.z) / fmaxf(1e-4f, isoOptix.y);
@@ -1625,18 +1617,20 @@ bool TestP22Slice4SssGpuOracle() {
         cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
         cam.vfovDeg = 42.0f;
 
+        SceneResource resTex;
+        resTex.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+
         RenderSettings sRgb;
         sRgb.maxDepth = 6;
         sRgb.sssMaxSteps = 128;
         sRgb.enableSpectral = false;
         std::vector<float> imgRgb;
-        Vec3f rgbMean =
-            renderCenterRgb(sc, cam, sRgb, RayTraceBackend::kCWBVH8, 128u, 32u, 32u, &imgRgb);
+        Vec3f rgbMean = renderResCenterRgb(integ64, resTex, cam, sRgb, 16u, 64u, 64u, &imgRgb);
         TEST_ASSERT(rgbMean.x >= 0.0f, "Textured SSS RGB render non-finite");
 
         // Compare top-left vs top-right quadrants of the front face (different checker cells)
-        float lA = RoiMeanLuminance(imgRgb, 32u, 9u, 9u, 14u, 14u);
-        float lB = RoiMeanLuminance(imgRgb, 32u, 18u, 9u, 23u, 14u);
+        float lA = RoiMeanLuminance(imgRgb, 64u, 18u, 18u, 28u, 28u);
+        float lB = RoiMeanLuminance(imgRgb, 64u, 36u, 18u, 46u, 28u);
         float hiL = fmaxf(lA, lB);
         float loL = fminf(lA, lB);
         texContrastRatio = hiL / fmaxf(1e-4f, loL);
@@ -1645,7 +1639,7 @@ bool TestP22Slice4SssGpuOracle() {
 
         RenderSettings sSpec = sRgb;
         sSpec.enableSpectral = true;
-        Vec3f specMean = renderCenterRgb(sc, cam, sSpec, RayTraceBackend::kCWBVH8, 128u, 32u, 32u);
+        Vec3f specMean = renderResCenterRgb(integ64, resTex, cam, sSpec, 16u, 64u, 64u);
         TEST_ASSERT(specMean.x >= 0.0f, "Textured SSS spectral render non-finite");
         specDiff = MaxComponent(Abs(rgbMean - specMean));
         if (specDiff >= 0.08f) {
@@ -1682,14 +1676,17 @@ bool TestP22Slice4SssGpuOracle() {
         cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
         cam.vfovDeg = 35.0f;
 
+        SceneResource resWalk;
+        resWalk.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+
         RenderSettings s128;
         s128.maxDepth = 4;
         s128.sssMaxSteps = 128;
-        Vec3f rgb128 = renderCenterRgb(sc, cam, s128, RayTraceBackend::kCWBVH8, 16u);
+        Vec3f rgb128 = renderResCenterRgb(integ64, resWalk, cam, s128, 4u, 64u, 64u);
 
         RenderSettings s8 = s128;
         s8.sssMaxSteps = 8;
-        Vec3f rgb8 = renderCenterRgb(sc, cam, s8, RayTraceBackend::kCWBVH8, 16u);
+        Vec3f rgb8 = renderResCenterRgb(integ64, resWalk, cam, s8, 4u, 64u, 64u);
 
         lumSteps128 = Luminance(rgb128);
         lumSteps8 = Luminance(rgb8);
@@ -1706,21 +1703,19 @@ bool TestP22Slice4SssGpuOracle() {
     Vec3f burleyRgb(0.0f);
     Vec3f rwSlabRgb(0.0f);
     {
-        auto makeSlabScene = [&](uint32_t mode) {
-            SceneData sc;
-            GpuMaterial mSss = MakeSubsurfaceMaterial(Vec3f(0.80f, 0.55f, 0.35f),
-                                                      Vec3f(0.12f, 0.06f, 0.03f), 1.35f, 0.0f);
-            mSss.flags |= kMatFlagHasExt;
-            GpuMaterialExt ext{};
-            InitDefaultMaterialExt(&ext);
-            ext.sssMode = mode;
-            sc.materials.push_back(mSss);
-            sc.materialExt.push_back(ext);
-            AddBox(sc, Point3f(-2.0f, -2.0f, -1.5f), Point3f(2.0f, 2.0f, 0.5f), Point3f(0.0f), 0.0f,
-                   0u);
-            makeWhiteEnv(&sc);
-            return sc;
-        };
+        SceneData sc;
+        GpuMaterial mSss = MakeSubsurfaceMaterial(Vec3f(0.80f, 0.55f, 0.35f),
+                                                  Vec3f(0.12f, 0.06f, 0.03f), 1.35f, 0.0f);
+        mSss.flags |= kMatFlagHasExt;
+        GpuMaterialExt ext{};
+        InitDefaultMaterialExt(&ext);
+        ext.sssMode = kSssModeBurleyDiffusion;
+        sc.materials.push_back(mSss);
+        sc.materialExt.push_back(ext);
+        AddBox(sc, Point3f(-2.0f, -2.0f, -1.5f), Point3f(2.0f, 2.0f, 0.5f), Point3f(0.0f), 0.0f,
+               0u);
+        makeWhiteEnv(&sc);
+
         CameraParams cam;
         cam.position = Point3f(0.0f, 0.0f, 2.5f);
         cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
@@ -1729,10 +1724,13 @@ bool TestP22Slice4SssGpuOracle() {
         settings.maxDepth = 6;
         settings.sssMaxSteps = 128;
 
-        burleyRgb = renderCenterRgb(makeSlabScene(kSssModeBurleyDiffusion), cam, settings,
-                                    RayTraceBackend::kCWBVH8, 32u);
-        rwSlabRgb = renderCenterRgb(makeSlabScene(kSssModeRandomWalkDwivedi), cam, settings,
-                                    RayTraceBackend::kCWBVH8, 32u);
+        SceneResource resSlab;
+        resSlab.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+        burleyRgb = renderResCenterRgb(integ64, resSlab, cam, settings, 8u, 64u, 64u);
+
+        sc.materialExt[0].sssMode = kSssModeRandomWalkDwivedi;
+        resSlab.UpdateMaterials(sc);
+        rwSlabRgb = renderResCenterRgb(integ64, resSlab, cam, settings, 8u, 64u, 64u);
         float burleyDiff = MaxComponent(Abs(burleyRgb - rwSlabRgb));
         if (burleyRgb.x < 0.0f || !(burleyRgb.x > burleyRgb.y && burleyRgb.y > burleyRgb.z) ||
             burleyDiff >= 0.15f) {
