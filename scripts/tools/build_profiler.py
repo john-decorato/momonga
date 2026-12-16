@@ -455,18 +455,10 @@ def _reconstruct_chain(
     return chain
 
 
-def analyze_include_fanout(
-    root: Path,
-    *,
-    top: int = 25,
-    header_query: str | None = None,
-    cuda_weight: int = DEFAULT_CUDA_WEIGHT,
-    include_tu_map: bool = False,
-) -> dict[str, Any]:
-    """Build local #include DAG across src/ and tests/, detect cycles, and rank header fan-out."""
-    root_resolved = root.resolve()
+def _discover_source_graph_files(
+    root_resolved: Path,
+) -> tuple[dict[str, Path], set[str], list[str], list[str]]:
     scan_dirs = [d for d in (root_resolved / "src", root_resolved / "tests") if d.is_dir()]
-
     files_by_rel: dict[str, Path] = {}
     headers: set[str] = set()
     cuda_tus: list[str] = []
@@ -490,9 +482,15 @@ def analyze_include_fanout(
 
     cuda_tus.sort()
     cpp_tus.sort()
+    return files_by_rel, headers, cuda_tus, cpp_tus
+
+
+def _build_local_include_graph(
+    root_resolved: Path,
+    files_by_rel: dict[str, Path],
+) -> tuple[list[str], dict[str, list[str]], dict[str, list[str]], list[dict[str, str]]]:
     all_nodes = sorted(files_by_rel.keys())
     known_rel_set = set(all_nodes)
-
     direct_includes: dict[str, list[str]] = {n: [] for n in all_nodes}
     direct_dependents: dict[str, list[str]] = {n: [] for n in all_nodes}
     unresolved_includes: list[dict[str, str]] = []
@@ -502,18 +500,12 @@ def analyze_include_fanout(
 
     for rel in all_nodes:
         path = files_by_rel[rel]
-        raw = path.read_text(encoding="utf-8", errors="replace")
-        cleaned = _strip_comments(raw)
+        cleaned = _strip_comments(path.read_text(encoding="utf-8", errors="replace"))
         seen_local: set[str] = set()
         for m in _LOCAL_INCLUDE_RE.finditer(cleaned):
             inc = m.group(1).strip()
             resolved_rel: str | None = None
-            for cand in (
-                path.parent / inc,
-                src_root / inc,
-                tests_root / inc,
-                root_resolved / inc,
-            ):
+            for cand in (path.parent / inc, src_root / inc, tests_root / inc, root_resolved / inc):
                 if cand.is_file():
                     try:
                         cand_rel = cand.resolve().relative_to(root_resolved).as_posix()
@@ -532,28 +524,38 @@ def analyze_include_fanout(
 
     for dep_list in direct_dependents.values():
         dep_list.sort()
+    return all_nodes, direct_includes, direct_dependents, unresolved_includes
 
-    # Cycle detection & condensation DAG include depth (cycle-safe, O(V + E)).
-    sccs, scc_of = _tarjan_sccs(all_nodes, direct_includes)
-    cycles, cycle_nodes = _find_cycles_in_sccs(sccs, direct_includes)
-    include_depths = _compute_include_tree_depths(sccs, scc_of, direct_includes)
 
-    # Transitive includes count per header (cycle-safe BFS).
-    header_trans_includes: dict[str, set[str]] = {}
-    for h in sorted(headers):
-        visited: set[str] = set()
-        q: deque[str] = deque(direct_includes[h])
-        while q:
-            cur = q.popleft()
-            if cur in visited or cur == h:
-                continue
-            visited.add(cur)
-            for nxt in direct_includes.get(cur, []):
-                if nxt not in visited and nxt != h:
-                    q.append(nxt)
-        header_trans_includes[h] = visited
+def _collect_reachable_nodes(start: str, adjacency: dict[str, list[str]]) -> set[str]:
+    visited: set[str] = set()
+    q: deque[str] = deque(adjacency[start])
+    while q:
+        cur = q.popleft()
+        if cur in visited or cur == start:
+            continue
+        visited.add(cur)
+        for nxt in adjacency.get(cur, []):
+            if nxt not in visited and nxt != start:
+                q.append(nxt)
+    return visited
 
-    # Transitive TU fan-out & TU-to-header hop depths (cycle-safe BFS per TU).
+
+def _compute_tu_fanout(
+    cuda_tus: list[str],
+    cpp_tus: list[str],
+    headers: set[str],
+    direct_includes: dict[str, list[str]],
+    capture_parents: bool,
+) -> tuple[
+    dict[str, set[str]],
+    dict[str, set[str]],
+    dict[str, set[str]],
+    dict[str, set[str]],
+    dict[str, int],
+    dict[str, int],
+    dict[str, dict[str, str | None]],
+]:
     trans_cu_by_hdr: dict[str, set[str]] = {h: set() for h in headers}
     trans_cpp_by_hdr: dict[str, set[str]] = {h: set() for h in headers}
     direct_cu_by_hdr: dict[str, set[str]] = {h: set() for h in headers}
@@ -563,6 +565,8 @@ def analyze_include_fanout(
     tu_bfs_parents: dict[str, dict[str, str | None]] = {}
 
     for tu_list, is_cuda in ((cuda_tus, True), (cpp_tus, False)):
+        trans_map = trans_cu_by_hdr if is_cuda else trans_cpp_by_hdr
+        direct_map = direct_cu_by_hdr if is_cuda else direct_cpp_by_hdr
         for tu in tu_list:
             dist: dict[str, int] = {tu: 0}
             parents: dict[str, str | None] = {tu: None}
@@ -575,23 +579,115 @@ def analyze_include_fanout(
                         dist[nxt] = d_next
                         parents[nxt] = cur
                         q_tu.append(nxt)
-            if header_query is not None:
+            if capture_parents:
                 tu_bfs_parents[tu] = parents
             for node, depth in dist.items():
                 if depth == 0 or node not in headers:
                     continue
-                if is_cuda:
-                    trans_cu_by_hdr[node].add(tu)
-                    if depth == 1:
-                        direct_cu_by_hdr[node].add(tu)
-                else:
-                    trans_cpp_by_hdr[node].add(tu)
-                    if depth == 1:
-                        direct_cpp_by_hdr[node].add(tu)
+                trans_map[node].add(tu)
+                if depth == 1:
+                    direct_map[node].add(tu)
                 if node not in min_tu_depth or depth < min_tu_depth[node]:
                     min_tu_depth[node] = depth
                 if node not in max_tu_depth or depth > max_tu_depth[node]:
                     max_tu_depth[node] = depth
+
+    return (
+        trans_cu_by_hdr,
+        trans_cpp_by_hdr,
+        direct_cu_by_hdr,
+        direct_cpp_by_hdr,
+        min_tu_depth,
+        max_tu_depth,
+        tu_bfs_parents,
+    )
+
+
+def _build_header_detail(
+    header_query: str,
+    headers: set[str],
+    ranked_headers: list[dict[str, Any]],
+    direct_includes: dict[str, list[str]],
+    direct_dependents: dict[str, list[str]],
+    header_trans_includes: dict[str, set[str]],
+    trans_cu_by_hdr: dict[str, set[str]],
+    trans_cpp_by_hdr: dict[str, set[str]],
+    tu_bfs_parents: dict[str, dict[str, str | None]],
+) -> dict[str, Any]:
+    resolved_h = _resolve_header_query(header_query, headers)
+    if resolved_h is None:
+        return {
+            "query": header_query,
+            "found": False,
+            "error": f"Header not found in src/ or tests/: {header_query}",
+        }
+
+    rev_visited = _collect_reachable_nodes(resolved_h, direct_dependents)
+    rev_cu = sorted(trans_cu_by_hdr[resolved_h])
+    rev_cpp = sorted(trans_cpp_by_hdr[resolved_h])
+    cu_chains = {
+        tu: _reconstruct_chain(tu_bfs_parents[tu], resolved_h)
+        for tu in rev_cu
+        if tu in tu_bfs_parents
+    }
+    cpp_chains = {
+        tu: _reconstruct_chain(tu_bfs_parents[tu], resolved_h)
+        for tu in rev_cpp[:15]
+        if tu in tu_bfs_parents
+    }
+
+    metrics = next(item for item in ranked_headers if item["header"] == resolved_h)
+    return {
+        "query": header_query,
+        "found": True,
+        **metrics,
+        "direct_includes": sorted(direct_includes[resolved_h]),
+        "transitive_includes": sorted(header_trans_includes[resolved_h]),
+        "direct_dependents": list(direct_dependents[resolved_h]),
+        "reverse_dependents": {
+            "cu_tus": rev_cu,
+            "cpp_tus": rev_cpp,
+            "headers": sorted(n for n in rev_visited if n in headers),
+            "all": sorted(rev_visited),
+        },
+        "sample_include_chains": {
+            "cu_tus": cu_chains,
+            "cpp_tus": cpp_chains,
+        },
+    }
+
+
+def analyze_include_fanout(
+    root: Path,
+    *,
+    top: int = 25,
+    header_query: str | None = None,
+    cuda_weight: int = DEFAULT_CUDA_WEIGHT,
+    include_tu_map: bool = False,
+) -> dict[str, Any]:
+    """Build local #include DAG across src/ and tests/, detect cycles, and rank header fan-out."""
+    root_resolved = root.resolve()
+    files_by_rel, headers, cuda_tus, cpp_tus = _discover_source_graph_files(root_resolved)
+    all_nodes, direct_includes, direct_dependents, unresolved_includes = _build_local_include_graph(
+        root_resolved, files_by_rel
+    )
+
+    sccs, scc_of = _tarjan_sccs(all_nodes, direct_includes)
+    cycles, cycle_nodes = _find_cycles_in_sccs(sccs, direct_includes)
+    include_depths = _compute_include_tree_depths(sccs, scc_of, direct_includes)
+    header_trans_includes = {h: _collect_reachable_nodes(h, direct_includes) for h in sorted(headers)}
+
+    (
+        trans_cu_by_hdr,
+        trans_cpp_by_hdr,
+        direct_cu_by_hdr,
+        direct_cpp_by_hdr,
+        min_tu_depth,
+        max_tu_depth,
+        tu_bfs_parents,
+    ) = _compute_tu_fanout(
+        cuda_tus, cpp_tus, headers, direct_includes, header_query is not None
+    )
 
     weight = max(1, int(cuda_weight))
     ranked_headers: list[dict[str, Any]] = []
@@ -600,11 +696,10 @@ def analyze_include_fanout(
         cpp_cnt = len(trans_cpp_by_hdr[h])
         d_cu = len(direct_cu_by_hdr[h])
         d_cpp = len(direct_cpp_by_hdr[h])
-        score = cu_cnt * weight + cpp_cnt
         ranked_headers.append(
             {
                 "header": h,
-                "weighted_score": score,
+                "weighted_score": cu_cnt * weight + cpp_cnt,
                 "cu_tu_count": cu_cnt,
                 "cpp_tu_count": cpp_cnt,
                 "total_tu_count": cu_cnt + cpp_cnt,
@@ -632,8 +727,6 @@ def analyze_include_fanout(
     )
 
     top_n = int(top)
-    shown_headers = ranked_headers[:top_n] if top_n > 0 else ranked_headers
-
     res: dict[str, Any] = {
         "root": str(root_resolved),
         "cuda_weight": weight,
@@ -644,7 +737,7 @@ def analyze_include_fanout(
         "cycles": cycles,
         "unresolved_local_include_count": len(unresolved_includes),
         "unresolved_local_includes": unresolved_includes[:25],
-        "top_headers": shown_headers,
+        "top_headers": ranked_headers[:top_n] if top_n > 0 else ranked_headers,
     }
 
     if include_tu_map:
@@ -653,61 +746,17 @@ def analyze_include_fanout(
         }
 
     if header_query is not None:
-        resolved_h = _resolve_header_query(header_query, headers)
-        if resolved_h is None:
-            res["header_detail"] = {
-                "query": header_query,
-                "found": False,
-                "error": f"Header not found in src/ or tests/: {header_query}",
-            }
-        else:
-            # Reverse BFS across direct_dependents to gather all transitive reverse dependents.
-            rev_visited: set[str] = set()
-            rq: deque[str] = deque(direct_dependents[resolved_h])
-            while rq:
-                cur = rq.popleft()
-                if cur in rev_visited or cur == resolved_h:
-                    continue
-                rev_visited.add(cur)
-                for parent in direct_dependents.get(cur, []):
-                    if parent not in rev_visited and parent != resolved_h:
-                        rq.append(parent)
-
-            rev_cu = sorted(trans_cu_by_hdr[resolved_h])
-            rev_cpp = sorted(trans_cpp_by_hdr[resolved_h])
-            rev_hdrs = sorted(n for n in rev_visited if n in headers)
-            rev_all = sorted(rev_visited)
-
-            cu_chains = {
-                tu: _reconstruct_chain(tu_bfs_parents[tu], resolved_h)
-                for tu in rev_cu
-                if tu in tu_bfs_parents
-            }
-            cpp_chains = {
-                tu: _reconstruct_chain(tu_bfs_parents[tu], resolved_h)
-                for tu in rev_cpp[:15]
-                if tu in tu_bfs_parents
-            }
-
-            metrics = next(item for item in ranked_headers if item["header"] == resolved_h)
-            res["header_detail"] = {
-                "query": header_query,
-                "found": True,
-                **metrics,
-                "direct_includes": sorted(direct_includes[resolved_h]),
-                "transitive_includes": sorted(header_trans_includes[resolved_h]),
-                "direct_dependents": list(direct_dependents[resolved_h]),
-                "reverse_dependents": {
-                    "cu_tus": rev_cu,
-                    "cpp_tus": rev_cpp,
-                    "headers": rev_hdrs,
-                    "all": rev_all,
-                },
-                "sample_include_chains": {
-                    "cu_tus": cu_chains,
-                    "cpp_tus": cpp_chains,
-                },
-            }
+        res["header_detail"] = _build_header_detail(
+            header_query,
+            headers,
+            ranked_headers,
+            direct_includes,
+            direct_dependents,
+            header_trans_includes,
+            trans_cu_by_hdr,
+            trans_cpp_by_hdr,
+            tu_bfs_parents,
+        )
 
     return res
 

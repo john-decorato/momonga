@@ -1565,21 +1565,10 @@ def _build_callee_hints_for_kernel(
     return flagged_loop, inline_hints, noinline_callees
 
 
-def analyze_blame(
-    *,
-    ptxas_text: str | None = None,
-    cuobjdump_texts: list[tuple[str, str]] | None = None,
-    root: Path = REPO_ROOT,
-    kernel_filter: str | None = None,
-    top: int = 20,
-    baseline_data: dict[str, Any] | None = None,
-    baseline_path: str | None = None,
-    log_path: str | None = None,
-    exe_paths: list[str] | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Run full register-pressure blame analysis. Returns (report_dict, full_baseline_dict)."""
-    src_index = scan_cuda_source_index(root)
-
+def _collect_and_merge_blame_records(
+    ptxas_text: str | None,
+    cuobjdump_texts: list[tuple[str, str]] | None,
+) -> tuple[dict[tuple[str, str], dict[str, Any]], set[str], set[str], list[str]]:
     ptxas_kernels: list[dict[str, Any]] = []
     ptxas_dev_fns: list[dict[str, Any]] = []
     cuobj_entries: list[dict[str, Any]] = []
@@ -1592,7 +1581,6 @@ def analyze_blame(
             ptxas_dev_fns.extend(pd)
             sources_used.append("ptxas_log")
         else:
-            # Allow passing saved cuobjdump output directly via --log
             fallback_cuobj = parse_cuobjdump_resource_usage(ptxas_text)
             if fallback_cuobj:
                 cuobj_entries.extend(fallback_cuobj)
@@ -1606,7 +1594,6 @@ def analyze_blame(
                 if "cuobjdump" not in sources_used:
                     sources_used.append("cuobjdump")
 
-    # Merge ptxas and cuobjdump records keyed by symbol (or normalized short name if arch differs).
     ptxas_entry_syms = {k["symbol"] for k in ptxas_kernels}
     ptxas_dev_syms = {d["symbol"] for d in ptxas_dev_fns}
 
@@ -1641,7 +1628,15 @@ def analyze_blame(
             merged[key] = dict(rec)
             by_sym_index[sym] = key
 
-    # Classify each merged entry as "kernel" vs "device_function".
+    return merged, ptxas_entry_syms, ptxas_dev_syms, sources_used
+
+
+def _classify_blame_records(
+    merged: dict[tuple[str, str], dict[str, Any]],
+    ptxas_entry_syms: set[str],
+    ptxas_dev_syms: set[str],
+    src_index: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     provisional_kinds: dict[tuple[str, str], str | None] = {}
     any_kernel_known = False
     for key, rec in merged.items():
@@ -1701,9 +1696,16 @@ def analyze_blame(
             rec.setdefault("called_by_kernels", [])
             all_dev_fns.append(rec)
 
-    dev_fn_by_base = {demangle_kernel_base(d["symbol"]): d for d in all_dev_fns}
+    return all_kernels, all_dev_fns
 
-    # Attach callee hints to zero-headroom, spilling, or explicitly targeted kernels.
+
+def _attach_kernel_blame_hints(
+    all_kernels: list[dict[str, Any]],
+    all_dev_fns: list[dict[str, Any]],
+    src_index: Any,
+    kernel_filter: str | None,
+) -> list[dict[str, Any]]:
+    dev_fn_by_base = {demangle_kernel_base(d["symbol"]): d for d in all_dev_fns}
     blame_summary: list[dict[str, Any]] = []
     for k in all_kernels:
         base = demangle_kernel_base(k["symbol"])
@@ -1712,14 +1714,9 @@ def analyze_blame(
             k_info, src_index, dev_fn_by_base
         )
         should_blame = bool(k["has_spills"] or k["zero_headroom"] or kernel_filter is not None)
-        if should_blame:
-            k["flagged_heavy_loop_callees"] = flagged_loop
-            k["callee_hints"] = inline_hints[:15]
-            k["noinline_callees"] = noinline_callees
-        else:
-            k["flagged_heavy_loop_callees"] = []
-            k["callee_hints"] = []
-            k["noinline_callees"] = noinline_callees
+        k["flagged_heavy_loop_callees"] = flagged_loop if should_blame else []
+        k["callee_hints"] = inline_hints[:15] if should_blame else []
+        k["noinline_callees"] = noinline_callees
 
         if k["has_spills"] or k["zero_headroom"]:
             reasons = []
@@ -1748,7 +1745,14 @@ def analyze_blame(
                     "abi_callees": k.get("abi_callees", []),
                 }
             )
+    return blame_summary
 
+
+def _sort_blame_results(
+    all_kernels: list[dict[str, Any]],
+    all_dev_fns: list[dict[str, Any]],
+    blame_summary: list[dict[str, Any]],
+) -> None:
     def kernel_sort_key(k: dict[str, Any]) -> tuple[Any, ...]:
         spill_total = int(k["spill_stores"]) + int(k["spill_loads"]) + int(k["local_bytes"])
         headroom = k.get("reg_headroom")
@@ -1764,12 +1768,7 @@ def analyze_blame(
 
     def dev_sort_key(d: dict[str, Any]) -> tuple[Any, ...]:
         spill_total = int(d["spill_stores"]) + int(d["spill_loads"]) + int(d["local_bytes"])
-        return (
-            -spill_total,
-            -int(d["stack_bytes"]),
-            -int(d["registers"]),
-            d["name"],
-        )
+        return (-spill_total, -int(d["stack_bytes"]), -int(d["registers"]), d["name"])
 
     all_kernels.sort(key=kernel_sort_key)
     all_dev_fns.sort(key=dev_sort_key)
@@ -1782,7 +1781,54 @@ def analyze_blame(
         )
     )
 
-    # Full untruncated baseline snapshot (before --kernel / --top slicing)
+
+def _filter_blame_results(
+    all_kernels: list[dict[str, Any]],
+    all_dev_fns: list[dict[str, Any]],
+    blame_summary: list[dict[str, Any]],
+    kernel_filter: str | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    if not kernel_filter:
+        return all_kernels, all_dev_fns, blame_summary
+    rx = re.compile(kernel_filter)
+    filtered_kernels = [
+        k for k in all_kernels if rx.search(k["kernel"]) or rx.search(k["symbol"])
+    ]
+    matched_abi = {c for k in filtered_kernels for c in k.get("abi_callees", [])}
+    filtered_dev_fns = [
+        d
+        for d in all_dev_fns
+        if rx.search(d["name"]) or rx.search(d["symbol"]) or d["name"] in matched_abi
+    ]
+    filtered_blame_summary = [b for b in blame_summary if rx.search(b["kernel"])]
+    return filtered_kernels, filtered_dev_fns, filtered_blame_summary
+
+
+def analyze_blame(
+    *,
+    ptxas_text: str | None = None,
+    cuobjdump_texts: list[tuple[str, str]] | None = None,
+    root: Path = REPO_ROOT,
+    kernel_filter: str | None = None,
+    top: int = 20,
+    baseline_data: dict[str, Any] | None = None,
+    baseline_path: str | None = None,
+    log_path: str | None = None,
+    exe_paths: list[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Run full register-pressure blame analysis. Returns (report_dict, full_baseline_dict)."""
+    src_index = scan_cuda_source_index(root)
+    merged, ptxas_entry_syms, ptxas_dev_syms, sources_used = _collect_and_merge_blame_records(
+        ptxas_text, cuobjdump_texts
+    )
+    all_kernels, all_dev_fns = _classify_blame_records(
+        merged, ptxas_entry_syms, ptxas_dev_syms, src_index
+    )
+    blame_summary = _attach_kernel_blame_hints(
+        all_kernels, all_dev_fns, src_index, kernel_filter
+    )
+    _sort_blame_results(all_kernels, all_dev_fns, blame_summary)
+
     full_baseline: dict[str, Any] = {
         "source": "+".join(sources_used) if sources_used else "none",
         "kernel_count": len(all_kernels),
@@ -1791,25 +1837,9 @@ def analyze_blame(
         "device_functions": all_dev_fns,
     }
 
-    filtered_kernels = all_kernels
-    filtered_dev_fns = all_dev_fns
-    filtered_blame_summary = blame_summary
-    if kernel_filter:
-        rx = re.compile(kernel_filter)
-        filtered_kernels = [
-            k for k in all_kernels if rx.search(k["kernel"]) or rx.search(k["symbol"])
-        ]
-        matched_abi = {
-            c for k in filtered_kernels for c in k.get("abi_callees", [])
-        }
-        filtered_dev_fns = [
-            d
-            for d in all_dev_fns
-            if rx.search(d["name"]) or rx.search(d["symbol"]) or d["name"] in matched_abi
-        ]
-        filtered_blame_summary = [
-            b for b in blame_summary if rx.search(b["kernel"])
-        ]
+    filtered_kernels, filtered_dev_fns, filtered_blame_summary = _filter_blame_results(
+        all_kernels, all_dev_fns, blame_summary, kernel_filter
+    )
 
     top_n = int(top)
     shown_kernels = filtered_kernels[:top_n] if top_n > 0 else filtered_kernels

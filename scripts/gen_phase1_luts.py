@@ -143,29 +143,287 @@ def build_abs_icdf(fn, n_bins: int = 64, steps: int = 8192) -> list[float]:
     return out
 
 
-def main() -> None:
-    root = Path(__file__).resolve().parent.parent
+_MULTISCATTER_BODY = """#if defined(__CUDACC__)
+static __device__ __constant__ float kGgxELutDevice[32][32] = PBRT_GGX_E_LUT_INIT;
+static __device__ __constant__ float kGgxEAvgLutDevice[32] = PBRT_GGX_EAVG_LUT_INIT;
+#endif
+inline constexpr float kGgxELutHost[32][32] = PBRT_GGX_E_LUT_INIT;
+inline constexpr float kGgxEAvgLutHost[32] = PBRT_GGX_EAVG_LUT_INIT;
 
-    # 1. GGX E and E_avg tables (32x32)
-    N = 32
-    e_table = [[0.0] * N for _ in range(N)]
-    e_avg = [0.0] * N
-    for ir in range(N):
-        r = ir / (N - 1)
-        for ic in range(N):
-            c = ic / (N - 1)
+#undef PBRT_GGX_E_LUT_INIT
+#undef PBRT_GGX_EAVG_LUT_INIT
+
+PBRT_HD float LookupGgxE(float cosTheta, float roughness) {
+    float fc = Clamp(cosTheta, 0.0f, 1.0f) * 31.0f;
+    float fr = Clamp(roughness, 0.0f, 1.0f) * 31.0f;
+    int ic0 = static_cast<int>(floorf(fc));
+    int ir0 = static_cast<int>(floorf(fr));
+    int ic1 = (ic0 < 31) ? (ic0 + 1) : 31;
+    int ir1 = (ir0 < 31) ? (ir0 + 1) : 31;
+    float tc = fc - static_cast<float>(ic0);
+    float tr = fr - static_cast<float>(ir0);
+#if defined(__CUDA_ARCH__)
+    float e00 = kGgxELutDevice[ir0][ic0];
+    float e10 = kGgxELutDevice[ir0][ic1];
+    float e01 = kGgxELutDevice[ir1][ic0];
+    float e11 = kGgxELutDevice[ir1][ic1];
+#else
+    float e00 = kGgxELutHost[ir0][ic0];
+    float e10 = kGgxELutHost[ir0][ic1];
+    float e01 = kGgxELutHost[ir1][ic0];
+    float e11 = kGgxELutHost[ir1][ic1];
+#endif
+    float e0 = e00 + (e10 - e00) * tc;
+    float e1 = e01 + (e11 - e01) * tc;
+    return e0 + (e1 - e0) * tr;
+}
+
+PBRT_HD float LookupGgxEAvg(float roughness) {
+    float fr = Clamp(roughness, 0.0f, 1.0f) * 31.0f;
+    int ir0 = static_cast<int>(floorf(fr));
+    int ir1 = (ir0 < 31) ? (ir0 + 1) : 31;
+    float tr = fr - static_cast<float>(ir0);
+#if defined(__CUDA_ARCH__)
+    float a0 = kGgxEAvgLutDevice[ir0];
+    float a1 = kGgxEAvgLutDevice[ir1];
+#else
+    float a0 = kGgxEAvgLutHost[ir0];
+    float a1 = kGgxEAvgLutHost[ir1];
+#endif
+    return a0 + (a1 - a0) * tr;
+}
+
+} // namespace pbrt
+"""
+
+_PIXEL_FILTER_HEADER = """#pragma once
+
+#include "core/math.cuh"
+
+#include <cstdint>
+
+namespace pbrt {
+
+enum class PixelFilterType : uint8_t {
+    kBox = 0,
+    kGaussian = 1,
+    kMitchell = 2,
+    kBlackmanHarris = 3,
+};
+
+struct FilterSample {
+    Vec2f offset;
+    float weight;
+};
+
+"""
+
+_PIXEL_FILTER_BODY = """#if defined(__CUDACC__)
+static __device__ __constant__ float kMitchellIcdfDevice[64] = PBRT_MITCHELL_ICDF_INIT;
+static __device__ __constant__ float kBlackmanHarrisIcdfDevice[64] = PBRT_BH_ICDF_INIT;
+#endif
+inline constexpr float kMitchellIcdfHost[64] = PBRT_MITCHELL_ICDF_INIT;
+inline constexpr float kBlackmanHarrisIcdfHost[64] = PBRT_BH_ICDF_INIT;
+
+#undef PBRT_MITCHELL_ICDF_INIT
+#undef PBRT_BH_ICDF_INIT
+
+// Giles (2010) single-precision erfinvf for host-side Gaussian filter sampling
+PBRT_HD float EvalErfInvf(float x) {
+#if defined(__CUDA_ARCH__)
+    return erfinvf(Clamp(x, -0.999999f, 0.999999f));
+#else
+    float cx = Clamp(x, -0.999999f, 0.999999f);
+    float w = -logf((1.0f - cx) * (1.0f + cx));
+    float p = 0.0f;
+    if (w < 5.0f) {
+        w = w - 2.5f;
+        p = 2.81022636e-08f;
+        p = 3.43273939e-07f + p * w;
+        p = -3.5233877e-06f + p * w;
+        p = -4.39150654e-06f + p * w;
+        p = 0.00021858087f + p * w;
+        p = -0.00125372503f + p * w;
+        p = -0.00417768164f + p * w;
+        p = 0.246640727f + p * w;
+        p = 1.50140941f + p * w;
+    } else {
+        w = sqrtf(w) - 3.0f;
+        p = -0.000200214257f;
+        p = 0.000100950558f + p * w;
+        p = 0.00134934322f + p * w;
+        p = -0.00367342844f + p * w;
+        p = 0.00573950773f + p * w;
+        p = -0.0076224613f + p * w;
+        p = 0.00943887047f + p * w;
+        p = 1.00167406f + p * w;
+        p = 2.83297682f + p * w;
+    }
+    return p * cx;
+#endif
+}
+
+PBRT_HD float EvalMitchell1D(float x, float radius, float B = 1.0f / 3.0f, float C = 1.0f / 3.0f) {
+    if (radius <= 0.0f) return 0.0f;
+    float ax = fabsf(2.0f * x / radius);
+    if (ax >= 2.0f) return 0.0f;
+    float k = 0.0f;
+    if (ax < 1.0f) {
+        k = ((12.0f - 9.0f * B - 6.0f * C) * ax * ax * ax +
+             (-18.0f + 12.0f * B + 6.0f * C) * ax * ax + (6.0f - 2.0f * B)) *
+            (1.0f / 6.0f);
+    } else {
+        k = ((-B - 6.0f * C) * ax * ax * ax + (6.0f * B + 30.0f * C) * ax * ax +
+             (-12.0f * B - 48.0f * C) * ax + (8.0f * B + 24.0f * C)) *
+            (1.0f / 6.0f);
+    }
+    // Mitchell-Netravali kernel integrates to 1 over [-2, 2], so integral_{-r}^{r} = 1
+    return k * (2.0f / radius);
+}
+
+PBRT_HD float EvalBlackmanHarris1D(float x, float radius) {
+    if (radius <= 0.0f || fabsf(x) >= radius) return 0.0f;
+    float t = 0.5f * (x / radius + 1.0f);
+    float w = 0.35875f - 0.48829f * cosf(2.0f * kPi * t) +
+              0.14128f * cosf(4.0f * kPi * t) - 0.01168f * cosf(6.0f * kPi * t);
+    return fmaxf(0.0f, w) / (2.0f * radius * 0.35875f);
+}
+
+PBRT_HD float EvalGaussian1D(float x, float radius, float sigma = 0.5f) {
+    if (radius <= 0.0f || fabsf(x) >= radius) return 0.0f;
+    float s = (sigma > 1e-4f) ? sigma : 0.5f;
+    float inv2s2 = 0.5f / (s * s);
+    float expR = expf(-radius * radius * inv2s2);
+    float num = fmaxf(0.0f, expf(-x * x * inv2s2) - expR);
+    constexpr float kSqrt2 = 1.41421356f;
+    constexpr float kSqrt2Pi = 2.50662827f;
+    float erfMax = erff(radius / (kSqrt2 * s));
+    float norm = fmaxf(1e-20f, kSqrt2Pi * s * erfMax - 2.0f * radius * expR);
+    return num / norm;
+}
+
+PBRT_HD float EvalPixelFilter(PixelFilterType type, const Vec2f& offset, float radius,
+                              float sigma = 0.5f, float B = 1.0f / 3.0f, float C = 1.0f / 3.0f) {
+    float effR = (radius > 0.0f) ? radius : 0.5f;
+    if (type == PixelFilterType::kBox) {
+        return (fabsf(offset.x) <= effR && fabsf(offset.y) <= effR)
+                   ? (1.0f / (4.0f * effR * effR))
+                   : 0.0f;
+    }
+    if (type == PixelFilterType::kGaussian) {
+        return EvalGaussian1D(offset.x, effR, sigma) * EvalGaussian1D(offset.y, effR, sigma);
+    }
+    if (type == PixelFilterType::kMitchell) {
+        return EvalMitchell1D(offset.x, effR, B, C) * EvalMitchell1D(offset.y, effR, B, C);
+    }
+    return EvalBlackmanHarris1D(offset.x, effR) * EvalBlackmanHarris1D(offset.y, effR);
+}
+
+PBRT_HD float LookupFilterIcdf(const float* table, float u) {
+    float fu = Clamp(u, 0.0f, 1.0f) * 63.0f;
+    int i0 = static_cast<int>(floorf(fu));
+    if (i0 >= 63) i0 = 62;
+    int i1 = i0 + 1;
+    float t = fu - static_cast<float>(i0);
+    return table[i0] + (table[i1] - table[i0]) * t;
+}
+
+PBRT_HD float LookupFilterIcdfWithPdf(const float* table, float radius, float u, float* outPdf) {
+    float fu = Clamp(u, 0.0f, 1.0f) * 63.0f;
+    int i0 = static_cast<int>(floorf(fu));
+    if (i0 >= 63) i0 = 62;
+    int i1 = i0 + 1;
+    float t = fu - static_cast<float>(i0);
+    float dx = fmaxf(1e-6f, table[i1] - table[i0]);
+    if (outPdf != nullptr) {
+        *outPdf = 1.0f / (63.0f * radius * dx);
+    }
+    return radius * (table[i0] + dx * t);
+}
+
+#if defined(__CUDA_ARCH__)
+__device__ __noinline__
+#else
+inline
+#endif
+    FilterSample
+    SamplePixelFilterWeighted(PixelFilterType type, float radius, float sigma, float B, float C,
+                              const Vec2f& u) {
+    if (type == PixelFilterType::kBox) {
+        float effR = (radius > 0.0f) ? radius : 0.5f;
+        return {{(2.0f * u.x - 1.0f) * effR, (2.0f * u.y - 1.0f) * effR}, 1.0f};
+    }
+    float effR = (radius > 0.0f) ? radius : 1.5f;
+    if (type == PixelFilterType::kGaussian) {
+        // Separable truncated Gaussian importance sampling + exact edge-zeroed filter weight
+        float s = (sigma > 1e-4f) ? sigma : 0.5f;
+        constexpr float kSqrt2 = 1.41421356f;
+        constexpr float kSqrt2Pi = 2.50662827f;
+        float erfMax = erff(effR / (kSqrt2 * s));
+        float sx = Clamp((2.0f * u.x - 1.0f) * erfMax, -0.999999f, 0.999999f);
+        float sy = Clamp((2.0f * u.y - 1.0f) * erfMax, -0.999999f, 0.999999f);
+        float ox = Clamp(kSqrt2 * s * EvalErfInvf(sx), -effR, effR);
+        float oy = Clamp(kSqrt2 * s * EvalErfInvf(sy), -effR, effR);
+        float inv2s2 = 0.5f / (s * s);
+        float expR = expf(-effR * effR * inv2s2);
+        float gaussInt = kSqrt2Pi * s * erfMax;
+        float norm = fmaxf(1e-20f, gaussInt - 2.0f * effR * expR);
+        float expX = expf(-ox * ox * inv2s2);
+        float expY = expf(-oy * oy * inv2s2);
+        float wx = (expX > expR && expX > 1e-30f) ? ((gaussInt / norm) * (1.0f - expR / expX)) : 0.0f;
+        float wy = (expY > expR && expY > 1e-30f) ? ((gaussInt / norm) * (1.0f - expR / expY)) : 0.0f;
+        return {{ox, oy}, wx * wy};
+    }
+#if defined(__CUDA_ARCH__)
+    const float* tbl = (type == PixelFilterType::kMitchell) ? kMitchellIcdfDevice
+                                                           : kBlackmanHarrisIcdfDevice;
+#else
+    const float* tbl = (type == PixelFilterType::kMitchell) ? kMitchellIcdfHost
+                                                           : kBlackmanHarrisIcdfHost;
+#endif
+    float pdfX = 1.0f;
+    float pdfY = 1.0f;
+    float ox = LookupFilterIcdfWithPdf(tbl, effR, u.x, &pdfX);
+    float oy = LookupFilterIcdfWithPdf(tbl, effR, u.y, &pdfY);
+    if (type == PixelFilterType::kMitchell) {
+        float wx = EvalMitchell1D(ox, effR, B, C) / fmaxf(1e-6f, pdfX);
+        float wy = EvalMitchell1D(oy, effR, B, C) / fmaxf(1e-6f, pdfY);
+        return {{ox, oy}, wx * wy};
+    }
+    float wx = EvalBlackmanHarris1D(ox, effR) / fmaxf(1e-6f, pdfX);
+    float wy = EvalBlackmanHarris1D(oy, effR) / fmaxf(1e-6f, pdfY);
+    return {{ox, oy}, wx * wy};
+}
+
+PBRT_HD Vec2f SamplePixelFilter(PixelFilterType type, float radius, const Vec2f& u) {
+    return SamplePixelFilterWeighted(type, radius, 0.5f, 1.0f / 3.0f, 1.0f / 3.0f, u).offset;
+}
+
+} // namespace pbrt
+"""
+
+
+def _compute_ggx_tables(grid_size: int = 32) -> tuple[list[list[float]], list[float]]:
+    e_table = [[0.0] * grid_size for _ in range(grid_size)]
+    e_avg = [0.0] * grid_size
+    for ir in range(grid_size):
+        r = ir / (grid_size - 1)
+        for ic in range(grid_size):
+            c = ic / (grid_size - 1)
             e_table[ir][ic] = compute_ggx_e(c, r, 2048)
-        # Trapezoidal integration of 2 * integral_0^1 E(mu, r) * mu dmu
         integral = 0.0
-        for ic in range(N - 1):
-            c0 = ic / (N - 1)
-            c1 = (ic + 1) / (N - 1)
-            f0 = e_table[ir][ic] * c0
-            f1 = e_table[ir][ic + 1] * c1
-            integral += 0.5 * (f0 + f1) * (c1 - c0)
+        for ic in range(grid_size - 1):
+            c0 = ic / (grid_size - 1)
+            c1 = (ic + 1) / (grid_size - 1)
+            integral += 0.5 * (e_table[ir][ic] * c0 + e_table[ir][ic + 1] * c1) * (c1 - c0)
         e_avg[ir] = min(1.0, max(0.0, 2.0 * integral))
+    return e_table, e_avg
 
-    lut_path = root / "src/materials/multiscatter_lut.cuh"
+
+def _write_multiscatter_lut(
+    lut_path: Path, e_table: list[list[float]], e_avg: list[float]
+) -> None:
+    n = len(e_avg)
     with lut_path.open("w", encoding="utf-8", newline="\n") as f:
         f.write("#pragma once\n\n")
         f.write('#include "core/math.cuh"\n\n')
@@ -173,258 +431,41 @@ def main() -> None:
         f.write("// Precomputed Kulla-Conty GGX directional albedo E(cosTheta, roughness)\n")
         f.write("// Indexed as [roughnessIdx][cosThetaIdx] for 32x32 uniform grid in [0, 1]^2\n")
         f.write("#define PBRT_GGX_E_LUT_INIT \\\n    { \\\n")
-        for ir in range(N):
-            vals = ", ".join(f"{e_table[ir][ic]:.6f}f" for ic in range(N))
-            comma = "," if ir + 1 < N else ""
+        for ir in range(n):
+            vals = ", ".join(f"{e_table[ir][ic]:.6f}f" for ic in range(n))
+            comma = "," if ir + 1 < n else ""
             f.write(f"        {{{vals}}}{comma} \\\n")
         f.write("    }\n\n")
         f.write("#define PBRT_GGX_EAVG_LUT_INIT \\\n    { ")
-        f.write(", ".join(f"{e_avg[ir]:.6f}f" for ir in range(N)))
+        f.write(", ".join(f"{e_avg[ir]:.6f}f" for ir in range(n)))
         f.write(" }\n\n")
-        f.write("#if defined(__CUDACC__)\n")
-        f.write("static __device__ __constant__ float kGgxELutDevice[32][32] = PBRT_GGX_E_LUT_INIT;\n")
-        f.write("static __device__ __constant__ float kGgxEAvgLutDevice[32] = PBRT_GGX_EAVG_LUT_INIT;\n")
-        f.write("#endif\n")
-        f.write("inline constexpr float kGgxELutHost[32][32] = PBRT_GGX_E_LUT_INIT;\n")
-        f.write("inline constexpr float kGgxEAvgLutHost[32] = PBRT_GGX_EAVG_LUT_INIT;\n\n")
-        f.write("#undef PBRT_GGX_E_LUT_INIT\n")
-        f.write("#undef PBRT_GGX_EAVG_LUT_INIT\n\n")
-        f.write("PBRT_HD float LookupGgxE(float cosTheta, float roughness) {\n")
-        f.write("    float fc = Clamp(cosTheta, 0.0f, 1.0f) * 31.0f;\n")
-        f.write("    float fr = Clamp(roughness, 0.0f, 1.0f) * 31.0f;\n")
-        f.write("    int ic0 = static_cast<int>(floorf(fc));\n")
-        f.write("    int ir0 = static_cast<int>(floorf(fr));\n")
-        f.write("    int ic1 = (ic0 < 31) ? (ic0 + 1) : 31;\n")
-        f.write("    int ir1 = (ir0 < 31) ? (ir0 + 1) : 31;\n")
-        f.write("    float tc = fc - static_cast<float>(ic0);\n")
-        f.write("    float tr = fr - static_cast<float>(ir0);\n")
-        f.write("#if defined(__CUDA_ARCH__)\n")
-        f.write("    float e00 = kGgxELutDevice[ir0][ic0];\n")
-        f.write("    float e10 = kGgxELutDevice[ir0][ic1];\n")
-        f.write("    float e01 = kGgxELutDevice[ir1][ic0];\n")
-        f.write("    float e11 = kGgxELutDevice[ir1][ic1];\n")
-        f.write("#else\n")
-        f.write("    float e00 = kGgxELutHost[ir0][ic0];\n")
-        f.write("    float e10 = kGgxELutHost[ir0][ic1];\n")
-        f.write("    float e01 = kGgxELutHost[ir1][ic0];\n")
-        f.write("    float e11 = kGgxELutHost[ir1][ic1];\n")
-        f.write("#endif\n")
-        f.write("    float e0 = e00 + (e10 - e00) * tc;\n")
-        f.write("    float e1 = e01 + (e11 - e01) * tc;\n")
-        f.write("    return e0 + (e1 - e0) * tr;\n")
-        f.write("}\n\n")
-        f.write("PBRT_HD float LookupGgxEAvg(float roughness) {\n")
-        f.write("    float fr = Clamp(roughness, 0.0f, 1.0f) * 31.0f;\n")
-        f.write("    int ir0 = static_cast<int>(floorf(fr));\n")
-        f.write("    int ir1 = (ir0 < 31) ? (ir0 + 1) : 31;\n")
-        f.write("    float tr = fr - static_cast<float>(ir0);\n")
-        f.write("#if defined(__CUDA_ARCH__)\n")
-        f.write("    float a0 = kGgxEAvgLutDevice[ir0];\n")
-        f.write("    float a1 = kGgxEAvgLutDevice[ir1];\n")
-        f.write("#else\n")
-        f.write("    float a0 = kGgxEAvgLutHost[ir0];\n")
-        f.write("    float a1 = kGgxEAvgLutHost[ir1];\n")
-        f.write("#endif\n")
-        f.write("    return a0 + (a1 - a0) * tr;\n")
-        f.write("}\n\n")
-        f.write("} // namespace pbrt\n")
+        f.write(_MULTISCATTER_BODY)
 
-    # 2. Pixel filter inverse CDFs (importance-sampling |k(x)| so Mitchell negative lobes are sampled)
-    mitchell_icdf = build_abs_icdf(mitchell_1d, 64)
-    bh_icdf = build_abs_icdf(blackman_harris_1d, 64)
-    pf_path = root / "src/sampling/pixel_filter.cuh"
+
+def _write_pixel_filter_header(
+    pf_path: Path, mitchell_icdf: list[float], bh_icdf: list[float]
+) -> None:
     with pf_path.open("w", encoding="utf-8", newline="\n") as f:
-        f.write("#pragma once\n\n")
-        f.write('#include "core/math.cuh"\n\n')
-        f.write("#include <cstdint>\n\n")
-        f.write("namespace pbrt {\n\n")
-        f.write("enum class PixelFilterType : uint8_t {\n")
-        f.write("    kBox = 0,\n")
-        f.write("    kGaussian = 1,\n")
-        f.write("    kMitchell = 2,\n")
-        f.write("    kBlackmanHarris = 3,\n")
-        f.write("};\n\n")
-        f.write("struct FilterSample {\n")
-        f.write("    Vec2f offset;\n")
-        f.write("    float weight;\n")
-        f.write("};\n\n")
+        f.write(_PIXEL_FILTER_HEADER)
         f.write("#define PBRT_MITCHELL_ICDF_INIT \\\n    { ")
         f.write(", ".join(f"{v:.6f}f" for v in mitchell_icdf))
         f.write(" }\n\n")
         f.write("#define PBRT_BH_ICDF_INIT \\\n    { ")
         f.write(", ".join(f"{v:.6f}f" for v in bh_icdf))
         f.write(" }\n\n")
-        f.write("#if defined(__CUDACC__)\n")
-        f.write("static __device__ __constant__ float kMitchellIcdfDevice[64] = PBRT_MITCHELL_ICDF_INIT;\n")
-        f.write("static __device__ __constant__ float kBlackmanHarrisIcdfDevice[64] = PBRT_BH_ICDF_INIT;\n")
-        f.write("#endif\n")
-        f.write("inline constexpr float kMitchellIcdfHost[64] = PBRT_MITCHELL_ICDF_INIT;\n")
-        f.write("inline constexpr float kBlackmanHarrisIcdfHost[64] = PBRT_BH_ICDF_INIT;\n\n")
-        f.write("#undef PBRT_MITCHELL_ICDF_INIT\n")
-        f.write("#undef PBRT_BH_ICDF_INIT\n\n")
-        f.write("// Giles (2010) single-precision erfinvf for host-side Gaussian filter sampling\n")
-        f.write("PBRT_HD float EvalErfInvf(float x) {\n")
-        f.write("#if defined(__CUDA_ARCH__)\n")
-        f.write("    return erfinvf(Clamp(x, -0.999999f, 0.999999f));\n")
-        f.write("#else\n")
-        f.write("    float cx = Clamp(x, -0.999999f, 0.999999f);\n")
-        f.write("    float w = -logf((1.0f - cx) * (1.0f + cx));\n")
-        f.write("    float p = 0.0f;\n")
-        f.write("    if (w < 5.0f) {\n")
-        f.write("        w = w - 2.5f;\n")
-        f.write("        p = 2.81022636e-08f;\n")
-        f.write("        p = 3.43273939e-07f + p * w;\n")
-        f.write("        p = -3.5233877e-06f + p * w;\n")
-        f.write("        p = -4.39150654e-06f + p * w;\n")
-        f.write("        p = 0.00021858087f + p * w;\n")
-        f.write("        p = -0.00125372503f + p * w;\n")
-        f.write("        p = -0.00417768164f + p * w;\n")
-        f.write("        p = 0.246640727f + p * w;\n")
-        f.write("        p = 1.50140941f + p * w;\n")
-        f.write("    } else {\n")
-        f.write("        w = sqrtf(w) - 3.0f;\n")
-        f.write("        p = -0.000200214257f;\n")
-        f.write("        p = 0.000100950558f + p * w;\n")
-        f.write("        p = 0.00134934322f + p * w;\n")
-        f.write("        p = -0.00367342844f + p * w;\n")
-        f.write("        p = 0.00573950773f + p * w;\n")
-        f.write("        p = -0.0076224613f + p * w;\n")
-        f.write("        p = 0.00943887047f + p * w;\n")
-        f.write("        p = 1.00167406f + p * w;\n")
-        f.write("        p = 2.83297682f + p * w;\n")
-        f.write("    }\n")
-        f.write("    return p * cx;\n")
-        f.write("#endif\n")
-        f.write("}\n\n")
-        f.write("PBRT_HD float EvalMitchell1D(float x, float radius, float B = 1.0f / 3.0f, float C = 1.0f / 3.0f) {\n")
-        f.write("    if (radius <= 0.0f) return 0.0f;\n")
-        f.write("    float ax = fabsf(2.0f * x / radius);\n")
-        f.write("    if (ax >= 2.0f) return 0.0f;\n")
-        f.write("    float k = 0.0f;\n")
-        f.write("    if (ax < 1.0f) {\n")
-        f.write("        k = ((12.0f - 9.0f * B - 6.0f * C) * ax * ax * ax +\n")
-        f.write("             (-18.0f + 12.0f * B + 6.0f * C) * ax * ax + (6.0f - 2.0f * B)) *\n")
-        f.write("            (1.0f / 6.0f);\n")
-        f.write("    } else {\n")
-        f.write("        k = ((-B - 6.0f * C) * ax * ax * ax + (6.0f * B + 30.0f * C) * ax * ax +\n")
-        f.write("             (-12.0f * B - 48.0f * C) * ax + (8.0f * B + 24.0f * C)) *\n")
-        f.write("            (1.0f / 6.0f);\n")
-        f.write("    }\n")
-        f.write("    // Mitchell-Netravali kernel integrates to 1 over [-2, 2], so integral_{-r}^{r} = 1\n")
-        f.write("    return k * (2.0f / radius);\n")
-        f.write("}\n\n")
-        f.write("PBRT_HD float EvalBlackmanHarris1D(float x, float radius) {\n")
-        f.write("    if (radius <= 0.0f || fabsf(x) >= radius) return 0.0f;\n")
-        f.write("    float t = 0.5f * (x / radius + 1.0f);\n")
-        f.write("    float w = 0.35875f - 0.48829f * cosf(2.0f * kPi * t) +\n")
-        f.write("              0.14128f * cosf(4.0f * kPi * t) - 0.01168f * cosf(6.0f * kPi * t);\n")
-        f.write("    return fmaxf(0.0f, w) / (2.0f * radius * 0.35875f);\n")
-        f.write("}\n\n")
-        f.write("PBRT_HD float EvalGaussian1D(float x, float radius, float sigma = 0.5f) {\n")
-        f.write("    if (radius <= 0.0f || fabsf(x) >= radius) return 0.0f;\n")
-        f.write("    float s = (sigma > 1e-4f) ? sigma : 0.5f;\n")
-        f.write("    float inv2s2 = 0.5f / (s * s);\n")
-        f.write("    float expR = expf(-radius * radius * inv2s2);\n")
-        f.write("    float num = fmaxf(0.0f, expf(-x * x * inv2s2) - expR);\n")
-        f.write("    constexpr float kSqrt2 = 1.41421356f;\n")
-        f.write("    constexpr float kSqrt2Pi = 2.50662827f;\n")
-        f.write("    float erfMax = erff(radius / (kSqrt2 * s));\n")
-        f.write("    float norm = fmaxf(1e-20f, kSqrt2Pi * s * erfMax - 2.0f * radius * expR);\n")
-        f.write("    return num / norm;\n")
-        f.write("}\n\n")
-        f.write("PBRT_HD float EvalPixelFilter(PixelFilterType type, const Vec2f& offset, float radius,\n")
-        f.write("                              float sigma = 0.5f, float B = 1.0f / 3.0f, float C = 1.0f / 3.0f) {\n")
-        f.write("    float effR = (radius > 0.0f) ? radius : 0.5f;\n")
-        f.write("    if (type == PixelFilterType::kBox) {\n")
-        f.write("        return (fabsf(offset.x) <= effR && fabsf(offset.y) <= effR)\n")
-        f.write("                   ? (1.0f / (4.0f * effR * effR))\n")
-        f.write("                   : 0.0f;\n")
-        f.write("    }\n")
-        f.write("    if (type == PixelFilterType::kGaussian) {\n")
-        f.write("        return EvalGaussian1D(offset.x, effR, sigma) * EvalGaussian1D(offset.y, effR, sigma);\n")
-        f.write("    }\n")
-        f.write("    if (type == PixelFilterType::kMitchell) {\n")
-        f.write("        return EvalMitchell1D(offset.x, effR, B, C) * EvalMitchell1D(offset.y, effR, B, C);\n")
-        f.write("    }\n")
-        f.write("    return EvalBlackmanHarris1D(offset.x, effR) * EvalBlackmanHarris1D(offset.y, effR);\n")
-        f.write("}\n\n")
-        f.write("PBRT_HD float LookupFilterIcdf(const float* table, float u) {\n")
-        f.write("    float fu = Clamp(u, 0.0f, 1.0f) * 63.0f;\n")
-        f.write("    int i0 = static_cast<int>(floorf(fu));\n")
-        f.write("    if (i0 >= 63) i0 = 62;\n")
-        f.write("    int i1 = i0 + 1;\n")
-        f.write("    float t = fu - static_cast<float>(i0);\n")
-        f.write("    return table[i0] + (table[i1] - table[i0]) * t;\n")
-        f.write("}\n\n")
-        f.write("PBRT_HD float LookupFilterIcdfWithPdf(const float* table, float radius, float u, float* outPdf) {\n")
-        f.write("    float fu = Clamp(u, 0.0f, 1.0f) * 63.0f;\n")
-        f.write("    int i0 = static_cast<int>(floorf(fu));\n")
-        f.write("    if (i0 >= 63) i0 = 62;\n")
-        f.write("    int i1 = i0 + 1;\n")
-        f.write("    float t = fu - static_cast<float>(i0);\n")
-        f.write("    float dx = fmaxf(1e-6f, table[i1] - table[i0]);\n")
-        f.write("    if (outPdf != nullptr) {\n")
-        f.write("        *outPdf = 1.0f / (63.0f * radius * dx);\n")
-        f.write("    }\n")
-        f.write("    return radius * (table[i0] + dx * t);\n")
-        f.write("}\n\n")
-        f.write("#if defined(__CUDA_ARCH__)\n")
-        f.write("__device__ __noinline__\n")
-        f.write("#else\n")
-        f.write("inline\n")
-        f.write("#endif\n")
-        f.write("    FilterSample\n")
-        f.write("    SamplePixelFilterWeighted(PixelFilterType type, float radius, float sigma, float B, float C,\n")
-        f.write("                              const Vec2f& u) {\n")
-        f.write("    if (type == PixelFilterType::kBox) {\n")
-        f.write("        float effR = (radius > 0.0f) ? radius : 0.5f;\n")
-        f.write("        return {{(2.0f * u.x - 1.0f) * effR, (2.0f * u.y - 1.0f) * effR}, 1.0f};\n")
-        f.write("    }\n")
-        f.write("    float effR = (radius > 0.0f) ? radius : 1.5f;\n")
-        f.write("    if (type == PixelFilterType::kGaussian) {\n")
-        f.write("        // Separable truncated Gaussian importance sampling + exact edge-zeroed filter weight\n")
-        f.write("        float s = (sigma > 1e-4f) ? sigma : 0.5f;\n")
-        f.write("        constexpr float kSqrt2 = 1.41421356f;\n")
-        f.write("        constexpr float kSqrt2Pi = 2.50662827f;\n")
-        f.write("        float erfMax = erff(effR / (kSqrt2 * s));\n")
-        f.write("        float sx = Clamp((2.0f * u.x - 1.0f) * erfMax, -0.999999f, 0.999999f);\n")
-        f.write("        float sy = Clamp((2.0f * u.y - 1.0f) * erfMax, -0.999999f, 0.999999f);\n")
-        f.write("        float ox = Clamp(kSqrt2 * s * EvalErfInvf(sx), -effR, effR);\n")
-        f.write("        float oy = Clamp(kSqrt2 * s * EvalErfInvf(sy), -effR, effR);\n")
-        f.write("        float inv2s2 = 0.5f / (s * s);\n")
-        f.write("        float expR = expf(-effR * effR * inv2s2);\n")
-        f.write("        float gaussInt = kSqrt2Pi * s * erfMax;\n")
-        f.write("        float norm = fmaxf(1e-20f, gaussInt - 2.0f * effR * expR);\n")
-        f.write("        float expX = expf(-ox * ox * inv2s2);\n")
-        f.write("        float expY = expf(-oy * oy * inv2s2);\n")
-        f.write("        float wx = (expX > expR && expX > 1e-30f) ? ((gaussInt / norm) * (1.0f - expR / expX)) : 0.0f;\n")
-        f.write("        float wy = (expY > expR && expY > 1e-30f) ? ((gaussInt / norm) * (1.0f - expR / expY)) : 0.0f;\n")
-        f.write("        return {{ox, oy}, wx * wy};\n")
-        f.write("    }\n")
-        f.write("#if defined(__CUDA_ARCH__)\n")
-        f.write("    const float* tbl = (type == PixelFilterType::kMitchell) ? kMitchellIcdfDevice\n")
-        f.write("                                                           : kBlackmanHarrisIcdfDevice;\n")
-        f.write("#else\n")
-        f.write("    const float* tbl = (type == PixelFilterType::kMitchell) ? kMitchellIcdfHost\n")
-        f.write("                                                           : kBlackmanHarrisIcdfHost;\n")
-        f.write("#endif\n")
-        f.write("    float pdfX = 1.0f;\n")
-        f.write("    float pdfY = 1.0f;\n")
-        f.write("    float ox = LookupFilterIcdfWithPdf(tbl, effR, u.x, &pdfX);\n")
-        f.write("    float oy = LookupFilterIcdfWithPdf(tbl, effR, u.y, &pdfY);\n")
-        f.write("    if (type == PixelFilterType::kMitchell) {\n")
-        f.write("        float wx = EvalMitchell1D(ox, effR, B, C) / fmaxf(1e-6f, pdfX);\n")
-        f.write("        float wy = EvalMitchell1D(oy, effR, B, C) / fmaxf(1e-6f, pdfY);\n")
-        f.write("        return {{ox, oy}, wx * wy};\n")
-        f.write("    }\n")
-        f.write("    float wx = EvalBlackmanHarris1D(ox, effR) / fmaxf(1e-6f, pdfX);\n")
-        f.write("    float wy = EvalBlackmanHarris1D(oy, effR) / fmaxf(1e-6f, pdfY);\n")
-        f.write("    return {{ox, oy}, wx * wy};\n")
-        f.write("}\n\n")
-        f.write("PBRT_HD Vec2f SamplePixelFilter(PixelFilterType type, float radius, const Vec2f& u) {\n")
-        f.write("    return SamplePixelFilterWeighted(type, radius, 0.5f, 1.0f / 3.0f, 1.0f / 3.0f, u).offset;\n")
-        f.write("}\n\n")
-        f.write("} // namespace pbrt\n")
+        f.write(_PIXEL_FILTER_BODY)
+
+
+def main() -> None:
+    root = Path(__file__).resolve().parent.parent
+    e_table, e_avg = _compute_ggx_tables(32)
+    lut_path = root / "src/materials/multiscatter_lut.cuh"
+    _write_multiscatter_lut(lut_path, e_table, e_avg)
+
+    mitchell_icdf = build_abs_icdf(mitchell_1d, 64)
+    bh_icdf = build_abs_icdf(blackman_harris_1d, 64)
+    pf_path = root / "src/sampling/pixel_filter.cuh"
+    _write_pixel_filter_header(pf_path, mitchell_icdf, bh_icdf)
 
     print(f"Generated {lut_path} and {pf_path}")
     print(f"E(1.0, 0.8)={e_table[25][31]:.4f}, E_avg(0.8)={e_avg[25]:.4f}")

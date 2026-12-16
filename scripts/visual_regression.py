@@ -1323,6 +1323,192 @@ def cmd_list(args: argparse.Namespace) -> int:
     return 0
 
 
+def _emit_error(message: str, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps({"ok": False, "error": message}, indent=2))
+    else:
+        print(f"Error: {message}", file=sys.stderr)
+    return 1
+
+
+def _run_inspector_stats(path: Path, *, layer: str | None = None) -> dict[str, Any]:
+    rc, stats = _run_json_subprocess(build_inspector_stats_command(path, layer=layer))
+    if rc != 0 and "error" not in stats:
+        stats["error"] = f"exit {rc}"
+    return stats
+
+
+def _run_inspector_diff(a_png: Path, b_png: Path, heatmap_out: Path, gain: float) -> dict[str, Any]:
+    rc, diff_res = _run_json_subprocess(
+        build_inspector_diff_command(a_png, b_png, heatmap_out=heatmap_out, gain=gain)
+    )
+    if rc != 0 and "error" not in diff_res:
+        diff_res["error"] = f"exit {rc}"
+    return diff_res
+
+
+def _emit_parity_dry_run(
+    pairs: list[dict[str, Any]],
+    args: argparse.Namespace,
+    manifest_path: Path,
+    exe: Path,
+    out_dir: Path,
+    default_gain: float,
+    use_exr: bool,
+) -> int:
+    plan: list[dict[str, Any]] = []
+    for p in pairs:
+        name = p["name"]
+        gain = float(args.gain) if args.gain is not None else float(p.get("heatmap_gain", default_gain))
+        a_png = out_dir / "renders" / f"{name}_a.png"
+        b_png = out_dir / "renders" / f"{name}_b.png"
+        a_exr = (out_dir / "renders" / f"{name}_a.exr") if use_exr else None
+        b_exr = (out_dir / "renders" / f"{name}_b.exr") if use_exr else None
+        hmap = out_dir / "diffs" / f"{name}_diff.png"
+        plan.append(
+            {
+                "name": name,
+                "a_label": p.get("a_label", "A"),
+                "b_label": p.get("b_label", "B"),
+                "render_a_cmd": build_render_command(
+                    exe, p, p["a_args"], a_png, out_exr=a_exr, spp_override=args.spp_override
+                ),
+                "render_b_cmd": build_render_command(
+                    exe, p, p["b_args"], b_png, out_exr=b_exr, spp_override=args.spp_override
+                ),
+                "stats_a_cmd": build_inspector_stats_command(a_png),
+                "stats_b_cmd": build_inspector_stats_command(b_png),
+                "stats_a_exr_cmd": build_inspector_stats_command(a_exr, layer="beauty") if a_exr else None,
+                "stats_b_exr_cmd": build_inspector_stats_command(b_exr, layer="beauty") if b_exr else None,
+                "diff_cmd": build_inspector_diff_command(a_png, b_png, heatmap_out=hmap, gain=gain),
+                "thresholds": p["thresholds"],
+            }
+        )
+    dry_payload = {
+        "mode": "parity",
+        "dry_run": True,
+        "manifest": _display_path(manifest_path),
+        "exe": str(exe),
+        "out_dir": _display_path(out_dir),
+        "contact_sheet": _display_path(out_dir / "parity_contact_sheet.png"),
+        "report_json": _display_path(out_dir / "parity_report.json"),
+        "case_count": len(plan),
+        "cases": plan,
+    }
+    if args.json:
+        print(json.dumps(dry_payload, indent=2))
+    else:
+        print(f"[DRY-RUN] parity ({len(plan)} pair(s)) -> {_display_path(out_dir)}")
+        for item in plan:
+            print(f"  * {item['name']} ({item['a_label']} vs {item['b_label']})")
+            print(f"      A: {' '.join(item['render_a_cmd'])}")
+            print(f"      B: {' '.join(item['render_b_cmd'])}")
+            print(f"      diff: {' '.join(item['diff_cmd'])}")
+    return 0
+
+
+def _evaluate_parity_pair(
+    p: dict[str, Any],
+    args: argparse.Namespace,
+    exe: Path,
+    out_dir: Path,
+    default_gain: float,
+    all_black_lum: float,
+    use_exr: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    name = p["name"]
+    a_label = p.get("a_label", "A")
+    b_label = p.get("b_label", "B")
+    gain = float(args.gain) if args.gain is not None else float(p.get("heatmap_gain", default_gain))
+    a_png = out_dir / "renders" / f"{name}_a.png"
+    b_png = out_dir / "renders" / f"{name}_b.png"
+    a_exr = (out_dir / "renders" / f"{name}_a.exr") if use_exr else None
+    b_exr = (out_dir / "renders" / f"{name}_b.exr") if use_exr else None
+    hmap = out_dir / "diffs" / f"{name}_diff.png"
+
+    run_a = _run_momonga_render(
+        build_render_command(exe, p, p["a_args"], a_png, out_exr=a_exr, spp_override=args.spp_override)
+    )
+    run_b = _run_momonga_render(
+        build_render_command(exe, p, p["b_args"], b_png, out_exr=b_exr, spp_override=args.spp_override)
+    )
+
+    failures: list[str] = []
+    for label, run_res, png_path in ((a_label, run_a, a_png), (b_label, run_b, b_png)):
+        if run_res["exit_code"] != 0:
+            failures.append(f"{label} render failed (exit {run_res['exit_code']}): {run_res['stderr'][:300]}")
+        elif not png_path.exists():
+            failures.append(f"{label} did not produce PNG output: {png_path}")
+
+    stats_a = stats_b = exr_stats_a = exr_stats_b = diff_res = None
+    eval_res: dict[str, Any] = {"passed": False, "failures": [], "metrics": {}}
+    if not failures:
+        stats_a = _run_inspector_stats(a_png)
+        stats_b = _run_inspector_stats(b_png)
+        if a_exr is not None and a_exr.exists():
+            exr_stats_a = _run_inspector_stats(a_exr, layer="beauty")
+        if b_exr is not None and b_exr.exists():
+            exr_stats_b = _run_inspector_stats(b_exr, layer="beauty")
+        diff_res = _run_inspector_diff(a_png, b_png, hmap, gain)
+        eval_res = evaluate_diff_thresholds(
+            diff_res,
+            p["thresholds"],
+            stats_a=stats_a,
+            stats_b=stats_b,
+            exr_stats_a=exr_stats_a,
+            exr_stats_b=exr_stats_b,
+            label_a=a_label,
+            label_b=b_label,
+            all_black_max_lum=all_black_lum,
+        )
+        failures.extend(eval_res["failures"])
+
+    passed = len(failures) == 0
+    metrics = eval_res.get("metrics", {})
+    th = p["thresholds"]
+    status_tag = "PASS" if passed else "FAIL"
+    summary_line = (
+        f"[{status_tag}] {name} ({a_label} vs {b_label}) | "
+        f"RMSE={_fmt_metric(metrics.get('rmse'), '.5f')}(<={th['max_rmse']}) "
+        f"PSNR={_fmt_metric(metrics.get('psnr_db'), '.2f')}dB(>={th['min_psnr']}) "
+        f"SSIM={_fmt_metric(metrics.get('ssim'), '.5f')}(>={th['min_ssim']}) "
+        f"|Bias|={_fmt_metric(metrics.get('max_abs_mean_bias'), '.5f')}(<={th['max_abs_mean_bias']})"
+    )
+    sheet_row = {
+        "name": name,
+        "passed": passed,
+        "heatmap_path": hmap if hmap.exists() else None,
+        "ref_path": a_png if a_png.exists() else None,
+        "test_path": b_png if b_png.exists() else None,
+        "summary_line": summary_line,
+    }
+    result = {
+        "name": name,
+        "passed": passed,
+        "a_label": a_label,
+        "b_label": b_label,
+        "spp": int(args.spp_override) if args.spp_override is not None else int(p["spp"]),
+        "thresholds": th,
+        "metrics": metrics,
+        "failures": failures,
+        "artifacts": {
+            "a_png": _display_path(a_png),
+            "b_png": _display_path(b_png),
+            "a_exr": _display_path(a_exr) if a_exr and a_exr.exists() else None,
+            "b_exr": _display_path(b_exr) if b_exr and b_exr.exists() else None,
+            "heatmap_png": _display_path(hmap) if hmap.exists() else None,
+        },
+        "stats_a": stats_a,
+        "stats_b": stats_b,
+        "exr_stats_a": exr_stats_a,
+        "exr_stats_b": exr_stats_b,
+        "diff": diff_res,
+        "render_a": {k: v for k, v in run_a.items() if k not in ("stdout", "stderr")},
+        "render_b": {k: v for k, v in run_b.items() if k not in ("stdout", "stderr")},
+    }
+    return result, sheet_row
+
+
 def cmd_parity(args: argparse.Namespace) -> int:
     manifest_path = _resolve_path(args.manifest)
     manifest = load_manifest(manifest_path, validate_flags=False)
@@ -1336,200 +1522,24 @@ def cmd_parity(args: argparse.Namespace) -> int:
     use_exr = not bool(args.no_exr)
 
     if args.dry_run:
-        plan: list[dict[str, Any]] = []
-        for p in pairs:
-            name = p["name"]
-            gain = float(args.gain) if args.gain is not None else float(p.get("heatmap_gain", default_gain))
-            a_png = out_dir / "renders" / f"{name}_a.png"
-            b_png = out_dir / "renders" / f"{name}_b.png"
-            a_exr = (out_dir / "renders" / f"{name}_a.exr") if use_exr else None
-            b_exr = (out_dir / "renders" / f"{name}_b.exr") if use_exr else None
-            hmap = out_dir / "diffs" / f"{name}_diff.png"
-            plan.append(
-                {
-                    "name": name,
-                    "a_label": p.get("a_label", "A"),
-                    "b_label": p.get("b_label", "B"),
-                    "render_a_cmd": build_render_command(
-                        exe, p, p["a_args"], a_png, out_exr=a_exr, spp_override=args.spp_override
-                    ),
-                    "render_b_cmd": build_render_command(
-                        exe, p, p["b_args"], b_png, out_exr=b_exr, spp_override=args.spp_override
-                    ),
-                    "stats_a_cmd": build_inspector_stats_command(a_png),
-                    "stats_b_cmd": build_inspector_stats_command(b_png),
-                    "stats_a_exr_cmd": build_inspector_stats_command(a_exr, layer="beauty") if a_exr else None,
-                    "stats_b_exr_cmd": build_inspector_stats_command(b_exr, layer="beauty") if b_exr else None,
-                    "diff_cmd": build_inspector_diff_command(a_png, b_png, heatmap_out=hmap, gain=gain),
-                    "thresholds": p["thresholds"],
-                }
-            )
-        dry_payload = {
-            "mode": "parity",
-            "dry_run": True,
-            "manifest": _display_path(manifest_path),
-            "exe": str(exe),
-            "out_dir": _display_path(out_dir),
-            "contact_sheet": _display_path(out_dir / "parity_contact_sheet.png"),
-            "report_json": _display_path(out_dir / "parity_report.json"),
-            "case_count": len(plan),
-            "cases": plan,
-        }
-        if args.json:
-            print(json.dumps(dry_payload, indent=2))
-        else:
-            print(f"[DRY-RUN] parity ({len(plan)} pair(s)) -> {_display_path(out_dir)}")
-            for item in plan:
-                print(f"  * {item['name']} ({item['a_label']} vs {item['b_label']})")
-                print(f"      A: {' '.join(item['render_a_cmd'])}")
-                print(f"      B: {' '.join(item['render_b_cmd'])}")
-                print(f"      diff: {' '.join(item['diff_cmd'])}")
-        return 0
-
+        return _emit_parity_dry_run(pairs, args, manifest_path, exe, out_dir, default_gain, use_exr)
     if not exe.exists():
-        err_obj = {"ok": False, "error": f"Renderer binary not found: {exe}"}
-        if args.json:
-            print(json.dumps(err_obj, indent=2))
-        else:
-            print(f"Error: {err_obj['error']}", file=sys.stderr)
-        return 1
+        return _emit_error(f"Renderer binary not found: {exe}", args.json)
 
     (out_dir / "renders").mkdir(parents=True, exist_ok=True)
     (out_dir / "diffs").mkdir(parents=True, exist_ok=True)
 
     results: list[dict[str, Any]] = []
     sheet_rows: list[dict[str, Any]] = []
-
     for p in pairs:
-        name = p["name"]
-        a_label = p.get("a_label", "A")
-        b_label = p.get("b_label", "B")
-        gain = float(args.gain) if args.gain is not None else float(p.get("heatmap_gain", default_gain))
-        a_png = out_dir / "renders" / f"{name}_a.png"
-        b_png = out_dir / "renders" / f"{name}_b.png"
-        a_exr = (out_dir / "renders" / f"{name}_a.exr") if use_exr else None
-        b_exr = (out_dir / "renders" / f"{name}_b.exr") if use_exr else None
-        hmap = out_dir / "diffs" / f"{name}_diff.png"
-
-        cmd_a = build_render_command(
-            exe, p, p["a_args"], a_png, out_exr=a_exr, spp_override=args.spp_override
-        )
-        cmd_b = build_render_command(
-            exe, p, p["b_args"], b_png, out_exr=b_exr, spp_override=args.spp_override
-        )
-
-        run_a = _run_momonga_render(cmd_a)
-        run_b = _run_momonga_render(cmd_b)
-
-        failures: list[str] = []
-        if run_a["exit_code"] != 0:
-            failures.append(f"{a_label} render failed (exit {run_a['exit_code']}): {run_a['stderr'][:300]}")
-        elif not a_png.exists():
-            failures.append(f"{a_label} did not produce PNG output: {a_png}")
-
-        if run_b["exit_code"] != 0:
-            failures.append(f"{b_label} render failed (exit {run_b['exit_code']}): {run_b['stderr'][:300]}")
-        elif not b_png.exists():
-            failures.append(f"{b_label} did not produce PNG output: {b_png}")
-
-        stats_a = stats_b = exr_stats_a = exr_stats_b = diff_res = None
-        eval_res: dict[str, Any] = {"passed": False, "failures": [], "metrics": {}}
-
-        if not failures:
-            rc_sa, stats_a = _run_json_subprocess(build_inspector_stats_command(a_png))
-            if rc_sa != 0 and "error" not in stats_a:
-                stats_a["error"] = f"exit {rc_sa}"
-            rc_sb, stats_b = _run_json_subprocess(build_inspector_stats_command(b_png))
-            if rc_sb != 0 and "error" not in stats_b:
-                stats_b["error"] = f"exit {rc_sb}"
-
-            if a_exr is not None and a_exr.exists():
-                rc_ea, exr_stats_a = _run_json_subprocess(
-                    build_inspector_stats_command(a_exr, layer="beauty")
-                )
-                if rc_ea != 0 and "error" not in exr_stats_a:
-                    exr_stats_a["error"] = f"exit {rc_ea}"
-            if b_exr is not None and b_exr.exists():
-                rc_eb, exr_stats_b = _run_json_subprocess(
-                    build_inspector_stats_command(b_exr, layer="beauty")
-                )
-                if rc_eb != 0 and "error" not in exr_stats_b:
-                    exr_stats_b["error"] = f"exit {rc_eb}"
-
-            rc_d, diff_res = _run_json_subprocess(
-                build_inspector_diff_command(a_png, b_png, heatmap_out=hmap, gain=gain)
-            )
-            if rc_d != 0 and "error" not in diff_res:
-                diff_res["error"] = f"exit {rc_d}"
-
-            eval_res = evaluate_diff_thresholds(
-                diff_res,
-                p["thresholds"],
-                stats_a=stats_a,
-                stats_b=stats_b,
-                exr_stats_a=exr_stats_a,
-                exr_stats_b=exr_stats_b,
-                label_a=a_label,
-                label_b=b_label,
-                all_black_max_lum=all_black_lum,
-            )
-            failures.extend(eval_res["failures"])
-
-        passed = len(failures) == 0
-        metrics = eval_res.get("metrics", {})
-        th = p["thresholds"]
-        status_tag = "PASS" if passed else "FAIL"
-        summary_line = (
-            f"[{status_tag}] {name} ({a_label} vs {b_label}) | "
-            f"RMSE={_fmt_metric(metrics.get('rmse'), '.5f')}(<={th['max_rmse']}) "
-            f"PSNR={_fmt_metric(metrics.get('psnr_db'), '.2f')}dB(>={th['min_psnr']}) "
-            f"SSIM={_fmt_metric(metrics.get('ssim'), '.5f')}(>={th['min_ssim']}) "
-            f"|Bias|={_fmt_metric(metrics.get('max_abs_mean_bias'), '.5f')}(<={th['max_abs_mean_bias']})"
-        )
-        sheet_rows.append(
-            {
-                "name": name,
-                "passed": passed,
-                "heatmap_path": hmap if hmap.exists() else None,
-                "ref_path": a_png if a_png.exists() else None,
-                "test_path": b_png if b_png.exists() else None,
-                "summary_line": summary_line,
-            }
-        )
-        results.append(
-            {
-                "name": name,
-                "passed": passed,
-                "a_label": a_label,
-                "b_label": b_label,
-                "spp": int(args.spp_override) if args.spp_override is not None else int(p["spp"]),
-                "thresholds": th,
-                "metrics": metrics,
-                "failures": failures,
-                "artifacts": {
-                    "a_png": _display_path(a_png),
-                    "b_png": _display_path(b_png),
-                    "a_exr": _display_path(a_exr) if a_exr and a_exr.exists() else None,
-                    "b_exr": _display_path(b_exr) if b_exr and b_exr.exists() else None,
-                    "heatmap_png": _display_path(hmap) if hmap.exists() else None,
-                },
-                "stats_a": stats_a,
-                "stats_b": stats_b,
-                "exr_stats_a": exr_stats_a,
-                "exr_stats_b": exr_stats_b,
-                "diff": diff_res,
-                "render_a": {k: v for k, v in run_a.items() if k not in ("stdout", "stderr")},
-                "render_b": {k: v for k, v in run_b.items() if k not in ("stdout", "stderr")},
-            }
-        )
+        res, row = _evaluate_parity_pair(p, args, exe, out_dir, default_gain, all_black_lum, use_exr)
+        results.append(res)
+        sheet_rows.append(row)
 
     sheet_path = out_dir / "parity_contact_sheet.png"
     sheet_info = build_diff_contact_sheet(
-        sheet_rows,
-        sheet_path,
-        title="Momonga Parity Regression Matrix",
+        sheet_rows, sheet_path, title="Momonga Parity Regression Matrix"
     )
-
     passed_count = sum(1 for r in results if r["passed"])
     failed_count = len(results) - passed_count
     report = {
@@ -1540,15 +1550,8 @@ def cmd_parity(args: argparse.Namespace) -> int:
         "manifest": _display_path(manifest_path),
         "exe": str(exe),
         "out_dir": _display_path(out_dir),
-        "summary": {
-            "total": len(results),
-            "passed": passed_count,
-            "failed": failed_count,
-        },
-        "contact_sheet": {
-            **sheet_info,
-            "out_png": _display_path(sheet_path),
-        },
+        "summary": {"total": len(results), "passed": passed_count, "failed": failed_count},
+        "contact_sheet": {**sheet_info, "out_png": _display_path(sheet_path)},
         "results": results,
     }
     report_path = out_dir / "parity_report.json"
@@ -1591,6 +1594,160 @@ def _resolve_baseline_out_dir(out_dir_arg: str | None, tag_arg: str | None) -> P
     return DEFAULT_BASELINES_DIR / tag
 
 
+def _emit_baseline_dry_run(
+    scenes: list[dict[str, Any]],
+    args: argparse.Namespace,
+    manifest_path: Path,
+    exe: Path,
+    out_dir: Path,
+    default_trials: int,
+    use_exr: bool,
+) -> int:
+    plan: list[dict[str, Any]] = []
+    for s in scenes:
+        name = s["name"]
+        png_path = out_dir / "renders" / f"{name}.png"
+        exr_path = (out_dir / "renders" / f"{name}.exr") if use_exr else None
+        trials = int(args.bench_trials) if args.bench_trials is not None else int(s.get("bench_trials", default_trials))
+        bench_json = (out_dir / "bench" / f"{name}_bench.json") if args.with_bench else None
+        plan.append(
+            {
+                "name": name,
+                "render_cmd": build_render_command(
+                    exe, s, s.get("extra_args", []), png_path, out_exr=exr_path, spp_override=args.spp_override
+                ),
+                "stats_cmd": build_inspector_stats_command(png_path),
+                "stats_exr_cmd": build_inspector_stats_command(exr_path, layer="beauty") if exr_path else None,
+                "bench_cmd": (
+                    build_profiler_bench_command(
+                        exe, s, trials, save_baseline=bench_json, spp_override=args.spp_override
+                    )
+                    if bench_json is not None
+                    else None
+                ),
+            }
+        )
+    dry_payload = {
+        "mode": "baseline",
+        "dry_run": True,
+        "manifest": _display_path(manifest_path),
+        "exe": str(exe),
+        "out_dir": _display_path(out_dir),
+        "with_bench": bool(args.with_bench),
+        "baseline_json": _display_path(out_dir / "baseline.json"),
+        "contact_sheet": _display_path(out_dir / "baseline_contact_sheet.png"),
+        "case_count": len(plan),
+        "cases": plan,
+    }
+    if args.json:
+        print(json.dumps(dry_payload, indent=2))
+    else:
+        print(f"[DRY-RUN] baseline ({len(plan)} scene(s), with_bench={bool(args.with_bench)}) -> {_display_path(out_dir)}")
+        for item in plan:
+            print(f"  * {item['name']}")
+            print(f"      render: {' '.join(item['render_cmd'])}")
+            if item["bench_cmd"]:
+                print(f"      bench:  {' '.join(item['bench_cmd'])}")
+    return 0
+
+
+def _capture_baseline_scene(
+    s: dict[str, Any],
+    args: argparse.Namespace,
+    exe: Path,
+    out_dir: Path,
+    default_trials: int,
+    all_black_lum: float,
+    use_exr: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    name = s["name"]
+    png_path = out_dir / "renders" / f"{name}.png"
+    exr_path = (out_dir / "renders" / f"{name}.exr") if use_exr else None
+    run_res = _run_momonga_render(
+        build_render_command(
+            exe, s, s.get("extra_args", []), png_path, out_exr=exr_path, spp_override=args.spp_override
+        )
+    )
+
+    failures: list[str] = []
+    if run_res["exit_code"] != 0:
+        failures.append(f"render failed (exit {run_res['exit_code']}): {run_res['stderr'][:300]}")
+    elif not png_path.exists():
+        failures.append(f"missing PNG output: {png_path}")
+
+    stats_png = stats_exr = bench_res = None
+    bench_rel: str | None = None
+    allow_nan = bool(s["thresholds"].get("allow_nan", False))
+    allow_black = bool(s["thresholds"].get("allow_black", False))
+
+    if not failures:
+        stats_png = _run_inspector_stats(png_path)
+        failures.extend(
+            evaluate_render_stats(
+                stats_png, label=name, allow_nan=allow_nan, allow_black=allow_black, all_black_max_lum=all_black_lum
+            )
+        )
+        if exr_path is not None and exr_path.exists():
+            stats_exr = _run_inspector_stats(exr_path, layer="beauty")
+            failures.extend(
+                evaluate_render_stats(
+                    stats_exr,
+                    label=f"{name} (EXR)",
+                    allow_nan=allow_nan,
+                    allow_black=allow_black,
+                    all_black_max_lum=all_black_lum,
+                )
+            )
+
+    if args.with_bench and not failures:
+        trials = int(args.bench_trials) if args.bench_trials is not None else int(s.get("bench_trials", default_trials))
+        bench_json_path = out_dir / "bench" / f"{name}_bench.json"
+        rc_b, bench_res = _run_json_subprocess(
+            build_profiler_bench_command(
+                exe, s, trials, save_baseline=bench_json_path, spp_override=args.spp_override
+            )
+        )
+        if rc_b != 0 or not bench_res.get("parsed"):
+            failures.append(f"benchmark failed: {bench_res.get('error', 'unparsed output')}")
+        else:
+            bench_rel = f"bench/{name}_bench.json"
+
+    ok = len(failures) == 0
+    lum_mean = (stats_png.get("luminance") or {}).get("mean") if isinstance(stats_png, dict) else None
+    mrays_txt = (
+        f" {bench_res['mrays_per_sec']:.1f}Mr/s"
+        if isinstance(bench_res, dict) and _is_number(bench_res.get("mrays_per_sec"))
+        else ""
+    )
+    eff_spp = int(args.spp_override) if args.spp_override is not None else int(s["spp"])
+    sheet_row = {
+        "name": name,
+        "passed": ok,
+        "image_path": png_path if png_path.exists() else None,
+        "summary_line": f"[{'OK' if ok else 'FAIL'}] {name} {s['width']}x{s['height']}@{eff_spp} lum={_fmt_metric(lum_mean, '.3f')}{mrays_txt}",
+    }
+    rec = {
+        "name": name,
+        "passed": ok,
+        "scene": s.get("scene"),
+        "file": s.get("file"),
+        "width": int(s["width"]),
+        "height": int(s["height"]),
+        "spp": eff_spp,
+        "extra_args": list(s.get("extra_args", [])),
+        "image_rel": f"renders/{name}.png",
+        "exr_rel": f"renders/{name}.exr" if exr_path and exr_path.exists() else None,
+        "bench_rel": bench_rel,
+        "stats": stats_png,
+        "exr_stats": stats_exr,
+        "telemetry": run_res["telemetry"],
+        "wall_ms": run_res["wall_ms"],
+        "bench": bench_res,
+        "failures": failures,
+    }
+    return rec, sheet_row
+
+
 def cmd_baseline(args: argparse.Namespace) -> int:
     manifest_path = _resolve_path(args.manifest)
     manifest = load_manifest(manifest_path, validate_flags=False)
@@ -1604,64 +1761,9 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     use_exr = not bool(args.no_exr)
 
     if args.dry_run:
-        plan: list[dict[str, Any]] = []
-        for s in scenes:
-            name = s["name"]
-            png_path = out_dir / "renders" / f"{name}.png"
-            exr_path = (out_dir / "renders" / f"{name}.exr") if use_exr else None
-            trials = int(args.bench_trials) if args.bench_trials is not None else int(s.get("bench_trials", default_trials))
-            bench_json = (out_dir / "bench" / f"{name}_bench.json") if args.with_bench else None
-            plan.append(
-                {
-                    "name": name,
-                    "render_cmd": build_render_command(
-                        exe, s, s.get("extra_args", []), png_path, out_exr=exr_path, spp_override=args.spp_override
-                    ),
-                    "stats_cmd": build_inspector_stats_command(png_path),
-                    "stats_exr_cmd": build_inspector_stats_command(exr_path, layer="beauty") if exr_path else None,
-                    "bench_cmd": (
-                        build_profiler_bench_command(
-                            exe,
-                            s,
-                            trials,
-                            save_baseline=bench_json,
-                            spp_override=args.spp_override,
-                        )
-                        if bench_json is not None
-                        else None
-                    ),
-                }
-            )
-        dry_payload = {
-            "mode": "baseline",
-            "dry_run": True,
-            "manifest": _display_path(manifest_path),
-            "exe": str(exe),
-            "out_dir": _display_path(out_dir),
-            "with_bench": bool(args.with_bench),
-            "baseline_json": _display_path(out_dir / "baseline.json"),
-            "contact_sheet": _display_path(out_dir / "baseline_contact_sheet.png"),
-            "case_count": len(plan),
-            "cases": plan,
-        }
-        if args.json:
-            print(json.dumps(dry_payload, indent=2))
-        else:
-            print(f"[DRY-RUN] baseline ({len(plan)} scene(s), with_bench={bool(args.with_bench)}) -> {_display_path(out_dir)}")
-            for item in plan:
-                print(f"  * {item['name']}")
-                print(f"      render: {' '.join(item['render_cmd'])}")
-                if item["bench_cmd"]:
-                    print(f"      bench:  {' '.join(item['bench_cmd'])}")
-        return 0
-
+        return _emit_baseline_dry_run(scenes, args, manifest_path, exe, out_dir, default_trials, use_exr)
     if not exe.exists():
-        err_obj = {"ok": False, "error": f"Renderer binary not found: {exe}"}
-        if args.json:
-            print(json.dumps(err_obj, indent=2))
-        else:
-            print(f"Error: {err_obj['error']}", file=sys.stderr)
-        return 1
+        return _emit_error(f"Renderer binary not found: {exe}", args.json)
 
     (out_dir / "renders").mkdir(parents=True, exist_ok=True)
     if args.with_bench:
@@ -1670,118 +1772,17 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     captured: dict[str, dict[str, Any]] = {}
     sheet_rows: list[dict[str, Any]] = []
     any_failed = False
-
     for s in scenes:
-        name = s["name"]
-        png_path = out_dir / "renders" / f"{name}.png"
-        exr_path = (out_dir / "renders" / f"{name}.exr") if use_exr else None
-        cmd = build_render_command(
-            exe, s, s.get("extra_args", []), png_path, out_exr=exr_path, spp_override=args.spp_override
-        )
-        run_res = _run_momonga_render(cmd)
-
-        failures: list[str] = []
-        if run_res["exit_code"] != 0:
-            failures.append(f"render failed (exit {run_res['exit_code']}): {run_res['stderr'][:300]}")
-        elif not png_path.exists():
-            failures.append(f"missing PNG output: {png_path}")
-
-        stats_png = stats_exr = bench_res = None
-        bench_rel: str | None = None
-        allow_nan = bool(s["thresholds"].get("allow_nan", False))
-        allow_black = bool(s["thresholds"].get("allow_black", False))
-
-        if not failures:
-            rc_st, stats_png = _run_json_subprocess(build_inspector_stats_command(png_path))
-            if rc_st != 0 and "error" not in stats_png:
-                stats_png["error"] = f"exit {rc_st}"
-            failures.extend(
-                evaluate_render_stats(
-                    stats_png,
-                    label=name,
-                    allow_nan=allow_nan,
-                    allow_black=allow_black,
-                    all_black_max_lum=all_black_lum,
-                )
-            )
-            if exr_path is not None and exr_path.exists():
-                rc_ex, stats_exr = _run_json_subprocess(
-                    build_inspector_stats_command(exr_path, layer="beauty")
-                )
-                if rc_ex != 0 and "error" not in stats_exr:
-                    stats_exr["error"] = f"exit {rc_ex}"
-                failures.extend(
-                    evaluate_render_stats(
-                        stats_exr,
-                        label=f"{name} (EXR)",
-                        allow_nan=allow_nan,
-                        allow_black=allow_black,
-                        all_black_max_lum=all_black_lum,
-                    )
-                )
-
-        if args.with_bench and not failures:
-            trials = int(args.bench_trials) if args.bench_trials is not None else int(s.get("bench_trials", default_trials))
-            bench_json_path = out_dir / "bench" / f"{name}_bench.json"
-            b_cmd = build_profiler_bench_command(
-                exe,
-                s,
-                trials,
-                save_baseline=bench_json_path,
-                spp_override=args.spp_override,
-            )
-            rc_b, bench_res = _run_json_subprocess(b_cmd)
-            if rc_b != 0 or not bench_res.get("parsed"):
-                failures.append(f"benchmark failed: {bench_res.get('error', 'unparsed output')}")
-            else:
-                bench_rel = f"bench/{name}_bench.json"
-
-        ok = len(failures) == 0
-        if not ok:
+        rec, row = _capture_baseline_scene(s, args, exe, out_dir, default_trials, all_black_lum, use_exr)
+        captured[s["name"]] = rec
+        sheet_rows.append(row)
+        if not rec["passed"]:
             any_failed = True
-
-        lum_mean = (stats_png.get("luminance") or {}).get("mean") if isinstance(stats_png, dict) else None
-        mrays_txt = (
-            f" {bench_res['mrays_per_sec']:.1f}Mr/s"
-            if isinstance(bench_res, dict) and _is_number(bench_res.get("mrays_per_sec"))
-            else ""
-        )
-        eff_spp = int(args.spp_override) if args.spp_override is not None else int(s["spp"])
-        sheet_rows.append(
-            {
-                "name": name,
-                "passed": ok,
-                "image_path": png_path if png_path.exists() else None,
-                "summary_line": f"[{'OK' if ok else 'FAIL'}] {name} {s['width']}x{s['height']}@{eff_spp} lum={_fmt_metric(lum_mean, '.3f')}{mrays_txt}",
-            }
-        )
-        captured[name] = {
-            "name": name,
-            "passed": ok,
-            "scene": s.get("scene"),
-            "file": s.get("file"),
-            "width": int(s["width"]),
-            "height": int(s["height"]),
-            "spp": eff_spp,
-            "extra_args": list(s.get("extra_args", [])),
-            "image_rel": f"renders/{name}.png",
-            "exr_rel": f"renders/{name}.exr" if exr_path and exr_path.exists() else None,
-            "bench_rel": bench_rel,
-            "stats": stats_png,
-            "exr_stats": stats_exr,
-            "telemetry": run_res["telemetry"],
-            "wall_ms": run_res["wall_ms"],
-            "bench": bench_res,
-            "failures": failures,
-        }
 
     sheet_path = out_dir / "baseline_contact_sheet.png"
     sheet_info = build_baseline_contact_sheet(
-        sheet_rows,
-        sheet_path,
-        title=f"Momonga Golden Baseline ({out_dir.name})",
+        sheet_rows, sheet_path, title=f"Momonga Golden Baseline ({out_dir.name})"
     )
-
     baseline_doc = {
         "ok": not any_failed,
         "schema_version": 1,
@@ -1796,10 +1797,7 @@ def cmd_baseline(args: argparse.Namespace) -> int:
             "passed": sum(1 for v in captured.values() if v["passed"]),
             "failed": sum(1 for v in captured.values() if not v["passed"]),
         },
-        "contact_sheet": {
-            **sheet_info,
-            "out_png": _display_path(sheet_path),
-        },
+        "contact_sheet": {**sheet_info, "out_png": _display_path(sheet_path)},
         "scenes": captured,
     }
     baseline_json = out_dir / "baseline.json"
@@ -1824,207 +1822,171 @@ def cmd_baseline(args: argparse.Namespace) -> int:
     return 0 if baseline_doc["ok"] else 1
 
 
-def cmd_compare(args: argparse.Namespace) -> int:
-    manifest_path = _resolve_path(args.manifest)
-    manifest = load_manifest(manifest_path, validate_flags=False)
-    defaults = manifest.get("defaults", {})
-    default_gain = float(defaults.get("heatmap_gain", 4.0))
-    default_trials = int(defaults.get("bench_trials", 3))
-    default_max_reg = float(defaults.get("max_perf_regression_pct", 8.0))
-    all_black_lum = float(defaults.get("all_black_max_luminance", 1e-6))
-
-    scenes = select_cases(manifest.get("golden_scenes", []), args.case)
-    baseline_dir = _resolve_path(args.baseline)
-    out_dir = _resolve_path(args.out_dir)
-    exe = _resolve_path(args.exe)
-    use_exr = not bool(args.no_exr)
-
-    baseline_meta_path = baseline_dir / "baseline.json"
-    baseline_doc: dict[str, Any] | None = None
-    if baseline_meta_path.exists():
-        baseline_doc = json.loads(baseline_meta_path.read_text(encoding="utf-8-sig"))
-
-    if args.dry_run:
-        plan: list[dict[str, Any]] = []
-        base_scenes = (baseline_doc or {}).get("scenes", {})
-        for s in scenes:
-            name = s["name"]
-            gain = float(args.gain) if args.gain is not None else float(s.get("heatmap_gain", default_gain))
-            base_rec = base_scenes.get(name, {})
-            base_png = baseline_dir / base_rec.get("image_rel", f"renders/{name}.png")
-            base_bench = baseline_dir / (base_rec.get("bench_rel") or f"bench/{name}_bench.json")
-            cur_png = out_dir / "renders" / f"{name}.png"
-            cur_exr = (out_dir / "renders" / f"{name}.exr") if use_exr else None
-            hmap = out_dir / "diffs" / f"{name}_diff.png"
-            trials = int(args.bench_trials) if args.bench_trials is not None else int(s.get("bench_trials", default_trials))
-            max_reg = float(s.get("max_perf_regression_pct", default_max_reg))
-            cur_bench_out = (out_dir / "bench" / f"{name}_bench.json") if args.with_bench else None
-
-            plan.append(
-                {
-                    "name": name,
-                    "baseline_png": str(base_png),
-                    "baseline_png_exists": base_png.exists(),
-                    "render_cmd": build_render_command(
-                        exe, s, s.get("extra_args", []), cur_png, out_exr=cur_exr, spp_override=args.spp_override
-                    ),
-                    "stats_cmd": build_inspector_stats_command(cur_png),
-                    "stats_exr_cmd": build_inspector_stats_command(cur_exr, layer="beauty") if cur_exr else None,
-                    "diff_cmd": build_inspector_diff_command(base_png, cur_png, heatmap_out=hmap, gain=gain),
-                    "bench_cmd": (
-                        build_profiler_bench_command(
-                            exe,
-                            s,
-                            trials,
-                            compare_baseline=base_bench,
-                            max_regression_pct=max_reg,
-                            out_json=cur_bench_out,
-                            spp_override=args.spp_override,
-                        )
-                        if cur_bench_out is not None
-                        else None
-                    ),
-                    "thresholds": s["thresholds"],
-                    "max_perf_regression_pct": max_reg if args.with_bench else None,
-                }
-            )
-        dry_payload = {
-            "mode": "compare",
-            "dry_run": True,
-            "manifest": _display_path(manifest_path),
-            "exe": str(exe),
-            "baseline_dir": _display_path(baseline_dir),
-            "baseline_exists": baseline_meta_path.exists(),
-            "out_dir": _display_path(out_dir),
-            "with_bench": bool(args.with_bench),
-            "contact_sheet": _display_path(out_dir / "compare_contact_sheet.png"),
-            "report_json": _display_path(out_dir / "compare_report.json"),
-            "case_count": len(plan),
-            "cases": plan,
-        }
-        if args.json:
-            print(json.dumps(dry_payload, indent=2))
-        else:
-            print(
-                f"[DRY-RUN] compare ({len(plan)} scene(s), with_bench={bool(args.with_bench)}) "
-                f"vs {_display_path(baseline_dir)} -> {_display_path(out_dir)}"
-            )
-            if not baseline_meta_path.exists():
-                print(f"  (note: baseline metadata not yet present at {_display_path(baseline_meta_path)})")
-            for item in plan:
-                print(f"  * {item['name']}")
-                print(f"      render: {' '.join(item['render_cmd'])}")
-                print(f"      diff:   {' '.join(item['diff_cmd'])}")
-                if item["bench_cmd"]:
-                    print(f"      bench:  {' '.join(item['bench_cmd'])}")
-        return 0
-
-    if not exe.exists():
-        err_obj = {"ok": False, "error": f"Renderer binary not found: {exe}"}
-        if args.json:
-            print(json.dumps(err_obj, indent=2))
-        else:
-            print(f"Error: {err_obj['error']}", file=sys.stderr)
-        return 1
-
-    if not baseline_dir.exists():
-        err_obj = {"ok": False, "error": f"Baseline directory not found: {baseline_dir}"}
-        if args.json:
-            print(json.dumps(err_obj, indent=2))
-        else:
-            print(f"Error: {err_obj['error']}", file=sys.stderr)
-        return 1
-
-    (out_dir / "renders").mkdir(parents=True, exist_ok=True)
-    (out_dir / "diffs").mkdir(parents=True, exist_ok=True)
-    if args.with_bench:
-        (out_dir / "bench").mkdir(parents=True, exist_ok=True)
-
+def _emit_compare_dry_run(
+    scenes: list[dict[str, Any]],
+    args: argparse.Namespace,
+    manifest_path: Path,
+    exe: Path,
+    baseline_dir: Path,
+    baseline_meta_path: Path,
+    baseline_doc: dict[str, Any] | None,
+    out_dir: Path,
+    default_gain: float,
+    default_trials: int,
+    default_max_reg: float,
+    use_exr: bool,
+) -> int:
+    plan: list[dict[str, Any]] = []
     base_scenes = (baseline_doc or {}).get("scenes", {})
-    results: list[dict[str, Any]] = []
-
     for s in scenes:
         name = s["name"]
         gain = float(args.gain) if args.gain is not None else float(s.get("heatmap_gain", default_gain))
         base_rec = base_scenes.get(name, {})
         base_png = baseline_dir / base_rec.get("image_rel", f"renders/{name}.png")
+        base_bench = baseline_dir / (base_rec.get("bench_rel") or f"bench/{name}_bench.json")
         cur_png = out_dir / "renders" / f"{name}.png"
         cur_exr = (out_dir / "renders" / f"{name}.exr") if use_exr else None
         hmap = out_dir / "diffs" / f"{name}_diff.png"
+        trials = int(args.bench_trials) if args.bench_trials is not None else int(s.get("bench_trials", default_trials))
+        max_reg = float(s.get("max_perf_regression_pct", default_max_reg))
+        cur_bench_out = (out_dir / "bench" / f"{name}_bench.json") if args.with_bench else None
 
-        failures: list[str] = []
-        run_res: dict[str, Any] = {"command": [], "exit_code": None, "wall_ms": 0.0, "telemetry": {}}
-        if not base_png.exists():
-            failures.append(f"baseline render missing: {base_png}")
-        else:
-            cmd = build_render_command(
+        plan.append(
+            {
+                "name": name,
+                "baseline_png": str(base_png),
+                "baseline_png_exists": base_png.exists(),
+                "render_cmd": build_render_command(
+                    exe, s, s.get("extra_args", []), cur_png, out_exr=cur_exr, spp_override=args.spp_override
+                ),
+                "stats_cmd": build_inspector_stats_command(cur_png),
+                "stats_exr_cmd": build_inspector_stats_command(cur_exr, layer="beauty") if cur_exr else None,
+                "diff_cmd": build_inspector_diff_command(base_png, cur_png, heatmap_out=hmap, gain=gain),
+                "bench_cmd": (
+                    build_profiler_bench_command(
+                        exe,
+                        s,
+                        trials,
+                        compare_baseline=base_bench,
+                        max_regression_pct=max_reg,
+                        out_json=cur_bench_out,
+                        spp_override=args.spp_override,
+                    )
+                    if cur_bench_out is not None
+                    else None
+                ),
+                "thresholds": s["thresholds"],
+                "max_perf_regression_pct": max_reg if args.with_bench else None,
+            }
+        )
+    dry_payload = {
+        "mode": "compare",
+        "dry_run": True,
+        "manifest": _display_path(manifest_path),
+        "exe": str(exe),
+        "baseline_dir": _display_path(baseline_dir),
+        "baseline_exists": baseline_meta_path.exists(),
+        "out_dir": _display_path(out_dir),
+        "with_bench": bool(args.with_bench),
+        "contact_sheet": _display_path(out_dir / "compare_contact_sheet.png"),
+        "report_json": _display_path(out_dir / "compare_report.json"),
+        "case_count": len(plan),
+        "cases": plan,
+    }
+    if args.json:
+        print(json.dumps(dry_payload, indent=2))
+    else:
+        print(
+            f"[DRY-RUN] compare ({len(plan)} scene(s), with_bench={bool(args.with_bench)}) "
+            f"vs {_display_path(baseline_dir)} -> {_display_path(out_dir)}"
+        )
+        if not baseline_meta_path.exists():
+            print(f"  (note: baseline metadata not yet present at {_display_path(baseline_meta_path)})")
+        for item in plan:
+            print(f"  * {item['name']}")
+            print(f"      render: {' '.join(item['render_cmd'])}")
+            print(f"      diff:   {' '.join(item['diff_cmd'])}")
+            if item["bench_cmd"]:
+                print(f"      bench:  {' '.join(item['bench_cmd'])}")
+    return 0
+
+
+def _evaluate_compare_scene(
+    s: dict[str, Any],
+    args: argparse.Namespace,
+    exe: Path,
+    baseline_dir: Path,
+    base_rec: dict[str, Any],
+    out_dir: Path,
+    default_gain: float,
+    default_trials: int,
+    default_max_reg: float,
+    all_black_lum: float,
+    use_exr: bool,
+) -> dict[str, Any]:
+    name = s["name"]
+    gain = float(args.gain) if args.gain is not None else float(s.get("heatmap_gain", default_gain))
+    base_png = baseline_dir / base_rec.get("image_rel", f"renders/{name}.png")
+    cur_png = out_dir / "renders" / f"{name}.png"
+    cur_exr = (out_dir / "renders" / f"{name}.exr") if use_exr else None
+    hmap = out_dir / "diffs" / f"{name}_diff.png"
+
+    failures: list[str] = []
+    run_res: dict[str, Any] = {"command": [], "exit_code": None, "wall_ms": 0.0, "telemetry": {}}
+    if not base_png.exists():
+        failures.append(f"baseline render missing: {base_png}")
+    else:
+        run_res = _run_momonga_render(
+            build_render_command(
                 exe, s, s.get("extra_args", []), cur_png, out_exr=cur_exr, spp_override=args.spp_override
             )
-            run_res = _run_momonga_render(cmd)
-            if run_res["exit_code"] != 0:
-                failures.append(
-                    f"current render failed (exit {run_res['exit_code']}): {run_res['stderr'][:300]}"
-                )
-            elif not cur_png.exists():
-                failures.append(f"current render did not produce PNG output: {cur_png}")
+        )
+        if run_res["exit_code"] != 0:
+            failures.append(f"current render failed (exit {run_res['exit_code']}): {run_res['stderr'][:300]}")
+        elif not cur_png.exists():
+            failures.append(f"current render did not produce PNG output: {cur_png}")
 
-        stats_base = stats_cur = exr_stats_cur = diff_res = None
-        eval_res: dict[str, Any] = {"passed": False, "failures": [], "metrics": {}}
+    stats_base = stats_cur = exr_stats_cur = diff_res = None
+    eval_res: dict[str, Any] = {"passed": False, "failures": [], "metrics": {}}
+    if not failures:
+        stats_base = _run_inspector_stats(base_png)
+        stats_cur = _run_inspector_stats(cur_png)
+        if cur_exr is not None and cur_exr.exists():
+            exr_stats_cur = _run_inspector_stats(cur_exr, layer="beauty")
+        diff_res = _run_inspector_diff(base_png, cur_png, hmap, gain)
+        eval_res = evaluate_diff_thresholds(
+            diff_res,
+            s["thresholds"],
+            stats_a=stats_base,
+            stats_b=stats_cur,
+            exr_stats_b=exr_stats_cur,
+            label_a="baseline",
+            label_b="current",
+            all_black_max_lum=all_black_lum,
+        )
+        failures.extend(eval_res["failures"])
 
-        if not failures:
-            rc_sb, stats_base = _run_json_subprocess(build_inspector_stats_command(base_png))
-            if rc_sb != 0 and "error" not in stats_base:
-                stats_base["error"] = f"exit {rc_sb}"
-            rc_sc, stats_cur = _run_json_subprocess(build_inspector_stats_command(cur_png))
-            if rc_sc != 0 and "error" not in stats_cur:
-                stats_cur["error"] = f"exit {rc_sc}"
-
-            if cur_exr is not None and cur_exr.exists():
-                rc_ec, exr_stats_cur = _run_json_subprocess(
-                    build_inspector_stats_command(cur_exr, layer="beauty")
-                )
-                if rc_ec != 0 and "error" not in exr_stats_cur:
-                    exr_stats_cur["error"] = f"exit {rc_ec}"
-
-            rc_d, diff_res = _run_json_subprocess(
-                build_inspector_diff_command(base_png, cur_png, heatmap_out=hmap, gain=gain)
-            )
-            if rc_d != 0 and "error" not in diff_res:
-                diff_res["error"] = f"exit {rc_d}"
-
-            eval_res = evaluate_diff_thresholds(
-                diff_res,
-                s["thresholds"],
-                stats_a=stats_base,
-                stats_b=stats_cur,
-                exr_stats_b=exr_stats_cur,
-                label_a="baseline",
-                label_b="current",
-                all_black_max_lum=all_black_lum,
-            )
-            failures.extend(eval_res["failures"])
-
-        perf_eval: dict[str, Any] | None = None
-        cur_bench_res: dict[str, Any] | None = None
-        if args.with_bench:
-            trials = int(args.bench_trials) if args.bench_trials is not None else int(s.get("bench_trials", default_trials))
-            max_reg = float(s.get("max_perf_regression_pct", default_max_reg))
-            base_bench_rel = base_rec.get("bench_rel") or f"bench/{name}_bench.json"
-            base_bench_path = baseline_dir / base_bench_rel
-            if not base_bench_path.exists():
-                perf_eval = {
-                    "passed": False,
-                    "failures": [
-                        f"baseline missing benchmark file '{base_bench_path}'; recapture baseline with --with-bench"
-                    ],
-                    "mrays_delta_pct": None,
-                    "max_regression_pct": max_reg,
-                }
-                failures.extend(perf_eval["failures"])
-            else:
-                base_bench_data = json.loads(base_bench_path.read_text(encoding="utf-8-sig"))
-                cur_bench_path = out_dir / "bench" / f"{name}_bench.json"
-                b_cmd = build_profiler_bench_command(
+    perf_eval: dict[str, Any] | None = None
+    cur_bench_res: dict[str, Any] | None = None
+    if args.with_bench:
+        trials = int(args.bench_trials) if args.bench_trials is not None else int(s.get("bench_trials", default_trials))
+        max_reg = float(s.get("max_perf_regression_pct", default_max_reg))
+        base_bench_path = baseline_dir / (base_rec.get("bench_rel") or f"bench/{name}_bench.json")
+        if not base_bench_path.exists():
+            perf_eval = {
+                "passed": False,
+                "failures": [
+                    f"baseline missing benchmark file '{base_bench_path}'; recapture baseline with --with-bench"
+                ],
+                "mrays_delta_pct": None,
+                "max_regression_pct": max_reg,
+            }
+            failures.extend(perf_eval["failures"])
+        else:
+            base_bench_data = json.loads(base_bench_path.read_text(encoding="utf-8-sig"))
+            cur_bench_path = out_dir / "bench" / f"{name}_bench.json"
+            _rc_b, cur_bench_res = _run_json_subprocess(
+                build_profiler_bench_command(
                     exe,
                     s,
                     trials,
@@ -2033,37 +1995,35 @@ def cmd_compare(args: argparse.Namespace) -> int:
                     out_json=cur_bench_path,
                     spp_override=args.spp_override,
                 )
-                _rc_b, cur_bench_res = _run_json_subprocess(b_cmd)
-                perf_eval = evaluate_perf_regression(base_bench_data, cur_bench_res, max_reg)
-                failures.extend(perf_eval["failures"])
+            )
+            perf_eval = evaluate_perf_regression(base_bench_data, cur_bench_res, max_reg)
+            failures.extend(perf_eval["failures"])
 
-        passed = len(failures) == 0
-        results.append(
-            {
-                "name": name,
-                "passed": passed,
-                "thresholds": s["thresholds"],
-                "metrics": eval_res.get("metrics", {}),
-                "perf": perf_eval,
-                "failures": failures,
-                "artifacts": {
-                    "baseline_png": _display_path(base_png),
-                    "current_png": _display_path(cur_png),
-                    "current_exr": _display_path(cur_exr) if cur_exr and cur_exr.exists() else None,
-                    "heatmap_png": _display_path(hmap) if hmap.exists() else None,
-                },
-                "stats_baseline": stats_base,
-                "stats_current": stats_cur,
-                "exr_stats_current": exr_stats_cur,
-                "diff": diff_res,
-                "bench_current": cur_bench_res,
-                "render": {k: v for k, v in run_res.items() if k not in ("stdout", "stderr")},
-            }
-        )
+    return {
+        "name": name,
+        "passed": len(failures) == 0,
+        "thresholds": s["thresholds"],
+        "metrics": eval_res.get("metrics", {}),
+        "perf": perf_eval,
+        "failures": failures,
+        "artifacts": {
+            "baseline_png": _display_path(base_png),
+            "current_png": _display_path(cur_png),
+            "current_exr": _display_path(cur_exr) if cur_exr and cur_exr.exists() else None,
+            "heatmap_png": _display_path(hmap) if hmap.exists() else None,
+        },
+        "stats_baseline": stats_base,
+        "stats_current": stats_cur,
+        "exr_stats_current": exr_stats_cur,
+        "diff": diff_res,
+        "bench_current": cur_bench_res,
+        "render": {k: v for k, v in run_res.items() if k not in ("stdout", "stderr")},
+    }
 
-    ranking = rank_compare_results(results)
-    by_name = {r["name"]: r for r in results}
 
+def _build_compare_sheet_rows(
+    ranking: list[dict[str, Any]], by_name: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
     sheet_rows: list[dict[str, Any]] = []
     for rk in ranking:
         rec = by_name[rk["name"]]
@@ -2090,6 +2050,75 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 "summary_line": summary_line,
             }
         )
+    return sheet_rows
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    manifest_path = _resolve_path(args.manifest)
+    manifest = load_manifest(manifest_path, validate_flags=False)
+    defaults = manifest.get("defaults", {})
+    default_gain = float(defaults.get("heatmap_gain", 4.0))
+    default_trials = int(defaults.get("bench_trials", 3))
+    default_max_reg = float(defaults.get("max_perf_regression_pct", 8.0))
+    all_black_lum = float(defaults.get("all_black_max_luminance", 1e-6))
+
+    scenes = select_cases(manifest.get("golden_scenes", []), args.case)
+    baseline_dir = _resolve_path(args.baseline)
+    out_dir = _resolve_path(args.out_dir)
+    exe = _resolve_path(args.exe)
+    use_exr = not bool(args.no_exr)
+
+    baseline_meta_path = baseline_dir / "baseline.json"
+    baseline_doc: dict[str, Any] | None = None
+    if baseline_meta_path.exists():
+        baseline_doc = json.loads(baseline_meta_path.read_text(encoding="utf-8-sig"))
+
+    if args.dry_run:
+        return _emit_compare_dry_run(
+            scenes,
+            args,
+            manifest_path,
+            exe,
+            baseline_dir,
+            baseline_meta_path,
+            baseline_doc,
+            out_dir,
+            default_gain,
+            default_trials,
+            default_max_reg,
+            use_exr,
+        )
+    if not exe.exists():
+        return _emit_error(f"Renderer binary not found: {exe}", args.json)
+    if not baseline_dir.exists():
+        return _emit_error(f"Baseline directory not found: {baseline_dir}", args.json)
+
+    (out_dir / "renders").mkdir(parents=True, exist_ok=True)
+    (out_dir / "diffs").mkdir(parents=True, exist_ok=True)
+    if args.with_bench:
+        (out_dir / "bench").mkdir(parents=True, exist_ok=True)
+
+    base_scenes = (baseline_doc or {}).get("scenes", {})
+    results = [
+        _evaluate_compare_scene(
+            s,
+            args,
+            exe,
+            baseline_dir,
+            base_scenes.get(s["name"], {}),
+            out_dir,
+            default_gain,
+            default_trials,
+            default_max_reg,
+            all_black_lum,
+            use_exr,
+        )
+        for s in scenes
+    ]
+
+    ranking = rank_compare_results(results)
+    by_name = {r["name"]: r for r in results}
+    sheet_rows = _build_compare_sheet_rows(ranking, by_name)
 
     sheet_path = out_dir / "compare_contact_sheet.png"
     sheet_info = build_diff_contact_sheet(
@@ -2097,7 +2126,6 @@ def cmd_compare(args: argparse.Namespace) -> int:
         sheet_path,
         title=f"Momonga Visual Regression Compare vs {baseline_dir.name} (Worst First)",
     )
-
     passed_count = sum(1 for r in results if r["passed"])
     failed_count = len(results) - passed_count
     report = {
@@ -2114,16 +2142,9 @@ def cmd_compare(args: argparse.Namespace) -> int:
         "exe": str(exe),
         "out_dir": _display_path(out_dir),
         "with_bench": bool(args.with_bench),
-        "summary": {
-            "total": len(results),
-            "passed": passed_count,
-            "failed": failed_count,
-        },
+        "summary": {"total": len(results), "passed": passed_count, "failed": failed_count},
         "ranking": ranking,
-        "contact_sheet": {
-            **sheet_info,
-            "out_png": _display_path(sheet_path),
-        },
+        "contact_sheet": {**sheet_info, "out_png": _display_path(sheet_path)},
         "results": [by_name[rk["name"]] for rk in ranking],
     }
     report_path = out_dir / "compare_report.json"
