@@ -280,6 +280,32 @@ if (-not $isLinkedWorktree) {
     }
 }
 
+function Ensure-SccacheBasedirs {
+    param([string]$RepoRoot)
+    $toolchainScript = Join-Path $RepoRoot "scripts\_toolchain.py"
+    if (-not (Test-Path -LiteralPath $toolchainScript -PathType Leaf)) {
+        return
+    }
+    $py = Resolve-MomongaPython
+    if ($null -eq $py) {
+        return
+    }
+    $pyArgs = @()
+    $pyArgs += $py.PrefixArgs
+    $pyArgs += @($toolchainScript, "ensure-sccache", "--root", $RepoRoot)
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $py.Exe @pyArgs
+    } catch {
+        Write-Host "[worktree-setup] sccache base_dir setup skipped: $_"
+    } finally {
+        $ErrorActionPreference = $prevEap
+        $global:LASTEXITCODE = 0
+    }
+}
+
+Ensure-SccacheBasedirs -RepoRoot $top
 Show-SccacheStatus
 
 if ($Configure) {

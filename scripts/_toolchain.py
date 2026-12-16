@@ -324,12 +324,14 @@ def load_msvc_env() -> dict[str, str]:
 
 
 def msvc_shell_command(root: Path, command: str) -> str:
+    resolved_root = str(root.resolve())
     if os.name != "nt":
-        return f'cd "{root}" && {command}'
+        return f'export SCCACHE_BASEDIRS="{resolved_root}" && cd "{root}" && {command}'
     prefix_parts: list[str] = []
     path_entries = [str(p) for p in (find_cuda_bin(), find_ninja_dir()) if p is not None]
     if path_entries:
         prefix_parts.append(f'set "PATH={";".join(path_entries)};%PATH%"')
+    prefix_parts.append(f'set "SCCACHE_BASEDIRS={resolved_root}"')
     vcvars = find_vcvars64()
     if vcvars is not None:
         prefix_parts.append(f'call "{vcvars}" > nul')
@@ -735,3 +737,108 @@ def run_build_with_ptxas_watchdog(
     stderr = "".join(list(stderr_chunks))
     rc = 1 if watchdog_err is not None else int(proc.returncode or 0)
     return rc, stdout, stderr, watchdog_err
+
+
+def find_sccache() -> str | None:
+    hit = shutil.which("sccache")
+    if hit:
+        return hit
+    exe_name = _exe("sccache")
+    candidates: list[Path] = []
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA", "")
+        if local_app:
+            candidates.append(Path(local_app) / "Microsoft" / "WinGet" / "Links" / exe_name)
+    candidates.append(Path.home() / ".local" / "bin" / exe_name)
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _norm_dir_key(path: Path | str) -> str:
+    norm = str(path).replace("\\", "/").rstrip("/")
+    return norm.lower() if os.name == "nt" else norm
+
+
+def resolve_git_common_cache_dir(root: Path) -> Path | None:
+    """Return a shared repo-scoped cache directory inside the git common dir (shared by all worktrees)."""
+    resolved = root.resolve()
+    proc = subprocess.run(
+        ["git", "-C", str(resolved), "rev-parse", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None
+    raw = proc.stdout.strip()
+    common_dir = Path(raw)
+    if not common_dir.is_absolute():
+        common_dir = (resolved / common_dir).resolve()
+    else:
+        common_dir = common_dir.resolve()
+    if not common_dir.is_dir():
+        return None
+    return common_dir / "momonga-cache"
+
+
+def _parse_sccache_basedirs(stats_text: str) -> set[str]:
+    m = re.search(r"(?m)^Base directories\s+(.+?)\r?$", stats_text)
+    if not m:
+        return set()
+    raw = m.group(1).strip()
+    if not raw or raw.lower() == "(none)":
+        return set()
+    return {_norm_dir_key(part.strip()) for part in raw.split(",") if part.strip()}
+
+
+def ensure_sccache_basedirs(
+    root: Path,
+    *,
+    default_cache_size: str = "20G",
+    quiet: bool = False,
+) -> dict[str, Any]:
+    """Ensure the sccache daemon is started and report client SCCACHE_BASEDIRS for root."""
+    sccache_exe = find_sccache()
+    if not sccache_exe:
+        return {"status": "missing", "basedirs": []}
+
+    resolved_root = str(root.resolve())
+    env = dict(os.environ)
+    env["SCCACHE_BASEDIRS"] = resolved_root
+    env.setdefault("SCCACHE_CACHE_SIZE", default_cache_size)
+
+    stats = subprocess.run(
+        [sccache_exe, "--show-stats"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        check=False,
+    )
+    if stats.returncode != 0:
+        if not quiet:
+            detail = (stats.stderr or stats.stdout).strip()
+            print(f"[sccache] Warning: sccache status check failed ({detail})")
+        return {"status": "error", "basedirs": []}
+
+    active_keys = _parse_sccache_basedirs(stats.stdout + "\n" + stats.stderr)
+    return {"status": "ready", "basedirs": sorted(active_keys) or [resolved_root]}
+
+
+if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Momonga toolchain helper CLI.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_sc = sub.add_parser("ensure-sccache", help="Configure sccache SCCACHE_BASEDIRS for all worktrees.")
+    p_sc.add_argument("--root", type=Path, default=Path("."))
+    p_sc.add_argument("--quiet", action="store_true")
+    cli_args = ap.parse_args()
+    if cli_args.cmd == "ensure-sccache":
+        ensure_sccache_basedirs(cli_args.root, quiet=cli_args.quiet)
+        raise SystemExit(0)

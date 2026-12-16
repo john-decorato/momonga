@@ -171,12 +171,12 @@ bool TestLightBVHNormalization() {
 }
 
 bool TestEnvMapNormalization() {
-    const char* envPaths[2] = {
-        PBRT_SOURCE_DIR "/assets/samples/studio.hdr",
-        PBRT_SOURCE_DIR "/assets/samples/studio.exr",
+    const std::string envPaths[2] = {
+        TestSourceDir() + "/assets/samples/studio.hdr",
+        TestSourceDir() + "/assets/samples/studio.exr",
     };
 
-    for (const char* path : envPaths) {
+    for (const std::string& path : envPaths) {
         HostEnvMap hostEnv;
         TEST_ASSERT(LoadEnvMapFromFile(path, &hostEnv), "Failed to load sample env map");
         EnvMapResource res;
@@ -649,7 +649,7 @@ bool TestSpectralLightsGuidingAndSmsHost() {
                 "IES profile parse failed");
 
     HostVolumeGrid cloud = MakeProceduralCloudVolume(16u, 16u, 16u, Point3f(-1.0f), Point3f(1.0f));
-    const std::string volPath = std::string(PBRT_SOURCE_DIR) + "/build/test_cloud_host.vol";
+    const std::string volPath = TestSourceDir() + "/build/test_cloud_host.vol";
     TempFileGuard volGuard(volPath);
     HostVolumeGrid loaded;
     TEST_ASSERT(SaveVolFile(volPath, cloud) && LoadVolumeFile(volPath, &loaded) &&

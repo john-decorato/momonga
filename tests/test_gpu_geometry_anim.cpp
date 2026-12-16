@@ -1023,8 +1023,7 @@ bool TestP31InstancingMasksOverridesAndGpuBvhOracle() {
         cwRefit.Build(scInit, 0u, "", RayTraceBackend::kCWBVH8);
         cwRefit.RefitFlatMeshGPU(scDef);
         {
-            std::string staleCachePath =
-                std::string(PBRT_SOURCE_DIR) + "/build/test_r5_stale_refit.bvhcache";
+            std::string staleCachePath = TestSourceDir() + "/build/test_r5_stale_refit.bvhcache";
             TempFileGuard staleGuard(staleCachePath);
             TEST_ASSERT(
                 !SaveBVHCache(staleCachePath, 0x1234ull, cwRefit.Accel(), cwRefit.LightBVH()) &&
@@ -1117,8 +1116,7 @@ bool TestP31InstancingMasksOverridesAndGpuBvhOracle() {
                         lbvhNodeCount > 0u && cwLbvh.GetBVHStats().maxDepth > 0u,
                     "GPU LBVH/PLOC CWBVH8 build stats invalid");
 
-        std::string lbvhCachePath =
-            std::string(PBRT_SOURCE_DIR) + "/build/test_r5_lbvh_guard.bvhcache";
+        std::string lbvhCachePath = TestSourceDir() + "/build/test_r5_lbvh_guard.bvhcache";
         TempFileGuard lbvhCacheGuard(lbvhCachePath);
         SceneAccelBuildInputs lbvhFpIn{};
         lbvhFpIn.accel.staticMesh = &sc.mesh;

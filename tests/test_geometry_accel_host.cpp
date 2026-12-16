@@ -858,7 +858,7 @@ bool TestP31ExtraPrimMathAndBvhOracle() {
     }
 
     {
-        const std::string tmpDir = std::string(PBRT_SOURCE_DIR) + "/build";
+        const std::string tmpDir = TestSourceDir() + "/build";
         const std::string pA = tmpDir + "/test_p31_extra_a.pbrt";
         const std::string pB = tmpDir + "/test_p31_extra_b.pbrt";
         TempFileGuard gA(pA), gB(pB);
@@ -1103,9 +1103,8 @@ bool TestP31HierarchyAndInstanceMasksHostOracle() {
     }
 
     {
-        const std::string tmpGltf =
-            std::string(PBRT_SOURCE_DIR) + "/build/test_p31_hier_append.gltf";
-        const std::string tmpBin = std::string(PBRT_SOURCE_DIR) + "/build/test_p31_hier_append.bin";
+        const std::string tmpGltf = TestSourceDir() + "/build/test_p31_hier_append.gltf";
+        const std::string tmpBin = TestSourceDir() + "/build/test_p31_hier_append.bin";
         TempFileGuard guardGltf(tmpGltf);
         TempFileGuard guardBin(tmpBin);
         {

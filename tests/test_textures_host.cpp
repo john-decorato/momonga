@@ -105,7 +105,7 @@ bool TestImageDecodeAndSceneTextureCacheHost() {
     }
 
     {
-        const std::string hdrPath = PBRT_SOURCE_DIR "/assets/samples/studio.hdr";
+        const std::string hdrPath = TestSourceDir() + "/assets/samples/studio.hdr";
         HostTexture hdrTex;
         HostEnvMap hdrEnv;
         TEST_ASSERT(LoadTextureFromFile(hdrPath, false, &hdrTex), "LoadTextureFromFile HDR failed");

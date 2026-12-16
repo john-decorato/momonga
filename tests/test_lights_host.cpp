@@ -561,7 +561,7 @@ bool TestP23LightBvhAndAnalyticHost() {
 }
 
 bool TestP23IesGoboAndLoadersHost() {
-    const std::string buildDir = std::string(PBRT_SOURCE_DIR) + "/build";
+    const std::string buildDir = TestSourceDir() + "/build";
     auto writePpmFile = [](const std::string& path, uint32_t w, uint32_t h,
                            const std::vector<uint8_t>& rgb) {
         std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
