@@ -307,39 +307,6 @@ PBRT_D void LoadClosureSoADev(const ClosureQueue::View& q, uint32_t slot,
     LoadClosureSoARawDev(q.closureVecs, q.capacity, slot, dst);
 }
 
-PBRT_D uint4 LoadClosureHeader0RawDev(const uint4* __restrict__ closureVecs, uint32_t capacity,
-                                      uint32_t slot) {
-    (void)capacity;
-    return closureVecs[slot];
-}
-
-PBRT_D_NOINLINE void CopyClosureSoASlotRawDev(const uint4* __restrict__ srcVecs, uint32_t srcCap,
-                                              uint32_t srcSlot, uint4* __restrict__ dstVecs,
-                                              uint32_t dstCap, uint32_t dstSlot) {
-    const uint4* __restrict__ srcBase = srcVecs + srcSlot;
-    uint4* __restrict__ dstBase = dstVecs + dstSlot;
-    const size_t srcStride = srcCap;
-    const size_t dstStride = dstCap;
-    uint4 h7{};
-#if defined(__CUDA_ARCH__)
-#pragma unroll
-#endif
-    for (uint32_t k = 0u; k < kClosureHeaderUint4Count; ++k) {
-        uint4 v = srcBase[static_cast<size_t>(k) * srcStride];
-        dstBase[static_cast<size_t>(k) * dstStride] = v;
-        if (k == 7u) {
-            h7 = v;
-        }
-    }
-    uint32_t rawLobes = static_cast<uint32_t>(UnpackClosureLobeCount(h7));
-    uint32_t nLobes = (rawLobes < kMaxClosureLobes) ? rawLobes : kMaxClosureLobes;
-    uint32_t lobeVecs = nLobes * kClosureLobeUint4Count;
-    for (uint32_t k = 0u; k < lobeVecs; ++k) {
-        size_t plane = static_cast<size_t>(kClosureHeaderUint4Count + k);
-        dstBase[plane * dstStride] = srcBase[plane * srcStride];
-    }
-}
-
 PBRT_D bool ClosureIsInterfaceSoADev(const ClosureQueue::View& q, uint32_t slot, uint32_t cFlags,
                                      uint8_t cLobeCount) {
     if ((cFlags & kClosureFlagInterface) == 0u || cLobeCount != 1u) return false;

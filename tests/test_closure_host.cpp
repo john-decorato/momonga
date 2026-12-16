@@ -1975,68 +1975,39 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
 namespace {
 
 bool ExpectRestirClass(const SurfaceClosure& c, bool expDi, bool expGi, bool expSkipSec,
-                       bool expAniso, float expRough, float expMetal, const char* label) {
+                       bool expAniso, float expRough, float expMetal, const char* label,
+                       bool expFastDiffuse = false) {
     RestirClosureClassification got = ClassifyClosureForRestir(c);
     if (got.eligibleDi != expDi || got.eligibleGi != expGi || got.skipAsGiSecondary != expSkipSec ||
-        got.isAnisotropic != expAniso || !NearRel(got.effRoughness, expRough, 1e-4f) ||
-        !NearRel(got.metallic, expMetal, 1e-4f)) {
+        got.isAnisotropic != expAniso || got.isFastDiffuse != expFastDiffuse ||
+        !NearRel(got.effRoughness, expRough, 1e-4f) || !NearRel(got.metallic, expMetal, 1e-4f)) {
         std::fprintf(stderr,
                      "FAIL RestirClosureClassification [%s]: got(di=%d gi=%d skipSec=%d aniso=%d "
-                     "rough=%.4f metal=%.4f) exp(di=%d gi=%d skipSec=%d aniso=%d rough=%.4f "
-                     "metal=%.4f)\n",
+                     "fastDiff=%d rough=%.4f metal=%.4f) exp(di=%d gi=%d skipSec=%d aniso=%d "
+                     "fastDiff=%d rough=%.4f metal=%.4f)\n",
                      label, static_cast<int>(got.eligibleDi), static_cast<int>(got.eligibleGi),
                      static_cast<int>(got.skipAsGiSecondary), static_cast<int>(got.isAnisotropic),
-                     got.effRoughness, got.metallic, static_cast<int>(expDi),
-                     static_cast<int>(expGi), static_cast<int>(expSkipSec),
-                     static_cast<int>(expAniso), expRough, expMetal);
+                     static_cast<int>(got.isFastDiffuse), got.effRoughness, got.metallic,
+                     static_cast<int>(expDi), static_cast<int>(expGi), static_cast<int>(expSkipSec),
+                     static_cast<int>(expAniso), static_cast<int>(expFastDiffuse), expRough,
+                     expMetal);
         return false;
     }
     return true;
 }
 
-bool Uint4ExactEqual(uint4 a, uint4 b) {
-    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
-}
+bool VerifyOpaqueReflectClosureParity(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
+                                      const ClosureEvalContext& ctx, const SampledWavelengths& sw,
+                                      const ClosureSpectralContext& sctx) {
+    ClosureEvalResult refRgb = EvalClosureStandardFwd(c, wo, wi, ctx);
+    Vec3f fastRgb = EvalClosureOpaqueReflectRgb(c, wo, wi, ctx);
+    TEST_ASSERT(NearVecRel(fastRgb, refRgb.f, 1e-5f),
+                "EvalClosureOpaqueReflectRgb must match EvalClosureStandardFwd");
 
-bool VerifyClosureSoARawCopyCase(const SurfaceClosure& src, uint32_t srcCap, uint32_t srcSlot,
-                                 uint32_t dstCap, uint32_t dstSlot) {
-    const uint4 srcFill = make_uint4(0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u);
-    const uint4 dstFill = make_uint4(0xA5A5A5A5u, 0x5A5A5A5Au, 0xC3C3C3C3u, 0x3C3C3C3Cu);
-    std::vector<uint4> srcBuf(static_cast<size_t>(kClosureUint4Count) * srcCap, srcFill);
-    std::vector<uint4> dstBuf(static_cast<size_t>(kClosureUint4Count) * dstCap, dstFill);
-
-    StoreClosureSoARawDev(srcBuf.data(), srcCap, srcSlot, &src);
-    uint4 srcH0 = LoadClosureHeader0RawDev(srcBuf.data(), srcCap, srcSlot);
-    TEST_ASSERT(srcH0.x == src.flags && srcH0.y == src.sourceMatId &&
-                    srcH0.z == src.dielectricPriority && srcH0.w == src.specialSubMatId,
-                "LoadClosureHeader0RawDev must match SurfaceClosure header0 fields");
-
-    CopyClosureSoASlotRawDev(srcBuf.data(), srcCap, srcSlot, dstBuf.data(), dstCap, dstSlot);
-    uint4 dstH0 = LoadClosureHeader0RawDev(dstBuf.data(), dstCap, dstSlot);
-    TEST_ASSERT(Uint4ExactEqual(srcH0, dstH0),
-                "Copied destination header0 must match source header0");
-
-    SurfaceClosure dst{};
-    LoadClosureSoARawDev(dstBuf.data(), dstCap, dstSlot, &dst);
-    TEST_ASSERT(std::memcmp(&src, &dst, offsetof(SurfaceClosure, lobes)) == 0,
-                "Copied closure header bytes must match source");
-    uint32_t nLobes = (src.lobeCount < kMaxClosureLobes) ? static_cast<uint32_t>(src.lobeCount)
-                                                         : kMaxClosureLobes;
-    if (nLobes > 0u) {
-        TEST_ASSERT(std::memcmp(src.lobes, dst.lobes,
-                                static_cast<size_t>(nLobes) * sizeof(ClosureLobe)) == 0,
-                    "Copied closure active lobes must match source");
-    }
-
-    uint32_t copiedPlanes = kClosureHeaderUint4Count + nLobes * kClosureLobeUint4Count;
-    for (uint32_t p = 0u; p < kClosureUint4Count; ++p) {
-        for (uint32_t s = 0u; s < dstCap; ++s) {
-            if (s == dstSlot && p < copiedPlanes) continue;
-            TEST_ASSERT(
-                Uint4ExactEqual(dstBuf[static_cast<size_t>(p) * dstCap + s], dstFill),
-                "CopyClosureSoASlotRawDev must not clobber adjacent slots or unused planes");
-        }
-    }
+    ClosureSpectralEvalResult refSpec = EvalClosureStandardSpectral4Fwd(c, wo, wi, sw, sctx);
+    float4 fastSpec = EvalClosureOpaqueReflectSpectral4(c, wo, wi, sw, sctx);
+    TEST_ASSERT(NearF4Rel(fastSpec, refSpec.f4, 1e-5f),
+                "EvalClosureOpaqueReflectSpectral4 must match EvalClosureStandardSpectral4Fwd");
     return true;
 }
 
@@ -2148,9 +2119,9 @@ bool TestWaveA4RestirClosureClassificationHost() {
     uint32_t idLayered = fx.AddMat(MakeLayeredMaterial(idMatteLamb, 1.50f, 0.12f, 0.10f));
 
     if (!ExpectRestirClass(fx.BuildClosure(idMatteLamb), true, true, false, false, 1.0f, 0.0f,
-                           "matte_lambert") ||
+                           "matte_lambert", true) ||
         !ExpectRestirClass(fx.BuildClosure(idMatteEon), true, true, false, false, 1.0f, 0.0f,
-                           "matte_eon") ||
+                           "matte_eon", true) ||
         !ExpectRestirClass(fx.BuildClosure(idPrincRough), true, true, false, false, 0.35f, 0.0f,
                            "principled_rough_035") ||
         !ExpectRestirClass(fx.BuildClosure(idPrincMid), false, true, true, false, 0.14f, 0.0f,
@@ -2210,7 +2181,7 @@ bool TestWaveA4RestirClosureClassificationHost() {
         !ExpectRestirClass(fx.BuildClosure(idCatcher), false, false, false, false, 1.0f, 0.0f,
                            "shadow_catcher") ||
         !ExpectRestirClass(fx.BuildClosure(idMix, 0.0f, -1.0f, -1.0f, 0.75f), true, true, false,
-                           false, 1.0f, 0.0f, "mix_to_matte") ||
+                           false, 1.0f, 0.0f, "mix_to_matte", true) ||
         !ExpectRestirClass(fx.BuildClosure(idMix, 0.0f, -1.0f, -1.0f, 0.25f), false, false, true,
                            false, 1.0f, 1.0f, "mix_to_mirror") ||
         !ExpectRestirClass(fx.BuildClosure(idHair), false, false, false, true, 1.0f, 0.0f,
@@ -2287,43 +2258,32 @@ bool TestWaveA4RestirClosureClassificationHost() {
                         std::isfinite(specEv.pdfFwd) && specEv.pdfFwd > 0.0f,
                     "Rough kMirror EvalClosureStandardSpectral4Fwd must return positive finite "
                     "reflectance");
-    }
 
-    {
         GpuMaterial multiLobeMat = MakePrincipledMaterial(Vec3f(0.60f, 0.35f, 0.25f), 0.0f, 0.35f);
         multiLobeMat.clearcoat = 0.50f;
         multiLobeMat.clearcoatRoughness = 0.08f;
         multiLobeMat.sheenColor = Vec3f(0.75f, 0.50f, 0.40f);
         multiLobeMat.sheenRoughness = 0.45f;
+        multiLobeMat.iridescence = 0.70f;
+        multiLobeMat.iridescenceIor = 1.42f;
+        multiLobeMat.iridescenceThicknessNm = 420.0f;
         uint32_t idMulti = fx.AddMat(multiLobeMat);
         SurfaceClosure cMulti = fx.BuildClosure(idMulti);
         TEST_ASSERT(cMulti.lobeCount == 4u, "Expected 4-lobe principled coat+sheen closure");
-        if (!VerifyClosureSoARawCopyCase(SurfaceClosure{}, 5u, 2u, 7u, 4u) ||
-            !VerifyClosureSoARawCopyCase(fx.BuildClosure(idMatteLamb), 6u, 5u, 4u, 1u) ||
-            !VerifyClosureSoARawCopyCase(cMulti, 8u, 3u, 11u, 9u)) {
-            return false;
-        }
 
-        const uint32_t cap = 4u;
-        const uint4 fill = make_uint4(0xDEADBEEFu, 0xCAFEBABEu, 0x01020304u, 0x05060708u);
-        std::vector<uint4> srcBuf(static_cast<size_t>(kClosureUint4Count) * cap, fill);
-        std::vector<uint4> dstBuf(static_cast<size_t>(kClosureUint4Count) * cap, fill);
-        StoreClosureSoARawDev(srcBuf.data(), cap, 1u, &cMulti);
-        uint4& h7 = srcBuf[static_cast<size_t>(7u) * cap + 1u];
-        h7.w = (h7.w & ~0xFF00u) | (static_cast<uint32_t>(250u) << 8u);
-        CopyClosureSoASlotRawDev(srcBuf.data(), cap, 1u, dstBuf.data(), cap, 2u);
-        TEST_ASSERT(Uint4ExactEqual(LoadClosureHeader0RawDev(dstBuf.data(), cap, 2u),
-                                    LoadClosureHeader0RawDev(srcBuf.data(), cap, 1u)),
-                    "Clamped CopyClosureSoASlotRawDev must copy header0 safely");
-        TEST_ASSERT(Uint4ExactEqual(dstBuf[static_cast<size_t>(kClosureUint4Count - 1u) * cap + 0u],
-                                    fill) &&
-                        Uint4ExactEqual(
-                            dstBuf[static_cast<size_t>(kClosureUint4Count - 1u) * cap + 3u], fill),
-                    "Clamped CopyClosureSoASlotRawDev must not overwrite neighboring slots");
+        const uint32_t opaqueIds[] = {idMatteLamb,      idMatteEon,   idPrincRough,  idPrincSheen,
+                                      idPrincMetRough,  idMetalRough, idMirrorRough, idPlasticRough,
+                                      idSubstrateRough, idMulti};
+        for (uint32_t oid : opaqueIds) {
+            if (!VerifyOpaqueReflectClosureParity(fx.BuildClosure(oid), wo, wi, hostCtx, sw,
+                                                  sctx)) {
+                return false;
+            }
+        }
     }
 
     std::printf("[PASS] TestWaveA4RestirClosureClassificationHost (cases=41 roughMirrorEval=OK "
-                "soaRawCopy=OK)\n");
+                "opaqueReflectParity=10)\n");
     return true;
 }
 

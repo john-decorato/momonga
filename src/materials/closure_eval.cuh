@@ -75,8 +75,8 @@ PBRT_HD float ComputeSheenAttenScalar(const SurfaceClosure& c, const float* shee
 }
 
 template <typename Policy>
-PBRT_HD typename Policy::Color ComputeCoatModT(const SurfaceClosure& c, float cosO, float cosI,
-                                               const Policy& policy) {
+PBRT_HD_NOINLINE typename Policy::Color ComputeCoatModT(const SurfaceClosure& c, float cosO,
+                                                        float cosI, const Policy& policy) {
     using ColorT = typename Policy::Color;
     using CT = BsdfColorTraits<ColorT>;
     float cc = Clamp(c.coatWeight, 0.0f, 1.0f);
@@ -145,7 +145,7 @@ PBRT_HD float NormalizedLobeProb(const ClosureLobe& lobe, float activeSum, uint3
 }
 
 template <typename Policy>
-PBRT_HD typename Policy::Color
+PBRT_HD_NOINLINE typename Policy::Color
 EvalDiffuseEonLobeT(const SurfaceClosure& c, const ClosureLobe& lobe, const Vec3f& wo,
                     const Vec3f& wi, const Policy& policy, float* pdfFwdOut, float* pdfRevOut) {
     using ColorT = typename Policy::Color;
@@ -303,10 +303,58 @@ PBRT_HD typename Policy::Color EvalSubstrateDiffuseLobeT(const ClosureLobe& lobe
 }
 
 template <typename Policy>
-PBRT_HD typename Policy::Color EvalMicrofacetReflectLobeT(const SurfaceClosure& c,
-                                                          const ClosureLobe& lobe, const Vec3f& wo,
-                                                          const Vec3f& wi, const Policy& policy,
-                                                          float* pdfFwdOut, float* pdfRevOut) {
+PBRT_HD_NOINLINE typename Policy::Color
+EvalPrincipledF82MicrofacetT(const SurfaceClosure& c, const ClosureLobe& lobe, const Policy& policy,
+                             float etaI, float woDotWh, float cosO, float cosI, float specGeom,
+                             float rMean) {
+    using ColorT = typename Policy::Color;
+    using CT = BsdfColorTraits<ColorT>;
+    ColorT alb = policy.LobeColorA(lobe);
+    ColorT specCol = policy.LobeColorB(lobe);
+    float m = Clamp(lobe.param0, 0.0f, 1.0f);
+    float specFac = Clamp(lobe.param1, 0.0f, 1.0f);
+    float tintFac = Clamp(lobe.param2, 0.0f, 1.0f);
+    float f0Base = DielectricF0(lobe.eta, etaI);
+    float schWh = SchlickPow5(woDotWh);
+    bool hasIrid = ((lobe.flags & kLobeFlagIridescent) != 0u) && (c.iridescence > 1e-4f);
+    float irid = hasIrid ? Clamp(c.iridescence, 0.0f, 1.0f) : 0.0f;
+    ColorT fIrid = hasIrid ? policy.PrincipledThinFilm(woDotWh, lobe.eta, m, alb) : CT::Zero();
+
+    float eO = LookupGgxE(cosO, rMean);
+    float eI = LookupGgxE(cosI, rMean);
+    float eAvgMs = 1.0f;
+    float msGeom = 0.0f;
+    if (rMean > 0.02f) {
+        eAvgMs = LookupGgxEAvg(rMean);
+        msGeom = (1.0f - eO) * (1.0f - eI) / (kPi * fmaxf(1e-4f, 1.0f - eAvgMs));
+    }
+
+    ColorT dielectricF0 = CT::Scale(CT::MinVal(CT::Scale(specCol, f0Base), CT::One()), specFac);
+    ColorT F_diel =
+        CT::Add(dielectricF0, CT::Scale(CT::Sub(CT::Splat(specFac), dielectricF0), schWh));
+    ColorT F_met = FresnelF82T<ColorT>(
+        woDotWh, alb, CT::LerpVal(tintFac, CT::One(), CT::ClampVal(specCol, 0.0f, 1.0f)));
+    ColorT F = CT::LerpVal(m, F_diel, F_met);
+    if (hasIrid) {
+        F = CT::LerpVal(irid, F, fIrid);
+    }
+    ColorT fMs = CT::Zero();
+    if (rMean > 0.02f) {
+        ColorT fAvgDiel = CT::Add(
+            dielectricF0, CT::Scale(CT::Sub(CT::Splat(specFac), dielectricF0), 1.0f / 21.0f));
+        ColorT fAvgMet = CT::Add(alb, CT::Scale(CT::Sub(CT::One(), alb), 1.0f / 21.0f));
+        fMs = CT::Scale(CT::LerpVal(m, KullaContyFmsFactorT<ColorT>(fAvgDiel, eAvgMs),
+                                    KullaContyFmsFactorT<ColorT>(fAvgMet, eAvgMs)),
+                        msGeom);
+    }
+    return CT::Scale(CT::Add(CT::Scale(F, specGeom), fMs), lobe.weight);
+}
+
+template <typename Policy>
+PBRT_HD_NOINLINE typename Policy::Color
+EvalMicrofacetReflectLobeT(const SurfaceClosure& c, const ClosureLobe& lobe, const Vec3f& wo,
+                           const Vec3f& wi, const Policy& policy, float* pdfFwdOut,
+                           float* pdfRevOut) {
     using ColorT = typename Policy::Color;
     using CT = BsdfColorTraits<ColorT>;
     *pdfFwdOut = 0.0f;
@@ -409,51 +457,14 @@ PBRT_HD typename Policy::Color EvalMicrofacetReflectLobeT(const SurfaceClosure& 
         return CT::Zero();
     }
 
-    ColorT alb = policy.LobeColorA(lobe);
-    ColorT specCol = policy.LobeColorB(lobe);
-    float m = Clamp(lobe.param0, 0.0f, 1.0f);
-    float specFac = Clamp(lobe.param1, 0.0f, 1.0f);
-    float tintFac = Clamp(lobe.param2, 0.0f, 1.0f);
-    float f0Base = DielectricF0(lobe.eta, etaI);
-    float schWh = SchlickPow5(woDotWh);
-    bool hasIrid = ((lobe.flags & kLobeFlagIridescent) != 0u) && (c.iridescence > 1e-4f);
-    float irid = hasIrid ? Clamp(c.iridescence, 0.0f, 1.0f) : 0.0f;
-    ColorT fIrid = hasIrid ? policy.PrincipledThinFilm(woDotWh, lobe.eta, m, alb) : CT::Zero();
-
-    float eO = LookupGgxE(cosO, rMean);
-    float eI = LookupGgxE(cosI, rMean);
-    float eAvgMs = 1.0f;
-    float msGeom = 0.0f;
-    if (rMean > 0.02f) {
-        eAvgMs = LookupGgxEAvg(rMean);
-        msGeom = (1.0f - eO) * (1.0f - eI) / (kPi * fmaxf(1e-4f, 1.0f - eAvgMs));
-    }
-
-    ColorT dielectricF0 = CT::Scale(CT::MinVal(CT::Scale(specCol, f0Base), CT::One()), specFac);
-    ColorT F_diel =
-        CT::Add(dielectricF0, CT::Scale(CT::Sub(CT::Splat(specFac), dielectricF0), schWh));
-    ColorT F_met = FresnelF82T<ColorT>(
-        woDotWh, alb, CT::LerpVal(tintFac, CT::One(), CT::ClampVal(specCol, 0.0f, 1.0f)));
-    ColorT F = CT::LerpVal(m, F_diel, F_met);
-    if (hasIrid) {
-        F = CT::LerpVal(irid, F, fIrid);
-    }
-    ColorT fMs = CT::Zero();
-    if (rMean > 0.02f) {
-        ColorT fAvgDiel = CT::Add(
-            dielectricF0, CT::Scale(CT::Sub(CT::Splat(specFac), dielectricF0), 1.0f / 21.0f));
-        ColorT fAvgMet = CT::Add(alb, CT::Scale(CT::Sub(CT::One(), alb), 1.0f / 21.0f));
-        fMs = CT::Scale(CT::LerpVal(m, KullaContyFmsFactorT<ColorT>(fAvgDiel, eAvgMs),
-                                    KullaContyFmsFactorT<ColorT>(fAvgMet, eAvgMs)),
-                        msGeom);
-    }
-    return CT::Scale(CT::Add(CT::Scale(F, specGeom), fMs), lobe.weight);
+    return EvalPrincipledF82MicrofacetT(c, lobe, policy, etaI, woDotWh, cosO, cosI, specGeom,
+                                        rMean);
 }
 
 template <typename Policy>
-PBRT_HD typename Policy::Color EvalClearcoatLobeT(const ClosureLobe& lobe, const Vec3f& wo,
-                                                  const Vec3f& wi, const Policy&, float* pdfFwdOut,
-                                                  float* pdfRevOut) {
+PBRT_HD_NOINLINE typename Policy::Color EvalClearcoatLobeT(const ClosureLobe& lobe, const Vec3f& wo,
+                                                           const Vec3f& wi, const Policy&,
+                                                           float* pdfFwdOut, float* pdfRevOut) {
     using ColorT = typename Policy::Color;
     using CT = BsdfColorTraits<ColorT>;
     *pdfFwdOut = 0.0f;
@@ -481,22 +492,25 @@ PBRT_HD typename Policy::Color EvalClearcoatLobeT(const ClosureLobe& lobe, const
     return CT::Splat(fCC);
 }
 
-template <typename Policy>
-PBRT_HD typename Policy::Color EvalSheenLtcLobeT(const ClosureLobe& lobe, const Vec3f& wo,
-                                                 const Vec3f& wi, const float* sheenLtcLut,
-                                                 const Policy& policy, float* pdfFwdOut,
-                                                 float* pdfRevOut) {
+template <typename Policy, bool kNeedRev = true>
+PBRT_HD_NOINLINE typename Policy::Color EvalSheenLtcLobeT(const ClosureLobe& lobe, const Vec3f& wo,
+                                                          const Vec3f& wi, const float* sheenLtcLut,
+                                                          const Policy& policy, float* pdfFwdOut,
+                                                          float* pdfRevOut) {
     using ColorT = typename Policy::Color;
     using CT = BsdfColorTraits<ColorT>;
     *pdfFwdOut = 0.0f;
-    *pdfRevOut = 0.0f;
+    if constexpr (kNeedRev) {
+        *pdfRevOut = 0.0f;
+    }
     if (wo.z <= 1e-5f || wi.z <= 1e-5f) return CT::Zero();
 
     float pdfFwd = 0.0f;
     float shGeom = EvalLtcSheen(sheenLtcLut, Vec3f(1.0f), lobe.roughnessU, wo, wi, &pdfFwd).x;
-    float pdfRev = EvalLtcSheenPdf(sheenLtcLut, lobe.roughnessU, wi, wo, nullptr, nullptr);
     *pdfFwdOut = pdfFwd;
-    *pdfRevOut = pdfRev;
+    if constexpr (kNeedRev) {
+        *pdfRevOut = EvalLtcSheenPdf(sheenLtcLut, lobe.roughnessU, wi, wo, nullptr, nullptr);
+    }
     if (lobe.weight <= 0.0f || pdfFwd <= 0.0f) return CT::Zero();
     return CT::Scale(policy.LobeColorA(lobe), shGeom * lobe.weight);
 }
@@ -510,10 +524,10 @@ PBRT_HD void ResolveGlassEtasRgb(const SurfaceClosure& c, const ClosureLobe& lob
                                        : (thinWalled ? lobe.eta : (entering ? lobe.eta : med1));
 }
 
-PBRT_HD Vec3f EvalMicrofacetGlassRgb(const SurfaceClosure& c, const ClosureLobe& lobe,
-                                     const Vec3f& wo, const Vec3f& wi,
-                                     const ClosureEvalContext& ctx, uint16_t lobeMask,
-                                     float* pdfFwdOut, float* pdfRevOut) {
+PBRT_HD_NOINLINE Vec3f EvalMicrofacetGlassRgb(const SurfaceClosure& c, const ClosureLobe& lobe,
+                                              const Vec3f& wo, const Vec3f& wi,
+                                              const ClosureEvalContext& ctx, uint16_t lobeMask,
+                                              float* pdfFwdOut, float* pdfRevOut) {
     *pdfFwdOut = 0.0f;
     *pdfRevOut = 0.0f;
     if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return Vec3f(0.0f);
@@ -709,11 +723,12 @@ PBRT_HD float4 EvalMicrofacetGlassSpectralIrid(const SurfaceClosure& c, const Cl
     return ScaleF4(res, lobe.weight * adjointScale);
 }
 
-PBRT_HD float4 EvalMicrofacetGlassSpectral4(const SurfaceClosure& c, const ClosureLobe& lobe,
-                                            const Vec3f& wo, const Vec3f& wi,
-                                            const SampledWavelengths& sw,
-                                            const ClosureSpectralContext& sctx, uint16_t lobeMask,
-                                            float* pdfFwdOut, float* pdfRevOut) {
+PBRT_HD_NOINLINE float4 EvalMicrofacetGlassSpectral4(const SurfaceClosure& c,
+                                                     const ClosureLobe& lobe, const Vec3f& wo,
+                                                     const Vec3f& wi, const SampledWavelengths& sw,
+                                                     const ClosureSpectralContext& sctx,
+                                                     uint16_t lobeMask, float* pdfFwdOut,
+                                                     float* pdfRevOut) {
     *pdfFwdOut = 0.0f;
     *pdfRevOut = 0.0f;
     if (fabsf(wo.z) < 1e-6f || fabsf(wi.z) < 1e-6f) return ZeroF4();
@@ -874,35 +889,47 @@ struct ClosureSpectralPolicy {
     PBRT_HD bool SecondaryTerminated() const { return sw.secondaryTerminated; }
 };
 
-template <typename Policy, bool kNeedRev = true, bool kUseIdxMask = false>
+template <typename Policy, bool kNeedRev = true, bool kUseIdxMask = false,
+          bool kAllowTransmission = true, bool kNeedPdf = true>
 PBRT_HD typename Policy::Color
 EvalStandardLobesT(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
                    const float* sheenLtcLut, uint16_t lobeMask, const Policy& policy,
                    float* pdfFwdOut, float* pdfRevOut, uint8_t lobeIdxMask = 0xFFu) {
     using ColorT = typename Policy::Color;
     using CT = BsdfColorTraits<ColorT>;
-    *pdfFwdOut = 0.0f;
+    if constexpr (kNeedPdf) {
+        *pdfFwdOut = 0.0f;
+    } else {
+        (void)pdfFwdOut;
+    }
     if constexpr (kNeedRev) {
         if (pdfRevOut != nullptr) *pdfRevOut = 0.0f;
+    } else {
+        (void)pdfRevOut;
+    }
+    if constexpr (!kAllowTransmission) {
+        if (wo.z <= 1e-6f || wi.z <= 1e-6f) return CT::Zero();
     }
 
     uint32_t activeFwdCount = 0u;
     float activeFwdSum = 0.0f;
-    if constexpr (!kNeedRev && !kUseIdxMask) {
-        if (c.lobeCount == 1u) {
-            const ClosureLobe& l0 = c.lobes[0];
-            if (LobeMatchesMask(l0.flags, lobeMask) && LobeActiveForWo(l0, wo)) {
-                activeFwdCount = 1u;
-                activeFwdSum = fmaxf(0.0f, l0.sampleWeight);
+    if constexpr (kNeedPdf) {
+        if constexpr (!kNeedRev && !kUseIdxMask) {
+            if (c.lobeCount == 1u) {
+                const ClosureLobe& l0 = c.lobes[0];
+                if (LobeMatchesMask(l0.flags, lobeMask) && LobeActiveForWo(l0, wo)) {
+                    activeFwdCount = 1u;
+                    activeFwdSum = fmaxf(0.0f, l0.sampleWeight);
+                }
+            } else {
+                activeFwdSum = ActiveWeightSumForWo<false>(c, wo, lobeMask, &activeFwdCount);
             }
         } else {
-            activeFwdSum = ActiveWeightSumForWo<false>(c, wo, lobeMask, &activeFwdCount);
+            activeFwdSum =
+                ActiveWeightSumForWo<kUseIdxMask>(c, wo, lobeMask, &activeFwdCount, lobeIdxMask);
         }
-    } else {
-        activeFwdSum =
-            ActiveWeightSumForWo<kUseIdxMask>(c, wo, lobeMask, &activeFwdCount, lobeIdxMask);
+        if (activeFwdCount == 0u) return CT::Zero();
     }
-    if (activeFwdCount == 0u) return CT::Zero();
 
     uint32_t activeRevDirectCount = 0u;
     float activeRevDirectSum = 0.0f;
@@ -937,7 +964,7 @@ EvalStandardLobesT(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
             if ((lobeIdxMask & static_cast<uint8_t>(1u << i)) == 0u) continue;
         }
         const ClosureLobe& lobe = c.lobes[i];
-        if constexpr (!kNeedRev && !kUseIdxMask) {
+        if constexpr (kNeedPdf && !kNeedRev && !kUseIdxMask) {
             if (nLobes > 1u) {
                 if (!LobeMatchesMask(lobe.flags, lobeMask)) continue;
                 if (!LobeActiveForWo(lobe, wo)) continue;
@@ -953,9 +980,12 @@ EvalStandardLobesT(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
             continue;
         }
 
-        float pFwd = (!kNeedRev && !kUseIdxMask && nLobes == 1u)
-                         ? 1.0f
-                         : NormalizedLobeProb(lobe, activeFwdSum, activeFwdCount);
+        float pFwd = 0.0f;
+        if constexpr (kNeedPdf) {
+            pFwd = (!kNeedRev && !kUseIdxMask && nLobes == 1u)
+                       ? 1.0f
+                       : NormalizedLobeProb(lobe, activeFwdSum, activeFwdCount);
+        }
         float lobePdfFwd = 0.0f;
         float lobePdfRev = 0.0f;
         ColorT lobeF = CT::Zero();
@@ -966,8 +996,10 @@ EvalStandardLobesT(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
             lobeF = EvalDiffuseEonLobeT(c, lobe, wo, wi, policy, &lobePdfFwd, &lobePdfRev);
             break;
         case ClosureLobeKind::kDiffuseTransmission:
-            lobeF = EvalDiffuseTransLobeT(lobe, wo, wi, policy, &lobePdfFwd, &lobePdfRev);
-            usesFlippedRev = true;
+            if constexpr (kAllowTransmission) {
+                lobeF = EvalDiffuseTransLobeT(lobe, wo, wi, policy, &lobePdfFwd, &lobePdfRev);
+                usesFlippedRev = true;
+            }
             break;
         case ClosureLobeKind::kSubstrateDiffuse:
             lobeF = EvalSubstrateDiffuseLobeT(lobe, wo, wi, policy, &lobePdfFwd, &lobePdfRev);
@@ -979,10 +1011,14 @@ EvalStandardLobesT(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
             lobeF = EvalClearcoatLobeT(lobe, wo, wi, policy, &lobePdfFwd, &lobePdfRev);
             break;
         case ClosureLobeKind::kSheenLtc:
-            lobeF = EvalSheenLtcLobeT(lobe, wo, wi, sheenLtcLut, policy, &lobePdfFwd, &lobePdfRev);
+            lobeF = EvalSheenLtcLobeT<Policy, kNeedRev>(lobe, wo, wi, sheenLtcLut, policy,
+                                                        &lobePdfFwd, &lobePdfRev);
             break;
         case ClosureLobeKind::kMicrofacetGlass:
-            lobeF = policy.EvalMicrofacetGlass(lobe, wo, wi, lobeMask, &lobePdfFwd, &lobePdfRev);
+            if constexpr (kAllowTransmission) {
+                lobeF =
+                    policy.EvalMicrofacetGlass(lobe, wo, wi, lobeMask, &lobePdfFwd, &lobePdfRev);
+            }
             break;
         default:
             break;
@@ -992,7 +1028,9 @@ EvalStandardLobesT(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
             lobeF = ApplyLobeCoatAndSheenT(lobe, lobeF, sheenAtten, coatMod);
         }
         fSum = CT::Add(fSum, lobeF);
-        pdfFwdSum += pFwd * lobePdfFwd;
+        if constexpr (kNeedPdf) {
+            pdfFwdSum += pFwd * lobePdfFwd;
+        }
         if constexpr (kNeedRev) {
             float pRev = usesFlippedRev
                              ? NormalizedLobeProb(lobe, activeRevFlipSum, activeRevFlipCount)
@@ -1001,7 +1039,9 @@ EvalStandardLobesT(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
         }
     }
 
-    *pdfFwdOut = isfinite(pdfFwdSum) ? fmaxf(0.0f, pdfFwdSum) : 0.0f;
+    if constexpr (kNeedPdf) {
+        *pdfFwdOut = isfinite(pdfFwdSum) ? fmaxf(0.0f, pdfFwdSum) : 0.0f;
+    }
     if constexpr (kNeedRev) {
         if (pdfRevOut != nullptr) {
             *pdfRevOut = isfinite(pdfRevSum) ? fmaxf(0.0f, pdfRevSum) : 0.0f;
@@ -1055,7 +1095,7 @@ PBRT_HD bool SelectActiveClosureLobe(const SurfaceClosure& c, const Vec3f& wo, u
     return true;
 }
 
-template <bool kUseIdxMask>
+template <bool kUseIdxMask, bool kAllowTransmission = true, bool kNeedPdf = true>
 PBRT_HD ClosureEvalResult EvalClosureStandardFwdT(const SurfaceClosure& c, const Vec3f& wo,
                                                   const Vec3f& wi, const ClosureEvalContext& ctx,
                                                   uint16_t lobeMask, uint8_t lobeIdxMask) {
@@ -1068,13 +1108,14 @@ PBRT_HD ClosureEvalResult EvalClosureStandardFwdT(const SurfaceClosure& c, const
 
     float eta1 = fmaxf(1e-4f, (c.etaIOverride > 0.0f) ? c.etaIOverride : c.mediumEta1);
     ClosureRgbPolicy policy{c, ctx, eta1};
-    Vec3f fSum = EvalStandardLobesT<ClosureRgbPolicy, false, kUseIdxMask>(
-        c, wo, wi, ctx.sheenLtcLut, lobeMask, policy, &res.pdfFwd, nullptr, lobeIdxMask);
+    Vec3f fSum =
+        EvalStandardLobesT<ClosureRgbPolicy, false, kUseIdxMask, kAllowTransmission, kNeedPdf>(
+            c, wo, wi, ctx.sheenLtcLut, lobeMask, policy, &res.pdfFwd, nullptr, lobeIdxMask);
     res.f = IsFinite(fSum) ? Max(fSum, Vec3f(0.0f)) : Vec3f(0.0f);
     return res;
 }
 
-template <bool kUseIdxMask>
+template <bool kUseIdxMask, bool kAllowTransmission = true, bool kNeedPdf = true>
 PBRT_HD ClosureSpectralEvalResult EvalClosureStandardSpectral4FwdT(
     const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi, const SampledWavelengths& sw,
     const ClosureSpectralContext& sctx, uint16_t lobeMask, uint8_t lobeIdxMask) {
@@ -1093,8 +1134,9 @@ PBRT_HD ClosureSpectralEvalResult EvalClosureStandardSpectral4FwdT(
                                                                    sw.lambda[0], fallbackEta1);
     GpuMaterialSpectral ms = LookupSpectralEntry(sctx, c.sourceMatId);
     ClosureSpectralPolicy policy{c, sctx, ms, sw, eta1, eta1Over, fallbackEta1};
-    float4 fSum = EvalStandardLobesT<ClosureSpectralPolicy, false, kUseIdxMask>(
-        c, wo, wi, sctx.sheenLtcLut, lobeMask, policy, &res.pdfFwd, nullptr, lobeIdxMask);
+    float4 fSum =
+        EvalStandardLobesT<ClosureSpectralPolicy, false, kUseIdxMask, kAllowTransmission, kNeedPdf>(
+            c, wo, wi, sctx.sheenLtcLut, lobeMask, policy, &res.pdfFwd, nullptr, lobeIdxMask);
     if (sw.secondaryTerminated) {
         fSum = TermSec4(fSum);
     }
@@ -1110,6 +1152,14 @@ PBRT_HD_NOINLINE ClosureEvalResult EvalClosureStandardFwd(
     const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
     const ClosureEvalContext& ctx = ClosureEvalContext{}, uint16_t lobeMask = kLobeMaskAll) {
     return closure_detail::EvalClosureStandardFwdT<false>(c, wo, wi, ctx, lobeMask, 0xFFu);
+}
+
+PBRT_HD_NOINLINE Vec3f
+EvalClosureOpaqueReflectRgb(const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
+                            const ClosureEvalContext& ctx = ClosureEvalContext{}) {
+    return closure_detail::EvalClosureStandardFwdT<false, false, false>(c, wo, wi, ctx,
+                                                                        kLobeMaskAll, 0xFFu)
+        .f;
 }
 
 PBRT_HD_NOINLINE ClosureEvalResult EvalClosureStandardIdxMaskFwd(
@@ -1138,6 +1188,15 @@ PBRT_HD_NOINLINE ClosureSpectralEvalResult EvalClosureStandardSpectral4Fwd(
     const ClosureSpectralContext& sctx, uint16_t lobeMask = kLobeMaskAll) {
     return closure_detail::EvalClosureStandardSpectral4FwdT<false>(c, wo, wi, sw, sctx, lobeMask,
                                                                    0xFFu);
+}
+
+PBRT_HD_NOINLINE float4 EvalClosureOpaqueReflectSpectral4(const SurfaceClosure& c, const Vec3f& wo,
+                                                          const Vec3f& wi,
+                                                          const SampledWavelengths& sw,
+                                                          const ClosureSpectralContext& sctx) {
+    return closure_detail::EvalClosureStandardSpectral4FwdT<false, false, false>(
+               c, wo, wi, sw, sctx, kLobeMaskAll, 0xFFu)
+        .f4;
 }
 
 PBRT_HD_NOINLINE ClosureSpectralEvalResult EvalClosureStandardSpectral4IdxMaskFwd(

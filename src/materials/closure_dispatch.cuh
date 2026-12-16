@@ -887,6 +887,7 @@ struct RestirClosureClassification {
     bool eligibleGi = false;
     bool skipAsGiSecondary = false;
     bool isAnisotropic = false;
+    bool isFastDiffuse = false;
 };
 
 PBRT_HD RestirClosureClassification ClassifyClosureForRestir(const SurfaceClosure& c) {
@@ -941,6 +942,10 @@ PBRT_HD RestirClosureClassification ClassifyClosureForRestir(const SurfaceClosur
         out.eligibleDi = true;
         out.eligibleGi = true;
         out.effRoughness = 1.0f;
+        out.isFastDiffuse =
+            (c.lobeCount == 1u) &&
+            (static_cast<ClosureLobeKind>(c.lobes[0].kind) == ClosureLobeKind::kDiffuseEon) &&
+            (static_cast<LobeAttenKind>(c.lobes[0].attenKind) == LobeAttenKind::kNone);
         return out;
     }
 

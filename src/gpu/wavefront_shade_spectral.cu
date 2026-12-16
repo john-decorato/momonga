@@ -125,9 +125,9 @@ __global__ __launch_bounds__(128, 2) void EvalStandardClosuresNeeSpectralKernel(
         uint8_t restirMask = 0u;
         uint32_t outHitFlags = hitFlags;
         if constexpr (kRestirMode) {
-            restirMask =
-                TryPopulateRestirGBufferFromSoADev(&q, i, restirGb, restirFlags, giCap, hasAnyLight,
-                                                   static_cast<int>(surfDepth) + 1 < maxDepth);
+            restirMask = TryPopulateRestirGBufferFromSoADev(
+                &scene, &q, i, restirGb, restirFlags, giCap, hasAnyLight,
+                static_cast<int>(surfDepth) + 1 < maxDepth);
             if ((restirMask & 1u) != 0u) outHitFlags |= kClosureHitFlagRestirDi;
             if ((restirMask & 2u) != 0u) outHitFlags |= kClosureHitFlagRestirGi;
         }

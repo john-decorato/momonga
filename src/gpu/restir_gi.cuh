@@ -3,7 +3,6 @@
 #include "core/device_buffer.cuh"
 #include "core/math.cuh"
 #include "gpu/restir_di.cuh"
-#include "materials/bsdf_eval.cuh"
 #include "scene/device_scene_view.cuh"
 
 #include <cuda_runtime.h>
@@ -122,7 +121,7 @@ PBRT_HD float ComputeGiShiftJacobian(const Point3f& xvNew, const Point3f& xvOld,
     return j;
 }
 
-// Evaluates full post-shaded Matte/Glossy BSDF at primary G-buffer vertex pix toward x_s with
+// Evaluates full post-shaded SurfaceClosure BSDF at primary G-buffer vertex pix toward x_s with
 // error-bounded ray origin offset.
 PBRT_D_NOINLINE float EvalGiSample(const DeviceSceneView& scene, const PrimaryGBuffer::View& gb,
                                    uint32_t pix, const Point3f& xs, const Vec3f& lo,
@@ -132,18 +131,21 @@ PBRT_D_NOINLINE float EvalGiSample(const DeviceSceneView& scene, const PrimaryGB
     *outContrib = Vec3f(0.0f);
     *outTMax = 0.0f;
     *outShadowOrig = Point3f(0.0f);
-    if (pix >= gb.capacity || (gb.valid[pix] & kGbFlagGiValid) == 0u) return 0.0f;
+    (void)sampleLambda;
+    if (pix >= gb.capacity || gb.closures == nullptr) return 0.0f;
+    uint8_t gbFlags = gb.valid[pix];
+    if ((gbFlags & kGbFlagGiValid) == 0u) return 0.0f;
     if (Luminance(lo) <= 0.0f && MaxComponent(lo) <= 0.0f) return 0.0f;
 
-    Point3f xv(0.0f);
-    float errDist = 0.0f;
-    Normal3f ng(0.0f, 1.0f, 0.0f);
-    Normal3f ns(0.0f, 1.0f, 0.0f);
-    Vec3f wo(0.0f, 1.0f, 0.0f);
-    Vec3f dpdu(1.0f, 0.0f, 0.0f);
-    GpuMaterial mat{};
-    LoadGBufferMaterial(scene, gb, pix, &mat, &xv, &errDist, &ng, &ns, &wo, &dpdu);
-    (void)sampleLambda;
+    float4 pe = gb.posErr[pix];
+    uint4 of = gb.octFrames[pix];
+    Point3f xv(pe.x, pe.y, pe.z);
+    float errDist = pe.w;
+    Vec3f wo = DecodeOctUnit(of.z);
+    Normal3f ng = DecodeOctNormal(of.x);
+    Normal3f ns = DecodeOctNormal(of.y);
+    if (Dot(ng, wo) < 0.0f) ng = -ng;
+    if (Dot(ns, wo) < 0.0f) ns = -ns;
 
     Vec3f toS = xs - xv;
     float d2 = LengthSquared(toS);
@@ -159,17 +161,20 @@ PBRT_D_NOINLINE float EvalGiSample(const DeviceSceneView& scene, const PrimaryGB
     float cosSurf = Dot(ns, wi);
     if (cosSurf <= 1e-5f) return 0.0f;
 
-    Frame frame = (fabsf(mat.roughness - mat.roughnessV) > 1e-4f) ? Frame::FromZAndTangent(ns, dpdu)
-                                                                  : Frame::FromZ(ns);
+    Frame frame = ((gbFlags & kGbFlagHasTangent) != 0u)
+                      ? Frame::FromZAndTangent(ns, DecodeOctUnit(of.w))
+                      : Frame::FromZ(ns);
     Vec3f woLocal = frame.ToLocal(wo);
     Vec3f wiLocal = frame.ToLocal(wi);
-    const GpuMaterialExt* matExt =
-        (scene.materialExt != nullptr && (mat.flags & kMatFlagHasExt) != 0u)
-            ? &scene.materialExt[gb.matId[pix]]
-            : nullptr;
-    Vec3f f = (static_cast<MaterialCategory>(mat.category) == MaterialCategory::kMatte)
-                  ? EvalMatteBSDF(mat, woLocal, wiLocal, nullptr)
-                  : EvalGlossyBSDF(mat, woLocal, wiLocal, nullptr, matExt, scene.sheenLtcLut);
+    const SurfaceClosure& c = gb.closures[pix];
+    Vec3f f(0.0f);
+    if ((gbFlags & kGbFlagFastDiffuse) != 0u) {
+        f = EvalFastDiffuseClosureLobeRgb(c.lobes[0], woLocal, wiLocal);
+    } else {
+        ClosureEvalContext evalCtx{};
+        evalCtx.sheenLtcLut = scene.sheenLtcLut;
+        f = EvalClosureOpaqueReflectRgb(c, woLocal, wiLocal, evalCtx);
+    }
     Vec3f contrib = f * lo * cosSurf;
     if (!IsFinite(contrib)) return 0.0f;
     float pHat = Luminance(contrib);

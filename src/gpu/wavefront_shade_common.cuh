@@ -12,112 +12,62 @@ namespace pbrt {
 namespace kernels {
 
 PBRT_D_NOINLINE uint8_t TryPopulateRestirGBufferFromSoADev(
-    const ClosureQueue::View* __restrict__ qPtr, uint32_t i, PrimaryGBuffer::View restirGb,
-    RestirBounceFlags restirFlags, GiSnapshotBuffer::CaptureView giCap, bool hasAnyLight,
-    bool canBounceNext) {
+    const DeviceSceneView* __restrict__ scenePtr, const ClosureQueue::View* __restrict__ qPtr,
+    uint32_t i, PrimaryGBuffer::View restirGb, RestirBounceFlags restirFlags,
+    GiSnapshotBuffer::CaptureView giCap, bool hasAnyLight, bool canBounceNext) {
+    if (qPtr == nullptr || restirGb.closures == nullptr) return 0u;
     const ClosureQueue::View& q = *qPtr;
     SurfaceClosure c{};
     LoadClosureSoADev(q, i, &c);
-    if (ClosureHasFlag(c, kClosureFlagHasTransmission | kClosureFlagHasDelta |
-                              kClosureFlagInterface | kClosureFlagUnlit | kClosureFlagHoldout |
-                              kClosureFlagShadowCatcher)) {
-        return 0u;
-    }
 
-    uint32_t pix = q.pixelIdx[i];
-    Point3f p(q.px[i], q.py[i], q.pz[i]);
-    float errDist = q.errDist[i];
     Vec3f wo = DecodeOctUnit(q.woOct[i]);
     Normal3f ng = DecodeOctNormal(q.ngOct[i]);
-    Normal3f ns = DecodeOctNormal(q.nsOct[i]);
+    if ((c.flags & kClosureFlagSingleSided) != 0u && Dot(ng, wo) < 0.0f) return 0u;
+
+    RestirClosureClassification cls = ClassifyClosureForRestir(c);
+    if (!cls.eligibleDi && !cls.eligibleGi) return 0u;
+
+    uint32_t pix = q.pixelIdx[i];
     Vec3f beta(q.betaR[i], q.betaG[i], q.betaB[i]);
     float betaW = (q.betaW != nullptr) ? q.betaW[i] : 0.0f;
-    float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
-    float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
-    bool hasTangent = (q.hitFlags[i] & kClosureHitFlagHasTangent) != 0u;
-    uint32_t dpduOct = hasTangent ? q.dpduOct[i] : 0u;
-
-    Vec3f albedo = c.aovAlbedo;
-    Vec3f specular(1.0f);
-    Vec3f kVal(0.0f);
-    float roughness = c.aovRoughness;
-    float roughnessV = c.aovRoughness;
-    float eta = 1.5f;
-    Vec3f sheenColor = c.sheenColor;
-    float iridescence = c.iridescence;
-    float metallic = c.aovMetallic;
-    float clearcoat = c.coatWeight;
-    float clearcoatRoughness = 0.0f;
-    bool hasMicrofacet = false;
-
-    for (uint8_t j = 0u; j < c.lobeCount && j < kMaxClosureLobes; ++j) {
-        const ClosureLobe& l = c.lobes[j];
-        auto kind = static_cast<ClosureLobeKind>(l.kind);
-        if (kind == ClosureLobeKind::kNone) continue;
-        if (kind == ClosureLobeKind::kDiffuseEon || kind == ClosureLobeKind::kSubstrateDiffuse) {
-            albedo = l.colorA;
-            if (!hasMicrofacet) {
-                roughness = l.roughnessU;
-                roughnessV = l.roughnessV;
-            }
-        } else if (kind == ClosureLobeKind::kMicrofacetReflect) {
-            auto fk = static_cast<LobeFresnelKind>(l.fresnelKind);
-            if (fk == LobeFresnelKind::kPerfect) return 0u;
-            hasMicrofacet = true;
-            roughness = l.roughnessU;
-            roughnessV = l.roughnessV;
-            if (fk == LobeFresnelKind::kConductor) {
-                specular = l.colorA;
-                kVal = l.colorB;
-                metallic = 1.0f;
-            } else if (fk == LobeFresnelKind::kPrincipledF82) {
-                albedo = l.colorA;
-                specular = l.colorB;
-                eta = l.eta;
-                metallic = l.param0;
-            } else {
-                specular = l.colorA;
-                eta = l.eta;
-            }
-        } else if (kind == ClosureLobeKind::kClearcoat) {
-            clearcoat = l.param0;
-            clearcoatRoughness = 0.5f * (l.roughnessU + l.roughnessV);
-        } else if (kind == ClosureLobeKind::kSheenLtc) {
-            sheenColor = l.colorA;
-        }
-    }
-
-    bool isPureDiffuse =
-        !ClosureHasFlag(c, kClosureFlagHasGlossy | kClosureFlagHasCoat | kClosureFlagHasSheen);
-    bool roughEnoughForDi =
-        isPureDiffuse || (roughness >= 0.22f && roughnessV >= 0.22f && clearcoat <= 0.1f);
-    bool roughEnoughForGi = isPureDiffuse || (roughness >= 0.10f || roughnessV >= 0.10f);
     bool hasBeta = (fmaxf(fmaxf(beta.x, beta.y), fmaxf(beta.z, betaW)) > 0.0f);
-    bool canDi = HasRestirBounceFlag(restirFlags, RestirBounceFlags::kDi) && roughEnoughForDi &&
+    bool canDi = HasRestirBounceFlag(restirFlags, RestirBounceFlags::kDi) && cls.eligibleDi &&
                  hasAnyLight && hasBeta && (pix < restirGb.capacity);
-    bool canGi = HasRestirBounceFlag(restirFlags, RestirBounceFlags::kGi) && roughEnoughForGi &&
+    bool canGi = HasRestirBounceFlag(restirFlags, RestirBounceFlags::kGi) && cls.eligibleGi &&
                  hasBeta && canBounceNext && (pix < restirGb.capacity) && (pix < giCap.capacity);
     if (!canDi && !canGi) return 0u;
 
+    Point3f p(q.px[i], q.py[i], q.pz[i]);
+    float errDist = q.errDist[i];
+    Normal3f ns = DecodeOctNormal(q.nsOct[i]);
+    float heroLambda = (q.heroLambda != nullptr) ? q.heroLambda[i] : 0.0f;
+    float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
+    bool hasTangent = (q.hitFlags[i] & kClosureHitFlagHasTangent) != 0u;
+
     Normal3f gbNg = (Dot(ng, wo) < 0.0f) ? -ng : ng;
     Normal3f gbNs = (Dot(ns, wo) < 0.0f) ? -ns : ns;
-    Frame gbFrame = Frame::FromZ(gbNs);
-    if (!isPureDiffuse && fabsf(roughness - roughnessV) > 1e-4f) {
-        Vec3f dpduAniso = hasTangent ? DecodeOctUnit(dpduOct) : Vec3f(0.0f);
-        gbFrame = Frame::FromZAndTangent(gbNs, dpduAniso);
-    }
+    bool hasAnisoTan = hasTangent && cls.isAnisotropic;
+    Frame gbFrame = hasAnisoTan ? Frame::FromZAndTangent(gbNs, DecodeOctUnit(q.dpduOct[i]))
+                                : Frame::FromZ(gbNs);
+
     restirGb.posErr[pix] = make_float4(p.x, p.y, p.z, errDist);
     restirGb.octFrames[pix] = make_uint4(EncodeOctUnit(gbNg), EncodeOctUnit(gbNs),
                                          EncodeOctUnit(wo), EncodeOctUnit(gbFrame.x));
-    restirGb.albedoRoughU[pix] = make_float4(albedo.x, albedo.y, albedo.z, roughness);
-    restirGb.specRoughV[pix] = make_float4(specular.x, specular.y, specular.z, roughnessV);
-    restirGb.kEta[pix] = make_float4(kVal.x, kVal.y, kVal.z, eta);
-    restirGb.sheenIrid[pix] = make_float4(sheenColor.x, sheenColor.y, sheenColor.z, iridescence);
-    restirGb.metalCoatTime[pix] = make_float4(metallic, clearcoat, clearcoatRoughness, rayTime);
     restirGb.betaLambda[pix] = make_float4(beta.x, beta.y, beta.z, heroLambda);
+    restirGb.meta[pix] = PackPrimaryGbMeta(rayTime, cls.effRoughness, cls.metallic, c.sourceMatId);
+    StoreClosureActiveContigDev(&restirGb.closures[pix], &c);
     if (restirGb.betaW != nullptr) restirGb.betaW[pix] = betaW;
-    restirGb.matId[pix] = c.sourceMatId;
-    restirGb.valid[pix] = (canDi ? kGbFlagDiValid : 0u) | (canGi ? kGbFlagGiValid : 0u);
+    if (restirGb.topMedMatId != nullptr) {
+        uint32_t topMed = closure_detail::kAirMatSentinel;
+        if (scenePtr != nullptr && q.medStackIds != nullptr) {
+            MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
+            topMed = LoadTopDielectricMatIdRef(medRef, scenePtr->materials);
+        }
+        restirGb.topMedMatId[pix] = topMed;
+    }
+    restirGb.valid[pix] = static_cast<uint8_t>(
+        (canDi ? kGbFlagDiValid : 0u) | (canGi ? kGbFlagGiValid : 0u) |
+        (hasAnisoTan ? kGbFlagHasTangent : 0u) | (cls.isFastDiffuse ? kGbFlagFastDiffuse : 0u));
     return static_cast<uint8_t>((canDi ? 1u : 0u) | (canGi ? 2u : 0u));
 }
 
