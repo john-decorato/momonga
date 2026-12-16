@@ -46,9 +46,10 @@ PBRT v3/v4-inspired C++20 + CUDA 13.5 wavefront GPU path tracer targeting NVIDIA
   - If on `main` in the primary checkout, create a branch named `bead/<id>-<short-slug>` before editing (or move into a worktree).
   - In a fresh worktree missing `third_party/`, run `powershell -ExecutionPolicy Bypass -File scripts/worktree_setup.ps1` (junctions `third_party/` and `assets/scenes/` from the primary checkout while keeping `build/` isolated; T3 Code runs this automatically via `Worktree Setup`).
   - Before deleting a worktree, run `powershell -ExecutionPolicy Bypass -File scripts/worktree_teardown.ps1` (unlinks NTFS junctions safely and stops processes launched from that worktree; T3 Code runs this automatically on settle). Never run `Remove-Item -Recurse` on a junction.
-- **Completion, PR & Dolt sync**:
-  - After `scripts/verify.ps1` passes, append a `decisions.tsv` row, close the bead (`bd close <id>`), and sync Beads with `bd dolt push`.
-  - Commit the bead's scoped changes on the feature branch, push the branch to `origin`, and open a pull request against `main` (or the parent branch when stacking) using `pull_request_create` when available or `gh pr create` with the verification summary and `Closes #<issue>` (not `refs #<issue>`) for every resolved GitHub issue so merging bottom-up into `main` auto-closes them.
+- **Completion, PR & Beads/GitHub sync**:
+  - After `scripts/verify.ps1` passes, append a `decisions.tsv` row, close the bead (`bd close <id>`), and sync Dolt with `bd dolt push`.
+  - Beads ↔ GitHub Issues reconciliation (`powershell -NoProfile -ExecutionPolicy Bypass -File scripts/beads_sync.ps1`) runs automatically when T3 Code settles a thread (`runOnSettle`), pushing unlinked/closed beads, closing beads auto-closed on GitHub, pulling unlinked open GitHub issues, and pushing Dolt (`refs/dolt/data`). Run it manually if working outside T3 settle.
+  - Commit the bead's scoped changes on the feature branch, push the branch to `origin`, and open a pull request against `main` (or the parent branch when stacking) using `pull_request_create` when available or `gh pr create --body-file` (avoid inline PowerShell `--body "..."` quoting that can truncate footers) with the verification summary and `Closes #<issue>` (not `refs #<issue>`) for every resolved GitHub issue so merging bottom-up into `main` auto-closes them.
   - Leave the PR open for review unless explicitly asked to merge.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:6ffdf896 -->
