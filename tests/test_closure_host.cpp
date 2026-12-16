@@ -2,6 +2,7 @@
 
 #include "core/math.cuh"
 #include "gpu/path_guiding.cuh"
+#include "gpu/wavefront_closure.cuh"
 #include "materials/bsdf_eval.cuh"
 #include "materials/closure.cuh"
 #include "materials/hair_bsdf.cuh"
@@ -201,13 +202,14 @@ struct HostClosureFixture {
     }
 
     SurfaceClosure BuildClosure(uint32_t matId, float hairH = 0.0f, float etaIOverride = -1.0f,
-                                float etaTOverride = -1.0f) const {
+                                float etaTOverride = -1.0f, float uMix = 0.5f) const {
         ClosureBuildParams bp{};
         bp.matId = matId;
         bp.materials = mats.data();
         bp.materialExt = exts.data();
         bp.materialCount = static_cast<uint32_t>(mats.size());
         bp.hairH = hairH;
+        bp.uMix = uMix;
         bp.etaIOverride = etaIOverride;
         bp.etaTOverride = etaTOverride;
         return BuildClosureFromMaterial(mats[matId], ExtPtr(matId), bp);
@@ -1967,6 +1969,361 @@ bool TestWaveA5ClosureRoughnessPartitionHost() {
 
     std::printf(
         "[PASS] TestWaveA5ClosureRoughnessPartitionHost (splitMats=7 classificationCases=9)\n");
+    return true;
+}
+
+namespace {
+
+bool ExpectRestirClass(const SurfaceClosure& c, bool expDi, bool expGi, bool expSkipSec,
+                       bool expAniso, float expRough, float expMetal, const char* label) {
+    RestirClosureClassification got = ClassifyClosureForRestir(c);
+    if (got.eligibleDi != expDi || got.eligibleGi != expGi || got.skipAsGiSecondary != expSkipSec ||
+        got.isAnisotropic != expAniso || !NearRel(got.effRoughness, expRough, 1e-4f) ||
+        !NearRel(got.metallic, expMetal, 1e-4f)) {
+        std::fprintf(stderr,
+                     "FAIL RestirClosureClassification [%s]: got(di=%d gi=%d skipSec=%d aniso=%d "
+                     "rough=%.4f metal=%.4f) exp(di=%d gi=%d skipSec=%d aniso=%d rough=%.4f "
+                     "metal=%.4f)\n",
+                     label, static_cast<int>(got.eligibleDi), static_cast<int>(got.eligibleGi),
+                     static_cast<int>(got.skipAsGiSecondary), static_cast<int>(got.isAnisotropic),
+                     got.effRoughness, got.metallic, static_cast<int>(expDi),
+                     static_cast<int>(expGi), static_cast<int>(expSkipSec),
+                     static_cast<int>(expAniso), expRough, expMetal);
+        return false;
+    }
+    return true;
+}
+
+bool Uint4ExactEqual(uint4 a, uint4 b) {
+    return a.x == b.x && a.y == b.y && a.z == b.z && a.w == b.w;
+}
+
+bool VerifyClosureSoARawCopyCase(const SurfaceClosure& src, uint32_t srcCap, uint32_t srcSlot,
+                                 uint32_t dstCap, uint32_t dstSlot) {
+    const uint4 srcFill = make_uint4(0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u);
+    const uint4 dstFill = make_uint4(0xA5A5A5A5u, 0x5A5A5A5Au, 0xC3C3C3C3u, 0x3C3C3C3Cu);
+    std::vector<uint4> srcBuf(static_cast<size_t>(kClosureUint4Count) * srcCap, srcFill);
+    std::vector<uint4> dstBuf(static_cast<size_t>(kClosureUint4Count) * dstCap, dstFill);
+
+    StoreClosureSoARawDev(srcBuf.data(), srcCap, srcSlot, &src);
+    uint4 srcH0 = LoadClosureHeader0RawDev(srcBuf.data(), srcCap, srcSlot);
+    TEST_ASSERT(srcH0.x == src.flags && srcH0.y == src.sourceMatId &&
+                    srcH0.z == src.dielectricPriority && srcH0.w == src.specialSubMatId,
+                "LoadClosureHeader0RawDev must match SurfaceClosure header0 fields");
+
+    CopyClosureSoASlotRawDev(srcBuf.data(), srcCap, srcSlot, dstBuf.data(), dstCap, dstSlot);
+    uint4 dstH0 = LoadClosureHeader0RawDev(dstBuf.data(), dstCap, dstSlot);
+    TEST_ASSERT(Uint4ExactEqual(srcH0, dstH0),
+                "Copied destination header0 must match source header0");
+
+    SurfaceClosure dst{};
+    LoadClosureSoARawDev(dstBuf.data(), dstCap, dstSlot, &dst);
+    TEST_ASSERT(std::memcmp(&src, &dst, offsetof(SurfaceClosure, lobes)) == 0,
+                "Copied closure header bytes must match source");
+    uint32_t nLobes = (src.lobeCount < kMaxClosureLobes) ? static_cast<uint32_t>(src.lobeCount)
+                                                         : kMaxClosureLobes;
+    if (nLobes > 0u) {
+        TEST_ASSERT(std::memcmp(src.lobes, dst.lobes,
+                                static_cast<size_t>(nLobes) * sizeof(ClosureLobe)) == 0,
+                    "Copied closure active lobes must match source");
+    }
+
+    uint32_t copiedPlanes = kClosureHeaderUint4Count + nLobes * kClosureLobeUint4Count;
+    for (uint32_t p = 0u; p < kClosureUint4Count; ++p) {
+        for (uint32_t s = 0u; s < dstCap; ++s) {
+            if (s == dstSlot && p < copiedPlanes) continue;
+            TEST_ASSERT(
+                Uint4ExactEqual(dstBuf[static_cast<size_t>(p) * dstCap + s], dstFill),
+                "CopyClosureSoASlotRawDev must not clobber adjacent slots or unused planes");
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool TestWaveA4RestirClosureClassificationHost() {
+    HostClosureFixture fx;
+
+    uint32_t idMatteLamb = fx.AddMat(MakeMatteMaterial(Vec3f(0.75f, 0.35f, 0.20f), 0.0f));
+    uint32_t idMatteEon = fx.AddMat(MakeMatteMaterial(Vec3f(0.65f, 0.55f, 0.45f), 0.65f));
+
+    uint32_t idPrincRough =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.60f, 0.40f, 0.30f), 0.0f, 0.35f));
+    uint32_t idPrincMid =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.60f, 0.40f, 0.30f), 0.0f, 0.14f));
+    uint32_t idPrincSharp =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.60f, 0.40f, 0.30f), 0.0f, 0.04f));
+
+    GpuMaterial princStrongCoat = MakePrincipledMaterial(Vec3f(0.55f, 0.30f, 0.25f), 0.0f, 0.35f);
+    princStrongCoat.clearcoat = 0.50f;
+    princStrongCoat.clearcoatRoughness = 0.08f;
+    uint32_t idPrincStrongCoat = fx.AddMat(princStrongCoat);
+
+    GpuMaterial princFaintCoat = princStrongCoat;
+    princFaintCoat.clearcoat = 0.05f;
+    uint32_t idPrincFaintCoat = fx.AddMat(princFaintCoat);
+
+    GpuMaterial princSheen = MakePrincipledMaterial(Vec3f(0.45f, 0.20f, 0.25f), 0.0f, 0.60f);
+    princSheen.sheenColor = Vec3f(0.80f, 0.45f, 0.40f);
+    princSheen.sheenRoughness = 0.50f;
+    uint32_t idPrincSheen = fx.AddMat(princSheen);
+
+    uint32_t idPrincMetMid =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.90f, 0.72f, 0.38f), 1.0f, 0.14f));
+    uint32_t idPrincMetRough =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.90f, 0.72f, 0.38f), 1.0f, 0.30f));
+    uint32_t idPrincAniso =
+        fx.AddMat(MakePrincipledMaterial(Vec3f(0.65f, 0.65f, 0.65f), 0.0f, 0.05f, 1.50f, 0.40f));
+
+    GpuMaterial princTransRough = MakePrincipledMaterial(Vec3f(0.85f, 0.92f, 0.90f), 0.0f, 0.35f);
+    GpuMaterialExt princTransExt{};
+    InitDefaultMaterialExt(&princTransExt);
+    princTransExt.transmissionWeight = 0.50f;
+    uint32_t idPrincTransRough = fx.AddMat(princTransRough, &princTransExt);
+
+    GpuMaterial princTransSharp = MakePrincipledMaterial(Vec3f(0.85f, 0.92f, 0.90f), 0.0f, 0.03f);
+    uint32_t idPrincTransSharp = fx.AddMat(princTransSharp, &princTransExt);
+
+    GpuMaterial princDiffTrans = MakePrincipledMaterial(Vec3f(0.55f, 0.65f, 0.40f), 0.0f, 0.35f);
+    GpuMaterialExt princDiffTransExt{};
+    InitDefaultMaterialExt(&princDiffTransExt);
+    princDiffTransExt.diffuseTransmissionWeight = 0.40f;
+    princDiffTransExt.diffuseTransmissionColor = Vec3f(0.40f, 0.70f, 0.35f);
+    uint32_t idPrincDiffTrans = fx.AddMat(princDiffTrans, &princDiffTransExt);
+
+    uint32_t idMetalSmooth =
+        fx.AddMat(MakeMetalMaterial(Vec3f(0.20f, 0.92f, 1.10f), Vec3f(3.91f, 2.45f, 2.14f), 0.0f));
+    uint32_t idMetalRough =
+        fx.AddMat(MakeMetalMaterial(Vec3f(0.20f, 0.92f, 1.10f), Vec3f(3.91f, 2.45f, 2.14f), 0.30f));
+
+    uint32_t idMirrorSmooth = fx.AddMat(MakeMirrorMaterial(Vec3f(0.95f, 0.92f, 0.88f)));
+    GpuMaterial mirrorRough = MakeMirrorMaterial(Vec3f(0.92f, 0.86f, 0.78f));
+    mirrorRough.roughness = 0.30f;
+    mirrorRough.roughnessV = 0.30f;
+    uint32_t idMirrorRough = fx.AddMat(mirrorRough);
+
+    uint32_t idPlasticRough =
+        fx.AddMat(MakePlasticMaterial(Vec3f(0.60f, 0.25f, 0.15f), Vec3f(0.90f), 0.35f));
+    uint32_t idPlasticSharp =
+        fx.AddMat(MakePlasticMaterial(Vec3f(0.60f, 0.25f, 0.15f), Vec3f(0.90f), 0.05f));
+    uint32_t idSubstrateRough =
+        fx.AddMat(MakeSubstrateMaterial(Vec3f(0.55f, 0.30f, 0.20f), Vec3f(0.25f), 0.35f));
+    uint32_t idSubstrateSharp =
+        fx.AddMat(MakeSubstrateMaterial(Vec3f(0.55f, 0.30f, 0.20f), Vec3f(0.25f), 0.05f));
+
+    uint32_t idGlassSmooth = fx.AddMat(MakeGlassMaterial(Vec3f(0.95f), 1.50f, 0.0f));
+    uint32_t idGlassNearDelta = fx.AddMat(MakeGlassMaterial(Vec3f(0.95f), 1.50f, 0.03f));
+    uint32_t idGlassRough = fx.AddMat(MakeGlassMaterial(Vec3f(0.95f), 1.50f, 0.25f));
+    uint32_t idTransMatte =
+        fx.AddMat(MakeTranslucentMaterial(Vec3f(0.35f, 0.40f, 0.25f), Vec3f(0.40f, 0.25f, 0.30f)));
+    GpuMaterial transSharp =
+        MakeTranslucentMaterial(Vec3f(0.35f, 0.40f, 0.25f), Vec3f(0.40f, 0.25f, 0.30f));
+    transSharp.specular = Vec3f(0.85f);
+    transSharp.roughness = 0.10f;
+    transSharp.roughnessV = 0.10f;
+    uint32_t idTransSharp = fx.AddMat(transSharp);
+
+    uint32_t idInterface = fx.AddMat(MakeInterfaceMaterial(10u));
+    GpuMaterial unlitMat = MakeMatteMaterial(Vec3f(2.0f, 1.5f, 1.0f), 0.25f);
+    unlitMat.flags |= kMatFlagUnlit;
+    uint32_t idUnlit = fx.AddMat(unlitMat);
+    GpuMaterial holdoutMat = MakeMatteMaterial(Vec3f(0.5f), 0.25f);
+    holdoutMat.flags |= kMatFlagHoldout;
+    uint32_t idHoldout = fx.AddMat(holdoutMat);
+    GpuMaterial catcherMat = MakeMatteMaterial(Vec3f(0.5f), 0.25f);
+    catcherMat.flags |= kMatFlagShadowCatcher;
+    uint32_t idCatcher = fx.AddMat(catcherMat);
+
+    GpuMaterialExt mixExt{};
+    InitDefaultMaterialExt(&mixExt);
+    mixExt.mixMatId0 = idMatteLamb;
+    mixExt.mixMatId1 = idMirrorSmooth;
+    mixExt.mixAmount = 0.50f;
+    uint32_t idMix = fx.AddMat(MakeMixMaterial(), &mixExt);
+
+    uint32_t idHair = fx.AddMat(MakeHairMaterial(0.40f, 0.50f, 0.25f, 0.30f));
+    uint32_t idSss = fx.AddMat(
+        MakeSubsurfaceMaterial(Vec3f(0.80f, 0.45f, 0.35f), Vec3f(0.06f, 0.03f, 0.02f), 1.35f));
+    uint32_t idLayered = fx.AddMat(MakeLayeredMaterial(idMatteLamb, 1.50f, 0.12f, 0.10f));
+
+    if (!ExpectRestirClass(fx.BuildClosure(idMatteLamb), true, true, false, false, 1.0f, 0.0f,
+                           "matte_lambert") ||
+        !ExpectRestirClass(fx.BuildClosure(idMatteEon), true, true, false, false, 1.0f, 0.0f,
+                           "matte_eon") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincRough), true, true, false, false, 0.35f, 0.0f,
+                           "principled_rough_035") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincMid), false, true, true, false, 0.14f, 0.0f,
+                           "principled_mid_014") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincSharp), false, false, true, false, 0.04f, 0.0f,
+                           "principled_sharp_004") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincStrongCoat), false, true, true, false, 0.08f,
+                           0.0f, "principled_strong_coat") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincFaintCoat), true, true, false, false, 0.08f, 0.0f,
+                           "principled_faint_coat") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincSheen), true, true, false, false, 0.50f, 0.0f,
+                           "principled_sheen") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincMetMid), false, true, true, false, 0.14f, 1.0f,
+                           "principled_metal_014") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincMetRough), true, true, false, false, 0.30f, 1.0f,
+                           "principled_metal_030") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincAniso), false, true, true, true, 0.225f, 0.0f,
+                           "principled_aniso") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincTransRough), false, false, false, false, 1.0f,
+                           0.0f, "principled_trans_rough") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincTransSharp), false, false, true, false, 1.0f,
+                           0.0f, "principled_trans_sharp") ||
+        !ExpectRestirClass(fx.BuildClosure(idPrincDiffTrans), false, false, false, false, 1.0f,
+                           0.0f, "principled_diff_trans") ||
+        !ExpectRestirClass(fx.BuildClosure(idMetalSmooth), false, false, true, false, 1.0f, 1.0f,
+                           "metal_smooth") ||
+        !ExpectRestirClass(fx.BuildClosure(idMetalRough), true, true, false, false, 0.30f, 1.0f,
+                           "metal_rough_030") ||
+        !ExpectRestirClass(fx.BuildClosure(idMirrorSmooth), false, false, true, false, 1.0f, 1.0f,
+                           "mirror_smooth") ||
+        !ExpectRestirClass(fx.BuildClosure(idMirrorRough), true, true, false, false, 0.30f, 1.0f,
+                           "mirror_rough_030") ||
+        !ExpectRestirClass(fx.BuildClosure(idPlasticRough), true, true, false, false, 0.35f, 0.0f,
+                           "plastic_rough") ||
+        !ExpectRestirClass(fx.BuildClosure(idPlasticSharp), false, false, true, false, 0.05f, 0.0f,
+                           "plastic_sharp") ||
+        !ExpectRestirClass(fx.BuildClosure(idSubstrateRough), true, true, false, false, 0.35f, 0.0f,
+                           "substrate_rough") ||
+        !ExpectRestirClass(fx.BuildClosure(idSubstrateSharp), false, false, true, false, 0.05f,
+                           0.0f, "substrate_sharp") ||
+        !ExpectRestirClass(fx.BuildClosure(idGlassSmooth), false, false, true, false, 1.0f, 0.0f,
+                           "glass_smooth") ||
+        !ExpectRestirClass(fx.BuildClosure(idGlassNearDelta), false, false, true, false, 1.0f, 0.0f,
+                           "glass_near_delta") ||
+        !ExpectRestirClass(fx.BuildClosure(idGlassRough), false, false, false, false, 1.0f, 0.0f,
+                           "glass_rough") ||
+        !ExpectRestirClass(fx.BuildClosure(idTransMatte), false, false, false, false, 1.0f, 0.0f,
+                           "translucent_matte") ||
+        !ExpectRestirClass(fx.BuildClosure(idTransSharp), false, false, true, false, 1.0f, 0.0f,
+                           "translucent_sharp") ||
+        !ExpectRestirClass(fx.BuildClosure(idInterface), false, false, true, false, 1.0f, 0.0f,
+                           "interface") ||
+        !ExpectRestirClass(fx.BuildClosure(idUnlit), false, false, false, false, 1.0f, 0.0f,
+                           "unlit") ||
+        !ExpectRestirClass(fx.BuildClosure(idHoldout), false, false, true, false, 1.0f, 0.0f,
+                           "holdout") ||
+        !ExpectRestirClass(fx.BuildClosure(idCatcher), false, false, false, false, 1.0f, 0.0f,
+                           "shadow_catcher") ||
+        !ExpectRestirClass(fx.BuildClosure(idMix, 0.0f, -1.0f, -1.0f, 0.75f), true, true, false,
+                           false, 1.0f, 0.0f, "mix_to_matte") ||
+        !ExpectRestirClass(fx.BuildClosure(idMix, 0.0f, -1.0f, -1.0f, 0.25f), false, false, true,
+                           false, 1.0f, 1.0f, "mix_to_mirror") ||
+        !ExpectRestirClass(fx.BuildClosure(idHair), false, false, false, true, 1.0f, 0.0f,
+                           "special_hair") ||
+        !ExpectRestirClass(fx.BuildClosure(idSss), false, false, false, false, 1.0f, 0.0f,
+                           "special_sss") ||
+        !ExpectRestirClass(fx.BuildClosure(idLayered), false, false, false, false, 1.0f, 0.0f,
+                           "special_layered") ||
+        !ExpectRestirClass(SurfaceClosure{}, false, false, true, false, 1.0f, 0.0f,
+                           "empty_zero_lobe")) {
+        return false;
+    }
+
+    {
+        SurfaceClosure diffSheen = fx.BuildClosure(idMatteLamb);
+        ClosureLobe sheenLobe{};
+        sheenLobe.kind = static_cast<uint8_t>(ClosureLobeKind::kSheenLtc);
+        sheenLobe.colorA = Vec3f(0.75f, 0.40f, 0.35f);
+        sheenLobe.weight = 1.0f;
+        sheenLobe.sampleWeight = 0.25f;
+        sheenLobe.roughnessU = 0.45f;
+        sheenLobe.roughnessV = 0.45f;
+        sheenLobe.flags = kLobeFlagReflection | kLobeFlagGlossy | kLobeFlagSheen;
+        diffSheen.lobes[diffSheen.lobeCount++] = sheenLobe;
+        diffSheen.sheenColor = sheenLobe.colorA;
+        diffSheen.sheenRoughness = 0.45f;
+        closure_detail::RefreshClosureFlags(&diffSheen);
+        if (!ExpectRestirClass(diffSheen, true, true, false, false, 0.45f, 0.0f,
+                               "diffuse_sheen_no_microfacet")) {
+            return false;
+        }
+        diffSheen.coatWeight = 0.40f;
+        if (!ExpectRestirClass(diffSheen, false, true, true, false, 0.45f, 0.0f,
+                               "diffuse_sheen_strong_coat_no_microfacet")) {
+            return false;
+        }
+    }
+
+    {
+        SurfaceClosure regMetal = fx.BuildClosure(idMetalSmooth);
+        ApplyClosureRegularization(&regMetal, 0.30f);
+        if (!ExpectRestirClass(regMetal, true, true, false, false, 0.30f, 1.0f,
+                               "regularized_smooth_metal")) {
+            return false;
+        }
+
+        SurfaceClosure regPrinc = fx.BuildClosure(idPrincSharp);
+        ApplyClosureRegularization(&regPrinc, 0.28f);
+        if (!ExpectRestirClass(regPrinc, true, true, false, false, 0.28f, 0.0f,
+                               "regularized_sharp_principled")) {
+            return false;
+        }
+    }
+
+    {
+        SurfaceClosure cMirrorRough = fx.BuildClosure(idMirrorRough);
+        Vec3f wo = Normalize(Vec3f(0.35f, 0.10f, 0.9314f));
+        Vec3f wi = Normalize(Vec3f(-0.30f, -0.05f, 0.9526f));
+        ClosureEvalContext hostCtx = fx.MakeHostCtx();
+        DeviceSceneView scene = fx.MakeSceneView();
+        ClosureSpectralContext sctx = MakeClosureSpectralContext(
+            scene, kAirMediumEntry, kAirMediumEntry, 0x12345678u, TransportMode::kRadiance);
+        SampledWavelengths sw = SampleHeroWavelengths(0.41f);
+
+        ClosureEvalResult rgbEv = EvalClosureStandardFwd(cMirrorRough, wo, wi, hostCtx);
+        TEST_ASSERT(IsFinite(rgbEv.f) && rgbEv.f.x > 0.0f && rgbEv.f.y > 0.0f && rgbEv.f.z > 0.0f &&
+                        std::isfinite(rgbEv.pdfFwd) && rgbEv.pdfFwd > 0.0f,
+                    "Rough kMirror EvalClosureStandardFwd must return positive finite reflectance");
+
+        ClosureSpectralEvalResult specEv =
+            EvalClosureStandardSpectral4Fwd(cMirrorRough, wo, wi, sw, sctx);
+        TEST_ASSERT(closure_detail::IsFiniteF4(specEv.f4) && specEv.f4.x > 0.0f &&
+                        specEv.f4.y > 0.0f && specEv.f4.z > 0.0f && specEv.f4.w > 0.0f &&
+                        std::isfinite(specEv.pdfFwd) && specEv.pdfFwd > 0.0f,
+                    "Rough kMirror EvalClosureStandardSpectral4Fwd must return positive finite "
+                    "reflectance");
+    }
+
+    {
+        GpuMaterial multiLobeMat = MakePrincipledMaterial(Vec3f(0.60f, 0.35f, 0.25f), 0.0f, 0.35f);
+        multiLobeMat.clearcoat = 0.50f;
+        multiLobeMat.clearcoatRoughness = 0.08f;
+        multiLobeMat.sheenColor = Vec3f(0.75f, 0.50f, 0.40f);
+        multiLobeMat.sheenRoughness = 0.45f;
+        uint32_t idMulti = fx.AddMat(multiLobeMat);
+        SurfaceClosure cMulti = fx.BuildClosure(idMulti);
+        TEST_ASSERT(cMulti.lobeCount == 4u, "Expected 4-lobe principled coat+sheen closure");
+        if (!VerifyClosureSoARawCopyCase(SurfaceClosure{}, 5u, 2u, 7u, 4u) ||
+            !VerifyClosureSoARawCopyCase(fx.BuildClosure(idMatteLamb), 6u, 5u, 4u, 1u) ||
+            !VerifyClosureSoARawCopyCase(cMulti, 8u, 3u, 11u, 9u)) {
+            return false;
+        }
+
+        const uint32_t cap = 4u;
+        const uint4 fill = make_uint4(0xDEADBEEFu, 0xCAFEBABEu, 0x01020304u, 0x05060708u);
+        std::vector<uint4> srcBuf(static_cast<size_t>(kClosureUint4Count) * cap, fill);
+        std::vector<uint4> dstBuf(static_cast<size_t>(kClosureUint4Count) * cap, fill);
+        StoreClosureSoARawDev(srcBuf.data(), cap, 1u, &cMulti);
+        uint4& h7 = srcBuf[static_cast<size_t>(7u) * cap + 1u];
+        h7.w = (h7.w & ~0xFF00u) | (static_cast<uint32_t>(250u) << 8u);
+        CopyClosureSoASlotRawDev(srcBuf.data(), cap, 1u, dstBuf.data(), cap, 2u);
+        TEST_ASSERT(Uint4ExactEqual(LoadClosureHeader0RawDev(dstBuf.data(), cap, 2u),
+                                    LoadClosureHeader0RawDev(srcBuf.data(), cap, 1u)),
+                    "Clamped CopyClosureSoASlotRawDev must copy header0 safely");
+        TEST_ASSERT(Uint4ExactEqual(dstBuf[static_cast<size_t>(kClosureUint4Count - 1u) * cap + 0u],
+                                    fill) &&
+                        Uint4ExactEqual(
+                            dstBuf[static_cast<size_t>(kClosureUint4Count - 1u) * cap + 3u], fill),
+                    "Clamped CopyClosureSoASlotRawDev must not overwrite neighboring slots");
+    }
+
+    std::printf("[PASS] TestWaveA4RestirClosureClassificationHost (cases=41 roughMirrorEval=OK "
+                "soaRawCopy=OK)\n");
     return true;
 }
 

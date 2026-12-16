@@ -287,6 +287,7 @@ bool TestP22Slice4SssOracle();
 
 bool TestSurfaceClosureParityOracle();
 bool TestSurfaceClosureSpectralOracle();
+bool TestWaveA4RestirClosureClassificationHost();
 bool TestWaveA5ClosureRoughnessPartitionHost();
 
 // Pure-host math, sampling, lights, media, optics, accel, and texture tests

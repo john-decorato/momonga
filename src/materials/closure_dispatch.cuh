@@ -880,4 +880,79 @@ PBRT_HD bool ClosureIsSmsSpecularLobe(const SurfaceClosure& c, const ClosureSamp
     return false;
 }
 
+struct RestirClosureClassification {
+    float effRoughness = 1.0f;
+    float metallic = 0.0f;
+    bool eligibleDi = false;
+    bool eligibleGi = false;
+    bool skipAsGiSecondary = false;
+    bool isAnisotropic = false;
+};
+
+PBRT_HD RestirClosureClassification ClassifyClosureForRestir(const SurfaceClosure& c) {
+    RestirClosureClassification out{};
+    out.metallic = Clamp(c.aovMetallic, 0.0f, 1.0f);
+    out.isAnisotropic = ClosureIsAnisotropic(c);
+    if (c.lobeCount == 0u) {
+        out.skipAsGiSecondary = true;
+        return out;
+    }
+
+    bool skipSecondary =
+        ClosureHasFlag(c, kClosureFlagInterface | kClosureFlagHoldout | kClosureFlagHasDelta) ||
+        (c.coatWeight > 0.1f);
+    bool hasMicrofacet = false;
+    float minRoughBoth = 1.0f;
+    float maxRoughEither = 0.0f;
+
+    for (uint8_t j = 0u; j < c.lobeCount && j < kMaxClosureLobes; ++j) {
+        const ClosureLobe& l = c.lobes[j];
+        auto kind = static_cast<ClosureLobeKind>(l.kind);
+        if (kind == ClosureLobeKind::kNone || (l.weight <= 0.0f && l.sampleWeight <= 0.0f)) {
+            continue;
+        }
+        if (kind == ClosureLobeKind::kMicrofacetGlass) {
+            if (l.roughnessU < 0.05f && l.roughnessV < 0.05f) {
+                skipSecondary = true;
+            }
+        } else if (kind == ClosureLobeKind::kMicrofacetReflect) {
+            if (l.roughnessU < 0.20f || l.roughnessV < 0.20f) {
+                skipSecondary = true;
+            }
+            float rMin = fminf(l.roughnessU, l.roughnessV);
+            float rMax = fmaxf(l.roughnessU, l.roughnessV);
+            minRoughBoth = hasMicrofacet ? fminf(minRoughBoth, rMin) : rMin;
+            maxRoughEither = hasMicrofacet ? fmaxf(maxRoughEither, rMax) : rMax;
+            hasMicrofacet = true;
+        }
+    }
+    out.skipAsGiSecondary = skipSecondary;
+
+    if (c.tier != ClosureTier::kStandard ||
+        ClosureHasFlag(c, kClosureFlagHasTransmission | kClosureFlagHasDelta |
+                              kClosureFlagInterface | kClosureFlagUnlit | kClosureFlagHoldout |
+                              kClosureFlagShadowCatcher)) {
+        return out;
+    }
+
+    bool isPureDiffuse =
+        !ClosureHasFlag(c, kClosureFlagHasGlossy | kClosureFlagHasCoat | kClosureFlagHasSheen);
+    if (isPureDiffuse) {
+        out.eligibleDi = true;
+        out.eligibleGi = true;
+        out.effRoughness = 1.0f;
+        return out;
+    }
+
+    out.effRoughness = ClosureMinNonDeltaRoughness(c);
+    if (hasMicrofacet) {
+        out.eligibleDi = (minRoughBoth >= 0.22f && c.coatWeight <= 0.1f);
+        out.eligibleGi = (maxRoughEither >= 0.10f);
+    } else {
+        out.eligibleDi = (c.coatWeight <= 0.1f);
+        out.eligibleGi = true;
+    }
+    return out;
+}
+
 } // namespace pbrt
