@@ -1197,24 +1197,16 @@ void WavefrontIntegrator::RunSssWalkLoop(const SceneResource& scene,
     }
 }
 
-void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
-                                                 const CameraParams& cam,
-                                                 const RenderSettings& settings,
-                                                 const RenderTile& tile, uint32_t sampleIdx,
-                                                 int startDepth, int endDepth) {
-    uint32_t width = film_.activeWidth;
-    uint32_t height = film_.activeHeight;
-    int clampedStart = std::max(0, startDepth);
-    int clampedEnd = std::min(endDepth, settings.maxDepth);
-    if (width == 0u || height == 0u || tile.w == 0u || tile.h == 0u || clampedStart >= clampedEnd) {
-        return;
-    }
+void WavefrontIntegrator::ConfigureTileBouncePassBuffers(const SceneResource& scene,
+                                                         const RenderSettings& settings,
+                                                         uint32_t filmPixels,
+                                                         bool* outWantLightGroups,
+                                                         bool* outWantLpe) {
     if (scene.HasShadowCatcherMaterials() || settings.aovMode == AOVViewMode::kShadowCatcher) {
         film_.EnsureShadowCatcherAllocated(stream_);
     } else if (scene.HasHoldoutMaterials() || settings.aovMode == AOVViewMode::kAlpha) {
         film_.EnsureAlphaAllocated(stream_);
     }
-    const uint32_t filmPixels = film_.width * film_.height;
     const bool wantLightGroups = settings.enableLightGroups;
     if (wantLightGroups) {
         film_.passBuffers.EnsureLightGroups(filmPixels, scene.LightGroupNames(), stream_);
@@ -1231,7 +1223,7 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
         for (const std::string& gn : scene.LightGroupNames()) {
             lpeFnv.MixStr(gn);
         }
-        uint64_t lpeHash = lpeFnv.h;
+        const uint64_t lpeHash = lpeFnv.h;
         if (film_.passBuffers.lpeSpecHash != lpeHash || !film_.passBuffers.HasLpe() ||
             film_.passBuffers.dLpeDfa.Size() < 1u) {
             GpuLpeDfa dfa{};
@@ -1253,24 +1245,47 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     } else {
         film_.passBuffers.DisableLpe(stream_);
     }
-    DeviceSceneView sceneView = scene.View();
+    *outWantLightGroups = wantLightGroups;
+    *outWantLpe = wantLpe;
+}
 
-    const uint32_t framePixels = width * height;
-    const bool isFullFrame = (tile.x == 0u && tile.y == 0u && tile.w == width && tile.h == height);
-    const bool adaptiveActive = (settings.adaptiveThreshold > 0.0f);
-    const bool hasAnyLight = scene.HasAnyLight();
+bool WavefrontIntegrator::PrepareTileBouncePlan(const SceneResource& scene,
+                                                const RenderSettings& settings,
+                                                const RenderTile& tile, int startDepth,
+                                                int endDepth, TileBouncePlan* outPlan,
+                                                DeviceSceneView* outSceneView,
+                                                FilmBuffer::View* outFilmView) {
+    TileBouncePlan plan{};
+    plan.width = film_.activeWidth;
+    plan.height = film_.activeHeight;
+    plan.clampedStart = std::max(0, startDepth);
+    plan.clampedEnd = std::min(endDepth, settings.maxDepth);
+    if (plan.width == 0u || plan.height == 0u || tile.w == 0u || tile.h == 0u ||
+        plan.clampedStart >= plan.clampedEnd) {
+        return false;
+    }
+    const uint32_t filmPixels = film_.width * film_.height;
+    bool wantLightGroups = false;
+    bool wantLpe = false;
+    ConfigureTileBouncePassBuffers(scene, settings, filmPixels, &wantLightGroups, &wantLpe);
+
+    DeviceSceneView sceneView = scene.View();
+    plan.framePixels = plan.width * plan.height;
+    plan.tilePixels = tile.w * tile.h;
+    plan.isFullFrame =
+        (tile.x == 0u && tile.y == 0u && tile.w == plan.width && tile.h == plan.height);
+    plan.adaptiveActive = (settings.adaptiveThreshold > 0.0f);
     const bool passBlocksSpecializedSamplers =
         wantLightGroups || wantLpe || scene.HasLightLinks() || scene.HasShadowLinks();
-    const bool restirActive =
-        settings.enableRestirDI && isFullFrame && hasAnyLight && !passBlocksSpecializedSamplers;
-    const uint32_t tilePixels = tile.w * tile.h;
-    const bool hasMedia = scene.HasMedia();
-    const bool hasSss = scene.HasSubsurface();
-    const bool guidingActive = settings.enablePathGuiding;
-    const uint32_t spatialK = std::min(settings.restirSpatialSamples, kRestirMaxSpatialK);
-    const uint32_t spatialPasses =
-        (spatialK > 0u) ? std::max(1u, std::min(settings.restirSpatialPasses, 4u)) : 0u;
-    const uint32_t visSlotsPerPixel = std::max(2u, spatialK * 2u);
+    plan.restirActive = settings.enableRestirDI && plan.isFullFrame && scene.HasAnyLight() &&
+                        !passBlocksSpecializedSamplers;
+    plan.hasMedia = scene.HasMedia();
+    plan.hasSss = scene.HasSubsurface();
+    plan.guidingActive = settings.enablePathGuiding;
+    plan.spatialK = std::min(settings.restirSpatialSamples, kRestirMaxSpatialK);
+    plan.spatialPasses =
+        (plan.spatialK > 0u) ? std::max(1u, std::min(settings.restirSpatialPasses, 4u)) : 0u;
+    const uint32_t visSlotsPerPixel = std::max(2u, plan.spatialK * 2u);
 
     if (!settings.enableRestirDI || passBlocksSpecializedSamplers) {
         camHistory_.hasPrevRestir = false;
@@ -1278,442 +1293,454 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
     if (!settings.enableRestirGI || passBlocksSpecializedSamplers) {
         camHistory_.hasPrevGi = false;
     }
-    if (lastRestirW_ != width || lastRestirH_ != height) {
+    if (lastRestirW_ != plan.width || lastRestirH_ != plan.height) {
         camHistory_.InvalidateTemporal();
-        lastRestirW_ = width;
-        lastRestirH_ = height;
+        lastRestirW_ = plan.width;
+        lastRestirH_ = plan.height;
     }
 
-    if (clampedStart == 0) {
+    if (plan.clampedStart == 0) {
         restirGiSampleActive_ =
             settings.enableRestirGI && (settings.maxDepth > 1) && !passBlocksSpecializedSamplers;
-        restirGbWrittenThisSample_ = restirActive || restirGiSampleActive_;
+        restirGbWrittenThisSample_ = plan.restirActive || restirGiSampleActive_;
         if (restirGiSampleActive_) restirGiActiveTile_ = tile;
     }
-    const bool restirGiActive = restirGiSampleActive_;
+    plan.restirGiActive = restirGiSampleActive_;
+    plan.smsActive = settings.enableSmsCaustics && !passBlocksSpecializedSamplers &&
+                     (sceneView.specularPrimCount > 0u) &&
+                     (sceneView.lightNodeCount > 0u || sceneView.directionalCount > 0u);
 
-    if (restirActive) {
-        EnsureRestirAllocated(framePixels, visSlotsPerPixel);
-    }
-    if (restirGiActive) {
-        EnsureRestirGiAllocated(framePixels, visSlotsPerPixel);
-    }
-    const bool smsActive = settings.enableSmsCaustics && !passBlocksSpecializedSamplers &&
-                           (sceneView.specularPrimCount > 0u) &&
-                           (sceneView.lightNodeCount > 0u || sceneView.directionalCount > 0u);
-    if (smsActive) {
-        EnsureSmsAllocated(tilePixels);
-    }
-    if (hasMedia) {
-        mediumRayQueue_.Resize(tilePixels);
-        volumeScatterQueue_.Resize(tilePixels);
-        uint32_t volShadowNeed = tilePixels * 3u;
-        if (shadowQueue_.capacity < volShadowNeed) {
-            shadowQueue_.Resize(volShadowNeed);
+    if (plan.restirActive) EnsureRestirAllocated(plan.framePixels, visSlotsPerPixel);
+    if (plan.restirGiActive) EnsureRestirGiAllocated(plan.framePixels, visSlotsPerPixel);
+    if (plan.smsActive) EnsureSmsAllocated(plan.tilePixels);
+    if (plan.hasMedia) {
+        mediumRayQueue_.Resize(plan.tilePixels);
+        volumeScatterQueue_.Resize(plan.tilePixels);
+        if (shadowQueue_.capacity < plan.tilePixels * 3u) {
+            shadowQueue_.Resize(plan.tilePixels * 3u);
         }
     }
-    if (hasSss) {
-        EnsureSssAllocated(tilePixels, settings.enableSpectral);
-    }
-    if (guidingActive) {
-        EnsureGuidingAllocated(tilePixels);
-    }
+    if (plan.hasSss) EnsureSssAllocated(plan.tilePixels, settings.enableSpectral);
+    if (plan.guidingActive) EnsureGuidingAllocated(plan.tilePixels);
     SetupCommonSidecars(scene, settings, filmPixels, &sceneView);
-    if (NeedsPathStateTracking(film_.bounceCtrl) || wantLpe) {
-        EnsurePathStateAllocated();
-    }
+    if (NeedsPathStateTracking(film_.bounceCtrl) || wantLpe) EnsurePathStateAllocated();
     if (scene.HasSpecial()) {
         closureQueues_.EnsureSpecialAllocated(closureQueues_.standard.capacity);
         closureQueues_.EnsureLayeredBottomAllocated(closureQueues_.standard.capacity);
     }
-    if (hasSss || scene.HasLightLinks()) {
-        closureQueues_.EnsureObjectIdAllocated();
-    }
+    if (plan.hasSss || scene.HasLightLinks()) closureQueues_.EnsureObjectIdAllocated();
     if (wantLightGroups || wantLpe) {
         shadowQueue_.shadowPassTag.Allocate(shadowQueue_.capacity);
     } else if (shadowQueue_.shadowPassTag.IsAllocated()) {
         shadowQueue_.shadowPassTag.Free();
     }
-    FilmBuffer::View filmView = film_.GetView();
 
-    PrimaryGBuffer::View activeGbView = (restirActive || restirGiActive)
-                                            ? restirGb_[curRestirGb_].GetView()
-                                            : PrimaryGBuffer::View{};
-    GiSnapshotBuffer::CaptureView giCapView =
-        restirGiActive ? GiSnapshotBuffer::CaptureView{giSnap_.bounceBetaPdf.Data(),
-                                                       giCurCapture_.valid.Data(), giSnap_.capacity}
-                       : GiSnapshotBuffer::CaptureView{};
+    const FilmBuffer::View filmView = film_.GetView();
+    plan.activeGbView = (plan.restirActive || plan.restirGiActive)
+                            ? restirGb_[curRestirGb_].GetView()
+                            : PrimaryGBuffer::View{};
+    plan.giCapView =
+        plan.restirGiActive
+            ? GiSnapshotBuffer::CaptureView{giSnap_.bounceBetaPdf.Data(),
+                                            giCurCapture_.valid.Data(), giSnap_.capacity}
+            : GiSnapshotBuffer::CaptureView{};
+    plan.tileGrid = std::max(1u, std::min(fixedGrid_, (plan.tilePixels + kernels::kBlockSize - 1u) /
+                                                          kernels::kBlockSize));
+    plan.sortGrid = std::max(1u, std::min(fixedGrid_, (plan.tilePixels + 255u) / 256u));
+    plan.guidingCellsPtr = plan.guidingActive ? guidingGrid_.Data() : nullptr;
+    plan.guidingPathView = plan.guidingActive
+                               ? guidingPathBuf_.GetView(tile.x, tile.y, tile.w, plan.width)
+                               : GuidingPathBuffer::View{};
+    plan.hasPassThrough = scene.HasPassThroughPotential();
+    int extraBounces = plan.hasPassThrough ? static_cast<int>(kMaxInterfacePassThrough) : 0;
+    if (plan.hasMedia && settings.volumeMaxDepth > 0) extraBounces += settings.volumeMaxDepth;
+    plan.loopEnd = (extraBounces > 0 && plan.clampedEnd >= settings.maxDepth)
+                       ? (plan.clampedEnd + extraBounces)
+                       : plan.clampedEnd;
 
-    if (clampedStart == 0 && (restirActive || restirGiActive)) {
-        uint32_t prevGbIdx = 1u - curRestirGb_;
-        uint32_t prevResIdx = prevRestirRes_;
+    kernels::StandardShadeViews hostStdViews[2]{};
+    const ClosureQueue::View stdClosureV = closureQueues_.standard.GetView();
+    const ShadowRayQueue::View shadowV = shadowQueue_.GetView();
+    const FilmBuffer::View cacheFilm = CacheableFilmView(filmView);
+    for (int b = 0; b < 2; ++b) {
+        hostStdViews[b].scene = sceneView;
+        hostStdViews[b].closures = stdClosureV;
+        hostStdViews[b].nextRays = rayQueues_[b].GetView();
+        hostStdViews[b].shadowQ = shadowV;
+        hostStdViews[b].film = cacheFilm;
+    }
+    (void)EnsureCachedView2(dStdShadeViews_, cachedStdShadeViews_, stdShadeViewsUploaded_,
+                            hostStdViews);
+
+    *outPlan = plan;
+    *outSceneView = sceneView;
+    *outFilmView = filmView;
+    return true;
+}
+
+void WavefrontIntegrator::TraceRestirVisAsync(const SceneResource& scene,
+                                              const DeviceSceneView& sceneView,
+                                              const OptixLaunchParams& baseOptixParams,
+                                              uint32_t visRays, uint32_t cwbvhGrid,
+                                              uint32_t sampleIdx,
+                                              const FilmBuffer::View& filmView) {
+    uint8_t* occ = dRestirOccluded_.Data();
+    CUDA_CHECK(cudaMemsetAsync(occ, 0, static_cast<size_t>(visRays), stream_));
+    TraceShadowRaysAsync(scene, sceneView, baseOptixParams, visRays, cwbvhGrid, sampleIdx, filmView,
+                         occ);
+}
+
+void WavefrontIntegrator::ShadeSurfaceClosuresBounce(
+    const SceneResource& scene, const DeviceSceneView& sceneView, const RenderSettings& settings,
+    const TileBouncePlan& plan, const FilmBuffer::View& filmView, OptixLaunchParams* optixParams,
+    uint32_t depth, uint32_t sampleIdx, int next, bool restirGbThisBounce,
+    RestirBounceFlags restirBounceFlags) {
+    const ClosureQueues::View closureView = closureQueues_.GetView();
+    kernels::LaunchShadeStandardClosures(
+        settings.enableSpectral, restirGbThisBounce, plan.tileGrid, dStdShadeViews_.Data() + next,
+        depth, sampleIdx, settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
+        filmView.activeWidth, filmView.samplerCfg, filmView.bounceCtrl, filmView.passFilm,
+        plan.activeGbView, restirBounceFlags, plan.giCapView, plan.guidingCellsPtr,
+        plan.guidingPathView, plan.smsActive, stream_);
+
+    if (scene.HasSpecial()) {
+        const kernels::SpecialClosureViews* dSpecViews =
+            EnsureSpecialClosureViews(sceneView, filmView);
+        const SssRayQueue::View sssRay0View =
+            plan.hasSss ? sssRayQueues_[0].GetView() : SssRayQueue::View{};
+        kernels::LaunchEvalSpecialClosuresNee(settings.enableSpectral, plan.tileGrid, sceneView,
+                                              closureView.special, dSpecViews + next, depth,
+                                              sampleIdx, settings.indirectClamp, stream_);
+        if (plan.hasPassThrough || static_cast<int>(depth) + 1 < settings.maxDepth) {
+            kernels::LaunchSampleSpecialClosuresBounce(
+                settings.enableSpectral, plan.tileGrid, sceneView, closureView.special,
+                dSpecViews + next, depth, sampleIdx, settings.maxDepth, settings.rrStartDepth,
+                sssRay0View, stream_);
+        }
+        if (plan.hasSss &&
+            (plan.hasPassThrough || static_cast<int>(depth) + 1 < settings.maxDepth) &&
+            settings.sssMaxSteps > 0) {
+            RunSssWalkLoop(scene, sceneView, optixParams, depth, sampleIdx, next, plan.tilePixels,
+                           plan.tileGrid, filmView, settings, dTotalRaysTraced_.Data());
+        }
+    }
+
+    if (scene.HasShadowCatcherMaterials() && (depth == 0u || plan.hasPassThrough)) {
+        const DeviceSceneView* dScene = EnsureDeviceSceneView(sceneView);
+        kernels::LaunchEvalShadowCatcherClosure(plan.tileGrid, dScene, closureView.standard, depth,
+                                                sampleIdx, shadowQueue_.GetView(), filmView,
+                                                stream_);
+        if (scene.HasSpecial()) {
+            kernels::LaunchEvalShadowCatcherClosure(plan.tileGrid, dScene, closureView.special,
+                                                    depth, sampleIdx, shadowQueue_.GetView(),
+                                                    filmView, stream_);
+        }
+    }
+}
+
+void WavefrontIntegrator::RunSmsCausticsPass(const SceneResource& scene,
+                                             const DeviceSceneView& sceneView,
+                                             const OptixLaunchParams& baseOptixParams,
+                                             const RenderSettings& settings,
+                                             const TileBouncePlan& plan,
+                                             const FilmBuffer::View& filmView, uint32_t depth,
+                                             uint32_t sampleIdx) {
+    shadowQueue_.count.ZeroAsync(stream_);
+    uint32_t* shadowCurPtr = dRayCursor_.Data() + 1;
+    CUDA_CHECK(cudaMemsetAsync(shadowCurPtr, 0, sizeof(uint32_t), stream_));
+    smsBuf_.count.ZeroAsync(stream_);
+    CUDA_CHECK(cudaMemsetAsync(dSmsOccluded_.Data(), 0, static_cast<size_t>(plan.tilePixels) * 2u,
+                               stream_));
+
+    kernels::LaunchEvalSmsCausticsClosure(settings.enableSpectral, plan.tileGrid,
+                                          dSceneView_.Data(), closureQueues_.standard.GetView(),
+                                          depth, sampleIdx, settings.indirectClamp,
+                                          shadowQueue_.GetView(), smsBuf_.GetView(), stream_);
+
+    TraceShadowRaysAsync(scene, sceneView, baseOptixParams, plan.tilePixels * 2u, plan.tileGrid,
+                         sampleIdx, filmView, dSmsOccluded_.Data());
+
+    kernels::LaunchApplySmsCaustics(plan.tileGrid, dSceneView_.Data(), smsBuf_.GetView(),
+                                    shadowQueue_.GetView(), dSmsOccluded_.Data(), sampleIdx,
+                                    filmView, stream_);
+}
+
+void WavefrontIntegrator::RunRestirDiPass(const SceneResource& scene,
+                                          const DeviceSceneView& sceneView,
+                                          const OptixLaunchParams& baseOptixParams,
+                                          const RenderSettings& settings, const GpuCamera& gpuCam,
+                                          const TileBouncePlan& plan,
+                                          const FilmBuffer::View& filmView, uint32_t sampleIdx) {
+    shadowQueue_.count.ZeroAsync(stream_);
+    uint32_t* shadowCurPtr = dRayCursor_.Data() + 1;
+    CUDA_CHECK(cudaMemsetAsync(shadowCurPtr, 0, sizeof(uint32_t), stream_));
+
+    const DeviceSceneView* dScene = dSceneView_.Data();
+    const uint32_t restirGrid = (plan.framePixels + kernels::kBlockSize - 1u) / kernels::kBlockSize;
+    const uint32_t prevGbIdx = 1u - curRestirGb_;
+    const uint32_t prevResIdx = prevRestirRes_;
+    const uint32_t outResIdx = (prevResIdx == 2u) ? 3u : 2u;
+
+    kernels::LaunchReSTIRInitialCandidates(
+        restirGrid, dScene, plan.activeGbView, plan.framePixels, sampleIdx,
+        settings.restirCandidates, restirRes_[0].GetView(), shadowQueue_.GetView(), stream_);
+    TraceRestirVisAsync(scene, sceneView, baseOptixParams, plan.framePixels, plan.tileGrid,
+                        sampleIdx, filmView);
+    kernels::LaunchReSTIRApplyInitialVis(restirGrid, plan.activeGbView, restirRes_[0].GetView(),
+                                         plan.framePixels, dRestirOccluded_.Data(),
+                                         shadowQueue_.count.Data(), shadowCurPtr, stream_);
+
+    auto* finalDiBuf = RunRestirReusePasses(
+        scene, sceneView, baseOptixParams, sampleIdx, filmView, camHistory_.hasPrevRestir,
+        plan.framePixels, plan.tileGrid, plan.spatialK, plan.spatialPasses, &restirRes_[0],
+        &restirRes_[1], &restirRes_[outResIdx],
+        [&](DiReservoirBuffer* curIn) {
+            kernels::LaunchReSTIRTemporalPrep(
+                restirGrid, dScene, gpuCam, camHistory_.prevRestirCam, plan.width, plan.height,
+                plan.activeGbView, restirGb_[prevGbIdx].GetView(), filmView.linearMotion,
+                filmView.motionX, filmView.motionY, filmView.hitSamples, curIn->GetView(),
+                restirRes_[prevResIdx].GetView(), dRestirNeighborPix_.Data(),
+                dRestirVisMask_.Data(), shadowQueue_.GetView(), stream_);
+        },
+        [&](DiReservoirBuffer* curIn, DiReservoirBuffer* outBuf) {
+            kernels::LaunchReSTIRTemporalCombine(
+                restirGrid, dScene, plan.framePixels, sampleIdx, plan.activeGbView,
+                restirGb_[prevGbIdx].GetView(), curIn->GetView(), restirRes_[prevResIdx].GetView(),
+                outBuf->GetView(), dRestirNeighborPix_.Data(), dRestirVisMask_.Data(),
+                dRestirOccluded_.Data(), shadowQueue_.count.Data(), shadowCurPtr, stream_);
+        },
+        [&](uint32_t passIdx, DiReservoirBuffer* curIn) {
+            kernels::LaunchReSTIRSpatialPrep(
+                restirGrid, dScene, gpuCam, plan.width, plan.height, sampleIdx, passIdx,
+                plan.spatialK, plan.activeGbView, curIn->GetView(), dRestirNeighborPix_.Data(),
+                dRestirVisMask_.Data(), shadowQueue_.GetView(), stream_);
+        },
+        [&](uint32_t passIdx, DiReservoirBuffer* curIn, DiReservoirBuffer* outBuf) {
+            kernels::LaunchReSTIRSpatialCombine(
+                restirGrid, dScene, plan.framePixels, sampleIdx, passIdx, plan.spatialK,
+                plan.activeGbView, curIn->GetView(), outBuf->GetView(), dRestirNeighborPix_.Data(),
+                dRestirVisMask_.Data(), dRestirOccluded_.Data(), shadowQueue_.count.Data(),
+                shadowCurPtr, stream_);
+        });
+    const uint32_t curSpatialIn = static_cast<uint32_t>(finalDiBuf - restirRes_);
+
+    kernels::LaunchReSTIRSpatialResolveAndShade(restirGrid, dScene, plan.framePixels, sampleIdx,
+                                                plan.activeGbView, finalDiBuf->GetView(), filmView,
+                                                stream_);
+
+    camHistory_.prevRestirCam = gpuCam;
+    prevRestirRes_ = curSpatialIn;
+    camHistory_.hasPrevRestir = true;
+}
+
+void WavefrontIntegrator::RunRestirGiPass(const SceneResource& scene,
+                                          const DeviceSceneView& sceneView,
+                                          const OptixLaunchParams& baseOptixParams,
+                                          const RenderSettings& settings, const GpuCamera& gpuCam,
+                                          const TileBouncePlan& plan,
+                                          const FilmBuffer::View& filmView, uint32_t sampleIdx) {
+    const RenderTile giTile = restirGiActiveTile_;
+    const uint32_t giTilePixels = giTile.w * giTile.h;
+    const uint32_t giGrid1D = std::max(
+        1u, std::min(fixedGrid_, (giTilePixels + kernels::kBlockSize - 1u) / kernels::kBlockSize));
+    uint32_t* shadowCurPtr = dRayCursor_.Data() + 1;
+    shadowQueue_.count.ZeroAsync(stream_);
+    CUDA_CHECK(cudaMemsetAsync(shadowCurPtr, 0, sizeof(uint32_t), stream_));
+
+    const DeviceSceneView* dScene = dSceneView_.Data();
+    kernels::LaunchHarvestRestirGiSample(dScene, giTile, plan.width, filmView, plan.activeGbView,
+                                         giSnap_.GetView(), giCurCapture_.GetView(), stream_);
+
+    const uint32_t prevGbIdx = 1u - curRestirGb_;
+    auto* spatialInBuf = RunRestirReusePasses(
+        scene, sceneView, baseOptixParams, sampleIdx, filmView, camHistory_.hasPrevGi, giTilePixels,
+        giGrid1D, plan.spatialK, plan.spatialPasses, &giCurCapture_, &restirGiRes_[1],
+        &restirGiRes_[0],
+        [&](GiReservoirBuffer* curIn) {
+            kernels::LaunchRestirGiTemporalPrep(
+                dScene, giTile, plan.width, plan.height, gpuCam, camHistory_.prevGiCam,
+                plan.activeGbView, restirGb_[prevGbIdx].GetView(), filmView.linearMotion,
+                filmView.motionX, filmView.motionY, filmView.hitSamples, curIn->GetView(),
+                restirGiRes_[0].GetView(), dRestirNeighborPix_.Data(), dRestirVisMask_.Data(),
+                shadowQueue_.GetView(), stream_);
+        },
+        [&](GiReservoirBuffer* curIn, GiReservoirBuffer* outBuf) {
+            kernels::LaunchRestirGiTemporalCombine(
+                dScene, giTile, plan.width, sampleIdx, plan.activeGbView,
+                restirGb_[prevGbIdx].GetView(), curIn->GetView(), restirGiRes_[0].GetView(),
+                outBuf->GetView(), dRestirNeighborPix_.Data(), dRestirVisMask_.Data(),
+                dRestirOccluded_.Data(), shadowQueue_.count.Data(), shadowCurPtr, stream_);
+        },
+        [&](uint32_t passIdx, GiReservoirBuffer* curIn) {
+            kernels::LaunchRestirGiSpatialPrep(
+                dScene, giTile, plan.width, plan.height, sampleIdx, passIdx, plan.spatialK,
+                plan.activeGbView, curIn->GetView(), dRestirNeighborPix_.Data(),
+                dRestirVisMask_.Data(), shadowQueue_.GetView(), stream_);
+        },
+        [&](uint32_t passIdx, GiReservoirBuffer* curIn, GiReservoirBuffer* outBuf) {
+            kernels::LaunchRestirGiSpatialCombine(
+                dScene, giTile, plan.width, sampleIdx, passIdx, plan.spatialK, plan.activeGbView,
+                curIn->GetView(), outBuf->GetView(), dRestirNeighborPix_.Data(),
+                dRestirVisMask_.Data(), dRestirOccluded_.Data(), shadowQueue_.count.Data(),
+                shadowCurPtr, stream_);
+        });
+    if (plan.spatialPasses == 0u) {
+        kernels::LaunchCopyGiReservoirTile(giTile, plan.width, spatialInBuf->GetView(),
+                                           restirGiRes_[0].GetView(), stream_);
+    }
+
+    kernels::LaunchRestirGiApply(dScene, giTile, plan.width, sampleIdx, settings.indirectClamp,
+                                 plan.activeGbView, restirGiRes_[0].GetView(), filmView, stream_);
+
+    camHistory_.prevGiCam = gpuCam;
+    camHistory_.hasPrevGi = true;
+}
+
+void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
+                                                 const CameraParams& cam,
+                                                 const RenderSettings& settings,
+                                                 const RenderTile& tile, uint32_t sampleIdx,
+                                                 int startDepth, int endDepth) {
+    TileBouncePlan plan{};
+    DeviceSceneView sceneView{};
+    FilmBuffer::View filmView{};
+    if (!PrepareTileBouncePlan(scene, settings, tile, startDepth, endDepth, &plan, &sceneView,
+                               &filmView)) {
+        return;
+    }
+
+    if (plan.clampedStart == 0 && (plan.restirActive || plan.restirGiActive)) {
+        const uint32_t prevGbIdx = 1u - curRestirGb_;
         kernels::LaunchPrepareRestirGBuffer(
-            tile, width, adaptiveActive && (camHistory_.hasPrevRestir || camHistory_.hasPrevGi),
-            filmView.pixelConverged, activeGbView, restirGb_[prevGbIdx].GetView(),
-            restirRes_[prevResIdx].GetView(), restirRes_[0].GetView(), giCurCapture_.GetView(),
-            restirActive, restirGiActive, stream_);
+            tile, plan.width,
+            plan.adaptiveActive && (camHistory_.hasPrevRestir || camHistory_.hasPrevGi),
+            filmView.pixelConverged, plan.activeGbView, restirGb_[prevGbIdx].GetView(),
+            restirRes_[prevRestirRes_].GetView(), restirRes_[0].GetView(), giCurCapture_.GetView(),
+            plan.restirActive, plan.restirGiActive, stream_);
     }
 
-    GpuCamera gpuCam = BuildGpuCamera(cam, width, height);
-    if (clampedStart == 0) {
+    const GpuCamera gpuCam = BuildGpuCamera(cam, plan.width, plan.height);
+    if (plan.clampedStart == 0) {
         LaunchCameraRaysForTile(cam, gpuCam, tile, sampleIdx, settings, sceneView, filmView,
-                                adaptiveActive);
-    }
-
-    uint32_t tileGrid = std::max(
-        1u, std::min(fixedGrid_, (tilePixels + kernels::kBlockSize - 1u) / kernels::kBlockSize));
-    uint32_t sortGrid = std::max(1u, std::min(fixedGrid_, (tilePixels + 255u) / 256u));
-
-    bool useOptix = scene.UsingOptix();
-    bool twoLevel = scene.IsTwoLevel();
-    const GuidingCell* guidingCellsPtr = guidingActive ? guidingGrid_.Data() : nullptr;
-    GuidingPathBuffer::View guidingPathView =
-        guidingActive ? guidingPathBuf_.GetView(tile.x, tile.y, tile.w, width)
-                      : GuidingPathBuffer::View{};
-    if (guidingActive && clampedStart == 0) {
-        kernels::LaunchInitGuidingPathBuffer(sortGrid, filmView, guidingPathView, tilePixels,
-                                             stream_);
-    }
-
-    OptixLaunchParams baseOptixParams = BuildBaseOptixParams(scene, sceneView, sampleIdx, filmView);
-    auto traceShadows = [&](uint32_t launchW, uint32_t cwbvhGrid, uint8_t* restirOccPtr) {
-        TraceShadowRaysAsync(scene, sceneView, baseOptixParams, launchW, cwbvhGrid, sampleIdx,
-                             filmView, restirOccPtr);
-    };
-
-    auto traceRestirVis = [&](uint32_t visRays, uint32_t cwbvhGrid) {
-        uint8_t* occ = dRestirOccluded_.Data();
-        const size_t visBytes = static_cast<size_t>(visRays);
-        CUDA_CHECK(cudaMemsetAsync(occ, 0, visBytes, stream_));
-        traceShadows(visRays, cwbvhGrid, occ);
-    };
-    auto runRestirReusePasses = [&](bool doTemporal, uint32_t pixCount, uint32_t cwbvhGrid,
-                                    auto* initBuf, auto* pingBuf, auto* finalBuf,
-                                    auto&& temporalPrep, auto&& temporalCombine, auto&& spatialPrep,
-                                    auto&& spatialCombine) {
-        auto* curIn = initBuf;
-        if (doTemporal) {
-            temporalPrep(curIn);
-            traceRestirVis(pixCount * 2u, cwbvhGrid);
-            temporalCombine(curIn, pingBuf);
-            curIn = pingBuf;
+                                plan.adaptiveActive);
+        if (plan.guidingActive) {
+            kernels::LaunchInitGuidingPathBuffer(plan.sortGrid, filmView, plan.guidingPathView,
+                                                 plan.tilePixels, stream_);
         }
-        if (spatialPasses > 0u) {
-            const uint32_t spatialRays = pixCount * (spatialK * 2u);
-            for (uint32_t passIdx = 0u; passIdx < spatialPasses; ++passIdx) {
-                auto* nextOut = (passIdx + 1u == spatialPasses)
-                                    ? finalBuf
-                                    : ((curIn == pingBuf) ? initBuf : pingBuf);
-                spatialPrep(passIdx, curIn);
-                traceRestirVis(spatialRays, cwbvhGrid);
-                spatialCombine(passIdx, curIn, nextOut);
-                curIn = nextOut;
-            }
-        }
-        return curIn;
-    };
-    const bool hasPassThrough = scene.HasPassThroughPotential();
-    int extraBounces = hasPassThrough ? static_cast<int>(kMaxInterfacePassThrough) : 0;
-    if (hasMedia && settings.volumeMaxDepth > 0) {
-        extraBounces += settings.volumeMaxDepth;
-    }
-    const int loopEnd = (extraBounces > 0 && clampedEnd >= settings.maxDepth)
-                            ? (clampedEnd + extraBounces)
-                            : clampedEnd;
-
-    {
-        kernels::StandardShadeViews hostStdViews[2]{};
-        ClosureQueue::View stdClosureV = closureQueues_.standard.GetView();
-        ShadowRayQueue::View shadowV = shadowQueue_.GetView();
-        FilmBuffer::View cacheFilm = CacheableFilmView(filmView);
-        for (int b = 0; b < 2; ++b) {
-            hostStdViews[b].scene = sceneView;
-            hostStdViews[b].closures = stdClosureV;
-            hostStdViews[b].nextRays = rayQueues_[b].GetView();
-            hostStdViews[b].shadowQ = shadowV;
-            hostStdViews[b].film = cacheFilm;
-        }
-        (void)EnsureCachedView2(dStdShadeViews_, cachedStdShadeViews_, stdShadeViewsUploaded_,
-                                hostStdViews);
     }
 
-    for (int depth = clampedStart; depth < loopEnd; ++depth) {
-        int cur = depth & 1;
-        int next = 1 - cur;
-        if (depth >= clampedEnd) {
+    const bool useOptix = scene.UsingOptix();
+    const bool twoLevel = scene.IsTwoLevel();
+    const OptixLaunchParams baseOptixParams =
+        BuildBaseOptixParams(scene, sceneView, sampleIdx, filmView);
+
+    for (int depth = plan.clampedStart; depth < plan.loopEnd; ++depth) {
+        const int cur = depth & 1;
+        const int next = 1 - cur;
+        if (depth >= plan.clampedEnd) {
             const uint32_t* cntPtr = rayQueues_[cur].count.Data();
             CUDA_CHECK(cudaMemcpyAsync(hPinnedSssCount_.Data(), cntPtr, sizeof(uint32_t),
                                        cudaMemcpyDeviceToHost, stream_));
             CUDA_CHECK(cudaStreamSynchronize(stream_));
             if (hPinnedSssCount_[0] == 0u) break;
         }
-        bool restirDiThisBounce = restirActive && (depth == 0);
-        bool restirGbThisBounce = (restirActive || restirGiActive) && (depth == 0);
+        const bool restirDiThisBounce = plan.restirActive && (depth == 0);
+        const bool restirGbThisBounce = (plan.restirActive || plan.restirGiActive) && (depth == 0);
         RestirBounceFlags restirBounceFlags = RestirBounceFlags::kNone;
-        if (restirDiThisBounce) {
-            restirBounceFlags = restirBounceFlags | RestirBounceFlags::kDi;
-        }
-        if (restirGiActive && depth == 0) {
+        if (restirDiThisBounce) restirBounceFlags = restirBounceFlags | RestirBounceFlags::kDi;
+        if (plan.restirGiActive && depth == 0)
             restirBounceFlags = restirBounceFlags | RestirBounceFlags::kGi;
-        }
 
         const uint32_t* sortedIdxPtr = nullptr;
-        if (depth > 0 && settings.sortRays && tilePixels > 4096u &&
+        if (depth > 0 && settings.sortRays && plan.tilePixels > 4096u &&
             (!useOptix || (!twoLevel && sceneView.textureCount > 8u))) {
-            kernels::LaunchSortRays(sortGrid, rayQueues_[cur].GetView(), sceneView.worldBoundsMin,
-                                    sceneView.worldBoundsInvDiag, dRayBuckets_.Data(),
-                                    dBucketCounts_.Data(), dBucketOffsets_.Data(),
-                                    dSortedRayIdx_.Data(), stream_);
+            kernels::LaunchSortRays(plan.sortGrid, rayQueues_[cur].GetView(),
+                                    sceneView.worldBoundsMin, sceneView.worldBoundsInvDiag,
+                                    dRayBuckets_.Data(), dBucketCounts_.Data(),
+                                    dBucketOffsets_.Data(), dSortedRayIdx_.Data(), stream_);
             sortedIdxPtr = dSortedRayIdx_.Data();
         }
 
         OptixLaunchParams optixParams{};
         LaunchPrimaryTraceAndLights(scene, sceneView, baseOptixParams, static_cast<uint32_t>(depth),
-                                    sampleIdx, cur, next, tilePixels, tileGrid, sortedIdxPtr,
-                                    hasMedia, hasSss, filmView, settings, &optixParams);
+                                    sampleIdx, cur, next, plan.tilePixels, plan.tileGrid,
+                                    sortedIdxPtr, plan.hasMedia, plan.hasSss, filmView, settings,
+                                    &optixParams);
 
-        if (restirGiActive && depth == 1) {
+        if (plan.restirGiActive && depth == 1) {
             const DeviceSceneView* dScene = dSceneView_.Data();
-            kernels::LaunchCaptureRestirGiSecondary(tileGrid, dScene, matteQueue_.GetView(),
-                                                    giCurCapture_.GetView(), hasMedia, false,
+            kernels::LaunchCaptureRestirGiSecondary(plan.tileGrid, dScene, matteQueue_.GetView(),
+                                                    giCurCapture_.GetView(), plan.hasMedia, false,
                                                     stream_);
-            kernels::LaunchCaptureRestirGiSecondary(tileGrid, dScene, glossyQueue_.GetView(),
-                                                    giCurCapture_.GetView(), hasMedia, true,
+            kernels::LaunchCaptureRestirGiSecondary(plan.tileGrid, dScene, glossyQueue_.GetView(),
+                                                    giCurCapture_.GetView(), plan.hasMedia, true,
                                                     stream_);
-            kernels::LaunchCaptureRestirGiSecondary(tileGrid, dScene, glassMirrorQueue_.GetView(),
-                                                    giCurCapture_.GetView(), hasMedia, true,
-                                                    stream_);
-            kernels::LaunchCaptureRestirGiSecondary(tileGrid, dScene, specialMatQueue_.GetView(),
-                                                    giCurCapture_.GetView(), hasMedia, false,
-                                                    stream_);
+            kernels::LaunchCaptureRestirGiSecondary(
+                plan.tileGrid, dScene, glassMirrorQueue_.GetView(), giCurCapture_.GetView(),
+                plan.hasMedia, true, stream_);
+            kernels::LaunchCaptureRestirGiSecondary(
+                plan.tileGrid, dScene, specialMatQueue_.GetView(), giCurCapture_.GetView(),
+                plan.hasMedia, false, stream_);
         }
 
-        const bool hasSurfaceQueues = EvaluateSurfaceClosures(
-            scene, sceneView, static_cast<uint32_t>(depth), sampleIdx, width, filmView, tileGrid);
+        const bool hasSurfaceQueues =
+            EvaluateSurfaceClosures(scene, sceneView, static_cast<uint32_t>(depth), sampleIdx,
+                                    plan.width, filmView, plan.tileGrid);
         if (hasSurfaceQueues) {
-            ClosureQueues::View closureView = closureQueues_.GetView();
-            kernels::LaunchShadeStandardClosures(
-                settings.enableSpectral, restirGbThisBounce, tileGrid,
-                dStdShadeViews_.Data() + next, static_cast<uint32_t>(depth), sampleIdx,
-                settings.maxDepth, settings.rrStartDepth, settings.indirectClamp,
-                filmView.activeWidth, filmView.samplerCfg, filmView.bounceCtrl, filmView.passFilm,
-                activeGbView, restirBounceFlags, giCapView, guidingCellsPtr, guidingPathView,
-                smsActive, stream_);
-
-            if (scene.HasSpecial()) {
-                const kernels::SpecialClosureViews* dSpecViews =
-                    EnsureSpecialClosureViews(sceneView, filmView);
-                SssRayQueue::View sssRay0View =
-                    hasSss ? sssRayQueues_[0].GetView() : SssRayQueue::View{};
-                kernels::LaunchEvalSpecialClosuresNee(settings.enableSpectral, tileGrid, sceneView,
-                                                      closureView.special, dSpecViews + next,
-                                                      static_cast<uint32_t>(depth), sampleIdx,
-                                                      settings.indirectClamp, stream_);
-                if (hasPassThrough || depth + 1 < settings.maxDepth) {
-                    kernels::LaunchSampleSpecialClosuresBounce(
-                        settings.enableSpectral, tileGrid, sceneView, closureView.special,
-                        dSpecViews + next, static_cast<uint32_t>(depth), sampleIdx,
-                        settings.maxDepth, settings.rrStartDepth, sssRay0View, stream_);
-                }
-                if (hasSss && (hasPassThrough || depth + 1 < settings.maxDepth) &&
-                    settings.sssMaxSteps > 0) {
-                    RunSssWalkLoop(scene, sceneView, &optixParams, static_cast<uint32_t>(depth),
-                                   sampleIdx, next, tilePixels, tileGrid, filmView, settings,
-                                   dTotalRaysTraced_.Data());
-                }
-            }
-
-            if (scene.HasShadowCatcherMaterials() && (depth == 0 || hasPassThrough)) {
-                const DeviceSceneView* dScene = EnsureDeviceSceneView(sceneView);
-                kernels::LaunchEvalShadowCatcherClosure(tileGrid, dScene, closureView.standard,
-                                                        static_cast<uint32_t>(depth), sampleIdx,
-                                                        shadowQueue_.GetView(), filmView, stream_);
-                if (scene.HasSpecial()) {
-                    kernels::LaunchEvalShadowCatcherClosure(
-                        tileGrid, dScene, closureView.special, static_cast<uint32_t>(depth),
-                        sampleIdx, shadowQueue_.GetView(), filmView, stream_);
-                }
-            }
+            ShadeSurfaceClosuresBounce(scene, sceneView, settings, plan, filmView, &optixParams,
+                                       static_cast<uint32_t>(depth), sampleIdx, next,
+                                       restirGbThisBounce, restirBounceFlags);
         }
 
-        uint32_t shadowLaunch = tilePixels;
-        if (hasSss) shadowLaunch = std::max(shadowLaunch, tilePixels * 2u);
-        if (hasMedia) shadowLaunch = std::max(shadowLaunch, tilePixels * 3u);
-        traceShadows(shadowLaunch, tileGrid, nullptr);
+        uint32_t shadowLaunch = plan.tilePixels;
+        if (plan.hasSss) shadowLaunch = std::max(shadowLaunch, plan.tilePixels * 2u);
+        if (plan.hasMedia) shadowLaunch = std::max(shadowLaunch, plan.tilePixels * 3u);
+        TraceShadowRaysAsync(scene, sceneView, baseOptixParams, shadowLaunch, plan.tileGrid,
+                             sampleIdx, filmView, nullptr);
 
-        if (smsActive && hasSurfaceQueues) {
-            shadowQueue_.count.ZeroAsync(stream_);
-            uint32_t* shadowCurPtr = dRayCursor_.Data() + 1;
-            CUDA_CHECK(cudaMemsetAsync(shadowCurPtr, 0, sizeof(uint32_t), stream_));
-            smsBuf_.count.ZeroAsync(stream_);
-            CUDA_CHECK(cudaMemsetAsync(dSmsOccluded_.Data(), 0,
-                                       static_cast<size_t>(tilePixels) * 2u, stream_));
-
-            kernels::LaunchEvalSmsCausticsClosure(
-                settings.enableSpectral, tileGrid, dSceneView_.Data(),
-                closureQueues_.standard.GetView(), static_cast<uint32_t>(depth), sampleIdx,
-                settings.indirectClamp, shadowQueue_.GetView(), smsBuf_.GetView(), stream_);
-
-            traceShadows(tilePixels * 2u, tileGrid, dSmsOccluded_.Data());
-
-            kernels::LaunchApplySmsCaustics(tileGrid, dSceneView_.Data(), smsBuf_.GetView(),
-                                            shadowQueue_.GetView(), dSmsOccluded_.Data(), sampleIdx,
-                                            filmView, stream_);
+        if (plan.smsActive && hasSurfaceQueues) {
+            RunSmsCausticsPass(scene, sceneView, baseOptixParams, settings, plan, filmView,
+                               static_cast<uint32_t>(depth), sampleIdx);
         }
-
         if (restirDiThisBounce) {
-            shadowQueue_.count.ZeroAsync(stream_);
-            uint32_t* shadowCurPtr = dRayCursor_.Data() + 1;
-            CUDA_CHECK(cudaMemsetAsync(shadowCurPtr, 0, sizeof(uint32_t), stream_));
-
-            const DeviceSceneView* dScene = dSceneView_.Data();
-            uint32_t restirGrid = (framePixels + kernels::kBlockSize - 1u) / kernels::kBlockSize;
-            uint32_t prevGbIdx = 1u - curRestirGb_;
-            uint32_t prevResIdx = prevRestirRes_;
-            uint32_t outResIdx = (prevResIdx == 2u) ? 3u : 2u;
-
-            kernels::LaunchReSTIRInitialCandidates(
-                restirGrid, dScene, activeGbView, framePixels, sampleIdx, settings.restirCandidates,
-                restirRes_[0].GetView(), shadowQueue_.GetView(), stream_);
-            traceRestirVis(framePixels, tileGrid);
-            kernels::LaunchReSTIRApplyInitialVis(restirGrid, activeGbView, restirRes_[0].GetView(),
-                                                 framePixels, dRestirOccluded_.Data(),
-                                                 shadowQueue_.count.Data(), shadowCurPtr, stream_);
-
-            auto* finalDiBuf = runRestirReusePasses(
-                camHistory_.hasPrevRestir, framePixels, tileGrid, &restirRes_[0], &restirRes_[1],
-                &restirRes_[outResIdx],
-                [&](DiReservoirBuffer* curIn) {
-                    kernels::LaunchReSTIRTemporalPrep(
-                        restirGrid, dScene, gpuCam, camHistory_.prevRestirCam, width, height,
-                        activeGbView, restirGb_[prevGbIdx].GetView(), filmView.linearMotion,
-                        filmView.motionX, filmView.motionY, filmView.hitSamples, curIn->GetView(),
-                        restirRes_[prevResIdx].GetView(), dRestirNeighborPix_.Data(),
-                        dRestirVisMask_.Data(), shadowQueue_.GetView(), stream_);
-                },
-                [&](DiReservoirBuffer* curIn, DiReservoirBuffer* outBuf) {
-                    kernels::LaunchReSTIRTemporalCombine(
-                        restirGrid, dScene, framePixels, sampleIdx, activeGbView,
-                        restirGb_[prevGbIdx].GetView(), curIn->GetView(),
-                        restirRes_[prevResIdx].GetView(), outBuf->GetView(),
-                        dRestirNeighborPix_.Data(), dRestirVisMask_.Data(), dRestirOccluded_.Data(),
-                        shadowQueue_.count.Data(), shadowCurPtr, stream_);
-                },
-                [&](uint32_t passIdx, DiReservoirBuffer* curIn) {
-                    kernels::LaunchReSTIRSpatialPrep(
-                        restirGrid, dScene, gpuCam, width, height, sampleIdx, passIdx, spatialK,
-                        activeGbView, curIn->GetView(), dRestirNeighborPix_.Data(),
-                        dRestirVisMask_.Data(), shadowQueue_.GetView(), stream_);
-                },
-                [&](uint32_t passIdx, DiReservoirBuffer* curIn, DiReservoirBuffer* outBuf) {
-                    kernels::LaunchReSTIRSpatialCombine(
-                        restirGrid, dScene, framePixels, sampleIdx, passIdx, spatialK, activeGbView,
-                        curIn->GetView(), outBuf->GetView(), dRestirNeighborPix_.Data(),
-                        dRestirVisMask_.Data(), dRestirOccluded_.Data(), shadowQueue_.count.Data(),
-                        shadowCurPtr, stream_);
-                });
-            uint32_t curSpatialIn = static_cast<uint32_t>(finalDiBuf - restirRes_);
-
-            kernels::LaunchReSTIRSpatialResolveAndShade(restirGrid, dScene, framePixels, sampleIdx,
-                                                        activeGbView, finalDiBuf->GetView(),
-                                                        filmView, stream_);
-
-            camHistory_.prevRestirCam = gpuCam;
-            prevRestirRes_ = curSpatialIn;
-            camHistory_.hasPrevRestir = true;
+            RunRestirDiPass(scene, sceneView, baseOptixParams, settings, gpuCam, plan, filmView,
+                            sampleIdx);
         }
-
-        if (guidingActive) {
-            kernels::LaunchSnapshotGuidingDepthLum(sortGrid, filmView, guidingPathView,
-                                                   static_cast<uint32_t>(depth), tilePixels,
+        if (plan.guidingActive) {
+            kernels::LaunchSnapshotGuidingDepthLum(plan.sortGrid, filmView, plan.guidingPathView,
+                                                   static_cast<uint32_t>(depth), plan.tilePixels,
                                                    stream_);
         }
-
-        if (restirGiActive && depth == 0) {
-            kernels::LaunchSnapshotFilmForGi(filmView, giSnap_.GetView(), tile, width, stream_);
+        if (plan.restirGiActive && depth == 0) {
+            kernels::LaunchSnapshotFilmForGi(filmView, giSnap_.GetView(), tile, plan.width,
+                                             stream_);
         }
     }
 
-    if (guidingActive && clampedEnd >= settings.maxDepth) {
-        uint32_t cGrid = std::max(1u, std::min(fixedGrid_, (tilePixels + 127u) / 128u));
-        kernels::LaunchCommitGuidingPaths(cGrid, guidingGrid_.Data(), guidingPathView, tilePixels,
-                                          stream_);
+    if (plan.guidingActive && plan.clampedEnd >= settings.maxDepth) {
+        const uint32_t cGrid = std::max(1u, std::min(fixedGrid_, (plan.tilePixels + 127u) / 128u));
+        kernels::LaunchCommitGuidingPaths(cGrid, guidingGrid_.Data(), plan.guidingPathView,
+                                          plan.tilePixels, stream_);
         kernels::LaunchFinalizeGuidingGrid(guidingGrid_.Data(), kGuidingGridCells, stream_);
     }
-
-    if (restirGiActive && clampedEnd >= settings.maxDepth) {
-        const RenderTile giTile = restirGiActiveTile_;
-        const uint32_t giTilePixels = giTile.w * giTile.h;
-        uint32_t giGrid1D =
-            std::max(1u, std::min(fixedGrid_,
-                                  (giTilePixels + kernels::kBlockSize - 1u) / kernels::kBlockSize));
-        uint32_t* shadowCurPtr = dRayCursor_.Data() + 1;
-        shadowQueue_.count.ZeroAsync(stream_);
-        CUDA_CHECK(cudaMemsetAsync(shadowCurPtr, 0, sizeof(uint32_t), stream_));
-
-        const DeviceSceneView* dScene = dSceneView_.Data();
-        kernels::LaunchHarvestRestirGiSample(dScene, giTile, width, filmView, activeGbView,
-                                             giSnap_.GetView(), giCurCapture_.GetView(), stream_);
-
-        uint32_t prevGbIdx = 1u - curRestirGb_;
-        auto* spatialInBuf = runRestirReusePasses(
-            camHistory_.hasPrevGi, giTilePixels, giGrid1D, &giCurCapture_, &restirGiRes_[1],
-            &restirGiRes_[0],
-            [&](GiReservoirBuffer* curIn) {
-                kernels::LaunchRestirGiTemporalPrep(
-                    dScene, giTile, width, height, gpuCam, camHistory_.prevGiCam, activeGbView,
-                    restirGb_[prevGbIdx].GetView(), filmView.linearMotion, filmView.motionX,
-                    filmView.motionY, filmView.hitSamples, curIn->GetView(),
-                    restirGiRes_[0].GetView(), dRestirNeighborPix_.Data(), dRestirVisMask_.Data(),
-                    shadowQueue_.GetView(), stream_);
-            },
-            [&](GiReservoirBuffer* curIn, GiReservoirBuffer* outBuf) {
-                kernels::LaunchRestirGiTemporalCombine(
-                    dScene, giTile, width, sampleIdx, activeGbView, restirGb_[prevGbIdx].GetView(),
-                    curIn->GetView(), restirGiRes_[0].GetView(), outBuf->GetView(),
-                    dRestirNeighborPix_.Data(), dRestirVisMask_.Data(), dRestirOccluded_.Data(),
-                    shadowQueue_.count.Data(), shadowCurPtr, stream_);
-            },
-            [&](uint32_t passIdx, GiReservoirBuffer* curIn) {
-                kernels::LaunchRestirGiSpatialPrep(
-                    dScene, giTile, width, height, sampleIdx, passIdx, spatialK, activeGbView,
-                    curIn->GetView(), dRestirNeighborPix_.Data(), dRestirVisMask_.Data(),
-                    shadowQueue_.GetView(), stream_);
-            },
-            [&](uint32_t passIdx, GiReservoirBuffer* curIn, GiReservoirBuffer* outBuf) {
-                kernels::LaunchRestirGiSpatialCombine(
-                    dScene, giTile, width, sampleIdx, passIdx, spatialK, activeGbView,
-                    curIn->GetView(), outBuf->GetView(), dRestirNeighborPix_.Data(),
-                    dRestirVisMask_.Data(), dRestirOccluded_.Data(), shadowQueue_.count.Data(),
-                    shadowCurPtr, stream_);
-            });
-        if (spatialPasses == 0u) {
-            kernels::LaunchCopyGiReservoirTile(giTile, width, spatialInBuf->GetView(),
-                                               restirGiRes_[0].GetView(), stream_);
-        }
-
-        kernels::LaunchRestirGiApply(dScene, giTile, width, sampleIdx, settings.indirectClamp,
-                                     activeGbView, restirGiRes_[0].GetView(), filmView, stream_);
-
-        camHistory_.prevGiCam = gpuCam;
-        camHistory_.hasPrevGi = true;
+    if (plan.restirGiActive && plan.clampedEnd >= settings.maxDepth) {
+        RunRestirGiPass(scene, sceneView, baseOptixParams, settings, gpuCam, plan, filmView,
+                        sampleIdx);
     }
-
-    if (clampedEnd >= settings.maxDepth) {
+    if (plan.clampedEnd >= settings.maxDepth) {
         if (restirGbWrittenThisSample_) {
-            if (isFullFrame) {
+            if (plan.isFullFrame) {
                 curRestirGb_ = 1u - curRestirGb_;
             } else {
-                uint32_t prevGbIdx = 1u - curRestirGb_;
-                kernels::LaunchCopyGBufferTile(tile, width, activeGbView,
+                const uint32_t prevGbIdx = 1u - curRestirGb_;
+                kernels::LaunchCopyGBufferTile(tile, plan.width, plan.activeGbView,
                                                restirGb_[prevGbIdx].GetView(), stream_);
             }
             restirGbWrittenThisSample_ = false;
         }
         restirGiSampleActive_ = false;
     }
-
-    if (adaptiveActive && clampedEnd >= settings.maxDepth) {
+    if (plan.adaptiveActive && plan.clampedEnd >= settings.maxDepth) {
         kernels::LaunchUpdateAdaptiveVariance(filmView, tile, settings.adaptiveMinSpp,
                                               settings.adaptiveThreshold, stream_);
     }

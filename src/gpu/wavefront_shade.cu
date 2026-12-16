@@ -502,6 +502,253 @@ PBRT_D void EvalFastPlasticFromSoADev(const ClosureQueue::View& q, uint32_t i, f
                        fSpecOut, fDiffOut, pdfOut);
 }
 
+PBRT_D void PushFastGlossyBounceDev(const ClosureQueue::View& q, const RayQueue::View& nextRays,
+                                    const FilmBuffer::View& film, uint32_t i, uint32_t pix,
+                                    const Point3f& p, float errDist, const Normal3f& ng,
+                                    const Normal3f& ns, const Vec3f& beta, const Frame& frame,
+                                    const Vec3f& wiLocal, const Vec3f& bsF, float bsPdf,
+                                    uint32_t depthState, uint32_t surfDepth, int rrStartDepth,
+                                    uint32_t sampleKey, QmcBounceDims qmc, uint32_t seed,
+                                    const MediumStackRef& medRef, float l0RoughU, float l0RoughV,
+                                    bool isDelta, bool isDiff, bool isSmsSpecular) {
+    Vec3f wiWorld = Normalize(frame.ToWorld(wiLocal));
+    float cosTerm = isDelta ? fabsf(wiLocal.z) : fabsf(Dot(ns, wiWorld));
+    Vec3f newBeta = beta * bsF * (cosTerm / bsPdf);
+    if (!IsFinite(newBeta) || MaxComponent(newBeta) <= 0.0f) return;
+
+    if (static_cast<int>(surfDepth) >= rrStartDepth) {
+        float qProb = fminf(0.95f, MaxComponent(newBeta));
+        float uRR = SampleQmc1D(sampleKey, qmc.StandardRr(), HashCombine(seed, 0x165667B1u),
+                                film.samplerCfg);
+        if (uRR >= qProb) return;
+        newBeta *= (1.0f / fmaxf(qProb, 1e-4f));
+    }
+
+    uint8_t nextVisMask = isDiff ? kVisDiffuse : kVisGlossy;
+    uint32_t nextPathState = 0u;
+    if (q.pathState != nullptr) {
+        float rEff =
+            isDelta ? 0.0f : (isDiff ? 1.0f : Clamp(0.5f * (l0RoughU + l0RoughV), 0.0f, 1.0f));
+        bool isNonSpec = isDiff || (!isDelta && rEff >= kPathRegularizeMinRoughness);
+        uint8_t lpeSym =
+            isDelta ? kLpeReflectSpecular : (isDiff ? kLpeReflectDiffuse : kLpeReflectGlossy);
+        if (!AdvancePathBounceStateDev(film.bounceCtrl, q.pathState, i,
+                                       PackBounceAdvanceMeta(nextVisMask, lpeSym, isNonSpec),
+                                       film.passFilm, &nextPathState)) {
+            return;
+        }
+    }
+
+    Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
+    uint32_t nextFlags = isDelta ? kPixelFlagSpecular : 0u;
+    float nextConeWidth = (q.coneWidth != nullptr) ? q.coneWidth[i] : 0.0f;
+    float nextConeSpread = (q.coneSpread != nullptr) ? q.coneSpread[i] : 0.0f;
+    float aovRough = __uint_as_float(LoadClosureHeader6(q, i).z);
+    float outSpread = nextConeSpread + (isDelta ? 0.0f : (aovRough * 0.25f));
+    float outPrevPdf = isSmsSpecular ? -1.0f : bsPdf;
+    float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
+    uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
+    uint32_t nextDepthState = WithRayVisMask(IncrementSurfaceDepth(depthState), nextVisMask);
+    uint32_t dstIdx = PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), newBeta, ns,
+                                  outPrevPdf, pix, nextFlags, medRef, nextDepthState, nextConeWidth,
+                                  outSpread, rayTime, 0.0f, 0.0f, nextPathState, objId);
+    if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
+        if (isDelta) {
+            StoreBounceRayDiffDev(nextRays.rayDiff, dstIdx, q.rayDiff, i, p, q.ngOct[i], q.woOct[i],
+                                  wiWorld, 1.0f, kRayDiffFlagDelta, nextConeWidth, outSpread);
+        } else {
+            StoreConeRayDiffDev(nextRays.rayDiff, dstIdx, p, wiWorld, nextConeWidth, outSpread);
+        }
+    }
+}
+
+PBRT_D void ShadeFastMetalClosureDev(const StandardShadeViews& views, uint32_t i, uint32_t pix,
+                                     uint32_t hitFlags, const Point3f& p, float errDist,
+                                     const Normal3f& ng, const Normal3f& ns, const Vec3f& beta,
+                                     const Frame& frame, const Vec3f& woLocal, float eta1,
+                                     uint32_t depthState, uint32_t surfDepth, int maxDepth,
+                                     int rrStartDepth, float indirectClamp, bool enableSmsCaustics,
+                                     bool hasAnyLight, uint32_t sampleKey, QmcBounceDims qmc,
+                                     uint32_t seed, const MediumStackRef& medRef) {
+    const ClosureQueue::View& q = views.closures;
+    const DeviceSceneView& scene = views.scene;
+    const ShadowRayQueue::View& shadowQ = views.shadowQ;
+    const FilmBuffer::View& film = views.film;
+    uint32_t l0Meta = LoadClosureLobeVec(q, i, 0u, 3u).z;
+    bool isDeltaMir =
+        (static_cast<ClosureLobeKind>(l0Meta & 0xFFu) == ClosureLobeKind::kDeltaReflect);
+    if (!isDeltaMir && hasAnyLight) {
+        float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
+        uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
+        Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
+        float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
+        UnifiedNeeSample nee =
+            SampleUnifiedLightNEE(scene, p, errDist, ng, ns, true, uLightPick, uLightPos, false,
+                                  rayTime, 0.0f, kVisGlossy, objId);
+        if (nee.valid) {
+            float cosSurf = fabsf(Dot(ns, nee.wi));
+            if (cosSurf > 0.0f) {
+                Vec3f wiLocal = frame.ToLocal(nee.wi);
+                float evPdf = 0.0f;
+                Vec3f evF = EvalFastMetalFromSoADev(q, i, eta1, woLocal, wiLocal, &evPdf);
+                float stTerm =
+                    (Dot(ns, nee.wi) > 0.0f) ? ShadowTerminatorTerm(ng, ns, nee.wi) : 1.0f;
+                uint32_t shadowSlot =
+                    PushNeeShadowRgbSlot(shadowQ, nee, beta, evF, evPdf, cosSurf * stTerm,
+                                         surfDepth, indirectClamp, pix, rayTime, 0.0f, medRef);
+                if (shadowSlot != 0xFFFFFFFFu &&
+                    (shadowQ.shadowLinkMask != nullptr || shadowQ.shadowPassTag != nullptr)) {
+                    StoreShadowPassSidecarsDev(shadowQ.shadowLinkMask, shadowQ.shadowPassTag,
+                                               shadowSlot, scene.passRes, scene.infiniteLightCount,
+                                               nee.packedShadowLight, film.passFilm, q.pathState, i,
+                                               kLpeReflectGlossy);
+                }
+            }
+        }
+    }
+
+    if (static_cast<int>(surfDepth) + 1 >= maxDepth || woLocal.z <= 1e-6f) return;
+
+    uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
+    float l0RoughU = __uint_as_float(l0v2.x);
+    float l0RoughV = __uint_as_float(l0v2.y);
+    auto l0FKind = static_cast<LobeFresnelKind>((l0Meta >> 8u) & 0xFFu);
+
+    Vec3f wiLocal(0.0f);
+    Vec3f bsF(0.0f);
+    float bsPdf = 0.0f;
+    if (isDeltaMir) {
+        uint4 l0v0 = LoadClosureLobeVec(q, i, 0u, 0u);
+        Vec3f l0ColA = UnpackVec3FromUint4(l0v0);
+        float l0W = __uint_as_float(l0v0.w);
+        wiLocal = Vec3f(-woLocal.x, -woLocal.y, woLocal.z);
+        Vec3f F = (l0FKind == LobeFresnelKind::kConductor)
+                      ? FresnelConductor(woLocal.z, Vec3f(eta1), l0ColA,
+                                         UnpackVec3FromUint4(LoadClosureLobeVec(q, i, 0u, 1u)))
+                      : l0ColA;
+        bsF = F * (l0W / fmaxf(1e-6f, AbsCosTheta(wiLocal)));
+        bsPdf = 1.0f;
+    } else {
+        Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
+        bool sampleCos = false;
+        if (l0FKind == LobeFresnelKind::kConductor) {
+            float rMean = 0.5f * (l0RoughU + l0RoughV);
+            float msProb =
+                (rMean > 0.02f) ? Clamp(1.0f - LookupGgxE(woLocal.z, rMean), 0.0f, 0.45f) : 0.0f;
+            if (msProb > 0.0f) {
+                float uChoice = SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du),
+                                            film.samplerCfg);
+                sampleCos = (Clamp(uChoice, 0.0f, 0.999999f) >= (1.0f - msProb));
+            }
+        }
+        if (sampleCos) {
+            wiLocal = SampleCosineHemisphere(uBsdf);
+        } else {
+            float ax = RoughnessToAlpha(l0RoughU);
+            float ay = RoughnessToAlpha(l0RoughV);
+            Vec3f wh = SampleGGXVNDF(woLocal, ax, ay, uBsdf);
+            wiLocal = Reflect(woLocal, wh);
+        }
+        if (wiLocal.z <= 1e-6f) return;
+        bsF = EvalFastMetalFromSoADev(q, i, eta1, woLocal, wiLocal, &bsPdf);
+    }
+    if (bsPdf <= 1e-6f || !IsFinite(bsF)) return;
+
+    bool isSmsSpecular = isDeltaMir && l0FKind == LobeFresnelKind::kPerfect && enableSmsCaustics &&
+                         scene.specularPrimCount > 0u && surfDepth >= 1u &&
+                         (hitFlags & kClosureHitFlagFromNonSms) == 0u;
+    PushFastGlossyBounceDev(q, views.nextRays, film, i, pix, p, errDist, ng, ns, beta, frame,
+                            wiLocal, bsF, bsPdf, depthState, surfDepth, rrStartDepth, sampleKey,
+                            qmc, seed, medRef, l0RoughU, l0RoughV, isDeltaMir, false,
+                            isSmsSpecular);
+}
+
+PBRT_D void ShadeFastPlasticClosureDev(const StandardShadeViews& views, uint32_t i, uint32_t pix,
+                                       const Point3f& p, float errDist, const Normal3f& ng,
+                                       const Normal3f& ns, const Vec3f& beta, const Frame& frame,
+                                       const Vec3f& woLocal, float eta1, uint32_t depthState,
+                                       uint32_t surfDepth, int maxDepth, int rrStartDepth,
+                                       float indirectClamp, bool hasAnyLight, uint32_t sampleKey,
+                                       QmcBounceDims qmc, uint32_t seed,
+                                       const MediumStackRef& medRef) {
+    const ClosureQueue::View& q = views.closures;
+    const DeviceSceneView& scene = views.scene;
+    const ShadowRayQueue::View& shadowQ = views.shadowQ;
+    const FilmBuffer::View& film = views.film;
+    if (hasAnyLight) {
+        float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
+        uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
+        Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
+        float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
+        UnifiedNeeSample nee = SampleUnifiedLightNEE(
+            scene, p, errDist, ng, ns, true, uLightPick, uLightPos, false, rayTime, 0.0f,
+            static_cast<uint8_t>(kVisDiffuse | kVisGlossy), objId);
+        if (nee.valid) {
+            float cosSurf = fabsf(Dot(ns, nee.wi));
+            if (cosSurf > 0.0f) {
+                Vec3f wiLocal = frame.ToLocal(nee.wi);
+                Vec3f fSpec(0.0f);
+                Vec3f fDiff(0.0f);
+                float evPdf = 0.0f;
+                EvalFastPlasticFromSoADev(q, i, eta1, woLocal, wiLocal, &fSpec, &fDiff, &evPdf);
+                float stTerm =
+                    (Dot(ns, nee.wi) > 0.0f) ? ShadowTerminatorTerm(ng, ns, nee.wi) : 1.0f;
+                uint32_t shadowSlot =
+                    PushNeeShadowRgbSlot(shadowQ, nee, beta, fSpec + fDiff, evPdf, cosSurf * stTerm,
+                                         surfDepth, indirectClamp, pix, rayTime, 0.0f, medRef);
+                if (shadowSlot != 0xFFFFFFFFu &&
+                    (shadowQ.shadowLinkMask != nullptr || shadowQ.shadowPassTag != nullptr)) {
+                    float dLum = Luminance(fDiff);
+                    uint8_t neeSym = (dLum > 0.0f && dLum >= Luminance(fSpec)) ? kLpeReflectDiffuse
+                                                                               : kLpeReflectGlossy;
+                    StoreShadowPassSidecarsDev(shadowQ.shadowLinkMask, shadowQ.shadowPassTag,
+                                               shadowSlot, scene.passRes, scene.infiniteLightCount,
+                                               nee.packedShadowLight, film.passFilm, q.pathState, i,
+                                               neeSym);
+                }
+            }
+        }
+    }
+
+    if (static_cast<int>(surfDepth) + 1 >= maxDepth || woLocal.z <= 1e-6f) return;
+
+    float l0Sw = fmaxf(0.0f, __uint_as_float(LoadClosureLobeVec(q, i, 0u, 1u).w));
+    float l1Sw = fmaxf(0.0f, __uint_as_float(LoadClosureLobeVec(q, i, 1u, 1u).w));
+    float swSum = l0Sw + l1Sw;
+    float p0 = (swSum > 1e-8f) ? (l0Sw / swSum) : 0.5f;
+    float p1 = (swSum > 1e-8f) ? (l1Sw / swSum) : 0.5f;
+    uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
+    float l0RoughU = __uint_as_float(l0v2.x);
+    float l0RoughV = __uint_as_float(l0v2.y);
+
+    Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
+    float uChoice =
+        SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du), film.samplerCfg);
+    float uc = Clamp(uChoice, 0.0f, 0.999999f);
+    bool pickSpec = (uc < p0 && p0 > 0.0f) || (p1 <= 0.0f);
+    Vec3f wiLocal(0.0f);
+    if (pickSpec) {
+        float ax = RoughnessToAlpha(l0RoughU);
+        float ay = RoughnessToAlpha(l0RoughV);
+        Vec3f wh = SampleGGXVNDF(woLocal, ax, ay, uBsdf);
+        wiLocal = Reflect(woLocal, wh);
+    } else {
+        wiLocal = SampleCosineHemisphere(uBsdf);
+    }
+    if (wiLocal.z <= 1e-6f) return;
+
+    Vec3f fSpec(0.0f);
+    Vec3f fDiff(0.0f);
+    float bsPdf = 0.0f;
+    EvalFastPlasticFromSoADev(q, i, eta1, woLocal, wiLocal, &fSpec, &fDiff, &bsPdf);
+    Vec3f bsF = fSpec + fDiff;
+    if (bsPdf <= 1e-6f || !IsFinite(bsF)) return;
+
+    PushFastGlossyBounceDev(q, views.nextRays, film, i, pix, p, errDist, ng, ns, beta, frame,
+                            wiLocal, bsF, bsPdf, depthState, surfDepth, rrStartDepth, sampleKey,
+                            qmc, seed, medRef, l0RoughU, l0RoughV, false, !pickSpec, false);
+}
+
 __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
     const StandardShadeViews* __restrict__ views, uint32_t depth, uint32_t sampleIdx, int maxDepth,
     int rrStartDepth, float indirectClamp, bool enableSmsCaustics) {
@@ -510,293 +757,51 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlossyRgbKernel(
         return;
     }
 
-    const ClosureQueue::View& q = views->closures;
-    const DeviceSceneView& scene = views->scene;
-    const RayQueue::View& nextRays = views->nextRays;
-    const ShadowRayQueue::View& shadowQ = views->shadowQ;
-    const FilmBuffer::View& film = views->film;
     for (uint32_t i = loop.loopStart + blockIdx.x * blockDim.x + threadIdx.x; i < loop.loopEnd;
          i += loop.stride) {
-        FastClosureHeaderMeta hdr = LoadFastClosureHeaderMetaDev(q, i);
+        FastClosureHeaderMeta hdr = LoadFastClosureHeaderMetaDev(views->closures, i);
         uint32_t cFlags = hdr.cFlags;
-        uint8_t fastKind = ClassifyFastGlossyClosureSoADev(q, i, cFlags, hdr.cLobeCount);
+        uint8_t fastKind =
+            ClassifyFastGlossyClosureSoADev(views->closures, i, cFlags, hdr.cLobeCount);
         if (fastKind == 0u) continue;
 
         uint32_t hitFlags = 0u;
         auto [pix, p, errDist, wo, ng, ns, beta, depthState, surfDepth] =
-            LoadFastClosureHitPreambleDev(scene, q, film, i, depth, hdr.h7, &hitFlags);
+            LoadFastClosureHitPreambleDev(views->scene, views->closures, views->film, i, depth,
+                                          hdr.h7, &hitFlags);
 
         if ((cFlags & kClosureFlagSingleSided) != 0u && Dot(ng, wo) < 0.0f) continue;
         if (Dot(ng, wo) < 0.0f) ng = -ng;
         if (Dot(ns, wo) < 0.0f) ns = -ns;
 
-        uint4 h1 = LoadClosureHeader1(q, i);
+        uint4 h1 = LoadClosureHeader1(views->closures, i);
         float etaIOver = __uint_as_float(h1.x);
         float eta1 = fmaxf(1e-4f, (etaIOver > 0.0f) ? etaIOver : __uint_as_float(h1.z));
 
-        uint4 l0v2Init = LoadClosureLobeVec(q, i, 0u, 2u);
+        uint4 l0v2Init = LoadClosureLobeVec(views->closures, i, 0u, 2u);
         bool isAniso = (fabsf(__uint_as_float(l0v2Init.x) - __uint_as_float(l0v2Init.y)) > 1e-4f);
         Frame frame = ((hitFlags & kClosureHitFlagHasTangent) != 0u && isAniso)
-                          ? Frame::FromZAndTangent(ns, DecodeOctUnit(q.dpduOct[i]))
+                          ? Frame::FromZAndTangent(ns, DecodeOctUnit(views->closures.dpduOct[i]))
                           : Frame::FromZ(ns);
         Vec3f woLocal = frame.ToLocal(wo);
 
         QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
-        uint32_t sampleKey = ComputeSampleKey(pix, film.activeWidth, sampleIdx, film.samplerCfg);
-        MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
+        uint32_t sampleKey =
+            ComputeSampleKey(pix, views->film.activeWidth, sampleIdx, views->film.samplerCfg);
+        MediumStackRef medRef{views->closures.medStackIds, views->closures.medStackMeta,
+                              views->closures.capacity, i};
 
         if (fastKind == 1u) {
-            uint32_t l0Meta = LoadClosureLobeVec(q, i, 0u, 3u).z;
-            bool isDeltaMir =
-                (static_cast<ClosureLobeKind>(l0Meta & 0xFFu) == ClosureLobeKind::kDeltaReflect);
-            if (!isDeltaMir && loop.hasAnyLight) {
-                float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
-                uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
-                Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
-                float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
-                UnifiedNeeSample nee =
-                    SampleUnifiedLightNEE(scene, p, errDist, ng, ns, true, uLightPick, uLightPos,
-                                          false, rayTime, 0.0f, kVisGlossy, objId);
-                if (nee.valid) {
-                    float cosSurf = fabsf(Dot(ns, nee.wi));
-                    if (cosSurf > 0.0f) {
-                        Vec3f wiLocal = frame.ToLocal(nee.wi);
-                        float evPdf = 0.0f;
-                        Vec3f evF = EvalFastMetalFromSoADev(q, i, eta1, woLocal, wiLocal, &evPdf);
-                        float stTerm =
-                            (Dot(ns, nee.wi) > 0.0f) ? ShadowTerminatorTerm(ng, ns, nee.wi) : 1.0f;
-                        uint32_t shadowSlot = PushNeeShadowRgbSlot(
-                            shadowQ, nee, beta, evF, evPdf, cosSurf * stTerm, surfDepth,
-                            indirectClamp, pix, rayTime, 0.0f, medRef);
-                        if (shadowSlot != 0xFFFFFFFFu && (shadowQ.shadowLinkMask != nullptr ||
-                                                          shadowQ.shadowPassTag != nullptr)) {
-                            StoreShadowPassSidecarsDev(
-                                shadowQ.shadowLinkMask, shadowQ.shadowPassTag, shadowSlot,
-                                scene.passRes, scene.infiniteLightCount, nee.packedShadowLight,
-                                film.passFilm, q.pathState, i, kLpeReflectGlossy);
-                        }
-                    }
-                }
-            }
-
-            if (static_cast<int>(surfDepth) + 1 >= maxDepth || woLocal.z <= 1e-6f) continue;
-
-            uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
-            float l0RoughU = __uint_as_float(l0v2.x);
-            float l0RoughV = __uint_as_float(l0v2.y);
-            auto l0FKind = static_cast<LobeFresnelKind>((l0Meta >> 8u) & 0xFFu);
-
-            Vec3f wiLocal(0.0f);
-            Vec3f bsF(0.0f);
-            float bsPdf = 0.0f;
-            if (isDeltaMir) {
-                uint4 l0v0 = LoadClosureLobeVec(q, i, 0u, 0u);
-                Vec3f l0ColA = UnpackVec3FromUint4(l0v0);
-                float l0W = __uint_as_float(l0v0.w);
-                wiLocal = Vec3f(-woLocal.x, -woLocal.y, woLocal.z);
-                Vec3f F =
-                    (l0FKind == LobeFresnelKind::kConductor)
-                        ? FresnelConductor(woLocal.z, Vec3f(eta1), l0ColA,
-                                           UnpackVec3FromUint4(LoadClosureLobeVec(q, i, 0u, 1u)))
-                        : l0ColA;
-                bsF = F * (l0W / fmaxf(1e-6f, AbsCosTheta(wiLocal)));
-                bsPdf = 1.0f;
-            } else {
-                Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
-                bool sampleCos = false;
-                if (l0FKind == LobeFresnelKind::kConductor) {
-                    float rMean = 0.5f * (l0RoughU + l0RoughV);
-                    float msProb = (rMean > 0.02f)
-                                       ? Clamp(1.0f - LookupGgxE(woLocal.z, rMean), 0.0f, 0.45f)
-                                       : 0.0f;
-                    if (msProb > 0.0f) {
-                        float uChoice =
-                            SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du),
-                                        film.samplerCfg);
-                        sampleCos = (Clamp(uChoice, 0.0f, 0.999999f) >= (1.0f - msProb));
-                    }
-                }
-                if (sampleCos) {
-                    wiLocal = SampleCosineHemisphere(uBsdf);
-                } else {
-                    float ax = RoughnessToAlpha(l0RoughU);
-                    float ay = RoughnessToAlpha(l0RoughV);
-                    Vec3f wh = SampleGGXVNDF(woLocal, ax, ay, uBsdf);
-                    wiLocal = Reflect(woLocal, wh);
-                }
-                if (wiLocal.z <= 1e-6f) continue;
-                bsF = EvalFastMetalFromSoADev(q, i, eta1, woLocal, wiLocal, &bsPdf);
-            }
-            if (bsPdf <= 1e-6f || !IsFinite(bsF)) continue;
-
-            Vec3f wiWorld = Normalize(frame.ToWorld(wiLocal));
-            float cosTerm = isDeltaMir ? fabsf(wiLocal.z) : fabsf(Dot(ns, wiWorld));
-            Vec3f newBeta = beta * bsF * (cosTerm / bsPdf);
-            if (!IsFinite(newBeta) || MaxComponent(newBeta) <= 0.0f) continue;
-
-            if (static_cast<int>(surfDepth) >= rrStartDepth) {
-                float qProb = fminf(0.95f, MaxComponent(newBeta));
-                float uRR = SampleQmc1D(sampleKey, qmc.StandardRr(), HashCombine(seed, 0x165667B1u),
-                                        film.samplerCfg);
-                if (uRR >= qProb) continue;
-                newBeta *= (1.0f / fmaxf(qProb, 1e-4f));
-            }
-
-            uint32_t nextPathState = 0u;
-            if (q.pathState != nullptr) {
-                float rEff = isDeltaMir ? 0.0f : Clamp(0.5f * (l0RoughU + l0RoughV), 0.0f, 1.0f);
-                bool isNonSpec = !isDeltaMir && rEff >= kPathRegularizeMinRoughness;
-                uint8_t lpeSym = isDeltaMir ? kLpeReflectSpecular : kLpeReflectGlossy;
-                if (!AdvancePathBounceStateDev(film.bounceCtrl, q.pathState, i,
-                                               PackBounceAdvanceMeta(kVisGlossy, lpeSym, isNonSpec),
-                                               film.passFilm, &nextPathState)) {
-                    continue;
-                }
-            }
-
-            Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
-            uint32_t nextFlags = isDeltaMir ? kPixelFlagSpecular : 0u;
-            float nextConeWidth = (q.coneWidth != nullptr) ? q.coneWidth[i] : 0.0f;
-            float nextConeSpread = (q.coneSpread != nullptr) ? q.coneSpread[i] : 0.0f;
-            float aovRough = __uint_as_float(LoadClosureHeader6(q, i).z);
-            float outSpread = nextConeSpread + (isDeltaMir ? 0.0f : (aovRough * 0.25f));
-            float outPrevPdf = bsPdf;
-            if (isDeltaMir && l0FKind == LobeFresnelKind::kPerfect && enableSmsCaustics &&
-                scene.specularPrimCount > 0u && surfDepth >= 1u &&
-                (hitFlags & kClosureHitFlagFromNonSms) == 0u) {
-                outPrevPdf = -1.0f;
-            }
-            float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
-            uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
-            uint32_t nextDepthState = WithRayVisMask(IncrementSurfaceDepth(depthState), kVisGlossy);
-            uint32_t dstIdx =
-                PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), newBeta, ns, outPrevPdf,
-                            pix, nextFlags, medRef, nextDepthState, nextConeWidth, outSpread,
-                            rayTime, 0.0f, 0.0f, nextPathState, objId);
-            if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
-                if (isDeltaMir) {
-                    StoreBounceRayDiffDev(nextRays.rayDiff, dstIdx, q.rayDiff, i, p, q.ngOct[i],
-                                          q.woOct[i], wiWorld, 1.0f, kRayDiffFlagDelta,
-                                          nextConeWidth, outSpread);
-                } else {
-                    StoreConeRayDiffDev(nextRays.rayDiff, dstIdx, p, wiWorld, nextConeWidth,
-                                        outSpread);
-                }
-            }
-            continue;
-        }
-
-        if (loop.hasAnyLight) {
-            float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
-            uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
-            Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
-            float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
-            UnifiedNeeSample nee = SampleUnifiedLightNEE(
-                scene, p, errDist, ng, ns, true, uLightPick, uLightPos, false, rayTime, 0.0f,
-                static_cast<uint8_t>(kVisDiffuse | kVisGlossy), objId);
-            if (nee.valid) {
-                float cosSurf = fabsf(Dot(ns, nee.wi));
-                if (cosSurf > 0.0f) {
-                    Vec3f wiLocal = frame.ToLocal(nee.wi);
-                    Vec3f fSpec(0.0f);
-                    Vec3f fDiff(0.0f);
-                    float evPdf = 0.0f;
-                    EvalFastPlasticFromSoADev(q, i, eta1, woLocal, wiLocal, &fSpec, &fDiff, &evPdf);
-                    float stTerm =
-                        (Dot(ns, nee.wi) > 0.0f) ? ShadowTerminatorTerm(ng, ns, nee.wi) : 1.0f;
-                    uint32_t shadowSlot = PushNeeShadowRgbSlot(
-                        shadowQ, nee, beta, fSpec + fDiff, evPdf, cosSurf * stTerm, surfDepth,
-                        indirectClamp, pix, rayTime, 0.0f, medRef);
-                    if (shadowSlot != 0xFFFFFFFFu &&
-                        (shadowQ.shadowLinkMask != nullptr || shadowQ.shadowPassTag != nullptr)) {
-                        float dLum = Luminance(fDiff);
-                        uint8_t neeSym = (dLum > 0.0f && dLum >= Luminance(fSpec))
-                                             ? kLpeReflectDiffuse
-                                             : kLpeReflectGlossy;
-                        StoreShadowPassSidecarsDev(shadowQ.shadowLinkMask, shadowQ.shadowPassTag,
-                                                   shadowSlot, scene.passRes,
-                                                   scene.infiniteLightCount, nee.packedShadowLight,
-                                                   film.passFilm, q.pathState, i, neeSym);
-                    }
-                }
-            }
-        }
-
-        if (static_cast<int>(surfDepth) + 1 >= maxDepth || woLocal.z <= 1e-6f) continue;
-
-        float l0Sw = fmaxf(0.0f, __uint_as_float(LoadClosureLobeVec(q, i, 0u, 1u).w));
-        float l1Sw = fmaxf(0.0f, __uint_as_float(LoadClosureLobeVec(q, i, 1u, 1u).w));
-        float swSum = l0Sw + l1Sw;
-        float p0 = (swSum > 1e-8f) ? (l0Sw / swSum) : 0.5f;
-        float p1 = (swSum > 1e-8f) ? (l1Sw / swSum) : 0.5f;
-        uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
-        float l0RoughU = __uint_as_float(l0v2.x);
-        float l0RoughV = __uint_as_float(l0v2.y);
-
-        Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
-        float uChoice =
-            SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du), film.samplerCfg);
-        float uc = Clamp(uChoice, 0.0f, 0.999999f);
-        bool pickSpec = (uc < p0 && p0 > 0.0f) || (p1 <= 0.0f);
-        Vec3f wiLocal(0.0f);
-        if (pickSpec) {
-            float ax = RoughnessToAlpha(l0RoughU);
-            float ay = RoughnessToAlpha(l0RoughV);
-            Vec3f wh = SampleGGXVNDF(woLocal, ax, ay, uBsdf);
-            wiLocal = Reflect(woLocal, wh);
+            ShadeFastMetalClosureDev(*views, i, pix, hitFlags, p, errDist, ng, ns, beta, frame,
+                                     woLocal, eta1, depthState, surfDepth, maxDepth, rrStartDepth,
+                                     indirectClamp, enableSmsCaustics, loop.hasAnyLight, sampleKey,
+                                     qmc, seed, medRef);
         } else {
-            wiLocal = SampleCosineHemisphere(uBsdf);
-        }
-        if (wiLocal.z <= 1e-6f) continue;
-
-        Vec3f fSpec(0.0f);
-        Vec3f fDiff(0.0f);
-        float bsPdf = 0.0f;
-        EvalFastPlasticFromSoADev(q, i, eta1, woLocal, wiLocal, &fSpec, &fDiff, &bsPdf);
-        Vec3f bsF = fSpec + fDiff;
-        if (bsPdf <= 1e-6f || !IsFinite(bsF)) continue;
-
-        Vec3f wiWorld = Normalize(frame.ToWorld(wiLocal));
-        float cosTerm = fabsf(Dot(ns, wiWorld));
-        Vec3f newBeta = beta * bsF * (cosTerm / bsPdf);
-        if (!IsFinite(newBeta) || MaxComponent(newBeta) <= 0.0f) continue;
-
-        if (static_cast<int>(surfDepth) >= rrStartDepth) {
-            float qProb = fminf(0.95f, MaxComponent(newBeta));
-            float uRR = SampleQmc1D(sampleKey, qmc.StandardRr(), HashCombine(seed, 0x165667B1u),
-                                    film.samplerCfg);
-            if (uRR >= qProb) continue;
-            newBeta *= (1.0f / fmaxf(qProb, 1e-4f));
-        }
-
-        bool isDiff = !pickSpec;
-        uint8_t nextVisMask = isDiff ? kVisDiffuse : kVisGlossy;
-        uint32_t nextPathState = 0u;
-        if (q.pathState != nullptr) {
-            float rEff = isDiff ? 1.0f : Clamp(0.5f * (l0RoughU + l0RoughV), 0.0f, 1.0f);
-            bool isNonSpec = isDiff || (rEff >= kPathRegularizeMinRoughness);
-            uint8_t lpeSym = isDiff ? kLpeReflectDiffuse : kLpeReflectGlossy;
-            if (!AdvancePathBounceStateDev(film.bounceCtrl, q.pathState, i,
-                                           PackBounceAdvanceMeta(nextVisMask, lpeSym, isNonSpec),
-                                           film.passFilm, &nextPathState)) {
-                continue;
-            }
-        }
-
-        Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
-        float nextConeWidth = (q.coneWidth != nullptr) ? q.coneWidth[i] : 0.0f;
-        float nextConeSpread = (q.coneSpread != nullptr) ? q.coneSpread[i] : 0.0f;
-        float aovRough = __uint_as_float(LoadClosureHeader6(q, i).z);
-        float outSpread = nextConeSpread + aovRough * 0.25f;
-        float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
-        uint32_t objId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
-        uint32_t nextDepthState = WithRayVisMask(IncrementSurfaceDepth(depthState), nextVisMask);
-        uint32_t dstIdx = PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), newBeta, ns,
-                                      bsPdf, pix, 0u, medRef, nextDepthState, nextConeWidth,
-                                      outSpread, rayTime, 0.0f, 0.0f, nextPathState, objId);
-        if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
-            StoreConeRayDiffDev(nextRays.rayDiff, dstIdx, p, wiWorld, nextConeWidth, outSpread);
+            ShadeFastPlasticClosureDev(*views, i, pix, p, errDist, ng, ns, beta, frame, woLocal,
+                                       eta1, depthState, surfDepth, maxDepth, rrStartDepth,
+                                       indirectClamp, loop.hasAnyLight, sampleKey, qmc, seed,
+                                       medRef);
         }
     }
 }
@@ -1024,6 +1029,257 @@ __global__ __launch_bounds__(128, 3) void ShadeStandardFastGlassRgbKernel(
     }
 }
 
+PBRT_D void ClearRestirGiCaptureDev(GiSnapshotBuffer::CaptureView giCap, uint32_t pix,
+                                    uint8_t restirMask) {
+    if ((restirMask & 2u) != 0u) {
+        giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        giCap.giValid[pix] = GiReservoirState::kEmpty;
+    }
+}
+
+PBRT_D bool DetectFastDiffuseGeneralSoADev(const ClosureQueue::View& q, uint32_t i, uint32_t cFlags,
+                                           uint8_t cLobeCount, Vec3f* albOut, float* roughOut) {
+    if (cLobeCount != 1u ||
+        (cFlags & (kClosureFlagHasGlossy | kClosureFlagHasDelta | kClosureFlagHasTransmission |
+                   kClosureFlagHasCoat | kClosureFlagHasSheen | kClosureFlagIridescent |
+                   kClosureFlagInterface)) != 0u) {
+        return false;
+    }
+    uint4 l0v3 = LoadClosureLobeVec(q, i, 0u, 3u);
+    auto lKind = static_cast<ClosureLobeKind>(l0v3.z & 0xFFu);
+    auto lAtten = static_cast<LobeAttenKind>((l0v3.z >> 16u) & 0xFFu);
+    if (lKind != ClosureLobeKind::kDiffuseEon || lAtten != LobeAttenKind::kNone) {
+        return false;
+    }
+    uint4 l0v0 = LoadClosureLobeVec(q, i, 0u, 0u);
+    uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
+    float opaqueScale = __uint_as_float(LoadClosureHeader2(q, i).w);
+    *albOut = UnpackVec3FromUint4(l0v0) * (__uint_as_float(l0v0.w) * opaqueScale);
+    *roughOut = __uint_as_float(l0v2.x);
+    return true;
+}
+
+PBRT_D void EvalStandardGeneralNeeDev(
+    const DeviceSceneView& scene, const ClosureQueue::View& q, const ShadowRayQueue::View& shadowQ,
+    const FilmBuffer::View& film, uint32_t i, uint32_t pix, uint32_t cFlags, uint8_t cLobeCount,
+    uint32_t hitFlags, const Point3f& p, float errDist, const Vec3f& wo, const Normal3f& ng,
+    const Normal3f& ns, const Vec3f& beta, uint32_t surfDepth, float indirectClamp, bool hasGlass,
+    bool twoSidedCull, bool isFastDiffuse, const Vec3f& fastDiffAlb, float fastDiffRough,
+    uint32_t sampleKey, QmcBounceDims qmc, uint32_t seed, const MediumStackRef& medRef) {
+    Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
+    float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
+    Normal3f nRef = hasGlass ? FaceForward(ns, wo) : ns;
+    uint8_t neeVisMask = isFastDiffuse ? kVisDiffuse : ClosureNeeVisMaskFromFlags(cFlags);
+    uint32_t neeObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
+    float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
+    UnifiedNeeSample nee =
+        SampleUnifiedLightNEE(scene, p, errDist, ng, nRef, twoSidedCull, uLightPick, uLightPos,
+                              false, rayTime, 0.0f, neeVisMask, neeObjId);
+    if (!nee.valid) return;
+    float cosSurf = fabsf(Dot(ns, nee.wi));
+    if (cosSurf <= 0.0f) return;
+
+    Frame frame =
+        BuildClosureShadingFrameSoADev(q, i, cFlags, cLobeCount, hitFlags, isFastDiffuse, ns);
+    Vec3f woLocal = frame.ToLocal(wo);
+    Vec3f wiLocal = frame.ToLocal(nee.wi);
+    float stTerm =
+        (twoSidedCull && Dot(ns, nee.wi) > 0.0f) ? ShadowTerminatorTerm(ng, ns, nee.wi) : 1.0f;
+    uint8_t neeSym = isFastDiffuse ? kLpeReflectDiffuse : kLpeReflectGlossy;
+    Vec3f evF(0.0f);
+    float evPdf = 0.0f;
+    if (isFastDiffuse) {
+        if (woLocal.z > 0.0f && wiLocal.z > 0.0f) {
+            evF = EvalEonDiffuse(fastDiffAlb, fastDiffRough, woLocal, wiLocal);
+            evPdf = wiLocal.z * kInvPi;
+        }
+    } else {
+        bool wantLpe =
+            (film.passFilm != nullptr) && ((film.passFilm->passAovFlags & kPassAovLpe) != 0u);
+        ClosureEvalResult ev{};
+        EvalStandardClosureRgbFromSoADev(&scene, &q, i, woLocal, wiLocal, wantLpe, &ev, &neeSym);
+        evF = ev.f;
+        evPdf = ev.pdfFwd;
+    }
+    uint32_t shadowSlot =
+        PushNeeShadowRgbSlot(shadowQ, nee, beta, evF, evPdf, cosSurf * stTerm, surfDepth,
+                             indirectClamp, pix, rayTime, 0.0f, medRef);
+    if (shadowSlot != 0xFFFFFFFFu &&
+        (shadowQ.shadowLinkMask != nullptr || shadowQ.shadowPassTag != nullptr)) {
+        StoreShadowPassSidecarsDev(shadowQ.shadowLinkMask, shadowQ.shadowPassTag, shadowSlot,
+                                   scene.passRes, scene.infiniteLightCount, nee.packedShadowLight,
+                                   film.passFilm, q.pathState, i, neeSym);
+    }
+}
+
+PBRT_D void SampleStandardGeneralBounceDev(
+    const DeviceSceneView& scene, const ClosureQueue::View& q, const FilmBuffer::View& film,
+    const GuidingCell* guidingCells, uint32_t i, uint32_t cFlags, uint8_t cLobeCount,
+    uint32_t hitFlags, const Vec3f& wo, const Normal3f& ns, bool hasGlass, bool isFastDiffuse,
+    const Vec3f& fastDiffAlb, float fastDiffRough, bool guideEligible, uint32_t sampleKey,
+    QmcBounceDims qmc, uint32_t seed, ClosureSample* csOut, Vec3f* wiWorldOut) {
+    Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
+    ClosureSample cs{};
+    Vec3f wiWorld(0.0f);
+    uint32_t gSlot = kGuidingInvalidCell;
+    float alphaGuide = 0.0f;
+    bool sampledByGuiding = false;
+    if (guidingCells != nullptr && guideEligible) {
+        float4 dummyW4{};
+        bool dummyTerm = false;
+        sampledByGuiding = SampleGuidedClosureBounceFromSoADev<false>(
+            &scene, guidingCells, &q, i, ns, hitFlags, hasGlass, kAirMediumEntry, kAirMediumEntry,
+            0.0f, sampleKey, qmc, seed, film.samplerCfg, uBsdf, &gSlot, &alphaGuide, &cs, &wiWorld,
+            &dummyW4, &dummyTerm);
+    }
+
+    if (!sampledByGuiding) {
+        Frame frame =
+            BuildClosureShadingFrameSoADev(q, i, cFlags, cLobeCount, hitFlags, isFastDiffuse, ns);
+        Vec3f woLocal = frame.ToLocal(wo);
+        if (isFastDiffuse) {
+            Vec3f wi = SampleCosineHemisphere(uBsdf);
+            if (woLocal.z > 1e-6f && wi.z > 1e-6f) {
+                cs.wiLocal = wi;
+                cs.f = EvalEonDiffuse(fastDiffAlb, fastDiffRough, woLocal, wi);
+                cs.pdfFwd = wi.z * kInvPi;
+                cs.isDelta = false;
+                cs.isTransmission = false;
+                cs.isDiffuse = true;
+                cs.lobeFlags = kLobeFlagReflection | kLobeFlagDiffuse;
+                cs.lobeKind = ClosureLobeKind::kDiffuseEon;
+                cs.sampledRoughness = 1.0f;
+                cs.valid = IsFinite(cs.f);
+            }
+        } else {
+            float uChoice = SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du),
+                                        film.samplerCfg);
+            SampleStandardClosureRgbFromSoADev(&scene, &q, i, woLocal, uBsdf, uChoice, &cs);
+        }
+        if (cs.valid) {
+            wiWorld = Normalize(frame.ToWorld(cs.wiLocal));
+            if (alphaGuide > 0.0f && !cs.isDelta && cs.pdfFwd > 1e-6f) {
+                bool isTransGuide = (cFlags & kClosureFlagHasTransmission) != 0u;
+                float guidePdf =
+                    EvalGuidingCellPdfHemisphere(guidingCells[gSlot], ns, isTransGuide, wiWorld);
+                cs.pdfFwd = (1.0f - alphaGuide) * cs.pdfFwd + alphaGuide * guidePdf;
+            }
+        }
+    }
+    *csOut = cs;
+    *wiWorldOut = wiWorld;
+}
+
+template <bool kRestirMode>
+PBRT_D void FinishStandardGeneralBounceDev(
+    const DeviceSceneView& scene, const ClosureQueue::View& q, const RayQueue::View& nextRays,
+    const FilmBuffer::View& film, GiSnapshotBuffer::CaptureView giCap,
+    GuidingPathBuffer::View guidingPaths, uint32_t i, uint32_t pix, uint32_t depth,
+    uint32_t depthState, uint32_t surfDepth, int rrStartDepth, uint8_t cLobeCount,
+    uint32_t hitFlags, const Point3f& p, float errDist, const Normal3f& ng, const Normal3f& ns,
+    const Vec3f& beta, uint8_t restirMask, bool twoSidedCull, bool hasGlass, uint8_t glassIdx,
+    bool enteringGlass, bool isFastDiffuse, float fastDiffRough, bool guideEligible,
+    bool enableSmsCaustics, uint32_t sampleKey, QmcBounceDims qmc, uint32_t seed,
+    const MediumStackRef& medRef, const ClosureSample& cs, const Vec3f& wiWorld) {
+    if (!cs.valid || cs.pdfFwd <= 1e-6f) {
+        if constexpr (kRestirMode) ClearRestirGiCaptureDev(giCap, pix, restirMask);
+        return;
+    }
+
+    float cosTerm = cs.isDelta ? fabsf(cs.wiLocal.z) : fabsf(Dot(ns, wiWorld));
+    Vec3f newBeta = beta * cs.f * (cosTerm / cs.pdfFwd);
+    if (!IsFinite(newBeta) || MaxComponent(newBeta) <= 0.0f) {
+        if constexpr (kRestirMode) ClearRestirGiCaptureDev(giCap, pix, restirMask);
+        return;
+    }
+
+    float rrProb = 1.0f;
+    if (static_cast<int>(surfDepth) >= rrStartDepth) {
+        float qProb = fminf(0.95f, MaxComponent(newBeta));
+        float uRR = SampleQmc1D(sampleKey, qmc.StandardRr(), HashCombine(seed, 0x165667B1u),
+                                film.samplerCfg);
+        if (uRR >= qProb) {
+            if constexpr (kRestirMode) ClearRestirGiCaptureDev(giCap, pix, restirMask);
+            return;
+        }
+        rrProb = qProb;
+        newBeta *= (1.0f / fmaxf(qProb, 1e-4f));
+    }
+
+    Vec3f outBeta = newBeta;
+    if constexpr (kRestirMode) {
+        if ((restirMask & 2u) != 0u && !cs.isDelta) {
+            float4 ob4 =
+                WriteGiCapFallbackDev(giCap, pix, make_float4(beta.x, beta.y, beta.z, 0.0f),
+                                      make_float4(newBeta.x, newBeta.y, newBeta.z, 0.0f), cs.f,
+                                      cs.pdfFwd, cosTerm, rrProb, 0.0f);
+            outBeta = BetaVec3(ob4);
+        }
+    }
+
+    if (guideEligible && guidingPaths.cellKey != nullptr && depth < kGuidingMaxTrainDepth &&
+        guidingPaths.frameWidth > 0u && guidingPaths.tileW > 0u) {
+        RecordGuidingPathVertex(guidingPaths, p, scene.worldBoundsMin, scene.worldBoundsInvDiag,
+                                wiWorld, Luminance(beta), pix, depth);
+    }
+
+    bool isDiffuseLobe = cs.isDiffuse || ((cs.lobeFlags & kLobeFlagDiffuse) != 0u);
+    uint8_t nextVisMask =
+        cs.isTransmission ? kVisTransmission : (isDiffuseLobe ? kVisDiffuse : kVisGlossy);
+    uint32_t nextPathState = 0u;
+    if (q.pathState != nullptr) {
+        bool isNonSpecBounce =
+            isDiffuseLobe || (!cs.isDelta && cs.sampledRoughness >= kPathRegularizeMinRoughness);
+        uint8_t lpeBounceSym = ClassifyBsdfLpeSymbol(cs.isDelta, isDiffuseLobe, cs.isTransmission);
+        uint32_t bounceMeta = PackBounceAdvanceMeta(nextVisMask, lpeBounceSym, isNonSpecBounce);
+        if (!AdvancePathBounceStateDev(film.bounceCtrl, q.pathState, i, bounceMeta, film.passFilm,
+                                       &nextPathState)) {
+            if constexpr (kRestirMode) ClearRestirGiCaptureDev(giCap, pix, restirMask);
+            return;
+        }
+    }
+
+    Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
+    uint32_t nextFlags = (cs.isDelta ? kPixelFlagSpecular : 0u) |
+                         (((restirMask & 1u) != 0u) ? kPixelFlagRestirHandled : 0u) |
+                         (twoSidedCull ? 0u : kPixelFlagTwoSided);
+    float nextConeWidth = (q.coneWidth != nullptr) ? q.coneWidth[i] : 0.0f;
+    float nextConeSpread = (q.coneSpread != nullptr) ? q.coneSpread[i] : 0.0f;
+    float aovRough = isFastDiffuse ? Clamp(fastDiffRough, 0.0f, 1.0f)
+                                   : __uint_as_float(LoadClosureHeader6(q, i).z);
+    float outSpread = nextConeSpread + (cs.isDelta ? 0.0f : (aovRough * 0.25f));
+    float outPrevPdf = cs.pdfFwd;
+    if (cs.isDelta && enableSmsCaustics && scene.specularPrimCount > 0u && surfDepth >= 1u &&
+        (hitFlags & kClosureHitFlagFromNonSms) == 0u &&
+        ClosureIsSmsSpecularLobeSoADev(q, i, cLobeCount, cs)) {
+        outPrevPdf = -1.0f;
+    }
+    uint32_t nextDepthState = WithRayVisMask(IncrementSurfaceDepth(depthState), nextVisMask);
+    if (hasGlass) {
+        PushDielectricClosureBounceSoADev<false>(
+            &scene, &q, &nextRays, i, glassIdx, enteringGlass, p, nextOrig, wiWorld,
+            make_float4(outBeta.x, outBeta.y, outBeta.z, 0.0f), ns, outPrevPdf, nextFlags,
+            nextDepthState, outSpread, 0.0f, cs.isTransmission, cs.isDelta, isDiffuseLobe,
+            nextPathState);
+    } else {
+        uint32_t bounceObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
+        float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
+        uint32_t dstIdx =
+            PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), outBeta, ns, outPrevPdf, pix,
+                        nextFlags, medRef, nextDepthState, nextConeWidth, outSpread, rayTime, 0.0f,
+                        0.0f, nextPathState, bounceObjId);
+        if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
+            if (cs.isDelta) {
+                StoreBounceRayDiffDev(nextRays.rayDiff, dstIdx, q.rayDiff, i, p, q.ngOct[i],
+                                      q.woOct[i], wiWorld, 1.0f, kRayDiffFlagDelta, nextConeWidth,
+                                      outSpread);
+            } else {
+                StoreConeRayDiffDev(nextRays.rayDiff, dstIdx, p, wiWorld, nextConeWidth, outSpread);
+            }
+        }
+    }
+}
+
 template <bool kRestirMode>
 __global__ __launch_bounds__(128, 2) void ShadeStandardGeneralRgbKernel(
     const StandardShadeViews* __restrict__ views, uint32_t depth, uint32_t sampleIdx, int maxDepth,
@@ -1139,25 +1395,10 @@ __global__ __launch_bounds__(128, 2) void ShadeStandardGeneralRgbKernel(
             if (Dot(ns, wo) < 0.0f) ns = -ns;
         }
 
-        bool isFastDiffuse = false;
         Vec3f fastDiffAlb(0.0f);
         float fastDiffRough = 0.0f;
-        if (cLobeCount == 1u &&
-            (cFlags & (kClosureFlagHasGlossy | kClosureFlagHasDelta | kClosureFlagHasTransmission |
-                       kClosureFlagHasCoat | kClosureFlagHasSheen | kClosureFlagIridescent |
-                       kClosureFlagInterface)) == 0u) {
-            uint4 l0v3 = LoadClosureLobeVec(q, i, 0u, 3u);
-            auto lKind = static_cast<ClosureLobeKind>(l0v3.z & 0xFFu);
-            auto lAtten = static_cast<LobeAttenKind>((l0v3.z >> 16u) & 0xFFu);
-            if (lKind == ClosureLobeKind::kDiffuseEon && lAtten == LobeAttenKind::kNone) {
-                uint4 l0v0 = LoadClosureLobeVec(q, i, 0u, 0u);
-                uint4 l0v2 = LoadClosureLobeVec(q, i, 0u, 2u);
-                float opaqueScale = __uint_as_float(LoadClosureHeader2(q, i).w);
-                isFastDiffuse = true;
-                fastDiffAlb = UnpackVec3FromUint4(l0v0) * (__uint_as_float(l0v0.w) * opaqueScale);
-                fastDiffRough = __uint_as_float(l0v2.x);
-            }
-        }
+        bool isFastDiffuse =
+            DetectFastDiffuseGeneralSoADev(q, i, cFlags, cLobeCount, &fastDiffAlb, &fastDiffRough);
 
         QmcBounceDims qmc = QmcBounce(depth);
         uint32_t seed = HashCombine(pix, depth * 0x85EBCA6Bu + 0xC2B2AE35u);
@@ -1170,230 +1411,29 @@ __global__ __launch_bounds__(128, 2) void ShadeStandardGeneralRgbKernel(
         MediumStackRef medRef{q.medStackIds, q.medStackMeta, q.capacity, i};
 
         if ((restirMask & 1u) == 0u && !isPureDelta && hasAnyLight) {
-            Vec2f uLightPos = SampleQmc2D(sampleKey, qmc.LightPos(), seed, film.samplerCfg);
-            float uLightPick = SampleQmc1D(sampleKey, qmc.LightPick(), seed, film.samplerCfg);
-            Normal3f nRef = hasGlass ? FaceForward(ns, wo) : ns;
-            uint8_t neeVisMask = isFastDiffuse ? kVisDiffuse : ClosureNeeVisMaskFromFlags(cFlags);
-            uint32_t neeObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
-            float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
-            UnifiedNeeSample nee =
-                SampleUnifiedLightNEE(scene, p, errDist, ng, nRef, twoSidedCull, uLightPick,
-                                      uLightPos, false, rayTime, 0.0f, neeVisMask, neeObjId);
-            if (nee.valid) {
-                float cosSurf = fabsf(Dot(ns, nee.wi));
-                if (cosSurf > 0.0f) {
-                    Frame frame = BuildClosureShadingFrameSoADev(q, i, cFlags, cLobeCount, hitFlags,
-                                                                 isFastDiffuse, ns);
-                    Vec3f woLocal = frame.ToLocal(wo);
-                    Vec3f wiLocal = frame.ToLocal(nee.wi);
-                    float stTerm = (twoSidedCull && Dot(ns, nee.wi) > 0.0f)
-                                       ? ShadowTerminatorTerm(ng, ns, nee.wi)
-                                       : 1.0f;
-                    uint8_t neeSym = isFastDiffuse ? kLpeReflectDiffuse : kLpeReflectGlossy;
-                    Vec3f evF(0.0f);
-                    float evPdf = 0.0f;
-                    if (isFastDiffuse) {
-                        if (woLocal.z > 0.0f && wiLocal.z > 0.0f) {
-                            evF = EvalEonDiffuse(fastDiffAlb, fastDiffRough, woLocal, wiLocal);
-                            evPdf = wiLocal.z * kInvPi;
-                        }
-                    } else {
-                        bool wantLpe = (film.passFilm != nullptr) &&
-                                       ((film.passFilm->passAovFlags & kPassAovLpe) != 0u);
-                        ClosureEvalResult ev{};
-                        EvalStandardClosureRgbFromSoADev(&scene, &q, i, woLocal, wiLocal, wantLpe,
-                                                         &ev, &neeSym);
-                        evF = ev.f;
-                        evPdf = ev.pdfFwd;
-                    }
-                    uint32_t shadowSlot =
-                        PushNeeShadowRgbSlot(shadowQ, nee, beta, evF, evPdf, cosSurf * stTerm,
-                                             surfDepth, indirectClamp, pix, rayTime, 0.0f, medRef);
-                    if (shadowSlot != 0xFFFFFFFFu &&
-                        (shadowQ.shadowLinkMask != nullptr || shadowQ.shadowPassTag != nullptr)) {
-                        StoreShadowPassSidecarsDev(shadowQ.shadowLinkMask, shadowQ.shadowPassTag,
-                                                   shadowSlot, scene.passRes,
-                                                   scene.infiniteLightCount, nee.packedShadowLight,
-                                                   film.passFilm, q.pathState, i, neeSym);
-                    }
-                }
-            }
+            EvalStandardGeneralNeeDev(scene, q, shadowQ, film, i, pix, cFlags, cLobeCount, hitFlags,
+                                      p, errDist, wo, ng, ns, beta, surfDepth, indirectClamp,
+                                      hasGlass, twoSidedCull, isFastDiffuse, fastDiffAlb,
+                                      fastDiffRough, sampleKey, qmc, seed, medRef);
         }
 
         if (static_cast<int>(surfDepth) + 1 >= maxDepth) {
             continue;
         }
 
-        Vec2f uBsdf = SampleQmc2D(sampleKey, qmc.Bsdf(), seed, film.samplerCfg);
+        bool guideEligible = ((cFlags & kClosureFlagHasDelta) == 0u);
         ClosureSample cs{};
         Vec3f wiWorld(0.0f);
-        bool guideEligible = ((cFlags & kClosureFlagHasDelta) == 0u);
-        uint32_t gSlot = kGuidingInvalidCell;
-        float alphaGuide = 0.0f;
-        bool sampledByGuiding = false;
-        if (guidingCells != nullptr && guideEligible) {
-            float4 dummyW4{};
-            bool dummyTerm = false;
-            sampledByGuiding = SampleGuidedClosureBounceFromSoADev<false>(
-                &scene, guidingCells, &q, i, ns, hitFlags, hasGlass, kAirMediumEntry,
-                kAirMediumEntry, 0.0f, sampleKey, qmc, seed, film.samplerCfg, uBsdf, &gSlot,
-                &alphaGuide, &cs, &wiWorld, &dummyW4, &dummyTerm);
-        }
+        SampleStandardGeneralBounceDev(scene, q, film, guidingCells, i, cFlags, cLobeCount,
+                                       hitFlags, wo, ns, hasGlass, isFastDiffuse, fastDiffAlb,
+                                       fastDiffRough, guideEligible, sampleKey, qmc, seed, &cs,
+                                       &wiWorld);
 
-        if (!sampledByGuiding) {
-            Frame frame = BuildClosureShadingFrameSoADev(q, i, cFlags, cLobeCount, hitFlags,
-                                                         isFastDiffuse, ns);
-            Vec3f woLocal = frame.ToLocal(wo);
-            if (isFastDiffuse) {
-                Vec3f wi = SampleCosineHemisphere(uBsdf);
-                if (woLocal.z > 1e-6f && wi.z > 1e-6f) {
-                    cs.wiLocal = wi;
-                    cs.f = EvalEonDiffuse(fastDiffAlb, fastDiffRough, woLocal, wi);
-                    cs.pdfFwd = wi.z * kInvPi;
-                    cs.isDelta = false;
-                    cs.isTransmission = false;
-                    cs.isDiffuse = true;
-                    cs.lobeFlags = kLobeFlagReflection | kLobeFlagDiffuse;
-                    cs.lobeKind = ClosureLobeKind::kDiffuseEon;
-                    cs.sampledRoughness = 1.0f;
-                    cs.valid = IsFinite(cs.f);
-                }
-            } else {
-                float uChoice = SampleQmc1D(sampleKey, qmc.Choice(), HashCombine(seed, 0x27D4EB2Du),
-                                            film.samplerCfg);
-                SampleStandardClosureRgbFromSoADev(&scene, &q, i, woLocal, uBsdf, uChoice, &cs);
-            }
-            if (cs.valid) {
-                wiWorld = Normalize(frame.ToWorld(cs.wiLocal));
-                if (alphaGuide > 0.0f && !cs.isDelta && cs.pdfFwd > 1e-6f) {
-                    bool isTransGuide = (cFlags & kClosureFlagHasTransmission) != 0u;
-                    float guidePdf = EvalGuidingCellPdfHemisphere(guidingCells[gSlot], ns,
-                                                                  isTransGuide, wiWorld);
-                    cs.pdfFwd = (1.0f - alphaGuide) * cs.pdfFwd + alphaGuide * guidePdf;
-                }
-            }
-        }
-
-        if (!cs.valid || cs.pdfFwd <= 1e-6f) {
-            if constexpr (kRestirMode) {
-                if ((restirMask & 2u) != 0u) {
-                    giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    giCap.giValid[pix] = GiReservoirState::kEmpty;
-                }
-            }
-            continue;
-        }
-
-        float cosTerm = cs.isDelta ? fabsf(cs.wiLocal.z) : fabsf(Dot(ns, wiWorld));
-        Vec3f newBeta = beta * cs.f * (cosTerm / cs.pdfFwd);
-        if (!IsFinite(newBeta) || MaxComponent(newBeta) <= 0.0f) {
-            if constexpr (kRestirMode) {
-                if ((restirMask & 2u) != 0u) {
-                    giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                    giCap.giValid[pix] = GiReservoirState::kEmpty;
-                }
-            }
-            continue;
-        }
-
-        float rrProb = 1.0f;
-        if (static_cast<int>(surfDepth) >= rrStartDepth) {
-            float qProb = fminf(0.95f, MaxComponent(newBeta));
-            float uRR = SampleQmc1D(sampleKey, qmc.StandardRr(), HashCombine(seed, 0x165667B1u),
-                                    film.samplerCfg);
-            if (uRR >= qProb) {
-                if constexpr (kRestirMode) {
-                    if ((restirMask & 2u) != 0u) {
-                        giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                        giCap.giValid[pix] = GiReservoirState::kEmpty;
-                    }
-                }
-                continue;
-            }
-            rrProb = qProb;
-            newBeta *= (1.0f / fmaxf(qProb, 1e-4f));
-        }
-
-        Vec3f outBeta = newBeta;
-        if constexpr (kRestirMode) {
-            if ((restirMask & 2u) != 0u && !cs.isDelta) {
-                float4 ob4 =
-                    WriteGiCapFallbackDev(giCap, pix, make_float4(beta.x, beta.y, beta.z, 0.0f),
-                                          make_float4(newBeta.x, newBeta.y, newBeta.z, 0.0f), cs.f,
-                                          cs.pdfFwd, cosTerm, rrProb, 0.0f);
-                outBeta = BetaVec3(ob4);
-            }
-        }
-
-        if (guideEligible && guidingPaths.cellKey != nullptr && depth < kGuidingMaxTrainDepth &&
-            guidingPaths.frameWidth > 0u && guidingPaths.tileW > 0u) {
-            RecordGuidingPathVertex(guidingPaths, p, scene.worldBoundsMin, scene.worldBoundsInvDiag,
-                                    wiWorld, Luminance(beta), pix, depth);
-        }
-
-        bool isDiffuseLobe = cs.isDiffuse || ((cs.lobeFlags & kLobeFlagDiffuse) != 0u);
-        uint8_t nextVisMask =
-            cs.isTransmission ? kVisTransmission : (isDiffuseLobe ? kVisDiffuse : kVisGlossy);
-        uint32_t nextPathState = 0u;
-        if (q.pathState != nullptr) {
-            bool isNonSpecBounce =
-                isDiffuseLobe ||
-                (!cs.isDelta && cs.sampledRoughness >= kPathRegularizeMinRoughness);
-            uint8_t lpeBounceSym =
-                ClassifyBsdfLpeSymbol(cs.isDelta, isDiffuseLobe, cs.isTransmission);
-            uint32_t bounceMeta = PackBounceAdvanceMeta(nextVisMask, lpeBounceSym, isNonSpecBounce);
-            if (!AdvancePathBounceStateDev(film.bounceCtrl, q.pathState, i, bounceMeta,
-                                           film.passFilm, &nextPathState)) {
-                if constexpr (kRestirMode) {
-                    if ((restirMask & 2u) != 0u) {
-                        giCap.bounceBetaPdf[pix] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                        giCap.giValid[pix] = GiReservoirState::kEmpty;
-                    }
-                }
-                continue;
-            }
-        }
-
-        Point3f nextOrig = OffsetRayOriginDist(p, errDist, ng, wiWorld);
-        uint32_t nextFlags = (cs.isDelta ? kPixelFlagSpecular : 0u) |
-                             (((restirMask & 1u) != 0u) ? kPixelFlagRestirHandled : 0u) |
-                             (twoSidedCull ? 0u : kPixelFlagTwoSided);
-        float nextConeWidth = (q.coneWidth != nullptr) ? q.coneWidth[i] : 0.0f;
-        float nextConeSpread = (q.coneSpread != nullptr) ? q.coneSpread[i] : 0.0f;
-        float aovRough = isFastDiffuse ? Clamp(fastDiffRough, 0.0f, 1.0f)
-                                       : __uint_as_float(LoadClosureHeader6(q, i).z);
-        float outSpread = nextConeSpread + (cs.isDelta ? 0.0f : (aovRough * 0.25f));
-        float outPrevPdf = cs.pdfFwd;
-        if (cs.isDelta && enableSmsCaustics && scene.specularPrimCount > 0u && surfDepth >= 1u &&
-            (hitFlags & kClosureHitFlagFromNonSms) == 0u &&
-            ClosureIsSmsSpecularLobeSoADev(q, i, cLobeCount, cs)) {
-            outPrevPdf = -1.0f;
-        }
-        uint32_t nextDepthState = WithRayVisMask(IncrementSurfaceDepth(depthState), nextVisMask);
-        if (hasGlass) {
-            PushDielectricClosureBounceSoADev<false>(
-                &scene, &q, &nextRays, i, glassIdx, enteringGlass, p, nextOrig, wiWorld,
-                make_float4(outBeta.x, outBeta.y, outBeta.z, 0.0f), ns, outPrevPdf, nextFlags,
-                nextDepthState, outSpread, 0.0f, cs.isTransmission, cs.isDelta, isDiffuseLobe,
-                nextPathState);
-        } else {
-            uint32_t bounceObjId = (q.objectId != nullptr) ? q.objectId[i] : kNoLightLinkObjId;
-            float rayTime = (q.rayTime != nullptr) ? q.rayTime[i] : 0.0f;
-            uint32_t dstIdx =
-                PushNextRay(nextRays, Ray(nextOrig, wiWorld, kInfinity), outBeta, ns, outPrevPdf,
-                            pix, nextFlags, medRef, nextDepthState, nextConeWidth, outSpread,
-                            rayTime, 0.0f, 0.0f, nextPathState, bounceObjId);
-            if (nextRays.rayDiff != nullptr && dstIdx != 0xFFFFFFFFu) {
-                if (cs.isDelta) {
-                    StoreBounceRayDiffDev(nextRays.rayDiff, dstIdx, q.rayDiff, i, p, q.ngOct[i],
-                                          q.woOct[i], wiWorld, 1.0f, kRayDiffFlagDelta,
-                                          nextConeWidth, outSpread);
-                } else {
-                    StoreConeRayDiffDev(nextRays.rayDiff, dstIdx, p, wiWorld, nextConeWidth,
-                                        outSpread);
-                }
-            }
-        }
+        FinishStandardGeneralBounceDev<kRestirMode>(
+            scene, q, nextRays, film, giCap, guidingPaths, i, pix, depth, depthState, surfDepth,
+            rrStartDepth, cLobeCount, hitFlags, p, errDist, ng, ns, beta, restirMask, twoSidedCull,
+            hasGlass, glassIdx, enteringGlass, isFastDiffuse, fastDiffRough, guideEligible,
+            enableSmsCaustics, sampleKey, qmc, seed, medRef, cs, wiWorld);
     }
 }
 
