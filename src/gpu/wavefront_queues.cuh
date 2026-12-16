@@ -585,14 +585,8 @@ struct MaterialEvalQueue {
     }
 };
 
-struct SssRayQueue {
-    DeviceBuffer<float> ox, oy, oz;
-    DeviceBuffer<float> dx, dy, dz;
-    DeviceBuffer<float> tMax;
+struct SssQueueBase {
     DeviceBuffer<float> entryPx, entryPy, entryPz;
-    DeviceBuffer<uint32_t> entryNOct;
-    DeviceBuffer<float> albR, albG, albB;
-    DeviceBuffer<float> mfpR, mfpG, mfpB;
     DeviceBuffer<float> betaR, betaG, betaB;
     DeviceBuffer<uint32_t> sssObjId;
     DeviceBuffer<uint32_t> sssMatId;
@@ -608,11 +602,9 @@ struct SssRayQueue {
     DeviceBuffer<uint32_t> count;
     uint32_t capacity = 0;
 
-    void Resize(uint32_t cap) {
-        if (cap <= capacity) return;
+    void ResizeCommon(uint32_t cap) {
         capacity = cap;
-        ResizeBuffers(cap, ox, oy, oz, dx, dy, dz, tMax, entryPx, entryPy, entryPz, entryNOct, albR,
-                      albG, albB, mfpR, mfpG, mfpB, betaR, betaG, betaB, sssObjId, sssMatId,
+        ResizeBuffers(cap, entryPx, entryPy, entryPz, betaR, betaG, betaB, sssObjId, sssMatId,
                       sssFlags, pixelIdx, rayDepthState, coneWidth, coneSpread, rayTime);
         ResizeIfAllocatedAll(cap, mediumStack, spectral, pathState);
         count.Resize(1);
@@ -621,23 +613,9 @@ struct SssRayQueue {
     struct View {
         bool operator==(const View&) const = default;
 
-        float* ox;
-        float* oy;
-        float* oz;
-        float* dx;
-        float* dy;
-        float* dz;
-        float* tMax;
         float* entryPx;
         float* entryPy;
         float* entryPz;
-        uint32_t* entryNOct;
-        float* albR;
-        float* albG;
-        float* albB;
-        float* mfpR;
-        float* mfpG;
-        float* mfpB;
         float* betaR;
         float* betaG;
         float* betaB;
@@ -658,24 +636,10 @@ struct SssRayQueue {
         uint32_t capacity;
     };
 
-    View GetView() {
-        return {ox.Data(),
-                oy.Data(),
-                oz.Data(),
-                dx.Data(),
-                dy.Data(),
-                dz.Data(),
-                tMax.Data(),
-                entryPx.Data(),
+    View GetCommonView() {
+        return {entryPx.Data(),
                 entryPy.Data(),
                 entryPz.Data(),
-                entryNOct.Data(),
-                albR.Data(),
-                albG.Data(),
-                albB.Data(),
-                mfpR.Data(),
-                mfpG.Data(),
-                mfpB.Data(),
                 betaR.Data(),
                 betaG.Data(),
                 betaB.Data(),
@@ -697,46 +661,69 @@ struct SssRayQueue {
     }
 };
 
-struct SubsurfaceWalkQueue {
+struct SssRayQueue : SssQueueBase {
+    DeviceBuffer<float> ox, oy, oz;
+    DeviceBuffer<float> dx, dy, dz;
+    DeviceBuffer<float> tMax;
+    DeviceBuffer<uint32_t> entryNOct;
+    DeviceBuffer<float> albR, albG, albB;
+    DeviceBuffer<float> mfpR, mfpG, mfpB;
+
+    void Resize(uint32_t cap) {
+        if (cap <= capacity) return;
+        ResizeCommon(cap);
+        ResizeBuffers(cap, ox, oy, oz, dx, dy, dz, tMax, entryNOct, albR, albG, albB, mfpR, mfpG,
+                      mfpB);
+    }
+
+    struct View : SssQueueBase::View {
+        bool operator==(const View&) const = default;
+
+        float* ox;
+        float* oy;
+        float* oz;
+        float* dx;
+        float* dy;
+        float* dz;
+        float* tMax;
+        uint32_t* entryNOct;
+        float* albR;
+        float* albG;
+        float* albB;
+        float* mfpR;
+        float* mfpG;
+        float* mfpB;
+    };
+
+    View GetView() {
+        return {GetCommonView(), ox.Data(),   oy.Data(),   oz.Data(),        dx.Data(),
+                dy.Data(),       dz.Data(),   tMax.Data(), entryNOct.Data(), albR.Data(),
+                albG.Data(),     albB.Data(), mfpR.Data(), mfpG.Data(),      mfpB.Data()};
+    }
+};
+
+struct SubsurfaceWalkQueue : SssQueueBase {
     DeviceBuffer<float> px, py, pz;
     DeviceBuffer<float> hitDist;
     DeviceBuffer<float> errDist;
     DeviceBuffer<uint32_t> woOct;
     DeviceBuffer<uint32_t> ngOct;
     DeviceBuffer<uint32_t> nsOct;
-    DeviceBuffer<float> entryPx, entryPy, entryPz;
     DeviceBuffer<uint32_t> sssEntryNOct;
     DeviceBuffer<float> sssAlbR, sssAlbG, sssAlbB;
     DeviceBuffer<float> sssMfpR, sssMfpG, sssMfpB;
     DeviceBuffer<float> sssExitUvX, sssExitUvY;
     DeviceBuffer<float> sssConeFootprint;
-    DeviceBuffer<float> betaR, betaG, betaB;
-    DeviceBuffer<uint32_t> sssObjId;
-    DeviceBuffer<uint32_t> sssMatId;
-    DeviceBuffer<uint32_t> sssFlags;
-    DeviceBuffer<uint32_t> pixelIdx;
-    MediumStackSidecar mediumStack;
-    DeviceBuffer<uint32_t> rayDepthState;
-    DeviceBuffer<float> coneWidth;
-    DeviceBuffer<float> coneSpread;
-    DeviceBuffer<float> rayTime;
-    SpectralSidecar spectral;
-    PathStateSidecar pathState;
-    DeviceBuffer<uint32_t> count;
-    uint32_t capacity = 0;
 
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
-        capacity = cap;
-        ResizeBuffers(cap, px, py, pz, hitDist, errDist, woOct, ngOct, nsOct, entryPx, entryPy,
-                      entryPz, sssEntryNOct, sssAlbR, sssAlbG, sssAlbB, sssMfpR, sssMfpG, sssMfpB,
-                      sssExitUvX, sssExitUvY, sssConeFootprint, betaR, betaG, betaB, sssObjId,
-                      sssMatId, sssFlags, pixelIdx, rayDepthState, coneWidth, coneSpread, rayTime);
-        ResizeIfAllocatedAll(cap, mediumStack, spectral, pathState);
-        count.Resize(1);
+        ResizeCommon(cap);
+        ResizeBuffers(cap, px, py, pz, hitDist, errDist, woOct, ngOct, nsOct, sssEntryNOct, sssAlbR,
+                      sssAlbG, sssAlbB, sssMfpR, sssMfpG, sssMfpB, sssExitUvX, sssExitUvY,
+                      sssConeFootprint);
     }
 
-    struct View {
+    struct View : SssQueueBase::View {
         bool operator==(const View&) const = default;
 
         float* px;
@@ -747,9 +734,6 @@ struct SubsurfaceWalkQueue {
         uint32_t* woOct;
         uint32_t* ngOct;
         uint32_t* nsOct;
-        float* entryPx;
-        float* entryPy;
-        float* entryPz;
         uint32_t* sssEntryNOct;
         float* sssAlbR;
         float* sssAlbG;
@@ -760,28 +744,11 @@ struct SubsurfaceWalkQueue {
         float* sssExitUvX;
         float* sssExitUvY;
         float* sssConeFootprint;
-        float* betaR;
-        float* betaG;
-        float* betaB;
-        uint32_t* sssObjId;
-        uint32_t* sssMatId;
-        uint32_t* sssFlags;
-        uint32_t* pixelIdx;
-        uint32_t* medStackIds;
-        uint64_t* medStackMeta;
-        uint32_t* rayDepthState;
-        float* coneWidth;
-        float* coneSpread;
-        float* rayTime;
-        float* heroLambda;
-        float* betaW;
-        uint32_t* pathState;
-        uint32_t* count;
-        uint32_t capacity;
     };
 
     View GetView() {
-        return {px.Data(),
+        return {GetCommonView(),
+                px.Data(),
                 py.Data(),
                 pz.Data(),
                 hitDist.Data(),
@@ -789,9 +756,6 @@ struct SubsurfaceWalkQueue {
                 woOct.Data(),
                 ngOct.Data(),
                 nsOct.Data(),
-                entryPx.Data(),
-                entryPy.Data(),
-                entryPz.Data(),
                 sssEntryNOct.Data(),
                 sssAlbR.Data(),
                 sssAlbG.Data(),
@@ -801,80 +765,24 @@ struct SubsurfaceWalkQueue {
                 sssMfpB.Data(),
                 sssExitUvX.Data(),
                 sssExitUvY.Data(),
-                sssConeFootprint.Data(),
-                betaR.Data(),
-                betaG.Data(),
-                betaB.Data(),
-                sssObjId.Data(),
-                sssMatId.Data(),
-                sssFlags.Data(),
-                pixelIdx.Data(),
-                mediumStack.ids.Data(),
-                mediumStack.meta.Data(),
-                rayDepthState.Data(),
-                coneWidth.Data(),
-                coneSpread.Data(),
-                rayTime.Data(),
-                spectral.heroLambda.Data(),
-                spectral.weightW.Data(),
-                pathState.Data(),
-                count.Data(),
-                capacity};
+                sssConeFootprint.Data()};
     }
 };
 
-struct MediumRayQueue {
-    DeviceBuffer<float> ox, oy, oz;
-    DeviceBuffer<float> dx, dy, dz;
-    DeviceBuffer<float> betaR, betaG, betaB;
-    DeviceBuffer<uint32_t> prevNOct;
-    DeviceBuffer<float> prevPdf;
-    DeviceBuffer<uint32_t> pixelIdx;
-    MediumStackSidecar mediumStack;
-    DeviceBuffer<uint32_t> rayDepthState;
-    DeviceBuffer<float> coneWidth;
-    DeviceBuffer<float> coneSpread;
+struct MediumRayQueue : RayQueue {
     DeviceBuffer<float> hitT;
     DeviceBuffer<uint32_t> triIdx;
     DeviceBuffer<uint32_t> instIdx;
     DeviceBuffer<float> b1, b2;
     DeviceBuffer<float> errX, errY, errZ;
-    DeviceBuffer<float> rayTime;
-    SpectralSidecar spectral;
-    RayDiffSidecar rayDiff;
-    PathStateSidecar pathState;
-    ObjectIdSidecar prevObjectId;
-    DeviceBuffer<uint32_t> count;
-    uint32_t capacity = 0;
 
     void Resize(uint32_t cap) {
         if (cap <= capacity) return;
-        capacity = cap;
-        ResizeBuffers(cap, ox, oy, oz, dx, dy, dz, betaR, betaG, betaB, prevNOct, prevPdf, pixelIdx,
-                      rayDepthState, coneWidth, coneSpread, hitT, triIdx, instIdx, b1, b2, errX,
-                      errY, errZ, rayTime);
-        ResizeIfAllocatedAll(cap, mediumStack, spectral, rayDiff, pathState, prevObjectId);
-        count.Resize(1);
+        RayQueue::Resize(cap);
+        ResizeBuffers(cap, hitT, triIdx, instIdx, b1, b2, errX, errY, errZ);
     }
 
-    struct View {
-        float* ox;
-        float* oy;
-        float* oz;
-        float* dx;
-        float* dy;
-        float* dz;
-        float* betaR;
-        float* betaG;
-        float* betaB;
-        uint32_t* prevNOct;
-        float* prevPdf;
-        uint32_t* pixelIdx;
-        uint32_t* medStackIds;
-        uint64_t* medStackMeta;
-        uint32_t* rayDepthState;
-        float* coneWidth;
-        float* coneSpread;
+    struct View : RayQueue::View {
         float* hitT;
         uint32_t* triIdx;
         uint32_t* instIdx;
@@ -883,52 +791,13 @@ struct MediumRayQueue {
         float* errX;
         float* errY;
         float* errZ;
-        float* rayTime;
-        float* heroLambda;
-        float* betaW;
-        GpuRayDiff* rayDiff;
-        uint32_t* pathState;
-        uint32_t* prevObjectId;
-        uint32_t* count;
-        uint32_t capacity;
 
         bool operator==(const View&) const = default;
     };
 
     View GetView() {
-        return {ox.Data(),
-                oy.Data(),
-                oz.Data(),
-                dx.Data(),
-                dy.Data(),
-                dz.Data(),
-                betaR.Data(),
-                betaG.Data(),
-                betaB.Data(),
-                prevNOct.Data(),
-                prevPdf.Data(),
-                pixelIdx.Data(),
-                mediumStack.ids.Data(),
-                mediumStack.meta.Data(),
-                rayDepthState.Data(),
-                coneWidth.Data(),
-                coneSpread.Data(),
-                hitT.Data(),
-                triIdx.Data(),
-                instIdx.Data(),
-                b1.Data(),
-                b2.Data(),
-                errX.Data(),
-                errY.Data(),
-                errZ.Data(),
-                rayTime.Data(),
-                spectral.heroLambda.Data(),
-                spectral.weightW.Data(),
-                rayDiff.Data(),
-                pathState.Data(),
-                prevObjectId.Data(),
-                count.Data(),
-                capacity};
+        return {RayQueue::GetView(), hitT.Data(), triIdx.Data(), instIdx.Data(), b1.Data(),
+                b2.Data(),           errX.Data(), errY.Data(),   errZ.Data()};
     }
 };
 

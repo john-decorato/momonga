@@ -2196,60 +2196,6 @@ PBRT_HD_NOINLINE ClosureEvalResult EvalClosureStandardIdxMaskFwd(
     return closure_detail::EvalClosureStandardFwdT<true>(c, wo, wi, ctx, kLobeMaskAll, lobeIdxMask);
 }
 
-PBRT_HD ClosureSample SampleClosureStandardFwd(const SurfaceClosure& c, const Vec3f& wo,
-                                               const Vec2f& u, float uChoice,
-                                               const ClosureEvalContext& ctx = ClosureEvalContext{},
-                                               uint16_t lobeMask = kLobeMaskAll) {
-    ClosureSample s{};
-    if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return s;
-    if (fabsf(wo.z) < 1e-6f) return s;
-
-    uint8_t chosenIdx = 0xFFu;
-    float chosenProb = 0.0f;
-    float uInner = 0.0f;
-    if (!closure_detail::SelectActiveClosureLobe(c, wo, lobeMask, uChoice, &chosenIdx, &chosenProb,
-                                                 &uInner)) {
-        return s;
-    }
-
-    const ClosureLobe& chosen = c.lobes[chosenIdx];
-    bool isDelta = false;
-    bool isTrans = false;
-    Vec3f deltaF(0.0f);
-    float deltaPdfFwd = 0.0f;
-    float deltaPdfRev = 0.0f;
-    bool dirValid = false;
-    Vec3f wi = closure_detail::SampleLobeDirection(c, chosen, wo, u, uInner, ctx, c.etaIOverride,
-                                                   c.etaTOverride, &isDelta, &isTrans, &deltaF,
-                                                   &deltaPdfFwd, &deltaPdfRev, &dirValid);
-    if (!dirValid) return s;
-    if (!closure_detail::DirectionMatchesMask(wo, wi, lobeMask)) return s;
-
-    s.wiLocal = wi;
-    s.lobeFlags = chosen.flags;
-    s.lobeKind = static_cast<ClosureLobeKind>(chosen.kind);
-    s.lobeIdx = chosenIdx;
-    s.isDelta = isDelta;
-    s.isTransmission = !SameHemisphere(wo, wi);
-    s.isDiffuse = ((chosen.flags & kLobeFlagDiffuse) != 0u) && !s.isTransmission;
-    s.sampledRoughness = closure_detail::LobeEffectiveRoughness(chosen);
-
-    if (isDelta) {
-        s.f = deltaF;
-        s.pdfFwd = deltaPdfFwd * chosenProb;
-        s.pdfRev = 0.0f;
-        s.valid = (s.pdfFwd > 1e-6f && IsFinite(s.f));
-        return s;
-    }
-
-    ClosureEvalResult ev = EvalClosureStandardFwd(c, wo, wi, ctx, lobeMask);
-    s.f = ev.f;
-    s.pdfFwd = ev.pdfFwd;
-    s.pdfRev = 0.0f;
-    s.valid = (s.pdfFwd > 1e-6f && IsFinite(s.f));
-    return s;
-}
-
 PBRT_HD_NOINLINE ClosureEvalResult EvalClosureStandard(
     const SurfaceClosure& c, const Vec3f& wo, const Vec3f& wi,
     const ClosureEvalContext& ctx = ClosureEvalContext{}, uint16_t lobeMask = kLobeMaskAll) {
@@ -2265,10 +2211,11 @@ PBRT_HD_NOINLINE ClosureEvalResult EvalClosureStandard(
     return res;
 }
 
-PBRT_HD ClosureSample SampleClosureStandard(const SurfaceClosure& c, const Vec3f& wo,
-                                            const Vec2f& u, float uChoice,
-                                            const ClosureEvalContext& ctx = ClosureEvalContext{},
-                                            uint16_t lobeMask = kLobeMaskAll) {
+template <bool kNeedRev = true>
+PBRT_HD ClosureSample SampleClosureStandardT(const SurfaceClosure& c, const Vec3f& wo,
+                                             const Vec2f& u, float uChoice,
+                                             const ClosureEvalContext& ctx = ClosureEvalContext{},
+                                             uint16_t lobeMask = kLobeMaskAll) {
     ClosureSample s{};
     if (c.lobeCount == 0u || lobeMask == 0u || c.tier != ClosureTier::kStandard) return s;
     if (fabsf(wo.z) < 1e-6f) return s;
@@ -2282,7 +2229,6 @@ PBRT_HD ClosureSample SampleClosureStandard(const SurfaceClosure& c, const Vec3f
     }
 
     const ClosureLobe& chosen = c.lobes[chosenIdx];
-
     bool isDelta = false;
     bool isTrans = false;
     Vec3f deltaF(0.0f);
@@ -2305,22 +2251,47 @@ PBRT_HD ClosureSample SampleClosureStandard(const SurfaceClosure& c, const Vec3f
     s.sampledRoughness = closure_detail::LobeEffectiveRoughness(chosen);
 
     if (isDelta) {
-        uint32_t activeRevCount = 0u;
-        float activeRevSum = closure_detail::ActiveWeightSumForWo(c, wi, lobeMask, &activeRevCount);
-        float pRev = closure_detail::NormalizedLobeProb(chosen, activeRevSum, activeRevCount);
         s.f = deltaF;
         s.pdfFwd = deltaPdfFwd * chosenProb;
-        s.pdfRev = deltaPdfRev * pRev;
+        if constexpr (kNeedRev) {
+            uint32_t activeRevCount = 0u;
+            float activeRevSum =
+                closure_detail::ActiveWeightSumForWo(c, wi, lobeMask, &activeRevCount);
+            float pRev = closure_detail::NormalizedLobeProb(chosen, activeRevSum, activeRevCount);
+            s.pdfRev = deltaPdfRev * pRev;
+        } else {
+            s.pdfRev = 0.0f;
+        }
         s.valid = (s.pdfFwd > 1e-6f && IsFinite(s.f));
         return s;
     }
 
-    ClosureEvalResult ev = EvalClosureStandard(c, wo, wi, ctx, lobeMask);
+    ClosureEvalResult ev{};
+    if constexpr (kNeedRev) {
+        ev = EvalClosureStandard(c, wo, wi, ctx, lobeMask);
+        s.pdfRev = ev.pdfRev;
+    } else {
+        ev = EvalClosureStandardFwd(c, wo, wi, ctx, lobeMask);
+        s.pdfRev = 0.0f;
+    }
     s.f = ev.f;
     s.pdfFwd = ev.pdfFwd;
-    s.pdfRev = ev.pdfRev;
     s.valid = (s.pdfFwd > 1e-6f && IsFinite(s.f));
     return s;
+}
+
+PBRT_HD ClosureSample SampleClosureStandardFwd(const SurfaceClosure& c, const Vec3f& wo,
+                                               const Vec2f& u, float uChoice,
+                                               const ClosureEvalContext& ctx = ClosureEvalContext{},
+                                               uint16_t lobeMask = kLobeMaskAll) {
+    return SampleClosureStandardT<false>(c, wo, u, uChoice, ctx, lobeMask);
+}
+
+PBRT_HD ClosureSample SampleClosureStandard(const SurfaceClosure& c, const Vec3f& wo,
+                                            const Vec2f& u, float uChoice,
+                                            const ClosureEvalContext& ctx = ClosureEvalContext{},
+                                            uint16_t lobeMask = kLobeMaskAll) {
+    return SampleClosureStandardT<true>(c, wo, u, uChoice, ctx, lobeMask);
 }
 
 PBRT_HD_NOINLINE ClosureSpectralEvalResult EvalClosureStandardSpectral4Fwd(
@@ -3027,6 +2998,29 @@ ResolveSpectralLayeredBottomCtx(const SurfaceClosure& c, const ClosureLobe& lobe
     return botPtr;
 }
 
+PBRT_HD ClosureLobe MakeGlassClosureLobe(const GpuMaterial& mat, float weight, bool isSmooth,
+                                         bool isThinWalled, bool hasIrid) {
+    ClosureLobe l{};
+    l.kind = static_cast<uint8_t>(isSmooth ? ClosureLobeKind::kDeltaGlass
+                                           : ClosureLobeKind::kMicrofacetGlass);
+    l.fresnelKind = static_cast<uint8_t>(LobeFresnelKind::kDielectric);
+    l.colorA = mat.specular;
+    l.colorB = mat.albedo;
+    l.weight = weight;
+    l.sampleWeight = weight;
+    l.roughnessU = mat.roughness;
+    l.roughnessV = mat.roughnessV;
+    l.eta = mat.eta;
+    l.spdSlot = static_cast<uint8_t>(LobeSpdSlot::kGlassKt);
+    l.flags =
+        static_cast<uint16_t>(kLobeFlagReflection | kLobeFlagTransmission |
+                              (isSmooth ? kLobeFlagDelta : kLobeFlagGlossy) |
+                              (isThinWalled ? kLobeFlagThinWalled : kLobeFlagNone) |
+                              (hasIrid ? kLobeFlagIridescent : kLobeFlagNone) |
+                              ((mat.dispersionAbbe > 0.0f) ? kLobeFlagDispersive : kLobeFlagNone));
+    return l;
+}
+
 template <bool kAllowSpecial, typename Sink>
 PBRT_HD void BuildClosureIntoSink(const Sink& sink, const GpuMaterial& matIn,
                                   const GpuMaterialExt* extIn, const ClosureBuildParams& params) {
@@ -3246,25 +3240,8 @@ PBRT_HD void BuildClosureIntoSink(const Sink& sink, const GpuMaterial& matIn,
     }
 
     case MaterialType::kGlass: {
-        ClosureLobe l{};
-        l.kind = static_cast<uint8_t>(isSmooth ? ClosureLobeKind::kDeltaGlass
-                                               : ClosureLobeKind::kMicrofacetGlass);
-        l.fresnelKind = static_cast<uint8_t>(LobeFresnelKind::kDielectric);
-        l.colorA = curMat.specular;
-        l.colorB = curMat.albedo;
-        l.weight = 1.0f;
-        l.sampleWeight = 1.0f;
-        l.roughnessU = curMat.roughness;
-        l.roughnessV = curMat.roughnessV;
-        l.eta = curMat.eta;
-        l.spdSlot = static_cast<uint8_t>(LobeSpdSlot::kGlassKt);
-        l.flags = static_cast<uint16_t>(
-            kLobeFlagReflection | kLobeFlagTransmission |
-            (isSmooth ? kLobeFlagDelta : kLobeFlagGlossy) |
-            (isThinWalled ? kLobeFlagThinWalled : kLobeFlagNone) |
-            (hasIrid ? kLobeFlagIridescent : kLobeFlagNone) |
-            ((curMat.dispersionAbbe > 0.0f) ? kLobeFlagDispersive : kLobeFlagNone));
-        PushLobeInto(sink, &lobeCount, &cFlags, l);
+        PushLobeInto(sink, &lobeCount, &cFlags,
+                     MakeGlassClosureLobe(curMat, 1.0f, isSmooth, isThinWalled, hasIrid));
         opaqueScale = 0.0f;
         break;
     }
@@ -3470,25 +3447,9 @@ PBRT_HD void BuildClosureIntoSink(const Sink& sink, const GpuMaterial& matIn,
         }
 
         if (uw.glassWeight > 1e-5f) {
-            ClosureLobe lg{};
-            lg.kind = static_cast<uint8_t>(isSmooth ? ClosureLobeKind::kDeltaGlass
-                                                    : ClosureLobeKind::kMicrofacetGlass);
-            lg.fresnelKind = static_cast<uint8_t>(LobeFresnelKind::kDielectric);
-            lg.colorA = curMat.specular;
-            lg.colorB = curMat.albedo;
-            lg.weight = uw.glassWeight;
-            lg.sampleWeight = uw.glassWeight;
-            lg.roughnessU = curMat.roughness;
-            lg.roughnessV = curMat.roughnessV;
-            lg.eta = curMat.eta;
-            lg.spdSlot = static_cast<uint8_t>(LobeSpdSlot::kGlassKt);
-            lg.flags = static_cast<uint16_t>(
-                kLobeFlagReflection | kLobeFlagTransmission |
-                (isSmooth ? kLobeFlagDelta : kLobeFlagGlossy) |
-                (isThinWalled ? kLobeFlagThinWalled : kLobeFlagNone) |
-                (hasIrid ? kLobeFlagIridescent : kLobeFlagNone) |
-                ((curMat.dispersionAbbe > 0.0f) ? kLobeFlagDispersive : kLobeFlagNone));
-            PushLobeInto(sink, &lobeCount, &cFlags, lg);
+            PushLobeInto(
+                sink, &lobeCount, &cFlags,
+                MakeGlassClosureLobe(curMat, uw.glassWeight, isSmooth, isThinWalled, hasIrid));
         }
 
         float transWeightSum = ((uw.sssTransProb > 1e-5f) ? uw.sssTransProb : 0.0f) +

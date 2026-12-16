@@ -59,6 +59,33 @@ std::string EscapeCsvField(const std::string& s) {
     return out;
 }
 
+std::ostringstream MakeClassicFixedStream() {
+    std::ostringstream out;
+    out.imbue(std::locale::classic());
+    out << std::fixed << std::setprecision(4);
+    return out;
+}
+
+bool WriteBenchmarkTextFile(const std::string& path, const char* label, const std::string& text) {
+    if (!EnsureParentDirExists(path)) {
+        std::fprintf(stderr, "[Benchmark] Invalid %s output path '%s'\n", label, path.c_str());
+        return false;
+    }
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+        std::fprintf(stderr, "[Benchmark] Failed to open %s output '%s'\n", label, path.c_str());
+        return false;
+    }
+    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
+    ofs.flush();
+    if (!ofs.good()) {
+        std::fprintf(stderr, "[Benchmark] Failed while writing %s output '%s'\n", label,
+                     path.c_str());
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 BenchmarkSummary ComputeBenchmarkSummary(const std::vector<BenchmarkTrial>& trials,
@@ -130,19 +157,7 @@ BenchmarkSummary ComputeBenchmarkSummary(const std::vector<BenchmarkTrial>& tria
 
 bool WriteBenchmarkCsv(const std::string& path, const BenchmarkMetadata& meta,
                        const std::vector<BenchmarkTrial>& trials, const BenchmarkSummary& summary) {
-    if (!EnsureParentDirExists(path)) {
-        std::fprintf(stderr, "[Benchmark] Invalid CSV output path '%s'\n", path.c_str());
-        return false;
-    }
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        std::fprintf(stderr, "[Benchmark] Failed to open CSV output '%s'\n", path.c_str());
-        return false;
-    }
-
-    std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::fixed << std::setprecision(4);
+    std::ostringstream out = MakeClassicFixedStream();
 
     out << "trial_index,warmup_trials,measure_trials,scene,gpu,backend,integrator,"
            "width,height,spp,max_depth,bvh_nodes,bvh_tris,bvh_build_ms,"
@@ -168,32 +183,13 @@ bool WriteBenchmarkCsv(const std::string& path, const BenchmarkMetadata& meta,
             << SafeFinite(summary.medianMraysPerSec) << '\n';
     }
 
-    const std::string text = out.str();
-    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
-    ofs.flush();
-    if (!ofs.good()) {
-        std::fprintf(stderr, "[Benchmark] Failed while writing CSV output '%s'\n", path.c_str());
-        return false;
-    }
-    return true;
+    return WriteBenchmarkTextFile(path, "CSV", out.str());
 }
 
 bool WriteBenchmarkJson(const std::string& path, const BenchmarkMetadata& meta,
                         const std::vector<BenchmarkTrial>& trials,
                         const BenchmarkSummary& summary) {
-    if (!EnsureParentDirExists(path)) {
-        std::fprintf(stderr, "[Benchmark] Invalid JSON output path '%s'\n", path.c_str());
-        return false;
-    }
-    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-        std::fprintf(stderr, "[Benchmark] Failed to open JSON output '%s'\n", path.c_str());
-        return false;
-    }
-
-    std::ostringstream out;
-    out.imbue(std::locale::classic());
-    out << std::fixed << std::setprecision(4);
+    std::ostringstream out = MakeClassicFixedStream();
 
     out << "{\n";
     out << "  \"metadata\": {\n";
@@ -246,14 +242,7 @@ bool WriteBenchmarkJson(const std::string& path, const BenchmarkMetadata& meta,
     }
     out << "}\n";
 
-    const std::string text = out.str();
-    ofs.write(text.data(), static_cast<std::streamsize>(text.size()));
-    ofs.flush();
-    if (!ofs.good()) {
-        std::fprintf(stderr, "[Benchmark] Failed while writing JSON output '%s'\n", path.c_str());
-        return false;
-    }
-    return true;
+    return WriteBenchmarkTextFile(path, "JSON", out.str());
 }
 
 } // namespace pbrt

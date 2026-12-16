@@ -119,49 +119,36 @@ __global__ __launch_bounds__(256, 2) void RefitCWBVHBottomUpKernel(
         float4 pMin = make_float4(kInfinity, kInfinity, kInfinity, 0.0f);
         float4 pMax = make_float4(-kInfinity, -kInfinity, -kInfinity, 0.0f);
 
-        uint32_t intRank = 0u;
 #pragma unroll
-        for (int s = 0; s < 8; ++s) {
-            uint8_t m = node.meta[s];
-            if (m == 0u) continue;
-            float4 sMin;
-            float4 sMax;
-            if (((imask >> s) & 1u) != 0u) {
-                uint32_t childIdx = childBase + intRank;
-                sMin = __ldcg(&nodeBMin[childIdx]);
-                sMax = __ldcg(&nodeBMax[childIdx]);
-                ++intRank;
-            } else {
-                size_t slotIdx = static_cast<size_t>(cur) * 8u + static_cast<size_t>(s);
-                sMin = slotBMin[slotIdx];
-                sMax = slotBMax[slotIdx];
-            }
-            pMin = Min4Dev(pMin, sMin);
-            pMax = Max4Dev(pMax, sMax);
-        }
-
-        SetCWBVHNodeHeaderBounds(node, Point3f(pMin.x, pMin.y, pMin.z),
-                                 Point3f(pMax.x, pMax.y, pMax.z));
-
-        intRank = 0u;
+        for (int pass = 0; pass < 2; ++pass) {
+            uint32_t intRank = 0u;
 #pragma unroll
-        for (int s = 0; s < 8; ++s) {
-            uint8_t m = node.meta[s];
-            if (m == 0u) continue;
-            float4 sMin;
-            float4 sMax;
-            if (((imask >> s) & 1u) != 0u) {
-                uint32_t childIdx = childBase + intRank;
-                sMin = __ldcg(&nodeBMin[childIdx]);
-                sMax = __ldcg(&nodeBMax[childIdx]);
-                ++intRank;
-            } else {
-                size_t slotIdx = static_cast<size_t>(cur) * 8u + static_cast<size_t>(s);
-                sMin = slotBMin[slotIdx];
-                sMax = slotBMax[slotIdx];
+            for (int s = 0; s < 8; ++s) {
+                if (node.meta[s] == 0u) continue;
+                float4 sMin;
+                float4 sMax;
+                if (((imask >> s) & 1u) != 0u) {
+                    uint32_t childIdx = childBase + intRank;
+                    sMin = __ldcg(&nodeBMin[childIdx]);
+                    sMax = __ldcg(&nodeBMax[childIdx]);
+                    ++intRank;
+                } else {
+                    size_t slotIdx = static_cast<size_t>(cur) * 8u + static_cast<size_t>(s);
+                    sMin = slotBMin[slotIdx];
+                    sMax = slotBMax[slotIdx];
+                }
+                if (pass == 0) {
+                    pMin = Min4Dev(pMin, sMin);
+                    pMax = Max4Dev(pMax, sMax);
+                } else {
+                    QuantizeCWBVHSlotBounds(node, s, Point3f(sMin.x, sMin.y, sMin.z),
+                                            Point3f(sMax.x, sMax.y, sMax.z));
+                }
             }
-            QuantizeCWBVHSlotBounds(node, s, Point3f(sMin.x, sMin.y, sMin.z),
-                                    Point3f(sMax.x, sMax.y, sMax.z));
+            if (pass == 0) {
+                SetCWBVHNodeHeaderBounds(node, Point3f(pMin.x, pMin.y, pMin.z),
+                                         Point3f(pMax.x, pMax.y, pMax.z));
+            }
         }
 
         nodes[cur] = node;
