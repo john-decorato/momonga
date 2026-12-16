@@ -332,6 +332,252 @@ enum class LayeredWalkMode : uint8_t {
     kCompactInnerSingleSample = 1,
 };
 
+template <typename ColorT> struct LayeredSmoothExit {
+    bool valid = false;
+    Vec3f wExit{0.0f};
+    ColorT trans{};
+};
+
+template <typename Ops>
+PBRT_HD LayeredSmoothExit<typename Ops::Color>
+ComputeLayeredSmoothExit(const GpuMaterial& botMat, float etaI, float eta2, bool exitTop,
+                         bool topSmooth, bool topMatchedIor, bool topHasIrid, bool botSmoothGlass,
+                         const Vec3f& wi, const Ops& ops) {
+    using ColorT = typename Ops::Color;
+    using CT = BsdfColorTraits<ColorT>;
+    LayeredSmoothExit<ColorT> res{};
+    res.trans = CT::Zero();
+
+    if (exitTop && topSmooth) {
+        if (topMatchedIor && !topHasIrid) {
+            res.wExit = wi;
+            res.trans = ops.Ones();
+            res.valid = true;
+            return res;
+        }
+        Vec3f wDown;
+        if (Refract(wi, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &wDown) && wDown.z < -1e-6f) {
+            res.wExit = -wDown;
+            res.trans = ops.OneMinus(ops.TopFresnel(wi.z, etaI, eta2));
+            res.valid = true;
+        }
+        return res;
+    }
+
+    if (!exitTop && botSmoothGlass) {
+        float bEta = fmaxf(1.0f, botMat.eta);
+        ColorT bAlb = ops.BotGlassAlbedo();
+        if (fabsf(bEta - eta2) <= 1e-4f && botMat.iridescence <= 1e-4f) {
+            res.wExit = wi;
+            res.trans = bAlb;
+            res.valid = true;
+            return res;
+        }
+        Vec3f wUp;
+        if (Refract(wi, Normal3f(0.0f, 0.0f, -1.0f), bEta / eta2, &wUp) && wUp.z > 1e-6f) {
+            res.wExit = -wUp;
+            ColorT fB = ops.BotGlassFresnel(fabsf(wi.z), bEta, eta2);
+            res.trans = CT::Mul(bAlb, ops.OneMinus(fB));
+            res.valid = true;
+        }
+    }
+    return res;
+}
+
+template <typename Ops, bool kCompactInner>
+PBRT_HD bool EnterLayeredSlab(const GpuMaterial& botMat, float etaI, float eta2, bool enterTop,
+                              bool topSmooth, bool topMatchedIor, bool topHasIrid,
+                              bool botSmoothGlass, const Vec3f& wo, const Ops& ops, LayeredRng& rng,
+                              Vec3f* outW, typename Ops::Color* outBeta, bool* outAtTop) {
+    using ColorT = typename Ops::Color;
+    using CT = BsdfColorTraits<ColorT>;
+    *outBeta = ops.Ones();
+
+    if (enterTop) {
+        if (topSmooth) {
+            if (topMatchedIor && !topHasIrid) {
+                *outW = -wo;
+            } else {
+                if (!Refract(wo, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, outW) ||
+                    outW->z >= -1e-6f) {
+                    return false;
+                }
+                ColorT fO = ops.TopFresnel(wo.z, etaI, eta2);
+                *outBeta = CT::Scale(ops.OneMinus(fO), (etaI * etaI) / (eta2 * eta2));
+            }
+        } else {
+            Vec2f uTop = rng.Next2D();
+            float uTopChoice = rng.NextFloat();
+            LayeredSampleResult<ColorT> st = ops.SampleTop(wo, uTop, uTopChoice);
+            if (!st.bs.valid || !st.bs.isTransmission || st.bs.wiLocal.z >= -1e-6f) return false;
+            *outW = st.bs.wiLocal;
+            *outBeta = st.weight;
+        }
+        *outAtTop = false;
+        return CT::MaxComp(*outBeta) > 1e-7f;
+    }
+
+    if constexpr (!kCompactInner) {
+        if (botSmoothGlass) {
+            float bEta = fmaxf(1.0f, botMat.eta);
+            ColorT bAlb = ops.BotGlassAlbedo();
+            if (fabsf(bEta - eta2) <= 1e-4f && botMat.iridescence <= 1e-4f) {
+                *outW = -wo;
+                *outBeta = bAlb;
+            } else {
+                if (!Refract(wo, Normal3f(0.0f, 0.0f, -1.0f), bEta / eta2, outW) ||
+                    outW->z <= 1e-6f) {
+                    return false;
+                }
+                ColorT fB = ops.BotGlassFresnel(fabsf(wo.z), bEta, eta2);
+                *outBeta =
+                    CT::Scale(CT::Mul(bAlb, ops.OneMinus(fB)), (bEta * bEta) / (eta2 * eta2));
+            }
+        } else {
+            Vec2f uBot = rng.Next2D();
+            float uBotChoice = rng.NextFloat();
+            uint32_t botSeed = rng.NextU32();
+            LayeredSampleResult<ColorT> sb = ops.SampleBot(wo, uBot, uBotChoice, botSeed, eta2);
+            if (!sb.bs.valid || !sb.bs.isTransmission || sb.bs.wiLocal.z <= 1e-6f) return false;
+            *outW = sb.bs.wiLocal;
+            *outBeta = sb.weight;
+        }
+        *outAtTop = true;
+    }
+    return CT::MaxComp(*outBeta) > 1e-7f;
+}
+
+template <typename Ops, bool kCompactInner>
+PBRT_HD typename Ops::Color
+EvalLayeredBottomExitContrib(const Vec3f& wBotO, const Vec3f& wi, const typename Ops::Color& beta,
+                             MaterialType bType, float etaI, float eta2, bool exitTop,
+                             bool topSmooth, bool topMatchedIor, bool topHasIrid, bool botDelta,
+                             const LayeredSmoothExit<typename Ops::Color>& smoothExit,
+                             const Ops& ops, LayeredRng& rng) {
+    using ColorT = typename Ops::Color;
+    using CT = BsdfColorTraits<ColorT>;
+
+    if constexpr (kCompactInner) {
+        if (!topSmooth) return CT::Zero();
+        Vec3f wDown;
+        bool ok = (topMatchedIor && !topHasIrid)
+                      ? (wDown = -wi, true)
+                      : (Refract(wi, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &wDown) &&
+                         wDown.z < -1e-6f);
+        if (!ok) return CT::Zero();
+        Vec3f wExit = -wDown;
+        float dummyPdf = 0.0f;
+        ColorT fB = ops.EvalBot(wBotO, wExit, 0u, eta2, &dummyPdf);
+        ColorT trOut = ops.Transmittance(fabsf(wExit.z));
+        ColorT tF = (topMatchedIor && !topHasIrid) ? ops.Ones()
+                                                   : ops.OneMinus(ops.TopFresnel(wi.z, etaI, eta2));
+        return CT::Mul(CT::Mul(CT::Mul(beta, fB), trOut), tF);
+    } else {
+        if (exitTop && smoothExit.valid) {
+            float dummyPdf = 0.0f;
+            ColorT fB = ops.EvalBot(wBotO, smoothExit.wExit, rng.NextU32(), eta2, &dummyPdf);
+            ColorT trOut = ops.Transmittance(fabsf(smoothExit.wExit.z));
+            return CT::Mul(CT::Mul(CT::Mul(beta, fB), trOut), smoothExit.trans);
+        }
+        if (exitTop && !topSmooth && !botDelta) {
+            Vec2f uExit = rng.Next2D();
+            float uExitChoice = rng.NextFloat();
+            LayeredSampleResult<ColorT> stExit = ops.SampleTop(wi, uExit, uExitChoice);
+            if (stExit.bs.valid && stExit.bs.isTransmission && stExit.bs.wiLocal.z < -1e-6f &&
+                stExit.bs.pdf > 1e-7f) {
+                Vec3f wUpExit = -stExit.bs.wiLocal;
+                float botPdf = 0.0f;
+                ColorT fB = ops.EvalBot(wBotO, wUpExit, rng.NextU32(), eta2, &botPdf);
+                if (CT::MaxComp(fB) > 0.0f) {
+                    ColorT trOut = ops.Transmittance(fabsf(wUpExit.z));
+                    float misA = PowerHeuristic(1, stExit.bs.pdf, 1, botPdf);
+                    ColorT exitW = CT::Scale(stExit.weight, ((eta2 * eta2) / (etaI * etaI)) * misA);
+                    return CT::Mul(CT::Mul(CT::Mul(beta, fB), trOut), exitW);
+                }
+            }
+            return CT::Zero();
+        }
+        if (!exitTop && !smoothExit.valid) {
+            float dummyPdf = 0.0f;
+            ColorT fB = ops.EvalBot(wBotO, wi, rng.NextU32(), eta2, &dummyPdf);
+            if (bType == MaterialType::kTranslucent) {
+                fB = CT::Scale(fB, (eta2 * eta2) / (etaI * etaI));
+            }
+            return CT::Mul(beta, fB);
+        }
+        return CT::Zero();
+    }
+}
+
+template <typename Ops, bool kCompactInner>
+PBRT_HD typename Ops::Color EvalLayeredTopExitContrib(
+    const Vec3f& wTopO, const Vec3f& wi, const typename Ops::Color& beta, bool exitTop,
+    bool topSmooth, bool botDelta, float prevBotPdf, bool prevBotDelta,
+    const LayeredSmoothExit<typename Ops::Color>& smoothExit, const Ops& ops) {
+    using ColorT = typename Ops::Color;
+    using CT = BsdfColorTraits<ColorT>;
+    if (exitTop && !topSmooth) {
+        float dummyPdf = 0.0f;
+        ColorT fT = ops.EvalTop(wTopO, wi, &dummyPdf);
+        if constexpr (kCompactInner) {
+            return CT::Mul(beta, fT);
+        } else {
+            if (CT::MaxComp(fT) > 0.0f) {
+                float misB = 1.0f;
+                if (prevBotPdf > 0.0f && !prevBotDelta && !botDelta) {
+                    float pTopFromWi = ops.PdfTop(wi, wTopO);
+                    misB = PowerHeuristic(1, prevBotPdf, 1, pTopFromWi);
+                }
+                return CT::Scale(CT::Mul(beta, fT), misB);
+            }
+            return CT::Zero();
+        }
+    }
+    if constexpr (!kCompactInner) {
+        if (!exitTop && smoothExit.valid && !topSmooth) {
+            float dummyPdf = 0.0f;
+            ColorT fT = ops.EvalTop(wTopO, smoothExit.wExit, &dummyPdf);
+            ColorT trOut = ops.Transmittance(fabsf(smoothExit.wExit.z));
+            return CT::Mul(CT::Mul(CT::Mul(beta, fT), trOut), smoothExit.trans);
+        }
+    }
+    return CT::Zero();
+}
+
+template <typename Ops, bool kCompactInner>
+PBRT_HD typename Ops::Color
+AddLayeredDirectTerms(const typename Ops::Color& fWalkAvg, const Vec3f& wo, const Vec3f& wi,
+                      uint32_t seed, float eta2, bool enterTop, bool exitTop, bool topSmooth,
+                      bool botDelta, bool botSmoothGlass,
+                      const LayeredSmoothExit<typename Ops::Color>& smoothExit, const Ops& ops) {
+    using ColorT = typename Ops::Color;
+    using CT = BsdfColorTraits<ColorT>;
+    ColorT fTotal = fWalkAvg;
+    if (enterTop && exitTop && !topSmooth) {
+        float dummyPdf = 0.0f;
+        fTotal = CT::Add(fTotal, ops.EvalTop(wo, wi, &dummyPdf));
+    } else if constexpr (!kCompactInner) {
+        if (!enterTop && !exitTop && !botDelta) {
+            float dummyPdf = 0.0f;
+            fTotal = CT::Add(fTotal, ops.EvalBot(wo, wi, seed, eta2, &dummyPdf));
+        }
+    }
+    if constexpr (!kCompactInner) {
+        if (enterTop && !exitTop && smoothExit.valid && !topSmooth) {
+            float dummyPdf = 0.0f;
+            ColorT fT = ops.EvalTop(wo, smoothExit.wExit, &dummyPdf);
+            ColorT trOut = ops.Transmittance(fabsf(smoothExit.wExit.z));
+            fTotal = CT::Add(fTotal, CT::Mul(CT::Mul(fT, trOut), smoothExit.trans));
+        } else if (!enterTop && exitTop && smoothExit.valid && !botSmoothGlass) {
+            float dummyPdf = 0.0f;
+            ColorT fB = ops.EvalBot(wo, smoothExit.wExit, seed, eta2, &dummyPdf);
+            ColorT trOut = ops.Transmittance(fabsf(smoothExit.wExit.z));
+            fTotal = CT::Add(fTotal, CT::Mul(CT::Mul(fB, trOut), smoothExit.trans));
+        }
+    }
+    return fTotal;
+}
+
 template <typename Ops, LayeredWalkMode kMode = LayeredWalkMode::kFullBidirectional>
 PBRT_HD typename Ops::Color
 EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float etaI, float eta2,
@@ -341,41 +587,30 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
     using ColorT = typename Ops::Color;
     using CT = BsdfColorTraits<ColorT>;
     *pdfOut = 0.0f;
-    if (fabsf(wo.z) <= 1e-6f || fabsf(wi.z) <= 1e-6f) {
-        return CT::Zero();
-    }
+    if (fabsf(wo.z) <= 1e-6f || fabsf(wi.z) <= 1e-6f) return CT::Zero();
     if (LayeredShouldCollapse(topMat, etaI)) {
         return ops.EvalBot(wo, wi, seed, etaI, pdfOut);
     }
 
-    float pdf = 0.0f;
+    float pdf = kCompactInner ? CosineHemispherePdf(fabsf(wi.z)) : ops.PdfLayered(wo, wi);
     if constexpr (kCompactInner) {
-        pdf = CosineHemispherePdf(fabsf(wi.z));
         if (wo.z <= 0.0f || wi.z <= 0.0f) {
             *pdfOut = pdf;
             return CT::Zero();
         }
-    } else {
-        pdf = ops.PdfLayered(wo, wi);
     }
 
     const bool enterTop = kCompactInner ? true : (wo.z > 0.0f);
     const bool exitTop = kCompactInner ? true : (wi.z > 0.0f);
     if constexpr (!kCompactInner) {
-        if ((!enterTop || !exitTop) && !ops.IsBotTransmissive()) {
-            *pdfOut = 0.0f;
-            return CT::Zero();
-        }
+        if ((!enterTop || !exitTop) && !ops.IsBotTransmissive()) return CT::Zero();
     }
 
     const bool topMatchedIor = (fabsf(eta2 - etaI) <= 1e-4f);
     const bool topHasIrid = (topMat.iridescence > 1e-4f);
     const bool topSmooth = IsLayeredTopSmooth(topMat, etaI, eta2);
     const bool botDelta = ops.IsBotPureDelta(eta2);
-    if (topSmooth && botDelta) {
-        *pdfOut = 0.0f;
-        return CT::Zero();
-    }
+    if (topSmooth && botDelta) return CT::Zero();
 
     const int nSamplesEff = kCompactInner ? 1 : ((nSamples > 0) ? nSamples : 1);
     const int maxDepthEff = (maxDepth > 0) ? maxDepth : 1;
@@ -385,41 +620,10 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
         ((botMat.roughness < 0.005f && botMat.roughnessV < 0.005f) ||
          (fabsf(fmaxf(1.0f, botMat.eta) - eta2) <= 1e-4f && botMat.iridescence <= 1e-4f));
 
-    bool hasSmoothExit = false;
-    Vec3f wSmoothExit(0.0f);
-    ColorT smoothExitTrans = CT::Zero();
+    LayeredSmoothExit<ColorT> smoothExit{};
     if constexpr (!kCompactInner) {
-        if (exitTop && topSmooth) {
-            if (topMatchedIor && !topHasIrid) {
-                wSmoothExit = wi;
-                smoothExitTrans = ops.Ones();
-                hasSmoothExit = true;
-            } else {
-                Vec3f wDown;
-                if (Refract(wi, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &wDown) &&
-                    wDown.z < -1e-6f) {
-                    wSmoothExit = -wDown;
-                    smoothExitTrans = ops.OneMinus(ops.TopFresnel(wi.z, etaI, eta2));
-                    hasSmoothExit = true;
-                }
-            }
-        } else if (!exitTop && botSmoothGlass) {
-            float bEta = fmaxf(1.0f, botMat.eta);
-            ColorT bAlb = ops.BotGlassAlbedo();
-            if (fabsf(bEta - eta2) <= 1e-4f && botMat.iridescence <= 1e-4f) {
-                wSmoothExit = wi;
-                smoothExitTrans = bAlb;
-                hasSmoothExit = true;
-            } else {
-                Vec3f wUp;
-                if (Refract(wi, Normal3f(0.0f, 0.0f, -1.0f), bEta / eta2, &wUp) && wUp.z > 1e-6f) {
-                    wSmoothExit = -wUp;
-                    ColorT fB = ops.BotGlassFresnel(fabsf(wi.z), bEta, eta2);
-                    smoothExitTrans = CT::Mul(bAlb, ops.OneMinus(fB));
-                    hasSmoothExit = true;
-                }
-            }
-        }
+        smoothExit = ComputeLayeredSmoothExit(botMat, etaI, eta2, exitTop, topSmooth, topMatchedIor,
+                                              topHasIrid, botSmoothGlass, wi, ops);
     }
 
     ColorT fWalk = CT::Zero();
@@ -428,57 +632,11 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
         Vec3f w(0.0f);
         ColorT beta = ops.Ones();
         bool atTop = false;
-
-        if (enterTop) {
-            if (topSmooth) {
-                if (topMatchedIor && !topHasIrid) {
-                    w = -wo;
-                } else {
-                    if (!Refract(wo, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &w) ||
-                        w.z >= -1e-6f) {
-                        continue;
-                    }
-                    ColorT fO = ops.TopFresnel(wo.z, etaI, eta2);
-                    beta = CT::Scale(ops.OneMinus(fO), (etaI * etaI) / (eta2 * eta2));
-                }
-            } else {
-                Vec2f uTop = rng.Next2D();
-                float uTopChoice = rng.NextFloat();
-                LayeredSampleResult<ColorT> st = ops.SampleTop(wo, uTop, uTopChoice);
-                if (!st.bs.valid || !st.bs.isTransmission || st.bs.wiLocal.z >= -1e-6f) continue;
-                w = st.bs.wiLocal;
-                beta = st.weight;
-            }
-            atTop = false;
-        } else if constexpr (!kCompactInner) {
-            if (botSmoothGlass) {
-                float bEta = fmaxf(1.0f, botMat.eta);
-                ColorT bAlb = ops.BotGlassAlbedo();
-                if (fabsf(bEta - eta2) <= 1e-4f && botMat.iridescence <= 1e-4f) {
-                    w = -wo;
-                    beta = bAlb;
-                } else {
-                    if (!Refract(wo, Normal3f(0.0f, 0.0f, -1.0f), bEta / eta2, &w) ||
-                        w.z <= 1e-6f) {
-                        continue;
-                    }
-                    ColorT fB = ops.BotGlassFresnel(fabsf(wo.z), bEta, eta2);
-                    beta =
-                        CT::Scale(CT::Mul(bAlb, ops.OneMinus(fB)), (bEta * bEta) / (eta2 * eta2));
-                }
-            } else {
-                Vec2f uBot = rng.Next2D();
-                float uBotChoice = rng.NextFloat();
-                uint32_t botSeed = rng.NextU32();
-                LayeredSampleResult<ColorT> sb = ops.SampleBot(wo, uBot, uBotChoice, botSeed, eta2);
-                if (!sb.bs.valid || !sb.bs.isTransmission || sb.bs.wiLocal.z <= 1e-6f) continue;
-                w = sb.bs.wiLocal;
-                beta = sb.weight;
-            }
-            atTop = true;
+        if (!EnterLayeredSlab<Ops, kCompactInner>(botMat, etaI, eta2, enterTop, topSmooth,
+                                                  topMatchedIor, topHasIrid, botSmoothGlass, wo,
+                                                  ops, rng, &w, &beta, &atTop)) {
+            continue;
         }
-
-        if (CT::MaxComp(beta) <= 1e-7f) continue;
 
         for (int bounce = 0; bounce < maxDepthEff; ++bounce) {
             beta = CT::Mul(beta, ops.Transmittance(fabsf(w.z)));
@@ -488,57 +646,10 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
             bool prevBotDelta = false;
             if (kCompactInner || !atTop) {
                 Vec3f wBotO = -w;
-                if constexpr (kCompactInner) {
-                    if (topSmooth) {
-                        Vec3f wDown;
-                        bool ok =
-                            (topMatchedIor && !topHasIrid)
-                                ? (wDown = -wi, true)
-                                : (Refract(wi, Normal3f(0.0f, 0.0f, 1.0f), etaI / eta2, &wDown) &&
-                                   wDown.z < -1e-6f);
-                        if (ok) {
-                            Vec3f wExit = -wDown;
-                            float dummyPdf = 0.0f;
-                            ColorT fB = ops.EvalBot(wBotO, wExit, 0u, eta2, &dummyPdf);
-                            ColorT trOut = ops.Transmittance(fabsf(wExit.z));
-                            ColorT tF = (topMatchedIor && !topHasIrid)
-                                            ? ops.Ones()
-                                            : ops.OneMinus(ops.TopFresnel(wi.z, etaI, eta2));
-                            fWalk = CT::Add(fWalk, CT::Mul(CT::Mul(CT::Mul(beta, fB), trOut), tF));
-                        }
-                    }
-                } else if (exitTop && hasSmoothExit) {
-                    float dummyPdf = 0.0f;
-                    ColorT fB = ops.EvalBot(wBotO, wSmoothExit, rng.NextU32(), eta2, &dummyPdf);
-                    ColorT trOut = ops.Transmittance(fabsf(wSmoothExit.z));
-                    fWalk =
-                        CT::Add(fWalk, CT::Mul(CT::Mul(CT::Mul(beta, fB), trOut), smoothExitTrans));
-                } else if (exitTop && !topSmooth && !botDelta) {
-                    Vec2f uExit = rng.Next2D();
-                    float uExitChoice = rng.NextFloat();
-                    LayeredSampleResult<ColorT> stExit = ops.SampleTop(wi, uExit, uExitChoice);
-                    if (stExit.bs.valid && stExit.bs.isTransmission &&
-                        stExit.bs.wiLocal.z < -1e-6f && stExit.bs.pdf > 1e-7f) {
-                        Vec3f wUpExit = -stExit.bs.wiLocal;
-                        float botPdf = 0.0f;
-                        ColorT fB = ops.EvalBot(wBotO, wUpExit, rng.NextU32(), eta2, &botPdf);
-                        if (CT::MaxComp(fB) > 0.0f) {
-                            ColorT trOut = ops.Transmittance(fabsf(wUpExit.z));
-                            float misA = PowerHeuristic(1, stExit.bs.pdf, 1, botPdf);
-                            ColorT exitW =
-                                CT::Scale(stExit.weight, ((eta2 * eta2) / (etaI * etaI)) * misA);
-                            fWalk =
-                                CT::Add(fWalk, CT::Mul(CT::Mul(CT::Mul(beta, fB), trOut), exitW));
-                        }
-                    }
-                } else if (!exitTop && !hasSmoothExit) {
-                    float dummyPdf = 0.0f;
-                    ColorT fB = ops.EvalBot(wBotO, wi, rng.NextU32(), eta2, &dummyPdf);
-                    if (bType == MaterialType::kTranslucent) {
-                        fB = CT::Scale(fB, (eta2 * eta2) / (etaI * etaI));
-                    }
-                    fWalk = CT::Add(fWalk, CT::Mul(beta, fB));
-                }
+                ColorT botExit = EvalLayeredBottomExitContrib<Ops, kCompactInner>(
+                    wBotO, wi, beta, bType, etaI, eta2, exitTop, topSmooth, topMatchedIor,
+                    topHasIrid, botDelta, smoothExit, ops, rng);
+                fWalk = CT::Add(fWalk, botExit);
 
                 Vec2f uBot = rng.Next2D();
                 float uBotChoice = rng.NextFloat();
@@ -557,28 +668,10 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
             }
 
             Vec3f wTopO = -w;
-            if (exitTop && !topSmooth) {
-                float dummyPdf = 0.0f;
-                ColorT fT = ops.EvalTop(wTopO, wi, &dummyPdf);
-                if constexpr (kCompactInner) {
-                    fWalk = CT::Add(fWalk, CT::Mul(beta, fT));
-                } else if (CT::MaxComp(fT) > 0.0f) {
-                    float misB = 1.0f;
-                    if (prevBotPdf > 0.0f && !prevBotDelta && !botDelta) {
-                        float pTopFromWi = ops.PdfTop(wi, wTopO);
-                        misB = PowerHeuristic(1, prevBotPdf, 1, pTopFromWi);
-                    }
-                    fWalk = CT::Add(fWalk, CT::Scale(CT::Mul(beta, fT), misB));
-                }
-            } else if constexpr (!kCompactInner) {
-                if (!exitTop && hasSmoothExit && !topSmooth) {
-                    float dummyPdf = 0.0f;
-                    ColorT fT = ops.EvalTop(wTopO, wSmoothExit, &dummyPdf);
-                    ColorT trOut = ops.Transmittance(fabsf(wSmoothExit.z));
-                    fWalk =
-                        CT::Add(fWalk, CT::Mul(CT::Mul(CT::Mul(beta, fT), trOut), smoothExitTrans));
-                }
-            }
+            ColorT topExit = EvalLayeredTopExitContrib<Ops, kCompactInner>(
+                wTopO, wi, beta, exitTop, topSmooth, botDelta, prevBotPdf, prevBotDelta, smoothExit,
+                ops);
+            fWalk = CT::Add(fWalk, topExit);
 
             if (topSmooth) {
                 if (topMatchedIor && !topHasIrid) break;
@@ -594,7 +687,6 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
                 w = st.bs.wiLocal;
                 beta = CT::Mul(beta, st.weight);
             }
-
             if (CT::MaxComp(beta) <= 1e-7f) break;
 
             if (bounce >= 3) {
@@ -606,30 +698,11 @@ EvalLayeredWalkCore(const GpuMaterial& topMat, const GpuMaterial& botMat, float 
         }
     }
 
-    ColorT fTotal =
+    ColorT fWalkAvg =
         kCompactInner ? fWalk : CT::Scale(fWalk, 1.0f / static_cast<float>(nSamplesEff));
-    if (enterTop && exitTop && !topSmooth) {
-        float dummyPdf = 0.0f;
-        fTotal = CT::Add(fTotal, ops.EvalTop(wo, wi, &dummyPdf));
-    } else if constexpr (!kCompactInner) {
-        if (!enterTop && !exitTop && !botDelta) {
-            float dummyPdf = 0.0f;
-            fTotal = CT::Add(fTotal, ops.EvalBot(wo, wi, seed, eta2, &dummyPdf));
-        }
-    }
-    if constexpr (!kCompactInner) {
-        if (enterTop && !exitTop && hasSmoothExit && !topSmooth) {
-            float dummyPdf = 0.0f;
-            ColorT fT = ops.EvalTop(wo, wSmoothExit, &dummyPdf);
-            ColorT trOut = ops.Transmittance(fabsf(wSmoothExit.z));
-            fTotal = CT::Add(fTotal, CT::Mul(CT::Mul(fT, trOut), smoothExitTrans));
-        } else if (!enterTop && exitTop && hasSmoothExit && !botSmoothGlass) {
-            float dummyPdf = 0.0f;
-            ColorT fB = ops.EvalBot(wo, wSmoothExit, seed, eta2, &dummyPdf);
-            ColorT trOut = ops.Transmittance(fabsf(wSmoothExit.z));
-            fTotal = CT::Add(fTotal, CT::Mul(CT::Mul(fB, trOut), smoothExitTrans));
-        }
-    }
+    ColorT fTotal = AddLayeredDirectTerms<Ops, kCompactInner>(
+        fWalkAvg, wo, wi, seed, eta2, enterTop, exitTop, topSmooth, botDelta, botSmoothGlass,
+        smoothExit, ops);
     *pdfOut = pdf;
     return ops.Finalize(fTotal);
 }
