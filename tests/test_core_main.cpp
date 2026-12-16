@@ -1,8 +1,35 @@
 #include "test_main_common.hpp"
+#if defined(PBRT_HAS_OPTIX)
+#include "accel/optix_backend.hpp"
+#endif
+
+#include <cstring>
 
 namespace {
 
 using namespace pbrt_tests;
+
+#if defined(PBRT_HAS_OPTIX)
+void WarmupSharedOptixPipeline(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--list") == 0 || std::strcmp(argv[i], "--list-json") == 0 ||
+            std::strcmp(argv[i], "--sanitizer-suite") == 0) {
+            return;
+        }
+        if ((std::strcmp(argv[i], "--filter") == 0 ||
+             std::strcmp(argv[i], "--timings-json") == 0) &&
+            i + 1 < argc) {
+            ++i;
+            continue;
+        }
+        return;
+    }
+    if (pbrt::OptixBackend::IsAvailable()) {
+        pbrt::OptixBackend warmup;
+        (void)warmup.Initialize();
+    }
+}
+#endif
 
 void RegisterGpuAccelCoreTests(TestRunner& runner) {
     runner.RunSanitized("TestCWBVHOracleAllScenes", TestCWBVHOracleAllScenes);
@@ -97,6 +124,9 @@ void RegisterGpuClosureTests(TestRunner& runner) {
 } // namespace
 
 int main(int argc, char** argv) {
+#if defined(PBRT_HAS_OPTIX)
+    WarmupSharedOptixPipeline(argc, argv);
+#endif
     return RunTestBinaryMain(argc, argv, "=== Momonga GPU Test Suite ===", [](TestRunner& runner) {
         RegisterGpuAccelCoreTests(runner);
         RegisterGpuMediaMotionTests(runner);

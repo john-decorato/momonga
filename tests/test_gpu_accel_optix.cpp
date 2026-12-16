@@ -217,17 +217,23 @@ bool TestOptixBackendOracle() {
     TEST_ASSERT(OptixBackend::IsAvailable(),
                 "OptiX runtime must be available for TestOptixBackendOracle");
 
-    auto renderAndMeanLum = [](const SceneData& sd, const CameraParams& cam,
-                               RayTraceBackend backend, uint32_t w, uint32_t h, uint32_t spp,
-                               int maxDepth, bool& outUsedOptix, bool& outIsTwoLevel,
-                               float& outMeanLum, std::vector<float>* outCol = nullptr) -> bool {
+    WavefrontIntegrator sharedInteg;
+    sharedInteg.Initialize(64u, 64u);
+
+    auto renderAndMeanLum = [&](const SceneData& sd, const CameraParams& cam,
+                                RayTraceBackend backend, uint32_t w, uint32_t h, uint32_t spp,
+                                int maxDepth, bool& outUsedOptix, bool& outIsTwoLevel,
+                                float& outMeanLum, std::vector<float>* outCol = nullptr) -> bool {
         SceneResource res;
         res.Build(sd, 0u, "", backend);
         outUsedOptix = res.UsingOptix();
         outIsTwoLevel = res.IsTwoLevel();
+        if (w != 64u || h != 64u) {
+            sharedInteg.Resize(w, h);
+        }
 
         std::vector<float> col = RenderResourceLinear(
-            res, cam, MakeTestRenderSettings(maxDepth, false, true), w, h, spp, &outMeanLum);
+            sharedInteg, res, cam, MakeTestRenderSettings(maxDepth, false, true), spp, &outMeanLum);
         TEST_ASSERT(!col.empty(), "Non-finite pixel in TestOptixBackendOracle render");
         if (outCol != nullptr) {
             *outCol = std::move(col);
