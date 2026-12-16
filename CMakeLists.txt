@@ -420,6 +420,9 @@ set(PBRT_HOST_SOURCES
     src/scene/loaders/fbx_loader.cpp
     src/scene/loaders/gltf_loader.cpp
     src/scene/loaders/pbrt_loader.cpp
+    src/scene/loaders/pbrt_materials.cpp
+    src/scene/loaders/pbrt_parser.cpp
+    src/scene/loaders/pbrt_shapes_lights.cpp
     src/scene/loaders/usd_loader.cpp
     src/scene/loaders/mtlx_loader.cpp
     src/display/benchmark_harness.cpp
@@ -484,6 +487,9 @@ set(PBRT_CORE_SOURCES
     src/denoise/denoiser.cpp
     src/denoise/oidn_denoiser.cpp
     src/display/file_dialog.cpp
+    src/display/preview_commands.cpp
+    src/display/preview_input.cpp
+    src/display/preview_panels.cpp
     src/display/preview_window.cpp
     src/gpu/wavefront_integrator.cpp
     src/gpu/wavefront_raygen.cu
