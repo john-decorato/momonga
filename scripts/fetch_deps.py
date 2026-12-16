@@ -242,256 +242,204 @@ def extract_zip_subtree(
     shutil.move(str(tmp_dir), str(target_dir))
 
 
+def _ensure_zip_dep(
+    name: str,
+    marker_rel: str,
+    url: str,
+    cache_name: str,
+    *,
+    fallback: tuple[str, str, str] | None = None,
+    expected_sha256: str | None = None,
+    use_generic_archive: bool = False,
+) -> Path:
+    target_dir = THIRD_PARTY / name
+    if (target_dir / marker_rel).exists():
+        print(f"[exists] third_party/{name}")
+        return target_dir
+    if fallback is not None:
+        fb_label, fb_url, fb_cache = fallback
+        try:
+            archive = download_file(url, CACHE_DIR / cache_name, expected_sha256=expected_sha256)
+        except Exception as exc:
+            print(f"[warn] {fb_label} download failed ({exc}); using fallback")
+            archive = download_file(fb_url, CACHE_DIR / fb_cache)
+    else:
+        archive = download_file(url, CACHE_DIR / cache_name, expected_sha256=expected_sha256)
+    extractor = extract_archive if use_generic_archive else extract_zip
+    extractor(archive, target_dir, flatten_single_root=True)
+    return target_dir
+
+
+def _build_ocio_if_needed(ocio_src_dir: Path) -> None:
+    ocio_install_dir = THIRD_PARTY / "ocio"
+    if (ocio_install_dir / "include" / "OpenColorIO" / "OpenColorIO.h").exists():
+        print("[exists] third_party/ocio")
+        return
+
+    ocio_build_dir = THIRD_PARTY / "_build_ocio"
+    if ocio_build_dir.exists():
+        shutil.rmtree(ocio_build_dir, ignore_errors=True)
+    cmake_configure = [
+        "cmake",
+        "-G",
+        "Ninja",
+        "-S",
+        str(ocio_src_dir),
+        "-B",
+        str(ocio_build_dir),
+        "-DCMAKE_BUILD_TYPE=Release",
+        "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
+        f"-DCMAKE_INSTALL_PREFIX={ocio_install_dir}",
+        "-DBUILD_SHARED_LIBS=ON",
+        "-DOCIO_INSTALL_EXT_PACKAGES=ALL",
+        "-DOCIO_BUILD_APPS=OFF",
+        "-DOCIO_BUILD_TESTS=OFF",
+        "-DOCIO_BUILD_GPU_TESTS=OFF",
+        "-DOCIO_BUILD_PYTHON=OFF",
+        "-DOCIO_BUILD_DOCS=OFF",
+        "-DOCIO_BUILD_JAVA=OFF",
+        "-DOCIO_WARNING_AS_ERROR=OFF",
+    ]
+    cmake_build = ["cmake", "--build", str(ocio_build_dir), "--target", "install"]
+    print("[build] Building OpenColorIO v2.4.2 into third_party/ocio ...")
+    ocio_env = os.environ.copy()
+    ocio_env["CMAKE_POLICY_VERSION_MINIMUM"] = "3.5"
+    vcvars = find_vcvars64()
+    if os.name == "nt" and vcvars is not None:
+        cmd = (
+            f'call "{vcvars}" > nul && '
+            f"{subprocess.list2cmdline(cmake_configure)} && "
+            f"{subprocess.list2cmdline(cmake_build)}"
+        )
+        subprocess.run(cmd, shell=True, check=True, env=ocio_env)
+    else:
+        subprocess.run(cmake_configure, check=True, env=ocio_env)
+        subprocess.run(cmake_build, check=True, env=ocio_env)
+    shutil.rmtree(ocio_build_dir, ignore_errors=True)
+
+
+def _ensure_nanovdb() -> None:
+    nanovdb_dir = THIRD_PARTY / "nanovdb"
+    if (nanovdb_dir / "nanovdb" / "NanoVDB.h").exists():
+        print("[exists] third_party/nanovdb")
+        return
+    openvdb_zip = download_file(
+        OPENVDB_URL,
+        CACHE_DIR / f"openvdb-{OPENVDB_VERSION}.zip",
+        expected_sha256=OPENVDB_SHA256,
+    )
+    root_name = f"openvdb-{OPENVDB_VERSION.lstrip('v')}"
+    extract_zip_subtree(
+        openvdb_zip,
+        src_prefix=f"{root_name}/nanovdb/nanovdb/",
+        target_dir=nanovdb_dir,
+        dst_subpath="nanovdb",
+        extra_files=((f"{root_name}/LICENSE", "LICENSE"),),
+    )
+
+
 def main() -> int:
     THIRD_PARTY.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
-    # 1. Embree 4
     embree_dir = THIRD_PARTY / "embree"
     if not (embree_dir / "include").exists():
         embree_url = resolve_embree_url()
-        embree_archive = download_file(embree_url, CACHE_DIR / Path(embree_url).name)
-        extract_archive(embree_archive, embree_dir, flatten_single_root=True)
+        _ensure_zip_dep(
+            "embree", "include", embree_url, Path(embree_url).name, use_generic_archive=True
+        )
     else:
         print("[exists] third_party/embree")
 
-    # 2. OIDN 2.3.3
-    oidn_dir = THIRD_PARTY / "oidn"
-    if not (oidn_dir / "include").exists():
-        oidn_url = OIDN_URL_LINUX if IS_LINUX else OIDN_URL_WINDOWS
-        oidn_archive = download_file(oidn_url, CACHE_DIR / Path(oidn_url).name)
-        extract_archive(oidn_archive, oidn_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/oidn")
+    oidn_url = OIDN_URL_LINUX if IS_LINUX else OIDN_URL_WINDOWS
+    _ensure_zip_dep("oidn", "include", oidn_url, Path(oidn_url).name, use_generic_archive=True)
+    _ensure_zip_dep("glfw", "CMakeLists.txt", GLFW_URL, "glfw-3.4.zip")
+    _ensure_zip_dep("imgui", "imgui.h", IMGUI_URL, "imgui-1.91.8.zip")
 
-    # 3. GLFW 3.4
-    glfw_dir = THIRD_PARTY / "glfw"
-    if not (glfw_dir / "CMakeLists.txt").exists():
-        glfw_zip = download_file(GLFW_URL, CACHE_DIR / "glfw-3.4.zip")
-        extract_zip(glfw_zip, glfw_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/glfw")
+    single_files = (
+        (STB_IMAGE_URL, THIRD_PARTY / "stb" / "stb_image.h"),
+        (STB_IMAGE_WRITE_URL, THIRD_PARTY / "stb" / "stb_image_write.h"),
+        (MINIZ_H_URL, THIRD_PARTY / "miniz" / "miniz.h"),
+        (MINIZ_C_URL, THIRD_PARTY / "miniz" / "miniz.c"),
+        (TINYOBJ_URL, THIRD_PARTY / "tinyobjloader" / "tiny_obj_loader.h"),
+        (CGLTF_URL, THIRD_PARTY / "cgltf" / "cgltf.h"),
+        (MINIPLY_H_URL, THIRD_PARTY / "miniply" / "miniply.h"),
+        (MINIPLY_CPP_URL, THIRD_PARTY / "miniply" / "miniply.cpp"),
+    )
+    for url, dst in single_files:
+        download_file(url, dst)
 
-    # 4. Dear ImGui v1.91.8
-    imgui_dir = THIRD_PARTY / "imgui"
-    if not (imgui_dir / "imgui.h").exists():
-        imgui_zip = download_file(IMGUI_URL, CACHE_DIR / "imgui-1.91.8.zip")
-        extract_zip(imgui_zip, imgui_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/imgui")
-
-    # 5. stb
-    stb_dir = THIRD_PARTY / "stb"
-    download_file(STB_IMAGE_URL, stb_dir / "stb_image.h")
-    download_file(STB_IMAGE_WRITE_URL, stb_dir / "stb_image_write.h")
-
-    # 6. Standalone miniz
-    miniz_dir = THIRD_PARTY / "miniz"
-    download_file(MINIZ_H_URL, miniz_dir / "miniz.h")
-    download_file(MINIZ_C_URL, miniz_dir / "miniz.c")
-
-    # 7. tinyobjloader, cgltf, miniply
-    download_file(TINYOBJ_URL, THIRD_PARTY / "tinyobjloader" / "tiny_obj_loader.h")
-    download_file(CGLTF_URL, THIRD_PARTY / "cgltf" / "cgltf.h")
-    download_file(MINIPLY_H_URL, THIRD_PARTY / "miniply" / "miniply.h")
-    download_file(MINIPLY_CPP_URL, THIRD_PARTY / "miniply" / "miniply.cpp")
-
-    # 8. Header-only NVIDIA OptiX headers (NVIDIA/optix-dev)
     optix_dir = THIRD_PARTY / "optix"
     if not (optix_dir / "include" / "optix.h").exists():
-        optix_url = resolve_optix_url()
-        optix_zip = download_file(optix_url, CACHE_DIR / "optix-dev.zip")
-        extract_zip(optix_zip, optix_dir, flatten_single_root=True)
+        _ensure_zip_dep("optix", "include/optix.h", resolve_optix_url(), "optix-dev.zip")
     else:
         print("[exists] third_party/optix")
 
-    # 9. libwebp v1.5.0 (decode-only webpdecoder)
-    webp_dir = THIRD_PARTY / "libwebp"
-    if not (webp_dir / "CMakeLists.txt").exists():
-        webp_zip = download_file(LIBWEBP_URL, CACHE_DIR / "libwebp-1.5.0.zip")
-        extract_zip(webp_zip, webp_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/libwebp")
+    _ensure_zip_dep("libwebp", "CMakeLists.txt", LIBWEBP_URL, "libwebp-1.5.0.zip")
+    _ensure_zip_dep(
+        "basisu",
+        "transcoder/basisu_transcoder.cpp",
+        BASISU_URL,
+        "basis_universal-v2_0_2.zip",
+        fallback=("basis_universal tag", BASISU_FALLBACK_URL, "basis_universal.zip"),
+    )
+    _ensure_zip_dep(
+        "pugixml",
+        "src/pugixml.cpp",
+        PUGIXML_URL,
+        "pugixml-v1.16.zip",
+        fallback=("pugixml v1.16", PUGIXML_FALLBACK_URL, "pugixml-v1.15.zip"),
+    )
+    _ensure_zip_dep(
+        "meshoptimizer",
+        "src/vertexcodec.cpp",
+        MESHOPT_URL,
+        "meshoptimizer-v1.3.zip",
+        fallback=("meshoptimizer v1.3", MESHOPT_FALLBACK_URL, "meshoptimizer-v0.22.zip"),
+    )
+    _ensure_zip_dep(
+        "draco",
+        "CMakeLists.txt",
+        DRACO_URL,
+        "draco-1.5.9.zip",
+        fallback=("draco 1.5.9", DRACO_FALLBACK_URL, "draco-1.5.7.zip"),
+    )
+    _ensure_zip_dep(
+        "lightusd",
+        "CMakeLists.txt",
+        LIGHTUSD_URL,
+        "lightusd-v1.0.0.zip",
+        fallback=("LightUSD v1.0.0", LIGHTUSD_FALLBACK_URL, "lightusd-release.zip"),
+    )
+    _ensure_zip_dep(
+        "ufbx",
+        "ufbx.c",
+        UFBX_URL,
+        "ufbx-v0.23.1.zip",
+        fallback=("ufbx v0.23.1", UFBX_FALLBACK_URL, "ufbx-master.zip"),
+    )
+    _ensure_zip_dep("imath", "CMakeLists.txt", IMATH_URL, "Imath-v3.1.12.zip")
+    _ensure_zip_dep("libdeflate", "libdeflate.h", LIBDEFLATE_URL, "libdeflate-v1.18.zip")
+    _ensure_zip_dep("openexr", "CMakeLists.txt", OPENEXR_URL, "openexr-v3.3.3.zip")
 
-    # 10. basis_universal transcoder + zstd (KTX2 / BasisLZ / UASTC / Zstd)
-    basisu_dir = THIRD_PARTY / "basisu"
-    if not (basisu_dir / "transcoder" / "basisu_transcoder.cpp").exists():
-        try:
-            basisu_zip = download_file(BASISU_URL, CACHE_DIR / "basis_universal-v2_0_2.zip")
-        except Exception as exc:
-            print(f"[warn] basis_universal tag download failed ({exc}); using fallback")
-            basisu_zip = download_file(BASISU_FALLBACK_URL, CACHE_DIR / "basis_universal.zip")
-        extract_zip(basisu_zip, basisu_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/basisu")
+    ocio_src_dir = _ensure_zip_dep("ocio_src", "CMakeLists.txt", OCIO_URL, "OpenColorIO-v2.4.2.zip")
+    _build_ocio_if_needed(ocio_src_dir)
 
-    pugixml_dir = THIRD_PARTY / "pugixml"
-    if not (pugixml_dir / "src" / "pugixml.cpp").exists():
-        try:
-            pugixml_zip = download_file(PUGIXML_URL, CACHE_DIR / "pugixml-v1.16.zip")
-        except Exception as exc:
-            print(f"[warn] pugixml v1.16 download failed ({exc}); using fallback")
-            pugixml_zip = download_file(PUGIXML_FALLBACK_URL, CACHE_DIR / "pugixml-v1.15.zip")
-        extract_zip(pugixml_zip, pugixml_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/pugixml")
-
-    meshopt_dir = THIRD_PARTY / "meshoptimizer"
-    if not (meshopt_dir / "src" / "vertexcodec.cpp").exists():
-        try:
-            meshopt_zip = download_file(MESHOPT_URL, CACHE_DIR / "meshoptimizer-v1.3.zip")
-        except Exception as exc:
-            print(f"[warn] meshoptimizer v1.3 download failed ({exc}); using fallback")
-            meshopt_zip = download_file(MESHOPT_FALLBACK_URL, CACHE_DIR / "meshoptimizer-v0.22.zip")
-        extract_zip(meshopt_zip, meshopt_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/meshoptimizer")
-
-    draco_dir = THIRD_PARTY / "draco"
-    if not (draco_dir / "CMakeLists.txt").exists():
-        try:
-            draco_zip = download_file(DRACO_URL, CACHE_DIR / "draco-1.5.9.zip")
-        except Exception as exc:
-            print(f"[warn] draco 1.5.9 download failed ({exc}); using fallback")
-            draco_zip = download_file(DRACO_FALLBACK_URL, CACHE_DIR / "draco-1.5.7.zip")
-        extract_zip(draco_zip, draco_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/draco")
-
-    lightusd_dir = THIRD_PARTY / "lightusd"
-    if not (lightusd_dir / "CMakeLists.txt").exists():
-        try:
-            lightusd_zip = download_file(LIGHTUSD_URL, CACHE_DIR / "lightusd-v1.0.0.zip")
-        except Exception as exc:
-            print(f"[warn] LightUSD v1.0.0 download failed ({exc}); using fallback")
-            lightusd_zip = download_file(LIGHTUSD_FALLBACK_URL, CACHE_DIR / "lightusd-release.zip")
-        extract_zip(lightusd_zip, lightusd_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/lightusd")
-
-    ufbx_dir = THIRD_PARTY / "ufbx"
-    if not (ufbx_dir / "ufbx.c").exists():
-        try:
-            ufbx_zip = download_file(UFBX_URL, CACHE_DIR / "ufbx-v0.23.1.zip")
-        except Exception as exc:
-            print(f"[warn] ufbx v0.23.1 download failed ({exc}); using fallback")
-            ufbx_zip = download_file(UFBX_FALLBACK_URL, CACHE_DIR / "ufbx-master.zip")
-        extract_zip(ufbx_zip, ufbx_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/ufbx")
-
-    imath_dir = THIRD_PARTY / "imath"
-    if not (imath_dir / "CMakeLists.txt").exists():
-        imath_zip = download_file(IMATH_URL, CACHE_DIR / "Imath-v3.1.12.zip")
-        extract_zip(imath_zip, imath_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/imath")
-
-    libdeflate_dir = THIRD_PARTY / "libdeflate"
-    if not (libdeflate_dir / "libdeflate.h").exists():
-        deflate_zip = download_file(LIBDEFLATE_URL, CACHE_DIR / "libdeflate-v1.18.zip")
-        extract_zip(deflate_zip, libdeflate_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/libdeflate")
-
-    openexr_dir = THIRD_PARTY / "openexr"
-    if not (openexr_dir / "CMakeLists.txt").exists():
-        openexr_zip = download_file(OPENEXR_URL, CACHE_DIR / "openexr-v3.3.3.zip")
-        extract_zip(openexr_zip, openexr_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/openexr")
-
-    ocio_src_dir = THIRD_PARTY / "ocio_src"
-    if not (ocio_src_dir / "CMakeLists.txt").exists():
-        ocio_zip = download_file(OCIO_URL, CACHE_DIR / "OpenColorIO-v2.4.2.zip")
-        extract_zip(ocio_zip, ocio_src_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/ocio_src")
-
-    ocio_install_dir = THIRD_PARTY / "ocio"
-    if not (ocio_install_dir / "include" / "OpenColorIO" / "OpenColorIO.h").exists():
-        ocio_build_dir = THIRD_PARTY / "_build_ocio"
-        if ocio_build_dir.exists():
-            shutil.rmtree(ocio_build_dir, ignore_errors=True)
-        cmake_configure = [
-            "cmake",
-            "-G",
-            "Ninja",
-            "-S",
-            str(ocio_src_dir),
-            "-B",
-            str(ocio_build_dir),
-            "-DCMAKE_BUILD_TYPE=Release",
-            "-DCMAKE_POLICY_VERSION_MINIMUM=3.5",
-            f"-DCMAKE_INSTALL_PREFIX={ocio_install_dir}",
-            "-DBUILD_SHARED_LIBS=ON",
-            "-DOCIO_INSTALL_EXT_PACKAGES=ALL",
-            "-DOCIO_BUILD_APPS=OFF",
-            "-DOCIO_BUILD_TESTS=OFF",
-            "-DOCIO_BUILD_GPU_TESTS=OFF",
-            "-DOCIO_BUILD_PYTHON=OFF",
-            "-DOCIO_BUILD_DOCS=OFF",
-            "-DOCIO_BUILD_JAVA=OFF",
-            "-DOCIO_WARNING_AS_ERROR=OFF",
-        ]
-        cmake_build = ["cmake", "--build", str(ocio_build_dir), "--target", "install"]
-        print("[build] Building OpenColorIO v2.4.2 into third_party/ocio ...")
-        ocio_env = os.environ.copy()
-        ocio_env["CMAKE_POLICY_VERSION_MINIMUM"] = "3.5"
-        vcvars = find_vcvars64()
-        if os.name == "nt" and vcvars is not None:
-            cmd = (
-                f'call "{vcvars}" > nul && '
-                f"{subprocess.list2cmdline(cmake_configure)} && "
-                f"{subprocess.list2cmdline(cmake_build)}"
-            )
-            subprocess.run(cmd, shell=True, check=True, env=ocio_env)
-        else:
-            subprocess.run(cmake_configure, check=True, env=ocio_env)
-            subprocess.run(cmake_build, check=True, env=ocio_env)
-        shutil.rmtree(ocio_build_dir, ignore_errors=True)
-    else:
-        print("[exists] third_party/ocio")
-
-    cblosc_dir = THIRD_PARTY / "c-blosc"
-    if not (cblosc_dir / "CMakeLists.txt").exists():
-        cblosc_zip = download_file(
-            CBLOSC_URL,
-            CACHE_DIR / f"c-blosc-{CBLOSC_VERSION}.zip",
-            expected_sha256=CBLOSC_SHA256,
-        )
-        extract_zip(cblosc_zip, cblosc_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/c-blosc")
-
-    nanovdb_dir = THIRD_PARTY / "nanovdb"
-    if not (nanovdb_dir / "nanovdb" / "NanoVDB.h").exists():
-        openvdb_zip = download_file(
-            OPENVDB_URL,
-            CACHE_DIR / f"openvdb-{OPENVDB_VERSION}.zip",
-            expected_sha256=OPENVDB_SHA256,
-        )
-        root_name = f"openvdb-{OPENVDB_VERSION.lstrip('v')}"
-        extract_zip_subtree(
-            openvdb_zip,
-            src_prefix=f"{root_name}/nanovdb/nanovdb/",
-            target_dir=nanovdb_dir,
-            dst_subpath="nanovdb",
-            extra_files=((f"{root_name}/LICENSE", "LICENSE"),),
-        )
-    else:
-        print("[exists] third_party/nanovdb")
-
-    libtiff_dir = THIRD_PARTY / "libtiff"
-    if not (libtiff_dir / "CMakeLists.txt").exists():
-        libtiff_zip = download_file(
-            LIBTIFF_URL,
-            CACHE_DIR / f"tiff-{LIBTIFF_VERSION}.zip",
-            expected_sha256=LIBTIFF_SHA256,
-        )
-        extract_zip(libtiff_zip, libtiff_dir, flatten_single_root=True)
-    else:
-        print("[exists] third_party/libtiff")
+    _ensure_zip_dep(
+        "c-blosc",
+        "CMakeLists.txt",
+        CBLOSC_URL,
+        f"c-blosc-{CBLOSC_VERSION}.zip",
+        expected_sha256=CBLOSC_SHA256,
+    )
+    _ensure_nanovdb()
+    _ensure_zip_dep(
+        "libtiff",
+        "CMakeLists.txt",
+        LIBTIFF_URL,
+        f"tiff-{LIBTIFF_VERSION}.zip",
+        expected_sha256=LIBTIFF_SHA256,
+    )
 
     print("All dependencies ready.")
     return 0
