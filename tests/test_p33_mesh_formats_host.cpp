@@ -30,11 +30,7 @@ using namespace pbrt;
 namespace fs = std::filesystem;
 
 fs::path GetTempTestRoot(const char* suffix) {
-#ifdef PBRT_SOURCE_DIR
-    return fs::path(PBRT_SOURCE_DIR) / "build" / (std::string("p33_test_mesh_") + suffix);
-#else
-    return fs::path("build") / (std::string("p33_test_mesh_") + suffix);
-#endif
+    return fs::path(TestSourceDir()) / "build" / (std::string("p33_test_mesh_") + suffix);
 }
 
 struct Rgba8 {

@@ -21,6 +21,8 @@
 
 namespace pbrt_tests {
 
+const std::string& TestSourceDir();
+
 struct TempFileGuard {
     std::string path;
     explicit TempFileGuard(std::string p) : path(std::move(p)) {}

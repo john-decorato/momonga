@@ -624,7 +624,7 @@ bool VerifyMaterialsAndNormalMapsParity(const std::filesystem::path& rootDir) {
 
 bool RunAllP33PbrtTests() {
     const std::filesystem::path rootDir =
-        std::filesystem::path(PBRT_SOURCE_DIR) / "build" / "p33_test_pbrt_tmp";
+        std::filesystem::path(TestSourceDir()) / "build" / "p33_test_pbrt_tmp";
     TempDirGuard dirGuard(rootDir);
 
     if (!VerifyLightsParity(rootDir / "t1_lights")) return false;

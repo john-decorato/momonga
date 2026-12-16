@@ -1434,8 +1434,7 @@ bool TestP22Slice2HairBsdfOracle() {
     // (h) PBRT loader hair material parsing (sigma_a, color, eumelanin/pheo)
     // -----------------------------------------------------------------------
     {
-        const std::string pbrtPath =
-            std::string(PBRT_SOURCE_DIR) + "/build/test_p22_slice2_hair_loader.pbrt";
+        const std::string pbrtPath = TestSourceDir() + "/build/test_p22_slice2_hair_loader.pbrt";
         TempFileGuard guard(pbrtPath);
         {
             std::ofstream pf(pbrtPath);
@@ -1876,8 +1875,7 @@ bool TestP22Slice3LayeredBsdfOracle() {
     // (f) PBRT coateddiffuse / coatedconductor & MaterialX layer loader tests
     // -----------------------------------------------------------------------
     {
-        const std::string pbrtPath =
-            std::string(PBRT_SOURCE_DIR) + "/build/test_p22_slice3_layered.pbrt";
+        const std::string pbrtPath = TestSourceDir() + "/build/test_p22_slice3_layered.pbrt";
         TempFileGuard pbrtGuard(pbrtPath);
         {
             std::ofstream pf(pbrtPath);
@@ -2198,8 +2196,7 @@ bool TestP22Slice4SssOracle() {
     // (d) PBRT & MaterialX subsurface loader assertions
     // -----------------------------------------------------------------------
     {
-        const std::string pbrtPath =
-            std::string(PBRT_SOURCE_DIR) + "/build/test_p22_slice4_sss.pbrt";
+        const std::string pbrtPath = TestSourceDir() + "/build/test_p22_slice4_sss.pbrt";
         TempFileGuard pbrtGuard(pbrtPath);
         {
             std::ofstream pf(pbrtPath);

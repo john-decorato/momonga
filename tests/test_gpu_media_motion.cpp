@@ -84,8 +84,8 @@ bool TestP24SparseVolumeTransformsAndInstancing() {
     }
 
     // Round-trip through BOTH real .vdb and real .nvdb on disk
-    std::string vdbPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_gpu.vdb";
-    std::string nvdbPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_gpu.nvdb";
+    std::string vdbPath = TestSourceDir() + "/build/test_p24_gpu.vdb";
+    std::string nvdbPath = TestSourceDir() + "/build/test_p24_gpu.nvdb";
     TempFileGuard vdbGuard(vdbPath);
     TempFileGuard nvdbGuard(nvdbPath);
     TEST_ASSERT(SaveVdbFile(vdbPath, src, true), "SaveVdbFile failed in GPU test");

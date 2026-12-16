@@ -6,6 +6,8 @@ endif()
 
 project(momonga LANGUAGES C CXX CUDA)
 
+set(CMAKE_OPTIMIZE_DEPENDENCIES ON)
+
 option(MOMONGA_USE_SCCACHE "Use sccache compiler launcher when available" ON)
 if(MOMONGA_USE_SCCACHE)
     find_program(MOMONGA_SCCACHE_EXE NAMES sccache
@@ -189,10 +191,7 @@ function(pbrt_import_prebuilt_shared target_name)
 endfunction()
 
 function(pbrt_configure_target target_name)
-    cmake_parse_arguments(ARG "CUDA;CRT_NO_WARNINGS;PBRT_SOURCE_DIR" "" "" ${ARGN})
-    if(ARG_PBRT_SOURCE_DIR)
-        target_compile_definitions(${target_name} PRIVATE PBRT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-    endif()
+    cmake_parse_arguments(ARG "CUDA;CRT_NO_WARNINGS" "" "" ${ARGN})
     if(WIN32)
         set(_win_defs NOMINMAX WIN32_LEAN_AND_MEAN)
         if(ARG_CRT_NO_WARNINGS)
@@ -512,7 +511,23 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
     set(PBRT_OPTIX_AVAILABLE ON)
     set(OPTIX_IR_FILE "${CMAKE_BINARY_DIR}/optix_programs.ptx")
     set(OPTIX_EMBED_HEADER "${CMAKE_BINARY_DIR}/generated/optix_programs_embedded.hpp")
+    set(OPTIX_EMBED_SOURCE "${CMAKE_BINARY_DIR}/generated/optix_programs_embedded.cpp")
     set(OPTIX_PROGRAM_SRC "${CMAKE_SOURCE_DIR}/src/accel/optix_programs.cu")
+
+    set(_optix_hdr_content
+        "#pragma once\n\n#include <cstddef>\n\nnamespace pbrt {\n\nextern const unsigned char kOptixProgramsIR[];\nextern const std::size_t kOptixProgramsIRSize;\n\n} // namespace pbrt\n"
+    )
+    set(_optix_hdr_needs_write ON)
+    if(EXISTS "${OPTIX_EMBED_HEADER}")
+        file(READ "${OPTIX_EMBED_HEADER}" _existing_optix_hdr)
+        if("${_existing_optix_hdr}" STREQUAL "${_optix_hdr_content}")
+            set(_optix_hdr_needs_write OFF)
+        endif()
+    endif()
+    if(_optix_hdr_needs_write)
+        file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/generated")
+        file(WRITE "${OPTIX_EMBED_HEADER}" "${_optix_hdr_content}")
+    endif()
 
     if(PBRT_OPTIX_PTX_ARCH)
         set(_optix_ptx_arch "${PBRT_OPTIX_PTX_ARCH}")
@@ -621,23 +636,27 @@ if(EXISTS "${THIRD_PARTY_DIR}/optix/include/optix.h")
         VERBATIM
     )
     add_custom_command(
-        OUTPUT "${OPTIX_EMBED_HEADER}"
+        OUTPUT "${OPTIX_EMBED_SOURCE}"
         COMMAND "${MOMONGA_PYTHON_EXE}"
             "${CMAKE_SOURCE_DIR}/scripts/embed_binary.py"
             "${OPTIX_IR_FILE}"
-            "${OPTIX_EMBED_HEADER}"
+            "${OPTIX_EMBED_SOURCE}"
             --symbol kOptixProgramsIR
             --ptx-max-version 8.5
+            --ptx-strip-prefix "${CMAKE_SOURCE_DIR}"
+            --ptx-strip-prefix "${CMAKE_BINARY_DIR}"
+            --cpp-source
         DEPENDS
             "${OPTIX_IR_FILE}"
             "${CMAKE_SOURCE_DIR}/scripts/embed_binary.py"
-        COMMENT "Embedding OptiX PTX into C++ header"
+        COMMENT "Embedding OptiX PTX into C++ source"
         VERBATIM
     )
+    add_library(pbrt_optix_ir STATIC "${OPTIX_EMBED_SOURCE}")
+    pbrt_configure_target(pbrt_optix_ir)
     list(APPEND PBRT_CORE_SOURCES
         src/accel/optix_backend.cpp
         src/denoise/optix_denoiser.cpp
-        "${OPTIX_EMBED_HEADER}"
     )
 elseif(PBRT_REQUIRE_OPTIX)
     message(FATAL_ERROR "OptiX SDK headers missing at ${THIRD_PARTY_DIR}/optix/include/optix.h (set -DPBRT_REQUIRE_OPTIX=OFF only on non-OptiX hosts)")
@@ -661,7 +680,7 @@ if(PBRT_OPTIX_AVAILABLE)
     target_compile_definitions(pbrt_core PUBLIC PBRT_HAS_OPTIX=1)
     target_include_directories(pbrt_core SYSTEM PUBLIC "${THIRD_PARTY_DIR}/optix/include")
     target_include_directories(pbrt_core PRIVATE "${CMAKE_BINARY_DIR}/generated")
-    target_link_libraries(pbrt_core PUBLIC CUDA::cuda_driver)
+    target_link_libraries(pbrt_core PUBLIC CUDA::cuda_driver PRIVATE pbrt_optix_ir)
 endif()
 
 pbrt_configure_target(pbrt_core CUDA CRT_NO_WARNINGS)
@@ -678,6 +697,13 @@ pbrt_configure_target(momonga)
 # ---------------------------------------------------------------------------
 # Test Executables (Fast Host C++ Target + Complete CUDA/GPU Suite)
 # ---------------------------------------------------------------------------
+add_library(test_source_dir_lib STATIC
+    tests/test_source_dir.cpp
+)
+target_include_directories(test_source_dir_lib PUBLIC "${CMAKE_SOURCE_DIR}/tests")
+target_compile_definitions(test_source_dir_lib PRIVATE PBRT_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+pbrt_configure_target(test_source_dir_lib)
+
 add_library(test_host_lib STATIC
     tests/test_bsdf_host.cpp
     tests/test_closure_host.cpp
@@ -698,14 +724,14 @@ add_library(test_host_lib STATIC
     tests/test_p43_cli_viewport_host.cpp
 )
 target_include_directories(test_host_lib PUBLIC "${CMAKE_SOURCE_DIR}/tests")
-target_link_libraries(test_host_lib PUBLIC pbrt_host)
-pbrt_configure_target(test_host_lib PBRT_SOURCE_DIR)
+target_link_libraries(test_host_lib PUBLIC pbrt_host test_source_dir_lib)
+pbrt_configure_target(test_host_lib)
 
 add_executable(test_host
     tests/test_host_main.cpp
 )
 target_link_libraries(test_host PRIVATE test_host_lib pbrt_host)
-pbrt_configure_target(test_host PBRT_SOURCE_DIR)
+pbrt_configure_target(test_host)
 
 add_executable(test_core
     tests/test_kernels.cu
@@ -726,8 +752,8 @@ add_executable(test_core
     tests/test_core_main.cpp
 )
 target_include_directories(test_core PRIVATE "${CMAKE_SOURCE_DIR}/tests")
-target_link_libraries(test_core PRIVATE pbrt_core)
-pbrt_configure_target(test_core CUDA PBRT_SOURCE_DIR)
+target_link_libraries(test_core PRIVATE pbrt_core test_source_dir_lib)
+pbrt_configure_target(test_core CUDA)
 
 if(WIN32)
     file(GLOB EMBREE_DLLS "${THIRD_PARTY_DIR}/embree/bin/*.dll")

@@ -35,7 +35,7 @@ namespace {
 using namespace pbrt;
 
 std::filesystem::path GltfTempDir(const char* name) {
-    return std::filesystem::path(PBRT_SOURCE_DIR) / "build" / name;
+    return std::filesystem::path(TestSourceDir()) / "build" / name;
 }
 
 std::string EncodeBase64(const uint8_t* data, size_t size) {

@@ -1155,7 +1155,7 @@ bool TestP12OptixHardwareCurvesAndSpheresParity() {
 }
 
 bool TestP12BvhCacheTwoLevelRefitAndFingerprint() {
-    std::string cachePath = std::string(PBRT_SOURCE_DIR) + "/build/test_p12_tlas_refit.bvhcache";
+    std::string cachePath = TestSourceDir() + "/build/test_p12_tlas_refit.bvhcache";
     TempFileGuard cacheGuard(cachePath);
 
     SceneData sc;
@@ -1246,8 +1246,7 @@ bool TestP12BvhCacheTwoLevelRefitAndFingerprint() {
 
     // Flat BVH cache round-trip + stale fingerprint rejection (merged from TestBVHCacheRoundTrip)
     {
-        std::string flatCachePath =
-            std::string(PBRT_SOURCE_DIR) + "/build/test_p12_flat_roundtrip.bvhcache";
+        std::string flatCachePath = TestSourceDir() + "/build/test_p12_flat_roundtrip.bvhcache";
         TempFileGuard flatGuard(flatCachePath);
         SceneResource flatBuild;
         flatBuild.Build(base, 0u, flatCachePath, RayTraceBackend::kCWBVH8);

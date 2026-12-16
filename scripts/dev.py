@@ -340,6 +340,7 @@ def _run_build_step(
             p.parent.mkdir(parents=True, exist_ok=True)
             p.unlink(missing_ok=True)
     print(f"=== {step.label} ===")
+    _toolchain.ensure_sccache_basedirs(cwd)
     t0 = time.perf_counter()
     rc, stdout, stderr, watchdog_err = _toolchain.run_build_with_ptxas_watchdog(
         step.shell_cmd,

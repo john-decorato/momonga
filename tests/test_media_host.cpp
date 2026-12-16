@@ -101,7 +101,7 @@ bool TestP24VolumeFormatsAndSparseBricks() {
     TEST_ASSERT(src.HasNonIdentityTransform(), "Expected rotated volume to report non-identity");
 
     // 2. Real OpenVDB (.vdb) ZLIB compressed multi-grid + affine transform round-trip
-    std::string vdbPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_roundtrip.vdb";
+    std::string vdbPath = TestSourceDir() + "/build/test_p24_roundtrip.vdb";
     TempFileGuard vdbGuard(vdbPath);
     TEST_ASSERT(SaveVdbFile(vdbPath, src, true), "SaveVdbFile failed");
     HostVolumeGrid vdbLoaded;
@@ -130,8 +130,8 @@ bool TestP24VolumeFormatsAndSparseBricks() {
     // 3. Standard sparse NanoVDB (.nvdb) raw NanoVDB0 AND compressed NanoVDB1 round-trip
     for (int mode = 0; mode < 2; ++mode) {
         const bool zip = (mode == 1);
-        std::string nvdbPath = std::string(PBRT_SOURCE_DIR) +
-                               (zip ? "/build/test_p24_zip.nvdb" : "/build/test_p24_raw.nvdb");
+        std::string nvdbPath =
+            TestSourceDir() + (zip ? "/build/test_p24_zip.nvdb" : "/build/test_p24_raw.nvdb");
         TempFileGuard nvdbGuard(nvdbPath);
         TEST_ASSERT(SaveNanoVdbFile(nvdbPath, src, zip), "SaveNanoVdbFile failed");
         HostVolumeGrid nvdbLoaded;
@@ -160,8 +160,8 @@ bool TestP24VolumeFormatsAndSparseBricks() {
 
     // 3b. Upstream NanoVDB ReadAccessor ABI check + Blosc-compressed .nvdb (LZ4 + BloscLZ)
     {
-        std::string rawPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_abi_raw.nvdb";
-        std::string bloscPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_blosc.nvdb";
+        std::string rawPath = TestSourceDir() + "/build/test_p24_abi_raw.nvdb";
+        std::string bloscPath = TestSourceDir() + "/build/test_p24_blosc.nvdb";
         TempFileGuard rawGuard(rawPath);
         TempFileGuard bloscGuard(bloscPath);
         TEST_ASSERT(SaveNanoVdbFile(rawPath, src, false), "SaveNanoVdbFile raw for Blosc failed");
@@ -296,7 +296,7 @@ bool TestP24VolumeFormatsAndSparseBricks() {
         for (size_t i = 0u; i < 512u; ++i) {
             smallVol.density[i] = 0.1f + 0.002f * static_cast<float>(i);
         }
-        std::string vdbBloscPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_blosc.vdb";
+        std::string vdbBloscPath = TestSourceDir() + "/build/test_p24_blosc.vdb";
         TempFileGuard vdbBloscGuard(vdbBloscPath);
         TEST_ASSERT(SaveVdbFile(vdbBloscPath, smallVol, false),
                     "SaveVdbFile uncompressed for Blosc test failed");
@@ -424,7 +424,7 @@ bool TestP24VolumeFormatsAndSparseBricks() {
                 }
             }
             for (int32_t enc : {1, 2}) {
-                std::string volPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_ch" +
+                std::string volPath = TestSourceDir() + "/build/test_p24_ch" +
                                       std::to_string(chMode) + "_e" + std::to_string(enc) + ".vol";
                 TempFileGuard volGuard(volPath);
                 TEST_ASSERT(SaveVolFile(volPath, g, enc), "SaveVolFile multi-channel failed");
@@ -491,7 +491,7 @@ bool TestP24VolumeFormatsAndSparseBricks() {
 
     // 6. PBRT MakeNamedMedium (nanovdb/heterogeneous) + USD Volume/OpenVDBAsset loader tests
     {
-        std::string pbrtPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_med.pbrt";
+        std::string pbrtPath = TestSourceDir() + "/build/test_p24_med.pbrt";
         TempFileGuard pbrtGuard(pbrtPath);
         {
             std::ofstream ofs(pbrtPath);
@@ -523,7 +523,7 @@ bool TestP24VolumeFormatsAndSparseBricks() {
             "  }\n"
             "}\n";
         SceneData usdScene;
-        std::string buildDir = std::string(PBRT_SOURCE_DIR) + "/build";
+        std::string buildDir = TestSourceDir() + "/build";
         TEST_ASSERT(LoadUsdFromString(usdVol, buildDir, &usdScene),
                     "LoadUsdFromString volume-only failed");
         TEST_ASSERT(usdScene.media.size() == 1u && usdScene.volumes.size() == 1u &&
@@ -832,7 +832,7 @@ bool TestP24MediumStackAndInterfaceHost() {
 
     // 7. PBRT MakeNamedMedium + global/per-shape MediumInterface + Material "interface" parsing
     {
-        std::string pbrtPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_iface.pbrt";
+        std::string pbrtPath = TestSourceDir() + "/build/test_p24_iface.pbrt";
         TempFileGuard pbrtGuard(pbrtPath);
         {
             std::ofstream ofs(pbrtPath);
@@ -926,7 +926,7 @@ bool TestP24MediumStackAndInterfaceHost() {
         src.density[0] = 3.5f;
         src.density[1u * 8u + 2u] = 7.25f;
 
-        std::string vdbPath = std::string(PBRT_SOURCE_DIR) + "/build/test_p24_minus_bg.vdb";
+        std::string vdbPath = TestSourceDir() + "/build/test_p24_minus_bg.vdb";
         TempFileGuard vdbGuard(vdbPath);
         TEST_ASSERT(SaveVdbFile(vdbPath, src, false), "SaveVdbFile for metadata=1 test failed");
 
