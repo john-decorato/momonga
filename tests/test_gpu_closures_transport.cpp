@@ -1573,8 +1573,8 @@ void BuildRestirDiAliasingTestScene(SceneData* outSc, CameraParams* outCam) {
     const uint32_t idBaffle = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.05f), 0.0f));
     const uint32_t idEmit = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
 
-    AddQuad(sc, Point3f(-2.0f, 0.0f, 2.0f), Point3f(2.0f, 0.0f, 2.0f), Point3f(2.0f, 0.0f, -2.0f),
-            Point3f(-2.0f, 0.0f, -2.0f), idFloor);
+    AddQuad(sc, Point3f(-3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, -3.0f),
+            Point3f(-3.0f, 0.0f, -3.0f), idFloor);
     AddQuad(sc, Point3f(-4.0f, 1.88f, -4.0f), Point3f(4.0f, 1.88f, -4.0f),
             Point3f(4.0f, 1.88f, 0.40f), Point3f(-4.0f, 1.88f, 0.40f), idBaffle);
 
@@ -1827,6 +1827,89 @@ bool VerifySpectralRestirGiFallbackChromaticity(SpectralGiChromaticMetrics* outM
     return true;
 }
 
+struct RestirDiRisBiasMetrics {
+    float di1RelDiff = 1.0f;
+    float di8RelDiff = 1.0f;
+    float di8Rmse = 1.0f;
+    float di8SpatRelDiff = 1.0f;
+    float di8SpatRmse = 1.0f;
+};
+
+bool VerifyRestirDiRisCandidateUnbiasedness(RestirDiRisBiasMetrics* outM) {
+    constexpr uint32_t kW = 48u;
+    constexpr uint32_t kH = 48u;
+    constexpr uint32_t kSpp = 64u;
+
+    SceneData sc;
+    sc.name = "wave_a4_restir_di_ris_bias";
+    sc.enableSky = false;
+
+    const uint32_t idFloor = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.80f), 0.0f));
+    const uint32_t idBlocker = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.02f), 0.0f));
+    const uint32_t idEmit = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
+
+    AddQuad(sc, Point3f(-3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, 3.0f), Point3f(3.0f, 0.0f, -3.0f),
+            Point3f(-3.0f, 0.0f, -3.0f), idFloor);
+    AddQuad(sc, Point3f(-1.55f, 1.28f, -1.45f), Point3f(-0.15f, 1.28f, -1.45f),
+            Point3f(-0.15f, 1.28f, -0.05f), Point3f(-1.55f, 1.28f, -0.05f), idBlocker);
+    AddQuad(sc, Point3f(-1.05f, 1.40f, -0.95f), Point3f(-0.65f, 1.40f, -0.95f),
+            Point3f(-0.65f, 1.40f, -0.55f), Point3f(-1.05f, 1.40f, -0.55f), idEmit, Vec3f(40.0f));
+    AddQuad(sc, Point3f(1.10f, 2.80f, 0.65f), Point3f(1.50f, 2.80f, 0.65f),
+            Point3f(1.50f, 2.80f, 1.05f), Point3f(1.10f, 2.80f, 1.05f), idEmit, Vec3f(40.0f));
+
+    CameraParams cam{};
+    cam.position = Point3f(0.0f, 0.90f, 1.35f);
+    cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 38.0f;
+
+    SceneResource res;
+    res.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+
+    WavefrontIntegrator integ;
+    integ.Initialize(kW, kH);
+
+    auto makeSet = [&](bool enableDi, uint32_t cands, uint32_t spatK, uint32_t spatPasses) {
+        RenderSettings s = MakeTestRenderSettings(1, false, false);
+        s.enableRestirDI = enableDi;
+        s.restirCandidates = cands;
+        s.restirSpatialSamples = spatK;
+        s.restirSpatialPasses = spatPasses;
+        s.pixelFilter = PixelFilterType::kBox;
+        s.filterRadius = DefaultFilterRadius(PixelFilterType::kBox);
+        return s;
+    };
+
+    float ptLum = 0.0f;
+    float di1Lum = 0.0f;
+    float di8Lum = 0.0f;
+    float di8SpatLum = 0.0f;
+
+    integ.ClearRestirHistory();
+    std::vector<float> ptImg =
+        RenderResourceLinear(integ, res, cam, makeSet(false, 8u, 0u, 0u), kSpp, &ptLum);
+    integ.ClearRestirHistory();
+    std::vector<float> di1Img =
+        RenderResourceLinear(integ, res, cam, makeSet(true, 1u, 0u, 0u), kSpp, &di1Lum);
+    integ.ClearRestirHistory();
+    std::vector<float> di8Img =
+        RenderResourceLinear(integ, res, cam, makeSet(true, 8u, 0u, 0u), kSpp, &di8Lum);
+    integ.ClearRestirHistory();
+    std::vector<float> di8SpatImg =
+        RenderResourceLinear(integ, res, cam, makeSet(true, 8u, 4u, 1u), kSpp, &di8SpatLum);
+
+    TEST_ASSERT(AllFiniteBuffer(ptImg) && AllFiniteBuffer(di1Img) && AllFiniteBuffer(di8Img) &&
+                    AllFiniteBuffer(di8SpatImg) && ptLum > 0.05f,
+                "ReSTIR DI RIS bias oracle render produced non-finite or dark output");
+
+    outM->di1RelDiff = fabsf(di1Lum - ptLum) / fmaxf(1e-4f, ptLum);
+    outM->di8RelDiff = fabsf(di8Lum - ptLum) / fmaxf(1e-4f, ptLum);
+    outM->di8Rmse = ComputeReinhardRmse(di8Img, ptImg);
+    outM->di8SpatRelDiff = fabsf(di8SpatLum - ptLum) / fmaxf(1e-4f, ptLum);
+    outM->di8SpatRmse = ComputeReinhardRmse(di8SpatImg, ptImg);
+    return true;
+}
+
 } // namespace
 
 bool TestWaveA4RestirBugFixesGpuOracle() {
@@ -1862,12 +1945,30 @@ bool TestWaveA4RestirBugFixesGpuOracle() {
                     specGi.redSupRatioDiff < 0.03f && specGi.blueSupRatioDiff < 0.03f,
                 "Spectral ReSTIR GI WriteGiCapFallbackDev chromaticity distortion regression");
 
+    RestirDiRisBiasMetrics risBias{};
+    TEST_ASSERT(VerifyRestirDiRisCandidateUnbiasedness(&risBias),
+                "VerifyRestirDiRisCandidateUnbiasedness failed");
+    if (risBias.di1RelDiff >= 0.03f || risBias.di8RelDiff >= 0.03f || risBias.di8Rmse >= 0.035f ||
+        risBias.di8SpatRelDiff >= 0.035f || risBias.di8SpatRmse >= 0.035f) {
+        std::printf("  [DIAG WaveA4-Bugs DI-RIS] di1Rel=%.4f di8Rel=%.4f di8Rmse=%.4f "
+                    "di8SpatRel=%.4f di8SpatRmse=%.4f\n",
+                    risBias.di1RelDiff, risBias.di8RelDiff, risBias.di8Rmse, risBias.di8SpatRelDiff,
+                    risBias.di8SpatRmse);
+    }
+    TEST_ASSERT(risBias.di1RelDiff < 0.03f && risBias.di8RelDiff < 0.03f &&
+                    risBias.di8Rmse < 0.035f && risBias.di8SpatRelDiff < 0.035f &&
+                    risBias.di8SpatRmse < 0.035f,
+                "ReSTIR DI Sobol RIS candidate selection bias regression");
+
     std::printf("[PASS] TestWaveA4RestirBugFixesGpuOracle "
                 "(diNoSpat[carry1=%.3f carry2=%.3f lit2F0=%.3f rel=%.2f%% rmse=%.4f] "
-                "specGi[redRel=%.2f%% blueRel=%.2f%% redSup=%.4f blueSup=%.4f])\n",
+                "specGi[redRel=%.2f%% blueRel=%.2f%% redSup=%.4f blueSup=%.4f] "
+                "risBias[di1=%.2f%% di8=%.2f%% rmse=%.4f spat=%.2f%% spatRmse=%.4f])\n",
                 noSpat.carryRateCase1, noSpat.carryRateCase2, noSpat.litFracCase2F0,
                 noSpat.staticRelDiff * 100.0f, noSpat.staticRmse, specGi.redDomRel * 100.0f,
-                specGi.blueDomRel * 100.0f, specGi.redSupMaxRatio, specGi.blueSupMaxRatio);
+                specGi.blueDomRel * 100.0f, specGi.redSupMaxRatio, specGi.blueSupMaxRatio,
+                risBias.di1RelDiff * 100.0f, risBias.di8RelDiff * 100.0f, risBias.di8Rmse,
+                risBias.di8SpatRelDiff * 100.0f, risBias.di8SpatRmse);
     return true;
 }
 
