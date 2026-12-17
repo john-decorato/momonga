@@ -195,16 +195,22 @@ struct RestirDiReusePolicy {
                                              const PrimaryGBuffer::View& gb, uint32_t pix,
                                              const Point3f& cP, const Normal3f& cNg, uint32_t nPix,
                                              const ResView&) {
-        if ((gb.valid[nPix] & kGbFlagDiValid) == 0u ||
-            UnpackGbSourceMatId(gb.meta[nPix]) != UnpackGbSourceMatId(gb.meta[pix])) {
+        if ((gb.valid[nPix] & kGbFlagDiValid) == 0u) return false;
+        uint4 cMeta = gb.meta[pix];
+        uint4 nMeta = gb.meta[nPix];
+        if (UnpackGbSourceMatId(nMeta) != UnpackGbSourceMatId(cMeta)) return false;
+        float minRough = fminf(UnpackGbEffRough(cMeta), UnpackGbEffRough(nMeta));
+        float minDot = (minRough < 0.35f) ? 0.96f : 0.9f;
+        uint4 nOf = gb.octFrames[nPix];
+        if (Dot(cNg, UnpackGbNg(nOf)) <= minDot) return false;
+        if (minRough < 0.35f && Dot(UnpackGbNs(gb.octFrames[pix]), UnpackGbNs(nOf)) <= 0.96f) {
             return false;
         }
-        Normal3f nNg = UnpackGbNg(gb.octFrames[nPix]);
         float4 nPe = gb.posErr[nPix];
         Point3f nP(nPe.x, nPe.y, nPe.z);
         float cDist = Length(cP - curCamPos);
         float nDist = Length(nP - curCamPos);
-        return Dot(cNg, nNg) > 0.9f && fabsf(cDist - nDist) < 0.1f * fmaxf(cDist, 0.1f);
+        return fabsf(cDist - nDist) < 0.1f * fmaxf(cDist, 0.1f);
     }
 
     PBRT_D static float EvalShiftedTarget(const DeviceSceneView& scene,
@@ -900,7 +906,6 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
         uint32_t qmcIdx = sampleIdx * cands + c;
         float uPick = SobolSample1D(qmcIdx, QmcRestirDims::kDiInitPick, seed);
         Vec2f u2 = SobolSample2D(qmcIdx, QmcRestirDims::kDiInitUv, seed);
-        float uSel = SobolSample1D(qmcIdx, QmcRestirDims::kDiInitSel, seed);
         uint32_t candLight = 0u;
         float2 candUV = make_float2(0.0f, 0.0f);
         float srcPdf = 0.0f;
@@ -934,6 +939,8 @@ __global__ __launch_bounds__(128, 3) void ReSTIRInitialCandidatesKernel(
             float w = pHat / srcPdf;
             if (w > 0.0f && isfinite(w)) {
                 wSum += w;
+                uint32_t selSeed = HashCombine(seed, c * 0x9E3779B9u + 0x517CC1B7u);
+                float uSel = SobolSample1D(sampleIdx, QmcRestirDims::kDiInitSel, selSeed);
                 if (uSel * wSum < w) {
                     chosenLight = candLight;
                     chosenUV = candUV;
