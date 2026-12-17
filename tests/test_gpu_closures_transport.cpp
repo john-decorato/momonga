@@ -1553,4 +1553,174 @@ bool TestWaveA4RestirClosureGpuOracle() {
     return true;
 }
 
+namespace {
+
+struct RestirDiNoSpatialMetrics {
+    float litFracCase2F0 = 0.0f;
+    float carryRateCase1 = 0.0f;
+    float carryRateCase2 = 0.0f;
+    float staticRelDiff = 1.0f;
+    float staticRmse = 1.0f;
+};
+
+void BuildRestirDiAliasingTestScene(SceneData* outSc, CameraParams* outCam) {
+    SceneData& sc = *outSc;
+    sc = SceneData{};
+    sc.name = "wave_a4_di_no_spatial_aliasing";
+    sc.enableSky = false;
+
+    const uint32_t idFloor = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.80f), 0.0f));
+    const uint32_t idBaffle = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.05f), 0.0f));
+    const uint32_t idEmit = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
+
+    AddQuad(sc, Point3f(-2.0f, 0.0f, 2.0f), Point3f(2.0f, 0.0f, 2.0f), Point3f(2.0f, 0.0f, -2.0f),
+            Point3f(-2.0f, 0.0f, -2.0f), idFloor);
+    AddQuad(sc, Point3f(-4.0f, 1.88f, -4.0f), Point3f(4.0f, 1.88f, -4.0f),
+            Point3f(4.0f, 1.88f, 0.40f), Point3f(-4.0f, 1.88f, 0.40f), idBaffle);
+
+    constexpr float kHw = 0.10f;
+    constexpr float kLightY = 2.00f;
+    constexpr float kOccZ[3] = {-1.20f, -0.70f, -0.20f};
+    for (int iz = 0; iz < 3; ++iz) {
+        for (int ix = 0; ix < 4; ++ix) {
+            const float cx = -0.90f + static_cast<float>(ix) * 0.60f;
+            const float cz = kOccZ[iz];
+            AddQuad(sc, Point3f(cx - kHw, kLightY, cz - kHw), Point3f(cx + kHw, kLightY, cz - kHw),
+                    Point3f(cx + kHw, kLightY, cz + kHw), Point3f(cx - kHw, kLightY, cz + kHw),
+                    idEmit, Vec3f(12.0f));
+        }
+    }
+    for (int ix = 0; ix < 2; ++ix) {
+        const float cx = -0.90f + static_cast<float>(ix) * 0.60f;
+        AddQuad(sc, Point3f(cx - kHw, kLightY, 0.05f - kHw),
+                Point3f(cx + kHw, kLightY, 0.05f - kHw), Point3f(cx + kHw, kLightY, 0.05f + kHw),
+                Point3f(cx - kHw, kLightY, 0.05f + kHw), idEmit, Vec3f(12.0f));
+    }
+    for (int ix = 0; ix < 2; ++ix) {
+        const float cx = -0.30f + static_cast<float>(ix) * 0.60f;
+        AddQuad(sc, Point3f(cx - kHw, kLightY, 1.00f - kHw),
+                Point3f(cx + kHw, kLightY, 1.00f - kHw), Point3f(cx + kHw, kLightY, 1.00f + kHw),
+                Point3f(cx - kHw, kLightY, 1.00f + kHw), idEmit, Vec3f(12.0f));
+    }
+
+    CameraParams cam{};
+    cam.position = Point3f(0.0f, 1.15f, 1.05f);
+    cam.lookAt = Point3f(0.0f, 0.0f, 0.0f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 40.0f;
+    *outCam = cam;
+}
+
+bool VerifyRestirDiNoSpatialBufferAliasing(RestirDiNoSpatialMetrics* outM) {
+    constexpr uint32_t kW = 48u;
+    constexpr uint32_t kH = 48u;
+    constexpr uint32_t kPix = kW * kH;
+    SceneData sc;
+    CameraParams cam{};
+    BuildRestirDiAliasingTestScene(&sc, &cam);
+    SceneResource res;
+    res.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+
+    WavefrontIntegrator integ;
+    integ.Initialize(kW, kH);
+
+    auto measureCarry = [&](const RenderSettings& set, float* outLitFrac, float* outCarry) -> bool {
+        integ.ClearRestirHistory();
+        integ.ResetFilm();
+        integ.RenderSamples(res, cam, set, 1u);
+        integ.ResolveAOVs();
+        std::vector<float> img0 = integ.Film().linearColor.DownloadVector();
+        integ.RenderSamples(res, cam, set, 1u);
+        integ.ResolveAOVs();
+        std::vector<float> img01 = integ.Film().linearColor.DownloadVector();
+        if (!AllFiniteBuffer(img0) || !AllFiniteBuffer(img01)) return false;
+
+        uint32_t litF0 = 0u;
+        uint32_t carriedF1 = 0u;
+        for (uint32_t p = 0u; p < kPix; ++p) {
+            const Vec3f c0(img0[p * 3u + 0u], img0[p * 3u + 1u], img0[p * 3u + 2u]);
+            const Vec3f c01(img01[p * 3u + 0u], img01[p * 3u + 1u], img01[p * 3u + 2u]);
+            const Vec3f c1 = c01 * 2.0f - c0;
+            if (Luminance(c0) > 0.05f) {
+                ++litF0;
+                if (Luminance(c1) > 0.01f) ++carriedF1;
+            }
+        }
+        *outLitFrac = static_cast<float>(litF0) / static_cast<float>(kPix);
+        *outCarry =
+            (litF0 > 0u) ? (static_cast<float>(carriedF1) / static_cast<float>(litF0)) : 0.0f;
+        TEST_ASSERT(litF0 >= 100u,
+                    "ReSTIR DI no-spatial aliasing test produced too few lit pixels");
+        return true;
+    };
+
+    RenderSettings case1Set = MakeTestRenderSettings(1, false, false);
+    case1Set.pixelFilter = PixelFilterType::kBox;
+    case1Set.filterRadius = DefaultFilterRadius(PixelFilterType::kBox);
+    case1Set.enableRestirDI = true;
+    case1Set.restirCandidates = 1u;
+    case1Set.restirSpatialSamples = 0u;
+    case1Set.restirSpatialPasses = 1u;
+
+    RenderSettings case2Set = case1Set;
+    case2Set.restirSpatialSamples = 3u;
+    case2Set.restirSpatialPasses = 0u;
+
+    float litFrac1 = 0.0f;
+    if (!measureCarry(case1Set, &litFrac1, &outM->carryRateCase1)) return false;
+    if (!measureCarry(case2Set, &outM->litFracCase2F0, &outM->carryRateCase2)) return false;
+
+    integ.ClearRestirHistory();
+    integ.ResetFilm();
+    for (uint32_t f = 0u; f < 6u; ++f) {
+        CameraParams movedCam = cam;
+        movedCam.position.x += static_cast<float>(f) * 0.04f;
+        movedCam.lookAt.x += static_cast<float>(f) * 0.04f;
+        integ.ResetFilmAsync();
+        integ.RenderSamples(res, movedCam, case1Set, 1u);
+        integ.ResolveAOVs();
+        std::vector<float> mv = integ.Film().linearColor.DownloadVector();
+        TEST_ASSERT(AllFiniteBuffer(mv), "Moving camera ReSTIR DI zero-spatial produced NaN/Inf");
+    }
+
+    RenderSettings ptSet = MakeTestRenderSettings(1, false, false);
+    float ptLum = 0.0f;
+    float diLum = 0.0f;
+    integ.ClearRestirHistory();
+    std::vector<float> ptImg = RenderResourceLinear(integ, res, cam, ptSet, 48u, &ptLum);
+    integ.ClearRestirHistory();
+    std::vector<float> diImg = RenderResourceLinear(integ, res, cam, case1Set, 48u, &diLum);
+    TEST_ASSERT(!ptImg.empty() && !diImg.empty() && ptLum > 0.02f,
+                "Static ReSTIR DI zero-spatial render failed");
+    outM->staticRelDiff = fabsf(diLum - ptLum) / fmaxf(1e-4f, ptLum);
+    outM->staticRmse = ComputeReinhardRmse(diImg, ptImg);
+    return true;
+}
+
+} // namespace
+
+bool TestWaveA4RestirBugFixesGpuOracle() {
+    RestirDiNoSpatialMetrics noSpat{};
+    TEST_ASSERT(VerifyRestirDiNoSpatialBufferAliasing(&noSpat),
+                "VerifyRestirDiNoSpatialBufferAliasing failed");
+    if (noSpat.carryRateCase1 < 0.85f || noSpat.carryRateCase2 < 0.85f ||
+        noSpat.litFracCase2F0 >= 0.25f || noSpat.staticRelDiff >= 0.04f ||
+        noSpat.staticRmse >= 0.04f) {
+        std::printf("  [DIAG WaveA4-Bugs DI-noSpat] carry1=%.4f carry2=%.4f lit2F0=%.4f "
+                    "staticRel=%.4f staticRmse=%.4f\n",
+                    noSpat.carryRateCase1, noSpat.carryRateCase2, noSpat.litFracCase2F0,
+                    noSpat.staticRelDiff, noSpat.staticRmse);
+    }
+    TEST_ASSERT(noSpat.carryRateCase1 >= 0.85f && noSpat.carryRateCase2 >= 0.85f &&
+                    noSpat.litFracCase2F0 < 0.25f && noSpat.staticRelDiff < 0.04f &&
+                    noSpat.staticRmse < 0.04f,
+                "ReSTIR DI no-spatial reservoir aliasing or spatialPasses == 0 regression");
+
+    std::printf("[PASS] TestWaveA4RestirBugFixesGpuOracle "
+                "(diNoSpat[carry1=%.3f carry2=%.3f lit2F0=%.3f rel=%.2f%% rmse=%.4f])\n",
+                noSpat.carryRateCase1, noSpat.carryRateCase2, noSpat.litFracCase2F0,
+                noSpat.staticRelDiff * 100.0f, noSpat.staticRmse);
+    return true;
+}
+
 } // namespace pbrt_tests
