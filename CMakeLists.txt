@@ -397,6 +397,7 @@ set(PBRT_HOST_SOURCES
     src/accel/extra_prim_bvh.cpp
     src/camera/lens_system.cpp
     src/color/color_management.cpp
+    src/core/path_config.cpp
     src/lights/light_bvh_builder.cpp
     src/lights/env_map.cpp
     src/lights/ies_loader.cpp

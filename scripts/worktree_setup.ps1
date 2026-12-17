@@ -229,9 +229,37 @@ if (-not $isLinkedWorktree) {
     Write-Host "[worktree-setup] Worktree: $top"
     Write-Host "[worktree-setup] Primary : $mainRoot"
 
-    $sharedDirs = @("third_party", "assets\scenes")
-    foreach ($rel in $sharedDirs) {
-        $src = Join-Path $mainRoot $rel
+    function Resolve-ConfiguredAssetsDir([string]$PrimaryRoot) {
+        if (-not [string]::IsNullOrWhiteSpace($env:MOMONGA_ASSETS_DIR)) {
+            return $env:MOMONGA_ASSETS_DIR.Trim()
+        }
+        $candidates = @((Join-Path $PrimaryRoot ".momonga.paths.json"))
+        if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+            $candidates += (Join-Path $env:LOCALAPPDATA "Momonga\paths.json")
+        }
+        foreach ($cfgPath in $candidates) {
+            if (Test-Path -LiteralPath $cfgPath -PathType Leaf) {
+                try {
+                    $cfg = Get-Content -LiteralPath $cfgPath -Raw | ConvertFrom-Json
+                    if ($null -ne $cfg -and -not [string]::IsNullOrWhiteSpace($cfg.assets_dir)) {
+                        return $cfg.assets_dir.Trim()
+                    }
+                } catch {
+                    Write-Warning "[worktree-setup] Ignoring unreadable config $cfgPath"
+                }
+            }
+        }
+        return (Join-Path $PrimaryRoot "assets\scenes")
+    }
+
+    $configuredAssetsDir = Resolve-ConfiguredAssetsDir $mainRoot
+    $sharedLinks = @(
+        @{ Rel = "third_party"; Src = (Join-Path $mainRoot "third_party") },
+        @{ Rel = "assets\scenes"; Src = $configuredAssetsDir }
+    )
+    foreach ($entry in $sharedLinks) {
+        $rel = $entry.Rel
+        $src = $entry.Src
         $dst = Join-Path $top $rel
 
         if (-not (Test-Path -LiteralPath $src -PathType Container)) {

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import os
@@ -338,7 +339,14 @@ def _ensure_nanovdb() -> None:
     )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Idempotent dependency downloader for Momonga.")
+    parser.add_argument(
+        "--prune-downloads",
+        action="store_true",
+        help="Remove third_party/_downloads, third_party/_build_ocio, and third_party/ocio_src after setup.",
+    )
+    args = parser.parse_args(argv)
     THIRD_PARTY.mkdir(parents=True, exist_ok=True)
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -422,8 +430,12 @@ def main() -> int:
     _ensure_zip_dep("libdeflate", "libdeflate.h", LIBDEFLATE_URL, "libdeflate-v1.18.zip")
     _ensure_zip_dep("openexr", "CMakeLists.txt", OPENEXR_URL, "openexr-v3.3.3.zip")
 
-    ocio_src_dir = _ensure_zip_dep("ocio_src", "CMakeLists.txt", OCIO_URL, "OpenColorIO-v2.4.2.zip")
-    _build_ocio_if_needed(ocio_src_dir)
+    ocio_install_header = THIRD_PARTY / "ocio" / "include" / "OpenColorIO" / "OpenColorIO.h"
+    if ocio_install_header.exists():
+        print("[exists] third_party/ocio")
+    else:
+        ocio_src_dir = _ensure_zip_dep("ocio_src", "CMakeLists.txt", OCIO_URL, "OpenColorIO-v2.4.2.zip")
+        _build_ocio_if_needed(ocio_src_dir)
 
     _ensure_zip_dep(
         "c-blosc",
@@ -440,6 +452,12 @@ def main() -> int:
         f"tiff-{LIBTIFF_VERSION}.zip",
         expected_sha256=LIBTIFF_SHA256,
     )
+
+    if args.prune_downloads:
+        for temp_dir in (CACHE_DIR, THIRD_PARTY / "_build_ocio", THIRD_PARTY / "ocio_src"):
+            if temp_dir.exists():
+                shutil.rmtree(temp_dir, ignore_errors=True)
+                print(f"[pruned] {temp_dir.relative_to(ROOT)}")
 
     print("All dependencies ready.")
     return 0

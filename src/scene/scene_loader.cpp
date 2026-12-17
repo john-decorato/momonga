@@ -1,5 +1,7 @@
 #include "scene/scene_loader.hpp"
+
 #include "core/io_utils.hpp"
+#include "core/path_config.hpp"
 
 #include "camera/lens_presets.hpp"
 #include "core/transform.hpp"
@@ -1645,8 +1647,15 @@ bool LoadAndPrepareScene(const SceneSessionLoadParams& params, PreparedSceneSess
     if (out == nullptr) return false;
     *out = PreparedSceneSession{};
 
-    if (!params.sceneFiles.empty()) {
-        if (!LoadScenesFromFiles(params.sceneFiles, &out->scene, params.loader)) {
+    const PathConfig pathCfg = LoadPathConfig(PathConfig{params.assetsDir, params.cacheDir, {}});
+    std::vector<std::string> resolvedSceneFiles;
+    resolvedSceneFiles.reserve(params.sceneFiles.size());
+    for (const std::string& f : params.sceneFiles) {
+        resolvedSceneFiles.push_back(ResolveScenePath(f, pathCfg.assetsDir));
+    }
+
+    if (!resolvedSceneFiles.empty()) {
+        if (!LoadScenesFromFiles(resolvedSceneFiles, &out->scene, params.loader)) {
             if (!params.fallbackToBuiltinOnError) {
                 return false;
             }
@@ -1703,8 +1712,9 @@ bool LoadAndPrepareScene(const SceneSessionLoadParams& params, PreparedSceneSess
     }
 
     out->resolvedBvhCachePath = params.bvhCachePath;
-    if (out->resolvedBvhCachePath == "auto" && !params.sceneFiles.empty()) {
-        out->resolvedBvhCachePath = params.sceneFiles.front() + ".bvhcache";
+    if (out->resolvedBvhCachePath == "auto" && !resolvedSceneFiles.empty()) {
+        out->resolvedBvhCachePath =
+            ResolveAutoBvhCachePath(resolvedSceneFiles.front(), pathCfg.cacheDir);
     }
     out->useGpuLbvh = (params.geometry.bvhBuilder == "lbvh");
     return true;

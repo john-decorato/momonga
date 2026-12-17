@@ -1,5 +1,7 @@
 #include "display/preview_window_internal.hpp"
 
+#include "core/path_config.hpp"
+
 #include <thread>
 
 namespace pbrt {
@@ -30,6 +32,7 @@ struct RenderWorkerContext {
     uint64_t& seenEnvGen;
     uint64_t& seenResizeGen;
     bool& prevEnableDenoise;
+    PathConfig pathCfg;
     uint64_t activeAnimFrameGen = 0u;
 
     void ResetAfterSceneChange(bool clearViewport, bool resetTimings) {
@@ -240,8 +243,9 @@ bool HandleSceneLoadCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
                          static_cast<int>(ctx.sceneData.ActiveCameraIndex()), true);
         ctx.ResetAfterSceneChange(true, true);
     } else if (cmd.type == RenderCommandType::kLoadFile) {
+        const std::string resolvedPath = ResolveScenePath(cmd.path, ctx.pathCfg.assetsDir);
         SceneData loaded;
-        if (LoadSceneFromFile(cmd.path, &loaded)) {
+        if (LoadSceneFromFile(resolvedPath, &loaded)) {
             ctx.sceneData = std::move(loaded);
             if (!ctx.sceneData.HasEnvMap() && !cmd.envPath.empty()) {
                 HostEnvMap em;
@@ -250,7 +254,9 @@ bool HandleSceneLoadCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
                 }
             }
             ctx.subdivSource = SubdivSourceGeometry{};
-            std::string cachePath = cmd.useBvhCache ? (cmd.path + ".bvhcache") : std::string();
+            std::string cachePath =
+                cmd.useBvhCache ? ResolveAutoBvhCachePath(resolvedPath, ctx.pathCfg.cacheDir)
+                                : std::string();
             ctx.sceneRes.Build(ctx.sceneData, cmd.maxTexRes, cachePath, ctx.activeBackend,
                                ctx.useGpuLbvh);
             ctx.SyncLoadedSceneControl(true);
@@ -262,7 +268,8 @@ bool HandleSceneLoadCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
             ctx.telem.SetExportMessage("Failed to load scene");
         }
     } else if (cmd.type == RenderCommandType::kAppendFile) {
-        if (AppendSceneFromFile(cmd.path, &ctx.sceneData)) {
+        const std::string resolvedPath = ResolveScenePath(cmd.path, ctx.pathCfg.assetsDir);
+        if (AppendSceneFromFile(resolvedPath, &ctx.sceneData)) {
             ctx.sceneData.SetPrimaryEnvIntensity(snap.envIntensity);
             ctx.sceneData.SetPrimaryEnvRotationDeg(snap.envRotDeg);
             ctx.subdivSource = SubdivSourceGeometry{};
@@ -290,8 +297,10 @@ bool HandleSceneLoadCommand(RenderWorkerContext& ctx, const RenderCommand& cmd,
         }
     } else if (cmd.type == RenderCommandType::kSwitchBackend) {
         ctx.activeBackend = cmd.backend;
-        std::string cachePath =
-            (cmd.useBvhCache && !cmd.path.empty()) ? (cmd.path + ".bvhcache") : "";
+        const std::string resolvedPath = ResolveScenePath(cmd.path, ctx.pathCfg.assetsDir);
+        std::string cachePath = (cmd.useBvhCache && !resolvedPath.empty())
+                                    ? ResolveAutoBvhCachePath(resolvedPath, ctx.pathCfg.cacheDir)
+                                    : "";
         ctx.sceneRes.RebuildAccel(ctx.sceneData, cachePath, ctx.activeBackend, ctx.useGpuLbvh);
         PublishSceneInfo(ctx.sceneInfo, ctx.sceneData, ctx.sceneRes,
                          static_cast<int>(ctx.sceneData.ActiveCameraIndex()), false);
@@ -1116,6 +1125,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Share
     uint64_t seenResizeGen = snap.resizeGen;
     bool prevEnableDenoise = snap.enableDenoise;
 
+    const PathConfig pathCfg = LoadPathConfig(PathConfig{opts.assetsDir, opts.cacheDir, {}});
     RenderWorkerContext ctx{
         ctrl,           telem,
         sceneInfo,      displayExchange,
@@ -1128,6 +1138,7 @@ void RenderWorkerMain(const LaunchOptions& opts, SharedControlState& ctrl, Share
         seenCamGen,     seenResetGen,
         seenDisplayGen, seenEnvGen,
         seenResizeGen,  prevEnableDenoise,
+        pathCfg,
     };
 
     while (true) {

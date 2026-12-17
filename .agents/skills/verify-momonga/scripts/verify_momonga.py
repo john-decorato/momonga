@@ -24,9 +24,14 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
+_SCRIPTS_DIR = str(REPO_ROOT / "scripts")
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import _paths as _momonga_paths
+
 BINARY_PATH = REPO_ROOT / "build" / "momonga.exe"
 INSPECTOR_PATH = REPO_ROOT / "scripts" / "tools" / "render_inspector.py"
-RUNS_ROOT = REPO_ROOT / "build" / "verify-runs"
+RUNS_ROOT = _momonga_paths.resolve_paths(REPO_ROOT).verify_dir
 
 REQUIRED_SAMPLE_ASSETS = [
     "assets/samples/cornell_sample.pbrt",

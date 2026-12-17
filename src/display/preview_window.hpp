@@ -105,6 +105,8 @@ struct LaunchOptions {
     DenoiserBackendPref denoiserPref = DenoiserBackendPref::kAuto;
     RayTraceBackend backend = RayTraceBackend::kAuto;
     std::string bvhCachePath;
+    std::string assetsDir;
+    std::string cacheDir;
     float animTime = 0.0f;
     RenderSettings render;
     RenderDirectiveOverrides directiveOverrides;
@@ -841,6 +843,8 @@ inline SceneSessionLoadParams ToSceneSessionLoadParams(const LaunchOptions& opts
     params.width = opts.width;
     params.height = opts.height;
     params.bvhCachePath = opts.bvhCachePath;
+    params.assetsDir = opts.assetsDir;
+    params.cacheDir = opts.cacheDir;
     params.fallbackToBuiltinOnError = fallbackToBuiltinOnError;
     return params;
 }
