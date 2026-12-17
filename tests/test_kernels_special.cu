@@ -185,7 +185,6 @@ __global__ __launch_bounds__(128, 2) void TestClosureStage2SpecialSampleSpectral
                         if (sw.secondaryTerminated) w4 = closure_detail::TermSec4(w4);
                         ssp.w4 = w4;
                         ssp.sample.wiLocal = wi;
-                        ssp.sample.f = Vec3f(f4.x, f4.y, f4.z);
                         ssp.sample.pdfFwd = pdfFwd;
                         ssp.sample.pdfRev = pdfRev;
                         ssp.sample.sampledRoughness = closure_detail::LobeEffectiveRoughness(lobe);

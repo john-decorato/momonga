@@ -92,12 +92,13 @@ PBRT_D_NOINLINE void RecordGuidingPathVertex(GuidingPathBuffer::View guidingPath
 }
 
 PBRT_D_NOINLINE float4 WriteGiCapFallbackDev(GiSnapshotBuffer::CaptureView giCap, uint32_t pix,
-                                             float4 beta4, float4 newBeta4, Vec3f bsF, float bsPdf,
-                                             float cosTerm, float rrProb, float heroLambda) {
+                                             float4 beta4, float4 newBeta4, Vec3f bsFRgb,
+                                             float bsPdf, float cosTerm, float rrProb,
+                                             float heroLambda) {
     float effPdf = bsPdf * rrProb;
     Vec3f giFallbackBeta =
         (heroLambda != 0.0f)
-            ? (Vec3f(MeanActive4(beta4, heroLambda)) * bsF * (cosTerm / fmaxf(1e-7f, effPdf)))
+            ? (Vec3f(MeanActive4(beta4, heroLambda)) * bsFRgb * (cosTerm / fmaxf(1e-7f, effPdf)))
             : BetaVec3(newBeta4);
     giCap.bounceBetaPdf[pix] =
         make_float4(giFallbackBeta.x, giFallbackBeta.y, giFallbackBeta.z, effPdf);
@@ -167,7 +168,6 @@ PBRT_D_NOINLINE bool SampleGuidedClosureBounceFromSoADev(
             *w4Out = w4;
             csOut->valid = IsFinite4(w4);
             csOut->wiLocal = wiLoc;
-            csOut->f = Vec3f(ev.f4.x, ev.f4.y, ev.f4.z);
             csOut->pdfFwd = combPdf;
             csOut->isDelta = false;
             csOut->isTransmission = !SameHemisphere(woLocal, wiLoc);

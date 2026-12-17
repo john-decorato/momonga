@@ -565,7 +565,6 @@ PBRT_HD ClosureSpectralSample SampleClosureHairSpectral4T(const SurfaceClosure& 
     out.w4 = closure_detail::ScaleF4(ev.f4, fac);
     if (sw.secondaryTerminated) out.w4 = closure_detail::TermSec4(out.w4);
     out.sample.wiLocal = bs.wiLocal;
-    out.sample.f = Vec3f(ev.f4.x, ev.f4.y, ev.f4.z);
     out.sample.pdfFwd = ev.pdfFwd;
     out.sample.pdfRev = ev.pdfRev;
     out.sample.sampledRoughness = closure_detail::LobeEffectiveRoughness(lobe);
@@ -604,7 +603,6 @@ PBRT_HD ClosureSpectralSample SampleLayeredMaterialSpectral4T(
     }
     out.w4 = ls.w4;
     out.sample.wiLocal = ls.bs.wiLocal;
-    out.sample.f = ls.bs.f;
     out.sample.pdfFwd = ls.bs.pdf;
     if constexpr (kNeedRev) {
         out.sample.pdfRev = ls.bs.isDelta ? ls.bs.pdf : ops.PdfLayered(ls.bs.wiLocal, wo);
@@ -741,7 +739,6 @@ PBRT_HD ClosureSpectralSample SampleClosureSpectral4(const SurfaceClosure& c, co
             if (sw.secondaryTerminated) w4 = closure_detail::TermSec4(w4);
             out.w4 = w4;
             out.sample.wiLocal = wi;
-            out.sample.f = Vec3f(ev.f4.x, ev.f4.y, ev.f4.z);
             out.sample.pdfFwd = ev.pdfFwd;
             out.sample.pdfRev = ev.pdfRev;
             out.sample.sampledRoughness = closure_detail::LobeEffectiveRoughness(lobe);

@@ -541,7 +541,6 @@ PBRT_HD ClosureSpectralSample SampleClosureStandardSpectral4T(const SurfaceClosu
                 out.sample.isTransmission, &out.terminateSecondary);
         }
         if (sw.secondaryTerminated) out.w4 = closure_detail::TermSec4(out.w4);
-        out.sample.f = Vec3f(out.w4.x * (out.sample.pdfFwd / fmaxf(1e-6f, fabsf(wi.z))));
         out.sample.valid = closure_detail::IsFiniteF4(out.w4);
         return out;
     }
@@ -560,7 +559,6 @@ PBRT_HD ClosureSpectralSample SampleClosureStandardSpectral4T(const SurfaceClosu
         w4 = closure_detail::TermSec4(w4);
     }
     out.w4 = w4;
-    out.sample.f = Vec3f(ev.f4.x, ev.f4.y, ev.f4.z);
     out.sample.pdfFwd = ev.pdfFwd;
     out.sample.pdfRev = kNeedRev ? ev.pdfRev : 0.0f;
     out.sample.valid = closure_detail::IsFiniteF4(out.w4);
@@ -960,12 +958,10 @@ struct ClosureSpectralLayeredOps {
         out.w4 = sw->secondaryTerminated ? TermSec4(betaExit) : betaExit;
         if (allDelta) {
             out.bs.pdf = 1.0f;
-            out.bs.f = Vec3f(out.w4.x / fmaxf(1e-6f, fabsf(wiExit.z)));
             out.bs.valid = IsFiniteF4(out.w4);
         } else {
             out.bs.pdf = PdfLayered(wo, wiExit);
             if (out.bs.pdf > 1e-6f) {
-                out.bs.f = Vec3f(out.w4.x * (out.bs.pdf / fmaxf(1e-6f, fabsf(wiExit.z))));
                 out.bs.valid = IsFiniteF4(out.w4);
             }
         }
