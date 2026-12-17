@@ -1455,7 +1455,7 @@ bool TestP43ViewportUxHost() {
         TEST_ASSERT(
             WriteTextFile(repoCfg.string(), R"({"assets_dir":"R:/scenes","cache_dir":"R:/cache"})"),
             "Failed to write test repo config");
-        TEST_ASSERT(WriteTextFile(sceneFile.string(), "v 0 0 0\n"),
+        TEST_ASSERT(WriteTextFile(sceneFile.string(), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
                     "Failed to write test scene file");
 
         PathConfigSources srcs;
@@ -1488,6 +1488,22 @@ bool TestP43ViewportUxHost() {
                     "ResolveScenePath must resolve relative scene path under assetsDir");
         TEST_ASSERT(ResolveScenePath(sceneFile.string(), "Z:/unused") == sceneFile.string(),
                     "ResolveScenePath must preserve existing direct scene paths");
+
+        SceneSessionLoadParams loadParams;
+        loadParams.sceneFiles = {"sub/demo.obj"};
+        loadParams.bvhCachePath = "auto";
+        loadParams.assetsDir = (tmpRoot / "assets").string();
+        loadParams.cacheDir = cacheDir.string();
+        PreparedSceneSession prepared;
+        TEST_ASSERT(LoadAndPrepareScene(loadParams, &prepared),
+                    "LoadAndPrepareScene must load relative scene from configured assetsDir");
+        TEST_ASSERT(prepared.scene.mesh.geom.size() == 1u,
+                    "LoadAndPrepareScene must load geometry from resolved assetsDir scene");
+        const std::filesystem::path resolvedCacheParent =
+            std::filesystem::path(prepared.resolvedBvhCachePath).parent_path();
+        TEST_ASSERT(std::filesystem::equivalent(resolvedCacheParent, cacheDir, ec) && !ec &&
+                        prepared.resolvedBvhCachePath.ends_with(".bvhcache"),
+                    "LoadAndPrepareScene --bvh-cache auto must target configured cacheDir");
 
         std::filesystem::remove_all(tmpRoot, ec);
     }
