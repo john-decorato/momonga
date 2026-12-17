@@ -1,6 +1,7 @@
 #include "core/enum_descriptors.hpp"
 #include "core/io_utils.hpp"
 #include "core/math.cuh"
+#include "core/path_config.hpp"
 #include "display/benchmark_harness.hpp"
 #include "display/introspection.hpp"
 #include "display/preview_window.hpp"
@@ -1417,6 +1418,94 @@ bool TestP43ViewportUxHost() {
         RefreshSceneAreaLights(&cornell);
         TEST_ASSERT(cornell.areaLights.empty(),
                     "ClearMaterialAreaLights + RefreshSceneAreaLights must disable AddQuad light");
+    }
+
+    {
+        PathConfig parsed;
+        TEST_ASSERT(
+            ParsePathConfigJson(
+                R"({"assets_dir":"E:/MomongaData/scenes","cache_dir":"E:/MomongaData/cache","verify_dir":"E:/MomongaData/verify-runs","extra":123})",
+                &parsed),
+            "ParsePathConfigJson must parse valid flat JSON and ignore unknown keys");
+        TEST_ASSERT(parsed.assetsDir == "E:/MomongaData/scenes" &&
+                        parsed.cacheDir == "E:/MomongaData/cache" &&
+                        parsed.verifyDir == "E:/MomongaData/verify-runs",
+                    "ParsePathConfigJson must populate assetsDir, cacheDir, and verifyDir");
+
+        PathConfig invalid;
+        TEST_ASSERT(!ParsePathConfigJson("{not-json", &invalid),
+                    "ParsePathConfigJson must reject malformed JSON");
+
+        const std::filesystem::path tmpRoot =
+            std::filesystem::temp_directory_path() / "momonga_path_config_test";
+        std::error_code ec;
+        std::filesystem::remove_all(tmpRoot, ec);
+        std::filesystem::create_directories(tmpRoot / "assets" / "sub", ec);
+
+        const std::filesystem::path userCfg = tmpRoot / "user_paths.json";
+        const std::filesystem::path repoCfg = tmpRoot / "repo_paths.json";
+        const std::filesystem::path cacheDir = tmpRoot / "cache_out";
+        const std::filesystem::path sceneFile = tmpRoot / "assets" / "sub" / "demo.obj";
+
+        TEST_ASSERT(
+            WriteTextFile(
+                userCfg.string(),
+                R"({"assets_dir":"U:/scenes","cache_dir":"U:/cache","verify_dir":"U:/verify"})"),
+            "Failed to write test user config");
+        TEST_ASSERT(
+            WriteTextFile(repoCfg.string(), R"({"assets_dir":"R:/scenes","cache_dir":"R:/cache"})"),
+            "Failed to write test repo config");
+        TEST_ASSERT(WriteTextFile(sceneFile.string(), "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"),
+                    "Failed to write test scene file");
+
+        PathConfigSources srcs;
+        srcs.userConfigPath = userCfg.string();
+        srcs.repoConfigPath = repoCfg.string();
+        srcs.readEnvironment = false;
+
+        const PathConfig merged = LoadPathConfig(PathConfig{"", "C:/cli_cache", ""}, srcs);
+        TEST_ASSERT(merged.assetsDir == "R:/scenes" && merged.cacheDir == "C:/cli_cache" &&
+                        merged.verifyDir == "U:/verify",
+                    "LoadPathConfig must apply precedence cli > repo > user");
+
+        TEST_ASSERT(ResolveAutoBvhCachePath("foo/bar.obj", "", false) == "foo/bar.obj.bvhcache",
+                    "ResolveAutoBvhCachePath must keep legacy sibling path when cacheDir is empty");
+
+        const std::string autoA = ResolveAutoBvhCachePath((tmpRoot / "a" / "scene.pbrt").string(),
+                                                          cacheDir.string(), true);
+        const std::string autoB = ResolveAutoBvhCachePath((tmpRoot / "b" / "scene.pbrt").string(),
+                                                          cacheDir.string(), true);
+        TEST_ASSERT(std::filesystem::is_directory(cacheDir, ec) && !ec,
+                    "ResolveAutoBvhCachePath must create cacheDir when ensureDir is true");
+        TEST_ASSERT(
+            autoA != autoB && autoA.find("scene-") != std::string::npos &&
+                autoA.ends_with(".bvhcache"),
+            "ResolveAutoBvhCachePath must hash distinct scene paths to distinct cache files");
+
+        const std::string resolvedRel =
+            ResolveScenePath("sub/demo.obj", (tmpRoot / "assets").string());
+        TEST_ASSERT(std::filesystem::equivalent(resolvedRel, sceneFile, ec) && !ec,
+                    "ResolveScenePath must resolve relative scene path under assetsDir");
+        TEST_ASSERT(ResolveScenePath(sceneFile.string(), "Z:/unused") == sceneFile.string(),
+                    "ResolveScenePath must preserve existing direct scene paths");
+
+        SceneSessionLoadParams loadParams;
+        loadParams.sceneFiles = {"sub/demo.obj"};
+        loadParams.bvhCachePath = "auto";
+        loadParams.assetsDir = (tmpRoot / "assets").string();
+        loadParams.cacheDir = cacheDir.string();
+        PreparedSceneSession prepared;
+        TEST_ASSERT(LoadAndPrepareScene(loadParams, &prepared),
+                    "LoadAndPrepareScene must load relative scene from configured assetsDir");
+        TEST_ASSERT(prepared.scene.mesh.geom.size() == 1u,
+                    "LoadAndPrepareScene must load geometry from resolved assetsDir scene");
+        const std::filesystem::path resolvedCacheParent =
+            std::filesystem::path(prepared.resolvedBvhCachePath).parent_path();
+        TEST_ASSERT(std::filesystem::equivalent(resolvedCacheParent, cacheDir, ec) && !ec &&
+                        prepared.resolvedBvhCachePath.ends_with(".bvhcache"),
+                    "LoadAndPrepareScene --bvh-cache auto must target configured cacheDir");
+
+        std::filesystem::remove_all(tmpRoot, ec);
     }
 
     std::printf("[PASS] TestP43ViewportUxHost\n");

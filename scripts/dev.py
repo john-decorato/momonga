@@ -19,6 +19,7 @@ from typing import Sequence
 _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
+import _paths
 import _toolchain
 
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
@@ -932,6 +933,89 @@ def cmd_verify(args: argparse.Namespace) -> int:
     return _execute_argv_step(steps[0])
 
 
+BUILD_SCRATCH_DIRS = (
+    "verify-runs",
+    "renders",
+    "feature_renders",
+    "pbrt_v4_showcase",
+    "p0_before",
+    "pbrt_probe",
+)
+BUILD_SCRATCH_EXTENSIONS = {".png", ".exr", ".nsys-rep", ".sqlite", ".log"}
+
+
+def _collect_build_artifact_candidates(root: Path, preset: str | None = None) -> list[Path]:
+    build_dir = resolve_build_dir(root, preset)
+    if not build_dir.is_dir():
+        return []
+    found: list[Path] = []
+    for name in BUILD_SCRATCH_DIRS:
+        sub = build_dir / name
+        if sub.is_dir() and not sub.is_symlink():
+            found.append(sub)
+    for child in sorted(build_dir.iterdir()):
+        if child.is_file() and child.suffix.lower() in BUILD_SCRATCH_EXTENSIONS:
+            found.append(child)
+    return found
+
+
+def _collect_bvh_cache_candidates(root: Path) -> list[Path]:
+    cache_dir = _paths.resolve_paths(root).cache_dir
+    if not cache_dir.is_dir():
+        return []
+    return sorted(p for p in cache_dir.iterdir() if p.is_file() and p.suffix.lower() == ".bvhcache")
+
+
+def _sync_assets_junction(root: Path, target_assets_dir: Path) -> None:
+    if os.name != "nt":
+        return
+    dst = root / "assets" / "scenes"
+    target = target_assets_dir.resolve()
+    if dst.resolve() == target:
+        return
+    if dst.exists() or dst.is_symlink():
+        # Only replace if it's already a junction/reparse point; never delete a real directory automatically.
+        st = os.lstat(dst)
+        is_reparse = bool(getattr(st, "st_file_attributes", 0) & 0x400)
+        if not is_reparse:
+            print(f"[paths] Skipping junction update: {dst} is a real directory (move it first).")
+            return
+        subprocess.run(["cmd", "/c", "rmdir", str(dst)], check=True)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(dst), str(target)], check=True)
+
+
+def cmd_paths(args: argparse.Namespace) -> int:
+    root: Path = args.root.resolve()
+    updated = False
+    if (
+        args.set_assets_dir is not None
+        or args.set_cache_dir is not None
+        or args.set_verify_dir is not None
+    ):
+        cfg_path = _paths.write_repo_path_config(
+            root,
+            assets_dir=args.set_assets_dir,
+            cache_dir=args.set_cache_dir,
+            verify_dir=args.set_verify_dir,
+        )
+        print(f"Updated {cfg_path}")
+        updated = True
+
+    resolved = _paths.resolve_paths(root)
+    if args.sync_junctions:
+        _sync_assets_junction(root, resolved.assets_dir)
+
+    print(f"assets_dir : {resolved.assets_dir}")
+    print(f"cache_dir  : {resolved.cache_dir}")
+    print(f"verify_dir : {resolved.verify_dir}")
+    print(f"repo_cfg   : {resolved.repo_config_path or '(none)'}")
+    print(f"user_cfg   : {resolved.user_config_path or '(none)'}")
+    if updated and not args.sync_junctions:
+        print("Tip: pass --sync-junctions to update assets/scenes junction on Windows.")
+    return 0
+
+
 def cmd_clean_scratch(args: argparse.Namespace) -> int:
     root: Path = args.root.resolve()
     try:
@@ -940,24 +1024,34 @@ def cmd_clean_scratch(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
+    if args.build_artifacts:
+        candidates.extend(_collect_build_artifact_candidates(root))
+    if args.bvh_cache:
+        candidates.extend(_collect_bvh_cache_candidates(root))
+
     apply_delete = bool(args.apply) and not bool(args.dry_run)
     if not candidates:
         mode = "apply" if apply_delete else "dry-run"
-        print(f"clean-scratch ({mode}): 0 stray root scratch files found in {root}")
+        print(f"clean-scratch ({mode}): 0 scratch item(s) found in {root}")
         return 0
 
     if not apply_delete:
-        print(f"[dry-run] clean-scratch: {len(candidates)} stray root scratch file(s) would be removed:")
+        print(f"[dry-run] clean-scratch: {len(candidates)} scratch item(s) would be removed:")
         for p in candidates:
-            print(f"  {p.name}")
+            label = str(p.relative_to(root)) if p.is_relative_to(root) else str(p)
+            print(f"  {label}")
         return 0
 
     removed = 0
     for p in candidates:
-        p.unlink()
-        print(f"  removed {p.name}")
+        label = str(p.relative_to(root)) if p.is_relative_to(root) else str(p)
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        else:
+            p.unlink()
+        print(f"  removed {label}")
         removed += 1
-    print(f"clean-scratch: removed {removed} stray root scratch file(s)")
+    print(f"clean-scratch: removed {removed} scratch item(s)")
     return 0
 
 
@@ -1031,12 +1125,36 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_clean = sub.add_parser(
         "clean-scratch",
-        help="List or delete stray untracked/ignored scratch artifacts in the repository root.",
+        help="List or delete stray untracked/ignored scratch artifacts (and optional build/cache scratch).",
     )
     clean_mode = p_clean.add_mutually_exclusive_group()
     clean_mode.add_argument("--dry-run", action="store_true", help="List candidates without deleting (default).")
-    clean_mode.add_argument("--apply", action="store_true", help="Delete listed stray root scratch files.")
+    clean_mode.add_argument("--apply", action="store_true", help="Delete listed scratch items.")
+    p_clean.add_argument(
+        "--build-artifacts",
+        action="store_true",
+        help="Also clean build/verify-runs, build/renders, and loose build/*.{png,exr,nsys-rep,sqlite,log}.",
+    )
+    p_clean.add_argument(
+        "--bvh-cache",
+        action="store_true",
+        help="Also clean *.bvhcache files in the resolved cache_dir.",
+    )
     p_clean.set_defaults(func=cmd_clean_scratch)
+
+    p_paths = sub.add_parser(
+        "paths",
+        help="Show or configure external assets_dir, cache_dir, and verify_dir paths.",
+    )
+    p_paths.add_argument("--set-assets-dir", default=None, help="Set assets_dir in .momonga.paths.json.")
+    p_paths.add_argument("--set-cache-dir", default=None, help="Set cache_dir in .momonga.paths.json.")
+    p_paths.add_argument("--set-verify-dir", default=None, help="Set verify_dir in .momonga.paths.json.")
+    p_paths.add_argument(
+        "--sync-junctions",
+        action="store_true",
+        help="Update the assets/scenes NTFS junction to match assets_dir.",
+    )
+    p_paths.set_defaults(func=cmd_paths)
 
     return parser
 

@@ -191,6 +191,8 @@ struct SceneSessionLoadParams {
     std::optional<uint32_t> width;
     std::optional<uint32_t> height;
     std::string bvhCachePath;
+    std::string assetsDir;
+    std::string cacheDir;
     bool fallbackToBuiltinOnError = false;
 };
 
