@@ -441,13 +441,15 @@ private:
     void EnsureRestirAllocated(uint32_t pixelCount, uint32_t visSlotsPerPixel = 6u);
     void EnsureRestirScratchAllocated(uint32_t pixelCount, uint32_t visSlotsPerPixel);
     PrimaryGBuffer restirGb_[2];
-    DiReservoirBuffer restirRes_[4];
+    DiReservoirBuffer restirRes_[3];
     DeviceBuffer<uint8_t> dRestirOccluded_;
     DeviceBuffer<uint32_t> dRestirNeighborPix_;
     DeviceBuffer<uint32_t> dRestirVisMask_;
     CameraHistoryState camHistory_{};
     uint32_t curRestirGb_ = 0u;
-    uint32_t prevRestirRes_ = 3u;
+    uint32_t prevRestirRes_ = 0u;
+    uint32_t NextDiInitResIdx() const { return (prevRestirRes_ + 1u) % 3u; }
+    uint32_t NextDiPingResIdx() const { return (prevRestirRes_ + 2u) % 3u; }
     uint32_t lastRestirW_ = 0u;
     uint32_t lastRestirH_ = 0u;
     uint32_t restirAllocatedPixels_ = 0u;

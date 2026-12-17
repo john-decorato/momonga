@@ -1415,6 +1415,10 @@ bool TestSurfaceClosureSpectralOracle() {
                     ClosureSpectralSample cs = SampleClosureSpectral4(c, wo, u, uc, sw, sctx);
                     ClosureSpectralSample csStd =
                         SampleClosureStandardSpectral4(c, wo, u, uc, sw, sctx);
+                    TEST_ASSERT(Vec3ExactEqual(cs.sample.f, Vec3f(0.0f)) &&
+                                    Vec3ExactEqual(csStd.sample.f, Vec3f(0.0f)),
+                                "Spectral ClosureSample::sample.f must stay zero instead of "
+                                "exposing wavelength lanes as RGB");
                     if (c.tier == ClosureTier::kStandard) {
                         TEST_ASSERT(ClosureSpectralSampleExactEqual(csStd, cs),
                                     "SampleClosureStandardSpectral4 must match "
@@ -1466,6 +1470,8 @@ bool TestSurfaceClosureSpectralOracle() {
                         "SampleClosureStandardSpectral4 delta sample must match "
                         "SampleClosureSpectral4");
             TEST_ASSERT(cs.sample.valid, "SampleClosureSpectral4 delta sample must be valid");
+            TEST_ASSERT(Vec3ExactEqual(cs.sample.f, Vec3f(0.0f)),
+                        "Spectral delta sample.f must stay zero instead of wavelength lanes");
             TEST_ASSERT(cs.terminateSecondary == expectTermSec,
                         "SampleClosureSpectral4 terminateSecondary mismatch");
 

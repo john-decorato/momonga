@@ -322,6 +322,25 @@ PBRT_D void PushStandardSpectralBounceRay(
     }
 }
 
+PBRT_D_NOINLINE float4 WriteSpectralGiCapFallbackFromSoADev(
+    const DeviceSceneView* __restrict__ scene, const ClosureQueue::View* __restrict__ qPtr,
+    uint32_t i, GiSnapshotBuffer::CaptureView giCap, uint32_t pix, float4 beta4, Normal3f ns,
+    Vec3f wiLocal, float bsPdf, float cosTerm, float rrProb, float heroLambda) {
+    const ClosureQueue::View& q = *qPtr;
+    SurfaceClosure c{};
+    LoadClosureSoADev(q, i, &c);
+    Vec3f wo = DecodeOctUnit(q.woOct[i]);
+    bool hasTangent = (q.hitFlags[i] & kClosureHitFlagHasTangent) != 0u;
+    Frame frame = (hasTangent && ClosureIsAnisotropic(c))
+                      ? Frame::FromZAndTangent(ns, DecodeOctUnit(q.dpduOct[i]))
+                      : Frame::FromZ(ns);
+    ClosureEvalContext evalCtx{};
+    evalCtx.sheenLtcLut = scene->sheenLtcLut;
+    Vec3f fRgb = EvalClosureOpaqueReflectRgb(c, frame.ToLocal(wo), wiLocal, evalCtx);
+    return WriteGiCapFallbackDev(giCap, pix, beta4, make_float4(0.0f, 0.0f, 0.0f, 0.0f), fRgb,
+                                 bsPdf, cosTerm, rrProb, heroLambda);
+}
+
 template <bool kRestirMode>
 __global__ __launch_bounds__(128, 2) void SampleStandardClosuresBounceSpectralKernel(
     const StandardShadeViews* __restrict__ views, uint32_t depth, uint32_t sampleIdx, int maxDepth,
@@ -433,8 +452,9 @@ __global__ __launch_bounds__(128, 2) void SampleStandardClosuresBounceSpectralKe
         float4 outBeta4 = newBeta4;
         if constexpr (kRestirMode) {
             if ((restirMask & 2u) != 0u && !cs.isDelta) {
-                outBeta4 = WriteGiCapFallbackDev(giCap, pix, beta4, newBeta4, cs.f, cs.pdfFwd,
-                                                 cosTerm, rrProb, heroLambda);
+                outBeta4 = WriteSpectralGiCapFallbackFromSoADev(&scene, &q, i, giCap, pix, beta4,
+                                                                ns, cs.wiLocal, cs.pdfFwd, cosTerm,
+                                                                rrProb, heroLambda);
             }
         }
 

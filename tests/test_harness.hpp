@@ -393,6 +393,7 @@ bool TestP43LiveSceneUpdatesAndPixelProbeGpuOracle();
 bool TestWaveA2ClosureStage1GpuOracle();
 bool TestWaveA3ClosurePathAndSidecarsGpuOracle();
 bool TestWaveA4RestirClosureGpuOracle();
+bool TestWaveA4RestirBugFixesGpuOracle();
 bool TestWaveA5SppmClosureGpuOracle();
 
 } // namespace pbrt_tests
