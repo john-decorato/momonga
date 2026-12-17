@@ -1581,10 +1581,9 @@ void BuildRestirDiAliasingTestScene(SceneData* outSc, CameraParams* outCam) {
     constexpr float kHw = 0.10f;
     constexpr float kLightY = 2.00f;
     constexpr float kOccZ[3] = {-1.20f, -0.70f, -0.20f};
-    for (int iz = 0; iz < 3; ++iz) {
+    for (const float cz : kOccZ) {
         for (int ix = 0; ix < 4; ++ix) {
             const float cx = -0.90f + static_cast<float>(ix) * 0.60f;
-            const float cz = kOccZ[iz];
             AddQuad(sc, Point3f(cx - kHw, kLightY, cz - kHw), Point3f(cx + kHw, kLightY, cz - kHw),
                     Point3f(cx + kHw, kLightY, cz + kHw), Point3f(cx - kHw, kLightY, cz + kHw),
                     idEmit, Vec3f(12.0f));
