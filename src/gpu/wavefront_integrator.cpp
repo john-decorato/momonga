@@ -1283,8 +1283,7 @@ bool WavefrontIntegrator::PrepareTileBouncePlan(const SceneResource& scene,
     plan.hasSss = scene.HasSubsurface();
     plan.guidingActive = settings.enablePathGuiding;
     plan.spatialK = std::min(settings.restirSpatialSamples, kRestirMaxSpatialK);
-    plan.spatialPasses =
-        (plan.spatialK > 0u) ? std::max(1u, std::min(settings.restirSpatialPasses, 4u)) : 0u;
+    plan.spatialPasses = (plan.spatialK > 0u) ? std::min(settings.restirSpatialPasses, 4u) : 0u;
     const uint32_t visSlotsPerPixel = std::max(2u, plan.spatialK * 2u);
 
     if (!settings.enableRestirDI || passBlocksSpecializedSamplers) {
@@ -1479,21 +1478,23 @@ void WavefrontIntegrator::RunRestirDiPass(const SceneResource& scene,
     const uint32_t restirGrid = (plan.framePixels + kernels::kBlockSize - 1u) / kernels::kBlockSize;
     const uint32_t prevGbIdx = 1u - curRestirGb_;
     const uint32_t prevResIdx = prevRestirRes_;
-    const uint32_t outResIdx = (prevResIdx == 2u) ? 3u : 2u;
+    const uint32_t initResIdx = NextDiInitResIdx();
+    const uint32_t pingResIdx = NextDiPingResIdx();
 
-    kernels::LaunchReSTIRInitialCandidates(
-        restirGrid, dScene, plan.activeGbView, plan.framePixels, sampleIdx,
-        settings.restirCandidates, restirRes_[0].GetView(), shadowQueue_.GetView(), stream_);
+    kernels::LaunchReSTIRInitialCandidates(restirGrid, dScene, plan.activeGbView, plan.framePixels,
+                                           sampleIdx, settings.restirCandidates,
+                                           restirRes_[initResIdx].GetView(), shadowQueue_.GetView(),
+                                           stream_);
     TraceRestirVisAsync(scene, sceneView, baseOptixParams, plan.framePixels, plan.tileGrid,
                         sampleIdx, filmView);
-    kernels::LaunchReSTIRApplyInitialVis(restirGrid, plan.activeGbView, restirRes_[0].GetView(),
-                                         plan.framePixels, dRestirOccluded_.Data(),
-                                         shadowQueue_.count.Data(), shadowCurPtr, stream_);
+    kernels::LaunchReSTIRApplyInitialVis(
+        restirGrid, plan.activeGbView, restirRes_[initResIdx].GetView(), plan.framePixels,
+        dRestirOccluded_.Data(), shadowQueue_.count.Data(), shadowCurPtr, stream_);
 
     auto* finalDiBuf = RunRestirReusePasses(
         scene, sceneView, baseOptixParams, sampleIdx, filmView, camHistory_.hasPrevRestir,
-        plan.framePixels, plan.tileGrid, plan.spatialK, plan.spatialPasses, &restirRes_[0],
-        &restirRes_[1], &restirRes_[outResIdx],
+        plan.framePixels, plan.tileGrid, plan.spatialK, plan.spatialPasses, &restirRes_[initResIdx],
+        &restirRes_[pingResIdx], &restirRes_[prevResIdx],
         [&](DiReservoirBuffer* curIn) {
             kernels::LaunchReSTIRTemporalPrep(
                 restirGrid, dScene, gpuCam, camHistory_.prevRestirCam, plan.width, plan.height,
@@ -1615,8 +1616,8 @@ void WavefrontIntegrator::EnqueueTileBounceRange(const SceneResource& scene,
             tile, plan.width,
             plan.adaptiveActive && (camHistory_.hasPrevRestir || camHistory_.hasPrevGi),
             filmView.pixelConverged, plan.activeGbView, restirGb_[prevGbIdx].GetView(),
-            restirRes_[prevRestirRes_].GetView(), restirRes_[0].GetView(), giCurCapture_.GetView(),
-            plan.restirActive, plan.restirGiActive, stream_);
+            restirRes_[prevRestirRes_].GetView(), restirRes_[NextDiInitResIdx()].GetView(),
+            giCurCapture_.GetView(), plan.restirActive, plan.restirGiActive, stream_);
     }
 
     const GpuCamera gpuCam = BuildGpuCamera(cam, plan.width, plan.height);
