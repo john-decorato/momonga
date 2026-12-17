@@ -1697,6 +1697,136 @@ bool VerifyRestirDiNoSpatialBufferAliasing(RestirDiNoSpatialMetrics* outM) {
     return true;
 }
 
+struct SpectralGiChromaticMetrics {
+    float redDomRel = 1.0f;
+    float blueDomRel = 1.0f;
+    float redSupMaxRatio = 1.0f;
+    float blueSupMaxRatio = 1.0f;
+    float redSupRatioDiff = 1.0f;
+    float blueSupRatioDiff = 1.0f;
+};
+
+Vec3f MeasureMaskMeanRgb(const std::vector<float>& img, const std::vector<uint32_t>& objIds,
+                         uint32_t targetId, uint32_t* outCount) {
+    double sumR = 0.0;
+    double sumG = 0.0;
+    double sumB = 0.0;
+    uint32_t count = 0u;
+    const size_t n = objIds.size();
+    for (size_t p = 0u; p < n; ++p) {
+        if (objIds[p] != targetId) continue;
+        sumR += static_cast<double>(img[p * 3u + 0u]);
+        sumG += static_cast<double>(img[p * 3u + 1u]);
+        sumB += static_cast<double>(img[p * 3u + 2u]);
+        ++count;
+    }
+    if (outCount != nullptr) *outCount = count;
+    if (count == 0u) return Vec3f(0.0f);
+    const double inv = 1.0 / static_cast<double>(count);
+    return Vec3f(static_cast<float>(sumR * inv), static_cast<float>(sumG * inv),
+                 static_cast<float>(sumB * inv));
+}
+
+bool VerifySpectralRestirGiFallbackChromaticity(SpectralGiChromaticMetrics* outM) {
+    constexpr uint32_t kW = 48u;
+    constexpr uint32_t kH = 48u;
+    constexpr uint32_t kObjRed = 10u;
+    constexpr uint32_t kObjBlue = 20u;
+
+    SceneData sc;
+    sc.name = "wave_a4_spectral_gi_fallback";
+    sc.enableSky = false;
+
+    const uint32_t idRed = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.90f, 0.02f, 0.02f), 0.25f));
+    const uint32_t idBlue = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.02f, 0.02f, 0.90f), 0.25f));
+    const uint32_t idMirror = sc.AddMaterial(MakeMirrorMaterial(Vec3f(0.95f)));
+    const uint32_t idBaffle = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.01f), 0.0f));
+    const uint32_t idEmit = sc.AddMaterial(MakeMatteMaterial(Vec3f(0.0f)));
+
+    AddQuadWithObjectId(sc, Point3f(-3.0f, 0.0f, 1.10f), Point3f(0.0f, 0.0f, 1.10f),
+                        Point3f(0.0f, 0.0f, -3.0f), Point3f(-3.0f, 0.0f, -3.0f), idRed, kObjRed);
+    AddQuadWithObjectId(sc, Point3f(0.0f, 0.0f, 1.10f), Point3f(3.0f, 0.0f, 1.10f),
+                        Point3f(3.0f, 0.0f, -3.0f), Point3f(0.0f, 0.0f, -3.0f), idBlue, kObjBlue);
+    AddQuad(sc, Point3f(-3.5f, 2.0f, -3.5f), Point3f(3.5f, 2.0f, -3.5f), Point3f(3.5f, 2.0f, 3.5f),
+            Point3f(-3.5f, 2.0f, 3.5f), idMirror);
+    AddQuad(sc, Point3f(-3.5f, -0.5f, 1.12f), Point3f(3.5f, -0.5f, 1.12f),
+            Point3f(3.5f, 1.10f, 1.12f), Point3f(-3.5f, 1.10f, 1.12f), idBaffle);
+    AddQuad(sc, Point3f(-1.8f, 0.60f, 2.40f), Point3f(1.8f, 0.60f, 2.40f),
+            Point3f(1.8f, 0.60f, 1.20f), Point3f(-1.8f, 0.60f, 1.20f), idEmit, Vec3f(40.0f));
+
+    CameraParams cam{};
+    cam.position = Point3f(0.0f, 0.90f, 1.05f);
+    cam.lookAt = Point3f(0.0f, 0.0f, -0.50f);
+    cam.up = Vec3f(0.0f, 1.0f, 0.0f);
+    cam.vfovDeg = 42.0f;
+
+    SceneResource res;
+    res.Build(sc, 0u, "", RayTraceBackend::kCWBVH8);
+
+    WavefrontIntegrator integ;
+    integ.Initialize(kW, kH);
+
+    RenderSettings ptSet = MakeTestRenderSettings(4, true, false);
+    ptSet.indirectClamp = 100.0f;
+    RenderSettings giSet = ptSet;
+    giSet.enableRestirGI = true;
+    giSet.restirSpatialSamples = 4u;
+    giSet.restirSpatialPasses = 1u;
+
+    std::vector<uint32_t> objIds;
+    std::vector<float> ptDirect;
+    GpuRenderExtras ptExtras{};
+    ptExtras.objectId = &objIds;
+    ptExtras.direct = &ptDirect;
+    float ptLum = 0.0f;
+    float giLum = 0.0f;
+    integ.ClearRestirHistory();
+    std::vector<float> ptSpec =
+        RenderResourceLinear(integ, res, cam, ptSet, 48u, &ptLum, &ptExtras);
+    integ.ClearRestirHistory();
+    std::vector<float> giSpec = RenderResourceLinear(integ, res, cam, giSet, 48u, &giLum);
+    TEST_ASSERT(!ptSpec.empty() && !giSpec.empty() && objIds.size() == kW * kH &&
+                    ptDirect.size() == ptSpec.size(),
+                "Spectral ReSTIR GI fallback test render failed");
+
+    uint32_t redCnt = 0u;
+    uint32_t blueCnt = 0u;
+    const Vec3f ptRedDir = MeasureMaskMeanRgb(ptDirect, objIds, kObjRed, &redCnt);
+    const Vec3f ptBlueDir = MeasureMaskMeanRgb(ptDirect, objIds, kObjBlue, &blueCnt);
+    const Vec3f ptRed = MeasureMaskMeanRgb(ptSpec, objIds, kObjRed, nullptr);
+    const Vec3f ptBlue = MeasureMaskMeanRgb(ptSpec, objIds, kObjBlue, nullptr);
+    const Vec3f giRed = MeasureMaskMeanRgb(giSpec, objIds, kObjRed, nullptr);
+    const Vec3f giBlue = MeasureMaskMeanRgb(giSpec, objIds, kObjBlue, nullptr);
+
+    if (redCnt < 400u || blueCnt < 400u || MaxComponent(ptRedDir) >= 1e-3f ||
+        MaxComponent(ptBlueDir) >= 1e-3f || ptRed.x <= 0.15f || ptBlue.z <= 0.15f) {
+        std::printf("  [DIAG SpecGi pre] redCnt=%u blueCnt=%u ptRedDir=(%.4f,%.4f,%.4f) "
+                    "ptBlueDir=(%.4f,%.4f,%.4f) ptRed=(%.4f,%.4f,%.4f) ptBlue=(%.4f,%.4f,%.4f)\n",
+                    redCnt, blueCnt, ptRedDir.x, ptRedDir.y, ptRedDir.z, ptBlueDir.x, ptBlueDir.y,
+                    ptBlueDir.z, ptRed.x, ptRed.y, ptRed.z, ptBlue.x, ptBlue.y, ptBlue.z);
+    }
+    TEST_ASSERT(redCnt >= 400u && blueCnt >= 400u && MaxComponent(ptRedDir) < 1e-3f &&
+                    MaxComponent(ptBlueDir) < 1e-3f && ptRed.x > 0.15f && ptBlue.z > 0.15f,
+                "Spectral GI fallback test geometry violated indirect-only mirror precondition");
+
+    outM->redDomRel = fabsf(giRed.x - ptRed.x) / fmaxf(1e-4f, ptRed.x);
+    outM->blueDomRel = fabsf(giBlue.z - ptBlue.z) / fmaxf(1e-4f, ptBlue.z);
+    const float ptRedGr = ptRed.y / fmaxf(1e-4f, ptRed.x);
+    const float ptRedBr = ptRed.z / fmaxf(1e-4f, ptRed.x);
+    const float giRedGr = giRed.y / fmaxf(1e-4f, giRed.x);
+    const float giRedBr = giRed.z / fmaxf(1e-4f, giRed.x);
+    outM->redSupMaxRatio = fmaxf(giRedGr, giRedBr);
+    outM->redSupRatioDiff = fmaxf(fabsf(giRedGr - ptRedGr), fabsf(giRedBr - ptRedBr));
+
+    const float ptBlueRb = ptBlue.x / fmaxf(1e-4f, ptBlue.z);
+    const float ptBlueGb = ptBlue.y / fmaxf(1e-4f, ptBlue.z);
+    const float giBlueRb = giBlue.x / fmaxf(1e-4f, giBlue.z);
+    const float giBlueGb = giBlue.y / fmaxf(1e-4f, giBlue.z);
+    outM->blueSupMaxRatio = fmaxf(giBlueRb, giBlueGb);
+    outM->blueSupRatioDiff = fmaxf(fabsf(giBlueRb - ptBlueRb), fabsf(giBlueGb - ptBlueGb));
+    return true;
+}
+
 } // namespace
 
 bool TestWaveA4RestirBugFixesGpuOracle() {
@@ -1716,10 +1846,28 @@ bool TestWaveA4RestirBugFixesGpuOracle() {
                     noSpat.staticRmse < 0.04f,
                 "ReSTIR DI no-spatial reservoir aliasing or spatialPasses == 0 regression");
 
+    SpectralGiChromaticMetrics specGi{};
+    TEST_ASSERT(VerifySpectralRestirGiFallbackChromaticity(&specGi),
+                "VerifySpectralRestirGiFallbackChromaticity failed");
+    if (specGi.redDomRel >= 0.08f || specGi.blueDomRel >= 0.08f || specGi.redSupMaxRatio >= 0.06f ||
+        specGi.blueSupMaxRatio >= 0.06f || specGi.redSupRatioDiff >= 0.03f ||
+        specGi.blueSupRatioDiff >= 0.03f) {
+        std::printf("  [DIAG WaveA4-Bugs SpecGi] redDomRel=%.4f blueDomRel=%.4f redSupMax=%.4f "
+                    "blueSupMax=%.4f redSupDiff=%.4f blueSupDiff=%.4f\n",
+                    specGi.redDomRel, specGi.blueDomRel, specGi.redSupMaxRatio,
+                    specGi.blueSupMaxRatio, specGi.redSupRatioDiff, specGi.blueSupRatioDiff);
+    }
+    TEST_ASSERT(specGi.redDomRel < 0.08f && specGi.blueDomRel < 0.08f &&
+                    specGi.redSupMaxRatio < 0.06f && specGi.blueSupMaxRatio < 0.06f &&
+                    specGi.redSupRatioDiff < 0.03f && specGi.blueSupRatioDiff < 0.03f,
+                "Spectral ReSTIR GI WriteGiCapFallbackDev chromaticity distortion regression");
+
     std::printf("[PASS] TestWaveA4RestirBugFixesGpuOracle "
-                "(diNoSpat[carry1=%.3f carry2=%.3f lit2F0=%.3f rel=%.2f%% rmse=%.4f])\n",
+                "(diNoSpat[carry1=%.3f carry2=%.3f lit2F0=%.3f rel=%.2f%% rmse=%.4f] "
+                "specGi[redRel=%.2f%% blueRel=%.2f%% redSup=%.4f blueSup=%.4f])\n",
                 noSpat.carryRateCase1, noSpat.carryRateCase2, noSpat.litFracCase2F0,
-                noSpat.staticRelDiff * 100.0f, noSpat.staticRmse);
+                noSpat.staticRelDiff * 100.0f, noSpat.staticRmse, specGi.redDomRel * 100.0f,
+                specGi.blueDomRel * 100.0f, specGi.redSupMaxRatio, specGi.blueSupMaxRatio);
     return true;
 }
 
